@@ -74,7 +74,6 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import (
     KIND_GATHER,
     LEVEL_MIX_CHECK_ENV,
     READ_CONVERT,
-    READ_DIRECT,
     LevelMixReader,
     _OneLayerGroup,
     check_step_tables,
@@ -100,7 +99,6 @@ __all__ = [
     "build_dsv4_read_layout",
     "dsv4_level_mix_unsupported_reasons",
     "gather_two_level_rows",
-    "two_source_indices",
 ]
 
 # LEVEL_MIX_CHECK_ENV (``level_mix_read.py``; the name stays importable from here): any value other than "", "0"
@@ -113,7 +111,6 @@ CHECK_SAMPLE_ROWS = 16
 #: A family-private choice inside ``direct``, read when the reader is attached. "0": PrimTS does not read the
 #: records of the read-in-place level in its kernel; it takes the gather's scratch as its FP8 extra pool (the
 #: kernel of the switch-off run). Default "1": ``direct`` hands PrimTS two pools and two index lists.
-PRIMS_TS_RECORDS_ENV = "TRTLLM_KV_LEVEL_MIX_PRIMS_TS_RECORDS"
 #: Page index of a block that has no page in a level.
 NO_PAGE = -1
 
@@ -235,7 +232,7 @@ class Dsv4LevelMixRead(LevelMixReader):
     """
 
     kind = KIND_GATHER
-    connections = frozenset({READ_CONVERT, READ_DIRECT})
+    connections = frozenset({READ_CONVERT})
 
     def __init__(
         self, layout: Dsv4LevelMixLayout, kv_cache_of: Optional[Callable[[int], object]] = None
@@ -250,15 +247,6 @@ class Dsv4LevelMixRead(LevelMixReader):
         self._level0_rows: dict[int, torch.Tensor] = {}
         self._decode_tables: dict[torch.device, torch.Tensor] = {}
 
-    def decide_from_environment(self) -> None:
-        """The base class's decisions, and the family-private choice inside ``direct``: whether PrimTS reads
-        the records in its kernel (two pools, two index lists; the default) or takes the gather's scratch as
-        its FP8 extra pool (:data:`PRIMS_TS_RECORDS_ENV` = 0)."""
-        super().decide_from_environment()
-        #: Whether a ``direct`` read hands PrimTS the read-in-place pool as its second (NVFP4) source.
-        self.prims_ts_records: bool = (
-            self.read_mode == READ_DIRECT and os.environ.get(PRIMS_TS_RECORDS_ENV, "1").strip() != "0"
-        )
 
     def manager_layer_ids(self, layer_idx: int) -> tuple:
         """The manager's layer ids of a (model) layer. ``DeepseekV4CacheManager`` keeps one manager layer per
@@ -597,193 +585,6 @@ def gather_two_level_rows(
     return out_index, source
 
 
-@triton.jit
-def _two_source_indices_kernel(
-    request_ptr,
-    position_ptr,
-    global_ptr,
-    global_stride,
-    primary_ptr,
-    extra_ptr,
-    window_len_ptr,
-    primary_len_ptr,
-    extra_len_ptr,
-    count_ptr,
-    table0_ptr,
-    table0_stride,
-    table1_ptr,
-    table1_stride,
-    num_requests,
-    max_blocks,
-    width,
-    window,
-    swa_bias,
-    level0_bias,
-    level1_page_rows,
-    level1_row_offset,
-    level1_records,
-    ROWS_PER_BLOCK: tl.constexpr,
-    BLOCK_W: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    """One program per query row: split the row's selection into two gap-free index lists.
-
-    The row's ``window + width`` global indices are its sliding-window rows (the first ``window_len`` of the
-    ``window`` columns) and, per selected compressed position ``position[k]``, that position's level-0 row.
-
-    - ``primary`` (FP8 rows): the live sliding-window rows plus ``swa_bias``, then, in selection order, the
-      compressed rows of level-0 blocks plus ``level0_bias``; ``primary_len`` of them, -1 after.
-    - ``extra`` (NVFP4 records): in selection order, the records of the compressed rows of read-in-place blocks
-      (``slot * level1_page_rows + level1_row_offset + row in block``, counted from the pool base);
-      ``extra_len`` of them, -1 after.
-
-    ``count[0]`` / ``count[1]`` grow by the compressed rows read from level 0 / the read-in-place level.
-    Each entry of ``primary`` and ``extra`` is stored by exactly one thread of the program.
-    """
-    row = tl.program_id(0).to(tl.int64)
-    request = tl.load(request_ptr + row)
-    window_len = tl.load(window_len_ptr + row)
-    primary_row = primary_ptr + row * (window + width)
-
-    # The selected compressed rows, by the level of their block.
-    cols = tl.arange(0, BLOCK_K)
-    in_row = cols < width
-    position = tl.load(position_ptr + row * width + cols, mask=in_row, other=-1)
-    index = tl.load(global_ptr + row * global_stride + window + cols, mask=in_row, other=-1)
-    block = position // ROWS_PER_BLOCK
-    offset = (position % ROWS_PER_BLOCK).to(tl.int64)
-    valid = in_row & (position >= 0) & (block < max_blocks)
-    valid = valid & (request >= 0) & (request < num_requests)
-    request64 = request.to(tl.int64)
-    page0 = tl.load(table0_ptr + request64 * table0_stride + block, mask=valid, other=-1)
-    page1 = tl.load(table1_ptr + request64 * table1_stride + block, mask=valid, other=-1)
-    in0 = valid & (page0 >= 0) & (index >= 0)
-    record = page1.to(tl.int64) * level1_page_rows + level1_row_offset + offset
-    in1 = valid & (page0 < 0) & (page1 >= 0) & (record < level1_records)
-    rank0 = tl.cumsum(in0.to(tl.int32), axis=0) - 1
-    rank1 = tl.cumsum(in1.to(tl.int32), axis=0) - 1
-    count0 = tl.sum(in0.to(tl.int32), axis=0)
-    count1 = tl.sum(in1.to(tl.int32), axis=0)
-
-    # Every entry of the two lists is stored exactly once. A program is one CUDA block of several warps and
-    # nothing orders two stores to one address: a -1 stored "first" over a whole list could land after the
-    # row another warp stored at its rank, and the row would be missing from a list whose length counts it.
-    # So the -1 stores are masked to the entries at and after each list's length.
-    primary_len = window_len + count0
-
-    # primary: the live sliding-window rows (entries below window_len) ...
-    window_cols = tl.arange(0, BLOCK_W)
-    in_window = window_cols < window
-    window_index = tl.load(global_ptr + row * global_stride + window_cols, mask=in_window, other=-1)
-    window_live = in_window & (window_cols < window_len) & (window_index >= 0)
-    tl.store(
-        primary_row + window_cols,
-        tl.where(window_live, window_index.to(tl.int64) + swa_bias, -1).to(tl.int32),
-        mask=in_window & ((window_cols < window_len) | (window_cols >= primary_len)),
-    )
-    # ... then the level-0 compressed rows in selection order (entries window_len .. primary_len - 1), -1 after.
-    tl.store(primary_row + window + cols, -1, mask=in_row & (window + cols >= primary_len))
-    tl.store(primary_row + window_len + rank0, (index.to(tl.int64) + level0_bias).to(tl.int32), mask=in0)
-    # extra: the records in selection order (entries below count1), -1 after.
-    tl.store(extra_ptr + row * width + cols, -1, mask=in_row & (cols >= count1))
-    tl.store(extra_ptr + row * width + rank1, record.to(tl.int32), mask=in1)
-    tl.store(primary_len_ptr + row, primary_len)
-    tl.store(extra_len_ptr + row, count1)
-    counted = in0 | in1
-    tl.atomic_add(count_ptr + tl.where(in0, 0, 1), counted.to(tl.int64), mask=counted)
-
-
-def two_source_indices(
-    requests: torch.Tensor,
-    positions: torch.Tensor,
-    global_indices: torch.Tensor,
-    window_lengths: torch.Tensor,
-    counts: torch.Tensor,
-    table0: torch.Tensor,
-    table1: torch.Tensor,
-    *,
-    window: int,
-    rows_per_block: int,
-    swa_bias: int,
-    level0_bias: int,
-    level1_page_rows: int,
-    level1_row_offset: int,
-    level1_records: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Split a generation step's selection into the FP8 list and the NVFP4 list a two-source kernel reads.
-
-    Both lists come out without gaps (the selection order is kept inside each), so the kernel works on as many
-    rows as with one compressed pool and needs no per-index hole check.
-
-    Args:
-        requests: ``[query rows]`` int32: the batch row of each query row's request.
-        positions: ``[query rows, k]`` int32, contiguous: the compressed row positions each query row selected,
-            -1 for none.
-        global_indices: ``[query rows, window + k]`` int32 of ``deepseek_v4_local_to_global_indices``: the
-            sliding-window rows (from the sliding-window pool base), then the level-0 row of each selected
-            position (from the compressed pool base; meaningless for a block that is not in level 0).
-        window_lengths: ``[query rows]`` int32: the live sliding-window rows of each query row (a prefix).
-        counts: ``[2]`` int64: grows by the compressed rows read from level 0 and from the read-in-place level.
-        table0: ``[requests, blocks]`` int32: the (scaled) level-0 page index of each block, negative if the
-            block is not in level 0.
-        table1: ``[requests, blocks]`` int32: the block's slot in the read-in-place level, -1 if not there.
-        window: Sliding-window columns of ``global_indices``.
-        rows_per_block: Compressed rows of one block of this layer.
-        swa_bias: Row of the sliding-window pool's first row in the primary source.
-        level0_bias: Row of the compressed pool's first row in the primary source.
-        level1_page_rows: Records per page of the read-in-place level.
-        level1_row_offset: Record, inside a page, of the layer's first record.
-        level1_records: Records from the read-in-place pool base to its end.
-
-    Returns:
-        ``primary`` ``[query rows, window + k]`` int32 (rows of the FP8 source), ``primary_lengths``
-        ``[query rows]`` int32, ``extra`` ``[query rows, k]`` int32 (records of the NVFP4 source),
-        ``extra_lengths`` ``[query rows]`` int32. Entries at and after a list's length are -1.
-    """
-    num_rows, width = positions.shape
-    device = positions.device
-    primary = torch.empty((num_rows, window + width), dtype=torch.int32, device=device)
-    primary_lengths = torch.empty(num_rows, dtype=torch.int32, device=device)
-    extra = torch.empty((num_rows, width), dtype=torch.int32, device=device)
-    extra_lengths = torch.empty(num_rows, dtype=torch.int32, device=device)
-    if num_rows == 0:
-        return primary, primary_lengths, extra, extra_lengths
-    assert requests.dtype == positions.dtype == global_indices.dtype == torch.int32
-    assert table0.dtype == table1.dtype == window_lengths.dtype == torch.int32
-    assert positions.is_contiguous() and requests.is_contiguous() and window_lengths.is_contiguous()
-    assert global_indices.shape == (num_rows, window + width) and global_indices.stride(1) == 1
-    assert table0.stride(1) == 1 and table1.stride(1) == 1 and table0.shape == table1.shape
-    _two_source_indices_kernel[(num_rows,)](
-        requests,
-        positions,
-        global_indices,
-        global_indices.stride(0),
-        primary,
-        extra,
-        window_lengths,
-        primary_lengths,
-        extra_lengths,
-        counts,
-        table0,
-        table0.stride(0),
-        table1,
-        table1.stride(0),
-        table0.shape[0],
-        table0.shape[1],
-        width,
-        window,
-        swa_bias,
-        level0_bias,
-        level1_page_rows,
-        level1_row_offset,
-        level1_records,
-        ROWS_PER_BLOCK=rows_per_block,
-        BLOCK_W=triton.next_power_of_2(window),
-        BLOCK_K=triton.next_power_of_2(width),
-    )
-    return primary, primary_lengths, extra, extra_lengths
-
-
 def _alloc_scratch(num_rows: int, device: torch.device) -> torch.Tensor:
     """FP8 scratch of ``num_rows`` rows plus the zeroed tail of one FMHA KV tile (see the NVFP4 scratch)."""
     scratch = torch.empty(
@@ -855,7 +656,6 @@ class Dsv4LevelMixBatch(LevelMixBatch):
                 "slot exists for the DSA family only). The trace counts the rows compared (check_rows) and the "
                 "gather calls captured into a graph (check_captured_calls)."
             )
-        self._init_one_pass_keys(metadata)
 
     # ---- per batch ----------------------------------------------------------------------------------------------
 
@@ -912,28 +712,9 @@ class Dsv4LevelMixBatch(LevelMixBatch):
         self._step_num_contexts = num_contexts
         self._prepare_level1_columns(metadata, num_seqs)
 
-    def prepare_keys(self, metadata: "DeepseekV4TrtllmAttentionMetadata") -> None:
-        """Fill the indexer's one-pass page tables; call after the metadata prepared its indexer page table."""
-        self._prepare_key_tables(metadata, self._step_level1)
 
     # ---- attention, direct read: generation rows are read where they lie ----------------------------------------
 
-    def defer_rows(
-        self,
-        attention: "TrtllmAttention",
-        local_indices: torch.Tensor,
-        requests: torch.Tensor,
-    ) -> None:
-        """Leave a generation step's selection to the attention kernel that reads both levels in place.
-
-        ``sparse_attn_predict`` calls this instead of :meth:`gather_rows` when
-        ``prims_ts_reads_level_mix_in_place`` holds for the layer; ``PrimsTSSparseMlaFmha.forward`` then calls
-        :meth:`rows_in_place`. No row is read here.
-        """
-        self._python_forward()
-        self.reader.note_read(READ_DIRECT)
-        self._count_generation_selection(attention, local_indices, requests)
-        self._deferred = (attention.layer_idx, local_indices, requests)
 
     def _count_generation_selection(
         self, attention: "TrtllmAttention", local_indices: torch.Tensor, requests: torch.Tensor
@@ -953,76 +734,6 @@ class Dsv4LevelMixBatch(LevelMixBatch):
             requests - self._step_num_contexts, local_indices, self.reader.layout.rows_per_block[layer_id]
         )
 
-    def rows_in_place(
-        self,
-        attention: "TrtllmAttention",
-        metadata: "DeepseekV4TrtllmAttentionMetadata",
-        global_indices: torch.Tensor,
-        window_lengths: torch.Tensor,
-        swa_bias: int,
-        level0_bias: int,
-    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
-        """The two index lists of the layer's deferred generation step (:func:`two_source_indices`).
-
-        Args:
-            attention: The attention layer.
-            metadata: The metadata of the step.
-            global_indices: ``[query rows, window + k]`` int32 of ``sparse_attn_predict``.
-            window_lengths: ``[query rows]`` int32: the live sliding-window rows of each query row.
-            swa_bias: Row of the sliding-window pool's first row in the kernel's FP8 source.
-            level0_bias: Row of the compressed pool's first row in the kernel's FP8 source.
-
-        Returns:
-            ``(primary, primary lengths, extra, extra lengths)``, or None when this layer's step was not
-            deferred (its rows were gathered into the scratch by :meth:`gather_rows`).
-        """
-        deferred, self._deferred = self._deferred, None
-        if deferred is None or deferred[0] != attention.layer_idx:
-            return None
-        _, local_indices, requests = deferred
-        manager = metadata.kv_cache_manager
-        layout = self.reader.layout
-        layer_idx = attention.layer_idx
-        ratio = attention.compress_ratio
-        layer_id = int(manager._layer_attn_to_layer_id[layer_idx, DeepseekV4AttentionType.COMPRESS])
-        rows_per_block = layout.rows_per_block[layer_id]
-        width = local_indices.shape[1]
-        local_indices = local_indices.contiguous()
-        primary, primary_lengths, extra, extra_lengths = two_source_indices(
-            requests.contiguous(),
-            local_indices,
-            global_indices,
-            window_lengths,
-            self._row_counts[0:2],
-            metadata.compress_block_tables[ratio],
-            self.block_table,
-            window=global_indices.shape[1] - width,
-            rows_per_block=rows_per_block,
-            swa_bias=swa_bias,
-            level0_bias=level0_bias,
-            level1_page_rows=layout.rows_per_page,
-            level1_row_offset=layout.record_offsets[layer_id] // RECORD_BYTES,
-            level1_records=layout.num_slots * layout.rows_per_page,
-        )
-        if self.check and not torch.cuda.is_current_stream_capturing():
-            lengths = metadata.compressed_kv_lens_cuda[ratio][: metadata.num_seqs]
-            request = requests.long().clamp(0, lengths.shape[0] - 1)
-            valid = (local_indices >= 0) & (local_indices < lengths[request].unsqueeze(1))
-            # Every selected row is in one of the two lists.
-            listed = primary_lengths - window_lengths + extra_lengths
-            bad = valid.sum(dim=1) != listed
-            if bool(bad.any()):
-                row = int(bad.nonzero()[0])
-                raise RuntimeError(
-                    f"Level-mix read: layer {layer_idx}, query row {row} of batch request "
-                    f"{int(requests[row])} selected {int(valid[row].sum())} compressed rows, of which "
-                    f"{int(listed[row])} have a page in level 0 or in the read-in-place level"
-                )
-        return primary, primary_lengths, extra, extra_lengths
-
-    def records(self) -> torch.Tensor:
-        """The read-in-place pool as ``[records, 1, 288]`` uint8: the NVFP4 source of a two-source kernel."""
-        return self.reader.pool_bytes().view(-1, 1, RECORD_BYTES)
 
     # ---- attention: the selected compressed rows ----------------------------------------------------------------
 
@@ -1076,21 +787,7 @@ class Dsv4LevelMixBatch(LevelMixBatch):
             rows_per_block=rows_per_block,
         )
         is_generation = forward_args.attention_input_type == AttentionInputType.generation_only
-        self.reader.note_read(
-            READ_CONVERT,
-            ""
-            if self.mode != READ_DIRECT
-            else "'direct' was asked; a DeepSeek-V4 "
-            + (
-                "generation step whose two pools were not left to the PrimTS kernel (no common row lattice "
-                "of the sliding-window pool and the compressed pool, the library is not in the layer's FMHA "
-                "list, or TRTLLM_KV_LEVEL_MIX_PRIMS_TS_RECORDS=0)"
-                if is_generation
-                else "prefill"
-            )
-            + " takes the default connection (convert): the selected compressed rows are gathered into the "
-            "scratch",
-        )
+        self.reader.note_read(READ_CONVERT)
         # Drop the layer before's scratch first, so the allocator can reuse it (see the NVFP4 path).
         metadata.nvfp4_compress_fp8_scratch = None
         if is_generation:
@@ -1334,23 +1031,5 @@ class Dsv4LevelMixBatch(LevelMixBatch):
         # The indexer counts in compressed rows: its block holds tokens_per_block // ratio of them.
         return int(metadata._tokens_per_block)
 
-    def _key_views(
-        self, metadata: "DeepseekV4TrtllmAttentionMetadata"
-    ) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
-        """Model layer of every indexer -> its keys in level 0 and in the read-in-place level (page views)."""
-        manager = metadata.kv_cache_manager
-        row_bytes = manager._indexer_data_size + manager._indexer_scale_size
-        views = {}
-        for layer_idx in manager.pp_layers:
-            key = (layer_idx, DeepseekV4AttentionType.INDEXER_COMPRESS)
-            if key not in manager._layer_attn_to_layer_id:
-                continue
-            views[layer_idx] = (
-                manager.get_indexer_k_cache_buffers(layer_idx),
-                self.reader.buffer_view(
-                    int(manager._layer_attn_to_layer_id[key]), INDEXER_ROLE, row_bytes
-                ),
-            )
-        return views
 
     # decode_logits, split_context_key_mappings, gather_context_keys and merge_context_keys are LevelMixBatch's.

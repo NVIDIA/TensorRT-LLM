@@ -694,7 +694,7 @@ def test_attach_follows_the_manager_not_the_switch(two_levels, monkeypatch):
     monkeypatch.setenv(codec.LEVEL_MIX_ENV, "first_last_n:128:128")
     assert get_level_mix_reader(wrapper) is reader is wrapper.level_mix_reader
     assert reader.layout == state.reader.layout and reader.manager is wrapper
-    assert reader.kind == "gather" and reader.connections == {"convert", "direct"}
+    assert reader.kind == "gather" and reader.connections == {"convert"}
     assert lm.attach_dsv4_level_mix_read(wrapper, state.provider).layout == state.reader.layout
     # Once attached, the reader is the manager's whatever the switch says afterwards.
     monkeypatch.delenv(codec.LEVEL_MIX_ENV, raising=False)
@@ -1386,7 +1386,7 @@ def _real_manager_setup(monkeypatch, context_lengths):
     return manager, sparse_config, requests, scheduled, layers
 
 
-@pytest.mark.parametrize("read", ["convert", "direct", "direct-records"])
+@pytest.mark.parametrize("read", ["convert"])
 def test_real_manager_metadata_and_backend_read_both_levels(monkeypatch, read):
     """`DeepseekV4CacheManager` + `DeepseekV4TrtllmAttentionMetadata.prepare()` + `sparse_attn_predict`:
     the manager's own step commits and moves blocks, and the backend then reads every selected compressed
@@ -1399,8 +1399,7 @@ def test_real_manager_metadata_and_backend_read_both_levels(monkeypatch, read):
     """
     from tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla import (
         PrimsTSSparseMlaFmha,
-        _layer_library,
-        prims_ts_reads_level_mix_in_place,
+
     )
 
     records = read == "direct-records"
@@ -1525,77 +1524,8 @@ def test_real_manager_metadata_and_backend_read_both_levels(monkeypatch, read):
                     ),
                 )
                 forward_args = layers[layer]._prepare_sparse_forward_args(metadata, forward_args)
-                in_place = input_type == AttentionInputType.generation_only and (
-                    prims_ts_reads_level_mix_in_place(layers[layer], metadata)
-                )
-                if read == "direct" and input_type == AttentionInputType.generation_only:
-                    # In place where PrimTS can run and its FP8 source reaches both pools with an int32 row
-                    # index. The pools of a manager built late in a long test process can lie further apart
-                    # (run this test alone to see the in-place read); the rows then go through the scratch.
-                    library = _layer_library(layers[layer])
-                    reachable = library is not None and library.two_level_sources(metadata) is not None
-                    assert in_place == reachable, (label, layer)
-                    assert records or not in_place
-                    if records and library is not None and not reachable:
-                        pools = [
-                            (hex(view.data_ptr()), view.shape[0])
-                            for view in (
-                                library._pool_view(manager, A.SWA, 1),
-                                library._pool_view(manager, A.COMPRESS, ratio),
-                            )
-                        ]
-                        print(f"{label} layer {layer}: NOT in place, the pools are too far apart: {pools}")
-                else:
-                    assert not in_place
                 global_indices, _ = layers[layer].sparse_attn_predict(None, None, metadata, forward_args)
                 torch.cuda.synchronize()
-                if in_place:
-                    # Nothing is gathered: PrimTS gets the rows of both levels as two index lists.
-                    library = _layer_library(layers[layer])
-                    sources = library.two_level_sources(metadata)
-                    window = layers[layer].sparse_attention_config.window_size
-                    window_lengths = metadata.sparse_mla_swa_lens[:batch_size]
-                    primary, primary_lengths, extra, extra_lengths = batch.rows_in_place(
-                        layers[layer], metadata, global_indices, window_lengths, sources.swa_bias, sources.level0_bias
-                    )
-                    torch.cuda.synchronize()
-                    assert batch.rows_in_place(layers[layer], metadata, global_indices, window_lengths, 0, 0) is None
-                    assert sources.primary.dtype == torch.float8_e4m3fn and sources.records.shape[1:] == (1, RECORD)
-                    window_rows = global_indices[:, :window].cpu().numpy()
-                    live = window_lengths.cpu().numpy()
-                    primary, extra = primary.cpu().numpy(), extra.cpu().numpy()
-                    primary_lengths, extra_lengths = primary_lengths.cpu().numpy(), extra_lengths.cpu().numpy()
-                    fp8_rows = sources.primary.view(torch.uint8).view(-1, ROW)
-                    seen = {0: 0, 1: 0}
-                    for row, request in enumerate(request_ids):
-                        # The live window rows, moved by the place of the window pool in the FP8 source.
-                        assert (primary[row, : live[row]] == window_rows[row, : live[row]] + sources.swa_bias).all()
-                        # Then the selected rows, in selection order, each in the list of its level; no gaps.
-                        next0, next1 = int(live[row]), 0
-                        for column in range(width):
-                            position = int(local[row, column])
-                            if position < 0:
-                                continue
-                            expected, level = expected_row(request, layer, position)
-                            if level == 0:
-                                got = fp8_rows[int(primary[row, next0])].cpu().numpy()
-                                next0 += 1
-                            else:
-                                got = dequantize_records(sources.records[int(extra[row, next1]), 0].cpu().numpy())
-                                next1 += 1
-                            assert np.array_equal(got, expected), (label, layer, request, position)
-                            seen[level] += 1
-                        assert (next0, next1) == (primary_lengths[row], extra_lengths[row])
-                        assert (primary[row, next0:] == -1).all() and (extra[row, next1:] == -1).all()
-                    assert seen[0] > 0 and seen[1] > 0, (label, layer, seen)
-                    total[0] += seen[0]
-                    total[1] += seen[1]
-                    reason = PrimsTSSparseMlaFmha._unsupported_reason(
-                        SimpleNamespace(attn=layers[layer]), None, object(), None, metadata, forward_args
-                    )
-                    assert "level-mix" not in reason  # it stops at the next check (k is given)
-                    print(f"{label} layer {layer}: PrimTS reads {seen[0]} FP8 rows and {seen[1]} records in place")
-                    continue
                 scratch = metadata.nvfp4_compress_fp8_scratch
                 assert forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr == scratch.data_ptr()
                 compact = global_indices[:, -width:].cpu().numpy()

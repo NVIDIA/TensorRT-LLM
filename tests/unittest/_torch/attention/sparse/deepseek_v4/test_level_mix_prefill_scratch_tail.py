@@ -56,6 +56,73 @@ TOKENS, ROW, RATIOS, MAX_SEQ_LEN = 128, 512, [1, 4, 128], 8192
 device = torch.device("cuda")
 torch.manual_seed(7)
 
+# ---- the CUDA virtual memory calls the guard needs (libcuda) ---------------------------------------------------
+class _CuMemLocation(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
+
+class _CuMemAllocFlags(ctypes.Structure):
+    _fields_ = [
+        ("compressionType", ctypes.c_ubyte),
+        ("gpuDirectRDMACapable", ctypes.c_ubyte),
+        ("usage", ctypes.c_ushort),
+        ("reserved", ctypes.c_ubyte * 4),
+    ]
+
+
+class _CuMemAllocationProp(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("requestedHandleTypes", ctypes.c_int),
+        ("location", _CuMemLocation),
+        ("win32HandleMetaData", ctypes.c_void_p),
+        ("allocFlags", _CuMemAllocFlags),
+    ]
+
+
+class _CuMemAccessDesc(ctypes.Structure):
+    _fields_ = [("location", _CuMemLocation), ("flags", ctypes.c_int)]
+
+
+_CU_MEM_ALLOCATION_TYPE_PINNED = 1
+_CU_MEM_LOCATION_TYPE_DEVICE = 1
+_CU_MEM_ACCESS_FLAGS_PROT_READWRITE = 3
+_cuda_driver = None
+
+
+def _driver():
+    """libcuda with the argument types of the virtual memory calls (64-bit addresses and sizes)."""
+    global _cuda_driver
+    if _cuda_driver is None:
+        lib = ctypes.CDLL("libcuda.so.1")
+        u64, size_t, ptr = ctypes.c_ulonglong, ctypes.c_size_t, ctypes.POINTER
+        lib.cuMemGetAllocationGranularity.argtypes = [ptr(size_t), ptr(_CuMemAllocationProp), ctypes.c_int]
+        lib.cuMemAddressReserve.argtypes = [ptr(u64), size_t, size_t, u64, u64]
+        lib.cuMemCreate.argtypes = [ptr(u64), size_t, ptr(_CuMemAllocationProp), u64]
+        lib.cuMemMap.argtypes = [u64, size_t, size_t, u64, u64]
+        lib.cuMemSetAccess.argtypes = [u64, size_t, ptr(_CuMemAccessDesc), size_t]
+        lib.cuMemUnmap.argtypes = [u64, size_t]
+        lib.cuMemRelease.argtypes = [u64]
+        lib.cuMemAddressFree.argtypes = [u64, size_t]
+        lib.cuMemAlloc_v2.argtypes = [ptr(u64), size_t]
+        lib.cuMemFree_v2.argtypes = [u64]
+        for name in (
+            "cuMemAlloc_v2",
+            "cuMemFree_v2",
+            "cuMemGetAllocationGranularity",
+            "cuMemAddressReserve",
+            "cuMemCreate",
+            "cuMemMap",
+            "cuMemSetAccess",
+            "cuMemUnmap",
+            "cuMemRelease",
+            "cuMemAddressFree",
+        ):
+            getattr(lib, name).restype = ctypes.c_int
+        _cuda_driver = lib
+    return _cuda_driver
+
+
 # ---- the scratch at the end of a mapping -----------------------------------------------------------------------
 _guard = []
 
@@ -66,10 +133,10 @@ def guarded(num_rows, device):
     nbytes = product.numel() * product.element_size()
     if not _guard:
         torch.cuda.current_stream().synchronize()
-        lib = lmr._driver()
-        prop = lmr._CuMemAllocationProp()
-        prop.type = lmr._CU_MEM_ALLOCATION_TYPE_PINNED
-        prop.location.type = lmr._CU_MEM_LOCATION_TYPE_DEVICE
+        lib = _driver()
+        prop = _CuMemAllocationProp()
+        prop.type = _CU_MEM_ALLOCATION_TYPE_PINNED
+        prop.location.type = _CU_MEM_LOCATION_TYPE_DEVICE
         prop.location.id = torch.cuda.current_device()
         grain = ctypes.c_size_t(0)
         assert lib.cuMemGetAllocationGranularity(ctypes.byref(grain), ctypes.byref(prop), 0) == 0
@@ -78,10 +145,10 @@ def guarded(num_rows, device):
         assert lib.cuMemAddressReserve(ctypes.byref(address), 2 * size, grain.value, 0, 0) == 0
         assert lib.cuMemCreate(ctypes.byref(handle), size, ctypes.byref(prop), 0) == 0
         assert lib.cuMemMap(address.value, size, 0, handle.value, 0) == 0
-        access = lmr._CuMemAccessDesc()
-        access.location.type = lmr._CU_MEM_LOCATION_TYPE_DEVICE
+        access = _CuMemAccessDesc()
+        access.location.type = _CU_MEM_LOCATION_TYPE_DEVICE
         access.location.id = torch.cuda.current_device()
-        access.flags = lmr._CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+        access.flags = _CU_MEM_ACCESS_FLAGS_PROT_READWRITE
         assert lib.cuMemSetAccess(address.value, size, ctypes.byref(access), 1) == 0
         _guard.append((int(address.value), size))
     base, size = _guard[0]

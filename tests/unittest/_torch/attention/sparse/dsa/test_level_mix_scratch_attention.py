@@ -66,12 +66,10 @@ class _AllInLevel0(lm_read.LevelMixRead):
         return level0, np.full_like(level0, -1)
 
 
-@pytest.fixture(params=[lm_read.READ_DIRECT, lm_read.READ_CONVERT])
-def read_mode(monkeypatch, request):
-    """``direct``: attention reads the level-0 rows in place, through the base pointer and row indices of
-    ``read_two_levels``. ``convert``: through the scratch."""
-    monkeypatch.setenv(lm_read.LEVEL_MIX_READ_ENV, request.param)
-    return request.param
+@pytest.fixture
+def read_mode():
+    """The read connection: every selected row through the scratch (``convert``)."""
+    return lm_read.READ_CONVERT
 
 
 @pytest.fixture

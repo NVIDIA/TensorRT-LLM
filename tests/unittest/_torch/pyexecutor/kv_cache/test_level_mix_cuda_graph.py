@@ -53,7 +53,6 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, CU
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_switch
 from tensorrt_llm._torch.pyexecutor.kv_cache import level_mix_wiring as wiring
 from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import (
-    LEVEL_MIX_READ_ENV,
     MAX_INDEX,
     span_view,
 )
@@ -71,7 +70,7 @@ def clean_switch(monkeypatch):
     names = ("LEVEL_MIX_ENV", "LOW_FRACTION_ENV", "TRACE_ENV", "SHORT_SEQ_MHA_ENV", "CHECK_ENV")
     for name in (getattr(wiring, name) for name in names):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.delenv(LEVEL_MIX_READ_ENV, raising=False)
+    monkeypatch.delenv("TRTLLM_KV_LEVEL_MIX_READ", raising=False)
     yield
     level_mix_switch.apply_level_mix_config(None, reset=True)
 
@@ -201,21 +200,15 @@ def _run_dsa(levels_on, read_mode, monkeypatch, max_tokens=8192):
     from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig
 
     if read_mode is not None:
-        monkeypatch.setenv(LEVEL_MIX_READ_ENV, read_mode)
+        monkeypatch.setenv("TRTLLM_KV_LEVEL_MIX_READ", read_mode)
     CALLS.clear()
     # Which kernels the read path launches (so: which ones a capture records).
-    real_direct = lm_dsa.read_two_levels
     real_convert = lm_dsa.LevelMixBatch._gather_rows_convert
-
-    def counted_direct(*args, **kwargs):
-        _note("attention_direct_kernel")
-        return real_direct(*args, **kwargs)
 
     def counted_convert(self, *args, **kwargs):
         _note("attention_convert_gather")
         return real_convert(self, *args, **kwargs)
 
-    monkeypatch.setattr(lm_dsa, "read_two_levels", counted_direct)
     monkeypatch.setattr(lm_dsa.LevelMixBatch, "_gather_rows_convert", counted_convert)
     level_mix = None
     overrides = {}
@@ -547,21 +540,12 @@ def _run_dsa(levels_on, read_mode, monkeypatch, max_tokens=8192):
             graph_states = [lm_dsa.level_mix_of(entry["attn_metadata"]) for entry in runner.graph_metadata.values()]
             result["graph_states"] = [
                 {
-                    "one_pass_keys": bool(state.key_views),
-                    "scratch_is_level0_slots": state._slot_table is not None,
-                    "scratch_slots_taken": bool(state._slots_ready),
                     "block_table_ptr": state.block_table.data_ptr(),
                 }
                 for state in graph_states
             ]
             layers_per_capture = 2 * LAYERS  # two graphs
-            if read_mode == "direct":
-                # The graphs recorded the direct kernel for attention; no convert gather was captured.
-                assert CALLS["attention_direct_kernel@capture"] == layers_per_capture, CALLS
-                assert CALLS["attention_convert_gather@capture"] == 0, CALLS
-            else:
-                assert CALLS["attention_convert_gather@capture"] == layers_per_capture, CALLS
-                assert CALLS["attention_direct_kernel@capture"] == 0, CALLS
+            assert CALLS["attention_convert_gather@capture"] == layers_per_capture, CALLS
         print(f"DSA levels {'on' if levels_on else 'off'} read {read_mode} max_tokens {max_tokens}: {result}")
         for request in requests.values():
             manager.free_resources(request)
@@ -574,18 +558,11 @@ def _run_dsa(levels_on, read_mode, monkeypatch, max_tokens=8192):
 @needs_gpu
 @pytest.mark.parametrize(
     "levels_on,read_mode,max_tokens",
-    [(False, None, 8192), (True, "convert", 8192), (True, "direct", 8192), (True, "direct", 131072)],
-    ids=["off", "on-convert", "on-direct", "on-direct-scratch-in-level0-slots"],
+    [(False, None, 8192), (True, "convert", 8192)],
+    ids=["off", "on-convert"],
 )
 def test_dsa_graph_replays_with_and_without_a_low_gpu_level(monkeypatch, levels_on, read_mode, max_tokens):
     result = _run_dsa(levels_on, read_mode, monkeypatch, max_tokens)
-    if max_tokens > 8192:
-        # GLM-5.2's real layout: level 0 is large enough to lend the direct read its scratch (slots of the
-        # level-0 pool). The graphs were captured before the slots existed; they read the slot numbers from a
-        # table that prepare() filled at the first step with a block in gpu.lo.
-        states = result["graph_states"]
-        assert all(state["scratch_is_level0_slots"] for state in states), states
-        assert all(state["scratch_slots_taken"] for state in states), states
     SUMMARY["dsa", levels_on, read_mode, max_tokens] = result
     if max_tokens > 8192:
         return
@@ -976,7 +953,7 @@ def test_deepseek_v4_graph_replays_with_and_without_a_low_gpu_level(monkeypatch,
 
 
 @needs_gpu
-@pytest.mark.parametrize("read_mode", ["convert", "direct"])
+@pytest.mark.parametrize("read_mode", ["convert"])
 def test_dsa_ragged_verification_rows_follow_the_row_buffer_of_a_captured_graph(monkeypatch, read_mode):
     """Ragged verification with blocks in gpu.lo, on a real ``DSACacheManagerV2`` and a real metadata.
 
@@ -992,7 +969,7 @@ def test_dsa_ragged_verification_rows_follow_the_row_buffer_of_a_captured_graph(
     from tensorrt_llm._torch.attention.backends.sparse.dsa import level_mix as lm_dsa
     from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig, MTPDecodingConfig
 
-    monkeypatch.setenv(LEVEL_MIX_READ_ENV, read_mode)
+    monkeypatch.setenv("TRTLLM_KV_LEVEL_MIX_READ", read_mode)
     draft_len = 3
     level_mix = {
         "mode": "first_last_n",
@@ -1201,7 +1178,7 @@ def test_dsa_ragged_verification_rows_follow_the_row_buffer_of_a_captured_graph(
 
 
 @needs_gpu
-@pytest.mark.parametrize("read_mode", ["convert", "direct"])
+@pytest.mark.parametrize("read_mode", ["convert"])
 def test_dsa_verifying_rows_with_draft_tokens_replay_from_a_graph(monkeypatch, read_mode):
     """One-model speculative decoding under the executor's graph runner, with a low GPU level.
 
@@ -1216,7 +1193,7 @@ def test_dsa_verifying_rows_with_draft_tokens_replay_from_a_graph(monkeypatch, r
     from tensorrt_llm._torch.attention.backends.sparse.dsa import level_mix as lm_dsa
     from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig, MTPDecodingConfig
 
-    monkeypatch.setenv(LEVEL_MIX_READ_ENV, read_mode)
+    monkeypatch.setenv("TRTLLM_KV_LEVEL_MIX_READ", read_mode)
     draft_len = 3
     step_tokens = 1 + draft_len
     spec_config = MTPDecodingConfig(max_draft_len=draft_len)

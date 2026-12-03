@@ -545,7 +545,7 @@ def test_the_longest_request_is_what_gpu_level_0_holds_in_every_mode(monkeypatch
             longest = manager.level_mix_request_limit()
             policy_moves = setting.startswith("first_last_n")
             scratch = mover.level0_scratch_slots
-            assert scratch == (1 if policy_moves and read == "direct" else 0)
+            assert scratch == 0
             assert longest == (level0_blocks - scratch) * BLOCK - extra
             print(
                 f"longest request [{setting}, host {host >> 20} MiB]: level 0 {level0_blocks} blocks, level 1 "
@@ -555,13 +555,6 @@ def test_the_longest_request_is_what_gpu_level_0_holds_in_every_mode(monkeypatch
             if policy_moves and read is None:
                 # The default connection: nothing of level 0 is the reader's.
                 assert manager.level_mix_reader.read_mode == "convert"
-                assert not manager.level_mix_reader.pool_scratch_fits(1)
-            if scratch:
-                # What the direct read does at the first step that reads a block in the low GPU level.
-                reader = manager.level_mix_reader
-                assert reader.pool_scratch_fits(scratch) and not reader.pool_scratch_fits(scratch + 1)
-                slots = reader.pool_scratch(BLOCK * LAYERS, scratch * BLOCK * LAYERS, 1, torch.device("cuda"))
-                assert slots is not None and slots.numel() == scratch
             # A request that ends exactly at the longest length.
             generated = 2 * BLOCK
             prompt_len = longest - generated - 1

@@ -45,7 +45,7 @@ if _KV_TESTS not in sys.path:
 import test_level_mix_reader_interface as readers  # noqa: E402
 
 ENV = level_mix_switch.LEVEL_MIX_ENV
-READ = level_mix_read.LEVEL_MIX_READ_ENV
+READ = "TRTLLM_KV_LEVEL_MIX_READ"  # no longer read by the product: a variable nobody asks
 
 pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required"),
@@ -93,11 +93,9 @@ def _what_the_configured_executor_leaves(monkeypatch):
     level), and a read variable that raises when anybody asks it."""
     readers._put(monkeypatch, **{ENV: "first_last_n:128:128", READ: "ask-the-layer"})
     assert level_mix_switch.low_gpu_level_requested()
-    with pytest.raises(ValueError, match=READ):
-        level_mix_read.level_mix_read_mode()
 
 
-@pytest.mark.parametrize("read", [None, "direct"], ids=["convert", "direct"])
+@pytest.mark.parametrize("read", [None], ids=["convert"])
 @pytest.mark.parametrize("order", ["configured-first", "plain-first"])
 def test_a_plain_deepseek_v4_model_beside_a_configured_one_is_served_as_on_main(monkeypatch, order, read):
     served = {"prims_ts": 0, "asked": [], "plain_manager": None, "announced": set()}

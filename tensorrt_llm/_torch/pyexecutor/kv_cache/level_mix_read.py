@@ -73,33 +73,22 @@ __all__ = [
     "KIND_GATHER",
     "KIND_STAGING",
     "LEVEL_MIX_CHECK_ENV",
-    "LEVEL_MIX_READ_ENV",
     "MANAGER_ATTRIBUTE",
-    "POOL_SCRATCH_ENV",
     "READ_CONVERT",
-    "READ_DIRECT",
     "RECORD_RESIDUAL_DIM",
-    "AddressLattice",
     "LayerGroupPages",
     "LevelMixRead",
     "LevelMixReadLayout",
     "LevelMixReader",
-    "NearScratch",
-    "UnifiedPages",
     "announce_level_mix_read",
     "announced_level_mix_read",
     "attach_level_mix_read",
     "build_read_layout",
     "check_step_tables",
     "check_written_blocks",
-    "common_lattice",
     "fill_page_tables",
     "get_level_mix_reader",
-    "level_mix_read_mode",
-    "place_scratch",
-    "reserve_scratch_range",
     "span_view",
-    "unify_page_views",
 ]
 
 #: Page index of a block that has no page in a level.
@@ -120,15 +109,12 @@ ANNOUNCED_ATTRIBUTE = "level_mix_read_announced"
 #:       records by PrimTS, two pools and two index lists). A reader that does not offer it, and a step in which
 #:       it does not fit, take ``convert`` and say why once.
 #: Read once per reader, when the reader is attached (``LevelMixReader.decide_from_environment``).
-LEVEL_MIX_READ_ENV = "TRTLLM_KV_LEVEL_MIX_READ"
-READ_DIRECT = "direct"
 READ_CONVERT = "convert"
 #: Any value other than "", "0" or "off" adds checks that synchronize the device (every selected row must have
 #: exactly one source row). The host-side checks of the page tables are always on. Read once per reader.
 LEVEL_MIX_CHECK_ENV = "TRTLLM_KV_LEVEL_MIX_CHECK"
 #: A family-private choice inside ``direct`` (GLM-5.2). "0": never take the scratch of the gpu.lo rows from
 #: slots of the level-0 pool. Read once per reader.
-POOL_SCRATCH_ENV = "TRTLLM_KV_LEVEL_MIX_POOL_SCRATCH"
 #: The piece a reader's default connection is: every cached row of the step's requests staged for the unchanged
 #: kernel (dense attention), or the rows selected after top-k gathered for it (sparse attention).
 KIND_STAGING = "staging"
@@ -137,64 +123,12 @@ KIND_GATHER = "gather"
 MAX_INDEX = 2**31 - 1
 
 
-def level_mix_read_mode() -> str:
-    """The connection the environment asks for now: ``convert`` (unset) or ``direct``
-    (:data:`LEVEL_MIX_READ_ENV`); any other value is an error.
-
-    Called when a reader is attached. A step never calls it: it asks its reader (``reader.read_mode``).
-    """
-    mode = os.environ.get(LEVEL_MIX_READ_ENV, "").strip().lower() or READ_CONVERT
-    if mode not in (READ_DIRECT, READ_CONVERT):
-        raise ValueError(
-            f"{LEVEL_MIX_READ_ENV}={mode!r}: expected {READ_DIRECT!r} or {READ_CONVERT!r}"
-        )
-    return mode
-
-
 # ---- one base and one stride for memory in two places -----------------------------------------------------------
 #
 # The kernels that read KV take ONE base pointer (or one tensor) and an int32 row / page index. Two pools (level 0
 # and the read-in-place level, or a pool and a scratch) can be read by one such kernel when every row of both is a
 # whole number of one stride away from one base: then a row of either pool is just an index. Nothing is copied;
 # the memory between the pools is never touched (an index only ever names a row of one of the pools).
-
-
-@dataclass(frozen=True)
-class AddressLattice:
-    """Several memory ranges addressed from one base in units of one stride."""
-
-    base: int  # address of unit 0: the lowest start
-    stride: int  # bytes per unit
-    offsets: tuple[int, ...]  # unit of each range's start, in the order the ranges were given
-    units: int  # units from the base to the end of the highest range (rounded up)
-
-
-def common_lattice(
-    ranges: Sequence[tuple[int, int]], stride: int, max_units: int = MAX_INDEX
-) -> Optional[AddressLattice]:
-    """Put memory ranges on one lattice of ``stride`` bytes, or say it cannot be done.
-
-    Args:
-        ranges: ``(start address, bytes)`` of each range.
-        stride: Bytes per unit; every start must be a whole number of units above the lowest start.
-        max_units: The largest index the reader can take.
-
-    Returns:
-        The lattice, or None when a start is off the lattice or the span needs more than ``max_units`` units.
-    """
-    base = min(start for start, _ in ranges)
-    if stride <= 0 or any((start - base) % stride for start, _ in ranges):
-        return None
-    end = max(start + nbytes for start, nbytes in ranges)
-    units = -(-(end - base) // stride)
-    if units > max_units:
-        return None
-    return AddressLattice(
-        base=base,
-        stride=stride,
-        offsets=tuple((start - base) // stride for start, _ in ranges),
-        units=units,
-    )
 
 
 def span_view(base: int, nbytes: int, device: Optional[torch.device] = None) -> torch.Tensor:
@@ -207,81 +141,6 @@ def span_view(base: int, nbytes: int, device: Optional[torch.device] = None) -> 
     return convert_to_torch_tensor(TensorWrapper(base, torch.uint8, [nbytes]))
 
 
-@dataclass(frozen=True)
-class UnifiedPages:
-    """One strided view through which a paged reader reaches the pages of two pools.
-
-    Page ``p`` of the level-0 view is page ``p * scale0 + offset0`` of :attr:`view`, slot ``s`` of the
-    read-in-place view is page ``s * scale1 + offset1``. Pages of the view overlap in memory (its dim-0 stride is
-    the lattice stride, usually smaller than a page); only the pages those two formulas name are real.
-    """
-
-    view: torch.Tensor  # [lattice units, rows per page, 1, row bytes] uint8, dim-0 stride = lattice stride
-    scale0: int
-    offset0: int
-    scale1: int
-    offset1: int
-
-    @property
-    def key(self) -> tuple[int, int, int, int]:
-        return (self.scale0, self.offset0, self.scale1, self.offset1)
-
-
-def unify_page_views(
-    view0: torch.Tensor, view1: torch.Tensor, stride_multiple: int = 16
-) -> Optional[UnifiedPages]:
-    """One view over the pages of ``view0`` (level 0) and ``view1`` (the read-in-place level), or None.
-
-    Both views are ``[pages, rows per page, 1, row bytes]`` of one-byte elements, strided in dimension 0 only
-    (dimension 0 = page), with the same page shape. The unified view has the greatest stride that puts both on
-    one lattice.
-
-    Args:
-        view0: The level-0 view (page index = what the level-0 page table holds).
-        view1: The read-in-place view (page index = the slot in that level's pool).
-        stride_multiple: The lattice stride must be a multiple of this (TMA descriptors need 16 bytes).
-
-    Returns:
-        None when the views differ in page shape, when the lattice stride is not a multiple of
-        ``stride_multiple``, or when a page index would not fit an int32.
-    """
-    if view0.shape[1:] != view1.shape[1:] or view0.element_size() != 1 or view1.element_size() != 1:
-        return None
-    if view0.stride()[1:] != view1.stride()[1:]:
-        return None
-    page_bytes = int(view0.shape[1] * view0.shape[2] * view0.shape[3])
-    start0, start1 = int(view0.data_ptr()), int(view1.data_ptr())
-    stride0, stride1 = int(view0.stride(0)), int(view1.stride(0))
-    stride = math.gcd(math.gcd(stride0, stride1), abs(start1 - start0))
-    if stride <= 0 or stride % stride_multiple:
-        return None
-    # The ranges end at the START of each view's last page: `units` is then the number of pages of the lattice.
-    lattice = common_lattice(
-        [
-            (start0, (int(view0.shape[0]) - 1) * stride0 + 1),
-            (start1, (int(view1.shape[0]) - 1) * stride1 + 1),
-        ],
-        stride,
-    )
-    if lattice is None:
-        return None
-    pages = lattice.units
-    span = span_view(lattice.base, (pages - 1) * stride + page_bytes)
-    view = torch.as_strided(
-        span,
-        (pages, int(view0.shape[1]), int(view0.shape[2]), int(view0.shape[3])),
-        (stride, int(view0.stride(1)), int(view0.stride(2)), int(view0.stride(3))),
-        0,
-    )
-    return UnifiedPages(
-        view=view,
-        scale0=stride0 // stride,
-        offset0=lattice.offsets[0],
-        scale1=stride1 // stride,
-        offset1=lattice.offsets[1],
-    )
-
-
 # ---- device memory at a chosen address --------------------------------------------------------------------------
 #
 # A scratch a kernel reads together with a pool must lie within an int32 row index of the pool base. The pools of
@@ -290,279 +149,15 @@ def unify_page_views(
 # the pool, with the CUDA virtual memory calls the manager itself uses for its pools.
 
 
-class _CuMemLocation(ctypes.Structure):
-    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
-
-
-class _CuMemAllocFlags(ctypes.Structure):
-    _fields_ = [
-        ("compressionType", ctypes.c_ubyte),
-        ("gpuDirectRDMACapable", ctypes.c_ubyte),
-        ("usage", ctypes.c_ushort),
-        ("reserved", ctypes.c_ubyte * 4),
-    ]
-
-
-class _CuMemAllocationProp(ctypes.Structure):
-    _fields_ = [
-        ("type", ctypes.c_int),
-        ("requestedHandleTypes", ctypes.c_int),
-        ("location", _CuMemLocation),
-        ("win32HandleMetaData", ctypes.c_void_p),
-        ("allocFlags", _CuMemAllocFlags),
-    ]
-
-
-class _CuMemAccessDesc(ctypes.Structure):
-    _fields_ = [("location", _CuMemLocation), ("flags", ctypes.c_int)]
-
-
-_CU_MEM_ALLOCATION_TYPE_PINNED = 1
-_CU_MEM_LOCATION_TYPE_DEVICE = 1
-_CU_MEM_ACCESS_FLAGS_PROT_READWRITE = 3
 _cuda_driver = None
-
-
-def _driver():
-    """libcuda with the argument types of the virtual memory calls (64-bit addresses and sizes)."""
-    global _cuda_driver
-    if _cuda_driver is None:
-        lib = ctypes.CDLL("libcuda.so.1")
-        u64, size_t, ptr = ctypes.c_ulonglong, ctypes.c_size_t, ctypes.POINTER
-        lib.cuMemGetAllocationGranularity.argtypes = [ptr(size_t), ptr(_CuMemAllocationProp), ctypes.c_int]
-        lib.cuMemAddressReserve.argtypes = [ptr(u64), size_t, size_t, u64, u64]
-        lib.cuMemCreate.argtypes = [ptr(u64), size_t, ptr(_CuMemAllocationProp), u64]
-        lib.cuMemMap.argtypes = [u64, size_t, size_t, u64, u64]
-        lib.cuMemSetAccess.argtypes = [u64, size_t, ptr(_CuMemAccessDesc), size_t]
-        lib.cuMemUnmap.argtypes = [u64, size_t]
-        lib.cuMemRelease.argtypes = [u64]
-        lib.cuMemAddressFree.argtypes = [u64, size_t]
-        lib.cuMemAlloc_v2.argtypes = [ptr(u64), size_t]
-        lib.cuMemFree_v2.argtypes = [u64]
-        for name in (
-            "cuMemAlloc_v2",
-            "cuMemFree_v2",
-            "cuMemGetAllocationGranularity",
-            "cuMemAddressReserve",
-            "cuMemCreate",
-            "cuMemMap",
-            "cuMemSetAccess",
-            "cuMemUnmap",
-            "cuMemRelease",
-            "cuMemAddressFree",
-        ):
-            getattr(lib, name).restype = ctypes.c_int
-        _cuda_driver = lib
-    return _cuda_driver
 
 
 #: Address range held per device before a manager reserves its pools: device ordinal -> [address, bytes, used].
 _early_ranges: dict[int, list[int]] = {}
 #: Address space of an early range. It costs no memory: only what a scratch maps into it is backed.
-EARLY_RANGE_BYTES = 1 << 30
 
 
-def reserve_scratch_range(device: Optional[int] = None) -> Optional[int]:
-    """Hold a small address range on the device, once per process and device; call before the pools are reserved.
-
-    The driver hands out the lowest free address range that fits. A range held before a manager reserves its
-    pools therefore lies just below a pool whose own reservation is small (a pool that reserves terabytes is
-    placed elsewhere; :meth:`NearScratch.near` then asks for an address below that pool instead).
-
-    Returns:
-        The address of the range, or None when the driver gave none (nothing depends on it: the scratch then
-        falls back, see ``LevelMixRead.near_scratch``).
-    """
-    if not torch.cuda.is_available():
-        return None
-    device = torch.cuda.current_device() if device is None else device
-    if device in _early_ranges:
-        return _early_ranges[device][0]
-    try:
-        lib = _driver()
-    except OSError:
-        return None
-    address = ctypes.c_ulonglong(0)
-    with torch.cuda.device(device):
-        torch.cuda.current_stream().synchronize()  # the context exists and is current on this thread
-        if lib.cuMemAddressReserve(ctypes.byref(address), EARLY_RANGE_BYTES, 0, 0, 0):
-            return None
-    _early_ranges[device] = [int(address.value), EARLY_RANGE_BYTES, 0]
-    return int(address.value)
-
-
-class NearScratch:
-    """Device memory mapped within ``reach`` bytes of an anchor address; ``tensor`` is its uint8 view."""
-
-    #: Distances below the anchor at which an address range is asked for, nearest first.
-    _STEPS = (0, 1 << 30, 1 << 32, 1 << 34, 1 << 36, 1 << 38)
-    #: What the driver answered in the last :meth:`near` call that mapped nothing: (call, CUresult, address).
-    last_failure: list = []
-
-    def __init__(self, address: int, nbytes: int, handle: Optional[int], owns_range: bool = True) -> None:
-        #: ``handle`` None: a plain device allocation (``cuMemAlloc``); else memory mapped into a reserved range.
-        self.address, self.nbytes, self._handle = address, nbytes, handle
-        #: Whether the address range is this mapping's own (else a piece of the device's early range).
-        self._owns_range = owns_range
-        self._open = True
-        self.tensor: Optional[torch.Tensor] = span_view(address, nbytes)
-
-    @classmethod
-    def near(cls, anchor: int, nbytes: int, reach: int, device: int) -> Optional["NearScratch"]:
-        """Map ``nbytes`` (rounded up to the allocation granularity) of device memory near ``anchor``.
-
-        Args:
-            anchor: The address to stay close to (a pool base).
-            nbytes: Bytes needed.
-            reach: Every byte of the mapping must be less than this many bytes from the anchor.
-            device: CUDA device ordinal of the current context.
-
-        Returns:
-            None when no address range within reach could be reserved or a driver call failed.
-        """
-        failure = cls.last_failure = []
-        try:
-            lib = _driver()
-        except OSError as error:
-            failure.append(("libcuda.so.1", str(error), 0))
-            return None
-        prop = _CuMemAllocationProp()
-        prop.type = _CU_MEM_ALLOCATION_TYPE_PINNED
-        prop.location.type = _CU_MEM_LOCATION_TYPE_DEVICE
-        prop.location.id = device
-        granularity = ctypes.c_size_t(0)
-        code = lib.cuMemGetAllocationGranularity(ctypes.byref(granularity), ctypes.byref(prop), 0)
-        if code:
-            failure.append(("cuMemGetAllocationGranularity", code, 0))
-            return None
-        grain = max(int(granularity.value), 1)
-        size = -(-nbytes // grain) * grain
-        address = ctypes.c_ulonglong(0)
-        # 0. A plain device allocation made now. Once the pools hold their address ranges the driver places
-        #    new allocations in the same low part of the address space (seen with GLM-5.2 on 4 GPUs: 179 GiB
-        #    above the level-0 pool, where buffers allocated before the pools were 130 TB away).
-        code = lib.cuMemAlloc_v2(ctypes.byref(address), size)
-        if code:
-            failure.append(("cuMemAlloc", code, 0))
-        else:
-            got = int(address.value)
-            if max(abs(got - anchor), abs(got + size - anchor)) < reach:
-                return cls(got, size, None)
-            failure.append(("cuMemAlloc gave", got, 0))
-            lib.cuMemFree_v2(got)
-        reserved = None
-        owns_range = True
-        # 1. The range held before the pools were reserved (reserve_scratch_range), when it is in reach.
-        early = _early_ranges.get(device)
-        if early is not None and early[2] + size <= early[1]:
-            start = early[0] + early[2]
-            if max(abs(start - anchor), abs(start + size - anchor)) < reach:
-                reserved, owns_range = start, False
-                early[2] += size
-            else:
-                failure.append(("early range out of reach", early[0], anchor))
-        else:
-            failure.append(("no early range" if early is None else "early range used up", 0, 0))
-        # 2. A range just below the anchor. The address is a request: the driver may hand out another range.
-        for step in cls._STEPS if reserved is None else ():
-            hint = (anchor - step - size) // grain * grain
-            if hint <= 0 or anchor - hint >= reach:
-                break
-            code = lib.cuMemAddressReserve(ctypes.byref(address), size, grain, hint, 0)
-            if code:
-                failure.append(("cuMemAddressReserve", code, hint))
-                continue
-            got = int(address.value)
-            if max(abs(got - anchor), abs(got + size - anchor)) < reach:
-                reserved = got
-                break
-            failure.append(("cuMemAddressReserve gave", got, hint))
-            lib.cuMemAddressFree(got, size)
-        if reserved is None:
-            # 3. No address asked for: the lowest free range that fits, which may well be in reach.
-            code = lib.cuMemAddressReserve(ctypes.byref(address), size, 0, 0, 0)
-            got = int(address.value)
-            if code:
-                failure.append(("cuMemAddressReserve", code, 0))
-            elif max(abs(got - anchor), abs(got + size - anchor)) < reach:
-                reserved = got
-            else:
-                failure.append(("cuMemAddressReserve gave", got, 0))
-                lib.cuMemAddressFree(got, size)
-        if reserved is None:
-            return None
-
-        def give_back() -> None:
-            if owns_range:
-                lib.cuMemAddressFree(reserved, size)
-
-        handle = ctypes.c_ulonglong(0)
-        code = lib.cuMemCreate(ctypes.byref(handle), size, ctypes.byref(prop), 0)
-        if code:
-            failure.append(("cuMemCreate", code, reserved))
-            give_back()
-            return None
-        access = _CuMemAccessDesc()
-        access.location.type = _CU_MEM_LOCATION_TYPE_DEVICE
-        access.location.id = device
-        access.flags = _CU_MEM_ACCESS_FLAGS_PROT_READWRITE
-        code = lib.cuMemMap(reserved, size, 0, handle.value, 0)
-        if code:
-            failure.append(("cuMemMap", code, reserved))
-            lib.cuMemRelease(handle.value)
-            give_back()
-            return None
-        code = lib.cuMemSetAccess(reserved, size, ctypes.byref(access), 1)
-        if code:
-            failure.append(("cuMemSetAccess", code, reserved))
-            lib.cuMemUnmap(reserved, size)
-            lib.cuMemRelease(handle.value)
-            give_back()
-            return None
-        return cls(reserved, size, int(handle.value), owns_range)
-
-    def close(self) -> None:
-        """Unmap and free; the view must not be used afterwards."""
-        if not self._open:
-            return
-        self._open = False
-        lib = _driver()
-        self.tensor = None
-        if self._handle is None:
-            lib.cuMemFree_v2(self.address)
-            return
-        lib.cuMemUnmap(self.address, self.nbytes)
-        lib.cuMemRelease(self._handle)
-        if self._owns_range:
-            lib.cuMemAddressFree(self.address, self.nbytes)
         # A piece of the early range stays reserved (and is not handed out again) for the life of the process.
-
-
-def place_scratch(pool_base: int, pool_rows: int, raw: torch.Tensor, row_bytes: int) -> Optional[tuple]:
-    """Put a scratch on the row lattice of a pool, so that one base pointer and a row index reach both.
-
-    Args:
-        pool_base: Address of row 0 of the pool.
-        pool_rows: Rows of the pool.
-        raw: uint8 buffer the scratch lives in; it holds at least one row more than the scratch needs.
-        row_bytes: Bytes per row of both.
-
-    Returns:
-        ``(scratch, base, pool_bias, scratch_bias, scratch_rows)``: the scratch as a uint8 view that starts a
-        whole number of rows away from the pool; the base pointer for the attention kernel; the row index of
-        pool row 0 and of scratch row 0 from that base; the rows the view holds. None when a row index would
-        not fit an int32.
-    """
-    pad = (pool_base - raw.data_ptr()) % row_bytes
-    scratch = raw[pad:]
-    scratch_rows = scratch.numel() // row_bytes
-    start = scratch.data_ptr()
-    base = min(pool_base, start)
-    pool_bias = (pool_base - base) // row_bytes
-    scratch_bias = (start - base) // row_bytes
-    if max(pool_bias + pool_rows, scratch_bias + scratch_rows) > MAX_INDEX:
-        return None
-    return scratch, base, pool_bias, scratch_bias, scratch_rows
 
 
 def nvfp4_decode_table(device: torch.device) -> torch.Tensor:
@@ -831,7 +426,7 @@ class LevelMixReader:
     Members every reader has (``notes/census/API-DESIGN.md`` 9.2):
 
     - ``kind``: ``"staging"`` or ``"gather"``, the piece its default connection is;
-    - ``connections``: ``{"convert"}`` or ``{"convert", "direct"}``;
+    - ``connections``: ``{"convert"}``;
     - ``manager``: the KV cache manager it reads (set by :meth:`attach`);
     - ``layout``: ``.level``, ``.tokens_per_block``, ``.groups[layer group]`` -> :class:`LayerGroupPages`;
     - ``layer_group_ids``: the layer groups it reads at gpu.lo;
@@ -883,7 +478,7 @@ class LevelMixReader:
         changes a variable after it built its reader calls this again; nothing in the product does.)
         """
         #: The connection the deployment asked for when the reader was attached.
-        self.requested_read_mode: str = level_mix_read_mode()
+        self.requested_read_mode: str = READ_CONVERT
         #: The connection this reader takes: the one asked for when it offers it, else ``convert``.
         self.read_mode: str = (
             self.requested_read_mode if self.requested_read_mode in self.connections else READ_CONVERT
@@ -902,7 +497,7 @@ class LevelMixReader:
             f"Level-mix read: {name}: the {self.kind!r} reader reads gpu.lo (cache level "
             f"{getattr(self.layout, 'level', '?')}, layer groups {sorted(self.layer_group_ids)}) through the "
             f"{self.read_mode!r} connection (asked: {self.requested_read_mode!r}"
-            f"{'' if os.environ.get(LEVEL_MIX_READ_ENV, '').strip() else ', the default'}; offered: "
+            f"; offered: "
             f"{sorted(self.connections)}). "
             + (
                 "convert = the kernels are unchanged and read rows prepared for them ("
@@ -1043,7 +638,7 @@ class LevelMixRead(LevelMixReader):
     """
 
     kind = KIND_GATHER
-    connections = frozenset({READ_CONVERT, READ_DIRECT})
+    connections = frozenset({READ_CONVERT})
 
     def __init__(
         self,
@@ -1062,7 +657,7 @@ class LevelMixRead(LevelMixReader):
         self._pool_pointers: Optional[tuple[torch.Tensor, torch.Tensor]] = None
         self._views: dict[tuple[int, str, int], torch.Tensor] = {}
         self._decode_tables: dict[torch.device, torch.Tensor] = {}
-        self._near_scratches: list[NearScratch] = []
+        self._near_scratches: list = []
         # Pool base -> [rows the mapped scratch holds (0: none could be mapped), place_scratch of it].
         self._near_placed: dict[tuple[int, int], list] = {}
         #: Why the last attempt to map a scratch near a pool gave nothing (for the log).
@@ -1074,146 +669,6 @@ class LevelMixRead(LevelMixReader):
         self._scratch_slots: Optional[torch.Tensor] = None
         self._scratch_refused = False
 
-    def decide_from_environment(self) -> None:
-        """The base class's decisions, and the family-private choice inside ``direct``: whether the scratch of
-        the gpu.lo rows may be slots of the level-0 pool (:data:`POOL_SCRATCH_ENV`; with the policy settings
-        of the level-mix switch only: with the memory-pressure settings level 0 is full by design when the
-        first block reaches gpu.lo, and the scratch slots would be taken at that very moment). Whether a
-        policy moves blocks is the manager's own switch (``manager._level_mix``, resolved when the manager
-        was built); only a reader built without a manager (a test) asks the process-wide switch."""
-        super().decide_from_environment()
-        switch = getattr(self.manager, "_level_mix", None)
-        moves_by_policy = getattr(switch, "moves_by_policy", None)
-        if not isinstance(moves_by_policy, bool):
-            moves_by_policy = policy_moves_blocks()
-        #: Whether a ``direct`` read may take its scratch from slots of the level-0 pool.
-        self.pool_scratch_wanted: bool = (
-            self.read_mode == READ_DIRECT and os.environ.get(POOL_SCRATCH_ENV, "1") != "0" and moves_by_policy
-        )
-
-    def bind(self, native: object, stream: object) -> None:
-        """Give the reader the native manager and the stream its caches use (for :meth:`pool_scratch`)."""
-        self._native, self._stream = native, stream
-
-    def pool_scratch_fits(self, slots: int) -> bool:
-        """Whether :meth:`pool_scratch` may take ``slots`` slots: at most 1/128 of GPU level 0 (at least one).
-        Never with the default connection: ``convert`` keeps its scratch outside the KV pools, so no level-0
-        slot is set aside for it."""
-        if self._native is None or self._scratch_refused or not self.pool_scratch_wanted:
-            return False
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
-
-        native = self._native
-        pool_group = native.get_life_cycle_pool_group_indices(CacheLevel(0))[self.layout.layer_group_id]
-        total = int(native.get_storage_statistics(CacheLevel(0))[pool_group].total)
-        return 0 < slots <= max(1, total // 128)
-
-    def pool_scratch(
-        self, slot_rows: int, rows: int, min_rows: int, device: torch.device
-    ) -> Optional[torch.Tensor]:
-        """Slots of the level-0 latent pool to use as scratch rows, or None when the pool cannot spare them.
-
-        A scratch the attention kernel reads together with the level-0 rows must be reachable from the pool
-        base with an int32 row index. Rows of the pool itself always are: the reader keeps a cache of the
-        manager's that is never committed (as the manager does for its guard page), and its level-0 pages are
-        the scratch. Scratch row ``r`` is pool row ``slots[r // slot_rows] * slot_rows + r % slot_rows``.
-
-        At most 1/128 of the level-0 slots are taken, and none when that holds fewer than ``min_rows`` rows
-        (a small pool keeps all its pages; the caller then uses another scratch or converts every row).
-
-        Args:
-            slot_rows: Latent rows of one slot (every layer's rows of a block).
-            rows: Scratch rows wanted.
-            min_rows: The fewest rows that are of any use (one query row's selection).
-            device: The device of the pool.
-
-        Returns:
-            ``[n]`` int32 on the device: the slots, holding ``n * slot_rows`` rows (possibly fewer than
-            ``rows``; grown, never moved, when a later caller wants more).
-        """
-        if self._native is None or self._scratch_refused:
-            return None
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, ReuseScope
-
-        native, layout = self._native, self.layout
-        held = 0 if self._scratch_slots is None else int(self._scratch_slots.numel())
-        if held * slot_rows >= rows:
-            return self._scratch_slots
-        pool_group = native.get_life_cycle_pool_group_indices(CacheLevel(0))[layout.layer_group_id]
-        total = int(native.get_storage_statistics(CacheLevel(0))[pool_group].total)
-        wanted = min(-(-rows // slot_rows), max(1, total // 128))
-        if wanted * slot_rows < min_rows:
-            self._scratch_refused = held == 0
-            return self._scratch_slots
-        if wanted <= held:
-            return self._scratch_slots
-        if self._scratch_cache is None:
-            cache = native.create_kv_cache(ReuseScope(lora_id=None), None)
-            if not cache.resume(self._stream):
-                cache.close()
-                self._scratch_refused = True
-                return None
-            # Never committed: the reuse tree never hands these pages to a request, and nothing moves them.
-            cache.stop_committing()
-            self._scratch_cache = cache
-        if not self._scratch_cache.resize(wanted * layout.tokens_per_block):
-            if held == 0:
-                self._scratch_cache.close()
-                self._scratch_cache = None
-                self._scratch_refused = True
-            return self._scratch_slots
-        slots = np.frombuffer(
-            self._scratch_cache.get_base_page_indices(layout.layer_group_id), dtype=np.int32, count=wanted
-        )
-        if (slots < 0).any():
-            raise RuntimeError("Level-mix read: a scratch page of the level-0 pool has no slot")
-        self._scratch_slots = torch.from_numpy(slots.copy()).to(device)
-        return self._scratch_slots
-
-    def near_scratch(
-        self, pool_base: int, pool_rows: int, row_bytes: int, rows: int, device: torch.device
-    ) -> Optional[tuple]:
-        """A zeroed scratch of at least ``rows`` rows that one base pointer reaches together with a level-0 pool.
-
-        One per pool and size, kept until :meth:`release`: every metadata of the manager (each CUDA graph has
-        one) gets the same memory, which the attention layers use one after the other.
-
-        Args:
-            pool_base: Address of row 0 of the pool.
-            pool_rows: Rows of the pool.
-            row_bytes: Bytes per row of the pool and of the scratch.
-            rows: Scratch rows needed (the caller adds what it wants as a tail).
-            device: The device of the pool.
-
-        Returns:
-            What :func:`place_scratch` returns, or None when no memory could be mapped within reach of the pool.
-        """
-        # One scratch per pool, grown when a metadata needs more rows (the old one stays mapped: a captured
-        # graph may still read it).
-        key = (pool_base, row_bytes)
-        held = self._near_placed.get(key)
-        if held is not None and (held[0] >= rows or held[1] is None):
-            return held[1]
-        placed = None
-        # An int32 row index from the lower of the two bases; half of it keeps the pool's own rows in reach.
-        reach = (MAX_INDEX // 2 - pool_rows) * row_bytes
-        mapping = None
-        if reach > 0:
-            index = device.index if device.index is not None else torch.cuda.current_device()
-            with torch.cuda.device(index):
-                torch.cuda.current_stream().synchronize()  # the context is current on this thread
-                mapping = NearScratch.near(pool_base, (rows + 1) * row_bytes, reach, index)
-            if mapping is None:
-                self.near_scratch_failure = (
-                    f"device {index}, early range {_early_ranges.get(index)}, driver: "
-                    f"{NearScratch.last_failure[:6]}"
-                )
-        if mapping is not None:
-            self._near_scratches.append(mapping)
-            mapping.tensor.zero_()
-            placed = place_scratch(pool_base, pool_rows, mapping.tensor, row_bytes)
-        self._near_placed[key] = [rows, placed]
-        return placed
 
     def decode_table(self, device: torch.device) -> torch.Tensor:
         """:func:`nvfp4_decode_table` on ``device`` (one per device)."""
@@ -1260,23 +715,6 @@ class LevelMixRead(LevelMixReader):
             )
         return view
 
-    def unified_view(
-        self, layer_id: int, role: str, row_bytes: int, level0_view: torch.Tensor
-    ) -> Optional[UnifiedPages]:
-        """One view over a buffer's pages in level 0 and in the read-in-place level, for a one-pass reader.
-
-        Args:
-            layer_id: Manager layer id of the buffer.
-            role: Its role (a buffer the codec copies unchanged, e.g. the indexer keys).
-            row_bytes: Bytes per row.
-            level0_view: The level-0 view of the buffer, ``[pages, rows per page, 1, row_bytes]``.
-
-        Returns:
-            None when the two pools do not fit one lattice (see :func:`unify_page_views`).
-        """
-        return unify_page_views(
-            level0_view.view(torch.uint8), self.buffer_view(layer_id, role, row_bytes)
-        )
 
     def release(self) -> None:
         """Drop the views of the pool and the scratch mapped next to it; call before the manager frees it."""
@@ -1331,9 +769,6 @@ def attach_level_mix_read(manager: object, codec_provider: object) -> Optional[L
     # A manager's latent layers are one life cycle; a later codec of the same provider wins.
     # No lookup of its own: a request the manager does not know has no page in either table.
     reader = LevelMixRead(build_read_layout(native, matches[-1]), manager=manager)
-    stream = getattr(manager, "_stream", None)
-    if stream is not None:
-        reader.bind(native, stream.cuda_stream)
     reader.attach(manager)
     return reader
 
@@ -1403,12 +838,12 @@ def announce_level_mix_read(model: object, connection: Optional[str]) -> int:
 
     Args:
         model: The model of the executor's engine (a ``torch.nn.Module``); anything else announces nothing.
-        connection: :data:`READ_CONVERT`, :data:`READ_DIRECT` or None.
+        connection: :data:`READ_CONVERT` or None.
 
     Returns:
         The number of attention backends that carry the announcement now.
     """
-    if connection not in (None, READ_CONVERT, READ_DIRECT):
+    if connection not in (None, READ_CONVERT):
         raise ValueError(f"Level-mix read: {connection!r} is not a connection")
     count = 0
     for backend in _attention_backends(model):
@@ -1426,7 +861,7 @@ def announced_level_mix_read(attn: object) -> Optional[str]:
     connection its manager with a low GPU level is read through, or None when it builds none. One attribute
     of the layer's backend object; a mock's attribute is not a connection."""
     connection = getattr(attn, ANNOUNCED_ATTRIBUTE, None)
-    return connection if connection in (READ_CONVERT, READ_DIRECT) else None
+    return connection if connection == READ_CONVERT else None
 
 
 # The role name of the latent KV in the codec's layout; kept here so readers import one module.

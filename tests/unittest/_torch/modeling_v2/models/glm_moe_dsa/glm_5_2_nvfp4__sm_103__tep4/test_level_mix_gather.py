@@ -96,9 +96,9 @@ METHOD = {"algorithm": "first_last_n", "first_n": FIRST_N, "last_n": LAST_N}
 SHARES = {"gpu_lo_fraction": 0.5}
 VARIABLES = (
     level_mix_switch.LEVEL_MIX_ENV,
-    level_mix_read.LEVEL_MIX_READ_ENV,
+    "TRTLLM_KV_LEVEL_MIX_READ",
     level_mix_read.LEVEL_MIX_CHECK_ENV,
-    level_mix_read.POOL_SCRATCH_ENV,
+    "TRTLLM_KV_LEVEL_MIX_POOL_SCRATCH",
     wiring.LOW_FRACTION_ENV,
     wiring.TRACE_ENV,
     wiring.SHORT_SEQ_MHA_ENV,
@@ -559,7 +559,6 @@ def test_the_manager_is_built_with_a_low_gpu_level_and_the_gather_reader(world):
     # The target's kernels take one pool tensor: the default connection alone.
     assert reader.connections == frozenset({"convert"})
     assert (reader.requested_read_mode, reader.read_mode) == ("convert", "convert")
-    assert not reader.pool_scratch_wanted and not reader.pool_scratch_fits(1)
     # The method moved the blocks outside the first N / last N of the prompt.
     _, table1 = world.pages.check([1], world.PROMPT_BLOCKS)
     in_low = [block for block in range(world.PROMPT_BLOCKS) if table1[0, block] >= 0]
@@ -715,35 +714,6 @@ def test_a_block_in_no_level_is_refused_before_anything_is_read(world, monkeypat
         _metadata(manager, world.first, 1, cached, 0)
     monkeypatch.setattr(world.reader, "page_tables", real)
     assert glm_level_mix.level_mix_state(_metadata(manager, world.first, 1, cached, 0)) is not None
-
-
-@needs_gpu
-def test_direct_asked_takes_the_default_connection(monkeypatch):
-    """`TRTLLM_KV_LEVEL_MIX_READ=direct`: the reader of the target's class does not offer it (its
-    kernels take one pool tensor) and reads through the default connection, byte for byte."""
-    monkeypatch.setenv(level_mix_read.LEVEL_MIX_READ_ENV, "direct")
-    world = _World(seed=2)
-    try:
-        reader = world.reader
-        assert reader.connections == frozenset({"convert"})
-        assert (reader.requested_read_mode, reader.read_mode) == ("direct", "convert")
-        assert not reader.pool_scratch_wanted
-        cached = world.first.max_beam_num_tokens - 1
-        metadata = _metadata(world.manager, world.first, 1, cached, 0)
-        state = glm_level_mix.level_mix_state(metadata)
-        assert state.mode == "convert" and not state.key_views
-        blocks = int(world.manager.kv_cache_map[1].num_blocks)
-        _, table1 = world.pages.check([1], blocks)
-        positions = _selection(world.generator, [cached])
-        pool, rows = glm_level_mix.selected_rows(state, metadata, 0, positions, True)
-        torch.cuda.synchronize()
-        _check_rows(pool, rows, positions, _expected_latent(world.pages, 1, table1, 0, blocks))
-        mover = world.manager._level_mix_mover.state()
-        assert (mover["read_kind"], mover["read_requested"], mover["read_taken"]) == (
-            "gather", "direct", "convert",
-        )  # fmt: skip
-    finally:
-        world.close()
 
 
 @needs_gpu

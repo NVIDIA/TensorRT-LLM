@@ -2117,36 +2117,25 @@ class Indexer(nn.Module):
                         topk_indices_buffer[chunk.token_start : chunk.token_end, :].fill_(-1)
                         continue
                     num_k_tokens = chunk.k_token_end - chunk.k_token_start
-                    # Level-mix, direct read: one gather through the view over both GPU cache levels.
-                    one_pass_keys = (
-                        level_mix.gather_context_keys(
-                            self, metadata, chunk.k_token_start, num_k_tokens, gather_head_dim
-                        )
-                        if level_mix is not None
-                        else None
+                    chunk_k_fp8, chunk_k_scale = torch.ops.trtllm.indexer_k_cache_gather_op(
+                        k_cache_4d,
+                        metadata.slot_mapping_fp8_fullkv,
+                        metadata.slot_mapping_scale_fullkv,
+                        chunk.k_token_start,
+                        num_k_tokens,
+                        gather_head_dim,
                     )
-                    if one_pass_keys is not None:
-                        chunk_k_fp8, chunk_k_scale = one_pass_keys
-                    else:
-                        chunk_k_fp8, chunk_k_scale = torch.ops.trtllm.indexer_k_cache_gather_op(
-                            k_cache_4d,
-                            metadata.slot_mapping_fp8_fullkv,
-                            metadata.slot_mapping_scale_fullkv,
+                    if level_mix is not None:
+                        # One pass per level: the keys of read-in-place blocks are filled in.
+                        chunk_k_fp8, chunk_k_scale = level_mix.merge_context_keys(
+                            self,
+                            metadata,
+                            chunk_k_fp8,
+                            chunk_k_scale,
                             chunk.k_token_start,
                             num_k_tokens,
                             gather_head_dim,
                         )
-                        if level_mix is not None:
-                            # One pass per level: the keys of read-in-place blocks are filled in.
-                            chunk_k_fp8, chunk_k_scale = level_mix.merge_context_keys(
-                                self,
-                                metadata,
-                                chunk_k_fp8,
-                                chunk_k_scale,
-                                chunk.k_token_start,
-                                num_k_tokens,
-                                gather_head_dim,
-                            )
 
                     chunk_num_token = chunk.token_end - chunk.token_start
                     if batch_q_split is None:
@@ -2419,7 +2408,7 @@ class Indexer(nn.Module):
                     and metadata.kv_lens_row_reorder is None
                     # level-mix: with one pass per cache level the kernel would emit from the
                     # logits of one level only; the one-pass read scores both levels at once
-                    and (level_mix is None or level_mix.reads_keys_in_one_pass(self, metadata))
+                    and level_mix is None
                 ):
                     gvr_emit_kwargs = self.top_k.prepare_gvr_emission(
                         num_generations,

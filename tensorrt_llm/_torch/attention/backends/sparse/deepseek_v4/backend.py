@@ -20,9 +20,6 @@ from typing import TYPE_CHECKING, Optional, Tuple
 import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
-from tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla import (
-    prims_ts_reads_level_mix_in_place,
-)
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
@@ -441,14 +438,6 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
 
         level_mix = getattr(metadata, "level_mix", None)
         if level_mix is not None and self.compress_ratio > 1:
-            if (
-                attention_input_type == AttentionInputType.generation_only
-                and prims_ts_reads_level_mix_in_place(self, metadata)
-            ):
-                # Level-mix, direct read: the PrimTS kernel reads every selected compressed row where it
-                # lies (FP8 rows of level 0, NVFP4 records of the read-in-place level); nothing is gathered.
-                level_mix.defer_rows(self, compressed_local_indices, req_id)
-                return global_indices, None
             # Every selected compressed row is read from the GPU cache level its block is in into FP8
             # scratch rows (prefill, and generation on a kernel that reads one compressed pool).
             level_mix.gather_rows(

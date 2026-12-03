@@ -175,9 +175,6 @@ def context_keys(
         ``(keys, scales)`` as ``gather`` returns them, with the tokens of the low level filled in.
     """
     layer = _Layer(layer_idx)
-    one_pass = state.gather_context_keys(layer, md, k_token_start, num_k_tokens, head_dim)
-    if one_pass is not None:
-        return one_pass
     keys, scales = gather(
         key_pool,
         md.slot_mapping_fp8_fullkv,

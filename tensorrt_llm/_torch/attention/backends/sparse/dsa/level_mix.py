@@ -66,13 +66,8 @@ from tensorrt_llm._torch.kv_cache_compression.level_mix_record_codec import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import (
     LEVEL_MIX_CHECK_ENV,
     MAX_INDEX,
-    POOL_SCRATCH_ENV,
     READ_CONVERT,
-    READ_DIRECT,
-    UnifiedPages,
     check_step_tables,
-    place_scratch,
-    unify_page_views,
 )
 from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.logger import logger
@@ -90,7 +85,7 @@ if TYPE_CHECKING:
 # LEVEL_MIX_CHECK_ENV (the debug check) and POOL_SCRATCH_ENV (a family-private choice inside ``direct``: "0" never
 # takes the scratch of the read-in-place rows from slots of the level-0 pool, see _direct_scratch) are read by the
 # reader when it is attached (``LevelMixRead.decide_from_environment``); the names stay importable from here.
-_READER_VARIABLES = (LEVEL_MIX_CHECK_ENV, POOL_SCRATCH_ENV)
+_READER_VARIABLES = (LEVEL_MIX_CHECK_ENV,)
 
 _COPY_BLOCK_ROWS = 32
 _COPY_BLOCK_WIDTH = 128
@@ -170,227 +165,6 @@ def copy_level0_rows(src_rows: torch.Tensor, pool: torch.Tensor, out: torch.Tens
     )
 
 
-@triton.jit
-def _read_two_levels_kernel(
-    request_ptr,
-    position_ptr,
-    out_index_ptr,
-    count_ptr,
-    table0_ptr,
-    table0_stride,
-    table1_ptr,
-    table1_stride,
-    num_requests,
-    max_blocks,
-    row_start_ptr,
-    level1_ptr,
-    level1_records,
-    decode_ptr,
-    scratch_ptr,
-    scratch_rows,
-    num_items,
-    items_per_query,
-    level0_page_rows,
-    level0_row_offset,
-    level0_bias,
-    level1_page_rows,
-    level1_row_offset,
-    scratch_bias,
-    slot_ptr,
-    slot_rows,
-    TOKENS: tl.constexpr,
-    PACKED: tl.constexpr,
-    SLOTTED: tl.constexpr,
-    NOPE: tl.constexpr,
-    ROPE: tl.constexpr,
-    RECORD: tl.constexpr,
-    ROPE_OFFSET: tl.constexpr,
-    SCALE_OFFSET: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    """One program per BLOCK_N (query row, top-k entry) items: the row index attention reads for each.
-
-    Item ``i`` is KV position ``position[i]`` of batch request ``request[i // items_per_query]``.
-
-    - Block in level 0: ``out_index[i]`` = the token's row in the level-0 pool (``page * level0_page_rows +
-      level0_row_offset + token in block``) plus ``level0_bias``. Nothing is read or written: attention reads
-      the row where it lies.
-    - Block in the read-in-place level: the token's 352-byte record (``slot * level1_page_rows +
-      level1_row_offset + token in block``, counted from the pool base) is dequantized into scratch row ``r``
-      and ``out_index[i] = r + scratch_bias``. ``r`` is the item's own number, or with PACKED the token's
-      number among the KV tokens of the batch (``row_start[request] + position``), so that query rows that
-      select the same token share one scratch row (they write the same bytes). With SLOTTED the scratch is
-      made of slots of a pool: row ``r`` is row ``slot[r // slot_rows] * slot_rows + r % slot_rows`` from
-      ``scratch_ptr``, and that row plus ``scratch_bias`` is the index.
-    - Neither: -1.
-
-    ``count[0]`` / ``count[1]`` grow by the items read from level 0 / the read-in-place level.
-    """
-    items = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
-    in_range = items < num_items
-    request = tl.load(request_ptr + items // items_per_query, mask=in_range, other=-1)
-    position = tl.load(position_ptr + items, mask=in_range, other=-1)
-    block = position // TOKENS
-    token = (position % TOKENS).to(tl.int64)
-    valid = in_range & (position >= 0) & (block < max_blocks)
-    valid = valid & (request >= 0) & (request < num_requests)
-    request64 = request.to(tl.int64)
-    if PACKED:
-        start = tl.load(row_start_ptr + request64, mask=valid, other=0)
-        end = tl.load(row_start_ptr + request64 + 1, mask=valid, other=0)
-        # A position past the request's KV names no token.
-        valid = valid & (position.to(tl.int64) < end - start)
-        out_row = start + position.to(tl.int64)
-    else:
-        out_row = items.to(tl.int64)
-    page0 = tl.load(table0_ptr + request64 * table0_stride + block, mask=valid, other=-1)
-    page1 = tl.load(table1_ptr + request64 * table1_stride + block, mask=valid, other=-1)
-    in0 = valid & (page0 >= 0)
-    record = page1.to(tl.int64) * level1_page_rows + level1_row_offset + token
-    in1 = valid & (page0 < 0) & (page1 >= 0) & (record < level1_records) & (out_row < scratch_rows)
-
-    if SLOTTED:
-        slot = tl.load(slot_ptr + out_row // slot_rows, mask=in1, other=0)
-        scratch_row = slot.to(tl.int64) * slot_rows + out_row % slot_rows
-    else:
-        scratch_row = out_row
-    index0 = page0.to(tl.int64) * level0_page_rows + level0_row_offset + token + level0_bias
-    index = tl.where(in0, index0, tl.where(in1, scratch_row + scratch_bias, -1))
-    tl.store(out_index_ptr + items, index.to(tl.int32), mask=in_range)
-
-    # The read-in-place rows: 512 values = (4-bit code) x (block scale), through the 16 x 256 table; then RoPE.
-    source = level1_ptr + record[:, None] * RECORD
-    target = scratch_ptr + scratch_row[:, None] * (NOPE + ROPE)
-    cols = tl.arange(0, NOPE)
-    mask = in1[:, None] & (cols < NOPE)[None, :]
-    packed = tl.load(source + (cols // 2)[None, :], mask=mask, other=0)
-    nibble = (packed.to(tl.int32) >> ((cols % 2) * 4)[None, :]) & 0xF
-    scale_block = cols // 16
-    scale = tl.load(
-        source + SCALE_OFFSET + (8 * (scale_block % 4) + scale_block // 4)[None, :],
-        mask=mask,
-        other=0,
-    )
-    value = tl.load(decode_ptr + nibble * 256 + scale.to(tl.int32), mask=mask, other=0)
-    tl.store(target + cols[None, :], value, mask=mask)
-    rope_cols = tl.arange(0, ROPE)
-    rope_mask = in1[:, None] & (rope_cols < ROPE)[None, :]
-    rope = tl.load(source + ROPE_OFFSET + rope_cols[None, :], mask=rope_mask, other=0)
-    tl.store(target + NOPE + rope_cols[None, :], rope, mask=rope_mask)
-
-    counted = in0 | in1
-    tl.atomic_add(count_ptr + tl.where(in0, 0, 1), counted.to(tl.int64), mask=counted)
-
-
-def read_two_levels(
-    requests: torch.Tensor,
-    positions: torch.Tensor,
-    out_index: torch.Tensor,
-    counts: torch.Tensor,
-    table0: torch.Tensor,
-    table1: torch.Tensor,
-    *,
-    tokens_per_block: int,
-    level0_page_rows: int,
-    level0_row_offset: int,
-    level0_bias: int,
-    level1: torch.Tensor,
-    level1_records: int,
-    level1_page_rows: int,
-    level1_row_offset: int,
-    decode: torch.Tensor,
-    scratch: torch.Tensor,
-    scratch_rows: int,
-    scratch_bias: int,
-    row_starts: Optional[torch.Tensor] = None,
-    scratch_slots: Optional[torch.Tensor] = None,
-    slot_rows: int = 0,
-) -> torch.Tensor:
-    """The row index attention reads for every selected token; level-0 rows stay where they are.
-
-    Args:
-        requests: ``[query rows]`` int32: the batch row of each query row's request.
-        positions: ``[query rows, k]`` int32, contiguous: the KV positions each query row selected, -1 for none.
-        out_index: ``[query rows, k]`` int32, contiguous: receives the row index of each selected position, -1
-            for none or for a token that is in neither level.
-        counts: ``[2]`` int64: grows by the items read from level 0 and from the read-in-place level.
-        table0: ``[requests, blocks]`` int32: the block's slot in level 0, -1 if not there.
-        table1: ``[requests, blocks]`` int32: the block's slot in the read-in-place level, -1 if not there.
-        tokens_per_block: Tokens per block.
-        level0_page_rows: Rows from one level-0 slot to the next (page scale x tokens per block).
-        level0_row_offset: Row of the layer's token 0 inside a slot (layer offset x tokens per block).
-        level0_bias: Added to a level-0 row: where the level-0 pool starts, in rows from the base pointer.
-        level1: ``[slots * page bytes]`` uint8: the read-in-place pool.
-        level1_records: Records from its base to its end.
-        level1_page_rows: Records per page.
-        level1_row_offset: Record of the layer's token 0 inside a page.
-        decode: ``nvfp4_decode_table`` on the device.
-        scratch: uint8, the first scratch row at element 0: ``scratch_rows`` rows of 576 bytes.
-        scratch_rows: Scratch rows that may be written.
-        scratch_bias: Added to a scratch row: where the scratch starts, in rows from the base pointer.
-        row_starts: ``[requests + 1]`` int64, or None. Given: scratch row = ``row_starts[request] + position``
-            (one row per KV token of the batch, shared by the query rows that select it) and a position at or
-            past ``row_starts[request + 1] - row_starts[request]`` is not selected. None: scratch row = the
-            item's number ``query row * k + entry``.
-        scratch_slots: ``[n]`` int32, or None. Given: the scratch is ``n`` slots of ``slot_rows`` rows each of
-            the pool that starts at ``scratch`` (``LevelMixRead.pool_scratch``).
-        slot_rows: Rows of one such slot.
-
-    Returns:
-        ``out_index``.
-    """
-    num_rows, width = positions.shape
-    if num_rows == 0 or width == 0:
-        return out_index
-    assert requests.dtype == positions.dtype == out_index.dtype == torch.int32
-    assert table0.dtype == table1.dtype == torch.int32 and counts.dtype == torch.int64
-    assert positions.is_contiguous() and out_index.is_contiguous() and requests.is_contiguous()
-    assert out_index.shape == positions.shape and requests.numel() == num_rows
-    assert table0.stride(1) == 1 and table1.stride(1) == 1
-    assert level1.dtype == decode.dtype == scratch.dtype == torch.uint8
-    num_requests = min(table0.shape[0], table1.shape[0])
-    if row_starts is not None:
-        assert row_starts.dtype == torch.int64 and row_starts.numel() >= num_requests + 1
-    _read_two_levels_kernel[(triton.cdiv(num_rows * width, _READ_BLOCK_ITEMS),)](
-        requests,
-        positions,
-        out_index,
-        counts,
-        table0,
-        table0.stride(0),
-        table1,
-        table1.stride(0),
-        num_requests,
-        min(table0.shape[1], table1.shape[1]),
-        row_starts if row_starts is not None else counts,
-        level1,
-        level1_records,
-        decode,
-        scratch,
-        scratch_rows,
-        num_rows * width,
-        width,
-        level0_page_rows,
-        level0_row_offset,
-        level0_bias,
-        level1_page_rows,
-        level1_row_offset,
-        scratch_bias,
-        scratch_slots if scratch_slots is not None else requests,
-        slot_rows,
-        TOKENS=tokens_per_block,
-        PACKED=row_starts is not None,
-        SLOTTED=scratch_slots is not None,
-        NOPE=NOPE_DIM,
-        ROPE=ROPE_DIM,
-        RECORD=RECORD_BYTES,
-        ROPE_OFFSET=RECORD_ROPE_OFFSET,
-        SCALE_OFFSET=RECORD_SCALE_OFFSET,
-        BLOCK_N=_READ_BLOCK_ITEMS,
-    )
-    return out_index
-
-
 class LevelMixBatch:
     """The two-level read state of one DSA metadata: the level-1 page table of the batch and the readers."""
 
@@ -443,37 +217,6 @@ class LevelMixBatch:
         self.pair_ids: Optional[torch.Tensor] = None
         self.unit_scale = torch.ones(1, dtype=torch.float32, device=self.block_table.device)
         self._init_read_state(metadata)
-        # Attention, direct read: the scratch of the dequantized read-in-place rows. Mapped next to the level-0
-        # pool by the reader (one per manager), or, where that is not possible, a buffer of this metadata that
-        # happens to lie within reach of the pool. Allocated here, like every buffer a captured graph reads.
-        self._direct_capacity = (
-            metadata.max_num_sequences * (1 + metadata.max_draft_tokens) * metadata.num_sparse_topk
-        )
-        self._direct_raw: Optional[torch.Tensor] = None
-        self._direct_place: Optional[tuple] = None
-        # The scratch as slots of the level-0 pool: the slot numbers live in this tensor, which a captured graph
-        # reads; the slots themselves are taken at the first step that has a read-in-place block (prepare()).
-        self._slot_table: Optional[torch.Tensor] = None
-        self._slot_rows = 0
-        self._slots_ready = False
-        if self.mode == READ_DIRECT and manager.head_dim == LATENT_DIM:
-            fits = getattr(reader, "pool_scratch_fits", None)
-            slot_rows = manager.get_primary_pool_page_index_params(0)[0] * manager.tokens_per_block
-            slots = -(-self._direct_capacity // slot_rows)
-            if getattr(reader, "pool_scratch_wanted", False) and fits is not None and fits(slots):
-                self._slot_rows = slot_rows
-                self._slot_table = metadata.get_empty(
-                    metadata.cuda_graph_buffers,
-                    [slots],
-                    cache_name="level_mix_scratch_slots",
-                    dtype=torch.int32,
-                    capture_graph=capture_graph,
-                )
-            else:
-                pool = manager.get_unique_primary_pool()
-                self._direct_scratch(
-                    metadata, pool.squeeze(2).view(-1, 1, LATENT_DIM), self._direct_capacity
-                )
         # Generation scratch for a level 0 whose rows are not ``head_dim`` bytes (BF16): the metadata's own is
         # FP8 rows of ``head_dim`` bytes. Allocated here, like every buffer a captured graph reads.
         self._row_scratch: Optional[torch.Tensor] = None
@@ -490,7 +233,6 @@ class LevelMixBatch:
                 dtype=pool.dtype,
                 capture_graph=capture_graph,
             )
-        self._init_one_pass_keys(metadata)
 
     def _init_read_state(self, metadata: "DSAtrtllmAttentionMetadata") -> None:
         """What every level-mix read state has (the DeepSeek-V4 one too); needs ``self.reader``, ``block_table``."""
@@ -535,10 +277,6 @@ class LevelMixBatch:
         # Indexer, one pass per level: per KV position of every request, whether its block is in the
         # read-in-place level (filled once per step by prepare; the merge of each layer reads it).
         self.level1_columns: Optional[torch.Tensor] = None
-        # Indexer, one pass: see _init_one_pass_keys.
-        self.key_views: dict[int, UnifiedPages] = {}
-        self.key_tables: Optional[torch.Tensor] = None
-        self.host_key_tables: Optional[torch.Tensor] = None
         self._key_groups: list[tuple[int, int, int, int]] = []
         self._key_group: dict[int, int] = {}
 
@@ -611,10 +349,7 @@ class LevelMixBatch:
         self.ctx_key_mapping_scale = None
         self.ctx_keys_in_level1 = None
         self.ctx_unified_mapping = None
-        self._prepare_key_tables(metadata, np.where(in_level1, level1, -1))
         self._prepare_level1_columns(metadata, num_seqs)
-        if self._slot_table is not None and not self._slots_ready and bool(in_level1.any()):
-            self._take_scratch_slots()
 
     def _first_written_blocks(
         self, metadata: "DSAtrtllmAttentionMetadata", num_seqs: int, width: int
@@ -648,27 +383,6 @@ class LevelMixBatch:
             [int(kv_caches[request_id].num_blocks) for request_id in request_ids], dtype=np.int64
         )
 
-    def _take_scratch_slots(self) -> None:
-        """Take the scratch slots from the level-0 pool, at the first step that reads a read-in-place block.
-
-        Not earlier: the CUDA graph warm-up sizes its longest dummy request by the whole pool and skips every
-        graph when some slots are taken (run dr-glm-d4: no graph, 177 ms per token). A captured graph reads the
-        slot numbers from ``_slot_table`` at replay, and reads none of them while no block is in the
-        read-in-place level, so the table may be filled after the capture.
-
-        Raises:
-            RuntimeError: Level 0 has no free page for the scratch. The graphs already address it, so this
-                step cannot fall back to another read.
-        """
-        table = self._slot_table
-        slots = self.reader.pool_scratch(self._slot_rows, table.numel() * self._slot_rows, 1, table.device)
-        if slots is None or slots.numel() < table.numel():
-            raise RuntimeError(
-                f"Level-mix read: GPU level 0 has no {table.numel()} free pages for the scratch of the "
-                f"read-in-place rows ({POOL_SCRATCH_ENV}=0 keeps the scratch outside the pool)"
-            )
-        table.copy_(slots[: table.numel()])
-        self._slots_ready = True
 
     def _check_manager(self, metadata: "DSAtrtllmAttentionMetadata") -> None:
         """Refuse a call for a metadata that is bound to another manager (the hooks never make one: they find
@@ -736,34 +450,6 @@ class LevelMixBatch:
             )
         why = ""
         self.gathered_rows = None
-        if self.mode == READ_DIRECT and self._tensor_kernel:
-            why = (
-                "'direct' was asked; the FlashMLA and FlashInfer kernels read a tensor of rows: the step "
-                "takes the default connection (convert)"
-            )
-        elif self.mode == READ_DIRECT:
-            if is_generation:
-                indices = self._read_rows_direct(attention, metadata, topk_indices, forward_args, True)
-                if indices is not None:
-                    self.reader.note_read(READ_DIRECT)
-                    return indices
-                # _read_rows_direct said why (no scratch on the row lattice of the level-0 pool).
-                why = (
-                    "'direct' was asked; a generation step whose scratch is not on the row lattice of the "
-                    "level-0 pool takes the default connection (convert)"
-                )
-            elif not self._reads_level1(self.ctx_has_level1):
-                # A prefill whose requests have every block in level 0 (a new prompt): main's own read.
-                self.reader.note_read(READ_DIRECT)
-                return self._context_rows_in_level0(attention, metadata, topk_indices, forward_args)
-            else:
-                # A prefill over read-in-place blocks goes through the scratch: _read_rows_direct handles it
-                # correctly, but launches one program per 4 (query row, entry) pairs, millions for a prompt
-                # chunk, which costs more than the convert read (run dr-glm-d4: time to first token doubled).
-                why = (
-                    "'direct' was asked; a prefill over blocks in the low GPU level takes the default "
-                    "connection (convert): every selected row is gathered into the scratch"
-                )
         self.reader.note_read(READ_CONVERT, why)
         return self._gather_rows_convert(
             attention, metadata, topk_indices, forward_args, is_generation
@@ -795,237 +481,6 @@ class LevelMixBatch:
             (flat.reshape(-1),), selected.reshape(-1).to(counts.dtype), accumulate=True
         )
 
-    def _context_rows_in_level0(
-        self,
-        attention: "TrtllmAttention",
-        metadata: "DSAtrtllmAttentionMetadata",
-        topk_indices: torch.Tensor,
-        forward_args: AttentionForwardArgs,
-    ) -> torch.Tensor:
-        """Prefill, every block of the context requests in level 0: the rows of the level-0 pool, as on main."""
-        manager = metadata.kv_cache_manager
-        metadata._ensure_pool_view_cached()
-        pool = metadata._cached_pool_view
-        local_layer = attention.get_local_layer_idx(metadata)
-        tokens_per_block = metadata._cached_tokens_per_block
-        page_scale, layer_offset = manager.get_primary_pool_page_index_params(local_layer)
-        requests = metadata._cached_req_idx_ctx
-        rows0 = torch.ops.trtllm.convert_req_index_to_global(
-            requests,
-            metadata._cached_block_table_ctx,
-            topk_indices,
-            tokens_per_block,
-            topk_indices.shape[1],
-            page_scale * tokens_per_block,
-            layer_offset,
-        )
-        self._row_counts[2] += (rows0 >= 0).sum()
-        if self.check and not torch.cuda.is_current_stream_capturing():
-            starts = metadata.ctx_kv_indptr[: metadata.num_contexts + 1]
-            lengths = starts[1:] - starts[:-1]
-            valid = (topk_indices >= 0) & (topk_indices < lengths[requests.long()].unsqueeze(1))
-            self._check_sources(metadata, attention, topk_indices, requests, valid, rows0, None)
-        forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = pool.data_ptr()
-        return rows0
-
-    def _direct_scratch(
-        self, metadata: "DSAtrtllmAttentionMetadata", pool: torch.Tensor, rows: int
-    ) -> Optional[tuple]:
-        """A scratch of ``rows`` rows (and a zeroed tail) that one base pointer reaches together with ``pool``.
-
-        Returns:
-            What ``place_scratch`` returns, or None when no such memory exists (the caller converts every row).
-        """
-        if rows > self._direct_capacity:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    f"Level-mix read: the scratch must hold {rows} rows before a CUDA graph is captured"
-                )
-            # The metadata grew its generation rows (a longer draft) after this state was built.
-            self._direct_capacity = rows
-            self._direct_raw = None
-        # 1. Slots of the level-0 pool itself: always in reach, and the indices are counted from the pool base
-        #    exactly as on main. The slot numbers are read from _slot_table (see _take_scratch_slots).
-        if self._slot_table is not None and rows <= self._slot_table.numel() * self._slot_rows:
-            return (
-                pool.view(torch.uint8).view(-1),
-                pool.data_ptr(),
-                0,
-                0,
-                self._slot_table.numel() * self._slot_rows,
-                self._slot_table,
-                self._slot_rows,
-            )
-        # 2. Device memory mapped next to the pool.
-        capacity = self._direct_capacity + _SCRATCH_TAIL_ROWS
-        near = getattr(self.reader, "near_scratch", None)
-        if near is not None:
-            placed = near(pool.data_ptr(), pool.shape[0], LATENT_DIM, capacity, pool.device)
-            if placed is not None:
-                return placed
-        # Memory of torch's allocator: in reach only when the pools reserve little address space.
-        raw = self._direct_raw
-        if raw is None:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "Level-mix read: the scratch must be allocated before a CUDA graph is captured"
-                )
-            raw = self._direct_raw = metadata.get_empty(
-                metadata.cuda_graph_buffers,
-                [(capacity + 1) * LATENT_DIM],
-                cache_name="level_mix_direct_scratch",
-                dtype=torch.uint8,
-                capture_graph=metadata.is_cuda_graph,
-            )
-            raw.zero_()
-            self._direct_place = None
-        key = (pool.data_ptr(), pool.shape[0], raw.data_ptr())
-        if self._direct_place is None or self._direct_place[0] != key:
-            self._direct_place = (
-                key,
-                place_scratch(pool.data_ptr(), pool.shape[0], raw, LATENT_DIM),
-            )
-        return self._direct_place[1]
-
-    def _read_rows_direct(
-        self,
-        attention: "TrtllmAttention",
-        metadata: "DSAtrtllmAttentionMetadata",
-        topk_indices: torch.Tensor,
-        forward_args: AttentionForwardArgs,
-        is_generation: bool,
-    ) -> Optional[torch.Tensor]:
-        """One kernel: level-0 tokens get their pool row, read-in-place tokens a dequantized scratch row.
-
-        Returns:
-            The indices, counted in rows from the pointer left in ``aux_kv_cache_pool_ptr``; None when the
-            scratch and the level-0 pool cannot be reached from one base pointer with an int32 row index
-            (the caller then converts every row).
-        """
-        manager = metadata.kv_cache_manager
-        layout = self.reader.layout
-        metadata._ensure_pool_view_cached()
-        pool = metadata._cached_pool_view  # [rows, 1, head_dim] FP8
-        if pool.shape[-1] != LATENT_DIM:
-            return None
-        local_layer = attention.get_local_layer_idx(metadata)
-        tokens_per_block = metadata._cached_tokens_per_block
-        page_scale, layer_offset = manager.get_primary_pool_page_index_params(local_layer)
-        num_rows, topk = topk_indices.shape
-        num_contexts = metadata.num_contexts
-        topk_indices = topk_indices.contiguous()
-        row_starts = None
-        if is_generation:
-            requests = metadata._cached_req_idx_gen
-            table0 = metadata._cached_block_table_gen
-            table1 = self.block_table[num_contexts : metadata.num_seqs]
-            rows = num_rows * topk
-            placed = self._direct_scratch(metadata, pool, rows)
-            out = metadata.nvfp4_mla_compact_indices
-            if out is None or num_rows > out.shape[0] or topk != out.shape[1]:
-                raise RuntimeError(
-                    f"Level-mix read: {num_rows} generation rows of {topk} entries exceed the allocated "
-                    f"index rows {None if out is None else tuple(out.shape)}"
-                )
-            out = out[:num_rows]
-            counts = self._row_counts[0:2]
-        else:
-            requests = metadata._cached_req_idx_ctx
-            table0 = metadata._cached_block_table_ctx
-            table1 = self.block_table[:num_contexts]
-            total_kv_tokens = metadata.num_ctx_mla_kv_tokens
-            if total_kv_tokens <= 0:
-                raise RuntimeError("Level-mix read: the DSA context has no KV tokens")
-            # One scratch row per KV token of the batch when that is the smaller number (query rows that select
-            # the same token then share it), else one per (query row, top-k entry) pair.
-            if total_kv_tokens <= topk_indices.numel():
-                rows = total_kv_tokens
-                row_starts = metadata.ctx_kv_indptr[: num_contexts + 1]
-            else:
-                rows = topk_indices.numel()
-            placed = None
-            if rows <= self._direct_capacity:
-                # The generation scratch serves the prefill too: the layers use it one after the other.
-                placed = self._direct_scratch(metadata, pool, rows)
-            if placed is None and not torch.cuda.is_current_stream_capturing():
-                # A long prefill: its own scratch, in reach only when the pools reserve little address space.
-                # Drop the layer before's scratch first, so the allocator can reuse it.
-                metadata.nvfp4_mla_context_fp8_scratch = None
-                raw = torch.empty(
-                    (rows + 1 + _SCRATCH_TAIL_ROWS) * LATENT_DIM,
-                    dtype=torch.uint8,
-                    device=topk_indices.device,
-                )
-                placed = place_scratch(pool.data_ptr(), pool.shape[0], raw, LATENT_DIM)
-                if placed is not None:
-                    placed[0][rows * LATENT_DIM : (rows + _SCRATCH_TAIL_ROWS) * LATENT_DIM].zero_()
-                    metadata.nvfp4_mla_context_fp8_scratch = raw
-            out = torch.empty_like(topk_indices)
-            counts = self._row_counts[2:4]
-        if placed is None:
-            _log_once(
-                f"Level-mix read: no scratch of {rows} rows within 2^31 rows of the level-0 pool at "
-                f"{pool.data_ptr():#x} ({'generation' if is_generation else 'prefill'}); attention reads "
-                "every selected row through the scratch (convert). Near the pool: "
-                f"{getattr(self.reader, 'near_scratch_failure', '')}; torch buffer at "
-                f"{'none' if self._direct_raw is None else hex(self._direct_raw.data_ptr())}"
-            )
-            return None
-        scratch, base, pool_bias, scratch_bias = placed[:4]
-        scratch_slots, slot_rows = (placed[5], placed[6]) if len(placed) > 5 else (None, 0)
-        _log_once(
-            "Level-mix read: attention reads level-0 rows in place and the read-in-place rows from a scratch "
-            + (
-                f"of {scratch_slots.numel()} slots of the level-0 pool"
-                if scratch_slots is not None
-                else f"{abs(scratch.data_ptr() - pool.data_ptr()) >> 20} MiB "
-                f"{'above' if scratch.data_ptr() > pool.data_ptr() else 'below'} the level-0 pool"
-            )
-            + f" ({'generation' if is_generation else 'prefill'})"
-        )
-        read_two_levels(
-            requests,
-            topk_indices,
-            out,
-            counts,
-            table0,
-            table1,
-            tokens_per_block=tokens_per_block,
-            level0_page_rows=page_scale * tokens_per_block,
-            level0_row_offset=layer_offset * tokens_per_block,
-            level0_bias=pool_bias,
-            level1=self.reader.pool_bytes(),
-            level1_records=layout.num_pool_rows,
-            level1_page_rows=layout.rows_per_page,
-            level1_row_offset=layout.key_row_offsets[local_layer],
-            decode=self._decode,
-            scratch=scratch,
-            scratch_rows=rows,
-            scratch_bias=scratch_bias,
-            row_starts=row_starts,
-            scratch_slots=scratch_slots,
-            slot_rows=slot_rows,
-        )
-        # The check reads the device back, which a graph capture cannot do.
-        if self.check and not torch.cuda.is_current_stream_capturing():
-            if is_generation:
-                lengths = metadata.kv_lens_cuda_runtime[num_contexts : metadata.num_seqs]
-            else:
-                starts = metadata.ctx_kv_indptr[: num_contexts + 1]
-                lengths = starts[1:] - starts[:-1]
-            valid = (topk_indices >= 0) & (topk_indices < lengths[requests.long()].unsqueeze(1))
-            bad = valid & (out < 0)
-            if bool(bad.any()):
-                row, column = (int(index) for index in bad.nonzero()[0])
-                token = int(topk_indices[row, column])
-                raise RuntimeError(
-                    f"Level-mix read: layer {attention.layer_idx}, query row {row} selected KV position "
-                    f"{token} of batch request {int(requests[row])} (block {token // tokens_per_block}), "
-                    "which has no page in level 0 and none in the read-in-place level"
-                )
-        # Static sparse MLA treats the indices as row offsets from this pointer.
-        forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = base
-        return out
 
     def _gather_rows_convert(
         self,
@@ -1283,120 +738,13 @@ class LevelMixBatch:
         """Key rows the indexer counts per block (the tokens of a block; DeepSeek-V4: its compressed rows)."""
         return self.reader.layout.tokens_per_block
 
-    def _key_views(
-        self, metadata: "DSAtrtllmAttentionMetadata"
-    ) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
-        """Model layer of every indexer -> its keys in level 0 and in the read-in-place level (page views)."""
-        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
-
-        manager = metadata.kv_cache_manager
-        in_place = getattr(self.reader.layout, "buffer_offsets", {})
-        views = {}
-        for layer_idx, local_layer in manager.layer_offsets.items():
-            if manager.indexer_k_cache_pool_per_layer[local_layer] is None:
-                continue  # a shared-indexer layer owns no keys
-            if (local_layer, str(Role.INDEX_KEY)) not in in_place:
-                return {}  # the read-in-place level does not hold this layer's keys
-            views[layer_idx] = (
-                manager.get_indexer_k_cache_buffers(layer_idx),
-                self.reader.buffer_view(
-                    local_layer,
-                    str(Role.INDEX_KEY),
-                    manager.get_layer_bytes_per_token(local_layer, Role.INDEX_KEY),
-                ),
-            )
-        return views
-
-    def _init_one_pass_keys(self, metadata: "DSAtrtllmAttentionMetadata") -> None:
-        """Direct read of the indexer keys: one view over both levels per indexer layer, one page table per batch.
-
-        All layers or none: when the keys of a layer do not fit one page lattice (``unify_page_views``), every
-        layer keeps reading once per level. Layers whose pages have the same place on their lattice share a
-        page table (GLM-5.2: one table for all; DeepSeek-V4: one per layer).
-
-        Args:
-            metadata: The metadata this state belongs to.
-        """
-        if self.mode != READ_DIRECT:
-            return
-        # Model layer of every indexer -> (level-0 page view, read-in-place page view) of its keys.
-        views = self._key_views(metadata)
-        if not views:
-            return
-        unified = {}
-        for layer_idx, (view0, view1) in views.items():
-            pages = unify_page_views(view0.view(torch.uint8), view1)
-            if pages is None:
-                _log_once(
-                    f"Level-mix read: the indexer keys of layer {layer_idx} in level 0 (at "
-                    f"{view0.data_ptr():#x}, page stride {view0.stride(0)}) and in the read-in-place level (at "
-                    f"{view1.data_ptr():#x}, page stride {view1.stride(0)}) do not fit one page lattice; the "
-                    "indexer reads the keys once per level (convert)"
-                )
-                return
-            unified[layer_idx] = pages
-        groups = sorted({pages.key for pages in unified.values()})
-        table = getattr(metadata, "indexer_k_cache_block_offsets", None)
-        width = self.block_table.shape[1] if table is None else table.shape[1]
-        #: ``[groups, max sequences, blocks]`` int32: the page of each block in the unified view of the group.
-        self.key_tables = metadata.get_empty(
-            metadata.cuda_graph_buffers,
-            [len(groups), metadata.max_num_sequences, width],
-            cache_name="level_mix_key_tables",
-            dtype=torch.int32,
-            capture_graph=metadata.is_cuda_graph,
-        )
-        self.key_tables.zero_()
-        self.host_key_tables = torch.zeros_like(
-            self.key_tables, device="cpu", pin_memory=prefer_pinned()
-        )
-        self._key_groups = groups
-        self._key_group = {layer_idx: groups.index(pages.key) for layer_idx, pages in unified.items()}
-        self.key_views = unified
-        first = next(iter(unified.values()))
-        _log_once(
-            f"Level-mix read: the indexer reads the keys of both GPU levels in one pass ({len(unified)} "
-            f"layers, {len(groups)} page tables, lattice stride {first.view.stride(0)} bytes, "
-            f"{first.view.shape[0]} lattice pages)"
-        )
-
-    def _prepare_key_tables(self, metadata: "DSAtrtllmAttentionMetadata", level1: np.ndarray) -> None:
-        """Fill the unified page tables of the batch (host, then one copy to the device).
-
-        Args:
-            metadata: The metadata being prepared; its host indexer page table (level-0 pages) is up to date.
-            level1: ``[num_seqs, blocks]`` int: the block's slot in the read-in-place level, -1 if not there.
-        """
-        if not self.key_views:
-            return
-        host = self.host_key_tables
-        num_seqs = level1.shape[0]
-        width = host.shape[2]
-        pages0 = metadata.host_indexer_k_cache_block_offsets[:num_seqs, :width].numpy()
-        width = pages0.shape[1]
-        # Padding and stale entries are clamped to page 0, as the metadata does for its own table.
-        pages0 = np.maximum(pages0.astype(np.int64), 0)
-        slots1 = np.full(pages0.shape, -1, dtype=np.int64)
-        columns = min(width, level1.shape[1])
-        slots1[:, :columns] = level1[:, :columns]
-        in_level1 = slots1 >= 0
-        for group, (scale0, offset0, scale1, offset1) in enumerate(self._key_groups):
-            table = np.where(in_level1, slots1 * scale1 + offset1, pages0 * scale0 + offset0)
-            if table.size and int(table.max()) > MAX_INDEX:
-                raise RuntimeError(
-                    "Level-mix read: a page of the unified indexer key view does not fit a 32-bit index"
-                )
-            host[group, :num_seqs, :width] = torch.from_numpy(table.astype(np.int32))
-        self.key_tables[:, :num_seqs].copy_(host[:, :num_seqs], non_blocking=True)
 
     def _prepare_level1_columns(self, metadata: "DSAtrtllmAttentionMetadata", num_seqs: int) -> None:
         """Per KV position of the batch, whether its block is in the read-in-place level (one pass per level).
 
         Computed here, once per step and outside any captured graph, so that the merge of every indexer layer
-        is one kernel. Not needed when the keys are read in one pass.
+        is one kernel.
         """
-        if self.key_views:
-            return
         rows_per_block = self._key_rows_per_block(metadata)
         if self.level1_columns is None:
             self.level1_columns = metadata.get_empty(
@@ -1411,18 +759,6 @@ class LevelMixBatch:
             rows_per_block, dim=1
         )
 
-    def reads_keys_in_one_pass(self, indexer: "Indexer", metadata: "DSAtrtllmAttentionMetadata") -> bool:
-        """Whether this layer's generation logits kernel reads the keys of both levels in one pass.
-
-        One pass needs the unified view (``_init_one_pass_keys``) and the CuTe DSL logits kernel, whose TMA
-        descriptor takes the view's page stride as it is; the DeepGEMM kernel (ragged MTP verification, or the
-        CuTe DSL kernel switched off) was not run on such a view and keeps one pass per level.
-        """
-        return (
-            indexer.layer_idx in self.key_views
-            and bool(getattr(indexer, "use_cute_dsl_paged_mqa_logits", False))
-            and not metadata.is_ragged_verify
-        )
 
     def decode_logits(
         self,
@@ -1455,16 +791,6 @@ class LevelMixBatch:
         self._check_manager(metadata)
         self._python_forward()
         num_generations = metadata.num_generations
-        if self.reads_keys_in_one_pass(indexer, metadata):
-            table = self.key_tables[self._key_group[indexer.layer_idx]]
-            table = table[metadata.num_contexts : metadata.num_seqs]
-            kernel_rows = block_table.shape[0]
-            assert kernel_rows % num_generations == 0, (kernel_rows, num_generations)
-            if kernel_rows != num_generations:
-                table = table.repeat_interleave(kernel_rows // num_generations, dim=0)
-            if table.shape[1] != block_table.shape[1]:
-                table = table[:, : block_table.shape[1]].contiguous()
-            return run_logits(self.key_views[indexer.layer_idx].view, table)
         if not self._reads_level1(self.gen_has_level1):
             return run_logits(k_cache, block_table)
         rows_per_block = self._key_rows_per_block(metadata)
@@ -1545,54 +871,24 @@ class LevelMixBatch:
         table1 = self.host_block_table
         in_level1 = table1[req_indices, kv_positions // rows_per_block] >= 0
         device = self.block_table.device
-        one_pass = bool(self.key_views) and len(self._key_groups) == 1
 
         def to_device(mapping: torch.Tensor) -> torch.Tensor:
             host = torch.empty(mapping.shape, dtype=torch.int64, pin_memory=prefer_pinned())
             host.copy_(mapping)
             return host.to(device, non_blocking=True)
 
-        if one_pass:
-            unified_fp8, unified_scale = compute_mappings(self.host_key_tables[0])
-            self.ctx_unified_mapping = (to_device(unified_fp8), to_device(unified_scale))
         if not bool(in_level1.any()):
             return fp8_indices, scale_indices
         minus_one = torch.full_like(fp8_indices, -1)
-        if not one_pass:
-            level1_fp8, level1_scale = compute_mappings(table1)
-            self.ctx_key_mapping_fp8 = to_device(torch.where(in_level1, level1_fp8, minus_one))
-            self.ctx_key_mapping_scale = to_device(torch.where(in_level1, level1_scale, minus_one))
-            self.ctx_keys_in_level1 = in_level1.to(device)
+        level1_fp8, level1_scale = compute_mappings(table1)
+        self.ctx_key_mapping_fp8 = to_device(torch.where(in_level1, level1_fp8, minus_one))
+        self.ctx_key_mapping_scale = to_device(torch.where(in_level1, level1_scale, minus_one))
+        self.ctx_keys_in_level1 = in_level1.to(device)
         return (
             torch.where(in_level1, minus_one, fp8_indices),
             torch.where(in_level1, minus_one, scale_indices),
         )
 
-    def gather_context_keys(
-        self,
-        indexer: "Indexer",
-        metadata: "DSAtrtllmAttentionMetadata",
-        k_token_start: int,
-        num_k_tokens: int,
-        gather_head_dim: int,
-    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
-        """Prefill indexer, one pass: the keys and scales of a chunk, each read from the level its block is in.
-
-        Returns:
-            None when this step's keys are not read in one pass (the caller then gathers from level 0 and calls
-            :meth:`merge_context_keys`).
-        """
-        if self.ctx_unified_mapping is None or indexer.layer_idx not in self.key_views:
-            return None
-        fp8_mapping, scale_mapping = self.ctx_unified_mapping
-        return torch.ops.trtllm.indexer_k_cache_gather_op(
-            self.key_views[indexer.layer_idx].view,
-            fp8_mapping,
-            scale_mapping,
-            k_token_start,
-            num_k_tokens,
-            gather_head_dim,
-        )
 
     def merge_context_keys(
         self,

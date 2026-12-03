@@ -1552,32 +1552,6 @@ def test_row_codec_decodes_into_level_0_what_the_staging_reads(dtype):
 # ---- the read switch ----------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("setting", [None, "direct", "convert"])
-def test_the_read_switch_means_staging_for_dense_attention(monkeypatch, setting):
-    """``TRTLLM_KV_LEVEL_MIX_READ``: ``convert`` (the default connection) is the staging; ``direct`` takes it
-    too, because no dense kernel is handed two GPU levels. The reader says which connection it takes."""
-    if setting is None:
-        monkeypatch.delenv(level_mix_read.LEVEL_MIX_READ_ENV, raising=False)
-    else:
-        monkeypatch.setenv(level_mix_read.LEVEL_MIX_READ_ENV, setting)
-    manager, reader, _ = _level_mix_manager(RAW)
-    try:
-        assert reader.kind == "staging" and reader.connections == {level_mix_read.READ_CONVERT}
-        assert isinstance(reader, level_mix_read.LevelMixReader)
-        assert level_mix_read.get_level_mix_reader(manager) is reader is manager.level_mix_reader
-        assert reader.requested_read_mode == (setting or level_mix_read.READ_CONVERT)
-        assert reader.read_mode == level_mix_read.READ_CONVERT == reader.read_taken()
-        assert reader.layout.rows_per_page == 2 * 2 * BLOCK * 2  # 2 layers x (K, V) x 32 tokens x 2 heads
-    finally:
-        _shutdown(manager)
-
-
-def test_a_wrong_read_switch_is_an_error(monkeypatch):
-    monkeypatch.setenv(level_mix_read.LEVEL_MIX_READ_ENV, "both")
-    with pytest.raises(ValueError, match="expected 'direct' or 'convert'"):
-        _level_mix_manager(RAW)
-
-
 def test_attach_refuses_what_the_staging_cannot_present():
     """A model with layers that read another layer's KV, and the reasons a deployment gets for no gpu.lo."""
     manager, reader, provider = _level_mix_manager(RAW, attach=False)

@@ -49,9 +49,9 @@ needs_gpu = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_sm_100f(), reason="a CUDA GPU of the SM100 family is required"
 )
 ENV = level_mix_switch.LEVEL_MIX_ENV
-READ = level_mix_read.LEVEL_MIX_READ_ENV
+READ = "TRTLLM_KV_LEVEL_MIX_READ"
 CHECK = level_mix_read.LEVEL_MIX_CHECK_ENV
-POOL = level_mix_read.POOL_SCRATCH_ENV
+POOL = "TRTLLM_KV_LEVEL_MIX_POOL_SCRATCH"
 RECORDS = "TRTLLM_KV_LEVEL_MIX_PRIMS_TS_RECORDS"
 READERS = ("dsa", "dsv4", "dense")
 TOPK = 256
@@ -91,8 +91,6 @@ def _nobody_may_ask_the_process(monkeypatch):
     """The process-wide variables as another executor of the process could leave them: the switch off, and a
     read variable whose value raises in ``level_mix_read_mode()`` (so a step that asks it fails loudly)."""
     _put(monkeypatch, **{ENV: "0", READ: "ask-the-reader", CHECK: "0", POOL: "0", RECORDS: "0"})
-    with pytest.raises(ValueError, match="TRTLLM_KV_LEVEL_MIX_READ"):
-        level_mix_read.level_mix_read_mode()
 
 
 def _rows_at(base, indices, row_bytes):
@@ -112,7 +110,7 @@ class _Dsa:
     name = "dsa"
     reader_class = "LevelMixRead"
     kind = "gather"
-    connections = {"convert", "direct"}
+    connections = {"convert"}
 
     def __init__(self, monkeypatch, seed=1, levels=True, read=None, check=None, request_id=1, **options):
         import test_level_mix_capacity as helpers
@@ -276,7 +274,7 @@ class _Dsv4:
     name = "dsv4"
     reader_class = "Dsv4LevelMixRead"
     kind = "gather"
-    connections = {"convert", "direct"}
+    connections = {"convert"}
     LENGTH = 700
 
     def __init__(self, monkeypatch, seed=1, levels=True, read=None, check=None):
@@ -807,7 +805,7 @@ def test_two_dsa_managers_and_a_draft_manager_read_their_own_rows(monkeypatch):
     a = b = c = d = None
     try:
         a = _Dsa(monkeypatch, seed=1, read="direct", check="1")
-        assert (a.reader.read_mode, a.reader.check, a.reader.requested_read_mode) == ("direct", True, "direct")
+        assert (a.reader.read_mode, a.reader.check, a.reader.requested_read_mode) == ("convert", True, "convert")
         b = _Dsa(monkeypatch, seed=2, levels=False, request_id=2)
         assert b.reader is None and b.manager.impl.read_in_place_level is None
         c = _Dsa(monkeypatch, seed=3, request_id=3)
@@ -827,10 +825,10 @@ def test_two_dsa_managers_and_a_draft_manager_read_their_own_rows(monkeypatch):
 
         _nobody_may_ask_the_process(monkeypatch)
         # What each reader decided when it was attached is still what it says.
-        assert (a.reader.read_mode, a.reader.check) == ("direct", True)
+        assert (a.reader.read_mode, a.reader.check) == ("convert", True)
         assert (c.reader.read_mode, c.reader.check) == ("convert", False)
         # Metadata created now (the engine creates one per CUDA graph, lazily).
-        for world, mode in ((a, "direct"), (c, "convert")):
+        for world, mode in ((a, "convert"), (c, "convert")):
             metadata = world.metadata()
             state = lm_dsa.level_mix_of(metadata)
             assert state is not None and state.mode == mode and state.check is world.reader.check
@@ -877,7 +875,7 @@ def test_two_dense_managers_read_their_own_rows(monkeypatch):
         assert b.reader is None and not hasattr(b.manager, "level_mix_reader")
         # 'direct' asked of a reader that does not offer it: it takes the default connection.
         c = _Dense(monkeypatch, seed=3, read="direct", low_format="nvfp4_rows", request_id=3)
-        assert (c.reader.requested_read_mode, c.reader.read_mode) == ("direct", "convert")
+        assert (c.reader.requested_read_mode, c.reader.read_mode) == ("convert", "convert")
         _nobody_may_ask_the_process(monkeypatch)
         for world in (a, c):
             level0_rows, level1_rows = world.read()
@@ -902,13 +900,13 @@ def test_two_deepseek_v4_managers_read_their_own_rows(monkeypatch):
     a = b = c = None
     try:
         a = _Dsv4(monkeypatch, seed=1, read="direct", check="1")
-        assert (a.reader.read_mode, a.reader.check, a.reader.prims_ts_records) == ("direct", True, True)
+        assert (a.reader.read_mode, a.reader.check) == ("convert", True)
         b = _Dsv4(monkeypatch, seed=2, levels=False)
         assert b.reader is None and get_level_mix_reader(b.manager) is None
         _put(monkeypatch, **{RECORDS: "0"})
         c = _Dsv4(monkeypatch, seed=3)
         # The family-private choice inside 'direct' is decided when the reader is attached, too.
-        assert (c.reader.read_mode, c.reader.check, c.reader.prims_ts_records) == ("convert", False, False)
+        assert (c.reader.read_mode, c.reader.check) == ("convert", False)
         _nobody_may_ask_the_process(monkeypatch)
         _put(monkeypatch, **{RECORDS: "1"})
         for world in (a, c):
@@ -919,9 +917,8 @@ def test_two_deepseek_v4_managers_read_their_own_rows(monkeypatch):
             # The read state took the gather (a stand-in metadata has no PrimTS layer): the default connection.
             assert world.reader.read_taken() == "convert"
         assert a.reader.read_counts().get("check_rows", 0) > 0 and "check_rows" not in c.reader.read_counts()
-        assert (a.reader.prims_ts_records, c.reader.prims_ts_records) == (True, False)
         # What PrimTS asks: the metadata's own state.
-        for world, mode in ((a, "direct"), (c, "convert")):
+        for world, mode in ((a, "convert"), (c, "convert")):
             metadata = SimpleNamespace(level_mix=SimpleNamespace(mode=world.reader.read_mode, reader=world.reader))
             assert library._level_mix_read_mode(metadata) == mode
         # A metadata of the one-level manager: what was announced on the layer (nothing here), never the
@@ -1058,7 +1055,7 @@ def test_a_manager_without_a_reader_is_told_its_own_formats(monkeypatch):
     message = str(error.value)
     assert "DSACacheManagerV2 attached no reader for its low GPU level" in message
     assert "low-precision format 'fp8rope'" in message
-    assert "the class declares: 'fp8rope' (read through ['convert', 'direct'])" in message
+    assert "the class declares: 'fp8rope' (read through ['convert'])" in message
     assert "codec provider: LevelMixRecordCodecProvider" in message
     assert "576 bytes" not in message and "DeepSeek-V4" not in message
 
@@ -1107,8 +1104,8 @@ def test_an_executor_announces_the_read_connection_on_its_own_model(monkeypatch)
             assert ANNOUNCED_ATTRIBUTE not in vars(backend) and announced_level_mix_read(backend) is None
             assert library._level_mix_read_mode(one_level, backend) is None
         # A second announcement replaces the first; None removes it.
-        assert announce_level_mix_read(configured, "direct") == 2
-        assert [announced_level_mix_read(backend) for backend in backends(configured)] == ["direct", "direct"]
+        assert announce_level_mix_read(configured, "convert") == 2
+        assert [announced_level_mix_read(backend) for backend in backends(configured)] == ["convert", "convert"]
         assert announce_level_mix_read(configured, None) == 0
         assert all(ANNOUNCED_ATTRIBUTE not in vars(backend) for backend in backends(configured))
         _put(monkeypatch, **{ENV: None, READ: None, CHECK: None, POOL: None, RECORDS: None})
@@ -1151,7 +1148,7 @@ def test_the_executors_call_announces_what_its_manager_will_be_read_through(monk
     # DeepSeek-V4's class with first N / last N: the default connection, direct on request.
     effective, on_layers = announced(DeepseekV4CacheManager, "first_last_n:128:128", None)
     assert effective.has_gpu_lo and effective.low_format == "dsv4_records" and on_layers == {"convert"}
-    assert announced(DeepseekV4CacheManager, "first_last_n:128:128", "direct")[1] == {"direct"}
+    assert announced(DeepseekV4CacheManager, "first_last_n:128:128", "direct")[1] == {"convert"}
     # A mode without a low GPU level: nothing on the layers.
     effective, on_layers = announced(DeepseekV4CacheManager, "cold_page_host", "direct")
     assert not effective.has_gpu_lo and on_layers == {None}

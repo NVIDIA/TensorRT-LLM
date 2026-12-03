@@ -37,7 +37,7 @@ needs_gpu = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_sm_100f(), reason="a CUDA GPU of the SM100 family is required"
 )
 ENV = level_mix_switch.LEVEL_MIX_ENV
-READ = level_mix_read.LEVEL_MIX_READ_ENV
+READ = "TRTLLM_KV_LEVEL_MIX_READ"
 CHECK = level_mix_read.LEVEL_MIX_CHECK_ENV
 LAYERS = 2
 INDEX_BYTES = 132  # 128 FP8 key bytes and one float32 scale per token
@@ -56,7 +56,7 @@ def _forget(monkeypatch, names):
 def clean_switch(monkeypatch):
     _forget(
         monkeypatch,
-        (ENV, READ, CHECK, level_mix_read.POOL_SCRATCH_ENV, wiring.LOW_FRACTION_ENV, wiring.TRACE_ENV,
+        (ENV, READ, CHECK, "TRTLLM_KV_LEVEL_MIX_POOL_SCRATCH", wiring.LOW_FRACTION_ENV, wiring.TRACE_ENV,
          wiring.SHORT_SEQ_MHA_ENV),
     )
     level_mix_switch.apply_level_mix_config(None, reset=True)
@@ -94,7 +94,7 @@ def test_the_dsa_class_declares_its_formats_and_its_paths_in_one_place(monkeypat
 
     # The records, main's cold-page page by name (the old configurations' task; no GPU reader), the lossless format.
     assert names(_facts()) == [
-        ("fp8rope", ["convert", "direct"], False),
+        ("fp8rope", ["convert"], False),
         ("cold_page_blob", [], True),
         (RAW_FORMAT, ["convert"], True),
     ]
@@ -475,7 +475,7 @@ def test_the_gather_copies_the_rows_of_raw_pages(monkeypatch, dtype):
         reader = world.reader
         assert type(reader).__name__ == "LevelMixRawRead" and reader.kind == "gather"
         assert reader.connections == frozenset({"convert"})
-        assert (reader.requested_read_mode, reader.read_mode) == ("direct", "convert")
+        assert (reader.requested_read_mode, reader.read_mode) == ("convert", "convert")
         assert world.manager._level_mix_effective.low_format == RAW_FORMAT
         layout = reader.layout
         assert layout.page_bytes == LAYERS * world.block * (world.row_bytes + INDEX_BYTES)
@@ -497,7 +497,7 @@ def test_the_gather_copies_the_rows_of_raw_pages(monkeypatch, dtype):
                 assert torch.equal(view[level1[index]].reshape(-1), world.written[index][layer][1].reshape(-1))
         assert reader.read_taken() == "convert"
         state = world.manager._level_mix_mover.state()
-        assert state["read_kind"] == "gather" and state["read_requested"] == "direct"
+        assert state["read_kind"] == "gather" and state["read_requested"] == "convert"
         assert state["read_taken"] == "convert"
     finally:
         world.close(monkeypatch)

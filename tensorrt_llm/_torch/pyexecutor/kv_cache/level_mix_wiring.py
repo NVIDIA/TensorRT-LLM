@@ -351,7 +351,7 @@ def read_level_mix_switch(
 
 #: How attention reads the records of the level-mix record codec on the GPU: after a conversion into a scratch,
 #: or directly. The readers of the two record formats (``fp8rope``, ``dsv4_records``).
-RECORD_READERS = frozenset({"convert", "direct"})
+RECORD_READERS = frozenset({"convert"})
 #: Class names of the codec providers of the formats this module knows (``LowFormat.provider``).
 RECORD_PROVIDER = "LevelMixRecordCodecProvider"
 COLD_PAGE_BLOB_PROVIDER = "ColdPageQuantizationCompression"
@@ -985,11 +985,9 @@ def executor_read_connection(
     connection (as ``LevelMixReader.read_mode``); None when the mode that runs builds no low GPU level."""
     if effective is None or not effective.has_gpu_lo:
         return None
-    from .level_mix_read import READ_CONVERT, level_mix_read_mode
+    from .level_mix_read import READ_CONVERT
 
-    asked = level_mix_read_mode()
-    if asked == READ_CONVERT:
-        return asked
+    return READ_CONVERT
     declared = level_mix_declaration(manager_cls, facts, effective.low_format or "auto").low_formats
     offered = next((candidate.readers for candidate in declared if candidate.name == effective.low_format), ())
     return asked if asked in offered else READ_CONVERT
@@ -1130,23 +1128,9 @@ def gpu_hi_request_tokens(manager: "KVCacheManagerV2", switch: LevelMixSwitch, n
     """
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
-    from .level_mix_read import POOL_SCRATCH_ENV, READ_DIRECT, level_mix_read_mode
 
     extra = int(getattr(manager, "_kv_alloc_extra_tokens", 0) or 0)
     held = int(native.clamp_max_seq_len_for_mem(1, int(longest) + extra)) - extra
-    if (
-        switch.moves_by_policy
-        and level_mix_read_mode() == READ_DIRECT
-        and os.environ.get(POOL_SCRATCH_ENV, "1") != "0"
-    ):
-        per_block = int(manager.tokens_per_block)
-        pool_groups = [int(group) for group in native.get_life_cycle_pool_group_indices(CacheLevel(0))]
-        stats = native.get_storage_statistics(CacheLevel(0))
-        for layer_group, pool_group in enumerate(pool_groups):
-            if native.is_read_in_place_layer_group(layer_group):
-                slots = int(stats[pool_group].total)
-                blocks = (slots - max(1, slots // 128)) // pool_groups.count(pool_group)
-                held = min(held, blocks * per_block - extra)
     return max(0, min(int(longest), held))
 
 

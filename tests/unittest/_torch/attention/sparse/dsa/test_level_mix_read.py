@@ -29,9 +29,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is r
 
 @pytest.fixture(autouse=True)
 def _convert_read(monkeypatch):
-    """This file checks the convert read (every selected row through the scratch, the indexer once per level);
-    the direct read is checked in test_level_mix_direct_read.py, which reuses the manager built here."""
-    monkeypatch.setenv(lm_read.LEVEL_MIX_READ_ENV, lm_read.READ_CONVERT)
+    """This file checks the convert read (every selected row through the scratch, the indexer once per level)."""
 
 
 TOKENS = 64

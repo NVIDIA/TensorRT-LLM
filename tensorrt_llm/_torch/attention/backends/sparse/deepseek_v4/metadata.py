@@ -825,9 +825,6 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
         # For indexer k cache (only needed when sparse layers exist)
         if has_sparse_layers:
             self.prepare_for_indexer_k_cache()
-            if level_mix is not None:
-                # Level-mix, direct read: the indexer's page tables over both GPU cache levels.
-                level_mix.prepare_keys(self)
 
         # For spec decode
         self.prepare_for_spec_decode(kv_lens)

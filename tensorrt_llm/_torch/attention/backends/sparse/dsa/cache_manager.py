@@ -738,13 +738,6 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         )
         self._selection_leader_cache: dict[int, int | None] | None = None
 
-        if low_gpu_level_requested():
-            # Level-mix with a low GPU level, direct read (off by default; the switch holds the mode that
-            # runs): hold a small address range below the pools this manager is about to reserve, for the
-            # scratch attention reads together with the level-0 pool.
-            from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import reserve_scratch_range
-
-            reserve_scratch_range()
         super().__init__(
             kv_cache_config,
             kv_cache_type,
