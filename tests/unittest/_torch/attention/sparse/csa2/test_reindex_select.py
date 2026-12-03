@@ -215,13 +215,22 @@ def test_sm103_indexer_suite_fails_closed_when_unsupported(monkeypatch: pytest.M
     assert not topk_dsl._sm103_sparse_topk_available()
     assert not fl.full_logits_covers(4, 2, 32, True)
 
-    dummy_scores = torch.empty((4, 16384), dtype=torch.bfloat16)
-    dummy_blocks = torch.empty((4, 2048), dtype=torch.int32)
-    dummy_out = torch.empty((4, 512), dtype=torch.int32)
-    assert not decode_select._sm103_mapped_radix_available(dummy_scores, 512)
-    assert not topk_dsl.sparse_logits_topk_blocks_supported(
-        dummy_scores, dummy_blocks, 512, dummy_out
-    )
+    if torch.cuda.is_available():
+        dummy_scores = torch.empty((4, 16384), dtype=torch.bfloat16, device="cuda")
+        dummy_blocks = torch.empty((4, 2048), dtype=torch.int32, device="cuda")
+        dummy_out = torch.empty((4, 512), dtype=torch.int32, device="cuda")
+        assert not decode_select._sm103_mapped_radix_available(dummy_scores, 512)
+        assert not topk_dsl.sparse_logits_topk_blocks_supported(
+            dummy_scores, dummy_blocks, 512, dummy_out
+        )
+        # Verify the op gate alone controlled the rejection on valid CUDA inputs.
+        monkeypatch.setattr(
+            torch.ops.trtllm, "csa2_indexer_sm103_supported", lambda: True, raising=False
+        )
+        assert decode_select._sm103_mapped_radix_available(dummy_scores, 512)
+        assert topk_dsl.sparse_logits_topk_blocks_supported(
+            dummy_scores, dummy_blocks, 512, dummy_out
+        )
 
 
 @skip_pre_blackwell
@@ -232,7 +241,8 @@ def test_sm103_indexer_suite_fails_closed_when_unsupported(monkeypatch: pytest.M
 @pytest.mark.parametrize("rows", [6, 24, 48])
 @torch.inference_mode()
 def test_sm103_reindex_select_and_mapped_radix_cl22_bitwise_exact(monkeypatch, rows):
-    """SM103 1-wave ReindexSelect (M=6/24/48) and MappedRadixTopK cl22 match references bit-for-bit."""
+    """SM103 ReindexSelect (CuTe-DSL + direct 16-stage native for M=6; native 1-wave for M=24/48)
+    and MappedRadixTopK cl22 match references bit-for-bit."""
     assert torch.ops.trtllm.csa2_indexer_sm103_supported()
     torch.manual_seed(4403 + rows)
     next_n = 6
@@ -243,7 +253,7 @@ def test_sm103_reindex_select_and_mapped_radix_cl22_bitwise_exact(monkeypatch, r
     manager = _StridedOwner(
         layout, pack_rows(torch.randn(width, 128, device="cuda", dtype=torch.bfloat16), "index")
     )
-    manager.max_total_draft_tokens = next_n - 1
+    setattr(manager, "max_total_draft_tokens", next_n - 1)
     q, _, weights = _projected(rows)
     metadata = CSA2TrtllmMetadata(max_num_requests=requests, max_num_tokens=rows)
     metadata.kv_cache_manager = manager
@@ -285,10 +295,29 @@ def test_sm103_reindex_select_and_mapped_radix_cl22_bitwise_exact(monkeypatch, r
     source = CSA2Indexer(layout, 0, 32, 128)
     consumer = CSA2Indexer(layout, 1, 32, 128)
 
-    # Compare SM103 1-wave ReindexSelect against the 2-launch CuTe-DSL reference.
-    metadata._csa2_forward_serial = 1
-    source(state, 0, rows)
-    sm103_out = consumer(state, 0, rows).clone()
+    # Compare SM103 ReindexSelect against the 2-launch CuTe-DSL reference and assert launch counts.
+    fused_calls: list[tuple] = []
+    native_calls: list[bool] = []
+    orig_fused = rs.reindex_select_
+    orig_native = torch.ops.trtllm.csa2_reindex_select_sm103
+
+    def record_fused(*args, **kwargs):
+        fused_calls.append(args)
+        return orig_fused(*args, **kwargs)
+
+    def record_native(*args, **kwargs):
+        native_calls.append(True)
+        return orig_native(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rs, "reindex_select_", record_fused)
+        patch.setattr(torch.ops.trtllm, "csa2_reindex_select_sm103", record_native)
+        metadata._csa2_forward_serial = 1
+        source(state, 0, rows)
+        sm103_out = consumer(state, 0, rows).clone()
+    assert len(fused_calls) == 1
+    if rows >= 24:
+        assert len(native_calls) == 1
 
     with monkeypatch.context() as patch:
         patch.setattr(rs, "_FUSED_SELECT_MAX_ROWS", 0)
@@ -297,6 +326,43 @@ def test_sm103_reindex_select_and_mapped_radix_cl22_bitwise_exact(monkeypatch, r
         source(state, 0, rows)
         ref_out = consumer(state, 0, rows).clone()
     assert torch.equal(sm103_out, ref_out)
+
+    # Directly exercise the 16-stage native launcher (rows <= 12) and table-row validation.
+    q_arg, sf_q_arg, w_arg, pages_arg, tbl_arg, rr_arg, blk_arg, cnt_arg, pos_arg, _ = fused_calls[
+        0
+    ][:10]
+    if rows == 6:
+        direct_out = torch.empty_like(ref_out)
+        orig_native(
+            q_arg.contiguous(),
+            sf_q_arg.contiguous(),
+            w_arg.contiguous(),
+            pages_arg,
+            tbl_arg,
+            rr_arg.contiguous(),
+            blk_arg,
+            cnt_arg.contiguous(),
+            pos_arg,
+            direct_out,
+            True,
+        )
+        assert torch.equal(direct_out, ref_out)
+    elif rows == 24:
+        direct_out = torch.empty_like(ref_out)
+        with pytest.raises(RuntimeError, match="table must be CUDA int32"):
+            orig_native(
+                q_arg.contiguous(),
+                sf_q_arg.contiguous(),
+                w_arg.contiguous(),
+                pages_arg,
+                tbl_arg[:1],
+                rr_arg.contiguous(),
+                blk_arg,
+                cnt_arg.contiguous(),
+                pos_arg,
+                direct_out,
+                True,
+            )
 
     # Also test MappedRadixTopK cl22 directly with ties, +/-0.0, and partial counts (<= 512 and > 512).
     scores = torch.randn(rows, 16384, device="cuda", dtype=torch.bfloat16)

@@ -228,7 +228,7 @@ def _kernel_class():
             [Int32(taddr).ir_value(loc=loc, ip=ip)],
             text,
             ",".join(["=r"] * 32 + ["r"]),
-            result=llvm.StructType.get_literal([i32] * 32),
+            result=llvm.StructType.get_literal([i32] * 32),  # pyrefly: ignore [missing-attribute]
             loc=loc,
             ip=ip,
         )
@@ -824,6 +824,30 @@ def page_tensor_map(pages: torch.Tensor) -> torch.Tensor:
     return buf
 
 
+def full_logits_capture_ready(
+    q: torch.Tensor,
+    pages: torch.Tensor,
+    num_reqs: int = 1,
+    mask: bool = True,
+    num_ctas: int | None = None,
+    kv_stages: int = 8,
+) -> bool:
+    """Whether the page tensor map and compiled kernel for this shape are cached for capture."""
+    rows = q.shape[0]
+    if num_reqs < 1 or rows <= 0 or rows % num_reqs != 0:
+        return False
+    rows_per_req = rows // num_reqs
+    tmap_key = (pages.data_ptr(), pages.shape[0], pages.stride(0), pages.device.index)
+    if tmap_key not in _TENSOR_MAPS:
+        return False
+    total_ctas = num_ctas or max(
+        1, torch.cuda.get_device_properties(q.device).multi_processor_count
+    )
+    ctas_per_req = max(1, total_ctas // num_reqs) if num_reqs > 1 else total_ctas
+    comp_key = (rows_per_req, num_reqs, ctas_per_req, kv_stages, mask, q.device.index)
+    return comp_key in _COMPILED
+
+
 def full_logits_(
     q: torch.Tensor,
     sf_q: torch.Tensor,
@@ -857,11 +881,22 @@ def full_logits_(
             raise ValueError(f"CSA2 full logits: {name} must be contiguous")
     if pages.stride(1) != 68 or pages.stride(3) != 1 or pages.shape[1] != PAGE_ROWS:
         raise ValueError("CSA2 full logits: native [P, 64, 1, 68] index pages")
-    if out.stride(1) != 1:
-        raise ValueError("CSA2 full logits: row-major logits required")
+    if out.dim() != 2 or out.shape[0] != rows or out.stride(1) != 1:
+        raise ValueError("CSA2 full logits: row-major [rows, width] logits required")
+    if context.dtype != torch.int32 or context.numel() < rows or table.dtype != torch.int32:
+        raise ValueError("CSA2 full logits: int32 context lengths and page table required")
     mask = valid is not None and visible is not None
-    if mask and valid.stride(1) != 1:
-        raise ValueError("CSA2 full logits: row-major page validity required")
+    if mask and (
+        valid.dim() != 2
+        or valid.stride(1) != 1
+        or valid.dtype not in (torch.bool, torch.uint8)
+        or valid.shape[0] < rows
+        or valid.shape[1] < -(-out.shape[1] // PAGE_ROWS)
+        or visible.dtype != torch.int32
+        or not visible.is_contiguous()
+        or visible.numel() < rows
+    ):
+        raise ValueError("CSA2 full logits: row-major page validity and int32 visible lengths")
     if num_reqs == 1:
         if not table.is_contiguous():
             raise ValueError("CSA2 full logits: 1-request table must be contiguous")

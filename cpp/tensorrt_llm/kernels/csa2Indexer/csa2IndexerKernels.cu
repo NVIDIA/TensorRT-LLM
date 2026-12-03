@@ -1331,6 +1331,8 @@ void runSparseTopkBlocks(SparseTopkBlocksParams const& params, cudaStream_t stre
     {
         return;
     }
+    TLLM_CHECK_WITH_INFO(params.rows == 1 || params.outStride >= kSparseTopkK,
+        "runSparseTopkBlocks: multi-row output requires outStride >= 512");
     SparseTopkArgs args{};
     args.logits = params.logits;
     args.counts = params.counts;

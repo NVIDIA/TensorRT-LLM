@@ -111,7 +111,6 @@ __global__ __launch_bounds__(256, 4) void stageCompactDedupB7Kernel(StageCompact
 
     // Aligned-8 group anchor: earliest contiguous query of the same request in [q & ~7, q].
     int64_t const req = loadReq<ReqT>(a.requests, q);
-    int32_t const req32 = static_cast<int32_t>(req);
     int ancQ = q;
     int const groupOff = q & 7;
     bool searching = true;
@@ -131,8 +130,8 @@ __global__ __launch_bounds__(256, 4) void stageCompactDedupB7Kernel(StageCompact
         }
     }
 
-    bool const reqOk = (req32 >= 0) && (req32 < a.tableRows);
-    int32_t const* tRow = reqOk ? (a.table + static_cast<int64_t>(req32) * a.tableStride) : nullptr;
+    bool const reqOk = (req >= 0) && (req < static_cast<int64_t>(a.tableRows));
+    int32_t const* tRow = reqOk ? (a.table + req * a.tableStride) : nullptr;
     int32_t const* qMrow = a.mainLogical + static_cast<int64_t>(q) * a.mainRs;
     int32_t const* aMrow = (ancQ != q) ? (a.mainLogical + static_cast<int64_t>(ancQ) * a.mainRs) : nullptr;
     int64_t const qVis = __ldg(a.visible + q);
@@ -180,8 +179,9 @@ __global__ __launch_bounds__(256, 4) void stageCompactDedupB7Kernel(StageCompact
             bool const pgOk = c4 && (pg < a.tableCols);
             int32_t const phSelf = (pgOk && half == 0) ? __ldg(tRow + pg) : -1;
             int32_t const ph = __shfl_sync(0xFFFFFFFFu, phSelf, lane & ~1);
-            qSl0 = (ph << a.pageShift) | (qBase4 & a.pageMask);
-            okLocal = pgOk && (ph >= 0) && (qSl0 >= 0) && (static_cast<int64_t>(qSl0 + 7) < a.mainCap);
+            int64_t const qSl64 = (static_cast<int64_t>(ph) << a.pageShift) | (qBase4 & a.pageMask);
+            okLocal = pgOk && (ph >= 0) && (qSl64 >= 0) && (qSl64 + 7 < a.mainCap);
+            qSl0 = okLocal ? static_cast<int32_t>(qSl64) : -1;
         }
         else if (ancQ != q)
         {
@@ -199,8 +199,8 @@ __global__ __launch_bounds__(256, 4) void stageCompactDedupB7Kernel(StageCompact
             bool const pgOk = c4 && (pg < a.tableCols);
             int32_t const phSelf = (pgOk && half == 0) ? __ldg(tRow + pg) : -1;
             int32_t const ph = __shfl_sync(0xFFFFFFFFu, phSelf, lane & ~1);
-            int32_t const asl0 = (ph << a.pageShift) | (abase4 & a.pageMask);
-            okLocal = pgOk && (ph >= 0) && (asl0 >= 0) && (static_cast<int64_t>(asl0 + 7) < a.mainCap);
+            int64_t const asl64 = (static_cast<int64_t>(ph) << a.pageShift) | (abase4 & a.pageMask);
+            okLocal = pgOk && (ph >= 0) && (asl64 >= 0) && (asl64 + 7 < a.mainCap);
             sAncSwaSlot[atid] = aSwa;
             if (half == 0)
             {
@@ -329,13 +329,14 @@ __global__ __launch_bounds__(256, 4) void stageCompactDedupB7Kernel(StageCompact
         qSwaOk = (qSwa >= 0 && qSwa < a.swaCap);
     }
 
+    int32_t const maxMain = min(a.mainWidth, max(0, a.capacity - a.swaWidth));
     int32_t qSl[2] = {-1, -1};
     bool qOk[2] = {false, false};
 #pragma unroll
     for (int i = 0; i < 2; ++i)
     {
         int const mc = i * 256 + tid;
-        int32_t const lg = (reqOk && mc < a.mainWidth) ? __ldg(qMrow + mc) : -1;
+        int32_t const lg = (reqOk && mc < maxMain) ? __ldg(qMrow + mc) : -1;
         if (lg >= 0 && static_cast<int64_t>(lg) < qVis && static_cast<int64_t>(lg) < a.maxPositions)
         {
             int32_t const pg = lg >> a.pageShift;
@@ -344,10 +345,10 @@ __global__ __launch_bounds__(256, 4) void stageCompactDedupB7Kernel(StageCompact
                 int32_t const ph = __ldg(tRow + pg);
                 if (ph >= 0)
                 {
-                    int32_t const sl = (ph << a.pageShift) | (lg & a.pageMask);
-                    if (sl >= 0 && static_cast<int64_t>(sl) < a.mainCap)
+                    int64_t const sl64 = (static_cast<int64_t>(ph) << a.pageShift) | (lg & a.pageMask);
+                    if (sl64 >= 0 && sl64 < a.mainCap)
                     {
-                        qSl[i] = sl;
+                        qSl[i] = static_cast<int32_t>(sl64);
                         qOk[i] = true;
                     }
                 }
@@ -370,7 +371,7 @@ __global__ __launch_bounds__(256, 4) void stageCompactDedupB7Kernel(StageCompact
         for (int i = 0; i < 2; ++i)
         {
             int const mc = i * 256 + tid;
-            int32_t const lg = (reqOk && mc < a.mainWidth) ? __ldg(aMrow + mc) : -1;
+            int32_t const lg = (reqOk && mc < maxMain) ? __ldg(aMrow + mc) : -1;
             if (lg >= 0 && static_cast<int64_t>(lg) < aVis && static_cast<int64_t>(lg) < a.maxPositions)
             {
                 int32_t const pg = lg >> a.pageShift;
@@ -379,10 +380,10 @@ __global__ __launch_bounds__(256, 4) void stageCompactDedupB7Kernel(StageCompact
                     int32_t const ph = __ldg(tRow + pg);
                     if (ph >= 0)
                     {
-                        int32_t const sl = (ph << a.pageShift) | (lg & a.pageMask);
-                        if (sl >= 0 && static_cast<int64_t>(sl) < a.mainCap)
+                        int64_t const sl64 = (static_cast<int64_t>(ph) << a.pageShift) | (lg & a.pageMask);
+                        if (sl64 >= 0 && sl64 < a.mainCap)
                         {
-                            aSl[i] = sl;
+                            aSl[i] = static_cast<int32_t>(sl64);
                             aOk[i] = true;
                         }
                     }
@@ -893,27 +894,30 @@ __device__ __forceinline__ void fastMainX16Pow2(uint32_t w0, uint32_t w1, uint32
     asm("{\n\t"
         ".reg .b16 sb, x0, y0, x1, y1, x2, y2, x3, y3;\n\t"
         ".reg .b8 b0, b1, b2, b3, b4, b5, b6, b7;\n\t"
-        ".reg .b32 gs, es, l, h;\n\t"
+        ".reg .b32 gs, l, h;\n\t"
         "prmt.b32 gs, %6, 0, 0x0000;\n\t"
         "cvt.u16.u32 sb, gs;\n\t"
         "cvt.rn.f16x2.e4m3x2 gs, sb;\n\t"
-        "mul.rn.f16x2 es, gs, %7;\n\t"
         "mov.b32 {b0, b1, b2, b3}, %4;\n\t"
         "mov.b32 {b4, b5, b6, b7}, %5;\n\t"
         "cvt.rn.f16x2.e2m1x2 l, b0; cvt.rn.f16x2.e2m1x2 h, b1;\n\t"
-        "mul.rn.f16x2 l, l, es; mul.rn.f16x2 h, h, es;\n\t"
+        "mul.rn.f16x2 l, l, gs; mul.rn.f16x2 h, h, gs;\n\t"
+        "mul.rn.f16x2 l, l, %7; mul.rn.f16x2 h, h, %7;\n\t"
         "cvt.rn.satfinite.e4m3x2.f16x2 x0, l; cvt.rn.satfinite.e4m3x2.f16x2 y0, h;\n\t"
         "mov.b32 %0, {x0, y0};\n\t"
         "cvt.rn.f16x2.e2m1x2 l, b2; cvt.rn.f16x2.e2m1x2 h, b3;\n\t"
-        "mul.rn.f16x2 l, l, es; mul.rn.f16x2 h, h, es;\n\t"
+        "mul.rn.f16x2 l, l, gs; mul.rn.f16x2 h, h, gs;\n\t"
+        "mul.rn.f16x2 l, l, %7; mul.rn.f16x2 h, h, %7;\n\t"
         "cvt.rn.satfinite.e4m3x2.f16x2 x1, l; cvt.rn.satfinite.e4m3x2.f16x2 y1, h;\n\t"
         "mov.b32 %1, {x1, y1};\n\t"
         "cvt.rn.f16x2.e2m1x2 l, b4; cvt.rn.f16x2.e2m1x2 h, b5;\n\t"
-        "mul.rn.f16x2 l, l, es; mul.rn.f16x2 h, h, es;\n\t"
+        "mul.rn.f16x2 l, l, gs; mul.rn.f16x2 h, h, gs;\n\t"
+        "mul.rn.f16x2 l, l, %7; mul.rn.f16x2 h, h, %7;\n\t"
         "cvt.rn.satfinite.e4m3x2.f16x2 x2, l; cvt.rn.satfinite.e4m3x2.f16x2 y2, h;\n\t"
         "mov.b32 %2, {x2, y2};\n\t"
         "cvt.rn.f16x2.e2m1x2 l, b6; cvt.rn.f16x2.e2m1x2 h, b7;\n\t"
-        "mul.rn.f16x2 l, l, es; mul.rn.f16x2 h, h, es;\n\t"
+        "mul.rn.f16x2 l, l, gs; mul.rn.f16x2 h, h, gs;\n\t"
+        "mul.rn.f16x2 l, l, %7; mul.rn.f16x2 h, h, %7;\n\t"
         "cvt.rn.satfinite.e4m3x2.f16x2 x3, l; cvt.rn.satfinite.e4m3x2.f16x2 y3, h;\n\t"
         "mov.b32 %3, {x3, y3};\n\t"
         "}"

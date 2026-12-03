@@ -2774,3 +2774,180 @@ def test_vectorized_quantize_scatter_writes_the_same_bytes(monkeypatch, which):
         results.append([output.clone() for output in outputs])
     for index, (plain, vectorized) in enumerate(zip(*results)):
         assert torch.equal(plain, vectorized), f"output {index} differs"
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not hasattr(torch.ops.trtllm, "csa2_indexer_sm103_supported")
+    or not torch.ops.trtllm.csa2_indexer_sm103_supported(),
+    reason="SM103 native CSA2 staging kernels require SM103",
+)
+@torch.inference_mode()
+def test_sm103_stage_block8_pow2_overflow_and_extent_validation(monkeypatch):
+    """Verify SM103 Block-8 follower dedup, pow2 overflow-safe zero scaling, and buffer checks."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import stage_selected_rows
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+
+    torch.manual_seed(202605)
+    device = torch.device("cuda")
+    count, main_width, capacity = 2, 512, 640
+    page_size = 64
+
+    swa_pool = torch.randint(0, 256, (256, 528), dtype=torch.uint8, device=device)
+    main_pool = torch.randint(0, 256, (1024, 288), dtype=torch.uint8, device=device)
+    # Put an explicit zero+nonzero pair in group 0 of main slot 0 with group scale = 256.0 (E4M3 0x78)
+    # and quant = 256.0 so gs * quant overflows FP16 (65536 > 65504) if multiplied before payload.
+    main_pool[0, 0] = 0x20  # low nibble = 0.0, high nibble = +1.0
+    main_pool[0, 256] = 0x78  # E4M3 256.0
+
+    # Anchor query 0 has 64 aligned 8-position blocks [0..511]; follower query 1 reorders those
+    # exact 64 blocks so every Block-8 reference maps to an anchor block.
+    perm = torch.randperm(64, device=device, dtype=torch.int32)
+    q0_main = torch.arange(512, device=device, dtype=torch.int32)
+    q1_main = (perm[:, None] * 8 + torch.arange(8, device=device, dtype=torch.int32)).reshape(512)
+    main_logical = torch.stack([q0_main, q1_main], dim=0).contiguous()
+    swa_slots = torch.stack(
+        [
+            torch.arange(128, device=device, dtype=torch.int64),
+            torch.arange(128, device=device, dtype=torch.int64),
+        ],
+        dim=0,
+    ).contiguous()
+    requests = torch.zeros(count, dtype=torch.int64, device=device)
+    visible = torch.full((count,), 1024, dtype=torch.int64, device=device)
+    table = torch.arange(16, dtype=torch.int32, device=device).view(1, 16)
+    quant = torch.tensor([256.0], dtype=torch.float32, device=device)
+    deq = torch.tensor([1.0 / 256.0], dtype=torch.float32, device=device)
+    q_deq = torch.tensor([1.0], dtype=torch.float32, device=device)
+
+    def _run_stage(use_sm103: bool):
+        q = torch.empty((count, 1, 512), dtype=torch.float8_e4m3fn, device=device)
+        meta = CSA2TrtllmMetadata.for_query_tile(q, main_width)
+        meta._csa2_staged_scales = torch.zeros(2, dtype=torch.float32, device=device)
+        bmm1 = torch.zeros(2, dtype=torch.float32, device=device)
+        bmm2 = torch.zeros(1, dtype=torch.float32, device=device)
+        meta.mla_bmm1_scale = bmm1
+        meta.mla_bmm2_scale = bmm2
+        scratch = {
+            "serial": 1,
+            "tags": torch.empty((count, capacity), dtype=torch.int32, device=device),
+            "counts": torch.empty(count, dtype=torch.int32, device=device),
+            "row_slots": torch.empty((count, capacity), dtype=torch.int32, device=device),
+            "refs": torch.empty((count, capacity), dtype=torch.int32, device=device),
+            "own_blocks": torch.empty(count, dtype=torch.int32, device=device),
+            "main_slots": torch.empty((count, main_width), dtype=torch.int64, device=device),
+        }
+        with monkeypatch.context() as patch:
+            if not use_sm103:
+                patch.setattr(
+                    torch.ops.trtllm, "csa2_indexer_sm103_supported", lambda: False, raising=False
+                )
+            stage_selected_rows(
+                swa_pool,
+                swa_slots,
+                main_pool,
+                scratch["main_slots"],
+                meta,
+                scratch,
+                compact=True,
+                main_logical=main_logical,
+                main_mapping=(table, page_size, 1024, requests, visible),
+                kv_scale_orig_quant=quant,
+                kv_scale_quant_orig=deq,
+                q_scale_quant_orig=q_deq,
+                softmax_scale=0.125,
+                dedup=True,
+                bank_extra=count * 128,
+            )
+        return (
+            meta.swa_pool.view(torch.uint8).clone(),
+            meta.extra_pool.view(torch.uint8).clone(),
+            meta.prepared_lens.clone(),
+            meta.prepared_indices.clone(),
+            meta,
+            scratch,
+            bmm1,
+            bmm2,
+        )
+
+    sm_pri, sm_ext, sm_lens, sm_idx, meta, scratch, bmm1, bmm2 = _run_stage(True)
+    rf_pri, rf_ext, rf_lens, rf_idx, _, _, _, _ = _run_stage(False)
+
+    assert torch.equal(sm_lens, torch.tensor([640, 640], dtype=torch.int32, device=device))
+    assert torch.equal(sm_lens, rf_lens)
+    bank_extra = count * 128
+    # Follower's published main indices must point directly at anchor's reordered 8-row blocks.
+    expected_follower_main = (
+        bank_extra + perm[:, None] * 8 + torch.arange(8, device=device, dtype=torch.int32)
+    ).reshape(512)
+    assert torch.equal(sm_idx[1, 128:], expected_follower_main)
+    # Channel 0 of main slot 0 must be exact zero (0x00), not NaN (0x7F), matching CuTe-DSL.
+    assert sm_ext[0, 0, 0].item() == 0
+    assert torch.equal(sm_ext[0, 0], rf_ext[0, 0])
+    # Follower's gathered staged rows match independent CuTe-DSL staging byte-for-byte.
+    sm_bank = torch.cat([sm_pri.view(-1, 512), sm_ext.view(-1, 512)], dim=0)
+    rf_bank = torch.cat([rf_pri.view(-1, 512), rf_ext.view(-1, 512)], dim=0)
+    assert torch.equal(sm_bank[sm_idx[1]], rf_bank[rf_idx[1]])
+
+    # Direct buffer extent rejection check: primary=[1, 127, 512] must be rejected, [1, 128, 512] ok.
+    bad_primary = torch.empty((1, 127, 512), dtype=torch.float8_e4m3fn, device=device)
+    ok_primary = torch.empty((1, 128, 512), dtype=torch.float8_e4m3fn, device=device)
+    ok_extra = torch.empty((1, 0, 512), dtype=torch.float8_e4m3fn, device=device)
+    neg_desc = torch.full((1, 128), -2, dtype=torch.int32, device=device)
+    ok_rtag = torch.full((1, 128), -1, dtype=torch.int32, device=device)
+    ok_own = torch.zeros(1, dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match="primary must be"):
+        torch.ops.trtllm.csa2_stage_dequant_sm103(
+            swa_pool,
+            main_pool,
+            swa_slots[:1],
+            neg_desc,
+            ok_rtag,
+            ok_own,
+            bad_primary,
+            ok_extra,
+            meta.prepared_counter,
+            quant,
+            meta._csa2_staged_scales,
+            q_deq,
+            deq,
+            bmm1,
+            bmm2,
+            1,
+            128,
+            128,
+            0,
+            0.125,
+            False,
+            False,
+            False,
+            None,
+            None,
+        )
+    torch.ops.trtllm.csa2_stage_dequant_sm103(
+        swa_pool,
+        main_pool,
+        swa_slots[:1],
+        neg_desc,
+        ok_rtag,
+        ok_own,
+        ok_primary,
+        ok_extra,
+        meta.prepared_counter,
+        quant,
+        meta._csa2_staged_scales,
+        q_deq,
+        deq,
+        bmm1,
+        bmm2,
+        1,
+        128,
+        128,
+        0,
+        0.125,
+        False,
+        False,
+        False,
+        None,
+        None,
+    )

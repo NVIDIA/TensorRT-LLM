@@ -2752,12 +2752,13 @@ def test_sm103_sparse_topk_v2_pre_mqa_and_full_logits_bitwise_exact(monkeypatch)
     assert torch.ops.trtllm.csa2_indexer_sm103_supported()
     torch.manual_seed(202604)
 
-    # 1. TMA SparseTopK V2 vs CuTe-DSL sparse_logits_topk_ (including ties, +/-0, n <= 512, graph).
+    # 1. TMA SparseTopK V2 vs CuTe-DSL sparse_logits_topk_ (including ties, +/-0, NaN, n <= 512).
     rows = 32
     logits = torch.randn(rows, 16384, device="cuda", dtype=torch.bfloat16)
     logits[0, :1024] = 0.0
     logits[0, 1024:2048] = -0.0
     logits[1, ::5] = 2.0
+    logits[2, 17] = float("nan")
     counts = torch.full((rows,), 16384, device="cuda", dtype=torch.int32)
     counts[0] = 300
     counts[1] = 512
@@ -2771,9 +2772,24 @@ def test_sm103_sparse_topk_v2_pre_mqa_and_full_logits_bitwise_exact(monkeypatch)
     ).reshape(rows, 16384)
     out_sm103 = torch.empty((rows, 512), device="cuda", dtype=torch.int32)
     out_dsl = torch.empty_like(out_sm103)
+    out_fallback = torch.empty_like(out_sm103)
     sparse_logits_topk_blocks_(logits, counts, sparse_blocks, out_sm103, pdl=True)
     sparse_logits_topk_(logits, counts, positions, out_dsl, pdl=False)
     assert torch.equal(out_sm103, out_dsl)
+    # Overlapping output rows must be rejected before launch.
+    with pytest.raises(RuntimeError, match="non-overlapping"):
+        torch.ops.trtllm.csa2_sparse_topk_blocks_sm103(
+            logits, counts, sparse_blocks, out_sm103[:1].expand(rows, 512), True
+        )
+    # Exercise the non-SM103 Python fallback expansion in sparse_logits_topk_blocks_.
+    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits import (
+        sparse_logits_topk_dsl as topk_dsl_mod,
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(topk_dsl_mod, "sparse_logits_topk_blocks_supported", lambda *a, **kw: False)
+        sparse_logits_topk_blocks_(logits, counts, sparse_blocks, out_fallback, pdl=False)
+    assert torch.equal(out_fallback, out_dsl)
 
     # 2. Pre-MQA 4->1 metadata vs _fill_indexer_descriptors + get_paged_mqa_logits_metadata
     #    (both masked and unmasked, both split_heads=False and True, shrinking lengths).
@@ -2905,3 +2921,86 @@ def test_sm103_sparse_topk_v2_pre_mqa_and_full_logits_bitwise_exact(monkeypatch)
         for r in range(fl_rows):
             vlen = int(vis[r].item())
             assert torch.equal(out_fl[r, :vlen], out_dg[r, :vlen])
+
+    # 4. End-to-end CSA2Indexer._paged_decode dispatch -> _full_logits + mask_logits_ skip.
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer as idx_mod
+
+    for num_reqs in (1, 4):
+        fl_next_n = 4
+        fl_rows = num_reqs * fl_next_n
+        fl_pages = 16
+        width = fl_pages * 64
+        layout = CSA2Layout((1,), (0,), (0,), index_topk=512)
+        packed_k = pack_rows(
+            torch.randn(num_reqs * fl_pages * 64, 128, device="cuda", dtype=torch.bfloat16), "index"
+        )
+        manager = _StridedOwner(layout, packed_k)
+        setattr(manager, "max_total_draft_tokens", fl_next_n - 1)
+        metadata = CSA2TrtllmMetadata(max_num_requests=num_reqs, max_num_tokens=fl_rows)
+        metadata.kv_cache_manager = manager
+        metadata.mapping = Mapping()
+        metadata.csa2_kv_sources = {0: 0}
+        metadata.csa2_num_context_requests = 0
+        metadata.csa2_request_query_ranges = [
+            (r * fl_next_n, (r + 1) * fl_next_n) for r in range(num_reqs)
+        ]
+        metadata.csa2_request_start_positions = [
+            width - 16 * r - fl_next_n for r in range(num_reqs)
+        ]
+        metadata.csa2_request_lengths = [fl_next_n] * num_reqs
+        metadata.csa2_global_max_positions = {0: width}
+        metadata.csa2_global_page_sizes = {0: 64}
+        tbl = torch.arange(num_reqs * fl_pages, device="cuda", dtype=torch.int32).view(
+            num_reqs, fl_pages
+        )
+        tbl[0, 2] = -1  # unbacked hole page
+        row_req = torch.arange(num_reqs, device="cuda").repeat_interleave(fl_next_n)
+        vis_e2e = torch.tensor(
+            [width - 16 * r - fl_next_n + t + 1 for r in range(num_reqs) for t in range(fl_next_n)],
+            device="cuda",
+            dtype=torch.int32,
+        )
+        metadata.csa2_global_page_tables = {0: tbl}
+        metadata.csa2_visible_lengths = {0: vis_e2e}
+        metadata.csa2_token_requests = row_req.to(torch.int64)
+        metadata.csa2_decode_row_requests = row_req.to(torch.int32)
+        metadata.csa2_indices = {}
+        metadata.indexer_max_chunk_size = 16
+        metadata.indexer_q_split_threshold = -1
+        _plan_indexer(metadata)
+        q_e2e = torch.randn(fl_rows, 32, 128, device="cuda", dtype=torch.bfloat16)
+        w_e2e = torch.randn(fl_rows, 32, device="cuda", dtype=torch.float32)
+        state = CSA2ForwardState(
+            metadata=metadata,
+            swa_kv=torch.zeros(fl_rows, 512, device="cuda", dtype=torch.bfloat16),
+            index_q=q_e2e,
+            index_weights=w_e2e,
+        )
+        indexer_obj = CSA2Indexer(layout, 0, 32, 128)
+        fl_hits: list[bool] = []
+        mask_hits: list[bool] = []
+        orig_fl = indexer_obj._full_logits
+        orig_mask = idx_mod.mask_logits_
+
+        def spy_fl(*args, **kwargs):
+            res = orig_fl(*args, **kwargs)
+            fl_hits.append(res is not None)
+            return res
+
+        def spy_mask(*args, **kwargs):
+            mask_hits.append(True)
+            return orig_mask(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(indexer_obj, "_full_logits", spy_fl)
+            patch.setattr(idx_mod, "mask_logits_", spy_mask)
+            metadata._csa2_forward_serial = 10 + num_reqs
+            out_with_fl = indexer_obj(state, 0, fl_rows).clone()
+        assert fl_hits == [True]
+        assert not mask_hits
+
+        with monkeypatch.context() as patch:
+            patch.setattr(indexer_obj, "_full_logits", lambda *a, **kw: None)
+            metadata._csa2_forward_serial = 20 + num_reqs
+            out_without_fl = indexer_obj(state, 0, fl_rows).clone()
+        assert torch.equal(out_with_fl, out_without_fl)

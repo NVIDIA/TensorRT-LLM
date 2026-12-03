@@ -1096,7 +1096,12 @@ class CSA2Indexer(Indexer):
         q_scale: torch.Tensor,
     ) -> Optional[torch.Tensor]:
         """SM103 fused decode paged MQA logits + page mask in one CuTe DSL launch."""
-        from .full_logits import full_logits_, full_logits_applies, full_logits_covers
+        from .full_logits import (
+            full_logits_,
+            full_logits_applies,
+            full_logits_capture_ready,
+            full_logits_covers,
+        )
 
         rows = q_data.shape[0]
         next_n = metadata.csa2_indexer_next_n
@@ -1112,10 +1117,14 @@ class CSA2Indexer(Indexer):
         w_c = weights.contiguous()
         if self.head_dim != 128 or not full_logits_applies(q_c, sf_q, w_c, pages):
             return None
+        num_reqs = rows // next_n
+        if torch.cuda.is_current_stream_capturing() and not full_logits_capture_ready(
+            q_c, pages, num_reqs=num_reqs, mask=True
+        ):
+            return None
         logits = torch.empty(
             (rows, -(-width // 256) * 256), dtype=torch.float32, device=q_c.device
         )[:, :width]
-        num_reqs = rows // next_n
         bt = (
             metadata.csa2_indexer_block_table[0]
             if num_reqs == 1
