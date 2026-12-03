@@ -99,6 +99,7 @@ def _manager(
     manager._early_freed_index_requests = set()
     manager._pending_preemption = {}
     manager._allocated_draft_lens = {}
+    manager._retained_generation_allocations = {}
     manager._inflight_draft_lens = {}
     manager._request_stats_enabled_ids = set()
     manager._fresh_pages_filled = {}
