@@ -771,6 +771,7 @@ def test_instance_probe_lease_wait_scaled_hold_and_rebuild_preservation(worker, 
         with pytest.raises(transfer._TransferNotSubmittedError, match="probing"):
             submit(sender, task, 1, "decode1")
         assert replacement.load_remote_agent.call_args_list == [call("decode0", b"d0")]
+        assert submit(sender, task, 1, "decode2") == (True, None)
         assert submit(sender, task, 1, "other0") == (True, None)
         checked_single_flight[0] = True
         return True
