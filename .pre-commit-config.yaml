@@ -349,7 +349,6 @@ common-files: &common_files |
         tensorrt_llm/executor/executor.py |
         tensorrt_llm/executor/ipc.py |
         tensorrt_llm/executor/postproc_worker.py |
-        tensorrt_llm/executor/proxy.py |
         tensorrt_llm/executor/ray/executor.py |
         tensorrt_llm/executor/ray/gpu_worker.py |
         tensorrt_llm/executor/ray/stub.py |
@@ -373,6 +372,7 @@ common-files: &common_files |
         tensorrt_llm/inputs/utils.py |
         tensorrt_llm/llmapi/__init__.py |
         tensorrt_llm/llmapi/disagg_utils.py |
+        tensorrt_llm/llmapi/engine_client/proxy.py |
         tensorrt_llm/llmapi/kv_cache_type.py |
         tensorrt_llm/llmapi/llm.py |
         tensorrt_llm/llmapi/llm_args.py |
@@ -1074,7 +1074,6 @@ legacy-files: &legacy_files |
         tensorrt_llm/executor/executor.py |
         tensorrt_llm/executor/ipc.py |
         tensorrt_llm/executor/postproc_worker.py |
-        tensorrt_llm/executor/proxy.py |
         tensorrt_llm/executor/ray/executor.py |
         tensorrt_llm/executor/ray/gpu_worker.py |
         tensorrt_llm/executor/ray/stub.py |
@@ -1098,6 +1097,7 @@ legacy-files: &legacy_files |
         tensorrt_llm/inputs/utils.py |
         tensorrt_llm/llmapi/__init__.py |
         tensorrt_llm/llmapi/disagg_utils.py |
+        tensorrt_llm/llmapi/engine_client/proxy.py |
         tensorrt_llm/llmapi/kv_cache_type.py |
         tensorrt_llm/llmapi/llm.py |
         tensorrt_llm/llmapi/llm_args.py |

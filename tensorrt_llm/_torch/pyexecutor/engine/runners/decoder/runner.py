@@ -29,6 +29,7 @@ from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
     MoeLoadBalancer,
     MoeLoadBalancerIterContext,
 )
+from tensorrt_llm._torch.moe.live_rows import ALL_ROWS, engine_word, forward_word
 from tensorrt_llm._torch.moe.workspace import CutlassWorkspaceReclaimer
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm._torch.peft.lora.manager import LoraModelConfig
@@ -347,6 +348,8 @@ class DecoderRunner(ScheduledModelRunner):
         )
         self._metadata.keep_steady_growth_blocks = self._inputs.steady_decode_prepare_enabled
         self._initialize_moe_workspace_reclaimer()
+        # Read through the model's extra attrs by the MegaMoE route staging, which drops padding rows.
+        self._live_row_word = engine_word(model, mapping)
         self._warmup = DecoderWarmup(
             config=self._config,
             mapping=mapping,
@@ -750,6 +753,9 @@ class DecoderRunner(ScheduledModelRunner):
                 self._context_logits_heads,
                 semantic_requests,
                 is_spec_decode=self._config.is_spec_decode or enable_spec_decode,
+                returns_full_context_logits=getattr(
+                    self._model, "returns_full_context_logits", False
+                ),
             )
             if gather_context_logits and self._mapping.is_last_pp_rank()
             else None
@@ -998,6 +1004,18 @@ class DecoderRunner(ScheduledModelRunner):
             pending_beam_histories = self._start_beam_histories(semantic_requests)
 
             graph_key = key if can_run_graph else None
+            # Only for a model whose kernels read the word. Warmup and capture keep every row;
+            # otherwise the attention metadata says whether the requests own equal rows.
+            if self._live_row_word.read_by_kernels:
+                self._live_row_word.write(
+                    ALL_ROWS
+                    if is_dummy
+                    else forward_word(
+                        execution_requests.all_requests(),
+                        num_contexts=attn_metadata.num_contexts,
+                        seq_lens=attn_metadata.seq_lens,
+                    )
+                )
             captures_model_body = self._graphs.captures_model_body(graph_key)
             # The encoder can hold the GIL while it waits on the device, so the host functions of
             # the previous graph replay must run first.
@@ -1055,7 +1073,11 @@ class DecoderRunner(ScheduledModelRunner):
 
             if isinstance(outputs, dict) and outputs.get(GREEDY_TOKENS_KEY) is not None:
                 outputs = self._logits_for_greedy_tokens(semantic_requests, outputs)
-            if output_plan is not None and output_plan.replay_rows and not output_plan.handled:
+            if (
+                output_plan is not None
+                and not output_plan.handled
+                and (not output_plan.project_in_forward or output_plan.replay_rows)
+            ):
                 # A custom LM head can return all physical rows. Normalize them
                 # before post-processors, HandleLogits and sampling share the result.
                 logits = outputs.get("logits") if isinstance(outputs, dict) else None

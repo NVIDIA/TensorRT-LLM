@@ -645,6 +645,9 @@ class KVCacheManagerConfig:
     # Typical step that sizes the cold (host / disk) tiers' pool groups. None keeps the hot tier's
     # per-layer-group slot-count proportions at cold page sizes.
     cold_typical_step: BatchDesc | None = None
+    # Rounds each match candidate down to a multiple of this; must divide
+    # tokens_per_block. 1 keeps token-granular reuse.
+    reuse_match_alignment: int = 1
     # Tokens a request with a sparse fetch path may hold between ``history_length`` and
     # ``capacity``. Those tokens are in flight: a unit they complete has no host copy until
     # history passes it, so its GPU cache cell is pinned until then, and every layer's

@@ -62,8 +62,10 @@ from .accuracy_core import (GSM8K, MMLU, QWEN3_5_4B_GSM8K_EVALUATOR_KWARGS,
                             assert_acceptance_length, get_accuracy_task)
 from .sparse_offload_accuracy import (LONGBENCH_CASES, assert_concurrent_decode,
                                       assert_host_fetches, assert_token_parity,
+                                      expected_gated_schedule,
                                       make_boundary_prompts, read_fetch_events,
-                                      wait_for_fetch_events)
+                                      wait_for_fetch_events,
+                                      wait_for_generation_stats)
 
 
 class Result(GenerationResultBase):
@@ -768,6 +770,7 @@ def _test_sparse_offload_long_context(
     unit_tokens: int,
     block_reuse: bool = False,
     max_draft_len: int = 0,
+    require_full_decode_batch: bool = False,
     generation_prefix: str = "",
     server_waiting_timeout: int = 1200,
 ) -> None:
@@ -777,8 +780,12 @@ def _test_sparse_offload_long_context(
     are informational. M3 also covers block-boundary continuations, repeated
     requests, and concurrent decoding with equal and unequal output lengths.
     The same prefill worker serves both generation configurations.
-    M3 and DeepSeek-V4 MTP concurrent waves wait for KV transfer before decode;
-    paired runs must have identical batch schedules as well as output tokens.
+    Gated concurrent waves wait for all KV transfers and decode in a fixed
+    request order. Paired runs must match their batch schedules and output tokens.
+    Gated profiles read each wave's iteration stats until every request is
+    counted. With ``require_full_decode_batch``, single-token decode must also match
+    the exact schedule implied by the forced output lengths. MTP step counts depend
+    on how many draft tokens each verification accepts.
 
     With ``max_draft_len``, both workers run one-engine MTP. Each serial request
     must then also report the same drafted tokens, and the same number of verify
@@ -794,7 +801,7 @@ def _test_sparse_offload_long_context(
     """
     is_m3 = gen_server_config["sparse_attention_config"][
         "algorithm"] == "minimax_m3"
-    gate_decode = is_m3 or (unit_tokens == 4 and max_draft_len > 0)
+    use_decode_batch_gate = is_m3 or require_full_decode_batch
     output_len = 384 if is_m3 else 256
     answer_len = 2048 if is_m3 else output_len
     tokens_per_block = 128
@@ -903,7 +910,7 @@ def _test_sparse_offload_long_context(
             "policy": "per_request"
         }
     ctx_server_config.update(enable_chunked_prefill=True, max_num_tokens=8192)
-    if is_m3:
+    if use_decode_batch_gate:
         # Fixed prefill chunk shapes keep KV values independent of arrival timing.
         ctx_server_config["max_batch_size"] = 1
     gen_server_config.update(enable_iter_perf_stats=True,
@@ -982,7 +989,7 @@ def _test_sparse_offload_long_context(
                 os.environ.get("PYTHONPATH", "")
             ]),
         }
-        if gate_decode:
+        if use_decode_batch_gate:
             observer_env["TLLM_TEST_SPARSE_BATCH_CONTROL"] = str(batch_control)
         with launch_disaggregated_llm(
                 copy.deepcopy(disaggregated_server_config),
@@ -1066,18 +1073,29 @@ def _test_sparse_offload_long_context(
                      concurrent: bool = False) -> tuple[list[dict], list[dict]]:
                 nonlocal wave_number
                 wave_number += 1
+                prompt_lengths = [len(prompts[index]) for index in indices]
+                expected_batch_sizes = None
+                if concurrent and require_full_decode_batch:
+                    assert len(set(prompt_lengths)) == len(prompt_lengths), (
+                        "The decode batch gate identifies requests by prompt length"
+                    )
+                    if not max_draft_len:
+                        assert forced_output_lengths is not None, (
+                            "Exact decode schedules require forced output lengths"
+                        )
+                        expected_batch_sizes = expected_gated_schedule(
+                            forced_output_lengths)
                 control_tmp = batch_control.with_suffix(".tmp")
                 control_tmp.write_text(
                     json.dumps({
                         "wave":
                         wave_number,
                         "prompt_lengths":
-                        [len(prompts[i])
-                         for i in indices] if concurrent else [],
+                        prompt_lengths if concurrent else [],
                     }))
                 control_tmp.replace(batch_control)
                 print(
-                    f"Sparse parity wave {mode}: prompt_tokens={[len(prompts[i]) for i in indices]}, "
+                    f"Sparse parity wave {mode}: prompt_tokens={prompt_lengths}, "
                     f"forced_output_lengths={forced_output_lengths}, concurrent={concurrent}"
                 )
                 _get_disagg_generation_stats(llm.serve_url)
@@ -1121,7 +1139,15 @@ def _test_sparse_offload_long_context(
                             f"Native offload evidence: {len(group)} requests, {world_size} ranks, "
                             f"minimum batch-counter miss delta={min(e['misses'] for e in current)}"
                         )
-                stats = _get_disagg_generation_stats(llm.serve_url)
+                if use_decode_batch_gate:
+                    # Final responses can arrive before their iteration stats.
+                    # Gated schedules are compared exactly, and a record left
+                    # behind could land in the next wave's trace.
+                    stats = wait_for_generation_stats(
+                        lambda: _get_disagg_generation_stats(llm.serve_url),
+                        expected_requests=len(indices))
+                else:
+                    stats = _get_disagg_generation_stats(llm.serve_url)
                 if concurrent:
                     trace = assert_concurrent_decode(
                         stats,
@@ -1133,7 +1159,8 @@ def _test_sparse_offload_long_context(
                         min_batched_tokens=tokens_per_block,
                         require_retirement=len(set(lengths)) > 1,
                         expected_initial_batch_size=len(indices)
-                        if gate_decode else None)
+                        if use_decode_batch_gate else None,
+                        expected_batch_sizes=expected_batch_sizes)
                     batch_schedules.setdefault(mode, []).append(trace)
                 return rows, stats
 
@@ -1226,7 +1253,7 @@ def _test_sparse_offload_long_context(
                 if mode == "resident":
                     assert not read_fetch_events(
                         observer_dir), "Resident baseline used offload"
-            if gate_decode:
+            if use_decode_batch_gate:
                 for index, (resident_schedule, offload_schedule) in enumerate(
                         zip(batch_schedules["resident"],
                             batch_schedules["offload"],
@@ -3181,15 +3208,18 @@ class TestDeepSeekV4Flash(LlmapiAccuracyTestHarness):
                 "num_instances": 1
             },
         }
-        _test_sparse_offload_long_context(disaggregated_server_config,
-                                          ctx_server_config,
-                                          gen_server_config,
-                                          self.MODEL_PATH,
-                                          model_name=self.MODEL_NAME,
-                                          index_topk=512,
-                                          unit_tokens=4,
-                                          block_reuse=block_reuse,
-                                          max_draft_len=max_draft_len)
+        _test_sparse_offload_long_context(
+            disaggregated_server_config,
+            ctx_server_config,
+            gen_server_config,
+            self.MODEL_PATH,
+            model_name=self.MODEL_NAME,
+            index_topk=512,
+            unit_tokens=4,
+            block_reuse=block_reuse,
+            max_draft_len=max_draft_len,
+            require_full_decode_batch=True,
+        )
 
 
 @pytest.mark.timeout(14400)

@@ -929,6 +929,10 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
         reserved this step: the attention-DP padding dummy again, which reserved
         twice would pass the bound without the overlap scheduler. A request that was
         suspended with a step the host had not taken up is brought up to date first.
+
+        A step a KV-moving connector kept (`keep_generation_allocation`) also
+        leaves capacity beyond history, but goes to the base manager, which
+        reuses the retained allocation when retrying the step.
         """
         if self._enable_kv_cache_offload:
             if self._sparse_batch is not None:
@@ -937,20 +941,30 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
             if self._sparse_history_follows_acceptance:
                 if cache is not None and not self._resume_and_restore(req.py_request_id, cache):
                     return False
-                if (
+                already_reserved = (
                     cache is not None
                     and req.is_attention_dp_dummy
                     and not self._inflight_draft_lens.get(req.py_request_id)
                     and cache.capacity - cache.history_length
                     >= self._generation_kv_capacity_headroom
-                ):
-                    return True
-            elif cache is not None and cache.is_active and cache.capacity > cache.history_length:
+                )
+            else:
+                already_reserved = (
+                    cache is not None and cache.is_active and cache.capacity > cache.history_length
+                )
+            if already_reserved and req.py_request_id not in self._retained_generation_allocations:
                 return True
         return super().try_allocate_generation(req)
 
-    def _resume_and_restore(self, req_id: int, kv_cache, optional_reuse_groups=None) -> bool:
-        if not super()._resume_and_restore(req_id, kv_cache, optional_reuse_groups):
+    def _resume_and_restore(
+        self, req_id: int, kv_cache, optional_reuse_groups=None, *, optional_reuse_endpoints=None
+    ) -> bool:
+        if not super()._resume_and_restore(
+            req_id,
+            kv_cache,
+            optional_reuse_groups,
+            optional_reuse_endpoints=optional_reuse_endpoints,
+        ):
             return False
         self._settle_suspended_sparse_history(req_id, kv_cache)
         return True
@@ -991,6 +1005,8 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
             )
 
     def revert_allocate_generation(self, req: llm_request.LlmRequest) -> None:
+        # Only the revert shrinks the cache and must wait for the published
+        # batch; keeping a skipped step's allocation frees no page.
         if self._sparse_batch is not None:
             self._sparse_batch.wait_published()
         super().revert_allocate_generation(req)

@@ -689,6 +689,7 @@ def _history_case(
     manager._stream = stream or Mock(cuda_stream=19, device=None)
     manager.block_reuse_policy = BlockReusePolicy.ALL_REUSABLE
     manager.conversation_manager = None
+    manager._retained_generation_allocations = {}
     manager._allocated_draft_lens = {}
     manager._inflight_draft_lens = {}
     cache = _HistoryCache(tokens_per_block, manager._stream.cuda_stream)
@@ -1896,7 +1897,7 @@ def test_sparse_request_suspended_with_a_step_unread_takes_it_up_when_it_resumes
     with pytest.raises(ValueError, match="active scheduled request caches"):
         manager.prepare_resources(again)
 
-    def resume(req_id, kv_cache, optional_reuse_groups=None):
+    def resume(req_id, kv_cache, optional_reuse_groups=None, *, optional_reuse_endpoints=None):
         kv_cache.is_active = True
         return True
 
@@ -1927,7 +1928,7 @@ def test_sparse_request_whose_resume_fails_reserves_nothing(
         patch.object(KVCacheManagerV2, "try_allocate_generation") as grow,
     ):
         assert not manager.try_allocate_generation(request)
-    resume.assert_called_once_with(20, cache, None)
+    resume.assert_called_once_with(20, cache, None, optional_reuse_endpoints=None)
     grow.assert_not_called()
     assert (cache.capacity, cache.history_length, cache.calls) == before
     assert case.settlement.suspended == {20: (102, 2)}
@@ -1953,18 +1954,27 @@ def test_sparse_step_reserves_its_tokens_while_capacity_leads_a_history_that_is_
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(("short_of_a_step", "grows"), [(0, False), (1, True)])
+@pytest.mark.parametrize(
+    ("short_of_a_step", "connector_retained", "needs_base_allocation"),
+    [(0, False, False), (1, False, True), (0, True, True)],
+)
 def test_sparse_step_reserved_before_scheduling_is_not_reserved_again(
-    speculative_offload_case: SimpleNamespace, short_of_a_step: int, grows: bool
+    speculative_offload_case: SimpleNamespace,
+    short_of_a_step: int,
+    connector_retained: bool,
+    needs_base_allocation: bool,
 ) -> None:
     """With no step in flight, capacity covering a whole step above history is this step's.
 
     An attention-DP padding dummy is created holding its step that way. A cache one token
-    short of a step reserves it as usual.
+    short of a step reserves it as usual. A connector-retained step goes through the base
+    manager so the retry consumes the existing reservation.
     """
     case = speculative_offload_case
     manager, request, cache = case.manager, case.requests[20], case.caches[20]
     request.is_attention_dp_dummy = True
+    if connector_retained:
+        manager._retained_generation_allocations[request.py_request_id] = DRAFT_SLOTS
     cache.capacity = (
         cache.history_length + manager._generation_kv_capacity_headroom - short_of_a_step
     )
@@ -1973,7 +1983,7 @@ def test_sparse_step_reserved_before_scheduling_is_not_reserved_again(
         patch.object(KVCacheManagerV2, "try_allocate_generation", return_value=True) as grow,
     ):
         assert manager.try_allocate_generation(request)
-    assert grow.called == grows
+    assert grow.called == needs_base_allocation
 
 
 @pytest.mark.cpu_only
