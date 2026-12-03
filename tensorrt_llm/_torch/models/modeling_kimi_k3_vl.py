@@ -58,7 +58,6 @@ from ..pyexecutor.config_utils import resolve_hf_torch_dtype
 from .kimi_k3_processor_utils import KimiK3TokenIdExpansionMixin
 from .modeling_kimi_k25 import (
     _MEDIA_PLACEHOLDER_TOKEN_ID,
-    DISAGG,
     KimiK25ForConditionalGeneration,
     KimiK25InputProcessor,
     KimiK25VisionAttention,
@@ -533,7 +532,7 @@ class KimiK3ForConditionalGeneration(KimiK25ForConditionalGeneration):
         # --- Vision encoder (deferred under MetaInitMode, recreated in
         # load_weights) ---
         self.mm_encoder = None
-        if not DISAGG:
+        if not model_config.disable_mm_encoder:
             try:
                 mm_encoder = self._VISION_MODEL_CLS(model_config)
                 if _has_meta_tensors(mm_encoder):
