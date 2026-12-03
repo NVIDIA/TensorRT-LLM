@@ -2211,16 +2211,13 @@ def uploadArchCoverage(String arch, pipeline, testFilter) {
                                 PYTHONPATH=${LLM_ROOT}/jenkins/scripts/cbts \
                                 python3 -m cbts.command coverage collection pystart-report \
                                     --glob 'cov/.cbtscov.*.sqlite' \
-                                    --out-sqlite cov/cbts_touchmap.sqlite \
-                                    --merge-workers="\${CBTS_COVERAGE_MERGE_WORKERS:-1}"
+                                    --out-sqlite cov/cbts_touchmap.sqlite
                             """
-                            timeCoveragePhase("early-${arch}-pack") {
-                                sh """
-                                    set -o pipefail
-                                    cd cov
-                                    tar cf - cbts_touchmap.sqlite | gzip -1 > cbts_pystart_report_${arch}.tar.gz
-                                """
-                            }
+                            sh """
+                                set -o pipefail
+                                cd cov
+                                tar cf - cbts_touchmap.sqlite | gzip -1 > cbts_pystart_report_${arch}.tar.gz
+                            """
                             trtllm_utils.uploadArtifacts("cov/cbts_pystart_report_${arch}.tar.gz",
                                 testResultsDirTarget("cbts-coverage"), "aws")
                             echo "CBTS early coverage (${arch}): " +
@@ -2247,15 +2244,6 @@ def uploadArchCoverage(String arch, pipeline, testFilter) {
         throw e
     } catch (Exception e) {
         echo "CBTS Single-GPU coverage upload (${arch}) failed (non-fatal): ${e.toString()}"
-    }
-}
-
-def timeCoveragePhase(String phase, Closure action) {
-    def started = System.currentTimeMillis()
-    try {
-        return action()
-    } finally {
-        echo "CBTS coverage timing: phase=${phase} seconds=${(System.currentTimeMillis() - started) / 1000.0}"
     }
 }
 
@@ -2363,63 +2351,48 @@ def collectTestResults(pipeline, testFilter, globalVars)
         parallelTasks["Test Coverage"] = {
             boolean coverageReady = false
             runCoverageStage("Test Coverage DB") {
-                timeCoveragePhase("collect") {
-                    sh "rm -rf cov && mkdir -p cov"
-                    sh "find . -type f -name '.cbtscov.*.sqlite' -exec mv -t cov/ {} + || true"
-                }
+                sh "rm -rf cov && mkdir -p cov"
+                sh "find . -type f -name '.cbtscov.*.sqlite' -exec mv -t cov/ {} + || true"
                 def fileCount = sh(returnStdout: true, script: 'find cov -name ".cbtscov.*.sqlite" | wc -l').trim().toInteger()
                 echo "CBTS coverage inputs: ${fileCount} databases"
                 if (fileCount == 0) {
                     echo "CBTS coverage skipped: no PY_START data files."
                     return
                 }
-                timeCoveragePhase("merge-and-rate") {
-                    sh """
-                        PYTHONPATH=llm/jenkins/scripts/cbts \
-                        python3 -m cbts.command coverage collection pystart-report \
-                            --glob 'cov/.cbtscov.*.sqlite' \
-                            --out-sqlite cov/cbts_touchmap.sqlite \
-                            --merge-workers="\${CBTS_COVERAGE_MERGE_WORKERS:-1}" \
-                            --source-root llm
-                    """
-                }
+                sh """
+                    PYTHONPATH=llm/jenkins/scripts/cbts \
+                    python3 -m cbts.command coverage collection pystart-report \
+                        --glob 'cov/.cbtscov.*.sqlite' \
+                        --out-sqlite cov/cbts_touchmap.sqlite \
+                        --source-root llm
+                """
                 coverageReady = true
                 // Upload compressed only: stored product paths must stay inside archives.
-                timeCoveragePhase("db-pack") {
-                    sh '''
-                        set -o pipefail
-                        cd cov
-                        tar cf - cbts_touchmap.sqlite | gzip -1 > cbts_touchmap.tar.gz
-                    '''
-                }
-                timeCoveragePhase("db-upload") {
-                    trtllm_utils.uploadArtifacts("cov/cbts_touchmap.tar.gz", testResultsDirTarget("cbts-coverage"), "aws")
-                }
-                echo "CBTS coverage DB: " +
+                sh '''
+                    set -o pipefail
+                    cd cov
+                    tar cf - cbts_touchmap.sqlite | gzip -1 > cbts_touchmap.tar.gz
+                '''
+                trtllm_utils.uploadArtifacts("cov/cbts_touchmap.tar.gz", testResultsDirTarget("cbts-coverage"), "aws")
+                echo "CBTS coverage DB tarball: " +
                     trtllm_utils.llmArtifactsBrowseUrl("aws", "${UPLOAD_PATH}/cbts-coverage/cbts_touchmap.tar.gz")
             }
             if (!coverageReady) {
                 return
             }
             runCoverageStage("Test Coverage Report") {
-                timeCoveragePhase("html") {
-                    sh """
-                        PYTHONPATH=llm/jenkins/scripts/cbts \
-                        python3 -m cbts.command coverage collection pystart-report \
-                            --input-sqlite=cov/cbts_touchmap.sqlite \
-                            --out-dir=cov/cbts_report
-                    """
-                }
-                timeCoveragePhase("report-pack") {
-                    sh '''
-                        set -o pipefail
-                        cd cov
-                        tar cf - cbts_touchmap.sqlite cbts_report | gzip -1 > cbts_pystart_report.tar.gz
-                    '''
-                }
-                timeCoveragePhase("report-upload") {
-                    trtllm_utils.uploadArtifacts("cov/cbts_pystart_report.tar.gz", testResultsDirTarget("cbts-coverage"), "aws")
-                }
+                sh """
+                    PYTHONPATH=llm/jenkins/scripts/cbts \
+                    python3 -m cbts.command coverage collection pystart-report \
+                        --input-sqlite=cov/cbts_touchmap.sqlite \
+                        --out-dir=cov/cbts_report
+                """
+                sh '''
+                    set -o pipefail
+                    cd cov
+                    tar cf - cbts_touchmap.sqlite cbts_report | gzip -1 > cbts_pystart_report.tar.gz
+                '''
+                trtllm_utils.uploadArtifacts("cov/cbts_pystart_report.tar.gz", testResultsDirTarget("cbts-coverage"), "aws")
                 echo "CBTS coverage (touch DB + report): " +
                     trtllm_utils.llmArtifactsBrowseUrl("aws", "${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz")
             }
