@@ -616,40 +616,8 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
         testFilter[(ONLY_ONE_GROUP_CHANGED)] = getOnlyOneGroupChanged(pipeline, testFilter, globalVars)
         testFilter[(AUTO_TRIGGER_TAG_LIST)] = getAutoTriggerTagList(pipeline, testFilter, globalVars)
         testFilter[(CBTS_RESULT)] = getCbtsResult(pipeline, testFilter, globalVars)
-        // Temporary validation override; restore the post-merge-only gate before merging.
-        def coverageValidationPr = globalVars[GITHUB_PR_API_URL]?.toString()?.toLowerCase() in [
-            "https://api.github.com/repos/nvidia/tensorrt-llm/pulls/23059",
-            "https://github.com/nvidia/tensorrt-llm/pull/23059",
-        ]
-        testFilter["cbts_validation_timing"] = coverageValidationPr
-        def validationCollectorEnabled = true
-        if (coverageValidationPr) {
-            withCredentials([usernamePassword(
-                credentialsId: 'github-cred-trtllm-ci',
-                usernameVariable: 'NOT_USED_YET', passwordVariable: 'GITHUB_API_TOKEN')]) {
-                def validationPr = readJSON text: pipeline.sh(
-                    script: """
-                        set +x
-                        curl --fail --silent --show-error --retry 3 --connect-timeout 10 --max-time 30 \\
-                            --header "Authorization: Bearer \${GITHUB_API_TOKEN}" \\
-                            https://api.github.com/repos/NVIDIA/TensorRT-LLM/pulls/23059
-                    """, returnStdout: true), returnPojo: true
-                validationCollectorEnabled = !(validationPr.body ?: "").contains("<!-- cbts-collector:off -->")
-                def reusePrefix = "<!-- cbts-ab-reuse-build:"
-                def reuseLine = (validationPr.body ?: "").readLines().find {
-                    it.startsWith(reusePrefix) && it.endsWith("-->")
-                }
-                def requestedBuild = reuseLine ? reuseLine.substring(reusePrefix.length(), reuseLine.length() - 3).trim() : ""
-                if (requestedBuild.isInteger() && requestedBuild.toInteger() > 0) {
-                    testFilter["cbts_validation_reuse_build"] = requestedBuild
-                    pipeline.echo("CBTS validation will reuse compiled build #${requestedBuild}; test reuse remains disabled by the run command.")
-                }
-            }
-            pipeline.echo("CBTS validation collector enabled: ${validationCollectorEnabled}")
-        }
         // L0_Test applies stage eligibility after the pipeline-level gate.
-        testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE &&
-            ((env.JOB_NAME ==~ /.*PostMerge.*/) || (coverageValidationPr && validationCollectorEnabled))
+        testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE && (env.JOB_NAME ==~ /.*PostMerge.*/)
     }
     pipeline.echo("CBTS coverage eligible: ${testFilter[(CBTS_COVERAGE)]}")
     testFilter[(OSS_COMPLIANCE_FILE_CHANGED)] = getOssComplianceFileChanged(pipeline, globalVars)
@@ -3589,8 +3557,7 @@ pipeline {
                         // globalVars[CACHED_CHANGED_FILE_LIST] is only used in setupPipelineEnvironment
                         // Remove it to workaround the "Argument list too long" error
                         globalVars.remove(CACHED_CHANGED_FILE_LIST)
-                        launchStages(this, testFilter["cbts_validation_reuse_build"] ?: reuseBuild,
-                            testFilter, enableFailFast, globalVars)
+                        launchStages(this, reuseBuild, testFilter, enableFailFast, globalVars)
                     }
                 }
             }

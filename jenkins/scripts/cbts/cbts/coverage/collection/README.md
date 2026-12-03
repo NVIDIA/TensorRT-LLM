@@ -354,8 +354,11 @@ archives and validate gzip/tar integrity before publishing locally. A nonzero
 SCP status is retryable even when the execution helper returns rather than raises.
 The merged report accepts `--expected-junit '*/results*.xml'` to include executed
 cases whose entire coverage archive is absent. An observed 13/13 cannot conceal
-four executed cases missing from the inputs. Functional outcomes and CBTS
-selection remain independent of collection completeness.
+four executed cases missing from the inputs. The `complete` flag also requires a
+passed, untainted outcome. Reconcile incomplete rows with JUnit: waived tests did
+not execute, and a functional failure can still have every rank's final snapshot.
+Check raw flush proofs separately; neither is a passing coverage sample. This
+report does not change CBTS selection.
 
 Validate every executed case and raw rank snapshot before measuring overhead.
 For A/B, keep the source revision, selected stages, GPU topology, image and test
