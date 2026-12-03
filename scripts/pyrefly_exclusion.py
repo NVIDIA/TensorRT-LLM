@@ -357,12 +357,11 @@ def load_triton_launch_kwargs(source_path: Path) -> set[tuple[int, str]]:
     except (OSError, SyntaxError, UnicodeError):
         return set()
     return {
-        (line, kw.arg)
+        (kw.lineno, kw.arg)
         for node in ast.walk(tree)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript)
         for kw in node.keywords
         if kw.arg in TRITON_LAUNCH_KWARGS
-        for line in range(kw.lineno, (kw.end_lineno or kw.lineno) + 1)
     }
 
 
