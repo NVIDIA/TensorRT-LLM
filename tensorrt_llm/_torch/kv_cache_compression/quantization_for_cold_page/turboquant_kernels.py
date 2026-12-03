@@ -758,10 +758,11 @@ def _head_energies(
     return e0, e1, e2, e3
 
 
-@triton.jit(do_not_specialize=["page_ptr", "num_pages"])
+@triton.jit(do_not_specialize=["page_ptr", "num_pages", "vote_rows"])
 def _tq_split_kernel(
     page_ptr,
     num_pages,
+    vote_rows,
     hot_ptr,
     table_ptr,
     split_ptr,
@@ -775,21 +776,21 @@ def _tq_split_kernel(
     P2: tl.constexpr,
     P3: tl.constexpr,
     TILE_ROWS: tl.constexpr,
-    VOTE_ROWS: tl.constexpr,
     K: tl.constexpr,
 ):
     """Choose the fractional-bit channel split of one KV head of one buffer (one program each),
     once.
 
     A head whose split is chosen (``chosen_ptr``, one int32 per head) keeps it. Otherwise the
-    head's rows in the first ``num_pages`` Pages of the call, its first ``VOTE_ROWS`` rows at most,
-    sum the energy of every channel. If any of them holds a non-zero finite value, the ``K``
-    channels with the largest sums become the high-bit group (``_select_outliers``): the head's
-    mask in ``split_ptr`` (``N / 8`` bytes per head), from which the encode of the same call on
-    codes. So every Page holding values of the head is encoded with one split, and re-encoding a
-    decoded Page uses the split its codes came from. A head whose rows so far hold no non-zero
-    finite value keeps the initial split until a later call brings one: its earlier Pages hold
-    zeros, which decode to zeros under any split, or garbage rows of partial Pages.
+    first ``vote_rows`` of the head's rows in the call at most (``num_pages`` Pages: what the call
+    holds of the first 1024 rows that the lifecycle encodes) sum the energy of every channel. If
+    any of them holds a non-zero finite value, the ``K`` channels with the largest sums become the
+    high-bit group (``_select_outliers``): the head's mask in ``split_ptr`` (``N / 8`` bytes per
+    head), from which the encode of the same call on codes. So every Page holding values of the
+    head is encoded with one split, and re-encoding a decoded Page uses the split its codes came
+    from. A head whose rows so far hold no non-zero finite value keeps the initial split until a
+    later call brings one within the first 1024 rows, or for good: its earlier Pages hold zeros,
+    which decode to zeros under any split, or garbage rows of partial Pages.
     """
     buffer = tl.program_id(0)
     head = tl.program_id(1)
@@ -809,7 +810,7 @@ def _tq_split_kernel(
             e0, e1, e2, e3 = _head_energies(
                 hot,
                 head * TILE_ROWS,
-                VOTE_ROWS - page * TILE_ROWS,
+                vote_rows - page * TILE_ROWS,
                 e0,
                 e1,
                 e2,

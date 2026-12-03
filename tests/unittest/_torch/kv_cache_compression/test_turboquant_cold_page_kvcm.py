@@ -8,6 +8,7 @@ with a pressure request that needs every GPU slot, brings them back, and compare
 codec's own round trip of the same Pages, which they must match bit for bit.
 """
 
+import math
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -359,6 +360,7 @@ def test_repeated_migration_keeps_the_error_of_one_round_trip(bits):
             assert _offload(manager, request, pressure_id=trip + 1) == [0, NUM_PAGES]
             _restore(manager, request)
             errors.append(_nmse(_read(manager, request), kv))
+        assert all(math.isfinite(error) for error in errors), errors
         if bits % 1:
             # Every offload codes a head with the split of its first one. A few codes next to a
             # decision boundary of the smaller (high-bit) group can change once; then the error

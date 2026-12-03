@@ -251,7 +251,7 @@ def test_default_bits_keep_layouts_that_fractional_bits_reject(layout) -> None:
         ),
     )
 
-    def build(config: ColdPageQuantizationCompressionConfig) -> object:
+    def build(config: ColdPageQuantizationCompressionConfig):
         provider = TurboQuantColdPageQuantizationCompression(
             config, pretrained_config=pretrained_config
         )

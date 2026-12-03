@@ -9,7 +9,6 @@ indices, exactly as KVCacheManagerV2 calls it.
 
 import math
 import threading
-import time
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -490,12 +489,51 @@ def test_fractional_split_is_chosen_per_kv_head(bits):
 
 
 @requires_cuda
-def test_fractional_encodes_on_other_streams_wait_for_the_split():
-    """KVCacheManagerV2 offloads on many streams: an encode on another stream waits until the call
-    choosing the split is done, so every Page stores the split its codes use."""
+@pytest.mark.parametrize("tokens", (32, 48))
+def test_fractional_split_votes_with_the_first_1024_rows_however_encodes_are_batched(tokens):
+    """The rows that can choose a head's split are its first 1024 encoded rows, also when they come
+    in several encode calls: the last of them votes, the rows after them never do."""
+
+    pages = -(-1024 // tokens) + 1
+    row = torch.arange(pages, device="cuda")[:, None] * tokens + torch.arange(tokens, device="cuda")
+    row = row[:, None, :]  # [slots, 1, tokens]
+    late = row >= 1024
+    last = 1023 // tokens  # the Page holding row 1023
+    batchings = (
+        [range(pages)],
+        [range(last), range(last, pages)],  # the second call starts before row 1024
+        [range(page, page + 1) for page in range(pages)],
+    )
+    generator = torch.Generator(device="cuda").manual_seed(19)
+    values = None
+    splits = []
+    for calls in batchings:
+        codec = _kv_codec(_provider(3.5), layers=1, tokens=tokens, slots=pages)
+        _, split, chosen = _fractional_launch(codec)
+        if values is None:
+            values = {}
+            for key, value in codec.hot.items():
+                value = _vectors("gaussian", value.shape, generator)
+                value[..., 70] *= torch.where(late, 0.1, 25.0)  # the outlier of rows 1016..1023
+                value[..., 100] *= torch.where(late, 8.0, 0.0)  # the outlier of every later row
+                values[key] = torch.where((row < 1016)[..., None], 0.0, value)
+        for key, value in values.items():
+            codec.hot[key].copy_(value)
+        for call in calls:
+            codec.encode(list(call), list(call))
+        assert chosen.all()
+        assert _high(split, 70).all() and not _high(split, 100).any()
+        splits.append(split.clone())
+    assert all(torch.equal(split, splits[0]) for split in splits[1:])
+
+
+@requires_cuda
+def test_fractional_encodes_on_other_streams_wait_for_the_split(monkeypatch):
+    """KVCacheManagerV2 offloads on many streams: an encode on another stream waits for the event
+    of the call choosing the split, so every Page stores the split its codes use."""
 
     codec = _kv_codec(_provider(3.5), slots=8)
-    _, split, _ = _fractional_launch(codec)
+    launch, split, _ = _fractional_launch(codec)
     generator = torch.Generator(device="cuda").manual_seed(18)
     for value in codec.hot.values():
         value.copy_(_vectors("gaussian", value.shape, generator))
@@ -503,22 +541,65 @@ def test_fractional_encodes_on_other_streams_wait_for_the_split():
         value[:4, ..., 71] *= 0.1
         value[4:, ..., 71] *= 25.0  # slots 4..7 (stream B): outlier channel 71, channel 3 quiet
         value[4:, ..., 3] *= 0.1
+    waits = []
+    wait_event = torch.cuda.Stream.wait_event
+
+    def recorded_wait_event(stream, event):
+        waits.append((stream.cuda_stream, event))
+        wait_event(stream, event)
+
+    monkeypatch.setattr(torch.cuda.Stream, "wait_event", recorded_wait_event)
     other = torch.cuda.Stream()
     first, second = codec._pairs(range(4), range(4)), codec._pairs(range(4, 8), range(4, 8))
     torch.cuda.synchronize()
+
+    def encode(pairs, stream):
+        codec.provider.encode_cold_pages(
+            codec.state, 0, codec.cold.data_ptr(), pairs.data_ptr(), 4, stream.cuda_stream
+        )
+
     with _held(codec.stream):
-        for pairs, stream in ((first, codec.stream), (second, other)):
-            codec.provider.encode_cold_pages(
-                codec.state, 0, codec.cold.data_ptr(), pairs.data_ptr(), 4, stream.cuda_stream
-            )
-        deadline = time.monotonic() + 0.5
-        while time.monotonic() < deadline:
-            assert not other.query()  # B waits for A, which is held
-            time.sleep(0.05)
+        encode(first, codec.stream)  # A
+        event = launch.split_event
+        assert event is not None and not waits
+        encode(second, other)  # B
+        ((waiting, awaited),) = waits
+        assert waiting == other.cuda_stream and awaited is event
+        assert not other.query()  # B waits for A, which is held
     other.synchronize()
     assert _high(split, 3).all() and not _high(split, 71).any()
     masks = _stored_masks(codec, 8)
     assert torch.equal(masks, split.cpu().expand(8, -1, -1, -1))
+
+
+@requires_cuda
+@pytest.mark.parametrize("bits", (2.5, 3.5))
+def test_fractional_pages_decode_with_their_own_masks(bits):
+    """Decoding reads the masks of each Page from the Page: Pages coded with different splits (by
+    two codecs of one seed) decode in one call, each as its own codec decodes it."""
+
+    generator = torch.Generator(device="cuda").manual_seed(20)
+    codecs, decoded = [], []
+    for outlier, quiet in ((3, 71), (71, 3)):
+        codec = _kv_codec(_provider(bits), layers=1, slots=4)
+        for value in codec.hot.values():
+            value.copy_(_vectors("gaussian", value.shape, generator))
+            value[..., outlier] *= 25.0
+            value[..., quiet] *= 0.1
+        codec.encode([0], [0])
+        codec.decode([1], [0])
+        codecs.append(codec)
+        decoded.append({key: value[1].clone() for key, value in codec.hot.items()})
+    first, second = codecs
+    masks = _stored_masks(first, 1), _stored_masks(second, 1)
+    assert _high(masks[0], 3).all() and not _high(masks[0], 71).any()
+    assert _high(masks[1], 71).all() and not _high(masks[1], 3).any()
+    size = first.cold_page_bytes
+    first.cold[size : 2 * size] = second.cold[:size]  # cold Page 1: the second codec's Page 0
+    first.decode([2, 3], [1, 0])
+    for key, value in first.hot.items():
+        assert torch.equal(value[2], decoded[1][key]), key
+        assert torch.equal(value[3], decoded[0][key]), key
 
 
 @requires_cuda

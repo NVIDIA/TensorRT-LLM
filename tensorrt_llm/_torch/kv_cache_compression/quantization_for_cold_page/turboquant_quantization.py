@@ -43,9 +43,9 @@ _LUT_STRIDE = 16  # fp32 entries per codebook in the kernels' centroid table (LU
 # as the paper's KV cache experiments do (TurboQuant, Sec. 4.3: 32 of 128 channels): with one BF16
 # scale per group, a 128-value vector takes (32 (b + 1) + 96 b + 2 * 16) / 128 = b + 0.5 bits.
 _HIGH_GROUP_DIVISOR = 4
-# Rows (tokens) of a KV head that choose its fractional-bit channel split: at most this many of the
-# first encode call that brings values of the head (see _tq_split_kernel). The provider launches the
-# split kernel until this many rows of a lifecycle have been encoded.
+# Rows (tokens) of a KV head that can choose its fractional-bit channel split: its first this many
+# encoded rows, those of the first encode call that brings values of the head (see
+# _tq_split_kernel). The provider passes the split kernel what is left of them until none is.
 _SPLIT_VOTE_ROWS = 1024
 # Options of a kernel launch, passed with its compile-time arguments.
 _LAUNCH_OPTIONS = frozenset({"num_warps", "num_stages", "maxnreg"})
@@ -755,6 +755,7 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
             launch.split_kernel = kernels._tq_split_kernel.warmup(
                 pages,
                 1 << 20,
+                _SPLIT_VOTE_ROWS,
                 hot,
                 table,
                 launch.split,
@@ -765,7 +766,6 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
                     for name in kernels._tq_split_kernel.arg_names
                     if name in encode_constants
                 },
-                VOTE_ROWS=_SPLIT_VOTE_ROWS,
                 K=geometry.groups[0][0],
                 num_warps=encode_constants["num_warps"],
             )
@@ -864,15 +864,18 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
                     )
                 continue
             # Fractional bits: one program per Page, buffer and KV head (``tiles`` heads).
-            choosing = encode and launch.split_rows < _SPLIT_VOTE_ROWS
+            vote_rows = _SPLIT_VOTE_ROWS - launch.split_rows
+            choosing = encode and vote_rows > 0
             if encode:
                 self._wait_for_split(launch, stream, choosing)
             if choosing:
-                # Heads whose split is not chosen yet choose it from the first rows of this call.
+                # Heads whose split is not chosen yet choose it from this call's rows among the
+                # first _SPLIT_VOTE_ROWS of the lifecycle, however the migrations are batched.
                 tokens = constants["TILE_ROWS"]
                 launch.split_kernel[(launch.num_buffers, tiles, 1)](
                     page_indices,
-                    min(num_pages, -(-_SPLIT_VOTE_ROWS // tokens)),
+                    min(num_pages, -(-vote_rows // tokens)),
+                    vote_rows,
                     launch.hot_base,
                     launch.table,
                     launch.split,
@@ -880,19 +883,22 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
                     stream=stream,
                 )
                 launch.split_rows += num_pages * tokens
-            for kernel in kernels:
-                kernel[(page_programs, launch.num_buffers, tiles)](
-                    page_indices,
-                    cold_base,
-                    metadata.cold_page_bytes,
-                    launch.hot_base,
-                    *args,
-                    stream=stream,
-                )
-            if choosing:
-                event = torch.cuda.Event()
-                event.record(_cuda_stream(stream, launch.table.device))
-                launch.split_event = event
+            try:
+                for kernel in kernels:
+                    kernel[(page_programs, launch.num_buffers, tiles)](
+                        page_indices,
+                        cold_base,
+                        metadata.cold_page_bytes,
+                        launch.hot_base,
+                        *args,
+                        stream=stream,
+                    )
+            finally:
+                # Also when an encode fails to launch: the split kernel is queued either way.
+                if choosing:
+                    event = torch.cuda.Event()
+                    event.record(_cuda_stream(stream, launch.table.device))
+                    launch.split_event = event
 
     @staticmethod
     def _wait_for_split(launch: _TurboQuantLaunch, stream: int, choosing: bool) -> None:
