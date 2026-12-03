@@ -9,10 +9,11 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import numpy as np
 import pytest
 import soundfile
+import torch
 from PIL import Image
 
 import tensorrt_llm.inputs.media_io as media_io_module
-from tensorrt_llm.inputs import MultimodalDataTracker
+from tensorrt_llm.inputs import MultimodalDataTracker, load_base64_image_embeds
 from tensorrt_llm.inputs.media_io import AudioMediaIO, BaseMediaIO, ImageMediaIO, VideoMediaIO
 from tensorrt_llm.metrics.perf_utils import _input_processing_observer
 from tensorrt_llm.serve.chat_utils import parse_chat_message_content_part
@@ -108,6 +109,18 @@ class CustomError(Exception):
     pass
 
 
+def test_load_base64_image_embeds_uses_media_limit(monkeypatch):
+    expected = torch.arange(6, dtype=torch.float16).reshape(2, 3)
+    buffer = BytesIO()
+    torch.save(expected, buffer)
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    torch.testing.assert_close(load_base64_image_embeds(str_content=encoded), expected)
+
+    monkeypatch.setattr(media_io_module, "_MAX_RESPONSE_BYTES", 32)
+    with pytest.raises(ValueError, match="32-byte limit"):
+        load_base64_image_embeds(encoded)
+
+
 class TestMultimodalLoadErrorPropagation:
     """Verify that errors from multimodal loading propagate."""
 
@@ -142,17 +155,28 @@ class TestMultimodalLoadErrorPropagation:
                 await result["data"]
 
     @pytest.mark.asyncio
-    async def test_image_embeds_exception_propagates(self, mm_tracker):
-        """Exceptions from image embed decoding must propagate."""
-        part = {"type": "image_embeds", "image_embeds": {"data": "notbase64"}}
-        with patch(
-            "tensorrt_llm.serve.chat_utils.load_base64_image_embeds",
-            side_effect=CustomError,
-        ):
-            result = parse_chat_message_content_part(part, mm_tracker)
-            assert result is not None
-            with pytest.raises(CustomError):
+    @pytest.mark.parametrize(
+        "value,limit,error",
+        [
+            pytest.param({"mm_embeddings": torch.ones(1)}, 4096, "one tensor", id="dict"),
+            pytest.param(torch.ones(1).expand(2), 4096, "repeats storage", id="stride-zero"),
+            pytest.param(torch.ones(1), 32, "32-byte limit", id="oversized"),
+        ],
+    )
+    async def test_image_embeds_rejected_before_allocation(
+        self, mm_tracker, monkeypatch, value, limit, error
+    ) -> None:
+        buf = BytesIO()
+        torch.save(value, buf)
+        data = base64.b64encode(buf.getvalue()).decode("ascii")
+        part = {"type": "image_embeds", "image_embeds": {"data": data}}
+        monkeypatch.setattr(media_io_module, "_MAX_RESPONSE_BYTES", limit)
+        result = parse_chat_message_content_part(part, mm_tracker)
+        assert isinstance(result, dict)
+        with patch.object(torch, "empty", wraps=torch.empty) as allocate:
+            with pytest.raises(ValueError, match=error):
                 await result["data"]
+            allocate.assert_not_called()
 
 
 class TestVideoMediaIOMergeInteraction:

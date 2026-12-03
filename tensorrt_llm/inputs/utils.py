@@ -26,6 +26,7 @@ from torchvision.transforms import ToTensor
 from transformers import AutoProcessor, PreTrainedTokenizerBase, ProcessorMixin
 from transformers.utils import logging
 
+from tensorrt_llm.inputs import media_io
 from tensorrt_llm.inputs.chat_template_guard import \
     validate_chat_template_kwargs
 from tensorrt_llm.inputs.content_format import (ContentFormat,
@@ -66,15 +67,6 @@ def load_base64_image(parsed_url: str) -> Image.Image:
     content = base64.b64decode(data)
     image = _load_and_convert_image(BytesIO(content))
     return image
-
-
-def load_base64_image_embeds(str_content: str) -> torch.Tensor:
-    content_bytes = base64.b64decode(str_content)
-    with BytesIO(content_bytes) as buf:
-        image_data: torch.Tensor = torch.load(buf,
-                                              weights_only=True,
-                                              map_location="cpu")
-    return image_data
 
 
 # A ``torch.save`` pickle of one tensor is a single call
@@ -567,6 +559,12 @@ def load_base64_tensor(data: str, *, max_bytes: int) -> torch.Tensor:
     spec, storage = _read_tensor_archive(content, max_bytes)
     return storage.view(spec.dtype).as_strided(spec.size, spec.stride,
                                                spec.offset)
+
+
+def load_base64_image_embeds(str_content: str) -> torch.Tensor:
+    """Decode image embeddings under the media payload size limit."""
+    return load_base64_tensor(str_content,
+                              max_bytes=media_io._MAX_RESPONSE_BYTES)
 
 
 async def async_load_base64_tensor(data: str, *,
