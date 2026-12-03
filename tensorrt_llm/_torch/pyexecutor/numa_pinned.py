@@ -42,6 +42,9 @@ _MPOL_LOCAL = 4
 _MPOL_MODE_MASK = 0xFF
 _MPOL_F_NODE = 1 << 0
 _MPOL_F_ADDR = 1 << 1
+# Linux {get,set}_mempolicy decrement maxnode by 1 before computing the nodemask bit
+# limit, so maxnode=65 covers nodes 0..63 in a single 64-bit unsigned long.
+_MEMPOLICY_MAXNODE = 65
 
 _SYS_SET_MEMPOLICY_BY_ARCH: dict[str, int] = {
     "aarch64": 237,
@@ -158,7 +161,7 @@ def _get_mempolicy() -> Optional[tuple[int, int]]:
             ctypes.c_long(sysno),
             ctypes.byref(mode),
             ctypes.byref(mask),
-            ctypes.c_ulong(64),
+            ctypes.c_ulong(_MEMPOLICY_MAXNODE),
             ctypes.c_void_p(0),
             ctypes.c_ulong(0),
         )
@@ -197,7 +200,7 @@ def _restore_mempolicy(policy: Optional[tuple[int, int]]) -> bool:
                 ctypes.c_long(sysno),
                 ctypes.c_int(mode),
                 ctypes.byref(mask),
-                ctypes.c_ulong(64),
+                ctypes.c_ulong(_MEMPOLICY_MAXNODE),
             )
         return int(rc) == 0
     except (OSError, ValueError):
@@ -224,7 +227,7 @@ def _set_mempolicy_node(numa_node: Optional[int]) -> bool:
         if numa_node < 0 or numa_node >= 64:
             return False
         mask = ctypes.c_ulong(1 << int(numa_node))
-        maxnode = ctypes.c_ulong(64)
+        maxnode = ctypes.c_ulong(_MEMPOLICY_MAXNODE)
         for mode in (_MPOL_BIND, _MPOL_PREFERRED):
             rc = libc.syscall(
                 ctypes.c_long(sysno),
@@ -288,7 +291,8 @@ def numa_local_pin_context(device: Optional[int | torch.device] = None) -> Itera
             except OSError:
                 prev_affinity = None
         prev_mempolicy = _get_mempolicy()
-        mempolicy_set = _set_mempolicy_node(node)
+        if prev_mempolicy is not None:
+            mempolicy_set = _set_mempolicy_node(node)
         yield node
     finally:
         if mempolicy_set:
