@@ -1847,6 +1847,22 @@ def test_pipeline_rejects_unvalidated_ulysses_attention(
         MiniMaxH3Pipeline(config)
 
 
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", ignore=["transformer_blocks.0.attn"]),
+        QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", ignore_steps=[0]),
+    ],
+    ids=["ignore", "ignore_steps"],
+)
+def test_pipeline_rejects_attention_quant_exclusions(recipe: QuantAttentionConfig) -> None:
+    config = _ulysses_pipeline_config(1)
+    config.attention.backend = "CUTEDSL"
+    config.attention.quant_attention_config = recipe
+    with pytest.raises(NotImplementedError, match="quant_attention_config.ignore"):
+        MiniMaxH3Pipeline(config)
+
+
 @pytest.mark.parametrize("size", [0, 9])
 def test_h3_rejects_out_of_range_vae_groups(size: int) -> None:
     config = _ulysses_pipeline_config(8)
