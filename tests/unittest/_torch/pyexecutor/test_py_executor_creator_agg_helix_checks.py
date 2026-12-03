@@ -90,7 +90,7 @@ def test_flashinfer_helix_rejected_before_model_preparation(
         ) as prepare,
     ):
         with pytest.raises(ValueError, match="FlashInfer HELIX generation"):
-            py_executor_creator._create_py_executor(args, Mock(), [], {})
+            py_executor_creator._create_py_executor_impl(args, Mock(), [])
     prepare.assert_not_called()
 
 
@@ -138,4 +138,4 @@ def test_flashinfer_helix_startup_guard_keeps_supported_paths(
         ),
     ):
         with pytest.raises(RuntimeError, match="model preparation reached"):
-            py_executor_creator._create_py_executor(args, Mock(), [], {})
+            py_executor_creator._create_py_executor_impl(args, Mock(), [])
