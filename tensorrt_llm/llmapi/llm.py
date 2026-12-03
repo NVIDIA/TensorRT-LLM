@@ -33,6 +33,7 @@ from transformers import PreTrainedTokenizerBase
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.llmapi import tracing
@@ -352,9 +353,11 @@ TORCH_LLM_DOCSTRING = TORCH_LLMARGS_EXPLICIT_DOCSTRING + """
 
 @dataclass
 class PreprocessedInputs:
-    """Light structure for holding preprocessed inputs.
+    """Media that still need encoding must come from `LLM.preprocess()`.
 
-    Can be passed to `generate_async` to skip preprocessing.
+    Each result holds token IDs and optional multimodal parameters. Submit it
+    once, directly or after serialization and restoration while the producing
+    process is alive. You can build token-only inputs by hand.
     """
 
     prompt_token_ids: List[int]
@@ -712,6 +715,23 @@ class BaseLLM:
         raise ValueError(
             "decoder_start_token_id is required for encoder-decoder models.")
 
+    @staticmethod
+    def _validate_prepared_media(params: MultimodalParams) -> None:
+        data = params.multimodal_data or {}
+        if data.get("multimodal_embedding") is not None or not any(
+                data.get(key) is not None
+                for key in (*MEDIA_MODALITIES, "input_image_embeds",
+                            "input_audio_embeds")):
+            return
+        metadata = params.item_metadata
+        if metadata is None and params.multimodal_input is None:
+            return
+        if metadata is None or not metadata.item_refs:
+            raise ValueError(
+                "Prepared media inputs require nonempty item_metadata.item_refs. "
+                "Pass the result of LLM.preprocess().")
+        metadata.validate()
+
     def generate(
         self,
         inputs: Union[PromptInputs, Sequence[PromptInputs]],
@@ -889,6 +909,8 @@ class BaseLLM:
             prompt_token_ids = inputs.prompt_token_ids
             prompt = None
             multimodal_params = inputs.multimodal_params
+            if multimodal_params is not None:
+                self._validate_prepared_media(multimodal_params)
             preprocessed_encoder_input_token_ids = inputs.encoder_input_token_ids
             if preprocessed_encoder_input_token_ids is not None:
                 preprocessed_encoder_input_token_ids = self._normalize_token_ids(
@@ -1666,7 +1688,9 @@ class BaseLLM:
                        None)
         reason = spec_sampler_base.one_model_sampling_rejection_reason(
             sampling_params,
-            fused_sampling=bool(mode is not None and mode.is_fused))
+            fused_sampling=bool(mode is not None and mode.is_fused),
+            logit_edits_unsupported=spec_sampler_base.
+            logit_edits_unsupported_reason(self.args.speculative_config))
         if reason is not None:
             raise RequestError(reason)
 
@@ -1982,6 +2006,8 @@ class _TorchLLM(BaseLLM):
             target_ranks: int | list[int] | None = None) -> list[Any]:
         """Execute an RPC call on all GPU workers. Currently, this is only supported for RayExecutor.
 
+        Ray sleep must use :meth:`release` for group-wide coordination.
+
         Args:
             method (str): The name of the worker method to execute.
             args (tuple[Any, ...]): Positional arguments to pass to the worker method. Defaults to ().
@@ -2046,12 +2072,48 @@ class _TorchLLM(BaseLLM):
         return normalized
 
     @set_api_status("prototype")
+    def get_memory_report(self) -> list[dict]:
+        """Explain where the GPU workers' memory is going, as JSON-compatible records.
+
+        Each report splits one worker process's GPU memory by purpose (KV
+        cache, weights, runtime buffers, CUDA graphs, communication buffers,
+        library overhead) so that the parts add up to what the process holds.
+        In the monitor's full mode (``memory_monitor_config.mode='full'`` or
+        ``TLLM_MEM_MONITOR=1``), reports also break down startup step by step
+        and compare against the state after warmup.
+
+        Every rank reports with the Ray executor. With the default MPI
+        executor, every rank reports in full mode; otherwise rank 0 reports
+        and every other rank is listed as not gathered.
+
+        Returns:
+            list[dict]: One record per rank, rank 0 first, with status and
+            byte counts, or a reason when unavailable (not gathered, not answered in
+            time, or the report could not be built). With
+            ``encode_only=True`` the encoder runs in this process, and the one
+            entry is this process's report.
+        """
+        if self._encode_only:
+            from tensorrt_llm._torch.memory.monitor.triggers import (
+                report_now, unavailable_report)
+
+            report = report_now(tag="on_demand", rank=0, force=True, save=False)
+            return [
+                report or unavailable_report(
+                    0, "the report could not be built; see this process's log")
+            ]
+        replies = self._collective_rpc("get_memory_report")
+        return [
+            report for reply in replies if reply for report in reply if report
+        ]
+
+    @set_api_status("prototype")
     def get_memory_status(self) -> RuntimeMemoryStatus:
         """Return the authoritative runtime-memory checkpoint status.
 
         Returns:
             tensorrt_llm.llmapi.llm_args.RuntimeMemoryStatus: The reconciled
-            state reported by the runtime workers.
+            worker state, or the Ray driver's group gate during a transition.
         """
         self._check_runtime_memory_enabled()
         replies = self._collective_rpc("get_memory_status")
@@ -2085,7 +2147,17 @@ class _TorchLLM(BaseLLM):
         self._check_runtime_memory_enabled()
         normalized = self._normalize_runtime_memory_tags(
             tags, default_tags=_RUNTIME_MEMORY_TYPES)
-        self._collective_rpc("sleep", ([tag.value for tag in normalized], ))
+        sleep_tags = [tag.value for tag in normalized]
+        if self._orchestrator_type == "ray":
+            if self._encode_only:
+                raise RuntimeError(
+                    "release() is not available when encode_only=True.")
+            sleep = getattr(self._executor, "sleep", None)
+            if not callable(sleep):
+                raise ValueError("release() requires an active Ray executor.")
+            sleep(sleep_tags)
+        else:
+            self._collective_rpc("sleep", (sleep_tags, ))
 
     @set_api_status("prototype")
     def resume(

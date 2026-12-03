@@ -310,7 +310,7 @@
         },
         "enable_penalty": {
           "default": false,
-          "description": "If true, enables the occurrence penalties (repetition / presence / frequency) for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these penalties is rejected at admission rather than silently decoded without them.",
+          "description": "If true, enables the occurrence penalties (repetition / presence / frequency), embedding_bias (logit_bias) and bad_words for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these is rejected at admission rather than silently decoded without them.",
           "status": "prototype",
           "title": "Enable Penalty",
           "type": "boolean"
@@ -490,8 +490,39 @@
     },
     "BlockReuseConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "drop_extended_turns": {
+                "const": true
+              }
+            },
+            "required": [
+              "drop_extended_turns"
+            ]
+          },
+          "then": {
+            "properties": {
+              "policy": {
+                "const": "per_conversation"
+              }
+            },
+            "required": [
+              "policy"
+            ]
+          }
+        }
+      ],
       "description": "Configuration for KV cache block reuse policies.",
       "properties": {
+        "drop_extended_turns": {
+          "default": false,
+          "description": "With policy 'per_conversation', drop a retained turn as soon as a later turn of the same conversation extends it (its committed tokens are a prefix of the later turn's), instead of waiting for it to age out of `max_num_turns`. Turns that are not extended keep their state until the `max_num_turns` cap drops the oldest. This helps when one conversation id carries several branches, such as subagents that share their parent's id: a subagent's turns no longer push out the parent's state. Set `max_num_turns` to at least the number of branches to keep.",
+          "status": "prototype",
+          "title": "Drop Extended Turns",
+          "type": "boolean"
+        },
         "enable_branch_snapshot": {
           "default": false,
           "description": "Keep reusable state where a request's prompt diverges from the prefix cache, so later requests sharing that prefix can reuse up to the fork. For sliding-window attention (SWA), the SWA window at the fork is committed. This helps when only the SWA window at a chunk end is kept: policy 'per_request' or 'per_conversation', or SWA scratch reuse. The fork is aligned down to a block boundary and becomes a forced context chunk boundary. SWA layers skip this with joint target/draft KV cache reuse. For hybrid Mamba models, the recurrent state is snapshotted at the fork. If no periodic or additional snapshot point applies to the prompt, the prompt end is snapshotted as a fallback. Requires KV cache manager v2 and block reuse.",
@@ -793,6 +824,32 @@
     "ColdPageQuantizationCompressionConfig": {
       "additionalProperties": false,
       "description": "Quantize Host and Disk KV pages without changing the active GPU cache.",
+      "else": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "turboquant_bits"
+              ]
+            },
+            {
+              "required": [
+                "turboquant_seed"
+              ]
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "quant": {
+            "const": "turboquant"
+          }
+        },
+        "required": [
+          "quant"
+        ]
+      },
       "properties": {
         "algorithm": {
           "const": "quantization_for_cold_page",
@@ -828,9 +885,12 @@
           "type": "integer"
         },
         "quant": {
-          "const": "nvfp4",
           "default": "nvfp4",
-          "description": "Quantization format stored in the compressed cache tier.",
+          "description": "Quantization format stored in the compressed cache tier: nvfp4, or turboquant (prototype) for 2 to 4 bits per value.",
+          "enum": [
+            "nvfp4",
+            "turboquant"
+          ],
           "title": "Quant",
           "type": "string"
         },
@@ -853,10 +913,49 @@
         },
         "skip_rope_quantization": {
           "default": false,
-          "description": "True: preserve the position-encoded (RoPE) part of each K vector in its original active-cache precision and quantize the rest to NVFP4. False (default): quantize both parts, using residual RoPE quantization for DeepSeek-V4 when nvfp4_residual_dim is 64. An option to explore; measure its accuracy effect on your model.",
+          "description": "True: preserve the position-encoded (RoPE) part of each K vector in its original active-cache precision and quantize the rest. False (default): quantize both parts, using residual RoPE quantization for DeepSeek-V4 with nvfp4 when nvfp4_residual_dim is 64. An option to explore; measure its accuracy effect on your model.",
           "status": "prototype",
           "title": "Skip Rope Quantization",
           "type": "boolean"
+        },
+        "turboquant_bits": {
+          "default": 4.0,
+          "description": "TurboQuant bits per quantized value (codebook indices), excluding per-vector scales: one of 2, 3, or 4. TurboQuant minimizes the reconstruction error (the paper's TurboQuant-mse).",
+          "enum": [
+            2,
+            3,
+            4
+          ],
+          "status": "prototype",
+          "title": "Turboquant Bits",
+          "type": "number"
+        },
+        "turboquant_seed": {
+          "default": 5,
+          "description": "TurboQuant seed of the random rotation matrices; equal seeds give equal matrices in every process. Every seed has the same expected distortion; the default is one under which the all-equal vector, a common structured input, also gets a typical distortion.",
+          "minimum": 0,
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Turboquant Seed",
+          "type": "integer"
+        }
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "nvfp4_residual_dim"
+              ]
+            },
+            {
+              "required": [
+                "scale_checkpoint_path"
+              ]
+            }
+          ]
         }
       },
       "title": "ColdPageQuantizationCompressionConfig",
@@ -1054,7 +1153,7 @@
         },
         "enable_penalty": {
           "default": false,
-          "description": "If true, enables the occurrence penalties (repetition / presence / frequency) for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these penalties is rejected at admission rather than silently decoded without them.",
+          "description": "If true, enables the occurrence penalties (repetition / presence / frequency), embedding_bias (logit_bias) and bad_words for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these is rejected at admission rather than silently decoded without them.",
           "status": "prototype",
           "title": "Enable Penalty",
           "type": "boolean"
@@ -1438,7 +1537,7 @@
         },
         "enable_penalty": {
           "default": false,
-          "description": "If true, enables the occurrence penalties (repetition / presence / frequency) for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these penalties is rejected at admission rather than silently decoded without them.",
+          "description": "If true, enables the occurrence penalties (repetition / presence / frequency), embedding_bias (logit_bias) and bad_words for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these is rejected at admission rather than silently decoded without them.",
           "status": "prototype",
           "title": "Enable Penalty",
           "type": "boolean"
@@ -1727,7 +1826,7 @@
             }
           ],
           "default": null,
-          "description": "Sampling variants captured as CUDA graphs with one-engine speculative decoding. 'greedy' serves decode batches whose requests all decode greedily; 'advanced' serves batches with a sampled request, one whose temperature, top-k, top-p or min-p does not resolve to greedy decoding (a seed or a penalty alone does not); 'temperature_only' serves sampled batches whose sampled requests set only a temperature, where the target tokens are sampled from vocabulary-sharded logits: MTP-Eagle one-model decode on models with the spec-decode fast paths (today Qwen3.5 checkpoints on SM 10.0/10.3 GPUs) with tensor parallelism, without attention DP, relaxed acceptance or watermark_config; or a DSpark draft embedded in the target checkpoint (the DeepSeek-V4 family) with tensor parallelism, or with attention DP and enable_lm_head_tp_in_adp. Both need no rejection sampling or penalties; elsewhere the first capture rejects it. By default every variant the engine supports is captured. Without 'temperature_only', temperature-only batches use 'advanced'. Without 'greedy', greedy batches use the sampled graphs ('temperature_only' if listed, else 'advanced') and still decode greedily, but add sampling-parameter and RNG-state uploads, take the sampled path in eager steps too, can break exact ties differently on 'advanced', and lose the argmax fast paths: with rejection sampling, argmax drafting and its LM-head-TP path, and the vocabulary-sharded target argmax where the model has one (models with the spec-decode fast paths and embedded DSpark drafts keep it by listing 'temperature_only', unless they use rejection sampling; DFlash with tensor parallelism keeps its shard selection without rejection sampling and with advanced_sampling_mode 'no_topk_no_topp'). Without 'advanced', a sampled batch that 'temperature_only' does not serve runs eagerly; under attention DP the whole step then runs eagerly on every rank.",
+          "description": "Sampling variants captured as CUDA graphs with one-engine speculative decoding. 'greedy' serves decode batches whose requests all decode greedily; 'advanced' serves batches with a sampled request, one whose temperature, top-k, top-p or min-p does not resolve to greedy decoding (a seed or a penalty alone does not); 'temperature_only' serves sampled batches whose sampled requests are unseeded and set only a temperature of at least 1e-4, where the target tokens are sampled from vocabulary-sharded logits: MTP-Eagle one-model decode with spec-decode fast paths, or with TLLM_SPEC_VOCAB_PARALLEL_TEMPERATURE=1 and an eligible vocabulary-sharded LM head. Both MTP-Eagle paths require tensor parallelism without attention DP, relaxed acceptance, guided decoding or watermark_config. Embedded DSpark drafts in the target checkpoint (the DeepSeek-V4 family) support this with tensor parallelism, or with attention DP and enable_lm_head_tp_in_adp. Both need no rejection sampling or penalties; elsewhere the first capture rejects it. By default every variant the engine supports is captured. Without 'temperature_only', temperature-only batches use 'advanced'. Without 'greedy', greedy batches use the sampled graphs ('temperature_only' if listed, else 'advanced') and still decode greedily, but add sampling-parameter and RNG-state uploads, take the sampled path in eager steps too, can break exact ties differently on 'advanced', and lose the argmax fast paths: with rejection sampling, argmax drafting and its LM-head-TP path, and the vocabulary-sharded target argmax where the model has one (models with the spec-decode fast paths and embedded DSpark drafts keep it by listing 'temperature_only', unless they use rejection sampling; DFlash with tensor parallelism keeps its shard selection without rejection sampling and with advanced_sampling_mode 'no_topk_no_topp'). Without 'advanced', a sampled batch that 'temperature_only' does not serve runs eagerly; under attention DP the whole step then runs eagerly on every rank.",
           "status": "prototype",
           "title": "Sampling Variants"
         }
@@ -1737,6 +1836,34 @@
     },
     "DeepSeekSparseAttentionConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "else": {
+            "properties": {
+              "kv_cache_offload_config": {
+                "properties": {
+                  "gpu_cache_factor": {
+                    "const": 2.0
+                  },
+                  "host_history_size": {
+                    "const": null
+                  }
+                }
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "enable_kv_cache_offload": {
+                "const": true
+              }
+            },
+            "required": [
+              "enable_kv_cache_offload"
+            ]
+          }
+        }
+      ],
       "description": "Configuration for DeepSeek Sparse Attention.",
       "properties": {
         "algorithm": {
@@ -1753,7 +1880,7 @@
         },
         "enable_kv_cache_offload": {
           "default": false,
-          "description": "Offload the KV history sparse attention selects from to host memory with KV cache manager v2: the MLA latent cache, or for DeepSeek-V4 the ratio-4 compressed cache. Each decode step fetches the units the indexer selects into a per-request GPU cache; the indexer and sliding-window caches remain on GPU. Only a decode-only worker, such as the generation worker of a disaggregated deployment, can offload.",
+          "description": "Offload the KV history sparse attention selects from to host memory with KV cache manager V2: the MLA latent cache for DeepSeek sparse attention, the ratio-4 compressed cache for DeepSeek-V4, or the sparse layers' main K/V for MiniMax-M3. Each decode step fetches the units the indexer selects into a per-request GPU cache; index keys, sliding-window and other resident caches remain on GPU. Requires single-token decode on a decode-only worker, such as the generation worker of a disaggregated deployment.",
           "status": "prototype",
           "title": "Enable Kv Cache Offload",
           "type": "boolean"
@@ -1848,7 +1975,7 @@
         },
         "kv_cache_offload_config": {
           "$ref": "#/$defs/SparseKvCacheOffloadConfig",
-          "description": "Memory sizing for KV cache offload. Applies only with enable_kv_cache_offload.",
+          "description": "GPU cache and host history sizing when enable_kv_cache_offload is enabled.",
           "status": "prototype"
         },
         "q_split_threshold": {
@@ -1906,6 +2033,34 @@
     },
     "DeepSeekV4SparseAttentionConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "else": {
+            "properties": {
+              "kv_cache_offload_config": {
+                "properties": {
+                  "gpu_cache_factor": {
+                    "const": 2.0
+                  },
+                  "host_history_size": {
+                    "const": null
+                  }
+                }
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "enable_kv_cache_offload": {
+                "const": true
+              }
+            },
+            "required": [
+              "enable_kv_cache_offload"
+            ]
+          }
+        }
+      ],
       "description": "Configuration for DeepSeek-V4 Sparse Attention.",
       "properties": {
         "algorithm": {
@@ -1930,7 +2085,7 @@
         },
         "enable_kv_cache_offload": {
           "default": false,
-          "description": "Offload the KV history sparse attention selects from to host memory with KV cache manager v2: the MLA latent cache, or for DeepSeek-V4 the ratio-4 compressed cache. Each decode step fetches the units the indexer selects into a per-request GPU cache; the indexer and sliding-window caches remain on GPU. Only a decode-only worker, such as the generation worker of a disaggregated deployment, can offload.",
+          "description": "Offload the KV history sparse attention selects from to host memory with KV cache manager V2: the MLA latent cache for DeepSeek sparse attention, the ratio-4 compressed cache for DeepSeek-V4, or the sparse layers' main K/V for MiniMax-M3. Each decode step fetches the units the indexer selects into a per-request GPU cache; index keys, sliding-window and other resident caches remain on GPU. Requires single-token decode on a decode-only worker, such as the generation worker of a disaggregated deployment.",
           "status": "prototype",
           "title": "Enable Kv Cache Offload",
           "type": "boolean"
@@ -2025,7 +2180,7 @@
         },
         "kv_cache_offload_config": {
           "$ref": "#/$defs/SparseKvCacheOffloadConfig",
-          "description": "Memory sizing for KV cache offload. Applies only with enable_kv_cache_offload.",
+          "description": "GPU cache and host history sizing when enable_kv_cache_offload is enabled.",
           "status": "prototype"
         },
         "q_split_threshold": {
@@ -2245,6 +2400,80 @@
         {
           "if": {
             "properties": {
+              "multimodal_config": {
+                "properties": {
+                  "encoder_data_parallel_size": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "encoder_data_parallel_size"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "multimodal_config"
+            ]
+          },
+          "then": {
+            "properties": {
+              "context_parallel_size": {
+                "const": 1
+              },
+              "pipeline_parallel_size": {
+                "const": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "allOf": [
+              {
+                "properties": {
+                  "enable_attention_dp": {
+                    "const": false
+                  }
+                },
+                "required": [
+                  "enable_attention_dp"
+                ]
+              },
+              {
+                "properties": {
+                  "multimodal_config": {
+                    "properties": {
+                      "encoder_data_parallel_size": {
+                        "minimum": 2,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "encoder_data_parallel_size"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "multimodal_config"
+                ]
+              }
+            ]
+          },
+          "then": {
+            "properties": {
+              "mm_encoder_only": {
+                "not": {
+                  "const": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
               "kv_cache_config": {
                 "properties": {
                   "defer_generation_only_release": {
@@ -2273,6 +2502,9 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/DynamicEplbPrefill"
         }
       ],
       "properties": {
@@ -3210,6 +3442,19 @@
           "status": "prototype",
           "title": "Max Stats Len",
           "type": "integer"
+        },
+        "memory_monitor_config": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryMonitorConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Configuration for the GPU memory monitor, which explains out-of-memory errors. Unset uses the defaults: a report when GPU memory runs out, and nothing else.",
+          "status": "prototype"
         },
         "mla_skip_correction_threshold": {
           "default": 8.0,
@@ -4249,7 +4494,7 @@
         },
         "enable_penalty": {
           "default": false,
-          "description": "If true, enables the occurrence penalties (repetition / presence / frequency) for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these penalties is rejected at admission rather than silently decoded without them.",
+          "description": "If true, enables the occurrence penalties (repetition / presence / frequency), embedding_bias (logit_bias) and bad_words for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these is rejected at admission rather than silently decoded without them.",
           "status": "prototype",
           "title": "Enable Penalty",
           "type": "boolean"
@@ -4651,6 +4896,105 @@
       "title": "DynamicBatchConfig",
       "type": "object"
     },
+    "DynamicEplbPrefill": {
+      "if": {
+        "properties": {
+          "moe_config": {
+            "properties": {
+              "load_balancer": {
+                "$ref": "#/$defs/MoePerLayerDynamicLoadBalancerConfig",
+                "required": [
+                  "mode"
+                ]
+              }
+            },
+            "required": [
+              "load_balancer"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "moe_config"
+        ],
+        "type": "object"
+      },
+      "then": {
+        "if": {
+          "not": {
+            "properties": {
+              "moe_config": {
+                "properties": {
+                  "load_balancer": {
+                    "properties": {
+                      "planner": {
+                        "enum": [
+                          "halo_r"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "planner"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "load_balancer"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "moe_config"
+            ],
+            "type": "object"
+          },
+          "properties": {
+            "prefill_cuda_graph_backend": {
+              "const": "breakable"
+            }
+          },
+          "required": [
+            "prefill_cuda_graph_backend"
+          ],
+          "type": "object"
+        },
+        "properties": {
+          "prefill_cuda_graph_backend": {
+            "enum": [
+              "disabled",
+              "breakable"
+            ]
+          },
+          "torch_compile_config": {
+            "not": {
+              "properties": {
+                "enable_piecewise_cuda_graph": {
+                  "const": true
+                }
+              },
+              "required": [
+                "enable_piecewise_cuda_graph"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "enable_attention_dp": {
+              "const": true
+            },
+            "prefill_capture_num_tokens": {
+              "const": [
+                8192
+              ]
+            }
+          }
+        }
+      }
+    },
     "Eagle3DecodingConfig": {
       "additionalProperties": false,
       "not": {
@@ -4778,7 +5122,7 @@
         },
         "enable_penalty": {
           "default": false,
-          "description": "If true, enables the occurrence penalties (repetition / presence / frequency) for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these penalties is rejected at admission rather than silently decoded without them.",
+          "description": "If true, enables the occurrence penalties (repetition / presence / frequency), embedding_bias (logit_bias) and bad_words for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these is rejected at admission rather than silently decoded without them.",
           "status": "prototype",
           "title": "Enable Penalty",
           "type": "boolean"
@@ -5107,7 +5451,7 @@
         },
         "enable_penalty": {
           "default": false,
-          "description": "If true, enables the occurrence penalties (repetition / presence / frequency) for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these penalties is rejected at admission rather than silently decoded without them.",
+          "description": "If true, enables the occurrence penalties (repetition / presence / frequency), embedding_bias (logit_bias) and bad_words for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these is rejected at admission rather than silently decoded without them.",
           "status": "prototype",
           "title": "Enable Penalty",
           "type": "boolean"
@@ -6472,7 +6816,7 @@
             }
           ],
           "default": null,
-          "description": "Maximum number of LoRA adapters that can be loaded simultaneously in GPU memory. Controls device-side LoRA cache size.",
+          "description": "Sizes the device-side LoRA cache for this many adapters at max_lora_rank, taking precedence over peft_cache_config.device_cache_percent when positive. Also sets the number of adapter slots in LoRA CUDA graphs (8 when unset). See the CUDA Graph Adapter Capacity section of the LoRA guide.",
           "title": "Max Loras"
         },
         "overlap_lora_and_base": {
@@ -6628,7 +6972,7 @@
         },
         "enable_penalty": {
           "default": false,
-          "description": "If true, enables the occurrence penalties (repetition / presence / frequency) for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these penalties is rejected at admission rather than silently decoded without them.",
+          "description": "If true, enables the occurrence penalties (repetition / presence / frequency), embedding_bias (logit_bias) and bad_words for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these is rejected at admission rather than silently decoded without them.",
           "status": "prototype",
           "title": "Enable Penalty",
           "type": "boolean"
@@ -6927,8 +7271,163 @@
       "title": "MambaStateConfig",
       "type": "object"
     },
+    "MemoryMonitorConfig": {
+      "additionalProperties": false,
+      "description": "Configuration for the GPU memory monitor.\n\nEach field corresponds to a ``TLLM_MEM_MONITOR*`` environment variable;\na variable set to a non-blank value overrides the field, and\n``TorchLlmArgs`` applies it when the arguments are validated. See\n``docs/source/features/memory-monitor.md``.",
+      "properties": {
+        "mode": {
+          "anyOf": [
+            {
+              "enum": [
+                "off",
+                "oom",
+                "full",
+                "0",
+                "1"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "enum": [
+                0,
+                1
+              ],
+              "type": "integer"
+            }
+          ],
+          "default": "oom",
+          "description": "'oom' reports out-of-memory errors that the executor's own error handling sees, with component rows for a matching PyTorch snapshot; 'full' also records startup, reports when it completes, compares later reports with that point and reports out-of-memory errors seen anywhere in the process; 'off' produces no reports on its own. YAML's unquoted off and on (booleans) and 0 and 1 are read as 'off' and 'full'. Overridden by TLLM_MEM_MONITOR.",
+          "title": "Mode"
+        },
+        "oom_report_interval_s": {
+          "default": 60.0,
+          "description": "Minimum seconds between two out-of-memory reports, at most a week. Overridden by TLLM_MEM_MONITOR_OOM_INTERVAL.",
+          "maximum": 604800.0,
+          "minimum": 0.0,
+          "title": "Oom Report Interval S",
+          "type": "number"
+        },
+        "periodic_report_interval_s": {
+          "anyOf": [
+            {
+              "maximum": 604800.0,
+              "minimum": 1.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "In 'full' mode, report every this many seconds while serving, at most once a week. Overridden by TLLM_MEM_MONITOR_INTERVAL, where 0 turns the periodic report off.",
+          "title": "Periodic Report Interval S"
+        },
+        "ranks": {
+          "anyOf": [
+            {
+              "items": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Ranks that report; all ranks when unset. Each must be below the job's world size. Overridden by TLLM_MEM_MONITOR_RANKS.",
+          "title": "Ranks"
+        },
+        "record_stacks": {
+          "default": false,
+          "description": "In 'full' mode, record the Python stack of every live PyTorch allocation so that unattributed PyTorch memory is broken down by the code that allocated it. Slows every PyTorch allocation; meant for reproducing a problem. Overridden by TLLM_MEM_MONITOR_STACKS.",
+          "title": "Record Stacks",
+          "type": "boolean"
+        },
+        "report_dir": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Directory to which every report except on-demand ones is also written, one file per report. It is created readable by its owner only, and only the newest 100 periodic reports of each rank and process are kept. Overridden by TLLM_MEM_MONITOR_DIR.",
+          "title": "Report Dir"
+        }
+      },
+      "title": "MemoryMonitorConfig",
+      "type": "object"
+    },
     "MiniMaxM3SparseAttentionConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "enable_kv_cache_offload": {
+                "const": true
+              }
+            },
+            "required": [
+              "enable_kv_cache_offload"
+            ]
+          },
+          "then": {
+            "properties": {
+              "implementation": {
+                "const": "msa"
+              },
+              "sparse_block_size": {
+                "const": 128
+              },
+              "sparse_disable_index_value": {
+                "const": true
+              },
+              "sparse_topk_blocks": {
+                "const": 16
+              }
+            },
+            "required": [
+              "implementation"
+            ]
+          }
+        },
+        {
+          "else": {
+            "properties": {
+              "kv_cache_offload_config": {
+                "properties": {
+                  "gpu_cache_factor": {
+                    "const": 2.0
+                  },
+                  "host_history_size": {
+                    "const": null
+                  }
+                }
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "enable_kv_cache_offload": {
+                "const": true
+              }
+            },
+            "required": [
+              "enable_kv_cache_offload"
+            ]
+          }
+        }
+      ],
       "description": "Configuration for MiniMax-M3 block-sparse attention.\n\nDrives the two-step sparse attention used by MiniMax-M3 layers 3..N:\n\n  1. An index attention branch projects a per-head Q vector and a single\n     replicated K vector, scores main K/V cache blocks, and selects the\n     top-k blocks per (num_kv_heads, q_token) pair, with init_blocks forced\n     at the head and local_blocks forced at the tail.\n  2. A sparse GQA attention runs only over the selected blocks.\n\nAt runtime one of the MiniMax-M3 sparse attention backends under\ntensorrt_llm._torch.attention.backends.sparse.minimax_m3 is selected. The\nchosen backend runs on top of a MiniMaxM3KVCacheManagerV2 that allocates a\npaged side index-K cache of shape [num_slots, 1, sparse_index_dim] parallel\nto the main K/V cache. The M3 checkpoint sets disable_index_value=True on\nevery sparse layer, so no index V cache is allocated.",
       "properties": {
         "algorithm": {
@@ -6937,9 +7436,16 @@
           "title": "Algorithm",
           "type": "string"
         },
+        "enable_kv_cache_offload": {
+          "default": false,
+          "description": "Offload the KV history sparse attention selects from to host memory with KV cache manager V2: the MLA latent cache for DeepSeek sparse attention, the ratio-4 compressed cache for DeepSeek-V4, or the sparse layers' main K/V for MiniMax-M3. Each decode step fetches the units the indexer selects into a per-request GPU cache; index keys, sliding-window and other resident caches remain on GPU. Requires single-token decode on a decode-only worker, such as the generation worker of a disaggregated deployment.",
+          "status": "prototype",
+          "title": "Enable Kv Cache Offload",
+          "type": "boolean"
+        },
         "fuse_qkv_index_projection": {
           "default": false,
-          "description": "Fuse Q/K/V and index-Q/index-K into one quantized projection. Index-Q is sharded with the KV heads and index-K is replicated. MSA batches also use a horizontal norm/RoPE/cache-insertion producer for prefill, mixed, and CUDA-graph decode execution. The MiniMax-M3-specific path requires the MSA implementation, indexer_kv_dtype='fp8', and an FP8 or NVFP4 main KV cache.",
+          "description": "Fuse Q/K/V and index-Q/index-K into one quantized projection. Index-Q is sharded with the KV heads and index-K is replicated. MSA batches also use a horizontal norm/RoPE/cache-insertion producer for prefill, mixed, and CUDA-graph decode execution. The MiniMax-M3-specific path requires the MSA implementation, indexer_kv_dtype='fp8', and an FP8 or NVFP4 main KV cache. With enable_kv_cache_offload, layers with an NVFP4 main KV cache skip the producer and run the unfused norm, RoPE and cache writes.",
           "status": "prototype",
           "title": "Fuse Qkv Index Projection",
           "type": "boolean"
@@ -6965,6 +7471,11 @@
           "status": "prototype",
           "title": "Indexer Kv Dtype",
           "type": "string"
+        },
+        "kv_cache_offload_config": {
+          "$ref": "#/$defs/SparseKvCacheOffloadConfig",
+          "description": "GPU cache and host history sizing when enable_kv_cache_offload is enabled.",
+          "status": "prototype"
         },
         "num_attention_heads": {
           "anyOf": [
@@ -7295,20 +7806,37 @@
     },
     "MoePerLayerDynamicLoadBalancerConfig": {
       "additionalProperties": false,
-      "description": "Configure per-layer dynamic EPLB with Halo-Q scheduling.",
+      "description": "Configure per-layer dynamic EPLB with HALO-Q or HALO-R scheduling.",
+      "else": {
+        "properties": {
+          "auxiliary_sms": {
+            "maximum": 8
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "planner": {
+            "const": "halo_r"
+          }
+        },
+        "required": [
+          "planner"
+        ]
+      },
       "properties": {
         "auxiliary_sms": {
           "default": 4,
-          "description": "Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the HALO-Q scheduler and then the in-switch copy of its plan on the copy stream, one CTA per SM. Must be smaller than the device SM count.",
-          "maximum": 8,
+          "description": "Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the replica planner and then the copy of its plan on the copy stream, one CTA per SM: the HALO-Q scheduler and the in-switch TMA copy (1 to 8 SMs, 4 by default), or the HALO-R scheduler and its relay copy (2 to 16 SMs, 16 by default). Must be smaller than the device SM count.",
+          "maximum": 16,
           "minimum": 1,
           "status": "prototype",
           "title": "Auxiliary Sms",
           "type": "integer"
         },
         "helper_slot_mode": {
-          "default": "per_layer_resident",
-          "description": "Storage of the helper slots. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass.",
+          "default": "shared_banks",
+          "description": "Storage of the helper slots. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. An unset value is `shared_banks`, or `per_layer_resident` with `planner: halo_r`.",
           "enum": [
             "per_layer_resident",
             "shared_banks"
@@ -7331,11 +7859,33 @@
           "status": "prototype",
           "title": "Num Slots",
           "type": "integer"
+        },
+        "planner": {
+          "default": "halo_q",
+          "description": "Replica planner and its helper-weight copy. `halo_q` plans hierarchical broadcast groups and copies helper weights with the TMA copy kernel. `halo_r` moves the routed tokens of each overloaded rank's hottest experts to the lowest-indexed ranks with room for them below the balanced load and copies those experts with a unicast relay over NVLink, in which each receiver pulls its share of the expert from the owner and writes it to every receiver. `halo_r` runs its scheduler and relay copy on `auxiliary_sms` CTAs (2 to 16, 16 by default), supports up to 4 helper slots per rank, an even EP size from 2 to 32 and at least 4 experts per rank.",
+          "enum": [
+            "halo_q",
+            "halo_r"
+          ],
+          "status": "prototype",
+          "title": "Planner",
+          "type": "string"
         }
       },
       "required": [
         "num_slots"
       ],
+      "then": {
+        "properties": {
+          "auxiliary_sms": {
+            "default": 16,
+            "minimum": 2
+          },
+          "helper_slot_mode": {
+            "default": "per_layer_resident"
+          }
+        }
+      },
       "title": "MoePerLayerDynamicLoadBalancerConfig",
       "type": "object"
     },
@@ -7637,6 +8187,21 @@
           "status": "prototype",
           "title": "Encoder Cuda Graph"
         },
+        "encoder_data_parallel_size": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Number of multimodal encoder replicas within the LLM tensor-parallel group. None preserves the model's existing encoder parallelism. An explicit value divides the group into this many replicas, each using tensor parallelism over tensor_parallel_size / encoder_data_parallel_size ranks, independently of LLM attention DP. Requires pipeline- and context-parallel sizes of 1.",
+          "status": "prototype",
+          "title": "Encoder Data Parallel Size"
+        },
         "encoder_scheduling_policy": {
           "$ref": "#/$defs/MultimodalEncoderSchedulingPolicy",
           "default": "DEFAULT",
@@ -7866,7 +8431,7 @@
         },
         "enable_penalty": {
           "default": false,
-          "description": "If true, enables the occurrence penalties (repetition / presence / frequency) for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these penalties is rejected at admission rather than silently decoded without them.",
+          "description": "If true, enables the occurrence penalties (repetition / presence / frequency), embedding_bias (logit_bias) and bad_words for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these is rejected at admission rather than silently decoded without them.",
           "status": "prototype",
           "title": "Enable Penalty",
           "type": "boolean"
@@ -8184,7 +8749,7 @@
         },
         "enable_penalty": {
           "default": false,
-          "description": "If true, enables the occurrence penalties (repetition / presence / frequency) for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these penalties is rejected at admission rather than silently decoded without them.",
+          "description": "If true, enables the occurrence penalties (repetition / presence / frequency), embedding_bias (logit_bias) and bad_words for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these is rejected at admission rather than silently decoded without them.",
           "status": "prototype",
           "title": "Enable Penalty",
           "type": "boolean"
@@ -9235,7 +9800,7 @@
         },
         "enable_penalty": {
           "default": false,
-          "description": "If true, enables the occurrence penalties (repetition / presence / frequency) for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these penalties is rejected at admission rather than silently decoded without them.",
+          "description": "If true, enables the occurrence penalties (repetition / presence / frequency), embedding_bias (logit_bias) and bad_words for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these is rejected at admission rather than silently decoded without them.",
           "status": "prototype",
           "title": "Enable Penalty",
           "type": "boolean"
@@ -9543,7 +10108,7 @@
         },
         "enable_penalty": {
           "default": false,
-          "description": "If true, enables the occurrence penalties (repetition / presence / frequency) for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these penalties is rejected at admission rather than silently decoded without them.",
+          "description": "If true, enables the occurrence penalties (repetition / presence / frequency), embedding_bias (logit_bias) and bad_words for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these is rejected at admission rather than silently decoded without them.",
           "status": "prototype",
           "title": "Enable Penalty",
           "type": "boolean"
@@ -10211,7 +10776,7 @@
         },
         "enable_penalty": {
           "default": false,
-          "description": "If true, enables the occurrence penalties (repetition / presence / frequency) for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these penalties is rejected at admission rather than silently decoded without them.",
+          "description": "If true, enables the occurrence penalties (repetition / presence / frequency), embedding_bias (logit_bias) and bad_words for one-model speculative decoding. Off by default because the penalties need a [num_seq_slots, vocab_size] occurrence-count workspace that is allocated up front (CUDA graphs capture fixed buffer addresses). While off, a request that asks for any of these is rejected at admission rather than silently decoded without them.",
           "status": "prototype",
           "title": "Enable Penalty",
           "type": "boolean"
@@ -10415,6 +10980,14 @@
           "title": "Allow Target Only Watermarking",
           "type": "boolean"
         },
+        "alpha": {
+          "default": 0.1,
+          "description": "Only used by 'gumbel_dual_key'. Probability that a token of ordinary or exact-match speculative decoding is drawn under the second key instead of the first, chosen from a random stream of the request: requests with the same prompt diverge, and a request seed reproduces the choice. 0 uses the first key only. Speculative decoding with rejection sampling ignores it.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Alpha",
+          "type": "number"
+        },
         "context_width": {
           "default": 4,
           "description": "Number of preceding tokens that seed each sampling decision. Larger values make the mark less robust to edits.",
@@ -10473,7 +11046,7 @@
       "type": "object"
     }
   },
-  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc5/_static/schemas/trtllm-serve-disagg-config.schema.json",
+  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc6/_static/schemas/trtllm-serve-disagg-config.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -10632,6 +11205,80 @@
     {
       "if": {
         "properties": {
+          "multimodal_config": {
+            "properties": {
+              "encoder_data_parallel_size": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "encoder_data_parallel_size"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "multimodal_config"
+        ]
+      },
+      "then": {
+        "properties": {
+          "context_parallel_size": {
+            "const": 1
+          },
+          "pipeline_parallel_size": {
+            "const": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "allOf": [
+          {
+            "properties": {
+              "enable_attention_dp": {
+                "const": false
+              }
+            },
+            "required": [
+              "enable_attention_dp"
+            ]
+          },
+          {
+            "properties": {
+              "multimodal_config": {
+                "properties": {
+                  "encoder_data_parallel_size": {
+                    "minimum": 2,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "encoder_data_parallel_size"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "multimodal_config"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "mm_encoder_only": {
+            "not": {
+              "const": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
           "kv_cache_config": {
             "properties": {
               "defer_generation_only_release": {
@@ -10660,6 +11307,9 @@
           }
         }
       }
+    },
+    {
+      "$ref": "#/$defs/DynamicEplbPrefill"
     },
     {
       "if": {
@@ -11714,6 +12364,19 @@
       "title": "Max Stats Len",
       "type": "integer"
     },
+    "memory_monitor_config": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MemoryMonitorConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Configuration for the GPU memory monitor, which explains out-of-memory errors. Unset uses the defaults: a report when GPU memory runs out, and nothing else.",
+      "status": "prototype"
+    },
     "mla_skip_correction_threshold": {
       "default": 8.0,
       "description": "Threshold for threshold-based skip-correction. This is used only when enable_mla_skip_correction is True. The default is 8. The maximum supported value depends on the selected kernel's BMM2 dtype: 8 for E4M3, 15 for FP16, and 32 for BF16.",
@@ -12628,6 +13291,6 @@
     }
   },
   "required": [],
-  "title": "TensorRT-LLM 1.4.0rc5 trtllm-serve disaggregated --config",
+  "title": "TensorRT-LLM 1.4.0rc6 trtllm-serve disaggregated --config",
   "type": "object"
 }

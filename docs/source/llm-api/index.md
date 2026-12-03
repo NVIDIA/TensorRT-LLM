@@ -133,7 +133,7 @@ The `py_executor` property contains the timed scopes in `create_py_executor()`, 
 | `speculative_decoding_resource_manager_creation_seconds` | Construct the speculative-decoding resource manager. |
 | `speculative_drafter_creation_seconds` | Construct the speculative drafter. |
 | `initial_py_executor_creation_seconds_for_kv_cache_estimation` | Construct the temporary PyExecutor for KV cache capacity estimation, which includes the initial model engine warmup. |
-| `kv_cache_capacity_configuration_seconds` | Determine final KV cache capacity from the temporary executor and available memory. |
+| `kv_cache_capacity_configuration_seconds` | Profile an eligible multimodal encoder before temporary executor allocation, then determine final KV cache capacity from the temporary executor and available memory. Includes both profiling phases when the encoder probe runs. |
 | `final_kv_cache_creation_seconds` | Construct the final KV cache retained for serving. |
 | `final_py_executor_creation_seconds` | Using the final KV cache, construct the final PyExecutor retained for serving, which includes the final model engine warmup. |
 | `worker_start_seconds` | Start the final PyExecutor worker. |
@@ -242,10 +242,10 @@ configured environment variable takes precedence.
 | `TORCHINDUCTOR_CACHE_DIR` | `/tmp/torchinductor_$USER` | `inductor` |
 | `TRITON_CACHE_DIR` | `$HOME/.triton/cache` | `triton` |
 | `TORCH_EXTENSIONS_DIR` | `$HOME/.cache/torch_extensions` | `torch_extensions` |
-| `FLASHINFER_WORKSPACE_BASE` | `$HOME/.cache/flashinfer` | `flashinfer` |
+| `FLASHINFER_WORKSPACE_BASE` | `$HOME/.cache/tensorrt_llm/flashinfer/rank-N` in MPI workers (see below), `$HOME/.cache/flashinfer` otherwise | `flashinfer/rank-N` in MPI workers, `flashinfer` otherwise |
 | `CUTE_DSL_CACHE_DIR` | `/tmp/$USER/cutlass_python_cache` | `cute_dsl` |
 | `DG_JIT_CACHE_DIR` | `$HOME/.deep_gemm` | `deep_gemm` |
-| `TLLM_JIT_SHARE_DIR` | Disabled | Not set (one directory per launch, see below) |
+| `TLLM_JIT_SHARE_DIR` | Not set: `/tmp/tllm-jit-<uid>/<launch>` for a launch of several processes per node (see below) | Not set (one directory per launch, see below) |
 | `TRTLLM_DG_CACHE_DIR` | Disabled | `trtllm_deep_gemm` |
 | `CUDA_CACHE_PATH` | `$HOME/.nv/ComputeCache` | `cuda` |
 
@@ -295,6 +295,25 @@ ignores the setting with a warning. A process waits for another process's build
 at most `TLLM_JIT_SHARE_WAIT_S` seconds (default 60) and then builds the kernel
 itself, as it does whenever the directory cannot be used.
 `TLLM_JIT_SHARE_LOG=1` records each kernel in `<TLLM_JIT_SHARE_DIR>/log`.
+
+Without `TLLM_JIT_SHARE_DIR`, the processes of a launch that run on one node share their
+builds this way by default, through `/tmp/tllm-jit-<uid>/<launch>` on the node's local disk.
+This applies to a launch of several processes per node that its launcher names: a PMIx
+namespace, a Slurm job step, a torchrun run (`--rdzv_id` or `--standalone`), or a DWDP
+rendezvous. That directory leaves DeepGEMM's disk cache where it is, and launch directories
+whose processes have all exited are removed after six hours.
+`TLLM_JIT_SHARE_DEFAULT=0` turns the default directory off. Where it cannot be used (another
+user can write to `/tmp/tllm-jit-<uid>`, or no launcher names the launch), each process builds
+its kernels itself and logs why once.
+
+During the memory-profiling warmup, ops that opt in build their JIT kernels ahead, in
+parallel, on worker processes of each rank (KernelBuilder). The workers start only while the
+rank's GPU keeps 8 GiB free, and stop when the warmup ends.
+`TLLM_KERNEL_BUILDER_WORKERS` caps the workers of a rank (default: its share of the CPUs, up
+to 8). A worker that does not reply to a build within `TLLM_KERNEL_BUILDER_BUILD_TIMEOUT_S`
+seconds (default 900; `0` waits without a limit) is stopped, and that kernel builds where it is
+first used. `TLLM_KERNEL_BUILDER=0` starts no worker and turns the default sharing directory off:
+every kernel then builds where it is first used.
 
 Note that, when `TRTLLM_CACHE_DIR` is set, the FlashInfer workspace isolation
 mechanism described below still applies. This will prevent race conditions
@@ -390,14 +409,23 @@ Python launcher.
 
 ### FlashInfer JIT workspaces for MPI workers
 
-`trtllm-llmapi-launch` ranks and dynamically spawned `MpiPoolSession` workers
-isolate FlashInfer JIT workspaces by default. Each process claims a locked,
+`trtllm-llmapi-launch` ranks and dynamically spawned `MpiPoolSession` workers,
+single-rank and single-GPU ones included, isolate FlashInfer JIT workspaces by
+default. Each process claims a locked,
 persistent cache slot under `~/.cache/tensorrt_llm/flashinfer` that holds its
 generated sources, compiled modules and downloaded FlashInfer artifacts, so
 concurrent MPI processes never write to each other's compiler inputs while JIT
 artifacts stay warm across launches. Set
 `TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0` before invoking the launcher or
 creating the LLM instance to disable this behavior.
+
+Workspaces outside these slots, such as FlashInfer's default
+`~/.cache/flashinfer`, are not reused. The first launch, and each additional
+slot that concurrent jobs claim, downloads and compiles FlashInfer artifacts
+again. On a host without network access, pre-populate an explicit
+`FLASHINFER_CUBIN_DIR` and set `FLASHINFER_NO_DOWNLOAD=1` as described below,
+or set `TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0` to keep using the shared
+workspace.
 
 Downloaded TRTLLM-Gen FMHA kernel cubins are the exception: FlashInfer only
 loads them and never compiles them, so ranks with persistent slots share them
@@ -495,3 +523,27 @@ mpirun -n 1 --oversubscribe --allow-run-as-root python my_llm_task.py
 ```
 
 This command can help avoid related runtime issues.
+
+### Multi-node hanging in OpenMPI TCP broadcast on multi-NIC hosts
+
+When launching multi-node MPI jobs with OpenMPI `--mca pml ob1 --mca btl self,tcp` on hosts that expose multiple IP interfaces (such as secondary RoCE or InfiniBand interfaces shared with RDMA traffic), OpenMPI establishes TCP connections across all active IP interfaces by default and stripes large rendezvous `MPI_Bcast` payloads (above `btl_tcp_eager_limit`, 64 KiB by default, e.g., large multimodal or long-context request broadcasts in `safe_broadcast`) across every interface. An MTU mismatch, asymmetric routing (`rp_filter=1`), or congestion on any secondary interface can stall large broadcasts while small eager messages continue to pass.
+
+Pin both OpenMPI TCP data-plane and out-of-band control traffic (PRRTE in Open MPI 5.x, ORTE in Open MPI 4.x) to the node's management or pod interface (avoid hardcoding an interface name across clusters with different NIC naming):
+
+```bash
+mpirun ... \
+  --mca pml ob1 \
+  --mca btl self,tcp \
+  --mca btl_tcp_if_include <mgmt_interface> \
+  --mca oob_tcp_if_include <mgmt_interface>
+```
+
+Equivalently, export the matching MCA environment variables before `mpirun` starts:
+
+```bash
+export OMPI_MCA_btl_tcp_if_include=<mgmt_interface>
+# Open MPI 5.x (PRRTE):
+export PRTE_MCA_oob_tcp_if_include=<mgmt_interface>
+# Open MPI 4.x (ORTE):
+export OMPI_MCA_oob_tcp_if_include=<mgmt_interface>
+```

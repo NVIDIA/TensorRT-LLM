@@ -38,15 +38,15 @@ from ..llmapi.mpi_session import set_mpi_session_cpp
 from ..llmapi.tokenizer import TokenizerBase
 from ..llmapi.tracer import VizTracer, set_global_tracer
 from ..llmapi.utils import ManagedThread, logger_debug, print_traceback_on_error
-from .base_worker import BaseWorker, _init_hf_modules
+from .base_worker import BaseWorker, _init_hf_modules, pack_final_responses
 from .ipc import FusedIpcQueue, IpcQueue
-from .postproc_worker import (PostprocWorker, PostprocWorkerConfig,
-                              postproc_worker_main)
+from .postproc_worker import PostprocWorker, postproc_worker_main
 from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
-from .utils import (ErrorResponse, IntraProcessQueue, RequestError,
-                    WorkerCommIpcAddrs)
+from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
+                    RequestError, WorkerCommIpcAddrs,
+                    _check_collective_rpc_guard)
 from .worker_process_monitor import capture_worker_process_identity
 
 __all__ = [
@@ -119,8 +119,6 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         methods coordinate multi-rank execution internally; other methods require
         a single-rank deployment, as with the MPI proxy dispatchers.
         """
-        from .proxy import _check_collective_rpc_guard
-
         _check_collective_rpc_guard(self.llm_args.parallel_config.world_size,
                                     unique_reply_rank,
                                     target_ranks,
@@ -637,6 +635,12 @@ def worker_main(
             logger.error("Failed to deliver error message to proxy")
         return
 
+    # The leader sends responses straight to the proxy unless it post-processes
+    # them or routes them to frontends, so the other ranks can pack the final
+    # responses of their prefill-only requests.
+    if not postproc_worker_config.enabled and multi_frontend_addrs is None:
+        worker.engine.peer_response_packer = pack_final_responses
+
     # Optionally disable GC (default: not disabled)
     if os.getenv("TRTLLM_WORKER_DISABLE_GC", "0") == "1":
         gc.disable()
@@ -657,6 +661,7 @@ def worker_main(
                     worker.set_frontend_result_queues(frontend_result_queues)
                 else:
                     worker.set_result_queue(result_queue)
+                    worker.proxy_holds_results = True
 
                 # Send ready signal with confirmation
                 ready_msg = (ready_signal, None, worker_process_identities)

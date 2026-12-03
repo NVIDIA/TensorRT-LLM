@@ -66,6 +66,7 @@ from cutlass.cute import runtime as _crt
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils.smem_allocator import SmemAllocator
 
+from ....cute_dsl_file_cache import KernelCache
 from . import gvr_topk_decode_self_sampling_bf16 as _bf16
 from . import gvr_topk_decode_self_sampling_fp16 as _fp16
 
@@ -8269,7 +8270,7 @@ class GvrMainKernel:
 # ---------------------------------------------------------------------------
 # compile cache + torch-facing entry
 # ---------------------------------------------------------------------------
-_COMPILE_CACHE = {}
+_COMPILE_CACHE = KernelCache(f"{__name__}._COMPILE_CACHE", __file__)
 
 
 def get_compiled(
@@ -16069,7 +16070,7 @@ class GvrTopkRegKernel:
 # ---------------------------------------------------------------------------
 # host wrapper: compile cache + route()-driven entry
 # ---------------------------------------------------------------------------
-_COMPILE_CACHE__reg: dict = {}
+_COMPILE_CACHE__reg: dict = KernelCache(f"{__name__}._COMPILE_CACHE__reg", __file__)
 
 
 def get_compiled__reg(
@@ -16200,6 +16201,8 @@ def get_compiled__reg(
         succ_la = 0  # only GvrTopkRegKernel.kern_cr takes the lookahead
     if succ_la:
         key += (("succ_la", int(succ_la)),)
+    if pcw:
+        key += (("pcw_bins", int(pcw_bins)),)
     static_env_bf16 = (
         tuple(map(int, static_env_bf16))
         if dtype == "bf16" and not pcw and not code_radix and static_env_bf16 is not None
@@ -16212,7 +16215,8 @@ def get_compiled__reg(
         assert static_k is None or static_k == static_env_bf16[2]
         assert static_npad is None or static_npad == static_env_bf16[1]
         key += ("static_env_bf16",) + static_env_bf16
-    compiled = _COMPILE_CACHE__reg.get(key)
+    # A dump needs a compile, so it skips the stored kernels.
+    compiled = dict.get(_COMPILE_CACHE__reg, key) if dump_dir else _COMPILE_CACHE__reg.get(key)
     if compiled is None:
         from cutlass.cute import runtime as _crt
 
@@ -16521,22 +16525,25 @@ class GvrClusKernel:
     ``dtype`` is Float32, BFloat16 or Float16. 16-bit builds read 16-byte vectors of
     eight elements and require ``hint_free``; ``det`` is FP32-only (the host never
     builds it for 16-bit logits). ``sample_floor`` is the minimum sample count of the
-    varlen ladder of 16-bit and 3-CTA builds (other FP32 builds: 256). ``envf`` and the
-    ``*_bf16`` knobs act only on BFloat16 with ``det`` off:
+    varlen ladder of 16-bit and 3-CTA builds (other FP32 builds: 256). With ``det`` off:
 
-    - ``envf`` (varlen only): SMP/TGT/SS2/TGT2 carry the ladder of the envelope
+    - ``envf`` (BFloat16 varlen only): SMP/TGT/SS2/TGT2 carry the ladder of the envelope
       length ``n``; its sample is loaded before the prologue, and rows of length
       ``n`` reuse both.
-    - ``fused_merge_bf16``: the merge runs ``merge_scan_cursor_clus_bf16``.
-    - ``push_merge_bf16``: each CTA pushes its histogram to every peer with st.async
-      on an mbarrier; the merge reads peer counts from local shared memory and needs
-      no cluster sync beyond the first attempt's wait for the peers' mbarrier init.
-    - ``async_refine_bf16``: rows with mc <= QUADC_CLUS send their crossing
-      candidates to rank 0 with st.async on rank 0's mbarrier.
+    - ``fused_merge`` (BFloat16 and Float32, ``nbs == 256``): the merge runs
+      ``merge_scan_cursor_clus_bf16``.
+    - ``push_merge`` (BFloat16 and Float32, ``nbs == 256``): each CTA pushes its
+      histogram to every peer with st.async on an mbarrier; the merge reads peer counts
+      from local shared memory and needs no cluster sync beyond the first attempt's wait
+      for the peers' mbarrier init (releasing when ``fin`` is enabled so peers observe
+      rank 0's ``s_list`` initialization).
+    - ``async_refine_bf16`` (BFloat16 only): rows with mc <= QUADC_CLUS send their
+      crossing candidates to rank 0 with st.async on rank 0's mbarrier.
 
     BF16 rows that make no plain DSMEM store after the merge (whole rows,
     async-refine rows) arrive relaxed at the exit barrier and skip it under
-    ``push_merge_bf16``; other rows keep the releasing cluster sync.
+    ``push_merge``; FP32 whole rows without ``fin`` also skip it under
+    ``push_merge``; other rows keep the releasing cluster sync.
     """
 
     def __init__(
@@ -16557,8 +16564,8 @@ class GvrClusKernel:
         sample_floor: int = 256,
         envf: bool = False,
         async_refine_bf16: bool = False,
-        fused_merge_bf16: bool = False,
-        push_merge_bf16: bool = False,
+        fused_merge: bool = False,
+        push_merge: bool = False,
         wave_sms: int = 148,
         pdl: bool = False,
         fin_k: int = 0,
@@ -16566,17 +16573,16 @@ class GvrClusKernel:
     ) -> None:
         self.det = bool(det)
         self.wave_sms = int(wave_sms)  # route() wave budget of the big-occupancy flag
-        self.push_merge_bf16 = (
-            bool(push_merge_bf16) and dtype is cutlass.BFloat16 and not self.det and nbs == 256
+        allow_merge_opt = (
+            dtype in (cutlass.BFloat16, cutlass.Float32) and not self.det and nbs == 256
         )
+        self.push_merge = bool(push_merge) and allow_merge_opt
         self.sample_floor = 256 if dtype is cutlass.Float32 and cs != 3 else int(sample_floor)
         self.envf = bool(envf) and dtype is cutlass.BFloat16 and bool(varlen) and not bool(det)
         self.async_refine_bf16 = (
             bool(async_refine_bf16) and dtype is cutlass.BFloat16 and not self.det
         )
-        self.fused_merge_bf16 = (
-            bool(fused_merge_bf16) and dtype is cutlass.BFloat16 and not self.det and nbs == 256
-        )
+        self.fused_merge = bool(fused_merge) and allow_merge_opt
         # pdl: wait for the predecessor before any load, then release the dependents.
         self.pdl = bool(pdl)
         # fin_k > 0 (``call_fin``): each row's rank-0 CTA also runs the CSA2 paged decode finalize
@@ -16856,7 +16862,7 @@ class GvrClusKernel:
     # Semantics, the DSMEM v4 load spelling, the register accumulation and
     # the prefix-biased STS.128 cursor write are IDENTICAL to merge_scan0.
     # NO barrier inside (caller pays the merge-publish barrier).
-    # receive (push_merge_bf16): rank r's counts come from this CTA's copy at
+    # receive (push_merge): rank r's counts come from this CTA's copy at
     # receive[r * NBS + bin] instead of DSMEM (own counts from s_hist).
     # ------------------------------------------------------------------
     @cute.jit
@@ -17318,11 +17324,11 @@ class GvrClusKernel:
         s_kmm = smem.allocate_tensor(  # [0]=kmin [1]=kmax
             cutlass.Uint32, cute.make_ordered_layout((2,), order=(0,)), byte_alignment=8
         )
-        # BF16 knobs: s_wsum = NBS / 32 warp totals (fused_merge_bf16); s_mbar =
-        # candidate mbarrier, used on rank 0 (async_refine_bf16); s_recv = CS
-        # histogram slots, slot r from rank r, completing on s_hmbar
-        # (push_merge_bf16).
-        if cutlass.const_expr(self.fused_merge_bf16):
+        # Merge / BF16 buffers: s_wsum = NBS / 32 warp totals (fused_merge);
+        # s_mbar = candidate mbarrier, used on rank 0 (async_refine_bf16);
+        # s_recv = CS histogram slots, slot r from rank r, completing on
+        # s_hmbar (push_merge).
+        if cutlass.const_expr(self.fused_merge):
             s_wsum = smem.allocate_tensor(
                 cutlass.Int32, cute.make_ordered_layout((8,), order=(0,)), byte_alignment=16
             )
@@ -17336,7 +17342,7 @@ class GvrClusKernel:
             if tidx == cutlass.Int32(0):
                 _mbar_init__regclus(mbar_addr, cutlass.Int32(1))
                 _mbar_init_fence__regclus()
-        if cutlass.const_expr(self.push_merge_bf16):
+        if cutlass.const_expr(self.push_merge):
             s_recv = smem.allocate_tensor(
                 cutlass.Int32,
                 cute.make_ordered_layout((self.cs * self.nbs,), order=(0,)),
@@ -17391,10 +17397,15 @@ class GvrClusKernel:
         # every cluster barrier below stays aligned; short rows already
         # emitted identity + -1 tail in the prologue) ----
         if short == cutlass.Int32(0):
-            if cutlass.const_expr(self.push_merge_bf16):
-                # arrive after the s_hmbar init and its release fence; each CTA
-                # waits on it at the first merge before pushing into peer s_recv
-                C._cluster_arrive_relaxed_aligned()
+            if cutlass.const_expr(self.push_merge):
+                # Arrive after the s_hmbar init and its release fence; each CTA
+                # waits on it at the first merge before pushing into peer s_recv.
+                # When fin is enabled, rank 0 also initializes s_list above, so
+                # use a releasing arrive to order peer DSMEM P5 writes after it.
+                if cutlass.const_expr(self.fin):
+                    C._cluster_arrive_aligned()
+                else:
+                    C._cluster_arrive_relaxed_aligned()
             # ---- row bases (pre_idx is request-level under varlen) ----
             row64 = cutlass.Int64(row)
             if cutlass.const_expr(self.dtype == cutlass.Float32):
@@ -18103,7 +18114,7 @@ class GvrClusKernel:
 
                 # ---- cluster merge ----
                 s_recv_v = None
-                if cutlass.const_expr(self.push_merge_bf16):
+                if cutlass.const_expr(self.push_merge):
                     # push this CTA's final histogram into slot `rank` of every
                     # peer's s_recv; warp 0 then waits on s_hmbar (phase att & 1)
                     # for the CS - 1 peer histograms. The retry clus.sync keeps a
@@ -18135,8 +18146,6 @@ class GvrClusKernel:
                                 s_hmbar.iterator.toint(), att & cutlass.Int32(1)
                             )
                     cute.arch.barrier()
-                elif cutlass.const_expr(self.dtype == cutlass.BFloat16):
-                    C._cluster_sync_aligned()  # ==== clus.sync (merge) ====
                 else:
                     C._cluster_sync_aligned()  # ==== clus.sync (merge) ====
                 myn = s_scal[0]
@@ -18162,7 +18171,7 @@ class GvrClusKernel:
                             s_prebin[tb_ * cutlass.Int32(4) + cutlass.Int32(1)] = q1_
                             s_prebin[tb_ * cutlass.Int32(4) + cutlass.Int32(2)] = q2_
                             s_prebin[tb_ * cutlass.Int32(4) + cutlass.Int32(3)] = q3_
-                if cutlass.const_expr(self.fused_merge_bf16):
+                if cutlass.const_expr(self.fused_merge):
                     merge_scan_cursor_clus_bf16(
                         s_hist,
                         s_mrg,
@@ -18249,11 +18258,11 @@ class GvrClusKernel:
                 mc = m
             if cutlass.const_expr(self.dtype == cutlass.BFloat16):
                 # lifew = 1: the row takes the exit cluster barrier. Under
-                # push_merge_bf16 no peer reads this CTA's shared memory, so whole
+                # push_merge no peer reads this CTA's shared memory, so whole
                 # rows and async-refine rows skip it. Cluster-uniform: whole, degen
                 # and mc come from the merged histogram.
                 lifew = cutlass.Int32(1)
-                if cutlass.const_expr(self.push_merge_bf16):
+                if cutlass.const_expr(self.push_merge):
                     if whole == cutlass.Int32(1):
                         lifew = cutlass.Int32(0)
                     if cutlass.const_expr(self.async_refine_bf16):
@@ -18628,7 +18637,8 @@ class GvrClusKernel:
             # NO later cluster barrier. BF16 splits it per row (see lifew): whole
             # and async-refine rows arrive relaxed (or skip it), the rest with
             # release; rank 0 of an async-refine row then waits on its mbarrier
-            # for the m candidates.
+            # for the m candidates. FP32 whole rows without fin also skip it
+            # under push_merge.
             if cutlass.const_expr(self.async_refine_bf16):
                 if whole == cutlass.Int32(0):
                     if degen == cutlass.Int32(1) or mc > cutlass.Int32(QUADC_CLUS__clus):
@@ -18651,6 +18661,11 @@ class GvrClusKernel:
                     else:
                         C._cluster_arrive_aligned()
                     C._cluster_wait_aligned()
+            elif cutlass.const_expr(self.push_merge and not self.fin):
+                # Whole rows make no DSMEM store after the merge, and every peer
+                # push into this CTA completed on s_hmbar before the merge.
+                if whole == cutlass.Int32(0):
+                    C._cluster_sync_aligned()  # ==== clus.sync (exit) ====
             else:
                 C._cluster_sync_aligned()  # ==== clus.sync (exit) ====
 
@@ -19410,7 +19425,7 @@ class GvrClusKernel:
 # ---------------------------------------------------------------------------
 # compile cache + torch-facing entry
 # ---------------------------------------------------------------------------
-_COMPILE_CACHE__clus = {}
+_COMPILE_CACHE__clus = KernelCache(f"{__name__}._COMPILE_CACHE__clus", __file__)
 
 
 def get_compiled__clus(
@@ -19426,9 +19441,9 @@ def get_compiled__clus(
     dtype: str = "f32",
     sample_floor: int = 256,
     async_refine_bf16: bool = False,
-    fused_merge_bf16: bool = False,
+    fused_merge: bool = False,
     envf: bool = False,
-    push_merge_bf16: bool = False,
+    push_merge: bool = False,
     wave_sms: int = 148,
     pdl: bool = False,
     fin_k: int = 0,
@@ -19443,10 +19458,15 @@ def get_compiled__clus(
 
     ``dtype`` is the logits tag ('f32', 'bf16' or 'f16'); 16-bit tags need
     ``hint_free`` and ``det=False``. ``sample_floor`` applies to the 16-bit tags and to
-    3-CTA clusters, ``envf`` and the ``*_bf16`` options to 'bf16' only; see GvrClusKernel.
+    3-CTA clusters, ``envf`` and ``async_refine_bf16`` to 'bf16' only, and
+    ``push_merge`` / ``fused_merge`` to non-deterministic 'bf16' and 'f32'
+    builds with ``nbs == 256``; see GvrClusKernel.
     """
     if det:
         assert dtype == "f32", "deterministic mode is fp32-only"
+    allow_merge_opt = dtype in ("bf16", "f32") and not det and tpl[3] == 256
+    fused_merge_opt = bool(fused_merge) and allow_merge_opt
+    push_merge_opt = bool(push_merge) and allow_merge_opt
     key = (
         (
             tuple(tpl),
@@ -19454,7 +19474,7 @@ def get_compiled__clus(
             cmp_,
             int(sample_floor) if dtype != "f32" or tpl[4] == 3 else 256,
             bool(async_refine_bf16) if dtype == "bf16" else False,
-            bool(fused_merge_bf16) if dtype == "bf16" else False,
+            fused_merge_opt,
             options_extra,
             bool(varlen),
             int(next_n),
@@ -19464,7 +19484,7 @@ def get_compiled__clus(
             str(dtype),
         )
         + (("envf",) if envf else ())
-        + (("push_merge_bf16",) if push_merge_bf16 and dtype == "bf16" else ())
+        + (("push_merge",) if push_merge_opt else ())
         + ((("wave_sms", int(wave_sms)),) if int(wave_sms) != 148 else ())
         + (("pdl",) if pdl else ())
         + (("fin", int(fin_k), int(fin_page)) if fin_k else ())
@@ -19489,9 +19509,9 @@ def get_compiled__clus(
         dtype=_dtype_of(dtype),
         sample_floor=sample_floor,
         async_refine_bf16=bool(async_refine_bf16) if dtype == "bf16" else False,
-        fused_merge_bf16=bool(fused_merge_bf16) if dtype == "bf16" else False,
+        fused_merge=fused_merge_opt,
         envf=bool(envf),
-        push_merge_bf16=bool(push_merge_bf16) if dtype == "bf16" else False,
+        push_merge=push_merge_opt,
         wave_sms=wave_sms,
         pdl=pdl,
         fin_k=fin_k,
@@ -23827,7 +23847,7 @@ class GvrRegClusKernel:
 # ---------------------------------------------------------------------------
 # host wrapper: compile cache + route()-driven entry
 # ---------------------------------------------------------------------------
-_COMPILE_CACHE__regclus: dict = {}
+_COMPILE_CACHE__regclus: dict = KernelCache(f"{__name__}._COMPILE_CACHE__regclus", __file__)
 
 
 def get_compiled__regclus(
@@ -23918,7 +23938,10 @@ def get_compiled__regclus(
         assert 0 < static_env_bf16[0] <= static_env_bf16[1]
         assert static_env_bf16[2] == tpl[3] == 1024
         key += ("static_env_bf16",) + static_env_bf16
-    compiled = _COMPILE_CACHE__regclus.get(key)
+    # A dump needs a compile, so it skips the stored kernels.
+    compiled = (
+        dict.get(_COMPILE_CACHE__regclus, key) if dump_dir else _COMPILE_CACHE__regclus.get(key)
+    )
     if compiled is None:
         from cutlass.cute import runtime as _crt
 
@@ -24509,7 +24532,9 @@ class ComplementKernel:
             )
 
 
-_COMPLEMENT_COMPILE_CACHE: dict[tuple[Any, ...], Any] = {}
+_COMPLEMENT_COMPILE_CACHE: dict[tuple[Any, ...], Any] = KernelCache(
+    f"{__name__}._COMPLEMENT_COMPILE_CACHE", __file__
+)
 
 
 def get_compiled_complement(

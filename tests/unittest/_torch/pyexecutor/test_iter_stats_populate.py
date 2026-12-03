@@ -216,8 +216,9 @@ def _build_fake_self(
       * ``executor_request_queue.get_request_queue_size()`` — for
         top-level ``num_queued_requests`` (not one of the fields
         exercised here)
-      * ``resource_manager.resource_managers.get(...)`` — returns None so
-        the KV-cache-stats block is skipped entirely
+      * ``resource_manager.resource_managers.get(...)`` — a KV cache manager
+        reporting zeroed ``KvCacheStats`` and no per-iteration KV stats (the
+        KV fields are not exercised here)
       * ``drafter`` — None (spec-decode block no-ops when
         ``stats.specdec_stats`` is None, which is the default on a fresh
         ``IterationStats``)
@@ -239,7 +240,12 @@ def _build_fake_self(
     fake.iter_counter = 1
     fake.executor_request_queue.get_request_queue_size.return_value = len(queued_items)
     fake.executor_request_queue.get_request_queue.return_value.queue = queued_items
-    fake.resource_manager.resource_managers.get.return_value = None
+    kv_cache_manager = MagicMock()
+    kv_cache_manager.get_kv_cache_stats.return_value = KvCacheStats()
+    kv_cache_manager.get_iteration_stats.return_value = None
+    fake.resource_manager.resource_managers.get.return_value = kv_cache_manager
+    fake._kv_iter_stats_interval = 1
+    fake._last_kv_iter_stats_fetch_iter = None
     fake.drafter = None
     fake.model_engine = types.SimpleNamespace(iter_states=model_engine_iter_states)
     fake.enable_attention_dp = enable_attention_dp
@@ -1125,7 +1131,11 @@ def test_attention_dp_fanout_preserves_rank_local_kv_snapshots(
         stats.kv_cache_stats = _make_kv_cache_snapshot(rank * 10)
         stats.cross_kv_cache_stats = _make_kv_cache_snapshot(rank * 10 + 30)
         expected.append(json.loads(stats.to_json_str()))
-        buffer.queue(stats, is_rank0=rank == 0)
+        buffer.queue(
+            stats,
+            is_rank0=rank == 0,
+            executor_loop={"kind": "loop", "per_iter": {"globalRank": rank, "numDummyRequests": 1}},
+        )
         # The queued payload must own primitive values, not native references.
         stats.kv_cache_stats.used_num_blocks = 99
         stats.kv_cache_stats.cache_hit_rate = 0.0
@@ -1146,6 +1156,10 @@ def test_attention_dp_fanout_preserves_rank_local_kv_snapshots(
         exported = json.loads(row)
         assert exported["attentionDpRank"] == rank
         assert exported["inflightBatchingStats"]["numGenRequests"] == rank + 1
+        if rank == 0:
+            assert exported["executorLoop"]["per_iter"] == {"globalRank": 0, "numDummyRequests": 1}
+        else:
+            assert "executorLoop" not in exported
         assert exported["kvCacheStats"] == expected[rank]["kvCacheStats"]
         # IterationStats JSON omits the cross-cache object; check the transported snapshot.
         cross = states[rank].iter_stats.cross_kv_cache_stats
@@ -1906,7 +1920,7 @@ def test_update_iter_stats_does_not_overwrite_construction_iter():
     through ``_update_iter_stats`` with a deliberately different live counter,
     and confirm the construction-time stamp survives.
     """
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, ScheduledBatchStats
 
     fake_self = _build_fake_self(queued_items=[], model_engine_iter_states={"num_ctx_tokens": 0})
     # Live counter is several loops ahead of when the batch was built; any
@@ -1930,12 +1944,14 @@ def test_update_iter_stats_does_not_overwrite_construction_iter():
             num_completed_requests=0,
             scheduled_batch=_StubScheduledBatch(),
             micro_batch_id=0,
+            scheduled_batch_stats=ScheduledBatchStats(num_paused_requests=3),
         )
 
     # If someone re-introduces ``stats.iter = self.iter_counter`` this becomes 999.
     assert stats.iter == 17
     assert fake_self._perf_metrics.latest_rank["captureIter"] == 999
     assert fake_self._perf_metrics.latest_rank["batchIter"] == 17
+    assert fake_self._perf_metrics.latest_rank["numPausedRequests"] == 3
 
 
 @pytest.mark.parametrize(
