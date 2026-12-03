@@ -1333,6 +1333,9 @@ def test_first_frame_is_encoded_alone(monkeypatch):
     pipe._device = torch.device("cpu")
     pipe.pipeline_config = SimpleNamespace(torch_dtype=torch.float32)
 
+    keeps = [False]
+    monkeypatch.setattr(Cosmos3SimPipeline, "_keeps_rollout_latents", lambda self: keeps[0])
+
     clip = pipe._preprocess_action_first_frame(object(), None, 480, 832)
     assert clip.shape == (1, 3, 1, 480, 832)
     latents, mask, condition = pipe._prepare_latents_action_video(
@@ -1342,6 +1345,28 @@ def test_first_frame_is_encoded_alone(monkeypatch):
     assert condition.shape == (1, 16, 1, 29, 52) and bool((condition == 1).all())
     assert latents.shape == (1, 16, 226, 29, 52)
     assert mask.shape == (1, 1, 1, 1, 1) and not bool(mask.any())
+    # A rank that decodes the chunks as they finish, or decodes nothing, never reads
+    # the request's latents: they have the clip's shape over one frame of storage.
+    frame_bytes = 16 * 29 * 52 * latents.element_size()
+    assert latents.untyped_storage().nbytes() == frame_bytes
+    # A rank that decodes after the rollout gets storage for every frame.
+    keeps[0] = True
+    latents, _, _ = pipe._prepare_latents_action_video(
+        clip, "forward_dynamics", 901, None, content_h=468, content_w=832
+    )
+    assert latents.shape == (1, 16, 226, 29, 52)
+    assert latents.untyped_storage().nbytes() == 226 * frame_bytes
+
+    # A request without a first frame gets the same buffer, and no noise is drawn for
+    # it: every chunk draws its own.
+    pipe.transformer.latent_channel_size = 16
+    generator = torch.Generator().manual_seed(3)
+    state = generator.get_state()
+    for keeps[0], frames_stored in ((False, 1), (True, 226)):
+        latents = pipe._prepare_latents(480, 832, 901, generator)
+        assert latents.shape == (1, 16, 226, 30, 52)
+        assert latents.untyped_storage().nbytes() == frames_stored * 16 * 30 * 52 * 4
+    assert torch.equal(generator.get_state(), state)
 
     monkeypatch.setattr(
         Cosmos3OmniMoTPipeline,
@@ -1352,6 +1377,29 @@ def test_first_frame_is_encoded_alone(monkeypatch):
         pipe._prepare_latents_action_video(
             clip, "forward_dynamics", 901, None, content_h=480, content_w=832
         )
+
+
+@pytest.mark.parametrize(
+    "rank, parallel_vae, streaming_vae, offloaded, keeps",
+    [
+        (0, False, True, False, False),  # rank 0 decodes the chunks as they finish
+        (0, False, True, True, True),  # the VAE is an offload stage: decoded afterwards
+        (0, False, False, False, True),  # no chunk decoder: decoded afterwards
+        (0, True, True, False, True),  # parallel VAE decodes afterwards, on every rank
+        (1, True, True, False, True),
+        (1, False, True, False, False),  # a rank that decodes nothing
+        (1, False, True, True, False),
+    ],
+)
+def test_only_a_rank_that_decodes_afterwards_keeps_the_rollout_latents(
+    monkeypatch, rank, parallel_vae, streaming_vae, offloaded, keeps
+):
+    monkeypatch.setattr(Cosmos3SimPipeline, "rank", property(lambda self: rank))
+    pipe = Cosmos3SimPipeline.__new__(Cosmos3SimPipeline)
+    pipe._parallel_vae_enabled = parallel_vae
+    pipe.vae = SimpleNamespace(decode_stream_step=None) if streaming_vae else SimpleNamespace()
+    pipe.offloader = SimpleNamespace(stages=lambda: ["vae"] if offloaded else [])
+    assert pipe._keeps_rollout_latents() is keeps
 
 
 def test_sim_vae_takes_the_latents_as_the_model_writes_them(monkeypatch):

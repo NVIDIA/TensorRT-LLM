@@ -25,26 +25,21 @@ decoder it puts there, WinoVae, gives on GPU 1 the frames it gives on GPU 0 whil
 GPU 0 stays the process's current device.
 
 A request whose setup fails on one rank alone (out of memory while preparing its latents,
-building its action rows, sizing the K/V pool on first use, allocating the pool, or
-opening the K/V cache) fails on every rank, and the next
+building its action rows, sizing the K/V pool on first use, allocating the pool,
+opening the K/V cache, or writing the prompt's K/V) fails on every rank, and the next
 request is served: no rank is left waiting in a collective of the other.
 """
 
+import contextlib
 import importlib.util
-import os
 import sys
-from datetime import timedelta
 from pathlib import Path
-
-os.environ["TLLM_DISABLE_MPI"] = "1"
+from unittest.mock import patch
 
 import pytest
 import torch
-import torch.distributed as dist
-import torch.multiprocessing as mp
 
-from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
-from tensorrt_llm._torch.visual_gen.models.cosmos3 import pipeline_sim as sim_pipeline
+from ._worker_pool import run_distributed
 
 WORLD = 2
 
@@ -54,14 +49,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _cleanup_mpi_env():
-    yield
-    os.environ.pop("TLLM_DISABLE_MPI", None)
-
-
 def _single_gpu_test_module(file_name: str, module_name: str):
-    """A test module of the parent directory, loaded for its helpers."""
+    """A test module of the parent directory, loaded once per rank for its helpers."""
+    if module_name in sys.modules:
+        return sys.modules[module_name]
     path = Path(__file__).resolve().parent.parent / file_name
     spec = importlib.util.spec_from_file_location(module_name, path)
     assert spec is not None and spec.loader is not None
@@ -81,6 +72,12 @@ def _wino_vae_helpers():
     return _single_gpu_test_module("test_wino_vae_stream_decode.py", "wino_vae_stream_test")
 
 
+def _ulysses_mapping(rank, world_size):
+    from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+
+    return VisualGenMapping(world_size=world_size, rank=rank, ulysses_size=world_size)
+
+
 def _rollouts(helpers, model):
     first = helpers.frames(5, seed=3)
     second = helpers.frames(2, seed=4)
@@ -88,88 +85,114 @@ def _rollouts(helpers, model):
     return helpers.two_pass_rollout(model, chunking, first, second)
 
 
-def _worker(rank, world_size, port):
-    os.environ["MASTER_ADDR"] = "localhost"
-    os.environ["MASTER_PORT"] = str(port)
-    torch.cuda.set_device(rank)
-    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
-    try:
-        helpers = _sim_helpers()
-        reference = _rollouts(helpers, helpers.build_model("TRTLLM"))
-        mapping = VisualGenMapping(world_size=world_size, rank=rank, ulysses_size=world_size)
-        sharded_model = helpers.build_model("TRTLLM", mapping=mapping)
-        out = _rollouts(helpers, sharded_model)
-        assert out.shape == reference.shape, f"rank {rank} video shape"
-        helpers.assert_same_model_output(out, reference, label=f"rank {rank} video")
-    finally:
-        dist.destroy_process_group()
+def _rollout_worker(rank, world_size):
+    helpers = _sim_helpers()
+    reference = _rollouts(helpers, helpers.build_model("TRTLLM"))
+    sharded_model = helpers.build_model("TRTLLM", mapping=_ulysses_mapping(rank, world_size))
+    out = _rollouts(helpers, sharded_model)
+    assert out.shape == reference.shape, f"rank {rank} video shape"
+    helpers.assert_same_model_output(out, reference, label=f"rank {rank} video")
 
 
 def test_sim_rollout_under_ulysses_matches_one_rank():
-    from ._visual_gen_dist_utils import spawn_with_retry
-
-    spawn_with_retry(lambda port: mp.spawn(_worker, args=(WORLD, port), nprocs=WORLD, join=True))
+    run_distributed(WORLD, _rollout_worker, preload=("tensorrt_llm",))
 
 
-def _setup_failure_worker(rank, world_size, port, where):
-    os.environ["MASTER_ADDR"] = "localhost"
-    os.environ["MASTER_PORT"] = str(port)
-    torch.cuda.set_device(rank)
-    # A rank stuck in a collective fails the test at the timeout instead of hanging it.
-    dist.init_process_group(
-        backend="cuda:nccl,cpu:gloo",
-        rank=rank,
-        world_size=world_size,
-        timeout=timedelta(seconds=120),
-    )
-    try:
-        helpers = _sim_helpers()
-        mapping = VisualGenMapping(world_size=world_size, rank=rank, ulysses_size=world_size)
-        model = helpers.build_model("TRTLLM", mapping=mapping)
-        expected, _, _ = helpers.rollout(model, 5, seed=21)
-        pipe = helpers.make_sim_pipeline(model)
-        # Served without warmup: the first request sizes the pool, a collective.
-        pipe._pool_tokens, pipe._pool_settled, pipe._kv_fraction = None, False, 0.05
-        pipe._setup_cuda_graphs()
-        failures = []
-        real_cache_manager = sim_pipeline.BlockCausalKVCacheManager
+SETUP_FAILURES = [
+    "generic preparation",
+    "action rows",
+    "pool sizing",
+    "pool construction",
+    "cache open",
+    "prompt write",
+    "prompt commit",
+]
 
-        def fail_once_on_rank_1(call):
-            def failing(*args, **kwargs):
-                if rank == 1 and not failures:
-                    failures.append(where)
-                    raise MemoryError("injected out of memory")
-                return call(*args, **kwargs)
 
-            return failing
+def _setup_failure_worker(rank, world_size, where):
+    from tensorrt_llm._torch.visual_gen.models.cosmos3 import pipeline_sim
 
-        preparation = None
+    helpers = _sim_helpers()
+    model = helpers.build_model("TRTLLM", mapping=_ulysses_mapping(rank, world_size))
+    expected, _, _ = helpers.rollout(model, 5, seed=21)
+    pipe = helpers.make_sim_pipeline(model)
+    # Served without warmup: the first request sizes the pool, a collective.
+    pipe._pool_tokens, pipe._pool_settled, pipe._kv_fraction = None, False, 0.05
+    pipe._setup_cuda_graphs()
+    failures = []
+
+    def fail_once_on_rank_1(call, *, after=False):
+        """``call`` raising once on rank 1: instead of running, or with ``after`` once
+        it has run."""
+
+        def failing(*args, **kwargs):
+            fails = rank == 1 and not failures
+            if fails:
+                failures.append(where)
+            if fails and not after:
+                raise MemoryError("injected out of memory")
+            result = call(*args, **kwargs)
+            if fails:
+                raise MemoryError("injected out of memory")
+            return result
+
+        return failing
+
+    def fail_cache(method, **how):
+        """The pipeline's cache builder, with ``method`` of the cache it returns failing."""
+        build = pipe._kv_cache_manager
+
+        def build_and_fail():
+            cache = build()
+            bound = getattr(type(cache), method).__get__(cache)
+            setattr(cache, method, fail_once_on_rank_1(bound, **how))
+            return cache
+
+        return patch.object(pipe, "_kv_cache_manager", build_and_fail)
+
+    preparation = None
+    with contextlib.ExitStack() as patches:
         if where == "generic preparation":
             preparation = fail_once_on_rank_1(lambda prepared: prepared)
         elif where == "action rows":
-            pipe._sim_action_hidden = fail_once_on_rank_1(pipe._sim_action_hidden)
+            patches.enter_context(
+                patch.object(
+                    pipe, "_sim_action_hidden", fail_once_on_rank_1(pipe._sim_action_hidden)
+                )
+            )
+        elif where == "pool sizing":
+            # The free-memory query of the first request's pool sizing.
+            patches.enter_context(
+                patch.object(
+                    torch.cuda, "mem_get_info", fail_once_on_rank_1(torch.cuda.mem_get_info)
+                )
+            )
         elif where == "pool construction":
             # The ranks have agreed on the pool size; one fails to allocate it.
-            class FailingOnce(real_cache_manager):
+            class FailingOnce(pipeline_sim.BlockCausalKVCacheManager):
                 def __init__(self, *args, **kwargs):
                     if rank == 1 and not failures:
                         failures.append(where)
                         raise MemoryError("injected out of memory")
                     super().__init__(*args, **kwargs)
 
-            sim_pipeline.BlockCausalKVCacheManager = FailingOnce
-        elif where == "pool sizing":
-            # The free-memory query of the first request's pool sizing.
-            torch.cuda.mem_get_info = fail_once_on_rank_1(torch.cuda.mem_get_info)
+            patches.enter_context(
+                patch.object(pipeline_sim, "BlockCausalKVCacheManager", FailingOnce)
+            )
+        elif where == "cache open":
+            patches.enter_context(fail_cache("open"))
+        elif where == "prompt write":
+            # The prompt tower has run on every rank; one fails once it has its K/V.
+            patches.enter_context(
+                patch.object(
+                    model,
+                    "write_prompt_kv",
+                    fail_once_on_rank_1(model.write_prompt_kv, after=True),
+                )
+            )
         else:
-            build = pipe._kv_cache_manager
-
-            def build_and_fail_open():
-                cache = build()
-                cache.open = fail_once_on_rank_1(type(cache).open.__get__(cache))
-                return cache
-
-            pipe._kv_cache_manager = build_and_fail_open
+            assert where == "prompt commit"
+            patches.enter_context(fail_cache("commit", after=True))
         try:
             with pytest.raises(MemoryError) as raised:
                 helpers.run_request(pipe, 5, seed=21, generic_preparation=preparation)
@@ -182,39 +205,33 @@ def _setup_failure_worker(rank, world_size, port, where):
             assert pipe._kv_cache is None or not pipe._kv_cache.is_open
             out, _, _ = helpers.run_request(pipe, 5, seed=21)
         finally:
-            sim_pipeline.BlockCausalKVCacheManager = real_cache_manager
             helpers.release_pool(pipe)
-        helpers.assert_same_model_output(out, expected, label=f"rank {rank}, next request")
-    finally:
-        dist.destroy_process_group()
+    helpers.assert_same_model_output(out, expected, label=f"rank {rank}, next request")
 
 
-@pytest.mark.parametrize(
-    "where",
-    ["generic preparation", "action rows", "pool sizing", "pool construction", "cache open"],
-)
+@pytest.mark.parametrize("where", SETUP_FAILURES)
 def test_setup_failure_on_one_rank_fails_the_request_on_every_rank(where):
-    from ._visual_gen_dist_utils import spawn_with_retry
-
-    spawn_with_retry(
-        lambda port: mp.spawn(
-            _setup_failure_worker, args=(WORLD, port, where), nprocs=WORLD, join=True
-        )
+    # The ranks agree on a setup failure with CPU tensors, so the group carries both.
+    run_distributed(
+        WORLD,
+        _setup_failure_worker,
+        where,
+        dist_backend="cuda:nccl,cpu:gloo",
+        preload=("tensorrt_llm",),
     )
 
 
-def _decode_worker(index):
+def _decode_worker(rank, world_size):
     helpers = _sim_helpers()
     helpers.assert_rollout_decodes_its_chunks(helpers.build_model("TRTLLM"), decode_device="cuda:1")
 
 
 def test_sim_rollout_decodes_on_the_second_gpu():
-    """Runs in a process of its own, like the rank workers of this directory, so the
-    test process holds no CUDA context."""
-    mp.spawn(_decode_worker, nprocs=1, join=True)
+    """One rank generates on GPU 0 and decodes on GPU 1."""
+    run_distributed(1, _decode_worker, preload=("tensorrt_llm",))
 
 
-def _wino_vae_worker(index):
+def _wino_vae_worker(rank, world_size):
     wino = _wino_vae_helpers()
     steps = [1, 2, 2, 1]
     latents = wino._latents(sum(steps))
@@ -251,5 +268,5 @@ def test_wino_vae_decodes_on_the_second_gpu():
     chunk decoder calls it (GPU 1 current for the call only, on a stream of GPU 1, the
     latents copied over). The frames agree within the rounding bound, the current device
     is where the caller left it during and after the clip, and GPU 0's instance then
-    decodes the clip again bit for bit. In a process of its own, as above."""
-    mp.spawn(_wino_vae_worker, nprocs=1, join=True)
+    decodes the clip again bit for bit."""
+    run_distributed(1, _wino_vae_worker, preload=("tensorrt_llm",))
