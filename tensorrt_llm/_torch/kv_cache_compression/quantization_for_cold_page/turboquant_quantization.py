@@ -4,7 +4,7 @@
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Sequence
 
 import torch
 
@@ -39,17 +39,16 @@ _MAX_INSTANCE_WIDTH = 512
 _INSTANCE_WIDTH = 256
 _BIT_PLANES = {1: (1, 0), 2: (2, 0), 3: (2, 1), 4: (4, 0)}
 _LUT_STRIDE = 16  # fp32 entries per codebook in the kernels' centroid table (LUT_STRIDE)
-_MODES = {"mse": 0, "fractional": 1}
-# Fractional bits b + 0.5 give 1 / _HIGH_FRACTION of the channels b + 1 bits and the rest b bits, as
-# the paper's KV cache experiments do (TurboQuant, Sec. 4.3: 32 of 128 channels): with one BF16
+# Fractional bits b + 0.5 give one in _HIGH_GROUP_DIVISOR channels b + 1 bits and the rest b bits,
+# as the paper's KV cache experiments do (TurboQuant, Sec. 4.3: 32 of 128 channels): with one BF16
 # scale per group, a 128-value vector takes (32 (b + 1) + 96 b + 2 * 16) / 128 = b + 0.5 bits.
-_HIGH_FRACTION = 4
-# Rows (tokens) of every KV head that vote on its fractional-bit channel split before the split is
-# kept: the first encode calls add the energies of up to this many rows, and the split follows the
-# sums; later calls encode with it unchanged, so a decoded Page encodes to the same codes again.
-# Choosing again from every Page added a new error on each re-encode instead (MRCR on Qwen3-8B fell
-# from 20.2 to 11.4 when the same prefix was offloaded 8 times at 3.5 bits).
+_HIGH_GROUP_DIVISOR = 4
+# Rows (tokens) of a KV head that choose its fractional-bit channel split: at most this many of the
+# first encode call that brings values of the head (see _tq_split_kernel). The provider launches the
+# split kernel until this many rows of a lifecycle have been encoded.
 _SPLIT_VOTE_ROWS = 1024
+# Options of a kernel launch, passed with its compile-time arguments.
+_LAUNCH_OPTIONS = frozenset({"num_warps", "num_stages", "maxnreg"})
 # A 64-bit stand-in for the KVCM addresses when kernels are compiled ahead of use.
 _ADDRESS = 1 << 40
 
@@ -73,6 +72,22 @@ def _power_of_two_pieces(width: int) -> tuple[int, ...]:
     return tuple(1 << bit for bit in reversed(range(width.bit_length())) if width >> bit & 1)
 
 
+def _arguments_of(kernel: Any, constants: dict[str, Any]) -> dict[str, Any]:
+    """The compile-time arguments and launch options of ``constants`` that ``kernel`` takes."""
+    return {
+        name: value
+        for name, value in constants.items()
+        if name in kernel.arg_names or name in _LAUNCH_OPTIONS
+    }
+
+
+def _cuda_stream(stream: int, device: torch.device) -> torch.cuda.Stream:
+    """The CUDA stream of a raw handle (0 is the default stream)."""
+    if stream:
+        return torch.cuda.ExternalStream(stream, device=device)
+    return torch.cuda.default_stream(device)
+
+
 @dataclass(frozen=True)
 class _TurboQuantGeometry:
     """Compile-time shape of the cold section of one quantized buffer.
@@ -81,7 +96,7 @@ class _TurboQuantGeometry:
     """
 
     runtime_type: int
-    mode: str
+    mode: Literal["integer", "fractional"]
     group_bits: tuple[int, ...]
     width: int
     stride: int
@@ -91,13 +106,13 @@ class _TurboQuantGeometry:
 
     @property
     def blocked(self) -> bool:
-        """Whether an mse row wider than 512 is split into independent TurboQuant instances.
+        """Whether an integer-bit row wider than 512 is split into independent TurboQuant instances.
 
         Decoding accumulates every output value of an instance on chip (at most 512 fp32
         columns of tensor memory, shared with the staged operand), so such a row is coded as
         pieces of 256 values and the rest, decoded on tensor cores.
         """
-        return self.mode == "mse" and self.width > _MAX_INSTANCE_WIDTH
+        return self.mode == "integer" and self.width > _MAX_INSTANCE_WIDTH
 
     @property
     def pieces(self) -> tuple[int, ...]:
@@ -111,8 +126,8 @@ class _TurboQuantGeometry:
     def groups(self) -> tuple[tuple[int, int], ...]:
         """(width, bits) of every coded group of a row, in coordinate order."""
         if self.mode == "fractional":
-            # The high-bit group (a quarter of the channels), then the other (see _HIGH_FRACTION).
-            high = self.width // _HIGH_FRACTION
+            # The high-bit group (a quarter of the channels), then the other.
+            high = self.width // _HIGH_GROUP_DIVISOR
             return ((high, self.group_bits[0]), (self.width - high, self.group_bits[1]))
         # One set of bit planes; blocked instances own consecutive chunks of it.
         return ((self.width, self.group_bits[0]),)
@@ -250,7 +265,6 @@ class _TurboQuantGeometry:
             SUB_ROWS=sub_rows,
             PAGES_PER_TILE=pages_per_tile,
             ROWS_PAD=rows_pad,
-            MODE=_MODES[self.mode],
             BLOCKED=self.blocked,
             **codebooks,
             OFF_A0=regions["A0"],
@@ -281,18 +295,19 @@ class _TurboQuantGeometry:
         """(PASS, HALVES) of every decode launch of a row.
 
         Blocked rows decode one instance per pass (PASS), every other row in one pass (-1). With
-        ``halves``, a row that is a single mse instance accumulates its output columns in two
-        halves; each chunk of its codes is still read once.
+        ``halves``, a row that is a single integer-bit instance accumulates its output columns in
+        two halves; each chunk of its codes is still read once.
         """
         if self.blocked:
             return tuple((decode_pass, False) for decode_pass in range(len(self.instances)))
-        single = self.mode == "mse" and len(self.pieces) == 1
+        single = self.mode == "integer" and len(self.pieces) == 1
         return ((-1, bool(halves) and single),)
 
     def _wide_mse_launch(
         self, encode: bool, accumulated: int, capability: tuple[int, int]
     ) -> dict[str, int]:
-        """Tiles, warps, stages, register cap and decode column halves of mse rows wider than 256.
+        """Tiles, warps, stages, register cap and decode column halves of integer-bit rows wider than
+        256.
 
         Measured on GB300 (SM103) and used on SM100-family GPUs only; other GPUs keep the generic
         shapes. MLA latents (576 values, three instances) and DeepSeek-V4 CSA rows (448) encode
@@ -301,7 +316,7 @@ class _TurboQuantGeometry:
         single instance wider than 448 (512 values) accumulates its output columns in two halves
         of 256, whose accumulators fit tensor memory.
         """
-        if self.mode != "mse" or self.width <= 256 or capability[0] != 10:
+        if self.mode != "integer" or self.width <= 256 or capability[0] != 10:
             return {}
         if encode:
             if self.blocked:
@@ -344,11 +359,18 @@ class _TurboQuantLaunch:
     split: torch.Tensor | None = None
     """Fractional bits: the channel split of every KV head of every buffer, ``[buffers, heads,
     width / 8]`` bytes in the mask format of a cold Page; every encode codes with it."""
-    energy: torch.Tensor | None = None
-    """Fractional bits: the channel energy sums the split follows, ``[buffers, heads, width]``."""
+    chosen: torch.Tensor | None = None
+    """Fractional bits: whether each KV head's split is chosen (int32 ``[buffers, heads]``)."""
     split_kernel: Any = None
     split_rows: int = 0
-    """Rows of each KV head that have voted on the split (``_SPLIT_VOTE_ROWS`` at most)."""
+    """Rows of each KV head encoded while the split kernel still runs (``_SPLIT_VOTE_ROWS``)."""
+    split_event: torch.cuda.Event | None = None
+    """Recorded after the kernels of the last call that ran the split kernel. Encodes on other
+    streams wait for it, so no encode reads a split that another stream is still choosing."""
+
+    @property
+    def fractional(self) -> bool:
+        return self.split is not None
 
 
 @dataclass(frozen=True)
@@ -360,7 +382,12 @@ class _TurboQuantColdPageMetadata:
 
 
 class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression):
-    """TurboQuant cold pages (arXiv 2504.19874): rotation and Lloyd-Max codebooks (mse)."""
+    """TurboQuant cold pages (arXiv 2504.19874): rotation and Lloyd-Max codebooks (mse).
+
+    Fractional bit widths (2.5, 3.5) code a quarter of the channels of each KV head one bit higher
+    than the rest; each KV head's split is chosen once from the first values encoded (see
+    ``_tq_split_kernel``).
+    """
 
     _FORMAT_NAME = "TurboQuant"
     _RANGE_ALIGNMENT = 16
@@ -374,14 +401,15 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
     ) -> None:
         super().__init__(config, pretrained_config=pretrained_config)
         bits = float(config.turboquant_bits)
+        self._bits = bits
         self._seed = int(config.turboquant_seed)
         if bits != int(bits):
             # The quarter of the channels with the largest energy gets the next bit width up, the
-            # rest the one below (see _HIGH_FRACTION).
+            # rest the one below.
             self._mode = "fractional"
             self._group_bits = (math.ceil(bits), math.floor(bits))
         else:
-            self._mode = "mse"
+            self._mode = "integer"
             self._group_bits = (int(bits),)
         self._parameters: dict[tuple, tuple[torch.Tensor, ...]] = {}
 
@@ -472,12 +500,17 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
         )
 
     def _check_quantized_width(self, width: int, layer_id: int, role: str) -> None:
-        # Fractional bits code a quarter of the channels and the rest as groups of 16-value pieces.
-        unit = 16 * _HIGH_FRACTION if self._mode == "fractional" else 16
-        if width <= 0 or width % unit:
+        if width <= 0 or width % 16:
             raise ValueError(
-                f"TurboQuant cold pages ({self._mode}) need a quantized width divisible by {unit}; "
+                "TurboQuant cold pages need a quantized width divisible by 16; "
                 f"layer {layer_id} {role} has {width}"
+            )
+        # Fractional bits code a quarter of the channels and the rest as 16-value pieces.
+        if self._mode == "fractional" and width % (16 * _HIGH_GROUP_DIVISOR):
+            raise ValueError(
+                f"turboquant_bits={self._bits:g} needs quantized widths divisible by "
+                f"{16 * _HIGH_GROUP_DIVISOR}; layer {layer_id} {role} has {width}. Set "
+                "kv_cache_compression_config.turboquant_bits to 2, 3, or 4 for this model"
             )
         if width >= 2 * _MAX_INSTANCE_WIDTH:
             raise NotImplementedError(
@@ -485,20 +518,17 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
                 f"elements per vector; layer {layer_id} {role} has {width}"
             )
         rest = width % _INSTANCE_WIDTH
-        if self._mode == "mse" and width > _MAX_INSTANCE_WIDTH and rest & (rest - 1):
+        if self._mode == "integer" and width > _MAX_INSTANCE_WIDTH and rest & (rest - 1):
             raise NotImplementedError(
                 f"TurboQuant cold pages split vectors wider than {_MAX_INSTANCE_WIDTH} into "
                 f"{_INSTANCE_WIDTH}-value instances plus a power-of-two rest; layer {layer_id} "
                 f"{role} has {width} quantized elements"
             )
-        widths = (width,)
-        if self._mode == "fractional":
-            widths += (width // _HIGH_FRACTION, width - width // _HIGH_FRACTION)
-        if any(len(_power_of_two_pieces(w // 16)) > _MAX_PIECES for w in widths):
+        # Widths divisible by 64 below 1024 also give both fractional-bit groups at most 4 pieces.
+        if len(_power_of_two_pieces(width // 16)) > _MAX_PIECES:
             raise NotImplementedError(
-                f"TurboQuant cold pages split each vector (and each fractional-bit group) into at "
-                f"most {_MAX_PIECES} power-of-two pieces; layer {layer_id} {role} has {width} "
-                "quantized elements"
+                f"TurboQuant cold pages split each vector into at most {_MAX_PIECES} power-of-two "
+                f"pieces; layer {layer_id} {role} has {width} quantized elements"
             )
 
     def _build_deepseek_v4_layer_layouts(
@@ -671,60 +701,71 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
         decode_constants = geometry.kernel_constants(False, capability)
         passes = geometry.decode_passes(decode_constants.pop("HALVES"))
         centroids = _centroid_table(encode_constants, device)
-        split = energy = None
-        if geometry.mode == "fractional":
-            heads = geometry.rows // geometry.tokens_per_page
-            mask_bytes = geometry.width // 8
-            # Until rows vote, the high-bit group is the lowest-numbered quarter of the channels.
-            split = torch.zeros(len(entries), heads, mask_bytes, dtype=torch.uint8, device=device)
-            split[..., : mask_bytes // _HIGH_FRACTION] = 0xFF
-            energy = torch.zeros(
-                len(entries), heads, geometry.width, dtype=torch.float32, device=device
-            )
+        encode_args = (table, encode_w, centroids)
         launch = _TurboQuantLaunch(
             num_buffers=len(entries),
             table=table,
-            # Integer bit widths ignore the split argument.
-            encode_args=(table, encode_w, centroids, centroids if split is None else split),
+            encode_args=encode_args,
             decode_args=(table, decode_w, centroids),
             encode_constants=encode_constants,
             decode_constants=decode_constants,
             hot_base=hot_base,
-            split=split,
-            energy=energy,
         )
         # Compile now: configure() runs at KVCM construction, not on migration. The pointer
         # arguments are compiled for 16-byte aligned addresses, which every launch checks.
         pages = torch.zeros(2, dtype=torch.int32, device=device)
         cold = torch.empty(_ALIGNMENT, dtype=torch.uint8, device=device)
         hot = torch.empty(_ALIGNMENT, dtype=_TORCH_DTYPES[geometry.runtime_type], device=device)
-        sample = (pages, cold, 1 << 20, 1 << 20, hot)
-        launch.encode_kernel = kernels._tq_encode_kernel.warmup(
-            *sample, *launch.encode_args, grid=(1, 1, 1), **launch.encode_constants
+        if geometry.mode == "fractional":
+            heads = geometry.rows // geometry.tokens_per_page
+            mask_bytes = geometry.width // 8
+            # Until a head's split is chosen, its high-bit group is the lowest-numbered quarter of
+            # the channels.
+            split = torch.zeros(len(entries), heads, mask_bytes, dtype=torch.uint8, device=device)
+            split[..., : mask_bytes // _HIGH_GROUP_DIVISOR] = 0xFF
+            launch.split = split
+            launch.chosen = torch.zeros(len(entries), heads, dtype=torch.int32, device=device)
+            launch.encode_args = (*encode_args, split)
+            encode_kernel = kernels._tq_encode_fractional_kernel
+            decode_kernel = kernels._tq_decode_fractional_kernel
+            sample = (pages, cold, 1 << 20, hot)
+        else:
+            encode_kernel, decode_kernel = kernels._tq_encode_kernel, kernels._tq_decode_kernel
+            sample = (pages, cold, 1 << 20, 1 << 20, hot)
+        launch.encode_kernel = encode_kernel.warmup(
+            *sample,
+            *launch.encode_args,
+            grid=(1, 1, 1),
+            **_arguments_of(encode_kernel, launch.encode_constants),
         )
         launch.decode_kernels = tuple(
-            kernels._tq_decode_kernel.warmup(
+            decode_kernel.warmup(
                 *sample,
                 *launch.decode_args,
                 grid=(1, 1, 1),
-                **dict(launch.decode_constants, PASS=decode_pass, HALVES=halves),
+                **_arguments_of(
+                    decode_kernel,
+                    dict(launch.decode_constants, PASS=decode_pass, HALVES=halves),
+                ),
             )
             for decode_pass, halves in passes
         )
         kernels_to_load = [launch.encode_kernel, *launch.decode_kernels]
-        if split is not None:
+        if launch.fractional:
             launch.split_kernel = kernels._tq_split_kernel.warmup(
                 pages,
                 1 << 20,
                 hot,
                 table,
-                energy,
-                split,
+                launch.split,
+                launch.chosen,
                 grid=(1, 1, 1),
                 **{
                     name: encode_constants[name]
-                    for name in ("ELEM", "N", "STRIDE", "QS", "P0", "P1", "P2", "P3", "TILE_ROWS")
+                    for name in kernels._tq_split_kernel.arg_names
+                    if name in encode_constants
                 },
+                VOTE_ROWS=_SPLIT_VOTE_ROWS,
                 K=geometry.groups[0][0],
                 num_warps=encode_constants["num_warps"],
             )
@@ -810,31 +851,66 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
             constants = launch.encode_constants if encode else launch.decode_constants
             page_programs, tiles = _TurboQuantGeometry.grid(constants, num_pages)
             args = launch.encode_args if encode else launch.decode_args
-            if encode and launch.split_kernel is not None and launch.split_rows < _SPLIT_VOTE_ROWS:
-                # The first Pages of the call vote on the split of each KV head (one program per
-                # buffer and head, ``tiles`` heads), until _SPLIT_VOTE_ROWS rows have voted.
+            if not launch.fractional:
+                for kernel in kernels:
+                    kernel[(page_programs, launch.num_buffers, tiles)](
+                        page_indices,
+                        cold_base,
+                        metadata.cold_page_bytes,
+                        num_pages,
+                        launch.hot_base,
+                        *args,
+                        stream=stream,
+                    )
+                continue
+            # Fractional bits: one program per Page, buffer and KV head (``tiles`` heads).
+            choosing = encode and launch.split_rows < _SPLIT_VOTE_ROWS
+            if encode:
+                self._wait_for_split(launch, stream, choosing)
+            if choosing:
+                # Heads whose split is not chosen yet choose it from the first rows of this call.
                 tokens = constants["TILE_ROWS"]
-                voting = min(num_pages, -(-(_SPLIT_VOTE_ROWS - launch.split_rows) // tokens))
                 launch.split_kernel[(launch.num_buffers, tiles, 1)](
                     page_indices,
-                    voting,
+                    min(num_pages, -(-_SPLIT_VOTE_ROWS // tokens)),
                     launch.hot_base,
                     launch.table,
-                    launch.energy,
                     launch.split,
+                    launch.chosen,
                     stream=stream,
                 )
-                launch.split_rows += voting * tokens
+                launch.split_rows += num_pages * tokens
             for kernel in kernels:
                 kernel[(page_programs, launch.num_buffers, tiles)](
                     page_indices,
                     cold_base,
                     metadata.cold_page_bytes,
-                    num_pages,
                     launch.hot_base,
                     *args,
                     stream=stream,
                 )
+            if choosing:
+                event = torch.cuda.Event()
+                event.record(_cuda_stream(stream, launch.table.device))
+                launch.split_event = event
+
+    @staticmethod
+    def _wait_for_split(launch: _TurboQuantLaunch, stream: int, choosing: bool) -> None:
+        """Order a fractional-bit encode after every call that ran the split kernel.
+
+        KVCacheManagerV2 runs migrations on many streams. Until the splits are chosen, a call's
+        split kernel and its encodes must not overlap those of another call, or a Page could store
+        a split that its codes were not encoded with. Calls that run the split kernel wait for the
+        previous one; once the provider stops running it, later calls wait only until the last of
+        them has completed.
+        """
+        event = launch.split_event
+        if event is None:
+            return
+        if not choosing and event.query():
+            launch.split_event = None
+            return
+        _cuda_stream(stream, launch.table.device).wait_event(event)
 
     def encode_cold_pages(
         self,

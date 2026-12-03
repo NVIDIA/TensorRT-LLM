@@ -9,6 +9,7 @@ indices, exactly as KVCacheManagerV2 calls it.
 
 import math
 import threading
+import time
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -21,7 +22,6 @@ from tensorrt_llm._torch.kv_cache_compression.quantization_for_cold_page import 
 )
 from tensorrt_llm._torch.kv_cache_compression.quantization_for_cold_page.turboquant_quantization import (
     TurboQuantColdPageQuantizationCompression,
-    _TurboQuantGeometry,
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import DataType
 from tensorrt_llm.llmapi.llm_args import ColdPageQuantizationCompressionConfig
@@ -172,7 +172,7 @@ def _vectors(kind, shape, generator):
         gaussian[..., 3] *= 25.0
         gaussian[..., dim // 2 + 7] *= 10.0
         return gaussian
-    if kind == "threshold_channels":  # energies at the fractional-bit outlier margin (4x)
+    if kind == "threshold_channels":  # many channels of nearly equal energy around the split
         gaussian[..., ::9] *= 2.0
         return gaussian
     if kind == "sparse":  # four non-zeros per vector at random positions
@@ -218,6 +218,36 @@ def _kv_codec(provider, *, heads=2, tokens=32, dim=128, layers=2, runtime="bf16"
         runtime=runtime,
         slots=slots,
         pages=slots,
+    )
+
+
+def _fractional_launch(codec):
+    """The launch of a fractional-bit codec, with its channel split and chosen flags."""
+    (launch,) = codec.state.lifecycle_metadata[0].launches
+    split, chosen = launch.split, launch.chosen
+    assert split is not None and chosen is not None
+    return launch, split, chosen
+
+
+def _high(masks, channel):
+    """Whether ``channel`` is in the high-bit group of each mask (bytes along the last axis)."""
+    return ((masks[..., channel // 8] >> (channel % 8)) & 1).bool()
+
+
+def _stored_masks(codec, count):
+    """Channel masks stored in cold Pages 0..count-1: ``[Pages, buffers, KV heads, N / 8]``."""
+    launch, split, _ = _fractional_launch(codec)
+    heads, mask_bytes = split.shape[1:]
+    start = launch.encode_constants["OFF_MASK"]
+    cold = codec.cold[: count * codec.cold_page_bytes].view(count, codec.cold_page_bytes)
+    return torch.stack(
+        [
+            cold[:, offset + start : offset + start + heads * mask_bytes].view(
+                count, heads, mask_bytes
+            )
+            for offset in launch.table[:, 2].tolist()
+        ],
+        1,
     )
 
 
@@ -315,26 +345,27 @@ def test_fractional_bits_lie_between_their_integer_neighbours(bits, kind):
 
 @requires_cuda
 @pytest.mark.parametrize(
-    "bits,runtime,limit",
+    "bits,runtime,limit,kind",
     (
-        (4, "bf16", 1e-3),
-        (3, "fp16", 1e-3),
-        (2, "bf16", 1e-3),
-        pytest.param(4, "fp8", 2e-2, marks=requires_fp8),
-        (3.5, "bf16", 1e-3),
-        (2.5, "fp16", 1e-3),
-        pytest.param(3.5, "fp8", 2e-2, marks=requires_fp8),
+        (4, "bf16", 1e-3, "outlier_channels"),
+        (3, "fp16", 1e-3, "outlier_channels"),
+        (2, "bf16", 1e-3, "outlier_channels"),
+        pytest.param(4, "fp8", 2e-2, "outlier_channels", marks=requires_fp8),
+        (3.5, "bf16", 1e-3, "outlier_channels"),
+        (3.5, "bf16", 1e-3, "threshold_channels"),
+        (2.5, "fp16", 1e-3, "outlier_channels"),
+        (2.5, "fp16", 1e-3, "threshold_channels"),
+        pytest.param(3.5, "fp8", 2e-2, "outlier_channels", marks=requires_fp8),
     ),
 )
-@pytest.mark.parametrize("kind", ("outlier_channels", "threshold_channels"))
 def test_repeated_round_trips_settle(bits, runtime, limit, kind):
     """Re-encoding a decoded Page (an onboarded Page offloaded again) settles without compounding.
 
     After a few round trips the cold bytes repeat with period 1 or 2: most vectors reproduce their
     codes and a few alternate between two codes. Fractional bits code every Page of a KV head with
-    the channel split its first 1024 rows chose (here, those of the first encode), so they settle
-    like integer bits. ``threshold_channels`` puts channels at the outlier margin, where choosing
-    the split again from each decoded Page moved channels between the two groups on every trip.
+    the channel split chosen by the first encode, so they settle like integer bits.
+    ``threshold_channels`` gives many channels nearly equal energies, so a split chosen again from
+    decoded values would move channels between the two groups.
     """
 
     trips = 32
@@ -363,45 +394,131 @@ def test_repeated_round_trips_settle(bits, runtime, limit, kind):
 
 
 @requires_cuda
+@pytest.mark.parametrize("tokens", (32, 48))
 @pytest.mark.parametrize("bits", (2.5, 3.5))
-def test_fractional_split_follows_the_first_1024_rows_of_each_head(bits):
-    """The first rows of each KV head vote on its channel split; after 1024 the split is kept."""
+def test_fractional_split_is_chosen_once_from_the_first_1024_rows(bits, tokens):
+    """Each KV head's split comes from the first 1024 rows of the first encode call and is kept:
+    later calls, and rows past the first 1024 (also within one Page), never change it, and every
+    Page stores it."""
 
-    codec = _kv_codec(_provider(bits), layers=1, slots=48)  # Pages of 2 KV heads x 32 tokens
-    (launch,) = codec.state.lifecycle_metadata[0].launches
+    pages = 40  # more than 1024 rows of every head in the first call
+    codec = _kv_codec(_provider(bits), layers=1, tokens=tokens, slots=pages + 9)
+    _, split, chosen = _fractional_launch(codec)
     generator = torch.Generator(device="cuda").manual_seed(15)
+    late = torch.arange(pages + 9, device="cuda")[:, None] * tokens + torch.arange(
+        tokens, device="cuda"
+    )
+    late = (late >= 1024)[:, None, :]  # [slots, 1, tokens]: rows past the first 1024 of a head
     for value in codec.hot.values():
         value.copy_(_vectors("gaussian", value.shape, generator))
-        value[:32, :, :, 70] *= 25.0  # an outlier channel in slots 0..31
-        value[:32, :, :, 100] *= 0.1  # a quiet channel there, never among the largest quarter
-        value[32:, :, :, 100] *= 250.0  # which is the outlier of slots 32..47
+        value[..., 70] *= torch.where(late, 0.1, 25.0)  # the outlier of the first 1024 rows
+        value[..., 100] *= torch.where(late, 8.0, 0.1)  # the outlier of every later row
 
-    def high(channel):  # whether the channel is in the high-bit group, per buffer and head
-        return ((launch.split[..., channel // 8] >> (channel % 8)) & 1).bool()
-
-    # Before any vote, the high-bit group is the lowest-numbered quarter of the channels.
-    assert high(0).all() and not high(70).any() and not high(100).any()
-    codec.encode(range(16), range(16))
-    assert launch.split_rows == 512 and high(70).all()
-    voting = launch.split.clone()  # the split of the Pages encoded while the head still votes
-    codec.encode(range(16, 32), range(16, 32))
-    assert launch.split_rows == 1024
-    kept = (launch.split.clone(), launch.energy.clone())
-    codec.encode(range(32, 48), range(32, 48))
-    assert torch.equal(launch.split, kept[0]) and torch.equal(launch.energy, kept[1])
-    assert high(70).all() and not high(100).any()
-    # Every Page stores the split its head had when the Page was encoded, for its decoder.
-    width, mask = 128, launch.encode_constants["OFF_MASK"]
-    cold = codec.cold[: 48 * codec.cold_page_bytes].view(48, codec.cold_page_bytes)
-    for buffer, offset in enumerate(launch.table[:, 2].tolist()):
-        stored = cold[:, offset + mask : offset + mask + 2 * width // 8].view(48, 2, width // 8)
-        assert torch.equal(stored[:16], voting[buffer].cpu().expand(16, -1, -1)), buffer
-        assert torch.equal(stored[16:], launch.split[buffer].cpu().expand(32, -1, -1)), buffer
+    # Before any encode, the high-bit group is the lowest-numbered quarter of the channels.
+    assert _high(split, 0).all() and not _high(split, 70).any()
+    assert not chosen.any()
+    codec.encode(range(pages), range(pages))
+    assert chosen.all()
+    kept = split.clone()
+    assert _high(kept, 70).all() and not _high(kept, 100).any()
+    codec.decode([pages + 8], [0])
+    first = {key: value[pages + 8].clone() for key, value in codec.hot.items()}
+    # Later calls bring only rows whose outlier is channel 100; the split stays.
+    codec.encode(range(pages, pages + 8), range(pages, pages + 8))
+    assert torch.equal(split, kept)
+    masks = _stored_masks(codec, pages + 8)
+    assert torch.equal(masks, kept.cpu().expand(pages + 8, -1, -1, -1))
+    # A Page of the first call still decodes to the same values.
+    codec.decode([pages + 8], [0])
+    for key, value in first.items():
+        assert torch.equal(codec.hot[key][pages + 8], value), key
     # The later Pages are still decoded well with the kept split.
-    values = {key: value[32:48].clone() for key, value in codec.hot.items()}
-    codec.decode(range(16), range(32, 48))  # slots 0..15 take Pages 32..47
+    values = {key: value[pages : pages + 8].clone() for key, value in codec.hot.items()}
+    codec.decode(range(8), range(pages, pages + 8))
     for key, value in values.items():
-        assert _nmse(value, codec.hot[key][:16]) < 1.15 * PAPER_MSE[math.floor(bits)], key
+        assert _nmse(value, codec.hot[key][:8]) < 1.15 * PAPER_MSE[math.floor(bits)], key
+
+
+@requires_cuda
+def test_fractional_heads_without_values_choose_their_split_later():
+    """A KV head whose rows so far are all zero keeps the initial split until values arrive."""
+
+    codec = _kv_codec(_provider(3.5), layers=1, slots=8)
+    _, split, chosen = _fractional_launch(codec)
+    generator = torch.Generator(device="cuda").manual_seed(16)
+    for value in codec.hot.values():
+        value.copy_(_vectors("gaussian", value.shape, generator))
+        value[..., 70] *= 25.0
+        value[:4, 1] = 0.0  # head 1 holds no values in slots 0..3
+    initial = split.clone()
+    codec.encode(range(4), range(4))
+    assert chosen[:, 0].all() and not chosen[:, 1].any()
+    assert torch.equal(split[:, 1], initial[:, 1])
+    codec.decode([7], [0])
+    for value in codec.hot.values():
+        assert torch.count_nonzero(value[7, 1]) == 0
+    codec.encode(range(4, 7), range(4, 7))
+    assert chosen.all() and _high(split, 70).all()
+
+
+@requires_cuda
+@pytest.mark.parametrize("bits", (2.5, 3.5))
+def test_fractional_split_is_chosen_per_kv_head(bits):
+    """Heads with different outlier channels get different splits, and each keeps its own."""
+
+    codec = _kv_codec(_provider(bits), layers=1, slots=8)
+    _, split, _ = _fractional_launch(codec)
+    generator = torch.Generator(device="cuda").manual_seed(17)
+    values = {key: _vectors("gaussian", (4, 2, 32, 128), generator) for key in codec.hot}
+    for value in values.values():  # each head's outlier channel is quiet in the other head
+        value[:, 0, :, 3] *= 25.0
+        value[:, 0, :, 71] *= 0.1
+        value[:, 1, :, 71] *= 25.0
+        value[:, 1, :, 3] *= 0.1
+    restored = _round_trip(codec, values)
+    assert _high(split[:, 0], 3).all() and not _high(split[:, 0], 71).any()
+    assert _high(split[:, 1], 71).all() and not _high(split[:, 1], 3).any()
+    for key, value in values.items():
+        for head in range(2):
+            error = _nmse(value[:, head].to(codec.dtype), restored[key][:, head])
+            # Each head's outlier channel gets the high bit width, as with one outlier per head.
+            assert error < 0.5 * (PAPER_MSE[math.floor(bits)] + PAPER_MSE[math.ceil(bits)]), (
+                key,
+                head,
+                error,
+            )
+
+
+@requires_cuda
+def test_fractional_encodes_on_other_streams_wait_for_the_split():
+    """KVCacheManagerV2 offloads on many streams: an encode on another stream waits until the call
+    choosing the split is done, so every Page stores the split its codes use."""
+
+    codec = _kv_codec(_provider(3.5), slots=8)
+    _, split, _ = _fractional_launch(codec)
+    generator = torch.Generator(device="cuda").manual_seed(18)
+    for value in codec.hot.values():
+        value.copy_(_vectors("gaussian", value.shape, generator))
+        value[:4, ..., 3] *= 25.0  # slots 0..3 (stream A): outlier channel 3, channel 71 quiet
+        value[:4, ..., 71] *= 0.1
+        value[4:, ..., 71] *= 25.0  # slots 4..7 (stream B): outlier channel 71, channel 3 quiet
+        value[4:, ..., 3] *= 0.1
+    other = torch.cuda.Stream()
+    first, second = codec._pairs(range(4), range(4)), codec._pairs(range(4, 8), range(4, 8))
+    torch.cuda.synchronize()
+    with _held(codec.stream):
+        for pairs, stream in ((first, codec.stream), (second, other)):
+            codec.provider.encode_cold_pages(
+                codec.state, 0, codec.cold.data_ptr(), pairs.data_ptr(), 4, stream.cuda_stream
+            )
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            assert not other.query()  # B waits for A, which is held
+            time.sleep(0.05)
+    other.synchronize()
+    assert _high(split, 3).all() and not _high(split, 71).any()
+    masks = _stored_masks(codec, 8)
+    assert torch.equal(masks, split.cpu().expand(8, -1, -1, -1))
 
 
 @requires_cuda
@@ -466,11 +583,32 @@ def test_mla_latent_with_a_lossless_auxiliary_buffer(bits, tokens):
 
 
 @requires_cuda
+@pytest.mark.parametrize("tokens", (64, 128))
+@pytest.mark.parametrize("width", (512, 576))
+def test_wide_rows_on_long_pages(width, tokens):
+    """Rows wider than 448 decode in tiles that fit tensor memory, also on Pages of 64 and 128
+    tokens (two heads per Page here)."""
+
+    codec = _Codec(
+        _provider(3), {0: {"key": (2, tokens, width)}}, num_kv_heads=(2,), head_dim=(width,)
+    )
+    generator = torch.Generator(device="cuda").manual_seed(15)
+    values = {
+        key: _vectors("outlier_channels", (4, 2, tokens, width), generator) for key in codec.hot
+    }
+    restored = _round_trip(codec, values)
+    for key, value in values.items():
+        for head in range(2):
+            error = _nmse(value[:, head].to(codec.dtype), restored[key][:, head])
+            assert error < 1.15 * PAPER_MSE[3], (head, error)
+
+
+@requires_cuda
 @pytest.mark.parametrize("tokens", (16, 64, 256))
 @pytest.mark.parametrize("width", (64, 512, 576))
 def test_fractional_heads_of_every_page_size(width, tokens):
-    """Each KV head votes on its channel split over all of its tokens in the encoded Pages, and is
-    then coded in parts of at most 32 rows (two heads per Page here). The high-bit group takes
+    """Each KV head chooses its channel split from its first rows in the encode (1024 at most), and
+    is then coded in parts of at most 32 rows (two heads per Page here). The high-bit group takes
     exactly a quarter of the channels; 64 = 16 + 48 channels holds the smallest piece the codec
     loads."""
 
@@ -486,9 +624,7 @@ def test_fractional_heads_of_every_page_size(width, tokens):
         for head in range(2):
             error = _nmse(value[:, head].to(codec.dtype), restored[key][:, head])
             assert error < PAPER_MSE[3], (head, error)
-    geometry = _TurboQuantGeometry(1, "fractional", (4, 3), width, width, 0, 2 * tokens, tokens)
-    start = geometry.regions()["mask"]
-    masks = codec.cold.view(-1, codec.cold_page_bytes)[:4, start : start + 2 * width // 8]
+    masks = _stored_masks(codec, 4)
     bits = (masks[..., None] >> torch.arange(8)) & 1
     assert torch.all(bits.view(4, 2, width).sum(-1) == width // 4)
     # The large channels of every vector (3 and width / 2 + 7) are high-bit channels.
@@ -513,12 +649,13 @@ def test_fractional_heads_of_every_page_size(width, tokens):
         ),
     ),
 )
-def test_skip_rope_quantization_keeps_rope_bytes(pretrained_config, roles, head_dim, rope):
+@pytest.mark.parametrize("bits", (4, 3.5))
+def test_skip_rope_quantization_keeps_rope_bytes(pretrained_config, roles, head_dim, rope, bits):
     pretrained_config = dict(pretrained_config)  # pytest passes the same dict to every rerun
     model_type = pretrained_config.pop("model_type")
     config = PretrainedConfig(hidden_size=2048, num_attention_heads=8, **pretrained_config)
     config.model_type = model_type
-    provider = _provider(4, pretrained_config=config, skip_rope=True)
+    provider = _provider(bits, pretrained_config=config, skip_rope=True)
     codec = _Codec(
         provider,
         {0: {role: (1, 32, head_dim) for role in roles}},
@@ -534,12 +671,11 @@ def test_skip_rope_quantization_keeps_rope_bytes(pretrained_config, roles, head_
     )
     nope = torch.ones(head_dim, dtype=torch.bool)
     nope[rope] = False
-    assert 0 < _nmse(key[..., nope], restored[(0, "key")][..., nope]) < 1.15 * PAPER_MSE[4]
+    # Fractional bits lie below the error of the integer width under them.
+    bound = 1.15 * PAPER_MSE[math.floor(bits)]
+    assert 0 < _nmse(key[..., nope], restored[(0, "key")][..., nope]) < bound
     if "value" in roles:  # V carries no position: always quantized whole
-        assert (
-            _nmse(values[(0, "value")].to(codec.dtype), restored[(0, "value")])
-            < 1.15 * PAPER_MSE[4]
-        )
+        assert _nmse(values[(0, "value")].to(codec.dtype), restored[(0, "value")]) < bound
 
 
 @requires_cuda
@@ -633,9 +769,15 @@ def test_partial_page_garbage_does_not_leak_into_valid_tokens(bits):
     values = {key: _vectors("outlier_channels", (4, 2, 32, 128), generator) for key in codec.hot}
     zero_tail = {}
     for key, value in values.items():  # tokens 20..31 of every Page were never written
+        value[..., 100] *= 0.1  # a quiet channel, outside the high-bit group of the valid rows
         zero_tail[key] = value.clone()
         zero_tail[key][:, :, 20:] = 0.0
-        value[:, :, 20:22] = float("nan")
+        value[:, :, 20] = float("nan")
+        # A NaN beside large finite values in a channel outside the high-bit group: had the row
+        # voted, that channel would take the high bit width.
+        value[:, :, 21] = 0.0
+        value[:, :, 21, 100] = 1e3
+        value[:, :, 21, 5] = float("nan")
         # One NaN among zeros, in an outlier channel: the row's largest magnitude is still finite.
         value[:, :, 22:24] = 0.0
         value[:, :, 22, 3] = float("nan")
@@ -647,11 +789,15 @@ def test_partial_page_garbage_does_not_leak_into_valid_tokens(bits):
         error = _nmse(value[:, :, :20].to(codec.dtype), restored[key][:, :, :20])
         assert error < (1.15 * PAPER_MSE[4] if bits == 4 else 0.5 * PAPER_MSE[2]), error
         assert torch.equal(restored[key][:, :, 28:].float(), torch.zeros_like(value[:, :, 28:]))
-    # Non-finite rows do not vote on the fractional split: the valid tokens come back exactly as
-    # they do when the unused tokens are zero.
-    control = _round_trip(codec, zero_tail)
+    # Non-finite rows do not choose the fractional split: the valid tokens come back exactly as
+    # they do when the unused tokens are zero, from a codec of its own.
+    control_codec = _kv_codec(_provider(bits))
+    control = _round_trip(control_codec, zero_tail)
     for key in values:
         assert torch.equal(restored[key][:, :, :20], control[key][:, :, :20]), key
+    if bits % 1:
+        assert torch.equal(_stored_masks(codec, 4), _stored_masks(control_codec, 4))
+        assert not _high(_stored_masks(codec, 4), 100).any()
 
 
 @requires_cuda
@@ -737,8 +883,9 @@ def _held(stream, watchdog_seconds=60.0):
 
 
 @requires_cuda
-def test_codec_enqueues_on_the_given_stream_without_host_synchronization():
-    codec = _kv_codec(_provider(4))
+@pytest.mark.parametrize("bits", (4, 3.5))
+def test_codec_enqueues_on_the_given_stream_without_host_synchronization(bits):
+    codec = _kv_codec(_provider(bits))
     assert codec.location == type(codec.location).DEVICE  # no host index array is read
     generator = torch.Generator(device="cuda").manual_seed(15)
     for value in codec.hot.values():

@@ -26,9 +26,11 @@ with one BF16 scale per group, a 128-value vector takes ``b + 0.5`` bits per val
 TurboQuant instance over its channels in channel order (high-bit pieces ``Q0..Q3``, the other's
 ``R0..R3``). The kernels load and store a group's channels by index, so both groups use fixed
 rotations, the diagonal blocks of one block-diagonal matrix. Which channels form the high-bit group
-is decided once per KV head of a buffer (``_tq_split_kernel``) and kept, so that a decoded Page
-encodes to the same codes again; each Page still stores the mask, so decoding needs nothing but
-the Page.
+is chosen once per KV head of a buffer, from the first encode call that brings values of the head
+(``_tq_split_kernel``), and kept, so that a decoded Page is encoded with the split its codes came
+from; each Page still stores the mask, so decoding needs nothing but the Page. Fractional bits have
+their own entry kernels (``_tq_encode_fractional_kernel``, ``_tq_decode_fractional_kernel``: one
+program per KV head of a Page); the integer-bit kernels code tiles of rows across heads.
 """
 
 import triton
@@ -332,19 +334,29 @@ def _store_mask(mask_ptr, high, START: tl.constexpr, P: tl.constexpr):
 
 
 @triton.jit
-def _load_mask_words(mask_ptr, START: tl.constexpr, P: tl.constexpr):
-    """The stored mask of channels ``START..START+P-1`` as ``P / 16`` 16-bit words (uint32):
-    channel ``START + 16 w + i`` in bit ``i`` of word ``w``."""
-    packed = tl.load(mask_ptr + START // 8 + tl.arange(0, P // 8)).to(tl.uint32)
-    pairs = tl.reshape(packed, (P // 16, 2))
+def _mask_words(packed, P: tl.constexpr):
+    """``P / 8`` mask bytes as ``P / 16`` 16-bit words (uint32): channel ``16 w + i`` of the piece
+    in bit ``i`` of word ``w``."""
+    pairs = tl.reshape(packed.to(tl.uint32), (P // 16, 2))
     return tl.sum(pairs << (8 * tl.arange(0, 2)).to(tl.uint32)[None, :], axis=1)
 
 
 @triton.jit
-def _copy_mask(src_ptr, dst_ptr, START: tl.constexpr, P: tl.constexpr):
-    """Copy the stored mask of channels ``START..START+P-1``."""
+def _load_mask_words(mask_ptr, START: tl.constexpr, P: tl.constexpr):
+    """The stored mask of channels ``START..START+P-1`` (see ``_mask_words``)."""
+    return _mask_words(tl.load(mask_ptr + START // 8 + tl.arange(0, P // 8)), P)
+
+
+@triton.jit
+def _keep_mask_words(split_ptr, mask_ptr, START: tl.constexpr, P: tl.constexpr):
+    """Store the split of channels ``START..START+P-1`` as the Page's mask and return it as words.
+
+    The split is read once, so the Page stores exactly the split its codes are encoded with.
+    """
     offsets = START // 8 + tl.arange(0, P // 8)
-    tl.store(dst_ptr + offsets, tl.load(src_ptr + offsets))
+    packed = tl.load(split_ptr + offsets)
+    tl.store(mask_ptr + offsets, packed)
+    return _mask_words(packed, P)
 
 
 @triton.jit
@@ -698,7 +710,9 @@ def _row_prescale(
 
 @triton.jit
 def _channel_energy(row_ptr, voters, prescale, START: tl.constexpr, P: tl.constexpr):
-    """Energy of every channel of one piece over the voting rows (prescaled)."""
+    """Energy of every channel of one piece over the voting rows, each row scaled by its prescale
+    (its largest magnitude in [1, 2)), so that every row weighs about the same and the fp32 sums
+    stay in range."""
     x = _load_piece(row_ptr, voters, START, P) * prescale[:, None]
     return tl.sum(x * x, axis=0)
 
@@ -707,6 +721,7 @@ def _channel_energy(row_ptr, voters, prescale, START: tl.constexpr, P: tl.conste
 def _head_energies(
     hot,
     first_row,
+    rows_left,
     e0,
     e1,
     e2,
@@ -719,7 +734,8 @@ def _head_energies(
     P3: tl.constexpr,
     TILE_ROWS: tl.constexpr,
 ):
-    """Add the energy of every channel over one KV head's rows of a Page to ``e0..e3``.
+    """Add the energy of every channel over one KV head's rows of a Page, its first ``rows_left``
+    at most, to ``e0..e3``.
 
     The rows are read VOTE at a time to keep few values in registers. Rows holding any NaN or Inf
     (garbage tokens of a partial Page) do not vote.
@@ -727,9 +743,9 @@ def _head_energies(
     VOTE: tl.constexpr = 8
     vote_lane = tl.arange(0, VOTE)
     for part in range((TILE_ROWS + VOTE - 1) // VOTE):
-        in_head = part * VOTE + vote_lane < TILE_ROWS
-        rows = first_row + part * VOTE + vote_lane
-        row_ptr = hot + rows.to(tl.int64) * STRIDE + QS
+        row = part * VOTE + vote_lane
+        in_head = (row < TILE_ROWS) & (row < rows_left)
+        row_ptr = hot + (first_row + row).to(tl.int64) * STRIDE + QS
         prescale, finite = _row_prescale(row_ptr, in_head, P0, P1, P2, P3)
         voters = in_head & finite
         e0 += _channel_energy(row_ptr, voters, prescale, 0, P0)
@@ -742,29 +758,14 @@ def _head_energies(
     return e0, e1, e2, e3
 
 
-@triton.jit
-def _load_energies(ptr, START: tl.constexpr, P: tl.constexpr):
-    """The energy sums of channels ``START..START+P-1``; a 16-wide placeholder for an absent piece."""
-    e = tl.zeros([P if P > 0 else 16], tl.float32)
-    if P > 0:
-        e = tl.load(ptr + START + tl.arange(0, P))
-    return e
-
-
-@triton.jit
-def _store_energies(ptr, e, START: tl.constexpr, P: tl.constexpr):
-    if P > 0:
-        tl.store(ptr + START + tl.arange(0, P), e)
-
-
 @triton.jit(do_not_specialize=["page_ptr", "num_pages"])
 def _tq_split_kernel(
     page_ptr,
     num_pages,
     hot_ptr,
     table_ptr,
-    energy_ptr,
     split_ptr,
+    chosen_ptr,
     ELEM: tl.constexpr,
     N: tl.constexpr,
     STRIDE: tl.constexpr,
@@ -774,51 +775,75 @@ def _tq_split_kernel(
     P2: tl.constexpr,
     P3: tl.constexpr,
     TILE_ROWS: tl.constexpr,
+    VOTE_ROWS: tl.constexpr,
     K: tl.constexpr,
 ):
-    """Vote on the fractional-bit channel split of one KV head of one buffer (one program each).
+    """Choose the fractional-bit channel split of one KV head of one buffer (one program each),
+    once.
 
-    The head's rows in the first ``num_pages`` Pages of the call add their channel energies to the
-    head's running sums (``energy_ptr``, ``N`` fp32 per head), and the split chosen from the sums
-    (``_select_outliers``) replaces the head's mask (``split_ptr``, ``N / 8`` bytes per head),
-    from which ``_encode_fractional`` codes. The provider stops calling this kernel once enough
-    rows have voted, so from then on every encode of the head uses the same split: re-encoding a
-    decoded Page reproduces its codes instead of choosing again from the decoded values. The
-    high-bit group has ``K`` channels.
+    A head whose split is chosen (``chosen_ptr``, one int32 per head) keeps it. Otherwise the
+    head's rows in the first ``num_pages`` Pages of the call, its first ``VOTE_ROWS`` rows at most,
+    sum the energy of every channel. If any of them holds a non-zero finite value, the ``K``
+    channels with the largest sums become the high-bit group (``_select_outliers``): the head's
+    mask in ``split_ptr`` (``N / 8`` bytes per head), from which the encode of the same call on
+    codes. So every Page holding values of the head is encoded with one split, and re-encoding a
+    decoded Page uses the split its codes came from. A head whose rows so far hold no non-zero
+    finite value keeps the initial split until a later call brings one: its earlier Pages hold
+    zeros, which decode to zeros under any split, or garbage rows of partial Pages.
     """
     buffer = tl.program_id(0)
     head = tl.program_id(1)
     state = (buffer * tl.num_programs(1) + head).to(tl.int64)
-    hot_offset = tl.load(table_ptr + 3 * buffer)
-    slot_elements = tl.load(table_ptr + 3 * buffer + 1)
-    ALIGN: tl.constexpr = 16 if ELEM == tl.float8e4nv else 8
-    energy = energy_ptr + state * N
-    e0 = _load_energies(energy, 0, P0)
-    e1 = _load_energies(energy, P0, P1)
-    e2 = _load_energies(energy, P0 + P1, P2)
-    e3 = _load_energies(energy, P0 + P1 + P2, P3)
-    for page in range(num_pages):
-        # Page-index pairs (dst, src) live in device memory; the hot slot is the source.
-        src = tl.load(page_ptr + 2 * page + 1).to(tl.int64)
-        hot = hot_ptr + tl.multiple_of(hot_offset + src * slot_elements, ALIGN)
-        e0, e1, e2, e3 = _head_energies(
-            hot, head * TILE_ROWS, e0, e1, e2, e3, STRIDE, QS, P0, P1, P2, P3, TILE_ROWS
-        )
-    _store_energies(energy, e0, 0, P0)
-    _store_energies(energy, e1, P0, P1)
-    _store_energies(energy, e2, P0 + P1, P2)
-    _store_energies(energy, e3, P0 + P1 + P2, P3)
-    o0, o1, o2, o3 = _select_outliers(
-        _energy_bits(e0), _energy_bits(e1), _energy_bits(e2), _energy_bits(e3), P0, P1, P2, P3, K
-    )
-    mask_ptr = split_ptr + state * (N // 8)
-    _store_mask(mask_ptr, o0, 0, P0)
-    if P1 > 0:
-        _store_mask(mask_ptr, o1, P0, P1)
-    if P2 > 0:
-        _store_mask(mask_ptr, o2, P0 + P1, P2)
-    if P3 > 0:
-        _store_mask(mask_ptr, o3, P0 + P1 + P2, P3)
+    if tl.load(chosen_ptr + state) == 0:
+        hot_offset = tl.load(table_ptr + 3 * buffer)
+        slot_elements = tl.load(table_ptr + 3 * buffer + 1)
+        ALIGN: tl.constexpr = 16 if ELEM == tl.float8e4nv else 8
+        e0 = tl.zeros([P0], tl.float32)
+        e1 = tl.zeros([P1 if P1 > 0 else 16], tl.float32)
+        e2 = tl.zeros([P2 if P2 > 0 else 16], tl.float32)
+        e3 = tl.zeros([P3 if P3 > 0 else 16], tl.float32)
+        for page in range(num_pages):
+            # Page-index pairs (dst, src) live in device memory; the hot slot is the source.
+            src = tl.load(page_ptr + 2 * page + 1).to(tl.int64)
+            hot = hot_ptr + tl.multiple_of(hot_offset + src * slot_elements, ALIGN)
+            e0, e1, e2, e3 = _head_energies(
+                hot,
+                head * TILE_ROWS,
+                VOTE_ROWS - page * TILE_ROWS,
+                e0,
+                e1,
+                e2,
+                e3,
+                STRIDE,
+                QS,
+                P0,
+                P1,
+                P2,
+                P3,
+                TILE_ROWS,
+            )
+        total = tl.sum(e0, axis=0) + tl.sum(e1, axis=0) + tl.sum(e2, axis=0) + tl.sum(e3, axis=0)
+        if total > 0:
+            o0, o1, o2, o3 = _select_outliers(
+                _energy_bits(e0),
+                _energy_bits(e1),
+                _energy_bits(e2),
+                _energy_bits(e3),
+                P0,
+                P1,
+                P2,
+                P3,
+                K,
+            )
+            mask_ptr = split_ptr + state * (N // 8)
+            _store_mask(mask_ptr, o0, 0, P0)
+            if P1 > 0:
+                _store_mask(mask_ptr, o1, P0, P1)
+            if P2 > 0:
+                _store_mask(mask_ptr, o2, P0 + P1, P2)
+            if P3 > 0:
+                _store_mask(mask_ptr, o3, P0 + P1 + P2, P3)
+            tl.store(chosen_ptr + state, 1)
 
 
 @triton.jit
@@ -900,8 +925,8 @@ def _encode_group(
     )
 
 
-@triton.jit
-def _encode_fractional(
+@triton.jit(do_not_specialize=["page_ptr", "cold_page_bytes"])
+def _tq_encode_fractional_kernel(
     page_ptr,
     cold_ptr,
     cold_page_bytes,
@@ -976,23 +1001,19 @@ def _encode_fractional(
     cold = cold_ptr + tl.multiple_of(dst * cold_page_bytes + cold_offset, 16)
     first_row = head * TILE_ROWS
 
-    # The head's split (grid: Pages, buffers, KV heads), copied into the Page for the decoder.
+    # The head's split (grid: Pages, buffers, KV heads), stored with the Page for the decoder.
     split = split_ptr + (buffer * tl.num_programs(2) + head).to(tl.int64) * (N // 8)
     mask_ptr = cold + OFF_MASK + head * (N // 8)
-    _copy_mask(split, mask_ptr, 0, P0)
-    w0 = _load_mask_words(split, 0, P0)
+    w0 = _keep_mask_words(split, mask_ptr, 0, P0)
     w1 = w0
     w2 = w0
     w3 = w0
     if P1 > 0:
-        _copy_mask(split, mask_ptr, P0, P1)
-        w1 = _load_mask_words(split, P0, P1)
+        w1 = _keep_mask_words(split, mask_ptr, P0, P1)
     if P2 > 0:
-        _copy_mask(split, mask_ptr, P0 + P1, P2)
-        w2 = _load_mask_words(split, P0 + P1, P2)
+        w2 = _keep_mask_words(split, mask_ptr, P0 + P1, P2)
     if P3 > 0:
-        _copy_mask(split, mask_ptr, P0 + P1 + P2, P3)
-        w3 = _load_mask_words(split, P0 + P1 + P2, P3)
+        w3 = _keep_mask_words(split, mask_ptr, P0 + P1 + P2, P3)
     h0, h1, h2, h3 = _group_channel_pieces(w0, w1, w2, w3, True, P0, P1, P2, P3, Q0, Q1, Q2, Q3)
     l0, l1, l2, l3 = _group_channel_pieces(w0, w1, w2, w3, False, P0, P1, P2, P3, R0, R1, R2, R3)
 
@@ -1001,7 +1022,7 @@ def _encode_fractional(
     for part in range(PARTS):
         rows = first_row + part * SUB_ROWS + lane
         row_ptr = hot + rows.to(tl.int64) * STRIDE + QS
-        prescale, finite = _row_prescale(row_ptr, row_mask, P0, P1, P2, P3)
+        prescale, _ = _row_prescale(row_ptr, row_mask, P0, P1, P2, P3)
         alpha_hi = _encode_group(
             cold_rows,
             w_ptr,
@@ -1074,8 +1095,8 @@ def _encode_fractional(
             tl.store(raw_ptr + rows[:, None] * RAW + raw_cols[None, :], values, mask=raw_mask)
 
 
-@triton.jit
-def _encode_tiles(
+@triton.jit(do_not_specialize=["page_ptr", "cold_page_bytes", "num_pages"])
+def _tq_encode_kernel(
     page_ptr,
     cold_ptr,
     cold_page_bytes,
@@ -1095,10 +1116,8 @@ def _encode_tiles(
     C: tl.constexpr,
     ROWS: tl.constexpr,
     BLOCK_M: tl.constexpr,
-    TILE_ROWS: tl.constexpr,
     PAGES_PER_TILE: tl.constexpr,
     ROWS_PAD: tl.constexpr,
-    MODE: tl.constexpr,
     BLOCKED: tl.constexpr,
     PASS: tl.constexpr,
     BITS0: tl.constexpr,
@@ -1109,12 +1128,7 @@ def _encode_tiles(
     W_A0: tl.constexpr,
     OFF_A1: tl.constexpr,
     W_A1: tl.constexpr,
-    OFF_B0: tl.constexpr,
-    W_B0: tl.constexpr,
-    OFF_B1: tl.constexpr,
-    W_B1: tl.constexpr,
     OFF_SCALE: tl.constexpr,
-    OFF_MASK: tl.constexpr,
     OFF_RAW: tl.constexpr,
     RAW: tl.constexpr,
     RAW_BLOCK: tl.constexpr,
@@ -1131,10 +1145,9 @@ def _encode_tiles(
         rows = lane % ROWS_PAD
         row_mask = (rows < ROWS) & (page < num_pages)
     else:
-        # One tile of rows of one Page.
         page = tile_page + lane * 0
-        rows = tile * TILE_ROWS + lane
-        row_mask = (lane < TILE_ROWS) & (rows < ROWS)
+        rows = tile * BLOCK_M + lane
+        row_mask = rows < ROWS
     # Page-index pairs (dst, src) live in device memory (ColdPageIndexLocation.DEVICE).
     pair_ptr = page_ptr + 2 * page.to(tl.int64)
     dst = tl.load(pair_ptr, mask=row_mask, other=0).to(tl.int64)
@@ -1350,159 +1363,6 @@ def _encode_tiles(
         )
         raw_ptr = (cold + OFF_RAW).to(tl.pointer_type(ELEM))
         tl.store(raw_ptr[:, None] + rows[:, None] * RAW + raw_cols[None, :], values, mask=raw_mask)
-
-
-@triton.jit(do_not_specialize=["page_ptr", "cold_page_bytes", "num_pages"])
-def _tq_encode_kernel(
-    page_ptr,
-    cold_ptr,
-    cold_page_bytes,
-    num_pages,
-    hot_ptr,
-    table_ptr,
-    w_ptr,
-    lut_ptr,
-    split_ptr,
-    ELEM: tl.constexpr,
-    N: tl.constexpr,
-    STRIDE: tl.constexpr,
-    QS: tl.constexpr,
-    P0: tl.constexpr,
-    P1: tl.constexpr,
-    P2: tl.constexpr,
-    P3: tl.constexpr,
-    C: tl.constexpr,
-    ROWS: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    TILE_ROWS: tl.constexpr,
-    PAGES_PER_TILE: tl.constexpr,
-    ROWS_PAD: tl.constexpr,
-    MODE: tl.constexpr,
-    BLOCKED: tl.constexpr,
-    PASS: tl.constexpr,
-    BITS0: tl.constexpr,
-    CB0: tl.constexpr,
-    BITS1: tl.constexpr,
-    CB1: tl.constexpr,
-    OFF_A0: tl.constexpr,
-    W_A0: tl.constexpr,
-    OFF_A1: tl.constexpr,
-    W_A1: tl.constexpr,
-    OFF_B0: tl.constexpr,
-    W_B0: tl.constexpr,
-    OFF_B1: tl.constexpr,
-    W_B1: tl.constexpr,
-    OFF_SCALE: tl.constexpr,
-    OFF_MASK: tl.constexpr,
-    OFF_RAW: tl.constexpr,
-    RAW: tl.constexpr,
-    RAW_BLOCK: tl.constexpr,
-    Q0: tl.constexpr,
-    Q1: tl.constexpr,
-    Q2: tl.constexpr,
-    Q3: tl.constexpr,
-    SUB_ROWS: tl.constexpr,
-    R0: tl.constexpr = 0,
-    R1: tl.constexpr = 0,
-    R2: tl.constexpr = 0,
-    R3: tl.constexpr = 0,
-):
-    # Fractional bits (MODE 1): one program per KV head of a Page (see _encode_fractional). Other
-    # modes ignore split_ptr.
-    if MODE == 1:
-        _encode_fractional(
-            page_ptr,
-            cold_ptr,
-            cold_page_bytes,
-            hot_ptr,
-            table_ptr,
-            w_ptr,
-            lut_ptr,
-            split_ptr,
-            ELEM,
-            N,
-            STRIDE,
-            QS,
-            P0,
-            P1,
-            P2,
-            P3,
-            Q0,
-            Q1,
-            Q2,
-            Q3,
-            R0,
-            R1,
-            R2,
-            R3,
-            C,
-            ROWS,
-            BLOCK_M,
-            TILE_ROWS,
-            SUB_ROWS,
-            BITS0,
-            CB0,
-            BITS1,
-            CB1,
-            OFF_A0,
-            W_A0,
-            OFF_A1,
-            W_A1,
-            OFF_B0,
-            W_B0,
-            OFF_B1,
-            W_B1,
-            OFF_SCALE,
-            OFF_MASK,
-            OFF_RAW,
-            RAW,
-            RAW_BLOCK,
-        )
-    else:
-        _encode_tiles(
-            page_ptr,
-            cold_ptr,
-            cold_page_bytes,
-            num_pages,
-            hot_ptr,
-            table_ptr,
-            w_ptr,
-            lut_ptr,
-            ELEM,
-            N,
-            STRIDE,
-            QS,
-            P0,
-            P1,
-            P2,
-            P3,
-            C,
-            ROWS,
-            BLOCK_M,
-            TILE_ROWS,
-            PAGES_PER_TILE,
-            ROWS_PAD,
-            MODE,
-            BLOCKED,
-            PASS,
-            BITS0,
-            CB0,
-            BITS1,
-            CB1,
-            OFF_A0,
-            W_A0,
-            OFF_A1,
-            W_A1,
-            OFF_B0,
-            W_B0,
-            OFF_B1,
-            W_B1,
-            OFF_SCALE,
-            OFF_MASK,
-            OFF_RAW,
-            RAW,
-            RAW_BLOCK,
-        )
 
 
 @triton.jit
@@ -1904,8 +1764,8 @@ def _decode_group(
         _store_channels(row_ptr, row_mask, a3, c3, ELEM)
 
 
-@triton.jit
-def _decode_fractional(
+@triton.jit(do_not_specialize=["page_ptr", "cold_page_bytes"])
+def _tq_decode_fractional_kernel(
     page_ptr,
     cold_ptr,
     cold_page_bytes,
@@ -2065,8 +1925,8 @@ def _decode_fractional(
             )
 
 
-@triton.jit
-def _decode_tiles(
+@triton.jit(do_not_specialize=["page_ptr", "cold_page_bytes", "num_pages"])
+def _tq_decode_kernel(
     page_ptr,
     cold_ptr,
     cold_page_bytes,
@@ -2086,10 +1946,8 @@ def _decode_tiles(
     C: tl.constexpr,
     ROWS: tl.constexpr,
     BLOCK_M: tl.constexpr,
-    TILE_ROWS: tl.constexpr,
     PAGES_PER_TILE: tl.constexpr,
     ROWS_PAD: tl.constexpr,
-    MODE: tl.constexpr,
     BLOCKED: tl.constexpr,
     PASS: tl.constexpr,
     BITS0: tl.constexpr,
@@ -2100,12 +1958,7 @@ def _decode_tiles(
     W_A0: tl.constexpr,
     OFF_A1: tl.constexpr,
     W_A1: tl.constexpr,
-    OFF_B0: tl.constexpr,
-    W_B0: tl.constexpr,
-    OFF_B1: tl.constexpr,
-    W_B1: tl.constexpr,
     OFF_SCALE: tl.constexpr,
-    OFF_MASK: tl.constexpr,
     OFF_RAW: tl.constexpr,
     RAW: tl.constexpr,
     RAW_BLOCK: tl.constexpr,
@@ -2124,10 +1977,9 @@ def _decode_tiles(
         rows = lane % ROWS_PAD
         row_mask = (rows < ROWS) & (page < num_pages)
     else:
-        # One tile of rows of one Page.
         page = tile_page + lane * 0
-        rows = tile * TILE_ROWS + lane
-        row_mask = (lane < TILE_ROWS) & (rows < ROWS)
+        rows = tile * BLOCK_M + lane
+        row_mask = rows < ROWS
     # Page-index pairs (dst, src) live in device memory (ColdPageIndexLocation.DEVICE).
     pair_ptr = page_ptr + 2 * page.to(tl.int64)
     dst = tl.load(pair_ptr, mask=row_mask, other=0).to(tl.int64)
@@ -2144,10 +1996,9 @@ def _decode_tiles(
     cold = cold_ptr + cold_rows
     row_ptr = hot + rows.to(tl.int64) * STRIDE + QS
     scale_ptr = (cold + OFF_SCALE).to(tl.pointer_type(tl.bfloat16))
+    alpha = tl.load(scale_ptr + rows, mask=row_mask, other=0.0).to(tl.float32)
     if BLOCKED:
         alpha = tl.load(scale_ptr + PASS * ROWS + rows, mask=row_mask, other=0.0).to(tl.float32)
-    else:
-        alpha = tl.load(scale_ptr + rows, mask=row_mask, other=0.0).to(tl.float32)
 
     # Rows with several instances decode one instance per launch (PASS): each reads only its
     # own codes and accumulates only its own output columns.
@@ -2229,154 +2080,6 @@ def _decode_tiles(
             hot[:, None] + rows.to(tl.int64)[:, None] * STRIDE + raw_dst[None, :],
             values,
             mask=raw_mask,
-        )
-
-
-@triton.jit(do_not_specialize=["page_ptr", "cold_page_bytes", "num_pages"])
-def _tq_decode_kernel(
-    page_ptr,
-    cold_ptr,
-    cold_page_bytes,
-    num_pages,
-    hot_ptr,
-    table_ptr,
-    w_ptr,
-    lut_ptr,
-    ELEM: tl.constexpr,
-    N: tl.constexpr,
-    STRIDE: tl.constexpr,
-    QS: tl.constexpr,
-    P0: tl.constexpr,
-    P1: tl.constexpr,
-    P2: tl.constexpr,
-    P3: tl.constexpr,
-    C: tl.constexpr,
-    ROWS: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    TILE_ROWS: tl.constexpr,
-    PAGES_PER_TILE: tl.constexpr,
-    ROWS_PAD: tl.constexpr,
-    MODE: tl.constexpr,
-    BLOCKED: tl.constexpr,
-    PASS: tl.constexpr,
-    BITS0: tl.constexpr,
-    CB0: tl.constexpr,
-    BITS1: tl.constexpr,
-    CB1: tl.constexpr,
-    OFF_A0: tl.constexpr,
-    W_A0: tl.constexpr,
-    OFF_A1: tl.constexpr,
-    W_A1: tl.constexpr,
-    OFF_B0: tl.constexpr,
-    W_B0: tl.constexpr,
-    OFF_B1: tl.constexpr,
-    W_B1: tl.constexpr,
-    OFF_SCALE: tl.constexpr,
-    OFF_MASK: tl.constexpr,
-    OFF_RAW: tl.constexpr,
-    RAW: tl.constexpr,
-    RAW_BLOCK: tl.constexpr,
-    HALVES: tl.constexpr,
-    Q0: tl.constexpr,
-    Q1: tl.constexpr,
-    Q2: tl.constexpr,
-    Q3: tl.constexpr,
-    SUB_ROWS: tl.constexpr,
-    R0: tl.constexpr = 0,
-    R1: tl.constexpr = 0,
-    R2: tl.constexpr = 0,
-    R3: tl.constexpr = 0,
-):
-    # Fractional bits (MODE 1): one program per KV head of a Page (see _decode_fractional).
-    if MODE == 1:
-        _decode_fractional(
-            page_ptr,
-            cold_ptr,
-            cold_page_bytes,
-            hot_ptr,
-            table_ptr,
-            w_ptr,
-            lut_ptr,
-            ELEM,
-            N,
-            STRIDE,
-            QS,
-            P0,
-            P1,
-            P2,
-            P3,
-            Q0,
-            Q1,
-            Q2,
-            Q3,
-            R0,
-            R1,
-            R2,
-            R3,
-            C,
-            ROWS,
-            BLOCK_M,
-            TILE_ROWS,
-            SUB_ROWS,
-            OFF_A0,
-            W_A0,
-            OFF_A1,
-            W_A1,
-            OFF_B0,
-            W_B0,
-            OFF_B1,
-            W_B1,
-            OFF_SCALE,
-            OFF_MASK,
-            OFF_RAW,
-            RAW,
-            RAW_BLOCK,
-        )
-    else:
-        _decode_tiles(
-            page_ptr,
-            cold_ptr,
-            cold_page_bytes,
-            num_pages,
-            hot_ptr,
-            table_ptr,
-            w_ptr,
-            lut_ptr,
-            ELEM,
-            N,
-            STRIDE,
-            QS,
-            P0,
-            P1,
-            P2,
-            P3,
-            C,
-            ROWS,
-            BLOCK_M,
-            TILE_ROWS,
-            PAGES_PER_TILE,
-            ROWS_PAD,
-            MODE,
-            BLOCKED,
-            PASS,
-            BITS0,
-            CB0,
-            BITS1,
-            CB1,
-            OFF_A0,
-            W_A0,
-            OFF_A1,
-            W_A1,
-            OFF_B0,
-            W_B0,
-            OFF_B1,
-            W_B1,
-            OFF_SCALE,
-            OFF_MASK,
-            OFF_RAW,
-            RAW,
-            RAW_BLOCK,
-            HALVES,
         )
 
 

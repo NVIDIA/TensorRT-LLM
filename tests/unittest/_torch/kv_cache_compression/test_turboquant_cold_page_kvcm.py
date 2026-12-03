@@ -348,18 +348,25 @@ def test_block_reuse_restores_cold_pages():
         manager.shutdown()
 
 
-@pytest.mark.parametrize("bits", [3, 4])
+@pytest.mark.parametrize("bits", [3, 4, 3.5, 2.5])
 def test_repeated_migration_keeps_the_error_of_one_round_trip(bits):
     provider = _provider(bits)
     manager = _manager(provider)
     try:
         request, kv = _prefill(manager)
         errors = []
-        for trip in range(3):
+        for trip in range(4):
             assert _offload(manager, request, pressure_id=trip + 1) == [0, NUM_PAGES]
             _restore(manager, request)
             errors.append(_nmse(_read(manager, request), kv))
-        assert errors[1:] == pytest.approx(errors[:1] * 2, rel=1e-3)
+        if bits % 1:
+            # Every offload codes a head with the split of its first one. A few codes next to a
+            # decision boundary of the smaller (high-bit) group can change once; then the error
+            # stays.
+            assert errors[1] <= errors[0] * 1.06, errors
+            assert errors[2:] == pytest.approx(errors[1:2] * 2, rel=1e-3)
+        else:
+            assert errors[1:] == pytest.approx(errors[:1] * 3, rel=1e-3)
     finally:
         manager.shutdown()
 
@@ -407,9 +414,7 @@ def test_deepseek_v4_csa_hca_lifecycle_migrates_through_host(skip_rope):
     prompt_len, pressure_len = 64 * tokens_per_block, 65 * tokens_per_block
     compress_ratios = [4, 128]
     provider = TurboQuantColdPageQuantizationCompression(
-        ColdPageQuantizationCompressionConfig(
-            quant="turboquant", turboquant_bits=4, skip_rope_quantization=skip_rope
-        ),
+        ColdPageQuantizationCompressionConfig(quant="turboquant", skip_rope_quantization=skip_rope),
         pretrained_config=SimpleNamespace(model_type="deepseek_v4"),
     )
     quantized_width = 448 if skip_rope else 512
