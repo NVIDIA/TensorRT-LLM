@@ -347,6 +347,26 @@ def test_sm103_reindex_select_and_mapped_radix_cl22_bitwise_exact(monkeypatch, r
             True,
         )
         assert torch.equal(direct_out, ref_out)
+        # Verify the 2-byte-aligned BF16 weights fallback matches aligned weights bit-for-bit.
+        w_pad = torch.empty(rows * 32 + 1, dtype=torch.bfloat16, device="cuda")
+        w_unaligned = w_pad[1:].view(rows, 32)
+        w_unaligned.copy_(w_arg.contiguous())
+        assert w_unaligned.data_ptr() % 4 == 2
+        unaligned_out = torch.empty_like(ref_out)
+        orig_native(
+            q_arg.contiguous(),
+            sf_q_arg.contiguous(),
+            w_unaligned,
+            pages_arg,
+            tbl_arg,
+            rr_arg.contiguous(),
+            blk_arg,
+            cnt_arg.contiguous(),
+            pos_arg,
+            unaligned_out,
+            True,
+        )
+        assert torch.equal(unaligned_out, ref_out)
     elif rows == 24:
         direct_out = torch.empty_like(ref_out)
         with pytest.raises(RuntimeError, match="table must be CUDA int32"):
