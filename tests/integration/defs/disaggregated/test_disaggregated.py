@@ -2704,7 +2704,8 @@ def run_disaggregated_aiperf(config_file,
         output_tokens: Mean output tokens to generate
         concurrency: Number of concurrent requests
         endpoint_type: 'chat' or 'completions'
-        request_count: Total requests (if None, uses concurrency*1024 or num_dataset_entries)
+        request_count: Total requests (if None, max(10, concurrency * 2) over a
+            64-prompt pool)
         warmup_request_count: Number of warmup requests
         streaming: Whether to use streaming mode
         random_seed: Random seed for reproducibility
