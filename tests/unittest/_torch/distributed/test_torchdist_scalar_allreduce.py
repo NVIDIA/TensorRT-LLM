@@ -63,6 +63,10 @@ def _values(case: str, rank: int) -> tuple[str, Any, Any]:
         "product_bool_int": (True, 3, ReduceOp.PRODUCT, "allreduce", 3, int),
         "sum_nan": (float("nan"), 1.0, ReduceOp.SUM, "allreduce", float("nan"), float),
         "sum_inf": (float("inf"), 1.0, ReduceOp.SUM, "allreduce", float("inf"), float),
+        # 2**-30 is below float32's ULP at 1.0: this fails on a float32 wire.
+        "sum_float64_precision": (1.0, 2**-30, ReduceOp.SUM, "allreduce", 1.0 + 2**-30, float),
+        "sum_int64_max": (2**63 - 1, -1, ReduceOp.SUM, "allreduce", 2**63 - 2, int),
+        "sum_int64_min": (-(2**63), 1, ReduceOp.SUM, "allreduce", -(2**63) + 1, int),
         "huge_int_mixed_float": (2**63, 1.0, ReduceOp.SUM, "allreduce", float(2**63) + 1.0, float),
         "tp_sum_int_float": (10, 10.5, ReduceOp.SUM, "tp_allreduce", 20.5, float),
     }
@@ -95,6 +99,9 @@ def _expected(case: str):
         "product_bool_int": (3, int),
         "sum_nan": (float("nan"), float),
         "sum_inf": (float("inf"), float),
+        "sum_float64_precision": (1.0 + 2**-30, float),
+        "sum_int64_max": (2**63 - 2, int),
+        "sum_int64_min": (-(2**63) + 1, int),
         "huge_int_mixed_float": (float(2**63) + 1.0, float),
         "tp_sum_int_float": (20.5, float),
     }
@@ -164,6 +171,9 @@ def _run_case(case: str) -> None:
         "product_bool_int",
         "sum_nan",
         "sum_inf",
+        "sum_float64_precision",
+        "sum_int64_max",
+        "sum_int64_min",
         "huge_int_mixed_float",
         "tp_sum_int_float",
         "band_float_rejected",
@@ -172,3 +182,45 @@ def _run_case(case: str) -> None:
 )
 def test_scalar_allreduce_cpu_contract(case: str) -> None:
     _run_case(case)
+
+
+def _tp_group_worker(rank: int, port: int) -> None:
+    """Two TP sub-groups inside WORLD must not leak collectives across groups."""
+    os.environ["TLLM_DISABLE_MPI"] = "1"
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=4,
+        timeout=datetime.timedelta(seconds=30),
+    )
+    try:
+        # Both new_group calls are collective over WORLD; every rank joins in
+        # the same order, then keeps only the group it belongs to.
+        tp_01 = dist.new_group(ranks=[0, 1], backend="gloo")
+        tp_23 = dist.new_group(ranks=[2, 3], backend="gloo")
+
+        from tensorrt_llm._torch.distributed.communicator import ReduceOp, TorchDist
+
+        td = TorchDist.__new__(TorchDist)
+        td.mapping = types.SimpleNamespace(tp_group_pg=tp_01 if rank < 2 else tp_23)
+        td._cuda_obj_pgs = {}
+
+        if rank < 2:
+            # WORLD reduction would give 33, not 30.
+            result = td.tp_allreduce(10 + 10 * rank, op=ReduceOp.SUM)
+            assert type(result) is int and result == 30, (rank, result)
+        else:
+            # Only this TP group has an unrepresentable scalar. If the
+            # metadata collective used WORLD, ranks 0/1 would also raise.
+            with pytest.raises(ValueError, match="not representable"):
+                td.tp_allreduce(2**63 if rank == 2 else 1, op=ReduceOp.SUM)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_tp_allreduce_uses_distinct_tp_group_on_cpu_fallback() -> None:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    mp.spawn(_tp_group_worker, args=(port,), nprocs=4, join=True)
