@@ -35,11 +35,12 @@ converge towards a balanced placement, and a round on unchanged traffic moves al
 With ``min_round_gain`` a round whose plan lowers the planner's estimate (slowest rank over the
 mean, averaged over layers) by fewer percentage points moves nothing. With ``decay < 1`` the
 counters are scaled by it after every round, moved or not, so later rounds follow recent traffic.
-By default the planner also applies first-order distribution drift extrapolation on rank 0
-(``OnlineDriftConfig.drift_alpha``) across multi-round updates while preserving the configured
-``decay`` and ``min_rows`` counter semantics; opt-in per-round increment EMA (``step_ema``) and
-post-freeze re-adaptation (``max_readapts > 0``, watching the EP sum of per-rank mean live rows per
-counted forward) are configured through ``OnlineDriftConfig``.
+Opt-in online drift tracking on rank 0 is configured via ``OnlineDriftConfig`` (and exposed on
+``MoeWarmupPlacementConfig`` via ``step_ema`` and ``drift_alpha``, both defaulting to ``0.0``):
+``step_ema`` smooths per-planned-round counter increments, ``drift_alpha`` extrapolates each
+layer's normalized distribution along its round-to-round delta on rounds 2+, and
+``max_readapts > 0`` watches the EP sum of per-rank mean live rows per counted forward after freeze
+to re-open bounded placement rounds.
 With a large ``max_migrations``, no ``deadline_step`` and ``min_pos >= 2`` (a request's first
 decode step never counts) the placement follows the served decode traffic for the whole run;
 ``count_every_steps`` then counts one forward in that many, to keep the per-step host work of the
@@ -170,7 +171,7 @@ class OnlineDriftConfig:
     """
 
     step_ema: float = 0.0
-    drift_alpha: float = 0.4
+    drift_alpha: float = 0.0
     max_readapts: int = 0
     readapt_cooldown_steps: int = 48
     readapt_check_interval: int = 32
@@ -772,8 +773,8 @@ class WarmupPlacementController:
 
     ``num_target_layers``: the target model's decoder layers, or None when unknown; a ``"main"``
     layer at or past it is a draft (MTP) layer.
-    ``drift_config``: optional ``OnlineDriftConfig`` for drift extrapolation, opt-in per-round EMA,
-    and post-freeze readaptation (defaults to ``OnlineDriftConfig()``)."""
+    ``drift_config``: optional ``OnlineDriftConfig`` for opt-in drift extrapolation, per-round EMA,
+    and post-freeze readaptation (defaults to ``OnlineDriftConfig()``, all disabled)."""
 
     def __init__(
         self,
