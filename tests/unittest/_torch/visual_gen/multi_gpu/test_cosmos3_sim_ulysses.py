@@ -25,8 +25,8 @@ decoder it puts there, WinoVae, gives on GPU 1 the frames it gives on GPU 0 whil
 GPU 0 stays the process's current device.
 
 A request whose setup fails on one rank alone (out of memory while preparing its latents,
-building its action rows, sizing the K/V pool on first use, or building and opening the
-K/V cache) fails on every rank, and the next
+building its action rows, sizing the K/V pool on first use, allocating the pool, or
+opening the K/V cache) fails on every rank, and the next
 request is served: no rank is left waiting in a collective of the other.
 """
 
@@ -44,6 +44,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+from tensorrt_llm._torch.visual_gen.models.cosmos3 import pipeline_sim as sim_pipeline
 
 WORLD = 2
 
@@ -98,6 +99,7 @@ def _worker(rank, world_size, port):
         mapping = VisualGenMapping(world_size=world_size, rank=rank, ulysses_size=world_size)
         sharded_model = helpers.build_model("TRTLLM", mapping=mapping)
         out = _rollouts(helpers, sharded_model)
+        assert out.shape == reference.shape, f"rank {rank} video shape"
         helpers.assert_same_model_output(out, reference, label=f"rank {rank} video")
     finally:
         dist.destroy_process_group()
@@ -130,6 +132,7 @@ def _setup_failure_worker(rank, world_size, port, where):
         pipe._pool_tokens, pipe._pool_settled, pipe._kv_fraction = None, False, 0.05
         pipe._setup_cuda_graphs()
         failures = []
+        real_cache_manager = sim_pipeline.BlockCausalKVCacheManager
 
         def fail_once_on_rank_1(call):
             def failing(*args, **kwargs):
@@ -145,6 +148,16 @@ def _setup_failure_worker(rank, world_size, port, where):
             preparation = fail_once_on_rank_1(lambda prepared: prepared)
         elif where == "action rows":
             pipe._sim_action_hidden = fail_once_on_rank_1(pipe._sim_action_hidden)
+        elif where == "pool construction":
+            # The ranks have agreed on the pool size; one fails to allocate it.
+            class FailingOnce(real_cache_manager):
+                def __init__(self, *args, **kwargs):
+                    if rank == 1 and not failures:
+                        failures.append(where)
+                        raise MemoryError("injected out of memory")
+                    super().__init__(*args, **kwargs)
+
+            sim_pipeline.BlockCausalKVCacheManager = FailingOnce
         elif where == "pool sizing":
             # The free-memory query of the first request's pool sizing.
             torch.cuda.mem_get_info = fail_once_on_rank_1(torch.cuda.mem_get_info)
@@ -169,6 +182,7 @@ def _setup_failure_worker(rank, world_size, port, where):
             assert pipe._kv_cache is None or not pipe._kv_cache.is_open
             out, _, _ = helpers.run_request(pipe, 5, seed=21)
         finally:
+            sim_pipeline.BlockCausalKVCacheManager = real_cache_manager
             helpers.release_pool(pipe)
         helpers.assert_same_model_output(out, expected, label=f"rank {rank}, next request")
     finally:
@@ -176,7 +190,8 @@ def _setup_failure_worker(rank, world_size, port, where):
 
 
 @pytest.mark.parametrize(
-    "where", ["generic preparation", "action rows", "pool sizing", "cache open"]
+    "where",
+    ["generic preparation", "action rows", "pool sizing", "pool construction", "cache open"],
 )
 def test_setup_failure_on_one_rank_fails_the_request_on_every_rank(where):
     from ._visual_gen_dist_utils import spawn_with_retry
@@ -207,6 +222,14 @@ def _wino_vae_worker(index):
     vae = wino._model(identity_post_quant=True)
     stream = torch.cuda.Stream(device=torch.device("cuda:1"))
     second_vae = wino._model(identity_post_quant=True).to(stream.device)
+    # The rollout's decoders have the latent statistics folded in, each on its own GPU.
+    z_dim = vae.config.z_dim
+    mean = torch.linspace(-0.5, 0.5, z_dim)
+    std = torch.linspace(0.8, 1.2, z_dim)
+    vae.fold_latent_affine(mean, std)
+    second_vae.fold_latent_affine(mean, std)
+    torch.cuda.synchronize(stream.device)
+    assert vae.latent_affine_folded and second_vae.latent_affine_folded
     with torch.inference_mode():
         expected = wino._stream(vae, latents, steps)
         with torch.cuda.device(stream.device), torch.cuda.stream(stream):
@@ -222,7 +245,8 @@ def _wino_vae_worker(index):
 
 
 def test_wino_vae_decodes_on_the_second_gpu():
-    """Two WinoVae instances of the same random weights decode one clip chunk by chunk:
+    """Two WinoVae instances of the same random weights, the latent statistics folded
+    into both, decode one clip chunk by chunk:
     one on GPU 0, the process's current device, the other on GPU 1 the way the rollout's
     chunk decoder calls it (GPU 1 current for the call only, on a stream of GPU 1, the
     latents copied over). The frames agree within the rounding bound, the current device

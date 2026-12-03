@@ -353,6 +353,6 @@ For full documentation, see the [Visual Generation](./visual-generation.md) page
 | **Qwen-Image** | Yes | Yes | Yes | Yes | Yes | No | Yes | Yes | Yes | Yes | Yes | No | No |
 | **Qwen-Image-Layered** | Yes | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No |
 | **Qwen-Image-Edit-2511** | Yes | Yes | No | Yes | Yes | No | Yes | Yes | Yes | No | No | No | No |
-| **Cosmos3** [^26] | Yes | Yes | No | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes | No |
+| **Cosmos3** [^32] | Yes | Yes | No | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes | No |
 
-[^26]: `nvidia/Cosmos3-Nano-Sim-Bimanual` generates the video chunk by chunk over a K/V cache instead of denoising the whole clip, and needs the `CUDNN` or `TRTLLM` attention backend. For this checkpoint, CUDA Graph and `trtllm-serve` are supported. CFG parallelism and torch.compile do not apply: guidance is baked into the weights, and torch.compile covers a forward path the chunked generation does not run. The remaining columns have not been validated on this checkpoint.
+[^32]: `nvidia/Cosmos3-Nano-Sim-Bimanual` generates the video chunk by chunk over a K/V cache instead of denoising the whole clip, and needs the `CUDNN` or `TRTLLM` attention backend. For this checkpoint, CUDA Graph and `trtllm-serve` are supported. CFG parallelism and torch.compile do not apply: guidance is baked into the weights, and torch.compile covers a forward path the chunked generation does not run. The remaining columns have not been validated on this checkpoint.
