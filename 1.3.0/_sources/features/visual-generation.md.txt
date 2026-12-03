@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# Visual Generation (Beta)
+# Visual Generation
 
 This section documents optimization features for VisualGen image and video generation. Use the guides below for configuration, supported options, and interactions between features.
 
