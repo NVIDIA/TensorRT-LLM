@@ -2239,15 +2239,8 @@ def test_megamoe_runner_cache_reuses_only_production_runners():
     assert len(created) == 4
 
 
-@pytest.mark.parametrize("sm,tokens", [(100, 8192), (103, 8192), (100, 16384), (107, 8192)])
-def test_on_autotune_uses_distinct_tactics(sm, tokens):
-    helpers = _autotune_helpers(None)
-
-    off_key = helpers["_megamoe_tuning_op_name"](0)
-    on_key = helpers["_megamoe_tuning_op_name"](4)
-    assert off_key == "trtllm::cute_dsl_megamoe_nvfp4_blackwell"
-    assert "profile_v3:load_balance=1:alpha=1.5" in on_key
-    runner = _extract_class(
+def _autotune_runner(helpers, sm):
+    return _extract_class(
         _TORCH_ROOT / "moe/custom_ops/cute_dsl_megamoe_custom_op.py",
         "Sm100MegaMoENvfp4Runner",
         {
@@ -2257,9 +2250,20 @@ def test_on_autotune_uses_distinct_tactics(sm, tokens):
             "_build_unique_id",
             "_tactic_lookup_key",
             "_build_tactic_key",
+            "_autotuner_inputs_pre_hook",
         },
         dict(helpers, get_sm_version=lambda: sm),
     )
+
+
+@pytest.mark.parametrize("sm,tokens", [(100, 8192), (103, 8192), (100, 16384), (107, 8192)])
+def test_on_autotune_uses_distinct_tactics(sm, tokens):
+    helpers = _autotune_helpers(None)
+    off_key = helpers["_megamoe_tuning_op_name"](0)
+    on_key = helpers["_megamoe_tuning_op_name"](4)
+    assert off_key == "trtllm::cute_dsl_megamoe_nvfp4_blackwell"
+    assert "profile_v3:load_balance=1:alpha=1.5" in on_key
+    runner = _autotune_runner(helpers, sm)
     world_size = 4 if sm == 107 else 16
     inputs = [SimpleNamespace(shape=(tokens,))]
 
@@ -2296,12 +2300,18 @@ def test_on_autotune_uses_distinct_tactics(sm, tokens):
             assert on == off
 
 
-def test_on_autotune_builds_balanced_powerlaw_input(request):
+@pytest.fixture
+def single_thread_torch(request):
     torch = pytest.importorskip("torch")
     original_num_threads = torch.get_num_threads()
     request.addfinalizer(lambda: torch.set_num_threads(original_num_threads))
     # Parallel CPU log can segfault while generating the Gumbel samples.
     torch.set_num_threads(1)
+    return torch
+
+
+def test_on_autotune_builds_balanced_powerlaw_input(single_thread_torch):
+    torch = single_thread_torch
     helpers = _autotune_helpers(torch)
     kwargs = dict(
         num_tokens=8192,
@@ -2339,6 +2349,89 @@ def test_on_autotune_builds_balanced_powerlaw_input(request):
         total += torch.bincount(routes.flatten(), minlength=8 * 52).view(8, 52)
     assert (total.sum(1) == 127 * 6).all()
     assert (total[:, 1:] >= total[:, :-1]).all()
+
+
+def test_kimi_k3_autotune_prepares_routes_and_offers_prefill_tactics(single_thread_torch):
+    torch = single_thread_torch
+    runner_cls = _autotune_runner(_autotune_helpers(torch), sm=107)
+    world_size, topk, home_experts = 16, 16, 896 // 16
+    # Evaluate the 8K prefill candidate set, then sample the same routing distribution cheaply.
+    bucket, tokens = 8192, 512
+    activation = torch.zeros(tokens, 1, dtype=torch.uint8)
+    weights = torch.empty(tokens, topk)
+    scratch = SimpleNamespace(
+        activation=torch.empty_like(activation),
+        activation_sf=torch.empty_like(activation),
+        topk_weights=torch.empty_like(weights),
+        combine_output=torch.empty_like(activation),
+    )
+    # Keep the measured prefill tactics available in the OFF and helper-enabled candidate sets.
+    off_tactic = (
+        [256, 256, 256],
+        [2, 1, 1],
+        None,
+        ("grouped", 512),
+        "grid_stride",
+        "standalone_warps",
+        True,
+        2,
+        1,
+        (1, 1),
+        "expert",
+        False,
+    )
+    on_tactic = (
+        [256, 256, 256],
+        [4, 1, 1],
+        [2, 1, 1],
+        ("phase_interleave", None),
+        "atomic_counter",
+        "standalone_warps",
+        True,
+        2,
+        1,
+        (4, 1),
+        "token_tile",
+        False,
+    )
+    for helper_count, expected_tactic in ((0, off_tactic), (2, on_tactic)):
+        slots = home_experts + helper_count
+        runner = runner_cls(
+            local_rank=1,
+            world_size=world_size,
+            num_topk=topk,
+            num_experts_per_rank=slots,
+            hidden_size=3584,
+            intermediate_size_per_partition=3072,
+            expand_intermediate_size_per_partition=6144,
+            max_tokens_per_rank=bucket,
+            output_dtype=torch.bfloat16,
+            apply_topk_in_fc1=False,
+            situ_beta=4.0,
+            situ_linear_beta=25.0,
+            combine_format="16e2m1xbf16",
+            helper_expert_count=helper_count,
+        )
+        assert expected_tactic in runner.get_valid_tactics([SimpleNamespace(shape=(bucket,))], None)
+        runner._profiling_scratch = scratch
+        ids = torch.full((tokens, topk), -1, dtype=torch.int32)
+        inputs = [activation, activation, ids, weights] + [None] * 8
+        routes = runner._autotuner_inputs_pre_hook(inputs)[2]
+        if not helper_count:
+            expected = torch.arange(tokens * topk).view(tokens, topk) % (world_size * slots)
+            assert torch.equal(routes, expected)
+        else:
+            # With one draw per destination per token, the hottest slot has probability
+            # 1 / sum(i**-1.5). An exponent of 0.8 gives about 14% instead of 43%.
+            counts = torch.bincount(routes.flatten(), minlength=world_size * slots).view(
+                world_size, slots
+            )
+            assert (counts.sum(1) == tokens).all()
+            expected_share = 1 / sum(i**-1.5 for i in range(1, slots + 1))
+            hot_share = counts[:, -1] / tokens
+            # Allow five binomial standard deviations for each destination's 512 draws.
+            tolerance = 5 * math.sqrt(expected_share * (1 - expected_share) / tokens)
+            assert ((hot_share - expected_share).abs() < tolerance).all()
 
 
 def test_per_layer_dynamic_shutdown_reports_in_iter_through_collective_preflight():
