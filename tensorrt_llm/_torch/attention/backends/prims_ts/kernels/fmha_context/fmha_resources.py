@@ -735,6 +735,21 @@ class FmhaConfig:
         )
 
     @property
+    def uses_p_smem_fp8_cadence(self) -> bool:
+        """Paired E4M3 with P in SMEM retires softmax through the interleaved D256
+        cadence, which returns the early tile sum."""
+        return (
+            self.p_smem_fp8_cadence
+            and self.p_in_smem
+            and self.enable_early_tile_sum
+            and self.v_dtype == cutlass.Float8E4M3FN
+            and not self.vc_attention
+            and not self.use_sage_attention
+            and self.exp2_fma_pairs == 0
+            and not self.exp2_packed_f16x2
+        )
+
+    @property
     def uses_d256_fp8_softmax_cadence(self) -> bool:
         """Return whether staged D256 FP8 uses interleaved softmax retirement."""
         return (
@@ -4433,9 +4448,11 @@ class TmemSPResource(MemoryResource):
                 # if-converted into selects that every tile then executes. Both
                 # branches overwrite this placeholder.
                 s_data = [
-                    tuple(Float32(0.0) for _ in range(tmem_x))
+                    tuple(self.cfg.qk_acc_dtype(0.0) for _ in range(tmem_x))
                     for _ in range(num_chunks)
                 ]
+                # Computed ahead of the branch: on SM107 the causal kernel is faster
+                # than with the bound computed inside the rarely taken masked branch.
                 mask_bound = right_bound()
                 if needs_mask:
                     loaded_chunks, _ = load_tile()
@@ -4507,17 +4524,7 @@ class TmemSPResource(MemoryResource):
                 row_max,
                 scale,
             )
-        if cutlass.const_expr(
-            not partial
-            and self.cfg.p_smem_fp8_cadence
-            and self.cfg.p_in_smem
-            and not block_scaled
-            and sage_q_scale is None
-            and not self.cfg.vc_attention
-            and self.cfg.v_dtype == cutlass.Float8E4M3FN
-            and self.cfg.exp2_fma_pairs == 0
-            and not self.cfg.exp2_packed_f16x2
-        ):
+        if cutlass.const_expr(not partial and self.cfg.uses_p_smem_fp8_cadence):
             return self._exp2_p_store_d256_fp8_cadence(
                 tmem_p_addr,
                 row_max,

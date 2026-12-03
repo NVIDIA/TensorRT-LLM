@@ -3170,6 +3170,9 @@ class FmhaTs:
         d192_p_in_smem: bool = False,
         kv_ring_stages: int = 0,
         umma_fp8_k64: bool = False,
+        umma_fp8_k64_qk: bool = False,
+        ldtm_stat_scalar_chunks: bool = False,
+        p_smem_fp8_cadence: bool = False,
         two_cta_umma: bool = False,
         use_paged_kv: bool = False,
         num_tokens_per_page: int = 32,
@@ -3310,6 +3313,9 @@ class FmhaTs:
         cfg.d192_p_in_smem = d192_p_in_smem
         cfg.kv_ring_stages = kv_ring_stages
         cfg.umma_fp8_k64 = umma_fp8_k64
+        cfg.umma_fp8_k64_qk = umma_fp8_k64_qk
+        cfg.ldtm_stat_scalar_chunks = ldtm_stat_scalar_chunks
+        cfg.p_smem_fp8_cadence = p_smem_fp8_cadence
         cfg.qk_acc_dtype = qk_acc_dtype or cutlass.Float32
         cfg.pv_acc_dtype = pv_acc_dtype or cutlass.Float32
 
