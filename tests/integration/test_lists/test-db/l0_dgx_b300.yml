@@ -28,6 +28,8 @@ l0_dgx_b300:
   - unittest/_torch/attention/multi_gpu --ignore=unittest/_torch/attention/multi_gpu/test_helix_zero_kv.py --ignore=unittest/_torch/attention/multi_gpu/test_gqa_kv_replica.py TIMEOUT (120)
   - unittest/_torch/pyexecutor
   - unittest/_torch/disaggregation
+  # modeling_v2 GLM-5.2-NVFP4 sm_103 tep4 target: its all-reduce entries, one 4-rank matrix.
+  - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/comm
   - unittest/_torch/modeling/test_modeling_llama.py
   - unittest/_torch/modeling/test_modeling_llama_min_latency.py
   - unittest/_torch/modeling/test_modeling_gpt_oss.py
@@ -116,8 +118,6 @@ l0_dgx_b300:
   # Helix zero-local-KV coverage needs two GPUs, Blackwell for most cases, and must run
   # before merge.
   - unittest/_torch/attention/multi_gpu/test_helix_zero_kv.py TIMEOUT (30)
-  # modeling_v2 GLM-5.2-NVFP4 sm_103 tep4 target: its all-reduce entries, one 4-rank matrix.
-  - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/comm
   # GLM-5.3-Flash FP8 modeling_v2 target: the fused all-reduce + mHC boundary, one 4-rank matrix.
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/comm/test_modeling_v2_mhc_ar_boundary.py
   # ------------- MoE: multi-GPU module tests ---------------
