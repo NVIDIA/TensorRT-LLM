@@ -64,7 +64,7 @@ def test_numa_node_cpus_parses_sysfs_and_handles_missing(monkeypatch):
 
 def test_numa_local_pin_context_binds_and_restores_affinity_and_mempolicy(monkeypatch):
     affinity_calls: list[set[int]] = []
-    mempolicy_calls: list[int | None] = []
+    mempolicy_events: list[tuple[str, object]] = []
 
     monkeypatch.setattr(numa_pinned, "gpu_numa_node", lambda device=None: 1)
     monkeypatch.setattr(numa_pinned, "numa_node_cpus", lambda node: {4, 5, 6, 7})
@@ -72,22 +72,32 @@ def test_numa_local_pin_context_binds_and_restores_affinity_and_mempolicy(monkey
     monkeypatch.setattr(os, "sched_setaffinity", lambda pid, cpus: affinity_calls.append(set(cpus)))
     monkeypatch.setattr(
         numa_pinned,
+        "_get_mempolicy",
+        lambda: (numa_pinned._MPOL_DEFAULT, 0),
+    )
+    monkeypatch.setattr(
+        numa_pinned,
         "_set_mempolicy_node",
-        lambda node: (mempolicy_calls.append(node) or True),
+        lambda node: (mempolicy_events.append(("set", node)) or True),
+    )
+    monkeypatch.setattr(
+        numa_pinned,
+        "_restore_mempolicy",
+        lambda policy: (mempolicy_events.append(("restore", policy)) or True),
     )
 
     with numa_pinned.numa_local_pin_context(device=0) as node:
         assert node == 1
         assert affinity_calls == [{4, 5}]
-        assert mempolicy_calls == [1]
+        assert mempolicy_events == [("set", 1)]
 
     assert affinity_calls == [{4, 5}, {0, 1, 4, 5}]
-    assert mempolicy_calls == [1, None]
+    assert mempolicy_events == [("set", 1), ("restore", (numa_pinned._MPOL_DEFAULT, 0))]
 
 
 def test_numa_local_pin_context_restores_on_exception(monkeypatch):
     affinity_calls: list[set[int]] = []
-    mempolicy_calls: list[int | None] = []
+    mempolicy_events: list[tuple[str, object]] = []
 
     monkeypatch.setattr(numa_pinned, "gpu_numa_node", lambda device=None: 0)
     monkeypatch.setattr(numa_pinned, "numa_node_cpus", lambda node: {0, 1})
@@ -95,8 +105,18 @@ def test_numa_local_pin_context_restores_on_exception(monkeypatch):
     monkeypatch.setattr(os, "sched_setaffinity", lambda pid, cpus: affinity_calls.append(set(cpus)))
     monkeypatch.setattr(
         numa_pinned,
+        "_get_mempolicy",
+        lambda: (numa_pinned._MPOL_INTERLEAVE, 0x3),
+    )
+    monkeypatch.setattr(
+        numa_pinned,
         "_set_mempolicy_node",
-        lambda node: (mempolicy_calls.append(node) or True),
+        lambda node: (mempolicy_events.append(("set", node)) or True),
+    )
+    monkeypatch.setattr(
+        numa_pinned,
+        "_restore_mempolicy",
+        lambda policy: (mempolicy_events.append(("restore", policy)) or True),
     )
 
     with pytest.raises(RuntimeError, match="boom"):
@@ -104,7 +124,76 @@ def test_numa_local_pin_context_restores_on_exception(monkeypatch):
             raise RuntimeError("boom")
 
     assert affinity_calls == [{0, 1}, {0, 1, 2, 3}]
-    assert mempolicy_calls == [0, None]
+    assert mempolicy_events == [("set", 0), ("restore", (numa_pinned._MPOL_INTERLEAVE, 0x3))]
+
+
+@pytest.mark.parametrize("raise_inside", [False, True])
+def test_numa_local_pin_context_preserves_caller_non_default_mempolicy_syscalls(
+    monkeypatch, raise_inside: bool
+):
+    """Caller's non-default policy (mode + nodemask) is saved via get_mempolicy and restored."""
+    set_calls: list[tuple[int, int, int | None, int]] = []
+    current_mode = numa_pinned._MPOL_INTERLEAVE
+    current_mask = 0x3
+
+    class FakeLibc:
+        def syscall(self, sysno, *args):
+            sno = int(sysno.value)
+            if sno == numa_pinned._SYS_GET_MEMPOLICY_BY_ARCH["x86_64"]:
+                mode_ptr, mask_ptr, maxnode, addr, flags = args
+                assert int(maxnode.value) == 64
+                assert addr.value in (0, None)
+                assert int(flags.value) == 0
+                mode_ptr._obj.value = current_mode
+                mask_ptr._obj.value = current_mask
+                return 0
+            if sno == numa_pinned._SYS_SET_MEMPOLICY_BY_ARCH["x86_64"]:
+                mode, mask_arg, maxnode = args
+                mask_val = int(mask_arg._obj.value) if hasattr(mask_arg, "_obj") else None
+                set_calls.append((sno, int(mode.value), mask_val, int(maxnode.value)))
+                return 0
+            raise AssertionError(f"Unexpected syscall {sno}")
+
+    monkeypatch.setattr(numa_pinned.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(numa_pinned, "_get_libc", lambda: FakeLibc())
+    monkeypatch.setattr(numa_pinned, "gpu_numa_node", lambda device=None: 1)
+    monkeypatch.setattr(numa_pinned, "numa_node_cpus", lambda node: None)
+
+    if raise_inside:
+        with pytest.raises(RuntimeError, match="boom"):
+            with numa_pinned.numa_local_pin_context(device=0):
+                raise RuntimeError("boom")
+    else:
+        with numa_pinned.numa_local_pin_context(device=0) as node:
+            assert node == 1
+
+    set_sysno = numa_pinned._SYS_SET_MEMPOLICY_BY_ARCH["x86_64"]
+    assert set_calls == [
+        (set_sysno, numa_pinned._MPOL_BIND, 1 << 1, 64),
+        (set_sysno, numa_pinned._MPOL_INTERLEAVE, 0x3, 64),
+    ]
+
+
+def test_restore_mempolicy_default_and_local_pass_null_nodemask(monkeypatch):
+    calls: list[tuple[int, int, object, int]] = []
+
+    class FakeLibc:
+        def syscall(self, sysno, mode, mask_arg, maxnode):
+            calls.append((int(sysno.value), int(mode.value), mask_arg.value, int(maxnode.value)))
+            return 0
+
+    monkeypatch.setattr(numa_pinned.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(numa_pinned, "_get_libc", lambda: FakeLibc())
+
+    assert numa_pinned._restore_mempolicy((numa_pinned._MPOL_DEFAULT, 0)) is True
+    assert numa_pinned._restore_mempolicy((numa_pinned._MPOL_LOCAL, 0)) is True
+    assert numa_pinned._restore_mempolicy((numa_pinned._MPOL_PREFERRED, 0)) is True
+    set_sysno = numa_pinned._SYS_SET_MEMPOLICY_BY_ARCH["x86_64"]
+    assert calls == [
+        (set_sysno, numa_pinned._MPOL_DEFAULT, None, 0),
+        (set_sysno, numa_pinned._MPOL_LOCAL, None, 0),
+        (set_sysno, numa_pinned._MPOL_PREFERRED, None, 0),
+    ]
 
 
 def test_numa_local_pin_context_noop_when_node_unknown(monkeypatch):

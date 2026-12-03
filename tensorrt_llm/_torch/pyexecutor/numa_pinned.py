@@ -37,6 +37,9 @@ __all__ = [
 _MPOL_DEFAULT = 0
 _MPOL_PREFERRED = 1
 _MPOL_BIND = 2
+_MPOL_INTERLEAVE = 3
+_MPOL_LOCAL = 4
+_MPOL_MODE_MASK = 0xFF
 _MPOL_F_NODE = 1 << 0
 _MPOL_F_ADDR = 1 << 1
 
@@ -140,6 +143,67 @@ def numa_node_cpus(numa_node: int) -> Optional[set[int]]:
     return cpus or None
 
 
+def _get_mempolicy() -> Optional[tuple[int, int]]:
+    """Return the current thread's ``(mode, nodemask)`` mempolicy, or None when unavailable."""
+    sysno = _SYS_GET_MEMPOLICY_BY_ARCH.get(platform.machine().lower())
+    if sysno is None:
+        return None
+    libc = _get_libc()
+    if libc is None:
+        return None
+    try:
+        mode = ctypes.c_int(-1)
+        mask = ctypes.c_ulong(0)
+        rc = libc.syscall(
+            ctypes.c_long(sysno),
+            ctypes.byref(mode),
+            ctypes.byref(mask),
+            ctypes.c_ulong(64),
+            ctypes.c_void_p(0),
+            ctypes.c_ulong(0),
+        )
+        if int(rc) == 0 and int(mode.value) >= 0:
+            return int(mode.value), int(mask.value)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _restore_mempolicy(policy: Optional[tuple[int, int]]) -> bool:
+    """Restore a saved ``(mode, nodemask)`` mempolicy, falling back to ``MPOL_DEFAULT``."""
+    if policy is None:
+        return _set_mempolicy_node(None)
+    sysno = _SYS_SET_MEMPOLICY_BY_ARCH.get(platform.machine().lower())
+    if sysno is None:
+        return False
+    libc = _get_libc()
+    if libc is None:
+        return False
+    mode, mask_val = policy
+    base_mode = mode & _MPOL_MODE_MASK
+    try:
+        if base_mode in (_MPOL_DEFAULT, _MPOL_LOCAL) or (
+            base_mode == _MPOL_PREFERRED and mask_val == 0
+        ):
+            rc = libc.syscall(
+                ctypes.c_long(sysno),
+                ctypes.c_int(mode),
+                ctypes.c_void_p(0),
+                ctypes.c_ulong(0),
+            )
+        else:
+            mask = ctypes.c_ulong(mask_val)
+            rc = libc.syscall(
+                ctypes.c_long(sysno),
+                ctypes.c_int(mode),
+                ctypes.byref(mask),
+                ctypes.c_ulong(64),
+            )
+        return int(rc) == 0
+    except (OSError, ValueError):
+        return False
+
+
 def _set_mempolicy_node(numa_node: Optional[int]) -> bool:
     """Bind current thread's allocation policy to ``numa_node`` (or restore ``MPOL_DEFAULT``)."""
     sysno = _SYS_SET_MEMPOLICY_BY_ARCH.get(platform.machine().lower())
@@ -210,6 +274,7 @@ def numa_local_pin_context(device: Optional[int | torch.device] = None) -> Itera
         yield None
         return
     prev_affinity: Optional[set[int]] = None
+    prev_mempolicy: Optional[tuple[int, int]] = None
     mempolicy_set = False
     try:
         node_cpus = numa_node_cpus(node)
@@ -222,11 +287,12 @@ def numa_local_pin_context(device: Optional[int | torch.device] = None) -> Itera
                     os.sched_setaffinity(0, scoped)
             except OSError:
                 prev_affinity = None
+        prev_mempolicy = _get_mempolicy()
         mempolicy_set = _set_mempolicy_node(node)
         yield node
     finally:
         if mempolicy_set:
-            _set_mempolicy_node(None)
+            _restore_mempolicy(prev_mempolicy)
         if prev_affinity is not None:
             try:
                 os.sched_setaffinity(0, prev_affinity)
