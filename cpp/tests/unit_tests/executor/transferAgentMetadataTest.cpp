@@ -252,6 +252,10 @@ TEST(AgentDescTest, SerializeDeserializeWithDramRegions)
 
     AgentDesc const wrappingDram{"backend", {}, "", {{std::numeric_limits<uintptr_t>::max() - 16, 32, 0}}};
     EXPECT_THROW(static_cast<void>(AgentDesc::deserialize(wrappingDram.serialize())), TllmException);
+
+    // Host DRAM registrations are never VMM-chunked; nonzero chunk sizes must be rejected.
+    AgentDesc const chunkedDram{"backend", {}, "", {{0x550000000000UL, 65536, 4096}}};
+    EXPECT_THAT(deserializeError(chunkedDram.serialize()), HasSubstr("nonzero chunk size"));
 }
 
 // ── VmmDescSplitter tests (backend-agnostic, no NIXL dependency) ──

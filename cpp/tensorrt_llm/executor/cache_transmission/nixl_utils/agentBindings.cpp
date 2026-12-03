@@ -222,8 +222,8 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
             nb::arg("backend_params") = std::unordered_map<std::string, std::string>{}, nb::arg("rank") = std::nullopt,
             nb::arg("world_size") = std::nullopt, nb::arg("agent_buffer_size_mb") = 0,
             nb::arg("bounce_params") = std::unordered_map<std::string, std::string>{},
-            nb::arg("progress_thread_delay_us") = 0, nb::arg("num_workers") = 0, nb::arg("enable_numa_affinity") = true,
-            nb::arg("numa_node") = std::nullopt)
+            nb::arg("progress_thread_delay_us") = 0, nb::arg("num_workers") = 0,
+            nb::arg("enable_numa_affinity") = false, nb::arg("numa_node") = std::nullopt)
         .def_rw("name", &kvc::BaseAgentConfig::mName)
         .def_rw("use_prog_thread", &kvc::BaseAgentConfig::useProgThread)
         .def_rw("multi_thread", &kvc::BaseAgentConfig::multiThread)
