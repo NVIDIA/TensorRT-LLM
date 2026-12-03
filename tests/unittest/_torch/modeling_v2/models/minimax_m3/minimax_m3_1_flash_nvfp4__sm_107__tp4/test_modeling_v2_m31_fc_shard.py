@@ -6,12 +6,13 @@
 candidates for the full fc, then ``PINNED_CFG``). Each 1536-column shard computed with the chosen config equals the
 matching columns of ``torch.nn.functional.linear(x, w)`` for every shard, every row count up to MAX_ROWS, real-scale and
 2^+-12 block-scaled inputs other than the self-check's probes, eager and in a CUDA graph; the shards gathered in rank
-order are the full fc. The wrapper takes a shard only for the fc it was built from and the checked row counts. Default
-on; TRTLLM_M31_DISABLE_FC_SHARD=1 turns it off."""
+order are the full fc. The wrapper takes a shard only for the fc it was built from and the checked row counts. The
+selection itself (first accepted and matching candidate, per-row dispatch) is pinned on CPU with mock ops. Default on;
+TRTLLM_M31_DISABLE_FC_SHARD=1 turns it off."""
 
 import importlib
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -23,23 +24,23 @@ K, N, TP = 30720, 6144, 4
 COLS = N // TP
 
 
-def _require_sm107():
+def _require_sm107() -> None:
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("the sm_107 TP4 target runs on SM107 only")
-    assert m31_fc_shard.fc_shard_op() is not None, (
-        "this build has no mv2_minimax_m3::minimax_m31_fc_shard_gemm"
-    )
-    assert m31_fc_shard.fc_heuristic_op() is not None, (
-        "this build has no mv2_minimax_m3::minimax_m31_fc_heuristic_cfgs"
-    )
+    for name, op in (
+        ("minimax_m31_fc_shard_gemm", m31_fc_shard.fc_shard_op()),
+        ("minimax_m31_fc_heuristic_cfgs", m31_fc_shard.fc_heuristic_op()),
+        ("minimax_m31_fc_cfg_check", m31_fc_shard.fc_cfg_check_op()),
+    ):
+        assert op is not None, f"this build has no mv2_minimax_m3::{name}"
 
 
-def _mapping(rank):
+def _mapping(rank: int) -> SimpleNamespace:
     return SimpleNamespace(tp_size=TP, tp_rank=rank)
 
 
 @pytest.fixture(scope="module")
-def fc():
+def fc() -> torch.nn.Linear:
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU")
     g = torch.Generator(device="cpu").manual_seed(2026)
@@ -50,7 +51,7 @@ def fc():
 
 
 @pytest.fixture(scope="module")
-def shards(fc):
+def shards(fc: torch.nn.Linear) -> list[m31_fc_shard.FcShard]:
     _require_sm107()
     out = []
     for r in range(TP):
@@ -60,7 +61,7 @@ def shards(fc):
     return out
 
 
-def _inputs(rows, stress):
+def _inputs(rows: int, stress: bool) -> torch.Tensor:
     g = torch.Generator(device="cpu").manual_seed(100 + rows)
     x = torch.randn(rows, K, generator=g)
     if stress:
@@ -69,19 +70,40 @@ def _inputs(rows, stress):
     return x.to(torch.bfloat16).cuda()
 
 
-def test_the_heuristic_lists_configs_for_the_full_fc(fc):
+def test_the_heuristic_ranks_usable_configs_for_the_full_fc(fc: torch.nn.Linear) -> None:
     _require_sm107()
+    shard_w = fc.weight[:COLS].contiguous()
     for rows in (1, m31_fc_shard.MAX_ROWS):
-        cands = m31_fc_shard.candidate_cfgs(fc.weight, rows)
-        assert cands[-1] == m31_fc_shard.PINNED_CFG or m31_fc_shard.PINNED_CFG in cands
-        assert len(cands) >= 2, "cuBLASLt's heuristic returned no config for the full fc"
-        assert all(len(c) == len(m31_fc_shard.PINNED_CFG) for c in cands)
-        assert len(set(cands)) == len(cands)
+        flat = list(
+            m31_fc_shard.fc_heuristic_op()(fc.weight, rows, m31_fc_shard.HEURISTIC_CANDIDATES)
+        )
+        assert flat, "cuBLASLt's heuristic returned no config for the full fc"
+        cfg_len = len(m31_fc_shard.PINNED_CFG)
+        assert len(flat) % cfg_len == 0 and len(flat) <= cfg_len * m31_fc_shard.HEURISTIC_CANDIDATES
+        ranked = [tuple(flat[i : i + cfg_len]) for i in range(0, len(flat), cfg_len)]
+        assert m31_fc_shard.candidate_cfgs(fc.weight, rows) == list(
+            dict.fromkeys([*ranked, m31_fc_shard.PINNED_CFG])
+        )
+        top = list(ranked[0])
+        x = _inputs(rows, False)
+        if m31_fc_shard.fc_cfg_check_op()(shard_w, rows, top):
+            assert m31_fc_shard.fc_shard_op()(x, shard_w, top).shape == (rows, COLS)
+
+
+def test_cublaslt_declines_an_invalid_config(fc: torch.nn.Linear) -> None:
+    _require_sm107()
+    shard_w = fc.weight[:COLS].contiguous()
+    bogus = [100000, *m31_fc_shard.PINNED_CFG[1:]]
+    assert m31_fc_shard.fc_cfg_check_op()(shard_w, 1, bogus) is False
+    with pytest.raises(RuntimeError, match="declines this config"):
+        m31_fc_shard.fc_shard_op()(_inputs(1, False), shard_w, bogus)
 
 
 @pytest.mark.parametrize("stress", [False, True])
 @pytest.mark.parametrize("rows", list(range(1, m31_fc_shard.MAX_ROWS + 1)))
-def test_every_shard_is_the_full_fc_columns(fc, shards, rows, stress):
+def test_every_shard_is_the_full_fc_columns(
+    fc: torch.nn.Linear, shards: list[m31_fc_shard.FcShard], rows: int, stress: bool
+) -> None:
     x = _inputs(rows, stress)
     full = F.linear(x, fc.weight)
     parts = [s.partial(x) for s in shards]
@@ -90,7 +112,7 @@ def test_every_shard_is_the_full_fc_columns(fc, shards, rows, stress):
     assert torch.equal(torch.cat(parts, dim=-1), full)
 
 
-def test_the_shard_in_a_cuda_graph(fc, shards):
+def test_the_shard_in_a_cuda_graph(fc: torch.nn.Linear, shards: list[m31_fc_shard.FcShard]) -> None:
     x = _inputs(8, True)
     shard = shards[3]
     out = torch.empty(8, COLS, dtype=torch.bfloat16, device="cuda")
@@ -109,7 +131,9 @@ def test_the_shard_in_a_cuda_graph(fc, shards):
     assert torch.equal(out, F.linear(x, fc.weight)[:, 3 * COLS : 4 * COLS])
 
 
-def test_the_wrapper_shards_checks_and_gathers(fc, shards, monkeypatch):
+def test_the_wrapper_shards_checks_and_gathers(
+    fc: torch.nn.Linear, shards: list[m31_fc_shard.FcShard], monkeypatch: pytest.MonkeyPatch
+) -> None:
     x = _inputs(7, False)
     s0 = shards[0]
     assert s0.applies(fc, 7) and s0.applies(fc, m31_fc_shard.MAX_ROWS)
@@ -121,7 +145,7 @@ def test_the_wrapper_shards_checks_and_gathers(fc, shards, monkeypatch):
     # The all-gather concatenates the ranks' tensors in rank order along dim.
     seen = []
 
-    def allgather(y, mapping, dim):
+    def allgather(y: torch.Tensor, mapping: SimpleNamespace, dim: int) -> torch.Tensor:
         seen.append((y, mapping, dim))
         return torch.cat(parts, dim=dim)
 
@@ -131,63 +155,102 @@ def test_the_wrapper_shards_checks_and_gathers(fc, shards, monkeypatch):
     assert len(seen) == 1 and seen[0][0] is parts[0] and seen[0][1] is s0.mapping
 
 
-def test_a_non_applicable_fc_keeps_the_stock_path():
+def test_a_non_applicable_fc_keeps_the_stock_path() -> None:
     _require_sm107()
     fc = torch.nn.Linear(K, N, bias=True, device="cuda", dtype=torch.bfloat16)
     shard, why = m31_fc_shard.FcShard._check(fc, TP, 0, _mapping(0))
     assert shard is None and "do not apply" in why
 
 
-def _cpu_shard(op):
+def _probe(value: float) -> torch.Tensor:
+    return torch.full((1, 2), value)
+
+
+def test_select_takes_the_first_accepted_config_equal_on_every_probe() -> None:
+    w = torch.zeros(2, 2)
+    probes = [(_probe(0.0), _probe(1.0)), (_probe(1.0), _probe(2.0))]
+    # 1: declined; 2: equal on the first probe only; 3 and 4: equal on both.
+    check = Mock(side_effect=lambda w_, rows, cfg: cfg[0] != 1)
+    outputs = {
+        2: [_probe(1.0), _probe(0.0)],
+        3: [_probe(1.0), _probe(2.0)],
+        4: [_probe(1.0), _probe(2.0)],
+    }
+    op = Mock(side_effect=lambda x, w_, cfg: outputs[cfg[0]][int(x[0, 0].item())])
+    cfg, rejected, differing = m31_fc_shard.select_cfg(
+        op, check, w, 5, [(1,), (2,), (3,), (4,)], probes
+    )
+    assert (cfg, rejected, differing) == ([3], 1, 1)
+    assert check.call_args_list == [call(w, 5, [1]), call(w, 5, [2]), call(w, 5, [3])]
+    assert [c.args[2] for c in op.call_args_list] == [[2], [2], [3], [3]]
+
+
+def test_select_reports_why_no_config_serves() -> None:
+    w = torch.zeros(2, 2)
+    probes = [(_probe(0.0), _probe(1.0))]
+    check = Mock(side_effect=lambda w_, rows, cfg: cfg[0] != 1)
+    op = Mock(return_value=_probe(0.0))
+    assert m31_fc_shard.select_cfg(op, check, w, 3, [(1,), (2,), (3,)], probes) == (None, 1, 2)
+    assert "1 declined by cuBLASLt, 2 differ" in m31_fc_shard.decline_reason(3, 1, 2)
+
+
+@pytest.mark.parametrize("where", ["check", "op"])
+def test_select_propagates_cublas_failures(where: str) -> None:
+    error = RuntimeError("minimax_m31_fc_shard_gemm: cublasLtMatmul failed with cuBLAS status 13")
+    check = Mock(side_effect=error) if where == "check" else Mock(return_value=True)
+    op = Mock(side_effect=error)
+    with pytest.raises(RuntimeError, match="status 13"):
+        m31_fc_shard.select_cfg(
+            op, check, torch.zeros(2, 2), 1, [(1,), (2,)], [(_probe(0.0), _probe(0.0))]
+        )
+
+
+def test_partial_uses_the_config_chosen_for_its_row_count() -> None:
     w = torch.zeros(4, 2, dtype=torch.bfloat16)
-    return m31_fc_shard.FcShard(w, w[:2], _mapping(0), op)
+    op = Mock(return_value=torch.zeros(1, 2))
+    shard = m31_fc_shard.FcShard(w, w[:2], _mapping(0), op, Mock())
+    shard._cfgs = {1: [11], 2: [22]}
+    shard.partial(torch.zeros(1, 2))
+    shard.partial(torch.zeros(2, 2))
+    assert [c.args[2] for c in op.call_args_list] == [[11], [22]]
 
 
-def test_select_skips_declined_and_mismatching_configs():
-    want = torch.ones(1, 2)
-    probes = [(torch.zeros(1, 2), want)]
-
-    def op(x, w, cfg):
-        if cfg[0] == 1:
-            raise RuntimeError(
-                "minimax_m31_fc_shard_gemm: config rejected: cublasLtMatmulAlgoCheck failed with cuBLAS status 15"
-            )
-        return want if cfg[0] == 3 else torch.zeros(1, 2)
-
-    shard = _cpu_shard(Mock(side_effect=op))
-    assert shard._select(1, [(1,), (2,), (3,), (4,)], probes) == [3]
-    assert shard._select(1, [(1,), (2,)], probes) is None
-
-
-@pytest.mark.parametrize(
-    "error",
-    [
-        RuntimeError("CUDA error: an illegal memory access"),
-        RuntimeError("minimax_m31_fc_shard_gemm: cublasLtMatmul failed with cuBLAS status 13"),
-        torch.OutOfMemoryError("out of memory"),
-    ],
-)
-def test_select_propagates_device_failures(error):
-    shard = _cpu_shard(Mock(side_effect=error))
-    with pytest.raises(type(error)):
-        shard._select(1, [(1,), (2,)], [(torch.zeros(1, 2), torch.zeros(1, 2))])
-
-
-def test_candidates_put_the_heuristic_first_and_pin_last(monkeypatch):
+def test_candidates_put_the_heuristic_first_and_pin_last(monkeypatch: pytest.MonkeyPatch) -> None:
     pinned = m31_fc_shard.PINNED_CFG
     other = (1, 2, 9, 2, 0, 1, 35, 0, 3)
     heuristic = Mock(return_value=list(other) + list(pinned) + list(other))
     monkeypatch.setattr(m31_fc_shard, "fc_heuristic_op", lambda: heuristic)
     assert m31_fc_shard.candidate_cfgs(torch.zeros(1, 1), 3) == [other, pinned]
     heuristic.assert_called_once()
+    heuristic.return_value = list(other)[:-1]
+    with pytest.raises(RuntimeError, match="per config"):
+        m31_fc_shard.candidate_cfgs(torch.zeros(1, 1), 3)
     monkeypatch.setattr(m31_fc_shard, "fc_heuristic_op", lambda: None)
     assert m31_fc_shard.candidate_cfgs(torch.zeros(1, 1), 3) == [pinned]
+
+
+def test_probes_are_seeded_and_cover_both_kinds() -> None:
+    probes = m31_fc_shard.probe_inputs(3, 256, torch.device("cpu"))
+    assert len(probes) == 2 * m31_fc_shard.PROBES_PER_KIND
+    assert all(p.shape == (3, 256) and p.dtype == torch.bfloat16 for p in probes)
+    again = m31_fc_shard.probe_inputs(3, 256, torch.device("cpu"))
+    assert all(torch.equal(a, b) for a, b in zip(probes, again))
+    assert not torch.equal(probes[0], m31_fc_shard.probe_inputs(4, 256, torch.device("cpu"))[0][:3])
+    real, scaled = probes[0].float(), probes[m31_fc_shard.PROBES_PER_KIND].float()
+    assert real.abs().max() < 16 and scaled.abs().max() > 64
+
+
+def test_the_setup_line_lists_the_configs_by_row_count() -> None:
+    cfgs = {1: [1], 2: [1], 3: [2], 4: [1], 6: [1]}
+    assert m31_fc_shard.describe_cfgs(cfgs) == "1-2 rows [1]; 3 rows [2]; 4 rows [1]; 6 rows [1]"
 
 
 @pytest.mark.parametrize(
     "env, expected", [({}, True), ({"TRTLLM_M31_DISABLE_FC_SHARD": "1"}, False)]
 )
-def test_fc_shard_default_on_and_kill_switch(monkeypatch, env, expected):
+def test_fc_shard_default_on_and_kill_switch(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], expected: bool
+) -> None:
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__tp4 import (  # noqa: E501
         dspark,
         m31_switches,
