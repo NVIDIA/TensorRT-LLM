@@ -112,57 +112,6 @@ class _RecomputePauseState:
         self.victim_indices: set[int] = set()
 
 
-class _CtxPreemptionStats:
-    """Context-path KV page pressure, accumulated over one logging window.
-
-    Attributes:
-        passes: Scheduling passes with at least one pending context request.
-        preempted: Requests released so a context request could allocate.
-        preempted_tokens: Prefill progress those requests gave up, in tokens.
-        deferred: Preemptions parked until the victim's connector saves retire.
-        no_victim: Out-of-pages context requests that found no eligible victim.
-        preempt_off: Out-of-pages context requests where preemption does not apply
-            (a cache tier below GPU, or recompute pause disabled).
-        suspended: Suspend calls on context-state requests.
-    """
-
-    __slots__ = (
-        "passes",
-        "preempted",
-        "preempted_tokens",
-        "deferred",
-        "no_victim",
-        "preempt_off",
-        "suspended",
-    )
-
-    def __init__(self) -> None:
-        self.passes = 0
-        self.preempted = 0
-        self.preempted_tokens = 0
-        self.deferred = 0
-        self.no_victim = 0
-        self.preempt_off = 0
-        self.suspended = 0
-
-    def add(self, other: "_CtxPreemptionStats") -> None:
-        self.passes += other.passes
-        self.preempted += other.preempted
-        self.preempted_tokens += other.preempted_tokens
-        self.deferred += other.deferred
-        self.no_victim += other.no_victim
-        self.preempt_off += other.preempt_off
-        self.suspended += other.suspended
-
-    def __str__(self) -> str:
-        return (
-            f"ctx_passes={self.passes} preempted={self.preempted} "
-            f"preempted_tokens={self.preempted_tokens} deferred={self.deferred} "
-            f"no_victim={self.no_victim} preempt_off={self.preempt_off} "
-            f"suspended={self.suspended}"
-        )
-
-
 class _CtxFillStats:
     """Context fill counters, accumulated over one logging window.
 
@@ -529,10 +478,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_unprocessed: frozenset[int] = frozenset()
         # Whether a KV transfer still reads a request's pages (set_transfer_probe).
         self._transfer_in_flight: Optional[Callable[[LlmRequest], bool]] = None
-        # Context page pressure: the current logging window and the running totals.
-        self._ctx_preempt_stats = _CtxPreemptionStats()
-        self._ctx_preempt_totals = _CtxPreemptionStats()
-        self._ctx_preempt_last_log = time.monotonic()
         # Every input to the prefix-aware skip is fixed for this scheduler's
         # lifetime: the knob is a constructor argument, and both manager
         # attributes are assigned once in ``KVCacheManagerV2.__init__``. Resolve
@@ -580,9 +525,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             f"enable_prefix_aware_scheduling={enable_prefix_aware_scheduling}, "
             f"prefix_skip_enabled={self._prefix_skip_enabled}, "
             f"enable_recompute_pause={enable_recompute_pause}, "
-            f"max_gen_init_admissions_per_pass={max_gen_init_admissions_per_pass}, "
-            f"ctx_only_preempt={self._ctx_only_preempt}, "
-            f"preempt_least_prefill_progress={self._ctx_preempt_least_progress}"
+            f"max_gen_init_admissions_per_pass={max_gen_init_admissions_per_pass}"
         )
         if ctx_chunk_config is not None:
             self.chunking_enabled = True
@@ -939,16 +882,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         Under SWA scratch reuse, blocks of the grown chunk outside its end's
         window get no page; a shorter chunk would leave pages missing inside the
         next chunk's window (an invalid page index), so it must replay exactly.
-        A suspended cache keeps its capacity, so it counts too. Only caches that
-        still have SWA scratch reuse enabled count: a cache whose scratch was
-        turned off has every page in place, and later chunks use its capacity.
+        A suspended cache keeps its capacity, so it counts too.
         """
         if not self._swa_scratch_reuse:
             return 0
         kv_cache = self.kv_cache_manager.kv_cache_map.get(req.py_request_id)
         if kv_cache is None:
-            return 0
-        if getattr(kv_cache, "enable_swa_scratch_reuse", True) is False:
             return 0
         grown = (
             kv_cache.capacity
@@ -1131,9 +1070,6 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._ctx_scheduled_pos = {
                 r.py_request_id: r.context_current_position for r in scheduled_ctx
             }
-        ctx_preempt_stats = self._ctx_preempt_stats
-        if ctx_preempt_stats.passes or ctx_preempt_stats.suspended:
-            self._maybe_log_ctx_preemption_stats()
         if self._lease_touch is not None:
             self._lease_touch_pass(active_requests, scheduled_ctx)
         if self._oop_gate_cnt:
@@ -1555,8 +1491,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
         if self._oop_gate_track:
             self._oop_gate_begin_phase2(pending_ctx)
-        if pending_ctx:
-            self._ctx_preempt_stats.passes += 1
         # A deferral behind an in-flight contributor leaves nothing on any of
         # the scheduled lists, so the deadlock detector below would read the
         # iteration as a stall even though the contributor is running. Deferring
@@ -3618,8 +3552,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         remains "active" on device, which could cause ensure_batch to
         fail if it needs to load a different adapter into a full cache.
         """
-        if req.is_context_init_state:
-            self._ctx_preempt_stats.suspended += 1
         self._clear_request_runtime_state(req)
         self.kv_cache_manager.suspend_request(req)
         if self.draft_kv_cache_manager is not None:
@@ -3662,12 +3594,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         the least prefill progress (see `_prefill_progress`), the newest of them
         on a tie, so the pass discards the least finished prefill.
 
-        Every call is counted in the context page-pressure stats
-        (`_maybe_log_ctx_preemption_stats`).
-
         Returns True when pages became available in this iteration.
         """
-        stats = self._ctx_preempt_stats
         if self.kv_cache_manager.has_cache_tier_below_gpu:
             # Wait while an active generation request holds GPU pages: they
             # come back when it finishes, or if a failing generation request
@@ -3680,7 +3608,6 @@ class KVCacheV2Scheduler(RequestScheduler):
                 and self.kv_cache_manager.is_request_active(r.py_request_id)
                 for r in requests_list
             ):
-                stats.preempt_off += 1
                 return False
         # A disaggregated generation worker received its context KV rather
         # than computing it, so it cannot replay a prefill at all. Without
@@ -3688,7 +3615,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         # victim, and only with context-only preemption (see __init__).
         ctx_only = not self.enable_recompute_pause
         if ctx_only and not self._ctx_only_preempt:
-            stats.preempt_off += 1
             return False
 
         if protect_started:
@@ -3722,7 +3648,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         if active or not self.kv_cache_manager.has_cache_tier_below_gpu:
             candidates = active
         if not candidates:
-            stats.no_victim += 1
             return False
         victim = candidates[0]
         if self._ctx_preempt_least_progress:
@@ -3733,15 +3658,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             # pending context list, and scheduling it there would size a chunk
             # for a request outside the context phase.
             preempted_ids.add(victim.py_request_id)
-            stats.deferred += 1
             return False
-        victim_progress = self._prefill_progress(victim)
         logger.debug(
-            f"[V2Scheduler] Preempting request {victim.py_request_id} "
-            f"(state={victim.state.name}, prefill_progress={victim_progress})"
+            f"[V2Scheduler] Preempting request {victim.py_request_id} (state={victim.state.name})"
         )
-        stats.preempted += 1
-        stats.preempted_tokens += victim_progress
         preempted_ids.add(victim.py_request_id)
         return True
 
@@ -3781,29 +3701,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         else:
             computed = req.context_current_position
         return max(computed - req.prepopulated_prompt_len, 0)
-
-    def _maybe_log_ctx_preemption_stats(self) -> None:
-        """Log the context page-pressure counters once per logging window, then reset them.
-
-        Called on passes that saw a pending context request or a context-state
-        suspend, so a server without context requests stays silent.
-        """
-        now = time.monotonic()
-        elapsed = now - self._ctx_preempt_last_log
-        if elapsed < _STATS_LOG_INTERVAL_S:
-            return
-        self._ctx_preempt_last_log = now
-        window = self._ctx_preempt_stats
-        totals = self._ctx_preempt_totals
-        totals.add(window)
-        victim_order = "least_progress" if self._ctx_preempt_least_progress else "newest"
-        logger.debug(
-            f"ctx preemption: window_s={elapsed:.0f} {window}; "
-            f"total preempted={totals.preempted} preempted_tokens={totals.preempted_tokens} "
-            f"suspended={totals.suspended}; victim_order={victim_order} "
-            f"ctx_only_preempt={self._ctx_only_preempt}"
-        )
-        self._ctx_preempt_stats = _CtxPreemptionStats()
 
     # Consecutive scheduling passes that reclaimed nothing before this counts
     # as a deadlock. A stalled pass costs ~2ms, so it trips within seconds,

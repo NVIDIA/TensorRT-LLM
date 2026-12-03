@@ -118,10 +118,6 @@ The checkpoint ships MXFP8 base layers with NVFP4 routed experts in the compress
 
 These targets use their own copy of the MSA kernels, which compiles at run time on first use (it needs `nvcc` and the CUTLASS headers packaged with TensorRT LLM, or `CUTLASS_ROOT`).
 
-### NVFP4 index keys
-
-Besides `indexer_kv_dtype: fp8`, these targets accept `indexer_kv_dtype: nvfp4`, which stores the index keys as packed NVFP4 pages (E2M1 values with E4M3 16-element scales, 72 bytes per token instead of 128) and scores them with E4M3 index queries. It requires `implementation: msa` and `fuse_qkv_index_projection: true`, and it is not bitwise identical to `fp8`: it can change which blocks are selected.
-
 ### Speculative decoding with the DSpark drafter
 
 DSpark is a target-dependent block drafter: it reads hidden states from several target layers and proposes a block of up to 7 draft tokens per step, which the target verifies in one forward. Select it with `decoding_type: DSpark` and point `speculative_model` at the bundled drafter, `MiniMaxAI/MiniMax-M3.1-Flash/dspark` (or the `dspark/` folder of a local checkpoint). The target attention backend must be `TRTLLM`. The drafter attends over a sliding window, so leave chunked prefill off unless a host KV cache is configured, and size `max_num_tokens` to the longest prompt. The TP targets need `moe_expert_parallel_size: 1`, and the DEP target needs `enable_attention_dp: true` with `moe_expert_parallel_size` equal to the world size. For example, the min-latency TP4 configuration (set `max_seq_len` to the longest prompt plus output you serve):

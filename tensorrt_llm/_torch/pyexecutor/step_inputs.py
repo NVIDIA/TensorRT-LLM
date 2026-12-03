@@ -63,27 +63,66 @@ from contextvars import ContextVar
 from typing import Callable, Iterator, Optional
 
 import torch
+import triton
+import triton.language as tl
 
 from tensorrt_llm._utils import prefer_pinned
 
-# The Triton scatter kernels live in step_inputs_triton and are imported on first use, so a pack that never takes a
-# Triton path (cpp_scatter) never imports Triton. The two names stay importable from this module (PEP 562).
-_TRITON_KERNELS = None
+
+# One compiled variant for every descriptor offset: specializing ``first`` (== 1, divisible by 16) would compile a
+# new kernel when a step's pack first holds a new number of copies, after the warm-up.
+@triton.jit(do_not_specialize=["first"])
+def _parallel_scatter_kernel(
+    stage_u8, stage_i64, first, DEVICE_SRC: tl.constexpr, BLOCK: tl.constexpr
+):
+    """Program i writes copy ``first + i`` ([dst, src, bytes] descriptors after the 2-word header). ``src`` is an offset
+    into the staged buffer for a host copy, a device address for a device copy (``DEVICE_SRC``)."""
+    d = 2 + 3 * (first + tl.program_id(0))
+    dst = tl.load(stage_i64 + d).to(tl.pointer_type(tl.uint8))
+    src_word = tl.load(stage_i64 + d + 1)
+    if DEVICE_SRC:
+        src = src_word.to(tl.pointer_type(tl.uint8))
+    else:
+        src = stage_u8 + src_word
+    nbytes = tl.load(stage_i64 + d + 2)
+    for start in range(0, nbytes, BLOCK):
+        o = start + tl.arange(0, BLOCK)
+        tl.store(dst + o, tl.load(src + o, mask=o < nbytes), mask=o < nbytes)
 
 
-def _triton():
-    global _TRITON_KERNELS
-    if _TRITON_KERNELS is None:
-        from tensorrt_llm._torch.pyexecutor import step_inputs_triton
-
-        _TRITON_KERNELS = step_inputs_triton
-    return _TRITON_KERNELS
-
-
-def __getattr__(name: str):
-    if name in ("_parallel_scatter_kernel", "_graph_scatter_kernel"):
-        return getattr(_triton(), name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+@triton.jit
+def _graph_scatter_kernel(
+    stage_u8,
+    stage_i64,
+    epoch,
+    DEVICE_SRC: tl.constexpr,
+    BLOCK: tl.constexpr,
+    BUMP_EPOCH: tl.constexpr,
+):
+    """Descriptor slot i of the host copies (``DEVICE_SRC`` False) or of the device copies, with the counts read from
+    the staged header; a slot past its count writes nothing. ``BUMP_EPOCH``: program 0 also increments ``epoch[0]``."""
+    i = tl.program_id(0)
+    if BUMP_EPOCH:
+        if i == 0:
+            tl.store(epoch, tl.load(epoch) + 1)
+    num_h2d = tl.load(stage_i64)
+    if DEVICE_SRC:
+        count = tl.load(stage_i64 + 1)
+        d = 2 + 3 * (num_h2d + i)
+    else:
+        count = num_h2d
+        d = 2 + 3 * i
+    if i < count:
+        dst = tl.load(stage_i64 + d).to(tl.pointer_type(tl.uint8))
+        src_word = tl.load(stage_i64 + d + 1)
+        if DEVICE_SRC:
+            src = src_word.to(tl.pointer_type(tl.uint8))
+        else:
+            src = stage_u8 + src_word
+        nbytes = tl.load(stage_i64 + d + 2)
+        for start in range(0, nbytes, BLOCK):
+            o = start + tl.arange(0, BLOCK)
+            tl.store(dst + o, tl.load(src + o, mask=o < nbytes), mask=o < nbytes)
 
 
 def _disjoint(ranges: list[tuple[int, int]]) -> bool:
@@ -131,12 +170,6 @@ class StepInputPack:
     GRAPH_WINDOW = 1 << 14
     # Class-level default: a pack built without __init__ takes the Triton scatters where they apply.
     cpp_scatter = False
-    # Engagement counters of this pack (one per engine and rank): packs the replay's prologue issued, packs issued
-    # eagerly before a prologue graph (over the window or not order-free), and side-stream window uploads
-    # (early_copy).
-    graph_windows = 0
-    eager_fallbacks = 0
-    early_uploads = 0
     # A model's own pack (RuntimeHooks.step_input_pack_factory) may set this on its class; the stock pack keeps it
     # off. The engine then issues the pack right after the step's input preparation, before it records the
     # input-copy event, instead of at the graph replay, and the uploads routed through ``copy_metadata_`` join it.
@@ -230,7 +263,7 @@ class StepInputPack:
         stage_i64 = window.view(torch.int64)
         for device_src in (False, True):
             bump = self.epoch is not None and not device_src
-            _triton()._graph_scatter_kernel[(self.MAX_DESC,)](
+            _graph_scatter_kernel[(self.MAX_DESC,)](
                 window,
                 stage_i64,
                 self.epoch if bump else stage_i64,
@@ -337,14 +370,6 @@ class StepInputPack:
             return True
         return False
 
-    def _count(self, in_window: bool) -> None:
-        """Count one in-graph flush (and its early upload)."""
-        if in_window:
-            self.graph_windows += 1
-            self.early_uploads += int(self.early_copy)
-        else:
-            self.eager_fallbacks += 1
-
     def flush(self, in_graph: bool = False) -> None:
         """Issue the pack. ``in_graph``: the next replay is of a graph captured with ``capture_prologue``."""
         if not self.open:
@@ -356,12 +381,10 @@ class StepInputPack:
             if self._fill_graph_window():
                 if self.early_copy:
                     self._upload_window(self.used)
-                self._count(in_window=True)
                 self._graph_staged.extend(self.staged)
                 self._clear()
                 return
             self.quiesce_graph_window()
-            self._count(in_window=False)
         if not self.h2d and not self.d2d:
             return
         host = self.host[self.parity]
@@ -374,11 +397,11 @@ class StepInputPack:
         if self.parallel_scatter and not self.cpp_scatter and _parallel_ok(self.h2d, self.d2d):
             stage_i64 = self.dev.view(torch.int64)
             if self.h2d:
-                _triton()._parallel_scatter_kernel[(len(self.h2d),)](
+                _parallel_scatter_kernel[(len(self.h2d),)](
                     self.dev, stage_i64, 0, DEVICE_SRC=False, BLOCK=256, num_warps=2
                 )
             if self.d2d:
-                _triton()._parallel_scatter_kernel[(len(self.d2d),)](
+                _parallel_scatter_kernel[(len(self.d2d),)](
                     self.dev, stage_i64, len(self.h2d), DEVICE_SRC=True, BLOCK=256, num_warps=2
                 )
         else:

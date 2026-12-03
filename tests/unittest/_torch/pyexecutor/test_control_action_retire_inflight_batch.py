@@ -94,10 +94,7 @@ class _Rank:
     def _wait_for_model_engine_input_copy(self):
         self.calls.append("wait_input_copy")
 
-    def _response_gpu_times_cache(self):
-        return None
-
-    def _process_previous_batch(self, gpu_times_cache=None):
+    def _process_previous_batch(self):
         self.calls.append("process_previous_batch")
         self.gathers += 1  # _handle_responses -> one _enqueue_responses gather
 
@@ -124,9 +121,7 @@ class TestRetireInflightBatch:
         assert rank.previous_batch is None
         # The retired batch no longer holds context requests back from preemption.
         assert rank.unprocessed_reports == [None]
-        rank.perf_manager.compute_batch_gpu_times.assert_called_once_with(
-            ["r1", "r2"], gpu_times_cache=None
-        )
+        rank.perf_manager.compute_batch_gpu_times.assert_called_once_with(["r1", "r2"])
         assert rank.has_previous_draft_tokens is False
 
 

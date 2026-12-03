@@ -1140,11 +1140,6 @@ class PyExecutorProfileManager:
                     or executor.iter_counter % executor.iter_perf_stats_interval == 0
                 ):
                     self.expose_metrics(record)
-                    diet_fields = executor._ctx_response_diet_log_fields()
-                    if diet_fields and executor.print_log and self._metrics_log_rank_enabled:
-                        logger.info(
-                            f"iter = {executor.iter_counter}, rank = {executor.dist.rank}{diet_fields}"
-                        )
 
             # profile_step runs at the start of each executor loop after
             # logging the preceding loop. Clear the counters before the next

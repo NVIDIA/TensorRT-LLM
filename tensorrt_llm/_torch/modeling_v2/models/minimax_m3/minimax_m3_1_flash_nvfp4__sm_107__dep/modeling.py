@@ -100,10 +100,8 @@ def dep_runtime_hooks() -> RuntimeHooks:
     * Step loop (``DEP_STEP_HOOKS``), in two halves:
 
       - Ordering and timing: the overlap loop runs on the execution stream, the sampler copies its store to the host
-        on a side stream, the iteration log takes one timing event per boundary, and a finished KV receive commits
-        its prompt blocks for reuse after the step's forward is launched instead of before it (DEP_DEFER_REUSE_COMMIT;
-        the request itself never reads the reuse tree). Only the streams, the timing events and when the commit's host
-        work runs change.
+        on a side stream, and the iteration log takes one timing event per boundary. Only the streams and the timing
+        events change.
       - Input path (``DEP_STEP_INPUTS``): a decode step's small input copies go out as one pack, scattered in parallel
         by the decode graph's prologue from a window uploaded on a side stream; uploads whose values the device already
         holds are skipped and a changed packed table stages only its changed span; the MSA KV lengths are derived once
@@ -208,7 +206,6 @@ def dep_runtime_hooks() -> RuntimeHooks:
         disagg_gen_completion_reservation=True,
         executor_thread_pin_cores=2,
         disagg_draft_kv=not m31_disabled("DEP_DISAGG_DRAFT_KV"),
-        defer_gen_reuse_commit=step and not m31_disabled("DEP_DEFER_REUSE_COMMIT"),
         ctx_batch_wait_skip=True,
         postlaunch_admission=True,
         gpu_timestamps=True,

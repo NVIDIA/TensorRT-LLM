@@ -27,7 +27,6 @@ from .rpc.rpc_common import RPCError
 from .rpc_proxy_mixin import RpcExecutorMixin
 from .rpc_worker import RpcWorker
 from .utils import (PostprocWorkerConfig, _check_collective_rpc_guard,
-                    _queue_async_stats, _stats_rpc_timeout,
                     create_mpi_comm_session, get_spawn_proxy_process_env)
 
 
@@ -35,8 +34,6 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
 
     # Bound on each acknowledged RPC of the collective shutdown handshake.
     _COLLECTIVE_SHUTDOWN_TIMEOUT_S = 300.0
-    # The worker's async-stats-RPC opt-in, queried once (_async_stats_rpc).
-    _async_stats_rpc_opted_in: Optional[bool] = None
 
     def __init__(
         self,
@@ -194,20 +191,18 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
             from .executor import empty_async_iterable
             return empty_async_iterable()
 
-        self._iter_stats_result.set_timeout(timeout)
-        if _queue_async_stats(self, self._iter_stats_result, timeout):
-            return self._iter_stats_result
-
         # Fetch stats via RPC and populate the result
         try:
             stats = self.rpc_client.fetch_stats_wait_async(
-                timeout=timeout).remote(timeout=_stats_rpc_timeout(timeout))
+                timeout=timeout).remote(
+                    timeout=None if timeout is None else timeout + 1.0)
         except Exception:
             stats = []
 
         for stat in stats:
             self._iter_stats_result.queue.put(stat)
 
+        self._iter_stats_result.set_timeout(timeout)
         return self._iter_stats_result
 
     def get_kv_events(self, timeout: float) -> List[dict]:

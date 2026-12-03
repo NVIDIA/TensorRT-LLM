@@ -30,7 +30,6 @@ SWITCHES: Dict[str, str] = {
     "DEP_HOOKS": "the built-in model's step-loop hooks (only the drafter pool's sizing / resize fixes stay on)",
     "DEP_STEP_HOOKS": "the engine's step loop: no step-loop group (ordering, timing and input path)",
     "DEP_STEP_INPUTS": "the engine's per-copy step inputs (no packed input path)",
-    "DEP_DEFER_REUSE_COMMIT": "the KV-reuse commit of a finished receive before the step's forward",
     "HOSTTAIL": "the engine's host tail: no speculative input packing or side-stream sampler copy",
     "HOST_D2H_SIDE": "the sampler's host copy on the execution stream",
     "SMALL_H2D": "the speculative sampler's small host-to-device copies one by one",

@@ -54,7 +54,6 @@ from ...executor.rpc.rpc_common import RPCError, get_unique_ipc_addr
 from ...executor.utils import (EngineDeadError, ErrorResponse, PackedResponses,
                                PostprocWorkerConfig, RequestError,
                                WorkerCommIpcAddrs, _check_collective_rpc_guard,
-                               _queue_async_stats, _stats_rpc_timeout,
                                create_mpi_comm_session,
                                get_spawn_proxy_process_env, is_llm_response,
                                multi_frontend_request_addr,
@@ -204,8 +203,6 @@ class GenerationExecutorProxy(GenerationExecutor):
     # Set when TRTLLM_PROXY_BATCH_REQUESTS=1; requests are put on
     # ``request_queue`` directly otherwise.
     _request_sender: Optional[_RequestSender] = None
-    # The worker's async-stats-RPC opt-in, queried once (_async_stats_rpc).
-    _async_stats_rpc_opted_in: Optional[bool] = None
     # Total wait for the worker futures in an orderly shutdown. Generous
     # enough for the teardown of a large engine.
     _WORKER_SHUTDOWN_TIMEOUT_S = 180.0
@@ -1577,14 +1574,11 @@ class GenerationExecutorProxy(GenerationExecutor):
             from ...executor.executor import empty_async_iterable
             return empty_async_iterable()
 
-        self._iter_stats_result.set_timeout(timeout)
-        if _queue_async_stats(self, self._iter_stats_result, timeout):
-            return self._iter_stats_result
-
         # Fetch stats via RPC and populate the result
         try:
             stats = self.rpc_client.fetch_stats_wait_async(
-                timeout=timeout).remote(timeout=_stats_rpc_timeout(timeout))
+                timeout=timeout).remote(
+                    timeout=None if timeout is None else timeout + 1.0)
         except Exception as e:
             logger.debug(f"Error fetching stats via RPC: {e}")
             stats = []
@@ -1592,6 +1586,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         for stat in stats:
             self._iter_stats_result.queue.put(stat)
 
+        self._iter_stats_result.set_timeout(timeout)
         return self._iter_stats_result
 
     def get_kv_events(self, timeout: float) -> List[dict]:

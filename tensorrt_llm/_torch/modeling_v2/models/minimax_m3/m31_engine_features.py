@@ -12,7 +12,6 @@ from typing import Optional
 import torch
 
 from . import m31_pins
-from .ops.moe import fp4_quantize_optin
 
 # MV2-EXCEPTION(modelcore): the RuntimeHooks fields below (and in the targets' hooks) are engine behaviour (scheduler,
 # KV transfer, executor loop, KV cache manager, CUDA graph capture) that a model can only declare; each field carries
@@ -27,9 +26,7 @@ M31_ENGINE_FEATURES = dict(
     dspark_ancestral_override=True,
     ctx_srpt_aging=True,
     ctx_oop_retry_gate=True,
-    response_guard=True,
     kv_cache_gil_fast_path=True,
-    async_stats_rpc=True,
     # Inert unless attention DP runs with a KV connector whose probe renews the store's leases.
     store_lease_touch=True,
 )
@@ -93,8 +90,6 @@ def arm_at_load(model: torch.nn.Module, tactic_pins: Optional[str] = None) -> No
     """The features every target turns on once its weights are loaded, before the executor warms up; once per model
     (``cache_derived_state`` may run again).
 
-    * The model's TRT-LLM MoE op backends take FlashInfer's NVFP4 activation quantization from 4096 rows
-      (``fp4_quantize_optin``).
     * The model's DFlash / DSpark worker builds each request's drafter context allocation on the host where it is
       known instead of reading it back from the device (``DFlashWorker.enable_host_ctx_alloc``).
     * With ``tactic_pins`` (the target's bundle topology), this rank's bundled tactic pins are preloaded into the
@@ -103,7 +98,6 @@ def arm_at_load(model: torch.nn.Module, tactic_pins: Optional[str] = None) -> No
     if getattr(model, "_m31_armed_at_load", False):
         return
     model._m31_armed_at_load = True
-    fp4_quantize_optin.arm(model)
     from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 
     worker = getattr(model, "spec_worker", None)

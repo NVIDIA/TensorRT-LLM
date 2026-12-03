@@ -778,11 +778,6 @@ class AutoTunerProfilingCache:
         # The first lookup checks the stored tactic against the name.
         self.bundled_names: Dict[Tuple, str] = dict()
 
-        # The name of each entry's tactic (TunableRunner.tactic_name) when its
-        # runner has one; saved beside the entry, so a cache file can be shipped
-        # and checked against the runner on load (load_bundle).
-        self.tactic_names: Dict[Tuple, str] = dict()
-
         # Cache metadata for local storage and validation
         self.lib_version = tensorrt_llm.__version__
         self.creation_timestamp = time.time()
@@ -804,13 +799,11 @@ class AutoTunerProfilingCache:
         self.independent_op.clear()
         self.excluded_op.clear()
         self.bundled_names.clear()
-        self.tactic_names.clear()
 
     def drop_entry(self, key: Tuple) -> None:
-        """Remove ``key``'s entry together with its bundled and tactic names."""
+        """Remove ``key``'s entry together with its bundled name."""
         self.cache.pop(key, None)
         self.bundled_names.pop(key, None)
-        self.tactic_names.pop(key, None)
 
     def fallback_entry(self) -> Tuple:
         # runner_id = 0, tactic = -1
@@ -907,8 +900,6 @@ class AutoTunerProfilingCache:
         self.cache.update(cache_data)
         for key in cache_data:
             self.bundled_names.pop(key, None)
-            # The received tactic may differ from the one this rank named.
-            self.tactic_names.pop(key, None)
 
     def get_specific_custom_op(self, custom_op: str) -> Dict[Tuple, Tuple]:
         """The entries of ``custom_op``, without bundled entries not looked up yet.
@@ -1119,17 +1110,12 @@ class AutoTunerProfilingCache:
             self.cache = {}
             self.independent_op = set()
             self.bundled_names.clear()
-            self.tactic_names.clear()
 
             # Load shared cache entries (non-INDEPENDENT ops)
             if self.SHARED_CACHE_KEY in current_cache_contents:
                 shared_cache = self._deserialize_cache_data(
                     current_cache_contents[self.SHARED_CACHE_KEY])
                 self.cache.update(shared_cache)
-                self.tactic_names.update(
-                    self._deserialize_tactic_names(
-                        current_cache_contents[self.SHARED_CACHE_KEY],
-                        shared_cache))
                 # add custom op in shared cache to independent ops set
                 for key in shared_cache.keys():
                     self.independent_op.add(key[0])
@@ -1143,9 +1129,6 @@ class AutoTunerProfilingCache:
                 rank_cache = self._deserialize_cache_data(
                     current_cache_contents[rank_key])
                 self.cache.update(rank_cache)
-                self.tactic_names.update(
-                    self._deserialize_tactic_names(
-                        current_cache_contents[rank_key], rank_cache))
                 logger.debug(
                     f"[AutoTuner] Loaded {len(rank_cache)} rank-specific cache entries for rank {rank}"
                 )
@@ -1228,9 +1211,6 @@ class AutoTunerProfilingCache:
                 "tactic": tactic_str,
                 "min_time": min_time,
             }
-            tactic_name = self.tactic_names.get(key)
-            if tactic_name is not None:
-                serializable_cache[key_str]["tactic_name"] = tactic_name
 
         return serializable_cache
 
@@ -1325,7 +1305,6 @@ class AutoTunerProfilingCache:
                     continue
                 self.cache[key] = value
                 self.bundled_names[key] = name
-                self.tactic_names[key] = name
         return unnamed
 
 
@@ -2167,6 +2146,13 @@ class AutoTuner:
         A hit that does not resolve is dropped from the cache, so the search repeats and may find another
         runner's entry (PARALLEL keeps one per runner); with none left it returns the fallback entry.
         """
+        if not self.profiling_cache.bundled_names:
+            return self.profiling_cache.search_cache(
+                custom_op,
+                runners,
+                input_shapes,
+                tuning_config,
+                apply_map_to_tuning_buckets=apply_map_to_tuning_buckets)
         while True:
             result, cache_key = self.profiling_cache._search_cache_with_key(
                 custom_op,
@@ -2190,16 +2176,6 @@ class AutoTuner:
             return runner.tactic_name(tactic)
         except (RuntimeError, IndexError, ValueError, TypeError):
             return None
-
-    def _record_tactic_name(self, cache_key: Tuple, runner: TunableRunner,
-                            tactic: Any) -> None:
-        """Record ``tactic``'s name (when ``runner`` names its tactics) beside the cache entry."""
-        names = self.profiling_cache.tactic_names
-        name = self._safe_tactic_name(runner, tactic)
-        if name is None:
-            names.pop(cache_key, None)
-        else:
-            names[cache_key] = name
 
     def _resolve_bundled(self,
                          cache_key: Tuple,
@@ -2478,8 +2454,6 @@ class AutoTuner:
             # TODO: use named tuple to make it more readable
             self.profiling_cache[cache_key] = (best_runner_id, best_tactic,
                                                min_time)
-            self._record_tactic_name(cache_key, runners[best_runner_id],
-                                     best_tactic)
             self._keys_profiled_in_process.add(cache_key)
 
             self.stats.tuned_op_profiled_configs[custom_op] += 1

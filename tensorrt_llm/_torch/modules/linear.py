@@ -3821,7 +3821,7 @@ def flashinfer_mxfp8_decode_graph_capture_active() -> bool:
 @contextmanager
 def flashinfer_mxfp8_autotune() -> Iterator[None]:
     """Tune FlashInfer MXFP8 tactics while enabling auto-dispatched calls."""
-    from ..flashinfer_autotune_cache import autotune
+    from flashinfer import autotune
 
     token = _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.set(True)
     try:

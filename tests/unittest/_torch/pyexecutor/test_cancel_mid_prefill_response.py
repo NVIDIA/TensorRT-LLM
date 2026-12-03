@@ -5,9 +5,8 @@
 The cancellation hands the partly filled pages to the connector, whose save
 moves the request into a context transmission state. ``LlmRequest::createResult``
 reads ``ContextPhaseParams`` in that state, and a request cancelled before its
-KV transfer was set up has none. The cancel-path guards must turn that into a
-CANCELLED response (or, failing that, an error response for that request
-alone) while the pages stay pinned until the save ends.
+KV transfer was set up has none. The cancel-path guard must turn that into a
+CANCELLED response while the pages stay pinned until the save ends.
 """
 
 from types import SimpleNamespace
@@ -47,8 +46,6 @@ def _ctx_only_request():
 def _executor():
     """A minimal context executor whose connector saves every finished request."""
     executor = object.__new__(PyExecutor)
-    executor._cancel_ctx_params_guard = True
-    executor._response_guard = True
     executor.enable_attention_dp = False
     executor.dist = SimpleNamespace(
         rank=0,

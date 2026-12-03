@@ -4,7 +4,6 @@
 
 * ``write_padding_onehot_draft_probs`` / ``write_context_onehot_draft_probs`` equal an advanced-index write and, with
   the ``context_onehot_index_fill`` opt-in, issue no host sync.
-* A mixed step's context rows span the published (full-vocab) width, not a vocab-sharded drafter's shard.
 * A disaggregated generation request verifies dummy tokens against the one-hot row under rejection sampling.
 """
 
@@ -13,7 +12,6 @@ import types
 import pytest
 import torch
 
-from tensorrt_llm._torch.speculative.dflash import _context_onehot_vocab
 from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpecWorkerBase
 from tensorrt_llm._torch.speculative.utils import disagg_gen_first_draft_tokens
 
@@ -57,32 +55,7 @@ def test_onehot_writes_match_an_indexed_write_without_sync():
     assert torch.equal(metadata.draft_probs, expected)
 
 
-SHARD, FULL, K, SLOTS = 4, 8, 3, 4
-
-
-def _stale_metadata(published):
-    # Every slot row holds a stale distribution; one context request (slot 2), then one generation request (slot 0).
-    return types.SimpleNamespace(
-        use_rejection_sampling=True,
-        draft_probs=torch.full((SLOTS, K, FULL), 0.5),
-        batch_slot_ids=torch.tensor([2, 0]),
-        draft_probs_last_dim=published,
-        draft_probs_vocab_size=FULL,
-        dummy_slot_row=SLOTS - 1,
-        num_seq_slots=SLOTS - 1,
-        max_num_requests=SLOTS - 1,
-        is_cuda_graph=False,
-    )
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "published, num_gens, expected", [(FULL, 1, FULL), (0, 1, SHARD), (FULL, 0, None)]
-)
-def test_context_onehot_width(published, num_gens, expected):
-    """The published width; the logits' before any scatter; no generation request leaves it to the writer."""
-    md = _stale_metadata(published)
-    assert _context_onehot_vocab(md, num_gens=num_gens, draft_logits_vocab=SHARD) == expected
+K = 3
 
 
 REJ = types.SimpleNamespace(use_rejection_sampling=True)

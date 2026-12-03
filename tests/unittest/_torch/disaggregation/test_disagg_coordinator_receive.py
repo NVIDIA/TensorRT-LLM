@@ -697,25 +697,6 @@ def test_try_finish_gen_receive_hands_a_completed_request_to_generation() -> Non
     assert req.py_kv_transfer_timed_out is False
 
 
-def test_a_deferred_reuse_commit_runs_once_and_only_at_the_prompt_end() -> None:
-    """With defer_commit the request goes to generation at once; commit_deferred_gen_receives
-    commits its blocks for reuse once, skipping requests that finished or moved past the prompt
-    end before the flush (committing those would put generated KV into the reuse tree)."""
-    h = CoordinatorHarness()
-    kept, finished, moved = (_GenRequest(rid) for rid in (1, 2, 3))
-    for req in (kept, finished, moved):
-        assert h.coordinator.try_finish_gen_receive(req, defer_commit=True) is True
-    assert kept.state == LlmRequestState.GENERATION_IN_PROGRESS
-    assert h.transceiver.call_log == []
-    finished.state = LlmRequestState.GENERATION_COMPLETE
-    moved.context_current_position = moved.prompt_len + 3
-
-    h.coordinator.commit_deferred_gen_receives()
-    h.coordinator.commit_deferred_gen_receives()
-
-    assert h.transceiver.call_log == ["commit_blocks_for_reuse:1"]
-
-
 @pytest.mark.parametrize(
     "state",
     [
@@ -772,8 +753,8 @@ def _executor_over(coordinator: DisaggTransferCoordinator, events: list) -> PyEx
 
     finish = coordinator.try_finish_gen_receive
 
-    def finish_and_record(req, **kwargs):
-        finished = finish(req, **kwargs)
+    def finish_and_record(req):
+        finished = finish(req)
         events.append(("finish", req.py_request_id, finished))
         return finished
 

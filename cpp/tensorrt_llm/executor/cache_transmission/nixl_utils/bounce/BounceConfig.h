@@ -215,13 +215,10 @@ struct BounceConfig
     bool scatterCopyEngine{false};
     // copy_stream_priority: priority of the private gather/scatter copy streams. "greatest" (default)
     // lets copy blocks take any SM that frees up first; "default" queues them with model work (for
-    // persistent SM-count grids, which greatest-priority copies can starve of SMs); "least" is CUDA's least
-    // stream priority, which on current NVIDIA GPUs equals the default priority (0): it behaves like
-    // "default" and does not run copies after model work. It is kept for devices with a wider range.
+    // persistent SM-count grids, which greatest-priority copies can starve of SMs).
     enum class StreamPriority : std::uint8_t
     {
         kGreatest = 0,
-        kLeast,
         kDefault,
     };
     StreamPriority copyStreamPriority{StreamPriority::kGreatest};
@@ -244,7 +241,7 @@ struct BounceConfig
         quarantineMs = requestTimeoutMs;
     }
 
-    /// Case-insensitive greatest/least/default -> StreamPriority, anything else -> nullopt.
+    /// Case-insensitive greatest/default -> StreamPriority, anything else -> nullopt.
     [[nodiscard]] static std::optional<StreamPriority> parseStreamPriority(std::string const& raw)
     {
         std::string s = raw;
@@ -252,10 +249,6 @@ struct BounceConfig
         if (s == "greatest")
         {
             return StreamPriority::kGreatest;
-        }
-        if (s == "least")
-        {
-            return StreamPriority::kLeast;
         }
         if (s == "default")
         {
@@ -269,7 +262,6 @@ struct BounceConfig
         switch (p)
         {
         case StreamPriority::kGreatest: return "greatest";
-        case StreamPriority::kLeast: return "least";
         case StreamPriority::kDefault: return "default";
         }
         return "?";

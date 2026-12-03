@@ -433,8 +433,7 @@ Two implementations are available:
   default. Selecting it logs a recommendation to use `msa`. It does not support
   NVFP4 KV cache.
 - `msa` is the recommended implementation and requires an SM100-family GPU (SM100 or
-  SM103; SM107 for the MiniMax-M3.1-Flash targets of the Modeling V2 `minimax_m3`
-  family), the `fmha_sm100` package, and `sparse_block_size=128`.
+  SM103), the `fmha_sm100` package, and `sparse_block_size=128`.
 
 ```yaml
 sparse_attention_config:
@@ -461,9 +460,7 @@ within the MSA backend. This does not select `implementation: triton`.
 The optional `fuse_qkv_index_projection: true` supports FP8 and NVFP4 main
 caches with an FP8 indexer, with or without `enable_kv_cache_offload: true`.
 The MiniMax-M3.1-Flash targets of the Modeling V2 `minimax_m3`
-family also accept `indexer_kv_dtype: nvfp4` (packed NVFP4 index keys) with
-`fuse_qkv_index_projection: true`, and a standalone DSpark drafter; see the
-deployment guide.
+family also accept a standalone DSpark drafter; see the deployment guide.
 
 On a disaggregated generation worker, `enable_kv_cache_offload: true` keeps
 sparse main K/V history and its NVFP4 block scales in host memory. Decode

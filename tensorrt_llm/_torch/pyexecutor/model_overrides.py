@@ -11,7 +11,6 @@ nothing then runs the stock paths even when an earlier model in this process ins
 
 def reset_process_overrides() -> None:
     """Set every model override registry back to its default (no override)."""
-    from tensorrt_llm._torch import flashinfer_autotune_cache
     from tensorrt_llm._torch.autotuner import AutoTuner
     from tensorrt_llm._torch.models import modeling_dflash
     from tensorrt_llm._torch.modules import logits_processor
@@ -31,5 +30,4 @@ def reset_process_overrides() -> None:
     dspark.set_ancestral_block_override(None)
     logits_processor.set_logits_widen_override(None)
     modeling_dflash.set_dflash_merge_future_override(None)
-    flashinfer_autotune_cache.use_bundled_file(None)
     AutoTuner.get().bundle_reporter = None

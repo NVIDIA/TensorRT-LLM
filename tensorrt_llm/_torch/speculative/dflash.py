@@ -694,16 +694,6 @@ def dflash_rebased_ctx_view(
     return dflash_rebased_ctx_rows(rows, rebase_pages), num_ctx
 
 
-def _context_onehot_vocab(spec_metadata, num_gens: int, draft_logits_vocab: Optional[int]):
-    """The draft-prob width of a mixed step's context one-hot rows: the width the gen scatter published to
-    ``draft_probs`` (what acceptance reads next iteration), not the draft logits' width. A vocab-sharded drafter
-    gathers its logits to the full vocab before the scatter, so its shard width would leave stale columns in the
-    new requests' rows. None when the step has no generation requests (the writer then uses the buffer's width)."""
-    if num_gens <= 0:
-        return None
-    return spec_metadata.draft_probs_last_dim or draft_logits_vocab
-
-
 @dataclass
 class DFlashSpecMetadata(SpecMetadata):
     """Metadata for DFlash speculative decoding.
@@ -2719,11 +2709,6 @@ class DFlashWorker(SpecWorkerBase):
                 f"{self._windowed_ctx_store_lefts}, margin {_WINDOWED_CTX_STORE_MARGIN})",
                 key="dflash_windowed_ctx_store_taken",
             )
-        else:
-            logger.info_once(
-                f"DFlash: windowed context store not taken: {why}",
-                key=f"dflash_windowed_ctx_store_not_taken_{why}",
-            )
         return 0 if why is not None else window + _WINDOWED_CTX_STORE_MARGIN
 
     def _windowed_ctx_store_skips(
@@ -3304,7 +3289,7 @@ class DFlashWorker(SpecWorkerBase):
         # Context requests are not drafted by the block worker (zero placeholder
         # token); fill their draft-prob slot rows with a one-hot placeholder so
         # they are a legal distribution when they become gen requests next iter.
-        gen_vocab = _context_onehot_vocab(spec_metadata, num_gens, vocab_size)
+        gen_vocab = vocab_size if num_gens > 0 else None
         self.write_context_onehot_draft_probs(spec_metadata, num_contexts, num_gens, K, gen_vocab)
 
         if num_contexts > 0 and num_gens > 0:

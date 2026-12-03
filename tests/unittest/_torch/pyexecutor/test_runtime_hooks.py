@@ -1068,7 +1068,6 @@ def test_ctx_batch_wait_skip_holds_waiting_or_active_context_work(
 
 def test_reset_process_overrides_clears_every_registry(monkeypatch):
     """A model built later in the same process does not inherit an earlier model's overrides."""
-    from tensorrt_llm._torch import flashinfer_autotune_cache
     from tensorrt_llm._torch.autotuner import AutoTuner
     from tensorrt_llm._torch.models import modeling_dflash
     from tensorrt_llm._torch.modules import logits_processor
@@ -1112,7 +1111,6 @@ def test_reset_process_overrides_clears_every_registry(monkeypatch):
     for module, name, _ in registries:
         monkeypatch.setattr(module, name, getattr(module, name))
     monkeypatch.setattr(spec_interface, "_CHEAP_PADDING_ROWS", spec_interface._CHEAP_PADDING_ROWS)
-    monkeypatch.setitem(flashinfer_autotune_cache._STATE, "bundled", None)
     # A stand-in tuner: constructing the real one queries a CUDA device.
     monkeypatch.setattr(AutoTuner, "_instance", types.SimpleNamespace(bundle_reporter=None))
 
@@ -1120,7 +1118,6 @@ def test_reset_process_overrides_clears_every_registry(monkeypatch):
         setter(sentinel)
         assert getattr(module, name) is sentinel, name
     spec_interface.set_cheap_padding_rows(True)
-    flashinfer_autotune_cache.use_bundled_file("/nonexistent/bundle.json")
     AutoTuner.get().bundle_reporter = object()
 
     reset_process_overrides()
@@ -1128,5 +1125,4 @@ def test_reset_process_overrides_clears_every_registry(monkeypatch):
     for module, name, _ in registries:
         assert getattr(module, name) is None, name
     assert spec_interface._CHEAP_PADDING_ROWS is False
-    assert flashinfer_autotune_cache._STATE["bundled"] is None
     assert AutoTuner.get().bundle_reporter is None

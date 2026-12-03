@@ -44,7 +44,6 @@ ExecPool::ExecPool(std::uint32_t count, std::size_t maxDescsPerChunk, int device
     switch (priority)
     {
     case BounceConfig::StreamPriority::kGreatest: streamPriority = greatestPriority; break;
-    case BounceConfig::StreamPriority::kLeast: streamPriority = leastPriority; break;
     case BounceConfig::StreamPriority::kDefault: streamPriority = 0; break;
     }
     mCtxs.resize(count);

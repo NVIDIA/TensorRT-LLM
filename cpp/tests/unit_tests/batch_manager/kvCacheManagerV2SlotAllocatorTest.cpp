@@ -22,7 +22,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -138,27 +137,6 @@ TEST(KvCacheManagerV2SlotAllocatorTest, ReusesReleasedSlotsInReleaseOrder)
     releaseSlots(allocator, second, 3, 4);
     EXPECT_EQ(allocator.numOccupiedSlots(), 0);
     allocator.synchronize();
-}
-
-// An allocator destroyed right after its slots come back, with no synchronize() in between, must pass
-// the debug-build destructor checks. With the lazy scrub, release() leaves completed events uncounted, and
-// the destructor scrubs them before it checks. The checks run only with TLLM_DEBUG_MODE=1, which is latched
-// at library load, so the destructor runs in a child process that inherits it.
-TEST(KvCacheManagerV2SlotAllocatorDeathTest, DestroyedRightAfterRelease)
-{
-    ::setenv("TLLM_DEBUG_MODE", "1", 1);
-    GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT(
-        {
-            {
-                SlotAllocator allocator{SlotCount{4}};
-                auto slots = allocateSlots(allocator, 4);
-                releaseSlots(allocator, slots);
-            }
-            std::exit(0);
-        },
-        ::testing::ExitedWithCode(0), "");
-    ::unsetenv("TLLM_DEBUG_MODE");
 }
 
 // SlotId is signed, so an upper-bound-only test admits negative ids, which convert to a huge

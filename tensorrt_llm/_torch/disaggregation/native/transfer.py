@@ -109,7 +109,6 @@ from tensorrt_llm._torch.disaggregation.nixl.agent import NixlTransferAgent
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.resource.page import CacheKind, KVCachePageTable, MapperKind
 from tensorrt_llm._torch.disaggregation.resource.utils import (
-    find_replicated_size_mismatch,
     get_layer_byte_ranges,
     get_physical_pool,
     get_pool_view_global_layer_ids,
@@ -288,27 +287,32 @@ class RecvReqInfo:
     draft_block_ids_per_layer_groups: Optional[list[np.ndarray]] = None
 
     def to_bytes(self) -> bytes:
-        data = {
-            "sender_req_id": self.sender_req_id,
-            "instance_name": self.instance_name,
-            "instance_rank": self.instance_rank,
-            "block_ids_per_layer_groups": [
-                arr.tobytes() for arr in self.block_ids_per_layer_groups
-            ],
-            "unique_rid": self.unique_rid,
-            "dst_start_token": self.dst_start_token,
-            "aux_slot": self.aux_slot,
-            "slice_id": self.slice_id,
-            "context_first": self.context_first,
-        }
-        if self.wants_no_submission_result:
-            data["wants_no_submission_result"] = True
-        if self.draft_block_ids_per_layer_groups is not None:
-            data["draft_block_ids_per_layer_groups"] = [
-                np.asarray(arr, dtype=np.int64).tobytes()
-                for arr in self.draft_block_ids_per_layer_groups
-            ]
-        return msgpack.packb(data)
+        return msgpack.packb(
+            {
+                "sender_req_id": self.sender_req_id,
+                "instance_name": self.instance_name,
+                "instance_rank": self.instance_rank,
+                "block_ids_per_layer_groups": [
+                    arr.tobytes() for arr in self.block_ids_per_layer_groups
+                ],
+                "unique_rid": self.unique_rid,
+                "dst_start_token": self.dst_start_token,
+                "aux_slot": self.aux_slot,
+                "slice_id": self.slice_id,
+                "context_first": self.context_first,
+                **({"wants_no_submission_result": True} if self.wants_no_submission_result else {}),
+                **(
+                    {
+                        "draft_block_ids_per_layer_groups": [
+                            np.asarray(arr, dtype=np.int64).tobytes()
+                            for arr in self.draft_block_ids_per_layer_groups
+                        ]
+                    }
+                    if self.draft_block_ids_per_layer_groups is not None
+                    else {}
+                ),
+            }
+        )
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "RecvReqInfo":
@@ -432,7 +436,6 @@ class MessageType:
     AUTHENTICATION_CHALLENGE = b"AUTHENTICATION_CHALLENGE"
     AUTHENTICATION_ERROR = b"AUTHENTICATION_ERROR"
     REGISTER_RANK_INFO = b"REGISTER_RANK_INFO"
-    UNREGISTER_RANK_INFO = b"UNREGISTER_RANK_INFO"
     AUX_AGENT_RESULT = b"AUX_AGENT_RESULT"
     CANCEL_SESSION = b"CANCEL_SESSION"
     SESSION_QUIESCED = b"SESSION_QUIESCED"
@@ -1022,11 +1025,6 @@ def draft_peer_mismatch(
     pairs, why = _draft_view_pairs(self_table, peer_table)
     if pairs is None:
         return why
-    # Replicated views are copied byte for byte, so each layer must have the same size on both
-    # sides (ring views excepted: they move slot by slot).
-    resized = find_replicated_size_mismatch(self_table, peer_table, CacheKind.PAGED)
-    if resized:
-        return f"replicated draft views differ in bytes per layer: {resized}"
     for self_side, peer_side in pairs:
         if self_side[2].mapper_kind == MapperKind.REPLICATED:
             continue
@@ -1058,9 +1056,8 @@ def draft_overlaps(target_registrar, draft_registrar, peer_ri: RankInfo, peer_dr
     return target, draft
 
 
-# Sender.shutdown: how long it waits for each send worker to exit, and, with the fabric writer, how
-# long all workers get to finish after the writer drained before the process fail-stops.
-_SENDER_WORKER_JOIN_S = 5
+# Sender.shutdown with the fabric writer: how long send workers still inside a fabric job get to
+# finish after the writer drained before the process fail-stops.
 _SENDER_FABRIC_WORKER_DRAIN_S = 60.0
 
 
@@ -3190,11 +3187,6 @@ class Sender(_DraftPeerGate, SenderBase):
                         self._register_peer_rank(send_id, msg)
                     except Exception as e:
                         logger.error(f"Sender: error handling REGISTER_RANK_INFO: {e}")
-                case MessageType.UNREGISTER_RANK_INFO:
-                    try:
-                        self._unregister_peer_rank(msg)
-                    except Exception as e:
-                        logger.error(f"Sender: error handling UNREGISTER_RANK_INFO: {e}")
                 case MessageType.CANCEL_SESSION:
                     try:
                         self._handle_cancel_session(msg)
@@ -3204,14 +3196,6 @@ class Sender(_DraftPeerGate, SenderBase):
                     logger.error(f"Sender received unknown message type: {msg[0]}")
 
         self._messenger.start_listener(handle_message)
-
-    def _unregister_peer_rank(self, message: list[bytes]) -> None:
-        """A peer rank that is shutting down: release its fabric mapping."""
-        agent_name = message[1].decode("utf-8") + message[2].decode("ascii")
-        with self._loaded_remote_agents_lock:
-            if self._fabric is not None:
-                self._fabric.remove_peer(agent_name)
-        logger.debug(f"Sender: peer '{agent_name}' unregistered")
 
     def _register_peer_rank(self, _send_id: bytes, message: list[bytes]):
         if self._shutdown_requested:
@@ -3839,14 +3823,14 @@ class Sender(_DraftPeerGate, SenderBase):
         for q in self._send_task_queues:
             q.put(None)
         for t in self._worker_threads:
-            t.join(timeout=_SENDER_WORKER_JOIN_S)
+            t.join(timeout=5)
         if self._fabric is not None:
             self._fabric.shutdown()
             # A worker still inside a fabric job at the join above may, once the writer drained,
             # fall back to the transfer agent: such a worker must finish before the agents are
             # invalidated and the registrations released, and one that does not fail-stops. Any
-            # other live worker (one blocked in an ordinary transfer-agent write) is logged and
-            # left behind, as without the writer.
+            # other live worker (one blocked in an ordinary transfer-agent write) is left
+            # behind, as without the writer.
             fabric_threads = self._fabric_job_threads
 
             def in_fabric_job(t: threading.Thread) -> bool:
@@ -3865,9 +3849,6 @@ class Sender(_DraftPeerGate, SenderBase):
                 fabric_writer.fail_stop(
                     f"sender workers {stuck} still in a fabric job after the fabric writer drained"
                 )
-        alive = [t.name for t in self._worker_threads if t.is_alive()]
-        if alive:
-            logger.warning(f"Sender shutdown: send workers {alive} still running; continuing")
 
         # Snapshot under lock as defense in depth.
         with self._loaded_remote_agents_lock:
@@ -4875,7 +4856,6 @@ class Receiver(_DraftPeerGate, ReceiverBase):
             ):
                 raise RuntimeError("Receiver refuses shutdown while transfer ownership is active")
             self._shutdown = True
-        self._unregister_from_senders()
         for dealer in self._dealers.values():
             try:
                 dealer.stop()
@@ -4883,29 +4863,6 @@ class Receiver(_DraftPeerGate, ReceiverBase):
                 logger.warning(f"Failed to stop dealer during Receiver shutdown: {e}")
         self._dealers.clear()
         self._messenger.stop()
-
-    def _unregister_from_senders(self) -> None:
-        """Tell every registered sender endpoint this rank is leaving (best effort), so a context
-        rank releases the fabric mapping of this rank's KV pool."""
-        registrar = getattr(self, "_registrar", None)
-        if registrar is None:
-            # Shutdown of a receiver whose construction did not finish.
-            return
-        self_ri = registrar.self_rank_info
-        message = [
-            MessageType.UNREGISTER_RANK_INFO,
-            self_ri.instance_name.encode("utf-8"),
-            str(self_ri.instance_rank).encode("ascii"),
-        ]
-        for sender_info in list(self._sender_ep_instance_map.values()):
-            for endpoint in sender_info.sender_endpoints:
-                dealer = self._dealers.get(endpoint)
-                if dealer is None:
-                    continue
-                try:
-                    dealer.send(message)
-                except Exception as e:  # noqa: BLE001 - best effort at shutdown
-                    logger.debug(f"Receiver: unregister to {endpoint} failed: {e}")
 
     def clear_session(self, unique_rid: int):
         with self._sessions_lock:

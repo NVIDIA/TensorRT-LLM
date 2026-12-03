@@ -652,13 +652,9 @@ def test_scheduler_allocation_failure_suspends_under_agg_helix_with_host_tier() 
 
 def _host_tier_preempt_scheduler(preempted: list) -> SimpleNamespace:
     """Agg helix scheduler with a host tier, where every request holds pages."""
-    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import (
-        KVCacheV2Scheduler,
-        _CtxPreemptionStats,
-    )
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 
     sched = SimpleNamespace(
-        _ctx_preempt_stats=_CtxPreemptionStats(),
         has_cp_helix=True,
         enable_recompute_pause=True,
         _ctx_preempt_least_progress=False,

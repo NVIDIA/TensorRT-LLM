@@ -6708,18 +6708,10 @@ class KVCacheManagerV2(BaseResourceManager):
         Setting an active cache's stream makes the new stream wait for the old
         one, so the forward pass stays ordered behind the allocation.
         """
-        self._adopt_allocation_stream_ids(
-            [req.py_request_id for req in scheduled_batch.context_requests]
-        )
-
-    def _adopt_allocation_stream_ids(self, request_ids: Iterable[int]) -> None:
-        """Adopt the side-stream caches of ``request_ids``; see `_adopt_allocation_stream`.
-
-        Also for a cache no batch reports, such as one whose connector load starts during
-        scheduling: the load's allocation fence then waits for its allocation alone.
-        """
         adopted = [
-            request_id for request_id in request_ids if request_id in self._on_allocation_stream
+            req.py_request_id
+            for req in scheduled_batch.context_requests
+            if req.py_request_id in self._on_allocation_stream
         ]
         if not adopted:
             return
@@ -10632,9 +10624,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 if not success:
                     release_resources(req, free_draft_resources=True)
                     return None
-                if is_gen and not materialize_history:
-                    # As for the target cache above.
-                    draft_kv_cache.enable_swa_scratch_reuse = False
                 # Same history hint as the target cache above: a sliding-window
                 # draft pool then backs only the dummy's window, not its whole
                 # length. The hint exceeds the window only for the

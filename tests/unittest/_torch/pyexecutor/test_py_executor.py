@@ -1216,11 +1216,9 @@ def test_disagg_generation_model_state_is_prepared_after_first_token(
     )
     executor.kv_cache_transceiver = None
     executor._disagg_coordinator = types.SimpleNamespace(
-        commit_deferred_gen_receives=lambda: None,
         completed_gen_receives=lambda batch: batch.generation_requests,
-        try_finish_gen_receive=lambda req, defer_commit=False: True,
+        try_finish_gen_receive=lambda req: True,
     )
-    executor._defer_gen_reuse_commit = False
     executor._setup_sampler_step = Mock()
     executor._update_sampler_state_for_disagg_gen_request = Mock(return_value=accepted)
     executor._maybe_prepend_logprobs_and_logits = Mock()
@@ -1257,7 +1255,7 @@ def test_disagg_generation_rebuilds_imported_cache_before_first_forward(
         # A failed sampler setup terminates the request before generation.
         terminated.is_disagg_generation_transmission_complete = False
 
-    def finish_gen_receive(req, defer_commit=False):
+    def finish_gen_receive(req):
         events.append(("finish", req.py_request_id))
         return False
 
@@ -1276,11 +1274,9 @@ def test_disagg_generation_rebuilds_imported_cache_before_first_forward(
         }
     )
     executor._disagg_coordinator = types.SimpleNamespace(
-        commit_deferred_gen_receives=lambda: None,
         completed_gen_receives=lambda batch: batch.generation_requests,
         try_finish_gen_receive=finish_gen_receive,
     )
-    executor._defer_gen_reuse_commit = False
     executor._setup_sampler_step = setup_sampler_step
 
     PyExecutor._prepare_disagg_gen_transmission_complete(

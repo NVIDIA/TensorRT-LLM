@@ -464,10 +464,6 @@ class KvCacheConnectorScheduler(ABC):
     # ADP creates one adapter per rank. Adapters may connect to the same
     # logical storage pool; their request and allocation state stays local.
     supports_attention_dp: bool = False
-    # Whether ``request_finished`` reads its page-index arguments. A scheduler
-    # that sets this False lets a disaggregated context server skip gathering
-    # them for every finished request.
-    uses_finished_block_ids: bool = True
     # Whether ``get_num_new_matched_tokens`` loads the prefix asynchronously,
     # declared ahead of the query; None when the connector does not say.
     # Context fill needs a bool here (read by KVCacheManagerV2).

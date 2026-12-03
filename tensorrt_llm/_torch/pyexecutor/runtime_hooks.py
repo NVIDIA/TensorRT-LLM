@@ -326,12 +326,6 @@ class RuntimeHooks:
     # After autotuning, keep the fastest profiled tactic per shape on every
     # tensor-parallel rank, so the ranks capture the same kernels.
     merge_tuned_tactics_across_ranks: bool = False
-    # LLM.get_stats_async awaits the stats RPC in an IPC/MPI or RPC executor instead of blocking the caller's
-    # event loop while the worker waits for a record; at most one stats RPC is in flight, so records keep the
-    # worker's drain order. TRTLLM_DISABLE_ASYNC_STATS_RPC=1 turns it off.
-    # MV2-EXCEPTION(modelcore): engine executor (LLM API worker) - async_stats_rpc: get_stats_async awaits the stats RPC
-    # instead of blocking the event loop; the stats path runs outside the model, so model code cannot own it.
-    async_stats_rpc: bool = False
     # Opt into one-model MTP staging with graph padding and admissions.
     steady_decode_prepare: bool = False
     # Streaming: also emit a response on decoding iterations 2..N, so the first
@@ -459,12 +453,6 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine KV transfer - disagg_draft_kv: ships the drafter's separate KV window with the
     # target KV between disaggregated workers; the wire format belongs to the transceiver.
     disagg_draft_kv: bool = False
-    # Commit a disaggregated-generation request's received prompt blocks for reuse right after the step's forward
-    # is launched instead of before it: the commit is host work, and the request itself never reads the reuse
-    # tree (DisaggTransferCoordinator.commit_deferred_gen_receives).
-    # MV2-EXCEPTION(modelcore): engine executor loop - defer_gen_reuse_commit: commits received prompt blocks for reuse
-    # after the forward launch; ordering of host work in the step loop is the executor's.
-    defer_gen_reuse_commit: bool = False
     # A non-blocking request fetch skips batch_wait_timeout_ms while the executor already holds context work for its
     # next step (a waiting request that is not generation-only, or an active request still in CONTEXT_INIT): the
     # wait then only delays that step. Read by this model's executor at construction; kill switch
@@ -510,11 +498,6 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - ctx_oop_retry_gate: replays a failed first chunk's outcome while pool
     # page counts are unchanged; admission retries are the scheduler's.
     ctx_oop_retry_gate: bool = False
-    # Survive a transient error in create_response by failing only the affected requests (PP=1, CP=1, and no TP
-    # group without attention DP). Read by this model's executor; kill switch TRTLLM_DISABLE_RESPONSE_GUARD=1.
-    # MV2-EXCEPTION(modelcore): engine executor loop - response_guard: a transient create_response error fails only the
-    # affected requests; response handling is the executor's.
-    response_guard: bool = False
     # The KV cache manager V2 runs probe_reuse and resizes that need no new block with the GIL held when its API lock
     # is free, instead of releasing the GIL (set on this model's managers at construction); kill switch
     # TRTLLM_KVCM2_DISABLE_GIL_FASTPATH=1.

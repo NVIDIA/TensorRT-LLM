@@ -61,7 +61,6 @@ from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
 from tensorrt_llm._torch.moe.fused_moe.impl_identity import MoEImplDescriptor, MoEImplId
 from tensorrt_llm._torch.moe.fused_moe.interface import MoESchedulerKind, _reject
 from tensorrt_llm._torch.moe.fused_moe.mega_moe import TrtllmCutedslMegaMoeNvfp4Impl
-from tensorrt_llm._torch.moe.fused_moe.moe_op_backend import flashinfer_fp4_recipe_is_native
 from tensorrt_llm._torch.moe.fused_moe.routing import (
     DeepSeekV3MoeRoutingMethod,
     Deepseekv3RoutingImpl,
@@ -166,7 +165,11 @@ def _flashinfer_nvfp4_quantizer(device: torch.device):
 
     None also while a FlashInfer NVFP4 environment knob is set: those change the quantized bits.
     """
-    if not flashinfer_fp4_recipe_is_native():
+    try:
+        from flashinfer.quantization import fp4_quantization
+    except ImportError:
+        return None
+    if any(os.environ.get(name) for name in getattr(fp4_quantization, "NVFP4_QUANT_ENV_VARS", ())):
         return None
     major, minor = torch.cuda.get_device_capability(device)
     return _load_flashinfer_nvfp4_quantizer(f"{major}{minor}")
