@@ -419,10 +419,13 @@ Fractional bit widths have their own entry kernels
 program per KV head of a Page; every KV head of a buffer keeps one channel
 split. A separate kernel (`_tq_split_kernel`, one program per buffer and KV
 head) runs before the encodes of the first calls. For a head whose split is not
-chosen yet, it sums the energy of every channel over the head's first rows in
-the call (at most 1024; each row scaled by the power of two that puts its
+chosen yet, it sums the energy of every channel over the head's rows in the
+call that are among the first 1024 rows encoded in the lifecycle, however the
+migrations are batched (each row scaled by the power of two that puts its
 largest magnitude in [1, 2), so that every row weighs about the same and the
-fp32 sums stay in range; rows holding a NaN or an Inf do not vote). If any of
+fp32 sums stay in range; rows holding a NaN or an Inf do not vote; the codec
+is not told how many rows of a partial Page hold tokens, so its other rows,
+whatever the slot held before, vote too). If any of
 those rows holds a non-zero value, it finds the `N / 4`-th largest channel
 energy, four bits of its float bit pattern at a time, makes the `N / 4`
 channels with the largest energy (ties going to the lowest-numbered) the

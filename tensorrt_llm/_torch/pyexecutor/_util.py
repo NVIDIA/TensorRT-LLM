@@ -35,7 +35,8 @@ from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 # isort: off
 from tensorrt_llm.llmapi.llm_args import (
-    CacheTransceiverConfig, CapacitySchedulerPolicy, ContextSchedulingPolicy,
+    CacheTransceiverConfig, CapacitySchedulerPolicy,
+    ColdPageQuantizationCompressionConfig, ContextSchedulingPolicy,
     KVEventsConfig, KvCacheCompressionConfig, KvCacheConfig,
     MultimodalEncoderSchedulingPolicy, PeftCacheConfig, SchedulerConfig,
     SparseAttentionConfig, SpeculativeConfig, TorchLlmArgs, WaitingQueuePolicy)
@@ -5396,7 +5397,8 @@ def create_kv_cache_compression_manager(
                     "with compute capability 8.9 or newer; use an FP16 or BF16 "
                     "KV cache on this device.")
             model_config = model_engine.model.model_config
-            if config.turboquant_bits % 1:
+            if (isinstance(config, ColdPageQuantizationCompressionConfig)
+                    and config.turboquant_bits % 1):
                 _reject_token_major_kv_for_fractional_bits(
                     config.turboquant_bits, model_config, active_kv_is_fp8)
             # The TurboQuant codec imports Triton; keep executor startup lazy.
