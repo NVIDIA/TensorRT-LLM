@@ -911,6 +911,7 @@ def get_disagg_handoff_kwargs(model_engine, kv_cache_manager,
         worker = getattr(model_engine.model, "spec_worker", None)
         if isinstance(worker, DFlashWorker) and holds_draft:
             worker.generic_disagg_handoff_enabled = True
+            transfer_kwargs["verify_draft_page_reuse"] = True
             transfer_kwargs["context_state_exporter"] = (
                 worker.export_generic_disagg_context)
             transfer_kwargs["context_state_validator"] = (

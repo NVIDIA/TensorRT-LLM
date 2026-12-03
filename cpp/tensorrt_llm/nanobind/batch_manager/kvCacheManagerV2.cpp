@@ -2378,6 +2378,12 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "plan_committed_block_drop", [](kv::KvCache& self) { return self.planCommittedBlockDrop(); },
             nb::call_guard<nb::gil_scoped_release>())
         .def(
+            "_accept_received_draft_pages",
+            [](kv::KvCache& self, int group, int skippedBlocks, int promptLen)
+            { return self.acceptReceivedDraftPages(kv::LayerGroupId{group}, skippedBlocks, promptLen); },
+            nb::arg("group"), nb::arg("skipped_blocks"), nb::arg("prompt_len"),
+            nb::call_guard<nb::gil_scoped_release>())
+        .def(
             "get_aggregated_page_indices",
             [](kv::KvCache const& self, int layerGroupId, int beamIdx, bool validOnly) {
                 return self.getAggregatedPageIndices(kv::LayerGroupId{layerGroupId}, kv::BeamIndex{beamIdx}, validOnly);

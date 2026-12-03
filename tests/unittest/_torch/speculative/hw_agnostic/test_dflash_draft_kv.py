@@ -121,6 +121,67 @@ def test_generic_disagg_cursor_validation_and_binding(change: dict | None, expec
 
 
 @pytest.mark.parametrize(
+    ("cached_draft_valid", "peer_valid"), [(False, True), (True, True), (True, False)]
+)
+def test_warm_receiver_binds_only_verified_draft_rows(
+    cached_draft_valid: bool, peer_valid: bool
+) -> None:
+    from unittest.mock import Mock
+
+    import numpy as np
+
+    from tensorrt_llm._torch.disaggregation.base import CacheKind
+    from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._verify_draft_page_reuse = transceiver._transfer_handoff_aux = True
+    transceiver._draft_reuse_groups = frozenset({1})
+    transceiver._page_table = SimpleNamespace(
+        layer_groups=[SimpleNamespace(kind=CacheKind.PAGED)] * 2
+    )
+    transceiver._reuse_adapter = Mock(tokens_per_block=32)
+    transceiver._reuse_adapter.get_cached_token_count_per_layer_group.return_value = [96, 96]
+    transceiver._reuse_adapter.get_block_ordinals.return_value = np.array([7, 8, 9, 10])
+    cache = Mock()
+    cache._accept_received_draft_pages.return_value = cached_draft_valid
+    transceiver._kv_cache_manager = SimpleNamespace(kv_cache_map={42: cache})
+
+    worker = object.__new__(DFlashWorker)
+    worker.generic_disagg_handoff_enabled = worker._ctx_buf_inited = True
+    worker._max_ctx = 112
+    worker._untrusted_disagg_contexts, worker._pending_disagg_imports = set(), {}
+    worker.mapping = SimpleNamespace(enable_attention_dp=False, tp_size=1)
+    transceiver._context_state_validator = worker.validate_generic_disagg_context
+    sender = SimpleNamespace(
+        py_request_id=42, request_id=42, prompt_len=112, py_disaggregated_params=None
+    )
+    worker._ctx_unified_cache = True
+    worker._req_to_slot, worker._req_ctx_pos, worker._ctx_len_host = {42: 0}, {42: 112}, [112]
+    request = SimpleNamespace(
+        py_request_id=42,
+        prompt_len=112,
+        is_generation_only_request=True,
+        state=None,
+        context_phase_params=SimpleNamespace(req_id=42),
+        py_disagg_handoff=worker.export_generic_disagg_context(sender),
+    )
+    extent = transceiver._describe_local(request)
+    assert [group.tolist() for group in extent.block_ids_per_layer_groups] == [[-1, -1, -1, 10]] * 2
+    session = Mock()
+    session.kv_write_verified.return_value = True
+    assert transceiver._accept_context_state(session, request)
+    transceiver._gen_need_sync = True
+    transceiver._gen_allgather = lambda local: [local, ([], [] if peer_valid else [42])]
+    transceiver._agree_draft_history([request])
+    worker.prepare_generic_disagg_generation(request)
+    shared = cached_draft_valid and peer_valid
+    assert worker._pending_disagg_imports == ({42: (112, 112)} if shared else {})
+    assert worker._untrusted_disagg_contexts == (set() if shared else {42})
+    cache._accept_received_draft_pages.assert_called_once_with(1, 3, 112)
+
+
+@pytest.mark.parametrize(
     "generic_handoff",
     [pytest.param(True, id="composed"), pytest.param(False, id="model-owned")],
 )

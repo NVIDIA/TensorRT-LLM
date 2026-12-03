@@ -70,13 +70,14 @@ KEY = DataRole("key")
 LID = LayerId(0)
 
 
-class TestPartialBlockRebase(unittest.TestCase):
+class _PageTestCase(unittest.TestCase):
+    tpb = 8
+
     def setUp(self) -> None:
         init_cuda_once()
         self._tok = itertools.count(1)
         gc.collect()
         gc.disable()
-        self.tpb = 8
         self.kv_buf_size = 8192
         self.cfg = create_config(self.tpb, 16 << 20, 0, 0, 2, None, 0, self.kv_buf_size)
         self.manager = KVCacheManager(self.cfg)
@@ -129,6 +130,8 @@ class TestPartialBlockRebase(unittest.TestCase):
             stream,
         )
 
+
+class TestPartialBlockRebase(_PageTestCase):
     def _prefill(self, prompt, reuse, stream):
         kv = self.manager.create_kv_cache(None, reuse)
         kv.resume(stream)
@@ -191,6 +194,71 @@ class TestPartialBlockRebase(unittest.TestCase):
 
         s.take_finish_event().synchronize()
         self.manager.clear_reusable_blocks()
+
+
+class TestReceivedDraftPages(_PageTestCase):
+    tpb = 32
+
+    def test_commit_preserves_verified_copy_on_duplicate_prefix(self) -> None:
+        group = self.manager.get_layer_group_id(LID)
+        prompt = [self.tok() for _ in range(self.tpb)]
+        with TemporaryCudaStream([]) as s:
+            stream = cast(CudaStream, s.handle)
+            first = self.manager.create_kv_cache(None, [])
+            second = self.manager.create_kv_cache(None, [])
+            for cache in (first, second):
+                cache.resume(stream)
+                cache.resize(len(prompt))
+            first.commit(prompt)
+            self._write(second, 0, 0, prompt, stream)
+            assert second._accept_received_draft_pages(group, 0, len(prompt))
+            second.commit(prompt)
+            assert not first._accept_received_draft_pages(group, 1, len(prompt))
+            assert second._accept_received_draft_pages(group, 1, len(prompt))
+            self._check(second, 0, 0, prompt, stream)
+            second.close()
+            first.close()
+        s.take_finish_event().synchronize()
+        self.manager.clear_reusable_blocks()
+
+    def test_two_receives_reusing_target_prefix(self) -> None:
+        group = self.manager.get_layer_group_id(LID)
+        for first_has_cursor in (False, True):
+            with self.subTest(first_has_cursor=first_has_cursor), TemporaryCudaStream([]) as s:
+                stream = cast(CudaStream, s.handle)
+                prompt = [self.tok() for _ in range(112)]
+                prefix = 96
+                first = self.manager.create_kv_cache(None, [])
+                first.resume(stream)
+                first.resize(len(prompt))
+                # The first sender with a prefix hit never stored the suffix.
+                for start in range(0, len(prompt) if first_has_cursor else self.tpb, self.tpb):
+                    self._write(
+                        first, start // self.tpb, 0, prompt[start : start + self.tpb], stream
+                    )
+                if first_has_cursor:
+                    assert first._accept_received_draft_pages(group, 0, len(prompt))
+                first.commit(prompt[:prefix])
+                first_slots = list(first.get_aggregated_page_indices(group))[:3]
+                first.close()
+
+                second = self.manager.create_kv_cache(None, prompt[:prefix])
+                second.resume(stream)
+                second.resize(len(prompt))
+                assert second.num_committed_tokens == prefix
+                assert list(second.get_aggregated_page_indices(group))[:3] == first_slots
+                # The second sender has a full cursor, but the receiver only publishes page 3.
+                self._write(second, 3, 0, prompt[prefix:], stream)
+                may_read_shared = second._accept_received_draft_pages(group, 3, len(prompt))
+                assert may_read_shared == first_has_cursor
+                if may_read_shared:
+                    for start in range(0, len(prompt), self.tpb):
+                        self._check(
+                            second, start // self.tpb, 0, prompt[start : start + self.tpb], stream
+                        )
+                second.close()
+            s.take_finish_event().synchronize()
+            self.manager.clear_reusable_blocks()
 
 
 if __name__ == "__main__":

@@ -2782,6 +2782,21 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
             {
                 existingPage = nullptr;
             }
+            auto const& incomingPage = blockPageGetPage(bp);
+            if (existingPage && !existingPage->fullDraftKvReceived && incomingPage && incomingPage->fullDraftKvReceived)
+            {
+                // Reuse of target KV alone must not rebase a verified draft page onto unverified rows.
+                if (incomingPage->isCommitted())
+                {
+                    continue; // This request already holds an immutable verified copy.
+                }
+                auto* superseded = newBlock->unlinkPage(lc, existingPage);
+                if (superseded->scheduledForEviction())
+                {
+                    mManager->storage().excludeFromEviction(*superseded);
+                }
+                existingPage = nullptr;
+            }
             bool isLocked = std::holds_alternative<SharedPageLock>(bp);
             if (existingPage != nullptr && existingPage->cacheLevel != kHotLevel
                 && mManager->storage().hasRemoteLevel())
@@ -4029,6 +4044,39 @@ std::vector<int> KvCache::getAggregatedPageIndices(LayerGroupId lgId, BeamIndex 
         }
     }
     return result;
+}
+
+bool KvCache::acceptReceivedDraftPages(LayerGroupId group, int skippedBlocks, int promptLen)
+{
+    KVCM2_API_GUARD();
+    auto const lock = mManager->lockExclusive();
+    int const fullBlocks = promptLen / mTokensPerBlock;
+    if (!isActive() || promptLen <= 0 || promptLen > mCapacity || skippedBlocks < 0 || skippedBlocks > fullBlocks)
+    {
+        return false;
+    }
+    bool valid = true;
+    auto const stale = _getStaleRange(promptLen, mManager->lifeCycles()[group]);
+    int const numBlocks = fullBlocks + (promptLen % mTokensPerBlock != 0);
+    for (int i = 0; i < numBlocks; ++i)
+    {
+        if (stale.contains(BlockOrdinal{i}))
+            continue;
+        auto* page = blockPageGetPage(mBlocks.at(BlockOrdinal{i}).pages.at(kDefaultBeamIndex).at(group)).get();
+        if (!page)
+            return false; // A row inside the retained window has no backing page.
+        if (i == fullBlocks)
+            continue;     // The received partial tail is usable now, but cannot certify a full page.
+        if (i < skippedBlocks || page->isCommitted())
+        {
+            valid &= page->fullDraftKvReceived;
+        }
+        else
+        {
+            page->fullDraftKvReceived = true;
+        }
+    }
+    return valid;
 }
 
 void KvCache::_invalidateBasePageIndices(BlockOrdinal numBlocks)

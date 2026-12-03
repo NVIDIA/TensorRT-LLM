@@ -421,6 +421,9 @@ public:
     std::vector<int> getAggregatedPageIndices(
         LayerGroupId lgId, BeamIndex beamIdx = kDefaultBeamIndex, bool validOnly = false) const;
 
+    //! Check skipped resident pages and record a verified draft write on newly received full pages.
+    bool acceptReceivedDraftPages(LayerGroupId group, int skippedBlocks, int promptLen);
+
     // Zero-copy page index buffer: copy current base indices into [buf, buf+len)
     // and arrange that future updateBasePageIndex calls write there too.
     // Pass buf=nullptr / len=0 to revert to the internal vector.

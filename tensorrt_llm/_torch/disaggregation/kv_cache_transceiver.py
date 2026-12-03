@@ -135,6 +135,7 @@ def create_kv_cache_transceiver(
                                               Optional[dict]]] = None,
     context_state_validator: Optional[Callable[[LlmRequest],
                                                Optional[str]]] = None,
+    verify_draft_page_reuse: bool = False,
 ) -> Optional["KvCacheTransceiver"]:
     """``cache_identity`` and the context-state exporter and validator are supported by
     the Python (V2) transceiver only; see ``KvCacheTransceiverV2``."""
@@ -245,7 +246,8 @@ def create_kv_cache_transceiver(
             cache_transceiver_config,
             cache_identity=cache_identity,
             context_state_exporter=context_state_exporter,
-            context_state_validator=context_state_validator)
+            context_state_validator=context_state_validator,
+            verify_draft_page_reuse=verify_draft_page_reuse)
 
     if (cache_identity is not None or context_state_exporter is not None
             or context_state_validator is not None):
