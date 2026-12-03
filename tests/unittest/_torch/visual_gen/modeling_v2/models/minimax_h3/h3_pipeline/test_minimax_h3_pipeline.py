@@ -56,7 +56,14 @@ from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher im
     TransformerQuantSchedule,
 )
 from tensorrt_llm.functional import AllReduceStrategy
-from tensorrt_llm.visual_gen.args import ParallelConfig, TorchCompileConfig, VisualGenArgs
+from tensorrt_llm.visual_gen.args import (
+    BaseQuantAttentionConfig,
+    DeCoQuantAttentionConfig,
+    ParallelConfig,
+    QuantAttentionConfig,
+    TorchCompileConfig,
+    VisualGenArgs,
+)
 
 from .._pipeline_fixtures import SyntheticH3Pipeline as _SyntheticMiniMaxH3Pipeline
 from .._pipeline_fixtures import _FakeMiniMaxH3Transformer
@@ -1819,8 +1826,10 @@ def test_pipeline_rejects_unsupported_ulysses_topology(field: str, value: int) -
         MiniMaxH3Pipeline(config)
 
 
-def _recipe(deco_attention: bool) -> SimpleNamespace:
-    return SimpleNamespace(qk_dtype="nvfp4", v_dtype="fp8", deco_attention=deco_attention)
+def _recipe(deco_attention: bool) -> BaseQuantAttentionConfig:
+    if deco_attention:
+        return DeCoQuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8")
+    return QuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8")
 
 
 @pytest.mark.parametrize(
@@ -1829,7 +1838,7 @@ def _recipe(deco_attention: bool) -> SimpleNamespace:
     ids=["CUTEDSL", "CUDNN", "quantized-FLASHINFER"],
 )
 def test_pipeline_rejects_unvalidated_ulysses_attention(
-    backend: str, recipe: SimpleNamespace | None
+    backend: str, recipe: BaseQuantAttentionConfig | None
 ) -> None:
     config = _ulysses_pipeline_config()
     config.attention.backend = backend
@@ -1971,7 +1980,7 @@ def test_pipeline_accepts_tp(
     ids=["TRTLLM", "FLASHINFER", "DeCo"],
 )
 def test_pipeline_accepts_masked_ulysses_backends(
-    monkeypatch: pytest.MonkeyPatch, backend: str, recipe: SimpleNamespace | None
+    monkeypatch: pytest.MonkeyPatch, backend: str, recipe: BaseQuantAttentionConfig | None
 ) -> None:
     monkeypatch.setattr(
         family_pipeline.BasePipeline,

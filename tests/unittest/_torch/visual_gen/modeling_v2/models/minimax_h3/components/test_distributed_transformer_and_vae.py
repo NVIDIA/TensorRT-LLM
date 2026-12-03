@@ -29,7 +29,7 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pi
 )
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.visual_gen.args import AttentionConfig, ParallelConfig, QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import AttentionConfig, DeCoQuantAttentionConfig, ParallelConfig
 
 
 def _run_rank(rank, world_size, rendezvous, check, args, kwargs):
@@ -70,9 +70,7 @@ def _make_model_config(
     attention = (
         AttentionConfig(
             backend="CUTEDSL",
-            quant_attention_config=QuantAttentionConfig(
-                qk_dtype="nvfp4", v_dtype="fp8", deco_attention=True
-            ),
+            quant_attention_config=DeCoQuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8"),
         )
         if backend == "DECO"
         else AttentionConfig(backend=backend)

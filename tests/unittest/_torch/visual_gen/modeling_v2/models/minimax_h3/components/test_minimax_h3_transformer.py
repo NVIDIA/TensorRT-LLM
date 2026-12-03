@@ -54,7 +54,12 @@ from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
-from tensorrt_llm.visual_gen.args import AttentionConfig, ParallelConfig, QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import (
+    AttentionConfig,
+    DeCoQuantAttentionConfig,
+    ParallelConfig,
+    QuantAttentionConfig,
+)
 from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig, SolAttentionConfig
 
 try:
@@ -1039,7 +1044,7 @@ def _attention_config(backend: str) -> AttentionConfig:
     """DECO is CUTEDSL under the DeCo-Attention recipe; a suffix adds a recipe or a sparse
     algorithm. Those configs skip the validator, which binds a recipe to the GPU generation."""
     if backend == "DECO":
-        recipe = QuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8", deco_attention=True)
+        recipe = DeCoQuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8")
         return AttentionConfig(backend="CUTEDSL", quant_attention_config=recipe)
     backend, _, variant = backend.partition("+")
     if variant == "FP8":
