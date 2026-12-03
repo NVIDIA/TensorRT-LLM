@@ -654,16 +654,25 @@ class CeReduceScatterState(CeState):
         ``min(plan.local_rows, CHUNK_ROWS)`` x the
         largest noted consumer ``N``, grow-only. Under CUDA-graph capture only the slot counter
         is reset; a probe or an allocation under capture raises, as does a closed state.
+        A shape exceeding a captured allocation selects NCCL without growing that allocation.
         """
         what = f"Token-sharded TP ({self.group_name}): copy-engine reduce-scatter"
-        if not self.probe_once(min_channels=SLOTS + 1, what=what):
+        self.effective = self.probe_once(min_channels=SLOTS + 1, what=what)
+        if not self.effective:
             return
+        self.reason = ""
         self.begin_forward()
         assert self.transport is not None
         if not self.consumer_ns:
             return
         layout = Bf16RowsRegionLayout(min(plan.local_rows, CHUNK_ROWS), max(self.consumer_ns))
         if self.transport.covers(layout):
+            return
+        if self.transport._captured and self.pool is not None and self.pool.reserved:
+            self.effective = False
+            self.reason = (
+                "shape exceeds captured CE reduce-scatter capacity; using NCCL for this shape"
+            )
             return
         if _is_capturing():
             raise RuntimeError(

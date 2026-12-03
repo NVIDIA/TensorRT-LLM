@@ -52,6 +52,8 @@ class _WorkspaceState(NamedTuple):
     needs_recovery: bool
     interrupted_capture: bool
     last_capture: bool
+    replays: int
+    replay_pending: bool
 
 
 class CeWorkspace:
@@ -89,6 +91,8 @@ class CeWorkspace:
         self._interrupted_capture = False
         self._closed = False
         self._restart_reason: str | None = None
+        self._replays = 0
+        self._replay_pending = False
         self._boundary: AbstractContextManager[None] | None = None
         self._owns_control_group = dist.get_backend(self.pool.group) != "gloo"
         self._control_group = self.pool.group
@@ -238,6 +242,8 @@ class CeWorkspace:
             self._needs_recovery,
             self._interrupted_capture,
             self._capturing,
+            self._replays,
+            self._replay_pending,
         )
 
     def _agree_state(self, phase: str) -> list[_WorkspaceState]:
@@ -253,7 +259,28 @@ class CeWorkspace:
             raise
         if any(state.phase != phase for state in states):
             self._fail_group("CE workspace ranks entered different lifecycle operations")
+        if any(state.replay_pending for state in states) or len({s.replays for s in states}) != 1:
+            self._fail_group("CE graph replay submissions differ across ranks")
         return states
+
+    @contextmanager
+    def graph_replay(self) -> Iterator[None]:
+        """Track graph submission; any copy/submission failure requires worker exit.
+
+        A peer may already be waiting in its graph even if local input copying fails.
+        Successful submissions are counted for the next host agreement, not synchronized.
+        """
+        self.require_usable()
+        if self._replay_pending:
+            self._fail_group("CE graph replay submission is already pending")
+        self._replay_pending = True
+        try:
+            yield
+            self._replays += 1
+        except BaseException as exc:
+            self._fail_group(f"CE graph replay submission failed: {exc!r}")
+        finally:
+            self._replay_pending = False
 
     def _fail_group(self, reason: str) -> NoReturn:
         self._restart_reason = reason
@@ -377,15 +404,16 @@ class CeState:
         self.world_size: int = dist.get_world_size(group)
         self.rank: int = dist.get_rank(group)
         self.effective: bool = False
-        """bool: Whether the protocol is in use for this group (False before the probe, after a
-        failed one, after :meth:`disable` and after :meth:`close`: the caller keeps its NCCL
-        path)."""
+        """bool: Whether the protocol is selected for the current shape. False before a
+        successful probe, for shapes exceeding captured capacity, after :meth:`disable` and
+        after :meth:`close`; the caller keeps its NCCL path."""
         self.reason: str = "not probed yet"
         """str: Why the protocol is not effective, or "" while it is."""
         self.pool: SymmMemPool | None = None
         self.ce: CeTransport | None = None
         self.transport: CeWorkspace | None = None
         self._probed = False
+        self._available = False
         self._closed = False
         self._warned = False  # the one fallback warning of this state
         self._what = type(self).__name__
@@ -420,14 +448,14 @@ class CeState:
     # --- probe --------------------------------------------------------------------------------
 
     def probe_once(self, *, min_channels: int, what: str) -> bool:
-        """Decide ``effective`` for the state's lifetime; later calls return the stored verdict.
+        """Probe availability once; shape-specific fallback does not change this verdict.
 
         The shared transport factory collectively checks pool support and peer atomics,
         and prepares optional fused waits. Every rank must call eagerly in matching order.
         """
         self.require_open()
         if self._probed:
-            return self.effective
+            return self._available
         self._what = what
         if _is_capturing():
             raise RuntimeError(
@@ -451,7 +479,7 @@ class CeState:
                 raise
         else:
             self._warned = True  # The shared factory already logged its detailed verdict.
-        self.effective = ok
+        self._available = self.effective = ok
         self.reason = reason
         self._probed = True
         return ok
@@ -486,7 +514,7 @@ class CeState:
         False, ``reason`` set, the one warning if none was given yet); the pools stay allocated
         until :meth:`close`. Only safe before CE work is enqueued; failed recovery instead
         requires worker exit and process-group restart."""
-        self.effective = False
+        self._available = self.effective = False
         self.reason = reason
         self._warn(
             f"{self._what} disabled for group {self.group_name!r} ({reason}); keeping the NCCL "
@@ -503,7 +531,7 @@ class CeState:
         self.transport = None
         self.ce = None
         self._release_pool()
-        self.effective = False
+        self._available = self.effective = False
         self.reason = "closed"
         self._closed = True
         registry = type(self)._registry

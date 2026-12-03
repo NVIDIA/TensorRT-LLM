@@ -215,7 +215,7 @@ def _tp_with_workspace(monkeypatch: pytest.MonkeyPatch, protocol: str, workspace
     state_type = CeGatherState if protocol == "gather" else CeReduceScatterState
     state = state_type(object(), "workspace-test")
     state.transport, state.ce, state.pool = workspace, workspace.ce, workspace.pool
-    state._probed = state.effective = True
+    state._probed = state._available = state.effective = True
     monkeypatch.setattr(state_type, "_registry", {state.group_name: state})
     tp = tp_module.TokenShardedTP.__new__(tp_module.TokenShardedTP)
     tp.group_name = state.group_name
@@ -318,12 +318,9 @@ def test_tp_close_retries_refused_release(monkeypatch: pytest.MonkeyPatch, proto
 def test_model_checks_recovery_before_cached_graph_replay(
     monkeypatch: pytest.MonkeyPatch, protocol: str, outcome: str
 ):
-    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
-        CUDAGraphRunner,
-        CUDAGraphRunnerConfig,
-    )
     from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
     from tensorrt_llm._torch.visual_gen.parallel import token_sharded_modules, token_sharded_tp
+    from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 
     workspace, ce = _workspace()
     tp, state = _tp_with_workspace(monkeypatch, protocol, workspace)
@@ -334,15 +331,29 @@ def test_model_checks_recovery_before_cached_graph_replay(
     model.model_config = SimpleNamespace(parallel=SimpleNamespace(token_sharded_tp=True))
     model._apply_tp_layout()
 
-    runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    model.forward = lambda x: pytest.fail("expected a graph cache hit")
+    model.register_cuda_graph_extra_key_fns = lambda runner: None
+    pipeline = SimpleNamespace(
+        transformer=model,
+        transformer_components=["transformer"],
+        pipeline_config=SimpleNamespace(
+            cuda_graph=SimpleNamespace(enable=True), torch_compile=SimpleNamespace(enable=False)
+        ),
+        offloader=SimpleNamespace(stages=lambda: []),
+        _uses_blockwise_cuda_graphs=lambda: False,
+        _cuda_graph_runners={},
+        _transformer_quant_dispatchers={},
+    )
+    BasePipeline._setup_cuda_graphs(pipeline)
+    runner = pipeline._cuda_graph_runners["transformer"]
     tensor, static = torch.ones(4), torch.zeros(4)
     key = runner.get_graph_key(tensor)
     runner.graphs[key] = SimpleNamespace(replay=lambda: ce.events.append("replay"))
     runner.static_inputs[key] = ([static], {})
     runner.graph_outputs[key] = static
-    model.forward = runner.wrap(lambda x: pytest.fail("expected a graph cache hit"))
     assert model(tensor) is static
     assert ce.events[-1] == "replay" and torch.equal(static, tensor)
+    assert workspace._replays == 1
 
     # An uncached/eager call interrupts while the old graph remains available.
     workspace.open(0, [])
@@ -366,6 +377,108 @@ def test_model_checks_recovery_before_cached_graph_replay(
         assert ce.events.count("replay") == 1
         assert ce.events[-1] == ("recover" if outcome == "refuse" else "interrupted")
         assert torch.equal(static, torch.ones(4))  # no input copy submitted either
+
+
+@pytest.mark.parametrize("blockwise", [False, True])
+@pytest.mark.parametrize("failure_at", ["copy", "submit", "interrupt"])
+def test_graph_submission_failure_requires_restart(monkeypatch, blockwise, failure_at):
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+        wrap_blocks_with_cuda_graphs,
+    )
+
+    workspace, ce = _workspace()
+    tp, _ = _tp_with_workspace(monkeypatch, "gather", workspace)
+    rs_workspace, _ = _workspace()
+    rs_tp, _ = _tp_with_workspace(monkeypatch, "reduce_scatter", rs_workspace)
+    tp._rs_state = rs_tp._rs_state
+    if blockwise:
+        model = torch.nn.Module()
+        model.blocks = torch.nn.ModuleList([torch.nn.Identity()])
+        model.sharder = SimpleNamespace(graph_replay=tp.graph_replay)
+        runner = wrap_blocks_with_cuda_graphs(model, ["blocks"])["transformer.blocks.0"]
+        forward = model.blocks[0]
+    else:
+        runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+        forward = runner.wrap(lambda x: x, replay_guard=tp.graph_replay)
+    failing = False
+    error = (
+        KeyboardInterrupt("submission interrupted")
+        if failure_at == "interrupt"
+        else RuntimeError("injected graph submission failure")
+    )
+
+    def submit():
+        if failing and failure_at != "copy":
+            raise error
+        ce.events.append("replay")
+
+    def capture(key, fn, args, kwargs):
+        runner.graphs[key] = SimpleNamespace(replay=submit)
+        runner.static_inputs[key] = ([torch.zeros_like(args[0])], {})
+        runner.graph_outputs[key] = runner.static_inputs[key][0][0]
+        return runner.replay(key, args, kwargs)
+
+    monkeypatch.setattr(runner, "capture", capture)
+    forward(torch.ones(4))
+    submitted = workspace._replays
+    assert submitted == rs_workspace._replays == ce.events.count("replay") > 0
+    assert not workspace._needs_recovery  # replay does not execute the captured Python body
+    failing = True
+    if failure_at == "copy":
+
+        def fail_copy(*args):
+            raise error
+
+        static = next(iter(runner.static_inputs.values()))[0][0]
+        monkeypatch.setattr(static, "copy_", fail_copy)
+    with pytest.raises(ws.CeRestartRequiredError, match="graph replay submission failed"):
+        forward(torch.ones(4))
+    for current in (workspace, rs_workspace):
+        assert current._restart_reason is not None and not current._replay_pending
+        with pytest.raises(ws.CeRestartRequiredError):
+            current.drain()
+    assert workspace._replays == submitted
+
+
+@pytest.mark.parametrize("protocol", ["gather", "reduce_scatter"])
+def test_oversized_shape_keeps_captured_pool_and_uses_nccl(monkeypatch, protocol):
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import CeAllGather
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_reduce_scatter import (
+        CeReduceScatter,
+    )
+
+    ce = _Transport()
+    cls = CeAllGather if protocol == "gather" else CeReduceScatter
+    workspace = cls(ce, 2, 0, torch.device("cpu"))
+    tp, state = _tp_with_workspace(monkeypatch, protocol, workspace)
+    if protocol == "gather":
+        state.note_consumer(128)
+    else:
+        state.note_row_consumer(128, 128)
+    state.prepare(SimpleNamespace(local_rows=4))
+    allocation = ce.pool.layout
+    view = workspace.view((0, "captured"), lambda: torch.ones(4))
+    workspace._captured = True  # simulate a graph retaining the warmed-up addresses
+    for capturing in (False, True):
+        with patch.object(ws, "_is_capturing", return_value=capturing):
+            state.prepare(SimpleNamespace(local_rows=16))
+        mode = (
+            tp.effective_gather_mode if protocol == "gather" else tp.effective_reduce_scatter_mode
+        )
+        assert mode == "nccl" and state._available
+        assert ce.pool.layout is allocation
+        assert workspace.view((0, "captured"), lambda: None) is view
+    state.prepare(SimpleNamespace(local_rows=4))
+    mode = tp.effective_gather_mode if protocol == "gather" else tp.effective_reduce_scatter_mode
+    assert mode == "copy_engine" and state.reason == ""
+    with tp.graph_replay():
+        assert view.data_ptr() == workspace.view((0, "captured"), lambda: None).data_ptr()
+    state.disable("permanently disabled")
+    state.prepare(SimpleNamespace(local_rows=4))
+    assert not state.effective and not state._available
+    tp.close()
 
 
 @pytest.mark.parametrize("path", ["gather", "shared_gather", "reduce_scatter"])
@@ -683,12 +796,17 @@ def _exercise_collective_drain(rank: int, control_group: ws.dist.ProcessGroup) -
         "active",
         "capture",
         "close",
+        "replay",
+        "replay_pending",
     ):
         ce = _CollectiveTransport()
         ce.recoverable = outcome != "refuse" or rank == 0
         workspace = ws.CeWorkspace(ce, 2, rank, torch.device("cpu"), slots=2)
         workspace._control_group = control_group
-        if outcome != "idle":
+        if outcome in ("replay", "replay_pending"):
+            workspace._replays = rank if outcome == "replay" else 0
+            workspace._replay_pending = outcome == "replay_pending" and rank == 1
+        elif outcome != "idle":
             with patch.object(ws, "_is_capturing", return_value=outcome == "capture"):
                 workspace.open(0, [(1 - rank, 0)])
                 if outcome == "completed" or (outcome == "mixed" and rank == 1):
@@ -707,6 +825,9 @@ def _exercise_collective_drain(rank: int, control_group: ws.dist.ProcessGroup) -
                         workspace.drain()
                     else:
                         workspace.close()
+            elif outcome in ("replay", "replay_pending"):
+                with pytest.raises(ws.CeRestartRequiredError, match="replay submissions differ"):
+                    workspace.drain()
             elif outcome in ("mixed", "capture"):
                 with pytest.raises(
                     ws.CeRestartRequiredError, match="restart the process group"
