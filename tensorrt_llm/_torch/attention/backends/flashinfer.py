@@ -1374,11 +1374,11 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         helix_owned_new_tokens: Optional[list[int]] = None,
         helix_global_prompt_lens: Optional[list[int]] = None,
     ) -> None:
-        """Store global query positions and inactive rows for HELIX generation.
-
-        ``helix_owned_new_tokens`` is unused: this backend admits only one
-        non-speculative query token per request.
-        """
+        """Store global query positions and inactive rows for HELIX generation."""
+        super().update_helix_param(helix_position_offsets,
+                                   helix_is_inactive_rank,
+                                   helix_owned_new_tokens,
+                                   helix_global_prompt_lens)
         self._helix_positions_host = list(helix_position_offsets)
         self._helix_inactive_host = list(helix_is_inactive_rank)
         if helix_global_prompt_lens is not None:

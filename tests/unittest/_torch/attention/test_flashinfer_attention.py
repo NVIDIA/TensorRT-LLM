@@ -229,10 +229,19 @@ def test_helix_generation_statistics(scenario: _HelixCase) -> None:
         if capture_graph:
             metadata = metadata.create_cuda_graph_metadata(batch_size)
         if scenario.update_ownership:
-            metadata.update_helix_param(
-                [position] * batch_size, [not any(ownership)] * batch_size,
-                helix_owned_new_tokens=([0] * batch_size
-                                        if query_length > 1 else None))
+            if query_length > 1:
+                with pytest.raises(
+                        NotImplementedError,
+                        match="does not consume helix_owned_new_tokens"):
+                    metadata.update_helix_param(
+                        [position] * batch_size,
+                        [not any(ownership)] * batch_size,
+                        helix_owned_new_tokens=[sum(ownership)] * batch_size)
+                assert metadata._helix_positions_host is None
+                assert metadata._helix_inactive_host is None
+            metadata.update_helix_param([position] * batch_size,
+                                        [not any(ownership)] * batch_size,
+                                        helix_owned_new_tokens=None)
         with model_extra_attrs({}):
             if query_length > 1 or scenario.speculative:
                 cache_before_prepare = cache.clone()
