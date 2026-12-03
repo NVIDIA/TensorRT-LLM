@@ -109,15 +109,19 @@ def test_pool_headroom(settings, extra):
     assert mamba._max_resident_sequences() == 128 + extra
 
 
-def test_headroom_follows_each_executor_configuration(monkeypatch):
-    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, SchedulerConfig
+@pytest.mark.parametrize("sleep", [False, True], ids=["awake", "sleep-enabled"])
+def test_headroom_follows_each_executor_configuration(
+    monkeypatch: pytest.MonkeyPatch, sleep: bool
+) -> None:
+    """Sleep support does not remove the V2 scheduler's reserved headroom."""
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, SchedulerConfig, SleepConfig
 
     monkeypatch.setenv("TLLM_GEN_ADMISSION_TTFT_PERCENTILE", "90")
     enabled = SimpleNamespace(
         scheduler_config=SchedulerConfig(gen_preemption=ON),
         kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True),
         max_beam_width=1,
-        sleep_config=None,
+        sleep_config=SleepConfig() if sleep else None,
     )
     disabled = SimpleNamespace(scheduler_config=SchedulerConfig())
     for args, expected in ((enabled, 48), (disabled, 0), (enabled, 48)):
@@ -409,6 +413,7 @@ def drafter(kind, num_slots=4):
         worker._position_initialized = torch.zeros(rows, dtype=torch.bool)
         worker._kv_windows = torch.zeros(rows, 1, 2, 2)
         worker._batch_to_slot = torch.full((num_slots,), num_slots, dtype=torch.long)
+        worker._host_batch_to_slot = []
         meta = object.__new__(dspark.DSparkSpecMetadata)
         meta.batch_indices_cuda = torch.zeros(num_slots, dtype=torch.int)
         meta._dspark_worker = worker
@@ -428,14 +433,19 @@ def drafter(kind, num_slots=4):
 def executor_for_preemption(p, reqs, scheduler):
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
+    # As the base scheduler: no request lost its KV pages to a failed remote cache level.
+    scheduler.take_lost_kv_requests.return_value = []
     executor = SimpleNamespace(
         _gen_preemption=p,
         scheduler=scheduler,
         active_requests=reqs,
         inflight_req_ids=set(),
         canceled_req_ids=[],
-        kv_cache_manager=Mock(spec=[]),
+        _held_transfer_failures=lambda: {},
+        kv_cache_manager=Mock(spec=["prepare_expect_snapshot_points"]),
         kv_cache_transceiver=None,
+        _cancelled_disagg_model_request_ids=lambda: set(),
+        ctx_decoder_batcher=None,
         is_encoder_decoder=False,
         enable_attention_dp=False,
         enable_batch_waiting=False,

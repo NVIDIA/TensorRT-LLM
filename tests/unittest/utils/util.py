@@ -16,10 +16,8 @@ import contextlib
 import faulthandler
 import math
 import os
-import time
 import unittest
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Generator, Protocol
@@ -37,7 +35,7 @@ except ImportError:
 
 from parameterized import parameterized
 
-from tensorrt_llm._torch.hostfunc import hostfunc
+from tensorrt_llm._torch.hostfunc import DeviceSleepCtl, launch_sleep_hostfunc
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.llmapi.utils import get_total_gpu_memory
 
@@ -221,21 +219,6 @@ skip_gpu_memory_less_than_138gb = skip_gpu_memory_less_than(138 * 1000 * 1000 *
                                                             1000)
 
 
-def modelopt_installed():
-    try:
-        # isort: off
-        import modelopt.torch.quantization as atq  # NOQA
-        from modelopt.torch.export import export_tensorrt_llm_checkpoint  # NOQA
-        # isort: on
-        return True
-    except Exception:
-        return False
-
-
-skip_no_modelopt = unittest.skipIf(not modelopt_installed(),
-                                   reason="Modelopt is not installed")
-
-
 def check_nvlink():
     "check nvlink is active"
     try:
@@ -378,30 +361,13 @@ skip_ray = pytest.mark.skipif(
     mpi_disabled(), reason="This test is skipped for Ray orchestrator.")
 
 
-@dataclass(kw_only=True)
-class DeviceSleepCtl:
-    _cancellation_requested: bool = False
-
-    @property
-    def cancellation_requested(self):
-        return self._cancellation_requested
-
-    def cancel(self):
-        self._cancellation_requested = True
-
-
-@hostfunc
 def device_sleep(
     duration_s: float,
     *,
     ctl: DeviceSleepCtl,
     spin_s: float = 0.1,
-):
-    spin_iters = math.ceil(duration_s / spin_s)
-    for _ in range(spin_iters):
-        if ctl.cancellation_requested:
-            break
-        time.sleep(spin_s)
+) -> None:
+    launch_sleep_hostfunc(ctl, duration_s, spin_s=spin_s)
 
 
 class UutProvider(Protocol):
@@ -440,17 +406,17 @@ def assert_no_cuda_sync(
     torch_debug_mode_orig = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
-        yield None
+        try:
+            yield None
+        finally:
+            torch.cuda.set_sync_debug_mode(torch_debug_mode_orig)
+        assert not sleep_finished_event.query(
+        ), """sync code should return quickly"""
     finally:
-        torch.cuda.set_sync_debug_mode(torch_debug_mode_orig)
-    scope_finished_event.record()
-
-    assert not sleep_finished_event.query(
-    ), """sync code should return quickly"""
-    faulthandler.cancel_dump_traceback_later()
-
-    sleep_ctl.cancel()
-    scope_finished_event.synchronize()
+        faulthandler.cancel_dump_traceback_later()
+        sleep_ctl.cancel()
+        scope_finished_event.record()
+        scope_finished_event.synchronize()
 
 
 def run_test_with_warmup(

@@ -141,6 +141,44 @@ def get_layer_attention_window(
     return sliding_window
 
 
+def dspark_layer_window_size(use_swa: bool, swa_window: int,
+                             layer_types: Optional[Sequence[_LayerType]],
+                             layer_idx: int) -> tuple[int, int]:
+    """flash-attn ``window_size`` for one draft layer of the block decode.
+
+    Sliding-window block decode was introduced by the DSpark drafters
+    (deepseek-ai/DeepSpec) -- hence the name -- but it is an attention
+    configuration, not part of the DSpark head set, so it stays in the DFlash
+    base: the block decode below indexes the resolved windows directly and must
+    not depend on a subclass-only attribute.
+
+    Those drafters run the draft block through HF attention with
+    ``sliding_window`` set on 'sliding_attention' layers and is_causal=False.
+    HF's flash path (transformers/modeling_flash_attention_utils.py) translates
+    that to ``window_size = (sliding_window - 1, sliding_window - 1)``, i.e.
+    each query attends keys within ``swa_window - 1`` KV-index distance on both
+    sides. In the DFlash pool layout KV index == token position, so this limits
+    draft queries to the most recent ``swa_window`` context tokens plus the
+    (nearby) draft block. Full-attention layers and drafters that do not enable
+    the window keep flash-attn's default ``(-1, -1)`` (no window).
+
+    A drafter that sets `use_swa` but declares no sliding layer is windowed on
+    every layer: some DFlash 2 drafters are exported with all `full_attention`
+    layer types and the window only in `dflash_config`, and other serving
+    stacks window every layer of such a drafter. The per-layer filter applies
+    only when the layer types tell sliding layers from full ones, and it reads
+    them with `_is_sliding_attention_layer`, as the attention mask does.
+    """
+    if not use_swa:
+        return (-1, -1)
+    any_sliding = layer_types is not None and any(
+        _is_sliding_attention_layer(layer_type) for layer_type in layer_types)
+    if (any_sliding and layer_idx < len(layer_types)
+            and not _is_sliding_attention_layer(layer_types[layer_idx])):
+        return (-1, -1)
+    return (swa_window - 1, swa_window - 1)
+
+
 def is_hybrid_linear(config):
     return is_nemotron_hybrid(config) or is_qwen3_hybrid(config) or \
         is_kimi_linear(config) or is_qwen4_exp(config) or is_glm5_next(config)
@@ -150,12 +188,13 @@ def is_kimi_linear(config):
     """True for Kimi K3 ("kimi_linear") hybrid KDA + MLA text models.
 
     Handles both the flattened text config (model_type "kimi_linear") and the
-    composite VLM config (model_type "kimi_k3" with a nested text_config).
+    composite VLM config (model_type "kimi_k3" or "kimi_k31" with a nested
+    text_config).
     """
     model_type = getattr(config, "model_type", None)
     if model_type == "kimi_linear":
         return getattr(config, "linear_attn_config", None) is not None
-    if model_type == "kimi_k3":
+    if model_type in ("kimi_k3", "kimi_k31"):
         text_config = getattr(config, "text_config", None)
         return text_config is not None and is_kimi_linear(text_config)
     return False
@@ -165,11 +204,11 @@ def unwrap_kimi_text_config(config):
     """Return the flattened Kimi text config.
 
     ``is_kimi_linear`` accepts both the flattened text config and the
-    composite "kimi_k3" config with a nested ``text_config``; consumers read
-    text-level fields (``linear_attn_config``, ``num_hidden_layers``, ...),
-    so they must unwrap the composite form first.
+    composite "kimi_k3" / "kimi_k31" config with a nested ``text_config``;
+    consumers read text-level fields (``linear_attn_config``,
+    ``num_hidden_layers``, ...), so they must unwrap the composite form first.
     """
-    if getattr(config, "model_type", None) == "kimi_k3":
+    if getattr(config, "model_type", None) in ("kimi_k3", "kimi_k31"):
         text_config = getattr(config, "text_config", None)
         if text_config is not None:
             return text_config
@@ -199,11 +238,6 @@ def get_kimi_linear_layer_masks(config):
         kda_mask.append(is_kda)
         full_mask.append(is_full)
     return full_mask, kda_mask
-
-
-def get_kimi_linear_num_attention_layers(config):
-    full_mask, _ = get_kimi_linear_layer_masks(config)
-    return sum(full_mask)
 
 
 def is_glm5_next(config: transformers.PretrainedConfig) -> bool:
@@ -259,12 +293,6 @@ def get_glm5_next_layer_masks(
         kda_mask.append(is_kda)
         full_mask.append(is_full)
     return full_mask, kda_mask
-
-
-def get_glm5_next_num_attention_layers(
-        config: transformers.PretrainedConfig) -> int:
-    full_mask, _ = get_glm5_next_layer_masks(config)
-    return sum(full_mask)
 
 
 def _coerce_torch_dtype(dtype):
@@ -408,7 +436,7 @@ def supports_fp4_mla_attention(model_config: "ModelConfig") -> bool:
     """Whether the model uses the dedicated dense TRTLLM FP4 MLA path.
 
     Hybrid linear-attention models (Kimi K3) compose the FP4 MLA cache layout
-    with their recurrent-state lifecycle in ``MambaHybridCacheManagerV2``.
+    with their recurrent-state lifecycle in ``KimiK3HybridCacheManager``.
     """
     return (is_mla(model_config.pretrained_config)
             and model_config.attn_backend == "TRTLLM"
@@ -519,11 +547,6 @@ def get_qwen3_hybrid_layer_masks(config):
     return layer_mask, mamba_layer_mask
 
 
-def get_qwen3_hybrid_num_attention_layers(config):
-    layer_mask, _ = get_qwen3_hybrid_layer_masks(config)
-    return sum(layer_mask)
-
-
 def mamba_effective_tp_size(mapping) -> int:
     """TP degree for sizing per-rank mamba/KDA state (budgeting AND allocation).
 
@@ -621,22 +644,27 @@ class MambaKVCacheParams:
 def extract_mamba_kv_cache_params(config,
                                   spec_config=None,
                                   quant_config=None) -> MambaKVCacheParams:
-    """Dispatch geometry extraction to the model's cache implementation."""
-    if is_nemotron_hybrid(config):
-        from ..modules.mamba.cache_manager import \
-            get_nemotron_cache_params as extract
-    elif is_qwen3_hybrid(config) or is_qwen4_exp(config):
-        from ..modules.fla.cache_manager import get_gdn_cache_params as extract
-    elif is_kimi_linear(config):
-        from ..modules.kimi_kda.cache_manager import \
-            get_kimi_cache_params as extract
-    elif is_glm5_next(config):
-        from ..attention.backends.sparse.glm_kpool.cache_manager import \
-            get_glm5_next_cache_params as extract
-    else:
+    """Return the cache geometry that the model class of ``config`` declares."""
+    # Imported lazily: both modules import this one.
+    from ..models.modeling_utils import (resolve_model_class,
+                                         resolve_recurrent_state_spec)
+    from ..recurrent_state_spec import mamba_params_from_recurrent_state_spec
+
+    if resolve_model_class(config) is None:
+        raise ValueError(
+            f"No model class is registered for {type(config).__name__} with "
+            f"architectures={getattr(config, 'architectures', None)!r}; the "
+            "model class declares the recurrent state")
+    spec = resolve_recurrent_state_spec(config, quant_config=quant_config)
+    if spec is None:
         raise ValueError(
             f"{type(config).__name__} is not a supported hybrid Mamba config")
-    return extract(config, spec_config=spec_config, quant_config=quant_config)
+    num_draft_layers = 0
+    if spec_config is not None:
+        from ..speculative.utils import get_num_spec_layers
+        num_draft_layers = get_num_spec_layers(spec_config) or 0
+    return mamba_params_from_recurrent_state_spec(
+        spec, num_draft_layers=num_draft_layers)
 
 
 def build_mamba_kv_cache_params(config,
@@ -812,6 +840,7 @@ class LazyConfigDict(dict):
 
 
 _CONFIG_REGISTRY: dict[str, type[transformers.PretrainedConfig]] = LazyConfigDict(
+    beam="BeamConfig",
     cosmos3="Cosmos3Config",
     cosmos3_omni=
     "Cosmos3Config",  # backward-compat alias for pre-rename checkpoints
@@ -822,7 +851,9 @@ _CONFIG_REGISTRY: dict[str, type[transformers.PretrainedConfig]] = LazyConfigDic
     deepseek_v32="DeepseekV3Config",
     kimi_k2="DeepseekV3Config",
     glm_moe_dsa="DeepseekV3Config",
+    inkling2="Inkling2Config",
     k3_dspark="K3DsparkConfig",
+    kimi_k31="KimiK31Config",
     laguna="LagunaConfig",
 )  # NOTE: HF config.json uses deepseek_v32 as model_type but with same DSV3 config class
 
@@ -871,6 +902,19 @@ def match_nemotron_h_layer_types(model_config, layer_types):
 
 
 MINIMAX_DSPARK_DRAFT_ARCH = "DSparkMiniMaxDraftModel"
+
+
+def is_mla_dspark_drafter(config: transformers.PretrainedConfig) -> bool:
+    """Whether a standalone DSpark drafter config selects the MLA block decode.
+
+    The MiniMax drafter is dispatched by architecture before the attention
+    shape is inspected, so its config never counts as MLA here.
+    """
+    architectures = getattr(config, "architectures", None) or []
+    if architectures and architectures[0] == MINIMAX_DSPARK_DRAFT_ARCH:
+        return False
+    return is_mla(config)
+
 
 # Keys of the standalone MiniMax DSpark drafter config.json that describe the
 # target checkpoint it was exported next to, not the drafter itself. The
@@ -1149,6 +1193,8 @@ def load_pretrained_config(model_name_or_path: str,
         from tensorrt_llm._torch.configs import KimiK3Config
         model_config = KimiK3Config.from_dict(config_dict, **kwargs)
         model_config.architectures = ["KimiK3ForConditionalGeneration"]
+        assert model_config.text_config is not None
+        model_config.text_config.architectures = ["KimiLinearForCausalLM"]
     elif model_type in ("kimi_k3", "kimi_linear"):
         # Kimi K3 text-only (or multimodal explicitly disabled): flatten to the
         # in-tree KimiLinearConfig and run the text model only (this also avoids

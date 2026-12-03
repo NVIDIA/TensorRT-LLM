@@ -350,6 +350,37 @@ def test_get_gen_request_uses_ctx_response_prompt_token_ids_for_chat():
     assert gen_request.conversation_params.conversation_id == "conv-chat"
 
 
+_WEATHER_TOOL = {"type": "function", "function": {"name": "get_weather", "parameters": {}}}
+
+
+def test_stripped_gen_request_keeps_message_level_tools():
+    """gen_strip_message_history keeps the system messages that declare tools.
+
+    The generation worker checks tool_choice="required" against the message-level
+    tools; without the declaring message it rejects the relayed request.
+    """
+    service = _make_service("context_first")
+    service._strip_gen_message_history = True
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "system", "content": "", "tools": [_WEATHER_TOOL]},
+            {"role": "assistant", "content": "Hello."},
+            {"role": "user", "content": "What is the weather in Paris?"},
+        ],
+        tool_choice="required",
+    )
+    ctx_response = _make_chat_response(finish_reason="length", prompt_token_ids=[101, 102, 103])
+
+    gen_request = service._get_gen_request(request, ctx_response, 42)
+
+    assert [message["role"] for message in gen_request.messages] == ["system", "user"]
+    assert gen_request.messages[0]["tools"] == [_WEATHER_TOOL]
+    relayed = ChatCompletionRequest.model_validate(gen_request.model_dump(exclude_unset=True))
+    assert relayed.tool_choice == "required"
+
+
 def test_get_ctx_request_preserves_conversation_params_on_wire():
     service = _make_service("context_first")
     request = CompletionRequest(
@@ -557,10 +588,12 @@ async def test_subagent_affinity_http_worker_adp_placement(
             conversation = kwargs["conversation_params"]
             scheduling = kwargs["scheduling_params"]
             item = SimpleNamespace(
+                id=len(observed[role]),
+                num_input_tokens=3,
                 request=SimpleNamespace(
                     py_conversation_params=conversation,
                     py_scheduling_params=scheduling,
-                )
+                ),
             )
             assignments, _ = router.route_requests(states, [item], max_num_active_requests=32)
             rank = next(rank for rank, items in assignments.items() if items)
@@ -1047,6 +1080,51 @@ async def test_gen_request_carries_orig_elapsed(monkeypatch, schedule_style):
     # The context request does not carry it.
     ctx_req = service._ctx_client.send_request.call_args.args[0]
     assert ctx_req.disaggregated_params.orig_elapsed_s is None
+
+
+@pytest.mark.asyncio
+async def test_gen_placement_sees_orig_elapsed_after_the_context_phase(monkeypatch):
+    """The GEN router sees the time since arrival; the GEN request is stamped again after placement.
+
+    A pooled router ages the request by it and bounds the wait by the KV transfer timeout.
+    """
+    monkeypatch.delenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", raising=False)
+    service = _make_service("context_first")
+    service._ctx_client = AsyncMock()
+    service._gen_client = AsyncMock()
+    service._ctx_router.get_next_server = AsyncMock(return_value=("ctx:9000", {"server_info": {}}))
+    at_placement = []
+
+    async def _place(req, *_args, **_kwargs):
+        at_placement.append(req.disaggregated_params.orig_elapsed_s)
+        await asyncio.sleep(0.05)
+        return "gen:9001", {"server_info": {}}
+
+    service._gen_router.get_next_server = AsyncMock(side_effect=_place)
+    service._ctx_client.send_request = AsyncMock(
+        side_effect=lambda req, *a, **k: _make_completion_response(
+            "",
+            finish_reason="length",
+            disagg_request_id=req.disaggregated_params.disagg_request_id,
+            context_only=True,
+        )
+    )
+    service._gen_client.send_request = AsyncMock(
+        side_effect=lambda req, *a, **k: _make_completion_response(
+            "done",
+            finish_reason="stop",
+            disagg_request_id=req.disaggregated_params.disagg_request_id,
+            context_only=False,
+        )
+    )
+    hooks = mock.Mock()
+    hooks.request_arrival_time = get_global_steady_clock_now_in_seconds() - 5.0
+
+    await service._send_disagg_request(CompletionRequest(model="test-model", prompt="hello"), hooks)
+
+    assert len(at_placement) == 1 and 5.0 <= at_placement[0] < 60.0
+    sent = service._gen_client.send_request.call_args.args[0].disaggregated_params.orig_elapsed_s
+    assert sent > at_placement[0] + 0.04
 
 
 def test_orig_elapsed_arrival_fallback():

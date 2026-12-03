@@ -26,6 +26,7 @@ deterministic failure rather than a silent pass.
 import json
 import os
 import tempfile
+from typing import Any
 
 import pytest
 import torch
@@ -172,7 +173,7 @@ def _run_routed_expert_multi_lora(
     llm = LLM(
         model=model_dir,
         lora_config=lora_config,
-        moe_config=MoeConfig(backend="CUTLASS"),
+        moe_config=MoeConfig(tactic="cutlass"),
         kv_cache_config=_KV_CACHE_CONFIG,
         cuda_graph_config=cuda_graph_config,
         peft_cache_config=peft_cache_config,
@@ -335,7 +336,7 @@ def _run_paired_adapter_engine(
     llm = LLM(
         model=model_dir,
         lora_config=lora_config,
-        moe_config=MoeConfig(backend="CUTLASS"),
+        moe_config=MoeConfig(tactic="cutlass"),
         kv_cache_config=KvCacheConfig(max_tokens=128, enable_block_reuse=False),
         skip_tokenizer_init=True,
         peft_cache_config=PeftCacheConfig(
@@ -353,16 +354,9 @@ def _run_paired_adapter_engine(
             runner = _local_worker(llm).engine.model_engine.cuda_graph_runner
             original_replay = runner.replay
 
-            def counted_replay(
-                key, current_inputs, *, position_id_offsets=None, static_inputs_staged=0
-            ):
+            def counted_replay(*args: Any, **kwargs: Any) -> torch.Tensor | None:
                 replay_count[0] += 1
-                return original_replay(
-                    key,
-                    current_inputs,
-                    position_id_offsets=position_id_offsets,
-                    static_inputs_staged=static_inputs_staged,
-                )
+                return original_replay(*args, **kwargs)
 
             runner.replay = counted_replay
 

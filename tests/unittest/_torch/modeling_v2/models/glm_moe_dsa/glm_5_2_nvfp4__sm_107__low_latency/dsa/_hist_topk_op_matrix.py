@@ -32,7 +32,6 @@ which starts this file and turns its exit code into an assertion.
 
 import os
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -246,10 +245,10 @@ def _run_one_rank() -> int:
         device_id=torch.device("cuda", local_rank),
     )
 
-    from tensorrt_llm._torch._experimental.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__low_latency.ops.dsa import (  # noqa: E501
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__low_latency.ops.dsa import (  # noqa: E501
         _hist_topk,
     )
-    from tensorrt_llm._torch._experimental.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__low_latency.ops.dsa import (  # noqa: E501
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__low_latency.ops.dsa import (  # noqa: E501
         hist_topk as entry,
     )
     from tensorrt_llm.mapping import Mapping
@@ -297,9 +296,11 @@ def _spawn_ranks() -> None:
     assert visible, "set CUDA_VISIBLE_DEVICES to the devices this run owns, e.g. 0,1,2,3"
     world_size = len([d for d in visible.split(",") if d.strip()])
     assert world_size >= 2, f"CUDA_VISIBLE_DEVICES names {world_size} device(s); need at least 2"
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    # The launcher hosts the rendezvous store, so the port stays bound until
+    # the ranks are reaped. TORCHELASTIC_USE_AGENT_STORE makes every rank,
+    # rank 0 included, join it as a client (the switch torchrun sets).
+    store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
+    port = store.port
     env = dict(
         os.environ,
         MASTER_ADDR="127.0.0.1",
@@ -307,6 +308,7 @@ def _spawn_ranks() -> None:
         WORLD_SIZE=str(world_size),
         LOCAL_WORLD_SIZE=str(world_size),
         TLLM_DISABLE_MPI="1",
+        TORCHELASTIC_USE_AGENT_STORE="True",
     )
     # Drop the launching step's PMIx/PMI/OMPI/Slurm namespace from the children: they would
     # otherwise register as participants of that step, and the first hard exit would have the

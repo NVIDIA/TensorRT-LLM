@@ -26,6 +26,7 @@ version is documented in the deployment guide.
 
 import copy
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -95,6 +96,7 @@ from .multimodal_encoder_graph import (
 
 if TYPE_CHECKING:
     from ...llmapi.llm_args import MultimodalEncoderCudaGraphConfig
+    from ..recurrent_state_spec import RecurrentStateSpec
 
 _VISION_WEIGHT_PREFIX = "model.visual"
 
@@ -163,6 +165,10 @@ class Glm5NextVisionAttention(Attention):
                 not model_config.mapping.enable_attention_dp and model_config.mapping.tp_size > 1
             ),
             head_dim=config.hidden_size // config.num_heads,
+            # Vision attention runs from the outer VL wrapper, outside the
+            # compiled LM region. Unregistered, compiled LM attention lookups
+            # never resolve a vision layer (same as Qwen2_5_VLVisionAttention).
+            register_to_config=False,
         )
         # Backend resolution can substitute an implementation; require plain
         # TRTLLM metadata and full-attention semantics after construction too.
@@ -175,13 +181,6 @@ class Glm5NextVisionAttention(Attention):
         # Per-head Q/K RMSNorm over head_dim, weights replicated across TP.
         self.q_norm = RMSNorm(hidden_size=self.head_dim, eps=config.rms_norm_eps, dtype=dtype)
         self.k_norm = RMSNorm(hidden_size=self.head_dim, eps=config.rms_norm_eps, dtype=dtype)
-        # Vision attention runs from the outer VL wrapper, outside the
-        # compiled LM region. Unregister from the shared attn-layer metadata
-        # map so compiled LM attention lookups never resolve a vision layer
-        # (same contract as Qwen2_5_VLVisionAttention).
-        if self.register_to_config:
-            model_config.extra_attrs.get("attn_layers", {}).pop(self.layer_idx_str, None)
-            self.register_to_config = False
 
     def forward(
         self,
@@ -647,6 +646,7 @@ class Glm5NextVisionModelBase(nn.Module):
         vlm_base_model: Optional[type[nn.Module]] = None,
     ) -> None:
         super().__init__()
+        model_config = model_config.with_encoder_attention_backend("vision")
         self.model_config = model_config
         self.model_dtype = _text_dtype(model_config)
         # The tower is excluded from checkpoint quantization (BF16 in
@@ -723,7 +723,7 @@ class Glm5NextVisionModelBase(nn.Module):
         )
 
     def forward(self, multimodal_params: List[MultimodalParams]) -> List[torch.Tensor]:
-        return [encode_multimodal_by_groups(self.mm_encoder_groups, multimodal_params)]
+        return [encode_multimodal_by_groups(self.mm_encoder_groups, multimodal_params, self)]
 
 
 def _flatten_video_grid_thw(video_grid_thw: torch.Tensor) -> torch.Tensor:
@@ -761,12 +761,15 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
     Requires the Transformers version specified in the deployment guide.
     """
 
+    supports_tokenization_cache = True
+
     def __init__(
         self,
         model_path: str,
         config: PretrainedConfig,
         tokenizer: Optional[AutoTokenizer] = None,
         trust_remote_code: bool = True,
+        enable_tokenization_cache: bool = False,
         **kwargs,
     ):
         super().__init__(
@@ -782,6 +785,16 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         self._tokenizer = (
             tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(model_path)
         )
+        # Text-only prompts are tokenized with add_special_tokens=True and the cache with False,
+        # so their ids match only if the tokenizer adds no special tokens (the GLM-5 tokenizer adds
+        # none: the chat template writes [gMASK]<sop>).
+        if enable_tokenization_cache and self._tokenizer.num_special_tokens_to_add() != 0:
+            logger.warning(
+                "enable_tokenization_cache is ignored: the tokenizer adds special tokens, so "
+                "cached ids would differ from the full tokenization's."
+            )
+            enable_tokenization_cache = False
+        self._init_tokenization_cache(enable_tokenization_cache, self._tokenizer)
         self._processor = None
         vision = config.vision_config
         self._merge_size = int(vision.spatial_merge_size)
@@ -820,11 +833,6 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
 
     def get_vocab_size(self) -> int:
         return int(unwrap_glm5_next_text_config(self._config).vocab_size)
-
-    def get_preferred_media_io_kwargs(self) -> Dict[str, Dict[str, Any]]:
-        # PIL is the HF processor's native input; the server's default float
-        # CHW tensor would be decoded, hashed and converted back for nothing.
-        return {"image": {"format": "pil"}}
 
     def get_mm_token_ids(self) -> torch.Tensor:
         """In-vocab ``<|image|>`` / ``<|video|>`` ids: the frontend's
@@ -870,6 +878,26 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             )["video_grid_thw"]
         grid = torch.as_tensor(video_grid_thw)
         return int(grid.prod(dim=-1).sum().item()) // self.spatial_merge_unit
+
+    def get_mm_item_metadata(
+        self,
+        prompt_token_ids: List[int],
+        multimodal_data: Dict[str, Any],
+        mm_item_order: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[MultimodalItemMetadata]:
+        metadata = super().get_mm_item_metadata(prompt_token_ids, multimodal_data, mm_item_order)
+        if metadata is None or not metadata.item_refs:
+            return metadata
+        costs = {}
+        for modality in ("image", "video"):
+            bucket = multimodal_data.get(modality)
+            if bucket and (grid := bucket.get(f"{modality}_grid_thw")) is not None:
+                costs[modality] = grid.prod(dim=-1).tolist()
+        if all(0 <= i < len(costs.get(m, ())) for m, i in metadata.item_refs):
+            return replace(
+                metadata, encoder_token_lengths=[costs[m][i] for m, i in metadata.item_refs]
+            )
+        return metadata
 
     # -- profiling dummies ----------------------------------------------------
     def _max_grid_side(self, max_patches: int) -> int:
@@ -935,14 +963,17 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         video_datas = mm_data.get("video") or None
         if not images and not video_datas:
             # Text-only fast path: identical to the tokenizer and no
-            # multimodal payload, so the tower is never touched.
+            # multimodal payload, so the tower is never touched. A prompt that
+            # extends a recent one tokenizes only its tail when the prefix
+            # tokenization cache is on (enable_tokenization_cache).
+            ids = self._encode_with_tokenization_cache(text_prompt or "", sampling_params)
+            if ids is not None:
+                return ids, None
             # A Python list straight from the tokenizer: a tensor round trip costs
             # milliseconds on long prompts.
             return self._tokenizer(text_prompt).input_ids, None
 
-        # Media loaders may deliver pre-rescaled float tensors (the server
-        # default) instead of PIL / uint8; tell the HF processor not to
-        # rescale those a second time (Qwen2-VL precedent).
+        # Caller-supplied float tensors are already scaled to [0, 1].
         images_kwargs = dict(mm_processor_kwargs.get("images_kwargs") or {})
         videos_kwargs = dict(mm_processor_kwargs.get("videos_kwargs") or {})
         if images and "do_rescale" not in mm_processor_kwargs:
@@ -1028,6 +1059,8 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
     requests bypass the vision tower, which runs full attention without KV cache.
     """
 
+    supported_encoder_attention_backends = {"vision": frozenset({"TRTLLM"})}
+
     _supports_flash_attn = True
     _supports_sdpa = True
 
@@ -1043,10 +1076,7 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
         super().__init__(config)
         self.model_config = model_config
 
-        llm_model_config = copy.deepcopy(model_config)
-        # Share the live extra_attrs dict: the LM attention layers register
-        # their per-layer metadata there and model_engine reads the same dict.
-        llm_model_config.extra_attrs = model_config.extra_attrs
+        llm_model_config = model_config.deepcopy_with_shared_extra_attrs()
         llm_model_config.pretrained_config.architectures = ["Glm5NextForCausalLM"]
         self.llm = AutoModelForCausalLM.from_config(llm_model_config)
 
@@ -1078,6 +1108,26 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
     def get_preferred_transceiver_runtime(cls, pretrained_config=None) -> str:
         return Glm5NextForCausalLM.get_preferred_transceiver_runtime(pretrained_config)
 
+    @staticmethod
+    def get_recurrent_state_spec(
+        pretrained_config: Any,
+        *,
+        quant_config: Optional[QuantConfig] = None,
+    ) -> "RecurrentStateSpec":
+        """Return the text decoder's declaration; it is built from the composite config too."""
+        return Glm5NextForCausalLM.get_recurrent_state_spec(
+            pretrained_config, quant_config=quant_config
+        )
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the text decoder's cache manager class."""
+        return Glm5NextForCausalLM.get_recurrent_kv_cache_manager_cls(pretrained_config)
+
+    @staticmethod
+    def requires_kv_cache_manager_v2(pretrained_config: Any = None) -> bool:
+        return Glm5NextForCausalLM.requires_kv_cache_manager_v2(pretrained_config)
+
     @property
     def mamba_metadata_cls(self):
         # The engine resolves the Mamba metadata class from the top-level model.
@@ -1090,10 +1140,6 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
     @property
     def multimodal_data_device_paths(self) -> List[str]:
         return ["image.pixel_values", "video.pixel_values_videos", "multimodal_embedding"]
-
-    @property
-    def language_model(self) -> torch.nn.Module:
-        return self.llm
 
     # Speculative decoding lives on the inner decoder (``SpecDecOneEngineForCausalLM``
     # via the deep-copied model_config), but ``ModelLoader.load`` reads the draft
@@ -1133,10 +1179,6 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
             "resource_manager": resource_manager,
             "orig_input_ids": raw_input_ids,
         }
-
-    @property
-    def text_embedding_layer(self):
-        return self.llm.model.embed_tokens
 
     @property
     def embedding_dim(self) -> int:

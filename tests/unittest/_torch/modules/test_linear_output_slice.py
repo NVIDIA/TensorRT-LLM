@@ -24,7 +24,7 @@ from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 from tensorrt_llm.quantization.utils.fp8_utils import Fp8BlockScaleWeightSliceCache
 
 
-def _make_linear(backend, bias):
+def _make_linear(backend, bias, small_m=False):
     torch.manual_seed(42)
     in_features, out_features = 512, 1152
     quantized = backend != "bf16"
@@ -52,6 +52,7 @@ def _make_linear(backend, bias):
         checkpoint["weight"] = weight.bfloat16()
     if bias:
         checkpoint["bias"] = torch.randn(out_features, dtype=torch.bfloat16, device="cuda")
+    linear.use_fp8_small_m_gemm = small_m
     linear.load_weights([checkpoint])
     linear.post_load_weights()
     return linear, checkpoint
@@ -120,10 +121,25 @@ def test_kimi_fp8_output_slice(start, end):
 def test_linear_output_slice_reload(backend):
     if get_sm_version() == 107 and backend == "fp8_deepgemm":
         pytest.skip("SM107 native FP8 slices are covered by fp8_cute")
-    linear, checkpoint = _make_linear(backend, False)
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import FP8BlockScaleGemmRunner
+
+    linear, checkpoint = _make_linear(backend, False, small_m=True)
     inputs = torch.randn(7, linear.in_features, dtype=torch.bfloat16, device="cuda")
     linear.prepare_output_slice(513, 1107)
     old_cache = linear._output_slice_cache
+    runner = FP8BlockScaleGemmRunner(torch.bfloat16)
+
+    def small_m():
+        operands = [inputs, linear.weight, linear.weight_scale, linear.weight_scale_block128]
+        return runner(operands, tactic=0)
+
+    # A small-M GEMM captured before the reload must read the reloaded weights and scales.
+    graph = captured = None
+    if getattr(linear, "weight_scale_block128", None) is not None:
+        small_m()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = small_m()
     linear.pre_reload_weights()
     assert linear._output_slice_cache is None
     reloaded = {name: value.clone() for name, value in checkpoint.items()}
@@ -133,6 +149,9 @@ def test_linear_output_slice_reload(backend):
     actual = linear.forward_slice(inputs, 513, 1107)
     torch.testing.assert_close(actual, linear(inputs)[:, 513:1107], atol=0.005, rtol=0.03)
     assert linear._output_slice_cache is not old_cache
+    if graph is not None:
+        graph.replay()
+        torch.testing.assert_close(captured, small_m(), atol=0, rtol=0)
 
 
 @pytest.mark.cpu_only
@@ -192,8 +211,16 @@ def test_prepare_output_slice_dispatches_to_linear_method():
 @pytest.mark.cpu_only
 def test_fp8_block_scale_low_m_dispatch_uses_full_weight_only(monkeypatch):
     """A prepared row slice must not reuse the full projection's low-M range."""
-    monkeypatch.setattr(linear_module, "is_sm_100f", lambda: True)
-    monkeypatch.setattr(linear_module, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(
+        linear_module,
+        "is_sm_100f",
+        (lambda: True),
+    )
+    monkeypatch.setattr(
+        linear_module,
+        "get_sm_version",
+        (lambda: 103),
+    )
 
     weight = torch.empty((256, 128), dtype=torch.float8_e4m3fn)
     scale = torch.empty((256, 1), dtype=torch.int32)
@@ -225,8 +252,8 @@ def test_fp8_block_scale_low_m_dispatch_uses_full_weight_only(monkeypatch):
     method = FP8BlockScalesLinearMethod()
     inputs = torch.empty((2, 128), dtype=torch.bfloat16)
 
-    assert torch.all(method.apply(module, inputs, None) == 1)
-    sliced = method.apply_slice(module, inputs, 129, 190)
+    assert torch.all(method.apply((module), inputs, None) == 1)
+    sliced = method.apply_slice((module), inputs, 129, 190)
     assert sliced.shape == (2, 61)
     assert torch.all(sliced == 0)
     assert calls == [("low_m", True, 256), ("regular", False, 128)]
@@ -237,7 +264,10 @@ def test_fp8_block_scale_low_m_dispatch_uses_full_weight_only(monkeypatch):
 def test_kimi_fp8_low_m_dispatch_uses_full_weight_only(monkeypatch, rubin):
     from tensorrt_llm._torch.models import modeling_kimi_linear as kimi_module
 
-    monkeypatch.setattr(kimi_module, "_rubin_mxfp8_is_available", lambda: rubin)
+    def _mock_rubin_mxfp8_is_available() -> bool:
+        return rubin
+
+    monkeypatch.setattr(kimi_module, "_rubin_mxfp8_is_available", _mock_rubin_mxfp8_is_available)
     weight = torch.empty((256, 128), dtype=torch.float8_e4m3fn)
     scale = (
         torch.empty((256 * 4,), dtype=torch.uint8)
@@ -271,7 +301,7 @@ def test_kimi_fp8_low_m_dispatch_uses_full_weight_only(monkeypatch, rubin):
         monkeypatch.setattr(
             torch.ops.trtllm,
             "fp8_quantize_1x128_cutedsl_ue8m0",
-            lambda inputs: (inputs, torch.empty(0)),
+            (lambda inputs: (inputs, torch.empty(0))),
             raising=False,
         )
         monkeypatch.setattr(
