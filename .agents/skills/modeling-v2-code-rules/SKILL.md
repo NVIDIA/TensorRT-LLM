@@ -30,10 +30,11 @@ At merge, every rule in `CODE_RULES.md` holds for the code the pull request
 adds or changes. Where one does not, the place is an exception that
 `CODE_RULES.md` lists, or the pull request description names it with the reason,
 for the model owner to decide.
+
 The clean-up changes neither what the model computes nor which deployments run
 on Modeling V2. Its speed is information for the description, given when it was
-measured. Declining at routing a deployment that
-used to fail later, at load or in its first step, is intended.
+measured. Declining at routing a deployment that used to fail later, at load or
+in its first step, is intended.
 
 ## What has to be true at the end
 
@@ -62,11 +63,14 @@ used to fail later, at load or in its first step, is intended.
 - Only the "Rules" bind. Function names, file names and layouts that appear in
   examples are not requirements. Do not add a function, a file or a table
   because an example has one.
+- Fix a rule break when the code can follow the rule. Name it in the pull
+  request description only when it has a reason to stay.
 - An `MV2-EXCEPTION` comment is a note for readers, not a permission. Write one
-  only where a later reader could take a deliberate choice for a mistake. Do not
-  mark every exception, and do not add one to make a place pass. Code that does
-  not follow a suggestion is not an exception, and neither is a kernel copy that
-  was changed in more than one parameter.
+  where a listed exception asks for a comment, such as a kernel copy that is
+  kept separate, and where a later reader could take a deliberate choice for a
+  mistake. Do not mark every exception. A comment does not make an unlisted rule
+  break allowed. Code that does not follow a suggestion is not an exception, and
+  neither is a kernel copy that was changed in more than one parameter.
 - Judge code by what it does, not by a name, a length or a text pattern. Read
   the code and its tests before deciding that something breaks a rule, and
   before deleting or rewriting it.
@@ -92,8 +96,7 @@ The description of a Modeling V2 pull request says the following. Leave out an
 item that does not apply.
 
 - Which deployment the code serves, how much faster it is, and compared with
-  what: Modeling V1, or the ModelCore before the change. For a clean-up, the
-  speed is information for readers, given when it was measured.
+  what: Modeling V1, or the ModelCore before the change.
 - What was verified, and the results.
 - For a new ModelCore: how it differs from the closest existing ModelCore. When
   only names, sizes or the layout differ, why it is not a load-time parameter of
