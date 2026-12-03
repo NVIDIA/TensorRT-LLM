@@ -487,6 +487,7 @@ class RemoteMemDonor:
     chunk_bytes: int = REMOTE_CACHE_CHUNK_BYTES
     numa_node: Optional[int] = None
     device: Optional[int] = None
+    prefer_gpu_numa_node: bool = True
     name: str = ""
     host: str = ""
     _files: Optional[_DonorFiles] = None  # files written, withdrawn by close() or the finalizer
@@ -507,6 +508,7 @@ class RemoteMemDonor:
         name: Optional[str] = None,
         numa_node: Optional[int] = None,
         device: Optional[int] = None,
+        prefer_gpu_numa_node: bool = True,
     ) -> None:
         if nbytes < chunk_bytes:
             raise ValueError(f"donation size {nbytes} is below one chunk ({chunk_bytes})")
@@ -517,6 +519,7 @@ class RemoteMemDonor:
         self.chunk_bytes = chunk_bytes
         self.numa_node = numa_node
         self.device = device
+        self.prefer_gpu_numa_node = prefer_gpu_numa_node
         host = socket.gethostname().split(".")[0]
         # Unique per donor, also within one process: clients never take claims from a withdrawn name again.
         self.name = name or f"kvcm2-donor-{host}-{os.getpid()}-{uuid.uuid4().hex[:12]}"
@@ -885,6 +888,11 @@ class AgentDonorTransport(DonorTransport):
                     f"NUMA binding unavailable for node {donor.numa_node}; "
                     f"{donor.name} relies on first touch for NUMA placement"
                 )
+        elif not donor.prefer_gpu_numa_node:
+            _log(
+                f"{donor.name}: automatic GPU-local NUMA preference disabled; "
+                "relying on first touch for NUMA placement"
+            )
         else:
             target_numa = _resolve_donor_numa_node(donor)
             if target_numa is not None:
@@ -1151,6 +1159,7 @@ def make_donor(
     name: Optional[str] = None,
     numa_node: Optional[int] = None,
     device: Optional[int] = None,
+    prefer_gpu_numa_node: bool = True,
     **transport_options: object,
 ) -> RemoteMemDonor:
     """A donation of `nbytes` in `directory`, made reachable by `transport` (one of ``TRANSPORTS``) built with
@@ -1165,23 +1174,35 @@ def make_donor(
         name=name,
         numa_node=numa_node,
         device=device,
+        prefer_gpu_numa_node=prefer_gpu_numa_node,
     )
 
 
-def _donor_for(remote_config: "RemoteCacheConfig", device: Optional[int]) -> RemoteMemDonor:
+def _donor_for(
+    remote_config: "RemoteCacheConfig",
+    device: Optional[int],
+    *,
+    prefer_gpu_numa_node: bool = True,
+) -> RemoteMemDonor:
     return make_donor(
         resolve_rendezvous_directory(remote_config.directory),
         remote_config.donor.size,
         remote_config.transport.kind,
         device=device,
+        prefer_gpu_numa_node=prefer_gpu_numa_node,
         **DONOR_TRANSPORTS[remote_config.transport.kind].options_from(remote_config),
     )
 
 
-def start_donation(remote_config: "RemoteCacheConfig", device: int) -> RemoteMemDonor:
+def start_donation(
+    remote_config: "RemoteCacheConfig",
+    device: int,
+    *,
+    prefer_gpu_numa_node: bool = True,
+) -> RemoteMemDonor:
     """Start donating ``remote_config.donor.size`` bytes of host memory near CUDA device `device`, in the background.
     Every start error, UCX device token resolution included, surfaces as the donor's failure marker."""
-    donor = _donor_for(remote_config, device)
+    donor = _donor_for(remote_config, device, prefer_gpu_numa_node=prefer_gpu_numa_node)
     directory = donor.directory
     donor.start_in_background()
     size = remote_config.donor.size

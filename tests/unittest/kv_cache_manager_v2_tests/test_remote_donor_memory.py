@@ -399,6 +399,44 @@ class TestAgentDonorPlacement(unittest.TestCase):
                     remote_donor._launcher_allows_auto_numa(1, host_nodes), expected_allow
                 )
 
+        # Disabled auto-NUMA preference skips lookup, policy check, and mbind entirely.
+        pop_calls = []
+        logs = []
+        transport = remote_donor.AgentDonorTransport()
+        donor = remote_donor.RemoteMemDonor(
+            directory,
+            size,
+            transport,
+            chunk_bytes=size,
+            device=2,
+            prefer_gpu_numa_node=False,
+        )
+        with (
+            mock.patch.dict(sys.modules, {binding.__name__: binding}),
+            mock.patch.object(remote_donor, "_donor_thread_cuda", contextlib.nullcontext),
+            mock.patch.object(remote_donor, "_resolve_donor_numa_node") as mock_resolve,
+            mock.patch.object(remote_donor, "_launcher_allows_auto_numa") as mock_allow,
+            mock.patch.object(remote_donor, "_mbind_numa_node") as mock_mbind,
+            mock.patch.object(
+                remote_donor,
+                "populate",
+                side_effect=lambda _r, addr, nbytes: pop_calls.append((addr, nbytes)),
+            ),
+            mock.patch.object(remote_donor, "_log", side_effect=logs.append),
+        ):
+            donor.start()
+            ready_exists = os.path.exists(donor._path("ready"))
+            mapped_address = transport._address
+            donor.close()
+
+        self.assertTrue(ready_exists)
+        self.assertEqual(pop_calls, [(mapped_address, size)])
+        mock_resolve.assert_not_called()
+        mock_allow.assert_not_called()
+        mock_mbind.assert_not_called()
+        self.assertTrue(any("NUMA preference disabled" in msg for msg in logs), logs)
+        self.assertFalse(any("numa=" in msg for msg in logs), logs)
+
 
 if __name__ == "__main__":
     unittest.main()
