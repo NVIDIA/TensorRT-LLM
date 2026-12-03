@@ -54,7 +54,8 @@ def test_plan_mla_split_kv_policy(kv_lens: list[int], rows: int, expected: list[
     assert plan == expected
 
 
-def test_plan_kernel_matches_host_mirror() -> None:
+@pytest.mark.parametrize("max_split", [32, 64])
+def test_plan_kernel_matches_host_mirror(max_split: int) -> None:
     mod = _plan_mod()
     generator = torch.Generator().manual_seed(3)
     for rows in (1, 4, 8):
@@ -62,7 +63,9 @@ def test_plan_kernel_matches_host_mirror() -> None:
             kv = torch.randint(1, 300_000, (batch,), generator=generator)
             kv[0] = 262144  # a long one
             kv_lens = kv.tolist()
-            expected = mod.plan_mla_split_kv(kv_lens, rows_per_request=rows, wave_clusters=WAVE)
+            expected = mod.plan_mla_split_kv(
+                kv_lens, rows_per_request=rows, wave_clusters=WAVE, max_split=max_split
+            )
             cache_seqs = torch.tensor(kv_lens, dtype=torch.int32, device="cuda")
             plan = torch.full((batch + 3,), -5, dtype=torch.int32, device="cuda")
             mod.launch_mla_split_kv_plan(
@@ -71,6 +74,7 @@ def test_plan_kernel_matches_host_mirror() -> None:
                 num_requests=batch,
                 rows_per_request=rows,
                 wave_clusters=WAVE,
+                max_split=max_split,
             )
             torch.cuda.synchronize()
             assert plan[:batch].tolist() == expected, (rows, batch, kv_lens[:4])
@@ -90,19 +94,32 @@ def test_split_kv_plan_is_launched_once_per_step(monkeypatch) -> None:
     )
     meta = SimpleNamespace(max_num_requests=16, _cute_dsl_mla_split_plan_key=None)
     cache_seqs = torch.full((8,), 14208, dtype=torch.int32, device="cuda")
-    first = mod.CuteDslMlaFmha._split_kv_plan(meta, cache_seqs, 8, 8, 96)
+    plan_step = mod.CuteDslMlaFmha._split_kv_plan
+    fp8 = torch.float8_e4m3fn
+    first = plan_step(meta, cache_seqs, 8, 8, 96, kernel_dtype=fp8)
     assert first.numel() == 8 and meta._cute_dsl_mla_split_plan.numel() == 16
     # 8 tokens x 96 heads pack into six 128-row query tiles per request.
-    assert launches == [dict(num_requests=8, rows_per_request=6, wave_clusters=106)]
+    assert launches == [dict(num_requests=8, rows_per_request=6, wave_clusters=106, max_split=32)]
     # The other layers of the step reuse the plan.
-    second = mod.CuteDslMlaFmha._split_kv_plan(meta, cache_seqs, 8, 8, 96)
+    second = plan_step(meta, cache_seqs, 8, 8, 96, kernel_dtype=fp8)
     assert second.data_ptr() == first.data_ptr() and len(launches) == 1
     # A new step (metadata invalidation) plans again.
     meta._cute_dsl_mla_split_plan_key = None
-    mod.CuteDslMlaFmha._split_kv_plan(meta, cache_seqs, 8, 8, 96)
+    plan_step(meta, cache_seqs, 8, 8, 96, kernel_dtype=fp8)
     assert len(launches) == 2
+    # A dtype change that changes the cap invalidates the cached plan.
+    lone_request = cache_seqs[:1]
+    plan_step(meta, lone_request, 1, 1, 128, kernel_dtype=fp8)
+    plan_step(meta, lone_request, 1, 1, 128, kernel_dtype=torch.bfloat16)
+    plan_step(meta, lone_request, 1, 1, 128, kernel_dtype=torch.float16)
+    plan_step(meta, lone_request, 1, 2, 128, kernel_dtype=fp8)
+    assert [(args["rows_per_request"], args["max_split"]) for args in launches[2:]] == [
+        (1, 64),
+        (1, 32),
+        (2, 32),
+    ]
     # Beyond the plan's request capacity: uniform split.
-    assert mod.CuteDslMlaFmha._split_kv_plan(meta, cache_seqs, 2000, 8, 96) is None
+    assert plan_step(meta, cache_seqs, 2000, 8, 96, kernel_dtype=fp8) is None
 
 
 @pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float8_e4m3fn])
