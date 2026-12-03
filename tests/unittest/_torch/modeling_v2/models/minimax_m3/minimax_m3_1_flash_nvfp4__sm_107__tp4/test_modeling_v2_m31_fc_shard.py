@@ -84,10 +84,12 @@ def test_the_heuristic_ranks_usable_configs_for_the_full_fc(fc: torch.nn.Linear)
         assert m31_fc_shard.candidate_cfgs(fc.weight, rows) == list(
             dict.fromkeys([*ranked, m31_fc_shard.PINNED_CFG])
         )
-        top = list(ranked[0])
+        accepted = [
+            list(c) for c in ranked if m31_fc_shard.fc_cfg_check_op()(shard_w, rows, list(c))
+        ]
+        assert accepted, "cuBLASLt declines every config its heuristic ranks for the shard"
         x = _inputs(rows, False)
-        if m31_fc_shard.fc_cfg_check_op()(shard_w, rows, top):
-            assert m31_fc_shard.fc_shard_op()(x, shard_w, top).shape == (rows, COLS)
+        assert m31_fc_shard.fc_shard_op()(x, shard_w, accepted[0]).shape == (rows, COLS)
 
 
 def test_cublaslt_declines_an_invalid_config(fc: torch.nn.Linear) -> None:
@@ -153,6 +155,19 @@ def test_the_wrapper_shards_checks_and_gathers(
     monkeypatch.setattr(s0, "_fast_gather", None)
     assert torch.equal(s0.gather(parts[0]), fc(x))
     assert len(seen) == 1 and seen[0][0] is parts[0] and seen[0][1] is s0.mapping
+
+
+def test_a_row_count_without_a_config_keeps_the_stock_path(
+    fc: torch.nn.Linear, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _require_sm107()
+    real = m31_fc_shard.candidate_cfgs
+    last = m31_fc_shard.MAX_ROWS
+    monkeypatch.setattr(
+        m31_fc_shard, "candidate_cfgs", lambda w, rows: [] if rows == last else real(w, rows)
+    )
+    shard, why = m31_fc_shard.FcShard._check(fc, TP, 0, _mapping(0))
+    assert shard is None and f"at {last} rows" in why
 
 
 def test_a_non_applicable_fc_keeps_the_stock_path() -> None:
