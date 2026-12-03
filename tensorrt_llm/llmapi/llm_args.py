@@ -16,6 +16,7 @@
 import functools
 import json
 import math
+import numbers
 import os
 import re
 import types
@@ -33,7 +34,8 @@ import yaml
 from pydantic import AliasChoices, BaseModel, ConfigDict
 from pydantic import Field as PydanticField
 from pydantic import (NonNegativeFloat, NonNegativeInt, PositiveInt,
-                      PrivateAttr, StrictInt, TypeAdapter, field_validator,
+                      PrivateAttr, SerializerFunctionWrapHandler, StrictInt,
+                      TypeAdapter, field_validator, model_serializer,
                       model_validator)
 from strenum import StrEnum
 from transformers import PreTrainedTokenizerBase
@@ -896,6 +898,18 @@ class MultimodalConfig(StrictBaseModel):
          "is unchanged. Unsupported encoders or backends raise an error."),
         status="prototype",
         telemetry=False,
+    )
+
+    encoder_data_parallel_size: PositiveInt | None = Field(
+        default=None,
+        description=
+        ("Number of multimodal encoder replicas within the LLM tensor-parallel "
+         "group. None preserves the model's existing encoder parallelism. An "
+         "explicit value divides the group into this many replicas, each using "
+         "tensor parallelism over tensor_parallel_size / encoder_data_parallel_size "
+         "ranks, independently of LLM attention DP. Requires pipeline- and "
+         "context-parallel sizes of 1."),
+        status="prototype",
     )
 
     encoder_cuda_graph: dict[str, MultimodalEncoderCudaGraphConfig] | None = Field(
@@ -2379,8 +2393,20 @@ class MoeLoadBalancerConfig(_MoeLoadBalancerConfigBase):
         return assignments
 
 
+# The HALO-R scheduler plans on CTA 0 and maps routes on the others.
+_HALO_R_MIN_AUXILIARY_SMS = 2
+# HALO-R's relay copy runs on the auxiliary SMs, one CTA each, so they bound its copy bandwidth.
+_HALO_R_MAX_AUXILIARY_SMS = 16
+# An unset `auxiliary_sms` gives HALO-R's relay copy the most SMs it supports.
+_HALO_R_DEFAULT_AUXILIARY_SMS = _HALO_R_MAX_AUXILIARY_SMS
+# An unset `helper_slot_mode` keeps HALO-R's helper experts resident per layer.
+_HALO_R_DEFAULT_HELPER_SLOT_MODE = "per_layer_resident"
+# HALO-Q's in-switch TMA copy runs on at most 8 SMs.
+_HALO_Q_MAX_AUXILIARY_SMS = 8
+
+
 class MoePerLayerDynamicLoadBalancerConfig(_MoeLoadBalancerConfigBase):
-    """Configure per-layer dynamic EPLB with Halo-Q scheduling."""
+    """Configure per-layer dynamic EPLB with HALO-Q or HALO-R scheduling."""
 
     mode: Literal["per_layer_dynamic"] = Field(
         default="per_layer_dynamic",
@@ -2394,15 +2420,51 @@ class MoePerLayerDynamicLoadBalancerConfig(_MoeLoadBalancerConfigBase):
     auxiliary_sms: int = Field(
         default=4,
         ge=1,
-        le=8,
+        le=_HALO_R_MAX_AUXILIARY_SMS,
         description=
-        "Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the HALO-Q scheduler and then the in-switch copy of its plan on the copy stream, one CTA per SM. Must be smaller than the device SM count.",
+        "Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the replica planner and then the copy of its plan on the copy stream, one CTA per SM: the HALO-Q scheduler and the in-switch TMA copy (1 to 8 SMs, 4 by default), or the HALO-R scheduler and its relay copy (2 to 16 SMs, 16 by default). Must be smaller than the device SM count.",
         status="prototype")
     helper_slot_mode: Literal["per_layer_resident", "shared_banks"] = Field(
-        default="per_layer_resident",
+        default="shared_banks",
         description=
-        "Storage of the helper slots. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass.",
+        "Storage of the helper slots. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. An unset value is `shared_banks`, or `per_layer_resident` with `planner: halo_r`.",
         status="prototype")
+    planner: Literal["halo_q", "halo_r"] = Field(
+        default="halo_q",
+        description=
+        "Replica planner and its helper-weight copy. `halo_q` plans hierarchical broadcast groups and copies helper weights with the TMA copy kernel. `halo_r` moves the routed tokens of each overloaded rank's hottest experts to the lowest-indexed ranks with room for them below the balanced load and copies those experts with a unicast relay over NVLink, in which each receiver pulls its share of the expert from the owner and writes it to every receiver. `halo_r` runs its scheduler and relay copy on `auxiliary_sms` CTAs (2 to 16, 16 by default), supports up to 4 helper slots per rank, an even EP size from 2 to 32 and at least 4 experts per rank.",
+        status="prototype")
+
+    @model_validator(mode="after")
+    def validate_planner_auxiliary_sms(
+            self) -> 'MoePerLayerDynamicLoadBalancerConfig':
+        """Check each planner's needs on the shared per-layer fields and resolve its defaults.
+
+        HALO-Q's TMA copy runs on at most 8 SMs; an unset `auxiliary_sms`
+        keeps the field default of 4 and an unset `helper_slot_mode` the field
+        default, `shared_banks`. HALO-R's scheduler plans on CTA 0 while the
+        other CTAs map routes; an unset `auxiliary_sms` gives its relay copy 16
+        SMs, and an unset `helper_slot_mode` is `per_layer_resident`. Values the
+        user set are kept.
+        """
+        if self.planner != "halo_r":
+            if self.auxiliary_sms > _HALO_Q_MAX_AUXILIARY_SMS:
+                raise ValueError(
+                    f"`planner: {self.planner}` supports `auxiliary_sms` up to "
+                    f"{_HALO_Q_MAX_AUXILIARY_SMS}; got {self.auxiliary_sms}.")
+            return self
+        if "auxiliary_sms" not in self.model_fields_set:
+            self.auxiliary_sms = _HALO_R_DEFAULT_AUXILIARY_SMS
+            # The resolved default stays unset, like HALO-Q's field default.
+            self.model_fields_set.discard("auxiliary_sms")
+        if "helper_slot_mode" not in self.model_fields_set:
+            self.helper_slot_mode = _HALO_R_DEFAULT_HELPER_SLOT_MODE
+            self.model_fields_set.discard("helper_slot_mode")
+        if self.auxiliary_sms < _HALO_R_MIN_AUXILIARY_SMS:
+            raise ValueError(
+                f"`planner: halo_r` requires `auxiliary_sms` >= "
+                f"{_HALO_R_MIN_AUXILIARY_SMS}; got {self.auxiliary_sms}.")
+        return self
 
     def validate_expert_capacity(self, num_experts: int) -> None:
         """Validate that every EP rank has at least one helper slot."""
@@ -2418,6 +2480,14 @@ class MoePerLayerDynamicLoadBalancerConfig(_MoeLoadBalancerConfigBase):
             raise ValueError(
                 f"`num_slots` ({self.num_slots}) must exceed `num_experts` "
                 f"({num_experts}) for per-layer dynamic EPLB.")
+        from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry import \
+            PER_LAYER_DYNAMIC_PLANNERS
+        validate_config = PER_LAYER_DYNAMIC_PLANNERS[
+            self.planner].validate_config
+        if validate_config is not None:
+            validate_config(num_slots=self.num_slots,
+                            num_experts=num_experts,
+                            ep_size=self._ep_size)
 
 
 MoeLoadBalancerConfigType = Annotated[
@@ -4972,8 +5042,8 @@ class DSparkDecodingConfig(DecodingBaseConfig):
         DSpark ships in two shapes, and they need different runtime plumbing:
 
         - embedded: the draft is the ``mtp.*`` namespace of the *target*
-          checkpoint, built from full target decoder blocks, and served by
-          ``DSv4DSparkWorker`` with its own rolling captured-context window.
+          checkpoint. The V4 worker uses a rolling captured-context window,
+          and the V4.1 worker uses draft pages in the target's CSA2 KV manager.
         - standalone: the draft is its own checkpoint with a registry-resolved
           backbone, served by ``DFlashWorker`` and its paged draft KV cache.
 
@@ -5282,7 +5352,7 @@ class MemoryMonitorConfig(StrictBaseModel):
     mode: Literal["off", "oom", "full"] = Field(
         default="oom",
         description="'oom' reports out-of-memory errors that the executor's "
-        "own error handling sees and records nothing else; 'full' also "
+        "own error handling sees, with component rows for a matching PyTorch snapshot; 'full' also "
         "records startup, reports when it completes, compares later reports "
         "with that point and reports out-of-memory errors seen anywhere in "
         "the process; 'off' produces no reports on its own. YAML's unquoted "
@@ -5938,22 +6008,31 @@ class KvCacheCompressionConfig(StrictBaseModel):
         return False
 
 
+_TURBOQUANT_BITS = (2, 3, 4)
+_NVFP4_COLD_PAGE_OPTIONS = frozenset(
+    {"nvfp4_residual_dim", "scale_checkpoint_path"})
+_TURBOQUANT_COLD_PAGE_OPTIONS = frozenset(
+    {"turboquant_bits", "turboquant_seed"})
+
+
 class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
     """Quantize Host and Disk KV pages without changing the active GPU cache."""
 
     algorithm: Literal["quantization_for_cold_page"] = Field(
         default="quantization_for_cold_page")
-    quant: Literal["nvfp4"] = Field(
+    quant: Literal["nvfp4", "turboquant"] = Field(
         default="nvfp4",
-        description="Quantization format stored in the compressed cache tier.")
+        description=
+        "Quantization format stored in the compressed cache tier: nvfp4, or "
+        "turboquant (prototype) for 2 to 4 bits per value.")
     skip_rope_quantization: bool = Field(
         default=False,
         status="prototype",
         description=
         "True: preserve the position-encoded (RoPE) part of each K vector in "
-        "its original active-cache precision and quantize the rest to NVFP4. "
+        "its original active-cache precision and quantize the rest. "
         "False (default): quantize both parts, using residual RoPE quantization "
-        "for DeepSeek-V4 when nvfp4_residual_dim is 64. "
+        "for DeepSeek-V4 with nvfp4 when nvfp4_residual_dim is 64. "
         "An option to explore; measure its accuracy effect on your model.")
     nvfp4_residual_dim: Literal[0, 64] = Field(
         default=64,
@@ -5988,6 +6067,23 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         "sliding-window layer keeps the same tokens (its window is this value plus "
         "one, with the same sink pages): the high layers would share that layer's "
         "page group, which the cold-page codec cannot split.")
+    turboquant_bits: float = Field(
+        default=4.0,
+        status="prototype",
+        json_schema_extra={"enum": list(_TURBOQUANT_BITS)},
+        description="TurboQuant bits per quantized value (codebook indices), "
+        "excluding per-vector scales: one of 2, 3, or 4. TurboQuant "
+        "minimizes the reconstruction error (the paper's TurboQuant-mse).")
+    turboquant_seed: NonNegativeInt = Field(
+        default=5,
+        status="prototype",
+        telemetry=False,
+        description=
+        "TurboQuant seed of the random rotation matrices; equal seeds give "
+        "equal matrices in every process. Every seed has the "
+        "same expected distortion; the default is one under which the "
+        "all-equal vector, a common structured input, also gets a typical "
+        "distortion.")
 
     @property
     def mixed_precision_high_window(self) -> Optional[tuple[int, int]]:
@@ -5995,6 +6091,46 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         if self.mixed_precision_first_n or self.mixed_precision_last_n:
             return (self.mixed_precision_first_n, self.mixed_precision_last_n)
         return None
+
+    @field_validator("turboquant_bits", mode="before")
+    @classmethod
+    def _validate_turboquant_bits(cls, value: object) -> float:
+        # bool is an int subclass: reject it rather than read True as 1 bit.
+        if (isinstance(value, bool) or not isinstance(value, numbers.Real)
+                or value not in _TURBOQUANT_BITS):
+            raise ValueError("turboquant_bits must be one of 2, 3, or 4, "
+                             f"got {value!r}")
+        return float(value)
+
+    @model_validator(mode="after")
+    def _validate_format_options(
+            self) -> "ColdPageQuantizationCompressionConfig":
+        """Reject the options of the format not selected."""
+        if self.quant == "turboquant":
+            owner, unused = "nvfp4", _NVFP4_COLD_PAGE_OPTIONS
+        else:
+            owner, unused = "turboquant", _TURBOQUANT_COLD_PAGE_OPTIONS
+        misplaced = sorted(self.model_fields_set & unused)
+        if misplaced:
+            verb = "applies" if len(misplaced) == 1 else "apply"
+            raise ValueError(f"{', '.join(misplaced)} {verb} only to "
+                             f"quant={owner!r}, not quant={self.quant!r}")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_selected_format(
+            self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        """Leave out the options of the format not selected.
+
+        They always hold their defaults, and leaving them out keeps a dump
+        valid input for this class.
+        """
+        data = handler(self)
+        unused = (_NVFP4_COLD_PAGE_OPTIONS if self.quant == "turboquant" else
+                  _TURBOQUANT_COLD_PAGE_OPTIONS)
+        for name in unused:
+            data.pop(name, None)
+        return data
 
     def supports_block_reuse(self) -> bool:
         """Block reuse is unchanged because token identity is preserved."""
@@ -8506,6 +8642,7 @@ class PrefillCudaGraphBackend(StrEnum):
 
 _DEFAULT_PREFILL_CAPTURE_NUM_TOKENS = [2**i for i in range(8)
                                        ] + [i for i in range(256, 3073, 256)]
+_PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS = 8192
 
 
 class TorchCompileConfig(StrictBaseModel):
@@ -9534,8 +9671,9 @@ class TorchLlmArgs(BaseLlmArgs):
                 f"{feature} is not supported together with a KV connector.")
         if self.sleep_config is not None:
             raise ValueError(
-                f"{feature} requires KVCacheManagerV2, which does not support "
-                "sleep_config.")
+                f"{feature} with sleep_config is not supported; "
+                "pool restoration for this configuration has not been qualified."
+            )
         sparse = self.sparse_attention_config
         if sparse is not None and sparse.algorithm not in ("dsa",
                                                            "deepseek_v4"):
@@ -9604,6 +9742,35 @@ class TorchLlmArgs(BaseLlmArgs):
         return self
 
     @model_validator(mode="after")
+    def _validate_encoder_data_parallel(self) -> 'TorchLlmArgs':
+        mm_config = self.multimodal_config
+        size = mm_config.encoder_data_parallel_size
+        if size is None:
+            return self
+        if self.pipeline_parallel_size != 1 or self.context_parallel_size != 1:
+            raise ValueError(
+                "Explicit multimodal encoder parallelism requires "
+                "pipeline_parallel_size == 1 and context_parallel_size == 1.")
+        if self.tensor_parallel_size % size:
+            raise ValueError(
+                "multimodal_config.encoder_data_parallel_size must divide "
+                f"tensor_parallel_size ({self.tensor_parallel_size}), got {size}."
+            )
+        if self.orchestrator_type == "ray" and 1 < size < self.tensor_parallel_size:
+            raise ValueError(
+                "With orchestrator_type='ray', encoder_data_parallel_size must "
+                f"be 1 or tensor_parallel_size ({self.tensor_parallel_size}), got {size}."
+            )
+        shared_tp = self.enable_attention_dp and size < self.tensor_parallel_size
+        if self.mm_encoder_only and (shared_tp or
+                                     (size > 1
+                                      and not self.enable_attention_dp)):
+            raise ValueError(
+                "Multimodal encoder parallelism across ranks does not support "
+                "mm_encoder_only yet.")
+        return self
+
+    @model_validator(mode="after")
     def validate_encode_only_torch_compile_config(self) -> 'TorchLlmArgs':
         if (self.encode_only and self.torch_compile_config is not None
                 and self.torch_compile_config.enable_piecewise_cuda_graph):
@@ -9621,11 +9788,6 @@ class TorchLlmArgs(BaseLlmArgs):
         ragged path at all or takes it with a kernel that mis-attributes rows.
         A hard error at construction is the only signal that survives.
         """
-        if not self.speculative_config.draft_is_embedded_in_target:
-            raise ValueError(
-                "DSpark confidence scheduling supports only the embedded "
-                "DeepSeek-V4 draft. Standalone DSpark retains native "
-                "verification; disable confidence scheduling for that path.")
         speculative_config = self.speculative_config
         if (getattr(speculative_config, "acceptance_rate_window_size", None)
                 and getattr(speculative_config, "acceptance_rate_threshold",
@@ -9666,6 +9828,14 @@ class TorchLlmArgs(BaseLlmArgs):
                 "with one uniform speculative stride, which cannot represent "
                 "packed per-request verify windows. Disable LoRA or disable "
                 "confidence scheduling.")
+        if self.enable_locality_domains:
+            raise ValueError(
+                "speculative_config.enable_confidence_scheduling=True does not yet "
+                "support locality domains. Fork-join attention splits the "
+                "generation rows between the domains by request, which "
+                "cannot represent packed per-request verify windows. Set "
+                "enable_locality_domains=False or disable confidence "
+                "scheduling.")
         # `fit_ragged_verify_lens` plans against the padded row count and
         # reserves tokens for the CUDA-graph padding rows, so it presumes those
         # rows exist. With padding off, `_get_padded_batch` adds none: the batch
@@ -10350,6 +10520,15 @@ class TorchLlmArgs(BaseLlmArgs):
                 "checkpoint_format will be set to HF.")
             self.checkpoint_format = CheckpointFormat.HF
 
+        beam_loader = self.checkpoint_format == "beam_nvfp4"
+        if self.checkpoint_loader is not None:
+            from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import \
+                BeamNvfp4CheckpointLoader
+            beam_loader = isinstance(self.checkpoint_loader,
+                                     BeamNvfp4CheckpointLoader)
+        if beam_loader and self.modeling_v2 != "require":
+            raise ValueError(
+                "Beam NVFP4 checkpoint loading requires modeling_v2='require'")
         return self
 
     @model_validator(mode="after")
@@ -10442,16 +10621,45 @@ class TorchLlmArgs(BaseLlmArgs):
 
     @model_validator(mode="after")
     def validate_per_layer_dynamic_eplb_cuda_graph(self) -> 'TorchLlmArgs':
-        """Per-layer dynamic EPLB plans cannot be captured in CUDA graphs."""
-        if getattr(self.moe_config.load_balancer, "mode",
-                   None) != "per_layer_dynamic":
+        """Restrict CUDA graphs with per-layer dynamic EPLB.
+
+        Decode CUDA graphs are off. Prefill graphs must be breakable, whose
+        eager breaks leave the MoE layers in captured segments. A planner whose
+        layers join them through the parent MoE graph (HALO-Q) needs its fixed
+        capture bucket under attention DP. HALO-R's layer calls hand the device
+        a constant READY value and route target, so it needs neither.
+        """
+        load_balancer = self.moe_config.load_balancer
+        if not isinstance(load_balancer, MoePerLayerDynamicLoadBalancerConfig):
             return self
-        if self.prefill_cuda_graph_backend != PrefillCudaGraphBackend.DISABLED:
+        if self.prefill_cuda_graph_backend == PrefillCudaGraphBackend.PIECEWISE:
             raise ValueError(
-                "per-layer dynamic EPLB does not support prefill CUDA graphs")
+                "per-layer dynamic EPLB does not support piecewise prefill CUDA graphs"
+            )
+        if self.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE:
+            from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry import \
+                PER_LAYER_DYNAMIC_PLANNERS
+            planner = PER_LAYER_DYNAMIC_PLANNERS[load_balancer.planner]
+            if not planner.supports_breakable_prefill_cuda_graphs:
+                capturable_planners = " or ".join(
+                    f"planner='{name}'"
+                    for name, spec in PER_LAYER_DYNAMIC_PLANNERS.items()
+                    if spec.supports_breakable_prefill_cuda_graphs)
+                raise ValueError(
+                    "per-layer dynamic EPLB does not support breakable prefill "
+                    f"CUDA graphs except with {capturable_planners}")
+            bucket = _PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS
+            if planner.uses_parent_moe_graph and (
+                    self.prefill_capture_num_tokens != [bucket]
+                    or not self.enable_attention_dp):
+                raise ValueError(
+                    "per-layer dynamic EPLB with breakable prefill requires "
+                    f"prefill_capture_num_tokens=[{bucket}] and enable_attention_dp=True"
+                )
         if self.cuda_graph_config is not None:
-            logger.warning("per-layer dynamic EPLB does not support CUDA "
-                           "graphs; setting cuda_graph_config to None.")
+            logger.warning(
+                "per-layer dynamic EPLB does not support decode CUDA "
+                "graphs; setting cuda_graph_config to None.")
             self.cuda_graph_config = None
         return self
 

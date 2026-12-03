@@ -9,7 +9,7 @@ import pytest
 import torch
 
 if TYPE_CHECKING:
-    from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+    from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
 
 @pytest.fixture(scope="module")
@@ -48,13 +48,14 @@ def isolated_cudnn_plans(monkeypatch: pytest.MonkeyPatch, tmp_path) -> Iterator[
 
 
 @pytest.fixture
-def deco_recipe() -> Callable[..., "QuantAttentionConfig"]:
+def deco_recipe() -> Callable[..., "DeCoQuantAttentionConfig"]:
     """Return a function that builds the DeCo-Attention recipe: compensated NVFP4 Q/K with V
-    in ``v_dtype`` (``fp8`` by default)."""
-    from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+    in ``v_dtype`` (``fp8`` by default) and the other fields of ``DeCoQuantAttentionConfig`` as
+    keywords."""
+    from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
-    def recipe(v_dtype: str = "fp8") -> QuantAttentionConfig:
-        return QuantAttentionConfig(qk_dtype="nvfp4", v_dtype=v_dtype, deco_attention=True)
+    def recipe(v_dtype: str = "fp8", **fields) -> DeCoQuantAttentionConfig:
+        return DeCoQuantAttentionConfig(v_dtype=v_dtype, **fields)
 
     return recipe
 

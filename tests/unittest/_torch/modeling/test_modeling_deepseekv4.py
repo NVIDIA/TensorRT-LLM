@@ -17,7 +17,7 @@ from utils.util import isSM120Family, skip_blackwell_geforce, skip_pre_blackwell
 
 # from utils.util import default_dtype
 import tensorrt_llm
-from tensorrt_llm._torch.attention.backends.fmha import FallbackFmha, FlashInferSparseMlaFmha
+from tensorrt_llm._torch.attention.backends.fmha import NATIVE_FMHA_LIBS, FlashInferSparseMlaFmha
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     PositionalEmbeddingParams,
@@ -63,6 +63,7 @@ from tensorrt_llm._torch.utils import AuxStreamType, model_extra_attrs
 from tensorrt_llm.functional import AllReduceStrategy, PositionEmbeddingType, RotaryScalingType
 from tensorrt_llm.llmapi.llm_args import (
     DeepSeekV4SparseAttentionConfig,
+    DSparkDecodingConfig,
     KvCacheConfig,
     MTPDecodingConfig,
 )
@@ -1470,9 +1471,9 @@ def test_deepseek_v4_sanity(
     fmha_libs = model.model.layers[0].self_attn.mqa._fmha_manager.fmha_libs
     if kv_cache_dtype == "fp8_ds_mla":
         assert any(isinstance(fmha, FlashInferSparseMlaFmha) for fmha in fmha_libs)
-        assert not any(isinstance(fmha, FallbackFmha) for fmha in fmha_libs)
+        assert not any(isinstance(fmha, NATIVE_FMHA_LIBS) for fmha in fmha_libs)
     else:
-        assert any(isinstance(fmha, FallbackFmha) for fmha in fmha_libs)
+        assert any(isinstance(fmha, NATIVE_FMHA_LIBS) for fmha in fmha_libs)
 
     context_sequence_length = [3, 2, 5]
     num_contexts = len(context_sequence_length)
@@ -2017,3 +2018,23 @@ def test_fused_rope_context_positions(num_heads: int, cached_offset: int) -> Non
     )
     reference = _reference(q, cos_sin, positions.long(), num_heads)
     _assert_matches(quant_q, q_pe, reference, num_heads)
+
+
+def test_deepseek_v4_declares_ragged_verification_for_the_embedded_draft(tmp_path):
+    def model_config(name: str, weight_name: str) -> ModelConfig:
+        # The DSpark config reads the draft form from the checkpoint's weight index.
+        checkpoint = tmp_path / name
+        checkpoint.mkdir()
+        (checkpoint / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}))
+        (checkpoint / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {weight_name: "model.safetensors"}})
+        )
+        return ModelConfig(
+            spec_config=DSparkDecodingConfig(max_draft_len=5, speculative_model=str(checkpoint))
+        )
+
+    embedded = model_config("embedded", "mtp.0.norm.weight")
+    standalone = model_config("standalone", "layers.0.norm.weight")
+    assert DeepseekV4ForCausalLM.supports_ragged_verification(embedded)
+    assert not DeepseekV4ForCausalLM.supports_ragged_verification(standalone)
+    assert not DeepseekV4ForCausalLM.supports_ragged_verification(ModelConfig())
