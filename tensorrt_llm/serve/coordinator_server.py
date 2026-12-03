@@ -22,6 +22,8 @@ and answers the internal coordination API that the forked worker processes call:
          ("server" is null, and nothing is reserved, when the router needs
          more routing input, e.g. info["routing_content_required"])
     POST /finish   {"role", "req_id", "success"}  -> {}
+                   {"role", "items": [[req_id, success], ...]}  -> {}
+                   (at most COORDINATOR_FINISH_BATCH_MAX items, non-pooled roles only)
     POST /renew    {"role", "req_id"}  -> {}
     GET  /cluster_info -> {...}
     GET  /health   -> 200 when ready
@@ -243,12 +245,7 @@ class CoordinatorServer:
                     return self._response({"error": "success must be a boolean"}, status_code=400)
                 items.append((req_id, success))
             if items:
-                finish_batch = getattr(self._coordinator, "finish_batch", None)
-                if finish_batch is not None:
-                    await finish_batch(role, items)
-                else:
-                    for req_id, success in items:
-                        await self._coordinator.finish(role, req_id, success)
+                await self._coordinator.finish_batch(role, items)
             return self._response({})
         if "req_id" not in body:
             return self._response(
@@ -380,7 +377,15 @@ class CoordinatorServer:
         # link-local resolves to fe80:: with scope id 0 -- an address the kernel
         # always refuses ("invalid argument"), since the scope id can only come
         # from an interface name.
-        kwargs = dict(workers=1, log_level="info", timeout_keep_alive=keep_alive_timeout)
+        # uvicorn.Config configures the process-global ``uvicorn.access`` logger
+        # via dictConfig, so every listener must pass the same ``access_log``
+        # flag to keep UDS requests silent outside debug mode.
+        kwargs = dict(
+            workers=1,
+            log_level="info",
+            timeout_keep_alive=keep_alive_timeout,
+            access_log=logger.is_debug_enabled(),
+        )
         if uds:
             # uvicorn.Config binds uds XOR host:port, so run two Servers: UDS for
             # the fleet (hot path) and TCP for health/external clients.
@@ -399,7 +404,6 @@ class CoordinatorServer:
                     uds=uds,
                     lifespan="off",
                     backlog=COORDINATOR_UDS_BACKLOG,
-                    access_log=logger.is_debug_enabled(),
                     **kwargs,
                 )
                 tcp_cfg = uvicorn.Config(self.app, host=host, port=port, lifespan="off", **kwargs)
@@ -412,13 +416,7 @@ class CoordinatorServer:
             finally:
                 await self._coordinator.stop()
         else:
-            config = uvicorn.Config(
-                self.app,
-                host=host,
-                port=port,
-                access_log=logger.is_debug_enabled(),
-                **kwargs,
-            )
+            config = uvicorn.Config(self.app, host=host, port=port, **kwargs)
             await self._serve([(create_uvicorn_server(config), sockets)])
 
     async def _serve(

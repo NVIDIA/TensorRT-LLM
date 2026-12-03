@@ -22,7 +22,7 @@ import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import List, Optional
 
 import zmq
 
@@ -439,7 +439,6 @@ def worker_main(
 
     logger_debug(f"Worker {mpi_rank()} entering worker_main...\n", "green")
 
-    request_queue: Optional[IpcQueue] = None
     result_queue: Optional[IpcQueue] = None
     result_queues: Optional[List[IpcQueue]] = None
     resource_governor_queue: Optional[IpcQueue] = None
@@ -676,23 +675,10 @@ def worker_main(
                     # ranks.
                     worker.engine.set_resource_governor_queue(
                         resource_governor_queue)
-                assert request_queue is not None
-                submit_gate: Optional[Callable[[], None]] = None
-                if isinstance(llm_args,
-                              TorchLlmArgs) and worker.engine is not None:
-                    if llm_args.enable_client_io_during_gpu_wait:
-                        # Parse each received request while the executor waits on the GPU.
-                        request_queue.parse_gate = (
-                            worker.engine.wait_for_intake_window)
-                    else:
-                        from .._torch.pyexecutor.py_executor import PyExecutor
-                        if isinstance(worker.engine, PyExecutor):
-                            io_gate = worker.engine.get_io_gate()
-                            if io_gate is not None:
-                                # Keep Rank-0 request parsing and submission out of
-                                # CPU-critical executor sections.
-                                request_queue.parse_gate = io_gate
-                                submit_gate = io_gate
+                if (isinstance(llm_args, TorchLlmArgs)
+                        and llm_args.enable_client_io_during_gpu_wait):
+                    # Parse each received request while the executor waits on the GPU.
+                    request_queue.parse_gate = worker.engine.wait_for_intake_window
 
                 for req in _incoming_requests(request_queue):
                     if isinstance(req, CancellingRequest):
@@ -729,8 +715,6 @@ def worker_main(
                             ack_err = str(e)
                         send_profile_ack("stop", ack_err, req)
                     elif isinstance(req, GenerationRequest):
-                        if submit_gate is not None:
-                            submit_gate()
                         try:
                             worker.submit(req)
                         except RequestError as e:

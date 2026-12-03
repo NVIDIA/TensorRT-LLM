@@ -27,32 +27,28 @@ def test_llm_generate_async():
 def test_llm_generate_async_with_stream_interval(chunked):
     model_path = get_model_path("llama-models-v2/llama-v2-7b-hf")
     max_num_tokens = 256
-    stream_interval = 4
-    max_tokens = 13
     with LLM(
-        model_path,
-        max_num_tokens=max_num_tokens,
-        stream_interval=stream_interval,
-        enable_chunked_prefill=chunked,
+        model_path, max_num_tokens=max_num_tokens, stream_interval=4, enable_chunked_prefill=chunked
     ) as llm:
-        sampling_params = SamplingParams(max_tokens=max_tokens, ignore_eos=True, detokenize=False)
-        deltas = []
+        sampling_params = SamplingParams(max_tokens=13, ignore_eos=True, detokenize=False)
+        step = 0
         last_step_len = 0
         prompt = "The capital of France is "
         if chunked:
             prompt = prompt * max_num_tokens
         for output in llm.generate_async(prompt, sampling_params=sampling_params, streaming=True):
             current_step_len = len(output.outputs[0].token_ids)
-            deltas.append(current_step_len - last_step_len)
+            # The output lens of each step need to be [1, 3, 4, 4, 1]
+            if step == 0:
+                assert current_step_len == 1
+            elif step == 1:
+                assert current_step_len - last_step_len == 3
+            elif step == 2 or step == 3:
+                assert current_step_len - last_step_len == 4
+            else:
+                assert current_step_len - last_step_len == 1
+            step += 1
             last_step_len = current_step_len
-        # First token emits immediately, interior chunks emit every stream_interval
-        # iterations (phase-staggered by request ID), and the final chunk finishes max_tokens.
-        assert deltas[0] == 1
-        assert 1 <= deltas[1] <= stream_interval
-        assert len(deltas) >= 4
-        assert all(delta == stream_interval for delta in deltas[2:-1])
-        assert 1 <= deltas[-1] <= stream_interval
-        assert sum(deltas) == max_tokens
 
 
 @force_ampere

@@ -16,9 +16,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from enum import IntEnum
 from queue import Queue
-from typing import (TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List,
-                    Literal, NoReturn, Optional, Sequence, Set, Tuple, Union,
-                    cast)
+from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator,
+                    List, Literal, NoReturn, Optional, Sequence, Set, Tuple,
+                    Union, cast)
 
 import torch
 from strenum import StrEnum
@@ -804,59 +804,6 @@ def _without_batch_idx_first(requests: List[LlmRequest]) -> List[LlmRequest]:
     ]
 
 
-# Knuth 32-bit golden-ratio multiplier (floor(2^32 / phi)) used to stagger
-# stream_interval emission phases across concurrent requests.
-_STREAM_STAGGER_KNUTH_MULTIPLIER = 2654435761
-
-
-class _Rank0IoGate:
-    """Bounded Rank-0 GIL I/O gate for the overlap executor loop.
-
-    Temporarily closes request intake while Rank-0 runs CPU-critical executor
-    work (forward submission, sampling, and previous-batch post-processing) so
-    worker intake threads parse and submit during the GPU-wait and tail windows
-    instead of contending for the GIL.
-
-    Waits are strictly bounded by ``max_close_s`` and bypassed immediately when
-    the engine is idle, shutting down, or awaiting a blocking request fetch.
-    """
-
-    DEFAULT_MAX_CLOSE_S = 0.012  # 12 ms
-    MIN_WAIT_THRESHOLD_S = 0.0002
-
-    def __init__(self,
-                 enabled: bool,
-                 max_close_s: float = DEFAULT_MAX_CLOSE_S) -> None:
-        self.enabled = enabled
-        self.max_close_s = max_close_s
-        self._open = threading.Event()
-        self._open.set()
-        self._closed_at = 0.0
-
-    @property
-    def is_open(self) -> bool:
-        return not self.enabled or self._open.is_set()
-
-    def close(self) -> None:
-        if self.enabled:
-            self._closed_at = time.monotonic()
-            self._open.clear()
-
-    def open(self) -> None:
-        if self.enabled and not self._open.is_set():
-            self._open.set()
-
-    def release(self) -> None:
-        self._open.set()
-
-    def wait(self, bypass: bool = False) -> None:
-        if not self.enabled or self._open.is_set() or bypass:
-            return
-        remaining = self.max_close_s - (time.monotonic() - self._closed_at)
-        if remaining > self.MIN_WAIT_THRESHOLD_S:
-            self._open.wait(remaining)
-
-
 class PyExecutor:
     # Requests generate tokens, rather than finish after one forward.
     is_generation_model = True
@@ -928,7 +875,6 @@ class PyExecutor:
     _loop_iteration = 0
     _staged_at = 0
     _fetch_may_block = False
-    _io_gate: Optional[_Rank0IoGate] = None
     # Holds context final windows across passes when that empties decoder passes (set by __init__).
     ctx_decoder_batcher: Optional[CtxDecoderBatcher] = None
 
@@ -1211,11 +1157,6 @@ class PyExecutor:
         # the request-intake thread parses then (wait_for_intake_window).
         self._intake_window = threading.Event()
         self._intake_window_started = 0.0
-        self._io_gate = _Rank0IoGate(
-            enabled=(not self.disable_overlap_scheduler
-                     and not self.client_io_during_gpu_wait
-                     and getattr(self.dist, "pp_size", 1) == 1
-                     and getattr(self.dist, "rank", 0) == 0))
         self.enable_iter_perf_stats = self.llm_args.enable_iter_perf_stats
         self._fmha_step_stats_enabled = bool(step_stats_fmha_lib_classes())
         self.enable_iter_req_stats = self.llm_args.enable_iter_req_stats
@@ -4856,10 +4797,6 @@ class PyExecutor:
             self._response_channel.response_cv.notify_all()
         # A request-intake thread waiting for a GPU wait parses now.
         self._intake_window.set()
-        # getattr: standalone test stubs borrow _executor_loop_cleanup.
-        io_gate = getattr(self, "_io_gate", None)
-        if io_gate is not None:
-            io_gate.release()
         self.shutdown_event.set()
 
         # A loop that exited between the packed post-schedule exchange and
@@ -9282,8 +9219,6 @@ class PyExecutor:
                         self._submit_encoder_step(
                             scheduled_batch.encoder_requests)
 
-                    if self._io_gate is not None and self.previous_batch is not None:
-                        self._io_gate.close()
                     with self.perf_manager.record_perf_events(
                             gpu_forward_start, gpu_forward_end) as fwd_timing:
                         self._stage_mark('pre_forward')
@@ -9324,8 +9259,6 @@ class PyExecutor:
                     # Closes left by the previous iteration's terminations.
                     self.kv_cache_manager.flush_deferred_closes()
 
-                if self._io_gate is not None:
-                    self._io_gate.open()
                 # Staged responses go out now, so the response threads work
                 # while this thread waits on the sampler event below.
                 self._flush_staged_responses()
@@ -9337,8 +9270,6 @@ class PyExecutor:
                     finally:
                         if not self.is_shutdown:
                             self._intake_window.clear()
-                            if self._io_gate is not None and can_queue:
-                                self._io_gate.close()
                     # Turning off speculative decoding when Acceptance Rate is low.
                     # In overlap scheduler path, it will do an extra iter with spec decode on.
                     if self.speculation_gate is not None:
@@ -9445,14 +9376,10 @@ class PyExecutor:
                     self._stage_mark('sample')
                     self._process_previous_batch(
                         scheduled_batch if can_queue else None)
-                    if self._io_gate is not None:
-                        self._io_gate.open()
                     self._stage_mark('process_prev')
                     self.perf_manager.compute_batch_gpu_times(
                         self.previous_batch.scheduled_requests.all_requests())
                 else:
-                    if self._io_gate is not None:
-                        self._io_gate.open()
                     self._enqueue_responses([])
 
                 if defer_kv_close and not self.active_requests:
@@ -14714,46 +14641,25 @@ class PyExecutor:
 
     @staticmethod
     def _should_track_unique_tokens(
-        kv_cache_manager,
-        draft_kv_cache_manager,
-        cross_kv_cache_manager,
-        kv_cache_transceiver,
+        kv_cache_manager: Any,
+        draft_kv_cache_manager: Any,
+        cross_kv_cache_manager: Any,
+        kv_cache_transceiver: Any,
     ) -> bool:
         """Whether admitted requests must build C++ UniqueToken vectors.
 
         KVCacheManagerV2 keys block reuse on raw prompt token views rather than
-        LlmRequest unique tokens. Tracking remains enabled whenever any V1 KV
-        cache manager, cross-attention KV cache manager, or a transceiver that
-        reads unique tokens is active.
+        LlmRequest unique tokens (and cross-attention encoder unique tokens are
+        populated independently of ``mTrackUniqueTokens``). Tracking remains
+        enabled whenever any V1 KV cache manager or a transceiver that reads
+        unique tokens is active.
         """
-        if cross_kv_cache_manager is not None:
-            return True
         if any(not isinstance(manager, KVCacheManagerV2)
-               for manager in (kv_cache_manager, draft_kv_cache_manager)
-               if manager is not None):
+               for manager in (kv_cache_manager, draft_kv_cache_manager,
+                               cross_kv_cache_manager) if manager is not None):
             return True
         return (kv_cache_transceiver is not None
                 and kv_cache_transceiver.reads_unique_tokens)
-
-    def get_io_gate(self) -> Optional[Callable[[], None]]:
-        """Return the bounded Rank-0 GIL I/O gate callable when active, else None."""
-        if self._io_gate is not None and self._io_gate.enabled:
-            return self.wait_for_io_window
-        return None
-
-    def wait_for_io_window(self) -> None:
-        """Wait until Rank-0 leaves a CPU-critical overlap-loop section.
-
-        Bounded by ``_Rank0IoGate.DEFAULT_MAX_CLOSE_S`` and bypassed immediately
-        on shutdown, idle state, blocking fetch, or when no previous batch is in
-        flight.
-        """
-        gate = self._io_gate
-        if gate is None or gate.is_open:
-            return
-        gate.wait(
-            bypass=(self.is_shutdown or not self.active_requests
-                    or self._fetch_may_block or self.previous_batch is None))
 
     @nvtx_range("_handle_first_token_response")
     def _handle_first_token_response(self,
@@ -14834,10 +14740,9 @@ class PyExecutor:
                               first_gen_emit: bool = False) -> bool:
         """Whether ``_handle_responses`` emits a response for ``request`` now.
 
-        Emits on decoding iteration 1, on finish, on the first generation-only
-        content, on iterations ``2..first_content_emit_iters``, and otherwise
-        every ``stream_interval`` iterations with a per-request Knuth hash
-        phase offset so concurrent streams do not burst on the same step.
+        Emits on decoding iteration 1, on finish, every ``stream_interval``
+        iterations, on the first generation-only content, and on iterations
+        ``2..first_content_emit_iters``.
         """
         decoding_iter = request.py_decoding_iter
         if request.is_finished:
@@ -14849,12 +14754,7 @@ class PyExecutor:
         if (self.first_content_emit_iters > 1
                 and 1 < decoding_iter <= self.first_content_emit_iters):
             return True
-        if first_gen_emit or self.stream_interval <= 1:
-            return True
-        req_id = getattr(request, "py_request_id", None)
-        phase = ((int(req_id) * _STREAM_STAGGER_KNUTH_MULTIPLIER) >> 16
-                 if req_id is not None else 0)
-        return (decoding_iter + phase) % self.stream_interval == 0
+        return first_gen_emit or decoding_iter % self.stream_interval == 0
 
     def _create_request_response(
             self, request: LlmRequest,

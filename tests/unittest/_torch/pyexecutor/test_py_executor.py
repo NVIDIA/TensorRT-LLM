@@ -5633,119 +5633,6 @@ class TestPendingTransferResponseFlush:
         # Once for the retry pass and once for the following clean exit.
         assert executor._flush_pending_transfer_responses.call_count == 2
 
-    def test_overlap_loop_io_gate_transitions(self, monkeypatch):
-        """_executor_loop_overlap closes the Rank-0 I/O gate around forward and
-        post-update critical sections, reopening during GPU wait and tail."""
-        from contextlib import nullcontext
-
-        from tensorrt_llm._torch.pyexecutor.py_executor import _Rank0IoGate
-
-        executor = self._make_executor_loop_stub()
-        gate = _Rank0IoGate(enabled=True)
-        executor._io_gate = gate
-        executor._can_pause_for_rebalance = Mock(return_value=False)
-        executor._wait_for_model_engine_input_copy = Mock()
-        executor.is_shutdown = False
-        executor._intake_window = threading.Event()
-        executor._intake_window_started = 0.0
-        executor.active_requests = []
-        executor.iter_counter = 0
-        executor.kv_cache_transceiver = None
-        executor.guided_decoder = None
-        executor.speculation_gate = None
-        executor.enable_early_first_token_response = False
-        executor.execution_stream = None
-        executor.sampler = object()
-        executor.resource_manager = MagicMock()
-        executor.perf_manager = MagicMock()
-        executor.perf_manager.enabled = False
-        executor.perf_manager.create_timing_events.return_value = (None, None, None)
-        executor.perf_manager.record_perf_events.return_value = nullcontext()
-        executor._disagg_coordinator = MagicMock()
-        executor._disagg_coordinator.handle_errors_synced.return_value = False
-        executor._step_scope = Mock(return_value=nullcontext())
-        executor._check_benchmark_disagg_gate = Mock(return_value=(True, False))
-        executor._terminate_requests = Mock()
-        executor._pause_requests = Mock()
-        executor._can_queue = Mock(return_value=(True, True))
-        executor._release_unused_connector_reservations = Mock()
-        executor._prepare_disagg_gen_transmission_complete = Mock()
-        executor._handle_dynamic_draft_len = Mock()
-        executor._finalize_adp_dummy_allocation = Mock()
-        executor._maybe_prefetch_next_iter_mm_encoders = Mock()
-        executor._send_kv_async = Mock()
-        executor._handle_guided_decoder_errors = Mock()
-        executor._update_request_states = Mock()
-        executor._commit_kv_cache_stats = Mock()
-        executor._flush_iter_stats_synced = Mock()
-        executor._adp_clear_packed_sync_state = Mock()
-        executor._update_generation_requests_that_will_complete_next_iteration = Mock()
-        executor._capturable_guided_batch_id = Mock(return_value=None)
-        executor._kv_connector_terminate_requests = Mock()
-        executor._take_pending_new_active_requests = Mock(return_value=None)
-
-        scheduled_batch = types.SimpleNamespace(
-            encoder_requests=[],
-            paused_requests=[],
-            generation_requests=[],
-            context_requests=[],
-            all_requests=lambda: [],
-        )
-        executor.previous_batch = types.SimpleNamespace(
-            scheduled_requests=scheduled_batch,
-            sample_state=types.SimpleNamespace(device=None),
-        )
-        executor._prepare_and_schedule_batch = Mock(
-            side_effect=[(scheduled_batch, None), (None, None)]
-        )
-
-        events: list[str] = []
-        orig_close = gate.close
-        orig_open = gate.open
-
-        def _rec_close() -> None:
-            events.append("close")
-            orig_close()
-
-        def _rec_open() -> None:
-            if not gate.is_open:
-                events.append("open")
-            orig_open()
-
-        gate.close = _rec_close
-        gate.open = _rec_open
-        executor._forward_step = Mock(
-            side_effect=lambda *_a, **_kw: (events.append("forward"), {"logits": None})[1]
-        )
-
-        def _rec_sample(*_a, **_kw):
-            assert not gate.is_open
-            events.append("sample")
-            return types.SimpleNamespace(device=None)
-
-        executor._sample_async = Mock(side_effect=_rec_sample)
-        executor._update_requests = Mock(
-            side_effect=lambda *_a, **_kw: events.append("update_requests")
-        )
-        executor._process_previous_batch = Mock(
-            side_effect=lambda *_a, **_kw: events.append("process_prev")
-        )
-        self._patch_executor_loop_cuda(monkeypatch)
-
-        PyExecutor._executor_loop_overlap(executor)
-
-        assert events == [
-            "close",
-            "forward",
-            "open",
-            "update_requests",
-            "close",
-            "sample",
-            "process_prev",
-            "open",
-        ]
-        assert gate.is_open
-
 
 class TestOneModelMTPDraftTokenScheduling:
     """Regression tests for the one-model MTP over-scheduling bug (#16101).
@@ -6354,25 +6241,25 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
 
 
 @pytest.mark.parametrize(
-    ("kv_is_v2", "draft_kind", "has_cross_kv", "transceiver_reads", "expected"),
+    ("kv_is_v2", "draft_kind", "cross_kind", "transceiver_reads", "expected"),
     [
-        (True, None, False, None, False),
-        (True, "v2", False, False, False),
-        (False, None, False, None, True),
-        (True, "v1", False, False, True),
-        (True, None, True, False, True),
-        (True, None, False, True, True),
+        (True, None, None, None, False),
+        (True, "v2", "v2", False, False),
+        (False, None, None, None, True),
+        (True, "v1", None, False, True),
+        (True, None, "v1", False, True),
+        (True, None, None, True, True),
     ],
 )
 def test_track_unique_tokens_contract(
     kv_is_v2: bool,
     draft_kind: str | None,
-    has_cross_kv: bool,
+    cross_kind: str | None,
     transceiver_reads: bool | None,
     expected: bool,
 ) -> None:
     """Pure V2 KV managers (even with block reuse) skip C++ UniqueToken tracking,
-    while V1, cross-KV, and unique-token-reading transceivers keep it enabled."""
+    while V1 managers and unique-token-reading transceivers keep it enabled."""
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
     def _make_v2():
@@ -6380,13 +6267,16 @@ def test_track_unique_tokens_contract(
         mgr.enable_block_reuse = True
         return mgr
 
+    def _make_optional(kind: str | None):
+        if kind == "v2":
+            return _make_v2()
+        if kind == "v1":
+            return types.SimpleNamespace(enable_block_reuse=False)
+        return None
+
     kv_mgr = _make_v2() if kv_is_v2 else types.SimpleNamespace(enable_block_reuse=False)
-    draft_mgr = (
-        _make_v2()
-        if draft_kind == "v2"
-        else (types.SimpleNamespace(enable_block_reuse=False) if draft_kind == "v1" else None)
-    )
-    cross_mgr = _make_v2() if has_cross_kv else None
+    draft_mgr = _make_optional(draft_kind)
+    cross_mgr = _make_optional(cross_kind)
     transceiver = (
         None
         if transceiver_reads is None
@@ -6396,247 +6286,3 @@ def test_track_unique_tokens_contract(
         PyExecutor._should_track_unique_tokens(kv_mgr, draft_mgr, cross_mgr, transceiver)
         is expected
     )
-
-
-def test_stream_interval_knuth_stagger_preserves_first_final_and_spread() -> None:
-    """Knuth-hashed stream_interval staggering spreads phases across requests while
-    always emitting first-token, first-gen, and terminal responses."""
-    executor = object.__new__(PyExecutor)
-    executor.stream_interval = 16
-    executor.first_content_emit_iters = 1
-
-    phases = set()
-    # Power-of-two strided request IDs would collide under naive rid % 16.
-    for rid in range(0, 256, 8):
-        emitted = [
-            it
-            for it in range(1, 65)
-            if executor._should_emit_response(
-                types.SimpleNamespace(py_request_id=rid, py_decoding_iter=it, is_finished=False)
-            )
-        ]
-        assert emitted[0] == 1
-        mid = emitted[1:]
-        assert all(b - a == 16 for a, b in zip(mid, mid[1:]))
-        phases.add(mid[0] % 16)
-        # Terminal and first_gen_emit responses are never dropped or delayed.
-        assert executor._should_emit_response(
-            types.SimpleNamespace(py_request_id=rid, py_decoding_iter=7, is_finished=True),
-            emit_first_iter=False,
-        )
-        assert executor._should_emit_response(
-            types.SimpleNamespace(py_request_id=rid, py_decoding_iter=7, is_finished=False),
-            first_gen_emit=True,
-        )
-    assert len(phases) >= 8
-
-
-def test_rank0_io_gate_blocks_until_open(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Bounded Rank-0 GIL I/O gate pauses intake while closed and wakes on open."""
-    from tensorrt_llm._torch.pyexecutor.py_executor import _Rank0IoGate
-
-    executor = object.__new__(PyExecutor)
-    executor._io_gate = _Rank0IoGate(enabled=True, max_close_s=2.0)
-    executor.is_shutdown = False
-    executor.active_requests = [object()]
-    executor._fetch_may_block = False
-    executor.previous_batch = object()
-
-    executor._io_gate.close()
-    entered_wait = threading.Event()
-    finished = threading.Event()
-    orig_wait = executor._io_gate._open.wait
-
-    def _signaling_wait(timeout: float | None = None) -> bool:
-        entered_wait.set()
-        return orig_wait(timeout)
-
-    monkeypatch.setattr(executor._io_gate._open, "wait", _signaling_wait)
-
-    def _waiter() -> None:
-        executor.wait_for_io_window()
-        finished.set()
-
-    thread = threading.Thread(target=_waiter, daemon=True)
-    thread.start()
-    try:
-        assert entered_wait.wait(timeout=1.0)
-        assert not finished.is_set()
-        executor._io_gate.open()
-        assert finished.wait(timeout=1.0)
-    finally:
-        executor._io_gate.open()
-        thread.join(timeout=1.0)
-
-
-def test_rank0_io_gate_timeout_budget_and_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Closed gate waits only for the remaining 12 ms budget and skips wait once expired."""
-    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
-    from tensorrt_llm._torch.pyexecutor.py_executor import _Rank0IoGate
-
-    clock = [100.0]
-    monkeypatch.setattr(py_executor_mod.time, "monotonic", lambda: clock[0])
-
-    executor = object.__new__(PyExecutor)
-    executor._io_gate = _Rank0IoGate(enabled=True)
-    executor.is_shutdown = False
-    executor.active_requests = [object()]
-    executor._fetch_may_block = False
-    executor.previous_batch = object()
-
-    executor._io_gate.close()
-    wait_calls: list[float] = []
-    monkeypatch.setattr(executor._io_gate._open, "wait", wait_calls.append)
-
-    clock[0] = 100.004
-    executor.wait_for_io_window()
-    assert len(wait_calls) == 1
-    assert wait_calls[0] == pytest.approx(0.008)
-
-    # Once the 12 ms budget is exhausted, wait_for_io_window does not block.
-    wait_calls.clear()
-    clock[0] = 100.012
-    executor.wait_for_io_window()
-    assert wait_calls == []
-
-
-@pytest.mark.parametrize(
-    "override",
-    [
-        {"active_requests": []},
-        {"_fetch_may_block": True},
-        {"is_shutdown": True},
-        {"previous_batch": None},
-    ],
-)
-def test_rank0_io_gate_bypasses_without_waiting(
-    monkeypatch: pytest.MonkeyPatch, override: dict
-) -> None:
-    """Idle, blocking-fetch, shutdown, and no-previous-batch paths skip Event.wait."""
-    from tensorrt_llm._torch.pyexecutor.py_executor import _Rank0IoGate
-
-    executor = object.__new__(PyExecutor)
-    executor._io_gate = _Rank0IoGate(enabled=True, max_close_s=2.0)
-    executor.is_shutdown = False
-    executor.active_requests = [object()]
-    executor._fetch_may_block = False
-    executor.previous_batch = object()
-    for attr, value in override.items():
-        setattr(executor, attr, value)
-
-    executor._io_gate.close()
-    wait_spy = MagicMock()
-    monkeypatch.setattr(executor._io_gate._open, "wait", wait_spy)
-    executor.wait_for_io_window()
-    wait_spy.assert_not_called()
-
-
-@pytest.mark.parametrize("client_io_during_gpu_wait", [False, True])
-def test_worker_main_io_gate_wiring(
-    monkeypatch: pytest.MonkeyPatch, client_io_during_gpu_wait: bool
-) -> None:
-    """worker_main hooks parse_gate + submit gate by default and keeps
-    wait_for_intake_window when enable_client_io_during_gpu_wait is enabled."""
-    from tensorrt_llm.executor import worker as worker_module
-    from tensorrt_llm.executor.request import GenerationRequest
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
-
-    events: list[str] = []
-
-    class _FakePyExecutor(PyExecutor):
-        def __init__(self) -> None:
-            pass
-
-        def wait_for_intake_window(self) -> None:
-            events.append("intake_window")
-
-        def get_io_gate(self):
-            return _spy_io_gate
-
-    def _spy_io_gate() -> None:
-        events.append("io_gate")
-
-    fake_engine = _FakePyExecutor()
-    gen_req = object.__new__(GenerationRequest)
-    request_queue_holder: dict[str, "_FakeQueue"] = {}
-
-    class _FakeQueue:
-        def __init__(self, *args, name: str = "", **kwargs) -> None:
-            self.name = name
-            self.parse_gate = None
-            self._items = [gen_req, None] if name == "worker_request_queue" else []
-            if name == "worker_request_queue":
-                request_queue_holder["q"] = self
-
-        def get(self):
-            return self._items.pop(0) if self._items else None
-
-        def put(self, _item) -> None:
-            pass
-
-        def notify_with_retry(self, _msg) -> bool:
-            return True
-
-    class _FakeWorker:
-        def __init__(self, *args, **kwargs) -> None:
-            self.engine = fake_engine
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args) -> None:
-            pass
-
-        def block_subordinates(self) -> None:
-            pass
-
-        def set_result_queue(self, _q) -> None:
-            pass
-
-        def submit(self, _req) -> None:
-            events.append("submit")
-
-    fake_comm = types.SimpleNamespace(barrier=lambda: None, allgather=lambda x: [x])
-    monkeypatch.setattr(worker_module, "mpi_comm", lambda: fake_comm)
-    monkeypatch.setattr(worker_module, "mpi_rank", lambda: 0)
-    monkeypatch.setattr(worker_module, "set_mpi_session_cpp", lambda _c: None)
-    monkeypatch.setattr(worker_module, "capture_worker_process_identity", lambda _r: None)
-    monkeypatch.setattr(worker_module, "IpcQueue", _FakeQueue)
-    monkeypatch.setattr(worker_module, "FusedIpcQueue", _FakeQueue)
-    monkeypatch.setattr(worker_module, "configure_moe_launch_queues", lambda _m, e, **_kw: e)
-
-    llm_args = object.__new__(TorchLlmArgs)
-    object.__setattr__(
-        llm_args,
-        "__dict__",
-        {
-            "env_overrides": {},
-            "backend": "pytorch",
-            "moe_config": None,
-            "trust_remote_code": False,
-            "enable_client_io_during_gpu_wait": client_io_during_gpu_wait,
-        },
-    )
-    worker_queues = types.SimpleNamespace(
-        frontend_result_queue_addrs=None,
-        request_queue_addr=("req", b"k"),
-        worker_init_status_queue_addr=("status", b"k"),
-        resource_governor_queue_addr=None,
-        result_queue_addr=("result", b"k"),
-    )
-
-    worker_module.worker_main(
-        worker_queues=worker_queues,
-        log_level="info",
-        worker_cls=_FakeWorker,
-        ready_signal="READY",
-        llm_args=llm_args,
-    )
-
-    req_q = request_queue_holder["q"]
-    if client_io_during_gpu_wait:
-        assert req_q.parse_gate == fake_engine.wait_for_intake_window
-        assert events == ["submit"]
-    else:
-        assert req_q.parse_gate is _spy_io_gate
-        assert events == ["io_gate", "submit"]

@@ -3568,8 +3568,6 @@ async def test_conversation_router_follow_always_two_failed_requests_leave_no_en
 @pytest.mark.asyncio
 async def test_delegating_router_inline_routing_key_and_batched_finish():
     """Inline O(1) routing keys, batched POST /finish, and HTTP 400 fallback."""
-    from tensorrt_llm.serve.coordinator_server import CoordinatorServer
-
     lb_router = LoadBalancingRouter(server_role=None, servers=["s1", "s2"])
     conv_router = ConversationRouter(server_role=None,
                                      servers=["s1", "s2"],
@@ -3595,29 +3593,6 @@ async def test_delegating_router_inline_routing_key_and_batched_finish():
                     side_effect=AssertionError("unexpected to_thread")):
         server, _ = await delegating.get_next_server(req)
     assert server == "s1"
-
-    # CoordinatorServer.finish handles batched items payloads on POST /finish.
-    coord = SimpleNamespace(
-        cluster_storage=None,
-        finish=mock.AsyncMock(),
-        ctx_router=SimpleNamespace(pooled=False),
-        gen_router=SimpleNamespace(pooled=False),
-    )
-    coord_server = CoordinatorServer(coord)
-    raw_req = mock.AsyncMock()
-    raw_req.body = mock.AsyncMock(return_value=msgpack.packb(
-        {
-            "role": "generation",
-            "items": [[10, True], [11, False]],
-        },
-        use_bin_type=True,
-    ))
-    resp = await coord_server.finish(raw_req)
-    assert resp.status_code == 200
-    assert coord.finish.await_args_list == [
-        mock.call("generation", 10, True),
-        mock.call("generation", 11, False),
-    ]
 
     # Legacy 400 fallback replays items individually and preserves exact payloads.
     session = mock.MagicMock()
@@ -3660,17 +3635,21 @@ async def test_delegating_router_inline_routing_key_and_batched_finish():
         [[10, True], [11]],
         [[10, True], [True, True]],
         [[10, True], [11, "yes"]],
-        [[i, True] for i in range(257)],
+        "oversized",
     ],
 )
 async def test_coordinator_finish_batch_rejects_invalid_before_dispatch(
         bad_items):
     """Malformed or oversized finish batches fail 400 before releasing any ID."""
-    from tensorrt_llm.serve.coordinator_server import CoordinatorServer
+    from tensorrt_llm.serve.coordinator_server import (
+        COORDINATOR_FINISH_BATCH_MAX, CoordinatorServer)
 
+    if bad_items == "oversized":
+        bad_items = [[i, True] for i in range(COORDINATOR_FINISH_BATCH_MAX + 1)]
     coord = SimpleNamespace(
         cluster_storage=None,
         finish=mock.AsyncMock(),
+        finish_batch=mock.AsyncMock(),
         ctx_router=SimpleNamespace(pooled=False),
         gen_router=SimpleNamespace(pooled=False),
     )
@@ -3683,18 +3662,23 @@ async def test_coordinator_finish_batch_rejects_invalid_before_dispatch(
         }, use_bin_type=True))
     resp = await server.finish(raw_req)
     assert resp.status_code == 400
+    coord.finish_batch.assert_not_awaited()
     coord.finish.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_coordinator_finish_batch_boundaries_and_pooled_rejection():
-    """Empty and max-size batches succeed; pooled roles reject batched finishes."""
+    """Empty and max-size batches dispatch via finish_batch; pooled roles reject."""
     from tensorrt_llm.serve.coordinator_server import (
         COORDINATOR_FINISH_BATCH_MAX, CoordinatorServer)
+    from tensorrt_llm.serve.router import COORDINATOR_FINISH_BATCH_SIZE
+
+    assert COORDINATOR_FINISH_BATCH_SIZE <= COORDINATOR_FINISH_BATCH_MAX
 
     coord = SimpleNamespace(
         cluster_storage=None,
         finish=mock.AsyncMock(),
+        finish_batch=mock.AsyncMock(),
         ctx_router=SimpleNamespace(pooled=False),
         gen_router=SimpleNamespace(pooled=False),
     )
@@ -3710,6 +3694,7 @@ async def test_coordinator_finish_batch_boundaries_and_pooled_rejection():
         "role": "generation",
         "items": [],
     }))).status_code == 200
+    coord.finish_batch.assert_not_awaited()
     coord.finish.assert_not_awaited()
 
     max_items = [[i, True] for i in range(COORDINATOR_FINISH_BATCH_MAX)]
@@ -3718,10 +3703,11 @@ async def test_coordinator_finish_batch_boundaries_and_pooled_rejection():
                 "role": "generation",
                 "items": max_items,
             }))).status_code == 200
-    assert coord.finish.await_count == COORDINATOR_FINISH_BATCH_MAX
+    coord.finish_batch.assert_awaited_once_with(
+        "generation", [(i, True) for i in range(COORDINATOR_FINISH_BATCH_MAX)])
+    coord.finish.assert_not_awaited()
 
-    coord.finish.reset_mock()
-    coord.finish_batch = mock.AsyncMock()
+    coord.finish_batch.reset_mock()
     assert (await server.finish(
         _raw({
             "role": "generation",
@@ -3744,9 +3730,10 @@ async def test_coordinator_finish_batch_boundaries_and_pooled_rejection():
 
 @pytest.mark.asyncio
 async def test_delegating_router_finish_worker_batches_and_respects_bypass():
-    """Finish worker caps batches at 64 items and keeps pooled/disabled single."""
+    """Finish worker caps batches at COORDINATOR_FINISH_BATCH_SIZE and keeps pooled/disabled single."""
     from tensorrt_llm.llmapi.disagg_utils import ServerRole
-    from tensorrt_llm.serve.router import PooledLoadBalancingRouter
+    from tensorrt_llm.serve.router import (COORDINATOR_FINISH_BATCH_SIZE,
+                                           PooledLoadBalancingRouter)
 
     async def _run_worker(local_router, count, batch_enabled=True):
         router = CoordinatorDelegatingRouter("http://coordinator", local_router,
@@ -3773,15 +3760,18 @@ async def test_delegating_router_finish_worker_batches_and_respects_bypass():
         return posted
 
     lb = LoadBalancingRouter(server_role=None, servers=["s1"])
-    batched = await _run_worker(lb, 65, batch_enabled=True)
+    batched = await _run_worker(lb,
+                                COORDINATOR_FINISH_BATCH_SIZE + 1,
+                                batch_enabled=True)
     assert batched == [
         {
             "role": "generation",
-            "items": [[rid, True] for rid in range(64)],
+            "items":
+            [[rid, True] for rid in range(COORDINATOR_FINISH_BATCH_SIZE)],
         },
         {
             "role": "generation",
-            "req_id": 64,
+            "req_id": COORDINATOR_FINISH_BATCH_SIZE,
             "success": True,
         },
     ]
@@ -3818,30 +3808,6 @@ async def test_delegating_router_finish_worker_batches_and_respects_bypass():
             "success": True
         },
     ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("s2_load", "expected"),
-    [(0, "s2"), (7, "s2"), (8, "s1")],
-)
-async def test_conversation_router_balances_pinned_sessions_across_servers(
-        s2_load, expected):
-    """New conversations prefer fewer pinned sessions within the load bucket."""
-    router = ConversationRouter(server_role=None,
-                                servers=["s1", "s2"],
-                                new_conversation_min_match_blocks=0)
-    # Pin 3 sessions on s1 and 1 on s2; test both sides of the load bucket (8).
-    router._update_session("c1", "s1", [])
-    router._update_session("c2", "s1", [])
-    router._update_session("c3", "s1", [])
-    router._update_session("c4", "s2", [])
-    router._server_content_load["s1"] = 0
-    router._server_content_load["s2"] = s2_load
-
-    chosen, _, _ = await router.get_next_server_by_key("c-new", req_id=99)
-    assert chosen == expected
-    await router.finish_request_by_id(99)
 
 
 @pytest.mark.asyncio
@@ -4020,5 +3986,62 @@ async def test_coordinator_reaper_heap_compaction_preserves_live_expiry():
         assert (sum(
             st._num_active_requests
             for st in coordinator.gen_router._server_state.values()) == 0)
+    finally:
+        await coordinator.stop()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_reaper_yields_during_large_stale_heap_drain():
+    """Draining >1024 stale heap entries yields so concurrent selects proceed."""
+    from tensorrt_llm.llmapi.disagg_utils import (CtxGenServerConfig,
+                                                  DisaggServerConfig,
+                                                  ServerRole)
+    from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
+
+    config = DisaggServerConfig(
+        ctx_router_config=RouterConfig(type="round_robin",
+                                       server_role=ServerRole.CONTEXT),
+        gen_router_config=RouterConfig(type="load_balancing",
+                                       server_role=ServerRole.GENERATION),
+        server_configs=[
+            CtxGenServerConfig(type="gen", hostname="127.0.0.1", port=9101),
+        ],
+    )
+    coordinator = DisaggCoordinatorService(
+        config,
+        lambda *args, **kwargs: None,
+        reservation_timeout_secs=60.0,
+    )
+    try:
+        stale_count = 2100
+        for rid in range(stale_count):
+            await coordinator.select("generation", {}, rid, None)
+        reaper = coordinator._reaper_task
+        assert reaper is not None
+        # Let the reaper enter wakeup.wait() before finishing all reservations.
+        await asyncio.sleep(0)
+        assert coordinator._reaper_wakeup is not None
+        assert not coordinator._reaper_wakeup.is_set()
+
+        # Finishing all 2100 reservations schedules the reaper ahead of new tasks.
+        await coordinator.finish_batch("generation",
+                                       [(rid, True)
+                                        for rid in range(stale_count)])
+        assert len(coordinator._reservation_heap) == stale_count
+
+        heap_len_at_select: list[int] = []
+
+        async def _concurrent_select():
+            heap_len_at_select.append(len(coordinator._reservation_heap))
+            await coordinator.select("generation", {}, 9999, None)
+
+        select_task = asyncio.create_task(_concurrent_select())
+        await asyncio.wait_for(select_task, timeout=2.0)
+        assert len(heap_len_at_select) == 1
+        assert 0 < heap_len_at_select[0] < stale_count
+
+        await coordinator.finish("generation", 9999, True)
+        await asyncio.wait_for(reaper, timeout=2.0)
+        assert coordinator._reaper_task is None
     finally:
         await coordinator.stop()
