@@ -1966,9 +1966,9 @@ def _forward_with_recipe(monkeypatch: pytest.MonkeyPatch, recipe, vc_operands=No
         "AttentionForwardArgs",
         functools.partial(
             AttentionForwardArgs,
-            qk_fp8_per_tensor=not recipe.vc_attention and recipe.qk_dtype == "fp8",
-            v_fp8_per_tensor=not recipe.vc_attention and recipe.v_dtype == "fp8",
-            vc_attention=recipe.vc_attention,
+            qk_fp8_per_tensor=vc_operands is None and recipe.qk_dtype == "fp8",
+            v_fp8_per_tensor=vc_operands is None and recipe.v_dtype == "fp8",
+            vc_attention=vc_operands is not None,
             vc_operands=vc_operands,
         ),
     )
@@ -1989,8 +1989,8 @@ def _vc_operands(case: BackendCase, inputs: dict, recipe, denoise_step: tuple[in
         bshd(inputs["new_k"]),
         bshd(inputs["new_v"]),
         qk_fp8=recipe.qk_dtype == "fp8",
-        repair_budget=recipe.vc_repair_budget,
-        preprocessor=None if recipe.vc_repair_budget else VCAttentionPreprocessor(),
+        repair_budget=recipe.repair_budget,
+        preprocessor=None if recipe.repair_budget else VCAttentionPreprocessor(),
         denoise_step=denoise_step,
     )
 
@@ -2080,13 +2080,12 @@ def test_prims_ts_cache_free_fp8_recipes(
     covering both float/tensor and tensor/tensor global-scale combinations.
     """
     from tensorrt_llm._torch.attention.backends.prims_ts.context import BatchPrefillTSWrapper
-    from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+    from tensorrt_llm.visual_gen.args import QuantAttentionConfig, VCQuantAttentionConfig
 
-    recipe = QuantAttentionConfig(
-        qk_dtype=qk_dtype,
-        v_dtype=v_dtype,
-        vc_attention=vc_attention,
-        vc_repair_budget=vc_repair_budget,
+    recipe = (
+        VCQuantAttentionConfig(qk_dtype=qk_dtype, v_dtype=v_dtype, repair_budget=vc_repair_budget)
+        if vc_attention
+        else QuantAttentionConfig(qk_dtype=qk_dtype, v_dtype=v_dtype)
     )
     plans: list[dict] = []
     runs: list[dict] = []
