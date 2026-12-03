@@ -1790,6 +1790,13 @@ def test_qwen2_5_forged_fps_respects_rotary_table_at_admission() -> None:
         admit(2)
     config.max_position_embeddings = None
     assert admit(2) == 2
+    # P/D generation and E/PD prefill workers hold these tensors on the device and skip the
+    # check. Meta tensors stand in for CUDA and fail on any host read.
+    host = data["mrope_config"]
+    data["mrope_config"] = {name: value.to("meta") for name, value in host.items()}
+    config.max_position_embeddings = highest
+    assert admit(10) == 10
+    data["mrope_config"] = host
     config.max_position_embeddings = highest + 1
     data["mrope_config"]["mrope_position_ids"] = torch.empty((3, 1, 0), dtype=torch.int32)
     admit(1)

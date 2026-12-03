@@ -225,6 +225,11 @@ def validate_mrope_positions(
     # Helix decode uses global prompt positions even when this rank owns only a slice.
     prompt_length = request.total_input_len_cp
     positions = mrope_config.get("mrope_position_ids")
+    delta = mrope_config.get("mrope_position_deltas")
+    # P/D generation and E/PD prefill workers get these on the device. Skip the check there:
+    # a host read on the executor thread would wait for the in-flight forward.
+    if any(value is not None and value.device.type != "cpu" for value in (positions, delta)):
+        return
     if positions is None or positions.numel() == 0:
         first, last = 0, prompt_length - 1
     else:
@@ -239,7 +244,6 @@ def validate_mrope_positions(
         request.py_beam_width != 1 or not can_finish_disagg_on_first_token
     )
     if request.max_new_tokens > 1 or needs_disagg_decode_check:
-        delta = mrope_config.get("mrope_position_deltas")
         decode_start = prompt_length + (int(delta.item()) if delta is not None else 0)
         # Prefill produces the first token, and the final sampled token is never forwarded.
         # Decode forwards decode_start + max_new_tokens - 2 at most, plus the lookahead tokens.
