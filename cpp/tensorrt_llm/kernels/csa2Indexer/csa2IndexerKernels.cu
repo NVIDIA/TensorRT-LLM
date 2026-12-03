@@ -133,8 +133,9 @@ __global__ __launch_bounds__(256, 5) void sparseTopkBlocksKernel(SparseTopkArgs 
         if (col + 7 < n)
         {
             uint4 const w4 = reinterpret_cast<uint4 const*>(sLogits)[gidx];
-            uint32_t const m = maxBf16x2U32(maxBf16x2U32(w4.x, w4.y), maxBf16x2U32(w4.z, w4.w));
-            key = min(bf16ToOrderedKey(m), bf16ToOrderedKey(m >> 16));
+            uint32_t const m = __vminu2(__vminu2(bf16x2ToOrderedKeyU32(w4.x), bf16x2ToOrderedKeyU32(w4.y)),
+                __vminu2(bf16x2ToOrderedKeyU32(w4.z), bf16x2ToOrderedKeyU32(w4.w)));
+            key = min(m & 0xFFFFu, m >> 16);
         }
         else if (col < n)
         {

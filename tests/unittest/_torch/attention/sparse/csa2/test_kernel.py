@@ -2821,8 +2821,8 @@ def test_sm103_stage_block8_pow2_overflow_and_extent_validation(monkeypatch):
     q_deq = torch.tensor([1.0], dtype=torch.float32, device=device)
 
     def _run_stage(use_sm103: bool):
-        q = torch.empty((count, 1, 512), dtype=torch.float8_e4m3fn, device=device)
-        meta = CSA2TrtllmMetadata.for_query_tile(q, main_width)
+        q = torch.empty((count, 1, 512), dtype=torch.bfloat16, device=device)
+        meta = CSA2TrtllmMetadata.for_query_tile(q, main_width, staging_dtype=torch.float8_e4m3fn)
         meta._csa2_staged_scales = torch.zeros(2, dtype=torch.float32, device=device)
         bmm1 = torch.zeros(2, dtype=torch.float32, device=device)
         bmm2 = torch.zeros(1, dtype=torch.float32, device=device)
@@ -2872,6 +2872,7 @@ def test_sm103_stage_block8_pow2_overflow_and_extent_validation(monkeypatch):
 
     sm_pri, sm_ext, sm_lens, sm_idx, meta, scratch, bmm1, bmm2 = _run_stage(True)
     rf_pri, rf_ext, rf_lens, rf_idx, _, _, _, _ = _run_stage(False)
+    assert scratch.get("_csa2_stage_format", (None,))[0] == "sm103"
 
     assert torch.equal(sm_lens, torch.tensor([640, 640], dtype=torch.int32, device=device))
     assert torch.equal(sm_lens, rf_lens)
@@ -2921,6 +2922,7 @@ def test_sm103_stage_block8_pow2_overflow_and_extent_validation(monkeypatch):
         ],
         dim=0,
     )
+    assert scratch.get("_csa2_stage_format", (None,))[0] == "fallback"
     assert torch.equal(meta.prepared_lens, rf_lens)
     assert torch.equal(fb_bank[meta.prepared_indices[1]], rf_bank[rf_idx[1]])
 

@@ -109,17 +109,10 @@ __device__ __forceinline__ uint32_t bf16ToOrderedKey(uint32_t bits)
     return (b & 0x8000u) ? b : ((~b) & 0x7FFFu);
 }
 
-__device__ __forceinline__ uint32_t maxBf16x2U32(uint32_t a, uint32_t b)
+__device__ __forceinline__ uint32_t bf16x2ToOrderedKeyU32(uint32_t w)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint32_t out = 0;
-    asm("max.NaN.bf16x2 %0, %1, %2;" : "=r"(out) : "r"(a), "r"(b));
-    return out;
-#else
-    static_cast<void>(a);
-    static_cast<void>(b);
-    return 0;
-#endif
+    uint32_t const pos = (~w) & 0x80008000u;
+    return w ^ (pos - (pos >> 15));
 }
 
 __device__ __forceinline__ void mbarInit(uint64_t* mbar, uint32_t count)

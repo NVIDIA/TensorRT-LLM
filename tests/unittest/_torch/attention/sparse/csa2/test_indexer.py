@@ -2759,6 +2759,14 @@ def test_sm103_sparse_topk_v2_pre_mqa_and_full_logits_bitwise_exact(monkeypatch)
     logits[0, 1024:2048] = -0.0
     logits[1, ::5] = 2.0
     logits[2, 17] = float("nan")
+    # Row 3: negative NaN (0xFFC0) in a low-scoring group with 512 distinct higher-scoring groups
+    # verifies per-element ordered-key pruning matches sparse_logits_topk_ bit-for-bit.
+    logits[3].fill_(-10.0)
+    logits[3, 0:8] = -10.0
+    logits[3].view(torch.uint16)[0] = 0xFFC0
+    logits[3, 8 : 8 + 512 * 8 : 8] = torch.linspace(
+        1.0, 10.0, 512, device="cuda", dtype=torch.bfloat16
+    )
     counts = torch.full((rows,), 16384, device="cuda", dtype=torch.int32)
     counts[0] = 300
     counts[1] = 512
@@ -2949,11 +2957,12 @@ def test_sm103_sparse_topk_v2_pre_mqa_and_full_logits_bitwise_exact(monkeypatch)
         ]
         metadata.csa2_request_lengths = [fl_next_n] * num_reqs
         metadata.csa2_global_max_positions = {0: width}
-        metadata.csa2_global_page_sizes = {0: 64}
-        tbl = torch.arange(num_reqs * fl_pages, device="cuda", dtype=torch.int32).view(
-            num_reqs, fl_pages
+        metadata.csa2_global_page_sizes = {0: 128}
+        src_pages = fl_pages // 2
+        tbl = torch.arange(num_reqs * src_pages, device="cuda", dtype=torch.int32).view(
+            num_reqs, src_pages
         )
-        tbl[0, 2] = -1  # unbacked hole page
+        tbl[0, 1] = -1  # unbacked 128-token global block -> hole at index columns 128..255
         row_req = torch.arange(num_reqs, device="cuda").repeat_interleave(fl_next_n)
         vis_e2e = torch.tensor(
             [width - 16 * r - fl_next_n + t + 1 for r in range(num_reqs) for t in range(fl_next_n)],
@@ -2979,8 +2988,10 @@ def test_sm103_sparse_topk_v2_pre_mqa_and_full_logits_bitwise_exact(monkeypatch)
         indexer_obj = CSA2Indexer(layout, 0, 32, 128)
         fl_hits: list[bool] = []
         mask_hits: list[bool] = []
+        seen_logits: list[torch.Tensor] = []
         orig_fl = indexer_obj._full_logits
         orig_mask = idx_mod.mask_logits_
+        orig_sel = indexer_obj._select_paged_logits
 
         def spy_fl(*args, **kwargs):
             res = orig_fl(*args, **kwargs)
@@ -2991,9 +3002,17 @@ def test_sm103_sparse_topk_v2_pre_mqa_and_full_logits_bitwise_exact(monkeypatch)
             mask_hits.append(True)
             return orig_mask(*args, **kwargs)
 
+        def spy_sel(md, logits_in, *args, **kwargs):
+            out_sel = orig_sel(md, logits_in, *args, **kwargs)
+            seen_logits.append(logits_in.clone())
+            return out_sel
+
         with monkeypatch.context() as patch:
             patch.setattr(indexer_obj, "_full_logits", spy_fl)
+            patch.setattr(indexer_obj, "_deepgemm_page_mask", lambda *a, **kw: False)
+            patch.setattr(indexer_obj, "_select_paged_logits", spy_sel)
             patch.setattr(idx_mod, "mask_logits_", spy_mask)
+            patch.setattr(idx_mod, "fused_decode_select_supported", lambda *a, **kw: False)
             metadata._csa2_forward_serial = 10 + num_reqs
             out_with_fl = indexer_obj(state, 0, fl_rows).clone()
         assert fl_hits == [True]
@@ -3001,6 +3020,21 @@ def test_sm103_sparse_topk_v2_pre_mqa_and_full_logits_bitwise_exact(monkeypatch)
 
         with monkeypatch.context() as patch:
             patch.setattr(indexer_obj, "_full_logits", lambda *a, **kw: None)
+            patch.setattr(indexer_obj, "_deepgemm_page_mask", lambda *a, **kw: False)
+            patch.setattr(indexer_obj, "_select_paged_logits", spy_sel)
+            patch.setattr(idx_mod, "mask_logits_", spy_mask)
+            patch.setattr(idx_mod, "fused_decode_select_supported", lambda *a, **kw: False)
             metadata._csa2_forward_serial = 20 + num_reqs
             out_without_fl = indexer_obj(state, 0, fl_rows).clone()
-        assert torch.equal(out_with_fl, out_without_fl)
+        assert mask_hits, "control run must call mask_logits_"
+        logits_fl, logits_dg = seen_logits
+        for r in range(fl_rows):
+            vlen = int(metadata.csa2_indexer_visible_lengths[r].item())
+            assert torch.equal(logits_fl[r, :vlen], logits_dg[r, :vlen])
+        # Unbacked global page 1 (columns 128..255) of request 0 must be -inf and never selected.
+        assert torch.isneginf(logits_fl[:fl_next_n, 128:256]).all()
+        assert not ((out_with_fl[:fl_next_n] >= 128) & (out_with_fl[:fl_next_n] < 256)).any()
+        assert torch.equal(
+            logits_fl.gather(1, out_with_fl.long()).sort(dim=1).values,
+            logits_dg.gather(1, out_without_fl.long()).sort(dim=1).values,
+        )

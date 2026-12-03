@@ -8392,7 +8392,6 @@ def stage_selected_rows(
         # force fallback compaction so StageDequantKernel never reads SM103 scratch.
         compact = True
     if compact:
-        scratch["_csa2_stage_format"] = ("fallback", token)
         _launch(
             ("stage_compact", fp8, has_main, premapped, device.index),
             lambda: ns.StageCompactKernel(fp8, has_main, premapped),
@@ -8443,6 +8442,7 @@ def stage_selected_rows(
                 int(slot_cs),
                 _stream(device),
             )
+        scratch["_csa2_stage_format"] = ("fallback", token)
     extra_rows = int(metadata.extra_pool.shape[1])
     _check(
         swa_pool.data_ptr() % 16 == 0
