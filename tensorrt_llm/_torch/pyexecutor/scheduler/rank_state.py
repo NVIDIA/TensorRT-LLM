@@ -140,6 +140,51 @@ class RankSpecDecodingStats(NamedTuple):
         return cls(int(data[0]), int(data[1]), int(data[2]))
 
 
+class RankMoeLoadBalancerStats(NamedTuple):
+    """Adaptive-MoE counters captured by the owning rank: cumulative windows, installs, installed
+    layers and copied bytes, the latest window's imbalance and whether the balancer runs."""
+
+    windows: int
+    installs: int
+    installed_layers: int
+    copied_bytes: int = 0
+    imbalance: float = 0.0
+    enabled: int = 0
+
+    @classmethod
+    def wire_size(cls) -> int:
+        return len(cls._fields)
+
+    @classmethod
+    def deserialize(cls, data: list[int | float]) -> RankMoeLoadBalancerStats:
+        """Restore an immutable counter snapshot, rejecting an incorrect field count."""
+        if len(data) != cls.wire_size():
+            raise ValueError(f"MoE snapshot requires {cls.wire_size()} fields")
+        return cls(*_typed_fields(cls, data, ("imbalance",)))
+
+    @classmethod
+    def of(cls, counters: dict[str, int | float]) -> RankMoeLoadBalancerStats:
+        """From the balancer's counters (``AdaptiveRuntime.counters``)."""
+        return cls(
+            counters["windows"],
+            counters["installs"],
+            counters["installedLayers"],
+            counters["copiedBytes"],
+            counters["imbalance"],
+            counters["enabled"],
+        )
+
+    def as_dict(self) -> dict[str, int | float]:
+        return dict(
+            windows=self.windows,
+            installs=self.installs,
+            installedLayers=self.installed_layers,
+            copiedBytes=self.copied_bytes,
+            imbalance=self.imbalance,
+            enabled=self.enabled,
+        )
+
+
 @dataclass
 class RankIterStatsPayload:
     """Per-rank iteration payload piggybacked on the ADP allgather."""
@@ -149,6 +194,9 @@ class RankIterStatsPayload:
     _KV_LOAD_FIELD_COUNT: ClassVar[int] = 3
     _SNAPSHOT_WIRE_VERSION: ClassVar[int] = -3
     _OBSERVATIONS_WIRE_VERSION: ClassVar[int] = -5
+    # The observations layout with one more presence flag, for the MoE load-balancer
+    # counters that follow the observations.
+    _MOE_WIRE_VERSION: ClassVar[int] = -6
     _QUEUED_WIRE_VERSION: ClassVar[int] = -4
     _QUEUED_FIELDS: ClassVar[tuple[str, ...]] = (
         "num_queued_context_requests",
@@ -183,6 +231,7 @@ class RankIterStatsPayload:
     has_pending_work: bool = False
     kv_transfer_outcomes: tuple[int, int, int] | None = None
     conversation_activity: ConversationActivityStats | None = None
+    moe_load_balancer_stats: RankMoeLoadBalancerStats | None = None
 
     def serialize(self, include_kv_cache_load: bool = False) -> list[int | float]:
         """Serialize to a flat list for allgather transport."""
@@ -213,11 +262,15 @@ class RankIterStatsPayload:
         )
         queued_values = [getattr(self, name) for name in self._QUEUED_FIELDS]
         observations = (self.kv_transfer_outcomes, self.conversation_activity)
-        has_observations = any(value is not None for value in observations)
+        has_moe_stats = self.moe_load_balancer_stats is not None
+        # The MoE layout extends the observations layout, so it carries their flags too.
+        has_observations = has_moe_stats or any(value is not None for value in observations)
         has_extended_stats = any(queued_values) or self.has_pending_work or has_observations
         if any(snapshot is not None for snapshot in snapshots) or has_extended_stats:
             version = self._SNAPSHOT_WIRE_VERSION
-            if has_observations:
+            if has_moe_stats:
+                version = self._MOE_WIRE_VERSION
+            elif has_observations:
                 version = self._OBSERVATIONS_WIRE_VERSION
             elif has_extended_stats:
                 version = self._QUEUED_WIRE_VERSION
@@ -226,6 +279,7 @@ class RankIterStatsPayload:
                 int(include_kv_cache_load),
                 *(int(snapshot is not None) for snapshot in snapshots),
                 *(int(value is not None) for value in observations if has_observations),
+                *((1,) if has_moe_stats else ()),
                 *values,
             ]
             for snapshot in snapshots:
@@ -237,6 +291,8 @@ class RankIterStatsPayload:
         for observation in observations:
             if observation is not None:
                 values.extend(observation)
+        if has_moe_stats:
+            values.extend(self.moe_load_balancer_stats)
         return values
 
     @classmethod
@@ -252,8 +308,9 @@ class RankIterStatsPayload:
         Raises:
             ValueError: The header is incomplete or contains an unsupported version or flag.
         """
-        has_observations = bool(data) and data[0] == cls._OBSERVATIONS_WIRE_VERSION
-        header_size = cls._SNAPSHOT_HEADER_SIZE + 2 * has_observations
+        has_observations = bool(data) and data[0] <= cls._OBSERVATIONS_WIRE_VERSION
+        has_moe_stats = bool(data) and data[0] == cls._MOE_WIRE_VERSION
+        header_size = cls._SNAPSHOT_HEADER_SIZE + 2 * has_observations + has_moe_stats
         if (
             len(data) < header_size
             or data[0]
@@ -261,6 +318,7 @@ class RankIterStatsPayload:
                 cls._SNAPSHOT_WIRE_VERSION,
                 cls._QUEUED_WIRE_VERSION,
                 cls._OBSERVATIONS_WIRE_VERSION,
+                cls._MOE_WIRE_VERSION,
             )
             or any(flag not in (0, 1) for flag in data[1:header_size])
         ):
@@ -278,6 +336,7 @@ class RankIterStatsPayload:
                 if has_observations
                 else 0
             )
+            + (RankMoeLoadBalancerStats.wire_size() * int(data[8]) if has_moe_stats else 0)
             + (len(cls._QUEUED_FIELDS) + 1 if data[0] <= cls._QUEUED_WIRE_VERSION else 0)
         )
 
@@ -289,8 +348,9 @@ class RankIterStatsPayload:
             expected_size = cls.snapshot_payload_size(values)
             if len(values) != expected_size:
                 raise ValueError(f"Snapshot payload requires {expected_size} fields")
-            has_observations = values[0] == cls._OBSERVATIONS_WIRE_VERSION
-            header_size = cls._SNAPSHOT_HEADER_SIZE + 2 * has_observations
+            has_observations = values[0] <= cls._OBSERVATIONS_WIRE_VERSION
+            has_moe_stats = values[0] == cls._MOE_WIRE_VERSION
+            header_size = cls._SNAPSHOT_HEADER_SIZE + 2 * has_observations + has_moe_stats
             scalar_end = (
                 header_size
                 + cls._ITER_STATS_FIELD_COUNT
@@ -332,6 +392,11 @@ class RankIterStatsPayload:
                 end = cursor + ConversationActivityStats.wire_size()
                 result.conversation_activity = ConversationActivityStats.deserialize(
                     values[cursor:end]
+                )
+                cursor = end
+            if has_moe_stats and values[8]:
+                result.moe_load_balancer_stats = RankMoeLoadBalancerStats.deserialize(
+                    values[cursor : cursor + RankMoeLoadBalancerStats.wire_size()]
                 )
             return result
         scalar_field_count = cls._ITER_STATS_FIELD_COUNT + cls._KV_LOAD_FIELD_COUNT

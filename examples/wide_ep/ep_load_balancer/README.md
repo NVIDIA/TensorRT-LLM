@@ -344,6 +344,39 @@ moe_config:
 * **Prefill CUDA graphs**: `prefill_cuda_graph_backend: breakable` is supported. The MoE layers are captured, including the HALO-R kernel; the graph breaks only where the breakable runner already breaks (attention). Every layer call hands the device the same READY value and route target: every launch publishes READY 1, and the next launch of the layer waits for every rank's READY and resets the row before its count exchange; the route wait waits for the kernel's launch completion event, then for `auxiliary_sms`, and then resets its counter. A replay therefore needs no host bookkeeping, and eager calls and replays can be mixed. The capture pass runs each bucket for the first time under the serving MoE communication timeouts, so a layer's first eager launch at each bucket size waits up to the warmup timeout (`TRTLLM_MOE_COMM_WARMUP_TIMEOUT_SEC`, 1800 s by default) for its peers; the captured launches keep the serving timeout.
 * **Failures**: a HALO-R kernel that cannot plan or route (a timeout waiting for a peer, an invalid route) stops the process with a CUDA error before any routes or helper weights it computed are used.
 
+## Adaptive EP Load Balancer
+
+Adaptive EPLB balances the decode steps of a run. Every expert keeps one copy on its home rank, and the slots beyond one per expert hold replicas of hot experts:
+
+1. While the generation steps run, every MoE layer counts its routed tokens per expert on the GPU, in the same launch that maps them to slots, so CUDA graphs capture both. A statistics window lasts as many decode steps as it takes to count about 512 routed tokens per expert, a few steps at large batches and a few dozen at small ones.
+2. At the end of a window, the ranks gather their statistics. A decision process on every rank plans a new placement per layer and prices it with a time model of the MoE backend's kernels. All ranks reach the same decision.
+3. A layer is installed only when its predicted gain per step, counted over the decode steps the running requests still have, repays the measured cost of copying its experts (timed at start-up, then on every install). The new placement must also gain on the latest earlier statistics window that neither it nor the installed placement was planned on, when there is one. The rate at which installed placements fall behind the load sets how often the decisions run, not whether a layer is installed. The copies go into free slots on a copy stream, between peer ranks over MNNVL memory, and the new routing takes effect on all ranks at the same step.
+
+An example configuration for a model with 384 routed experts on 32 GPUs:
+
+```bash
+cat > ./config_adaptive.yaml <<EOF
+enable_attention_dp: true
+moe_config:
+    backend: MEGAMOE_CUTEDSL
+    load_balancer:
+      mode: adaptive
+      num_slots: 512    # 384 experts + 4 replica slots on each of 32 EP ranks, at most half of them filled
+EOF
+```
+
+Adaptive EPLB has the following constraints:
+
+* **Backend**: a MoE backend that declares `supports_adaptive_eplb`, currently `MEGAMOE_CUTEDSL`; other backends are rejected when the model is built.
+* **Time model**: the backend's time model gives only the structure of its kernels' time (a read per slot with rows, a cost per row and per extra tile); the costs are measured on the deployment's GPUs. With `time_model: auto` (the default) the start-up looks up the calibration of this run (GPU, EP group, slots, decode kernels) in `calibration_cache_dir`, by default `adaptive_eplb` under `TRTLLM_CACHE_DIR`; without one it times random slot loads on a live MoE layer during the CUDA graph warmup, before capture, which takes seconds per decode bucket, and caches the result. A bucket whose held-out loads disagree with the fit keeps adaptive EPLB off. `time_model: off` keeps adaptive EPLB off. Whenever no calibration holds, adaptive EPLB logs why and stays off: the MoE layers serve their home layouts.
+* **GPUs**: all EP ranks in one NVLink domain (one node, or the nodes of one MNNVL domain): the expert weights live in MNNVL memory that every rank maps. Otherwise adaptive EPLB logs why and stays off.
+* **Workload**: only steps whose batch holds generation requests alone are counted, so adaptive EPLB follows the decode load, as on the generation servers of disaggregated serving. Steps with context requests run on the installed placement without being counted.
+* **Failures**: an error of the runtime, including EP ranks that reach different decisions, is logged and turns adaptive EPLB off for the rest of the run; the placements in use keep serving.
+* **Parallelism**: expert parallelism (`moe_expert_parallel_size` greater than 1) without the MoE smart router; the expert count must be divisible by the EP size.
+* **Fields**: `mode`, `num_slots`, `balance` (`off` serves the home slots as without a load balancer), `rows_per_expert`, `time_model`, `calibration_cache_dir` and the `calibration_*` sizes of the measurement. `num_slots` is required, must be at least the expert count, and must be divisible by the EP size. A calibration must hold for the GPU, the EP group, the slots, the kernels and every decode bucket of the deployment (its CUDA graph batch sizes and the largest batch its `max_batch_size` and `max_num_tokens` admit), else adaptive EPLB logs why and stays off.
+* **Balancing off**: `balance: off` keeps the replica slots configured but runs every balanced MoE layer as without a load balancer: the backend launches the kernel of the expert count per rank on the home slots, with no route table lookup, statistics or runtime. Balancing pays a fixed cost per step (the route table lookup and the kernel over the wider slot axis) that a decode step with few tokens per GPU may not earn back. On DeepSeek-V4-Pro NVFP4 with MTP (3 draft tokens), attention DP and EP16 on four GB300 nodes of one NVL72 rack, natural-length decode over prompt sets A, B and A again, measured on an earlier revision of this change, the step time of adaptive EPLB minus no balancing (positive: balancing slower), two runs each, was: at 16 requests per GPU +0.06 to +0.48 ms in the A and return-to-A segments (not every run resolved above the run-to-run floor) and +0.07 to +0.08 ms in B; at 32, +0.17 to +0.22 ms in A and return-to-A and -0.02 to -0.03 ms in B; at 64, -0.23 to -0.32 ms in A and return-to-A and -1.07 to -1.09 ms in B; at 128, -1.17 to -1.32 ms in A and return-to-A and -2.85 to -2.91 ms in B. Set `off` for a deployment whose decode batches stay at the low end, where balancing measured slower.
+* **Replica slots**: a placement fills at most half of the replica slots, `ep_size * ceil(r / 2)` of them for `r` replica slots per rank. The other half stays empty, so that every install has free slots to copy its new replicas into while the current replicas keep serving. In the example above, at most 64 of the 128 replica slots hold replicas at any time.
+
 ## Modeling V2 targets
 
 A [Modeling V2](../../../tensorrt_llm/_torch/modeling_v2/README.md) target runs only the EPLB modes it implements. When a deployment sets `modeling_v2` (`auto` or `require`) together with `moe_config.load_balancer`, the engine builds a target only if the target implements the deployment's EPLB mode. Otherwise `auto` builds the built-in model, which implements every mode above, and `require` fails with the reason.
