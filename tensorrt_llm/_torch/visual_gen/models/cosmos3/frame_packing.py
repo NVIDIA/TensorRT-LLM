@@ -59,11 +59,11 @@ class FramePacking:
         return packed.view(batch, n * (a + p), dim)
 
     def vision(self, packed: torch.Tensor) -> torch.Tensor:
-        """The vision tokens ``[B, n*P, D]`` of the packed ``[B, n*(A+P), D]``: a view
-        for one frame, a copy for several."""
+        """The vision tokens of the packed ``[B, n*(A+P), D]``, one frame per row of
+        ``[B, n, P, D]``: a view, nothing is copied."""
         n, a, p = self.num_frames, self.action_tokens, self.vision_tokens
         batch, _, dim = packed.shape
-        return packed.view(batch, n, a + p, dim)[:, :, a:].reshape(batch, n * p, dim)
+        return packed.view(batch, n, a + p, dim)[:, :, a:]
 
     def frame_slices(self, frame: int) -> tuple[slice, slice]:
         """Token ranges of ``frame``'s action rows and vision tokens within the chunk."""

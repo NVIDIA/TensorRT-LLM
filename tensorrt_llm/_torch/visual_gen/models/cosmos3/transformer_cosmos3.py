@@ -1599,7 +1599,8 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         return x.reshape(B, T * Hp * Wp, p * p * C)
 
     def unpatchify(self, tokens: torch.Tensor, T: int, H: int, W: int) -> torch.Tensor:
-        """[B, T*Hp*Wp, p*p*C] -> [B, C, T, H, W], cropping padding if needed."""
+        """[B, T*Hp*Wp, p*p*C], or the same tokens one frame per row
+        [B, T, Hp*Wp, p*p*C], -> [B, C, T, H, W], cropping padding if needed."""
         B = tokens.shape[0]
         p = self.latent_patch_size
         C = self.latent_channel_size
@@ -2143,7 +2144,15 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         hidden = x
 
         hidden = self.sharder.gather(hidden, dim=1, unpad_to=num_tokens)
-        return self.unpatchify(self.llm2vae(packing.vision(hidden)), T, H, W)
+        if packing.num_frames == 1:
+            # One frame's vision rows are contiguous in the packed chunk.
+            tokens = self.llm2vae(packing.vision(hidden).flatten(1, 2))
+        else:
+            # The vision rows of several frames are not: the output projection runs over
+            # the packed chunk, action rows included (A of every A + P rows), and the
+            # vision rows of its output are read as a view, so no hidden row is copied.
+            tokens = packing.vision(self.llm2vae(hidden))
+        return self.unpatchify(tokens, T, H, W)
 
     def _sim_rope_tables(
         self,
