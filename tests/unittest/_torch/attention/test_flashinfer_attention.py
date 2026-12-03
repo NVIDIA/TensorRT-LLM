@@ -677,7 +677,7 @@ class TestFlashInferAttention(unittest.TestCase):
         shape: a short query over a long cached prefix, a longer chunk, and a
         decode request in the same batch)."""
         if not flashinfer_backend._is_sm120_prims_prefill_arch():
-            self.skipTest("cute-dsl-prims needs SM120/121")
+            self.skipTest("cute-dsl-prims needs SM120")
 
         num_heads, num_kv_heads, head_dim = 16, 2, 256
         cached = [2048, 96, 300]
@@ -1935,16 +1935,20 @@ _PRIMS_ELIGIBLE = dict(num_heads=16,
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("plan_overrides, expected", [
-    ({}, True),
-    ({
-        "kv_dtype": torch.bfloat16
-    }, False),
-    ({
-        "attention_mask_data": object()
-    }, False),
-],
-                         ids=["fp8_kv", "bf16_kv", "custom_mask"])
+@pytest.mark.parametrize(
+    "plan_overrides, expected", [
+        ({}, True),
+        ({
+            "kv_dtype": torch.bfloat16
+        }, False),
+        ({
+            "attention_mask_data": object()
+        }, False),
+        ({
+            "head_dim": 80
+        }, False),
+    ],
+    ids=["fp8_kv", "bf16_kv", "custom_mask", "head_dim_80"])
 def test_prims_fp8_prefill_routing(monkeypatch, plan_overrides, expected):
     """FP8-KV paged prefill moves from FA2 to cute-dsl-prims only where prims
     serves the same call."""
