@@ -89,6 +89,7 @@ def _make_runner(dist, max_batch=64, dummy_ok=True, rank=0):
         skip_adp_count_gather=False,
     )
     runner._sample_type_resolver = None
+    runner.spec_cache_graph_eligible = None
     runner._round_up_batch_size_with_draft_len = lambda bs, draft_len: 4 if bs <= 4 else 8
     dummy = SimpleNamespace(py_request_id=-1) if dummy_ok else None
     runner._get_or_create_padding_dummy = lambda rm, draft_len: dummy
