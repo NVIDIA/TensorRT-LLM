@@ -86,8 +86,34 @@ A `forward` can also call methods of the Target or functions of the ModelCore
 that group the ops of one part of the model, as long as they call their ops in
 execution order.
 
+Branches in `forward` that meet the rules. Sketches again:
+
+```python
+if core.is_moe[i]:                         # model structure
+    x = moe(x, layer.moe_w)
+else:
+    x = mlp(x, layer.mlp_w)
+
+if inputs_embeds is None:                  # the step's input
+    x = embed(input_ids, core.embed_w)
+
+if rows <= core.fused_norm_max_rows:       # one fused op, or the ops it replaces
+    x, residual = fused_allreduce_norm(x, residual, layer.norm_w)
+else:
+    x = allreduce(x)
+    x, residual = add_rms_norm(x, residual, layer.norm_w)
+```
+
+In the last branch the boundary was fixed at load, and both sequences are
+written out in execution order. This is for judging a branch that exists. It
+does not ask a clean-up to add one.
+
 Does not meet the rules:
 
+- `forward` picks between two ops that compute the same thing: they have the
+  same inputs, outputs and reference, and differ in the kernel, such as a GEMM
+  for few rows and a GEMM for many rows. That is one op. The choice is made
+  inside it, at a boundary passed in from load.
 - `forward` tests on every step whether a kernel or its handle exists.
 - A mode flag is rewritten on every step and read by a dozen methods, so a
   change to decode can affect prefill.
