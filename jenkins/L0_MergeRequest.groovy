@@ -139,6 +139,7 @@ RELEASE_CHECK_CHOICE = env.releaseCheckChoice ? env.releaseCheckChoice : STAGE_C
 BUILD_CHECK_CHOICE = env.buildCheckChoice ? env.buildCheckChoice : STAGE_CHOICE_NORMAL
 X86_TEST_CHOICE = env.x86TestChoice ? env.x86TestChoice : STAGE_CHOICE_NORMAL
 SBSA_TEST_CHOICE = env.SBSATestChoice ? env.SBSATestChoice : STAGE_CHOICE_NORMAL
+OSS_COMPLIANCE_CHECK_CHOICE = env.ossComplianceCheckChoice ? env.ossComplianceCheckChoice : STAGE_CHOICE_NORMAL
 
 // "Fail Fast" feature is enabled by default for the pre-merge pipeline.
 // "Fail Fast" feature is always disabled for the post-merge pipeline.
@@ -2759,6 +2760,11 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
         "OSS-Compliance-Check": {
             script {
                 stage("[OSS-Compliance-Check] Run") {
+                    if (OSS_COMPLIANCE_CHECK_CHOICE == STAGE_CHOICE_SKIP) {
+                        echo "OSS Compliance Check is skipped due to Jenkins configuration"
+                        jUtils.markStageSkippedForConditional(STAGE_NAME)
+                        return
+                    }
                     // Nightly releases always scan; merge requests scan only when compliance files change.
                     def isNightlyRelease = runMode == "nightly_release"
                     if (!isNightlyRelease && !testFilter[(OSS_COMPLIANCE_FILE_CHANGED)]) {
