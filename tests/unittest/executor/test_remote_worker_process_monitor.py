@@ -315,6 +315,22 @@ def test_explicit_watch_host_and_fixed_port_reach_standalone_helper(monkeypatch,
         monitor.close()
 
 
+def test_helper_starts_without_its_directory_on_sys_path(monkeypatch):
+    # With PYTHONSAFEPATH (Python 3.11+), which the helper inherits, Python does
+    # not put the helper's directory on sys.path; it still loads its framing.
+    monkeypatch.setenv("PYTHONSAFEPATH", "1")
+    monkeypatch.setenv("TRTLLM_WORKER_WATCH_HOST", "127.0.0.1")
+    monitor = remote.RemoteWorkerProcessMonitor(1)
+    try:
+        watch = remote.WorkerProcessWatch(monitor.endpoint, 0)
+        try:
+            assert monitor.wait_ready(timeout=10)
+        finally:
+            watch.close()
+    finally:
+        monitor.close()
+
+
 @pytest.mark.parametrize("setting", [None, "", "0"])
 def test_remote_supervision_is_off_unless_explicitly_enabled(monkeypatch, log, setting):
     # Supervision needs a worker-to-proxy TCP path that remote MPI deployments

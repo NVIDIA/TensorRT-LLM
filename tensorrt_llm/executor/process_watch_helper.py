@@ -25,8 +25,16 @@ import zmq
 if __package__:
     from .hmac_framing import sign_frame
 else:
-    # Run by path, this directory is on sys.path and the package is not loaded.
-    from hmac_framing import sign_frame
+    # Run by path, the package is not loaded. Load the sibling module by its
+    # path: with PYTHONSAFEPATH set, this directory is not on sys.path.
+    import importlib.util
+
+    _spec = importlib.util.spec_from_file_location(
+        "hmac_framing", os.path.join(os.path.dirname(os.path.abspath(__file__)), "hmac_framing.py")
+    )
+    _hmac_framing = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_hmac_framing)
+    sign_frame = _hmac_framing.sign_frame
 
 HEARTBEAT_INTERVAL = 0.5
 # How long the worker waits for the helper's first report to be sent.
