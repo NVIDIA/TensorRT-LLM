@@ -1611,11 +1611,15 @@ class DeepseekV4Gate(nn.Module):
         )
 
     def forward(
-        self, hidden_states: torch.Tensor, partials: bool = False
+        self,
+        hidden_states: torch.Tensor,
+        partials: bool = False,
+        defer: bool = True,
     ) -> Union[torch.Tensor, RouterLogitPartials]:
         """FP32 router logits; with ``partials`` (the caller's MoE routes only in a launch that
         accepts ``RouterLogitPartials``) mid-size token counts get K-chunk partials and eligible
-        SM103 large batches defer the router GEMM into the fused route+quant kernel."""
+        SM103 large batches defer the router GEMM into the fused route+quant kernel when
+        ``defer`` is True and the autotuner is not tuning."""
         if hidden_states.shape[0] == 0:
             # An empty attention-DP peer still joins expert communication, but
             # the router's cuBLAS fallback does not accept an empty GEMM.
@@ -1626,6 +1630,7 @@ class DeepseekV4Gate(nn.Module):
             return router_partials.router_logit_partials(hidden_states, self.weight)
         if (
             partials
+            and defer
             and not self.is_hashed
             and IS_CUTLASS_DSL_AVAILABLE
             and hidden_states.is_cuda
@@ -1634,13 +1639,16 @@ class DeepseekV4Gate(nn.Module):
             and hidden_states.shape[0] >= 8192
             and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
         ):
-            from ..moe.kernels.blackwell.dsv4_fused_router_quant import (
-                DeferredRouterGemm,
-                supports_fused_router_quant,
-            )
+            from ..autotuner import AutoTuner
 
-            if supports_fused_router_quant(hidden_states, self.weight):
-                return DeferredRouterGemm(hidden_states, self.weight)
+            if not AutoTuner.get().is_tuning_mode:
+                from ..moe.kernels.blackwell.dsv4_fused_router_quant import (
+                    DeferredRouterGemm,
+                    supports_fused_router_quant,
+                )
+
+                if supports_fused_router_quant(hidden_states, self.weight):
+                    return DeferredRouterGemm(hidden_states, self.weight)
         return router_gemm_autotuned(hidden_states, self.weight)
 
     def load_weights(self, weights: List[Dict]):
@@ -2171,7 +2179,11 @@ class DeepseekV4MoE(nn.Module):
             and takes_partials is not None
             and takes_partials(routing_aux=image_mask)
         ):
-            router_logits = self.gate(hidden_states, partials=True)
+            router_logits = self.gate(
+                hidden_states,
+                partials=True,
+                defer=moe_hooks is None or moe_hooks.post_routing is None,
+            )
         else:
             router_logits = self.gate(hidden_states)
         if moe_hooks is not None and isinstance(

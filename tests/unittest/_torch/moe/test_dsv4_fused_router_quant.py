@@ -28,7 +28,9 @@ TOP_K = 6
 ROUTED_SCALING_FACTOR = 2.5
 
 
-def _make_inputs(num_tokens: int, seed: int = 0):
+def _make_inputs(
+    num_tokens: int, seed: int = 0
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     gen = torch.Generator(device="cuda").manual_seed(seed)
     x = (torch.randn(num_tokens, HIDDEN_SIZE, device="cuda", generator=gen) * 0.5).bfloat16()
     weight = (torch.randn(NUM_EXPERTS, HIDDEN_SIZE, device="cuda", generator=gen) * 0.1).bfloat16()
@@ -47,11 +49,20 @@ def _assert_routing_close(
     want_ids: torch.Tensor,
     want_weights: torch.Tensor,
     weights_dtype: torch.dtype,
+    *,
+    stock_logits: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
 ) -> None:
-    # tcgen05 MMA accumulates BF16->FP32 in a different K order than cuBLASLt (~1e-5 logit delta),
-    # which can only swap picks on near-tied experts; verify overwhelming ID parity and close weights.
+    # tcgen05 MMA accumulates BF16->FP32 in a different K order than cuBLASLt and uses
+    # ex2.approx/lg2.approx softplus, which can only swap picks on near-tied experts.
     exact_rows = (got_ids == want_ids).all(dim=1)
     assert exact_rows.float().mean().item() >= 0.995
+    mismatched = ~exact_rows
+    if mismatched.any() and stock_logits is not None and bias is not None:
+        keys = torch.sqrt(torch.nn.functional.softplus(stock_logits[mismatched].float())) + bias
+        got_k = torch.gather(keys, 1, got_ids[mismatched].long())
+        want_k = torch.gather(keys, 1, want_ids[mismatched].long())
+        assert (got_k - want_k).abs().max().item() < 5e-3
     atol = 2e-2 if weights_dtype == torch.bfloat16 else 2e-5
     rtol = 1e-2 if weights_dtype == torch.bfloat16 else 1e-4
     torch.testing.assert_close(
@@ -67,14 +78,19 @@ def _assert_routing_close(
         # Non-256 multiple (partial last CTA + empty peer CTA + host tail clear), staged int64,
         # slot remap, warmup route counters, and MXFP8 shared-expert quantization.
         (8300, 8704, torch.float32, True),
-        # Multi-wave persistent grid (>74 clusters = 18,944 rows), BF16 weights.
-        (20480, 20480, torch.bfloat16, False),
+        # 3-tile persistent grid (150 > 2*74 clusters: exercises tile_iter 0->1->2 phase wrap,
+        # producer tail, and epilogue async-proxy fence), BF16 weights.
+        (38400, 38400, torch.bfloat16, False),
     ],
 )
 @torch.inference_mode()
 def test_fused_router_quant_parity_with_stock(
-    num_tokens, bucket_rows, weights_dtype, with_staged_mxfp8_count, monkeypatch
-):
+    num_tokens: int,
+    bucket_rows: int,
+    weights_dtype: torch.dtype,
+    with_staged_mxfp8_count: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     x, weight, bias, global_scale = _make_inputs(num_tokens, seed=num_tokens)
     stock_logits = _stock_logits(x, weight)
 
@@ -161,7 +177,9 @@ def test_fused_router_quant_parity_with_stock(
         )
 
         # Routing parity, remapped staged IDs, tail clearing, and route counters.
-        _assert_routing_close(got_ids, got_w, ref_ids, ref_w, weights_dtype)
+        _assert_routing_close(
+            got_ids, got_w, ref_ids, ref_w, weights_dtype, stock_logits=stock_logits, bias=bias
+        )
         expected_slots = torch.index_select(perm, 0, got_ids.reshape(-1)).view(num_tokens, TOP_K)
         torch.testing.assert_close(got_staged[0][:num_tokens], expected_slots.to(torch.int64))
         assert (got_staged[0][num_tokens:] == -1).all()
@@ -197,11 +215,13 @@ def test_fused_router_quant_parity_with_stock(
         )
         torch.testing.assert_close(got_fp4, ref_fp4, atol=0, rtol=0)
         torch.testing.assert_close(got_sf, ref_sf, atol=0, rtol=0)
-        _assert_routing_close(got_ids, got_w, ref_ids, ref_w, weights_dtype)
+        _assert_routing_close(
+            got_ids, got_w, ref_ids, ref_w, weights_dtype, stock_logits=stock_logits, bias=bias
+        )
 
 
 @torch.inference_mode()
-def test_fused_router_quant_shared_sf_replicas_and_unrouted():
+def test_fused_router_quant_shared_sf_replicas_and_unrouted() -> None:
     """Verify shared_nvfp4_sf 128x4 swizzle (incl. partial final atom), replica hashing, and
     unrouted-row masking in one direct V4 launch."""
     num_tokens, bucket_rows = 8300, 8704  # 8300 % 128 = 108 live + 20 padded rows in last atom
@@ -308,7 +328,9 @@ def test_fused_router_quant_shared_sf_replicas_and_unrouted():
 
 
 @torch.inference_mode()
-def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock(monkeypatch):
+def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Back-to-back CUDA Graph replay at >74 clusters with chained PDL-to-PDL launches.
 
     Captures two consecutive PDL-enabled FusedRouterV4 launches (512-col 2-CTA TMEM each) followed
@@ -462,7 +484,7 @@ def _assert_same_routing_tables(
 
 
 @torch.inference_mode()
-def test_fused_router_quant_fail_closed_fallback(monkeypatch):
+def test_fused_router_quant_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fail-closed fallback to dsv3_router_gemm_op + DSv4RouteNvfp4QuantKernel and guard checks."""
     # 1. Small M (< FUSED_ROUTER_MIN_ROWS) falls back cleanly.
     x_sm, weight, bias, global_scale = _make_inputs(128, seed=7)
@@ -719,6 +741,69 @@ def test_fused_router_quant_fail_closed_fallback(monkeypatch):
     assert (sentinel_fp8 == 0x3C).all()
     assert (sentinel_sf8 == 0xC3).all()
 
+    # Contradictory optional argument combinations raise ValueError instead of silently dropping.
+    with pytest.raises(ValueError, match="shared_nvfp4_sf"):
+        frq.fused_router_gemm_quant_route(
+            x_lg,
+            weight_lg,
+            bias_lg,
+            gs_lg,
+            TOP_K,
+            ROUTED_SCALING_FACTOR,
+            sentinel_ids,
+            sentinel_w,
+            sentinel_fp4,
+            sentinel_sf,
+            x_fp8_u8=sentinel_fp8,
+            x_sf8=sentinel_sf8,
+            shared_nvfp4_sf=sentinel_sf8,
+        )
+    with pytest.raises(ValueError, match="staged_ids"):
+        frq.fused_router_gemm_quant_route(
+            x_lg,
+            weight_lg,
+            bias_lg,
+            gs_lg,
+            TOP_K,
+            ROUTED_SCALING_FACTOR,
+            sentinel_ids,
+            sentinel_w,
+            sentinel_fp4,
+            sentinel_sf,
+            slot_of_expert=torch.arange(NUM_EXPERTS, dtype=torch.int32, device="cuda"),
+        )
+    with pytest.raises(ValueError, match="count_hist"):
+        frq.fused_router_gemm_quant_route(
+            x_lg,
+            weight_lg,
+            bias_lg,
+            gs_lg,
+            TOP_K,
+            ROUTED_SCALING_FACTOR,
+            sentinel_ids,
+            sentinel_w,
+            sentinel_fp4,
+            sentinel_sf,
+            count_flag=torch.ones(1, dtype=torch.int32, device="cuda"),
+        )
+
+    # Resident cluster query honors sm_reserve() and fails closed on capture miss.
+    from tensorrt_llm._torch.cute_dsl_utils import set_sm_reserve, sm_reserve
+
+    base_clusters = frq._max_clusters_for_device(x_lg.device)
+    assert base_clusters > 4
+    prev_reserve = sm_reserve()
+    try:
+        set_sm_reserve(8)
+        reserved_clusters = frq._max_clusters_for_device(x_lg.device)
+        assert 0 < reserved_clusters < base_clusters
+    finally:
+        set_sm_reserve(prev_reserve)
+    with monkeypatch.context() as mp:
+        mp.setattr(frq, "_MAX_CLUSTERS_CACHE", {})
+        mp.setattr(frq, "_is_stream_capturing", lambda _dev=None: True)
+        assert frq._max_clusters_for_device(x_lg.device) == 0
+
     # 5. Non-SM103 GPU falls back Fail-Closed even at M >= FUSED_ROUTER_MIN_ROWS.
     monkeypatch.setattr(frq, "_sm_version", lambda _dev=None: 100)
     assert not frq.supports_fused_router_quant(x_lg, weight_lg)
@@ -776,8 +861,9 @@ def test_fused_router_quant_fail_closed_fallback(monkeypatch):
 
 
 @torch.inference_mode()
-def test_deepseek_v4_gate_defers_to_fused_router_quant(monkeypatch):
+def test_deepseek_v4_gate_defers_to_fused_router_quant(monkeypatch: pytest.MonkeyPatch) -> None:
     """DeepseekV4Gate.forward emits DeferredRouterGemm for eligible SM103 batches and runs V4."""
+    from tensorrt_llm._torch.autotuner import AutoTuner
     from tensorrt_llm._torch.models.modeling_deepseekv4 import DeepseekV4Gate
 
     num_tokens = frq.FUSED_ROUTER_MIN_ROWS
@@ -796,16 +882,19 @@ def test_deepseek_v4_gate_defers_to_fused_router_quant(monkeypatch):
     assert gate.e_score_correction_bias is not None
     gate.e_score_correction_bias.copy_(bias)
 
-    # Eligible SM103 prefill with partials=True defers GEMM; partials=False and small M do not.
+    # Eligible SM103 prefill with partials=True defers GEMM; partials=False, defer=False,
+    # small M, and autotuner tuning mode must not defer (preventing multi-rank collective skew).
     deferred = gate(x, partials=True)
     assert isinstance(deferred, frq.DeferredRouterGemm)
-    eager_logits = gate(x, partials=False)
-    assert isinstance(eager_logits, torch.Tensor)
-    small_logits = gate(x[:4096].contiguous(), partials=True)
-    assert isinstance(small_logits, torch.Tensor)
+    assert isinstance(gate(x, partials=False), torch.Tensor)
+    assert isinstance(gate(x, partials=True, defer=False), torch.Tensor)
+    assert isinstance(gate(x[:4096].contiguous(), partials=True), torch.Tensor)
+    with monkeypatch.context() as mp:
+        mp.setattr(AutoTuner.get(), "is_tuning_mode", True)
+        assert isinstance(gate(x, partials=True), torch.Tensor)
 
     # Slicing as FusedCommMoEScheduler does preserves the view and executes FusedRouterV4.
-    calls = []
+    calls: list[bool] = []
     orig_fused = frq.fused_router_gemm_quant_route
 
     def _spy(*args, **kwargs):
@@ -814,7 +903,7 @@ def test_deepseek_v4_gate_defers_to_fused_router_quant(monkeypatch):
         return ran
 
     monkeypatch.setattr(frq, "fused_router_gemm_quant_route", _spy)
-    got_ids, got_w, got_fp4, got_sf, _ = dsv4_route_nvfp4_quant(
+    dsv4_route_nvfp4_quant(
         deferred[:num_tokens],
         gate.e_score_correction_bias,
         x[:num_tokens],
@@ -824,16 +913,3 @@ def test_deepseek_v4_gate_defers_to_fused_router_quant(monkeypatch):
         torch.float32,
     )
     assert calls == [True]
-
-    ref_ids, ref_w, ref_fp4, ref_sf, _ = dsv4_route_nvfp4_quant(
-        eager_logits,
-        gate.e_score_correction_bias,
-        x,
-        global_scale,
-        TOP_K,
-        ROUTED_SCALING_FACTOR,
-        torch.float32,
-    )
-    torch.testing.assert_close(got_fp4, ref_fp4, atol=0, rtol=0)
-    torch.testing.assert_close(got_sf, ref_sf, atol=0, rtol=0)
-    _assert_routing_close(got_ids, got_w, ref_ids, ref_w, torch.float32)

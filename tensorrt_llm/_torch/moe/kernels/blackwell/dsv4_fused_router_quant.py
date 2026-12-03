@@ -6,9 +6,10 @@ Reads BF16 ``hidden_states [M, 5120]`` once from HBM into a 5-stage TMA ring buf
   - 2-CTA ``tcgen05`` BF16->FP32 MMA computes router logits ``[M, 384]`` in TMEM.
   - 512 quant threads quantize ``sA`` directly from shared memory into NVFP4 (and optional
     MXFP8 or swizzled NVFP4 shared-expert scale factors) bitwise identical to ``fp4_quantize``.
-  - All 16 compute warps spill TMEM logits through an XOR-swizzled shared-memory staging tile
-    and perform sqrt-softplus top-k routing, optional launch-bucket staging/remapping/replicas,
-    warmup placement counting, and unrouted-row masking in one persistent launch.
+  - Warps 0-3 spill TMEM logits into an XOR-swizzled shared-memory staging tile, and all 16
+    compute warps perform approximate sqrt-softplus top-k routing, optional launch-bucket
+    staging/remapping/replicas, warmup placement counting, and unrouted-row masking in one
+    persistent launch.
 """
 
 from __future__ import annotations
@@ -542,7 +543,7 @@ def _mxfp8_half16_sm103(
 
 @dsl_user_op
 def _fast_sqrt_softplus(logit: Float32, *, loc=None, ip=None) -> Float32:
-    """Fast sqrt(softplus(logit)) with exact sqrt.rn.f32 for winning routing weights."""
+    """Fast ``sqrt(softplus(logit))`` using ``ex2.approx``/``lg2.approx`` and ``sqrt.rn.f32``."""
     return Float32(
         _asm(
             T.f32(),
@@ -608,13 +609,11 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
     """SM103 2-CTA persistent router GEMM + NVFP4 (+MXFP8 / shared NVFP4 SF) quant + top-k route.
 
     Cluster shape is ``(2, 1, 1)`` (256 rows per cluster, 128 rows per CTA) with a 5-stage TMA
-    ring (200 KB SMEM) and 512 TMEM columns. The grid is capped to at most one full wave of
-    2-CTA clusters on the device to prevent multi-wave 2-CTA cluster TMEM/PDL deadlock.
+    ring (200 KB SMEM) and 512 TMEM columns. The grid is capped to at most one resident wave of
+    2-CTA clusters on the device (queried via ``HardwareInfo.get_max_active_clusters(2)``, honoring
+    ``sm_reserve()``) so every cluster stays resident without second-wave spillover.
     """
 
-    BM_CL = 256
-    BM_CTA = 128
-    BN = FUSED_ROUTER_NUM_EXPERTS
     BK = 64
     STAGES = 5
     Q_THREADS = 512
@@ -655,6 +654,10 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
         self.has_unrouted = has_unrouted
         self.use_pdl = use_pdl
         self.k_tiles = hidden_size // self.BK
+        assert self.k_tiles % (2 * self.STAGES) == 0, (
+            f"k_tiles={self.k_tiles} must be a multiple of 2*STAGES={2 * self.STAGES} "
+            "so ring-buffer barrier phases reset cleanly across persistent tiles"
+        )
         self.k_atoms = hidden_size // 128
         self.nv4_k_atoms = hidden_size // 64
         self.tmem_cols = 512
@@ -878,6 +881,12 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
 
         if warp == 16:
             with cute.arch.elect_one():
+                for st in cutlass.range_constexpr(STAGES):
+                    cute.arch.mbarrier_init(full_a_mbar + st, 1)
+                    cute.arch.mbarrier_init(full_b_mbar + st, 2)
+                    cute.arch.mbarrier_init(mma_empty + st, 1)
+                    cute.arch.mbarrier_init(quant_empty + st, self.Q_THREADS)
+                cute.arch.mbarrier_init(acc_mbar, 1)
                 cute.arch.mbarrier_init(tmem_dealloc_mbar, 1)
             cute.arch.mbarrier_init_fence()
         # Drain predecessor work before any global reads, 2-CTA TMEM allocation, or cluster sync
@@ -938,29 +947,19 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
 
         cl_tile = bidx >> Int32(1)
         cl_stride = gdim >> Int32(1)
+        tile_iter = Int32(0)
         while cl_tile < num_cl:
             m_tile = cl_tile * Int32(2) + cta_rank
-            if warp == 16:
-                with cute.arch.elect_one():
-                    for st in cutlass.range_constexpr(STAGES):
-                        cute.arch.mbarrier_init(full_a_mbar + st, 1)
-                        cute.arch.mbarrier_init(full_b_mbar + st, 2)
-                        cute.arch.mbarrier_init(mma_empty + st, 1)
-                        cute.arch.mbarrier_init(quant_empty + st, self.Q_THREADS)
-                    cute.arch.mbarrier_init(acc_mbar, 1)
-                cute.arch.mbarrier_init_fence()
-            cute.arch.sync_threads()
-            _cluster_arrive()
-            _cluster_wait()
 
             tAgA_m = tAgA[(None, m_tile, None, 0)]
             if warp == 16:
                 st = Int32(0)
                 ph = Int32(0)
                 for kt in cutlass.range(K_TILES, unroll=1):
-                    if kt >= Int32(STAGES):
-                        cute.arch.mbarrier_wait(mma_empty + st, ph ^ Int32(1))
-                        cute.arch.mbarrier_wait(quant_empty + st, ph ^ Int32(1))
+                    # Always wait with parity ``ph ^ 1``: returns immediately on fresh barriers
+                    # in tile 0 and drains the previous tile's final STAGES commits on later tiles.
+                    cute.arch.mbarrier_wait(mma_empty + st, ph ^ Int32(1))
+                    cute.arch.mbarrier_wait(quant_empty + st, ph ^ Int32(1))
                     with cute.arch.elect_one():
                         cute.arch.mbarrier_arrive_and_expect_tx(full_a_mbar + st, tx_a)
                     cute.copy(
@@ -1186,7 +1185,7 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                             sf_buf[7],
                         )
 
-            cute.arch.mbarrier_wait(acc_mbar, 0)
+            cute.arch.mbarrier_wait(acc_mbar, tile_iter & Int32(1))
             _tcgen05_after_sync()
             cute.arch.sync_threads()
 
@@ -1373,8 +1372,21 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                                 _st_global_bf16(weights_ptr + off_el * Int64(2), Float32(0.0))
                             else:
                                 _st_global_f32(weights_ptr + off_el * Int64(4), Float32(0.0))
+            # Make epilogue generic SMEM accesses visible to async TMA before reusing the ring,
+            # and sync across the 2-CTA cluster before the next tile starts writing TMEM/SMEM.
+            cute.arch.fence_proxy("async.shared", space="cta")
             cute.arch.sync_threads()
             cl_tile = cl_tile + cl_stride
+            tile_iter = tile_iter + Int32(1)
+            if cl_tile < num_cl:
+                _cluster_arrive()
+                _cluster_wait()
+
+        # Producer tail: drain final-tile mma_empty/quant_empty commits before exit.
+        if warp == 16 and tile_iter > Int32(0):
+            for st in cutlass.range_constexpr(STAGES):
+                cute.arch.mbarrier_wait(mma_empty + st, Int32(1))
+                cute.arch.mbarrier_wait(quant_empty + st, Int32(1))
 
         if warp == 17:
             cute.arch.relinquish_tmem_alloc_permit(is_two_cta=True)
@@ -1382,13 +1394,14 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                 _mbar_arrive_cluster(_mapa_u32(_smem_addr(tmem_dealloc_mbar), cta_rank ^ Int32(1)))
             cute.arch.mbarrier_wait(tmem_dealloc_mbar, 0)
             cute.arch.dealloc_tmem(tmem_ptr0, self.tmem_cols, is_two_cta=True)
-        # Synchronize before releasing dependents so 2-CTA TMEM deallocation finishes first.
+        # Synchronize before releasing dependents so producer tail and 2-CTA TMEM dealloc finish.
         cute.arch.sync_threads()
         if const_expr(self.use_pdl):
             _gdc_launch()
 
 
 _V4_COMPILED_CACHE: dict[tuple, object] = {}
+_MAX_CLUSTERS_CACHE: dict[tuple[int, int], int] = {}
 
 
 @functools.lru_cache(maxsize=None)
@@ -1409,15 +1422,45 @@ def _sm_version(device: Optional[torch.device] = None) -> int:
     return _device_sm_version(device_index)
 
 
-@functools.lru_cache(maxsize=None)
-def _device_sm_count(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
+def _is_stream_capturing(device: Optional[torch.device] = None) -> bool:
+    if not torch.cuda.is_available():
+        return False
+    if device is None:
+        return torch.cuda.is_current_stream_capturing()
+    if device.type != "cuda":
+        return False
+    with torch.cuda.device(device):
+        return torch.cuda.is_current_stream_capturing()
 
 
-def _max_clusters_for_device(device: torch.device) -> int:
-    device_index = device.index if device.index is not None else torch.cuda.current_device()
-    available_sms = max(2, _device_sm_count(device_index) - sm_reserve())
-    return min(_MAX_SINGLE_WAVE_CLUSTERS, available_sms // 2)
+def _max_clusters_for_device(device: Optional[torch.device] = None) -> int:
+    """Return resident 2-CTA cluster count on ``device``, honoring ``sm_reserve()``.
+
+    Returns ``0`` on a cache miss during CUDA graph capture (avoiding probe-kernel loads inside
+    capture) or when the hardware occupancy query reports no resident 2-CTA clusters.
+    """
+    if not torch.cuda.is_available():
+        return 0
+    if device is None:
+        device_index = torch.cuda.current_device()
+        dev = torch.device("cuda", device_index)
+    elif device.type != "cuda":
+        return 0
+    else:
+        device_index = device.index if device.index is not None else torch.cuda.current_device()
+        dev = device
+    key = (device_index, int(sm_reserve()))
+    cached = _MAX_CLUSTERS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if _is_stream_capturing(dev):
+        return 0
+    with torch.cuda.device(dev):
+        torch.cuda.current_stream(dev)
+        queried = int(utils.HardwareInfo(device_id=device_index).get_max_active_clusters(2))
+    val = min(_MAX_SINGLE_WAVE_CLUSTERS, queried) if queried > 0 else 0
+    _MAX_CLUSTERS_CACHE[key] = val
+    return val
 
 
 def supports_fused_router_quant(
@@ -1426,7 +1469,13 @@ def supports_fused_router_quant(
     *,
     min_rows: int = FUSED_ROUTER_MIN_ROWS,
 ) -> bool:
-    """Return True if the SM103 2-CTA fused router+quant kernel supports ``(x, weight)``."""
+    """Return True if the SM103 2-CTA fused router+quant kernel supports ``(x, weight)``.
+
+    Args:
+        x: Contiguous BF16 CUDA activation tensor of shape ``[M, 5120]``, 16-byte aligned.
+        weight: Contiguous BF16 CUDA router weight tensor of shape ``[384, 5120]``, 16-byte aligned.
+        min_rows: Minimum row count ``M`` required to fuse (default ``FUSED_ROUTER_MIN_ROWS``).
+    """
     if not (x.is_cuda and weight.is_cuda and weight.device == x.device):
         return False
     if _sm_version(x.device) != 103:
@@ -1435,8 +1484,7 @@ def supports_fused_router_quant(
         return False
     m, k = x.shape
     return (
-        m >= min_rows
-        and m > 0
+        m >= max(1, min_rows)
         and k == FUSED_ROUTER_HIDDEN_SIZE
         and weight.shape == (FUSED_ROUTER_NUM_EXPERTS, FUSED_ROUTER_HIDDEN_SIZE)
         and x.dtype == torch.bfloat16
@@ -1447,17 +1495,6 @@ def supports_fused_router_quant(
         and weight.data_ptr() % 16 == 0
         and smem_optin_bytes(x.device) >= _REQUIRED_SMEM_BYTES
     )
-
-
-def _is_stream_capturing(device: Optional[torch.device] = None) -> bool:
-    if not torch.cuda.is_available():
-        return False
-    if device is None:
-        return torch.cuda.is_current_stream_capturing()
-    if device.type != "cuda":
-        return False
-    with torch.cuda.device(device):
-        return torch.cuda.is_current_stream_capturing()
 
 
 def _get_v4_compiled(
@@ -1478,7 +1515,7 @@ def _get_v4_compiled(
     use_pdl: bool,
     *,
     device: Optional[torch.device] = None,
-):
+) -> Optional[object]:
     key = (
         hidden_size,
         num_experts,
@@ -1582,8 +1619,10 @@ def prewarm(
     use_pdl: bool = True,
     device: Optional[torch.device] = None,
 ) -> bool:
-    """Compile the SM103 fused router+quant specialization ahead of CUDA graph capture."""
+    """Compile the SM103 fused router+quant specialization and cache occupancy before capture."""
     if _sm_version(device) != 103 or _is_stream_capturing(device):
+        return False
+    if _max_clusters_for_device(device) <= 0:
         return False
     return (
         _get_v4_compiled(
@@ -1637,9 +1676,49 @@ def fused_router_gemm_quant_route(
 ) -> bool:
     """Run 1-kernel fused router GEMM, top-k routing, and NVFP4 (+MXFP8) quantization on SM103.
 
-    Fail-closed: returns ``False`` without modifying outputs on non-SM103 GPUs, unsupported shapes
-    or alignments, or uncompiled specializations during CUDA graph capture.
+    Args:
+        x: Contiguous BF16 CUDA input ``[M, 5120]`` (16B aligned).
+        weight: Contiguous BF16 CUDA router weights ``[384, 5120]`` (16B aligned).
+        selection_bias: Contiguous FP32 CUDA bias ``[384]``.
+        global_scale: Contiguous FP32 CUDA NVFP4 global scale (``numel >= 1``).
+        top_k: Number of selected experts per token (``1 <= top_k <= 32``).
+        routed_scaling_factor: Multiplier applied to normalized top-k weights.
+        ids: Contiguous int32 CUDA output ``[M, top_k]``.
+        weights: Contiguous FP32 or BF16 CUDA output ``[>= M, top_k]`` (bucket rows when staged).
+        x_fp4_u8: Contiguous 1B-element CUDA output ``[M, 2560]`` (8B aligned).
+        x_sf: Contiguous 1B-element CUDA NVFP4 scales ``[M, 320]`` (32B aligned).
+        x_fp8_u8: Optional contiguous 1B-element CUDA MXFP8 output ``[M, 5120]`` (16B aligned).
+        x_sf8: Optional contiguous 1B-element CUDA 128x4 swizzled MXFP8 scales (16B aligned).
+        staged_ids: Optional contiguous int32/int64 CUDA bucket IDs ``[>= M, top_k]``.
+        slot_of_expert: Optional int32 CUDA remap table ``[384]`` or replica table ``[> 384]``.
+        replicas: Whether ``slot_of_expert`` uses replica-copy table layout.
+        count_hist: Optional contiguous int32 CUDA warmup histogram ``[384]``.
+        count_flag: Optional contiguous int32 CUDA count enable flag (``numel >= 1``).
+        count_bound: Optional contiguous int32 CUDA exclusive row bound (``numel >= 1``).
+        count_rows: Optional contiguous 1D int8 CUDA per-row count mask.
+        count_row_offset: Non-negative starting global row index for warmup counting.
+        unrouted_u8: Optional contiguous 1B-element CUDA mask (``numel >= M``) zeroing rows.
+        use_pdl: Launch with CUDA programmatic dependent launch (PDL) wait/release.
+        shared_nvfp4_sf: Optional 1B-element CUDA 128x4 swizzled NVFP4 scales (mutually exclusive
+            with MXFP8 outputs).
+        min_rows: Minimum ``M`` threshold to launch the fused kernel.
+
+    Returns:
+        ``True`` if launched; ``False`` (fail-closed, outputs untouched) for unsupported devices,
+        shapes, alignments, occupancy-query misses during capture, or uncompiled specializations
+        during capture.
+
+    Raises:
+        ValueError: On contradictory optional argument combinations.
     """
+    if (x_fp8_u8 is not None or x_sf8 is not None) and shared_nvfp4_sf is not None:
+        raise ValueError("shared_nvfp4_sf cannot be combined with MXFP8 outputs (x_fp8_u8 / x_sf8)")
+    if (slot_of_expert is not None or replicas) and staged_ids is None:
+        raise ValueError("slot_of_expert / replicas requires staged_ids")
+    if (
+        count_flag is not None or count_bound is not None or count_rows is not None
+    ) and count_hist is None:
+        raise ValueError("count_flag / count_bound / count_rows requires count_hist")
     if not supports_fused_router_quant(x, weight, min_rows=min_rows):
         return False
     dev = x.device
@@ -1766,6 +1845,9 @@ def fused_router_gemm_quant_route(
         or not unrouted_u8.is_contiguous()
     ):
         return False
+    max_clusters = _max_clusters_for_device(dev)
+    if max_clusters <= 0:
+        return False
     weights_bf16 = weights.dtype == torch.bfloat16
     fn = _get_v4_compiled(
         k,
@@ -1788,7 +1870,6 @@ def fused_router_gemm_quant_route(
     if fn is None:
         return False
     bucket_rows = int(staged_ids.shape[0]) if staged else m
-    max_clusters = _max_clusters_for_device(x.device)
     fn(
         gmem_ptr(x, BFloat16, 16),
         gmem_ptr(weight[:256], BFloat16, 16),

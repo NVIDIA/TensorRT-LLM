@@ -379,9 +379,9 @@ class DSv4RouteNvfp4QuantKernel:
         row, part, _ = cute.arch.block_idx()
         if cutlass.const_expr(self.pdl):
             # Nothing global is touched before the previous kernel completes: an earlier layer's
-            # finalize may still read buffers this launch reuses. With routing tables the dependent
-            # (the expert GEMMs, hundreds of CTAs) is released only at exit, so it does not hold
-            # SMs the shared expert's concurrent GEMMs need while this launch routes.
+            # finalize may still read buffers this launch reuses. Non-table SM103 launches release
+            # dependents after cute.arch.barrier() at kernel exit; table launches keep PDL off so
+            # downstream expert GEMMs do not contend with concurrent shared-expert GEMMs.
             griddepcontrol_wait()
         if cutlass.const_expr(self.cta_scoring):
             # Every token's (routing tables) or this CTA's token's selection keys and unbiased
@@ -1361,22 +1361,21 @@ def dsv4_route_nvfp4_quant(
     MXFP8, exactly as ``mxfp8_quantize_megamoe`` writes it.
 
     ``router_logits`` may be ``RouterLogitPartials`` (the launch routes on their sum,
-    s = 0 .. S-1) or ``DeferredRouterGemm`` (on SM103 for supported shapes, the router GEMM,
-    top-k routing, and quantization run in a single fused kernel; otherwise the router GEMM is
-    materialized and falls back to the standard fused route+quant kernel).
+    s = 0 .. S-1, bitwise to ``routing.apply``) or ``DeferredRouterGemm`` (on SM103 for supported
+    shapes, the router GEMM, approximate sqrt-softplus top-k routing, and bitwise ``fp4_quantize``
+    run in a single fused kernel; otherwise the router GEMM is materialized and falls back to the
+    standard fused route+quant kernel).
     """
     from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
 
     deferred_router = None
-    fused_router_fn = None
     if isinstance(router_logits, RouterLogitPartials):
         # Lazy-import SM103 fused router module only for RouterLogitPartials/DeferredRouterGemm so
         # plain tensor logits keep zero extra transitive import dependencies.
-        from .dsv4_fused_router_quant import DeferredRouterGemm, fused_router_gemm_quant_route
+        from .dsv4_fused_router_quant import DeferredRouterGemm
 
         if isinstance(router_logits, DeferredRouterGemm):
             deferred_router = router_logits
-            fused_router_fn = fused_router_gemm_quant_route
             if deferred_router.x.shape[0] != x.shape[0]:
                 raise ValueError(
                     f"DeferredRouterGemm row count {deferred_router.x.shape[0]} "
@@ -1449,12 +1448,13 @@ def dsv4_route_nvfp4_quant(
     )
     routing_tiles = routing_tiles if with_routing_tables else ()
     if deferred_router is not None:
+        from .dsv4_fused_router_quant import fused_router_gemm_quant_route
+
         if (
             num_tokens > 0
             and not with_routing_tables
             and _is_same_tensor_view(deferred_router.x, x)
-            and fused_router_fn is not None
-            and fused_router_fn(
+            and fused_router_gemm_quant_route(
                 x,
                 deferred_router.weight,
                 selection_bias,
