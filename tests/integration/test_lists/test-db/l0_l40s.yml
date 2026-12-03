@@ -39,6 +39,8 @@ l0_l40s:
   # PyTorch: force NVFP4 Marlin on Ada to cover the SM89-compiled Marlin kernels.
   # Marlin NVFP4: Triton top-k combine matches the established ATen scatter-reduce.
   - unittest/_torch/moe/test_marlin_triton_sum_topk.py
+  # FMHA v2 kernels compiled for SM89: paged context FMHA over an FP8 KV cache with BF16 output.
+  - unittest/_torch/attention/test_trtllm_fp8_kv_paged_context.py
   # ------------- Encoder-decoder tests ---------------
   # Representative pre-merge set: eager smoke, CUDA-graph greedy/beam, kv-v2,
   # overlap scheduler, mBART, mixed batches.

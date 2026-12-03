@@ -105,3 +105,24 @@ def test_pixtral_padding_mask_excludes_other_variants(
         assert all(module.selected_mask_types(kspec)[0] == "0" for kspec in candidates), (
             f"An excluded {variant} head-size-104 kernel has the padding mask enabled"
         )
+
+
+@pytest.mark.parametrize("head_size", [128, 192])
+def test_sm89_fp8_input_bf16_output_paged_context_kernel_is_generated(
+    kernel_specs: tuple[ModuleType, list[Any]], head_size: int
+) -> None:
+    """Generate the SM89 kernel that paged context FMHA needs for BF16 compute over an FP8 KV cache."""
+    module, specs = kernel_specs
+    matching = [
+        kspec
+        for kspec in specs
+        if kspec.sm == 89
+        and kspec.head_size == head_size
+        and kspec.dtype == "e4m3_fp32"
+        and kspec.output_dtype == "bf16"
+        and kspec.input_layout == module.InputLayout.Q_PAGED_KV
+        and kspec.flash_attention
+    ]
+    assert matching, (
+        f"No SM89 FP8-input BF16-output paged-KV FMHA v2 kernel is generated for head size {head_size}"
+    )
