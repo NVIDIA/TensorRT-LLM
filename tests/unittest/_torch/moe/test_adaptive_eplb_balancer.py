@@ -892,7 +892,7 @@ def test_route_preparation_failure_precedes_timing(monkeypatch, phase, fault):
 
 
 def test_phase_preserves_order_and_slowest_rank(monkeypatch):
-    backend = Mock()
+    backend = Mock(max_sm_clock_mhz=Mock(return_value=1000))
     backend.prepare_time_decode_steps.return_value = lambda steps, **kw: ([s() for s in steps], 4)
 
     def gather(value):
@@ -905,6 +905,6 @@ def test_phase_preserves_order_and_slowest_rank(monkeypatch):
     settings = SimpleNamespace(reps=3, warmup=2, iters=10)
     timer = calibrate.LiveTimer(backend, 0, 4, settings, Mock(side_effect=gather))
     monkeypatch.setattr(timer, "_ids", lambda x, k: x)
-    result = timer.designs(8, 1, np.arange(4))
-    np.testing.assert_array_equal(result, [[2, 3, 4, 5]] * 3)
+    np.testing.assert_array_equal(timer.designs(8, 1, np.arange(4)), [[2, 3, 4, 5]] * 3)
+    backend.prepare_time_decode_steps.assert_called_once_with(8, 1000)
     assert timer.host_us == 7 and timer.gather.call_count == 4
