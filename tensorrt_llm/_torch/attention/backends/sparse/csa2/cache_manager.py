@@ -300,6 +300,14 @@ class CSA2CacheManager(KVCacheManagerV2):
     SWA belongs to the uncompressed family regardless of the layer's GLOBAL ratio.
     """
 
+    @classmethod
+    def level_mix_low_formats(cls, facts: object) -> tuple:
+        """Level-mix: this family has no low-precision page format. Its GLOBAL rows are 288-byte
+        records already and no layer has a ``key`` buffer, so main's cold-page codec does not take
+        the layout: every cache level below the GPU holds high precision
+        (pyexecutor/kv_cache/level_mix_wiring.py)."""
+        return ()
+
     # Page-table conversions since take_page_table_stats, and the full builds' host time (s).
     _num_page_table_reuses = 0
     _num_page_table_row_updates = 0

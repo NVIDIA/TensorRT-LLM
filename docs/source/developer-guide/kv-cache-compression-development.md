@@ -331,6 +331,65 @@ rotary factors, never from theta or `rotary_emb_base`.
 
 Draft-model cold pages ignore both RoPE options and use single NVFP4.
 
+### 3C. Implement a level method
+
+A level method decides which committed blocks sit in which cache level of KVCM
+V2. A cache level is one hardware at one precision: `gpu.hi` (new tokens are
+written here), `gpu.lo` (low precision, read in place), `host.hi`, `host.lo`,
+`disk.hi`, `disk.lo`. Mixed precision "first N / last N" (`first_last_n`), the
+hot / cold method (`least_recently_selected`) and the minimal example `age_out`
+are level methods. A level method uses both paths above: it is handed to KVCM
+as the cold-page codec provider before any pool exists, which is where KVCM
+reads the levels and transition-matrix cells the method declares, and it is
+registered for the iteration lifecycle.
+
+The user names the method in `kv_cache_compression_config` and may give the
+shares of the cache levels in `kv_cache_config.level_mix`; nothing else. Which
+levels are built and which cells of the transition matrix exist is declared by
+the method's class, and naming a method never changes a configuration object.
+
+1. Add a `KvLevelMethodConfig` subclass in `llm_args.py` (steps of section 1).
+   The base class answers the three capabilities once: the physical KV length
+   never changes, block reuse and speculative decoding are supported.
+2. Add one factory branch in `create_kv_cache_compression_manager()`, next to
+   the other level methods (before the HELIX check; what a level layout
+   supports is decided when KVCM is built).
+3. Subclass `KvLevelPolicy` in
+   `tensorrt_llm/_torch/kv_cache_compression/<name>/<name>.py`. Declare
+   `requires_levels` and `requires_transfers` (the matrix cells the method
+   defines) and, if it has one, its own default shares
+   (`default_lo_fraction`); override the decision points it needs, and act
+   only through `self.kv`: page information (`blocks`, `block_counters`,
+   `levels`), the general `transfer` to a level, and the retention hints for
+   the engine's own memory-pressure path. A method that declares no
+   low-precision level (it only observes, or gives retention hints) runs on
+   the cache tiers the Host and Disk settings give, as without a method.
+4. Do not edit KVCM, the level-mix runtime, or
+   `kv_cache_compression/level_policy/` for a new method.
+
+The executor's resource cycle delivers the five lifecycle hooks as for every
+compression manager, plus `on_step_end` / `on_blocks_committed` (every pass,
+after the commits: the moment blocks may move), `on_request_last_step` (a
+request that finished, while its KV cache is still open: the executor frees a
+finished request before the step end of the pass it ended in, so this is the
+request's last decision point; its default body is `on_step_end` for that one
+request, so a method that decides in `on_step_end` overrides nothing) and
+`on_level_pressure` (polled after the fact). KVCM tells the method what
+happens inside the scheduler's
+pass: admission, resume, suspension, and the closing of a KV cache. These,
+and `on_level_pressure`, are notes: the level API refuses a move in them.
+
+Rules: a request is admitted when it fits `gpu.hi` by itself; memory pressure
+is the engine's own and never calls or waits for a method; every move is best
+effort. The codec is the model family's by default; a method supplies its own
+by returning a codec from `create_cold_page_codec` (KVCM asks the method) or
+by setting `self.codec_provider`, and either way the codec callbacks live on a
+separate provider object that references neither the method nor KVCM. The
+complete author's guide, with the hook table (the order of a request's hooks
+and what each receives) and the `LevelApi` members, is the module docstring of
+`tensorrt_llm/_torch/kv_cache_compression/level_method.py`;
+`kv_cache_compression/age_out/age_out.py` is the smallest complete example.
+
 ### 4. Add method-specific kernels
 
 Keep the manager responsible for policy and the kernel responsible for a

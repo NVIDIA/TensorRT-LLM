@@ -48,6 +48,8 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     PagePriorityCallback,
     Role,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_api import level_hooks_active
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_switch import level_mix_enabled
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import ByHead, PageTableSpec, Sectioned
 from tensorrt_llm._torch.pyexecutor.kv_cache_stats import KVCacheV2IterationStatsReport
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -67,6 +69,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BatchDesc,
     BufferConfig,
     DataRole,
+    GpuCacheTierConfig,
     KVCacheDesc,
     LayerId,
     PageIndexMode,
@@ -164,6 +167,170 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     _attention_cache_layout_policy = None
     # Set per instance once a helix ledger snapshot move has been logged.
     _helix_snapshot_realignment_logged = False
+
+    # ---- Level-mix (kv_cache_config.level_mix; level_mix_wiring.py). Nothing here runs with the feature off. ----
+    #
+    # What a hybrid manager holds, level by level:
+    #   - attention pages (full history) are what a low-precision format converts; in a low-precision GPU
+    #     level they are read where they are, through main's mixed-precision staging;
+    #   - recurrent state (the live state of a request, its snapshots) and request regions are never
+    #     converted and never read in a low-precision GPU level: they live in GPU level 0 and leave it for the
+    #     first level below the GPU levels, with their bytes as they are.
+    #
+    # Whether every attention layer of the model runs inside main's mixed-precision staging context
+    # (``AttentionMetadata.mixed_precision_kv_staging``), which is what lets today's attention kernels read the
+    # pages of a low-precision GPU level. NOT inherited: a class says it itself (``cls.__dict__``), because a
+    # subclass can bring attention code of its own (a Modeling V2 target, a sparse family).
+    level_mix_attention_enters_staging = False
+    # The block reuse policies under which a level policy may move blocks to a low-precision GPU level. The
+    # manager rewrites ``all_reusable`` to ``per_request`` itself (recurrent state is reusable only at snapshot
+    # boundaries), so the policy moves what this manager commits: the prompt, at the snapshot points and at the
+    # end of the context. Generated tokens are never committed here and stay in GPU level 0.
+    level_mix_policy_reuse_policies = ("all_reusable", "per_request")
+    # The share of the attention pages' bytes that GPU level 0 keeps when a low-precision GPU level is built
+    # (set per instance by _level_mix_split_gpu_levels); 1.0 without one.
+    _level_mix_level0_attention_share = 1.0
+
+    @classmethod
+    def _level_mix_staging_declared(cls) -> bool:
+        """Whether this very class declared that its attention layers enter main's staging context."""
+        return bool(cls.__dict__.get("level_mix_attention_enters_staging", False))
+
+    @classmethod
+    @override
+    def level_mix_low_formats(cls, facts: object) -> tuple:
+        """The base manager's formats: for a class whose attention enters the staging context, the formats
+        the staging reads in a low-precision GPU level have the connection ``convert`` (the piece is the
+        reader's kind, "staging"): the NVFP4 row records first (what ``auto`` takes for a mode with a low GPU
+        level), and the lossless ``raw`` by name (``level_mix_staging.dense_staging_formats``, which asks
+        the class for its own declaration)."""
+        return tuple(super().level_mix_low_formats(facts))
+
+    @classmethod
+    @override
+    def level_mix_gpu_lo_unsupported_reasons(cls, facts: object) -> list:
+        """Why this deployment cannot read a low-precision GPU level (empty: it can)."""
+        if not cls._level_mix_staging_declared():
+            return [
+                f"{cls.__name__} has no reader for a low-precision GPU level: it has not declared that every "
+                "attention layer of its model runs inside main's mixed-precision staging context "
+                "(level_mix_attention_enters_staging)"
+            ]
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_staging import (
+            dense_staging_unsupported_reasons,
+        )
+
+        manager = getattr(facts, "manager", None)
+        backend = facts.attn_backend_cls or facts.attn_backend
+        if backend is not None:
+            # The class the built model resolved (TrtllmAttention, FlashInferAttention) or the argument.
+            lowered = str(backend).lower()
+            backend = "TRTLLM" if "trtllm" in lowered else "FLASHINFER" if "flashinfer" in lowered else backend
+        sparse = getattr(facts, "sparse_attention_config", None)
+        reasons = dense_staging_unsupported_reasons(
+            kv_dtype=facts.kv_dtype,
+            attn_backend=backend,
+            sm_major=None if facts.sm_version is None else int(facts.sm_version) // 10,
+            cp_size=getattr(getattr(manager, "mapping", None), "cp_size", 1) or 1,
+            max_beam_width=getattr(manager, "max_beam_width", 1) or 1,
+            separate_draft_manager=bool(facts.separate_draft_kv),
+            head_dims=facts.head_dims or (),
+            sparse_algorithm=getattr(sparse, "algorithm", None),
+            layer_dtypes=("several", "dtypes") if facts.mixed_layer_dtypes else (),
+        )
+        if facts.cp_helix:
+            reasons.append("HELIX context parallelism: the Helix generation path does not enter the staging")
+        if facts.spec_config is not None:
+            # Replay regions, draft records in the state slots and appended draft layers (a second
+            # full-history layer group) were not run with a low-precision GPU level.
+            reasons.append(
+                "speculative decoding on a hybrid (recurrent-state) manager was not validated with a "
+                "low-precision GPU level"
+            )
+        return reasons
+
+    @override
+    def attach_level_mix_reader(self, codec_provider: object) -> Optional[object]:
+        """The staging reader of the attention layers (``level_mix_staging.py``); the recurrent layers have
+        nothing in the low-precision GPU level and need no reader."""
+        if not type(self)._level_mix_staging_declared():
+            return super().attach_level_mix_reader(codec_provider)
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_staging import (
+            attach_level_mix_staging_reader,
+        )
+
+        return attach_level_mix_staging_reader(self, codec_provider)
+
+    def _level_mix_split_gpu_levels(self, config: KVCacheManagerConfigPy) -> KVCacheManagerConfigPy:
+        """Level-mix: keep the bytes only GPU cache level 0 can hold out of the low-precision GPU level.
+
+        ``level_mix_wiring.level_plan_tiers`` divides the GPU KV budget between cache level 0 and the
+        low-precision GPU level by ``level_mix.gpu_lo_fraction``. Recurrent state is copied into a request
+        before use and is never read in the low level, and a region belongs to a running request: the live
+        states, the retained snapshots, the partial attention pages kept with them and the fixed regions
+        (everything of this manager's quota model that is not the attention pages of the token capacity)
+        can only be in level 0. They are taken out before the split: the low level gets its fraction of the
+        attention pages' bytes and level 0 keeps the rest. The level plan is updated to the quotas built.
+
+        Without a low-precision GPU level (the default, and every mode that builds none) the config is
+        returned as it is.
+        """
+        switch = self._level_mix
+        low_level = next(
+            (
+                level
+                for level, tier in enumerate(config.cache_tiers)
+                if level > 0 and isinstance(tier, GpuCacheTierConfig) and tier.read_in_place
+            ),
+            None,
+        )
+        if switch is None or low_level is None or self.local_num_mamba_layers == 0:
+            return config
+        tiers = list(config.cache_tiers)
+        level0_quota, low_quota = int(tiers[0].quota), int(tiers[low_level].quota)
+        gpu_quota = level0_quota + low_quota
+        max_util = float(self.kv_cache_config.max_util_for_resume)
+        # The token capacity the whole GPU budget holds by this manager's quota model (states, snapshots and
+        # regions included), and the bytes of its attention pages alone.
+        max_tokens = self._max_tokens_for_gpu_quota(gpu_quota, max_util)
+        if math.isinf(max_tokens):
+            return config
+        attention_quota = min(
+            gpu_quota,
+            int(math.ceil(KVCacheManagerV2._get_quota_from_max_tokens(self, int(max_tokens)) / max_util)),
+        )
+        new_low = int(attention_quota * float(switch.low_fraction))
+        if new_low <= 0:
+            raise ValueError(
+                f"{switch.label}: the GPU KV budget of {gpu_quota} bytes holds {int(max_tokens)} tokens of "
+                f"attention pages ({attention_quota} bytes) beside the recurrent states, their snapshots and "
+                "the regions, which leaves no bytes for a low-precision GPU level. Raise the KV cache budget "
+                "(max_tokens / free_gpu_memory_fraction)."
+            )
+        new_level0 = gpu_quota - new_low
+        self._level_mix_level0_attention_share = (attention_quota - new_low) / attention_quota
+        tiers[0] = GpuCacheTierConfig(
+            quota=new_level0, enable_locality_domains=tiers[0].enable_locality_domains
+        )
+        tiers[low_level] = GpuCacheTierConfig(quota=new_low, read_in_place=True)
+        plan = self._level_plan
+        if plan is not None and len(plan.levels) == len(tiers):
+            self._level_plan = replace(
+                plan,
+                levels=tuple(
+                    replace(spec, quota=int(tier.quota)) for spec, tier in zip(plan.levels, tiers)
+                ),
+            )
+        logger.info(
+            "[MambaHybridCacheManagerV2] level-mix: recurrent states, their snapshots and the regions live "
+            f"in GPU cache level 0 only, so {gpu_quota - attention_quota} of the {gpu_quota} bytes of the "
+            "GPU KV budget stay there; the low-precision GPU level gets "
+            f"{float(switch.low_fraction):.2f} of the other {attention_quota} bytes (the attention pages of "
+            f"{int(max_tokens)} tokens): level 0 {level0_quota} -> {new_level0} bytes, low-precision GPU "
+            f"level {low_quota} -> {new_low} bytes"
+        )
+        return replace(config, cache_tiers=tiers)
+
     # Construction and cache configuration
 
     @override
@@ -970,6 +1137,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     @override
     def _build_cache_config(self, config: KVCacheManagerConfigPy) -> KVCacheManagerConfigPy:
         kv_cache_config = self.kv_cache_config
+        # Level-mix with a low-precision GPU level: what only level 0 can hold stays in level 0.
+        config = self._level_mix_split_gpu_levels(config)
         gpu_quota = config.cache_tiers[0].quota
         minimum_live_quota = self._minimum_live_gpu_quota()
         if minimum_live_quota > gpu_quota:
@@ -1013,12 +1182,26 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         ]
 
         typical_step = config.typical_step
+        level0_typical_step = None
         if config.initial_pool_ratio is None:
             typical_capacity = self._get_typical_request_capacity(kv_cache_config)
             request_descs = self._typical_request_descs(typical_capacity, kv_cache_config)
             typical_step = BatchDesc(
                 request_descs * self._max_resident_sequences() + dummy_requests
             )
+            if self._level_mix_level0_attention_share < 1.0:
+                # Level-mix with a low-precision GPU level: GPU level 0 holds every recurrent state and
+                # snapshot of the typical step but only its share of the attention pages (the others are in
+                # the low GPU level), so its pools are split for that.
+                level0_capacity = max(
+                    len(request_descs),
+                    int(typical_capacity * self._level_mix_level0_attention_share),
+                )
+                level0_typical_step = BatchDesc(
+                    _equal_state_slices(level0_capacity, len(request_descs))
+                    * self._max_resident_sequences()
+                    + dummy_requests
+                )
         # The recurrent (SSM) state pool must hold one slot per resident
         # sequence plus every reserved dummy slot. Unlike attention pages, a
         # Mamba state is fixed-size per sequence, so this floor is independent
@@ -1036,11 +1219,18 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                     [KVCacheDesc(capacity=0, history_length=0) for _ in range(ssm_floor_slots)]
                 ),
             ]
+        cold_typical_step = self._cold_typical_step(kv_cache_config, len(config.cache_tiers))
+        if level0_typical_step is not None:
+            # Level-mix: the levels below level 0 keep the split of the whole typical step (the low GPU level
+            # has the attention pages alone when the state layer group holds no slots there).
+            if cold_typical_step is None:
+                cold_typical_step = typical_step
+            typical_step = level0_typical_step
         result = replace(
             config,
             layers=layers,
             typical_step=typical_step,
-            cold_typical_step=self._cold_typical_step(kv_cache_config, len(config.cache_tiers)),
+            cold_typical_step=cold_typical_step,
             constraints=constraints,
             # SSM lifecycles require minimum-snapshot commit semantics. The
             # flag is harmless when reuse is disabled because no commits are
@@ -1092,6 +1282,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             self.ssm_layer_group_id = self.impl.get_buffer_group_id(
                 LayerId(first_mamba_local_layer), MambaRole.SSM_STATE
             )
+            self._level_mix_warn_state_in_low_gpu_level()
             self._ssm_page_index_scale = self.impl.get_page_index_scale(
                 LayerId(first_mamba_local_layer), MambaRole.SSM_STATE
             )
@@ -1120,6 +1311,38 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             self._state_layout = self._state_layout.with_slot_capacity(0)
 
         self._setup_model_state()
+
+    def _level_mix_warn_state_in_low_gpu_level(self) -> None:
+        """Level-mix: warn when the recurrent-state layer group holds slots in the low-precision GPU level.
+
+        It holds none when a cache level is built below that level (its pages pass it by on their way down).
+        Without one the level-mix wiring leaves it its slots: the native manager takes a held page (the state
+        of a suspended request) for evictable as soon as level 0 has a successor, and a layer group without
+        slots in the last level would then block every allocation of its pool group.
+        """
+        if self._level_mix is None:
+            return
+        level = getattr(self.impl, "read_in_place_level", None)
+        if level is None:
+            return
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
+
+        level = CacheLevel(int(level))
+        group = int(self.ssm_layer_group_id)
+        if not self.impl.holds_layer_group(level, group):
+            return
+        stats = self.impl.get_storage_statistics(level)[
+            self.impl.get_life_cycle_pool_group_indices(level)[group]
+        ]
+        state_bytes = int(stats.total) * sum(int(size) for size in stats.slot_sizes)
+        quota = int(self.impl.get_quota(level))
+        logger.warning(
+            "[MambaHybridCacheManagerV2] level-mix: no cache level is built below the low-precision GPU "
+            "level, so recurrent-state pages that leave GPU level 0 (snapshots, the state of a suspended "
+            f"request) are kept in it as plain copies: {int(stats.total)} state slot(s) take {state_bytes} "
+            f"of its {quota} bytes, which the attention pages that are read there do not get. Configure a "
+            "host cache (kv_cache_config.host_cache_size): recurrent state then passes the low GPU level by."
+        )
 
     def _get_state_buffer(
         self, local_layer_idx: int, role, dtype: torch.dtype, state_shape: List[int]
@@ -1680,6 +1903,13 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 if self.conversation_manager is not None:
                     self.conversation_manager.save_drop_plan(request, kv_cache)
                 kv_cache.enable_swa_scratch_reuse = False
+        if level_mix_enabled() and self._level_mix_mover is not None:
+            # Level-mix: drive the level policy after every prefill chunk, as the base manager does. It
+            # moves what is committed: here the prompt up to the last recurrent-state snapshot point reached.
+            self._level_mix_mover.after_step(scheduled_batch.context_requests)
+        elif level_hooks_active() and self._level_hooks is not None:
+            # A level policy bound to a hybrid manager without the level-mix runtime (the traditional levels).
+            self._level_hooks.drive_step(scheduled_batch.context_requests)
 
     @override
     def prepare_expect_snapshot_points(self, requests: List[LlmRequest]) -> None:

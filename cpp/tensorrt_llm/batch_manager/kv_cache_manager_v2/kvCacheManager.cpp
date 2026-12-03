@@ -156,7 +156,10 @@ KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_p
     mSmCount = sparseCopyMultiprocessors(device);
 
     mTargetRatioListHot = _currentHotRatio();
-    mTargetRatioListCold = _currentColdRatios();
+    for (auto const precision : {CachePrecision::HIGH, CachePrecision::LOW})
+    {
+        mTargetRatioListCold[static_cast<size_t>(precision)] = _currentColdRatios(precision);
+    }
     _resetIterationPeakNumBlocks();
 
     mLastAdjustmentTime = nowSeconds();
@@ -653,6 +656,241 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
         std::nullopt, KvCache::PriorityCb{}, std::nullopt, knownNoDigest, false, std::nullopt, /*isPrefetch=*/true);
     auto close = FuncGuard([&cache]() { cache->close(); });
     return cache->prefetch(target);
+}
+
+namespace
+{
+void checkLevelAndLayerGroups(
+    StorageManager const& storage, CacheLevel level, std::vector<LayerGroupId> const& layerGroups, char const* what)
+{
+    if (level < kHotLevel || level >= storage.numCacheLevels())
+    {
+        throw std::out_of_range(std::string(what) + ": no cache level " + std::to_string(level.value()));
+    }
+    for (LayerGroupId const layerGroup : layerGroups)
+    {
+        if (layerGroup < LayerGroupId{0} || layerGroup >= storage.numLifeCycles())
+        {
+            throw std::out_of_range(std::string(what) + ": no layer group " + std::to_string(layerGroup.value()));
+        }
+    }
+}
+} // namespace
+
+std::pair<int, std::vector<TransferResult>> KvCacheManager::transferReuse(ReuseScope reuseScope, TokenSpan inputTokens,
+    CacheLevel dstLevel, std::vector<LayerGroupId> const& layerGroups, bool evictDestination, bool knownNoDigest)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    checkLevelAndLayerGroups(*mStorage, dstLevel, layerGroups, "transferReuse");
+    _unlinkPagesOfFailedRemoteLevels();
+    auto const match = matchReuse(reuseScope, inputTokens, knownNoDigest);
+    std::vector<LayerGroupId> const selected
+        = layerGroups.empty() ? mStorage->transferableLayerGroups(dstLevel) : layerGroups;
+    std::vector<TransferResult> results(match.blocks.stdSize(), TransferResult::kNoPage);
+    std::vector<StorageManager::TransferItem> items;
+    std::vector<size_t> itemBlock;
+    for (size_t index = 0; index < results.size(); ++index)
+    {
+        Block const* const block = match.blocks[BlockOrdinal{static_cast<int>(index)}];
+        StorageManager::TransferItem item;
+        bool anyPage = false;
+        bool allowed = true;
+        bool busy = false;
+        for (LayerGroupId const layerGroup : selected)
+        {
+            CommittedPage* const page = block == nullptr ? nullptr : block->getPage(layerGroup);
+            if (page == nullptr)
+            {
+                continue;
+            }
+            anyPage = true;
+            if (page->cacheLevel == dstLevel)
+            {
+                continue;
+            }
+            allowed = allowed && mStorage->transferAllowed(*page, dstLevel, /*lockedByCaller=*/false);
+            busy = busy || page->status() == PageStatus::LOCKED;
+            item.pages.push_back(page->sharedFromThis());
+        }
+        if (!anyPage)
+        {
+            continue;
+        }
+        if (!allowed)
+        {
+            results[index] = TransferResult::kNotAllowed;
+        }
+        else if (item.pages.empty())
+        {
+            results[index] = TransferResult::kAlreadyThere;
+        }
+        else if (busy)
+        {
+            results[index] = TransferResult::kBusy;
+        }
+        else
+        {
+            items.push_back(std::move(item));
+            itemBlock.push_back(index);
+        }
+    }
+    mStorage->transferPages(dstLevel, items, evictDestination);
+    for (size_t i = 0; i < items.size(); ++i)
+    {
+        results[itemBlock[i]] = items[i].moved ? TransferResult::kMoved : TransferResult::kNoSpace;
+    }
+    return {match.numTokens, std::move(results)};
+}
+
+int KvCacheManager::transferEvictable(
+    CacheLevel srcLevel, LayerGroupId layerGroup, int maxPages, CacheLevel dstLevel, bool evictDestination)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    checkLevelAndLayerGroups(*mStorage, dstLevel, {layerGroup}, "transferEvictable");
+    checkLevelAndLayerGroups(*mStorage, srcLevel, {}, "transferEvictable");
+    if (!mStorage->transitionMatrix().algorithmMay(srcLevel, dstLevel))
+    {
+        throw std::invalid_argument("transferEvictable: the transition matrix has no algorithm entry for cache level "
+            + std::to_string(srcLevel.value()) + " -> " + std::to_string(dstLevel.value()));
+    }
+    if (maxPages <= 0)
+    {
+        return 0;
+    }
+    mStorage->refreshRetention();
+    // Each page is an item of its own: it has no block mates in the queue.
+    std::vector<StorageManager::TransferItem> items;
+    for (auto& page : mStorage->queuedPagesOf(srcLevel, layerGroup, static_cast<size_t>(maxPages)))
+    {
+        if (mStorage->transferAllowed(*page, dstLevel, /*lockedByCaller=*/false))
+        {
+            StorageManager::TransferItem item;
+            item.pages.push_back(std::move(page));
+            items.push_back(std::move(item));
+        }
+    }
+    return static_cast<int>(mStorage->transferPages(dstLevel, items, evictDestination));
+}
+
+int KvCacheManager::setReuseRetention(ReuseScope reuseScope, TokenSpan inputTokens, std::optional<Priority> priority,
+    std::optional<std::chrono::milliseconds> duration, std::vector<LayerGroupId> const& layerGroups,
+    bool knownNoDigest)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    checkLevelAndLayerGroups(*mStorage, kHotLevel, layerGroups, "setReuseRetention");
+    if (priority.has_value() && (*priority < kPriorityMin || *priority > kPriorityMax))
+    {
+        throw std::invalid_argument("Retention priority must be between 0 and 100");
+    }
+    if (duration.has_value() && duration->count() < 0)
+    {
+        throw std::invalid_argument("Retention duration must not be negative");
+    }
+    _unlinkPagesOfFailedRemoteLevels();
+    auto const match = matchReuse(reuseScope, inputTokens, knownNoDigest);
+    int changed = 0;
+    for (Block const* const block : match.blocks)
+    {
+        if (block == nullptr)
+        {
+            continue;
+        }
+        for (LayerGroupId layerGroup{0}; layerGroup < mStorage->numLifeCycles(); ++layerGroup)
+        {
+            if (!layerGroups.empty()
+                && std::find(layerGroups.begin(), layerGroups.end(), layerGroup) == layerGroups.end())
+            {
+                continue;
+            }
+            CommittedPage* const page = block->getPage(layerGroup);
+            if (page == nullptr)
+            {
+                continue;
+            }
+            // Keep the page alive across the priority change: a droppable page may be owned by its queue only.
+            auto const keepAlive = page->sharedFromThis();
+            page->claimRetention(priority, duration);
+            // A page nobody uses starts its interval now; one in use starts it when its last user lets go.
+            mStorage->scheduleRetentionExpiry(*page);
+            ++changed;
+        }
+    }
+    return changed;
+}
+
+int KvCacheManager::setReusePressureTarget(ReuseScope reuseScope, TokenSpan inputTokens,
+    std::optional<CacheLevel> level, std::vector<LayerGroupId> const& layerGroups, bool knownNoDigest)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    checkLevelAndLayerGroups(*mStorage, kHotLevel, layerGroups, "setReusePressureTarget");
+    if (level.has_value())
+    {
+        mStorage->checkPressureTarget(*level, "setReusePressureTarget");
+    }
+    _unlinkPagesOfFailedRemoteLevels();
+    auto const match = matchReuse(reuseScope, inputTokens, knownNoDigest);
+    int changed = 0;
+    for (Block const* const block : match.blocks)
+    {
+        if (block == nullptr)
+        {
+            continue;
+        }
+        for (LayerGroupId layerGroup{0}; layerGroup < mStorage->numLifeCycles(); ++layerGroup)
+        {
+            if (!layerGroups.empty()
+                && std::find(layerGroups.begin(), layerGroups.end(), layerGroup) == layerGroups.end())
+            {
+                continue;
+            }
+            CommittedPage* const page = block->getPage(layerGroup);
+            if (page != nullptr)
+            {
+                changed += mStorage->setPressureTarget(*page, level) ? 1 : 0;
+            }
+        }
+    }
+    return changed;
+}
+
+std::pair<int, std::vector<PageInfo>> KvCacheManager::reusePageInfo(
+    ReuseScope reuseScope, TokenSpan inputTokens, LayerGroupId layerGroup, bool knownNoDigest)
+{
+    KVCM2_REJECT_IF_POISONED();
+    // Exclusive: page status is read through holders and locks, whose reference counts are not atomic.
+    auto const apiLock = lockExclusive();
+    checkLevelAndLayerGroups(*mStorage, kHotLevel, {layerGroup}, "reusePageInfo");
+    auto const match = matchReuse(reuseScope, inputTokens, knownNoDigest);
+    std::vector<PageInfo> infos;
+    infos.reserve(match.blocks.stdSize());
+    for (Block const* const block : match.blocks)
+    {
+        infos.push_back(mStorage->pageInfo(block == nullptr ? nullptr : block->getPage(layerGroup)));
+    }
+    return {match.numTokens, std::move(infos)};
+}
+
+std::vector<PageInfo> KvCacheManager::queuedPageInfo(CacheLevel level, LayerGroupId layerGroup, int limit) const
+{
+    KVCM2_REJECT_IF_POISONED();
+    // Exclusive: page status is read through holders and locks, whose reference counts are not atomic.
+    auto const apiLock = lockExclusive();
+    checkLevelAndLayerGroups(*mStorage, level, {layerGroup}, "queuedPageInfo");
+    std::vector<PageInfo> infos;
+    for (auto const& page : mStorage->queuedPagesOf(level, layerGroup, static_cast<size_t>(std::max(limit, 0))))
+    {
+        infos.push_back(mStorage->pageInfo(page.get()));
+    }
+    return infos;
+}
+
+uint64_t KvCacheManager::evictionClock() const
+{
+    return mStorage->evictionClock();
 }
 
 BlockRadixTree::ReuseMatch KvCacheManager::matchReuse(
@@ -1451,7 +1689,8 @@ std::vector<BufferId> KvCacheManager::allBufferIds() const
     return result;
 }
 
-int KvCacheManager::clampMaxSeqLenForMem(int batchSize, int tokenNumUpperBound) const
+int KvCacheManager::clampMaxSeqLenForMem(
+    int batchSize, int tokenNumUpperBound, std::optional<int> hotBlocksOfReadInPlaceLifeCycles) const
 {
     auto const apiLock = lockShared();
     TLLM_CHECK_DEBUG(batchSize > 0);
@@ -1459,25 +1698,46 @@ int KvCacheManager::clampMaxSeqLenForMem(int batchSize, int tokenNumUpperBound) 
     PoolGroupIndex numPg = mStorage->numPoolGroups();
     auto const& lcs = mLifeCycles;
     auto const& lcGrouping = mStorage->lifeCycleGrouping(kHotLevel);
+    // Two GPU levels: the blocks of a read-in-place life cycle beyond `hotBlocks` are at the read-in-place level.
+    auto const inPlaceLevel = mStorage->readInPlaceLevel();
+    bool const twoLevels = hotBlocksOfReadInPlaceLifeCycles.has_value() && inPlaceLevel.has_value();
+    int const hotBlocks = twoLevels ? std::max(*hotBlocksOfReadInPlaceLifeCycles, 0) : 0;
+    PoolGroupIndex const numLowPg = twoLevels ? mStorage->numPoolGroups(*inPlaceLevel) : PoolGroupIndex{0};
 
-    // Remaining slot counts per pool group.
+    // Remaining slot counts per pool group, at the hot level and (two levels) at the read-in-place level.
     TypedVec<PoolGroupIndex, SlotCount> remainingSlots(numPg);
     for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
     {
         remainingSlots[pgIdx] = mStorage->numSlots(pgIdx);
     }
-
-    // Compute required slot counts per pool group for a given seq_len.
-    auto getNumSlots = [&](int seqLen) -> TypedVec<PoolGroupIndex, SlotCount>
+    TypedVec<PoolGroupIndex, SlotCount> remainingLowSlots(numLowPg);
+    for (PoolGroupIndex pgIdx{0}; pgIdx < numLowPg; ++pgIdx)
     {
-        TypedVec<PoolGroupIndex, SlotCount> ret(numPg, 0);
+        remainingLowSlots[pgIdx] = mStorage->numSlots(pgIdx, *inPlaceLevel);
+    }
+
+    // Compute required slot counts per pool group for a given seq_len: {hot level, read-in-place level}.
+    using SlotsPerLevel = std::pair<TypedVec<PoolGroupIndex, SlotCount>, TypedVec<PoolGroupIndex, SlotCount>>;
+    auto getNumSlots = [&](int seqLen) -> SlotsPerLevel
+    {
+        SlotsPerLevel ret{TypedVec<PoolGroupIndex, SlotCount>(numPg, 0),
+            TypedVec<PoolGroupIndex, SlotCount>(numLowPg, 0)};
         for (LifeCycleId lifeCycleId{0}; lifeCycleId < lcs.size(); ++lifeCycleId)
         {
             auto staleRange = getStaleRange(lcs[lifeCycleId], seqLen, tokPerBlock);
             int numStaleBlocks = staleRange.end - staleRange.beg;
             int numSlots = divUp(seqLen, tokPerBlock) - numStaleBlocks;
             auto pgIdx = lcGrouping[lifeCycleId];
-            ret[pgIdx] += numSlots;
+            if (twoLevels && mStorage->isReadInPlaceLifeCycle(lifeCycleId))
+            {
+                int const numHot = std::min(numSlots, hotBlocks);
+                ret.first[pgIdx] += numHot;
+                ret.second[mStorage->getPoolGroupIndex(*inPlaceLevel, lifeCycleId)] += numSlots - numHot;
+            }
+            else
+            {
+                ret.first[pgIdx] += numSlots;
+            }
         }
         return ret;
     };
@@ -1486,10 +1746,18 @@ int KvCacheManager::clampMaxSeqLenForMem(int batchSize, int tokenNumUpperBound) 
     auto minSlots = getNumSlots(1);
     for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
     {
-        TLLM_CHECK_DEBUG(minSlots[pgIdx] >= 0);
-        SlotCount const reservedSlots = minSlots[pgIdx] * (batchSize - 1);
+        TLLM_CHECK_DEBUG(minSlots.first[pgIdx] >= 0);
+        SlotCount const reservedSlots = minSlots.first[pgIdx] * (batchSize - 1);
         remainingSlots[pgIdx] -= reservedSlots;
         if (remainingSlots[pgIdx] < 0)
+        {
+            return 0;
+        }
+    }
+    for (PoolGroupIndex pgIdx{0}; pgIdx < numLowPg; ++pgIdx)
+    {
+        remainingLowSlots[pgIdx] -= minSlots.second[pgIdx] * (batchSize - 1);
+        if (remainingLowSlots[pgIdx] < 0)
         {
             return 0;
         }
@@ -1500,8 +1768,15 @@ int KvCacheManager::clampMaxSeqLenForMem(int batchSize, int tokenNumUpperBound) 
         auto needed = getNumSlots(numBlocks * tokPerBlock);
         for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
         {
-            TLLM_CHECK_DEBUG(needed[pgIdx] >= 0);
-            if (needed[pgIdx] > remainingSlots[pgIdx])
+            TLLM_CHECK_DEBUG(needed.first[pgIdx] >= 0);
+            if (needed.first[pgIdx] > remainingSlots[pgIdx])
+            {
+                return false;
+            }
+        }
+        for (PoolGroupIndex pgIdx{0}; pgIdx < numLowPg; ++pgIdx)
+        {
+            if (needed.second[pgIdx] > remainingLowSlots[pgIdx])
             {
                 return false;
             }
@@ -1539,18 +1814,18 @@ void KvCacheManager::_adjustLevel(CacheLevel level, size_t quota)
     auto const& ratioList = _getTargetRatioList(level);
     TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* persistent = nullptr;
     TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> persistentPages;
-    if (mStorage->isLastLevel(level))
+    // The end of an eviction chain keeps its held pages. Without a level table that is the last level.
+    if (mStorage->isEvictionChainTail(level))
     {
-        persistentPages = _gatherLastLevelPersistentPages();
+        persistentPages = _gatherPersistentPages(level);
         persistent = &persistentPages;
     }
     mStorage->adjustCacheLevel(level, quota, ratioList, persistent);
 }
 
-TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> KvCacheManager::_gatherLastLevelPersistentPages() const
+TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> KvCacheManager::_gatherPersistentPages(CacheLevel level) const
 {
-    CacheLevel lastLevel = mStorage->numCacheLevels() - 1;
-    PoolGroupIndex numPg = mStorage->numPoolGroups(lastLevel);
+    PoolGroupIndex numPg = mStorage->numPoolGroups(level);
     TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> result(numPg);
 
     for (KvCache* kvc : mLivingKvCaches)
@@ -1577,13 +1852,15 @@ TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> KvCacheManager::_gatherLa
                     // Mirrors Python assertions for invariant checking.
                     TLLM_CHECK_DEBUG_WITH_INFO(
                         pg->status() == PageStatus::HELD, "Page in suspended KvCache must be HELD");
-                    TLLM_CHECK_DEBUG_WITH_INFO((pg->scheduledForEviction() == (pg->cacheLevel != lastLevel)),
+                    TLLM_CHECK_DEBUG_WITH_INFO(
+                        (pg->scheduledForEviction() == !mStorage->isEvictionChainTail(pg->cacheLevel)),
                         "Eviction scheduling invariant violated");
-                    if (pg->scheduledForEviction())
+                    // With a level table another chain can end elsewhere; its held pages are not this level's.
+                    if (pg->scheduledForEviction() || pg->cacheLevel != level)
                     {
                         continue;
                     }
-                    PoolGroupIndex pgIdx = mStorage->getPoolGroupIndex(lastLevel, lc);
+                    PoolGroupIndex pgIdx = mStorage->getPoolGroupIndex(level, lc);
                     result[pgIdx].push_back(pg);
                 }
             }
@@ -1627,13 +1904,30 @@ void KvCacheManager::tryUpdateTargetRatios()
     }
     if (avgReusedLength > 0)
     {
-        CacheLevel const coldLevel = mStorage->numCacheLevels() > CacheLevel{1} ? CacheLevel{1} : kHotLevel;
-        // The cold tiers hold committed pages, which are canonicalized to beam 0
-        // (_commitBlock() truncates the other beams away), so they never carry a
-        // beam factor no matter how wide the requests that produced them were.
-        auto const lifeCycleRatio
-            = mStorage->ratioFromLength(coldLevel, tokensPerBlock, avgReusedLength, avgReusedLength);
-        mTargetRatioListCold = mStorage->toPoolGroupRatio(coldLevel, lifeCycleRatio);
+        // One target per precision, computed at its first level below the hot one (without a level table: level
+        // 1, the only precision label). A precision without a level keeps its initial list, which nothing reads.
+        for (auto const precision : {CachePrecision::HIGH, CachePrecision::LOW})
+        {
+            std::optional<CacheLevel> coldLevel;
+            for (CacheLevel level{1}; level < mStorage->numCacheLevels() && !coldLevel.has_value(); ++level)
+            {
+                if (mStorage->cachePrecision(level) == precision)
+                {
+                    coldLevel = level;
+                }
+            }
+            if (!coldLevel.has_value())
+            {
+                continue;
+            }
+            // The cold tiers hold committed pages, which are canonicalized to beam 0
+            // (_commitBlock() truncates the other beams away), so they never carry a
+            // beam factor no matter how wide the requests that produced them were.
+            auto const lifeCycleRatio
+                = mStorage->ratioFromLength(*coldLevel, tokensPerBlock, avgReusedLength, avgReusedLength);
+            mTargetRatioListCold[static_cast<size_t>(precision)]
+                = mStorage->toPoolGroupRatio(*coldLevel, lifeCycleRatio);
+        }
     }
 }
 
@@ -1642,24 +1936,40 @@ TypedVec<PoolGroupIndex, float> KvCacheManager::_currentHotRatio() const
     return mStorage->getRatioList(kHotLevel);
 }
 
-TypedVec<PoolGroupIndex, float> KvCacheManager::_currentColdRatios() const
+TypedVec<PoolGroupIndex, float> KvCacheManager::_currentColdRatios(CachePrecision precision) const
 {
     CacheLevel numLevels = mStorage->numCacheLevels();
-    if (numLevels == CacheLevel{1})
-    {
-        return _currentHotRatio();
-    }
-    PoolGroupIndex numPg = mStorage->numPoolGroups(CacheLevel{1});
-    TypedVec<PoolGroupIndex, float> result(numPg, 0.f);
+    TypedVec<PoolGroupIndex, float> result;
+    int numLevelsOfPrecision = 0;
+    // A level that skips a pool group has a split of its own. It stays out of the average, so that the other
+    // levels keep their targets (unless every level of this precision skips something).
+    bool onlySkippingLevels = true;
     for (CacheLevel lvl{1}; lvl < numLevels; ++lvl)
     {
+        onlySkippingLevels = onlySkippingLevels
+            && (mStorage->cachePrecision(lvl) != precision || mStorage->skipsAnyPoolGroup(lvl));
+    }
+    for (CacheLevel lvl{1}; lvl < numLevels; ++lvl)
+    {
+        if (mStorage->cachePrecision(lvl) != precision || (!onlySkippingLevels && mStorage->skipsAnyPoolGroup(lvl)))
+        {
+            continue;
+        }
         auto ratios = mStorage->getRatioList(lvl);
-        for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
+        if (numLevelsOfPrecision++ == 0)
+        {
+            result = TypedVec<PoolGroupIndex, float>(mStorage->numPoolGroups(lvl), 0.f);
+        }
+        for (PoolGroupIndex pgIdx{0}; pgIdx < result.size(); ++pgIdx)
         {
             result[pgIdx] += ratios[pgIdx];
         }
     }
-    float denom = static_cast<float>((numLevels - 1).value());
+    if (numLevelsOfPrecision == 0)
+    {
+        return _currentHotRatio();
+    }
+    float denom = static_cast<float>(numLevelsOfPrecision);
     for (auto& r : result)
     {
         r /= denom;
@@ -1671,16 +1981,21 @@ TypedVec<PoolGroupIndex, float> KvCacheManager::_currentColdRatios() const
 
 TypedVec<PoolGroupIndex, float> const& KvCacheManager::_getTargetRatioList(CacheLevel level) const
 {
-    return (level == kHotLevel) ? mTargetRatioListHot : mTargetRatioListCold;
+    return (level == kHotLevel) ? mTargetRatioListHot
+                                : mTargetRatioListCold[static_cast<size_t>(mStorage->cachePrecision(level))];
 }
 
 bool KvCacheManager::_needAdjustment(CacheLevel level) const
 {
     auto const& target = _getTargetRatioList(level);
-    auto current = (level == kHotLevel) ? _currentHotRatio() : _currentColdRatios();
+    auto current = (level == kHotLevel) ? _currentHotRatio() : _currentColdRatios(mStorage->cachePrecision(level));
     float const tolerance = mConfig.poolRebalance.ratioTolerance;
     for (PoolGroupIndex pgIdx{0}; pgIdx < target.size() && pgIdx < current.size(); ++pgIdx)
     {
+        if (!mStorage->holdsPoolGroup(level, pgIdx))
+        {
+            continue; // a skipped pool group has no slots by configuration, whatever the target says
+        }
         TLLM_CHECK_DEBUG_WITH_INFO(current[pgIdx] > 0.f && target[pgIdx] > 0.f, "ratios must not be zero");
         float ratio = target[pgIdx] / current[pgIdx];
         // Symmetric in target vs current: compare the larger of the two ratios, so the test
@@ -1694,6 +2009,9 @@ bool KvCacheManager::_needAdjustment(CacheLevel level) const
 bool KvCacheManager::needAdjustment() const
 {
     auto const apiLock = lockShared();
+    // First version: no automatic rebalance with a level table (resize() and adjust() still work per level).
+    if (mStorage->hasLevelTable())
+        return false;
     if (mNumSampledKvCaches < mConfig.poolRebalance.minSampledKvCaches)
         return false;
     double now = nowSeconds();

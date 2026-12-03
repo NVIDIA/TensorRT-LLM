@@ -286,6 +286,11 @@ class PrometheusExposure:
             "Cumulative restored, evicted or dropped logical slot bytes",
             labelnames=[*storage_labels, "operation"])
         self._prev_tier_movement: dict[tuple[str, int, int, str], int] = {}
+        # Registered on first use: only a deployment whose cache levels have two
+        # precisions on one hardware reports them (see _log_level_precisions).
+        self._gauge_cls = Gauge
+        self.kv_cache_level_precision = None
+        self.kv_cache_level_allocated_bytes = None
         activity_labelnames = (*iteration_labelnames, "window")
         self.conversation_unique_seen = Gauge(
             name=self.metric_prefix + "conversation_unique_seen",
@@ -985,8 +990,51 @@ class PrometheusExposure:
             return value - before
         return value if reset_to_zero else 0
 
+    def _log_level_precisions(self, iteration_stats: dict, rank: str) -> None:
+        """Export which precision each cache level holds, and the bytes it was given.
+
+        Only reported by a deployment where one hardware backs a high- and a
+        low-precision level, so the two series that share a cache_tier name can
+        be told apart: cache_level stays the index, cache_tier the hardware, and
+        cache_precision is "high" or "low". The metrics are registered on first
+        use, so a deployment without such levels exports what it did before.
+        """
+        precisions = iteration_stats.get("kvCacheLevelPrecisions")
+        if not precisions:
+            return
+        tiers = iteration_stats.get("kvCacheLevelTiers", [])
+        if self.kv_cache_level_precision is None:
+            level_labels = [
+                *self.labels, self.labelname_dp_rank, self.labelname_cache_level,
+                self.labelname_cache_tier, "cache_precision"
+            ]
+            self.kv_cache_level_precision = self._gauge_cls(
+                name=self.metric_prefix + "kv_cache_level_precision",
+                documentation=
+                "1 for each configured KV cache level; cache_precision says "
+                "whether the level stores high- or low-precision pages",
+                labelnames=level_labels)
+            self.kv_cache_level_allocated_bytes = self._gauge_cls(
+                name=self.metric_prefix + "kv_cache_level_allocated_bytes",
+                documentation="Bytes given to each configured KV cache level",
+                labelnames=level_labels)
+        allocated = iteration_stats.get("kvCacheAllocatedBytesByLevel") or []
+        for level, precision in enumerate(precisions):
+            labels = {
+                self.labelname_dp_rank: rank,
+                **self._cache_level_labels(level, tiers),
+                "cache_precision": str(precision),
+            }
+            self._log_gauge(self.kv_cache_level_precision, 1, labels=labels)
+            if level < len(allocated) and isinstance(
+                    allocated[level], int) and allocated[level] >= 0:
+                self._log_gauge(self.kv_cache_level_allocated_bytes,
+                                allocated[level],
+                                labels=labels)
+
     def _log_storage_stats(self, iteration_stats: dict, rank: str) -> None:
         """Export measured level/pool snapshots and deltas of cumulative movement counts."""
+        self._log_level_precisions(iteration_stats, rank)
         tiers = iteration_stats.get("kvCacheLevelTiers", [])
         for snapshot in iteration_stats.get("kvCacheStorageStats", []):
             level = snapshot.get("cacheLevel")
@@ -1028,6 +1076,11 @@ class PrometheusExposure:
                 ("evictedBlocks", "evict"),
                 ("capacityDroppedBlocks", "drop_capacity"),
                 ("priorityDroppedBlocks", "drop_priority"),
+                # Only present with two precisions on one hardware: slots a
+                # level method's transfer displaced to make room in the level.
+                ("transferDisplacedBlocks", "displace_transfer"),
+                # ... and slots freed there because their block left the reuse tree.
+                ("releasedBlocks", "release"),
             ):
                 value = snapshot.get(field)
                 if not isinstance(value, int) or isinstance(value,

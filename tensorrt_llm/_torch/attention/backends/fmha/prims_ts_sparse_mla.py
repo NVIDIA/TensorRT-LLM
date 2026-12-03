@@ -38,6 +38,25 @@ with FP32 scales ``[G, (H/G)*4, pad4(T)]``) maps one-to-one onto the kernel's
 ``o_a_proj`` BMM consumes the attention output without a separate quant
 kernel.
 
+With level-mix a compressing layer's history is in two GPU cache levels: FP8 rows in
+level 0 and 288-byte NVFP4 records in the read-in-place level. The reader of the KV
+cache manager (``Dsv4LevelMixRead``) decided, when it was attached, which connection
+its metadata take (``level_mix.mode``):
+
+- ``convert`` (the default connection): this library declines the compressing layers'
+  generation; the next library reads the compressed rows of both levels through the
+  level-mix scratch ``sparse_attn_predict`` gathered;
+- ``direct``: this library reads both levels where they lie (``two_level_sources``):
+  TWO pools and TWO index lists: the primary source is FP8 (the sliding-window pool and
+  the level-0 compressed pool on one row lattice), the extra source the records
+  (``kv_cache_format="fp8"``, ``extra_kv_cache_format="nvfp4"``), and
+  ``Dsv4LevelMixBatch.rows_in_place`` splits the selection into the two index lists.
+  Where the two pools share no row lattice, and with the family-private choice
+  ``TRTLLM_KV_LEVEL_MIX_PRIMS_TS_RECORDS=0`` (read by the reader when it is attached),
+  it runs the kernel of the switch-off run on the level-mix scratch instead (its
+  ordinary FP8 extra pool; measured faster than the two-pool read, see
+  ``two_level_sources``).
+
 The library is enabled by default on SM100 and precedes the TRTLLM-Gen
 fallback for the DeepSeek-V4 generation phase; ``TLLM_FMHA_LIBS=-prims_ts_sparse_mla``
 restores the previous library. The context phase stays on the fallback library.
@@ -93,6 +112,10 @@ _MIN_CUTLASS_COMPILER_VERSION = "13.3"
 # Index contracts validated by an eager launch in this process.
 _VALIDATED_CONTRACTS: set = set()
 _LATENT_DIM = 512
+# A family-private choice inside the level-mix ``direct`` read, decided by the reader when it is attached
+# (``Dsv4LevelMixRead.prims_ts_records``; default "1"): "0" does not read the level-1 records in the kernel and
+# takes the level-mix scratch as the FP8 extra pool (see two_level_sources). Named here for the messages.
+_LEVEL_MIX_RECORDS_ENV = "TRTLLM_KV_LEVEL_MIX_PRIMS_TS_RECORDS"
 # Prepared-sinks cache entries (one per layer; DeepSeek-V4 has 61).
 _SINKS_CACHE_LIMIT = 512
 _ROPE_DIM = 64
@@ -151,6 +174,79 @@ def _plan_kernel_variants(
                 prims_ts_precompile.encode_payload(device_index, rows, heads, plan_kwargs)
             )
     return variants, payloads
+
+
+def _level_mix_read_mode(metadata: object = None, attn: object = None) -> Optional[str]:
+    """The connection through which the compressed rows of a low GPU level are read for this metadata on
+    this layer (``convert`` / ``direct``); None when the layer's model reads no low GPU level.
+
+    Nothing here asks a process-wide variable: the answer is on the metadata or on the layer.
+
+    A metadata that reads two GPU levels carries the read state of its KV cache manager's reader
+    (``metadata.level_mix``), and the reader decided the connection once, when it was attached: that is the
+    answer.
+
+    A metadata WITHOUT such a state belongs to a manager with one GPU level: the KV estimation build, a
+    draft manager, a manager of an executor that configured nothing. The FMHA manager caches which library
+    serves a request shape for the life of the LAYER (its key holds no manager), and the estimation build
+    runs before the two-level manager of the same layers exists; so for them the answer is what the executor
+    of the layer's model announced ON THE LAYER for the manager it is about to build
+    (``level_mix_read.announce_level_mix_read``; ``attn`` is the layer's attention backend). A shape this
+    library declines on the two-level manager is then declined from the start. The announcement only chooses
+    between two libraries that both read level 0 right; it never decides what a two-level manager reads. A
+    layer of a model whose executor configured nothing carries no announcement: None, main's choice,
+    whatever another executor of the same process configured.
+    """
+    mode = getattr(getattr(metadata, "level_mix", None), "mode", None)
+    if mode in ("convert", "direct"):
+        return mode
+    if attn is None:
+        return None
+    from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import announced_level_mix_read
+
+    return announced_level_mix_read(attn)
+
+
+class _TwoLevelSources(NamedTuple):
+    """What the kernel reads with level mix: an FP8 source and an NVFP4 source, both read in place."""
+
+    #: ``[rows, 1, 512]`` FP8 from the lower of the two pool bases: the sliding-window pool and the layer's
+    #: level-0 compressed pool on one row lattice.
+    primary: torch.Tensor
+    swa_bias: int  # row of the sliding-window pool's first row in `primary`
+    level0_bias: int  # row of the compressed pool's first row in `primary`
+    #: ``[records, 1, 288]`` uint8: the read-in-place level's pool.
+    records: torch.Tensor
+
+
+def _layer_library(attn: "TrtllmAttention") -> Optional["PrimsTSSparseMlaFmha"]:
+    """The layer's :class:`PrimsTSSparseMlaFmha`, if its FMHA list holds one (cached per list)."""
+    manager = getattr(attn, "_fmha_manager", None)
+    cached = getattr(attn, "_prims_ts_sparse_mla_library", None)
+    if cached is None or cached[0] is not manager:
+        library = None
+        if manager is not None:
+            library = next(
+                (fmha for fmha in manager.fmha_libs if isinstance(fmha, PrimsTSSparseMlaFmha)), None
+            )
+        cached = (manager, library)
+        attn._prims_ts_sparse_mla_library = cached
+    return cached[1]
+
+
+def prims_ts_reads_level_mix_in_place(attn: "TrtllmAttention", metadata) -> bool:
+    """Whether generation of this compressing layer reads both GPU cache levels in place on PrimTS.
+
+    The one decision behind ``DeepseekV4TrtllmAttention.sparse_attn_predict`` leaving the selected compressed
+    rows where they are (``Dsv4LevelMixBatch.defer_rows``) and this library reading them: the level-mix read
+    is ``direct``, the layer's FMHA list holds this library, and the layer has two-level sources
+    (:meth:`PrimsTSSparseMlaFmha.two_level_sources`). The library never returns such a generation step to
+    another library (``_is_supported`` raises instead).
+    """
+    if getattr(metadata, "level_mix", None) is None or int(getattr(attn, "compress_ratio", 1)) <= 1:
+        return False
+    library = _layer_library(attn)
+    return library is not None and library.two_level_sources(metadata) is not None
 
 
 def get_prims_ts_toolchain_unsupported_reason() -> Optional[str]:
@@ -279,6 +375,28 @@ class PrimsTSSparseMlaFmha(Fmha):
     ) -> bool:
         reason = self._unsupported_reason(q, k, v, metadata, forward_args)
         if reason is not None:
+            ratio = int(getattr(self.attn, "compress_ratio", 1))
+            generation = forward_args.attention_input_type == AttentionInputType.generation_only
+            if generation and ratio > 1 and self.two_level_sources(metadata) is not None:
+                # sparse_attn_predict left the compressed rows of both GPU cache levels to this kernel
+                # (prims_ts_reads_level_mix_in_place): nothing was gathered, and another library would
+                # read the level-0 pool only. Asked of the metadata alone (its reader's decision): the
+                # process-wide switch does not make this decline harmless.
+                raise RuntimeError(
+                    "PrimTS sparse MLA FMHA cannot serve this generation step, and the level-mix read "
+                    f"left the compressed rows of both GPU cache levels to its kernel: {reason} "
+                    f"(with {_LEVEL_MIX_RECORDS_ENV}=0, and with the default connection 'convert', the rows "
+                    "are gathered into an FP8 scratch any library reads)"
+                )
+            if generation and ratio > 1 and _level_mix_read_mode(metadata, self.attn) == "direct":
+                # The rows of both levels are in the level-mix scratch (Dsv4LevelMixBatch.gather_rows), which
+                # the next library reads through the same indices and base pointer: decline as on main.
+                logger.info_once(
+                    f"PrimTS sparse MLA, level-mix, ratio {ratio}: declined a generation step ({reason}); the "
+                    "next FMHA library reads the compressed rows of both GPU cache levels through the "
+                    "level-mix scratch",
+                    key=f"prims_ts_sparse_mla_level_mix_decline:{ratio}",
+                )
             logger.debug(f"PrimTS sparse MLA FMHA does not support request: {reason}")
             return False
         return True
@@ -294,6 +412,23 @@ class PrimsTSSparseMlaFmha(Fmha):
         attn = self.attn
         if fwd.attention_input_type != AttentionInputType.generation_only:
             return "only generation-only requests are served; context stays on the fallback."
+        level_mix = getattr(metadata, "level_mix", None)
+        if int(getattr(attn, "compress_ratio", 1)) > 1 and (
+            _level_mix_read_mode(metadata, attn) == "convert"
+            or (level_mix is not None and getattr(level_mix, "mode", "convert") != "direct")
+        ):
+            # Level-mix, the default connection (convert): sparse_attn_predict gathers the compressed rows of
+            # both GPU cache levels into FP8 scratch rows for TRTLLM-Gen. Decided by the metadata's reader;
+            # for a metadata of a one-level manager by what the executor of this layer's model announced on
+            # the layer: see _level_mix_read_mode. Nothing asks the process.
+            ratio = int(attn.compress_ratio)
+            logger.info_once(
+                f"PrimTS sparse MLA, level-mix, ratio {ratio}: the convert read; generation of this ratio is "
+                "left to the next FMHA library, which reads the compressed rows of both GPU cache levels "
+                "through the level-mix scratch",
+                key=f"prims_ts_sparse_mla_level_mix_convert:{ratio}",
+            )
+            return "level-mix (convert) reads the compressed rows of two GPU cache levels through an FP8 scratch."
         if k is not None or v is not None:
             return "MLA generation takes a fused query only."
         if q.device.type != "cuda" or q.ndim != 2:
@@ -428,6 +563,7 @@ class PrimsTSSparseMlaFmha(Fmha):
             torch.float8_e4m3fn if is_fp8 else torch.bfloat16,
             has_sinks,
             fused_groups,
+            self.two_level_sources(metadata) is not None,
         )
 
     def warmup_profile(
@@ -507,6 +643,75 @@ class PrimsTSSparseMlaFmha(Fmha):
         self._pool_views[key] = view
         return view
 
+    def two_level_sources(
+        self, metadata: "DeepseekV4TrtllmAttentionMetadata"
+    ) -> Optional[_TwoLevelSources]:
+        """The two sources of a compressing layer whose history is in two GPU cache levels, or None.
+
+        None when the metadata has no level-mix state with the ``direct`` read (one GPU level, or the default
+        connection ``convert``), for a layer without compression, when the reader was attached with
+        ``TRTLLM_KV_LEVEL_MIX_PRIMS_TS_RECORDS=0``, or when the sliding-window pool and the layer's level-0
+        compressed pool cannot be read as one FP8 source: their bases are not a whole number of 512-byte rows
+        apart, or the span needs a row index beyond int32. The layer's generation then reads the compressed
+        rows through the level-mix scratch (``Dsv4LevelMixBatch.gather_rows``), which this library takes as
+        its extra pool.
+        """
+        from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import (
+            DeepseekV4AttentionType,
+        )
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import common_lattice
+
+        level_mix = getattr(metadata, "level_mix", None)
+        ratio = int(getattr(self.attn, "compress_ratio", 1))
+        if level_mix is None or ratio <= 1 or getattr(level_mix, "mode", None) != "direct":
+            return None
+        if not getattr(getattr(level_mix, "reader", None), "prims_ts_records", False):
+            # The family-private choice inside 'direct' (TRTLLM_KV_LEVEL_MIX_PRIMS_TS_RECORDS=0, decided by
+            # the reader when it was attached): the compressed rows of both levels are read through the
+            # scratch (this library's ordinary FP8 extra pool). Measured (DeepSeek-V4-Flash, 4x B200,
+            # notes/feat-direct-read.md): reading the records in the kernel costs 9.2 ms per token, the
+            # kernel of the switch-off run on the level-mix scratch 7.85 ms (switch off: 7.24 ms); the
+            # FP8 + NVFP4 kernel loads every row through its record loader and is planned for twice the
+            # index capacity. 'direct' means two pools all the same: speed is not what the switch chooses.
+            return None
+        manager = metadata.kv_cache_manager
+        swa = self._pool_view(manager, DeepseekV4AttentionType.SWA, 1)
+        key = ("two-level", ratio)
+        if key in self._pool_views:
+            return self._pool_views[key]
+        sources = None
+        compressed = self._pool_view(manager, DeepseekV4AttentionType.COMPRESS, ratio)
+        if swa.element_size() == 1 and compressed.element_size() == 1:
+            lattice = common_lattice(
+                [
+                    (swa.data_ptr(), swa.shape[0] * _LATENT_DIM),
+                    (compressed.data_ptr(), compressed.shape[0] * _LATENT_DIM),
+                ],
+                _LATENT_DIM,
+            )
+            if lattice is not None:
+                sources = _TwoLevelSources(
+                    primary=convert_to_torch_tensor(
+                        TensorWrapper(lattice.base, manager.dtype, (lattice.units, 1, _LATENT_DIM))
+                    ),
+                    swa_bias=lattice.offsets[0],
+                    level0_bias=lattice.offsets[1],
+                    records=level_mix.records(),
+                )
+        logger.info_once(
+            f"PrimTS sparse MLA, level-mix, ratio {ratio}: "
+            + (
+                "reads the level-0 rows and the read-in-place records where they lie"
+                if sources is not None
+                else f"the sliding-window pool (at {swa.data_ptr():#x}, {swa.shape[0]} rows) and the "
+                f"compressed pool (at {compressed.data_ptr():#x}, {compressed.shape[0]} rows) do not share a "
+                f"row lattice of {_LATENT_DIM} bytes; the compressed rows are read through the level-mix scratch"
+            ),
+            key=f"prims_ts_sparse_mla_two_levels:{ratio}:{sources is not None}",
+        )
+        self._pool_views[key] = sources
+        return sources
+
     def _sinks(self, fwd: AttentionForwardArgs) -> Optional[torch.Tensor]:
         sinks = fwd.attention_sinks
         if sinks is None:
@@ -568,19 +773,21 @@ class PrimsTSSparseMlaFmha(Fmha):
         q_dtype: torch.dtype,
         has_sinks: bool,
         fused_groups: Optional[int],
+        two_levels: bool = False,
     ) -> _SparsePlan:
         """Return the metadata-cached plan for this static profile, planning it once.
 
         The key holds every value that changes kernel selection or buffer
         geometry: device, query rows, extra capacity, heads, window, dtype,
-        sinks, fusion groups. One plan serves every layer with that profile.
+        sinks, fusion groups, the level-mix two-level sources. One plan serves
+        every layer with that profile.
         """
         from tensorrt_llm._torch.attention.backends.prims_ts import mla_decode
 
         attn = self.attn
         heads = int(attn.num_heads)
         window = int(attn.sparse_attention_config.window_size)
-        key = (device, rows, extra, heads, window, q_dtype, has_sinks, fused_groups)
+        key = (device, rows, extra, heads, window, q_dtype, has_sinks, fused_groups, two_levels)
         cache = metadata.fmha_plan_caches.setdefault(self.PLAN_CACHE_KEY, {})
         plan = cache.get(key)
         if plan is not None:
@@ -591,7 +798,7 @@ class PrimsTSSparseMlaFmha(Fmha):
                 "PrimTS sparse MLA plans must be created during eager warmup, not under "
                 f"CUDA graph capture (rows={rows}, extra={extra}, dtype={q_dtype})."
             )
-        plan_kwargs, _ = self._plan_kwargs(extra, q_dtype, has_sinks, fused_groups)
+        plan_kwargs, _ = self._plan_kwargs(extra, q_dtype, has_sinks, fused_groups, two_levels)
         # One workspace per metadata object, shared by every plan and grown to
         # the largest profile: plans run serially, and a plan's scratch is only
         # live during its own launch.
@@ -607,7 +814,8 @@ class PrimsTSSparseMlaFmha(Fmha):
         cache[key] = plan
         logger.debug(
             f"PrimTS sparse MLA plan rows={rows} extra={extra} sinks={has_sinks} "
-            f"fused={fused_groups}: {(time.perf_counter() - t_plan) * 1e3:.1f} ms "
+            f"fused={fused_groups} two_levels={two_levels}: "
+            f"{(time.perf_counter() - t_plan) * 1e3:.1f} ms "
             f"({len(cache)} plans on this metadata)"
         )
         return plan
@@ -621,7 +829,12 @@ class PrimsTSSparseMlaFmha(Fmha):
         return bool(sparse_cfg.enable_kv_cache_offload) or bool(sparse_cfg.enable_heuristic_topk)
 
     def _plan_kwargs(
-        self, extra: int, q_dtype: torch.dtype, has_sinks: bool, fused_groups: Optional[int]
+        self,
+        extra: int,
+        q_dtype: torch.dtype,
+        has_sinks: bool,
+        fused_groups: Optional[int],
+        two_levels: bool = False,
     ) -> tuple[dict, bool]:
         """Return the wrapper plan() kwargs for a static profile and whether -1 holes
         can appear inside a live index prefix.
@@ -648,6 +861,17 @@ class PrimsTSSparseMlaFmha(Fmha):
             return_lse=False,
             assume_valid_prefix=not holes_possible,
         )
+        if two_levels:
+            # Level-mix: the primary source is FP8 and holds the window and the level-0 compressed rows, the
+            # extra source the NVFP4 records. Dsv4LevelMixBatch.rows_in_place hands over both lists without
+            # gaps, so the promise of valid prefixes stands as with one compressed pool.
+            holes_possible = False
+            plan_kwargs.update(
+                max_topk=plan_kwargs["max_topk"] + extra,
+                kv_cache_format="fp8",
+                extra_kv_cache_format="nvfp4",
+                assume_valid_prefix=True,
+            )
         if fused_groups:
             plan_kwargs.update(
                 output_quant_block_size=_FUSED_OUTPUT_BLOCK,
@@ -780,7 +1004,49 @@ class PrimsTSSparseMlaFmha(Fmha):
         swa_pool = self._pool_view(manager, DeepseekV4AttentionType.SWA, 1)
         extra_pool = None
         run_kwargs = {}
-        if extra:
+        primary_indices = indices[:, :window]
+        validated_extra = None
+        level_mix = getattr(metadata, "level_mix", None) if extra else None
+        if level_mix is not None:
+            # Level-mix: the compressed rows of this layer are in two GPU cache levels.
+            extra_lengths = metadata.sparse_mla_extra_lens[ratio][start:end]
+            two_levels = self.two_level_sources(metadata)
+            if two_levels is not None:
+                # Read in place: FP8 rows (window and level-0 compressed rows) and NVFP4 records.
+                in_place = level_mix.rows_in_place(
+                    attn, metadata, indices, lengths, two_levels.swa_bias, two_levels.level0_bias
+                )
+                if in_place is None:
+                    raise RuntimeError(
+                        "PrimTS sparse MLA FMHA: level-mix left no selection of both GPU cache levels "
+                        f"for layer {attn.layer_idx} (sparse_attn_predict gathered the rows instead)"
+                    )
+                primary_indices, lengths, run_kwargs["extra_indices"], extra_lengths = in_place
+                swa_pool = two_levels.primary
+                extra_pool = two_levels.records
+            else:
+                # Read through the scratch sparse_attn_predict gathered: an ordinary FP8 extra pool.
+                scratch = getattr(metadata, "nvfp4_compress_fp8_scratch", None)
+                if (
+                    scratch is None
+                    or forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr != scratch.data_ptr()
+                ):
+                    raise RuntimeError(
+                        "PrimTS sparse MLA FMHA: level-mix gathered no scratch rows for layer "
+                        f"{attn.layer_idx}"
+                    )
+                extra_pool = scratch.view(-1, 1, _LATENT_DIM)
+                run_kwargs["extra_indices"] = indices[:, window:]
+                # A new scratch every step: its address is not part of the validated contract.
+                validated_extra = (0, 0)
+                logger.info_once(
+                    f"PrimTS sparse MLA, level-mix, ratio {ratio}: the kernel of the switch-off run reads the "
+                    "compressed rows of both GPU cache levels through the level-mix scratch (FP8 rows "
+                    "gathered by sparse_attn_predict; no row is read in place)",
+                    key=f"prims_ts_sparse_mla_level_mix_scratch:{ratio}",
+                )
+            run_kwargs["extra_lengths"] = extra_lengths
+        elif extra:
             if self._reads_sparse_arena(metadata):
                 # sparse_attn_predict emits arena rows relative to the data arena's
                 # base; the manager's cached view of it is rooted there.
@@ -789,6 +1055,10 @@ class PrimsTSSparseMlaFmha(Fmha):
                 extra_pool = self._pool_view(manager, DeepseekV4AttentionType.COMPRESS, ratio)
             run_kwargs["extra_indices"] = indices[:, window:]
             run_kwargs["extra_lengths"] = metadata.sparse_mla_extra_lens[ratio][start:end]
+        if validated_extra is None:
+            validated_extra = (
+                (extra_pool.data_ptr(), int(extra_pool.shape[0])) if extra_pool is not None else (0, 0)
+            )
 
         if fused:
             # TRT-LLM's fused epilogue buffers are group-major [G, T, C] with
@@ -817,14 +1087,14 @@ class PrimsTSSparseMlaFmha(Fmha):
                 str(query.dtype),
                 swa_pool.data_ptr(),
                 int(swa_pool.shape[0]),
-                extra_pool.data_ptr() if extra_pool is not None else 0,
-                int(extra_pool.shape[0]) if extra_pool is not None else 0,
+                *validated_extra,
+                profile.two_levels,
             )
         )
         plan.wrapper.run(
             query,
             swa_pool,
-            indices[:, :window],
+            primary_indices,
             lengths,
             extra_pool,
             softmax_scale=softmax_scale,
@@ -842,10 +1112,12 @@ class _PlanProfile(NamedTuple):
     q_dtype: torch.dtype
     has_sinks: bool
     fused_groups: Optional[int]
+    #: Level-mix: the FP8 primary source and the NVFP4 extra source of ``two_level_sources``.
+    two_levels: bool = False
 
     def plan_kwargs(self) -> dict:
         return self.library._plan_kwargs(
-            self.extra, self.q_dtype, self.has_sinks, self.fused_groups
+            self.extra, self.q_dtype, self.has_sinks, self.fused_groups, self.two_levels
         )[0]
 
     def load(self, metadata: "TrtllmAttentionMetadata", rows: int) -> _SparsePlan:
@@ -857,6 +1129,7 @@ class _PlanProfile(NamedTuple):
             q_dtype=self.q_dtype,
             has_sinks=self.has_sinks,
             fused_groups=self.fused_groups,
+            two_levels=self.two_levels,
         )
 
 
@@ -942,5 +1215,6 @@ def warmup_prims_ts_sparse_mla(
 __all__ = [
     "PrimsTSSparseMlaFmha",
     "get_prims_ts_toolchain_unsupported_reason",
+    "prims_ts_reads_level_mix_in_place",
     "warmup_prims_ts_sparse_mla",
 ]

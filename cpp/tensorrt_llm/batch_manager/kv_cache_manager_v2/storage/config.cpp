@@ -231,6 +231,10 @@ StorageConfig createStorageConfig(KVCacheManagerConfig const& config)
 
     StorageConfig out;
     out.cacheTiers = TypedVec<CacheLevel, CacheTierConfig>{config.cacheTiers};
+    out.cachePrecisions = TypedVec<CacheLevel, CachePrecision>{config.cacheTierPrecisions};
+    out.levelRoutes = config.levelRoutes;
+    out.skippedLayerGroups = config.cacheTierSkippedLayerGroups;
+    out.readInPlaceLayerGroups = config.readInPlaceLayerGroups;
     out.hostSparsePoolQuota = config.hostSparsePoolQuota;
     out.hostMemBacking = config.hostMemBacking;
     out.expansion = expansionMap;

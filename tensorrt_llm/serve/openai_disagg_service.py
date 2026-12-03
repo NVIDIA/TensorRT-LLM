@@ -26,6 +26,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     ConditionalDisaggConfig,
     DisaggServerConfig,
     ServerRole,
+    check_level_method_schedule,
     check_output_length_prediction_schedule,
 )
 from tensorrt_llm.logger import logger
@@ -179,6 +180,7 @@ class OpenAIDisaggregatedService(OpenAIService):
     ):
         # schedule_style may have been overridden (CLI -s, TLLM_DISAGG_SCHEDULE_STYLE) after parsing.
         check_output_length_prediction_schedule(config)
+        check_level_method_schedule(config)
         self._config = config
         # The service drives the coordinator's ctx/gen routers uniformly, so serving
         # is identical whether the router is the real one (single-process) or a

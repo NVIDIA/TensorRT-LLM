@@ -250,6 +250,12 @@ class RocketKVCacheManager(KVCacheManager):
                     updated_kt_token_num / self.page_size
                 )
                 self.kt_cache_manager.rewind_cache(request, rewind_len)
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_api import level_hooks_active
+
+        if level_hooks_active() and self._level_hooks is not None:
+            # Level policies: the step's updates are done (this method replaces the base class's, which
+            # delivers the same).
+            self._level_hooks.after_step(scheduled_batch.generation_requests, attn_metadata)
 
     def free_resources(self, request):
         super().free_resources(request)
@@ -348,6 +354,14 @@ class RocketKVCacheManagerV2(KVCacheManagerV2):
     the cache's prompt and history lengths count the retained entries rather
     than the request's logical tokens.
     """
+
+    @classmethod
+    def level_mix_low_formats(cls, facts: object) -> tuple:
+        """Level-mix: this family has no low-precision page format. Block reuse is off, so nothing
+        is ever committed, and the shrunk K/V buffers and the KT landmark pool were not checked
+        against main's cold-page codec: every cache level below the GPU holds high precision
+        (pyexecutor/kv_cache/level_mix_wiring.py)."""
+        return ()
 
     def __init__(
         self,

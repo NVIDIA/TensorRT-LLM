@@ -333,6 +333,122 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
     # For other attention types, block size is tokens_per_block.
     compressed_block_sizes: List[int]
 
+    # ---- Level-mix (pyexecutor/kv_cache/level_mix_wiring.py): what DeepSeek-V4 declares ----
+
+    @classmethod
+    def _level_mix_record_problems(cls, facts: object) -> List[str]:
+        """Why the compressed history cannot be stored as the 288-byte records of the DeepSeek-V4 record codec
+        (empty: it can). For a manager that is being built: what its constructor has set
+        (``dsv4_level_mix_unsupported_reasons``); before one exists: the same reasons from the configuration."""
+        if facts.manager is not None:
+            from .level_mix import dsv4_level_mix_unsupported_reasons
+
+            return dsv4_level_mix_unsupported_reasons(facts.manager)
+        kv_cache_config = facts.kv_cache_config
+        reasons = []
+        if facts.kv_dtype == DataType.NVFP4:
+            reasons.append(
+                "the compressed cache of level 0 is already NVFP4 (kv dtype nvfp4); level 0 must be FP8"
+            )
+        elif facts.kv_dtype != DataType.FP8:
+            reasons.append(f"the KV cache dtype is {facts.kv_dtype}; level 0 must be FP8")
+        if getattr(kv_cache_config, "dtype", None) == "fp8_ds_mla":
+            reasons.append(
+                "kv_cache_config.dtype='fp8_ds_mla': the footer-scale page (584 bytes per row, scales in the "
+                "page footer) is not the 512-byte FP8 row the record codec converts"
+            )
+        if getattr(facts.sparse_attention_config, "enable_kv_cache_offload", False):
+            reasons.append("sparse KV cache offload (the ratio-4 compressed rows are a sparse buffer)")
+        if getattr(kv_cache_config, "mixed_precision_kv", None) is not None and not getattr(
+            type(facts.compression_config), "is_level_method", False
+        ):
+            # Main's two-pool mixed precision. (When the old dtype runs as a level method, the deployment
+            # facts name that method and nothing of the two-pool machinery is built.)
+            reasons.append("today's mixed-precision KV (a high-precision layer per compressed layer)")
+        return reasons
+
+    @classmethod
+    def level_mix_low_formats(cls, facts: object) -> tuple:
+        """FP8 level 0: the 288-byte ``dsv4_records`` of the compressed history, which attention reads in the
+        low GPU level. BF16 level 0 (and nothing else in the way): main's cold-page pages, host and disk
+        only. Otherwise none (the levels below the GPU hold high precision)."""
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix import LowFormat
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_wiring import (
+            RECORD_PROVIDER,
+            RECORD_READERS,
+        )
+
+        problems = cls._level_mix_record_problems(facts)
+        if not problems:
+            # By name only, next to the family's records: main's own cold-page page (host and disk levels),
+            # which main's cold-page compression configured alone runs with (level_mix_old_configs.py).
+            from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_old_configs import mains_page_format
+
+            return (LowFormat("dsv4_records", RECORD_READERS, provider=RECORD_PROVIDER),) + mains_page_format()
+        if facts.kv_dtype == DataType.BF16 and len(problems) == 1:
+            return super().level_mix_low_formats(facts)
+        return ()
+
+    @classmethod
+    def create_level_mix_codec_provider(
+        cls,
+        low_format: Optional[str],
+        model_engine: object,
+        kv_cache_config: KvCacheConfig,
+        compression_config: Optional[object] = None,
+    ) -> Optional[object]:
+        if low_format == "dsv4_records":
+            # The level-mix record codec provider hands a DeepSeek-V4 cache to its DeepSeek-V4 codec.
+            from tensorrt_llm._torch.kv_cache_compression.level_mix_record_codec import (
+                LevelMixRecordCodecProvider,
+            )
+
+            return LevelMixRecordCodecProvider()
+        return super().create_level_mix_codec_provider(
+            low_format, model_engine, kv_cache_config, compression_config
+        )
+
+    @classmethod
+    def level_mix_gpu_lo_unsupported_reasons(cls, facts: object) -> list:
+        """What keeps the compressed history out of a low GPU level: no record format for this cache, and the
+        attention paths that read GPU level 0 only."""
+        return cls._level_mix_record_problems(facts) + cls._level_mix_read_path_reasons(facts)
+
+    @staticmethod
+    def _level_mix_read_path_reasons(facts: object) -> list:
+        """The attention paths of this family that read GPU level 0 only: with a low GPU level they would
+        drop its tokens, so the method is inactive there. Each lacks its own gather after top-k: the
+        ``gpu.lo`` table and the record decode in ``DeepSeekV4FlashMLA`` (below SM100) and in
+        ``deepseek_v4/flashinfer.py`` (``fp8_ds_mla``), whose level-0 layouts (the footer-scale and the
+        inline-scale cache) have no record format either. This family has no dense short-sequence attention
+        (``DeepSeekV4Hooks.need_dense_mha`` is False), so ``TRTLLM_MLA_SHORT_SEQ_MHA_THRESHOLD`` is no reason."""
+        from tensorrt_llm._utils import get_sm_version
+
+        reasons = []
+        backend = facts.attn_backend
+        if backend is not None and str(backend).upper() != "TRTLLM":
+            reasons.append(
+                f"attn_backend={backend!r}: only the TRTLLM sparse attention backend "
+                "(DeepseekV4TrtllmAttention) reads both GPU levels"
+            )
+        sm_version = get_sm_version()
+        if sm_version < 100:
+            reasons.append(
+                f"this GPU is SM{sm_version}: below SM100 attention runs on the FlashMLA path "
+                "(DeepSeekV4FlashMLA), which reads level 0 only"
+            )
+        if getattr(facts.kv_cache_config, "dtype", None) == "fp8_ds_mla":
+            reasons.append(
+                "kv_cache_config.dtype='fp8_ds_mla': the inline-scale cache is read by the FlashInfer sparse MLA "
+                "backend (deepseek_v4/flashinfer.py), which reads level 0 only"
+            )
+        return reasons
+
+    def attach_level_mix_reader(self, codec_provider: object) -> Optional[object]:
+        from .level_mix import attach_dsv4_level_mix_read
+
+        return attach_dsv4_level_mix_read(self, codec_provider)
+
     def _get_typical_seq_len(self, kv_cache_config: KvCacheConfig) -> int:
         """Retain DeepSeek-V4's max-length pool-sizing model by default."""
         return (

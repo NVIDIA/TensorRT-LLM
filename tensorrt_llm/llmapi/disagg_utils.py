@@ -554,6 +554,7 @@ def extract_disagg_cfg(
             OutputLengthPredictionConfig.model_validate(
                 output_length_prediction))
         check_output_length_prediction_schedule(config)
+    check_level_method_schedule(config)
     _warn_if_subagent_affinity_inactive(config)
     return config
 
@@ -569,6 +570,39 @@ def check_output_length_prediction_schedule(config: DisaggServerConfig) -> None:
         # generation_first request reaches its generation server without it.
         raise ValueError("output_length_prediction requires schedule_style "
                          "'context_first'")
+
+
+def check_level_method_schedule(config: DisaggServerConfig) -> None:
+    """Refuse schedule_style generation_first when a server's configuration names a level method.
+
+    A level method (kv_cache_compression_config) that keeps KV blocks in a low-precision GPU level
+    hands a request over level by level: the generation server allocates by the level of every
+    block in the context server's answer, which exists only with context_first. Checked where this
+    configuration holds the servers' own arguments; a server that was started on its own refuses a
+    generation_first request when it arrives. Runs again in OpenAIDisaggregatedService, after the
+    CLI / env override of schedule_style.
+    """
+    if config.schedule_style != "generation_first":
+        return
+    for server in config.server_configs:
+        compression = server.other_args.get("kv_cache_compression_config")
+        algorithm = compression.get("algorithm") if isinstance(compression, dict) else None
+        if algorithm is None:
+            continue
+        from .llm_args import KvLevelMethodConfig
+
+        level_methods = {
+            cls.model_fields["algorithm"].default
+            for cls in KvLevelMethodConfig.__subclasses__()
+            if "gpu.lo" in (cls.low_levels or ())
+        }
+        if algorithm in level_methods:
+            raise ValueError(
+                f"schedule_style 'generation_first' is not supported with the level method "
+                f"{algorithm!r} (kv_cache_compression_config of a {server.type} server): it keeps "
+                "KV blocks in a low-precision GPU level, and the generation server then allocates "
+                "by the level of every block in the context server's answer. Use schedule_style "
+                "'context_first' (the default), or remove kv_cache_compression_config.")
 
 
 def _warn_if_subagent_affinity_inactive(config: DisaggServerConfig) -> None:

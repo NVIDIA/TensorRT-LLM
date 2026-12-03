@@ -88,6 +88,11 @@ l0_cpu:
   # kernels/parallel_hw_agnostic/test_fused_qk_norm_rope.py.
   # The GPU lists' attention/ entries run -m "not cpu_only", so hw_agnostic/ runs only here.
   - unittest/_torch/attention
+  # Level-mix (kv_cache_config.level_mix): the level plan and the level policies against a fake level API.
+  # Every test is cpu_only.
+  - unittest/kv_cache_manager_v2_tests/test_level_mix_plan.py
+  - unittest/_torch/kv_cache_compression/test_level_policy_first_last_n.py
+  - unittest/_torch/kv_cache_compression/test_level_policy_lrs.py
   # Kimi K3 host-side checks on CPU tensors (MLA decode view and launch, KDA pool layout, MoE front geometry):
   # every test is cpu_only.
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_mla/test_k3_mla_decode_view.py

@@ -26,7 +26,9 @@ from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import Atte
 from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo, validate_protocol_version
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
+from tensorrt_llm._torch.disaggregation.resource.levels import validate_levels_aligned
 from tensorrt_llm._torch.disaggregation.resource.page import CacheKind, MapperKind, PoolView
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_switch import level_mix_enabled
 from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_layer_byte_ranges,
     get_layer_to_layer_group,
@@ -175,6 +177,17 @@ class PeerRegistrar:
                 f"peer={peer_ri.bounded_replay_on_generation})."
             )
 
+    def validate_levels_compatible(self, peer_ri: RankInfo) -> None:
+        """Require the same cache levels on both peers, or none on either.
+
+        A rank whose level method built a low-precision GPU level (gpu.lo) hands a request over level
+        by level; its peer must hold the same levels with the same low format and gpu.lo page size per
+        layer group, the same tokens per block, the same method with the same parameters, and block
+        reuse. The receiver runs this before it registers with a sender, so a mismatch fails its
+        requests with the sentence that names the difference.
+        """
+        validate_levels_aligned(self._ri.levels, peer_ri.levels)
+
     def validate_draft_layers_compatible(self, peer_ri: RankInfo) -> None:
         """Raise ValueError when the peers' shared draft KV layouts disagree.
 
@@ -227,6 +240,10 @@ class PeerRegistrar:
         # trusted on any other field. Raises ValueError naming both versions.
         validate_protocol_version(peer_ri)
         self.validate_bounded_replay_compatible(peer_ri)
+        if level_mix_enabled():
+            # Cache levels: both peers the same. (This sender-side call is only logged; the receiver
+            # runs validate_levels_compatible before it registers, whatever its own configuration.)
+            self.validate_levels_compatible(peer_ri)
         if not self._get_policy(CacheKind.PAGED).check_peer_compatible(peer_ri):
             return False
 

@@ -404,6 +404,55 @@ class AttentionMetadata:
         Hook to be called before the forward step of the model.
         """
         self._prepare_mamba_metadata()
+        self._check_level_mix_read()
+
+    def _check_level_mix_read(self) -> None:
+        """Level-mix: never read a block of the low-precision GPU cache level without a reader.
+
+        The dense block table gives such a block page 0, so attention would read another
+        request's tokens. Raises when a block of the batch sits there and nothing reads its
+        layer group at that level.
+        """
+        for manager in (self.kv_cache_manager, self.draft_kv_cache_manager):
+            # No manager, a V1 manager, a mock and a manager with one GPU cache level stop here.
+            level = getattr(getattr(manager, "impl", None),
+                            "read_in_place_level", None)
+            if type(level) is not int:
+                continue
+            from ...pyexecutor.kv_cache.level_mix_staging import \
+                check_gpu_lo_blocks_have_a_reader
+
+            # "Staged" is a fact about the attention modules of the model (they
+            # enter main's staging context), which the staging reader was
+            # attached on and keeps (staged_by); it is not concluded from a
+            # reader existing.
+            reader = (self._level_mix_staging_reader(manager)
+                      if manager is self.kv_cache_manager else None)
+            check_gpu_lo_blocks_have_a_reader(
+                manager,
+                self.request_ids,
+                staging=bool(getattr(reader, "staged_by", "")))
+
+    @staticmethod
+    def _level_mix_staging_reader(manager) -> Optional[Any]:
+        """The manager's level-mix reader when it is the staging piece (dense attention reads two
+        GPU cache levels through the staging copy), else None.
+
+        One lookup of the manager's one reader attribute (``level_mix_reader``,
+        ``pyexecutor/kv_cache/level_mix_read.py``); asked of the manager, never of the process.
+        """
+        reader = getattr(manager, "level_mix_reader", None)
+        # A mock manager's attribute is a mock, never the word.
+        return reader if getattr(reader, "kind", None) == "staging" else None
+
+    def _mixed_precision_staging_takes_layer(self, layer_idx: int) -> bool:
+        """Whether the staging copy presents this layer of the bound manager."""
+        manager = self.kv_cache_manager
+        reader = self._level_mix_staging_reader(manager)
+        if reader is not None:
+            return reader.reads_layer(layer_idx)
+        return manager.layer_offsets[
+            layer_idx] in manager.mixed_precision_high_layers
 
     def support_steady_gen_step(self) -> bool:
         """Whether ``prepare_steady_gen_step`` may advance this metadata."""
@@ -417,9 +466,12 @@ class AttentionMetadata:
         high_layers = getattr(manager, "mixed_precision_high_layers", None)
         # The cold-page window keeps the history at the high precision and reads
         # the high rows through the page tables instead of a staging copy.
-        return (isinstance(high_layers, dict) and bool(high_layers)
+        if (isinstance(high_layers, dict) and bool(high_layers)
                 and manager.mixed_precision_low_dtype
-                != manager.mixed_precision_high_dtype)
+                != manager.mixed_precision_high_dtype):
+            return True
+        # Level-mix: dense layers are read from two GPU cache levels through the same staging copy.
+        return self._level_mix_staging_reader(manager) is not None
 
     def prepare_mixed_precision_kv(self, layout: str,
                                    tokens_per_block: int) -> None:
@@ -466,14 +518,18 @@ class AttentionMetadata:
             # run already accounts for it.
             buffers = (self.cuda_graph_buffers if self.cuda_graph_buffers
                        is not None else get_memory_buffers())
-            view = MixedPrecisionKVStaging(manager,
-                                           buffers,
-                                           rows=self.max_num_sequences
-                                           or self.max_num_requests,
-                                           layout=layout,
-                                           pool_layout=self.kv_layout,
-                                           tokens_per_block=tokens_per_block,
-                                           name=name)
+            # Level-mix: the same staging class, fed by the manager's two GPU cache levels.
+            reader = self._level_mix_staging_reader(manager)
+            new_staging = (MixedPrecisionKVStaging
+                           if reader is None else reader.create_staging)
+            view = new_staging(manager,
+                               buffers,
+                               rows=self.max_num_sequences
+                               or self.max_num_requests,
+                               layout=layout,
+                               pool_layout=self.kv_layout,
+                               tokens_per_block=tokens_per_block,
+                               name=name)
             logger.info_once(
                 f"Mixed-precision KV staging ({name}) on this rank: "
                 f"{view.staging_bytes / (1 << 20):.1f} MiB = {view.rows} "

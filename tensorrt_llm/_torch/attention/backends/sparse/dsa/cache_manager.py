@@ -15,6 +15,7 @@ import torch
 import tensorrt_llm
 import tensorrt_llm.bindings
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_switch import low_gpu_level_requested
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
 from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import sparse_cache_config
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
@@ -548,6 +549,106 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
     _supports_mixed_precision_kv = True
     _own_pool_is_mixed_precision_low = True
 
+    # ---- Level-mix (pyexecutor/kv_cache/level_mix_wiring.py): what the DSA family declares ----
+
+    @classmethod
+    def level_mix_low_formats(cls, facts: object) -> tuple:
+        """FP8 level 0: the 352-byte ``fp8rope`` records of the level-mix record codec, which attention reads
+        in the low GPU level. BF16 level 0: main's cold-page pages (host and disk only). The inline-scale
+        ``fp8_ds_mla`` layout: no lower format. Each of the three also has the lossless ``raw`` format, by
+        name only (``auto`` never takes it): a page is then the level-0 bytes of the block, and the family's
+        gather after top-k reads it in the low GPU level through the default connection
+        (``level_mix_raw.LevelMixRawRead``). NVFP4: none (the levels below the GPU hold high precision). With
+        sparse KV cache offload: none either (as DeepSeek-V4's class answers): the offloaded history is a
+        sparse buffer no low codec converts, so the manager runs main's levels and the offload works as on
+        main."""
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix import RAW_FORMAT, LowFormat
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_wiring import (
+            RAW_PROVIDER,
+            RECORD_PROVIDER,
+            RECORD_READERS,
+        )
+
+        if cls._level_mix_sparse_kv_offload(facts):
+            return ()
+        # The lossless format, read by the gather of every attention path of the family (convert only).
+        raw = LowFormat(RAW_FORMAT, frozenset({"convert"}), provider=RAW_PROVIDER, by_name=True)
+        inline_scale = getattr(facts.kv_cache_config, "dtype", None) == "fp8_ds_mla"
+        if inline_scale:
+            return (raw,) if facts.kv_dtype in (DataType.FP8, DataType.BF16) else ()
+        if facts.kv_dtype == DataType.FP8:
+            # By name only, next to the family's records: main's own cold-page page (host and disk levels),
+            # which main's cold-page compression configured alone runs with (level_mix_old_configs.py).
+            from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_old_configs import mains_page_format
+
+            return (LowFormat("fp8rope", RECORD_READERS, provider=RECORD_PROVIDER),) + mains_page_format() + (raw,)
+        if facts.kv_dtype == DataType.BF16:
+            return tuple(fmt for fmt in super().level_mix_low_formats(facts) if fmt.name != RAW_FORMAT) + (raw,)
+        return ()
+
+    @staticmethod
+    def _level_mix_sparse_kv_offload(facts: object) -> bool:
+        """Whether sparse KV cache offload is on: what the manager's constructor has set, or, before a manager
+        exists, the sparse attention configuration."""
+        if getattr(facts, "manager", None) is not None:
+            return getattr(facts.manager, "_sparse_kv_offload", None) is not None
+        return bool(getattr(getattr(facts, "sparse_attention_config", None), "enable_kv_cache_offload", False))
+
+    @classmethod
+    def create_level_mix_codec_provider(
+        cls,
+        low_format: Optional[str],
+        model_engine: object,
+        kv_cache_config: KvCacheConfig,
+        compression_config: Optional[object] = None,
+    ) -> Optional[object]:
+        if low_format == "fp8rope":
+            from tensorrt_llm._torch.kv_cache_compression.level_mix_record_codec import (
+                LevelMixRecordCodecProvider,
+            )
+
+            return LevelMixRecordCodecProvider()
+        return super().create_level_mix_codec_provider(
+            low_format, model_engine, kv_cache_config, compression_config
+        )
+
+    @classmethod
+    def level_mix_gpu_lo_unsupported_reasons(cls, facts: object) -> list:
+        """What keeps this deployment from reading a low GPU level, whatever its low format: sparse KV cache
+        offload, and an attention backend the family's gather is not wired into.
+
+        Which low format a level-0 dtype has is said by ``level_mix_low_formats`` (the ``fp8rope`` records
+        need an FP8 level 0; the lossless ``raw`` reads any of the family's row layouts), so a dtype is no
+        reason here. Every attention path of the family reads the low GPU level through the gather after
+        top-k, the default connection: the TRTLLM sparse kernels (``DSATrtllmAttention``), the dense
+        short-sequence attention (a short context takes the sparse path while the manager has a low GPU
+        level, ``module.should_use_short_mha``), the FlashMLA path below SM100
+        (``module.forward_sparse_mla_kvcache_bf16``), the FlashInfer path of ``fp8_ds_mla``
+        (``dsa_flashinfer.run_flashinfer_sparse_mla``) and the Python backend (``DSAVanillaAttention``)."""
+        reasons = []
+        if facts.kv_dtype == DataType.NVFP4:
+            reasons.append("the KV cache of level 0 is already NVFP4; there is no lower format")
+        if cls._level_mix_sparse_kv_offload(facts):
+            reasons.append("sparse KV cache offload (the offloaded history is a sparse buffer no low codec converts)")
+        backend = facts.attn_backend
+        if backend is not None and str(backend).upper() not in ("TRTLLM", "VANILLA"):
+            reasons.append(
+                f"attn_backend={backend!r}: the DSA family's gather is wired into the TRTLLM sparse attention "
+                "(DSATrtllmAttention) and the Python backend (DSAVanillaAttention) only"
+            )
+        return reasons
+
+    def attach_level_mix_reader(self, codec_provider: object) -> Optional[object]:
+        """The reader of the low GPU level: of the ``fp8rope`` records (``LevelMixRead``), or, for the
+        lossless ``raw`` pages, ``LevelMixRawRead``. Both are of kind "gather"."""
+        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import attach_level_mix_read
+
+        from .level_mix_raw import RAW, attach_level_mix_raw_read
+
+        if getattr(codec_provider, "low_format", None) == RAW:
+            return attach_level_mix_raw_read(self, codec_provider)
+        return attach_level_mix_read(self, codec_provider)
+
     def __init__(
         self,
         kv_cache_config: KvCacheConfig,
@@ -637,6 +738,13 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         )
         self._selection_leader_cache: dict[int, int | None] | None = None
 
+        if low_gpu_level_requested():
+            # Level-mix with a low GPU level, direct read (off by default; the switch holds the mode that
+            # runs): hold a small address range below the pools this manager is about to reserve, for the
+            # scratch attention reads together with the level-0 pool.
+            from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import reserve_scratch_range
+
+            reserve_scratch_range()
         super().__init__(
             kv_cache_config,
             kv_cache_type,

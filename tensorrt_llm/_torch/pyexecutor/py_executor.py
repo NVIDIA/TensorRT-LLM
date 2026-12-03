@@ -9280,6 +9280,14 @@ class PyExecutor:
                     "enable_pipelined_transfer is not supported with "
                     f"pipeline_parallel_size={self.dist.pp_size} on context workers."
                 )
+        if disagg_params is not None and self.kv_cache_transceiver is not None:
+            from .kv_cache.level_mix_switch import level_mix_enabled
+
+            if level_mix_enabled():
+                # Disaggregated serving with cache levels serves the default order only (context first).
+                refusal = self.kv_cache_transceiver.level_method_refusal(request)
+                if refusal is not None:
+                    raise ValueError(refusal)
 
         # Validate beam width
         sampling_config = request.sampling_config

@@ -144,6 +144,13 @@ public:
     virtual bool decode(LayerGroupId layerGroupId, void const* srcBasePtr, PageIndexPair const* pageIndices,
         size_t numBasePages, cudaStream_t stream) noexcept
         = 0;
+
+    //! Whether a cold page of this layer group holds the bytes of the hot page as they are (the codec's skip: the
+    //! pools are copied, nothing is quantized or dropped), so that a round trip through this codec is bit exact.
+    //! The storage manager reports it per layer group; it changes nothing in how pages are moved.
+    //!
+    //! The default implementation returns false (a codec that says nothing is taken as lossy).
+    [[nodiscard]] virtual bool keepsBytes(LayerGroupId layerGroupId) const noexcept;
 };
 
 //! Creates the lossless default codec that concatenates hot pools into one cold-page blob.

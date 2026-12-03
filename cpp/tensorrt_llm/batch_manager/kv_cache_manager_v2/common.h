@@ -59,6 +59,31 @@ enum class CacheTier : int
     REMOTE = 3,
 };
 
+//! Precision class of a cache level (level table, levelTable.h). A page in a HIGH level holds exactly what the
+//! first level holds; a page in a LOW level holds what the cold-page codec given to the manager produced.
+enum class CachePrecision : int
+{
+    HIGH = 0,
+    LOW = 1,
+};
+inline constexpr size_t kNumCachePrecisions = 2;
+
+//! The hardware a cache level sits on, derived from its CacheTier. With a level table, a group holds at most one
+//! HIGH level followed by one LOW level, and the groups come in this order.
+enum class CacheLevelGroup : int
+{
+    GPU = 0,
+    HOST = 1,
+    STORAGE = 2, // disk or remote
+};
+
+constexpr CacheLevelGroup cacheLevelGroupOf(CacheTier tier) noexcept
+{
+    return tier == CacheTier::GPU_MEM ? CacheLevelGroup::GPU
+        : tier == CacheTier::HOST_MEM ? CacheLevelGroup::HOST
+                                      : CacheLevelGroup::STORAGE;
+}
+
 // PageIndexMode — how converted page indices relate to layers within a layer group.
 // Mirrors _common.py::PageIndexMode.
 enum class PageIndexMode : int

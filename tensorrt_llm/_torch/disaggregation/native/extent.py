@@ -77,6 +77,12 @@ class Chunk:
 
     excluded_pool_views: Set[Tuple[int, int]] = field(default_factory=set)
 
+    low_block_ids_per_layer_groups: Optional[List[np.ndarray]] = None
+    """The same positional tables for the low-precision GPU level (gpu.lo): entry ``i`` of a paged group is
+    the slot of block ``i`` in that group's gpu.lo pool, or ``-1`` when the block is not there. A block is in
+    one level: where this table has a slot, ``block_ids_per_layer_groups`` has ``-1``. ``None`` on a rank
+    without such a level (``RankInfo.levels``)."""
+
     def __post_init__(self):
         if len(self.kind_per_layer_group) != len(self.block_ids_per_layer_groups):
             raise ValueError(

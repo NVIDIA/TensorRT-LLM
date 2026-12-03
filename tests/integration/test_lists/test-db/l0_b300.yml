@@ -81,6 +81,28 @@ l0_b300:
   - unittest/_torch/pyexecutor/kv_cache/sharing/test_layout_identity.py
   - unittest/_torch/pyexecutor/kv_cache/sharing/test_staging_lender.py -k "deepseek_v4"
   - unittest/_torch/pyexecutor/kv_cache/test_mamba_cache_manager.py
+  # Level-mix through kv_cache_config.level_mix: the GPU cases need the SM100 family (H100 skips them).
+  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_config.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_method_exposure.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_method_interface.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_method_last_step.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_last_fixes.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_disagg.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_disagg_e2e.py
+  - unittest/_torch/pyexecutor/kv_cache/test_old_configs_as_level_methods.py
+  - unittest/_torch/pyexecutor/kv_cache/test_cold_page_window_levels.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_skip.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_families.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_policy_api.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_kimi_k3.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_cold_stats.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_native_matrix.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_general_transfer.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_shares.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_cuda_graph.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_reader_interface.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_dense_reader.py
+  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_sparse_paths.py
   - unittest/_torch/pyexecutor/test_steady_glue.py
   - unittest/_torch/pyexecutor/connectors/mooncake_store/test_mooncake_store_real_pool.py
   - unittest/_torch/disaggregation

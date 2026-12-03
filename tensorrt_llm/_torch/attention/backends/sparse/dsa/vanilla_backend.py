@@ -68,6 +68,8 @@ from .indexer import (
     _effective_compress_ratio_divisor,
     _select_indexer_compress_ratio,
 )
+from .level_mix import level_mix_of
+from .level_mix_raw import request_key_pages, request_rows
 from .metadata import DSAtrtllmAttentionMetadata
 from .params import DSAParams
 
@@ -968,10 +970,28 @@ class DSAVanillaIndexer(nn.Module):
         data_bytes_per_token = head_dim // 2 if getattr(manager, "use_fp4", False) else head_dim
         cache = manager.get_indexer_k_cache_buffers(self.layer_idx)
         positions = torch.arange(kv_len, dtype=torch.int64)
+        block_offsets = metadata.host_indexer_k_cache_block_offsets
+        rows = torch.full((kv_len,), seq_idx, dtype=torch.int64)
+        level_mix = level_mix_of(metadata)
+        if level_mix is not None and kv_len > 0:
+            # Level-mix: a block of the request sits in GPU level 0 or in the low GPU level, whose
+            # page holds the keys unchanged. Read the key page of every block from the level it is
+            # in, into a private copy whose page b is the request's block b.
+            num_blocks = math.ceil(kv_len / metadata._tokens_per_block)
+            cache = request_key_pages(
+                cache,
+                level_mix.indexer_key_view(self, metadata),
+                block_offsets[seq_idx, :num_blocks].tolist(),
+                level_mix.host_block_table[seq_idx, :num_blocks].tolist(),
+                num_blocks,
+                request_id=metadata.request_ids[seq_idx],
+            )
+            block_offsets = torch.arange(num_blocks, dtype=torch.int64).view(1, num_blocks)
+            rows = torch.zeros(kv_len, dtype=torch.int64)
         data_idx, scale_idx = _compute_slot_mappings(
             positions,
-            metadata.host_indexer_k_cache_block_offsets,
-            torch.full((kv_len,), seq_idx, dtype=torch.int64),
+            block_offsets,
+            rows,
             head_dim,
             metadata._tokens_per_block,
             metadata.indexer_quant_block_size,
@@ -1973,6 +1993,10 @@ class DSAVanillaAttention(VanillaAttention):
             # no-op and preserves the packed FP8, scale, and RoPE bytes.
             latent_cache = self._pack_inline_scale_latent(latent_cache, kv_cache.dtype)
 
+        if level_mix_of(metadata) is not None:
+            return self._append_latent_cache_by_block(
+                metadata, request_ids, seq_lens, past_lens, latent_cache
+            )
         return append_mla_latent_cache(
             manager,
             self.layer_idx,
@@ -1982,6 +2006,118 @@ class DSAVanillaAttention(VanillaAttention):
             latent_cache,
             kv_layout=metadata.kv_layout,
         )
+
+    def _append_latent_cache_by_block(
+        self,
+        metadata: DSAtrtllmAttentionMetadata,
+        request_ids: list[int],
+        seq_lens: list[int],
+        past_lens: list[int],
+        latent_cache: torch.Tensor,
+    ) -> torch.Tensor:
+        """Level-mix: append latent rows where a block of a request can sit in the low GPU level.
+
+        ``append_mla_latent_cache`` drops the blocks that have no level-0 page before it indexes the list by
+        position, so with a block in the low GPU level it would write a new row into the page of another
+        block. Here block ``b`` of a request is entry ``b`` of its list, and a block that takes a new row
+        must be in GPU level 0 (new tokens are written there only).
+
+        Returns:
+            The layer's KV cache buffer.
+
+        Raises:
+            RuntimeError: A block this step writes has no page in GPU level 0.
+        """
+        manager = metadata.kv_cache_manager
+        kv_layout = metadata.kv_layout
+        kv_cache = manager.get_buffers(self.layer_idx, kv_layout=kv_layout)
+        if kv_layout == "NHD":
+            cache_rows = kv_cache[:, 0, :, 0, :]
+        elif kv_layout == "HND":
+            cache_rows = kv_cache[:, 0, 0, :, :]
+        else:
+            raise ValueError(f"Unsupported KV cache layout: {kv_layout}")
+        tokens_per_block = cache_rows.shape[1]
+        blocks_per_seq = manager.get_batch_cache_indices(list(request_ids), self.layer_idx)
+        offset = 0
+        for index, q_len in enumerate(seq_lens):
+            q_len = int(q_len)
+            new = latent_cache[offset : offset + q_len].to(kv_cache.dtype)
+            start = int(past_lens[index])
+            blocks = blocks_per_seq[index]
+            written = 0
+            while written < q_len:
+                position = start + written
+                block = position // tokens_per_block
+                page = blocks[block] if block < len(blocks) else BAD_PAGE_INDEX
+                if page == BAD_PAGE_INDEX or page < 0:
+                    raise RuntimeError(
+                        f"Level-mix write: block {block} of request {request_ids[index]} is written in this "
+                        "step but has no page in gpu.hi: new tokens are written at gpu.hi only"
+                    )
+                block_offset = position % tokens_per_block
+                count = min(tokens_per_block - block_offset, q_len - written)
+                cache_rows[page, block_offset : block_offset + count].copy_(new[written : written + count])
+                written += count
+            offset += q_len
+        return kv_cache
+
+    def _load_two_level_latent(
+        self,
+        metadata: DSAtrtllmAttentionMetadata,
+        level_mix: object,
+        kv_cache: torch.Tensor,
+        block_ids: list[int],
+        seq_idx: int,
+        kv_len: int,
+        use_fp8_ds_mla: bool,
+    ) -> torch.Tensor:
+        """Level-mix: the first ``kv_len`` latent rows of one request, each block from the GPU cache level
+        it is in: the rows of its level-0 page, or what the low GPU level holds for it (the decode of its
+        ``fp8rope`` records, or the level-0 bytes of a ``raw`` page).
+
+        Args:
+            metadata: Batch metadata.
+            level_mix: The two-level read state of the metadata (``level_mix_of(metadata)``).
+            kv_cache: The layer buffer, as in :meth:`_load_latent_cache`.
+            block_ids: The request's level-0 page per block; BAD_PAGE_INDEX for a block that is not there.
+            seq_idx: The request's row in the batch.
+            kv_len: Number of rows to return.
+            use_fp8_ds_mla: Decode inline-scale rows to float32.
+
+        Returns:
+            As :meth:`_load_latent_cache`.
+        """
+        if metadata.kv_layout == "NHD":
+            cache_rows = kv_cache[:, 0, :, 0, :]
+        elif metadata.kv_layout == "HND":
+            cache_rows = kv_cache[:, 0, 0, :, :]
+        else:
+            raise ValueError(f"Unsupported KV cache layout: {metadata.kv_layout}")
+        tokens_per_block = cache_rows.shape[1]
+        num_blocks = math.ceil(kv_len / tokens_per_block)
+        level1 = level_mix.host_block_table[seq_idx, :num_blocks].tolist()
+        latent = request_rows(
+            level_mix.reader,
+            metadata.kv_cache_manager.layer_offsets[self.layer_idx],
+            cache_rows,
+            block_ids,
+            level1,
+            kv_len,
+            request_id=metadata.request_ids[seq_idx],
+        )
+        # Rows read so far, by the level they came from (context / generation is told by the batch row).
+        low_rows = sum(
+            min(tokens_per_block, kv_len - block * tokens_per_block)
+            for block, slot in enumerate(level1)
+            if slot >= 0
+        )
+        first = 2 if seq_idx < metadata.num_contexts else 0
+        level_mix._row_counts[first] += kv_len - low_rows
+        level_mix._row_counts[first + 1] += low_rows
+        if use_fp8_ds_mla:
+            return self._unpack_inline_scale_latent(latent)
+        return latent
 
     @staticmethod
     def _load_latent_cache(
@@ -2115,6 +2251,18 @@ class DSAVanillaAttention(VanillaAttention):
             metadata.request_ids, self.layer_idx
         )
         use_fp8_ds_mla = getattr(metadata.kv_cache_manager, "use_fp8_ds_mla", False)
+        # Level-mix: the two-level read state of the metadata; None when the manager has one GPU level.
+        level_mix = level_mix_of(metadata)
+        if level_mix is not None:
+            level_mix._python_forward()
+            # The Python backend reads the rows the default connection prepares (it has no kernel).
+            level_mix.reader.note_read(
+                "convert",
+                "'direct' was asked; the Python backend (DSAVanillaAttention) reads every row of a request "
+                "from the level its block is in: the default connection (convert)"
+                if level_mix.mode != "convert"
+                else "",
+            )
 
         q = fused_q.view(num_phase_tokens, self.num_heads, fused_head_dim)
         qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
@@ -2124,13 +2272,24 @@ class DSAVanillaAttention(VanillaAttention):
         for phase_idx, q_len in enumerate(phase_seq_lens):
             seq_idx = seq_start + phase_idx
             kv_len = phase_past_tokens[phase_idx] + q_len
-            latent = self._load_latent_cache(
-                kv_cache,
-                block_ids_per_seq[seq_idx],
-                kv_len,
-                metadata.kv_layout,
-                use_fp8_ds_mla=use_fp8_ds_mla,
-            ).to(q.dtype)
+            if level_mix is None:
+                latent = self._load_latent_cache(
+                    kv_cache,
+                    block_ids_per_seq[seq_idx],
+                    kv_len,
+                    metadata.kv_layout,
+                    use_fp8_ds_mla=use_fp8_ds_mla,
+                ).to(q.dtype)
+            else:
+                latent = self._load_two_level_latent(
+                    metadata,
+                    level_mix,
+                    kv_cache,
+                    block_ids_per_seq[seq_idx],
+                    seq_idx,
+                    kv_len,
+                    use_fp8_ds_mla,
+                ).to(q.dtype)
             per_token_outputs = []
             for token_idx in range(q_len):
                 row = topk_indices[token_offset + token_idx]

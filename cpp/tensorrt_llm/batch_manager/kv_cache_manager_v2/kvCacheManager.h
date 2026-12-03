@@ -32,6 +32,7 @@
 #include "kv_cache_manager_v2/utils/reentrantSharedMutex.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cuda.h>
@@ -204,6 +205,44 @@ public:
     // Move reuse-matched pages without claiming or extending their request retention policy.
     bool prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest);
 
+    // ---- General operations of an algorithm on pages of the reuse tree (see KvCache::transferBlocks) ----
+
+    //! Move the pages of the reuse tree along the match of a prompt to `dstLevel`: {matched tokens, one result per
+    //! matched block}. Same rules and results as KvCache::transferBlocks for pages no request of the call has
+    //! locked: a page a running request reads is kBusy, a partly filled last block is kNotAllowed.
+    std::pair<int, std::vector<TransferResult>> transferReuse(ReuseScope reuseScope, TokenSpan inputTokens,
+        CacheLevel dstLevel, std::vector<LayerGroupId> const& layerGroups = {}, bool evictDestination = true,
+        bool knownNoDigest = false);
+
+    //! Move the next pages memory pressure would take from `srcLevel` (eviction order: lowest priority first, then
+    //! queued longest) of one layer group to `dstLevel`, at most `maxPages`; returns the pages moved. Pages that an
+    //! algorithm may not move (still written, no slots there) are passed over. Throws std::invalid_argument when
+    //! the transition matrix has no kAlgorithm / kBoth entry for the pair.
+    int transferEvictable(CacheLevel srcLevel, LayerGroupId layerGroup, int maxPages, CacheLevel dstLevel,
+        bool evictDestination = true);
+
+    //! KvCache::setBlockRetention for the pages of the reuse tree along the match of a prompt; returns the pages
+    //! changed.
+    int setReuseRetention(ReuseScope reuseScope, TokenSpan inputTokens, std::optional<Priority> priority,
+        std::optional<std::chrono::milliseconds> duration = std::nullopt,
+        std::vector<LayerGroupId> const& layerGroups = {}, bool knownNoDigest = false);
+
+    //! KvCache::setBlockPressureTarget for the pages of the reuse tree along the match of a prompt; returns the
+    //! pages changed.
+    int setReusePressureTarget(ReuseScope reuseScope, TokenSpan inputTokens, std::optional<CacheLevel> level,
+        std::vector<LayerGroupId> const& layerGroups = {}, bool knownNoDigest = false);
+
+    //! What the manager knows about the pages of one layer group along the match of a prompt: {matched tokens, one
+    //! entry per matched block}.
+    std::pair<int, std::vector<PageInfo>> reusePageInfo(
+        ReuseScope reuseScope, TokenSpan inputTokens, LayerGroupId layerGroup, bool knownNoDigest = false);
+
+    //! The first `limit` pages of one layer group in the eviction queue of `level`, in the order pressure takes them.
+    std::vector<PageInfo> queuedPageInfo(CacheLevel level, LayerGroupId layerGroup, int limit) const;
+
+    //! The queuedSeq the next queued page gets.
+    uint64_t evictionClock() const;
+
     // knownNoDigest: from external text_only knowledge, never a scan (see Hasher::update).
     // Defaults false (safe: the scanning path is taken).
     BlockRadixTree::ReuseMatch matchReuse(
@@ -343,7 +382,11 @@ public:
 
     // Get the max possible sequence length limited by GPU memory pools.
     // Mirrors Python's clamp_max_seq_len_for_mem().
-    int clampMaxSeqLenForMem(int batchSize, int tokenNumUpperBound) const;
+    // With `hotBlocksOfReadInPlaceLifeCycles` and a read-in-place level: a sequence keeps at most that many
+    // blocks of every read-in-place life cycle at the hot level and the rest at the read-in-place level, so both
+    // levels bound the length. Without it (the default) only the hot level is counted, as before.
+    int clampMaxSeqLenForMem(int batchSize, int tokenNumUpperBound,
+        std::optional<int> hotBlocksOfReadInPlaceLifeCycles = std::nullopt) const;
 
     // ---- Resize -----------------------------------------------------------
 
@@ -731,7 +774,8 @@ private:
     void _adjustLevel(CacheLevel level, size_t quota);
     bool _needAdjustment(CacheLevel level) const;
     TypedVec<PoolGroupIndex, float> const& _getTargetRatioList(CacheLevel level) const;
-    TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> _gatherLastLevelPersistentPages() const;
+    //! The held pages that stay at `level`, which ends its eviction chain, when it is resized.
+    TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> _gatherPersistentPages(CacheLevel level) const;
 
     PeakBlockStatsByCacheLevel _currentBlockStatsByCacheLevel() const;
     void _resetIterationPeakNumBlocks(std::optional<CacheLevel> cacheLevel = std::nullopt);
@@ -742,7 +786,8 @@ private:
 
     // Current per-pool-group utilization ratios for the hot and cold representations.
     TypedVec<PoolGroupIndex, float> _currentHotRatio() const;
-    TypedVec<PoolGroupIndex, float> _currentColdRatios() const;
+    //! Average ratio list of the levels below the first that have this precision (they share one pool grouping).
+    TypedVec<PoolGroupIndex, float> _currentColdRatios(CachePrecision precision) const;
 
     KVCacheManagerConfig mConfig;
     LifeCycleRegistry mLifeCycles;
@@ -774,7 +819,9 @@ private:
     MovingAverage mAvgPromptLength;
 
     TypedVec<PoolGroupIndex, float> mTargetRatioListHot;
-    TypedVec<PoolGroupIndex, float> mTargetRatioListCold;
+    // One list per precision: HIGH and LOW levels below the first have different pool groupings. Without a level
+    // table every such level has one precision label and only that entry is read.
+    std::array<TypedVec<PoolGroupIndex, float>, kNumCachePrecisions> mTargetRatioListCold;
 
     int mNumCreatedKvCaches{0};
     int mNumSampledKvCaches{0};

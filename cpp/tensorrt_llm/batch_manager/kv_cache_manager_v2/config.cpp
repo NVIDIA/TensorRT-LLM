@@ -351,6 +351,65 @@ void KVCacheManagerConfig::validate() const
         std::visit([](auto const& cfg) { cfg.validate(); }, tier);
     }
 
+    // Level table. Nothing here runs when cacheTierPrecisions is empty, so the rules on tier order stay as they were.
+    if (!cacheTierPrecisions.empty())
+    {
+        std::vector<CacheTier> tiers;
+        tiers.reserve(cacheTiers.size());
+        for (auto const& tier : cacheTiers)
+        {
+            tiers.push_back(cacheTierOf(tier));
+        }
+        validateCacheTierPrecisions(tiers, cacheTierPrecisions);
+        // Built for its checks (the level list, the user routes, every entry of the transition matrix); the
+        // storage manager builds the matrix again from the same inputs.
+        std::vector<bool> readInPlace;
+        readInPlace.reserve(cacheTiers.size());
+        for (auto const& tier : cacheTiers)
+        {
+            auto const* gpu = std::get_if<GpuCacheTierConfig>(&tier);
+            readInPlace.push_back(gpu != nullptr && gpu->readInPlace);
+        }
+        static_cast<void>(
+            TransitionMatrix(tiers, cacheTierPrecisions, {}, readInPlace, levelRoutes.value_or(LevelRouteConfig{})));
+    }
+    else if (levelRoutes.has_value())
+    {
+        throw std::invalid_argument("KVCacheManagerConfig: level_routes needs cache_tier_precisions");
+    }
+    if (!cacheTierSkippedLayerGroups.empty())
+    {
+        if (cacheTierSkippedLayerGroups.size() != cacheTiers.size() || !cacheTierSkippedLayerGroups.front().empty())
+        {
+            throw std::invalid_argument("KVCacheManagerConfig: cache_tier_skipped_layer_groups must have one list "
+                                        "per cache tier, the first one empty");
+        }
+        for (auto const& layerGroups : cacheTierSkippedLayerGroups)
+        {
+            if (std::any_of(layerGroups.begin(), layerGroups.end(), [](int layerGroup) { return layerGroup < 0; }))
+            {
+                throw std::invalid_argument("KVCacheManagerConfig: negative layer group id");
+            }
+        }
+    }
+
+    if (readInPlaceLayerGroups.has_value())
+    {
+        if (std::none_of(cacheTiers.begin(), cacheTiers.end(), [](CacheTierConfig const& tier) {
+                auto const* gpu = std::get_if<GpuCacheTierConfig>(&tier);
+                return gpu != nullptr && gpu->readInPlace;
+            }))
+        {
+            throw std::invalid_argument("KVCacheManagerConfig: read_in_place_layer_groups needs a GPU cache tier "
+                                        "with read_in_place");
+        }
+        if (std::any_of(readInPlaceLayerGroups->begin(), readInPlaceLayerGroups->end(),
+                [](int layerGroup) { return layerGroup < 0; }))
+        {
+            throw std::invalid_argument("KVCacheManagerConfig: negative layer group id");
+        }
+    }
+
     // Remote levels move pages through the page staging buffer, which cannot reach a file-backed disk level, and share
     // one transport, so that their copies are either all stream-ordered or all host-synchronous.
     std::optional<RemoteTransport> remoteTransport;

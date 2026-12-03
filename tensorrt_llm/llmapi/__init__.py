@@ -12,7 +12,7 @@ from ..sampling_params import GuidedDecodingParams, SamplingParams
 from ..scheduling_params import SchedulingParams
 from .llm import LLM, RequestOutput
 # yapf: disable
-from .llm_args import (AttentionDpConfig, AutoDecodingConfig,
+from .llm_args import (AgeOutLevelConfig, AttentionDpConfig, AutoDecodingConfig,
                        AutoTunerNvMMHConfig, BlockReuseConfig,
                        CacheTransceiverConfig, CalibConfig,
                        CapacitySchedulerPolicy, CheckpointIOPolicy,
@@ -23,8 +23,11 @@ from .llm_args import (AttentionDpConfig, AutoDecodingConfig,
                        DraftTargetDecodingConfig, DSparkDecodingConfig,
                        DynamicBatchConfig, Eagle3DecodingConfig,
                        EagleDecodingConfig, EncodeCudaGraphConfig,
-                       EncodeExtraInputSpec, ExecutorMemoryType, KvCacheConfig,
-                       KVEventsConfig, LlmArgs, LoraConfig, MambaStateConfig,
+                       EncodeExtraInputSpec, ExecutorMemoryType,
+                       FirstLastNLevelConfig, KvCacheConfig, KVEventsConfig,
+                       KvLevelMethodConfig, KvLevelMixConfig,
+                       LeastRecentlySelectedLevelConfig, LlmArgs, LoraConfig,
+                       MambaStateConfig,
                        MemoryMonitorConfig, MiniMaxM3SparseAttentionConfig,
                        MoeConfig, MTPDecodingConfig, MultimodalConfig,
                        NGramDecodingConfig, PARDDecodingConfig,
@@ -114,6 +117,13 @@ __all__ = [
     'SkipSoftmaxAttentionConfig',
     'ColdPageQuantizationCompressionConfig',
     'TriAttentionKvCacheCompressionConfig',
+    # Level methods of KV cache manager v2 (kv_cache_compression_config) and the shares of
+    # their cache levels (kv_cache_config.level_mix).
+    'KvLevelMethodConfig',
+    'FirstLastNLevelConfig',
+    'LeastRecentlySelectedLevelConfig',
+    'AgeOutLevelConfig',
+    'KvLevelMixConfig',
     'PrometheusMetricsConfig',
     'PromptTokenCacheConfig',
     'PrefillCudaGraphBackend',

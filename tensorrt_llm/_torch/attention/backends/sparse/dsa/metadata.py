@@ -16,6 +16,7 @@ import tensorrt_llm
 import tensorrt_llm.bindings
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import LevelMixRead, get_level_mix_reader
 from tensorrt_llm._torch.utils import maybe_compile
 from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
@@ -41,6 +42,7 @@ from .indexer import (
     use_cute_dsl_paged_mqa_logits,
 )
 from .kernels import fused_dsa_decode_metadata
+from .level_mix import LevelMixBatch, level_mix_of
 from .params import DSAMetadataParams
 
 ModelConfig = tensorrt_llm.bindings.ModelConfig
@@ -83,6 +85,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
 
     # Sparse attention redirects the selected rows of the mixed-precision high pool itself.
     mixed_precision_block_offsets_redirect: ClassVar[bool] = False
+    # Level-mix prototype: the two-level read state of an instance whose cache manager reads a
+    # second GPU cache level in place (set in __post_init__); None everywhere else.
+    level_mix: ClassVar[Optional[LevelMixBatch]] = None
     # The ragged rows are sized with the expanded indexer buffers, built from
     # the device-window KV bound and refreshed between the indexer updates.
     uses_base_ragged_row_hooks: ClassVar[bool] = False
@@ -327,6 +332,21 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.create_buffers_for_indexer(capture_graph=capture_graph)
         self._create_nvfp4_mla_generation_buffers(capture_graph=capture_graph)
         self._init_dsa_sparse_offload_state()
+        self._init_level_mix(capture_graph=capture_graph)
+
+    def _init_level_mix(self, capture_graph: bool) -> None:
+        """Level-mix: set up the two-level read state when the cache manager has a second GPU level.
+
+        Asked of the manager (its attached reader), never of the process: a manager built with a low GPU
+        level reads both levels whatever another executor of the process exported since.
+        """
+        reader = get_level_mix_reader(self.kv_cache_manager)
+        if not isinstance(reader, LevelMixRead):
+            # No low GPU level; or the reader of another piece (a staging reader has no DSA read state).
+            return
+        self.level_mix = LevelMixBatch(self, reader)
+        # Generation gathers the selected rows of both levels into these FP8 rows, as an NVFP4 cache does.
+        self._allocate_nvfp4_mla_generation_buffers(capture_graph=capture_graph)
 
     def _offloads_dsa_latent(self) -> bool:
         """Whether attention reads a DSA cache manager's MLA latent through the offload arena."""
@@ -1532,6 +1552,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             self.in_mtp_draft_loop
             or self.sparse_metadata_params.enable_kv_cache_offload
             or self.has_mixed_precision_high_rows
+            or level_mix_of(self) is not None
             or struct is None
             or self._group_remap_struct_kv_id != id(self.kv_cache_manager)
             or shared_topk_indices is None
@@ -1908,6 +1929,12 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         host_block_table.masked_fill_(
             pad_cols.unsqueeze(0) >= num_blocks_per_seq[: self.num_seqs].unsqueeze(1), -1
         )
+        level_mix = level_mix_of(self)
+        if level_mix is not None:
+            # A block in the read-in-place level leaves this table (-1) and enters the level's own. The one
+            # host check of the step is inside (level_mix_read.check_step_tables): every block of the step
+            # has a page in one of the two levels, and no block the step writes is in the read-in-place level.
+            level_mix.prepare(self, host_block_table, num_blocks_per_seq)
         # Copy to GPU
         self.block_table[: self.num_seqs, :max_blocks_used].copy_(
             host_block_table, non_blocking=True

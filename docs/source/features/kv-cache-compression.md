@@ -12,6 +12,7 @@ SPDX-License-Identifier: Apache-2.0
 - [Compression Methods](#compression-methods)
   - [Cold-Page Quantization](#cold-page-quantization)
   - [TriAttention](#triattention)
+  - [Level Methods](#level-methods)
 - [Support](#support)
 - [Further Reading](#further-reading)
 
@@ -147,6 +148,7 @@ each LLM instance.
 | --- | --- | --- | --- |
 | Cold-page quantization (NVFP4) | When Pages move between the GPU and a Host or Disk cache tier | The stored representation of cold Attention KV | More KV Pages per cold-tier byte and fewer bytes transferred |
 | TriAttention | Periodically during generation | The set of KV tokens retained in the cache | Lower KV-cache memory usage and Attention work for long generation |
+| Level methods (prototype): `first_last_n`, `least_recently_selected`, `age_out` | Between model iterations | The cache level, and with it the precision, of committed KV blocks on the GPU | More tokens per GPU byte: blocks the method chooses are stored once, in low precision, and read in place |
 
 ### Cold-Page Quantization
 
@@ -342,6 +344,70 @@ llm = LLM(
 For calibration, configuration parameters, and current requirements, see the
 [detailed TriAttention example](source:examples/kv_cache_compression/triattention.md).
 
+### Level Methods
+
+Status: prototype.
+
+KVCacheManagerV2 can keep its Pages in cache levels. A cache level is one
+hardware at one precision: a high-precision and a low-precision level on the
+GPU, on the Host, and on Disk. A Page lives in exactly one level, and changing
+the precision of a block is moving its Page. A level method decides which
+committed blocks of the running requests move to the low-precision GPU level,
+where Attention reads them in place. New tokens are always written in high
+precision, and a token is stored once.
+
+| Method | Which blocks move to the low-precision GPU level |
+| --- | --- |
+| `first_last_n` | Every block outside the first `first_n` and the last `last_n` tokens of a sequence (mixed precision by position) |
+| `least_recently_selected` | The blocks Sparse Attention selected longest ago (needs a Sparse Attention backend that reports its selection) |
+| `age_out` | A block, a number of executor iterations after it was committed (the minimal example of the developer guide) |
+
+A level method is selected like every other compression method, with
+`kv_cache_compression_config`:
+
+```python
+from tensorrt_llm import LLM
+from tensorrt_llm.llmapi import FirstLastNLevelConfig, KvCacheConfig
+
+llm = LLM(
+    model="<path_or_hf_id>",
+    backend="pytorch",
+    kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True),
+    kv_cache_compression_config=FirstLastNLevelConfig(first_n=256, last_n=256),
+)
+```
+
+That is the whole configuration. The method builds the cache levels it needs
+and takes its own default shares of each hardware's KV budget. To pin a share,
+give it in `kv_cache_config.level_mix`, which holds the shares of the levels
+and nothing else:
+
+```yaml
+kv_cache_compression_config:
+  algorithm: first_last_n
+  first_n: 256
+  last_n: 256
+kv_cache_config:
+  use_kv_cache_manager_v2: true
+  level_mix:
+    gpu_lo_fraction: 0.5    # share of the GPU KV budget held in low precision
+```
+
+`host_lo_fraction` and `disk_lo_fraction` do the same for a Host and a Disk
+cache. A request must fit the high-precision GPU level by itself, so a larger
+`gpu_lo_fraction` holds more tokens in total and shortens the longest request;
+the startup log prints the share of every level, whether it was given or is the
+method's default, and the resulting longest request.
+
+Level methods require the PyTorch backend, KVCM V2 with the native C++ backend,
+and an SM100-family GPU. They do not change the physical KV length, so block
+reuse keeps working. They cannot be combined with another compression method,
+with the `mixed_*` KV cache dtypes, or with beam search, and disaggregated
+serving is refused at startup. A model family whose Attention cannot read the
+low-precision GPU level yet runs with its high-precision levels and logs why.
+They have been run with GLM-5.2 and DeepSeek-V4-Flash. See the
+[level methods example](source:examples/kv_cache_compression/level_methods.md).
+
 ## Support
 
 The two methods share the compression framework but support different cache
@@ -399,6 +465,7 @@ examples for method-specific requirements.
 
 - [NVFP4 Cold-Page KV-Cache Compression example](source:examples/kv_cache_compression/nvfp4_cold_page.md)
 - [TriAttention KV-Cache Compression example](source:examples/kv_cache_compression/triattention.md)
+- [Level methods example](source:examples/kv_cache_compression/level_methods.md)
 - [KV Cache Compression Development Guide](../developer-guide/kv-cache-compression-development.md)
 - [KVCacheManagerV2 Cold-Page Codec Design](../developer-guide/kv-cache-cold-page-codec.md)
 - [KV Cache System](kvcache.md)

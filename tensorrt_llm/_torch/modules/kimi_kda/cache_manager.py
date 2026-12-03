@@ -1508,6 +1508,12 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
     """
 
     kda_context_only = False
+    # Level-mix: the 24 MLA layers of the built-in Kimi K3 model (modeling_kimi_linear.KimiMLARuntime ->
+    # modules/kimi_k3_mla.KimiK3MLAAttention) are main's MLA class, whose forward_impl runs every layer inside
+    # the mixed-precision staging context; so their latent pages (BF16 or FP8) can be read in a low-precision
+    # GPU cache level. The KDA layers' recurrent state never goes there. Subclasses (the Modeling V2 targets'
+    # managers) do not inherit this: they bring attention code of their own.
+    level_mix_attention_enters_staging = True
     _kda_replay_region: KDAReplayRegion | None = None
     # Draft-owned attention layers kept after the target layers (layer_specs).
     _draft_layer_specs: tuple[KVCacheLayerSpec, ...] = ()

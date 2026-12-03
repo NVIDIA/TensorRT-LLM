@@ -171,11 +171,14 @@ class _PagedMixedPrecisionKV:
             low_page = cutlass.Int64(tables[0, request, page])
             high_page = cutlass.Int64(tables[1, request, page])
             if cutlass.const_expr(self.write):
-                self.codec.encode(
-                    view_row,
-                    low[low_page, kv, offset, head, None],
-                    group,
-                )
+                # Level-mix: a block that sits at cache level 0 has no low page; its new tokens go to
+                # the high pool only. A mixed-precision layer always has a low page.
+                if low_page >= 0:
+                    self.codec.encode(
+                        view_row,
+                        low[low_page, kv, offset, head, None],
+                        group,
+                    )
                 if high_page >= 0:
                     high_row = high[high_page, kv, offset, head, None]
                     _copy_native(
@@ -187,7 +190,9 @@ class _PagedMixedPrecisionKV:
                     _copy_native(
                         cute.local_tile(high_row, (self.codec.group_size,), (group,)), view_tile
                     )
-                else:
+                # Level-mix: a block that is in no level (no high page and no low page) is not read. A
+                # mixed-precision layer always has a low page, so nothing changes for it.
+                elif low_page >= 0:
                     self.codec.decode(
                         low[low_page, kv, offset, head, None],
                         group,
@@ -195,7 +200,48 @@ class _PagedMixedPrecisionKV:
                     )
 
 
-_LOW_PRECISION_CODECS = {DataType.NVFP4: _NVFP4Codec}
+class _RawCopyCodec:
+    """Level-mix lossless low format: a low row holds the native bytes of the row."""
+
+    group_size = 16
+
+    def __init__(self, dtype: torch.dtype, head_dim: int) -> None:
+        if head_dim % self.group_size:
+            raise ValueError("Level-mix raw KV rows require head_dim divisible by 16")
+        self.group_bytes = self.group_size * torch.empty(0, dtype=dtype).element_size()
+
+    @cute.jit
+    def encode(
+        self,
+        source: cute.Tensor,
+        destination: cute.Tensor,
+        group: cutlass.Int64,
+    ) -> None:
+        """Copy one 16-element group of ``source`` into the byte row ``destination``."""
+        cute.autovec_copy(
+            cute.recast_tensor(
+                cute.local_tile(source, (self.group_size,), (group,)), cutlass.Uint8
+            ),
+            cute.local_tile(destination, (self.group_bytes,), (group,)),
+        )
+
+    @cute.jit
+    def decode(
+        self,
+        source: cute.Tensor,
+        group: cutlass.Int64,
+        destination: cute.Tensor,
+    ) -> None:
+        """Copy one 16-element group of the byte row ``source`` into ``destination``."""
+        cute.autovec_copy(
+            cute.local_tile(source, (self.group_bytes,), (group,)),
+            cute.recast_tensor(destination, cutlass.Uint8),
+        )
+
+
+# Low "dtype" of a level-mix cache level that holds the level-0 bytes (the lossless low format).
+LEVEL_MIX_RAW_ROWS = "level_mix_raw_rows"
+_LOW_PRECISION_CODECS = {DataType.NVFP4: _NVFP4Codec, LEVEL_MIX_RAW_ROWS: _RawCopyCodec}
 _compiled_kernels = {}
 
 

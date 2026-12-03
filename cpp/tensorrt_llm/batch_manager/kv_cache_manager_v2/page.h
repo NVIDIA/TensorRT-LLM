@@ -46,6 +46,48 @@ class SharedPageLock;
 class Page;
 using RetentionExpiryQueue = std::multimap<std::chrono::steady_clock::time_point, WeakPtr<Page>>;
 
+//! Why a page changed level (the move counters of the storage manager).
+enum class MoveCause : uint8_t
+{
+    kPressure = 0,  //!< evicted along a kPressure / kBoth entry to make room
+    kAlgorithm = 1, //!< an algorithm's transfer along a kAlgorithm / kBoth entry
+    kReturn = 2,    //!< a request took it back along a kReturn entry (resume, reuse)
+    kPrefetch = 3,  //!< main's prefetch
+};
+inline constexpr size_t kNumMoveCauses = 4;
+
+//! What a general transfer did with one block (KvCache::transferBlocks, KvCacheManager::transferReuse). The first
+//! that applies, in this order: kNoPage, kNotAllowed, kAlreadyThere, kBusy, kNoSpace, kMoved.
+enum class TransferResult : uint8_t
+{
+    kMoved = 0,        //!< every selected page that was elsewhere is at the destination now
+    kAlreadyThere = 1, //!< every selected page was at the destination
+    kBusy = 2,         //!< a selected page is locked by a request outside the call, or by one that did not name it
+    kNoSpace = 3,      //!< the destination had no room left for the pages of this block
+    kNotAllowed = 4,   //!< the transition matrix has no kAlgorithm / kBoth entry for a page's level and the
+                       //!< destination; or a request still writes the page (uncommitted, or not full); or the
+                       //!< layer group has no slots there; or a running request could not read it there
+    kNoPage = 5,       //!< the request has no such block, or no page of a selected layer group in it
+};
+
+//! What the manager knows about one page, as plain data (one per block of a query).
+struct PageInfo
+{
+    int8_t level = -1;           //!< cache level index; -1 = no page
+    uint8_t status = 2;          //!< PageStatus: 0 LOCKED (a running request reads it), 1 HELD (a suspended request
+                                 //!< or a prefetch keeps it), 2 DROPPABLE (only the reuse tree has it)
+    bool committed = false;      //!< in the reuse tree
+    bool full = false;           //!< committed with tokens_per_block tokens
+    bool lockedByCaller = false; //!< the request that asked has it locked (always false for tree queries)
+    bool queued = false;         //!< in an eviction queue: memory pressure can take it
+    uint8_t priority = 0;        //!< 0..100
+    uint16_t numLockers = 0;     //!< requests (and beams) that share its lock; 0 when not LOCKED
+    int32_t slot = -1;           //!< slot id at its level
+    uint32_t bytes = 0;          //!< bytes of the page at its level
+    uint64_t queuedSeq = 0;      //!< order key in its queue: within one priority the smaller leaves first; 0 = not queued
+    int8_t pressureTarget = -1;  //!< the page's own pressure target (Page::pressureTarget), a cache level; -1 = none
+};
+
 //! One allocation for the pages a request creates together, with their holders and locks, so
 //! that walking a request's pages stays local in memory however long the process has run.
 using PageSlab = SlabArena<UncommittedPage, PageHolder, UniqPageLock>;
@@ -65,6 +107,9 @@ public:
     std::optional<NodeRef> nodeRef; // present → scheduled for eviction
     //! Dedupes the pages of one batched call: the StorageManager::nextVisitStamp() of the last call that took it.
     uint64_t visitStamp = 0;
+    //! Order key in its eviction queue (StorageManager's eviction clock when it was queued); kept when a failed
+    //! eviction puts the page back at the front. Meaningful only while scheduledForEviction().
+    uint64_t queuedSeq = 0;
 
     Page(StorageManager* mgr, LifeCycleId lc, CacheLevel level, Priority prio);
 
@@ -81,6 +126,21 @@ public:
 
     //! Apply a request claim, preserving priority when unspecified and replacing its duration.
     void claimRetention(std::optional<Priority> priority, std::optional<std::chrono::milliseconds> duration);
+    //! The duration of the current claim, if any.
+    [[nodiscard]] std::optional<std::chrono::milliseconds> retentionDuration() const noexcept
+    {
+        return mRetentionDuration;
+    }
+
+    //! The page's own pressure target: the level it goes to when memory pressure takes it out of a level whose row
+    //! of the transition matrix has a pressure entry to that target. nullopt (the default), or no such entry from
+    //! the level the page is in: the successor of that level. Written only by StorageManager::setPressureTarget
+    //! (an algorithm, between steps); the pressure path only reads it. Kept by every move that keeps the page's
+    //! precision and by the commit of the page; cleared by a move that changes the precision.
+    [[nodiscard]] std::optional<CacheLevel> pressureTarget() const noexcept
+    {
+        return mPressureTarget < 0 ? std::nullopt : std::optional<CacheLevel>{CacheLevel{mPressureTarget}};
+    }
     void inheritRetention(Page const& source);
     bool hasRetentionConsumers() const;
     FuncGuard<std::function<void()>> borrowRetentionForCopy();
@@ -105,7 +165,9 @@ public:
 
 private:
     friend class StorageManager;
+    friend class UncommittedPage; // convertToCommitted() hands the pressure target to the committed page
     Priority mPriority;
+    int8_t mPressureTarget = -1; // a cache level, or -1 = none
     int mPartialCopyHolders = 0;
     std::optional<std::chrono::milliseconds> mRetentionDuration;
     std::optional<RetentionExpiryQueue::iterator> mRetentionExpiry;
@@ -165,6 +227,12 @@ public:
     KvCache* kvCache;
     BlockOrdinal ordinal;
     BeamIndex beamIndex;
+    //! Reserved for a block whose bytes arrive from a peer (disaggregated serving, KvCache::resizeIncoming): the
+    //! request does not write into this page, the peer writes the whole page in the format of the level the page
+    //! is at. Such a page is created at the read-in-place level and is locked there like a committed page
+    //! (StorageManager::lockLevel); every other uncommitted page lives at the hot level only. The mark ends with
+    //! the page: the committed page a commit makes of it is an ordinary committed page at the same level.
+    bool incoming = false;
 
     UncommittedPage(KvCache& kvc, BlockOrdinal ord, LifeCycleId lc, CacheLevel level, BeamIndex bi = kDefaultBeamIndex);
 
@@ -181,7 +249,8 @@ public:
     // `numTokensInBlock` records the page's token count. See
     // CommittedPage::numTokensInBlock for its attention and SSM interpretations.
     // An attention page takes the retention of `retentionSource` if given (the block's page it supersedes), else its
-    // own.
+    // own. The committed page keeps this page's pressure target (it is the same page in the same slot), or, when
+    // this page has none, the one of the page it supersedes.
     SharedPtr<CommittedPage> convertToCommitted(SharedPtr<Block> block, CachedCudaEvent readyEvent,
         int numTokensInBlock, Page const* retentionSource = nullptr);
 };

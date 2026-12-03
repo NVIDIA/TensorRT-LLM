@@ -222,6 +222,22 @@ def validate_and_set_mamba_ssm_cache_dtype(
     config.quant_config.mamba_ssm_philox_rounds = mamba_ssm_philox_rounds
 
 
+def _loader_kv_dtype(llm_args: TorchLlmArgs, model_config: ModelConfig) -> str:
+    """kv_cache_config.dtype as the loader applies it to the model.
+
+    Main's mixed-precision dtype that runs as a level method (first N / last N, a single
+    copy; kv_cache/level_mix_old_configs.py) builds the model with the mixed dtype's HIGH
+    type on every family: the model writes gpu.hi, and a page is quantized when it leaves
+    the window. Every other dtype is returned as the user wrote it, and nothing is imported.
+    """
+    dtype = llm_args.kv_cache_config.dtype
+    if not (isinstance(dtype, str) and dtype.startswith("mixed_")):
+        return dtype
+    from .kv_cache.level_mix_old_configs import loader_kv_dtype
+
+    return loader_kv_dtype(llm_args, model_config)
+
+
 def validate_and_set_kv_cache_quant(model_config: ModelConfig,
                                     pyt_kv_cache_dtype: str) -> None:
     logger.info(
@@ -2006,7 +2022,7 @@ class ModelLoader:
         validate_encoder_decoder_kv_cache_config(config,
                                                  self.llm_args.kv_cache_config)
         validate_and_set_kv_cache_quant(config,
-                                        self.llm_args.kv_cache_config.dtype)
+                                        _loader_kv_dtype(self.llm_args, config))
         validate_fp4_mla_config(config, self.llm_args)
         validate_and_set_mamba_ssm_cache_dtype(
             config, self.llm_args.kv_cache_config.mamba_ssm_cache_dtype,

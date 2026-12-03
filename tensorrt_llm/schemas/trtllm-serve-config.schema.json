@@ -12,6 +12,28 @@
       "title": "AdvancedSamplingMode",
       "type": "string"
     },
+    "AgeOutLevelConfig": {
+      "additionalProperties": false,
+      "description": "Age out: a committed block moves to the low-precision GPU level a number of executor\npasses after it was committed; the first block and the newest block of a sequence\nstay. The smallest complete level method (the worked example of the author's guide).",
+      "properties": {
+        "algorithm": {
+          "const": "age_out",
+          "default": "age_out",
+          "title": "Algorithm",
+          "type": "string"
+        },
+        "max_age_steps": {
+          "default": 64,
+          "description": "Executor passes after which a committed block moves to the low-precision GPU level.",
+          "exclusiveMinimum": 0,
+          "status": "prototype",
+          "title": "Max Age Steps",
+          "type": "integer"
+        }
+      },
+      "title": "AgeOutLevelConfig",
+      "type": "object"
+    },
     "AgentTreeConfig": {
       "additionalProperties": false,
       "description": "Configuration for agent tree scheduling.\n\nControls how agent requests are scheduled relative to regular chat requests.",
@@ -3453,6 +3475,68 @@
       "title": "EncodeExtraInputSpec",
       "type": "object"
     },
+    "FirstLastNLevelConfig": {
+      "additionalProperties": false,
+      "description": "Mixed precision by level: the first N and the last N tokens of every sequence stay\nin the high-precision GPU level, the blocks between them move to the low-precision GPU\nlevel, where attention reads them in place. A token is stored once.",
+      "properties": {
+        "algorithm": {
+          "const": "first_last_n",
+          "default": "first_last_n",
+          "title": "Algorithm",
+          "type": "string"
+        },
+        "first_n": {
+          "default": 256,
+          "description": "Leading tokens of every sequence that stay in the high-precision GPU level, rounded up to whole cache blocks.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "First N",
+          "type": "integer"
+        },
+        "last_n": {
+          "default": 256,
+          "description": "Most recent committed tokens of every sequence that stay in the high-precision GPU level, widened to whole cache blocks. The tail that speculative decoding may rewind is kept on top of it.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Last N",
+          "type": "integer"
+        }
+      },
+      "title": "FirstLastNLevelConfig",
+      "type": "object"
+    },
+    "FirstLastNLevelPolicyConfig": {
+      "additionalProperties": false,
+      "description": "Keep the first N and the last N tokens of every sequence in the high-precision GPU level.",
+      "properties": {
+        "first_n": {
+          "default": 256,
+          "description": "Leading tokens of every sequence that stay in the high-precision GPU level, rounded up to whole cache blocks.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "First N",
+          "type": "integer"
+        },
+        "last_n": {
+          "default": 256,
+          "description": "Most recent committed tokens of every sequence that stay in the high-precision GPU level, widened to whole cache blocks. The tail that speculative decoding may rewind is kept on top of it.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Last N",
+          "type": "integer"
+        },
+        "name": {
+          "const": "first_last_n",
+          "default": "first_last_n",
+          "description": "The first-N / last-N level policy.",
+          "status": "prototype",
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "title": "FirstLastNLevelPolicyConfig",
+      "type": "object"
+    },
     "GenPreemptionConfig": {
       "additionalProperties": false,
       "anyOf": [
@@ -3980,6 +4064,19 @@
           "description": "Tuning for the KVCacheManagerV2 pool rebalance auto-tuner. Only used when ``enable_kv_pool_rebalance`` is True.",
           "status": "prototype"
         },
+        "level_mix": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KvLevelMixConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "KV cache manager v2: the shares of the cache levels (a cache level is one hardware at one precision) for the level method named in `kv_cache_compression_config`. None (default): the method's own default shares; without a level method the cache tiers are built as before. The environment variable TRTLLM_KV_LEVEL_MIX overrides it for experiments (`off` turns it off).",
+          "status": "prototype"
+        },
         "mamba_ssm_cache_dtype": {
           "default": "auto",
           "description": "The data type to use for the Mamba SSM cache. If set to 'auto', the data type will be inferred from the model config.",
@@ -4302,6 +4399,150 @@
       "title": "KvCacheConnectorConfig",
       "type": "object"
     },
+    "KvLevelMixConfig": {
+      "additionalProperties": false,
+      "description": "Cache levels by hardware and precision for KV cache manager v2.\n\nA cache level is one hardware tier at one precision: `gpu.hi` (where new tokens are\nwritten), `gpu.lo` (low-precision records attention reads in place), `host.hi`,\n`host.lo`, `disk.hi`, `disk.lo`. A page lives in one level; changing the precision of\na block is moving its page.\n\nWhat a user writes here are the SHARES of the levels (`gpu_lo_fraction`,\n`host_lo_fraction`, `disk_lo_fraction`), for the level method named in\n`kv_cache_compression_config`; a share that is left out is the method's own default.\nThe method, its parameters and the cells of the transition matrix belong to the\nmethod's class. `mode`, `policy` and `rules` are the engineering spelling of a layout\nwithout `kv_cache_compression_config`; written next to a method they must agree with it.",
+      "properties": {
+        "disk_lo_fraction": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Share of the disk cache given to its low-precision level; None takes the level method's own default (as `host_lo_fraction`, following the host share).",
+          "status": "prototype",
+          "title": "Disk Lo Fraction"
+        },
+        "gpu_lo_fraction": {
+          "anyOf": [
+            {
+              "exclusiveMaximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Share of the GPU KV budget given to the low-precision GPU level; None takes the level method's own default (0.7 where the method states none). A request must fit the high-precision GPU level by itself, so a larger share shortens the longest request; the start-up log prints both.",
+          "status": "prototype",
+          "title": "Gpu Lo Fraction"
+        },
+        "gpu_lo_only_read_in_place": {
+          "default": true,
+          "description": "True (default): layer groups whose pages attention never reads in the low-precision GPU level (sliding-window caches and their state, as in DeepSeek-V4) hold no pages there, so the whole level goes to the pages that are read in it, and under memory pressure their pages go from the high-precision GPU level straight to the next level (the host). A layer group that shares a pool group of that level with one that is read there keeps its pages there. False: every layer group has its share of the level, as it has of every other level.",
+          "status": "prototype",
+          "title": "Gpu Lo Only Read In Place",
+          "type": "boolean"
+        },
+        "host_lo_fraction": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Share of the host cache given to its low-precision level; 1 builds no high-precision host level, 0 no low-precision one. None takes the level method's own default: the GPU share for a method that moves blocks to the low GPU level (so that a high-precision block keeps its precision when it leaves the GPU), 1 for the cold-page layouts.",
+          "status": "prototype",
+          "title": "Host Lo Fraction"
+        },
+        "low_format": {
+          "default": "auto",
+          "description": "Name of the low-precision page format. `auto` takes the model's own: the record format attention can read on the GPU.",
+          "status": "prototype",
+          "title": "Low Format",
+          "type": "string"
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "enum": [
+                "offload",
+                "cold_page",
+                "no_requant_cold_page",
+                "first_last_n",
+                "policy"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "None (default): the block gives the shares of the cache levels of the level method named in `kv_cache_compression_config`. A mode is the engineering spelling of a layout: `offload`: high precision everywhere (today's host / disk offload). `cold_page`: host and disk hold low-precision pages, decoded when they return to the GPU. `no_requant_cold_page`: a low-precision GPU level below the high one; under pressure pages are converted once on the GPU, copied to host / disk and back, and read in the low GPU level. `first_last_n`: the first-N / last-N policy moves the middle of every sequence to the low GPU level. `policy`: the policy named in `policy` moves blocks.",
+          "status": "prototype",
+          "title": "Mode"
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "discriminator": {
+                "mapping": {
+                  "first_last_n": "#/$defs/FirstLastNLevelPolicyConfig",
+                  "least_recently_selected": "#/$defs/LeastRecentlySelectedLevelPolicyConfig",
+                  "none": "#/$defs/NoLevelPolicyConfig",
+                  "registered": "#/$defs/RegisteredLevelPolicyConfig"
+                },
+                "propertyName": "name"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/NoLevelPolicyConfig",
+                  "required": [
+                    "name"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/FirstLastNLevelPolicyConfig",
+                  "required": [
+                    "name"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/LeastRecentlySelectedLevelPolicyConfig",
+                  "required": [
+                    "name"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/RegisteredLevelPolicyConfig",
+                  "required": [
+                    "name"
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Engineering spelling, with `mode` only: the level policy of a layout without `kv_cache_compression_config`. None takes the mode's: none for the cold-page modes and `offload`, first_last_n(256, 256) for `first_last_n`; `policy` requires one.",
+          "status": "prototype",
+          "title": "Policy"
+        },
+        "rules": {
+          "$ref": "#/$defs/LevelMixRulesConfig",
+          "description": "Engineering spelling: overrides of the generated pressure routes.",
+          "status": "prototype"
+        }
+      },
+      "title": "KvLevelMixConfig",
+      "type": "object"
+    },
     "KvPoolRebalanceConfig": {
       "additionalProperties": false,
       "description": "Tuning for the KV cache manager v2 pool rebalance auto-tuner.\n\nOnly used when ``kv_cache_config.enable_kv_pool_rebalance`` is True.",
@@ -4408,6 +4649,188 @@
         }
       },
       "title": "LayerwiseBenchmarksConfig",
+      "type": "object"
+    },
+    "LeastRecentlySelectedLevelConfig": {
+      "additionalProperties": false,
+      "description": "The hot / cold method: the blocks sparse attention selected longest ago move to the\nlow-precision GPU level. Needs a sparse attention backend that reports its selection\n(the DSA family, DeepSeek-V4).",
+      "properties": {
+        "algorithm": {
+          "const": "least_recently_selected",
+          "default": "least_recently_selected",
+          "title": "Algorithm",
+          "type": "string"
+        },
+        "hot_fraction": {
+          "default": 0.5,
+          "description": "Share of the high-precision GPU level that running requests may hold before the method starts to move blocks down.",
+          "maximum": 1,
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Hot Fraction",
+          "type": "number"
+        },
+        "max_blocks_per_round": {
+          "default": 64,
+          "description": "Most blocks moved in one round, over all running requests.",
+          "exclusiveMinimum": 0,
+          "status": "prototype",
+          "title": "Max Blocks Per Round",
+          "type": "integer"
+        },
+        "period": {
+          "default": 16,
+          "description": "Generation steps between two rounds of moves.",
+          "exclusiveMinimum": 0,
+          "status": "prototype",
+          "title": "Period",
+          "type": "integer"
+        },
+        "protect_first_n": {
+          "default": 256,
+          "description": "Leading tokens of every sequence that never move.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Protect First N",
+          "type": "integer"
+        },
+        "protect_last_n": {
+          "default": 256,
+          "description": "Most recent committed tokens of every sequence that never move.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Protect Last N",
+          "type": "integer"
+        },
+        "sample_period": {
+          "default": 1,
+          "description": "Generation steps between two looks at what sparse attention selected.",
+          "exclusiveMinimum": 0,
+          "status": "prototype",
+          "title": "Sample Period",
+          "type": "integer"
+        }
+      },
+      "title": "LeastRecentlySelectedLevelConfig",
+      "type": "object"
+    },
+    "LeastRecentlySelectedLevelPolicyConfig": {
+      "additionalProperties": false,
+      "description": "Move the blocks sparse attention selected longest ago to the low-precision GPU level.",
+      "properties": {
+        "hot_fraction": {
+          "default": 0.5,
+          "description": "Share of the high-precision GPU level that running requests may hold before the policy starts to move blocks down.",
+          "maximum": 1,
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Hot Fraction",
+          "type": "number"
+        },
+        "max_blocks_per_round": {
+          "default": 64,
+          "description": "Most blocks moved in one round, over all running requests.",
+          "exclusiveMinimum": 0,
+          "status": "prototype",
+          "title": "Max Blocks Per Round",
+          "type": "integer"
+        },
+        "name": {
+          "const": "least_recently_selected",
+          "default": "least_recently_selected",
+          "description": "The least-recently-selected level policy. Needs a sparse attention backend that reports its selection (DSA).",
+          "status": "prototype",
+          "title": "Name",
+          "type": "string"
+        },
+        "period": {
+          "default": 16,
+          "description": "Generation steps between two rounds of moves.",
+          "exclusiveMinimum": 0,
+          "status": "prototype",
+          "title": "Period",
+          "type": "integer"
+        },
+        "protect_first_n": {
+          "default": 256,
+          "description": "Leading tokens of every sequence that never move.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Protect First N",
+          "type": "integer"
+        },
+        "protect_last_n": {
+          "default": 256,
+          "description": "Most recent committed tokens of every sequence that never move.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Protect Last N",
+          "type": "integer"
+        },
+        "sample_period": {
+          "default": 1,
+          "description": "Generation steps between two looks at what sparse attention selected.",
+          "exclusiveMinimum": 0,
+          "status": "prototype",
+          "title": "Sample Period",
+          "type": "integer"
+        }
+      },
+      "title": "LeastRecentlySelectedLevelPolicyConfig",
+      "type": "object"
+    },
+    "LevelMixRulesConfig": {
+      "additionalProperties": false,
+      "description": "Overrides of where pages go under memory pressure (``kv_cache_config.level_mix.rules``).",
+      "properties": {
+        "hot_pressure": {
+          "anyOf": [
+            {
+              "enum": [
+                "keep_precision",
+                "demote_first"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Where a full high-precision GPU level sends pages when both a high- and a low-precision level exist below it: `keep_precision` (the high-precision levels) or `demote_first` (the low-precision levels, the GPU one first). None takes the mode's value.",
+          "status": "prototype",
+          "title": "Hot Pressure"
+        },
+        "pressure_order": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": "Per level name (`gpu.hi`, `gpu.lo`, `host.hi`, `host.lo`, `disk.hi`, `disk.lo`): the levels its pages fall to when it is full, warm to cold; the first one that is built is used. `drop`, or no built level, drops the pages.",
+          "status": "prototype",
+          "title": "Pressure Order",
+          "type": "object"
+        },
+        "transitions": {
+          "additionalProperties": {
+            "enum": [
+              "pressure",
+              "algorithm",
+              "both",
+              "return",
+              "forbidden"
+            ],
+            "type": "string"
+          },
+          "description": "Overrides of the level transition matrix: who may move a page between two levels, one kind per ordered pair written `<from level>-><to level>` (for example `gpu.hi->host.lo`). `pressure`: memory pressure takes it. `algorithm`: only a level policy takes it, through the level API. `both`: either. `return`: a request that needs the page back takes it. `forbidden`: nobody. A pair that names a level that is not built is ignored; a rule the matrix cannot hold (two pressure entries for one level, a decode asked by an algorithm) is a start-up error.",
+          "status": "prototype",
+          "title": "Transitions",
+          "type": "object"
+        }
+      },
+      "title": "LevelMixRulesConfig",
       "type": "object"
     },
     "LoadFormat": {
@@ -6248,6 +6671,22 @@
       "title": "NGramDecodingConfig",
       "type": "object"
     },
+    "NoLevelPolicyConfig": {
+      "additionalProperties": false,
+      "description": "No policy: blocks change level only under memory pressure.",
+      "properties": {
+        "name": {
+          "const": "none",
+          "default": "none",
+          "description": "No policy object is created.",
+          "status": "prototype",
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "title": "NoLevelPolicyConfig",
+      "type": "object"
+    },
     "Nvfp4GemmConfig": {
       "additionalProperties": false,
       "description": "Configuration for NVFP4 GEMM backend selection.",
@@ -6894,6 +7333,54 @@
         }
       },
       "title": "RayPlacementConfig",
+      "type": "object"
+    },
+    "RegisteredLevelPolicyConfig": {
+      "additionalProperties": false,
+      "description": "A level policy added with ``register_level_policy``; nothing is imported by path.",
+      "properties": {
+        "key": {
+          "description": "The name the policy was registered under.",
+          "minLength": 1,
+          "status": "prototype",
+          "title": "Key",
+          "type": "string"
+        },
+        "name": {
+          "const": "registered",
+          "default": "registered",
+          "description": "A policy registered by name outside the built-in ones.",
+          "status": "prototype",
+          "title": "Name",
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "description": "Options handed to the policy's factory.",
+          "status": "prototype",
+          "title": "Params",
+          "type": "object"
+        }
+      },
+      "required": [
+        "key"
+      ],
+      "title": "RegisteredLevelPolicyConfig",
       "type": "object"
     },
     "RemoteCacheConfig": {
@@ -9643,6 +10130,9 @@
         {
           "discriminator": {
             "mapping": {
+              "age_out": "#/$defs/AgeOutLevelConfig",
+              "first_last_n": "#/$defs/FirstLastNLevelConfig",
+              "least_recently_selected": "#/$defs/LeastRecentlySelectedLevelConfig",
               "quantization_for_cold_page": "#/$defs/ColdPageQuantizationCompressionConfig",
               "triattention": "#/$defs/TriAttentionKvCacheCompressionConfig"
             },
@@ -9657,6 +10147,24 @@
             },
             {
               "$ref": "#/$defs/TriAttentionKvCacheCompressionConfig",
+              "required": [
+                "algorithm"
+              ]
+            },
+            {
+              "$ref": "#/$defs/FirstLastNLevelConfig",
+              "required": [
+                "algorithm"
+              ]
+            },
+            {
+              "$ref": "#/$defs/LeastRecentlySelectedLevelConfig",
+              "required": [
+                "algorithm"
+              ]
+            },
+            {
+              "$ref": "#/$defs/AgeOutLevelConfig",
               "required": [
                 "algorithm"
               ]
