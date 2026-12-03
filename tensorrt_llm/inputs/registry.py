@@ -26,7 +26,8 @@ from itertools import accumulate
 from operator import itemgetter
 from pathlib import Path
 from typing import (TYPE_CHECKING, Any, ClassVar, Dict, Iterator, List, Mapping,
-                    Optional, Protocol, Sequence, Tuple, Type, TypeVar, Union)
+                    NamedTuple, Optional, Protocol, Sequence, Tuple, Type,
+                    TypeVar, Union)
 
 import numpy as np
 import torch
@@ -66,6 +67,21 @@ N = TypeVar("N", bound=Type[nn.Module])
 ExtraProcessedInputs = Dict[str, Any]
 _PromptMasks = tuple[torch.Tensor, torch.Tensor, torch.Tensor,
                      torch.Tensor | None]
+
+
+class MultimodalItemSpans(NamedTuple):
+    """Prompt token runs of the media items, in prompt order.
+
+    These are the MultimodalInputLayout fields without the prompt copy, which
+    only the encoder handoff needs.
+    """
+    multimodal_lengths: list[int]
+    multimodal_positions: list[int]
+    multimodal_embedding_lengths: list[int]
+    multimodal_item_run_cu_offsets: list[int]
+    multimodal_run_positions: list[int]
+    multimodal_run_lengths: list[int]
+    special_token_offsets: list[int] | None
 
 
 def _merge_mm_item_metadata(
@@ -324,8 +340,7 @@ class BaseMultimodalInputProcessor(ABC):
         embeddings_only: bool = False,
         item_run_cu_offsets: Sequence[int] | None = None,
         prompt_masks: _PromptMasks | None = None,
-    ) -> tuple[tuple[tuple[str, int], ...],
-               multimodal.MultimodalInputLayout] | None:
+    ) -> tuple[tuple[tuple[str, int], ...], MultimodalItemSpans] | None:
         """Map every media slot to one item or return None for ambiguous ownership.
 
         Distinct modality markers determine the order across modalities. For
@@ -378,8 +393,9 @@ class BaseMultimodalInputProcessor(ABC):
             if torch.any(embed & ~torch.isin(ids, owned_ids)):
                 return None
         declared_groups = token_groups.copy()
-        if not distinguishable or torch.any(
-                mm & ~embed) or item_run_cu_offsets is not None:
+        # Framing tokens are the multimodal tokens outside the embedding slots.
+        framed = special is not None and torch.any(special)
+        if not distinguishable or framed or item_run_cu_offsets is not None:
             if len(modalities) > 1 and not ordered:
                 return None
             token_groups = dict.fromkeys(modalities)
@@ -483,11 +499,12 @@ class BaseMultimodalInputProcessor(ABC):
                     cuts.append(cut)
             chunks = group_pos.tensor_split(cuts)
             for ref, chunk in zip(refs, chunks):
-                embedding_tokens = ids[chunk[embed[chunk]]]
-                if distinguishable and torch.any(
-                        embedding_tokens != declared_groups[ref[0]]):
+                slots = chunk[embed[chunk]]
+                # Runs selected by their modality token hold only that token.
+                if token is None and distinguishable and torch.any(
+                        ids[slots] != declared_groups[ref[0]]):
                     return None
-                embedding_length = embedding_tokens.numel()
+                embedding_length = slots.numel()
                 if not embedding_length or expected.get(
                         ref, embedding_length) != embedding_length:
                     return None
@@ -513,15 +530,16 @@ class BaseMultimodalInputProcessor(ABC):
                 if any(not embed[run].any()
                        for run in chunk.tensor_split(cuts)):
                     return None
-            run_starts = torch.cat((chunk.new_zeros(1), cuts))
-            starts.extend(chunk[run_starts].tolist())
-            lengths.extend(
-                torch.diff(run_starts,
-                           append=chunk.new_tensor([len(chunk)])).tolist())
+            bounds = [0, *cuts.tolist(), len(chunk)]
+            starts.extend(chunk[bounds[:-1]].tolist())
+            lengths.extend(end - begin
+                           for begin, end in zip(bounds, bounds[1:]))
             offsets.append(len(starts))
             last = int(chunk[-1])
-        return refs, multimodal.MultimodalInputLayout(
-            prompt_token_ids=ids.tolist(),
+        # Check the token type once on the tensor instead of on each token.
+        if ids.is_floating_point() or ids.is_complex():
+            raise TypeError("prompt_token_ids must contain only integers")
+        return refs, MultimodalItemSpans(
             multimodal_positions=[starts[i] for i in offsets[:-1]],
             multimodal_lengths=[
                 sum(lengths[a:b]) for a, b in zip(offsets, offsets[1:])
