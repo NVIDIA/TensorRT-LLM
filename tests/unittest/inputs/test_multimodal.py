@@ -284,6 +284,7 @@ def test_processor_can_decline_item_encoding_for_a_request() -> None:
     [
         ({}, ValueError),
         ({"sizes": MultimodalItemPartition(item_axis=False)}, TypeError),
+        ({"sizes": (0, None)}, TypeError),
         ({"sizes": MultimodalItemPartition(item_axis=2)}, ValueError),
         ({"sizes": MultimodalItemPartition(item_axis=1, item_lengths=(1, 0))}, ValueError),
         ({"sizes": MultimodalItemPartition(item_axis=1, item_lengths=(True,))}, ValueError),
@@ -305,6 +306,62 @@ def test_processor_rejects_invalid_field_partition_even_for_one_item(
 
     with pytest.raises(error, match="image.*sizes"):
         create_input_processor_with_hash(Processor([2]))({"prompt": "unused"}, None)
+
+
+_TWO_IMAGES = MultimodalItemMetadata([("image", 0), ("image", 1)], output_embedding_lengths=(1, 1))
+
+
+@pytest.mark.parametrize(
+    ("partitions", "record", "match"),
+    [
+        ({"audio": {}}, _TWO_IMAGES, "cover all processed modalities"),
+        (
+            {
+                "image": {
+                    "pixels": MultimodalItemPartition(item_lengths=(1, 2)),
+                    "sizes": MultimodalItemPartition(item_lengths=(2, 1)),
+                }
+            },
+            _TWO_IMAGES,
+            "Different packed lengths in image",
+        ),
+        (
+            {
+                "image": {
+                    "pixels": MultimodalItemPartition(item_axis=None),
+                    "sizes": MultimodalItemPartition(item_axis=None),
+                }
+            },
+            _TWO_IMAGES,
+            "Shared image inputs",
+        ),
+        (
+            {"image": {"pixels": MultimodalItemPartition(), "sizes": MultimodalItemPartition()}},
+            None,
+            "prompt-ordered multimodal item metadata",
+        ),
+    ],
+)
+def test_processor_rejects_partitions_that_do_not_fit_the_request(
+    partitions: dict[str, dict[str, MultimodalItemPartition]],
+    record: MultimodalItemMetadata | None,
+    match: str,
+) -> None:
+    class Processor(_ItemMetadataFakeProcessor):
+        def __call__(self, inputs, sampling_params):
+            data = {"image": {"pixels": torch.ones(3), "sizes": torch.ones(3)}}
+            if record is not None:
+                data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = record
+            return [101, 102], {"multimodal_data": data}
+
+        def get_mm_item_metadata(self, *args):
+            return None
+
+        def get_mm_input_partitions(self, processed):
+            return partitions
+
+    with pytest.raises(ValueError, match=match):
+        create_input_processor_with_hash(Processor(None))({"prompt": "unused"}, None)
 
 
 def test_mm_item_metadata_rejects_mismatched_embedding_lengths():
