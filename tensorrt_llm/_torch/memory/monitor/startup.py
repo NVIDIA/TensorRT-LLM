@@ -298,24 +298,27 @@ def _known_outside_torch() -> int:
     )
 
 
-def _reading(full: bool = True) -> Reading | None:
+def _reading() -> Reading | None:
     """This process's memory now, or ``None`` if it cannot be read.
 
-    With ``full=False``, reads only per-process NVML usage (leaving ``torch``
-    and ``known`` as ``None``). Runs on failure paths (a failed step, the end
-    of a region whose code raised), so a failure here -- after a sticky CUDA
-    error, say -- must not replace the error being handled.
+    Runs on failure paths (a failed step, the end of a region whose code
+    raised), so a failure here -- after a sticky CUDA error, say -- must
+    not replace the error being handled.
     """
     try:
         process = _process_used()
         if process is None:
             return None
-        if not full:
-            return Reading(process)
         return Reading(process, torch.cuda.memory_reserved(), _known_outside_torch())
     except Exception as exc:  # diagnostic boundary: never replace the caller's error
         logger.debug(f"memory monitor: no process reading ({type(exc).__name__}: {exc})")
         return None
+
+
+def _process_reading() -> Reading | None:
+    """Lightweight per-process NVML reading (without PyTorch/provider walks)."""
+    process = _process_used()
+    return None if process is None else Reading(process)
 
 
 def begin_stage(stage: str | None = None) -> Reading | None:
@@ -330,10 +333,7 @@ def begin_stage(stage: str | None = None) -> Reading | None:
     """
     global _first, _active_stage
     if not _on():
-        if mode() == OFF:
-            return None
-        process = _process_used()
-        return None if process is None else Reading(process)
+        return None if mode() == OFF else _process_reading()
     reading = _reading()
     if _first is None:
         _first = reading
@@ -384,6 +384,8 @@ def record_stage(
     free_before: int,
     free_after: int | None,
     process_before: Reading | None = None,
+    *,
+    name: str | None = None,
 ) -> StageSample:
     """Finish one executor step and return its sample.
 
@@ -394,17 +396,14 @@ def record_stage(
     global _active_stage, _failed
     process_taken = residual_taken = None
     if process_before is not None:
-        if process_before.torch is not None:
-            after = _reading()
-        else:
-            process_after = _process_used()
-            after = None if process_after is None else Reading(process_after)
+        after = _reading() if process_before.torch is not None else _process_reading()
         if after is not None:
             process_taken = after.process - process_before.process
             if process_before.residual is not None and after.residual is not None:
                 residual_taken = after.residual - process_before.residual
+    display_name = name if name is not None else _names.get(stage, stage)
     sample = StageSample(
-        stage, _names.get(stage, stage), free_before, free_after, process_taken, residual_taken
+        stage, display_name, free_before, free_after, process_taken, residual_taken
     )
     if _on():
         if free_after is None:

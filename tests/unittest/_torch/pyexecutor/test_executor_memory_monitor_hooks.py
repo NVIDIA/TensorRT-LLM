@@ -687,7 +687,7 @@ def test_only_the_first_executor_in_a_process_is_monitored(creator, monkeypatch)
     ],
 )
 def test_startup_explains_the_oom_errors_the_monitor_reports(
-    error, explained, monkeypatch: pytest.MonkeyPatch
+    error, explained, monitor_state, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Startup's explanation and the monitor classify errors the same way."""
     from tensorrt_llm._torch.memory.monitor import startup
@@ -705,7 +705,9 @@ def test_startup_explains_the_oom_errors_the_monitor_reports(
         StageSample(ExecutorMemoryType.KV_CACHE.value, "KV cache", 70 << 30, 71 << 30, None),
     ]
 
-    failed = StageSample(ExecutorMemoryType.KV_CACHE.value, "KV cache", 1 << 30, None)
+    failed = StageSample(
+        ExecutorMemoryType.KV_CACHE.value, ExecutorMemoryType.KV_CACHE.value, 1 << 30, None
+    )
     message = monitor._maybe_explain_if_oom(error, failed)
 
     if explained is None:
@@ -713,6 +715,7 @@ def test_startup_explains_the_oom_errors_the_monitor_reports(
     else:
         assert message is not None and explained in message
         if explained == "GPU memory":
+            assert "The following component could not be created: KV cache" in message
             assert "+8.00 GiB  Model (this process)" in message
             assert "-2.00 GiB  Sampler (device-wide)" in message
             assert startup.DEVICE_WIDE_NOTE in message
@@ -721,23 +724,30 @@ def test_startup_explains_the_oom_errors_the_monitor_reports(
             assert message.count(kv_advice) == 1
 
     # Exercise real observe_creation_stage wiring in default oom mode (CPU-only):
-    # passing begin_stage -> record_stage for completed and failed steps.
+    # passing begin_stage -> record_stage for completed and failed steps even
+    # if another monitored executor calls startup.clear() mid-startup.
     if isinstance(error, torch.OutOfMemoryError):
         GIB = 1 << 30
-        monkeypatch.setenv("TLLM_MEM_MONITOR", "oom")
-        free_reads = iter([80 * GIB, 80 * GIB, 68 * GIB, 68 * GIB, 70 * GIB, 10 * GIB])
-        proc_reads = iter([0, 8 * GIB, 8 * GIB, None, 10 * GIB, 12 * GIB])
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (next(free_reads), 80 * GIB))
-        monkeypatch.setattr(startup, "_process_used", lambda: next(proc_reads))
-        live_monitor = _ExecutorMemoryMonitor()
-        with live_monitor.observe_creation_stage(ExecutorMemoryType.MODEL_ENGINE_MAIN):
-            pass
-        with live_monitor.observe_creation_stage(ExecutorMemoryType.SAMPLER):
-            pass
-        with pytest.raises(RuntimeError) as exc_info:
-            with live_monitor.observe_creation_stage(ExecutorMemoryType.KV_CACHE):
-                raise error
-        text = str(exc_info.value)
-        assert "(this process)" in text and "(device-wide)" in text
-        assert startup.DEVICE_WIDE_NOTE in text
-        assert "Process memory change by exception handling: +2.00 GiB" in text
+        startup.clear()
+        try:
+            monkeypatch.setenv("TLLM_MEM_MONITOR", "oom")
+            free_reads = iter([80 * GIB, 80 * GIB, 68 * GIB, 68 * GIB, 70 * GIB, 10 * GIB])
+            proc_reads = iter([0, 8 * GIB, 8 * GIB, None, 10 * GIB, 12 * GIB])
+            monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (next(free_reads), 80 * GIB))
+            monkeypatch.setattr(startup, "_process_used", lambda: next(proc_reads))
+            live_monitor = _ExecutorMemoryMonitor()
+            startup.clear()
+            with live_monitor.observe_creation_stage(ExecutorMemoryType.MODEL_ENGINE_MAIN):
+                pass
+            with live_monitor.observe_creation_stage(ExecutorMemoryType.SAMPLER):
+                pass
+            with pytest.raises(RuntimeError) as exc_info:
+                with live_monitor.observe_creation_stage(ExecutorMemoryType.KV_CACHE):
+                    raise error
+            text = str(exc_info.value)
+            assert "The following component could not be created: KV cache" in text
+            assert "Model (this process)" in text and "Sampler (device-wide)" in text
+            assert startup.DEVICE_WIDE_NOTE in text
+            assert "Process memory change by exception handling: +2.00 GiB" in text
+        finally:
+            startup.clear()
