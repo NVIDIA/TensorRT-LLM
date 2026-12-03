@@ -59,7 +59,7 @@ public:
 
     //! Map memory of their own (contents undefined) or the scratch at the slots and return the bytes changed.
     //! A changed mapping synchronizes the device, so no kernel may use the slots and no CUDA graph capture may run.
-    //! On failure every slot keeps its state.
+    //! On failure every slot keeps its state, or the process terminates if that state cannot be mapped back.
     size_t setBacked(std::vector<SlotRange> const& ranges, bool backed);
 
     size_t setBacked(void* ptr, std::vector<int> const& slots, bool backed)

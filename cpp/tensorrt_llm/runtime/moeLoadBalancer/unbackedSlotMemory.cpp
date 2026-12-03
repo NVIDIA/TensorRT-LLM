@@ -182,6 +182,15 @@ struct SharedCreator : CUDAVirtualMemoryChunk::Creator
     CUmemGenericAllocationHandle mHandle;
 };
 
+// Log both errors and terminate the process: a failed restore leaves slots unmapped, or in a state the caller is told
+// did not change, at addresses that CUDA graphs captured.
+[[noreturn]] void terminateAfterFailedRestore(std::exception const& error, std::exception const& restoreError) noexcept
+{
+    TLLM_LOG_ERROR("Remapping unbacked slot memory failed: %s", error.what());
+    TLLM_LOG_ERROR("Mapping unbacked slot memory back failed; terminating the process: %s", restoreError.what());
+    std::terminate();
+}
+
 } // namespace
 
 struct UnbackedSlotMemory::Scratch
@@ -673,10 +682,15 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
             rep.appliedRuns.clear();
             for (size_t k = 0; k < rep.oldSpecs.size(); ++k)
             {
+                auto& chunk = rep.allocation->runs[rep.runBegin + k].chunk;
+                // The runs after a failed release still hold their old mappings.
+                if (chunk.status() == CUDAVirtualMemoryChunk::MATERIALIZED)
+                {
+                    continue;
+                }
                 auto const& spec = rep.oldSpecs[k];
                 CUdeviceptr const addr = rep.allocation->base + spec.firstChunk * mGranularity;
-                rep.allocation->runs[rep.runBegin + k].chunk
-                    = mapChunk(addr, spec.chunkCount * mGranularity, spec.backed, rep.allocation->hostAccessible);
+                chunk = mapChunk(addr, spec.chunkCount * mGranularity, spec.backed, rep.allocation->hostAccessible);
             }
         };
 
@@ -686,12 +700,12 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
             for (; applied < planList.size(); ++applied)
             {
                 auto& rep = planList[applied];
-                for (size_t j = rep.runBegin; j < rep.runEnd; ++j)
-                {
-                    rep.allocation->runs[j].chunk.release();
-                }
                 try
                 {
+                    for (size_t j = rep.runBegin; j < rep.runEnd; ++j)
+                    {
+                        rep.allocation->runs[j].chunk.release();
+                    }
                     rep.appliedRuns.reserve(rep.newSpecs.size());
                     for (auto const& spec : rep.newSpecs)
                     {
@@ -701,22 +715,22 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
                                 addr, spec.chunkCount * mGranularity, spec.backed, rep.allocation->hostAccessible)});
                     }
                 }
-                catch (...)
+                catch (std::exception const& error)
                 {
                     try
                     {
                         restoreOriginal(rep);
                     }
-                    catch (std::exception const& error)
+                    catch (std::exception const& restoreError)
                     {
-                        TLLM_LOG_ERROR("Mapping unbacked slot memory back failed: %s", error.what());
+                        terminateAfterFailedRestore(error, restoreError);
                     }
                     throw;
                 }
                 totalBytes += rep.changedBytes;
             }
         }
-        catch (...)
+        catch (std::exception const& error)
         {
             while (applied-- > 0)
             {
@@ -724,9 +738,9 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
                 {
                     restoreOriginal(planList[applied]);
                 }
-                catch (std::exception const& error)
+                catch (std::exception const& restoreError)
                 {
-                    TLLM_LOG_ERROR("Mapping unbacked slot memory back failed: %s", error.what());
+                    terminateAfterFailedRestore(error, restoreError);
                 }
             }
             throw;
