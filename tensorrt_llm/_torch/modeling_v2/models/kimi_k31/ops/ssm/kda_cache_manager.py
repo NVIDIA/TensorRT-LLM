@@ -166,10 +166,7 @@ class _DecodeHeadroomPass:
         """(prompt blocks still to allocate, growth blocks after them) for ``req``."""
         cache = self._kv.kv_cache_map.get(req.py_request_id)
         held = cache.capacity if cache is not None else 0
-        target = max(
-            held,
-            req.prompt_len + get_draft_token_length(req) + self._kv._kv_alloc_extra_tokens,
-        )
+        target = max(held, req.prompt_len + self._kv._kv_alloc_extra_tokens)
         return self._blocks(target) - self._blocks(held), self._growth_blocks(req, target)
 
     def admits(self, req) -> Optional[tuple[int, int]]:

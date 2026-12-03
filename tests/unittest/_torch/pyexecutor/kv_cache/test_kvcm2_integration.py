@@ -6781,6 +6781,24 @@ def _gen_init_request(request_id: int, prompt_len: int, max_new_tokens: int):
 
 
 @pytest.mark.cpu_only
+def test_plain_v2_gen_init_leaves_draft_slots_to_first_decode_step() -> None:
+    manager = _gen_init_manager(host_capacity_blocks=None)
+    manager.num_extra_kv_tokens = 1
+    request = _gen_init_request(7, 31, 8)
+    request.py_draft_tokens = [1, 2, 3]
+    cache = Mock(capacity=0)
+    manager.kv_cache_map[7] = cache
+    with (
+        patch.object(manager, "prepare_context_cache", return_value=0),
+        patch.object(manager, "_fill_fresh_kv_pages"),
+        patch.object(manager, "_log_window_crossing"),
+        patch("torch.cuda.Event"),
+    ):
+        assert manager.prepare_disagg_gen_init(request)
+    cache.resize.assert_called_once_with(32, 31)
+
+
+@pytest.mark.cpu_only
 def test_gen_init_reserves_host_history_to_completion() -> None:
     manager = _gen_init_manager(host_capacity_blocks=10)
     reservations = manager._host_history_reservations
