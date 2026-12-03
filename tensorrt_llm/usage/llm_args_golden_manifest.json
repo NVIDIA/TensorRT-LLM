@@ -675,7 +675,8 @@
     },
     {
       "allowed_values": [
-        "nvfp4"
+        "nvfp4",
+        "turboquant"
       ],
       "capture_policy": "literal",
       "kind": "categorical",
@@ -685,6 +686,11 @@
       "capture_policy": "bool",
       "kind": "value",
       "path": "kv_cache_compression_config.skip_rope_quantization"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "kv_cache_compression_config.turboquant_bits"
     },
     {
       "capture_policy": "int",
@@ -1416,6 +1422,11 @@
       "capture_policy": "int",
       "kind": "value",
       "path": "multimodal_config.encoder_cache_max_bytes"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "multimodal_config.encoder_data_parallel_size"
     },
     {
       "allowed_values": [
@@ -2472,6 +2483,11 @@
       "capture_policy": "bool",
       "kind": "value",
       "path": "watermark_config.allow_target_only_watermarking"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "watermark_config.alpha"
     },
     {
       "capture_policy": "int",
