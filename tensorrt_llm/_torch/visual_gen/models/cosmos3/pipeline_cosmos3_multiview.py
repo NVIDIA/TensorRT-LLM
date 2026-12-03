@@ -370,7 +370,9 @@ class Cosmos3MultiviewPipeline(BasePipeline):
     def extra_param_specs(self) -> Dict[str, ExtraParamSchema]:
         return {
             MULTIVIEW_EXTRA_PARAM: ExtraParamSchema(
-                type="dict",
+                # "bytes" in the type makes trtllm-serve decode base64 strings under the
+                # views' control/vision keys to bytes before the pipeline sees them.
+                type="dict_with_bytes",
                 default=None,
                 description=(
                     "Cameras of the request: model_mode ('image2video' | 'text2video' | "
@@ -379,7 +381,9 @@ class Cosmos3MultiviewPipeline(BasePipeline):
                     "none), optional "
                     "per_view_negative_prompt, control_guidance (1.0) and flow_shift "
                     f"(default {DEFAULT_FLOW_SHIFT}). control and vision are encoded video "
-                    "bytes or a uint8 [T, H, W, 3] tensor."
+                    "bytes or a uint8 [T, H, W, 3] tensor; over trtllm-serve (JSON) send "
+                    "them as plain single-line (unwrapped) base64 strings (no data: URI "
+                    "prefix)."
                 ),
                 validator=validate_multiview_extra_param,
             ),

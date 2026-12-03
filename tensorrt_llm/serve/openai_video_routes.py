@@ -36,7 +36,7 @@ from tensorrt_llm.serve.visual_gen_metrics import (
     build_visual_gen_server_timings,
     build_visual_gen_timing_headers,
 )
-from tensorrt_llm.serve.visual_gen_utils import VIDEO_STORE
+from tensorrt_llm.serve.visual_gen_utils import VIDEO_STORE, params_for_log
 
 if TYPE_CHECKING:
     # Type-only: importing tensorrt_llm.visual_gen at runtime would pull the
@@ -178,7 +178,8 @@ class _VideoRoutesMixin:
                 )
                 resolved_encoder_fmt = _preflight_encoder_format(request_format)
                 logger.info(
-                    f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
+                    f"Generating video: {video_id} with params: {params_for_log(params)} "
+                    f"and prompt: {request.prompt}"
                 )
                 sync_video_start = time.perf_counter()
                 # Awaited, not fire-and-forget: bad media / bad params must
@@ -413,7 +414,8 @@ class _VideoRoutesMixin:
             )
             _preflight_encoder_format(request_format)
             logger.info(
-                f"Generating video: {video_id} with params: {params} and prompt: {request.prompt}"
+                f"Generating video: {video_id} with params: {params_for_log(params)} "
+                f"and prompt: {request.prompt}"
             )
 
             # Awaited before the 202, so bad media / unknown extra_params are a
