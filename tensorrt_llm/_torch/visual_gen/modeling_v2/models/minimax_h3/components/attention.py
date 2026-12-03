@@ -23,6 +23,7 @@ from torch import nn
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 
+from ..ops.qkv_qk_rope import h3_qkv_qk_norm_rope
 from ..ops.rope import apply_minimax_h3_qk_norm_rope_bf16, apply_minimax_h3_rotary_emb
 from ..ops.vsa import H3VSAMetadata, h3_vsa_attention
 from .dense_attention import create_h3_attention
@@ -158,6 +159,17 @@ class MiniMaxH3Attention(nn.Module):
             dtype=model_config.torch_dtype,
             has_weights=True,
         )
+        self.fuse_qkv_qk_epilogue = (
+            not self.use_async_ulysses
+            and h3_qkv_qk_norm_rope.supports_module(
+                qkv_proj=self.qkv_proj,
+                norm_q=self.norm_q,
+                norm_k=self.norm_k,
+                local_num_heads=self.local_num_attention_heads,
+                local_num_kv_heads=self.local_num_key_value_heads,
+                head_dim=self.head_dim,
+            )
+        )
         self.to_out = nn.ModuleList(
             [
                 Linear(
@@ -266,6 +278,29 @@ class MiniMaxH3Attention(nn.Module):
 
     def _project_qkv(self, hidden_states, rotary_emb):
         batch_size, sequence_length = hidden_states.shape[:2]
+        if h3_qkv_qk_norm_rope.can_use(
+            enabled=self.fuse_qkv_qk_epilogue and self.fuse_qk_norm_rope,
+            weight=self.qkv_proj.weight,
+            norm_q_weight=self.norm_q.weight,
+            norm_k_weight=self.norm_k.weight,
+            hidden_states=hidden_states,
+            rotary_emb=rotary_emb,
+        ):
+            assert rotary_emb is not None
+            cos, sin = rotary_emb
+            q_2d, k_2d, v_2d = h3_qkv_qk_norm_rope(
+                hidden_states.reshape(sequence_length, hidden_states.shape[-1]),
+                self.qkv_proj.weight,
+                self.norm_q.weight,
+                self.norm_k.weight,
+                cos,
+                sin,
+            )
+            return (
+                q_2d.view(batch_size, sequence_length, self.local_q_dim),
+                k_2d.view(batch_size, sequence_length, self.local_kv_dim),
+                v_2d.view(batch_size, sequence_length, self.local_kv_dim),
+            )
         if rotary_emb is not None and self._use_fused_qk_norm_rope(hidden_states, rotary_emb):
             qkv = self.qkv_proj(hidden_states)
             value = qkv.split([self.local_q_dim, self.local_kv_dim, self.local_kv_dim], dim=-1)[2]

@@ -138,6 +138,10 @@ def shard_dit_inputs(
     backend: str,
     supports_key_padding_mask: bool,
     requires_trailing_padding: bool,
+    *,
+    has_existing_padding: bool | None = None,
+    valid_seq_len_if_padded: int | None = None,
+    has_interior_padding: bool | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -151,12 +155,17 @@ def shard_dit_inputs(
     which each attention call sees."""
     sequence_length = token_tags.shape[0]
     pad = _padding_to_multiple(sequence_length, sharder.size)
-    has_existing_padding = bool((token_tags < 0).any())
+    if has_existing_padding is None:
+        has_existing_padding = bool((token_tags < 0).any())
     valid_seq_len = None
     if backend == "TRTLLM" and (pad or has_existing_padding):
         valid_seq_len = sequence_length
         if has_existing_padding:
-            valid_seq_len = int((token_tags >= 0).sum().item())
+            valid_seq_len = (
+                valid_seq_len_if_padded
+                if valid_seq_len_if_padded is not None
+                else int((token_tags >= 0).sum().item())
+            )
     token_tags_for_mask = token_tags
     if pad:
         packed_hidden_states = _pad_tensor_dim(packed_hidden_states, 1, pad)
@@ -174,14 +183,18 @@ def shard_dit_inputs(
                 f"{backend} backend cannot express it under this configuration. Use "
                 f"{PADDED_ATTENTION}."
             )
-        # Ulysses appends padding in this layout.
-        if requires_trailing_padding and bool(
-            ((token_tags_for_mask[:-1] < 0) & (token_tags_for_mask[1:] >= 0)).any()
-        ):
-            raise NotImplementedError(
-                f"{backend} requires trailing packed-row padding; use VANILLA or unquantized "
-                "FLASHINFER for interior padding."
+        # Ulysses appends trailing padding only, so interior padding depends only on the unpadded tags.
+        if requires_trailing_padding:
+            interior = (
+                has_interior_padding
+                if has_interior_padding is not None
+                else bool(((token_tags_for_mask[:-1] < 0) & (token_tags_for_mask[1:] >= 0)).any())
             )
+            if interior:
+                raise NotImplementedError(
+                    f"{backend} requires trailing packed-row padding; use VANILLA or unquantized "
+                    "FLASHINFER for interior padding."
+                )
         if backend != "TRTLLM":
             # Attention caches use the mask version to detect changes.
             with torch.inference_mode(False):
