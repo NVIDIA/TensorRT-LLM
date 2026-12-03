@@ -47,8 +47,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import Response
 
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve._telemetry import create_uvicorn_server
+from tensorrt_llm.serve._telemetry import create_uvicorn_server, serve_uvicorn
 from tensorrt_llm.serve.cluster_storage import HttpClusterStorageServer
+from tensorrt_llm.serve.coordinator_auth import CoordinatorAuthMiddleware
 from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
 from tensorrt_llm.serve.output_length_predictor import MAX_TOKENS, RECORD_BATCH_MAX, is_token_count
 from tensorrt_llm.serve.router import ReservationNotFoundError
@@ -113,9 +114,18 @@ def _effective_uds_backlog() -> int:
 
 
 class CoordinatorServer:
-    """Serve a :class:`DisaggCoordinatorService`'s coordination API over HTTP."""
+    """Serve a :class:`DisaggCoordinatorService`'s coordination API over HTTP.
 
-    def __init__(self, coordinator: DisaggCoordinatorService) -> None:
+    Args:
+        coordinator: The coordinator service.
+        request_auth_key: The ``internal_request_auth_key`` of the coordinator and its
+            fleets. When set, every listener answers only requests signed with it (see
+            ``coordinator_auth``).
+    """
+
+    def __init__(
+        self, coordinator: DisaggCoordinatorService, request_auth_key: Optional[str] = None
+    ) -> None:
         self._coordinator = coordinator
         # The uvicorn servers of the running __call__.
         self.servers: list[uvicorn.Server] = []
@@ -127,6 +137,10 @@ class CoordinatorServer:
             await self._coordinator.stop()
 
         self.app = FastAPI(lifespan=lifespan)
+        if request_auth_key is not None:
+            self.app.add_middleware(
+                CoordinatorAuthMiddleware, internal_request_auth_key=request_auth_key
+            )
         self.app.add_api_route("/select", self.select, methods=["POST"])
         self.app.add_api_route("/finish", self.finish, methods=["POST"])
         self.app.add_api_route("/renew", self.renew, methods=["POST"])
@@ -434,7 +448,7 @@ class CoordinatorServer:
             # A listener without sockets (UDS) binds its own.
             await asyncio.gather(
                 *(
-                    server.serve() if socks is None else server.serve(sockets=socks)
+                    serve_uvicorn(server, socks, "Coordinator failed to start")
                     for server, socks in servers
                 )
             )
@@ -449,4 +463,5 @@ class CoordinatorServer:
 
 
 def serve_coordinator(host: str, port: int, coordinator: DisaggCoordinatorService) -> None:
-    asyncio.run(CoordinatorServer(coordinator)(host, port))
+    server = CoordinatorServer(coordinator, request_auth_key=coordinator.request_auth_key)
+    asyncio.run(server(host, port))
