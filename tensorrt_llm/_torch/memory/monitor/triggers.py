@@ -489,7 +489,7 @@ def report_now(
                 suggestion=suggestion,
                 advise=advise,
                 startup_steps=startup_steps,
-                force=force,
+                force=force or (tag == "out_of_memory" and oom_reports_enabled(rank)),
             )
     except Exception as exc:  # a report must not add a failure
         logger.warning(f"memory monitor: capture for {tag!r} failed ({type(exc).__name__}: {exc})")
@@ -693,10 +693,13 @@ class _StartupCapture:
     rank: int | None
     failed: _FailedAllocation | None = None
     #: ``(device, requested_bytes) -> (snapshot_summary, taken_at, has_capture)``
-    #: kept for the matching window so a repeated same-key failure reuses the
-    #: cached snapshot without taking a second one while recording the newest
-    #: failure's own counters and failing site.
+    #: kept for the matching window (bounded to :data:`_MAX_RECENT_FAILURES`) so
+    #: a repeated same-key failure reuses the cached snapshot without taking a
+    #: second one while recording the newest failure's own counters and failing site.
     recent: dict[tuple[int, int], tuple[str, float, bool]] = field(default_factory=dict)
+    #: Timestamps of recent synchronous fault-time startup captures, pruned to
+    #: :data:`_FAILED_ALLOCATION_WINDOW_S` and capped at :data:`_MAX_RECENT_FAILURES`.
+    captures: collections.deque[float] = field(default_factory=collections.deque)
     #: Failures observed on other threads while this startup window is open:
     #: ``(at, device, requested_bytes)``.
     foreign: list[tuple[float, int, int]] = field(default_factory=list)
@@ -713,6 +716,8 @@ class _StartupCapture:
             for key, entry in self.recent.items()
             if now - entry[1] <= _FAILED_ALLOCATION_WINDOW_S
         }
+        while self.captures and now - self.captures[0] > _FAILED_ALLOCATION_WINDOW_S:
+            self.captures.popleft()
         key = (device, size)
         cached = self.recent.get(key)
         if cached is not None:
@@ -729,9 +734,15 @@ class _StartupCapture:
                     snapshot_age_s=age_s,
                 )
                 return
+        want_snapshot = len(self.captures) < _MAX_RECENT_FAILURES
+        if want_snapshot:
+            self.captures.append(now)
         allocation = _capture_allocation(
-            device, size, limit, free, rank=self.rank, snapshot_on_oom=True, startup=True
+            device, size, limit, free, rank=self.rank, snapshot_on_oom=want_snapshot, startup=True
         )
+        if key not in self.recent and len(self.recent) >= _MAX_RECENT_FAILURES:
+            oldest = min(self.recent, key=lambda k: self.recent[k][1])
+            del self.recent[oldest]
         self.recent[key] = (
             allocation.snapshot_summary if allocation.has_capture else "",
             allocation.at,
@@ -770,8 +781,7 @@ class _StartupCapture:
         with self._lock:
             foreign = list(self.foreign)
         if any(
-            at >= failed.at
-            and now - at <= _FAILED_ALLOCATION_WINDOW_S
+            now - at <= _FAILED_ALLOCATION_WINDOW_S
             and device == failed.device
             and any(replace(failed, requested_bytes=size).is_reported_by(msg) for msg in messages)
             for at, device, size in foreign
@@ -788,7 +798,7 @@ _active_startup: _StartupCapture | None = None
 
 
 @contextlib.contextmanager
-def startup_snapshot_window() -> Iterator[None]:
+def startup_snapshot_window(rank: int | None = None) -> Iterator[None]:
     """Retain allocator failures on the construction thread and publish on matching OOM.
 
     Nested outside :func:`tagging.startup_window` inside ``_monitor_startup_scope``:
@@ -797,24 +807,31 @@ def startup_snapshot_window() -> Iterator[None]:
     publishes the retained fault-time report before re-raising.
     """
     global _active_startup
-    if not oom_reports_enabled() or not oom_snapshot_enabled():
+    resolved_rank = current_rank() if rank is None else rank
+    if not oom_reports_enabled(resolved_rank) or not oom_snapshot_enabled():
         yield
         return
+    window = _StartupCapture(resolved_rank)
+    previous_thread_window = getattr(_startup_thread, "window", None)
     with _arm_lock:
         _attach_observer()
-    window = _StartupCapture(current_rank())
-    previous = _active_startup
+        previous_active = _active_startup
+        _active_startup = window
     _startup_thread.window = window
-    _active_startup = window
     try:
         yield
     except Exception as exc:
         report_startup_oom(exc)
         raise
     finally:
-        if _active_startup is window:
-            _active_startup = previous
-        del _startup_thread.window
+        with _arm_lock:
+            if _active_startup is window:
+                _active_startup = previous_active
+        if previous_thread_window is None:
+            with contextlib.suppress(AttributeError):
+                del _startup_thread.window
+        else:
+            _startup_thread.window = previous_thread_window
 
 
 def has_matching_startup_oom(error: BaseException) -> bool:
@@ -861,7 +878,7 @@ def report_startup_oom(error: Exception) -> bool:
             failed = window.decision[1]
         else:
             failed = window.match(error)
-        if failed is None:
+        if failed is None or not failed.has_capture:
             return False
         headline = _startup_oom_headline(failed, error)
         incident = failed.snapshot_summary
@@ -936,8 +953,9 @@ def _capture_allocation(
             stack = traceback.StackSummary.extract(
                 traceback.walk_stack(None), limit=64, lookup_lines=False
             )
-            site = site_of(
-                [{"filename": f.filename, "line": f.lineno, "name": f.name} for f in stack]
+            site = (
+                site_of([{"filename": f.filename, "line": f.lineno, "name": f.name} for f in stack])
+                or ""
             )
         except Exception:
             site = ""
@@ -1443,8 +1461,9 @@ def _disarm() -> tuple[threading.Thread | None, _PeriodicReporter | None]:
     with _arm_lock:
         _armed = None
         _device = None
-        _last_report_at = None
-        _last_notice_at = None
+        with _rate_lock:
+            _last_report_at = None
+            _last_notice_at = None
         _overflow_until = 0.0
         _recent_failures.clear()
         _recent_captures.clear()

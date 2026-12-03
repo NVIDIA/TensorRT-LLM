@@ -1062,7 +1062,8 @@ def test_failed_startup_is_labelled(monkeypatch):
     assert "device free 128.00 MiB" in reports[0]["headline"]
     assert "taken 5.0s earlier" in reports[0]["headline"]
 
-    # Foreign worker-thread OOM of the same rounded size withholds publication.
+    # Foreign worker-thread OOM of the same rounded size withholds publication
+    # whether it happened before or after the construction-thread probe.
     reports.clear()
     with pytest.raises(torch.OutOfMemoryError):
         with mod.startup_snapshot_window(), tagging.startup_window():
@@ -1074,7 +1075,83 @@ def test_failed_startup_is_labelled(monkeypatch):
             worker.start()
             worker.join()
             raise torch.OutOfMemoryError(_TORCH_OOM)
-    assert reports == [], "worker-thread OOM must not publish construction-thread probe"
+    assert reports == [], "worker-thread OOM after probe must not publish construction-thread probe"
+
+    reports.clear()
+    with pytest.raises(torch.OutOfMemoryError):
+        with mod.startup_snapshot_window(), tagging.startup_window():
+            worker = threading.Thread(
+                target=mod._on_out_of_memory, args=(0, 1 << 30, 80 * GIB, 64 * MB)
+            )
+            worker.start()
+            worker.join()
+            clock[0] += 1.0
+            mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 512 * MB)
+            raise torch.OutOfMemoryError(_TORCH_OOM)
+    assert reports == [], (
+        "worker-thread OOM before probe must not publish construction-thread probe"
+    )
+
+    # Startup captures are bounded to _MAX_RECENT_FAILURES per 30 s and recent is capped.
+    capture_calls.clear()
+    with mod.startup_snapshot_window() as _:
+        win = mod._startup_thread.window
+        for i in range(1, mod._MAX_RECENT_FAILURES + 2):
+            clock[0] += 1.0
+            mod._on_out_of_memory(0, i << 30, 80 * GIB, 512 * MB)
+        assert len(win.recent) == mod._MAX_RECENT_FAILURES
+    assert [c[2] for c in capture_calls] == [True] * mod._MAX_RECENT_FAILURES + [False]
+
+    # Nested startup_snapshot_window restores outer thread/active state, and rank filter applies.
+    with mod.startup_snapshot_window(rank=0):
+        outer_win = mod._startup_thread.window
+        with mod.startup_snapshot_window(rank=1):
+            inner_win = mod._startup_thread.window
+            assert inner_win is not outer_win and mod._active_startup is inner_win
+        assert mod._startup_thread.window is outer_win and mod._active_startup is outer_win
+    assert getattr(mod._startup_thread, "window", None) is None and mod._active_startup is None
+
+    with monkeypatch.context() as m:
+        m.setenv("TLLM_MEM_MONITOR_RANKS", "1")
+        with mod.startup_snapshot_window(rank=0):
+            assert getattr(mod._startup_thread, "window", None) is None
+        with mod.startup_snapshot_window(rank=1):
+            assert getattr(mod._startup_thread, "window", None) is not None
+
+    # In default oom mode, an incomplete capture (has_capture=False) returns False
+    # from report_startup_oom without publishing an empty notice.
+    with monkeypatch.context() as m:
+        m.setattr(
+            mod,
+            "_capture_allocation",
+            lambda device, size, limit, free, *, rank, snapshot_on_oom, startup=False: (
+                mod._FailedAllocation(
+                    device,
+                    size,
+                    limit,
+                    free,
+                    40 * MB,
+                    64 * MB,
+                    clock[0],
+                    snapshot_summary="Fault-time memory capture incomplete.",
+                    has_capture=False,
+                )
+            ),
+        )
+        reports.clear()
+        with pytest.raises(torch.OutOfMemoryError):
+            with mod.startup_snapshot_window(), tagging.startup_window():
+                mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 512 * MB)
+                raise torch.OutOfMemoryError(_TORCH_OOM)
+        assert reports == []
+
+    # report_now(tag="out_of_memory") with empty incident in default oom mode and force=False
+    # passes force=True to capture() so the post-failure breakdown is built.
+    with monkeypatch.context() as m:
+        seen_force = []
+        m.setattr(mod, "capture", lambda **kw: seen_force.append(kw["force"]) or None)
+        real_report_now(tag="out_of_memory", rank=0, headline="OOM", save=False)
+        assert seen_force == [True]
 
     # Cross-size ambiguity withholds while the competitor is fresh (t=29),
     # and ignores it once the competitor expires past the 30s cutoff (t=31).

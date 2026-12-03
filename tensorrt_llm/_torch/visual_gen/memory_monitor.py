@@ -74,7 +74,9 @@ class WorkerMemoryMonitor:
             # escaping load/warmup failures.
             with (
                 triggers.suspend_reporting(),
-                triggers.startup_snapshot_window() if self.monitored else contextlib.nullcontext(),
+                triggers.startup_snapshot_window(self._rank)
+                if self.monitored
+                else contextlib.nullcontext(),
                 tagging.startup_window(self._rank),
                 tagging.tag(_LOAD_STEP),
             ):
