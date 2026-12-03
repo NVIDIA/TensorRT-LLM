@@ -66,6 +66,18 @@ class ShortcutMedia:
     def embedding_dtype(self) -> torch.dtype:
         return self.dtype
 
+    def validate_request(self, request: Any) -> None:
+        """Reject media at admission when this deployment has no vision encoder."""
+        if self.vision is not None or getattr(request, "is_generation_only_request", False):
+            return
+        data = getattr(request, "py_multimodal_data", None) or {}
+        media = [kind for kind in ("image", "video") if data.get(kind) is not None]
+        if media:
+            raise ValueError(
+                "Visual inputs are not supported with disable_mm_encoder=True; "
+                f"the request carries {' and '.join(media)} input."
+            )
+
     def encode_multimodal_inputs(self, multimodal_params: Sequence[Any]) -> list[torch.Tensor]:
         if self.vision is None:
             raise ValueError("Visual inputs are not supported with disable_mm_encoder=True.")

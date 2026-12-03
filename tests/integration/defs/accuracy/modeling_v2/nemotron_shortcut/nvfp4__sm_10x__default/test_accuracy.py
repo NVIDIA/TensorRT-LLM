@@ -61,6 +61,7 @@ def test_mtp_greedy_matches_ordinary_decode(
 
     ordinary = generate()
     mtp = generate(MTPDecodingConfig(max_draft_len=2))
+    assert mtp.request_perf_metrics is not None
     assert mtp.request_perf_metrics.speculative_decoding.total_accepted_draft_tokens > 0
     assert len(ordinary.token_ids) >= 8
     assert mtp.token_ids == ordinary.token_ids

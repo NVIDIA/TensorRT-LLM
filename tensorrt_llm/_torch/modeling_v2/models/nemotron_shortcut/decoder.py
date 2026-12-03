@@ -23,6 +23,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import eplb_call
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer, LoraModuleType
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
+from tensorrt_llm.logger import logger
 
 from .attention_metadata import attention_step_args
 from .gdp import GdpStep, gdp_mixer, prepare_gdp_step
@@ -185,6 +186,11 @@ class ShortcutDecoder(DecoderModel):
                         f"allreduce_strategy={strategy.name} is not supported by ShortcutDecoder."
                     )
                 if strategy in (AllReduceStrategy.MNNVL, AllReduceStrategy.SYMM_MEM):
+                    logger.warning_once(
+                        f"Nemotron Shortcut runs allreduce_strategy={strategy.name} as AUTO; "
+                        f"its attention-TP all-reduce has no {strategy.name} kernel.",
+                        key=f"shortcut_allreduce_{strategy.name}",
+                    )
                     strategy = AllReduceStrategy.AUTO
                 ar_strategy = int(strategy)
             else:

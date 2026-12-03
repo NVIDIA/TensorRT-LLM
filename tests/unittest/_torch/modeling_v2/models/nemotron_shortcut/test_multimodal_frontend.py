@@ -166,7 +166,9 @@ def test_video_frame_limit(processor: ShortcutInputProcessor) -> None:
         processor.get_num_tokens_per_video(video=frames, video_metadata={"fps": 2})
 
 
-def test_chat_placeholder_and_disabled_encoder(processor: ShortcutInputProcessor) -> None:
+def test_chat_placeholder_and_disabled_encoder(
+    processor: ShortcutInputProcessor, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.multimodal import ShortcutMedia
@@ -216,3 +218,15 @@ def test_chat_placeholder_and_disabled_encoder(processor: ShortcutInputProcessor
         model.encode_multimodal_inputs([object()])
     with pytest.raises(ValueError, match="disable_mm_encoder=True"):
         model.forward(SimpleNamespace(num_contexts=1), multimodal_params=[object()])
+
+    model.validate_request(SimpleNamespace(py_multimodal_data=None))
+    for kind in ("image", "video"):
+        with pytest.raises(ValueError, match=f"the request carries {kind} input"):
+            model.validate_request(SimpleNamespace(py_multimodal_data={kind: {}}))
+    media_request = SimpleNamespace(
+        py_multimodal_data={"image": {}, "video": {}}, is_generation_only_request=True
+    )
+    model.validate_request(media_request)
+    monkeypatch.setattr(model, "vision", object())
+    media_request.is_generation_only_request = False
+    model.validate_request(media_request)

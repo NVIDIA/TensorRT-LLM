@@ -40,6 +40,13 @@ def test_decoder_allreduce_strategy_selection(monkeypatch):
     from tensorrt_llm.functional import AllReduceStrategy
     from tensorrt_llm.mapping import Mapping
 
+    warnings = []
+    monkeypatch.setattr(
+        dec_mod.logger,
+        "warning_once",
+        lambda *message, key: warnings.append((" ".join(message), key)),
+    )
+
     def run(strategy, *, attn_dp=False, det=False):
         cfg = NemotronShortcutTextConfig(
             dtype=torch.bfloat16,
@@ -90,11 +97,16 @@ def test_decoder_allreduce_strategy_selection(monkeypatch):
         return seen
 
     assert run(AllReduceStrategy.AUTO) == [int(AllReduceStrategy.AUTO)]
-    assert run(AllReduceStrategy.MNNVL) == [int(AllReduceStrategy.AUTO)]
-    assert run(AllReduceStrategy.SYMM_MEM) == [int(AllReduceStrategy.AUTO)]
     assert run(AllReduceStrategy.ONESHOT) == [int(AllReduceStrategy.ONESHOT)]
-    assert run(AllReduceStrategy.AUTO, attn_dp=True) == [int(AllReduceStrategy.NCCL)]
-    assert run(AllReduceStrategy.AUTO, det=True) == [int(AllReduceStrategy.NCCL)]
+    assert not warnings
+    for strategy in (AllReduceStrategy.MNNVL, AllReduceStrategy.SYMM_MEM):
+        assert run(strategy) == [int(AllReduceStrategy.AUTO)]
+        assert [key for _, key in warnings] == [f"shortcut_allreduce_{strategy.name}"]
+        assert f"allreduce_strategy={strategy.name} as AUTO" in warnings[0][0]
+        warnings.clear()
+    assert run(AllReduceStrategy.MNNVL, attn_dp=True) == [int(AllReduceStrategy.NCCL)]
+    assert run(AllReduceStrategy.SYMM_MEM, det=True) == [int(AllReduceStrategy.NCCL)]
+    assert not warnings
     with pytest.raises(ValueError, match="allreduce_strategy=UB"):
         run(AllReduceStrategy.UB)
 
