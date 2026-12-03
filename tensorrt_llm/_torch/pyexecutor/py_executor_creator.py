@@ -9,8 +9,6 @@ import os
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
-from itertools import chain
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
