@@ -119,6 +119,15 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
         pass
     if psutil is not None and children:
         psutil.wait_procs(children, timeout=5)
+    # Wait briefly for any reparented descendants in the process group to exit
+    # after SIGKILL (e.g. a worker still holding stdout after its leader exited).
+    pg_deadline = time.monotonic() + 2.0
+    while time.monotonic() < pg_deadline:
+        try:
+            os.killpg(proc.pid, 0)
+        except OSError:
+            break
+        time.sleep(0.01)
 
 
 def run_pytest(
@@ -195,6 +204,7 @@ def run_pytest(
         timer.daemon = True
         timer.start()
 
+    completed = False
     try:
         for line in proc.stdout:
             if not collection_done and _COLLECTION_DONE_RE.search(line):
@@ -209,6 +219,7 @@ def run_pytest(
             while buf_bytes > _OUTPUT_TAIL_BYTES and len(buf) > 1:
                 buf_bytes -= len(buf.popleft())
         proc.wait()
+        completed = True
     finally:
         with collection_lock:
             collection_done = True
@@ -217,7 +228,7 @@ def run_pytest(
             # Always join so cancelled timers never outlive run_pytest() and
             # timed-out timers finish _kill_process_tree() before raising.
             timer.join(timeout=20)
-        if proc.poll() is None:
+        if not completed and not collection_timed_out.is_set():
             _kill_process_tree(proc)
 
     rc = proc.returncode

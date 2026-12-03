@@ -537,32 +537,54 @@ class RunPytestTest(unittest.TestCase):
         self.assertGreaterEqual(len(cancelled), 1)
 
     def test_interrupt_during_stream_cleans_up_detached_process_group(self) -> None:
-        output_dir = _tmp_dir(self)
-        pid_file = output_dir / "child.pid"
-        interrupted = False
+        # Cover both a live leader and a leader that already exited while a
+        # descendant in its process group still holds stdout open.
+        for mode in ("leader_alive", "leader_exited_worker_holds_stdout"):
+            with self.subTest(mode=mode):
+                output_dir = _tmp_dir(self)
+                pid_file = output_dir / "child.pid"
+                interrupted = False
 
-        class _InterruptOnReady(io.StringIO):
-            def write(self, s):
-                nonlocal interrupted
-                n = super().write(s)
-                if not interrupted and s.strip() == "CHILD_STARTED":
-                    interrupted = True
-                    raise KeyboardInterrupt()
-                return n
+                class _InterruptOnReady(io.StringIO):
+                    def write(self, s):
+                        nonlocal interrupted
+                        n = super().write(s)
+                        if not interrupted and s.strip() == "CHILD_STARTED":
+                            interrupted = True
+                            raise KeyboardInterrupt()
+                        return n
 
-        script = (
-            "import os, pathlib, time\n"
-            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
-            "print('CHILD_' + 'STARTED', flush=True)\n"
-            "time.sleep(30)\n"
-        )
-        cmd = f"true && {sys.executable} -c {shlex.quote(script)}"
-        with mock.patch.object(execution.sys, "stdout", _InterruptOnReady()):
-            with self.assertRaises(KeyboardInterrupt):
-                execution.run_pytest(cmd, str(output_dir), collection_timeout=10.0)
-        child_pid = int(pid_file.read_text())
-        with self.assertRaises(ProcessLookupError):
-            os.kill(child_pid, 0)
+                if mode == "leader_alive":
+                    script = (
+                        "import os, pathlib, time\n"
+                        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+                        "print('CHILD_' + 'STARTED', flush=True)\n"
+                        "time.sleep(30)\n"
+                    )
+                    cmd = f"true && {sys.executable} -c {shlex.quote(script)}"
+                else:
+                    worker_script = (
+                        "import os, pathlib, sys, time\n"
+                        "parent_pid = int(sys.argv[1])\n"
+                        "deadline = time.monotonic() + 5.0\n"
+                        "while os.getppid() == parent_pid and time.monotonic() < deadline:\n"
+                        "    time.sleep(0.01)\n"
+                        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+                        "print('CHILD_' + 'STARTED', flush=True)\n"
+                        "time.sleep(30)\n"
+                    )
+                    leader_script = (
+                        "import os, subprocess, sys\n"
+                        f"subprocess.Popen([sys.executable, '-c', {worker_script!r}, str(os.getpid())])\n"
+                    )
+                    cmd = f"{sys.executable} -c {shlex.quote(leader_script)}"
+
+                with mock.patch.object(execution.sys, "stdout", _InterruptOnReady()):
+                    with self.assertRaises(KeyboardInterrupt):
+                        execution.run_pytest(cmd, str(output_dir), collection_timeout=10.0)
+                child_pid = int(pid_file.read_text())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
 
 
 class AppendTargetFilesTest(unittest.TestCase):
