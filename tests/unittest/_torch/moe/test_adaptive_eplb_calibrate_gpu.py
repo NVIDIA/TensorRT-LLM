@@ -1,10 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test of adaptive EPLB's time model calibration at start-up: DeepSeek-V4-Pro NVFP4 on MegaMoE
-CuTe DSL, DEP4 on one node. The first start calibrates in the CUDA graph warmup and caches the
-calibration; the second start of the same run takes it from the cache and calibrates nothing. Every
-rank logs at info, so the run's log holds each decode bucket's tile rows and tactic source, the
-cache's hit or miss and any reason adaptive EPLB stays off."""
+"""Check DEP4 generation, decode tiles and calibration cache stability across two starts."""
 
 import json
 
@@ -56,7 +52,6 @@ def test_the_first_start_calibrates_and_the_second_reuses_the_cache(tmp_path):
         files = sorted(p.name for p in cache.iterdir())
         assert len(out) == 16
         assert all(o.outputs[0].text for o in out)
-        # The runtime runs (it reports its counters), on a time model of the cache.
         assert any("moeLoadBalancerStats" in s for s in stats), (start_index, files, stats[-1:])
         (path,) = (p for p in cache.glob("*.json") if not p.name.endswith(".times.json"))
         cached.append((path.stat().st_mtime_ns, path.read_text()))
