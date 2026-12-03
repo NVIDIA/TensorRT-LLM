@@ -13319,6 +13319,28 @@ class PyExecutor:
                 f"Cross-iter MM encoder prefetch failed; falling back to "
                 f"in-iter encode.\n{traceback.format_exc()}")
 
+    def _emit_model_dispatch_diagnostics(
+            self, scheduled_requests: ScheduledRequests) -> None:
+        capture_all = disagg_diagnostics.qualification_capture_enabled()
+        for request in scheduled_requests.all_requests():
+            with disagg_diagnostics.suppress_diagnostic_errors():
+                side = disagg_diagnostics.get_request_side(request)
+                if side is None:
+                    continue
+                # Qualification needs every dispatch, including an erroneous
+                # repeat after cancellation. Bound the ordinary sink to one
+                # event per Python request without retaining the request or ID.
+                if not capture_all:
+                    if getattr(request, "_disagg_diagnostics_dispatched",
+                               False) is True:
+                        continue
+                    request._disagg_diagnostics_dispatched = True
+                disagg_diagnostics.emit_request_event("request_model_dispatch",
+                                                      request,
+                                                      side=side,
+                                                      rank=self.global_rank,
+                                                      dist=self.dist)
+
     def _forward_step(
         self,
         scheduled_requests: ScheduledRequests,
@@ -13369,15 +13391,7 @@ class PyExecutor:
                     cache_indirection_buffer):
             if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
                 with disagg_diagnostics.suppress_diagnostic_errors():
-                    for request in scheduled_requests.all_requests():
-                        if request.py_disaggregated_params is not None:
-                            disagg_diagnostics.emit_request_event(
-                                "request_model_dispatch",
-                                request,
-                                side="ctx"
-                                if request.is_context_only_request else "gen",
-                                rank=self.global_rank,
-                                dist=self.dist)
+                    self._emit_model_dispatch_diagnostics(scheduled_requests)
             return self.model_engine.forward(
                 scheduled_requests,
                 resource_manager,
@@ -14010,11 +14024,8 @@ class PyExecutor:
 
     def _free_request_resources(self, request: LlmRequest) -> None:
         """Release execution resources without removing response routing."""
-        diagnostic_was_owned = None
-        if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
-            with disagg_diagnostics.suppress_diagnostic_errors():
-                if isinstance(self.kv_cache_manager, KVCacheManagerV2):
-                    diagnostic_was_owned = request.py_request_id in self.kv_cache_manager.kv_cache_map
+        diagnostic_side = None
+        kv_map_entry_before_release = None
         connector = getattr(self, "kv_connector_manager", None)
         if (self.enable_attention_dp and connector is not None
                 and connector.has_pending_transfers(request.request_id)):
@@ -14023,16 +14034,20 @@ class PyExecutor:
             )
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
             with disagg_diagnostics.suppress_diagnostic_errors():
-                if request.py_disaggregated_params is not None:
+                diagnostic_side = disagg_diagnostics.get_request_side(request)
+                if diagnostic_side is not None:
+                    if isinstance(self.kv_cache_manager, KVCacheManagerV2):
+                        kv_map_entry_before_release = (
+                            request.py_request_id
+                            in self.kv_cache_manager.kv_cache_map)
                     transceiver = self.kv_cache_transceiver
                     disagg_diagnostics.emit_request_event(
                         "request_resource_release_started",
                         request,
-                        side="ctx"
-                        if request.is_context_only_request else "gen",
+                        side=diagnostic_side,
                         rank=self.global_rank,
                         dist=self.dist,
-                        native_transfer_owned=transceiver.has_inflight_transfer(
+                        transceiver_inflight=transceiver.has_inflight_transfer(
                             request) if transceiver is not None else None)
         self.sampler.release_request(request)
         self.resource_manager.free_resources(request)
@@ -14057,27 +14072,25 @@ class PyExecutor:
             if release is not None:
                 release(request.py_request_id)
 
-        if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
+        if diagnostic_side is not None:
             with disagg_diagnostics.suppress_diagnostic_errors():
-                if request.py_disaggregated_params is not None:
-                    manager = self.kv_cache_manager
-                    transfers = self.async_transfer_manager
-                    disagg_diagnostics.emit_request_event(
-                        "request_resources_released",
-                        request,
-                        side="ctx"
-                        if request.is_context_only_request else "gen",
-                        rank=self.global_rank,
-                        dist=self.dist,
-                        was_owned=diagnostic_was_owned,
-                        kv_owned=(request.py_request_id
-                                  in manager.kv_cache_map if isinstance(
-                                      manager, KVCacheManagerV2) else None),
-                        transfer_owned=(request.py_request_id
-                                        in transfers.requests_in_transfer()
-                                        if transfers is not None else None),
-                        transfer_timed_out=request.py_kv_transfer_timed_out,
-                        state=request.state.name)
+                manager = self.kv_cache_manager
+                transfers = self.async_transfer_manager
+                disagg_diagnostics.emit_request_event(
+                    "request_resources_released",
+                    request,
+                    side=diagnostic_side,
+                    rank=self.global_rank,
+                    dist=self.dist,
+                    kv_map_entry_before_release=kv_map_entry_before_release,
+                    kv_map_entry_after_release=(
+                        request.py_request_id in manager.kv_cache_map
+                        if isinstance(manager, KVCacheManagerV2) else None),
+                    transfer_owned=(request.py_request_id
+                                    in transfers.requests_in_transfer()
+                                    if transfers is not None else None),
+                    transfer_timed_out=request.py_kv_transfer_timed_out,
+                    state=request.state.name)
 
     def _do_terminate_request(self, request: LlmRequest) -> None:
         self._free_request_resources(request)
@@ -14672,46 +14685,53 @@ class PyExecutor:
 
     @nvtx_range("_enqueue_responses")
     def _enqueue_responses(self, responses: Iterable[Tuple[int, LlmResponse]]):
-        if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
-            responses = list(responses)
         merged, self._merged_transfer_flush = self._merged_transfer_flush, None
-        if merged is None:
-            self._gather_and_publish_responses(responses)
-            if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
-                self._emit_response_diagnostics(responses)
-            return
-        # A merged transfer flush: its responses go first in the gather and its
-        # requests terminate after the gather has published them.
-        responses = merged[0] + list(responses)
-        self._gather_and_publish_responses(responses)
+        if merged is not None:
+            responses = merged[0] + list(responses)
+        summaries: Sequence[tuple[int, bool, str]] = ()
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
-            self._emit_response_diagnostics(responses)
-        for request in merged[1]:
-            self._terminate_request(request)
+            if not isinstance(responses, list):
+                responses = list(responses)
+            summaries = self._terminal_response_summaries(responses)
+        self._gather_and_publish_responses(responses)
+        for request_id, has_error, finish_reasons in summaries:
+            with disagg_diagnostics.suppress_diagnostic_errors():
+                disagg_diagnostics.emit_event("request_response_enqueued",
+                                              side="executor",
+                                              request_id=None,
+                                              local_request_id=request_id,
+                                              rank=self.global_rank,
+                                              has_error=has_error,
+                                              terminal=True,
+                                              finish_reasons=finish_reasons)
+        if merged is not None:
+            for request in merged[1]:
+                self._terminate_request(request)
 
-    def _emit_response_diagnostics(
-            self, responses: Iterable[Tuple[int, LlmResponse]]) -> None:
-        """Observe each rank's enqueued result, not remote client receipt or release."""
-        if not disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
-            return
-        with disagg_diagnostics.suppress_diagnostic_errors():
-            for request_id, response in responses:
+    @staticmethod
+    def _terminal_response_summaries(
+        responses: Iterable[tuple[int, LlmResponse]],
+    ) -> list[tuple[int, bool, str]]:
+        """Copy terminal metadata before a consumer can deserialize the shared result."""
+        summaries = []
+        for item in responses:
+            with disagg_diagnostics.suppress_diagnostic_errors():
+                request_id, response = item
                 if response is None:
                     continue
-                terminal = response.result is None or response.result.is_final
-                result = None
-                if terminal and response.result is not None:
-                    result = response.result.get_result()
-                disagg_diagnostics.emit_event(
-                    "request_response_enqueued",
-                    side="executor",
-                    request_id=None,
-                    local_request_id=request_id,
-                    rank=self.global_rank,
-                    has_error=response.error_msg is not None,
-                    terminal=terminal,
-                    finish_reasons="" if result is None else "|".join(
-                        reason.name for reason in result.finish_reasons))
+                if response.has_error():
+                    summaries.append((request_id, True, ""))
+                    continue
+                result = response.result
+                if result is None:
+                    raise ValueError("response has neither error nor result")
+                if not result.is_final:
+                    continue
+                reasons = "|".join(
+                    reason.name
+                    for reason in result.get_result().finish_reasons)
+                summaries.append((request_id, False, reasons))
+        return summaries
 
     def _gather_and_publish_responses(self,
                                       responses: Iterable[Tuple[int,

@@ -25,6 +25,7 @@ import time
 import traceback
 import uuid
 from functools import wraps
+from typing import Any
 
 import openai
 import pytest
@@ -49,6 +50,46 @@ CHECK_STATUS_INTERVAL = 3
 # cold caches; callers pass `processes` to `wait_for_disagg_server_ready` so
 # crashed workers still fail fast instead of waiting out the full budget.
 DEFAULT_SERVER_START_TIMEOUT = 900
+
+
+def context_first_bf16_profile(
+    tp: int, *, transfer_timeout_ms: int
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """Return fresh environment and worker overrides for BF16 ownership tests.
+
+    Args:
+        tp: Tensor-parallel size of each context and generation worker.
+        transfer_timeout_ms: Transfer deadline configured for each worker.
+    """
+    env = {
+        "TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT": "1",
+        "TRTLLM_DISAGG_NO_RETRY": "1",
+        "TRTLLM_USE_PY_NIXL_KVCACHE": "0",
+        "TRTLLM_NIXL_KVCACHE_BACKEND": "UCX",
+        "TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP": "0",
+        "TRTLLM_DISAGG_LAYERWISE": "0",
+        "TRTLLM_ENABLE_FP4_MLA_KV_OWNERSHIP_BRIDGE": "0",
+    }
+    worker_config = {
+        "dtype": "bfloat16",
+        "tensor_parallel_size": tp,
+        "pipeline_parallel_size": 1,
+        "context_parallel_size": 1,
+        "enable_attention_dp": False,
+        "kv_cache_config": {
+            "use_kv_cache_manager_v2": True,
+            "free_gpu_memory_fraction": 0.2,
+            "enable_partial_reuse": False,
+        },
+        "cache_transceiver_config": {
+            "backend": "NIXL",
+            "transceiver_runtime": "PYTHON",
+            "kv_transfer_timeout_ms": transfer_timeout_ms,
+            "kv_cache_bounce_size_mb": 0,
+            "enable_pipelined_transfer": False,
+        },
+    }
+    return env, worker_config
 
 
 def resolve_server_start_timeout(

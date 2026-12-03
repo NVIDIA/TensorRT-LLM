@@ -120,9 +120,15 @@ def _log_unproven_kv_transfer(event: QuiescenceFatalEvent) -> None:
         with disagg_diagnostics.suppress_diagnostic_errors():
             disagg_diagnostics.emit_event(
                 "retirement_fatal",
-                side="ctx" if event.direction == "send" else "gen",
+                side=(
+                    "runtime"
+                    if event.request_id == -1
+                    else "ctx"
+                    if event.direction == "send"
+                    else "gen"
+                ),
                 request_id=None,
-                local_request_id=event.request_id,
+                local_request_id=None if event.request_id == -1 else event.request_id,
                 reason=event.reason,
                 failure_kind=event.failure_kind,
             )
@@ -1648,7 +1654,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     if recovery_enabled:
-                        sender._fail_agent_recovery(sender._agent_generation, rid, started_at)
+                        sender._fail_agent_recovery(
+                            sender._agent_generation,
+                            rid,
+                            started_at,
+                            direction="receive" if isinstance(session, RxSession) else "send",
+                        )
                     raise RuntimeError("NIXL shutdown retirement timed out")
                 time.sleep(min(0.01, remaining))
         if self._ownership_blocks_retirement(session):
@@ -1686,7 +1697,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             closed, reason, fatal = (
                 retirement.diagnostic_snapshot()
                 if retirement is not None
-                else (False, "untracked", False)
+                else (None, "untracked", None)
             )
             disagg_diagnostics.emit_event(
                 f"{side}_transfer_settled",
@@ -1700,7 +1711,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 session_retired=True,
                 retirement_owner_closed=closed,
                 retirement_reason=reason,
-                retirement_fatal=fatal,
+                retirement_fatal_latched=fatal,
                 tp_rank=self._mapping.tp_rank,
                 pp_rank=self._mapping.pp_rank,
                 cp_rank=self._mapping.cp_rank,

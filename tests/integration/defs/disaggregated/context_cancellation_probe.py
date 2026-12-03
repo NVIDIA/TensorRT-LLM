@@ -14,8 +14,9 @@
 # limitations under the License.
 """Test-owned observers and bounded gates around the real serving implementation.
 
-The sender gate delays observation after a real NIXL submission, not device DMA.
-It proves retained ownership and progress, not fencing or safe replacement.
+The gate blocks a sender worker after a lifecycle-owned fallback NIXL submission.
+It does not block device DMA. The test checks unrelated GEN computation, not
+other transfers on that CTX worker, fencing, or safe replacement.
 """
 
 import asyncio
@@ -31,6 +32,17 @@ from typing import Any
 
 import psutil
 import torch
+from test_common.serve.context_cancellation import (
+    CAPTURE_FILE,
+    CHECKPOINT_FILE,
+    GATE_TIMEOUT_SECONDS,
+    HANDOFF_GATE_FILE,
+    PROBE_DIR_ENV,
+    PROBE_ROLE_ENV,
+    RANK_IDENTITY_FILE,
+    SUBMISSION_GATE,
+    SUBMISSION_GATE_FILE,
+)
 
 import tensorrt_llm
 from tensorrt_llm._torch.disaggregation import diagnostics
@@ -40,13 +52,12 @@ from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm.executor.executor import GenerationExecutor
 from tensorrt_llm.executor.proxy import GenerationExecutorProxy
+from tensorrt_llm.executor.utils import PostprocWorkerConfig
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
+from tensorrt_llm.llmapi.mpi_session import MpiSession
 
-PROBE_DIR_ENV = "TLLM_CONTEXT_CANCELLATION_PROBE_DIR"
-PROBE_ROLE_ENV = "TLLM_CONTEXT_CANCELLATION_PROBE_ROLE"
-GATE_TIMEOUT = 45.0
 _CAPTURE_STOP = threading.Event()
-_CAPTURE_THREAD: threading.Thread | None = None
+_capture_thread: threading.Thread | None = None
 
 
 def _directory() -> Path:
@@ -69,20 +80,19 @@ def emit(event: str, pair_id: int | None = None, **fields: Any) -> None:
 
 def _start_capture() -> None:
     """Capture one loss-accounted diagnostic stream per owned serving process."""
-    global _CAPTURE_THREAD
+    global _capture_thread
     role = os.environ[PROBE_ROLE_ENV]
     rank = mpi_rank() if role != "coordinator" else 0
-    path = _directory() / f"{role}-{rank}-{os.getpid()}.jsonl"
+    path = _directory() / CAPTURE_FILE.format(role=role, rank=rank, pid=os.getpid())
 
     def capture(record: diagnostics.DiagnosticRecord) -> None:
-        # The diagnostic capture lock serializes complete writes and sequence
-        # assignment. Failed writes or record preparation are latched there.
+        # The diagnostic writer sends the probe the same records it writes to stdout.
         with path.open("a") as stream:
             stream.write(json.dumps(record) + "\n")
 
-    def submitted(pair_id: int, local_rank: int, peer_rank: int, piece_id: int | None) -> None:
-        if piece_id is not None:
-            _wait_gate("native_submitted", pair_id, peer_rank, piece_id)
+    def submitted(pair_id: int, _instance_rank: int, peer_rank: int, slice_id: int | None) -> None:
+        if slice_id is not None:
+            _wait_gate(pair_id, peer_rank, slice_id)
 
     diagnostics.install_qualification_observers(capture, submitted)
     _CAPTURE_STOP.clear()
@@ -92,7 +102,7 @@ def _start_capture() -> None:
         previous = None
         with diagnostics.suppress_diagnostic_errors():
             while not _CAPTURE_STOP.wait(0.02):
-                marker = _directory() / "capture-checkpoint"
+                marker = _directory() / CHECKPOINT_FILE
                 if not marker.exists():
                     continue
                 token = marker.read_text()
@@ -100,52 +110,54 @@ def _start_capture() -> None:
                     emit("qualification_checkpoint", checkpoint=token)
                     previous = token
 
-    _CAPTURE_THREAD = threading.Thread(target=checkpoints, daemon=True)
-    _CAPTURE_THREAD.start()
+    _capture_thread = threading.Thread(target=checkpoints, daemon=True)
+    _capture_thread.start()
     atexit.register(_stop_capture)
 
 
 def _stop_capture() -> None:
     """Remove test observers only after the owned server has stopped work."""
     _CAPTURE_STOP.set()
-    if _CAPTURE_THREAD is not None:
-        _CAPTURE_THREAD.join(timeout=1)
+    if _capture_thread is not None:
+        _capture_thread.join(timeout=1)
     diagnostics.install_qualification_observers(None)
 
 
-def _wait_gate(name: str, pair_id: int, peer_rank: int, piece_id: int) -> None:
-    """Delay one sender thread, leaving executor and transport progress intact.
+def _wait_gate(pair_id: int, peer_rank: int, slice_id: int) -> None:
+    """Hold the sender worker for a lifecycle-owned fallback KV submission.
+
+    Other sends and control messages assigned to this worker wait behind the
+    gate. Direct transfers and unowned fallback transfers do not bind the gate.
 
     Args:
-        name: Gate phase selected by the parent test.
         pair_id: Exact request whose sender is delayed.
         peer_rank: Destination rank of the submitted KV operation.
-        piece_id: Source KV piece, not an AUX operation.
+        slice_id: Source KV slice, not an AUX operation.
 
     Raises:
         TimeoutError: The parent did not release the bounded gate.
     """
-    gate = _directory() / f"{name}-{pair_id}"
+    gate = _directory() / SUBMISSION_GATE_FILE.format(pair_id=pair_id)
     if not gate.exists():
         return
-    fields = dict(hold_id=uuid.uuid4().hex, peer_rank=peer_rank, piece_id=piece_id)
-    emit(name, pair_id, **fields)
-    expires = time.monotonic() + GATE_TIMEOUT
+    fields = dict(hold_id=uuid.uuid4().hex, peer_rank=peer_rank, slice_id=slice_id)
+    emit(SUBMISSION_GATE, pair_id, **fields)
+    expires = time.monotonic() + GATE_TIMEOUT_SECONDS
     while gate.exists():
         if time.monotonic() >= expires:
-            emit("gate_expired", pair_id, gate=name)
-            raise TimeoutError(f"Qualification gate {name} did not release")
+            emit("gate_expired", pair_id, gate=SUBMISSION_GATE)
+            raise TimeoutError(f"Qualification gate {gate} did not release")
         time.sleep(0.01)
-    emit("gate_released", pair_id, gate=name, **fields)
+    emit("gate_released", pair_id, gate=SUBMISSION_GATE, **fields)
 
 
 class CancellationProbeWorker(GenerationExecutorWorker):
-    """Observe each real TP executor after its ordinary construction and warmup."""
+    """Start capture before ordinary engine setup, then report each ready TP rank."""
 
     def setup_engine(self) -> None:
         """Construct the real engine with reliable semantic-event capture."""
         process = psutil.Process()
-        identity = _directory() / f"rank-{process.pid}.identity"
+        identity = _directory() / RANK_IDENTITY_FILE.format(pid=process.pid)
         temporary = identity.with_suffix(".tmp")
         temporary.write_text(json.dumps([process.pid, process.create_time()]))
         temporary.replace(identity)
@@ -175,8 +187,8 @@ class CancellationProbeWorker(GenerationExecutorWorker):
 def _create_executor(
     worker_kwargs: dict,
     model_world_size: int,
-    mpi_session: Any,
-    postproc_worker_config: Any,
+    mpi_session: MpiSession | None,
+    postproc_worker_config: PostprocWorkerConfig,
     is_llm_executor: bool,
     use_worker: bool = False,
 ) -> GenerationExecutorProxy:
@@ -208,19 +220,30 @@ def _install_handoff_gate() -> None:
     """Observe coordinator dispatch and optionally delay the CTX-to-GEN handoff."""
     from tensorrt_llm.serve.openai_client import OpenAIClient
     from tensorrt_llm.serve.openai_disagg_service import OpenAIDisaggregatedService
+    from tensorrt_llm.serve.openai_protocol import (
+        CompletionResponse,
+        UCompletionRequest,
+        UCompletionResponse,
+    )
+    from tensorrt_llm.serve.responses_utils import ResponseHooks, UCompletionResponseOrGenerator
 
     verify = OpenAIDisaggregatedService._verify_ctx_response
     send = OpenAIClient.send_request
 
-    async def verify_response(service: Any, response: Any) -> Any:
+    async def verify_response(
+        service: OpenAIDisaggregatedService, ctx_response: UCompletionResponse
+    ) -> None:
         """Keep real validation and its result; delay only the selected handoff."""
-        result = await verify(service, response)
-        gate = _directory() / "hold_handoff"
+        await verify(service, ctx_response)
+        gate = _directory() / HANDOFF_GATE_FILE
         if not gate.exists():
-            return result
-        pair_id = response.choices[0].disaggregated_params.disagg_request_id
+            return
+        assert isinstance(ctx_response, CompletionResponse)
+        params = ctx_response.choices[0].disaggregated_params
+        assert params is not None
+        pair_id = params.disagg_request_id
         emit("handoff_held", pair_id)
-        expires = time.monotonic() + GATE_TIMEOUT
+        expires = time.monotonic() + GATE_TIMEOUT_SECONDS
         try:
             while gate.exists():
                 if time.monotonic() >= expires:
@@ -230,14 +253,19 @@ def _install_handoff_gate() -> None:
         except asyncio.CancelledError:
             emit("handoff_cancelled", pair_id)
             raise
-        return result
 
-    async def send_request(client: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+    async def send_request(
+        client: OpenAIClient,
+        request: UCompletionRequest,
+        server: str | None = None,
+        hooks: ResponseHooks | None = None,
+        req_id: int | None = None,
+    ) -> UCompletionResponseOrGenerator:
         """Observe every real GEN dispatch without changing HTTP handling."""
         params = request.disaggregated_params
         if params is not None and params.request_type == "generation_only":
             emit("gen_dispatched", params.disagg_request_id)
-        return await send(client, request, *args, **kwargs)
+        return await send(client, request, server, hooks, req_id)
 
     OpenAIDisaggregatedService._verify_ctx_response = verify_response
     OpenAIClient.send_request = send_request
