@@ -416,7 +416,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             max_num_tokens // 4 if self._ctx_starvation_iterations is not None else 0
         )
         self._sched_iter = 0
-        # Reuse probe results of this scheduling pass, by request id (_uncached_tokens).
+        # Claimable reuse (probe results capped like the claim) of this scheduling
+        # pass, by request id (_uncached_tokens).
         self._reuse_probes: dict[int, Optional[int]] = {}
         # In-forward Mamba snapshots (the GDN cache manager's): staging rows
         # per batch, and those left in the batch being scheduled.
@@ -1300,11 +1301,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 return req.context_remaining_length > threshold
             if estimate > threshold and not req.py_uncached_prefill_probed:
                 req.py_uncached_prefill_probed = True
-                reused = self.kv_cache_manager.probe_context_reuse(req)
+                reused = self._probe_claimable_reuse(req)
                 if reused is not None:
-                    limit = self.kv_cache_manager.context_reuse_claim_limit(req)
-                    if limit is not None:
-                        reused = min(reused, limit)
                     estimate = max(req.prompt_len - reused, 0)
                     req.py_uncached_prefill_tokens = estimate
             return estimate > threshold
@@ -1394,14 +1392,26 @@ class KVCacheV2Scheduler(RequestScheduler):
         if not req.is_first_context_chunk:
             return remaining
         if req.py_request_id not in self._reuse_probes:
-            self._reuse_probes[req.py_request_id] = self.kv_cache_manager.probe_context_reuse(req)
+            self._reuse_probes[req.py_request_id] = self._probe_claimable_reuse(req)
         reusable = self._reuse_probes[req.py_request_id]
         if reusable is None:
             return remaining
-        limit = self.kv_cache_manager.context_reuse_claim_limit(req)
-        if limit is not None:
-            reusable = min(reusable, limit)
         return remaining - min(max(reusable - req.context_current_position, 0), remaining)
+
+    def _probe_claimable_reuse(self, req: LlmRequest) -> int | None:
+        """Reusable prefix depth *req* could claim, capped like its claim
+        (``context_reuse_claim_limit``); None when there is nothing to probe.
+
+        A request whose claim is capped to 0 (one computing prompt logprobs)
+        reuses nothing, so it skips ``probe_context_reuse``'s radix-tree walk.
+        """
+        limit = self.kv_cache_manager.context_reuse_claim_limit(req)
+        if limit == 0:
+            return 0
+        reused = self.kv_cache_manager.probe_context_reuse(req)
+        if reused is None or limit is None:
+            return reused
+        return min(reused, limit)
 
     def _order_ctx_shortest_first(self, pending_ctx: RequestList) -> RequestList:
         """Order context requests by uncached prompt tokens, fewest first.

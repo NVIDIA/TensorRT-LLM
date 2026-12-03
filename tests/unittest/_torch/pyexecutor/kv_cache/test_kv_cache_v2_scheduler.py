@@ -6076,7 +6076,8 @@ class TestLongContextDemotionExact:
     def test_probe_respects_context_reuse_claim_limit(self):
         """A prompt-logprobs request over a cached prefix cannot claim reuse, so
         exact demotion keeps its uncached estimate at the full prompt length
-        and classifies it as long before preparation."""
+        and classifies it as long before preparation, without walking the
+        radix tree for a prefix it cannot claim."""
         sched, mgr = self._make(reused={0: 0, 1: 9_800}, prepared_remaining={1: 10_000})
         normal_short = self._req(0, 200, 200)
         cl_over_cached = self._req(1, 10_000, 10_000)
@@ -6086,6 +6087,7 @@ class TestLongContextDemotionExact:
         # itself (before prepare_context / held-cache deferral could repair it).
         assert sched._is_long_context(cl_over_cached) is True
         assert cl_over_cached.py_uncached_prefill_tokens == 10_000
+        mgr.probe_context_reuse.assert_not_called()
         out = sched.schedule_request([cl_over_cached, normal_short], set())
         assert ids(out.context_requests) == [0, 1]
         assert cl_over_cached.py_uncached_prefill_tokens == 10_000
@@ -6463,6 +6465,19 @@ def test_shortest_first_counts_the_spec_recompute_tail_as_uncached() -> None:
     mgr._spec_recompute_tail = 7000
     sched._reuse_probes.clear()
     assert sched._order_ctx_shortest_first([uncached, cached]) == [uncached, cached]
+
+
+def test_shortest_first_counts_a_prompt_logprobs_prompt_whole_without_a_probe() -> None:
+    """A prompt-logprobs request claims no reuse: it sorts by its whole prompt, and its
+    cached prefix is not probed."""
+    mgr = make_kv_cache_manager(tokens_per_block=64)
+    mgr.probe_context_reuse.side_effect = lambda req: {0: 0, 1: 9000}[req.py_request_id]
+    sched = _make_srpt_scheduler(mgr=mgr)
+    uncached, cached = _ctx_batch(0, [6000, 10000])
+    cached.is_dummy = False
+    cached.py_prompt_logprobs = 0
+    assert sched._order_ctx_shortest_first([uncached, cached]) == [uncached, cached]
+    assert [c.args[0] for c in mgr.probe_context_reuse.call_args_list] == [uncached]
 
 
 class TestShortestFirstStarvation:

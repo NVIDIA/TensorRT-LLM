@@ -22,12 +22,14 @@ continuation's logprobs from these prompt entries.
 
 import json
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from test_common.serve.app_factory import AggConfig
 from test_common.serve.fakes import ScriptedOutput, ScriptedStep
 
 from tensorrt_llm.executor.result import Logprob
+from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import CompletionRequest, DisaggregatedParams
 from tensorrt_llm.serve.postprocess_handlers import (
     CompletionPostprocArgs,
@@ -39,7 +41,16 @@ from tensorrt_llm.serve.postprocess_handlers import (
 
 pytestmark = pytest.mark.cpu_only
 
-_TEXT = {1: "<s>", 10: "The", 11: " sky", 12: " is", 13: " cloud", 20: " blue", 21: " green"}
+_TEXT = {
+    1: "<s>",
+    2: "</s>",
+    10: "The",
+    11: " sky",
+    12: " is",
+    13: " cloud",
+    20: " blue",
+    21: " green",
+}
 
 # "<s>The sky is", as the model sees it.
 PROMPT_TOKEN_IDS = [1, 10, 11, 12]
@@ -101,14 +112,16 @@ def test_echo_with_logprobs_requests_prompt_logprobs(echo, logprobs, prompt_logp
 @pytest.mark.parametrize(
     "request_type, expected_prompt_logprobs",
     [
-        ("context_only", 1),
+        ("context_only", None),
         ("generation_only", None),
         ("context_and_generation", 1),
     ],
 )
-def test_echo_with_logprobs_skips_prompt_logprobs_on_disagg_generation_only(
+def test_echo_with_logprobs_skips_prompt_logprobs_on_disaggregated_workers(
     request_type, expected_prompt_logprobs
 ):
+    # A generation-only worker runs no prefill, and the handoff to it drops a context-only
+    # worker's logprobs, so neither computes them (nor gives up its KV cache reuse for them).
     request = CompletionRequest(
         model="m",
         prompt="The sky is",
@@ -116,7 +129,27 @@ def test_echo_with_logprobs_skips_prompt_logprobs_on_disagg_generation_only(
         logprobs=1,
         disaggregated_params=DisaggregatedParams(request_type=request_type),
     )
-    assert request.to_sampling_params(backend="pytorch").prompt_logprobs == expected_prompt_logprobs
+    with patch.object(logger, "warning_once") as warning_once:
+        params = request.to_sampling_params(backend="pytorch")
+    assert params.prompt_logprobs == expected_prompt_logprobs
+    assert warning_once.call_count == (1 if expected_prompt_logprobs is None else 0)
+
+
+def test_echoed_requests_note_the_internal_context_logits_once():
+    # Every echoed completion with logprobs asks for prompt logprobs (lm-eval sends tens of
+    # thousands), so the note that context logits are computed for them is logged once.
+    params = CompletionRequest(
+        model="m", prompt="The sky is", echo=True, logprobs=1
+    ).to_sampling_params(backend="pytorch")
+    with patch.object(logger, "_appeared_keys", set()), patch.object(logger, "log") as log:
+        for _ in range(3):
+            params._get_output_config()
+    notes = [
+        call
+        for call in log.call_args_list
+        if "internally enabling context logits" in " ".join(map(str, call.args[1:]))
+    ]
+    assert len(notes) == 1
 
 
 @pytest.mark.parametrize(
@@ -186,6 +219,89 @@ def test_stream_reports_prompt_logprobs_in_the_first_chunk_only():
     assert first["text_offset"] == [0, 3, 6, 10, 13]
     assert second["tokens"] == [" green"]
     assert second["text_offset"] == [18]
+
+
+def test_stream_offsets_match_the_response_after_a_skipped_special_token():
+    # The streamed text leaves out a special token (skip_special_tokens), but the logprobs
+    # report its token string, so the next chunk's offsets must count it as the response does.
+    end_of_text = {2: Logprob(logprob=-0.75, rank=1)}
+    args = _args(stream=True)
+    first = _stream_logprobs(
+        args,
+        text_diff="",
+        token_ids_diff=[2],
+        logprobs_diff=[end_of_text],
+        _last_text_len=0,
+        length=1,
+    )
+    second = _stream_logprobs(
+        args,
+        text_diff=" blue",
+        token_ids_diff=[20],
+        logprobs_diff=GENERATED_LOGPROBS,
+        _last_text_len=0,
+        length=2,
+    )
+    output = SimpleNamespace(
+        index=0,
+        text=" blue",
+        token_ids=[2, 20],
+        logprobs=[end_of_text] + GENERATED_LOGPROBS,
+        prompt_logprobs=PROMPT_LOGPROBS,
+        length=2,
+        disaggregated_params=None,
+        stop_reason=None,
+        finish_reason="length",
+    )
+    response = completion_response_post_processor(_rsp(output), _args()).choices[0].logprobs
+
+    assert first["tokens"] + second["tokens"] == response.tokens
+    assert first["text_offset"] + second["text_offset"] == response.text_offset
+    # " blue" starts after every earlier token string: "<s>The sky is</s>".
+    assert second["text_offset"] == [17]
+
+
+def test_echo_without_prompt_logprobs_starts_generated_offsets_after_the_prompt():
+    # When the echoed prompt reports no logprobs (the TensorRT backend, a disaggregated
+    # worker), the text still starts with the prompt, and the generated offsets after it.
+    output = SimpleNamespace(
+        index=0,
+        text=" blue green",
+        token_ids=[20, 21],
+        logprobs=[-0.25, -1.5],
+        prompt_logprobs=None,
+        length=2,
+        disaggregated_params=None,
+        stop_reason=None,
+        finish_reason="length",
+    )
+    args = _args()
+    args.prompt_token_ids = None
+    choice = completion_response_post_processor(_rsp(output), args).choices[0]
+    assert choice.text == "The sky is blue green"
+    assert choice.logprobs.tokens == [" blue", " green"]
+    assert choice.logprobs.text_offset == [10, 15]
+
+    args = _args(stream=True)
+    args.prompt_token_ids = None
+    first = _stream_logprobs(
+        args,
+        text_diff=" blue",
+        token_ids_diff=[20],
+        logprobs_diff=[-0.25],
+        _last_text_len=0,
+        length=1,
+    )
+    second = _stream_logprobs(
+        args,
+        text_diff=" green",
+        token_ids_diff=[21],
+        logprobs_diff=[-1.5],
+        _last_text_len=5,
+        length=2,
+    )
+    assert first["tokens"] + second["tokens"] == [" blue", " green"]
+    assert first["text_offset"] + second["text_offset"] == [10, 15]
 
 
 def _stream_output(index, **fields):
