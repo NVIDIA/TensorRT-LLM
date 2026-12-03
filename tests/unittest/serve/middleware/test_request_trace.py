@@ -14,11 +14,9 @@
 # limitations under the License.
 """The request trace records each request and the exact reply the client received.
 
-The middleware is driven two ways: through a bare FastAPI app with the real
-``register_middlewares`` stack and Starlette's TestClient, for what a client sees,
-and at the ASGI level with hand-written ``receive``/``send`` callables, for the
-endings a TestClient cannot produce (a send that fails, a disconnect mid-stream, a
-cancelled task).
+Driven both through FastAPI + ``register_middlewares`` + TestClient and at the raw
+ASGI level for endings a TestClient cannot produce (mid-stream send failure, client
+disconnect, cancelled task).
 """
 
 import asyncio
@@ -26,6 +24,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -35,9 +34,11 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
+from starlette.requests import ClientDisconnect
 from starlette.testclient import TestClient
 
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve.middleware import request_trace as trace_module
 from tensorrt_llm.serve.middleware.arrival_time import ServerArrivalTimeMiddleware
 from tensorrt_llm.serve.middleware.perf_metrics import PerfMetricsMiddleware
 from tensorrt_llm.serve.middleware.register import register_middlewares
@@ -58,9 +59,7 @@ from tensorrt_llm.serve.perf_metrics import RETURN_METRICS_HEADER, SSE_METRICS_E
 pytestmark = pytest.mark.cpu_only
 
 CHAT = "/v1/chat/completions"
-
-
-# -- helpers ------------------------------------------------------------------------
+DISCONNECT = {"type": "http.disconnect"}
 
 
 def make_trace(tmp_path, identity=None):
@@ -68,7 +67,6 @@ def make_trace(tmp_path, identity=None):
 
 
 def lines(tmp_path, kind):
-    """The ``kind`` ("requests" or "responses") lines of every hour bucket, in order."""
     records = []
     for path in sorted(Path(tmp_path).glob(f"*/{kind}-w.jsonl")):
         records.extend(json.loads(line) for line in path.read_text().splitlines() if line)
@@ -76,8 +74,6 @@ def lines(tmp_path, kind):
 
 
 def traced_app(trace, *, perf_metrics=False):
-    """A bare FastAPI app with the real built-in middleware stack and the trace."""
-
     @asynccontextmanager
     async def lifespan(app):
         await trace.start()
@@ -101,6 +97,18 @@ def chat_chunk(content=None, finish_reason=None):
         "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": finish_reason}],
     }
     return f"data: {json.dumps(chunk)}\n\n".encode()
+
+
+def completion_chunk(index, finish_reason=None):
+    chunk = {
+        "id": "cmpl-1",
+        "object": "text_completion",
+        "choices": [
+            {"index": 0, "text": f"t{index}", "logprobs": None, "finish_reason": finish_reason}
+        ],
+        "usage": None,
+    }
+    return f"data: {json.dumps(chunk)}\n\n"
 
 
 def sse(frames):
@@ -128,7 +136,6 @@ def http_scope(path=CHAT, method="POST", headers=()):
 
 
 def queued_receive(*messages):
-    """A ``receive`` that hands out the queued messages and then blocks, as a server does."""
     queue = list(messages)
 
     async def receive():
@@ -144,18 +151,12 @@ def body_message(body, more_body=False):
     return {"type": "http.request", "body": body, "more_body": more_body}
 
 
-DISCONNECT = {"type": "http.disconnect"}
-
-
 async def wait_for_disconnect(receive):
-    """What Starlette's disconnect listener does: read until ``http.disconnect``."""
-    while True:
-        if (await receive())["type"] == "http.disconnect":
-            return
+    while (await receive())["type"] != "http.disconnect":
+        pass
 
 
 async def run_asgi(trace, app, scope, receive, send):
-    """Drive ``RequestTraceMiddleware`` around ``app`` for one request, writer included."""
     await trace.start()
     try:
         await RequestTraceMiddleware(app, trace)(scope, receive, send)
@@ -164,7 +165,6 @@ async def run_asgi(trace, app, scope, receive, send):
 
 
 def collecting_send(fail_at=None, error=None):
-    """A ``send`` that records messages and raises ``error`` on the ``fail_at``-th one."""
     sent = []
 
     async def send(message):
@@ -189,7 +189,6 @@ def chunk_message(body, more_body=True):
 
 @pytest.fixture()
 def logged():
-    """Warnings the TRT-LLM logger emits during the test, as messages."""
     messages = []
 
     class Capture(logging.Handler):
@@ -198,20 +197,19 @@ def logged():
 
     handler = Capture(level=logging.WARNING)
     stdlib_logger = logger._logger
-    previous_level = stdlib_logger.level
-    previous_min_severity = logger._min_severity
+    prev_level, prev_min = stdlib_logger.level, logger._min_severity
     stdlib_logger.addHandler(handler)
     stdlib_logger.setLevel(logging.WARNING)
     logger._min_severity = "warning"
     try:
         yield messages
     finally:
-        logger._min_severity = previous_min_severity
-        stdlib_logger.setLevel(previous_level)
+        logger._min_severity = prev_min
+        stdlib_logger.setLevel(prev_level)
         stdlib_logger.removeHandler(handler)
 
 
-# -- what a client sees, through the real stack --------------------------------------
+# -- end-to-end client behavior -----------------------------------------------------
 
 
 def test_a_json_reply_is_recorded_with_its_request(tmp_path):
@@ -242,36 +240,69 @@ def test_a_json_reply_is_recorded_with_its_request(tmp_path):
         )
     assert response.status_code == 200
 
-    (request_line,) = lines(tmp_path, "requests")
-    (response_line,) = lines(tmp_path, "responses")
-    assert request_line["event"] == "request" and response_line["event"] == "response"
-    assert request_line["trace_id"].startswith("tr_")
-    assert response_line["trace_id"] == request_line["trace_id"], "the two lines join"
-    assert request_line["session"] == response_line["session"] == "_no_session"
-    assert request_line["method"] == "POST" and request_line["route"] == CHAT
-    assert request_line["body"] == body
-    assert request_line["body_sha256"] == hashlib.sha256(raw).hexdigest()
-    assert request_line["sampling"] == {"max_tokens": 5, "stream": False}
-    assert isinstance(request_line["server_arrival_time"], float), (
-        "the arrival stamp of ServerArrivalTimeMiddleware is on the line"
-    )
-    assert "body_parse_error" not in request_line and "body_complete" not in request_line
-    assert ["authorization", "[redacted]"] in request_line["headers"]
-    assert ["content-type", "application/json"] in request_line["headers"]
-    forwarded = [value for name, value in request_line["headers"] if name == "x-forwarded-for"]
-    assert forwarded == ["10.0.0.1", "10.0.0.2"], "repeated headers are kept in order"
+    (req,) = lines(tmp_path, "requests")
+    (resp,) = lines(tmp_path, "responses")
+    assert req["event"] == "request" and resp["event"] == "response"
+    assert req["trace_id"].startswith("tr_") and resp["trace_id"] == req["trace_id"]
+    assert req["session"] == resp["session"] == "_no_session"
+    assert req["method"] == "POST" and req["route"] == CHAT
+    assert req["body"] == body and req["body_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert req["sampling"] == {"max_tokens": 5, "stream": False}
+    assert isinstance(req["server_arrival_time"], float)
+    assert "body_parse_error" not in req and "body_complete" not in req
+    assert ["authorization", "[redacted]"] in req["headers"]
+    assert ["content-type", "application/json"] in req["headers"]
+    assert [v for k, v in req["headers"] if k == "x-forwarded-for"] == ["10.0.0.1", "10.0.0.2"]
 
-    assert response_line["status"] == "completed"
-    assert response_line["http_status"] == 200
-    assert ["content-type", "application/json"] in response_line["headers"]
-    assert response_line["response"] == {"kind": "json", "body": reply}
-    assert response_line["finish_reasons"] == ["stop"]
-    assert response_line["usage"] == reply["usage"]
-    assert "error" not in response_line and "disconnected" not in response_line
+    assert resp["status"] == "completed" and resp["http_status"] == 200
+    assert ["content-type", "application/json"] in resp["headers"]
+    assert resp["response"] == {"kind": "json", "body": reply}
+    assert resp["finish_reasons"] == ["stop"] and resp["usage"] == reply["usage"]
+    assert "error" not in resp and "disconnected" not in resp
 
 
-def test_repeated_headers_are_all_kept_and_each_credential_is_redacted():
-    pairs = redact_headers(
+def test_header_redaction_and_preservation():
+    credential_names = [
+        "authorization",
+        "proxy-authorization",
+        "www-authenticate",
+        "x-forwarded-authorization",
+        "x-original-authorization",
+        "x-auth",
+        "x-auth-token",
+        "x-auth-request-access-token",
+        "x-goog-iap-jwt-assertion",
+        "x-jwt-assertion",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "x-hub-signature-256",
+        "x-client-cert",
+        "x-ssl-client-cert",
+        "x-forwarded-client-cert",
+        "cookie",
+        "set-cookie",
+        "api-key",
+        "x-api-key",
+        "x-client-secret",
+        "x-password",
+    ]
+    ordinary_names = [
+        "content-type",
+        "accept",
+        "user-agent",
+        "x-request-id",
+        "x-session-id",
+        "x-forwarded-for",
+        "x-trtllm-msgpack",
+        "x-trtllm-return-metrics",
+        "traceparent",
+    ]
+    for name in credential_names:
+        assert redact_headers([(name.encode(), b"v")]) == [[name, "[redacted]"]]
+        assert redact_headers([(name.upper().encode(), b"v")]) == [[name.upper(), "[redacted]"]]
+    for name in ordinary_names:
+        assert redact_headers([(name.encode(), b"v")]) == [[name, "v"]]
+    assert redact_headers(
         [
             (b"x-forwarded-for", b"10.0.0.1"),
             (b"x-forwarded-for", b"10.0.0.2"),
@@ -282,8 +313,7 @@ def test_repeated_headers_are_all_kept_and_each_credential_is_redacted():
             (b"x-client-secret", b"s"),
             (b"content-type", b"application/json"),
         ]
-    )
-    assert pairs == [
+    ) == [
         ["x-forwarded-for", "10.0.0.1"],
         ["x-forwarded-for", "10.0.0.2"],
         ["Authorization", "[redacted]"],
@@ -295,55 +325,8 @@ def test_repeated_headers_are_all_kept_and_each_credential_is_redacted():
     ]
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "authorization",
-        "proxy-authorization",
-        "www-authenticate",
-        "x-forwarded-authorization",  # Google ESP, Apigee and Envoy forward the bearer here
-        "x-original-authorization",
-        "x-auth",
-        "x-auth-request-access-token",
-        "x-goog-iap-jwt-assertion",  # Google IAP's signed identity
-        "x-jwt-assertion",
-        "x-amz-credential",
-        "x-amz-security-token",
-        "x-hub-signature-256",
-        "x-client-cert",
-        "x-ssl-client-cert",
-        "x-forwarded-client-cert",
-        "cookie",
-        "set-cookie",
-        "api-key",
-        "x-password",
-    ],
-)
-def test_credential_header_spellings_are_redacted(name):
-    assert redact_headers([(name.encode(), b"value")]) == [[name, "[redacted]"]]
-    assert redact_headers([(name.upper().encode(), b"value")]) == [[name.upper(), "[redacted]"]]
-
-
-@pytest.mark.parametrize(
-    "name",
-    [
-        "content-type",
-        "accept",
-        "user-agent",
-        "x-request-id",
-        "x-session-id",
-        "x-forwarded-for",
-        "x-trtllm-msgpack",
-        "x-trtllm-return-metrics",
-        "traceparent",
-    ],
-)
-def test_ordinary_headers_keep_their_values(name):
-    assert redact_headers([(name.encode(), b"value")]) == [[name, "value"]]
-
-
-def test_an_sse_reply_is_recorded_byte_for_byte_with_the_metrics_event(tmp_path):
-    """The trace sits outside PerfMetricsMiddleware: what it records is what the client got."""
+def test_sse_reply_with_metrics_event_and_split_utf8_chunk(tmp_path):
+    """Trace sits outside PerfMetricsMiddleware and preserves exact UTF-8 SSE bytes."""
     trace = make_trace(tmp_path)
     app = traced_app(trace, perf_metrics=True)
     perf_record = {
@@ -364,47 +347,38 @@ def test_an_sse_reply_is_recorded_byte_for_byte_with_the_metrics_event(tmp_path)
             }
         },
     }
-    frames = [chat_chunk("he"), chat_chunk("llo"), chat_chunk(finish_reason="length")]
+    raw_utf8 = "data: 你好\n\n".encode()
 
     @app.post(CHAT)
     async def chat(request: Request):
+        body = await request.json()
+        if body.get("split_utf8"):
+            return sse([raw_utf8[:7], raw_utf8[7:]])
         request.state.perf_metrics_records.append(perf_record)
-        return sse(frames + [b"data: [DONE]\n\n"])
+        return sse(
+            [
+                chat_chunk("he"),
+                chat_chunk("llo"),
+                chat_chunk(finish_reason="length"),
+                b"data: [DONE]\n\n",
+            ]
+        )
 
     with TestClient(app) as client:
-        response = client.post(CHAT, json={"stream": True}, headers={RETURN_METRICS_HEADER: "1"})
-    assert response.status_code == 200
-    assert f"event: {SSE_METRICS_EVENT}" in response.text, (
-        "PerfMetricsMiddleware appended its event"
+        r1 = client.post(CHAT, json={"stream": True}, headers={RETURN_METRICS_HEADER: "1"})
+        r2 = client.post(CHAT, json={"split_utf8": True})
+    assert (
+        r1.status_code == 200 and f"event: {SSE_METRICS_EVENT}" in r1.text and r2.status_code == 200
     )
 
-    (response_line,) = lines(tmp_path, "responses")
-    assert response_line["response"]["kind"] == "sse_text"
-    assert response_line["response"]["body"] == response.text, (
-        "the recorded stream must be exactly the bytes the client received, the metrics "
-        "event PerfMetricsMiddleware appended included"
-    )
-    assert response_line["status"] == "completed"
-    assert response_line["finish_reasons"] == ["length"]
-    assert "usage" not in response_line, "a chat stream without include_usage states none"
+    resp1, resp2 = lines(tmp_path, "responses")
+    assert resp1["response"] == {"kind": "sse_text", "body": r1.text}
+    assert resp1["status"] == "completed" and resp1["finish_reasons"] == ["length"]
+    assert "usage" not in resp1
+    assert resp2["response"]["body"] == "data: 你好\n\n"
 
 
-def test_a_multibyte_character_split_across_chunks_survives(tmp_path):
-    trace = make_trace(tmp_path)
-    app = traced_app(trace)
-    text = "data: 你好\n\n".encode()
-
-    @app.post(CHAT)
-    async def chat(request: Request):
-        return sse([text[:7], text[7:]])  # the split falls inside the first character
-
-    with TestClient(app) as client:
-        client.post(CHAT, json={})
-    (response_line,) = lines(tmp_path, "responses")
-    assert response_line["response"]["body"] == "data: 你好\n\n"
-
-
-def test_a_responses_stream_is_summarized_from_its_terminal_event(tmp_path):
+def test_responses_stream_is_summarized_from_terminal_event(tmp_path):
     trace = make_trace(tmp_path)
     app = traced_app(trace)
     terminal = {
@@ -435,131 +409,98 @@ def test_a_responses_stream_is_summarized_from_its_terminal_event(tmp_path):
 
     with TestClient(app) as client:
         client.post("/v1/responses", json={"input": "x", "stream": True})
-    (response_line,) = lines(tmp_path, "responses")
-    assert response_line["response_status"] == "incomplete"
-    assert response_line["incomplete_reason"] == "max_output_tokens"
-    assert response_line["response_id"] == "resp_1"
-    assert response_line["usage"] == terminal["response"]["usage"]
-    assert response_line["max_output_tokens"] == 64
-    assert response_line["output_item_types"] == ["reasoning", "function_call", "message"]
-    assert response_line["output_call_ids"] == ["call_1"]
-    assert "finish_reasons" not in response_line
-    assert "error_code" not in response_line
+    (resp,) = lines(tmp_path, "responses")
+    assert resp["response_status"] == "incomplete"
+    assert resp["incomplete_reason"] == "max_output_tokens"
+    assert resp["response_id"] == "resp_1" and resp["max_output_tokens"] == 64
+    assert resp["usage"] == terminal["response"]["usage"]
+    assert resp["output_item_types"] == ["reasoning", "function_call", "message"]
+    assert resp["output_call_ids"] == ["call_1"]
+    assert "finish_reasons" not in resp and "error_code" not in resp
 
 
-def test_the_handler_still_reads_the_body_and_the_request_line_precedes_it(tmp_path):
+def test_request_body_decoding_precedence_and_error_statuses(tmp_path):
+    """Covers request-before-handler ordering, msgpack, bad JSON, 400/404/503, and handler exception."""
     trace = make_trace(tmp_path)
     app = traced_app(trace)
-    submitted_when_the_handler_ran = []
-
-    @app.post(CHAT)
-    async def chat(request: Request):
-        submitted_when_the_handler_ran.append(trace.writer.submitted)
-        return {"echo": await request.json()}
-
-    with TestClient(app) as client:
-        response = client.post(CHAT, json={"messages": [1, 2, 3]})
-    assert response.json() == {"echo": {"messages": [1, 2, 3]}}
-    assert submitted_when_the_handler_ran == [1], (
-        "the request line is handed to the writer before the handler starts, so a request "
-        "the process does not survive is still on disk"
-    )
-
-
-def test_a_validation_rejection_is_recorded_with_the_body_and_the_error_reply(tmp_path):
-    trace = make_trace(tmp_path)
-    app = traced_app(trace)
+    submitted_in_handler = []
 
     class ChatRequest(BaseModel):
         messages: list
 
     @app.exception_handler(RequestValidationError)
-    async def validation_exception_handler(request, exc):
+    async def on_val_err(request, exc):
         return JSONResponse(status_code=400, content={"error": str(exc)})
 
-    @app.post(CHAT)
-    async def chat(request: ChatRequest):
+    @app.post("/echo")
+    async def echo(request: Request):
+        submitted_in_handler.append(trace.writer.submitted)
+        return {"echo": await request.json()}
+
+    @app.post("/validated")
+    async def validated(request: ChatRequest):
         return {}
 
-    with TestClient(app) as client:
-        response = client.post(CHAT, json={"messages": "not a list"})
-    assert response.status_code == 400
-
-    (request_line,) = lines(tmp_path, "requests")
-    (response_line,) = lines(tmp_path, "responses")
-    assert request_line["body"] == {"messages": "not a list"}, "the rejected body is kept"
-    assert response_line["status"] == "rejected_400"
-    assert response_line["http_status"] == 400
-    assert response_line["response"]["kind"] == "json"
-    assert response_line["response"]["body"] == response.json()
-
-
-def test_a_body_that_is_not_json_is_kept_as_text_with_the_parse_error(tmp_path):
-    trace = make_trace(tmp_path)
-    app = traced_app(trace)
-
-    @app.exception_handler(RequestValidationError)
-    async def validation_exception_handler(request, exc):
-        return JSONResponse(status_code=400, content={"error": "bad json"})
-
-    @app.post(CHAT)
-    async def chat(body: dict):
+    @app.post("/msgpack")
+    async def mp(request: Request):
         return {}
 
-    with TestClient(app) as client:
-        response = client.post(
-            CHAT, content=b'{"messages": [', headers={"content-type": "application/json"}
+    @app.post("/boom")
+    async def boom():
+        return JSONResponse(status_code=503, content={"error": "overloaded"})
+
+    @app.post("/crash")
+    async def crash():
+        raise RuntimeError("handler bug")
+
+    mp_body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 3}
+    with TestClient(app, raise_server_exceptions=False) as client:
+        assert client.post("/echo", json={"messages": [1, 2, 3]}).json() == {
+            "echo": {"messages": [1, 2, 3]}
+        }
+        r_val = client.post("/validated", json={"messages": "not a list"})
+        r_bad = client.post(
+            "/validated", content=b'{"messages": [', headers={"content-type": "application/json"}
         )
-    assert response.status_code == 400
-
-    (request_line,) = lines(tmp_path, "requests")
-    assert request_line["body"] == '{"messages": ['
-    assert request_line["body_parse_error"].startswith("JSONDecodeError: ")
-    assert request_line["body_sha256"] == hashlib.sha256(b'{"messages": [').hexdigest()
-    (response_line,) = lines(tmp_path, "responses")
-    assert response_line["status"] == "rejected_400"
-
-
-def test_a_msgpack_body_is_decoded_like_the_server_decodes_it(tmp_path):
-    trace = make_trace(tmp_path)
-    app = traced_app(trace)
-
-    @app.post(CHAT)
-    async def chat(request: Request):
-        return {}
-
-    body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 3}
-    with TestClient(app) as client:
-        client.post(
-            CHAT,
-            content=msgspec.msgpack.encode(body),
-            headers={"content-type": "application/json", "x-trtllm-msgpack": "1"},
+        assert (
+            client.post(
+                "/msgpack",
+                content=msgspec.msgpack.encode(mp_body),
+                headers={"content-type": "application/json", "x-trtllm-msgpack": "1"},
+            ).status_code
+            == 200
         )
-    (request_line,) = lines(tmp_path, "requests")
-    assert request_line["body"] == body
-    assert "body_parse_error" not in request_line
+        assert client.post("/boom", json={}).status_code == 503
+        assert client.post("/missing", json={}).status_code == 404
+        assert client.post("/crash", json={"messages": []}).status_code == 500
+
+    assert r_val.status_code == 400 and r_bad.status_code == 400
+    assert submitted_in_handler == [1]
+
+    reqs = lines(tmp_path, "requests")
+    resps = lines(tmp_path, "responses")
+    assert len(reqs) == len(resps) == 7
+    # /validated bad schema
+    assert reqs[1]["body"] == {"messages": "not a list"}
+    assert resps[1]["http_status"] == 400 and resps[1]["status"] == "rejected_400"
+    assert resps[1]["response"] == {"kind": "json", "body": r_val.json()}
+    # /validated bad JSON
+    assert reqs[2]["body"] == '{"messages": ['
+    assert reqs[2]["body_parse_error"].startswith("JSONDecodeError: ")
+    assert reqs[2]["body_sha256"] == hashlib.sha256(b'{"messages": [').hexdigest()
+    assert resps[2]["status"] == "rejected_400"
+    # /msgpack
+    assert reqs[3]["body"] == mp_body and "body_parse_error" not in reqs[3]
+    # /boom, /missing, /crash
+    assert (resps[4]["http_status"], resps[4]["status"]) == (503, "error")
+    assert (resps[5]["http_status"], resps[5]["status"]) == (404, "rejected_404")
+    assert reqs[6]["body"] == {"messages": []}
+    assert resps[6]["status"] == "error" and resps[6]["error"] == "RuntimeError: handler bug"
+    assert resps[6]["http_status"] is None and "response" not in resps[6]
 
 
-@pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
-def test_an_internal_disaggregated_hop_leaves_no_trace(tmp_path, request_type):
-    trace = make_trace(tmp_path)
-    app = traced_app(trace)
-
-    @app.post(CHAT)
-    async def chat(request: Request):
-        return {}
-
-    with TestClient(app) as client:
-        client.post(CHAT, json={"disaggregated_params": {"request_type": request_type}})
-        client.post(CHAT, json={"disaggregated_params": {"request_type": "context_and_generation"}})
-    assert len(lines(tmp_path, "requests")) == 1, "only the client-facing request is recorded"
-    assert len(lines(tmp_path, "responses")) == 1
-    assert lines(tmp_path, "requests")[0]["body"]["disaggregated_params"] == {
-        "request_type": "context_and_generation"
-    }
-
-
-def test_requests_without_a_body_leave_no_trace(tmp_path):
+def test_skipped_requests_leave_no_trace(tmp_path):
+    """GET requests, bodyless POSTs (e.g. /kv_cache_events), and internal disagg hops are skipped."""
     trace = make_trace(tmp_path)
     app = traced_app(trace)
 
@@ -571,56 +512,50 @@ def test_requests_without_a_body_leave_no_trace(tmp_path):
     async def models():
         return {"data": []}
 
-    with TestClient(app) as client:
-        assert client.get("/health").status_code == 200
-        assert client.get("/v1/models").status_code == 200
-        # A GET that carries a body is still a GET: the method decides, before any read.
-        assert client.request("GET", "/v1/models", content=b'{"a":1}').status_code == 200
-    assert lines(tmp_path, "requests") == [] and lines(tmp_path, "responses") == []
-
-
-def test_a_5xx_reply_is_an_error_and_a_404_a_rejection(tmp_path):
-    trace = make_trace(tmp_path)
-    app = traced_app(trace)
-
-    @app.post("/boom")
-    async def boom():
-        return JSONResponse(status_code=503, content={"error": "overloaded"})
-
-    with TestClient(app) as client:
-        client.post("/boom", json={})
-        client.post("/missing", json={})
-    statuses = {line["http_status"]: line["status"] for line in lines(tmp_path, "responses")}
-    assert statuses == {503: "error", 404: "rejected_404"}
-
-
-def test_an_exception_out_of_the_handler_is_recorded_as_an_error(tmp_path):
-    trace = make_trace(tmp_path)
-    app = traced_app(trace)
+    @app.post("/kv_cache_events")
+    async def kv_cache_events():
+        return {"events": []}
 
     @app.post(CHAT)
     async def chat(request: Request):
-        raise RuntimeError("handler bug")
+        return {}
 
-    with TestClient(app, raise_server_exceptions=False) as client:
-        response = client.post(CHAT, json={"messages": []})
-    assert response.status_code == 500
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+        assert client.request("GET", "/v1/models", content=b'{"a":1}').status_code == 200
+        assert client.post("/kv_cache_events").status_code == 200
+        assert (
+            client.post(CHAT, content=b"", headers={"content-type": "application/json"}).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                CHAT, json={"disaggregated_params": {"request_type": "context_only"}}
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                CHAT, json={"disaggregated_params": {"request_type": "generation_only"}}
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                CHAT, json={"disaggregated_params": {"request_type": "context_and_generation"}}
+            ).status_code
+            == 200
+        )
 
-    (request_line,) = lines(tmp_path, "requests")
-    (response_line,) = lines(tmp_path, "responses")
-    assert request_line["body"] == {"messages": []}, (
-        "the request line is written before the handler"
-    )
-    assert response_line["status"] == "error"
-    assert response_line["error"] == "RuntimeError: handler bug"
-    # The framework's 500 is sent outside the built-in middleware: nothing was observed.
-    assert response_line["http_status"] is None and "response" not in response_line
+    reqs, resps = lines(tmp_path, "requests"), lines(tmp_path, "responses")
+    assert len(reqs) == len(resps) == 1
+    assert reqs[0]["body"]["disaggregated_params"] == {"request_type": "context_and_generation"}
 
 
 # -- sessions -----------------------------------------------------------------------
 
 
-def test_the_session_comes_from_the_body_first_then_the_conversation_headers(tmp_path):
+def test_session_extraction_precedence_and_sanitization(tmp_path):
     trace = make_trace(tmp_path)
     app = traced_app(trace)
 
@@ -637,23 +572,11 @@ def test_the_session_comes_from_the_body_first_then_the_conversation_headers(tmp
             headers={"x-session-id": "hdr-3"},
         )
         client.post(CHAT, json={})
-    assert [line["session"] for line in lines(tmp_path, "requests")] == [
-        "body_1",
-        "hdr_2",
-        "body-3",
-        "_no_session",
-    ]
-    assert [line["session"] for line in lines(tmp_path, "responses")] == [
-        "body_1",
-        "hdr_2",
-        "body-3",
-        "_no_session",
-    ]
+    expected = ["body_1", "hdr_2", "body-3", "_no_session"]
+    assert [line["session"] for line in lines(tmp_path, "requests")] == expected
+    assert [line["session"] for line in lines(tmp_path, "responses")] == expected
 
-
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
+    for raw, clean in [
         (None, "_no_session"),
         ("", "_no_session"),
         ("   ", "_no_session"),
@@ -662,179 +585,46 @@ def test_the_session_comes_from_the_body_first_then_the_conversation_headers(tmp
         ("a/b\\c d\x00e", "a_b_c_d_e"),
         ("x" * 200, "x" * 128),
         ("conv-1.A_b", "conv-1.A_b"),
-    ],
+    ]:
+        assert sanitize_session_key(raw) == clean
+
+
+# -- ASGI-level endings, body buffering & disconnect semantics ----------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "read_body", [False, True], ids=["handler_ignores_body", "handler_replays_body"]
 )
-def test_session_keys_are_sanitized_and_bounded(value, expected):
-    assert sanitize_session_key(value) == expected
-
-
-# -- endings only the ASGI level can produce -----------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_a_send_that_fails_mid_stream_is_a_client_disconnect_with_the_sent_frames(
-    tmp_path,
-):
-    trace = make_trace(tmp_path)
-    frames = [chat_chunk("a"), chat_chunk("b"), chat_chunk("c")]
-
-    async def app(scope, receive, send):
-        await send(start_message())
-        for frame in frames:
-            await send(chunk_message(frame))
-        await send(chunk_message(b"", more_body=False))
-
-    # A server whose send raises once the client is gone (uvicorn's WebSocket protocols
-    # do; its HTTP protocols return silently and the disconnect shows on the receive side).
-    send, sent = collecting_send(fail_at=3, error=OSError("client gone"))
-    with pytest.raises(OSError):
-        await run_asgi(
-            trace, app, http_scope(), queued_receive(body_message(b'{"stream":true}')), send
-        )
-
-    (response_line,) = lines(tmp_path, "responses")
-    assert response_line["status"] == "client_disconnected"
-    assert response_line["http_status"] == 200
-    assert response_line["response"]["body"] == (frames[0] + frames[1]).decode(), (
-        "only the frames the client received are recorded"
-    )
-    assert response_line["error"] == "OSError: client gone"
-
-
-@pytest.mark.asyncio
-async def test_a_disconnect_seen_by_the_app_mid_stream_is_a_client_disconnect(tmp_path):
-    """Starlette's disconnect listener reads http.disconnect through the wrapped receive."""
-    trace = make_trace(tmp_path)
-
-    async def app(scope, receive, send):
-        await send(start_message())
-        await send(chunk_message(chat_chunk("a")))
-        await wait_for_disconnect(receive)  # the listener sees it and stops the stream
-
-    send, sent = collecting_send()
-    await run_asgi(
-        trace,
-        app,
-        http_scope(),
-        queued_receive(body_message(b"{}"), DISCONNECT),
-        send,
-    )
-    (response_line,) = lines(tmp_path, "responses")
-    assert response_line["status"] == "client_disconnected"
-    assert response_line["response"]["body"] == chat_chunk("a").decode()
-    assert "error" not in response_line
-
-
-@pytest.mark.asyncio
-async def test_a_reply_that_never_starts_is_not_started(tmp_path):
-    trace = make_trace(tmp_path)
-
-    async def app(scope, receive, send):
-        await wait_for_disconnect(receive)  # the client went away before the reply began
-
-    send, sent = collecting_send()
-    await run_asgi(
-        trace, app, http_scope(), queued_receive(body_message(b'{"a":1}'), DISCONNECT), send
-    )
-    (request_line,) = lines(tmp_path, "requests")
-    (response_line,) = lines(tmp_path, "responses")
-    assert request_line["body"] == {"a": 1}
-    assert response_line["status"] == "not_started"
-    assert response_line["disconnected"] is True
-    assert response_line["http_status"] is None
-    assert "response" not in response_line and "headers" not in response_line
-
-
-@pytest.mark.asyncio
-async def test_a_cancelled_request_is_cancelled_and_the_exception_propagates(tmp_path):
-    trace = make_trace(tmp_path)
-
-    async def app(scope, receive, send):
-        await receive()
-        raise asyncio.CancelledError()
-
-    send, sent = collecting_send()
-    with pytest.raises(asyncio.CancelledError):
-        await run_asgi(trace, app, http_scope(), queued_receive(body_message(b"{}")), send)
-    (response_line,) = lines(tmp_path, "responses")
-    assert response_line["status"] == "cancelled"
-
-
-@pytest.mark.asyncio
-async def test_a_handler_that_never_reads_the_body_still_gets_the_body_recorded(tmp_path):
-    """The middleware reads the body itself, so the request line never depends on the handler."""
-    trace = make_trace(tmp_path)
-
-    async def app(scope, receive, send):
-        await send(start_message(content_type=b"application/json"))
-        await send(chunk_message(b"{}", more_body=False))
-
-    send, sent = collecting_send()
-    await run_asgi(
-        trace,
-        app,
-        http_scope(),
-        queued_receive(body_message(b'{"a":', more_body=True), body_message(b"1}")),
-        send,
-    )
-    (request_line,) = lines(tmp_path, "requests")
-    (response_line,) = lines(tmp_path, "responses")
-    assert request_line["body"] == {"a": 1}, "both body messages were read and joined"
-    assert "body_complete" not in request_line
-    assert response_line["status"] == "completed"
-
-
-@pytest.mark.asyncio
-async def test_the_body_is_replayed_to_the_app_as_it_was_received(tmp_path):
+async def test_body_buffering_and_replay(tmp_path, read_body):
     trace = make_trace(tmp_path)
     seen = []
 
     async def app(scope, receive, send):
-        while True:
-            message = await receive()
-            seen.append(message)
-            if not message.get("more_body", False):
-                break
+        if read_body:
+            while True:
+                msg = await receive()
+                seen.append(msg)
+                if not msg.get("more_body", False):
+                    break
         await send(start_message(content_type=b"application/json"))
         await send(chunk_message(b"{}", more_body=False))
 
     first, second = body_message(b'{"a":', more_body=True), body_message(b"1}")
-    send, sent = collecting_send()
+    send, _ = collecting_send()
     await run_asgi(trace, app, http_scope(), queued_receive(first, second), send)
-    assert seen == [first, second], "the app gets the same messages in the same order"
-
-
-@pytest.mark.asyncio
-async def test_a_body_cut_by_a_disconnect_is_recorded_incomplete(tmp_path):
-    trace = make_trace(tmp_path)
-
-    async def app(scope, receive, send):
-        await wait_for_disconnect(receive)
-
-    send, sent = collecting_send()
-    await run_asgi(
-        trace,
-        app,
-        http_scope(),
-        queued_receive(body_message(b'{"a":', more_body=True), DISCONNECT),
-        send,
-    )
-    (request_line,) = lines(tmp_path, "requests")
-    (response_line,) = lines(tmp_path, "responses")
-    assert request_line["body"] == '{"a":' and request_line["body_complete"] is False
-    assert request_line["body_parse_error"].startswith("JSONDecodeError")
-    assert response_line["status"] == "not_started"
+    (req,), (resp,) = lines(tmp_path, "requests"), lines(tmp_path, "responses")
+    assert req["body"] == {"a": 1} and "body_complete" not in req
+    assert resp["status"] == "completed"
+    if read_body:
+        assert seen == [first, second]
 
 
 @pytest.mark.asyncio
 async def test_is_disconnected_still_fires_through_the_wrapped_receive(tmp_path):
-    """Buffering the body must not break Request.is_disconnected().
-
-    A middleware that replaces ``receive`` with one that awaits anything of its own, or
-    that swallows ``http.disconnect``, makes ``is_disconnected()`` return False forever.
-    """
     trace = make_trace(tmp_path)
     seen = {}
+    receive_queue = [body_message(b'{"a":1}')]
 
     async def app(scope, receive, send):
         request = Request(scope, receive)
@@ -845,19 +635,160 @@ async def test_is_disconnected_still_fires_through_the_wrapped_receive(tmp_path)
         await send(start_message(content_type=b"application/json"))
         await send(chunk_message(b"{}", more_body=False))
 
-    receive_queue = [body_message(b'{"a":1}')]
-
     async def receive():
         if receive_queue:
             return receive_queue.pop(0)
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
 
-    send, sent = collecting_send()
+    send, _ = collecting_send()
     await run_asgi(trace, app, http_scope(), receive, send)
     assert seen == {"body": b'{"a":1}', "before": False, "after": True}
-    (response_line,) = lines(tmp_path, "responses")
-    assert response_line["status"] == "completed", "a disconnect after completion changes nothing"
+    assert lines(tmp_path, "responses")[0]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_mid_stream_send_failure_and_cancellation(tmp_path):
+    # 1. Send fails mid-stream -> client_disconnected with only actually sent frames
+    trace = make_trace(tmp_path / "send_fail")
+    frames = [chat_chunk("a"), chat_chunk("b"), chat_chunk("c")]
+
+    async def stream_app(scope, receive, send):
+        await send(start_message())
+        for frame in frames:
+            await send(chunk_message(frame))
+        await send(chunk_message(b"", more_body=False))
+
+    send, _ = collecting_send(fail_at=3, error=OSError("client gone"))
+    with pytest.raises(OSError):
+        await run_asgi(
+            trace, stream_app, http_scope(), queued_receive(body_message(b'{"stream":true}')), send
+        )
+    (resp,) = lines(tmp_path / "send_fail", "responses")
+    assert resp["status"] == "client_disconnected" and resp["http_status"] == 200
+    assert resp["response"]["body"] == (frames[0] + frames[1]).decode()
+    assert resp["error"] == "OSError: client gone"
+
+    # 2. Cancelled task -> status=cancelled and CancelledError propagates
+    trace_c = make_trace(tmp_path / "cancelled")
+
+    async def cancel_app(scope, receive, send):
+        await receive()
+        raise asyncio.CancelledError()
+
+    send_c, _ = collecting_send()
+    with pytest.raises(asyncio.CancelledError):
+        await run_asgi(
+            trace_c, cancel_app, http_scope(), queued_receive(body_message(b"{}")), send_c
+        )
+    assert lines(tmp_path / "cancelled", "responses")[0]["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "mid_stream_receive_disconnect",
+        "before_start_disconnect",
+        "body_cut_not_started",
+        "body_cut_raises_client_disconnect",
+        "completed_after_prior_disconnect",
+        "disconnect_after_reply_complete",
+    ],
+)
+async def test_disconnect_scenarios(tmp_path, scenario):
+    trace = make_trace(tmp_path)
+    send, _ = collecting_send()
+
+    if scenario == "mid_stream_receive_disconnect":
+
+        async def app(scope, receive, send):
+            await send(start_message())
+            await send(chunk_message(chat_chunk("a")))
+            await wait_for_disconnect(receive)
+
+        await run_asgi(
+            trace, app, http_scope(), queued_receive(body_message(b"{}"), DISCONNECT), send
+        )
+        (resp,) = lines(tmp_path, "responses")
+        assert resp["status"] == "client_disconnected"
+        assert resp["response"]["body"] == chat_chunk("a").decode()
+        assert "error" not in resp
+
+    elif scenario == "before_start_disconnect":
+
+        async def app(scope, receive, send):
+            await wait_for_disconnect(receive)
+
+        await run_asgi(
+            trace, app, http_scope(), queued_receive(body_message(b'{"a":1}'), DISCONNECT), send
+        )
+        (req,), (resp,) = lines(tmp_path, "requests"), lines(tmp_path, "responses")
+        assert req["body"] == {"a": 1} and resp["status"] == "not_started"
+        assert resp["disconnected"] is True and resp["http_status"] is None
+        assert "response" not in resp and "headers" not in resp
+
+    elif scenario == "body_cut_not_started":
+
+        async def app(scope, receive, send):
+            await wait_for_disconnect(receive)
+
+        await run_asgi(
+            trace,
+            app,
+            http_scope(),
+            queued_receive(body_message(b'{"a":', more_body=True), DISCONNECT),
+            send,
+        )
+        (req,), (resp,) = lines(tmp_path, "requests"), lines(tmp_path, "responses")
+        assert req["body"] == '{"a":' and req["body_complete"] is False
+        assert req["body_parse_error"].startswith("JSONDecodeError")
+        assert resp["status"] == "not_started"
+
+    elif scenario == "body_cut_raises_client_disconnect":
+
+        async def app(scope, receive, send):
+            await Request(scope, receive).body()
+
+        with pytest.raises(ClientDisconnect):
+            await run_asgi(
+                trace,
+                app,
+                http_scope(),
+                queued_receive(body_message(b'{"a":', more_body=True), DISCONNECT),
+                send,
+            )
+        (req,), (resp,) = lines(tmp_path, "requests"), lines(tmp_path, "responses")
+        assert req["body_complete"] is False
+        assert resp["status"] == "client_disconnected" and resp["disconnected"] is True
+        assert resp["error"].startswith("ClientDisconnect")
+
+    elif scenario == "completed_after_prior_disconnect":
+
+        async def app(scope, receive, send):
+            await wait_for_disconnect(receive)
+            await send(start_message(content_type=b"application/json"))
+            await send(chunk_message(b'{"aborted":true}', more_body=False))
+
+        await run_asgi(
+            trace, app, http_scope(), queued_receive(body_message(b'{"a":1}'), DISCONNECT), send
+        )
+        (resp,) = lines(tmp_path, "responses")
+        assert resp["status"] == "completed" and resp["disconnected"] is True
+        assert resp["response"] == {"kind": "json", "body": {"aborted": True}}
+
+    else:  # disconnect_after_reply_complete
+
+        async def app(scope, receive, send):
+            await send(start_message(content_type=b"application/json"))
+            await send(chunk_message(b"{}", more_body=False))
+            await wait_for_disconnect(receive)
+
+        await run_asgi(
+            trace, app, http_scope(), queued_receive(body_message(b'{"a":1}'), DISCONNECT), send
+        )
+        (resp,) = lines(tmp_path, "responses")
+        assert resp["status"] == "completed" and "disconnected" not in resp
 
 
 @pytest.mark.parametrize(
@@ -906,43 +837,40 @@ def test_classify_ending(observed, expected):
     assert classify_ending(**flags) == expected
 
 
-def test_a_non_streaming_completions_reply_keeps_its_finish_reasons_and_usage():
-    reply = {
+# -- reply summarization & writer-thread offload ------------------------------------
+
+
+def test_summarize_reply_variants_and_bounds():
+    cmpl = {
         "object": "text_completion",
         "choices": [{"index": 0, "text": "x", "finish_reason": "length"}],
         "usage": {"prompt_tokens": 3, "completion_tokens": 8, "total_tokens": 11},
     }
-    assert summarize_reply({"kind": "json", "body": reply}, "/v1/completions") == {
+    assert summarize_reply({"kind": "json", "body": cmpl}, "/v1/completions") == {
         "finish_reasons": ["length"],
-        "usage": reply["usage"],
+        "usage": cmpl["usage"],
     }
 
-
-def test_the_terminal_event_is_found_behind_trailing_frames():
-    """Only the last frame is the terminal event in the common case; a few may follow it."""
     terminal = {"type": "response.completed", "response": {"id": "resp_1", "status": "completed"}}
-    stream = "event: response.created\ndata: {}\n\n" + (
-        f"event: response.completed\ndata: {json.dumps(terminal)}\n\n"
+    stream = f"event: response.created\ndata: {{}}\n\nevent: response.completed\ndata: {json.dumps(terminal)}\n\n"
+    trailing = (
+        'event: trtllm.perf_metrics\ndata: {"Server-Timing": "x"}\n\n'
+        'event: error\ndata: {"type": "error", "message": "relay closed"}\n\n'
+        "data: [DONE]\n\n"
     )
-    trailing = 'event: trtllm.perf_metrics\ndata: {"Server-Timing": "x"}\n\n'
-    trailing += 'event: error\ndata: {"type": "error", "message": "relay closed"}\n\n'
-    trailing += "data: [DONE]\n\n"
     found = summarize_reply({"kind": "sse_text", "body": stream + trailing}, "/v1/responses")
     assert found["response_id"] == "resp_1" and found["response_status"] == "completed"
-    too_far = stream + "data: {}\n\n" * 8
-    assert summarize_reply({"kind": "sse_text", "body": too_far}, "/v1/responses") == {}, (
-        "the search stops after the last eight frames"
+    assert (
+        summarize_reply({"kind": "sse_text", "body": stream + "data: {}\n\n" * 8}, "/v1/responses")
+        == {}
     )
 
-
-def test_summaries_add_nothing_for_other_replies():
     assert summarize_reply(None, CHAT) == {}
     assert summarize_reply({"kind": "text", "body": "Internal Server Error"}, CHAT) == {}
     assert summarize_reply({"kind": "json", "body": {"error": "bad"}}, CHAT) == {}
     cut = "event: response.created\ndata: {}\n\nevent: response.output_text.delta\ndata: {}\n\n"
-    assert summarize_reply({"kind": "sse_text", "body": cut}, "/v1/responses") == {}, (
-        "a Responses stream cut before its terminal event states nothing"
-    )
+    assert summarize_reply({"kind": "sse_text", "body": cut}, "/v1/responses") == {}
+
     chat_usage_stream = chat_chunk(finish_reason="stop").decode() + (
         'data: {"object":"chat.completion.chunk","choices":[],'
         '"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}\n\n'
@@ -953,7 +881,62 @@ def test_summaries_add_nothing_for_other_replies():
     }
 
 
-# -- identity plugin ----------------------------------------------------------------
+def test_frames_that_only_mention_a_marker_are_not_parsed(monkeypatch):
+    stream = (
+        "".join(completion_chunk(i) for i in range(300))
+        + completion_chunk(300, "stop")
+        + "data: [DONE]\n\n"
+    )
+    parses = []
+    real_loads = json.loads
+    monkeypatch.setattr(
+        "tensorrt_llm.serve.middleware.request_trace.json.loads",
+        lambda s, *a, **k: parses.append(s) or real_loads(s, *a, **k),
+    )
+    assert summarize_reply({"kind": "sse_text", "body": stream}, "/v1/completions") == {}
+    assert len(parses) <= 3
+
+    chat_with_nulls = (
+        "".join(
+            chat_chunk(str(i))
+            .decode()
+            .replace('"finish_reason": null', '"finish_reason": null, "usage": null')
+            for i in range(300)
+        )
+        + chat_chunk(finish_reason="stop").decode()
+    )
+    parses.clear()
+    assert summarize_reply({"kind": "sse_text", "body": chat_with_nulls}, CHAT) == {
+        "finish_reasons": ["stop"]
+    }
+    assert len(parses) <= 3
+
+
+def test_the_reply_is_joined_decoded_and_summarized_on_the_writer_thread(tmp_path, monkeypatch):
+    trace = make_trace(tmp_path)
+    app = traced_app(trace)
+    loop_thread, summary_thread = [], []
+    real_summarize = trace_module.summarize_reply
+
+    def spying_summarize(payload, route):
+        summary_thread.append(threading.get_ident())
+        return real_summarize(payload, route)
+
+    monkeypatch.setattr(trace_module, "summarize_reply", spying_summarize)
+
+    @app.post(CHAT)
+    async def chat(request: Request):
+        loop_thread.append(threading.get_ident())
+        return sse([chat_chunk("a"), chat_chunk(finish_reason="stop")])
+
+    with TestClient(app) as client:
+        client.post(CHAT, json={})
+    (resp,) = lines(tmp_path, "responses")
+    assert resp["finish_reasons"] == ["stop"] and resp["response"]["kind"] == "sse_text"
+    assert summary_thread and loop_thread and summary_thread[0] != loop_thread[0]
+
+
+# -- identity plugin & configuration ------------------------------------------------
 
 
 def identity_fields(headers, body, route):
@@ -972,25 +955,10 @@ def unserializable_identity(headers, body, route):
     return {"tenant": object()}
 
 
-def test_the_identity_plugin_adds_fields_to_the_request_line(tmp_path):
-    trace = make_trace(tmp_path, identity=load_identity_plugin(f"{__name__}:identity_fields"))
-    app = traced_app(trace)
-
-    @app.post(CHAT)
-    async def chat(request: Request):
-        return {}
-
-    with TestClient(app) as client:
-        client.post(CHAT, json={}, headers={"x-deployment": "canary"})
-    (request_line,) = lines(tmp_path, "requests")
-    assert request_line["deployment"] == "canary" and request_line["route_seen"] == CHAT
-    (response_line,) = lines(tmp_path, "responses")
-    assert "deployment" not in response_line, "identity fields are request-line fields"
-
-
-def test_reserved_keys_from_the_plugin_are_refused(tmp_path, logged):
+def test_identity_plugin_fields_and_reserved_keys(tmp_path, logged):
+    # Normal plugin adds fields only to request line
     trace = make_trace(
-        tmp_path, identity=load_identity_plugin(f"{__name__}:identity_with_reserved_keys")
+        tmp_path / "ok", identity=load_identity_plugin(f"{__name__}:identity_fields")
     )
     app = traced_app(trace)
 
@@ -999,10 +967,26 @@ def test_reserved_keys_from_the_plugin_are_refused(tmp_path, logged):
         return {}
 
     with TestClient(app) as client:
+        client.post(CHAT, json={}, headers={"x-deployment": "canary"})
+    (req,), (resp,) = lines(tmp_path / "ok", "requests"), lines(tmp_path / "ok", "responses")
+    assert req["deployment"] == "canary" and req["route_seen"] == CHAT and "deployment" not in resp
+
+    # Reserved keys are refused and logged; non-reserved keys still land
+    trace2 = make_trace(
+        tmp_path / "res", identity=load_identity_plugin(f"{__name__}:identity_with_reserved_keys")
+    )
+    app2 = traced_app(trace2)
+
+    @app2.post(CHAT)
+    async def chat2(request: Request):
+        return {}
+
+    with TestClient(app2) as client:
         client.post(CHAT, json={}, headers={"x-session-id": "real"})
-    (request_line,) = lines(tmp_path, "requests")
-    assert request_line["session"] == "real" and request_line["trace_id"].startswith("tr_")
-    assert request_line["tenant"] == "t1"
+    (req2,) = lines(tmp_path / "res", "requests")
+    assert (
+        req2["session"] == "real" and req2["trace_id"].startswith("tr_") and req2["tenant"] == "t1"
+    )
     assert [m for m in logged if "returned 2 reserved key(s), refused" in m]
 
 
@@ -1018,66 +1002,58 @@ def test_a_failing_plugin_costs_its_fields_not_the_line(tmp_path, logged, plugin
     with TestClient(app) as client:
         client.post(CHAT, json={"a": 1})
         client.post(CHAT, json={"a": 2})
-    assert [line["body"] for line in lines(tmp_path, "requests")] == [{"a": 1}, {"a": 2}]
-    assert all("tenant" not in line for line in lines(tmp_path, "requests"))
-    assert len([m for m in logged if "identity plugin failed 1 time(s)" in m]) == 1, (
-        "the first failure is logged, the next only counted"
-    )
+    reqs = lines(tmp_path, "requests")
+    assert [line["body"] for line in reqs] == [{"a": 1}, {"a": 2}]
+    assert all("tenant" not in line for line in reqs)
+    assert len([m for m in logged if "identity plugin failed 1 time(s)" in m]) == 1
 
 
 @pytest.mark.parametrize(
-    "spec",
-    ["", "no_colon", ":attr", "module:", "tests.no_such_module:fn", f"{__name__}:no_such_name"],
+    ("spec", "match"),
+    [
+        ("", None),
+        ("no_colon", None),
+        (":attr", None),
+        ("module:", None),
+        ("tests.no_such_module:fn", None),
+        (f"{__name__}:no_such_name", None),
+        (f"{__name__}:CHAT", "not callable"),
+    ],
 )
-def test_a_plugin_that_cannot_load_is_a_startup_error(spec):
-    with pytest.raises(ValueError):
+def test_invalid_identity_plugin_is_a_startup_error(spec, match):
+    with pytest.raises(ValueError, match=match):
         load_identity_plugin(spec)
 
 
-def test_a_plugin_that_is_not_callable_is_a_startup_error():
-    with pytest.raises(ValueError, match="not callable"):
-        load_identity_plugin(f"{__name__}:CHAT")
-
-
-# -- configuration and installation -------------------------------------------------
-
-
-def test_the_trace_is_absent_unless_the_directory_variable_is_set(monkeypatch):
+def test_env_configuration_and_middleware_order(tmp_path, monkeypatch):
     monkeypatch.delenv(REQUEST_TRACE_DIR_ENV, raising=False)
     monkeypatch.delenv(REQUEST_TRACE_IDENTITY_ENV, raising=False)
     assert RequestTrace.from_env() is None
     monkeypatch.setenv(REQUEST_TRACE_DIR_ENV, "   ")
-    assert RequestTrace.from_env() is None, "a blank value is unset"
+    assert RequestTrace.from_env() is None
 
-    app = FastAPI()
+    app_off = FastAPI()
     register_middlewares(
-        app,
+        app_off,
         collect_perf_metrics=True,
         expose_perf_metrics=True,
         perf_metrics_writer=None,
-        request_trace=RequestTrace.from_env(),
+        request_trace=None,
     )
-    assert [m.cls for m in app.user_middleware] == [
+    assert [m.cls for m in app_off.user_middleware] == [
         ServerArrivalTimeMiddleware,
         PerfMetricsMiddleware,
-    ], "with the variable unset the middleware stack is the one from before the trace existed"
+    ]
 
-
-def test_from_env_builds_the_writer_and_the_plugin(tmp_path, monkeypatch):
     monkeypatch.setenv(REQUEST_TRACE_DIR_ENV, str(tmp_path / "trace"))
     monkeypatch.setenv(REQUEST_TRACE_IDENTITY_ENV, f"{__name__}:identity_fields")
     trace = RequestTrace.from_env()
-    assert trace is not None
-    assert trace.writer._output_dir == tmp_path / "trace"
-    assert trace._identity is identity_fields
+    assert (
+        trace is not None
+        and trace.writer._output_dir == tmp_path / "trace"
+        and trace._identity is identity_fields
+    )
 
-    monkeypatch.setenv(REQUEST_TRACE_IDENTITY_ENV, "nowhere:nothing")
-    with pytest.raises(ValueError):
-        RequestTrace.from_env()
-
-
-def test_the_trace_is_installed_inside_the_arrival_stamp_and_outside_perf_metrics(tmp_path):
-    trace = make_trace(tmp_path)
     for adjusted_clock in (None, object()):
         app = FastAPI()
         register_middlewares(
@@ -1098,24 +1074,14 @@ def test_the_trace_is_installed_inside_the_arrival_stamp_and_outside_perf_metric
             PerfMetricsMiddleware,
         ]
 
-
-def test_the_trace_survives_a_directory_it_cannot_create(tmp_path):
-    blocker = tmp_path / "blocker"
-    blocker.write_text("")
-    trace = RequestTrace(RequestTraceWriter(str(blocker / "trace")))
-    app = traced_app(trace)
-
-    @app.post(CHAT)
-    async def chat(request: Request):
-        return {"ok": True}
-
-    with TestClient(app) as client:
-        assert client.post(CHAT, json={}).json() == {"ok": True}
-    assert not list(tmp_path.glob("**/*.jsonl"))
+    monkeypatch.setenv(REQUEST_TRACE_IDENTITY_ENV, "nowhere:nothing")
+    with pytest.raises(ValueError):
+        RequestTrace.from_env()
 
 
-def test_records_land_in_the_hour_bucket_of_their_own_timestamp(tmp_path):
-    trace = make_trace(tmp_path)
+def test_hour_bucket_and_uncreatable_directory(tmp_path):
+    # Normal write lands in hour bucket of recorded_at without reading env
+    trace = make_trace(tmp_path / "ok")
     app = traced_app(trace)
 
     @app.post(CHAT)
@@ -1124,50 +1090,63 @@ def test_records_land_in_the_hour_bucket_of_their_own_timestamp(tmp_path):
 
     with TestClient(app) as client:
         client.post(CHAT, json={})
-    (request_path,) = tmp_path.glob("*/requests-w.jsonl")
-    (response_path,) = tmp_path.glob("*/responses-w.jsonl")
-    (request_line,) = lines(tmp_path, "requests")
-    assert request_path.parent.name == request_line["recorded_at"][:13]
-    assert request_path.parent.name == response_path.parent.name
-    assert (tmp_path / "_writer").is_dir(), "the writer's accounting sits beside the buckets"
-    assert os.environ.get(REQUEST_TRACE_DIR_ENV) is None, "the trace never reads the env at runtime"
+    (req_path,) = (tmp_path / "ok").glob("*/requests-w.jsonl")
+    (resp_path,) = (tmp_path / "ok").glob("*/responses-w.jsonl")
+    (req,) = lines(tmp_path / "ok", "requests")
+    assert req_path.parent.name == req["recorded_at"][:13] == resp_path.parent.name
+    assert (tmp_path / "ok" / "_writer").is_dir()
+    assert os.environ.get(REQUEST_TRACE_DIR_ENV) is None
+
+    # Uncreatable directory disables trace without affecting the reply or writing elsewhere
+    before_jsonl = set(tmp_path.rglob("*.jsonl"))
+    blocker = tmp_path / "blocker"
+    blocker.write_text("")
+    app_bad = traced_app(RequestTrace(RequestTraceWriter(str(blocker / "trace"))))
+
+    @app_bad.post(CHAT)
+    async def chat_bad(request: Request):
+        return {"ok": True}
+
+    with TestClient(app_bad) as client:
+        assert client.post(CHAT, json={}).json() == {"ok": True}
+    assert set(tmp_path.rglob("*.jsonl")) == before_jsonl
 
 
-# -- the trace never changes a reply ------------------------------------------------
-
-
-def _deep_body_app(trace):
-    app = traced_app(trace) if trace is not None else FastAPI()
-
-    @app.post(CHAT)
-    async def chat(body: dict):
-        return {}
-
-    return app
+# -- trace never changes or breaks a reply ------------------------------------------
 
 
 def test_a_body_too_deep_to_parse_is_answered_exactly_as_without_the_trace(tmp_path):
     """json.loads raises RecursionError, not ValueError, on a deeply nested body."""
+
+    def _deep_app(trace):
+        app = traced_app(trace) if trace is not None else FastAPI()
+
+        @app.post(CHAT)
+        async def chat(body: dict):
+            return {}
+
+        return app
+
     deep = b"[" * 50_000 + b"]" * 50_000
     headers = {"content-type": "application/json"}
-    with TestClient(_deep_body_app(None), raise_server_exceptions=False) as client:
-        without_trace = client.post(CHAT, content=deep, headers=headers)
-    trace = make_trace(tmp_path)
-    with TestClient(_deep_body_app(trace), raise_server_exceptions=False) as client:
-        with_trace = client.post(CHAT, content=deep, headers=headers)
+    with TestClient(_deep_app(None), raise_server_exceptions=False) as c:
+        without_trace = c.post(CHAT, content=deep, headers=headers)
+    with TestClient(_deep_app(make_trace(tmp_path)), raise_server_exceptions=False) as c:
+        with_trace = c.post(CHAT, content=deep, headers=headers)
 
-    assert with_trace.status_code == without_trace.status_code == 400, (
-        "the trace must leave the server's own answer to a hostile body untouched"
-    )
+    assert with_trace.status_code == without_trace.status_code == 400
     assert with_trace.content == without_trace.content
-    (request_line,) = lines(tmp_path, "requests")
-    (response_line,) = lines(tmp_path, "responses")
-    assert request_line["body"] == deep.decode()
-    assert request_line["body_parse_error"].startswith("RecursionError")
-    assert response_line["status"] == "rejected_400"
+    (req,), (resp,) = lines(tmp_path, "requests"), lines(tmp_path, "responses")
+    assert req["body"] == deep.decode() and req["body_parse_error"].startswith("RecursionError")
+    assert resp["status"] == "rejected_400"
 
 
-def test_a_failure_in_the_request_line_costs_the_line_not_the_request(tmp_path, logged):
+@pytest.mark.parametrize(
+    "method,missing_kind", [("record_request", "request"), ("record_response", "response")]
+)
+def test_a_failure_in_recording_costs_the_line_not_the_request(
+    tmp_path, logged, method, missing_kind
+):
     trace = make_trace(tmp_path)
     app = traced_app(trace)
 
@@ -1179,207 +1158,24 @@ def test_a_failure_in_the_request_line_costs_the_line_not_the_request(tmp_path, 
         return {"ok": True}
 
     with TestClient(app) as client, pytest.MonkeyPatch.context() as patch:
-        patch.setattr(RequestTrace, "record_request", broken)
+        patch.setattr(RequestTrace, method, broken)
         for _ in range(3):
             assert client.post(CHAT, json={"a": 1}).json() == {"ok": True}
-    assert lines(tmp_path, "requests") == []
-    assert [line["status"] for line in lines(tmp_path, "responses")] == ["completed"] * 3, (
-        "the response lines still stand, with their trace ids, so the loss is visible"
+
+    if missing_kind == "request":
+        assert lines(tmp_path, "requests") == []
+        assert [line["status"] for line in lines(tmp_path, "responses")] == ["completed"] * 3
+    else:
+        assert [line["body"] for line in lines(tmp_path, "requests")] == [{"a": 1}] * 3
+        assert lines(tmp_path, "responses") == []
+    assert (
+        len(
+            [
+                m
+                for m in logged
+                if f"the {missing_kind} line was not recorded (RuntimeError: trace bug)" in m
+            ]
+        )
+        == 1
     )
-    failures = [
-        m for m in logged if "the request line was not recorded (RuntimeError: trace bug)" in m
-    ]
-    assert len(failures) == 1, "the first failure is logged, the rest are counted"
     assert trace._failures == 3
-
-
-def test_a_failure_in_the_response_line_costs_the_line_not_the_request(tmp_path, logged):
-    trace = make_trace(tmp_path)
-    app = traced_app(trace)
-
-    def broken(self, **kwargs):
-        raise RuntimeError("trace bug")
-
-    @app.post(CHAT)
-    async def chat(request: Request):
-        return {"ok": True}
-
-    with TestClient(app) as client, pytest.MonkeyPatch.context() as patch:
-        patch.setattr(RequestTrace, "record_response", broken)
-        assert client.post(CHAT, json={"a": 1}).json() == {"ok": True}
-    assert [line["body"] for line in lines(tmp_path, "requests")] == [{"a": 1}]
-    assert lines(tmp_path, "responses") == []
-    assert [
-        m for m in logged if "the response line was not recorded (RuntimeError: trace bug)" in m
-    ]
-
-
-def test_a_body_less_post_leaves_no_trace(tmp_path):
-    """The disaggregated router polls POST /kv_cache_events on every worker for each request."""
-    trace = make_trace(tmp_path)
-    app = traced_app(trace)
-
-    @app.post("/kv_cache_events")
-    async def kv_cache_events():
-        return {"events": []}
-
-    @app.post(CHAT)
-    async def chat(request: Request):
-        return {}
-
-    with TestClient(app) as client:
-        assert client.post("/kv_cache_events").status_code == 200
-        assert (
-            client.post(CHAT, content=b"", headers={"content-type": "application/json"}).status_code
-            == 200
-        )
-        assert client.post(CHAT, json={"a": 1}).status_code == 200
-    assert [line["body"] for line in lines(tmp_path, "requests")] == [{"a": 1}]
-    assert len(lines(tmp_path, "responses")) == 1
-
-
-# -- the reply's work happens on the writer's thread ---------------------------------
-
-
-def completion_chunk(index, finish_reason=None):
-    """A /v1/completions chunk as the server serializes it: every field present."""
-    chunk = {
-        "id": "cmpl-1",
-        "object": "text_completion",
-        "choices": [
-            {"index": 0, "text": f"t{index}", "logprobs": None, "finish_reason": finish_reason}
-        ],
-        "usage": None,
-    }
-    return f"data: {json.dumps(chunk)}\n\n"
-
-
-def test_frames_that_only_mention_a_marker_are_not_parsed(monkeypatch):
-    """Completion chunks carry "finish_reason":null and "usage":null on every chunk."""
-    stream = "".join(completion_chunk(i) for i in range(300)) + completion_chunk(300, "stop")
-    stream += "data: [DONE]\n\n"
-    parses = []
-    real_loads = json.loads
-    monkeypatch.setattr(
-        "tensorrt_llm.serve.middleware.request_trace.json.loads",
-        lambda s, *a, **k: parses.append(s) or real_loads(s, *a, **k),
-    )
-    summary = summarize_reply({"kind": "sse_text", "body": stream}, "/v1/completions")
-    assert summary == {}, "a text_completion stream is not a chat completion reply"
-    # The two tail frames (the Responses terminal-event probe) plus the one frame whose
-    # finish_reason is set; never the 300 frames that only mention the keys.
-    assert len(parses) <= 3, f"{len(parses)} frames parsed; only the tail and set values may be"
-
-    chat_with_nulls = (
-        "".join(
-            chat_chunk(str(i))
-            .decode()
-            .replace('"finish_reason": null', '"finish_reason": null, "usage": null')
-            for i in range(300)
-        )
-        + chat_chunk(finish_reason="stop").decode()
-    )
-    parses.clear()
-    summary = summarize_reply({"kind": "sse_text", "body": chat_with_nulls}, CHAT)
-    assert summary == {"finish_reasons": ["stop"]}
-    assert len(parses) <= 3
-
-
-def test_the_reply_is_joined_decoded_and_summarized_on_the_writer_thread(tmp_path, monkeypatch):
-    import threading
-
-    trace = make_trace(tmp_path)
-    app = traced_app(trace)
-    loop_thread = []
-    summary_thread = []
-    import tensorrt_llm.serve.middleware.request_trace as module
-
-    real_summarize = module.summarize_reply
-
-    def spying_summarize(payload, route):
-        summary_thread.append(threading.get_ident())
-        return real_summarize(payload, route)
-
-    monkeypatch.setattr(module, "summarize_reply", spying_summarize)
-
-    @app.post(CHAT)
-    async def chat(request: Request):
-        loop_thread.append(threading.get_ident())
-        return sse([chat_chunk("a"), chat_chunk(finish_reason="stop")])
-
-    with TestClient(app) as client:
-        client.post(CHAT, json={})
-    (response_line,) = lines(tmp_path, "responses")
-    assert response_line["finish_reasons"] == ["stop"], "the deferred fields were completed"
-    assert response_line["response"]["kind"] == "sse_text"
-    assert summary_thread and loop_thread and summary_thread[0] != loop_thread[0], (
-        "joining, decoding and summarizing the reply must not run on the event loop"
-    )
-
-
-# -- the disconnect fact ------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_a_completed_reply_to_a_client_that_left_is_marked_disconnected(tmp_path):
-    """Uvicorn accepts a reply for a gone client; the trace keeps the disconnect it saw."""
-    trace = make_trace(tmp_path)
-
-    async def app(scope, receive, send):
-        await wait_for_disconnect(receive)  # the handler polls is_disconnected(), sees it
-        await send(start_message(content_type=b"application/json"))
-        await send(chunk_message(b'{"aborted":true}', more_body=False))
-
-    send, sent = collecting_send()
-    await run_asgi(
-        trace, app, http_scope(), queued_receive(body_message(b'{"a":1}'), DISCONNECT), send
-    )
-    (response_line,) = lines(tmp_path, "responses")
-    assert response_line["status"] == "completed"
-    assert response_line["disconnected"] is True
-    assert response_line["response"] == {"kind": "json", "body": {"aborted": True}}
-
-
-@pytest.mark.asyncio
-async def test_a_disconnect_message_after_the_reply_is_complete_says_nothing(tmp_path):
-    """An ASGI server answers every receive after the response with http.disconnect."""
-    trace = make_trace(tmp_path)
-
-    async def app(scope, receive, send):
-        await send(start_message(content_type=b"application/json"))
-        await send(chunk_message(b"{}", more_body=False))
-        await wait_for_disconnect(receive)  # the synthetic post-response disconnect
-
-    send, sent = collecting_send()
-    await run_asgi(
-        trace, app, http_scope(), queued_receive(body_message(b'{"a":1}'), DISCONNECT), send
-    )
-    (response_line,) = lines(tmp_path, "responses")
-    assert response_line["status"] == "completed"
-    assert "disconnected" not in response_line
-
-
-@pytest.mark.asyncio
-async def test_a_client_disconnect_raised_while_reading_the_body_is_a_client_disconnect(tmp_path):
-    from starlette.requests import ClientDisconnect
-
-    trace = make_trace(tmp_path)
-
-    async def app(scope, receive, send):
-        await Request(scope, receive).body()  # Starlette raises ClientDisconnect here
-
-    send, sent = collecting_send()
-    with pytest.raises(ClientDisconnect):
-        await run_asgi(
-            trace,
-            app,
-            http_scope(),
-            queued_receive(body_message(b'{"a":', more_body=True), DISCONNECT),
-            send,
-        )
-    (request_line,) = lines(tmp_path, "requests")
-    (response_line,) = lines(tmp_path, "responses")
-    assert request_line["body_complete"] is False
-    assert response_line["status"] == "client_disconnected"
-    assert response_line["disconnected"] is True
-    assert response_line["error"].startswith("ClientDisconnect")
