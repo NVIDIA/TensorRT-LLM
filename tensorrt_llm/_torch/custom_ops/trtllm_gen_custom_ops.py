@@ -2198,7 +2198,7 @@ def mxe4m3_mxe2m1_block_scale_moe_runner(
 
 
 @torch.library.custom_op("trtllm::mxe4m3_mxe2m1_block_scale_moe_runner_ext",
-                         mutates_args=())
+                         mutates_args=("output", "topk_weights"))
 def mxe4m3_mxe2m1_block_scale_moe_runner_ext(
         routing_logits: Optional[torch.Tensor],
         routing_bias: Optional[torch.Tensor],
@@ -2311,6 +2311,9 @@ def mxe4m3_mxe2m1_block_scale_moe_runner_ext(
     if output is not None and do_finalize:
         # Written in place: an empty tensor avoids aliasing an input.
         return [torch.empty(0, device=output.device, dtype=output.dtype)]
+    if not do_finalize and topk_weights is not None:
+        # The native runner returns the supplied buffer in this case.
+        return [result[0], result[1].clone(), result[2]]
     return list(result)
 
 
@@ -2359,12 +2362,10 @@ def _(routing_logits,
                 (num_tokens, valid_hidden_size or hidden_size),
                 dtype=torch.bfloat16)
         ]
-    tile_tokens_dim = 256
-    expanded = num_tokens * top_k
-    max_padded = fp4_utils.pad_up(
-        expanded + (tile_tokens_dim - 1) * local_num_experts, tile_tokens_dim)
+    # The selected tactic determines the GEMM2 allocation's padded row count.
+    ctx = torch.library.get_ctx()
     outputs = [
-        hidden_states.new_empty((max_padded, hidden_size),
+        hidden_states.new_empty((ctx.new_dynamic_size(), hidden_size),
                                 dtype=torch.bfloat16),
         hidden_states.new_empty((num_tokens, top_k), dtype=torch.bfloat16),
         hidden_states.new_empty((num_tokens, top_k), dtype=torch.int32),
@@ -2372,7 +2373,6 @@ def _(routing_logits,
     if routing_tables is not None and routing_tiles:
         # As the FP4 op's: [num_tokens, top_k], or an empty [0, tile] when the
         # tactic's tile ran on a routing table.
-        ctx = torch.library.get_ctx()
         outputs[2] = outputs[2].new_empty(
             (ctx.new_dynamic_size(), ctx.new_dynamic_size()))
     return outputs

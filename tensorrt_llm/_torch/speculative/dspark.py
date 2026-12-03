@@ -1789,66 +1789,82 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         )
         windows_ready = None
         main_kv_written = False
-        if fork is not None:
-            # Projected on the side stream: request g's interim rows are its first K rows.
-            main_x, kv = fork
-            if kv.shape[1] > K:
-                # The fork projected all rows: the bonus rows' frames are back-filled too.
-                from .dspark_backfill_inputs import ring_main_kv_backfill_inputs
+        window_write_stream = None
+        try:
+            if fork is not None:
+                # Projected on the side stream: request g's interim rows are its first K rows.
+                main_x, kv = fork
+                if kv.shape[1] > K:
+                    # The fork projected all rows: the bonus rows' frames are back-filled too.
+                    from .dspark_backfill_inputs import ring_main_kv_backfill_inputs
 
-                main = torch.cuda.current_stream()
-                side = private_stream(kv.device.index, "dspark_prep_fork")
-                draft_model.dspark_model._dspark_freqs_table(start_pos.device)
-                side.wait_stream(main)
-                with torch.cuda.stream(side):
-                    positions, valid, bonus_x = ring_main_kv_backfill_inputs(
-                        start_pos,
-                        num_accepted_tokens[num_contexts:batch_size],
-                        main_rows,
-                        main_x.flatten(0, 1),
-                        kv.shape[1],
-                    )
+                    main = torch.cuda.current_stream()
+                    side = private_stream(kv.device.index, "dspark_prep_fork")
+                    draft_model.dspark_model._dspark_freqs_table(start_pos.device)
+                    window_write_stream = side
+                    side.wait_stream(main)
+                    for tensor in (num_accepted_tokens, start_pos, slots, kv, main_x, main_rows):
+                        tensor.record_stream(side)
+                    with torch.cuda.stream(side):
+                        positions, valid, bonus_x = ring_main_kv_backfill_inputs(
+                            start_pos,
+                            num_accepted_tokens[num_contexts:batch_size],
+                            main_rows,
+                            main_x.flatten(0, 1),
+                            kv.shape[1],
+                        )
+                        draft_model.write_context_windows_batched(
+                            None, positions, slots, valid, self._kv_windows, kv=kv
+                        )
+                        windows_ready = torch.cuda.Event()
+                        windows_ready.record(side)
+                    bonus_x.record_stream(main)
+                    main_kv_written = True
+                else:
                     draft_model.write_context_windows_batched(
-                        None, positions, slots, valid, self._kv_windows, kv=kv
+                        None, interim_pos, slots, interim_valid, self._kv_windows, kv=kv
                     )
-                    windows_ready = torch.cuda.Event()
-                    windows_ready.record(side)
-                for tensor in (num_accepted_tokens, start_pos, slots, kv, main_x, main_rows):
-                    tensor.record_stream(side)
-                bonus_x.record_stream(main)
-                main_kv_written = True
+                    # index_select: a vectorized gather; advanced indexing runs the generic kernel.
+                    bonus_x = main_x.flatten(0, 1).index_select(0, main_rows)
             else:
+                row_index = torch.cat((interim_rows, main_rows.unsqueeze(1)), dim=1)
+                projected = draft_model.project_captured_rows(
+                    captured, row_index
+                )  # [G, K + 1, hidden]
                 draft_model.write_context_windows_batched(
-                    None, interim_pos, slots, interim_valid, self._kv_windows, kv=kv
+                    None,
+                    interim_pos,
+                    slots,
+                    interim_valid,
+                    self._kv_windows,
+                    main_x=projected[:, :K],
                 )
-                # index_select: a vectorized gather; advanced indexing runs the generic kernel.
-                bonus_x = main_x.flatten(0, 1).index_select(0, main_rows)
-        else:
-            row_index = torch.cat((interim_rows, main_rows.unsqueeze(1)), dim=1)
-            projected = draft_model.project_captured_rows(captured, row_index)  # [G, K + 1, hidden]
-            draft_model.write_context_windows_batched(
-                None, interim_pos, slots, interim_valid, self._kv_windows, main_x=projected[:, :K]
-            )
-            bonus_x = projected[:, K]
+                bonus_x = projected[:, K]
 
-        # Keep the full padded generation batch and all window updates in either
-        # path. Token reuse bypasses only corrected-logit collection and sampling.
-        draft_output = draft_model.forward_batched(
-            None,
-            bonus,
-            start_pos,
-            kv_windows=self._kv_windows,
-            slots=slots,
-            valid_len=valid_len,
-            temperature=0.0,
-            return_confidence=self.return_confidence,
-            return_logits=not return_tokens,
-            all_rank_num_tokens=all_rank_num_tokens,
-            main_x=bonus_x,
-            next_tokens=next_tokens and return_tokens,
-            windows_ready=windows_ready,
-            main_kv_written=main_kv_written,
-        )
+            # Keep the full padded generation batch and all window updates in either
+            # path. Token reuse bypasses only corrected-logit collection and sampling.
+            draft_output = draft_model.forward_batched(
+                None,
+                bonus,
+                start_pos,
+                kv_windows=self._kv_windows,
+                slots=slots,
+                valid_len=valid_len,
+                temperature=0.0,
+                return_confidence=self.return_confidence,
+                return_logits=not return_tokens,
+                all_rank_num_tokens=all_rank_num_tokens,
+                main_x=bonus_x,
+                next_tokens=next_tokens and return_tokens,
+                windows_ready=windows_ready,
+                main_kv_written=main_kv_written,
+            )
+        except BaseException:
+            # A failed eager forward may leave the worker alive before stage zero
+            # has joined the window writer. Drain it before slots can be reused.
+            if window_write_stream is not None and not torch.cuda.is_current_stream_capturing():
+                window_write_stream.synchronize()
+            raise
         confidence = draft_output[1]
         if confidence is not None:
             self._store_confidence(slots, confidence)
@@ -2033,6 +2049,9 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 total_target_tokens,
                 position_ids,
                 all_rank_num_tokens=all_rank_draft_tokens,
+                # Draft length is rank-local. Use the same head eligibility as
+                # peers that draft, so the split head's exchange stays matched.
+                return_tokens=self._can_reuse_draft_tokens(draft_model, spec_metadata),
             )
         elif max(spec_metadata.all_rank_num_gens) > 0:
             draft_model.run_moe_lockstep_noop(all_rank_draft_tokens, logits.device)

@@ -925,6 +925,8 @@ def moe_lowm_fc2(
         or not out.is_contiguous()
     ):
         raise ValueError("out must be a contiguous bf16 [padded rows, H] tensor")
+    if not mx and scale is None:
+        raise ValueError("scale is required for NVFP4 FC2")
     k_tiles = -(-k_valid // tile_k)
     # A cubin's zero-filled K tail adds an exact +0, which the kernel re-applies when it has no tail of its own.
     zero_tail = k_valid % cubin_k_tile != 0 and k_valid % tile_k == 0

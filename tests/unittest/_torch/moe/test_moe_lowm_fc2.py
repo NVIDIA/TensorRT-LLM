@@ -637,20 +637,24 @@ def _mx_inputs(m, shape):
 
 
 @_datacenter_fc2
-@pytest.mark.parametrize("inter", [768])
+@pytest.mark.parametrize("inter,valid_inter", [(640, 640), (768, 768), (768, 736)])
 @torch.inference_mode()
-def test_mx_cute_fc2_matches_the_fc2_cubin(inter, monkeypatch):
+def test_mx_cute_fc2_matches_the_fc2_cubin(inter, valid_inter, monkeypatch):
     """The MXFP4 x MXFP8 runner's un-finalized calls (``mxe4m3_mxe2m1_block_scale_moe_runner_ext``) with
     ``cute_fc2_rows``: the CuTe FC2 in ``mx`` mode after the FC1-only ``run_moe_ext``, bit for bit the FC2 cubin."""
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import MxE4m3MxE2m1BlockScaleMoERunner
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
 
+    monkeypatch.setenv("TLLM_USE_FINE_GRAINED_SYNC", "0")
     m, shape = 6, _MX._replace(inter=inter)
     inputs = _mx_inputs(m, shape)
+    if valid_inter < inter:
+        # Keep the invalid FC2 weights nonzero to expose a missing K-tail mask.
+        inputs[10][..., valid_inter // 2 :].fill_(0x77)
 
     def runner(cute_fc2_rows):
         return MxE4m3MxE2m1BlockScaleMoERunner(
-            shape.num_experts, shape.top_k, None, None, inter, None, None, 0, shape.local, None, 1, 0,
+            shape.num_experts, shape.top_k, None, None, inter, None, valid_inter, 0, shape.local, None, 1, 0,
             do_finalize=False, cute_fc2_rows=cute_fc2_rows,
         )  # fmt: skip
 
@@ -659,7 +663,7 @@ def test_mx_cute_fc2_matches_the_fc2_cubin(inter, monkeypatch):
     tactics = [
         list(t)
         for t in kernel_runner.get_valid_configs(
-            shape.top_k, shape.hidden, inter, shape.local, m, shape.hidden, inter
+            shape.top_k, shape.hidden, inter, shape.local, m, shape.hidden, valid_inter
         )
         if t[0] == _TILE
         and decode_moe.cute_fc2_reproduces(kernel_runner.get_gemm2_kernel_options(*t), mx=True)
@@ -678,3 +682,69 @@ def test_mx_cute_fc2_matches_the_fc2_cubin(inter, monkeypatch):
         calls.clear()
         torch.cuda.synchronize()
         _assert_same_expert_rows(got, ref)
+
+
+@_datacenter_fc2
+@torch.no_grad()
+def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch):
+    from tensorrt_llm._torch.attention.kernels.blackwell.dspark.draft_routing import (
+        dspark_draft_route_mxfp8,
+    )
+    from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
+        mxe4m3_mxe2m1_block_scale_moe_runner_ext as op,
+    )
+
+    monkeypatch.setenv("TLLM_USE_FINE_GRAINED_SYNC", "0")
+    m, offset = 5, 16
+    shape = _MX._replace(num_experts=128, local=16, inter=512, top_k=3)
+    inputs = _mx_inputs(m, shape)
+    logits = torch.full((m, shape.num_experts), -12.0, device="cuda", dtype=torch.float32)
+    # Deliberately route position 0 to a remote expert for every token.
+    logits[:, [0, offset, offset + 1]] = torch.tensor([9.0, 5.0, 3.0], device="cuda")
+    bias = torch.zeros(shape.num_experts, device="cuda", dtype=torch.float32)
+    ids, weights, x, scale, tables = dspark_draft_route_mxfp8(
+        logits,
+        bias,
+        torch.randn(m, shape.hidden, device="cuda", dtype=torch.bfloat16),
+        shape.top_k,
+        _DSV41_ROUTED_SCALE,
+        torch.bfloat16,
+        local_experts=(offset, shape.local),
+        routing_tiles=(_TILE,),
+    )
+    assert tables is not None
+    inputs[2:4] = [x, scale.flatten()]
+    inputs[-2:] = [weights, ids]
+    args = (
+        *inputs[:13], shape.num_experts, shape.top_k, 1, 1, shape.inter, None, None,
+        offset, shape.local, _DSV41_ROUTED_SCALE, 2, 0,
+    )  # fmt: skip
+
+    def choose_tile(name, runners, tuning_config, input_tensors):
+        (runner,) = runners
+        tactic = next(t for t in runner.get_valid_tactics(input_tensors, None) if t[0] == _TILE)
+        return runner, list(tactic)
+
+    monkeypatch.setattr(AutoTuner.get(), "choose_one", choose_tile)
+    routes = dict(topk_weights=weights, topk_ids=ids)
+    table_kwargs = dict(routing_tables=tables, routing_tiles=[_TILE])
+    native = op(*args, False, **routes)
+    tabled = op(*args, False, **routes, **table_kwargs)
+    expected_local = (ids >= offset) & (ids < offset + shape.local)
+    assert expected_local.any() and not expected_local.all()
+    assert torch.equal(native[2] >= 0, expected_local)
+    _assert_same_table_rows(tabled, native, table_kwargs, m, shape.top_k)
+    for result in (native, tabled):
+        assert torch.equal(result[1], weights)
+        assert result[1].data_ptr() != weights.data_ptr()
+    for kwargs in ({}, table_kwargs):
+        torch.library.opcheck(op, (*args, False), routes | kwargs, test_utils=("test_faketensor",))
+
+    (expected,) = op(*args, True, **routes)
+    output = torch.full_like(expected, float("nan"))
+    buffered = routes | dict(output=output)
+    torch.library.opcheck(op, (*args, True), buffered, test_utils=("test_schema",))
+    (placeholder,) = op(*args, True, **buffered)
+    assert placeholder.numel() == 0
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)

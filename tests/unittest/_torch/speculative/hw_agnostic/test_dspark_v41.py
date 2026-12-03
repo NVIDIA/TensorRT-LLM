@@ -35,6 +35,7 @@ from tensorrt_llm._torch.models.modeling_dspark_v41 import (
 from tensorrt_llm._torch.modules.mhc.hyper_connection import mHC
 from tensorrt_llm._torch.moe.fused_moe.routing import DeepSeekV4MoeRoutingMethod
 from tensorrt_llm._torch.speculative.dspark import DSv4DSparkWorker
+from tensorrt_llm._torch.speculative.group_sharded_draft_head import GroupShardedDraftHead
 from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm._torch.speculative.utils import _build_spec_metadata
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -50,6 +51,54 @@ def test_embedded_dspark_metadata_requires_resolved_capture_layers(layer_ids):
     )
     with pytest.raises(ValueError, match="requires nonempty target_layer_ids"):
         _build_spec_metadata(spec, SimpleNamespace(vocab_size=128), 2, 32)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "rows, counts, supported",
+    [
+        (2, [5, 10, 10], True),
+        (2, [5, 10, 5], False),
+        (2, None, False),
+        (2, [5, 10], False),
+        (3, [5, 15, 15], False),
+    ],
+)
+def test_split_head_requires_agreed_group_counts_within_capacity(rows, counts, supported):
+    group = GroupShardedDraftHead.__new__(GroupShardedDraftHead)
+    group.first_dp_rank = 1
+    group.group_size = 2
+    group.max_rows = 10
+    assert group.supports(rows, 5, counts) is supported
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch", ["sm_100", "sm_103", "sm_107"])
+def test_paged_warmup_prepares_only_the_tp_pdl_variant(monkeypatch, arch):
+    from contextlib import nullcontext
+
+    from tensorrt_llm._torch.custom_ops import dspark_attention_custom_op as op
+
+    cache = {}
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(op, "_get_dspark_arch_str", lambda: arch)
+    monkeypatch.setattr(op, "_dspark_attention_kernel_cache", cache)
+    monkeypatch.setattr(op, "_compile_dspark_attention", lambda *args: Mock())
+    for name in (
+        "_compile_dspark_paged_backfill",
+        "_compile_dspark_rmsnorm_rope_page_write",
+        "_compile_dspark_rmsnorm_rope_draft_block",
+    ):
+        monkeypatch.setattr(op, name, Mock())
+
+    op.warmup_paged_dspark(torch.device("cuda", 0), 256, 1, 1e-6, 5, {16, 128}, tp_heads={16})
+
+    expected = {(5, heads, 256, arch, False) for heads in (16, 128)}
+    if arch != "sm_107":
+        expected.add((5, 16, 256, arch, True))
+    assert set(cache) == expected
 
 
 def test_dspark_generation_never_silently_substitutes_missing_captures():

@@ -53,6 +53,45 @@ def test_begin_weight_update_releases_capture_and_prepares_modules() -> None:
     model.layer.pre_reload_weights.assert_called_once_with()
 
 
+@pytest.mark.parametrize("table_ready", [None, False, True])
+def test_begin_weight_update_retires_dspark_stage0_graphs(table_ready, monkeypatch) -> None:
+    from tensorrt_llm._torch.models.modeling_dspark import DSv4DSparkDraftModel
+    from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
+
+    model = nn.Module()
+    model.draft_model = nn.Module()
+    draft = DSv4DSparkDraftModel.__new__(DSv4DSparkDraftModel)
+    nn.Module.__init__(draft)
+    draft._stage0_table = object() if table_ready else None
+    draft._stage0_ready = table_ready
+    draft._stage0_disabled_for_refit = False
+    model.draft_model.dspark_model = draft
+    model_engine = ModelEngine.__new__(ModelEngine)
+    model_engine._cleanup_done = True
+    model_engine.model = model
+    model_engine.model_loader = MagicMock()
+    model_engine._torch_compile_backend = None
+    model_engine._runner = MagicMock()
+    synchronize = MagicMock()
+    monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
+    extension = WorkerExtension.__new__(WorkerExtension)
+    extension.engine = SimpleNamespace(model_engine=model_engine)
+
+    extension.begin_weight_update()
+
+    assert draft._stage0_table is None
+    assert draft._stage0_disabled_for_refit is (table_ready is not None)
+    if table_ready is None:
+        synchronize.assert_not_called()
+        model_engine._runner.release_graphs.assert_not_called()
+    else:
+        synchronize.assert_called_once_with()
+        model_engine._runner.release_graphs.assert_called_once_with(
+            release_nccl_window_owners=False
+        )
+        assert draft._stage0_ready is False
+
+
 def test_finish_weight_update_invalidates_cache_and_recaptures() -> None:
     resource_manager = object()
     model_engine = SimpleNamespace(

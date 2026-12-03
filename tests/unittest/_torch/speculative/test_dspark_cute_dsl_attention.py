@@ -287,7 +287,12 @@ def test_fused_dsv4_dspark_attention_matches_reference(heads, block, page_size):
         pytest.param(128, 256, 1, True, id="managed_page_write_256"),
     ],
 )
-def test_fused_dsv4_dspark_attention_cuda_graph_replay(heads, page_size, batch_repeats, page_write):
+def test_fused_dsv4_dspark_attention_cuda_graph_replay(
+    heads, page_size, batch_repeats, page_write, monkeypatch
+):
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    cache = {}
+    monkeypatch.setattr(attention_op, "_dspark_attention_kernel_cache", cache)
     inputs = _make_inputs(
         3,
         heads=heads,
@@ -324,6 +329,8 @@ def test_fused_dsv4_dspark_attention_cuda_graph_replay(heads, page_size, batch_r
         return output, draft
 
     forward()
+    arch = attention_op._get_dspark_arch_str()
+    assert set(cache) == {(6, heads, page_size, arch, page_write and get_sm_version() != 107)}
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured, draft = forward()
@@ -1523,7 +1530,9 @@ def test_mxfp8_projections_match_bf16(monkeypatch, requests, block):
         "wo_b": (_TP_HIDDEN, _TP_GROUPS * _TP_O_RANK, 0.02),
     }
     # The stage's CSA2 module holds MXFP8 Linears; wo_a comes as the checkpoint's 32x32 pair.
-    attn, weights = types.SimpleNamespace(_fp8_alpha=torch.ones(1, device="cuda")), {}
+    attn = types.SimpleNamespace(_fp8_alpha=torch.ones(1, device="cuda", dtype=torch.float32))
+    weights = {}
+    wo_a = None
     for name, (n, k, std) in shapes.items():
         q, scales, weights[name] = _fp8_rows(n, k, std, gen)
         if name == "wo_a":
@@ -1533,8 +1542,15 @@ def test_mxfp8_projections_match_bf16(monkeypatch, requests, block):
                 weight=q, weight_scale=torch.ops.trtllm.block_scale_interleave(scales)
             )
             setattr(attn, "o_b_proj" if name == "wo_b" else name, linear)
+    assert wo_a is not None
     rows = requests * block
-    mxfp8 = dspark_mxfp8_projections(attn, wo_a, 32, _TP_GROUPS, _TP_O_RANK, _ROPE_DIM, rows)
+    old_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        mxfp8 = dspark_mxfp8_projections(attn, wo_a, 32, _TP_GROUPS, _TP_O_RANK, _ROPE_DIM, rows)
+    finally:
+        torch.set_default_dtype(old_dtype)
+    assert mxfp8 is not None and mxfp8.unit_rotation.dtype == torch.float32
     weights.update(
         q_norm_w=(1 + 0.1 * torch.randn(_TP_Q_RANK, generator=gen, device="cuda")).bfloat16(),
         kv_norm_w=(1 + 0.1 * torch.randn(_TP_HEAD_DIM, generator=gen, device="cuda")).bfloat16(),
@@ -1593,6 +1609,9 @@ def test_mxfp8_projections_match_bf16(monkeypatch, requests, block):
     window_err = rel(mxfp8_window[frames], bf16_window[frames])
     # One MXFP8 rounding of an activation costs about 2-3 % rel L2; the output takes four.
     assert out_err < 8e-2 and window_err < 5e-2
+    # A dropped token can hide in the aggregate across hundreds of requests.
+    row_err = (actual.float() - expected.float()).norm(dim=-1) / expected.float().norm(dim=-1)
+    assert row_err.max().item() < 0.2
 
     graph_window = window.clone()
     graph = torch.cuda.CUDAGraph()

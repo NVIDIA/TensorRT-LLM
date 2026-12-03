@@ -832,6 +832,8 @@ def dspark_attention_forward_batched(
     if mxfp8 is not None:
         from ..attention.backends.sparse.csa2.projection import mxfp8_quantize_rows, rms_norm_mxfp8
 
+        if side is None:
+            raise ValueError("DSpark MXFP8 attention requires CUDA tensors")
         x_act = mxfp8_quantize_rows(x.reshape(rows, -1))
         side.wait_stream(main)
         with torch.cuda.stream(side):
@@ -842,31 +844,31 @@ def dspark_attention_forward_batched(
             block_kv_input = _mxfp8_gemm(x_act, mxfp8.wkv).view(g, block, -1)
         for tensor in x_act:
             tensor.record_stream(side)
-    elif qkv_proj is None:
-        if on_gpu:
-            side.wait_stream(main)
-        with torch.cuda.stream(side) if on_gpu else nullcontext():
-            # Keep the two GEMM outputs live until dispatch so their RMSNorm/RoPE
-            # kernels store directly into attention's physical inputs.
-            main_kv_input = F.linear(main_x, wkv)
-            block_kv_input = F.linear(x, wkv)
-        q_latent = F.linear(x, wq_a)
+        _, *q_act = rms_norm_mxfp8(_mxfp8_gemm(x_act, mxfp8.wq_a), q_norm_w, eps, normalized=False)
+        q = _mxfp8_gemm(q_act, mxfp8.wq_b).view(g, block, n_heads, head_dim)
     else:
-        # One fused q_a + wkv projection; the K/V half reads its output.
-        q_latent, block_kv_input, main_kv_input = _qkv_projections(
-            x,
-            main_x,
-            wq_a=wq_a,
-            wkv=wkv,
-            q_norm_w=q_norm_w,
-            qkv_proj=qkv_proj,
-            use_fused_fp8_input=use_fused_qkv_input_projection,
-        )
-        if on_gpu:
-            side.wait_stream(main)
+        if qkv_proj is None:
+            if side is not None:
+                side.wait_stream(main)
+            with torch.cuda.stream(side) if on_gpu else nullcontext():
+                # Keep these GEMM outputs live for the RMSNorm/RoPE kernels.
+                main_kv_input = F.linear(main_x, wkv)
+                block_kv_input = F.linear(x, wkv)
+            q_latent = F.linear(x, wq_a)
+        else:
+            # One fused q_a + wkv projection; the K/V half reads its output.
+            q_latent, block_kv_input, main_kv_input = _qkv_projections(
+                x,
+                main_x,
+                wq_a=wq_a,
+                wkv=wkv,
+                q_norm_w=q_norm_w,
+                qkv_proj=qkv_proj,
+                use_fused_fp8_input=use_fused_qkv_input_projection,
+            )
+            if side is not None:
+                side.wait_stream(main)
 
-    # Query: low-rank + per-head RMS + RoPE.
-    if mxfp8 is None:
         q = _q_projection(
             q_latent,
             q_norm_w,
@@ -875,9 +877,6 @@ def dspark_attention_forward_batched(
             use_fused_q_input_projection,
             batched_freqs_cis=blk_freqs,
         ).unflatten(-1, (n_heads, head_dim))  # [G, block, h, head_dim]
-    else:
-        _, *q_act = rms_norm_mxfp8(_mxfp8_gemm(x_act, mxfp8.wq_a), q_norm_w, eps, normalized=False)
-        q = _mxfp8_gemm(q_act, mxfp8.wq_b).view(g, block, n_heads, head_dim)
     # Without the per-head norm only the RoPE tails change: rotate them in place (the same
     # kernel arithmetic) instead of copying all of q.
     if q_b_norm_enabled or not _mla_rope_into(q, blk_freqs, q, n_heads, rd, head_dim - rd):
@@ -1168,7 +1167,10 @@ def dspark_mxfp8_projections(
         alpha=attn._fp8_alpha,
         positions=torch.zeros(max_rows, dtype=torch.int32, device=device),
         unit_rotation=torch.cat(
-            (torch.ones(half, device=device), torch.zeros(half, device=device))
+            (
+                torch.ones(half, device=device, dtype=torch.float32),
+                torch.zeros(half, device=device, dtype=torch.float32),
+            )
         ).view(1, -1),
     )
 
@@ -2548,6 +2550,7 @@ class DSv4DSparkDraftModel(nn.Module):
         # The stage-0 token table and whether it passed its check (None: not checked yet).
         self._stage0_table = None
         self._stage0_ready: Optional[bool] = None
+        self._stage0_disabled_for_refit = False
 
     def post_load_weights(self, weights: Optional[Dict] = None) -> None:
         """Transform draft linears and bind the selected attention backend."""
@@ -2678,6 +2681,7 @@ class DSv4DSparkDraftModel(nn.Module):
         self._tp_attention_ready = True
         if (
             self._stage0_table is None
+            and not self._stage0_disabled_for_refit
             and os.environ.get(_STAGE0_TABLE_ENV, "1") == "1"
             and get_sm_version() in (100, 103)
             # It serves only captured steps, whose stage 0 needs the coefficient stream.
@@ -2696,6 +2700,21 @@ class DSv4DSparkDraftModel(nn.Module):
                 device,
                 hc_mult=self.hc_mult,
             )
+
+    def disable_stage0_table_for_refit(self) -> bool:
+        """Disable the token table before refit can overwrite its source weights.
+
+        Graphs that captured the gather must be retired. Check for a table that
+        was allocated even if validation then rejected it on this TP rank.
+        """
+        if self._stage0_disabled_for_refit or (
+            self._stage0_table is None and self._stage0_ready is None
+        ):
+            return False
+        torch.cuda.synchronize()
+        self._stage0_disabled_for_refit = True
+        self._stage0_table, self._stage0_ready = None, False
+        return True
 
     def _tp_attention_step(
         self,
@@ -2724,6 +2743,7 @@ class DSv4DSparkDraftModel(nn.Module):
         stage = self.mtp_layers[0]
         attn = stage.self_attn
         qkv_weight, qkv_scale, q_rank = stage._dspark_tp_qkv
+        assert self.embed_tokens is not None
         return Stage0Weights(
             embed=self.embed_tokens.weight,
             hc_mult=self.hc_mult,
@@ -2752,6 +2772,7 @@ class DSv4DSparkDraftModel(nn.Module):
             or os.environ.get(_STAGE0_TABLE_ENV, "1") != "1"
             or get_sm_version() not in (100, 103)
             or not self._fuses_moe_boundary(rows)
+            or self.embed_tokens is None
             or self.embed_tokens.tp_size != 1
             or self.mtp_layers[0]._mhc_coeff_stream is None
         ):
