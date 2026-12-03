@@ -472,7 +472,7 @@ def _lm_head_nvfp4_enabled(model_config: ModelConfig) -> bool:
     sm = get_sm_version()
     return (
         cfg is not None
-        and cfg.quant_algo == QuantAlgo.W4A16_NVFP4
+        and cfg.quant_algo in (QuantAlgo.W4A16_NVFP4, QuantAlgo.NVFP4)
         and _has_nvfp4_gemm_block_width(cfg)
         and (is_sm_100f(sm) or is_sm_120f(sm))
         and not getattr(pretrained, "tie_word_embeddings", False)
