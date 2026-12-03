@@ -70,16 +70,34 @@ def time_layer_copy(
     """
     rank, size, homes = transport.ep_rank, geometry.ep_size, geometry.local_experts
     replicas = active_slots(geometry) // size - homes
-    experts = [
-        (layer, homes + j, (rank + size // 2 + j) % size, j % homes) for j in range(replicas)
-    ]
-    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-    torch.cuda.synchronize()
-    transport.allgather(None)
-    for _ in range(2):
-        transport.copy(experts, stream, start, end)
-        end.synchronize()
-    return max(transport.allgather(start.elapsed_time(end))) / max(1, replicas)
+
+    def agreed(local: Callable) -> list:
+        try:
+            value = local()
+        except Exception as error:  # noqa: BLE001 - every EP rank must reach the vote
+            value = f"{type(error).__name__}: {error}"
+        votes = transport.allgather(value)
+        for rank, vote in enumerate(votes):
+            if isinstance(vote, str):
+                raise RuntimeError(f"adaptive EPLB startup copy failed on EP rank {rank}: {vote}")
+        return votes
+
+    def measure() -> float:
+        experts = [
+            (layer, homes + j, (rank + size // 2 + j) % size, j % homes) for j in range(replicas)
+        ]
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        for _ in range(2):
+            try:
+                transport.copy(experts, stream, start, end)
+                end.synchronize()
+            except Exception:
+                stream.synchronize()  # a partial submission may have no recorded end event
+                raise
+        return start.elapsed_time(end)
+
+    agreed(torch.cuda.synchronize)  # all source ranks finish migration before any peer reads
+    return max(agreed(measure)) / max(1, replicas)
 
 
 TERMS = ("per_active_slot_us", "route_us")  # a calibration file's optional costs per bucket (us)
