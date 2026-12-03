@@ -259,9 +259,7 @@ class _ChunkOutput:
             self.error = self.failure(error)
         # Only a decode after the rollout reads the request's latents.
         self.keep_latents = (
-            self.decoder is None
-            and self.error is None
-            and (pipe.rank == 0 or pipe._parallel_vae_enabled)
+            self.decoder is None and self.error is None and pipe._keeps_rollout_latents()
         )
 
     def put(self, f0: int, f1: int, chunk: torch.Tensor) -> None:
@@ -484,6 +482,12 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 "one fused QKV projection and static FP8 keeps Q, K and V separate. Use the "
                 "BF16 checkpoint."
             )
+        mapping = getattr(self.pipeline_config, "visual_gen_mapping", None)
+        if mapping is not None and mapping.tp_size > 1:
+            raise ValueError(
+                f"Cosmos3 Sim does not support tensor parallelism (tp_size={mapping.tp_size}): "
+                "the prompt tower must run without collectives. Use Ulysses parallelism."
+            )
         self.sim = self.resolver.config().require_rollout().with_window(*self._window)
         if self.sim.history_frames is None:
             logger.info("Cosmos3 Sim: full history, the K/V cache is sized from free memory.")
@@ -657,10 +661,10 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         self, video_tensor, mode, num_frames, generator, *, content_h, content_w
     ):
         """``(latents, velocity_mask, condition)`` of a rollout from its one-frame clip.
-        ``latents`` ``[1, C, T, H, W]`` is an uninitialized buffer: the rollout writes
-        its frames there when the video is decoded after it. ``velocity_mask``
-        ``[1, 1, 1, 1, 1]`` (zero) and ``condition`` ``[1, C, 1, H, W]`` cover latent
-        frame 0, the only one the request gives."""
+        ``latents`` ``[1, C, T, H, W]`` is the request's latent buffer (see
+        ``_rollout_latents``). ``velocity_mask`` ``[1, 1, 1, 1, 1]`` (zero) and
+        ``condition`` ``[1, C, 1, H, W]`` cover latent frame 0, the only one the
+        request gives."""
         del mode, generator
         condition = crop_action_latent(
             self._encode_video_tensor(video_tensor),
@@ -672,13 +676,34 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             raise ValueError(
                 f"Cosmos3 Sim first-frame latent has {condition.shape[2]} frames, expected 1."
             )
-        latents = torch.empty(
-            (1, condition.shape[1], self._latent_frames(num_frames), *condition.shape[-2:]),
-            device=self.device,
-            dtype=self.dtype,
+        latents = self._rollout_latents(
+            condition.shape[1], self._latent_frames(num_frames), *condition.shape[-2:]
         )
         velocity_mask = torch.zeros((1, 1, 1, 1, 1), device=self.device, dtype=self.dtype)
         return latents, velocity_mask, condition
+
+    def _prepare_latents(self, height, width, num_frames, generator):
+        """The latent buffer of a request that gives no first frame. Every chunk draws
+        its own noise, so none is drawn here."""
+        del generator
+        s = self.vae_scale_factor_spatial
+        return self._rollout_latents(
+            self._tf.latent_channel_size, self._latent_frames(num_frames), height // s, width // s
+        )
+
+    def _rollout_latents(self, channels: int, frames: int, height: int, width: int):
+        """The request's latents ``[1, C, T, H, W]``, uninitialized. A rank that decodes
+        the video after the rollout gets storage for every frame, which the rollout
+        fills. On any other rank nothing reads or writes the frames, only the shape:
+        the tensor is one frame of storage expanded over ``T``."""
+        if self._keeps_rollout_latents():
+            return torch.empty(
+                (1, channels, frames, height, width), device=self.device, dtype=self.dtype
+            )
+        one_frame = torch.empty(
+            (1, channels, 1, height, width), device=self.device, dtype=self.dtype
+        )
+        return one_frame.expand(1, channels, frames, height, width)
 
     def _prepare_request_latents(self, request, **kwargs):
         if not request.do_action and kwargs.get("action") is not None:
@@ -1128,10 +1153,12 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             )
         if self._is_warmup and not self._pool_settled:
             self._fit_measuring_pool(tokens_per_frame, prepared.video_latents.shape[2])
-        # Building the pool and opening the cache can fail on one rank alone (out of
-        # memory); the ranks agree on the outcome before the prompt tower's collectives.
+        # Building the pool, opening the cache and writing the prompt's K/V run on this
+        # rank alone (the prompt tower has no collective) and can fail on it alone (out
+        # of memory); the ranks agree on the outcome before the first chunk's collectives.
         kv_cache = None
         setup_error: Optional[Exception] = None
+        offload = self.offloader.context_if_requested
         try:
             kv_cache = self._kv_cache_manager()
             history_frames = self._history_frames_for(tokens_per_frame)
@@ -1141,6 +1168,12 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 self._rollout_spec(history_frames, tokens_per_frame),
                 pin_tokens=text_len + sim.sink_frames * tokens_per_frame,
             )
+            # The text tower runs over the whole text cache for every prompt: one
+            # shape, so nothing about it is set up inside a request.
+            tf.write_prompt_kv(
+                kv_cache, cond_ids, text_len, sim.text_cache_max_len, offload_context=offload
+            )
+            kv_cache.commit(text_len)
         except Exception as error:
             setup_error = error
         try:
@@ -1148,17 +1181,6 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         except Exception:
             if kv_cache is not None and kv_cache.is_open:
                 kv_cache.close()
-            raise
-        offload = self.offloader.context_if_requested
-        try:
-            # The text tower runs over the whole text cache for every prompt: one
-            # shape, so nothing about it is set up inside a request.
-            tf.write_prompt_kv(
-                kv_cache, cond_ids, text_len, sim.text_cache_max_len, offload_context=offload
-            )
-            kv_cache.commit(text_len)
-        except Exception:
-            kv_cache.close()
             raise
         given = prepared.velocity_mask is not None and prepared.condition_latents is not None
         return _SimRollout(
@@ -1335,6 +1357,11 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             and hasattr(self.vae, "decode_stream_step")
             and not self.offloader.stages()
         )
+
+    def _keeps_rollout_latents(self) -> bool:
+        """Whether this rank decodes the video after the rollout, from the request's
+        latents, which the rollout then fills."""
+        return not self._streams_decode() and (self.rank == 0 or self._parallel_vae_enabled)
 
     def _scale_latents_for_decode(self, latents):
         """Latents as ``self.vae.decode`` takes them: unchanged when the VAE applies the
