@@ -14,6 +14,7 @@
 # limitations under the License.
 """``TrtllmCutedslGroupedGemmNvfp4Impl``: ``trtllm.cutedsl.grouped_gemm.nvfp4``."""
 
+import functools
 import os
 
 import torch
@@ -273,6 +274,7 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
             recv_expert_count=plan.recv_expert_count,
             deep_ep_expert_capacity=plan.deep_ep_expert_capacity,
             use_deep_ep_direct_metadata=plan.use_deep_ep_direct_metadata,
+            compact_dispatch_output=plan.compact_dispatch_output,
             x_ready_event=ctx.x_ready_event,
             sort_tables=ctx.sort_tables,
         )
@@ -290,6 +292,7 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
         recv_expert_count: torch.Tensor | None = None,
         deep_ep_expert_capacity: int | None = None,
         use_deep_ep_direct_metadata: bool = False,
+        compact_dispatch_output: bool = False,
         x_ready_event: torch.cuda.Event | None = None,
         sort_tables: MoESortTables | None = None,
     ) -> torch.Tensor:
@@ -362,8 +365,26 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
                 moe_output,
             ]
         else:
-            forward_impl = self.run_moe_nvfp4_impl
-            workload_identity = None
+            # Retain the existing cache key whenever the executed FC1 kernel is unchanged;
+            # distinguish only the sparse padded dispatches that switch from fc1_zero to
+            # moe_output_memset_inplace so they do not share tactics with compact eager DeepEP.
+            switched_to_sparse_memset = (
+                isinstance(self.routing_method, DeepSeekV4MoeRoutingMethod)
+                and self.use_fused_finalize
+                and enable_alltoall
+                and self.mapping.moe_ep_size >= 2 * effective_top_k
+                and not compact_dispatch_output
+                and get_sm_version() != 107
+                and not use_direct_expert_metadata
+                and self.activation_type == ActivationType.Swiglu
+                and moe_output.is_contiguous()
+            )
+            forward_impl = (
+                functools.partial(self.run_moe_nvfp4_impl, compact_dispatch_output=True)
+                if compact_dispatch_output
+                else self.run_moe_nvfp4_impl
+            )
+            workload_identity = ("sparse_memset",) if switched_to_sparse_memset else None
             tuner_key = "CuteDslFusedMoE::run_moe_nvfp4"
             inputs = [
                 x,
@@ -424,6 +445,7 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
         recv_expert_count: torch.Tensor | None = None,
         deep_ep_expert_capacity: int | None = None,
         use_count_native_expert_metadata: bool = False,
+        compact_dispatch_output: bool = False,
         sort_tables: MoESortTables | None = None,
     ) -> torch.Tensor:
         """NVFP4 MoE through the single-tensor CuteDSL ops.
@@ -494,11 +516,16 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
 
         # With the expert all-to-all, FC1's scheduler warp zeroes the FC2 finalize output while FC1
         # runs instead of a memset, which could only start once FC1's persistent CTAs drain. It
-        # zeroes the whole output, so it is kept to the DeepSeek-V4 MoE it was measured on.
+        # zeroes the whole output, so it is kept to layouts that avoid worst-case padding
+        # (compact_dispatch_output, e.g. eager DeepEP) or satisfy the empirical heuristic
+        # moe_ep_size < 2 * effective_top_k on the DeepSeek-V4 MoE it was measured on; sparser
+        # padded layouts (DeepEP low-latency with effective_top_k == 1 and wide-EP all-to-all) keep
+        # moe_output_memset_inplace's active-row kernel.
         fc1_zero = (
             isinstance(self.routing_method, DeepSeekV4MoeRoutingMethod)
             and self.use_fused_finalize
             and enable_alltoall
+            and (self.mapping.moe_ep_size < 2 * effective_top_k or compact_dispatch_output)
             and not use_rubin
             and not use_count_native_expert_metadata
             and self.activation_type == ActivationType.Swiglu

@@ -63,6 +63,7 @@ from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.moe.fused_moe import (
     DeepSeekV3MoeRoutingMethod,
+    DeepSeekV4MoeRoutingMethod,
     DefaultMoeRoutingMethod,
     RenormalizeMoeRoutingMethod,
     RenormalizeNaiveMoeRoutingMethod,
@@ -78,7 +79,7 @@ from tensorrt_llm._torch.moe.fused_moe.activation import (
     install_activation_params,
     materialize_activation_params,
 )
-from tensorrt_llm._torch.moe.fused_moe.communication import NVLinkOneSided
+from tensorrt_llm._torch.moe.fused_moe.communication import DeepEP, NVLinkOneSided
 from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep_low_latency import DeepEPLowLatency
 from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
 from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe_backend
@@ -1267,6 +1268,384 @@ def test_scheduler_selects_cutedsl_deep_ep_direct_metadata(
     assert backend.can_use_deep_ep_direct_metadata(supports_post_quant) is expected
 
 
+def _setup_cutedsl_nvfp4_fc1_zero_env(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    moe_ep_size: int,
+    num_experts: int = 384,
+    top_k: int = 6,
+    hidden_size: int = 128,
+    intermediate_size: int = 128,
+    num_tokens: int = 4,
+):
+    """Build a GPU-free TrtllmCutedslGroupedGemmNvfp4Impl with stubbed FC1/FC2/memset ops."""
+    import tensorrt_llm._torch.moe.fused_moe.cutedsl.grouped_gemm.nvfp4 as nvfp4_mod
+    import tensorrt_llm._torch.moe.fused_moe.cutedsl.runners as runners_mod
+
+    class _DummyEvent:
+        def record(self, stream=None):
+            return None
+
+        def wait(self, stream=None):
+            return None
+
+    monkeypatch.setattr(torch.cuda, "Stream", lambda *args, **kwargs: object())
+    monkeypatch.setattr(torch.cuda, "Event", lambda *args, **kwargs: _DummyEvent())
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *args, **kwargs: "GB300")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (10, 3))
+    _record_streams(monkeypatch)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, _stream: None)
+    monkeypatch.setattr(nvfp4_mod, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(runners_mod, "get_sm_version", lambda: 103)
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "get", classmethod(lambda cls: tuner))
+
+    bias = torch.zeros(num_experts, dtype=torch.float32)
+    routing_method = DeepSeekV4MoeRoutingMethod(
+        top_k=top_k,
+        n_group=1,
+        topk_group=1,
+        routed_scaling_factor=1.5,
+        callable_e_score_correction_bias=lambda: bias,
+        callable_tid2eid=lambda: torch.zeros(0, dtype=torch.int32),
+        is_hashed=False,
+    )
+    mapping = Mapping(
+        world_size=moe_ep_size,
+        rank=0,
+        tp_size=moe_ep_size,
+        moe_ep_size=moe_ep_size,
+        moe_tp_size=1,
+        enable_attention_dp=True,
+    )
+    model_config = ModelConfig(
+        quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4),
+        mapping=mapping,
+    )
+    backend = TrtllmCutedslGroupedGemmNvfp4Impl(
+        routing_method=routing_method,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        dtype=torch.bfloat16,
+        model_config=model_config,
+    )
+
+    memset_calls = []
+    fc1_zero_calls = []
+    fc1_plain_calls = []
+
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "moe_sort",
+        lambda **kwargs: tuple(torch.zeros(1, dtype=torch.int32) for _ in range(6)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "moe_output_memset_inplace",
+        lambda **kwargs: memset_calls.append(kwargs),
+        raising=False,
+    )
+
+    def _fake_fc1_out() -> Tuple[torch.Tensor, torch.Tensor]:
+        return (
+            torch.zeros((num_tokens, intermediate_size // 2), dtype=torch.uint8),
+            torch.zeros((num_tokens, intermediate_size // 16), dtype=torch.uint8),
+        )
+
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell",
+        lambda **kwargs: (fc1_plain_calls.append(kwargs), _fake_fc1_out())[1],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_zero_blackwell",
+        lambda **kwargs: (fc1_zero_calls.append(kwargs), _fake_fc1_out())[1],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell",
+        lambda **kwargs: None,
+        raising=False,
+    )
+
+    return backend, mapping, tuner, memset_calls, fc1_zero_calls, fc1_plain_calls
+
+
+def _build_deepep_scheduler_plan(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    mapping: Mapping,
+    num_slots: int,
+    hidden_size: int,
+    use_cuda_graph: bool,
+    moe_output: torch.Tensor,
+) -> MoECommPlan:
+    """Build a production MoECommPlan via ExternalCommMoEScheduler for a mocked DeepEP comm."""
+    import tensorrt_llm._torch.moe.fused_moe.communication.deep_ep as deep_ep_mod
+    from tensorrt_llm._torch.moe.fused_moe.moe_scheduler import ExternalCommMoEScheduler
+
+    monkeypatch.setattr(DeepEP, "is_platform_supported", staticmethod(lambda: True))
+    monkeypatch.setattr(deep_ep_mod, "local_mpi_size", lambda: mapping.moe_ep_size)
+    fake_buffer = SimpleNamespace(reserve=lambda *args, **kwargs: None)
+    monkeypatch.setattr(deep_ep_mod.buffer_pool, "get_buffer", lambda _mapping: fake_buffer)
+
+    comm = DeepEP(
+        mapping=mapping,
+        num_slots=num_slots,
+        hidden_size=hidden_size,
+        weight_dtype=torch.bfloat16,
+        quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4),
+        expert_size_per_partition=num_slots // mapping.moe_ep_size,
+        use_cuda_graph=use_cuda_graph,
+    )
+    scheduler = ExternalCommMoEScheduler(SimpleNamespace(comm=comm, enable_alltoall=True))
+    plan = scheduler._build_comm_plan(
+        all_rank_num_tokens=[moe_output.size(0)] * mapping.moe_ep_size,
+        output_dtype=torch.bfloat16,
+        do_finalize=True,
+    )
+    return dataclasses.replace(plan, moe_output=moe_output)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "moe_ep_size,effective_top_k,expect_fc1_zero",
+    [
+        (2, 6, True),
+        (4, 6, True),
+        (4, 3, True),
+        (8, 6, True),
+        (2, 1, False),
+        (4, 1, False),
+        (16, 6, False),
+        (32, 6, False),
+    ],
+    ids=[
+        "dense_ep2_k6",
+        "dense_ep4_k6",
+        "moderate_ep4_k3",
+        "moderate_ep8_k6",
+        "sparse_deep_ep_ll_ep2",
+        "sparse_deep_ep_ll_ep4",
+        "sparse_ep16_k6",
+        "sparse_ep32_k6",
+    ],
+)
+def test_cutedsl_nvfp4_fc1_zero_restricted_to_dense_alltoall(
+    monkeypatch: pytest.MonkeyPatch,
+    moe_ep_size: int,
+    effective_top_k: int,
+    expect_fc1_zero: bool,
+) -> None:
+    """Padded all-to-all layouts keep FC1 whole-buffer zeroing only when
+    moe_ep_size < 2 * effective_top_k; sparser layouts use moe_output_memset_inplace."""
+    from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
+
+    num_tokens, hidden_size = 4, 128
+    backend, _, _, memset_calls, fc1_zero_calls, fc1_plain_calls = (
+        _setup_cutedsl_nvfp4_fc1_zero_env(
+            monkeypatch,
+            moe_ep_size=moe_ep_size,
+            hidden_size=hidden_size,
+            num_tokens=num_tokens,
+        )
+    )
+    moe_output = torch.empty((num_tokens, hidden_size), dtype=torch.bfloat16)
+    ctx = MoERunContext(
+        x=torch.zeros((num_tokens, hidden_size // 2), dtype=torch.uint8),
+        x_sf=torch.zeros((num_tokens, hidden_size // 16), dtype=torch.uint8),
+        token_selected_experts=torch.zeros((num_tokens, effective_top_k), dtype=torch.int32),
+        token_final_scales=torch.ones((num_tokens, effective_top_k), dtype=torch.float32),
+        comm_plan=MoECommPlan(
+            input_sf_swizzled=False,
+            enable_alltoall=True,
+            moe_output=moe_output,
+            payload_in_workspace=False,
+        ),
+    )
+
+    out = backend.run_moe(ctx)
+    assert out is moe_output
+    if expect_fc1_zero:
+        assert len(fc1_zero_calls) == 1
+        assert fc1_zero_calls[0]["zero_out"] is moe_output
+        assert len(fc1_plain_calls) == 0
+        assert len(memset_calls) == 0
+    else:
+        assert len(fc1_zero_calls) == 0
+        assert len(fc1_plain_calls) == 1
+        assert len(memset_calls) == 1
+        assert memset_calls[0]["input"] is moe_output
+        assert memset_calls[0]["ep_size"] == moe_ep_size
+        assert memset_calls[0]["top_k"] == effective_top_k
+        assert memset_calls[0]["enable_alltoall"] is True
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "moe_ep_size,effective_top_k,use_cuda_graph,expect_fc1_zero",
+    [
+        (4, 3, False, True),
+        (4, 3, True, True),
+        (8, 3, False, True),
+        (8, 3, True, False),
+    ],
+    ids=[
+        "eager_deepep_ep4_k3",
+        "cuda_graph_deepep_ep4_k3",
+        "eager_deepep_ep8_k3",
+        "cuda_graph_deepep_ep8_k3",
+    ],
+)
+def test_cutedsl_nvfp4_fc1_zero_preserves_compact_eager_deepep(
+    monkeypatch: pytest.MonkeyPatch,
+    moe_ep_size: int,
+    effective_top_k: int,
+    use_cuda_graph: bool,
+    expect_fc1_zero: bool,
+) -> None:
+    """Through the scheduler's MoECommPlan, eager DeepEP preserves FC1 whole-buffer zeroing even
+    at moe_ep_size >= 2 * effective_top_k, while padded CUDA-graph DeepEP follows the cutoff."""
+    from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
+
+    num_experts, num_tokens, hidden_size = 128, 4, 128
+    backend, mapping, _, memset_calls, fc1_zero_calls, fc1_plain_calls = (
+        _setup_cutedsl_nvfp4_fc1_zero_env(
+            monkeypatch,
+            moe_ep_size=moe_ep_size,
+            num_experts=num_experts,
+            top_k=effective_top_k,
+            hidden_size=hidden_size,
+            num_tokens=num_tokens,
+        )
+    )
+    moe_output = torch.empty((num_tokens, hidden_size), dtype=torch.bfloat16)
+    plan = _build_deepep_scheduler_plan(
+        monkeypatch,
+        mapping=mapping,
+        num_slots=num_experts,
+        hidden_size=hidden_size,
+        use_cuda_graph=use_cuda_graph,
+        moe_output=moe_output,
+    )
+    ctx = MoERunContext(
+        x=torch.zeros((num_tokens, hidden_size // 2), dtype=torch.uint8),
+        x_sf=torch.zeros((num_tokens, hidden_size // 16), dtype=torch.uint8),
+        token_selected_experts=torch.zeros((num_tokens, effective_top_k), dtype=torch.int32),
+        token_final_scales=torch.ones((num_tokens, effective_top_k), dtype=torch.float32),
+        comm_plan=plan,
+    )
+
+    out = backend.run_moe(ctx)
+    assert out is moe_output
+    if expect_fc1_zero:
+        assert len(fc1_zero_calls) == 1
+        assert fc1_zero_calls[0]["zero_out"] is moe_output
+        assert len(fc1_plain_calls) == 0
+        assert len(memset_calls) == 0
+    else:
+        assert len(fc1_zero_calls) == 0
+        assert len(fc1_plain_calls) == 1
+        assert len(memset_calls) == 1
+        assert memset_calls[0]["input"] is moe_output
+        assert memset_calls[0]["ep_size"] == moe_ep_size
+        assert memset_calls[0]["top_k"] == effective_top_k
+        assert memset_calls[0]["enable_alltoall"] is True
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "moe_ep_size,effective_top_k,use_cuda_graph,expect_cache_hit",
+    [
+        (2, 6, False, True),
+        (8, 3, False, True),
+        (8, 3, True, False),
+    ],
+    ids=[
+        "eager_deepep_ep2_k6_reuses_key",
+        "eager_deepep_ep8_k3_reuses_key",
+        "cuda_graph_deepep_ep8_k3_separates_key",
+    ],
+)
+def test_cutedsl_nvfp4_fc1_zero_cache_key_scopes_to_changed_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    moe_ep_size: int,
+    effective_top_k: int,
+    use_cuda_graph: bool,
+    expect_cache_hit: bool,
+) -> None:
+    """Unchanged fc1_zero dispatches (including eager DeepEP) keep hitting a pre-existing tuned
+    tactic under the original cache key; only dispatches switched to sparse memset separate."""
+    from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
+
+    num_experts, num_tokens, hidden_size = 128, 4, 128
+    backend, mapping, tuner, _, fc1_zero_calls, fc1_plain_calls = _setup_cutedsl_nvfp4_fc1_zero_env(
+        monkeypatch,
+        moe_ep_size=moe_ep_size,
+        num_experts=num_experts,
+        top_k=effective_top_k,
+        hidden_size=hidden_size,
+        num_tokens=num_tokens,
+    )
+    x = torch.zeros((num_tokens, hidden_size // 2), dtype=torch.uint8)
+    x_sf = torch.zeros((num_tokens, hidden_size // 16), dtype=torch.uint8)
+    experts = torch.zeros((num_tokens, effective_top_k), dtype=torch.int32)
+    scales = torch.ones((num_tokens, effective_top_k), dtype=torch.float32)
+    moe_output = torch.empty((num_tokens, hidden_size), dtype=torch.bfloat16)
+
+    # Seed the pre-existing autotuner key (workload_identity=None) with tile_size=256.
+    baseline_runner = CuteDslFusedMoENvfp4Runner(
+        forward_impl=backend.run_moe_nvfp4_impl,
+        num_experts=num_experts,
+        top_k=effective_top_k,
+        num_local_experts=num_experts // moe_ep_size,
+        local_expert_offset=0,
+        enable_finalize_fusion=True,
+        enable_alltoall=True,
+        spread_tuning_tokens=True,
+    )
+    weight_view = backend._build_local_weight_view()
+    input_shapes = tuple(
+        tuner._get_input_sizes([x, experts, scales, x_sf, moe_output, weight_view])
+    )
+    baseline_key = tuner.profiling_cache.get_cache_key(
+        "CuteDslFusedMoE::run_moe_nvfp4",
+        baseline_runner,
+        input_shapes,
+        baseline_runner.get_tuning_config(),
+        apply_map_to_tuning_buckets=True,
+    )
+    tuner.profiling_cache.cache[baseline_key] = (0, 256, 0.1)
+
+    plan = _build_deepep_scheduler_plan(
+        monkeypatch,
+        mapping=mapping,
+        num_slots=num_experts,
+        hidden_size=hidden_size,
+        use_cuda_graph=use_cuda_graph,
+        moe_output=moe_output,
+    )
+    ctx = MoERunContext(
+        x=x,
+        x_sf=x_sf,
+        token_selected_experts=experts,
+        token_final_scales=scales,
+        comm_plan=plan,
+    )
+    backend.run_moe(ctx)
+    if expect_cache_hit:
+        assert len(fc1_zero_calls) == 1
+        assert fc1_zero_calls[0]["tile_size"] == 256
+    else:
+        assert len(fc1_plain_calls) == 1
+        assert fc1_plain_calls[0]["tile_size"] == 128
+
+
 @pytest.mark.cpu_only
 def test_other_backend_rejects_deep_ep_direct_metadata() -> None:
     backend = TrtllmCutlassNvfp4Impl.__new__(TrtllmCutlassNvfp4Impl)
@@ -2216,6 +2595,7 @@ def test_cutedsl_finalize_weights_once_with_the_router_weight_on_the_input(leaf_
             recv_expert_count=None,
             deep_ep_expert_capacity=None,
             use_deep_ep_direct_metadata=False,
+            compact_dispatch_output=False,
         ),
     )
     leaf_cls.run_moe(backend, ctx)
