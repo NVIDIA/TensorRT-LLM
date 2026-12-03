@@ -6115,7 +6115,7 @@ class K31VLWrapper(PreTrainedModel):
         # The weight loader builds MoonViT for local image prefill. A disaggregated
         # generation worker consumes the image KV from its context worker.
         self.mm_encoder: Optional[K31VisionTower] = None
-        self._skip_mm_encoder = not model_config.has_local_mm_encoder
+        self._skip_mm_encoder = model_config.disable_mm_encoder
 
         text_model_config = copy.copy(model_config)
         assert hasattr(config, "text_config"), "Kimi K3.1 config must have text_config"

@@ -13,7 +13,6 @@ import triton.language as tl
 
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     CUDAGraphRunner, CUDAGraphRunnerConfig)
-from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.mapping import Mapping
 
 
@@ -269,19 +268,6 @@ def create_mock_cuda_graph_runner(
                                    static_input_ids=static_input_ids,
                                    static_position_ids=static_position_ids)
     return CUDAGraphRunner(config)
-
-
-class MultimodalInputProcessorStub(BaseMultimodalInputProcessor):
-    """A multimodal input processor for a stand-in engine. It loads no tokenizer."""
-
-    processor = tokenizer = config = dtype = None
-
-    def __init__(self) -> None:
-        pass
-
-    def call_with_text_prompt(self, inputs: object,
-                              sampling_params: object) -> None:
-        raise AssertionError("The stand-in engine processes no inputs")
 
 
 def make_stand_in_multimodal_model(owner_cls: type, decoder_cls: type,
