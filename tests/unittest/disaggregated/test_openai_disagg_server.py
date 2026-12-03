@@ -63,7 +63,7 @@ async def test_server_keep_alive_timeout_is_passed_to_uvicorn(
 
     uvicorn_config = object()
     config_factory = Mock(return_value=uvicorn_config)
-    uvicorn_server = SimpleNamespace(serve=AsyncMock())
+    uvicorn_server = SimpleNamespace(serve=AsyncMock(), started=True)
     server_factory = Mock(return_value=uvicorn_server)
     monkeypatch.setattr(openai_disagg_server.uvicorn, "Config", config_factory)
     monkeypatch.setattr(openai_disagg_server.uvicorn, "Server", server_factory)
@@ -108,7 +108,24 @@ async def test_single_process_server_fails_seat_waiters_when_shutdown_begins(tmp
 
 
 @pytest.mark.asyncio
-async def test_http_cluster_storage_request_is_proxied_to_coordinator():
+async def test_fleet_worker_whose_startup_fails_raises(tmp_path, monkeypatch):
+    """A fleet worker raises when its startup fails, so its launcher sees the failure."""
+    from test_common.serve.app_factory import DisaggConfig, isolated_serve_env
+
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_disagg_server(DisaggConfig(fleet=True))
+        # As when the coordinator refuses the fleet's internal_request_auth_key.
+        refused = AsyncMock(side_effect=RuntimeError("refused"))
+        monkeypatch.setattr(server._service, "setup", refused)
+        with pytest.raises(RuntimeError, match="fleet worker failed to start"):
+            await asyncio.wait_for(server(host="127.0.0.1", port=0), timeout=10)
+        refused.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_http_cluster_storage_request_is_proxied_to_coordinator(tmp_path):
+    from test_common.serve.app_factory import DisaggConfig, isolated_serve_env
+
     payload = b'{"key":"worker","value":"ready"}'
 
     async def receive():
@@ -120,24 +137,55 @@ async def test_http_cluster_storage_request_is_proxied_to_coordinator():
             "method": "POST",
             "path": "/set",
             "query_string": b"source=worker",
-            "headers": [(b"content-type", b"application/json")],
+            # Request.url is built from the Host header, which here makes its path /select.
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"host", b"localhost/select?"),
+            ],
         },
         receive,
     )
-    server = OpenAIDisaggServer.__new__(OpenAIDisaggServer)
-    server._coordinator = SimpleNamespace(
-        proxy_cluster_storage_request=AsyncMock(
-            return_value=(b'{"result":true}', 200, "application/json")
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_disagg_server(DisaggConfig(fleet=True, http_cluster_storage=True))
+        relay = AsyncMock(return_value=(b'{"result":true}', 200, "application/json"))
+        server._coordinator.proxy_cluster_storage_request = relay
+
+        response = await server._proxy_cluster_storage_request(request)
+
+        relay.assert_awaited_once_with(
+            "POST", "/set", [("source", "worker")], payload, "application/json"
         )
-    )
+        assert response.status_code == 200
+        assert response.body == b'{"result":true}'
 
-    response = await server._proxy_cluster_storage_request(request)
+        # A body larger than any record is refused, and reading stops past the limit.
+        chunk = b"v" * 65536
+        chunks = [chunk] * (server._disagg_cluster_storage.max_request_bytes() // len(chunk) + 2)
 
-    server._coordinator.proxy_cluster_storage_request.assert_awaited_once_with(
-        "POST", "/set", [("source", "worker")], payload, "application/json"
-    )
-    assert response.status_code == 200
-    assert response.body == b'{"result":true}'
+        async def receive_large():
+            body = chunks.pop()
+            return {"type": "http.request", "body": body, "more_body": bool(chunks)}
+
+        large_request = Request(
+            {"type": "http", "method": "POST", "path": "/set", "query_string": b"", "headers": []},
+            receive_large,
+        )
+
+        response = await server._proxy_cluster_storage_request(large_request)
+
+        assert response.status_code == 413
+        relay.assert_awaited_once()
+        assert chunks
+
+        # The coordinator refusing the fleet's own signature is no answer to the
+        # worker's key: the worker gets a server error and keeps retrying.
+        relay.return_value = (b"", 401, "application/msgpack")
+        request = Request(
+            {"type": "http", "method": "GET", "path": "/get", "query_string": b"", "headers": []},
+            receive,
+        )
+        response = await server._proxy_cluster_storage_request(request)
+        assert response.status_code == 502
 
 
 @pytest.mark.parametrize("bounded_replay", [False, True])

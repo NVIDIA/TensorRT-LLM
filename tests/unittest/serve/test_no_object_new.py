@@ -64,7 +64,6 @@ BASELINE = {
     ],
     "tests/unittest/disaggregated/test_openai_disagg_server.py": [
         "test_create_client_does_not_register_with_server_metrics_collector OpenAIDisaggServer",
-        "test_http_cluster_storage_request_is_proxied_to_coordinator OpenAIDisaggServer",
         "test_server_keep_alive_timeout_is_passed_to_uvicorn OpenAIDisaggServer",
     ],
     "tests/unittest/disaggregated/test_openai_disagg_service.py": [

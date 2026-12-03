@@ -1061,7 +1061,7 @@ def setup_disagg_cluster(
 
             async def _tick():
                 nonlocal last_tick
-                last_worker_count = 0
+                last_worker_count = None
                 last_status_log = start
 
                 while True:
@@ -1085,7 +1085,8 @@ def setup_disagg_cluster(
                         print(
                             f"[startup] {elapsed}s elapsed, "
                             f"{status} (timeout={server_start_timeout}s, "
-                            f"workers registered: {last_worker_count}/"
+                            "workers registered: "
+                            f"{'?' if last_worker_count is None else last_worker_count}/"
                             f"{num_ctx_instances + num_gen_instances})",
                             flush=True,
                         )
@@ -1111,15 +1112,19 @@ def setup_disagg_cluster(
                             async with session.get(
                                     f"http://localhost:{server_port}/cluster_info"
                             ) as info_resp:
-                                if info_resp.status == 200:
-                                    workers = (await info_resp.json()).get(
-                                        "current_workers", {})
+                                # A fleet's public /cluster_info reports
+                                # readiness only, without the workers.
+                                info = (await info_resp.json()
+                                        if info_resp.status == 200 else {})
+                                if "current_workers" in info:
+                                    workers = info["current_workers"]
                                     count = (len(
                                         workers.get("context_servers", [])) +
                                              len(
                                                  workers.get(
                                                      "generation_servers", [])))
-                                    if count > last_worker_count:
+                                    if (last_worker_count is None
+                                            or count > last_worker_count):
                                         last_worker_count = count
                     except (aiohttp.ClientError, asyncio.TimeoutError):
                         pass

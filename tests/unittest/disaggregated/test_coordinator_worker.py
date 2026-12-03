@@ -32,6 +32,7 @@ conversation, kv_cache_aware) delegate to the coordinator via ``routing_key`` +
 """
 
 import asyncio
+import dataclasses
 import json
 import socket
 import threading
@@ -40,7 +41,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-import aiohttp
 import pytest
 import uvicorn
 
@@ -52,6 +52,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     ServerRole,
 )
 from tensorrt_llm.serve import disagg_coordinator as coordinator_module
+from tensorrt_llm.serve.coordinator_auth import CoordinatorAuthError, CoordinatorRequestSigner
 from tensorrt_llm.serve.coordinator_server import CoordinatorServer
 from tensorrt_llm.serve.disagg_coordinator import (
     COORDINATOR_RESERVATION_TIMEOUT_ENV,
@@ -184,7 +185,9 @@ class _CoordinatorThread:
         self._cluster = DisaggCoordinatorService(config, _client_factory)
         self._server = uvicorn.Server(
             uvicorn.Config(
-                CoordinatorServer(self._cluster).app,
+                CoordinatorServer(
+                    self._cluster, request_auth_key=config.internal_request_auth_key
+                ).app,
                 host="127.0.0.1",
                 port=self.port,
                 log_level="warning",
@@ -205,9 +208,9 @@ class _CoordinatorThread:
         self._thread.join(timeout=10)
 
 
-async def _wait_coord_ready(url, timeout_s=30.0):
+async def _wait_coord_ready(url, timeout_s=30.0, request_auth_key=None):
     deadline = time.time() + timeout_s
-    async with aiohttp.ClientSession() as sess:
+    async with coordinator_module.make_coordinator_session(url, request_auth_key) as sess:
         while time.time() < deadline:
             try:
                 async with sess.get(f"{url}/health", timeout=1) as r:
@@ -755,7 +758,8 @@ def test_load_balancing_router_uses_global_coordinator_state():
             assert {first, second} == {gen0.url, gen1.url}
 
 
-def test_token_weighted_router_releases_global_load():
+@pytest.mark.parametrize("request_auth_key", [None, "key"], ids=["unsigned", "signed"])
+def test_token_weighted_router_releases_global_load(request_auth_key):
     """A delegated finish releases the selected context server's token load."""
     from tensorrt_llm.serve.router import LoadBalancingRouter
 
@@ -767,8 +771,11 @@ def test_token_weighted_router_releases_global_load():
             "round_robin",
             ctx_router_args={"use_tokens": True},
         )
+        config.internal_request_auth_key = request_auth_key
         with _CoordinatorThread(config) as coord:
-            assert asyncio.run(_wait_coord_ready(coord.url)), "coordinator never became healthy"
+            assert asyncio.run(_wait_coord_ready(coord.url, request_auth_key=request_auth_key)), (
+                "coordinator never became healthy"
+            )
 
             def _request(request_id, num_tokens):
                 return CompletionRequest(
@@ -1122,7 +1129,7 @@ async def test_coordinator_keep_alive_timeout_is_passed_to_uvicorn(
     server.app = object()
 
     config_factory = Mock(return_value=object())
-    uvicorn_server = SimpleNamespace(serve=AsyncMock())
+    uvicorn_server = SimpleNamespace(serve=AsyncMock(), started=True)
     monkeypatch.setattr(coordinator_server.uvicorn, "Config", config_factory)
     monkeypatch.setattr(coordinator_server.uvicorn, "Server", Mock(return_value=uvicorn_server))
     monkeypatch.setattr(coordinator_server.logger, "is_debug_enabled", lambda: debug_enabled)
@@ -1133,6 +1140,89 @@ async def test_coordinator_keep_alive_timeout_is_passed_to_uvicorn(
     for call in config_factory.call_args_list:
         assert call.kwargs["timeout_keep_alive"] == expected_timeout
         assert call.kwargs["access_log"] is debug_enabled
+
+
+@pytest.mark.asyncio
+async def test_delegating_routers_share_the_client_session():
+    """The routers send their requests over the client's signing session, closed after them."""
+    config = _make_config([], ["127.0.0.1:8001"], "round_robin", "load_balancing")
+    config.internal_request_auth_key = "key"
+    client = CoordinatorClient("http://127.0.0.1:7999", config)
+    assert isinstance(client.gen_router, CoordinatorDelegatingRouter)
+    session = client.session
+    assert session.signs_requests
+    assert client.gen_router.session is session
+    open_while_routers_close = []
+    close_router = client.gen_router.close
+
+    async def record_and_close_router():
+        open_while_routers_close.append(not session.closed)
+        await close_router()
+
+    client.gen_router.close = record_and_close_router
+    await client.stop()
+    # The routers send their pending /finish calls over the session before it closes.
+    assert open_while_routers_close == [True]
+    assert session.closed
+
+
+@pytest.mark.parametrize(
+    ("coordinator_key", "fleet_key", "error"),
+    [
+        ("key", "other", "refused a request of this fleet worker"),
+        (None, "key", "does not check internal_request_auth_key"),
+    ],
+    ids=["other-key", "coordinator-without-key"],
+)
+def test_fleet_worker_stops_at_once_when_the_coordinator_key_differs(
+    coordinator_key, fleet_key, error
+):
+    with _FakeWorker() as ctx0, _FakeWorker() as gen0:
+        config = _make_config([ctx0.url], [gen0.url], "round_robin", "load_balancing")
+        config.internal_request_auth_key = coordinator_key
+        with _CoordinatorThread(config) as coord:
+            fleet_config = dataclasses.replace(config, internal_request_auth_key=fleet_key)
+
+            async def start_fleet_worker():
+                client = CoordinatorClient(coord.url, fleet_config, startup_timeout_s=60)
+                try:
+                    # Without the check, the probe would retry until its 60 s timeout.
+                    await asyncio.wait_for(client.start(), 10)
+                finally:
+                    await client.stop()
+
+            with pytest.raises(CoordinatorAuthError, match=error):
+                asyncio.run(start_fleet_worker())
+
+
+def test_fleet_worker_signs_a_refused_probe_anew(monkeypatch):
+    """A probe refused as a repeat, as a copy that aiohttp resent is, is signed again."""
+    sign = CoordinatorRequestSigner.headers
+    signed = []
+
+    def resend_the_first_request_once(signer, method, url, body):
+        signed.append(sign(signer, method, url, body))
+        # The first probe goes out with the headers of the request sent before it.
+        return signed[0] if len(signed) == 2 else signed[-1]
+
+    monkeypatch.setattr(CoordinatorRequestSigner, "headers", resend_the_first_request_once)
+    with _FakeWorker() as ctx0, _FakeWorker() as gen0:
+        config = _make_config([ctx0.url], [gen0.url], "round_robin", "load_balancing")
+        config.internal_request_auth_key = "key"
+        with _CoordinatorThread(config) as coord:
+
+            async def start_fleet_worker():
+                client = CoordinatorClient(coord.url, config, startup_timeout_s=60)
+                try:
+                    async with client.session.get(f"{coord.url}/cluster_info") as reply:
+                        assert reply.status == 200
+                    await asyncio.wait_for(client.start(), 10)
+                finally:
+                    await client.stop()
+
+            asyncio.run(start_fleet_worker())
+    # The request, the refused probe, and the probe signed anew.
+    assert len(signed) == 3
 
 
 @pytest.mark.asyncio
@@ -1152,8 +1242,8 @@ async def test_coordinator_tcp_listener_uses_the_prebound_socket(monkeypatch, ud
     server._coordinator = AsyncMock()
     server.app = object()
 
-    tcp_server = SimpleNamespace(serve=AsyncMock())
-    uds_server = SimpleNamespace(serve=AsyncMock())
+    tcp_server = SimpleNamespace(serve=AsyncMock(), started=True)
+    uds_server = SimpleNamespace(serve=AsyncMock(), started=True)
     # uvicorn.Server is constructed UDS first, then TCP.
     servers = [uds_server, tcp_server] if uds else [tcp_server]
     monkeypatch.setattr(coordinator_server.uvicorn, "Config", Mock(return_value=object()))
@@ -1166,7 +1256,21 @@ async def test_coordinator_tcp_listener_uses_the_prebound_socket(monkeypatch, ud
         tcp_server.serve.assert_awaited_once_with(sockets=[sock])
         if uds:
             # The UDS listener binds the path itself and takes no socket.
-            uds_server.serve.assert_awaited_once_with()
+            uds_server.serve.assert_awaited_once_with(sockets=None)
+
+
+@pytest.mark.asyncio
+async def test_coordinator_whose_startup_fails_raises():
+    """A coordinator that starts its service in its lifespan raises when that fails."""
+    coordinator = AsyncMock(cluster_storage=None)
+    coordinator.start.side_effect = RuntimeError("workers not ready")
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    with sock:
+        sock.bind(("127.0.0.1", 0))
+        serving = CoordinatorServer(coordinator)("127.0.0.1", 0, sockets=[sock])
+        with pytest.raises(RuntimeError, match="Coordinator failed to start"):
+            await asyncio.wait_for(serving, 10)
+    coordinator.start.assert_awaited_once()
 
 
 if __name__ == "__main__":

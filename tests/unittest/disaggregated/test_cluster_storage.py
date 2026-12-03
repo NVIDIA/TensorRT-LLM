@@ -1,19 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import asyncio
 import contextlib
+import json
 import subprocess
 import tempfile
 import threading
 import time
+from dataclasses import asdict
+from types import SimpleNamespace
 
+import aiohttp
 import pytest
 import pytest_asyncio
 import uvicorn
 from fastapi import FastAPI
 
+from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve.cluster_storage import (
     HttpClusterStorageServer, StorageItem, WatchEvent, WatchEventType,
     create_cluster_storage, create_cluster_storage_client, is_loopback_host,
-    jsonify, validate_http_cluster_storage_scope)
+    jsonify, read_body_within, validate_http_cluster_storage_scope)
+from tensorrt_llm.serve.coordinator_auth import (CoordinatorAuthError,
+                                                 CoordinatorAuthMiddleware)
+from tensorrt_llm.serve.disagg_auto_scaling import (WorkerInfo, get_worker_key,
+                                                    get_worker_key_prefix)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -236,7 +248,7 @@ class TestClusterStorage:
                     ]) == {WatchEventType.DELETE, WatchEventType.SET}
 
 
-def http_server_storage(port, expire_block_sec=0):
+def http_server_storage(port, expire_block_sec=0, request_auth_key=None):
     cluster_storage = HttpClusterStorageServer("", "")
 
     @contextlib.asynccontextmanager
@@ -246,6 +258,10 @@ def http_server_storage(port, expire_block_sec=0):
         await cluster_storage.stop()
 
     app = FastAPI(lifespan=lifespan)
+    if request_auth_key is not None:
+        # As the coordinator that hosts the storage serves it.
+        app.add_middleware(CoordinatorAuthMiddleware,
+                           internal_request_auth_key=request_auth_key)
     if expire_block_sec > 0:
 
         async def blocked_expire(key: str, ttl: int) -> bool:
@@ -270,6 +286,67 @@ class TestHttpClusterStorage(TestClusterStorage):
         server, cluster_storage = http_server_storage(port)
         with server.run_in_thread():
             yield cluster_storage, f"http://localhost:{port}"
+
+    @timeout(5)
+    @pytest.mark.asyncio(loop_scope="module")
+    async def test_set_refuses_a_body_larger_than_any_record(
+            self, storage_server, storage_client):
+        cluster_storage, cluster_uri = storage_server
+        key = gen_key("large_body")
+        value = "v" * cluster_storage.max_request_bytes()
+        body = json.dumps({"key": key, "value": value}).encode()
+
+        async def chunks():
+            # Without a declared length, the size is checked as it is read.
+            yield body[:1024]
+            yield body[1024:]
+
+        async with aiohttp.ClientSession() as session:
+            async with session.post(f"{cluster_uri}/set",
+                                    data=chunks()) as resp:
+                assert resp.status == 413
+        assert not await storage_client.get(key)
+
+
+@pytest.mark.asyncio
+async def test_a_body_declared_over_the_limit_is_refused_unread():
+
+    async def unread_body():
+        raise AssertionError("the body was read")
+        yield b""
+
+    request = SimpleNamespace(headers={"content-length": "9"},
+                              stream=unread_body)
+    assert await read_body_within(request, 8) is None
+
+
+@timeout(10)
+@pytest.mark.asyncio
+async def test_workers_sign_their_registry_requests_to_a_server_with_a_key(
+        unused_tcp_port):
+    server, _ = http_server_storage(unused_tcp_port, request_auth_key="key")
+    cluster_uri = f"http://localhost:{unused_tcp_port}"
+    with server.run_in_thread():
+        worker = create_cluster_storage_client(cluster_uri,
+                                               "test",
+                                               internal_request_auth_key="key")
+        stranger = create_cluster_storage_client(
+            cluster_uri, "test", internal_request_auth_key="other")
+        try:
+            # Each request a worker sends: a body, and queries.
+            assert await worker.set("/workers/a b", "record", ttl=10)
+            assert await worker.expire("/workers/a b", 10)
+            assert await worker.get("/workers/a b") == "record"
+            assert await worker.get_prefix("/workers/") == {
+                "/workers/a b": "record"
+            }
+            assert await worker.delete("/workers/a b")
+            # A worker with another key stops at its registration.
+            with pytest.raises(CoordinatorAuthError):
+                await stranger.set("/workers/c", "record")
+        finally:
+            await worker._session.close()
+            await stranger._session.close()
 
 
 class TestEtcdClusterStorage(TestClusterStorage):
@@ -478,3 +555,125 @@ async def test_consecutive_outages_are_not_charged_to_ttl():
         assert await storage.get(key) is None
     finally:
         await storage.stop()
+
+
+@pytest.mark.asyncio
+async def test_registry_capacity_tracks_live_worker_records(monkeypatch):
+    store = HttpClusterStorageServer("", "")
+    monkeypatch.setattr(store, "MAX_RECORDS", 2)
+    monkeypatch.setattr(store, "MAX_KEY_BYTES", 4)
+    monkeypatch.setattr(store, "MAX_VALUE_BYTES", 4)
+    assert await store.set("a", "meta")
+    assert await store.set("b", "old")
+    assert not await store.set("c", "new")
+    assert await store.set("b", "new", overwrite_if_exists=True)
+    assert await store.get("b") == "new"
+    assert not await store.set("a", "large", overwrite_if_exists=True)
+    assert await store.get("a") == "meta"
+    assert await store.delete("a")
+    assert not await store.set("abcde", "old")
+    assert not await store.set("ééé", "old")
+    assert await store.set("éé", "éé")
+    assert not await store.set("éé", "ééé", overwrite_if_exists=True)
+    # A lone surrogate has no UTF-8 encoding. The record exists, so the record
+    # count does not refuse the write.
+    assert not await store.set("éé", "\ud800", overwrite_if_exists=True)
+    assert await store.get("éé") == "éé"
+
+
+@pytest.mark.asyncio
+async def test_registry_sets_expiries_itself():
+    # The expiry follows the storage's clock, not an expire_time from the client.
+    store = HttpClusterStorageServer("", "")
+    assert await store._set(StorageItem(key="c", value="1", expire_time=1))
+    assert await store.get("c") == "1"
+
+
+@pytest.mark.asyncio
+async def test_registry_key_limit_excludes_the_cluster_name():
+    cluster_name = "é" * 1000
+    store = HttpClusterStorageServer("", cluster_name)
+    worker_key = get_worker_key(cluster_name, ServerRole.CONTEXT,
+                                "CONTEXT-127.0.0.1:8001-1-2-003")
+    assert await store.set(worker_key, "{}")
+    assert await store.get(worker_key) == "{}"
+    over_limit = f"{get_worker_key_prefix(cluster_name)}/{'w' * 1024}"
+    assert not await store.set(over_limit, "{}")
+    # The record of a worker with the longest host name fits the default limits.
+    host = "h" * 253
+    worker_id = f"GENERATION-{host}:65535-{'9' * 13}-4194304-999"
+    worker = WorkerInfo(worker_id=worker_id,
+                        host=host,
+                        port=65535,
+                        role=ServerRole.GENERATION)
+    assert await store.set(
+        get_worker_key(cluster_name, worker.role, worker.worker_id),
+        json.dumps(asdict(worker)))
+    # A cluster name that the YAML leaves a number is formatted into keys.
+    store = HttpClusterStorageServer("", 1)
+    assert await store.set(f"{get_worker_key_prefix('1')}/worker", "{}")
+
+
+@pytest.mark.asyncio
+async def test_registry_watch_keeps_the_latest_change_of_each_key():
+    store = HttpClusterStorageServer("", "")
+    handle = await store.watch("/w/")
+    for value in ("1", "2", "3"):
+        assert await store.set("/w/a", value, overwrite_if_exists=True)
+    assert await store.set("/w/b", "1")
+    # A key removed before the watcher saw it leaves no event.
+    assert await store.set("/w/c", "1")
+    assert await store.delete("/w/c")
+    assert await store.set("/x", "1")
+    assert handle.pending_count() == 2
+    assert [(event.storage_item.key, event.storage_item.value, event.event_type)
+            for event in await handle.drain()] == [
+                ("/w/a", "3", WatchEventType.SET),
+                ("/w/b", "1", WatchEventType.SET),
+            ]
+    # The watcher saw /w/a, so it learns of its removal; a later set replaces that.
+    assert await store.delete("/w/a")
+    assert await store.delete("/w/b")
+    assert await store.set("/w/b", "2")
+    assert [(event.storage_item.key, event.event_type)
+            for event in await handle.drain()] == [
+                ("/w/a", WatchEventType.DELETE),
+                ("/w/b", WatchEventType.SET),
+            ]
+    # A record the watcher already knows, such as one listed before the watch,
+    # leaves its removal even before the watcher drains.
+    await handle.add_events([
+        WatchEvent(storage_item=StorageItem(key="/w/d", value="1"),
+                   event_type=WatchEventType.SET)
+    ])
+    handle.put_event(
+        WatchEvent(storage_item=StorageItem(key="/w/d"),
+                   event_type=WatchEventType.DELETE))
+    assert [(event.storage_item.key, event.event_type)
+            for event in await asyncio.wait_for(handle.drain(), 5)] == [
+                ("/w/d", WatchEventType.DELETE),
+            ]
+
+
+@pytest.mark.asyncio
+async def test_registry_watch_wakes_its_consumer_from_another_thread():
+    """A storage server that runs its own event loop puts events from its thread."""
+    store = HttpClusterStorageServer("", "")
+    handle = await store.watch("/w/")
+    consumer = asyncio.create_task(handle.drain())
+    # The consumer waits for a change.
+    await asyncio.sleep(0)
+    assert handle._consumer_loop is asyncio.get_running_loop()
+    event = WatchEvent(storage_item=StorageItem(key="/w/a", value="1"),
+                       event_type=WatchEventType.SET)
+    # Put from another thread, as a storage server's does; the delay lets this
+    # loop go to sleep on I/O first, which a set() from the thread would not end.
+    putter = threading.Timer(0.1, handle.put_event, (event, ))
+    started = time.monotonic()
+    putter.start()
+    try:
+        assert await asyncio.wait_for(consumer, 10) == [event]
+    finally:
+        putter.join()
+    # The put wakes the loop; a loop left asleep would wait until the timeout.
+    assert time.monotonic() - started < 5

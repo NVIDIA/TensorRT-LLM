@@ -41,7 +41,7 @@ from tensorrt_llm.llmapi import tracing
 from tensorrt_llm.llmapi.disagg_utils import (DisaggServerConfig,
                                               MetadataServerConfig, ServerRole)
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve._telemetry import create_uvicorn_server
+from tensorrt_llm.serve._telemetry import create_uvicorn_server, serve_uvicorn
 from tensorrt_llm.serve.anthropic_adapter import (AnthropicRequestError,
                                                   AnthropicResponseError,
                                                   anthropic_chat_error_response,
@@ -52,7 +52,7 @@ from tensorrt_llm.serve.anthropic_adapter import (AnthropicRequestError,
 from tensorrt_llm.serve.anthropic_protocol import (AnthropicCountTokensRequest,
                                                    AnthropicMessagesRequest)
 from tensorrt_llm.serve.cluster_storage import (
-    HttpClusterStorageServer, create_cluster_storage,
+    HttpClusterStorageServer, create_cluster_storage, read_body_within,
     validate_http_cluster_storage_scope)
 from tensorrt_llm.serve.conversation_id import (extract_subagent_parent_id,
                                                 resolve_request_conversation_id)
@@ -118,6 +118,12 @@ _CLOCK_SYNC_MAX_DELAY_SECONDS = 0.010
 # before its response started. No client reads it; it only labels the request
 # for middleware.
 _CLIENT_CLOSED_REQUEST_STATUS = 499
+
+# The HTTP worker registry routes, as (path, method), that a fleet worker relays to
+# its coordinator.
+_CLUSTER_STORAGE_ROUTES = (("/set", "POST"), ("/get", "GET"),
+                           ("/delete", "DELETE"), ("/expire", "GET"),
+                           ("/get_prefix", "GET"))
 
 
 class _ClientDisconnected(Exception):
@@ -413,25 +419,42 @@ class OpenAIDisaggServer:
                              HttpClusterStorageServer)):
             # Keep the configured public cluster_uri valid in fleet mode while
             # the coordinator remains the sole owner of the HTTP storage state.
-            for path, method in (("/set", "POST"), ("/get", "GET"),
-                                 ("/delete", "DELETE"), ("/expire", "GET"),
-                                 ("/get_prefix", "GET")):
+            for path, method in _CLUSTER_STORAGE_ROUTES:
                 self.app.add_api_route(path,
                                        self._proxy_cluster_storage_request,
                                        methods=[method])
 
     async def _proxy_cluster_storage_request(self,
                                              raw_req: Request) -> Response:
+        # The path the request was routed by. Request.url is built from the Host
+        # header, which the client chooses, so its path can name another route.
+        path = raw_req.scope["path"]
+        if (path, raw_req.method) not in _CLUSTER_STORAGE_ROUTES:
+            return JSONResponse(status_code=404, content={"result": False})
+        limit = self._disagg_cluster_storage.max_request_bytes()
+        request_body = await read_body_within(raw_req, limit)
+        if request_body is None:
+            logger.warning_once(
+                f"Cluster storage refused a request body over {limit} bytes",
+                key="cluster_storage_request_bytes")
+            return JSONResponse(status_code=413, content={"result": False})
         try:
             body, status, content_type = (
                 await self._coordinator.proxy_cluster_storage_request(
-                    raw_req.method, raw_req.url.path,
-                    list(raw_req.query_params.multi_items()),
-                    await raw_req.body(), raw_req.headers.get("Content-Type")))
+                    raw_req.method, path,
+                    list(raw_req.query_params.multi_items()), request_body,
+                    raw_req.headers.get("Content-Type")))
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
             logger.warning(f"Failed to proxy cluster storage request: {e}")
             return JSONResponse(status_code=502,
                                 content={"error": "coordinator unavailable"})
+        if status == 401:
+            # The coordinator refused this fleet's signature, not the worker's.
+            logger.warning(
+                "The coordinator refused a relayed cluster storage request: "
+                "check internal_request_auth_key and the clocks of both nodes")
+            return JSONResponse(status_code=502,
+                                content={"error": "coordinator refused the relay"})
         headers = {"Content-Type": content_type} if content_type else None
         return Response(content=body, status_code=status, headers=headers)
 
@@ -799,6 +822,11 @@ class OpenAIDisaggServer:
         return Response(status_code=200)
 
     async def cluster_info(self) -> JSONResponse:
+        if isinstance(self._coordinator, CoordinatorClient):
+            # A fleet worker answers clients of the public port, which get only
+            # readiness; the cluster state stays with the coordinator and the fleet.
+            return JSONResponse(
+                content={"is_ready": await self._coordinator.is_ready()})
         return JSONResponse(content=await self._coordinator.cluster_info())
 
     async def version(self) -> JSONResponse:
@@ -813,7 +841,8 @@ class OpenAIDisaggServer:
                                 timeout_keep_alive=keep_alive_timeout)
         server = create_uvicorn_server(config)
         if not isinstance(self._coordinator, DisaggCoordinatorService):
-            await server.serve(sockets=sockets)
+            await serve_uvicorn(
+                server, sockets, "Disaggregated fleet worker failed to start")
             return
         watcher = asyncio.create_task(
             self._fail_seat_waiters_at_shutdown(server))
