@@ -252,8 +252,6 @@ class AdaptiveEplbBackend(Protocol):
     def prepare_time_decode_steps(self, tokens: int, sm_clock_mhz: int) -> Callable:
         """Locally allocate the phase inputs and return its collective timing callable."""
 
-    def time_decode_steps(self, tokens: int, steps: list, *, warmup: int, iters: int) -> tuple:
-        """Microseconds per launch of each step's decode launch, and host microseconds per launch."""
 
 
 def _plan_layer(layer: int, backend: AdaptiveEplbBackend) -> LayerBlockLayout:

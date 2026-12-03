@@ -288,8 +288,7 @@ def fixed_costs(t: np.ndarray) -> dict[str, tuple[float, float]]:
 
 
 class LiveTimer:
-    """Times designs on a live layer (``backend.time_decode_steps``) with forced routes; each pass
-    takes the slowest rank's time of every launch, so all ranks hold the same times."""
+    """Time forced routes on the live layer, taking the slowest rank for each launch."""
 
     def __init__(self, backend: object, rank: int, num_experts: int, settings: Settings, gather):
         self.backend, self.rank, self.num_experts = backend, rank, num_experts
@@ -307,15 +306,13 @@ class LiveTimer:
         ids = torch.from_numpy(forced_routes(x, self.rank, top_k))
         return ids.to(self.device, self.backend.slot_id_dtype)
 
-    def _passes(
-        self, tokens: int, prepare: Callable[[], list[Callable[[], torch.Tensor]]]
-    ) -> np.ndarray:
+    def _passes(self, tokens: int, top_k: int, xs: np.ndarray, *, fixed: bool) -> np.ndarray:
         s = self.settings
         # Prepare one phase at a time. A peer that cannot materialize its routes must
         # reach the same vote before any rank enters the collective decode kernel.
         why = None
         try:
-            steps = prepare()
+            steps = self._steps(tokens, top_k, xs, fixed)
             y = np.empty((s.reps, len(steps)))
             passes = []
             for rep in range(s.reps):
@@ -324,30 +321,29 @@ class LiveTimer:
             time_steps = self.backend.prepare_time_decode_steps(tokens, self.sm_clock_mhz)
         except Exception as error:  # noqa: BLE001 - all EP ranks must vote
             why = f"{type(error).__name__}: {error} (EP rank {self.rank}, bucket {tokens})"
-        failure = next((gap for gap in self.gather(why) if gap), None)
-        if failure:
-            raise RuntimeError(failure)
+        for failure in self.gather(why):
+            if failure:
+                raise RuntimeError(failure)
         for rep, (order, ordered_steps) in enumerate(passes):
             us, host = time_steps(ordered_steps, warmup=s.warmup, iters=s.iters)
-            measurements = self.gather((us, host))
-            y[rep, order] = np.max([times for times, _ in measurements], axis=0)
-            self.host_us = max(self.host_us, max(h for _, h in measurements))
+            times, hosts = zip(*self.gather((us, host)))
+            y[rep, order] = np.max(times, axis=0)
+            self.host_us = max(self.host_us, *hosts)
         return y
 
     def designs(self, tokens: int, top_k: int, xs: np.ndarray) -> np.ndarray:
         """``[reps, N]`` us of designs ``xs``."""
-        def prepare():
-            return [lambda ids=self._ids(x, top_k): ids for x in xs]
-
-        return self._passes(tokens, prepare)
+        return self._passes(tokens, top_k, xs, fixed=False)
 
     def fixed(self, tokens: int, top_k: int, xs: np.ndarray) -> np.ndarray:
         """``[reps, D, FIXED_PARTS]`` us of home-only designs ``xs``, the route op writing the
         layer's route staging as the balancer's route does, into statistics of its own."""
-        y = self._passes(tokens, lambda: self._fixed_steps(tokens, top_k, xs))
+        y = self._passes(tokens, top_k, xs, fixed=True)
         return y.reshape(len(y), len(xs), len(FIXED_PARTS))
 
-    def _fixed_steps(self, tokens: int, top_k: int, xs: np.ndarray) -> list[Callable]:
+    def _steps(self, tokens: int, top_k: int, xs: np.ndarray, fixed: bool) -> list[Callable]:
+        if not fixed:
+            return [lambda ids=self._ids(x, top_k): ids for x in xs]
         homes, steps = self.num_experts // len(xs[0]), []
         rows = policy.statistics_buffers(1, self.num_experts, self.device)
         on = torch.ones(1, dtype=torch.int32, device=self.device)
