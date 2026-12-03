@@ -6165,6 +6165,8 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp2(
                 f"1..{DECODE_MAX_TOKENS}; fast-path cells up to 128 rows; 129..{WIDE_MAX_TOKENS} take the stock-exact "
                 "paths)"
             )
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def load_weights(self, weights: Dict, *args, **kwargs) -> None:
         _weights.MODEL_WEIGHTS.load(self, weights)

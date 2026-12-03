@@ -66,8 +66,6 @@ from .modeling_utils import (DecoderModel, DecoderModelForCausalLM,
                              EagerFusionConfig, moe_experts_quant_config,
                              register_auto_model)
 
-DISAGG = os.getenv('TLLM_MULTIMODAL_DISAGGREGATED', '0') == '1'
-
 try:
     # Available in transformers<5
     from transformers.modeling_utils import load_sharded_checkpoint
@@ -1577,7 +1575,7 @@ class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
         super().__init__(Llama4Model(model_config), model_config)
         self.preload_weight_modules = self.model.preload_weight_modules
 
-        if not DISAGG:
+        if not model_config.disable_mm_encoder:
             self.mm_encoder = Llama4VisionEncoder(full_model_config)
 
         # Surface the in-vocab image placeholder to the model engine's
@@ -1608,7 +1606,7 @@ class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
         multimodal_params = kwargs.get("multimodal_params", [])
         mm_embeds = []
         if len(multimodal_params) > 0:
-            if not DISAGG:
+            if not self.model_config.disable_mm_encoder:
                 mm_embeds = self.mm_encoder.forward(multimodal_params)
             else:
                 mm_embeds = [
@@ -1658,7 +1656,7 @@ class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
         return super().infer_max_seq_len()
 
     def load_weights(self, weights: Dict, weight_mapper: BaseWeightMapper):
-        if not DISAGG:
+        if not self.model_config.disable_mm_encoder:
             self.mm_encoder.load_weights(weights)
 
         # Temporarily detach mm_encoder so the TRT-LLM loader doesn't try to load it

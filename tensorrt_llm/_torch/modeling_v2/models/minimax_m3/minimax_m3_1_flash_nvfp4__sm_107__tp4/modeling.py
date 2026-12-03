@@ -7324,6 +7324,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp4(
         _install_softmax_mc()
         if self.spec_worker is not None and self._standalone_dspark:
             _dspark.install_tp4_gumbel()
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def load_weights(self, weights: Dict, *args, **kwargs) -> None:
         _weights.MODEL_WEIGHTS.load(self, weights)
