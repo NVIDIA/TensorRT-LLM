@@ -414,9 +414,8 @@ which CI list runs a test.
 Before merge, the DGX stages run `test_moe_multi_gpu_premerge` instead of the
 per-backend `test_configurable_moe_multi_gpu` entries, which run post-merge. It reruns
 the matrix cases that `_MULTI_GPU_PREMERGE_CASES` in `test_moe_module.py` lists
-per SM: each communication method with each payload it dispatches differently,
-TTP with one case per quantization-method family, and MegaMoE. Each listed case
-therefore has two node IDs, `test_configurable_moe_multi_gpu[<id>]` and
+per SM for DEP communication, TTP sharding, and MegaMoE. Each listed case
+has two node IDs, `test_configurable_moe_multi_gpu[<id>]` and
 `test_moe_multi_gpu_premerge[tier=<tier>-<id>]`, and a waive must name both. A
 new backend or format runs before merge on the DGX stages only through a new
 `_PremergeCase` row. A listed case that the matrix stops generating fails as

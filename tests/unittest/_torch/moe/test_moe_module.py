@@ -1972,20 +1972,9 @@ MULTI_GPU_TEST_PARAMS += _generate_focused_multi_gpu_test_params(
 # ============================================================================
 # Pre-merge subset of the multi-GPU matrix
 # ============================================================================
-# MULTI_GPU_TEST_PARAMS runs post-merge. Pre-merge runs what only a multi-GPU
-# test can cover, each once across DGX H100 / B200 / B300; kernels, routing,
-# dtypes and shapes are covered by the single-GPU tests.
-#   comm:  DEP x each comm method, plus the backends with their own
-#          post-dispatch path (TRTLLM runs the kernel on precomputed top-k).
-#          DeepEP quantizes NVFP4 before dispatch. The DeepEP low-latency rows
-#          dispatch BF16: post-quant low-latency dispatch needs a hidden size
-#          that the CI-mode matrix does not run.
-#   shard: TTP x one case per quant-method family; the TP split lives in the
-#          quant method's weight and scale loaders, which backends share.
-#   fused: MegaMoE, whose kernels own the cross-rank exchange.
-# What Hopper can run is placed on DGX H100. DGX B300 keeps the backends with
-# SM103-specific kernels other than CUTLASS: CuteDSL NVFP4, TRTLLM
-# W4A8_NVFP4_FP8 (sm_103a cubins) and MegaMoE CuteDSL.
+# The full matrix runs post-merge. The pre-merge rows cover selected DEP
+# communication paths (comm), TTP weight sharding (shard), and MegaMoE kernels
+# with fused communication (fused).
 _MULTI_GPU_ARGNAMES = (
     "parallel_mode",
     "comm_method_type",
@@ -2049,41 +2038,18 @@ _ROUTING_METHODS = {
 
 _MULTI_GPU_PREMERGE_CASES = {
     90: [
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "W8A16", _E60),
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "FP8", _E60),
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "FP8_BLOCK_SCALES", _E60),
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "W8A16", _E8),
-        _PremergeCase("comm", "DEP", _TWO_SIDED, "CUTLASS", "W8A16", _E60),
-        _PremergeCase("comm", "DEP", _DEEPEP, "CUTLASS", "W8A16", _E60),
         _PremergeCase("comm", "DEP", "ALLGATHER", "MARLIN", "NVFP4", _E60),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "FP8", _E8),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "FP8_BLOCK_SCALES", _E8),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "W8A16", _E8),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "W4A8_AWQ", _E8),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "W4A16_MXFP4", _E60),
     ],
     100: [
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "DEEPGEMM", "FP8_BLOCK_SCALES", _E60),
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "NVFP4", _E60),
         _PremergeCase("comm", "DEP", _ONE_SIDED, "TRTLLM", "NVFP4", _E8),
         _PremergeCase("comm", "DEP", _ONE_SIDED, "TRTLLM", "W4A8_MXFP4_MXFP8", _E8),
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "TRTLLM", "W4A16_MXFP4", _E60, swiglu_alpha=1.702),
-        _PremergeCase("comm", "DEP", _TWO_SIDED, "CUTLASS", "NVFP4", _E60),
         _PremergeCase("comm", "DEP", _TWO_SIDED, "TRTLLM", "W4A8_MXFP4_MXFP8", _E8),
-        _PremergeCase("comm", "DEP", _DEEPEP, "CUTLASS", "NVFP4", _E60),
         _PremergeCase("comm", "DEP", _DEEPEP, "TRTLLM", "NVFP4", _E8),
-        _PremergeCase("comm", "DEP", _DEEPEP_LL, "CUTLASS", "W8A16", _E60),
-        _PremergeCase("comm", "DEP", _DEEPEP_LL, "CUTLASS", "FP8", _E60),
-        _PremergeCase("comm", "DEP", _DEEPEP_LL, "CUTLASS", "NVFP4", _E60),
-        _PremergeCase("comm", "DEP", _DEEPEP_LL, "TRTLLM", "W4A16_MXFP4", _E60),
         _PremergeCase("comm", "DEP", _DEEPEP_LL, "CUTEDSL", "NVFP4", _E60),
         _PremergeCase("shard", "TTP", None, "CUTLASS", "NVFP4", _E8),
         _PremergeCase("shard", "TTP", None, "CUTEDSL", "NVFP4", _E8),
         _PremergeCase("shard", "TTP", None, "TRTLLM", "NVFP4", _E8),
         _PremergeCase("shard", "TTP", None, "TRTLLM", "W4A8_NVFP4_FP8", _E8),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "W4A8_MXFP4_MXFP8", _E60),
-        _PremergeCase("shard", "TTP", None, "TRTLLM", "W4A16_MXFP4", _E60),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "MXFP8", _E8),
         _PremergeCase(
             "fused",
             "DEP",
