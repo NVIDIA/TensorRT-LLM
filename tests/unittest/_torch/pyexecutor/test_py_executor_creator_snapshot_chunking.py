@@ -34,8 +34,8 @@ RECORDS = Mock(
 NO_RECORDS = Mock(
     spec=KVCacheManagerV2, records_branch_snapshots=False, chunks_at_snapshot_points=False
 )
-# A recurrent-state manager under block reuse, also one a model declares for a configuration
-# `is_hybrid_linear` does not recognize.
+# A recurrent-state manager under block reuse, also one a model declares while its class declares
+# no recurrent state.
 RECURRENT = Mock(
     spec=KVCacheManagerV2, records_branch_snapshots=False, chunks_at_snapshot_points=True
 )
