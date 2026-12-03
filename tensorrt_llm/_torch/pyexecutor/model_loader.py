@@ -226,14 +226,15 @@ def _loader_kv_dtype(llm_args: TorchLlmArgs, model_config: ModelConfig) -> str:
     """kv_cache_config.dtype as the loader applies it to the model.
 
     Main's mixed-precision dtype that runs as a level method (first N / last N, a single
-    copy; kv_cache/level_mix_old_configs.py) builds the model with the mixed dtype's HIGH
+    copy; kv_cache/levels/methods/entries.py) builds the model with the mixed dtype's HIGH
     type on every family: the model writes gpu.hi, and a page is quantized when it leaves
     the window. Every other dtype is returned as the user wrote it, and nothing is imported.
     """
     dtype = llm_args.kv_cache_config.dtype
     if not (isinstance(dtype, str) and dtype.startswith("mixed_")):
         return dtype
-    from .kv_cache.level_mix_old_configs import loader_kv_dtype
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.methods.entries import \
+        loader_kv_dtype
 
     return loader_kv_dtype(llm_args, model_config)
 
@@ -1016,12 +1017,10 @@ def _load_checkpoint_into_model(
         with timing_metric(preparation_metric.value, metrics):
             weights = checkpoint_loader.load_weights(checkpoint_dir,
                                                      **load_weights_kwargs)
-        # When using MX, it may have already loaded the weights in
-        # ``load_weights()``. So it can skip the weight copy below.
-        # MX indicate weights to be preloaded successfully by returning
-        # `weights` as empty. It does not yet support draft model.
-        if (weights or is_draft_model
-                or not mx_loading.is_mx_weights_preloaded(checkpoint_loader)):
+        # A target loader can populate the model directly and return no tensors.
+        # Separate draft checkpoints still go through the model's draft loader.
+        if weights or is_draft_model or not checkpoint_loader.is_weights_preloaded(
+        ):
             _copy_weights_into_model(
                 model_load_weights,
                 model_hooks.select_draft_weights(weights, key_prefixes),

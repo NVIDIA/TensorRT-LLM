@@ -333,17 +333,19 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
     # For other attention types, block size is tokens_per_block.
     compressed_block_sizes: List[int]
 
-    # ---- Level-mix (pyexecutor/kv_cache/level_mix_wiring.py): what DeepSeek-V4 declares ----
+    # ---- Cache levels (pyexecutor/kv_cache/levels/manager.py): what DeepSeek-V4 declares ----
 
     @classmethod
-    def _level_mix_record_problems(cls, facts: object) -> List[str]:
+    def _cache_levels_record_problems(cls, facts: object) -> List[str]:
         """Why the compressed history cannot be stored as the 288-byte records of the DeepSeek-V4 record codec
         (empty: it can). For a manager that is being built: what its constructor has set
-        (``dsv4_level_mix_unsupported_reasons``); before one exists: the same reasons from the configuration."""
+        (``dsv4_cache_levels_unsupported_reasons``); before one exists: the same reasons from the configuration."""
         if facts.manager is not None:
-            from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_dsv4_read import dsv4_level_mix_unsupported_reasons
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsv4 import (
+                dsv4_cache_levels_unsupported_reasons,
+            )
 
-            return dsv4_level_mix_unsupported_reasons(facts.manager)
+            return dsv4_cache_levels_unsupported_reasons(facts.manager)
         kv_cache_config = facts.kv_cache_config
         reasons = []
         if facts.kv_dtype == DataType.NVFP4:
@@ -358,39 +360,47 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
                 "page footer) is not the 512-byte FP8 row the record codec converts"
             )
         if getattr(facts.sparse_attention_config, "enable_kv_cache_offload", False):
-            reasons.append("sparse KV cache offload (the ratio-4 compressed rows are a sparse buffer)")
+            reasons.append(
+                "sparse KV cache offload (the ratio-4 compressed rows are a sparse buffer)"
+            )
         if getattr(kv_cache_config, "mixed_precision_kv", None) is not None and not getattr(
             type(facts.compression_config), "is_level_method", False
         ):
             # Main's two-pool mixed precision. (When the old dtype runs as a level method, the deployment
             # facts name that method and nothing of the two-pool machinery is built.)
-            reasons.append("today's mixed-precision KV (a high-precision layer per compressed layer)")
+            reasons.append(
+                "today's mixed-precision KV (a high-precision layer per compressed layer)"
+            )
         return reasons
 
     @classmethod
-    def level_mix_low_formats(cls, facts: object) -> tuple:
+    def cache_levels_low_formats(cls, facts: object) -> tuple:
         """FP8 level 0: the 288-byte ``dsv4_records`` of the compressed history, which attention reads in the
         low GPU level. BF16 level 0 (and nothing else in the way): main's cold-page pages, host and disk
         only. Otherwise none (the levels below the GPU hold high precision)."""
-        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix import LowFormat
-        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_wiring import (
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import (
             RECORD_PROVIDER,
             RECORD_READERS,
         )
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import LowFormat
 
-        problems = cls._level_mix_record_problems(facts)
+        problems = cls._cache_levels_record_problems(facts)
         if not problems:
             # By name only, next to the family's records: main's own cold-page page (host and disk levels),
-            # which main's cold-page compression configured alone runs with (level_mix_old_configs.py).
-            from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_old_configs import mains_page_format
+            # which main's cold-page compression configured alone runs with (levels/methods/entries.py).
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.methods.entries import (
+                mains_page_format,
+            )
 
-            return (LowFormat("dsv4_records", RECORD_READERS, provider=RECORD_PROVIDER),) + mains_page_format()
+            return (
+                LowFormat("dsv4_records", RECORD_READERS, provider=RECORD_PROVIDER),
+            ) + mains_page_format()
         if facts.kv_dtype == DataType.BF16 and len(problems) == 1:
-            return super().level_mix_low_formats(facts)
+            return super().cache_levels_low_formats(facts)
         return ()
 
     @classmethod
-    def create_level_mix_codec_provider(
+    def create_cache_levels_codec_provider(
         cls,
         low_format: Optional[str],
         model_engine: object,
@@ -398,24 +408,24 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         compression_config: Optional[object] = None,
     ) -> Optional[object]:
         if low_format == "dsv4_records":
-            # The level-mix record codec provider hands a DeepSeek-V4 cache to its DeepSeek-V4 codec.
-            from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_record_codec import (
-                LevelMixRecordCodecProvider,
+            # The cache-levels record codec provider hands a DeepSeek-V4 cache to its DeepSeek-V4 codec.
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
+                CacheLevelsRecordCodecProvider,
             )
 
-            return LevelMixRecordCodecProvider()
-        return super().create_level_mix_codec_provider(
+            return CacheLevelsRecordCodecProvider()
+        return super().create_cache_levels_codec_provider(
             low_format, model_engine, kv_cache_config, compression_config
         )
 
     @classmethod
-    def level_mix_gpu_lo_unsupported_reasons(cls, facts: object) -> list:
+    def cache_levels_gpu_lo_unsupported_reasons(cls, facts: object) -> list:
         """What keeps the compressed history out of a low GPU level: no record format for this cache, and the
         attention paths that read GPU level 0 only."""
-        return cls._level_mix_record_problems(facts) + cls._level_mix_read_path_reasons(facts)
+        return cls._cache_levels_record_problems(facts) + cls._cache_levels_read_path_reasons(facts)
 
     @staticmethod
-    def _level_mix_read_path_reasons(facts: object) -> list:
+    def _cache_levels_read_path_reasons(facts: object) -> list:
         """The attention paths of this family that read GPU level 0 only: with a low GPU level they would
         drop its tokens, so the method is inactive there. Each lacks its own gather after top-k: the
         ``gpu.lo`` table and the record decode in ``DeepSeekV4FlashMLA`` (below SM100) and in
@@ -444,10 +454,12 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
             )
         return reasons
 
-    def attach_level_mix_reader(self, codec_provider: object) -> Optional[object]:
-        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_dsv4_read import attach_dsv4_level_mix_read
+    def attach_cache_levels_reader(self, codec_provider: object) -> Optional[object]:
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsv4 import (
+            attach_dsv4_cache_levels_read,
+        )
 
-        return attach_dsv4_level_mix_read(self, codec_provider)
+        return attach_dsv4_cache_levels_read(self, codec_provider)
 
     def _get_typical_seq_len(self, kv_cache_config: KvCacheConfig) -> int:
         """Retain DeepSeek-V4's max-length pool-sizing model by default."""

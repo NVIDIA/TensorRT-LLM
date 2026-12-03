@@ -28,7 +28,6 @@ from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo, valida
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.resource.levels import validate_levels_aligned
 from tensorrt_llm._torch.disaggregation.resource.page import CacheKind, MapperKind, PoolView
-from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_switch import level_mix_enabled
 from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_layer_byte_ranges,
     get_layer_to_layer_group,
@@ -68,8 +67,15 @@ class PeerRegistrar:
         CacheKind.STATE: MambaPolicy,
     }
 
-    def __init__(self, self_rank_info: RankInfo, self_extractor: KVRegionExtractorV1):
+    def __init__(
+        self,
+        self_rank_info: RankInfo,
+        self_extractor: KVRegionExtractorV1,
+        *,
+        requires_embedded_dspark_kv_match: bool = False,
+    ) -> None:
         self._ri = self_rank_info
+        self._requires_embedded_dspark_kv_match = requires_embedded_dspark_kv_match
         self._policies: Dict[CacheKind, Union[AttentionPolicy, MambaPolicy]] = {}
         self._peer_ri_cache: Dict[str, RankInfo] = {}
         self._kv_map_cache: Dict[
@@ -178,15 +184,8 @@ class PeerRegistrar:
             )
 
     def validate_levels_compatible(self, peer_ri: RankInfo) -> None:
-        """Require the same cache levels on both peers, or none on either.
-
-        A rank whose level method built a low-precision GPU level (gpu.lo) hands a request over level
-        by level; its peer must hold the same levels with the same low format and gpu.lo page size per
-        layer group, the same tokens per block, the same method with the same parameters, and block
-        reuse. The receiver runs this before it registers with a sender, so a mismatch fails its
-        requests with the sentence that names the difference.
-        """
-        validate_levels_aligned(self._ri.levels, peer_ri.levels)
+        """Raise ValueError when the peer's gpu.lo pages cannot be used here as they are."""
+        validate_levels_aligned(self._ri, peer_ri)
 
     def validate_draft_layers_compatible(self, peer_ri: RankInfo) -> None:
         """Raise ValueError when the peers' shared draft KV layouts disagree.
@@ -199,10 +198,19 @@ class PeerRegistrar:
             # The layer-count tolerance in _check_peer_compatible would transfer
             # only the target layers and leave the drafter's prompt KV unset on
             # the receiver.
-            raise ValueError(
+            mismatch = (
                 "PeerRegistrar: unified draft KV layer count differs "
-                f"(local={self._ri.num_draft_layers}, peer={peer_ri.num_draft_layers}); "
-                "both peers must use the same speculative decoding KV cache layout: "
+                f"(local={self._ri.num_draft_layers}, peer={peer_ri.num_draft_layers}). "
+            )
+            if self._requires_embedded_dspark_kv_match:
+                raise ValueError(
+                    mismatch
+                    + "DeepSeek-V4.1 keeps embedded DSpark KV in the target's KV cache manager. "
+                    "Enable the same DSpark configuration on both workers or disable it on both. "
+                    "Run the same TensorRT-LLM release on every worker."
+                )
+            raise ValueError(
+                mismatch + "Both peers must use the same speculative decoding KV cache layout: "
                 "give both workers the same speculative_config and set "
                 "TRTLLM_DISAGG_SHARED_DRAFT_KV identically on both "
                 "(TRTLLM_DISAGG_SHARED_DRAFT_KV=0 on every worker keeps a separate draft "
@@ -240,10 +248,6 @@ class PeerRegistrar:
         # trusted on any other field. Raises ValueError naming both versions.
         validate_protocol_version(peer_ri)
         self.validate_bounded_replay_compatible(peer_ri)
-        if level_mix_enabled():
-            # Cache levels: both peers the same. (This sender-side call is only logged; the receiver
-            # runs validate_levels_compatible before it registers, whatever its own configuration.)
-            self.validate_levels_compatible(peer_ri)
         if not self._get_policy(CacheKind.PAGED).check_peer_compatible(peer_ri):
             return False
 

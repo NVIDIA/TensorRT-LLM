@@ -317,6 +317,11 @@ void _validateRegions(std::vector<LayerConfig> const& layers, std::vector<Region
 
 void KVCacheManagerConfig::validate() const
 {
+    if (reuseMatchAlignment <= 0 || tokensPerBlock % reuseMatchAlignment != 0)
+    {
+        throw AssertionError("KVCacheManagerConfig: reuse_match_alignment (" + std::to_string(reuseMatchAlignment)
+            + ") must be a positive divisor of tokens_per_block (" + std::to_string(tokensPerBlock) + ")");
+    }
     if (swaScratchReuse.has_value())
     {
         swaScratchReuse->validate();
@@ -361,28 +366,21 @@ void KVCacheManagerConfig::validate() const
             tiers.push_back(cacheTierOf(tier));
         }
         validateCacheTierPrecisions(tiers, cacheTierPrecisions);
-        // Built for its checks (the level list, the user routes, every entry of the transition matrix); the
+        // Built for its checks (the level list, the method's cells, every entry of the transition matrix); the
         // storage manager builds the matrix again from the same inputs.
-        std::vector<bool> readInPlace;
-        readInPlace.reserve(cacheTiers.size());
-        for (auto const& tier : cacheTiers)
-        {
-            auto const* gpu = std::get_if<GpuCacheTierConfig>(&tier);
-            readInPlace.push_back(gpu != nullptr && gpu->readInPlace);
-        }
-        static_cast<void>(
-            TransitionMatrix(tiers, cacheTierPrecisions, {}, readInPlace, levelRoutes.value_or(LevelRouteConfig{})));
+        static_cast<void>(TransitionMatrix(tiers, cacheTierPrecisions, {}, transitionCells));
     }
-    else if (levelRoutes.has_value())
+    else if (!transitionCells.empty())
     {
-        throw std::invalid_argument("KVCacheManagerConfig: level_routes needs cache_tier_precisions");
+        throw std::invalid_argument("KVCacheManagerConfig: transition_cells needs cache_tier_precisions");
     }
     if (!cacheTierSkippedLayerGroups.empty())
     {
         if (cacheTierSkippedLayerGroups.size() != cacheTiers.size() || !cacheTierSkippedLayerGroups.front().empty())
         {
-            throw std::invalid_argument("KVCacheManagerConfig: cache_tier_skipped_layer_groups must have one list "
-                                        "per cache tier, the first one empty");
+            throw std::invalid_argument(
+                "KVCacheManagerConfig: cache_tier_skipped_layer_groups must have one list "
+                "per cache tier, the first one empty");
         }
         for (auto const& layerGroups : cacheTierSkippedLayerGroups)
         {
@@ -390,23 +388,6 @@ void KVCacheManagerConfig::validate() const
             {
                 throw std::invalid_argument("KVCacheManagerConfig: negative layer group id");
             }
-        }
-    }
-
-    if (readInPlaceLayerGroups.has_value())
-    {
-        if (std::none_of(cacheTiers.begin(), cacheTiers.end(), [](CacheTierConfig const& tier) {
-                auto const* gpu = std::get_if<GpuCacheTierConfig>(&tier);
-                return gpu != nullptr && gpu->readInPlace;
-            }))
-        {
-            throw std::invalid_argument("KVCacheManagerConfig: read_in_place_layer_groups needs a GPU cache tier "
-                                        "with read_in_place");
-        }
-        if (std::any_of(readInPlaceLayerGroups->begin(), readInPlaceLayerGroups->end(),
-                [](int layerGroup) { return layerGroup < 0; }))
-        {
-            throw std::invalid_argument("KVCacheManagerConfig: negative layer group id");
         }
     }
 

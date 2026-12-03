@@ -18,6 +18,7 @@
 #include "kvCacheManagerV2TestUtils.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/blockRadixTree.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/config.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/introspection.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCache.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCacheManager.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/storageManager.h"
@@ -31,6 +32,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -758,6 +760,471 @@ TEST(KvCacheManagerV2ColdPageTest, ColdGpuTierSupportsSingleSlotRoundTrip)
     storage.releaseSlot(lifeCycle, kHotLevel, std::move(hotSlot));
 }
 
+TEST(KvCacheManagerV2ColdPageTest, ShutdownRejectsSleepAndWake)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    for (bool released : {false, true})
+    {
+        SCOPED_TRACE(released);
+        auto manager = std::make_shared<KvCacheManager>(makeConfig());
+        if (released)
+        {
+            manager->releaseGpuMemory(/*discard=*/true);
+        }
+        manager->shutdown();
+        EXPECT_NO_THROW(manager->shutdown());
+        EXPECT_FALSE(manager->isMemoryReady());
+        EXPECT_THROW(manager->validateMemoryRelease(/*discard=*/true), TllmException);
+        EXPECT_THROW(manager->releaseGpuMemory(/*discard=*/true), TllmException);
+        EXPECT_THROW(manager->materializeGpuMemory(/*zero=*/true), TllmException);
+    }
+}
+
+TEST(KvCacheManagerV2ColdPageTest, DiscardSleepRejectsWithinBlockResizeUntilWake)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+    auto streamGuard = FuncGuard([stream]() { cudaStreamDestroy(stream); });
+    auto manager = std::make_shared<KvCacheManager>(makeConfig());
+    auto cache = manager->createKvCache({}, {}, RequestIdType{1});
+    auto closeCache = FuncGuard([&]() { cache->close(); });
+    manager->markStatsExcluded(cache->id);
+    ASSERT_TRUE(cache->resume(stream));
+    cache->stopCommitting();
+    ASSERT_TRUE(cache->resize(2, 1));
+
+    manager->releaseGpuMemory(/*discard=*/true);
+    ASSERT_EQ(cache->status(), KvCache::Status::UNMATERIALIZED);
+    EXPECT_THROW(cache->resize(3, 2), LogicError);
+    EXPECT_EQ(cache->capacity(), 2);
+    EXPECT_EQ(cache->historyLength(), 1);
+
+    manager->materializeGpuMemory(/*zero=*/true);
+    ASSERT_TRUE(cache->isActive());
+    ASSERT_TRUE(cache->resize(3, 2));
+    EXPECT_EQ(cache->capacity(), 3);
+    EXPECT_EQ(cache->historyLength(), 2);
+}
+
+TEST(KvCacheManagerV2ColdPageTest, SleepCapacityFailureLeavesActiveCachesUnchanged)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+    auto streamGuard = FuncGuard([stream]() { cudaStreamDestroy(stream); });
+    auto config = makeTieredConfig();
+    config.cacheTiers[0] = GpuCacheTierConfig{8 << 20};
+    config.cacheTiers[1] = HostCacheTierConfig{2 << 20};
+    auto manager = std::make_shared<KvCacheManager>(std::move(config));
+    auto cache = manager->createKvCache();
+    auto closeCache = FuncGuard([&]() { cache->close(); });
+    ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(stream)));
+    ASSERT_TRUE(cache->resize(8, 0));
+    auto const page = blockPageGetPage(cache->blocks()[BlockOrdinal{0}].pages[kDefaultBeamIndex][LifeCycleId{0}]);
+    auto const originalSlot = page->slotId();
+    EXPECT_THROW(manager->validateMemoryRelease(false), OutOfPagesError);
+    EXPECT_THROW(manager->releaseGpuMemory(false), OutOfPagesError);
+    EXPECT_TRUE(manager->isMemoryReady());
+    EXPECT_TRUE(cache->isActive());
+    EXPECT_EQ(page->slotId(), originalSlot);
+    EXPECT_TRUE(cache->resize(12, 0));
+}
+
+TEST(KvCacheManagerV2ColdPageTest, SleepRecoversAfterEvictionButBeforeUnmapping)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+    auto streamGuard = FuncGuard([stream]() { cudaStreamDestroy(stream); });
+    auto config = makeConfig();
+    config.cacheTiers.emplace_back(HostCacheTierConfig{4 << 20});
+    auto manager = std::make_shared<KvCacheManager>(std::move(config));
+    auto& storage = manager->storage();
+    LifeCycleId const lifeCycle{0};
+    auto reserved = storage.newSlots(kHotLevel, TypedVec<LifeCycleId, SlotCount>(LifeCycleId{1}, 1));
+    auto releaseReserved = FuncGuard(
+        [&]()
+        {
+            if (!reserved[lifeCycle].empty())
+            {
+                storage.releaseSlot(lifeCycle, kHotLevel, std::move(reserved[lifeCycle].front()));
+            }
+        });
+    auto cache = manager->createKvCache();
+    auto closeCache = FuncGuard([&]() { cache->close(); });
+    ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(stream)));
+    ASSERT_TRUE(cache->resize(4, 0));
+    auto const page = blockPageGetPage(cache->blocks()[BlockOrdinal{0}].pages[kDefaultBeamIndex][lifeCycle]);
+    auto const group = storage.getPoolGroupIndex(kHotLevel, lifeCycle);
+    auto address = [&]()
+    {
+        return reinterpret_cast<void*>(
+            std::get<MemAddress>(storage.slotAddress(kHotLevel, group, page->slotId(), PoolIndex{0})));
+    };
+    size_t const bytes = storage.slotSize(kHotLevel, group)[PoolIndex{0}];
+    ASSERT_EQ(cudaMemset(address(), 0xA7, bytes), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    // A non-cache slot prevents unmapping after the cache's pages have been evicted.
+    EXPECT_NO_THROW(manager->validateMemoryRelease(false));
+    EXPECT_THROW(manager->releaseGpuMemory(false), ResourceBusyError);
+    ASSERT_TRUE(manager->isMemoryReady());
+    ASSERT_TRUE(cache->isActive());
+    std::vector<uint8_t> payload(bytes);
+    ASSERT_EQ(cudaMemcpy(payload.data(), address(), bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_TRUE(std::all_of(payload.begin(), payload.end(), [](uint8_t byte) { return byte == 0xA7; }));
+
+    storage.releaseSlot(lifeCycle, kHotLevel, std::move(reserved[lifeCycle].front()));
+    reserved[lifeCycle].clear();
+    for (int cycle = 0; cycle != 2; ++cycle)
+    {
+        manager->releaseGpuMemory(false);
+        EXPECT_FALSE(manager->isMemoryReady());
+        EXPECT_NO_THROW(manager->releaseGpuMemory(false));
+        EXPECT_THROW(manager->releaseGpuMemory(true), TllmException);
+        manager->materializeGpuMemory(false);
+        EXPECT_NO_THROW(manager->materializeGpuMemory(false));
+        EXPECT_TRUE(manager->isMemoryReady());
+        EXPECT_TRUE(cache->isActive());
+        ASSERT_EQ(cudaMemcpy(payload.data(), address(), bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+        EXPECT_TRUE(std::all_of(payload.begin(), payload.end(), [](uint8_t byte) { return byte == 0xA7; }));
+    }
+}
+
+TEST(KvCacheManagerV2ColdPageTest, DiscardedColdPagesRestoreTierAndDecodeToZero)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+    auto streamGuard = FuncGuard([stream]() { cudaStreamDestroy(stream); });
+    for (auto config : {makeGpuTieredConfig(), makeTieredConfig(), makeDiskTieredConfig()})
+    {
+        SCOPED_TRACE(config.cacheTiers.back().index());
+        auto codec = std::make_unique<OptionalTestColdPageCodec>();
+        auto* observer = codec.get();
+        auto manager = std::make_shared<KvCacheManager>(std::move(config), nullptr, std::move(codec));
+        auto cache = manager->createKvCache({}, {}, RequestIdType{1});
+        auto closeCache = FuncGuard([&]() { cache->close(); });
+        manager->markStatsExcluded(cache->id);
+        ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(stream)));
+        cache->stopCommitting();
+        ASSERT_TRUE(cache->resize(4, 0));
+        auto page = blockPageGetPage(cache->blocks()[BlockOrdinal{0}].pages[kDefaultBeamIndex][LifeCycleId{0}]);
+        auto& storage = manager->storage();
+        auto const hotGroup = storage.getPoolGroupIndex(kHotLevel, page->lifeCycle);
+        auto const pageBytes = storage.slotSize(kHotLevel, hotGroup)[PoolIndex{0}];
+        auto const originalAddress
+            = std::get<MemAddress>(storage.slotAddress(kHotLevel, hotGroup, page->slotId(), PoolIndex{0}));
+        ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(originalAddress), 0xA7, pageBytes, stream), cudaSuccess);
+        cache->suspend();
+        storage.excludeFromEviction(*page);
+        storage.batchedMigrate(CacheLevel{1}, {page}, {});
+        storage.scheduleForEviction(*page);
+        page.reset();
+        manager->releaseGpuMemory(/*discard=*/true);
+        manager->materializeGpuMemory(/*zero=*/true);
+        auto restored = blockPageGetPage(cache->blocks()[BlockOrdinal{0}].pages[kDefaultBeamIndex][LifeCycleId{0}]);
+        EXPECT_EQ(restored->cacheLevel, CacheLevel{1});
+        EXPECT_EQ(observer->encodeCalls, 2);
+        ASSERT_TRUE(cache->resume());
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        auto const address
+            = std::get<MemAddress>(storage.slotAddress(kHotLevel, hotGroup, restored->slotId(), PoolIndex{0}));
+        std::vector<uint8_t> payload(pageBytes);
+        ASSERT_EQ(cudaMemcpy(payload.data(), reinterpret_cast<void const*>(address), pageBytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+        EXPECT_TRUE(std::all_of(payload.begin(), payload.end(), [](uint8_t byte) { return byte == 0; }));
+    }
+}
+
+TEST(KvCacheManagerV2ColdPageTest, DiscardSleepRestoresFullHotAndColdTiers)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+    auto streamGuard = FuncGuard([stream]() { cudaStreamDestroy(stream); });
+    for (bool sparse : {false, true})
+    {
+        SCOPED_TRACE(sparse ? "mixed host/GPU pools" : "dense GPU pools");
+        auto config = makeTieredConfig();
+        config.maxUtilForResume = 1.0f;
+        std::get<AttentionLayerConfig>(config.layers.front()).buffers.front().isSparse = sparse;
+        if (sparse)
+        {
+            // A mixed pool group has host-backed sparse data and a device-backed index.
+            std::get<AttentionLayerConfig>(config.layers.front())
+                .buffers.push_back(BufferConfig{"index", 2 << 20, std::nullopt});
+            std::get<HostCacheTierConfig>(config.cacheTiers[1]).quota = 8 << 20;
+        }
+        auto manager = std::make_shared<KvCacheManager>(std::move(config));
+        auto const apiLock = manager->lockExclusive();
+        auto hot = manager->createKvCache({}, {}, RequestIdType{1});
+        auto cold = manager->createKvCache({}, {}, RequestIdType{2});
+        // Exercise hot-first cache traversal even though cold initialization needs a temporary hot slot.
+        if (std::less<KvCache*>{}(cold.get(), hot.get()))
+        {
+            std::swap(hot, cold);
+        }
+        auto closeCaches = FuncGuard(
+            [&]()
+            {
+                hot->close();
+                cold->close();
+            });
+        manager->markStatsExcluded(hot->id);
+        manager->markStatsExcluded(cold->id);
+        ASSERT_TRUE(cold->resume(reinterpret_cast<CUstream>(stream)));
+        cold->stopCommitting();
+        ASSERT_TRUE(cold->resize(8, 8));
+        cold->suspend();
+        auto& storage = manager->storage();
+        storage.forceEvict(kHotLevel, TypedVec<PoolGroupIndex, SlotCount>{2});
+        ASSERT_TRUE(hot->resume(reinterpret_cast<CUstream>(stream)));
+        hot->stopCommitting();
+        ASSERT_TRUE(hot->resize(8, 0));
+        ASSERT_EQ(storage.getStatistics(kHotLevel).free, 0);
+        ASSERT_EQ(storage.getStatistics(CacheLevel{1}).free, 0);
+
+        for (int cycle = 0; cycle < 3; ++cycle)
+        {
+            SCOPED_TRACE(cycle);
+            manager->releaseGpuMemory(/*discard=*/true);
+            auto const backing = KvCacheIntrospection::discardBackingBytes(*manager);
+            EXPECT_EQ(backing.gpuPhysical, 0U);
+            EXPECT_EQ(backing.hostCommitted, 0U);
+            EXPECT_EQ(backing.hostRegistered, 0U);
+            manager->materializeGpuMemory(/*zero=*/true);
+            EXPECT_EQ(storage.getStatistics(kHotLevel).free, 0);
+            EXPECT_EQ(storage.getStatistics(CacheLevel{1}).free, 0);
+            ASSERT_TRUE(hot->isActive());
+            ASSERT_EQ(cold->status(), KvCache::Status::SUSPENDED);
+        }
+        // Both dense and mixed sparse groups activate at the hot level.
+        hot->close();
+        ASSERT_TRUE(cold->resume());
+    }
+}
+
+TEST(KvCacheManagerV2ColdPageTest, SleepPreflightCountsOnlyExclusiveRetirements)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+    auto streamGuard = FuncGuard([stream]() { cudaStreamDestroy(stream); });
+    auto config = makeTieredConfig();
+    std::get<HostCacheTierConfig>(config.cacheTiers[1]).quota = 2 << 20; // one page
+    std::get<GpuCacheTierConfig>(config.cacheTiers[0]).quota = 8 << 20;
+    auto manager = std::make_shared<KvCacheManager>(std::move(config));
+    auto const apiLock = manager->lockExclusive();
+    auto guard = manager->createKvCache({}, {}, RequestIdType{1});
+    auto padding = manager->createKvCache({}, {}, RequestIdType{2});
+    auto retained = manager->createKvCache({}, {}, RequestIdType{3});
+    auto closeCaches = FuncGuard(
+        [&]()
+        {
+            guard->close();
+            padding->close();
+            retained->close();
+        });
+    EXPECT_THROW(manager->validateMemoryRelease(false, {retained}), TllmException);
+    for (auto const& cache : {guard, padding, retained})
+    {
+        manager->markStatsExcluded(cache->id);
+        cache->stopCommitting();
+        ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(stream)));
+        ASSERT_TRUE(cache->resize(4, 0));
+    }
+    guard->suspend();
+    auto& storage = manager->storage();
+    storage.forceEvict(kHotLevel, TypedVec<PoolGroupIndex, SlotCount>{1});
+    ASSERT_EQ(storage.getStatistics(CacheLevel{1}).free, 0);
+
+    // The guard frees the only cold slot. Padding retires too, but the third
+    // internal request still needs that slot. Neither exclusion alone suffices.
+    EXPECT_THROW(manager->validateMemoryRelease(false, {guard}), OutOfPagesError);
+    EXPECT_THROW(manager->validateMemoryRelease(false, {padding}), OutOfPagesError);
+    EXPECT_NO_THROW(manager->validateMemoryRelease(false, {guard, padding}));
+    ASSERT_TRUE(retained->resize(8, 0));
+    EXPECT_THROW(manager->validateMemoryRelease(false, {guard, padding, guard}), OutOfPagesError);
+    ASSERT_TRUE(retained->resize(4, 0));
+
+    for (auto const& cache : {padding, guard})
+    {
+        // Even when its cache will retire, an independent holder keeps a hot
+        // page required or prevents a cold slot from being reclaimed.
+        auto alias
+            = blockPageGetPage(cache->blocks()[BlockOrdinal{0}].pages[kDefaultBeamIndex][LifeCycleId{0}])->hold();
+        EXPECT_THROW(manager->validateMemoryRelease(false, {guard, padding}), OutOfPagesError);
+    }
+    padding->suspend();
+    EXPECT_NO_THROW(manager->validateMemoryRelease(false, {guard, padding}));
+    EXPECT_THROW(manager->releaseGpuMemory(false), OutOfPagesError);
+    guard->close();
+    padding->close();
+    EXPECT_NO_THROW(manager->releaseGpuMemory(false));
+    EXPECT_NO_THROW(manager->materializeGpuMemory(false));
+    EXPECT_TRUE(retained->isActive());
+}
+
+TEST(KvCacheManagerV2ColdPageTest, SleepPreflightMatchesHeldFirstHostDiskPlacement)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+    struct Case
+    {
+        int gpuHeld;
+        int hostHeld;
+        int hostReusable;
+        int coldGpuHeld;
+        Priority reusablePriority;
+        bool fits;
+    };
+
+    constexpr size_t pageBytes = 2 << 20;
+    constexpr int gpuReusable = 2;
+    constexpr int hostSlots = 2;
+    constexpr int diskSlots = 1;
+    for (auto const test : {Case{2, 0, 0, 0, 70, true}, Case{2, 0, 0, 0, 35, true}, Case{3, 0, 0, 0, 70, true},
+             Case{4, 0, 0, 0, 70, false}, Case{2, 1, 0, 0, 70, true}, Case{2, 0, 2, 0, 70, true},
+             Case{2, 1, 1, 0, 70, true}, Case{3, 1, 0, 0, 70, false}, Case{1, 0, 0, 1, 70, true}})
+    {
+        SCOPED_TRACE(::testing::Message()
+            << "gpu held=" << test.gpuHeld << ", host held=" << test.hostHeld << ", host reusable=" << test.hostReusable
+            << ", cold GPU held=" << test.coldGpuHeld << ", reusable priority=" << test.reusablePriority);
+        auto config = makeTieredConfig();
+        std::get<GpuCacheTierConfig>(config.cacheTiers[0]).quota = 6 * pageBytes;
+        config.cacheTiers.resize(1);
+        if (test.coldGpuHeld != 0)
+        {
+            config.cacheTiers.emplace_back(GpuCacheTierConfig{2 * pageBytes});
+        }
+        CacheLevel const hostLevel{static_cast<int>(config.cacheTiers.size())};
+        config.cacheTiers.emplace_back(HostCacheTierConfig{hostSlots * pageBytes});
+        config.cacheTiers.emplace_back(DiskCacheTierConfig{diskSlots * pageBytes, "/tmp"});
+        auto manager = std::make_shared<KvCacheManager>(std::move(config));
+        auto const apiLock = manager->lockExclusive();
+        auto& storage = manager->storage();
+        ASSERT_EQ(storage.getStatistics(hostLevel).total, hostSlots);
+        ASSERT_EQ(storage.getStatistics(hostLevel + 1).total, diskSlots);
+        std::vector<SharedPtr<PageHolder>> held;
+        std::vector<WeakPtr<Page>> reusable;
+        int tokenBase = 0;
+        auto addPages = [&](CacheLevel level, int count, bool keep)
+        {
+            auto slots = storage.newSlots(level, TypedVec<LifeCycleId, SlotCount>(LifeCycleId{1}, count));
+            for (auto& slot : slots[LifeCycleId{0}])
+            {
+                auto page = makeCommittedPage(*manager, storage, level, slot, LifeCycleId{0},
+                    keep ? kPriorityDefault : test.reusablePriority, tokenBase);
+                tokenBase += manager->tokensPerBlock();
+                if (keep)
+                {
+                    held.push_back(page->hold());
+                    page->readyEvent.synchronize();
+                    auto const address = std::get<MemAddress>(
+                        storage.slotAddress(level, PoolGroupIndex{0}, page->slotId(), PoolIndex{0}));
+                    if (storage.cacheTier(level) == CacheTier::GPU_MEM)
+                    {
+                        ASSERT_EQ(cudaMemset(reinterpret_cast<void*>(address), 0x2a, pageBytes), cudaSuccess);
+                    }
+                    else
+                    {
+                        std::fill_n(reinterpret_cast<std::byte*>(address), pageBytes, std::byte{0x2a});
+                    }
+                }
+                else
+                {
+                    reusable.push_back(page);
+                }
+            }
+        };
+        addPages(kHotLevel, test.gpuHeld, true);
+        addPages(kHotLevel, gpuReusable, false);
+        addPages(hostLevel, test.hostHeld, true);
+        addPages(hostLevel, test.hostReusable, false);
+        if (test.coldGpuHeld != 0)
+        {
+            addPages(CacheLevel{1}, test.coldGpuHeld, true);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        auto const version = manager->getReuseStateVersion();
+        if (!test.fits)
+        {
+            EXPECT_THROW(manager->validateMemoryRelease(/*discard=*/false), OutOfPagesError);
+            EXPECT_THROW(manager->releaseGpuMemory(/*discard=*/false), OutOfPagesError);
+            EXPECT_TRUE(manager->isMemoryReady());
+            EXPECT_EQ(manager->getReuseStateVersion(), version);
+            continue;
+        }
+        ASSERT_NO_THROW(manager->validateMemoryRelease(/*discard=*/false));
+        EXPECT_EQ(manager->getReuseStateVersion(), version);
+        ASSERT_NO_THROW(manager->releaseGpuMemory(/*discard=*/false));
+        for (CacheLevel level{0}; level < storage.numCacheLevels(); ++level)
+        {
+            EXPECT_EQ(storage.getNumBytes(level, CacheTier::GPU_MEM), 0U);
+        }
+        for (auto const& holder : held)
+        {
+            EXPECT_NE(storage.cacheTier(holder->page->cacheLevel), CacheTier::GPU_MEM);
+            EXPECT_EQ(holder->page->status(), PageStatus::HELD);
+        }
+        auto const survivors
+            = std::count_if(reusable.begin(), reusable.end(), [](auto const& page) { return !page.expired(); });
+        EXPECT_EQ(survivors,
+            std::min(gpuReusable + test.hostReusable,
+                hostSlots + diskSlots - test.gpuHeld - test.hostHeld - test.coldGpuHeld));
+
+        ASSERT_NO_THROW(manager->materializeGpuMemory(/*zero=*/true));
+        TypedVec<LifeCycleId, TypedVec<CacheLevel, std::vector<SharedPtr<Page>>>> pages(
+            LifeCycleId{1}, TypedVec<CacheLevel, std::vector<SharedPtr<Page>>>(storage.numCacheLevels()));
+        for (auto const& holder : held)
+        {
+            pages[LifeCycleId{0}][holder->page->cacheLevel].push_back(holder->page);
+        }
+        storage.prefetch(kHotLevel, pages);
+        std::vector<uint8_t> payload(pageBytes);
+        for (auto const& holder : held)
+        {
+            auto const& page = holder->page;
+            ASSERT_EQ(page->cacheLevel, kHotLevel);
+            page->readyEvent.synchronize();
+            auto const address
+                = std::get<MemAddress>(storage.slotAddress(kHotLevel, PoolGroupIndex{0}, page->slotId(), PoolIndex{0}));
+            ASSERT_EQ(
+                cudaMemcpy(payload.data(), reinterpret_cast<void const*>(address), pageBytes, cudaMemcpyDeviceToHost),
+                cudaSuccess);
+            EXPECT_TRUE(std::all_of(payload.begin(), payload.end(), [](uint8_t byte) { return byte == 0x2a; }));
+        }
+    }
+}
+
+TEST(KvCacheManagerV2ColdPageTest, FailedSleepOffloadReschedulesProtectedHeldPages)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    auto codec = std::make_unique<AsyncRejectingColdPageCodec>(AsyncRejectingColdPageCodec::Operation::kEncode);
+    auto* codecPtr = codec.get();
+    auto manager = std::make_shared<KvCacheManager>(makeTieredConfig(), nullptr, std::move(codec));
+    auto releaseCodec = FuncGuard([codecPtr]() { codecPtr->release(); });
+    auto const apiLock = manager->lockExclusive();
+    auto& storage = manager->storage();
+    auto slots = storage.newGpuSlots(TypedVec<LifeCycleId, SlotCount>(LifeCycleId{1}, 1));
+    auto page = makeCommittedPage(*manager, storage, kHotLevel, slots[LifeCycleId{0}].front());
+    auto holder = page->hold();
+    SlotId const slot = page->slotId();
+
+    ASSERT_NO_THROW(storage.validateReleaseMemory({}));
+    EXPECT_THROW(storage.releaseMemory(/*discard=*/false), TllmException);
+    ASSERT_TRUE(codecPtr->launched());
+    EXPECT_EQ(page->cacheLevel, kHotLevel);
+    EXPECT_EQ(page->slotId(), slot);
+    EXPECT_TRUE(page->scheduledForEviction());
+    EXPECT_FALSE(storage.hasSavedPoolCapacities());
+    EXPECT_FALSE(page->queryReady());
+    codecPtr->release();
+    page->readyEvent.synchronize();
+}
+
 TEST(KvCacheManagerV2ColdPageTest, AsyncEncodeRejectionFencesRecycledColdSlotAndReschedulesSource)
 {
     ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
@@ -1242,631 +1709,6 @@ TEST(KvCacheManagerV2ColdPageTest, SparseHistoryPassesThroughTheCodec)
     EXPECT_EQ(page->cacheLevel, kHotLevel);
     EXPECT_EQ(codecPtr->decoded(layerGroup), 1U) << "sparse history must reach the codec on promotion";
     page->readyEvent.synchronize();
-}
-
-// ---------------------------------------------------------------------------
-// Read in place (prototype, level-mix): GpuCacheTierConfig::readInPlace
-// ---------------------------------------------------------------------------
-
-//! A hot GPU tier, a second GPU tier and a host tier below both. With `readInPlace` the second GPU tier's
-//! pages are read where they are.
-//!
-//! One attention layer of 1 MiB pages, so each GPU tier holds eight pages and the default
-//! (lossless) codec keeps the bytes comparable across the levels.
-KVCacheManagerConfig makeReadInPlaceConfig(bool readInPlace = true)
-{
-    KVCacheManagerConfig config;
-    config.tokensPerBlock = 4;
-    config.cacheTiers.emplace_back(GpuCacheTierConfig{8UL << 20});
-    GpuCacheTierConfig secondGpuTier{8UL << 20};
-    secondGpuTier.readInPlace = readInPlace;
-    config.cacheTiers.emplace_back(secondGpuTier);
-    config.cacheTiers.emplace_back(HostCacheTierConfig{8UL << 20});
-    AttentionLayerConfig layer;
-    layer.layerId = 0;
-    layer.buffers.push_back(BufferConfig{"key", 1UL << 20, std::nullopt});
-    config.layers.emplace_back(std::move(layer));
-    return config;
-}
-
-//! Shared steps of the read-in-place tests: a request writes `numBlocks` full pages, each filled
-//! with its own byte, commits them and closes; the pages are then pushed out of the hot level.
-struct ReadInPlaceFixture
-{
-    static constexpr LifeCycleId kLifeCycle{0};
-    static constexpr CacheLevel kInPlaceLevel{1};
-    static constexpr CacheLevel kHostLevel{2};
-
-    explicit ReadInPlaceFixture(KVCacheManagerConfig const& config = makeReadInPlaceConfig())
-        : manager(std::make_shared<KvCacheManager>(config))
-    {
-    }
-
-    std::shared_ptr<KvCacheManager> manager;
-    StorageManager& storage = manager->storage();
-    cudaStream_t stream{};
-    std::vector<TokenIdExt> tokens;
-    std::vector<SharedPtr<Block>> blocks;
-    size_t pageBytes = 0;
-
-    static uint8_t pattern(int block)
-    {
-        return static_cast<uint8_t>(0xA0 + block);
-    }
-
-    //! Pages that left the hot level so far (each one went through the codec's encode) and pages that
-    //! were brought back to it (decode), from the storage manager's movement statistics.
-    int64_t encoded() const
-    {
-        return storage.getStatistics(kHotLevel, storage.getPoolGroupIndex(kHotLevel, kLifeCycle))
-            .movement.evictedBlocks;
-    }
-
-    int64_t decoded() const
-    {
-        return storage.getStatistics(kHotLevel, storage.getPoolGroupIndex(kHotLevel, kLifeCycle))
-            .movement.restoredBlocks;
-    }
-
-    void pressure(CacheLevel level)
-    {
-        auto const group = storage.getPoolGroupIndex(level, kLifeCycle);
-        TypedVec<PoolGroupIndex, SlotCount> goals(storage.numPoolGroups(level), SlotCount{0});
-        goals[group] = storage.getStatistics(level, group).total;
-        storage.prepareFreeSlots(level, goals);
-    }
-
-    void start()
-    {
-        ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
-        pageBytes = storage.slotSize(kHotLevel, storage.getPoolGroupIndex(kHotLevel, kLifeCycle)).at(PoolIndex{0});
-    }
-
-    //! Fill the hot pages of blocks [firstBlock, endBlock) of `request`, each with its own byte.
-    void fill(KvCache& request, int firstBlock, int endBlock)
-    {
-        auto const hotGroup = storage.getPoolGroupIndex(kHotLevel, kLifeCycle);
-        for (int block = firstBlock; block < endBlock; ++block)
-        {
-            SlotId const slot{request.getBasePageIndices(kLifeCycle)[block]};
-            auto const address = std::get<MemAddress>(storage.slotAddress(kHotLevel, hotGroup, slot, PoolIndex{0}));
-            ASSERT_EQ(
-                cudaMemsetAsync(reinterpret_cast<void*>(address), pattern(block), pageBytes, stream), cudaSuccess);
-        }
-    }
-
-    void writeAndEvict(int numBlocks)
-    {
-        ASSERT_NO_FATAL_FAILURE(start());
-        ASSERT_EQ(storage.readInPlaceLevel(), kInPlaceLevel);
-        for (int token = 0; token < numBlocks * manager->tokensPerBlock(); ++token)
-        {
-            tokens.emplace_back(TokenId{token});
-        }
-        auto writer = manager->createKvCache({}, {}, 1);
-        ASSERT_TRUE(writer->resume(reinterpret_cast<CUstream>(stream)));
-        ASSERT_TRUE(writer->resize(static_cast<int>(tokens.size())));
-        ASSERT_NO_FATAL_FAILURE(fill(*writer, 0, numBlocks));
-        writer->commit(toSpan(tokens));
-        for (int block = 0; block < numBlocks; ++block)
-        {
-            blocks.push_back(writer->blocks()[BlockOrdinal{block}].treeBlock);
-        }
-        writer->close();
-
-        pressure(kHotLevel);
-        for (auto const& block : blocks)
-        {
-            ASSERT_NE(block->getPage(kLifeCycle), nullptr);
-            ASSERT_EQ(block->getPage(kLifeCycle)->cacheLevel, kInPlaceLevel);
-        }
-        ASSERT_EQ(encoded(), numBlocks);
-        ASSERT_EQ(decoded(), 0);
-    }
-
-    //! Whether the page at `slot` of `level` holds `value` in every byte.
-    bool holds(CacheLevel level, int slot, uint8_t value)
-    {
-        auto const group = storage.getPoolGroupIndex(level, kLifeCycle);
-        auto const address = std::get<MemAddress>(storage.slotAddress(level, group, SlotId{slot}, PoolIndex{0}));
-        std::vector<uint8_t> bytes(pageBytes);
-        if (cudaStreamSynchronize(stream) != cudaSuccess
-            || cudaMemcpy(bytes.data(), reinterpret_cast<void const*>(address), pageBytes, cudaMemcpyDeviceToHost)
-                != cudaSuccess)
-        {
-            return false;
-        }
-        return std::all_of(bytes.begin(), bytes.end(), [value](uint8_t byte) { return byte == value; });
-    }
-
-    //! Every block of `request` below `numBlocks` is in exactly one of the two forms, with the bytes written
-    //! into it: the blocks in `hotBlocks` at the hot level, the others at the read-in-place level.
-    void expectForms(KvCache& request, std::vector<int> const& hotBlocks, int numBlocks)
-    {
-        auto const inPlace = request.getInPlacePageIndices(kLifeCycle);
-        ASSERT_GE(inPlace.size(), static_cast<size_t>(numBlocks));
-        for (int block = 0; block < numBlocks; ++block)
-        {
-            int const hotIndex = request.getBasePageIndices(kLifeCycle)[block];
-            if (std::find(hotBlocks.begin(), hotBlocks.end(), block) != hotBlocks.end())
-            {
-                EXPECT_EQ(inPlace[block], kBadPageIndex.value()) << block;
-                ASSERT_NE(hotIndex, kBadPageIndex.value()) << block;
-                EXPECT_TRUE(holds(kHotLevel, hotIndex, pattern(block))) << block;
-            }
-            else
-            {
-                EXPECT_EQ(hotIndex, kBadPageIndex.value()) << block;
-                ASSERT_NE(inPlace[block], kBadPageIndex.value()) << block;
-                EXPECT_TRUE(holds(kInPlaceLevel, inPlace[block], pattern(block))) << block;
-            }
-        }
-    }
-
-    ~ReadInPlaceFixture()
-    {
-        if (stream != nullptr)
-        {
-            cudaStreamDestroy(stream);
-        }
-    }
-};
-
-TEST(KvCacheManagerV2ColdPageTest, ReadInPlaceLocksCommittedPagesWhereTheyAre)
-{
-    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
-    ReadInPlaceFixture f;
-    constexpr int kNumBlocks = 3;
-    ASSERT_NO_FATAL_FAILURE(f.writeAndEvict(kNumBlocks));
-    auto& storage = f.storage;
-    auto const lifeCycle = ReadInPlaceFixture::kLifeCycle;
-    auto const inPlaceLevel = ReadInPlaceFixture::kInPlaceLevel;
-    auto const hotGroup = storage.getPoolGroupIndex(kHotLevel, lifeCycle);
-
-    // A request that reuses the pages locks them where they are: nothing is decoded and no hot slot is taken.
-    auto reader = f.manager->createKvCache({}, toSpan(f.tokens), 2);
-    ASSERT_EQ(reader->numCommittedTokens(), static_cast<int>(f.tokens.size()));
-    auto const hotFreeBefore = storage.getStatistics(kHotLevel, hotGroup).free;
-    ASSERT_TRUE(reader->resume(reinterpret_cast<CUstream>(f.stream)));
-    EXPECT_EQ(f.decoded(), 0);
-    EXPECT_EQ(storage.getStatistics(kHotLevel, hotGroup).free, hotFreeBefore);
-    auto const inPlace = reader->getInPlacePageIndices(lifeCycle);
-    ASSERT_EQ(inPlace.size(), static_cast<size_t>(kNumBlocks));
-    for (int block = 0; block < kNumBlocks; ++block)
-    {
-        auto const* page = f.blocks[block]->getPage(lifeCycle);
-        ASSERT_NE(page, nullptr);
-        EXPECT_EQ(page->cacheLevel, inPlaceLevel);
-        EXPECT_EQ(page->status(), PageStatus::LOCKED);
-        EXPECT_FALSE(storage.isEvictable(*page));
-        EXPECT_EQ(reader->getBasePageIndices(lifeCycle)[block], kBadPageIndex.value());
-        EXPECT_EQ(inPlace[block], slotIdToPageIndexValue(page->slotId()));
-        EXPECT_TRUE(f.holds(inPlaceLevel, inPlace[block], ReadInPlaceFixture::pattern(block)));
-    }
-
-    // New tokens are written to hot pages as before.
-    ASSERT_TRUE(reader->resize(static_cast<int>(f.tokens.size()) + f.manager->tokensPerBlock()));
-    EXPECT_NE(reader->getBasePageIndices(lifeCycle)[kNumBlocks], kBadPageIndex.value());
-    EXPECT_EQ(reader->getInPlacePageIndices(lifeCycle)[kNumBlocks], kBadPageIndex.value());
-
-    // Suspended, the request holds its pages without locking them; resumed, it reads them in place again.
-    reader->suspend();
-    EXPECT_EQ(reader->getInPlacePageIndices(lifeCycle)[0], kBadPageIndex.value());
-    ASSERT_TRUE(reader->resume(reinterpret_cast<CUstream>(f.stream)));
-    for (int block = 0; block < kNumBlocks; ++block)
-    {
-        EXPECT_EQ(reader->getBasePageIndices(lifeCycle)[block], kBadPageIndex.value());
-        EXPECT_TRUE(f.holds(inPlaceLevel, reader->getInPlacePageIndices(lifeCycle)[block],
-            ReadInPlaceFixture::pattern(block)));
-    }
-    EXPECT_EQ(f.decoded(), 0);
-    reader->close();
-
-    // Released, the pages move further down without being encoded a second time ...
-    f.pressure(inPlaceLevel);
-    for (auto const& block : f.blocks)
-    {
-        EXPECT_EQ(block->getPage(lifeCycle)->cacheLevel, ReadInPlaceFixture::kHostLevel);
-    }
-    EXPECT_EQ(f.encoded(), kNumBlocks);
-
-    // ... and the next request brings them back up to the read-in-place level, not to the hot one.
-    auto second = f.manager->createKvCache({}, toSpan(f.tokens), 3);
-    ASSERT_TRUE(second->resume(reinterpret_cast<CUstream>(f.stream)));
-    EXPECT_EQ(f.decoded(), 0);
-    auto const secondInPlace = second->getInPlacePageIndices(lifeCycle);
-    for (int block = 0; block < kNumBlocks; ++block)
-    {
-        EXPECT_EQ(f.blocks[block]->getPage(lifeCycle)->cacheLevel, inPlaceLevel);
-        EXPECT_EQ(second->getBasePageIndices(lifeCycle)[block], kBadPageIndex.value());
-        ASSERT_NE(secondInPlace[block], kBadPageIndex.value());
-        EXPECT_TRUE(f.holds(inPlaceLevel, secondInPlace[block], ReadInPlaceFixture::pattern(block)));
-    }
-    second->close();
-}
-
-TEST(KvCacheManagerV2ColdPageTest, ReadInPlaceDecodesOnlyThePartlyReusedPage)
-{
-    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
-    ReadInPlaceFixture f;
-    constexpr int kNumBlocks = 3;
-    ASSERT_NO_FATAL_FAILURE(f.writeAndEvict(kNumBlocks));
-    auto& storage = f.storage;
-    auto const lifeCycle = ReadInPlaceFixture::kLifeCycle;
-    auto const inPlaceLevel = ReadInPlaceFixture::kInPlaceLevel;
-
-    // The prompt ends inside the third block. The request appends to that block, so it gets a hot copy of it,
-    // decoded from the committed page; the two whole blocks before it stay where they are.
-    std::vector<TokenIdExt> prefix(f.tokens.begin(), f.tokens.end() - 2);
-    auto reader = f.manager->createKvCache({}, toSpan(prefix), 2);
-    ASSERT_EQ(reader->numCommittedTokens(), static_cast<int>(prefix.size()));
-    auto const hotGroup = storage.getPoolGroupIndex(kHotLevel, lifeCycle);
-    auto const hotFreeBefore = storage.getStatistics(kHotLevel, hotGroup).free;
-    ASSERT_TRUE(reader->resume(reinterpret_cast<CUstream>(f.stream)));
-    EXPECT_EQ(storage.getStatistics(kHotLevel, hotGroup).free, hotFreeBefore - 1) << "one hot page, for the copy";
-    EXPECT_EQ(f.decoded(), 1) << "only the partly reused page is decoded";
-    auto const inPlace = reader->getInPlacePageIndices(lifeCycle);
-    for (int block = 0; block < kNumBlocks - 1; ++block)
-    {
-        EXPECT_EQ(reader->getBasePageIndices(lifeCycle)[block], kBadPageIndex.value());
-        ASSERT_NE(inPlace[block], kBadPageIndex.value());
-        EXPECT_TRUE(f.holds(inPlaceLevel, inPlace[block], ReadInPlaceFixture::pattern(block)));
-    }
-    int const lastBlock = kNumBlocks - 1;
-    EXPECT_EQ(inPlace[lastBlock], kBadPageIndex.value());
-    int const hotSlot = reader->getBasePageIndices(lifeCycle)[lastBlock];
-    ASSERT_NE(hotSlot, kBadPageIndex.value());
-    EXPECT_TRUE(f.holds(kHotLevel, hotSlot, ReadInPlaceFixture::pattern(lastBlock)));
-    // The committed page it was copied from is untouched and still at the read-in-place level.
-    EXPECT_EQ(f.blocks[lastBlock]->getPage(lifeCycle)->cacheLevel, inPlaceLevel);
-    reader->close();
-}
-
-// A request moves the pages it has committed to the read-in-place level and goes on using them there, so the
-// hot level holds only what the request is still writing. A later request reuses those pages where they are.
-TEST(KvCacheManagerV2ColdPageTest, ReadInPlaceRequestMovesItsCommittedPages)
-{
-    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
-    ReadInPlaceFixture f;
-    auto& manager = *f.manager;
-    auto const lifeCycle = ReadInPlaceFixture::kLifeCycle;
-    auto const inPlaceLevel = ReadInPlaceFixture::kInPlaceLevel;
-    ASSERT_NO_FATAL_FAILURE(f.start());
-    auto const stream = reinterpret_cast<CUstream>(f.stream);
-    int const tokensPerBlock = manager.tokensPerBlock();
-    constexpr int kCommitted = 4;
-    constexpr int kWritten = 6;
-    for (int token = 0; token < kWritten * tokensPerBlock; ++token)
-    {
-        f.tokens.emplace_back(TokenId{token});
-    }
-    // Four whole blocks and two tokens of the fifth: the fifth is not a whole committed block and stays hot.
-    std::vector<TokenIdExt> committedTokens(f.tokens.begin(), f.tokens.begin() + kCommitted * tokensPerBlock + 2);
-    std::vector<TokenIdExt> wholeBlockTokens(f.tokens.begin(), f.tokens.begin() + kCommitted * tokensPerBlock);
-
-    auto writer = manager.createKvCache({}, {}, 1);
-    ASSERT_TRUE(writer->resume(stream));
-    ASSERT_TRUE(writer->resize(kWritten * tokensPerBlock));
-    ASSERT_NO_FATAL_FAILURE(f.fill(*writer, 0, kWritten));
-    writer->commit(toSpan(committedTokens));
-
-    EXPECT_EQ(writer->moveCommittedPagesToReadInPlaceLevel(), kCommitted);
-    EXPECT_EQ(f.encoded(), kCommitted);
-    EXPECT_EQ(f.decoded(), 0);
-    ASSERT_NO_FATAL_FAILURE(f.expectForms(*writer, {4, 5}, kWritten));
-    auto const inPlace = writer->getInPlacePageIndices(lifeCycle);
-    // Nothing is left to move, and the hot level has its four slots back: the request now holds eight hot
-    // pages, all the level has, next to the four it reads in place.
-    EXPECT_EQ(writer->moveCommittedPagesToReadInPlaceLevel(), 0);
-    EXPECT_TRUE(writer->resize((kCommitted + 8) * tokensPerBlock));
-    EXPECT_EQ(writer->getInPlacePageIndices(lifeCycle), [&] {
-        auto expected = inPlace;
-        expected.resize(kCommitted + 8, kBadPageIndex.value());
-        return expected;
-    }());
-    ASSERT_NO_FATAL_FAILURE(f.expectForms(*writer, {4, 5}, kWritten));
-    writer->close();
-
-    auto reader = manager.createKvCache({}, toSpan(wholeBlockTokens), 2);
-    ASSERT_EQ(reader->numCommittedTokens(), static_cast<int>(wholeBlockTokens.size()));
-    ASSERT_TRUE(reader->resume(stream));
-    auto const again = reader->getInPlacePageIndices(lifeCycle);
-    for (int block = 0; block < kCommitted; ++block)
-    {
-        EXPECT_EQ(again[block], inPlace[block]) << block;
-        EXPECT_EQ(reader->getBasePageIndices(lifeCycle)[block], kBadPageIndex.value()) << block;
-        EXPECT_TRUE(f.holds(inPlaceLevel, again[block], ReadInPlaceFixture::pattern(block))) << block;
-    }
-    EXPECT_EQ(f.decoded(), 0);
-    reader->close();
-}
-
-// The request keeps the blocks of its first and its last tokens in the hot format and reads the rest in place.
-// As the request grows, a block that is no longer among the last tokens moves; every block is in exactly one of
-// the two forms, with the bytes written into it.
-TEST(KvCacheManagerV2ColdPageTest, ReadInPlaceRequestKeepsItsFirstAndLastTokensHot)
-{
-    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
-    ReadInPlaceFixture f;
-    auto& manager = *f.manager;
-    ASSERT_NO_FATAL_FAILURE(f.start());
-    auto const stream = reinterpret_cast<CUstream>(f.stream);
-    int const tokensPerBlock = manager.tokensPerBlock();
-    constexpr int kFirstStep = 6;
-    constexpr int kWritten = 8;
-    int const keepFirst = tokensPerBlock;    // the first block
-    int const keepLast = tokensPerBlock + 2; // reaches into the last two blocks
-    for (int token = 0; token < kWritten * tokensPerBlock; ++token)
-    {
-        f.tokens.emplace_back(TokenId{token});
-    }
-    auto writer = manager.createKvCache({}, {}, 1);
-    ASSERT_TRUE(writer->resume(stream));
-
-    // First step: six blocks. Block 0 and the last two stay hot, blocks 1 to 3 move.
-    ASSERT_TRUE(writer->resize(kFirstStep * tokensPerBlock));
-    ASSERT_NO_FATAL_FAILURE(f.fill(*writer, 0, kFirstStep));
-    std::vector<TokenIdExt> const firstTokens(f.tokens.begin(), f.tokens.begin() + kFirstStep * tokensPerBlock);
-    writer->commit(toSpan(firstTokens));
-    EXPECT_EQ(writer->moveCommittedPagesToReadInPlaceLevel(keepFirst, keepLast), 3);
-    ASSERT_NO_FATAL_FAILURE(f.expectForms(*writer, {0, 4, 5}, kFirstStep));
-
-    // Second step: two more blocks. Blocks 4 and 5 are no longer among the last tokens and move now.
-    ASSERT_TRUE(writer->resize(kWritten * tokensPerBlock));
-    ASSERT_NO_FATAL_FAILURE(f.fill(*writer, kFirstStep, kWritten));
-    std::vector<TokenIdExt> const moreTokens(f.tokens.begin() + kFirstStep * tokensPerBlock, f.tokens.end());
-    writer->commit(toSpan(moreTokens));
-    EXPECT_EQ(writer->moveCommittedPagesToReadInPlaceLevel(keepFirst, keepLast), 2);
-    ASSERT_NO_FATAL_FAILURE(f.expectForms(*writer, {0, 6, 7}, kWritten));
-    EXPECT_EQ(f.encoded(), 5);
-    EXPECT_EQ(f.decoded(), 0);
-    // Nothing more to move until the request grows again.
-    EXPECT_EQ(writer->moveCommittedPagesToReadInPlaceLevel(keepFirst, keepLast), 0);
-    ASSERT_NO_FATAL_FAILURE(f.expectForms(*writer, {0, 6, 7}, kWritten));
-    writer->close();
-}
-
-// A page that another request has locked at the hot level is not moved: both requests go on reading it there.
-// Once the other request is gone, a later call moves it.
-TEST(KvCacheManagerV2ColdPageTest, ReadInPlaceLeavesPagesAnotherRequestLocksHot)
-{
-    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
-    ReadInPlaceFixture f;
-    auto& manager = *f.manager;
-    auto const lifeCycle = ReadInPlaceFixture::kLifeCycle;
-    ASSERT_NO_FATAL_FAILURE(f.start());
-    auto const stream = reinterpret_cast<CUstream>(f.stream);
-    int const tokensPerBlock = manager.tokensPerBlock();
-    constexpr int kBlocks = 3;
-    for (int token = 0; token < kBlocks * tokensPerBlock; ++token)
-    {
-        f.tokens.emplace_back(TokenId{token});
-    }
-    auto writer = manager.createKvCache({}, {}, 1);
-    ASSERT_TRUE(writer->resume(stream));
-    ASSERT_TRUE(writer->resize(kBlocks * tokensPerBlock));
-    ASSERT_NO_FATAL_FAILURE(f.fill(*writer, 0, kBlocks));
-    writer->commit(toSpan(f.tokens));
-
-    // A second request reuses the first two blocks while they are still at the hot level.
-    std::vector<TokenIdExt> const sharedTokens(f.tokens.begin(), f.tokens.begin() + 2 * tokensPerBlock);
-    auto other = manager.createKvCache({}, toSpan(sharedTokens), 2);
-    ASSERT_EQ(other->numCommittedTokens(), static_cast<int>(sharedTokens.size()));
-    ASSERT_TRUE(other->resume(stream));
-    ASSERT_NO_FATAL_FAILURE(f.expectForms(*other, {0, 1}, 2));
-
-    // Only the block the first request has to itself moves.
-    EXPECT_EQ(writer->moveCommittedPagesToReadInPlaceLevel(), 1);
-    ASSERT_NO_FATAL_FAILURE(f.expectForms(*writer, {0, 1}, kBlocks));
-    ASSERT_NO_FATAL_FAILURE(f.expectForms(*other, {0, 1}, 2));
-    EXPECT_EQ(writer->getBasePageIndices(lifeCycle)[0], other->getBasePageIndices(lifeCycle)[0]);
-
-    other->close();
-    EXPECT_EQ(writer->moveCommittedPagesToReadInPlaceLevel(), 2);
-    ASSERT_NO_FATAL_FAILURE(f.expectForms(*writer, {}, kBlocks));
-    EXPECT_EQ(f.encoded(), kBlocks);
-    EXPECT_EQ(f.decoded(), 0);
-    writer->close();
-}
-
-// The read-in-place level is full of pages another request reads there, so nothing can be evicted from it: the
-// request's committed pages stay at the hot level, locked and readable, and move once the level has room.
-TEST(KvCacheManagerV2ColdPageTest, ReadInPlaceKeepsPagesHotWhileTheLevelIsFull)
-{
-    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
-    ReadInPlaceFixture f;
-    constexpr int kLevelSlots = 8;
-    constexpr int kBlocks = 2;
-    ASSERT_NO_FATAL_FAILURE(f.writeAndEvict(kLevelSlots));
-    auto& manager = *f.manager;
-    auto& storage = f.storage;
-    auto const lifeCycle = ReadInPlaceFixture::kLifeCycle;
-    auto const inPlaceLevel = ReadInPlaceFixture::kInPlaceLevel;
-    auto const inPlaceGroup = storage.getPoolGroupIndex(inPlaceLevel, lifeCycle);
-    auto const stream = reinterpret_cast<CUstream>(f.stream);
-    int const tokensPerBlock = manager.tokensPerBlock();
-    ASSERT_EQ(storage.getStatistics(inPlaceLevel, inPlaceGroup).total, SlotCount{kLevelSlots});
-
-    auto reader = manager.createKvCache({}, toSpan(f.tokens), 2);
-    ASSERT_TRUE(reader->resume(stream));
-    ASSERT_NO_FATAL_FAILURE(f.expectForms(*reader, {}, kLevelSlots));
-    ASSERT_EQ(storage.getStatistics(inPlaceLevel, inPlaceGroup).available(), SlotCount{0});
-
-    // Another conversation: two blocks of its own.
-    std::vector<TokenIdExt> otherTokens;
-    for (int token = 0; token < kBlocks * tokensPerBlock; ++token)
-    {
-        otherTokens.emplace_back(TokenId{1000 + token});
-    }
-    auto writer = manager.createKvCache({}, {}, 3);
-    ASSERT_TRUE(writer->resume(stream));
-    ASSERT_TRUE(writer->resize(kBlocks * tokensPerBlock));
-    ASSERT_NO_FATAL_FAILURE(f.fill(*writer, 0, kBlocks));
-    writer->commit(toSpan(otherTokens));
-    std::vector<int> const hotBefore(
-        writer->getBasePageIndices(lifeCycle).begin(), writer->getBasePageIndices(lifeCycle).end());
-
-    EXPECT_EQ(writer->moveCommittedPagesToReadInPlaceLevel(), 0);
-    ASSERT_NO_FATAL_FAILURE(f.expectForms(*writer, {0, 1}, kBlocks));
-    EXPECT_EQ(std::vector<int>(
-                  writer->getBasePageIndices(lifeCycle).begin(), writer->getBasePageIndices(lifeCycle).end()),
-        hotBefore);
-    for (int block = 0; block < kBlocks; ++block)
-    {
-        auto const* page = writer->blocks()[BlockOrdinal{block}].treeBlock->getPage(lifeCycle);
-        ASSERT_NE(page, nullptr);
-        EXPECT_EQ(page->status(), PageStatus::LOCKED) << block;
-        EXPECT_FALSE(page->scheduledForEviction()) << block;
-    }
-    ASSERT_NO_FATAL_FAILURE(f.expectForms(*reader, {}, kLevelSlots));
-
-    // The other request lets go: its pages can leave for the host tier and the two blocks move.
-    reader->close();
-    EXPECT_EQ(writer->moveCommittedPagesToReadInPlaceLevel(), kBlocks);
-    ASSERT_NO_FATAL_FAILURE(f.expectForms(*writer, {}, kBlocks));
-    writer->close();
-}
-
-// The switch is off by default. A second GPU tier without it behaves as on main: a request that reuses pages
-// evicted there gets them back at the hot level, and the read-in-place calls report nothing and move nothing.
-TEST(KvCacheManagerV2ColdPageTest, ReadInPlaceOffRestoresPagesToTheHotLevel)
-{
-    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
-    EXPECT_FALSE(GpuCacheTierConfig{}.readInPlace);
-    ReadInPlaceFixture f{makeReadInPlaceConfig(/*readInPlace=*/false)};
-    auto& manager = *f.manager;
-    auto& storage = f.storage;
-    auto const lifeCycle = ReadInPlaceFixture::kLifeCycle;
-    CacheLevel const secondGpuLevel{1};
-    ASSERT_NO_FATAL_FAILURE(f.start());
-    auto const stream = reinterpret_cast<CUstream>(f.stream);
-    int const tokensPerBlock = manager.tokensPerBlock();
-    constexpr int kBlocks = 3;
-    EXPECT_FALSE(storage.readInPlaceLevel().has_value());
-    for (int token = 0; token < kBlocks * tokensPerBlock; ++token)
-    {
-        f.tokens.emplace_back(TokenId{token});
-    }
-    auto writer = manager.createKvCache({}, {}, 1);
-    ASSERT_TRUE(writer->resume(stream));
-    ASSERT_TRUE(writer->resize(kBlocks * tokensPerBlock));
-    ASSERT_NO_FATAL_FAILURE(f.fill(*writer, 0, kBlocks));
-    writer->commit(toSpan(f.tokens));
-    std::vector<int> const hotBefore(
-        writer->getBasePageIndices(lifeCycle).begin(), writer->getBasePageIndices(lifeCycle).end());
-    EXPECT_EQ(writer->moveCommittedPagesToReadInPlaceLevel(), 0);
-    EXPECT_EQ(writer->getInPlacePageIndices(lifeCycle), std::vector<int>(kBlocks, kBadPageIndex.value()));
-    EXPECT_EQ(std::vector<int>(
-                  writer->getBasePageIndices(lifeCycle).begin(), writer->getBasePageIndices(lifeCycle).end()),
-        hotBefore);
-    for (int block = 0; block < kBlocks; ++block)
-    {
-        f.blocks.push_back(writer->blocks()[BlockOrdinal{block}].treeBlock);
-    }
-    writer->close();
-    f.pressure(kHotLevel);
-    for (auto const& block : f.blocks)
-    {
-        ASSERT_EQ(block->getPage(lifeCycle)->cacheLevel, secondGpuLevel);
-    }
-
-    auto reader = manager.createKvCache({}, toSpan(f.tokens), 2);
-    ASSERT_TRUE(reader->resume(stream));
-    EXPECT_EQ(f.decoded(), kBlocks);
-    EXPECT_EQ(reader->getInPlacePageIndices(lifeCycle), std::vector<int>(kBlocks, kBadPageIndex.value()));
-    ASSERT_NO_FATAL_FAILURE(f.expectForms(*reader, {0, 1, 2}, kBlocks));
-    for (auto const& block : f.blocks)
-    {
-        EXPECT_EQ(block->getPage(lifeCycle)->cacheLevel, kHotLevel);
-    }
-    reader->close();
-}
-
-// A life cycle with a sliding window is never read in place (DeepSeek-V4: the sliding-window caches and the
-// compressor state next to the compressed history). The move call leaves its pages at the hot level, and a page
-// of it that memory pressure pushed to the read-in-place level comes back to the hot level when a request locks
-// it, while the pages of the life cycle without a window are read where they are.
-TEST(KvCacheManagerV2ColdPageTest, ReadInPlaceKeepsSlidingWindowLifeCyclesHot)
-{
-    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
-    auto config = makeReadInPlaceConfig();
-    for (auto& tier : config.cacheTiers)
-    {
-        std::visit([](auto& t) { t.quota = 32UL << 20; }, tier);
-    }
-    AttentionLayerConfig windowLayer;
-    windowLayer.layerId = 1;
-    windowLayer.slidingWindowSize = 8;
-    windowLayer.buffers.push_back(BufferConfig{"key", 1UL << 20, std::nullopt});
-    config.layers.emplace_back(std::move(windowLayer));
-    ReadInPlaceFixture f{config};
-    auto& manager = *f.manager;
-    auto& storage = f.storage;
-    auto const history = ReadInPlaceFixture::kLifeCycle;
-    constexpr LifeCycleId window{1};
-    auto const inPlaceLevel = ReadInPlaceFixture::kInPlaceLevel;
-    ASSERT_NO_FATAL_FAILURE(f.start());
-    auto const stream = reinterpret_cast<CUstream>(f.stream);
-    int const tokensPerBlock = manager.tokensPerBlock();
-    constexpr int kBlocks = 4;
-    for (int token = 0; token < kBlocks * tokensPerBlock; ++token)
-    {
-        f.tokens.emplace_back(TokenId{token});
-    }
-    auto writer = manager.createKvCache({}, {}, 1);
-    ASSERT_TRUE(writer->resume(stream));
-    ASSERT_TRUE(writer->resize(kBlocks * tokensPerBlock));
-    ASSERT_NO_FATAL_FAILURE(f.fill(*writer, 0, kBlocks));
-    writer->commit(toSpan(f.tokens));
-    // The window keeps the last blocks only; those are the pages this test is about.
-    std::vector<int> windowBlocks;
-    for (int block = 0; block < kBlocks; ++block)
-    {
-        if (writer->getBasePageIndices(window)[block] != kBadPageIndex.value())
-        {
-            windowBlocks.push_back(block);
-        }
-    }
-    ASSERT_FALSE(windowBlocks.empty());
-
-    // Only the pages of the life cycle without a window move.
-    EXPECT_EQ(writer->moveCommittedPagesToReadInPlaceLevel(), kBlocks);
-    ASSERT_NO_FATAL_FAILURE(f.expectForms(*writer, {}, kBlocks));
-    EXPECT_EQ(writer->getInPlacePageIndices(window), std::vector<int>(kBlocks, kBadPageIndex.value()));
-    std::vector<SharedPtr<Block>> treeBlocks;
-    for (int block = 0; block < kBlocks; ++block)
-    {
-        treeBlocks.push_back(writer->blocks()[BlockOrdinal{block}].treeBlock);
-    }
-    for (int block : windowBlocks)
-    {
-        EXPECT_NE(writer->getBasePageIndices(window)[block], kBadPageIndex.value()) << block;
-        EXPECT_EQ(treeBlocks[block]->getPage(window)->cacheLevel, kHotLevel) << block;
-    }
-    writer->close();
-
-    // Memory pressure may still push the window's pages down to the read-in-place level ...
-    auto const windowGroup = storage.getPoolGroupIndex(kHotLevel, window);
-    TypedVec<PoolGroupIndex, SlotCount> goals(storage.numPoolGroups(kHotLevel), SlotCount{0});
-    goals[windowGroup] = storage.getStatistics(kHotLevel, windowGroup).total;
-    storage.prepareFreeSlots(kHotLevel, goals);
-    for (int block : windowBlocks)
-    {
-        ASSERT_EQ(treeBlocks[block]->getPage(window)->cacheLevel, inPlaceLevel) << block;
-    }
-
-    // ... but a request that reuses them gets them back at the hot level and reads the history in place.
-    auto reader = manager.createKvCache({}, toSpan(f.tokens), 2);
-    ASSERT_EQ(reader->numCommittedTokens(), static_cast<int>(f.tokens.size()));
-    ASSERT_TRUE(reader->resume(stream));
-    ASSERT_NO_FATAL_FAILURE(f.expectForms(*reader, {}, kBlocks));
-    EXPECT_EQ(reader->getInPlacePageIndices(window), std::vector<int>(kBlocks, kBadPageIndex.value()));
-    for (int block : windowBlocks)
-    {
-        EXPECT_NE(reader->getBasePageIndices(window)[block], kBadPageIndex.value()) << block;
-        EXPECT_EQ(treeBlocks[block]->getPage(window)->cacheLevel, kHotLevel) << block;
-    }
-    reader->close();
 }
 
 } // namespace

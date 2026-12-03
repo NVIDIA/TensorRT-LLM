@@ -30,7 +30,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from types import FrameType
 from typing import (TYPE_CHECKING, Any, Dict, Iterator, Literal, NoReturn,
-                    Optional, Sequence, Set, Tuple)
+                    Optional, Sequence, Set)
 
 import click
 import pydantic
@@ -43,7 +43,9 @@ from torch.cuda import device_count
 from tensorrt_llm import LLM as PyTorchLLM
 from tensorrt_llm import MultimodalEncoder
 from tensorrt_llm._errors import ConfigInputError
-from tensorrt_llm._utils import mpi_rank, set_prometheus_multiproc_dir
+from tensorrt_llm._utils import mpi_rank
+from tensorrt_llm._utils import normalize_disagg_role as _serving_role
+from tensorrt_llm._utils import set_prometheus_multiproc_dir
 from tensorrt_llm.commands import _telemetry as _command_telemetry
 from tensorrt_llm.commands._config_overrides import (ConfigOverride,
                                                      ConfigOverrideError,
@@ -71,8 +73,9 @@ from tensorrt_llm.llmapi.llm_args import (SERVE_CLI_CONFIG_FIELDS,
                                           TorchLlmArgs, build_cli_config)
 from tensorrt_llm.llmapi.llm_utils import update_llm_args_with_extra_dict
 from tensorrt_llm.llmapi.mpi_session import find_free_ipc_addr
-from tensorrt_llm.llmapi.reasoning_parser import (ReasoningParserFactory,
-                                                  resolve_auto_reasoning_parser)
+from tensorrt_llm.llmapi.reasoning_parser import (
+    DEEPSEEK_R1_ONLY_MODEL_TYPES, MODEL_TYPE_TO_REASONING_PARSER,
+    ReasoningParserFactory, detect_auto_reasoning_parser)
 from tensorrt_llm.llmapi.startup_checks import no_visible_gpu_error
 from tensorrt_llm.logger import logger, severity_map
 from tensorrt_llm.mapping import CpType
@@ -468,8 +471,11 @@ def _provision_kv_cache_pool(llm_args: dict,
         yield llm_args
 
 
-def _bind_launcher_uds(llm) -> Tuple[socket.socket, str]:
-    """Bind the Unix socket attached frontends forward launcher-owned routes to.
+def _listen_on_launcher_uds(llm: PyTorchLLM) -> tuple[socket.socket, str]:
+    """Bind and listen on the Unix socket for launcher-owned forwarded routes.
+
+    Queued startup probes are answered as soon as uvicorn accepts, instead of
+    waiting for the next connection-refusal retry in an attached frontend.
 
     It lives in the multi-frontend ipc dir, which is private to the user and
     removed, socket file included, when the executor proxy shuts down.
@@ -484,6 +490,7 @@ def _bind_launcher_uds(llm) -> Tuple[socket.socket, str]:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         sock.bind(path)
+        sock.listen(socket.SOMAXCONN)
     except OSError:
         sock.close()
         raise
@@ -570,21 +577,6 @@ _DENSE_DWDP_FOR_CONTEXT_ONLY = (
     "dwdp_config.enable_dense is for context servers only: dense DWDP gathers "
     "the dense weights of every covered layer in every forward, decode steps "
     "included.")
-
-
-def _serving_role(role: Optional[str]) -> Optional[str]:
-    """``"context"`` or ``"generation"`` for a ``TRTLLM_DISAGG_ROLE`` value.
-
-    Matched as the usage telemetry matches it: case-insensitive, with the
-    compatible legacy values that start with ``ctx`` or ``gen`` (``ctx0``,
-    ``gen0``). None for any other value.
-    """
-    normalized = (role or "").lower()
-    if normalized == "context" or normalized.startswith("ctx"):
-        return "context"
-    if normalized.startswith("gen"):
-        return "generation"
-    return None
 
 
 def _check_context_only_settings(llm_args: dict, *, warn: bool) -> None:
@@ -807,7 +799,7 @@ def launch_server(
             launcher_uds_sock = None
             try:
                 if multi_frontend.is_launcher:
-                    launcher_uds_sock, launcher_uds_path = _bind_launcher_uds(
+                    launcher_uds_sock, launcher_uds_path = _listen_on_launcher_uds(
                         llm)
                     _share_prometheus_multiproc_dir(
                         llm, os.path.dirname(launcher_uds_path))
@@ -858,7 +850,7 @@ def launch_server(
                 if frontend_children:
                     _terminate_attached_frontends(frontend_children)
                 if launcher_uds_sock is not None:
-                    # Its file goes with the ipc dir (see _bind_launcher_uds).
+                    # Its file goes with the ipc dir (see _listen_on_launcher_uds).
                     launcher_uds_sock.close()
 
 
@@ -1748,19 +1740,25 @@ def serve(
         tool_parser = resolved
 
     if reasoning_parser == "auto":
-        resolved = resolve_auto_reasoning_parser(model)
-        if resolved is None:
+        detected = detect_auto_reasoning_parser(model)
+        if detected.parser is not None:
+            logger.info(f"Auto-detected reasoning parser: {detected.parser}")
+        elif detected.no_parser_needed:
+            logger.info(f"The chat template of model '{model}' never opens a "
+                        f"reasoning block; serving without a reasoning parser.")
+        else:
+            supported_model_types = ", ".join(
+                f"{model_type} (R1 only)" if model_type in
+                DEEPSEEK_R1_ONLY_MODEL_TYPES else model_type
+                for model_type in sorted(MODEL_TYPE_TO_REASONING_PARSER))
             raise click.BadParameter(
                 f"Cannot auto-detect reasoning parser for model '{model}'. "
-                f"Supported model types for auto-detection: qwen3, qwen3_moe, "
-                f"qwen3_5, qwen3_5_moe, qwen3_next, deepseek_v3 (R1 only), "
-                f"deepseek_v32 (R1 only), deepseek_v4, nemotron_h, gemma4, "
-                f"kimi_k2, kimi_k25. "
+                f"Supported model types for auto-detection: "
+                f"{supported_model_types}. "
                 f"Please specify a parser explicitly: "
                 f"{list(ReasoningParserFactory.keys())}",
                 param_hint="--reasoning_parser")
-        logger.info(f"Auto-detected reasoning parser: {resolved}")
-        reasoning_parser = resolved
+        reasoning_parser = detected.parser
     if "--revision" in sys.argv:
         logger.warning("--revision is deprecated, use --hf_revision instead.")
 
@@ -2288,63 +2286,80 @@ def _prepare_encode_only_llm_args(
 
 @click.command("embeddings")
 @click.argument("model", type=str)
-@click.option("--host",
-              type=str,
-              default="localhost",
-              help="Hostname of the server.")
-@click.option("--port", type=int, default=8000, help="Port of the server.")
-@click.option('--log_level',
-              type=click.Choice(severity_map.keys()),
-              default='info',
-              help="The logging level.")
-@click.option("--max_batch_size",
-              type=int,
-              default=_LLM_ARGS_FIELDS["max_batch_size"].default,
-              help="Maximum batch size coalesced into a single encode() call.")
-@click.option(
+@stability_option("--host",
+                  type=str,
+                  default="localhost",
+                  help="Hostname of the server.",
+                  status="beta")
+@stability_option("--port",
+                  type=int,
+                  default=8000,
+                  help="Port of the server.",
+                  status="beta")
+@stability_option('--log_level',
+                  type=click.Choice(severity_map.keys()),
+                  default='info',
+                  help="The logging level.",
+                  status="beta")
+@stability_option(
+    "--max_batch_size",
+    type=int,
+    default=_LLM_ARGS_FIELDS["max_batch_size"].default,
+    help="Maximum batch size coalesced into a single encode() call.",
+    status="beta")
+@stability_option(
     "--max_num_tokens",
     type=int,
     default=8192,
-    help="Maximum number of batched input tokens in each encode() call.")
-@click.option(
+    help="Maximum number of batched input tokens in each encode() call.",
+    status="beta")
+@stability_option(
     "--max_queue_delay",
     type=click.FloatRange(min=0.0),
     default=0.005,
     help="Dynamic-batching hold window in seconds: how long an incoming request "
     "waits for others to join its batch before being dispatched (mirrors Triton's "
-    "max_queue_delay_microseconds).")
-@click.option(
+    "max_queue_delay_microseconds).",
+    status="prototype")
+@stability_option(
     "--max_queue_size",
     type=click.IntRange(min=1),
     default=2048,
     help="Maximum number of in-flight queued requests; further requests are "
-    "rejected with HTTP 429 (mirrors Triton's max_queue_size).")
-@click.option("--trust_remote_code",
-              is_flag=True,
-              default=False,
-              help="Flag for HF transformers.")
-@click.option(
+    "rejected with HTTP 429 (mirrors Triton's max_queue_size).",
+    status="prototype")
+@stability_option("--trust_remote_code",
+                  is_flag=True,
+                  default=False,
+                  help="Flag for HF transformers.",
+                  status="beta")
+@stability_option(
     "--config",
     "--extra_llm_api_options",
     "extra_llm_api_options",
     type=str,
     default=None,
     help="Path to a YAML configuration file. Explicit CLI flags take precedence "
-    "over values in this file.")
-@click.option("--hf_revision",
-              "--revision",
-              "revision",
-              type=str,
-              default=None,
-              help="The revision to use for the HuggingFace model "
-              "(branch name, tag name, or commit id).")
-@click.option("--metadata_server_config_file",
-              type=str,
-              default=None,
-              help="Path to metadata server config file")
-@click.option("--telemetry/--no-telemetry",
-              default=True,
-              help="Enable or disable anonymous usage telemetry collection.")
+    "over values in this file.",
+    status="prototype")
+@stability_option("--hf_revision",
+                  "--revision",
+                  "revision",
+                  type=str,
+                  default=None,
+                  help="The revision to use for the HuggingFace model "
+                  "(branch name, tag name, or commit id).",
+                  status="beta")
+@stability_option("--metadata_server_config_file",
+                  type=str,
+                  default=None,
+                  help="Path to metadata server config file",
+                  status="prototype")
+@stability_option(
+    "--telemetry/--no-telemetry",
+    default=True,
+    help="Enable or disable anonymous usage telemetry collection.",
+    status="beta")
 def serve_embedding(
     model: str,
     host: str,

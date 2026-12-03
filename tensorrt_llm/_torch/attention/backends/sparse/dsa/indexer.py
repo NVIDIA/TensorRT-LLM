@@ -26,6 +26,7 @@ from tensorrt_llm._torch.modules.multi_stream_utils import (
     maybe_execute_in_parallel,
 )
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsa import cache_levels_of
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, maybe_compile
 from tensorrt_llm._utils import (
     get_sm_version,
@@ -46,7 +47,6 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ..params import get_indexer_mqa_logits_elem_budget, use_self_sampling_gvr
 from .kernels import deterministic_indexer_projection
-from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_dsa_read import level_mix_of
 from .params import DSAParams
 from .throwaway_topk import (
     THROWAWAY_MIN_CONTEXT_ENV,
@@ -1392,11 +1392,11 @@ class Indexer(nn.Module):
             indexer_params.quant_block_size,
             data_bytes_per_token=indexer_params.data_bytes_per_token,
         )
-        level_mix = level_mix_of(metadata)
-        if level_mix is not None:
-            # Level-mix prototype: a token whose block is in the read-in-place level is gathered
+        cache_levels = cache_levels_of(metadata)
+        if cache_levels is not None:
+            # Cache levels prototype: a token whose block is in the read-in-place level is gathered
             # from that level's view (Indexer.sparse_attn_indexer); its level-0 mapping becomes -1.
-            fp8_flat_indices, scale_flat_indices = level_mix.split_context_key_mappings(
+            fp8_flat_indices, scale_flat_indices = cache_levels.split_context_key_mappings(
                 metadata,
                 kv_positions,
                 req_indices,
@@ -2063,8 +2063,8 @@ class Indexer(nn.Module):
         num_tokens = metadata.num_tokens
 
         num_gen_tokens = num_tokens - num_ctx_tokens
-        # Level-mix prototype: the two-level read state; None unless a second GPU level is read.
-        level_mix = level_mix_of(metadata)
+        # Cache levels prototype: the two-level read state; None unless a second GPU level is read.
+        cache_levels = cache_levels_of(metadata)
         gvr_prior_indices = None
         if self.top_k.needs_gvr_prior:
             assert metadata.gvr_prior_indices is not None
@@ -2125,9 +2125,9 @@ class Indexer(nn.Module):
                         num_k_tokens,
                         gather_head_dim,
                     )
-                    if level_mix is not None:
+                    if cache_levels is not None:
                         # One pass per level: the keys of read-in-place blocks are filled in.
-                        chunk_k_fp8, chunk_k_scale = level_mix.merge_context_keys(
+                        chunk_k_fp8, chunk_k_scale = cache_levels.merge_context_keys(
                             self,
                             metadata,
                             chunk_k_fp8,
@@ -2406,9 +2406,9 @@ class Indexer(nn.Module):
                     # ext tiers are single-CTA/sort-path only; row reordering
                     # routes the Top-K through order_row, which excludes them
                     and metadata.kv_lens_row_reorder is None
-                    # level-mix: with one pass per cache level the kernel would emit from the
-                    # logits of one level only; the one-pass read scores both levels at once
-                    and level_mix is None
+                    # cache-levels: with one pass per cache level the kernel would emit from the
+                    # logits of one level only
+                    and cache_levels is None
                 ):
                     gvr_emit_kwargs = self.top_k.prepare_gvr_emission(
                         num_generations,
@@ -2443,7 +2443,9 @@ class Indexer(nn.Module):
 
                     decode_block_table = dsl_block_table
 
-                    def run_logits(key_view: torch.Tensor, page_table: torch.Tensor) -> torch.Tensor:
+                    def run_logits(
+                        key_view: torch.Tensor, page_table: torch.Tensor
+                    ) -> torch.Tensor:
                         return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
                             dsl_q,
                             decode_q_scale,
@@ -2478,7 +2480,9 @@ class Indexer(nn.Module):
                         fp8_schedule_meta = metadata.scheduler_metadata_buffer_expanded
                     decode_block_table = fp8_block_table
 
-                    def run_logits(key_view: torch.Tensor, page_table: torch.Tensor) -> torch.Tensor:
+                    def run_logits(
+                        key_view: torch.Tensor, page_table: torch.Tensor
+                    ) -> torch.Tensor:
                         return torch.ops.trtllm.cute_dsl_fp8_paged_mqa_logits(
                             dsl_q,
                             key_view,
@@ -2517,12 +2521,11 @@ class Indexer(nn.Module):
                         decode_q_scale,
                     )
 
-            if level_mix is None:
+            if cache_levels is None:
                 logits_decode = run_logits(k_cache, decode_block_table)
             else:
-                # Level-mix: one pass over a view of both GPU cache levels (direct read), or one
-                # pass per level merged by the level of each block.
-                logits_decode = level_mix.decode_logits(
+                # Cache levels: one pass per GPU cache level, merged by the level of each block.
+                logits_decode = cache_levels.decode_logits(
                     self, metadata, run_logits, k_cache, decode_block_table
                 )
 

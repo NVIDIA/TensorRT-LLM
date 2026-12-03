@@ -60,7 +60,7 @@ from tensorrt_llm._torch.speculative import (
 from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.logger import logger
 
-from .. import level_mix as _level_mix
+from .. import cache_levels as _cache_levels
 from . import weights as _weights
 from .cache_manager import Glm52Sm103Tep4CacheManager
 from .kernels.common import cuda_stream as _cuda_stream
@@ -257,14 +257,14 @@ class _UnionSlots(NamedTuple):
     req_idx: torch.Tensor
 
 
-#: `slots_of`'s index kind while the step has a two-level read state (level-mix: the KV cache
-#: manager has a low-precision GPU cache level, `_level_mix.level_mix_state`): the slots are the
-#: request-local selection (`_LevelMixSlots`), and the attention turns them into rows of the
-#: reader's scratch after its rope/KV append (`GlmMoeDsaTep4ModelingV2._level_mix_rows`).
-_LEVEL_MIX_POSITIONS = "level_mix_positions"
+#: `slots_of`'s index kind while the step has a two-level read state (cache-levels: the KV cache
+#: manager has a low-precision GPU cache level, `_cache_levels.cache_levels_state`): the slots are the
+#: request-local selection (`_CacheLevelsSlots`), and the attention turns them into rows of the
+#: reader's scratch after its rope/KV append (`GlmMoeDsaTep4ModelingV2._cache_levels_rows`).
+_CACHE_LEVELS_POSITIONS = "cache_levels_positions"
 
 
-class _LevelMixSlots(NamedTuple):
+class _CacheLevelsSlots(NamedTuple):
     """One phase's selection of a step that reads two GPU cache levels: the request-local top-k
     positions `[rows, 2048]` of the generation rows or of the context rows, the step's metadata
     and the model layer whose rows they select."""
@@ -3271,10 +3271,10 @@ class GlmMoeDsaTep4ModelingV2(DecoderModel):
         # which keeps the selector's causal bound inside the columns the scorer wrote.
         kv_lens = md.kv_lens_cuda_runtime[ctx : ctx + seqs]
         atom = _MQA_ATOM_SPLIT.get(gen_p)
-        level_mix = _level_mix.level_mix_state(md)
-        if level_mix is not None:
-            logits = self._level_mix_logits(
-                level_mix, md, layer, k_pool, q_fp8, weights, kv_lens, ctx, seqs, gen_p
+        cache_levels = _cache_levels.cache_levels_state(md)
+        if cache_levels is not None:
+            logits = self._cache_levels_logits(
+                cache_levels, md, layer, k_pool, q_fp8, weights, kv_lens, ctx, seqs, gen_p
             )
         elif atom is None:
             logits = cute_dsl_fp8_paged_mqa_logits(
@@ -3364,23 +3364,23 @@ class GlmMoeDsaTep4ModelingV2(DecoderModel):
         self._count("ix_topk_dec_gvr", True)
         return True
 
-    def _level_mix_rows(self, slots: _LevelMixSlots, generation: bool):
-        """Level-mix: `(pool, rows)` of one phase's selection on a step that reads two GPU cache
+    def _cache_levels_rows(self, slots: _CacheLevelsSlots, generation: bool):
+        """Cache levels: `(pool, rows)` of one phase's selection on a step that reads two GPU cache
         levels. Every selected row is copied (level 0) or dequantized (the low level) into the
         reader's FP8 scratch, which the sparse MLA kernel takes as its KV pool with `rows` as
         global row indices (-1 past each row's valid prefix, as the selection has it). Called
         after the layer's rope/KV append: the step's new rows are copied from level 0."""
         md = slots.md
-        pool, rows = _level_mix.selected_rows(
-            _level_mix.level_mix_state(md), md, slots.layer, slots.positions, generation
+        pool, rows = _cache_levels.selected_rows(
+            _cache_levels.cache_levels_state(md), md, slots.layer, slots.positions, generation
         )
-        self._count("level_mix_gather_gen" if generation else "level_mix_gather_ctx", True)
+        self._count("cache_levels_gather_gen" if generation else "cache_levels_gather_ctx", True)
         return pool, rows
 
-    def _level_mix_logits(
+    def _cache_levels_logits(
         self, state, md, layer: int, k_pool, q_fp8, weights, kv_lens, ctx: int, seqs: int, gen_p
     ):
-        """Level-mix: the generation rows' scores against the keys of both GPU cache levels.
+        """Cache levels: the generation rows' scores against the keys of both GPU cache levels.
         The scorer runs once per level, each pass through that level's key view and page table
         (MTP5's atom split is rebuilt for the table of the pass), and the reader merges the
         two by the level each block is in. Same rows, columns and buffer as the one-level call."""
@@ -3407,8 +3407,8 @@ class GlmMoeDsaTep4ModelingV2(DecoderModel):
                 self._max_ctx_len,
             )
 
-        self._count("level_mix_keys_gen", True)
-        return _level_mix.decode_logits(
+        self._count("cache_levels_keys_gen", True)
+        return _cache_levels.decode_logits(
             state, md, layer, run_logits, k_pool, md.indexer_k_cache_block_offsets[ctx : ctx + seqs]
         )
 
@@ -3561,10 +3561,10 @@ class GlmMoeDsaTep4ModelingV2(DecoderModel):
             )
         else:
             pool = md.kv_cache_manager.get_unique_primary_pool()
-            if slot_kind == _LEVEL_MIX_POSITIONS:
-                # Level-mix: the rows of both GPU cache levels, gathered now that the rope kernel
+            if slot_kind == _CACHE_LEVELS_POSITIONS:
+                # Cache levels: the rows of both GPU cache levels, gathered now that the rope kernel
                 # above appended this step's rows to level 0; the kernel reads the scratch.
-                pool, slots = self._level_mix_rows(slots, True)
+                pool, slots = self._cache_levels_rows(slots, True)
                 slot_kind, slot_layer = INDEX_KIND_GLOBAL, None
             fmha = self._fmha_dec_handle(gen_p)
             if fmha is self._fmha_dec_wide:
@@ -4591,11 +4591,11 @@ class PrefillTarget:
         if not tc:
             return None
         reason = (
-            # Level-mix: the dense-causal kernels form pool rows from the block table, which
+            # Cache levels: the dense-causal kernels form pool rows from the block table, which
             # names level 0 only; the context rows take the index path, whose rows are gathered
             # from the GPU cache level each block is in.
-            "level_mix"
-            if _level_mix.level_mix_state(md) is not None
+            "cache_levels"
+            if _cache_levels.cache_levels_state(md) is not None
             else "selection"
             if not skip_ctx
             else "block"
@@ -5066,11 +5066,11 @@ class PrefillTarget:
             )  # fmt: skip
         else:
             kv_rows = pool
-            if isinstance(slots, _LevelMixSlots):
-                # Level-mix: the context rows' selection, each row from the GPU cache level its
+            if isinstance(slots, _CacheLevelsSlots):
+                # Cache levels: the context rows' selection, each row from the GPU cache level its
                 # block is in, gathered now that the append above wrote this step's rows to
                 # level 0; the kernel reads the scratch through global row indices.
-                kv_rows, slots = core._level_mix_rows(slots, False)
+                kv_rows, slots = core._cache_levels_rows(slots, False)
             cute_dsl_sparse_mla_prefill(
                 quant_q,
                 kv_rows,
@@ -5180,8 +5180,8 @@ class PrefillTarget:
             x, a, q_b=not mha8, x8=x8, q8_rows=q8_rows, q_store_from=store_from
         )
         ix = core._idx[i]
-        # Level-mix: the step's two-level read state (None: one GPU cache level, as ever).
-        level_mix = _level_mix.level_mix_state(md)
+        # Cache levels: the step's two-level read state (None: one GPU cache level, as ever).
+        cache_levels = _cache_levels.cache_levels_state(md)
         if ix is not None:
             q_fp8, weights, k_pre = core._indexer_project(x, q_a, pos, ix, rows, need_q)
             k_pool = md.kv_cache_manager.get_indexer_k_cache_buffers(i)
@@ -5206,7 +5206,7 @@ class PrefillTarget:
                         core._ix_topk_pre_compiled = build_ix_topk_prefill(
                             torch.cuda.current_device(), top_k=core.idx_topk, max_columns=n_k
                         )
-                    if level_mix is None:
+                    if cache_levels is None:
                         ck, cs = indexer_k_cache_gather_op(
                             k_pool,
                             md.slot_mapping_fp8_fullkv,
@@ -5219,11 +5219,11 @@ class PrefillTarget:
                         # The cached prefix's keys, each from the GPU cache level its block is
                         # in: the gather skips the tokens of the low level, the reader fills
                         # them in from that level's key view.
-                        ck, cs = _level_mix.context_keys(
-                            level_mix, md, i, indexer_k_cache_gather_op, k_pool,
+                        ck, cs = _cache_levels.context_keys(
+                            cache_levels, md, i, indexer_k_cache_gather_op, k_pool,
                             chunk.k_token_start, n_k, core.idx_dim,
                         )  # fmt: skip
-                        core._count("level_mix_keys_ctx", True)
+                        core._count("cache_levels_keys_ctx", True)
                     cs = torch.reshape(cs, [-1])
                     # The window vectors hold one entry per query of this chunk: they are
                     # indexed by position within the chunk, not by context token.
@@ -5381,8 +5381,8 @@ class PrefillTarget:
         base = None
         # The generation rows' MTP5 atom split metadata, built by the first indexer layer.
         split_memo: dict = {}
-        # Level-mix: the step's two-level read state (`dc` is None then: `_dense_causal_step`).
-        level_mix = _level_mix.level_mix_state(md)
+        # Cache levels: the step's two-level read state (`dc` is None then: `_dense_causal_step`).
+        cache_levels = _cache_levels.cache_levels_state(md)
 
         x = core._rmsnorm(h, core._attn[0].norm1)
         x8 = None
@@ -5392,13 +5392,13 @@ class PrefillTarget:
 
             def slots_of(buf, fresh, layer_id=layer_id, layer=i):
                 nonlocal base
-                if level_mix is not None:
+                if cache_levels is not None:
                     # The request-local selection of each phase: its attention gathers the rows
-                    # of both GPU cache levels after its rope/KV append (`_level_mix_rows`).
+                    # of both GPU cache levels after its rope/KV append (`_cache_levels_rows`).
                     return (
-                        _LevelMixSlots(md, buf[:tc], layer) if tc else None,
-                        _LevelMixSlots(md, buf[tc:], layer) if gen else None,
-                        _LEVEL_MIX_POSITIONS,
+                        _CacheLevelsSlots(md, buf[:tc], layer) if tc else None,
+                        _CacheLevelsSlots(md, buf[tc:], layer) if gen else None,
+                        _CACHE_LEVELS_POSITIONS,
                         None,
                     )
                 if slot_lo == rows:
@@ -5560,20 +5560,20 @@ class PrefillTarget:
         # layer (`_attn_ctx` falls back to the stock op on any other pool layout), and the
         # index path.
         ctx_rope = self._ctx_rope_step(step, tc) if tc else None
-        # Level-mix: a two-level read state only when the MTP layer's KV is in the trunk's manager
+        # Cache levels: a two-level read state only when the MTP layer's KV is in the trunk's manager
         # (a separate draft KV cache manager has one GPU cache level: None). The selected-rows
         # plan reads the block table, so it is not taken then.
-        level_mix = _level_mix.level_mix_state(md)
+        cache_levels = _cache_levels.cache_levels_state(md)
         last = None
-        if level_mix is None and ctx_rope is not None and core._rows_sel is not None:
+        if cache_levels is None and ctx_rope is not None and core._rows_sel is not None:
             last = self._mtp_last_plan(md, step, ctx, tc, gen, local, stride)
 
         def slots_of(buf, fresh):
-            if level_mix is not None:
+            if cache_levels is not None:
                 return (
-                    _LevelMixSlots(md, buf[:tc], j) if tc else None,
-                    _LevelMixSlots(md, buf[tc:], j) if gen else None,
-                    _LEVEL_MIX_POSITIONS,
+                    _CacheLevelsSlots(md, buf[:tc], j) if tc else None,
+                    _CacheLevelsSlots(md, buf[tc:], j) if gen else None,
+                    _CACHE_LEVELS_POSITIONS,
                     None,
                 )
             if last is not None:
@@ -5754,9 +5754,9 @@ class DecodeTarget:
         )
         # The MTP5 atom split's indexer metadata, built by the first indexer layer for all.
         split_memo: dict = {}
-        # Level-mix: the step's two-level read state. The union kernel and the base rows form
+        # Cache levels: the step's two-level read state. The union kernel and the base rows form
         # pool rows from the block table, which names level 0 only: neither is taken then.
-        level_mix = _level_mix.level_mix_state(md)
+        cache_levels = _cache_levels.cache_levels_state(md)
 
         x = core._rmsnorm(h, core._attn[0].norm1)
         residual = h
@@ -5765,10 +5765,10 @@ class DecodeTarget:
 
             def slots_of(buf, fresh, layer_id=layer_id, layer=i):
                 nonlocal base
-                if level_mix is not None:
+                if cache_levels is not None:
                     # The request-local selection: the attention gathers the rows of both GPU
-                    # cache levels after its rope/KV append (`_level_mix_rows`).
-                    return _LevelMixSlots(md, buf, layer), _LEVEL_MIX_POSITIONS, None
+                    # cache levels after its rope/KV append (`_cache_levels_rows`).
+                    return _CacheLevelsSlots(md, buf, layer), _CACHE_LEVELS_POSITIONS, None
                 if union:
                     return _UnionSlots(buf, req_idx), _UNION_POSITIONS, layer_id
                 if not base_rows:
@@ -5832,9 +5832,9 @@ class DecodeTarget:
         req_idx = md.req_idx_per_token[:rows]
 
         def slots_of(buf, fresh):
-            if _level_mix.level_mix_state(md) is not None:
-                # Level-mix, the MTP layer's KV in the trunk's manager (see `mtp_forward` above).
-                return _LevelMixSlots(md, buf, j), _LEVEL_MIX_POSITIONS, None
+            if _cache_levels.cache_levels_state(md) is not None:
+                # Cache levels, the MTP layer's KV in the trunk's manager (see `mtp_forward` above).
+                return _CacheLevelsSlots(md, buf, j), _CACHE_LEVELS_POSITIONS, None
             rows_ = convert_req_index_to_global(
                 req_idx, md.block_table, buf, md.tokens_per_block, core.idx_topk, stride, pool_layer
             )
@@ -5911,13 +5911,13 @@ class DraftModel:
 class ModelingV2Glm52Nvfp4Sm103Tep4(
     DecoderModelForCausalLM[GlmMoeDsaTep4ModelingV2, PretrainedConfig]
 ):
-    # Level-mix: the subclass of the DSA family's KV cache manager the engine builds for this
+    # Cache levels: the subclass of the DSA family's KV cache manager the engine builds for this
     # model's own KV cache when, and only when, the cache levels are on for the executor (a level
-    # method is configured; `level_mix_wiring.level_path_manager_cls`). It is that manager,
-    # unchanged; it carries the target's level-mix declaration (`cache_manager.py`). With nothing
+    # method is configured; `levels.manager.level_path_manager_cls`). It is that manager,
+    # unchanged; it carries the target's cache-levels declaration (`cache_manager.py`). With nothing
     # configured the engine builds the class it resolved, as on main: this class declares no
     # manager class to the engine.
-    level_mix_kv_cache_manager_cls = Glm52Sm103Tep4CacheManager
+    cache_levels_kv_cache_manager_cls = Glm52Sm103Tep4CacheManager
 
     def __init__(self, model_config: ModelConfig):
         cfg = model_config.pretrained_config

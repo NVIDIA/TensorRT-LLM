@@ -18,13 +18,6 @@ l0_b300:
       stage: pre_merge
       backend: pytorch
   tests:
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[target]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[target-low-score]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[v2-cache]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[expert-parallel]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[other-tactic]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[backend]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[fp8-cache]
   # ------------- DeepSeek-V4.1 model, Engram and DSpark ---------------
   - unittest/_torch/modeling/test_modeling_deepseekv41.py
   - unittest/_torch/modules/test_engram_decode_hash.py
@@ -81,28 +74,20 @@ l0_b300:
   - unittest/_torch/pyexecutor/kv_cache/sharing/test_layout_identity.py
   - unittest/_torch/pyexecutor/kv_cache/sharing/test_staging_lender.py -k "deepseek_v4"
   - unittest/_torch/pyexecutor/kv_cache/test_mamba_cache_manager.py
-  # Level-mix through kv_cache_config.level_mix: the GPU cases need the SM100 family (H100 skips them).
-  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_config.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_method_exposure.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_method_interface.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_method_last_step.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_last_fixes.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_disagg.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_disagg_e2e.py
-  - unittest/_torch/pyexecutor/kv_cache/test_old_configs_as_level_methods.py
-  - unittest/_torch/pyexecutor/kv_cache/test_cold_page_window_levels.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_skip.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_families.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_policy_api.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_kimi_k3.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_cold_stats.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_native_matrix.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_general_transfer.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_shares.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_cuda_graph.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_reader_interface.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_dense_reader.py
-  - unittest/_torch/pyexecutor/kv_cache/test_level_mix_sparse_paths.py
+  # Cache levels through kv_cache_config.cache_levels: the GPU cases need the SM100 family (H100 skips them).
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_config.py
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_mixed_precision.py
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_cold_page.py
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_extension_point.py
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_disagg_e2e.py
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_skip.py
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_families.py
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_kimi_k3.py
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_cuda_graph.py
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_reader_interface.py
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_dense_reader.py
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_compat_reports.py -k "created_event or cold_view"
+  - unittest/_torch/pyexecutor/kv_cache/test_cache_levels_staging.py -k "cold_statistics or one_mapping_for_every_cold_level"
   - unittest/_torch/pyexecutor/test_steady_glue.py
   - unittest/_torch/pyexecutor/connectors/mooncake_store/test_mooncake_store_real_pool.py
   - unittest/_torch/disaggregation
@@ -169,6 +154,7 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/beam/_components/moe_router TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_checkpoint_layout.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_checkpoint_layout_nvfp4.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_batching.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/attention TIMEOUT (30)
   - unittest/_torch/modeling_v2/gemm TIMEOUT (30)
   - unittest/_torch/modeling_v2/graph TIMEOUT (30)
@@ -334,6 +320,11 @@ l0_b300:
   - unittest/_torch/moe/test_moe_backend.py::test_trtllm_fp8_block_scales_fuse_shared_expert_layout
   - unittest/_torch/moe/test_moe_backend.py::test_trtllm_gen_nvfp4_situ_selects_padded_quant_method
   - unittest/_torch/moe/test_moe_backend.py::test_trtllm_gen_nvfp4_situ_fc31_scale_c_drops_dequant_scale
+  # MXFP8 fused FC12 leaf on SM103: A/B against the MXFP8 reference module and the
+  # gate/up interleave across partial refits (the op test runs pre-merge via
+  # moe/kernels/parallel).
+  - unittest/_torch/moe/test_moe_backend.py::test_cutedsl_mxfp8_fused_fc12_accuracy_ab
+  - unittest/_torch/moe/test_mxfp8_moe_partial_refit.py
   # qwen4_exp target at tp1, post-merge: three drafts over CuteDSL experts, fp8 KV and a bf16
   # recurrent state (gsm8k and the pass keys); seven drafts over 3k-12k-token pass keys on
   # NVFP4 KV and a bf16 state (the verify step's eight rows per request); and the breakable

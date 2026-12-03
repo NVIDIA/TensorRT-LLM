@@ -43,11 +43,6 @@ struct GpuCacheTierConfig
     size_t quota = 0; // bytes
     // Place KV pages in per-locality-domain physical memory when the device exposes locality domains.
     bool enableLocalityDomains = false;
-    // Prototype (level-mix): a request uses the committed attention pages of this tier where they are, in the
-    // codec's cold-page format, instead of restoring them to the hot tier; pages of deeper tiers are brought
-    // up to this tier, not to the hot one. Only for a GPU tier below the hot tier. The execution backend must
-    // read such pages through KvCache::getInPlacePageIndices(). Off by default.
-    bool readInPlace = false;
 
     [[nodiscard]] CacheTier tier() const noexcept
     {
@@ -716,6 +711,11 @@ struct KVCacheManagerConfig
     // Applied inside the match so a single tree walk yields the usable depth.
     int reuseMatchBackoff = 0;
 
+    // Each match candidate is rounded down to a multiple of this after backoff and before
+    // coverage validation. Must divide tokensPerBlock: whole-block KV connectors use
+    // tokensPerBlock, and 1 keeps token-granular reuse.
+    int reuseMatchAlignment = 1;
+
     // Constraint-based memory partitioning.
     std::vector<BatchDesc> constraints;   // batches that must always be supportable
     std::optional<BatchDesc> typicalStep; // typical step for initial ratio computation
@@ -778,13 +778,13 @@ struct KVCacheManagerConfig
     // default) turns the level table off: every level below the first then uses the one cold-page codec given to
     // the manager, as before. When set: entry 0 is HIGH; HIGH levels below the first store pages losslessly (the
     // default codec, created by the storage manager); LOW levels store what the cold-page codec given to the
-    // manager produces, so a LOW level needs that codec. A level that is not wanted is left out of both lists.
+    // manager produces, so a LOW level needs that codec. The LOW level of the GPU group is read in place
+    // (KvCache::getInPlacePageIndices()). A level that is not wanted is left out of both lists.
     std::vector<CachePrecision> cacheTierPrecisions;
 
-    // What a method adds to the base default of the level list (needs cacheTierPrecisions): its cells of the
-    // transition matrix and a pressure order. Unset: the base default alone (memory pressure to the next deeper
-    // level of the page's own precision, nothing changes a precision), valid only for a list without a LOW level.
-    std::optional<LevelRouteConfig> levelRoutes;
+    // The cells of the transition matrix a method defines on top of the base default of the level list (needs
+    // cacheTierPrecisions). Empty: the base default alone, valid only for a list without a LOW level.
+    std::vector<TransitionCell> transitionCells;
 
     // Per cache tier, the layer groups that hold no pages at that level: their pool group there gets no slots
     // (its share of the level goes to the other groups), and their pages evicted from a level above pass on to
@@ -792,12 +792,6 @@ struct KVCacheManagerConfig
     // group that shares a pool group at that level must be listed together. Meant for a low GPU level that only
     // some layer groups are read at; the sizing of every other level is not affected.
     std::vector<std::vector<int>> cacheTierSkippedLayerGroups;
-
-    // The layer groups whose committed full pages the attention reader reads at the read-in-place GPU tier
-    // (GpuCacheTierConfig::readInPlace). Unset (the default): the manager's own rule, every full-attention layer
-    // group without a sliding window and without a sparse pool. Set by whoever builds the reader, so that the
-    // level a page is locked at and what the reader can read cannot disagree; needs a read-in-place tier.
-    std::optional<std::vector<int>> readInPlaceLayerGroups;
 
     bool enableSwaScratchReuse() const noexcept
     {

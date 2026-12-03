@@ -30,10 +30,8 @@ class DisaggScheduleStyle(IntEnum):
     GENERATION_FIRST = 1
 
 
-#: Prefix of an ``opaque_state`` that is the level list of a hand-over: the cache level of every prompt
-#: block on the context server, written and read in Python by servers whose level method keeps blocks in a
-#: low-precision GPU level (``tensorrt_llm/_torch/disaggregation/resource/levels.py``). It is not the state
-#: of the C++ transceiver, which the native ``ContextPhaseParams`` parses its opaque state as.
+#: Prefix of an ``opaque_state`` that names the blocks of a hand-over in a low-precision GPU level; the
+#: Python transceiver reads it, the native ``ContextPhaseParams`` never gets it.
 KV_LEVEL_LIST_MAGIC = b"TRTLLM-KV-LEVELS\x01"
 
 
@@ -107,7 +105,6 @@ class DisaggregatedParams:
         first_gen_tokens = self.first_gen_tokens if self.first_gen_tokens is not None else []
         opaque_state = self.opaque_state
         if isinstance(opaque_state, bytes) and opaque_state.startswith(KV_LEVEL_LIST_MAGIC):
-            # A level list is read from these parameters in Python; the native object gets no state.
             opaque_state = None
         return tllme.ContextPhaseParams(
             first_gen_tokens,

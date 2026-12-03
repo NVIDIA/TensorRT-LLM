@@ -329,7 +329,6 @@ static nb::dict pageInfoDict(std::vector<kv::PageInfo> const& infos)
     result["num_lockers"] = ownedNumpyArray<uint16_t>(count, [&](size_t i) { return infos[i].numLockers; });
     result["slot"] = ownedNumpyArray<int32_t>(count, [&](size_t i) { return infos[i].slot; });
     result["bytes"] = ownedNumpyArray<uint32_t>(count, [&](size_t i) { return infos[i].bytes; });
-    result["queued_seq"] = ownedNumpyArray<uint64_t>(count, [&](size_t i) { return infos[i].queuedSeq; });
     result["pressure_target"] = ownedNumpyArray<int8_t>(count, [&](size_t i) { return infos[i].pressureTarget; });
     return result;
 }
@@ -345,12 +344,6 @@ static std::vector<kv::LayerGroupId> toLayerGroupIds(std::optional<std::vector<i
         }
     }
     return result;
-}
-
-static std::optional<std::chrono::milliseconds> toDuration(std::optional<int64_t> durationMs)
-{
-    return durationMs.has_value() ? std::optional<std::chrono::milliseconds>{std::chrono::milliseconds{*durationMs}}
-                                  : std::nullopt;
 }
 
 //! The whole transition matrix as rows[src][dst] = (TransitionKind, MigrationOp).
@@ -1107,12 +1100,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .value("DECODE_LOW", kv::MigrationOp::kDecodeLow)
         .value("UNSUPPORTED", kv::MigrationOp::kUnsupported);
 
-    nb::enum_<kv::HotPressurePreference>(m, "HotPressurePreference")
-        .value("KEEP_PRECISION", kv::HotPressurePreference::KEEP_PRECISION)
-        .value("DEMOTE_FIRST", kv::HotPressurePreference::DEMOTE_FIRST);
-
-    nb::enum_<kv::TransitionKind>(m, "TransitionKind",
-        "Who may take an ordered pair of cache levels (one entry of the transition matrix).")
+    nb::enum_<kv::TransitionKind>(
+        m, "TransitionKind", "Who may take an ordered pair of cache levels (one entry of the transition matrix).")
         .value("FORBIDDEN", kv::TransitionKind::kForbidden)
         .value("PRESSURE", kv::TransitionKind::kPressure)
         .value("ALGORITHM", kv::TransitionKind::kAlgorithm)
@@ -1128,84 +1117,6 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .value("NOT_ALLOWED", kv::TransferResult::kNotAllowed)
         .value("NO_PAGE", kv::TransferResult::kNoPage);
 
-    auto levelRouteConfig
-        = nb::class_<kv::LevelRouteConfig>(m, "LevelRouteConfig")
-              .def(
-                  "__init__",
-                  [](kv::LevelRouteConfig* self, kv::HotPressurePreference hotPressure, std::vector<int> successor,
-                      std::vector<std::tuple<int, int, kv::TransitionKind>> transitions,
-                      bool keepPrecisionFallsIntoGpuLow, bool definedCellsOnly) {
-                      new (self) kv::LevelRouteConfig{hotPressure, std::move(successor)};
-                      for (auto const& [src, dst, kind] : transitions)
-                      {
-                          self->transitions.push_back(kv::TransitionOverride{src, dst, kind});
-                      }
-                      self->keepPrecisionFallsIntoGpuLow = keepPrecisionFallsIntoGpuLow;
-                      self->definedCellsOnly = definedCellsOnly;
-                  },
-                  nb::arg("hot_pressure") = kv::HotPressurePreference::KEEP_PRECISION,
-                  nb::arg("successor") = std::vector<int>{},
-                  nb::arg("transitions") = std::vector<std::tuple<int, int, kv::TransitionKind>>{},
-                  nb::arg("keep_precision_falls_into_gpu_low") = false, nb::arg("defined_cells_only") = true)
-              .def_rw("defined_cells_only", &kv::LevelRouteConfig::definedCellsOnly,
-                  "Not a choice any more: True. There is one generation rule (the owner's model): a cell of the "
-                  "transition matrix can be taken only when a behaviour defines it. The base default holds the "
-                  "pressure chain within one precision, the way back (a HIGH level to level 0, a LOW level to the "
-                  "read-in-place level by a plain copy) and prefetch below the GPU; every other cell exists only as "
-                  "an entry of `transitions`; nothing falls back; a low GPU level that no cell fills is a "
-                  "ValueError. Kept so that callers written before keep working; False is a ValueError when the "
-                  "manager is built.")
-              .def_prop_rw(
-                  "transitions",
-                  [](kv::LevelRouteConfig const& self)
-                  {
-                      std::vector<std::tuple<int, int, kv::TransitionKind>> result;
-                      for (auto const& entry : self.transitions)
-                      {
-                          result.emplace_back(entry.src, entry.dst, entry.kind);
-                      }
-                      return result;
-                  },
-                  [](kv::LevelRouteConfig& self, std::vector<std::tuple<int, int, kv::TransitionKind>> const& value)
-                  {
-                      self.transitions.clear();
-                      for (auto const& [src, dst, kind] : value)
-                      {
-                          self.transitions.push_back(kv::TransitionOverride{src, dst, kind});
-                      }
-                  },
-                  "The cells a method defines: kinds of single pairs of the transition matrix, as (src_level, "
-                  "dst_level, TransitionKind), applied in order after the base default and `successor`. Every cell "
-                  "that changes a precision (level 0 -> a LOW level, a LOW level -> level 0) is written here; the "
-                  "base default has none, and none between the two GPU levels (gpu.hi <-> gpu.lo): a page moves "
-                  "between them only through a cell passed here, of any kind the method declares. "
-                  "PRESSURE / BOTH makes dst the level "
-                  "the pages of src fall into; taking PRESSURE / BOTH away from that level leaves src without one. "
-                  "PAGE_PRESSURE adds a pressure destination that only a page that names it takes "
-                  "(set_block_pressure_target); the row keeps its one PRESSURE / BOTH entry for every other page.")
-              .def_rw("keep_precision_falls_into_gpu_low", &kv::LevelRouteConfig::keepPrecisionFallsIntoGpuLow,
-                  "Not a choice any more: False. Memory pressure never lowers a precision by itself (the rule of "
-                  "the first level-table build, True, let KEEP_PRECISION push level-0 pages into the low GPU "
-                  "level). Kept so that callers written before keep working; True is a ValueError when the manager "
-                  "is built.")
-              .def_rw("hot_pressure", &kv::LevelRouteConfig::hotPressure,
-                  "What the method says about memory pressure on level 0. Nothing is generated from it. "
-                  "KEEP_PRECISION (default): the pages of level 0 fall into the next HIGH level, or level 0 ends "
-                  "its chain. DEMOTE_FIRST: the method lets memory pressure quantize level-0 pages and must pass "
-                  "that cell in `transitions` (level 0 -> a LOW level, PRESSURE or BOTH); without it: ValueError.")
-              .def_rw("successor", &kv::LevelRouteConfig::successor,
-                  "Empty, or one entry per cache level: GENERATED, NONE (evicted pages are dropped), or the index "
-                  "of the deeper level the pages of that level fall into.")
-              .def("__eq__",
-                  [](kv::LevelRouteConfig const& self, kv::LevelRouteConfig const& other) { return self == other; })
-              .def("__copy__", [](kv::LevelRouteConfig const& self) { return kv::LevelRouteConfig(self); })
-              .def(
-                  "__deepcopy__",
-                  [](kv::LevelRouteConfig const& self, nb::dict) { return kv::LevelRouteConfig(self); },
-                  nb::arg("memo"));
-    levelRouteConfig.attr("GENERATED") = static_cast<int>(kv::LevelRouteConfig::kGenerated);
-    levelRouteConfig.attr("NONE") = static_cast<int>(kv::LevelRouteConfig::kNone);
-
     nb::enum_<kv::RemoteTransport>(m, "RemoteTransport")
         .value("NIXL", kv::RemoteTransport::kNixl)
         .value("FABRIC", kv::RemoteTransport::kFabric);
@@ -1214,7 +1125,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     auto kvCacheStatus = nb::enum_<kv::KvCache::Status>(m, "KvCacheStatus")
                              .value("ACTIVE", kv::KvCache::Status::ACTIVE)
                              .value("SUSPENDED", kv::KvCache::Status::SUSPENDED)
-                             .value("CLOSED", kv::KvCache::Status::CLOSED);
+                             .value("CLOSED", kv::KvCache::Status::CLOSED)
+                             .value("UNMATERIALIZED", kv::KvCache::Status::UNMATERIALIZED);
 
     nb::class_<kv::MmItemContext>(m, "MmItemContext")
         .def(
@@ -1969,13 +1881,12 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     nb::class_<kv::GpuCacheTierConfig>(m, "GpuCacheTierConfig")
         .def(
             "__init__",
-            [](kv::GpuCacheTierConfig* self, size_t quota, bool enableLocalityDomains, bool readInPlace) {
-                new (self) kv::GpuCacheTierConfig{quota, enableLocalityDomains, readInPlace};
+            [](kv::GpuCacheTierConfig* self, size_t quota, bool enableLocalityDomains) {
+                new (self) kv::GpuCacheTierConfig{quota, enableLocalityDomains};
             },
-            nb::arg("quota"), nb::arg("enable_locality_domains") = false, nb::arg("read_in_place") = false)
+            nb::arg("quota"), nb::arg("enable_locality_domains") = false)
         .def_rw("quota", &kv::GpuCacheTierConfig::quota)
         .def_rw("enable_locality_domains", &kv::GpuCacheTierConfig::enableLocalityDomains)
-        .def_rw("read_in_place", &kv::GpuCacheTierConfig::readInPlace)
         .def_prop_ro("tier", &kv::GpuCacheTierConfig::tier)
         .def("validate", &kv::GpuCacheTierConfig::validate) DEF_COPY(kv::GpuCacheTierConfig);
 
@@ -2235,10 +2146,10 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 bool textOnly, bool enablePartialCommit, kv::PoolRebalanceConfig poolRebalance,
                 kv::Priority coldTierOffloadMinPriority, std::optional<size_t> hostSparsePoolQuota,
                 std::vector<kv::RegionConfig> regions, kv::HostMemBackingConfig hostMemBacking,
-                std::optional<kv::BatchDesc> coldTypicalStep, std::vector<kv::CachePrecision> cacheTierPrecisions,
-                std::optional<kv::LevelRouteConfig> levelRoutes,
-                std::vector<std::vector<int>> cacheTierSkippedLayerGroups,
-                std::optional<std::vector<int>> readInPlaceLayerGroups)
+                std::optional<kv::BatchDesc> coldTypicalStep, int reuseMatchAlignment,
+                std::vector<kv::CachePrecision> cacheTierPrecisions,
+                std::vector<std::tuple<int, int, kv::TransitionKind>> transitionCells,
+                std::vector<std::vector<int>> cacheTierSkippedLayerGroups)
             {
                 new (cfg) kv::KVCacheManagerConfig();
                 cfg->tokensPerBlock = tokensPerBlock;
@@ -2254,6 +2165,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 cfg->maxUtilForResume = maxUtilForResume;
                 cfg->enablePartialReuse = enablePartialReuse;
                 cfg->reuseMatchBackoff = reuseMatchBackoff;
+                cfg->reuseMatchAlignment = reuseMatchAlignment;
                 cfg->typicalStep = std::move(typicalStep);
                 cfg->constraints = std::move(constraints);
                 cfg->initialPoolRatio = std::move(initialPoolRatio);
@@ -2269,9 +2181,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 cfg->hostMemBacking = std::move(hostMemBacking);
                 cfg->coldTypicalStep = std::move(coldTypicalStep);
                 cfg->cacheTierPrecisions = std::move(cacheTierPrecisions);
-                cfg->levelRoutes = std::move(levelRoutes);
+                for (auto const& [src, dst, kind] : transitionCells)
+                {
+                    cfg->transitionCells.push_back(kv::TransitionCell{src, dst, kind});
+                }
                 cfg->cacheTierSkippedLayerGroups = std::move(cacheTierSkippedLayerGroups);
-                cfg->readInPlaceLayerGroups = std::move(readInPlaceLayerGroups);
                 // Mirror Python's __post_init__: validate at construction. Config-integrity
                 // failures raise AssertionError (translated below).
                 cfg->validate();
@@ -2287,17 +2201,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("host_sparse_pool_quota").none() = std::nullopt,
             nb::arg("regions") = std::vector<kv::RegionConfig>{},
             nb::arg("host_mem_backing") = kv::HostMemBackingConfig{},
-            nb::arg("cold_typical_step").none() = std::nullopt,
+            nb::arg("cold_typical_step").none() = std::nullopt, nb::arg("reuse_match_alignment") = 1,
             nb::arg("cache_tier_precisions") = std::vector<kv::CachePrecision>{},
-            nb::arg("level_routes").none() = std::nullopt,
-            nb::arg("cache_tier_skipped_layer_groups") = std::vector<std::vector<int>>{},
-            nb::arg("read_in_place_layer_groups").none() = std::nullopt)
+            nb::arg("transition_cells") = std::vector<std::tuple<int, int, kv::TransitionKind>>{},
+            nb::arg("cache_tier_skipped_layer_groups") = std::vector<std::vector<int>>{})
         .def_rw("tokens_per_block", &kv::KVCacheManagerConfig::tokensPerBlock)
-        .def_rw("read_in_place_layer_groups", &kv::KVCacheManagerConfig::readInPlaceLayerGroups,
-            nb::for_setter(nb::arg("value").none()),
-            "The layer groups whose committed full pages the attention reader reads at the read-in-place GPU "
-            "tier. None (default): the manager's own rule, every full-attention layer group without a sliding "
-            "window and without a sparse pool. Needs a GPU tier with read_in_place.")
         .def_rw("cache_tiers", &kv::KVCacheManagerConfig::cacheTiers)
         .def_rw("cache_tier_precisions", &kv::KVCacheManagerConfig::cacheTierPrecisions,
             "Level table: the precision of each entry of cache_tiers, same length and order. Empty (the default) "
@@ -2308,11 +2216,27 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "Per cache tier, the layer groups that hold no pages at that level: their pool group there gets no "
             "slots and their pages evicted from a level above pass on to the next level of the chain. Empty (the "
             "default), or one list per tier with an empty first list.")
-        .def_rw("level_routes", &kv::KVCacheManagerConfig::levelRoutes, nb::for_setter(nb::arg("value").none()),
-            "What a method adds to the base default of the level list (needs cache_tier_precisions): its cells "
-            "(`transitions`) and a pressure order. None: the base default alone (memory pressure to the next "
-            "deeper level of the page's own precision, return to the shallowest usable level of its own "
-            "precision, nothing changes a precision), which is valid only for a list without a LOW level.")
+        .def_prop_rw(
+            "transition_cells",
+            [](kv::KVCacheManagerConfig const& self)
+            {
+                std::vector<std::tuple<int, int, kv::TransitionKind>> result;
+                for (auto const& cell : self.transitionCells)
+                {
+                    result.emplace_back(cell.src, cell.dst, cell.kind);
+                }
+                return result;
+            },
+            [](kv::KVCacheManagerConfig& self, std::vector<std::tuple<int, int, kv::TransitionKind>> const& value)
+            {
+                self.transitionCells.clear();
+                for (auto const& [src, dst, kind] : value)
+                {
+                    self.transitionCells.push_back(kv::TransitionCell{src, dst, kind});
+                }
+            },
+            "The cells of the transition matrix a method defines, (src_level, dst_level, TransitionKind), applied "
+            "in order on top of the base default (needs cache_tier_precisions).")
         .def_rw("layers", &kv::KVCacheManagerConfig::layers)
         .def_rw("regions", &kv::KVCacheManagerConfig::regions,
             "Regions, each with a life cycle of its own, numbered after every layer life cycle in declaration "
@@ -2320,6 +2244,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_rw("max_util_for_resume", &kv::KVCacheManagerConfig::maxUtilForResume)
         .def_rw("enable_partial_reuse", &kv::KVCacheManagerConfig::enablePartialReuse)
         .def_rw("reuse_match_backoff", &kv::KVCacheManagerConfig::reuseMatchBackoff)
+        .def_rw("reuse_match_alignment", &kv::KVCacheManagerConfig::reuseMatchAlignment)
         .def_rw("enable_partial_commit", &kv::KVCacheManagerConfig::enablePartialCommit)
         .def_rw("cold_tier_offload_min_priority", &kv::KVCacheManagerConfig::coldTierOffloadMinPriority)
         .def_rw("typical_step", &kv::KVCacheManagerConfig::typicalStep)
@@ -2553,6 +2478,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_prop_ro("reuse_status", &kv::KvCache::reuseStatus, nb::rv_policy::copy)
         .def("_get_num_reusable_tokens_before_hybrid_pruning", &kv::KvCache::numReusableTokensBeforeHybridPruning)
         .def("_get_num_reusable_tokens_before_pruning", &kv::KvCache::numReusableTokensBeforePruning)
+        .def("_get_num_reusable_tokens_before_alignment", &kv::KvCache::numReusableTokensBeforeAlignment)
         // Both setters reach resize(), which takes the exclusive API lock: release the GIL first.
         .def_prop_rw("history_length", &kv::KvCache::historyLength,
             [](kv::KvCache& self, int hist)
@@ -2615,60 +2541,13 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::call_guard<nb::gil_scoped_release>())
         .def(
             "get_in_place_page_indices",
-            [](kv::KvCache const& self, int layerGroupId, int beamIdx) {
-                return self.getInPlacePageIndices(kv::LayerGroupId{layerGroupId}, kv::BeamIndex{beamIdx});
-            },
+            [](kv::KvCache const& self, int layerGroupId, int beamIdx)
+            { return self.getInPlacePageIndices(kv::LayerGroupId{layerGroupId}, kv::BeamIndex{beamIdx}); },
             nb::arg("layer_group_id"), nb::arg("beam_id") = 0,
             // Takes the shared API lock, so it can block on a writer.
             nb::call_guard<nb::gil_scoped_release>(),
             "Slot indices, at the read-in-place cache level, of the blocks this request reads there; -1 for "
             "every other block. Those blocks have no hot page: their base page index is -1.")
-        .def(
-            "move_committed_pages_to_read_in_place_level",
-            [](kv::KvCache& self, int keepFirstTokens, int keepLastTokens)
-            { return self.moveCommittedPagesToReadInPlaceLevel(keepFirstTokens, keepLastTokens); },
-            nb::arg("keep_first_tokens") = 0, nb::arg("keep_last_tokens") = 0,
-            nb::call_guard<nb::gil_scoped_release>(),
-            "Move the full pages this active request has committed from the hot level to the read-in-place level "
-            "and keep them locked there. A block that holds one of the first keep_first_tokens committed tokens, "
-            "or one of the last keep_last_tokens, stays at the hot level. Returns the number of pages moved; 0 "
-            "without a read-in-place level.")
-        .def(
-            "move_committed_pages_to_read_in_place_level_detailed",
-            [](kv::KvCache& self, int keepFirstTokens, int keepLastTokens)
-            {
-                auto const move = self.moveCommittedPagesToReadInPlaceLevelDetailed(keepFirstTokens, keepLastTokens);
-                return std::make_tuple(move.moved, move.lockedByOthers, move.noRoom);
-            },
-            nb::arg("keep_first_tokens") = 0, nb::arg("keep_last_tokens") = 0,
-            nb::call_guard<nb::gil_scoped_release>(),
-            "move_committed_pages_to_read_in_place_level, returning (moved, locked_by_others, no_room): the pages "
-            "now read at the read-in-place level, those left at the hot level because a request outside the call "
-            "has them locked there, and those left because the read-in-place level had no room.")
-        .def(
-            "set_block_retention",
-            [](kv::KvCache& self, std::vector<int> const& blocks, std::optional<int> priority,
-                std::optional<int64_t> durationMs, std::optional<std::vector<int>> layerGroupIds)
-            {
-                std::vector<kv::BlockOrdinal> ordinals;
-                ordinals.reserve(blocks.size());
-                for (int const block : blocks)
-                {
-                    ordinals.emplace_back(block);
-                }
-                auto const layerGroups = toLayerGroupIds(layerGroupIds);
-                nb::gil_scoped_release release;
-                return self.setBlockRetention(ordinals,
-                    priority.has_value() ? std::optional<kv::Priority>{static_cast<kv::Priority>(*priority)}
-                                         : std::nullopt,
-                    toDuration(durationMs), layerGroups);
-            },
-            nb::arg("blocks"), nb::arg("priority").none(), nb::arg("duration_ms").none() = std::nullopt,
-            nb::arg("layer_group_ids").none() = std::nullopt,
-            "A hint for the traditional path: set the retention priority (0..100; None keeps it) and how long it "
-            "holds once nobody uses the page (None: until changed) for the pages of these blocks, all layer "
-            "groups or the ones named. Under pressure the lowest priority leaves a level first. Returns the "
-            "number of pages changed.")
         .def(
             "set_block_pressure_target",
             [](kv::KvCache& self, std::vector<int> const& blocks, std::optional<int> level,
@@ -2741,7 +2620,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("layer_group_id"), nb::arg("beam_index") = 0,
             "What the manager knows about the page of every block of this request for one layer group: a dict "
             "of numpy arrays, one entry per block: level (-1 = no page), status (PageStatus value), committed, "
-            "full, locked_by_caller, queued, priority, num_lockers, slot, bytes, queued_seq, pressure_target "
+            "full, locked_by_caller, queued, priority, num_lockers, slot, bytes, pressure_target "
             "(the page's own pressure target, -1 = none).")
         .def(
             "set_base_page_index_buf",
@@ -2795,40 +2674,6 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     m.def(
         "num_live_managers", []() { return kv::KvCacheManager::numLiveManagers(); },
         "Number of constructed, not-yet-destroyed KVCacheManagers in this process.");
-
-    m.def(
-        "generate_transition_matrix",
-        [](std::vector<kv::CacheTierConfig> const& cacheTiers, std::vector<kv::CachePrecision> const& cacheTierPrecisions,
-            std::optional<kv::LevelRouteConfig> const& levelRoutes, bool hasCodec)
-        {
-            std::vector<kv::CacheTier> tiers;
-            std::vector<bool> readInPlace;
-            for (auto const& tier : cacheTiers)
-            {
-                tiers.push_back(kv::cacheTierOf(tier));
-                auto const* gpu = std::get_if<kv::GpuCacheTierConfig>(&tier);
-                readInPlace.push_back(gpu != nullptr && gpu->readInPlace);
-            }
-            // Without a precision list the levels below level 0 carry one label: LOW when a cold-page codec is
-            // given to the manager, HIGH (the lossless default codec) when not.
-            std::vector<kv::CachePrecision> labels(
-                tiers.size(), hasCodec ? kv::CachePrecision::LOW : kv::CachePrecision::HIGH);
-            if (!labels.empty())
-            {
-                labels.front() = kv::CachePrecision::HIGH;
-            }
-            if (cacheTierPrecisions.empty() && levelRoutes.has_value())
-            {
-                throw std::invalid_argument("generate_transition_matrix: level_routes needs cache_tier_precisions");
-            }
-            return transitionMatrixRows(kv::TransitionMatrix(
-                tiers, cacheTierPrecisions, labels, readInPlace, levelRoutes.value_or(kv::LevelRouteConfig{})));
-        },
-        nb::arg("cache_tiers"), nb::arg("cache_tier_precisions") = std::vector<kv::CachePrecision>{},
-        nb::arg("level_routes").none() = std::nullopt, nb::arg("has_codec") = false,
-        "The transition matrix a manager with these tiers would have, without building it (no pools): "
-        "rows[src][dst] = (TransitionKind, MigrationOp). has_codec gives the label of the levels below level 0 "
-        "when there is no precision list. ValueError for a level list or a route the manager would refuse.");
 
     // ---- Introspection -------------------------------------------------------
     auto mIntrospection = m.def_submodule("_introspection", "KV cache manager v2 introspection helpers");
@@ -3524,6 +3369,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("manager"), nb::arg("stream"), nb::arg("index_tables"), nb::arg("max_batch_size") = nb::none(),
             nb::arg("max_blocks_per_seq") = nb::none(), nb::arg("mode") = nb::none(),
             nb::arg("max_total_input_tokens") = nb::none(), nb::keep_alive<1, 2>(),
+            nb::call_guard<nb::gil_scoped_release>(),
             "The KV caches stepped together, and their device-side page tables.\n\n"
             "index_tables names what a consumer needs addressable together, and is required: pass [] "
             "to convert no indices, which is a choice about what the consumer reads rather than an "
@@ -4080,6 +3926,15 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     });
             },
             nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("target"))
+        .def("release_gpu_memory", &kv::KvCacheManager::releaseGpuMemory, nb::arg("discard") = false,
+            nb::call_guard<nb::gil_scoped_release>())
+        .def("validate_memory_release", &kv::KvCacheManager::validateMemoryRelease, nb::arg("discard") = false,
+            nb::arg("retiring") = nb::make_tuple(), nb::call_guard<nb::gil_scoped_release>())
+        .def("is_memory_ready", &kv::KvCacheManager::isMemoryReady, nb::call_guard<nb::gil_scoped_release>())
+        .def("get_reuse_state_version", &kv::KvCacheManager::getReuseStateVersion,
+            nb::call_guard<nb::gil_scoped_release>())
+        .def("materialize_gpu_memory", &kv::KvCacheManager::materializeGpuMemory, nb::arg("zero") = false,
+            nb::call_guard<nb::gil_scoped_release>())
         .def(
             "clear_reusable_blocks", &kv::KvCacheManager::clearReusableBlocks, nb::call_guard<nb::gil_scoped_release>())
         .def(
@@ -4186,36 +4041,12 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("get_page_stride", &kv::KvCacheManager::getPageStride, nb::arg("layer_id"), nb::arg("data_role"))
         .def_prop_ro(
             "read_in_place_level",
-            [](kv::KvCacheManager& self) -> std::optional<int> {
+            [](kv::KvCacheManager& self) -> std::optional<int>
+            {
                 auto const level = self.storage().readInPlaceLevel();
                 return level ? std::optional<int>{level->value()} : std::nullopt;
             },
             "The GPU cache level whose committed attention pages requests read where they are, or None.")
-        .def(
-            "move_committed_pages_to_read_in_place_level",
-            [](kv::KvCacheManager&, std::vector<std::shared_ptr<kv::KvCache>> const& kvCaches, int keepFirstTokens,
-                int keepLastTokens)
-            {
-                std::vector<kv::KvCache*> caches;
-                caches.reserve(kvCaches.size());
-                for (auto const& kvCache : kvCaches)
-                {
-                    caches.push_back(kvCache.get());
-                }
-                std::vector<std::tuple<int, int, int>> result;
-                for (auto const& move :
-                    kv::KvCache::moveCommittedPagesToReadInPlaceLevel(caches, keepFirstTokens, keepLastTokens))
-                {
-                    result.emplace_back(move.moved, move.lockedByOthers, move.noRoom);
-                }
-                return result;
-            },
-            nb::arg("kv_caches"), nb::arg("keep_first_tokens") = 0, nb::arg("keep_last_tokens") = 0,
-            nb::call_guard<nb::gil_scoped_release>(),
-            "The move of _KVCache.move_committed_pages_to_read_in_place_level for several active requests that "
-            "are all between two steps: a page that only these requests have locked is moved, and each of them "
-            "goes on reading it at the read-in-place level. Returns one (moved, locked_by_others, no_room) per "
-            "request.")
         .def(
             "holds_layer_group",
             [](kv::KvCacheManager& self, int level, int layerGroupId)
@@ -4235,19 +4066,6 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             [](kv::KvCacheManager& self, int level) { return self.storage().cachePrecision(kv::CacheLevel{level}); },
             nb::arg("level"), "Precision class of a cache level.")
         .def(
-            "is_device_level",
-            [](kv::KvCacheManager& self, int level)
-            {
-                if (level < 0 || level >= self.storage().numCacheLevels().value())
-                {
-                    throw std::out_of_range("is_device_level: no such cache level");
-                }
-                return self.storage().isDeviceLevel(kv::CacheLevel{level});
-            },
-            nb::arg("level"),
-            "Whether pages at this level count as being on the GPU: level 0, or with a level table any GPU level. "
-            "Leaving the device levels is an offload, entering them an onboard.")
-        .def(
             "migration_op",
             [](kv::KvCacheManager& self, int dstLevel, int srcLevel)
             { return self.storage().migrationOp(kv::CacheLevel{dstLevel}, kv::CacheLevel{srcLevel}); },
@@ -4257,8 +4075,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "can_migrate",
             [](kv::KvCacheManager& self, int dstLevel, int srcLevel)
             { return self.storage().canMigrate(kv::CacheLevel{dstLevel}, kv::CacheLevel{srcLevel}); },
-            nb::arg("dst_level"), nb::arg("src_level"),
-            "False only between a HIGH and a LOW level below level 0.")
+            nb::arg("dst_level"), nb::arg("src_level"), "False only between a HIGH and a LOW level below level 0.")
         .def(
             "eviction_successor",
             [](kv::KvCacheManager& self, int level) -> std::optional<int>
@@ -4271,10 +4088,10 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "migration_op_pages",
             [](kv::KvCacheManager& self, std::optional<int> layerGroupId)
             {
-                static constexpr std::pair<char const*, kv::MigrationOp> kOps[] = {
-                    {"RAW_COPY", kv::MigrationOp::kRawCopy}, {"ENCODE_HIGH", kv::MigrationOp::kEncodeHigh},
-                    {"ENCODE_LOW", kv::MigrationOp::kEncodeLow}, {"DECODE_HIGH", kv::MigrationOp::kDecodeHigh},
-                    {"DECODE_LOW", kv::MigrationOp::kDecodeLow}};
+                static constexpr std::pair<char const*, kv::MigrationOp> kOps[]
+                    = {{"RAW_COPY", kv::MigrationOp::kRawCopy}, {"ENCODE_HIGH", kv::MigrationOp::kEncodeHigh},
+                        {"ENCODE_LOW", kv::MigrationOp::kEncodeLow}, {"DECODE_HIGH", kv::MigrationOp::kDecodeHigh},
+                        {"DECODE_LOW", kv::MigrationOp::kDecodeLow}};
                 // Plain counters read without the manager lock: taking it here, with the GIL held, could wait
                 // for a migration that is itself waiting for the GIL (a Python cold-page codec).
                 nb::dict result;
@@ -4316,48 +4133,6 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "The whole transition matrix: rows[src][dst] = (TransitionKind, MigrationOp). Every manager has one; "
             "without cache_tier_precisions every chain is the next level and every return ends at level 0.")
         .def(
-            "pressure_target",
-            [](kv::KvCacheManager& self, int level, int layerGroupId) -> std::optional<int>
-            {
-                auto const target = self.storage().pressureTarget(checkedCacheLevel(self, level, "pressure_target"),
-                    checkedLayerGroup(self, layerGroupId, "pressure_target"));
-                return target ? std::optional<int>{target->value()} : std::nullopt;
-            },
-            nb::arg("level"), nb::arg("layer_group_id"),
-            "The level a page of this layer group falls into from `level` under memory pressure: the first level "
-            "on the chain of `level` where the layer group has slots. None: a page nobody holds is dropped, a held "
-            "page stays.")
-        .def(
-            "pressure_chain",
-            [](kv::KvCacheManager& self, int level, int layerGroupId)
-            {
-                std::vector<int> chain;
-                for (auto const next : self.storage().pressureChain(checkedCacheLevel(self, level, "pressure_chain"),
-                         checkedLayerGroup(self, layerGroupId, "pressure_chain")))
-                {
-                    chain.push_back(next.value());
-                }
-                return chain;
-            },
-            nb::arg("level"), nb::arg("layer_group_id"),
-            "Every level a page of this layer group goes through under pressure starting below `level`, in order.")
-        .def(
-            "pressure_targets",
-            [](kv::KvCacheManager& self, int level)
-            {
-                std::vector<int> targets;
-                for (auto const target :
-                    self.storage().transitionMatrix().pressureTargets(checkedCacheLevel(self, level, "pressure_targets")))
-                {
-                    targets.push_back(target.value());
-                }
-                return targets;
-            },
-            nb::arg("level"),
-            "The destinations of the pressure entries of the row of `level`: its successor first (when it has "
-            "one), then the PAGE_PRESSURE destinations in level order, which only a page that names one as its "
-            "pressure target takes (set_block_pressure_target, set_reuse_pressure_target).")
-        .def(
             "return_level",
             [](kv::KvCacheManager& self, int level, int layerGroupId)
             {
@@ -4370,42 +4145,6 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "The level a committed full page of this layer group at `level` is locked at when a request takes it "
             "back: `level` itself where it is read in place, else the first RETURN destination of the row that is "
             "level 0 or where the layer group is read in place.")
-        .def(
-            "read_levels",
-            [](kv::KvCacheManager& self, int layerGroupId)
-            {
-                std::vector<int> levels;
-                for (auto const level : self.storage().readLevels(checkedLayerGroup(self, layerGroupId, "read_levels")))
-                {
-                    levels.push_back(level.value());
-                }
-                return levels;
-            },
-            nb::arg("layer_group_id"),
-            "The levels at which a running request reads pages of this layer group: [0], plus the read-in-place "
-            "level for a layer group that is read there.")
-        .def(
-            "codec_keeps_bytes",
-            [](kv::KvCacheManager& self, int layerGroupId, std::optional<int> level)
-            {
-                auto const& storage = self.storage();
-                auto const layerGroup = checkedLayerGroup(self, layerGroupId, "codec_keeps_bytes");
-                if (level.has_value())
-                {
-                    return storage.codecKeepsBytes(checkedCacheLevel(self, *level, "codec_keeps_bytes"), layerGroup);
-                }
-                // Without a level: the answer for every level, so the LOW codec's when a LOW level exists.
-                bool keeps = true;
-                for (kv::CacheLevel each{1}; each < storage.numCacheLevels(); ++each)
-                {
-                    keeps = keeps && storage.codecKeepsBytes(each, layerGroup);
-                }
-                return keeps;
-            },
-            nb::arg("layer_group_id"), nb::arg("level").none() = std::nullopt,
-            "Whether the pages of this layer group are stored as they are (the codec's skip) at `level`, or with "
-            "level=None at every level. HIGH levels always do; a LOW level gives its codec's answer "
-            "(IKvCacheColdPageCodec::keepsBytes, False unless the codec says otherwise).")
         .def(
             "get_life_cycle",
             [](kv::KvCacheManager& self, int layerGroupId) -> nb::object
@@ -4458,61 +4197,6 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "NO_SPACE, NOT_ALLOWED (no ALGORITHM / BOTH entry; a page still written; no slots for the layer "
             "group there; or a running request could not read it there), NO_PAGE.")
         .def(
-            "transfer_reuse",
-            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
-                int dstLevel, std::optional<std::vector<int>> layerGroupIds, bool evictDestination)
-            {
-                auto reuseScope = castReuseScope(std::move(reuseScopeObj));
-                auto const layerGroups = toLayerGroupIds(layerGroupIds);
-                return withTokens(inputTokens,
-                    [&](kv::TokenSpan view, bool knownNoDigest)
-                    {
-                        nb::gil_scoped_release release;
-                        return self->transferReuse(
-                            reuseScope, view, kv::CacheLevel{dstLevel}, layerGroups, evictDestination, knownNoDigest);
-                    });
-            },
-            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("dst_level"),
-            nb::arg("layer_group_ids").none() = std::nullopt, nb::arg("evict_destination") = true,
-            "transfer_blocks for the pages of the reuse tree along the match of a prompt: (matched tokens, one "
-            "TransferResult per matched block). A page a running request reads is BUSY.")
-        .def(
-            "transfer_evictable",
-            [](kv::KvCacheManager& self, int srcLevel, int layerGroupId, int maxPages, int dstLevel,
-                bool evictDestination)
-            {
-                nb::gil_scoped_release release;
-                return self.transferEvictable(kv::CacheLevel{srcLevel}, kv::LayerGroupId{layerGroupId}, maxPages,
-                    kv::CacheLevel{dstLevel}, evictDestination);
-            },
-            nb::arg("src_level"), nb::arg("layer_group_id"), nb::arg("max_pages"), nb::arg("dst_level"),
-            nb::arg("evict_destination") = true,
-            "Move the next pages memory pressure would take from src_level (lowest priority first, then queued "
-            "longest) of one layer group to dst_level, at most max_pages; returns the pages moved. ValueError "
-            "when the transition matrix has no ALGORITHM / BOTH entry for the pair.")
-        .def(
-            "set_reuse_retention",
-            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
-                std::optional<int> priority, std::optional<int64_t> durationMs,
-                std::optional<std::vector<int>> layerGroupIds)
-            {
-                auto reuseScope = castReuseScope(std::move(reuseScopeObj));
-                auto const layerGroups = toLayerGroupIds(layerGroupIds);
-                return withTokens(inputTokens,
-                    [&](kv::TokenSpan view, bool knownNoDigest)
-                    {
-                        nb::gil_scoped_release release;
-                        return self->setReuseRetention(reuseScope, view,
-                            priority.has_value() ? std::optional<kv::Priority>{static_cast<kv::Priority>(*priority)}
-                                                 : std::nullopt,
-                            toDuration(durationMs), layerGroups, knownNoDigest);
-                    });
-            },
-            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("priority").none(),
-            nb::arg("duration_ms").none() = std::nullopt, nb::arg("layer_group_ids").none() = std::nullopt,
-            "_KVCache.set_block_retention for the pages of the reuse tree along the match of a prompt; returns "
-            "the number of pages changed.")
-        .def(
             "set_reuse_pressure_target",
             [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
                 std::optional<int> level, std::optional<std::vector<int>> layerGroupIds)
@@ -4532,47 +4216,6 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("layer_group_ids").none() = std::nullopt,
             "_KVCache.set_block_pressure_target for the pages of the reuse tree along the match of a prompt; "
             "returns the number of pages changed.")
-        .def(
-            "get_reuse_page_info",
-            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
-                int layerGroupId)
-            {
-                auto reuseScope = castReuseScope(std::move(reuseScopeObj));
-                std::pair<int, std::vector<kv::PageInfo>> matched;
-                withTokens(inputTokens,
-                    [&](kv::TokenSpan view, bool knownNoDigest)
-                    {
-                        nb::gil_scoped_release release;
-                        matched = self->reusePageInfo(reuseScope, view, kv::LayerGroupId{layerGroupId}, knownNoDigest);
-                        return 0;
-                    });
-                return std::make_pair(matched.first, pageInfoDict(matched.second));
-            },
-            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("layer_group_id"),
-            "(matched tokens, page info) for the pages of one layer group along the match of a prompt in the "
-            "reuse tree; the page info is the dict of numpy arrays of _KVCache.get_page_info, one entry per "
-            "matched block.")
-        .def(
-            "get_queued_page_info",
-            [](kv::KvCacheManager& self, int level, int layerGroupId, int limit)
-            {
-                std::vector<kv::PageInfo> infos;
-                {
-                    nb::gil_scoped_release release;
-                    infos = self.queuedPageInfo(kv::CacheLevel{level}, kv::LayerGroupId{layerGroupId}, limit);
-                }
-                return pageInfoDict(infos);
-            },
-            nb::arg("level"), nb::arg("layer_group_id"), nb::arg("limit") = 1024,
-            "Page info of the first `limit` pages of one layer group in the eviction queue of `level`, in the "
-            "order memory pressure takes them.")
-        .def_prop_ro(
-            "eviction_clock", [](kv::KvCacheManager& self) { return self.evictionClock(); },
-            "The queued_seq the next page to enter an eviction queue gets: (eviction_clock - queued_seq) pages "
-            "were queued after a page.")
-        .def_prop_ro(
-            "level_counter_version", [](kv::KvCacheManager& self) { return self.storage().levelCounterVersion(); },
-            "Grows whenever get_level_counters() would return something new. Read without the manager lock.")
         .def(
             "get_level_counters",
             [](kv::KvCacheManager& self)
@@ -4618,7 +4261,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "count.")
         .def(
             "get_in_place_pool_base_address",
-            [](kv::KvCacheManager& self, int layerGroupId) {
+            [](kv::KvCacheManager& self, int layerGroupId)
+            {
                 auto const& storage = self.storage();
                 auto const inPlaceLevel = storage.readInPlaceLevel();
                 if (!inPlaceLevel.has_value())
@@ -4634,7 +4278,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "get_in_place_page_bytes() apart and hold the cold-page codec's format.")
         .def(
             "get_in_place_page_bytes",
-            [](kv::KvCacheManager& self, int layerGroupId) {
+            [](kv::KvCacheManager& self, int layerGroupId)
+            {
                 auto const& storage = self.storage();
                 auto const inPlaceLevel = storage.readInPlaceLevel();
                 if (!inPlaceLevel.has_value())
@@ -4835,13 +4480,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 return self.poolGroupDescs().raw();
             })
         .def("clamp_max_seq_len_for_mem", &kv::KvCacheManager::clampMaxSeqLenForMem, nb::arg("batch_size"),
-            nb::arg("token_num_upper_bound"),
-            nb::arg("hot_blocks_of_read_in_place_life_cycles").none() = std::nullopt,
-            nb::call_guard<nb::gil_scoped_release>(),
-            "The longest sequence the GPU pools hold next to batch_size - 1 minimal ones. With "
-            "hot_blocks_of_read_in_place_life_cycles and a read-in-place level, a sequence keeps at most that "
-            "many blocks of every read-in-place layer group at level 0 and the rest at the read-in-place level, "
-            "and both levels bound the length; without it only level 0 is counted.")
+            nb::arg("token_num_upper_bound"), nb::call_guard<nb::gil_scoped_release>())
         .def(
             "is_read_in_place_layer_group",
             [](kv::KvCacheManager& self, int layerGroupId)

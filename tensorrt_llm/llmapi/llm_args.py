@@ -16,6 +16,7 @@
 import functools
 import json
 import math
+import numbers
 import os
 import re
 import types
@@ -33,7 +34,8 @@ import yaml
 from pydantic import AliasChoices, BaseModel, ConfigDict
 from pydantic import Field as PydanticField
 from pydantic import (NonNegativeFloat, NonNegativeInt, PositiveInt,
-                      PrivateAttr, StrictInt, TypeAdapter, field_validator,
+                      PrivateAttr, SerializerFunctionWrapHandler, StrictInt,
+                      TypeAdapter, field_validator, model_serializer,
                       model_validator)
 from strenum import StrEnum
 from transformers import PreTrainedTokenizerBase
@@ -2391,8 +2393,20 @@ class MoeLoadBalancerConfig(_MoeLoadBalancerConfigBase):
         return assignments
 
 
+# The HALO-R scheduler plans on CTA 0 and maps routes on the others.
+_HALO_R_MIN_AUXILIARY_SMS = 2
+# HALO-R's relay copy runs on the auxiliary SMs, one CTA each, so they bound its copy bandwidth.
+_HALO_R_MAX_AUXILIARY_SMS = 16
+# An unset `auxiliary_sms` gives HALO-R's relay copy the most SMs it supports.
+_HALO_R_DEFAULT_AUXILIARY_SMS = _HALO_R_MAX_AUXILIARY_SMS
+# An unset `helper_slot_mode` keeps HALO-R's helper experts resident per layer.
+_HALO_R_DEFAULT_HELPER_SLOT_MODE = "per_layer_resident"
+# HALO-Q's in-switch TMA copy runs on at most 8 SMs.
+_HALO_Q_MAX_AUXILIARY_SMS = 8
+
+
 class MoePerLayerDynamicLoadBalancerConfig(_MoeLoadBalancerConfigBase):
-    """Configure per-layer dynamic EPLB with Halo-Q scheduling."""
+    """Configure per-layer dynamic EPLB with HALO-Q or HALO-R scheduling."""
 
     mode: Literal["per_layer_dynamic"] = Field(
         default="per_layer_dynamic",
@@ -2406,15 +2420,51 @@ class MoePerLayerDynamicLoadBalancerConfig(_MoeLoadBalancerConfigBase):
     auxiliary_sms: int = Field(
         default=4,
         ge=1,
-        le=8,
+        le=_HALO_R_MAX_AUXILIARY_SMS,
         description=
-        "Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the HALO-Q scheduler and then the in-switch copy of its plan on the copy stream, one CTA per SM. Must be smaller than the device SM count.",
+        "Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the replica planner and then the copy of its plan on the copy stream, one CTA per SM: the HALO-Q scheduler and the in-switch TMA copy (1 to 8 SMs, 4 by default), or the HALO-R scheduler and its relay copy (2 to 16 SMs, 16 by default). Must be smaller than the device SM count.",
         status="prototype")
     helper_slot_mode: Literal["per_layer_resident", "shared_banks"] = Field(
-        default="per_layer_resident",
+        default="shared_banks",
         description=
-        "Storage of the helper slots. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass.",
+        "Storage of the helper slots. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. An unset value is `shared_banks`, or `per_layer_resident` with `planner: halo_r`.",
         status="prototype")
+    planner: Literal["halo_q", "halo_r"] = Field(
+        default="halo_q",
+        description=
+        "Replica planner and its helper-weight copy. `halo_q` plans hierarchical broadcast groups and copies helper weights with the TMA copy kernel. `halo_r` moves the routed tokens of each overloaded rank's hottest experts to the lowest-indexed ranks with room for them below the balanced load and copies those experts with a unicast relay over NVLink, in which each receiver pulls its share of the expert from the owner and writes it to every receiver. `halo_r` runs its scheduler and relay copy on `auxiliary_sms` CTAs (2 to 16, 16 by default), supports up to 4 helper slots per rank, an even EP size from 2 to 32 and at least 4 experts per rank.",
+        status="prototype")
+
+    @model_validator(mode="after")
+    def validate_planner_auxiliary_sms(
+            self) -> 'MoePerLayerDynamicLoadBalancerConfig':
+        """Check each planner's needs on the shared per-layer fields and resolve its defaults.
+
+        HALO-Q's TMA copy runs on at most 8 SMs; an unset `auxiliary_sms`
+        keeps the field default of 4 and an unset `helper_slot_mode` the field
+        default, `shared_banks`. HALO-R's scheduler plans on CTA 0 while the
+        other CTAs map routes; an unset `auxiliary_sms` gives its relay copy 16
+        SMs, and an unset `helper_slot_mode` is `per_layer_resident`. Values the
+        user set are kept.
+        """
+        if self.planner != "halo_r":
+            if self.auxiliary_sms > _HALO_Q_MAX_AUXILIARY_SMS:
+                raise ValueError(
+                    f"`planner: {self.planner}` supports `auxiliary_sms` up to "
+                    f"{_HALO_Q_MAX_AUXILIARY_SMS}; got {self.auxiliary_sms}.")
+            return self
+        if "auxiliary_sms" not in self.model_fields_set:
+            self.auxiliary_sms = _HALO_R_DEFAULT_AUXILIARY_SMS
+            # The resolved default stays unset, like HALO-Q's field default.
+            self.model_fields_set.discard("auxiliary_sms")
+        if "helper_slot_mode" not in self.model_fields_set:
+            self.helper_slot_mode = _HALO_R_DEFAULT_HELPER_SLOT_MODE
+            self.model_fields_set.discard("helper_slot_mode")
+        if self.auxiliary_sms < _HALO_R_MIN_AUXILIARY_SMS:
+            raise ValueError(
+                f"`planner: halo_r` requires `auxiliary_sms` >= "
+                f"{_HALO_R_MIN_AUXILIARY_SMS}; got {self.auxiliary_sms}.")
+        return self
 
     def validate_expert_capacity(self, num_experts: int) -> None:
         """Validate that every EP rank has at least one helper slot."""
@@ -2430,6 +2480,14 @@ class MoePerLayerDynamicLoadBalancerConfig(_MoeLoadBalancerConfigBase):
             raise ValueError(
                 f"`num_slots` ({self.num_slots}) must exceed `num_experts` "
                 f"({num_experts}) for per-layer dynamic EPLB.")
+        from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry import \
+            PER_LAYER_DYNAMIC_PLANNERS
+        validate_config = PER_LAYER_DYNAMIC_PLANNERS[
+            self.planner].validate_config
+        if validate_config is not None:
+            validate_config(num_slots=self.num_slots,
+                            num_experts=num_experts,
+                            ep_size=self._ep_size)
 
 
 MoeLoadBalancerConfigType = Annotated[
@@ -4984,8 +5042,8 @@ class DSparkDecodingConfig(DecodingBaseConfig):
         DSpark ships in two shapes, and they need different runtime plumbing:
 
         - embedded: the draft is the ``mtp.*`` namespace of the *target*
-          checkpoint, built from full target decoder blocks, and served by
-          ``DSv4DSparkWorker`` with its own rolling captured-context window.
+          checkpoint. The V4 worker uses a rolling captured-context window,
+          and the V4.1 worker uses draft pages in the target's CSA2 KV manager.
         - standalone: the draft is its own checkpoint with a registry-resolved
           backbone, served by ``DFlashWorker`` and its paged draft KV cache.
 
@@ -5294,7 +5352,7 @@ class MemoryMonitorConfig(StrictBaseModel):
     mode: Literal["off", "oom", "full"] = Field(
         default="oom",
         description="'oom' reports out-of-memory errors that the executor's "
-        "own error handling sees and records nothing else; 'full' also "
+        "own error handling sees, with component rows for a matching PyTorch snapshot; 'full' also "
         "records startup, reports when it completes, compares later reports "
         "with that point and reports out-of-memory errors seen anywhere in "
         "the process; 'off' produces no reports on its own. YAML's unquoted "
@@ -5950,22 +6008,33 @@ class KvCacheCompressionConfig(StrictBaseModel):
         return False
 
 
+_TURBOQUANT_BITS = (2, 3, 4)
+# cold_page_v2 reads the low-precision GPU level in the model's NVFP4
+# format: an option of quant="nvfp4" only.
+_NVFP4_COLD_PAGE_OPTIONS = frozenset(
+    {"nvfp4_residual_dim", "scale_checkpoint_path", "cold_page_v2"})
+_TURBOQUANT_COLD_PAGE_OPTIONS = frozenset(
+    {"turboquant_bits", "turboquant_seed"})
+
+
 class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
     """Quantize Host and Disk KV pages without changing the active GPU cache."""
 
     algorithm: Literal["quantization_for_cold_page"] = Field(
         default="quantization_for_cold_page")
-    quant: Literal["nvfp4"] = Field(
+    quant: Literal["nvfp4", "turboquant"] = Field(
         default="nvfp4",
-        description="Quantization format stored in the compressed cache tier.")
+        description=
+        "Quantization format stored in the compressed cache tier: nvfp4, or "
+        "turboquant (prototype) for 2 to 4 bits per value.")
     skip_rope_quantization: bool = Field(
         default=False,
         status="prototype",
         description=
         "True: preserve the position-encoded (RoPE) part of each K vector in "
-        "its original active-cache precision and quantize the rest to NVFP4. "
+        "its original active-cache precision and quantize the rest. "
         "False (default): quantize both parts, using residual RoPE quantization "
-        "for DeepSeek-V4 when nvfp4_residual_dim is 64. "
+        "for DeepSeek-V4 with nvfp4 when nvfp4_residual_dim is 64. "
         "An option to explore; measure its accuracy effect on your model.")
     nvfp4_residual_dim: Literal[0, 64] = Field(
         default=64,
@@ -6000,6 +6069,23 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         "sliding-window layer keeps the same tokens (its window is this value plus "
         "one, with the same sink pages): the high layers would share that layer's "
         "page group, which the cold-page codec cannot split.")
+    turboquant_bits: float = Field(
+        default=4.0,
+        status="prototype",
+        json_schema_extra={"enum": list(_TURBOQUANT_BITS)},
+        description="TurboQuant bits per quantized value (codebook indices), "
+        "excluding per-vector scales: one of 2, 3, or 4. TurboQuant "
+        "minimizes the reconstruction error (the paper's TurboQuant-mse).")
+    turboquant_seed: NonNegativeInt = Field(
+        default=5,
+        status="prototype",
+        telemetry=False,
+        description=
+        "TurboQuant seed of the random rotation matrices; equal seeds give "
+        "equal matrices in every process. Every seed has the "
+        "same expected distortion; the default is one under which the "
+        "all-equal vector, a common structured input, also gets a typical "
+        "distortion.")
     cold_page_v2: bool = Field(
         default=False,
         status="prototype",
@@ -6010,16 +6096,20 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         "back: it moves between the low-precision GPU, host and disk levels by plain "
         "copies, so each page is quantized once. The low-precision format is the "
         "model's own attention-readable format. Requires KV cache manager V2 and a "
-        "host cache; kv_cache_config.level_mix.gpu_lo_fraction sets the share of the "
+        "host cache; kv_cache_config.cache_levels.gpu_lo_fraction sets the share of the "
         "GPU KV cache budget given to the low-precision GPU level.")
 
     @model_validator(mode="after")
-    def validate_cold_page_v2(
-            self) -> 'ColdPageQuantizationCompressionConfig':
+    def validate_cold_page_v2(self) -> 'ColdPageQuantizationCompressionConfig':
         if self.cold_page_v2 and self.mixed_precision_high_window is not None:
             raise ValueError(
                 "cold_page_v2 cannot be combined with "
                 "mixed_precision_first_n / mixed_precision_last_n.")
+        if self.cold_page_v2 and self.quant != "nvfp4":
+            raise ValueError(
+                f"cold_page_v2 cannot be combined with quant={self.quant!r}: "
+                "its low-precision levels hold the model's own "
+                "attention-readable format.")
         return self
 
     @property
@@ -6028,6 +6118,46 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         if self.mixed_precision_first_n or self.mixed_precision_last_n:
             return (self.mixed_precision_first_n, self.mixed_precision_last_n)
         return None
+
+    @field_validator("turboquant_bits", mode="before")
+    @classmethod
+    def _validate_turboquant_bits(cls, value: object) -> float:
+        # bool is an int subclass: reject it rather than read True as 1 bit.
+        if (isinstance(value, bool) or not isinstance(value, numbers.Real)
+                or value not in _TURBOQUANT_BITS):
+            raise ValueError("turboquant_bits must be one of 2, 3, or 4, "
+                             f"got {value!r}")
+        return float(value)
+
+    @model_validator(mode="after")
+    def _validate_format_options(
+            self) -> "ColdPageQuantizationCompressionConfig":
+        """Reject the options of the format not selected."""
+        if self.quant == "turboquant":
+            owner, unused = "nvfp4", _NVFP4_COLD_PAGE_OPTIONS
+        else:
+            owner, unused = "turboquant", _TURBOQUANT_COLD_PAGE_OPTIONS
+        misplaced = sorted(self.model_fields_set & unused)
+        if misplaced:
+            verb = "applies" if len(misplaced) == 1 else "apply"
+            raise ValueError(f"{', '.join(misplaced)} {verb} only to "
+                             f"quant={owner!r}, not quant={self.quant!r}")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_selected_format(
+            self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        """Leave out the options of the format not selected.
+
+        They always hold their defaults, and leaving them out keeps a dump
+        valid input for this class.
+        """
+        data = handler(self)
+        unused = (_NVFP4_COLD_PAGE_OPTIONS if self.quant == "turboquant" else
+                  _TURBOQUANT_COLD_PAGE_OPTIONS)
+        for name in unused:
+            data.pop(name, None)
+        return data
 
     def supports_block_reuse(self) -> bool:
         """Block reuse is unchanged because token identity is preserved."""
@@ -6089,204 +6219,9 @@ class TriAttentionKvCacheCompressionConfig(KvCacheCompressionConfig):
         return self.eviction_mode == "union"
 
 
-class KvLevelMethodConfig(KvCacheCompressionConfig):
-    """Base of the level methods of KV cache manager v2: algorithms that decide which
-    blocks sit in which cache level (a cache level is one hardware at one precision).
-
-    A level method is a KV-cache compression algorithm: its config class is a member of
-    ``KvCacheCompressionConfigType``, its manager class a ``KvLevelPolicy``
-    (``tensorrt_llm/_torch/kv_cache_compression/level_method.py`` is the author's guide).
-    It never changes the physical KV length, and it moves committed blocks only, so block
-    reuse and speculative decoding keep working.
-
-    The user names the method here, with its parameters. ``kv_cache_config.level_mix`` may
-    give the shares of the cache levels (``gpu_lo_fraction``, ``host_lo_fraction``,
-    ``disk_lo_fraction``) and may be left out: the method then takes its own default
-    shares. Which levels are built and which cells of the transition matrix exist belong
-    to the method's class. Naming a method never changes a configuration object: the level
-    layout is derived where the KV cache managers are built (``level_layout``).
-    """
-
-    is_level_method: ClassVar[bool] = True
-    """What the executor and the KV cache manager recognise a level method by."""
-
-    level_mix_mode: ClassVar[str] = "policy"
-    """Today's spelling of the layout of a method that builds a low-precision GPU level
-    (``kv_cache_config.level_mix.mode`` as the level-mix code reads it)."""
-
-    low_levels: ClassVar[Optional[Tuple[str, ...]]] = None
-    """The low-precision levels the method's class declares, when the config class states
-    them as well: a ``level_mix`` that contradicts the method is then refused when the
-    arguments are validated, before the model is loaded. None (the default): only the
-    method's class says it, and it is asked where the KV cache managers are built."""
-
-    def supports_block_reuse(self) -> bool:
-        return True
-
-    def supports_speculative_decoding(self) -> bool:
-        return True
-
-    @property
-    def name(self) -> str:
-        """The algorithm's name, as the level-mix state and trace call a policy."""
-        return self.algorithm
-
-    def level_mix_policy(self) -> "LevelPolicyConfig":
-        """Today's spelling of this method inside ``kv_cache_config.level_mix.policy``.
-
-        The level-mix code reads a layout as ``level_mix.mode`` / ``policy``; ``level_layout``
-        gives it this spelling. ``none``: the level-mix runtime creates no policy object of
-        its own (the method object main's factory built is handed to the manager), and the
-        cells of the transition matrix come from the declarations of the method's class.
-        """
-        return NoLevelPolicyConfig()
-
-    def level_layout(
-        self,
-        level_mix: Optional["KvLevelMixConfig"],
-        *,
-        low_levels: Optional[Tuple[str, ...]] = None,
-    ) -> Optional["KvLevelMixConfig"]:
-        """The level layout this method runs on, derived from what the user wrote in
-        ``kv_cache_config.level_mix``, in the spelling the level-mix code reads (``mode``
-        and ``policy``). NOTHING IS WRITTEN: the user's objects stay as they are and the
-        result is used where the KV cache managers are built.
-
-        - no ``level_mix``: the method's own layout with its own default shares; None
-          (main's cache tiers) for a method that declares no low-precision level;
-        - ``level_mix`` with shares only (no ``mode``): the same layout with the user's
-          shares, which are pinned;
-        - ``level_mix`` with ``mode`` (and ``policy``): the engineering spelling. It must
-          agree with the method.
-
-        Args:
-            level_mix: ``kv_cache_config.level_mix`` as the user wrote it.
-            low_levels: The low-precision levels the method's CLASS declares (its
-                ``requires_levels`` and the levels its cells name). None: the config
-                class's own ``low_levels``; when that is None too they are not known yet
-                (argument validation, before the class is imported): only what the two
-                configurations say about each other is checked, and what the user wrote
-                is returned.
-
-        Raises:
-            ValueError: ``level_mix`` names another mode or another policy than the method,
-                or gives a share to a method that builds no low-precision level. The
-                message names both sides.
-        """
-        algorithm = self.algorithm
-        own_mode = self.level_mix_mode
-        policy = self.level_mix_policy()
-        if low_levels is None:
-            low_levels = type(self).low_levels
-        known = low_levels is not None
-        low = tuple(str(level) for level in (low_levels or ()))
-        needs_gpu_lo = "gpu.lo" in low
-        if known and low and not needs_gpu_lo and (level_mix is None
-                                                   or level_mix.mode is None):
-            raise ValueError(
-                f"kv_cache_compression_config.algorithm={algorithm!r} declares the "
-                f"low-precision level(s) {list(low)} without gpu.lo; such a layout is not "
-                "derived from the method in this version. Write it in "
-                "kv_cache_config.level_mix.mode (for example cold_page).")
-        if level_mix is None:
-            if not known or not needs_gpu_lo:
-                return None
-            return KvLevelMixConfig(mode=own_mode, policy=policy)
-
-        def derived(mode: str) -> "KvLevelMixConfig":
-            # A new object: validated again (the shares against the layout), never the user's.
-            fields = level_mix.model_dump(exclude={"mode", "policy"})
-            try:
-                return KvLevelMixConfig(**fields, mode=mode, policy=policy)
-            except ValueError as error:
-                raise ValueError(
-                    f"kv_cache_config.level_mix does not fit the level method "
-                    f"kv_cache_compression_config.algorithm={algorithm!r} (its layout is "
-                    f"level_mix.mode={mode!r}): {error}") from None
-
-        if level_mix.mode is None:
-            if not known:
-                return level_mix
-            if not needs_gpu_lo:
-                given = {
-                    name: getattr(level_mix, name)
-                    for name in ("gpu_lo_fraction", "host_lo_fraction",
-                                 "disk_lo_fraction")
-                    if getattr(level_mix, name)
-                }
-                if given:
-                    raise ValueError(
-                        f"kv_cache_config.level_mix gives {given}, but the level method "
-                        f"kv_cache_compression_config.algorithm={algorithm!r} builds no "
-                        "low-precision level (its class declares none): there is no level "
-                        "these shares apply to. Remove them.")
-                return None
-            return derived(own_mode)
-        # The engineering spelling: the method is written in level_mix as well.
-        mode = level_mix.mode
-        if not known:
-            allowed = {
-                own_mode, "policy", "offload", "cold_page", "no_requant_cold_page"
-            }
-        elif needs_gpu_lo:
-            allowed = {own_mode, "policy"}
-        else:
-            # A layout no method has to fill: the method runs on it as it is.
-            allowed = {"offload", "cold_page", "no_requant_cold_page"}
-        if mode not in allowed:
-            runs_on = ("a layout of its own with a low-precision GPU level"
-                       if needs_gpu_lo or not known else
-                       "the levels as they are (it declares no low-precision level)")
-            raise ValueError(
-                f"kv_cache_compression_config.algorithm={algorithm!r} and "
-                f"kv_cache_config.level_mix.mode={mode!r} disagree: the method runs on "
-                f"{runs_on}, which level_mix spells mode in {sorted(allowed)}. Remove "
-                "level_mix.mode: level_mix holds the shares of the levels, the method is "
-                "named in kv_cache_compression_config.")
-        written = level_mix.policy
-        if written is not None and written.name != "none" and written != policy:
-            raise ValueError(
-                f"kv_cache_compression_config={self.model_dump()} and "
-                f"kv_cache_config.level_mix.policy={written.model_dump()} disagree. Remove "
-                "level_mix.policy: the method and its parameters are named in "
-                "kv_cache_compression_config.")
-        if mode in ("offload", "cold_page", "no_requant_cold_page"):
-            return level_mix
-        return derived(mode)
-
-
-class FirstLastNLevelConfig(KvLevelMethodConfig):
-    """Mixed precision by level: the first N and the last N tokens of every sequence stay
-    in the high-precision GPU level, the blocks between them move to the low-precision GPU
-    level, where attention reads them in place. A token is stored once."""
-
-    level_mix_mode: ClassVar[str] = "first_last_n"
-    low_levels: ClassVar[Optional[Tuple[str, ...]]] = ("gpu.lo", )
-
-    algorithm: Literal["first_last_n"] = Field(default="first_last_n")
-    first_n: NonNegativeInt = Field(
-        default=256,
-        status="prototype",
-        description=
-        "Leading tokens of every sequence that stay in the high-precision GPU level, "
-        "rounded up to whole cache blocks.")
-    last_n: NonNegativeInt = Field(
-        default=256,
-        status="prototype",
-        description=
-        "Most recent committed tokens of every sequence that stay in the high-precision "
-        "GPU level, widened to whole cache blocks. The tail that speculative decoding may "
-        "rewind is kept on top of it.")
-
-    def level_mix_policy(self) -> "LevelPolicyConfig":
-        return FirstLastNLevelPolicyConfig(first_n=self.first_n,
-                                           last_n=self.last_n)
-
-
 KvCacheCompressionConfigType: TypeAlias = Annotated[
     Union[ColdPageQuantizationCompressionConfig,
-          TriAttentionKvCacheCompressionConfig, FirstLastNLevelConfig,
-          ],
+          TriAttentionKvCacheCompressionConfig],
     Field(discriminator="algorithm"),
 ]
 
@@ -6776,136 +6711,17 @@ class RemoteCacheConfig(StrictBaseModel):
         return self
 
 
-class LevelPolicyConfig(StrictBaseModel):
-    """Base of the level policies of ``kv_cache_config.level_mix``: which blocks of a running
-    request sit in which cache level. A policy never changes the physical KV length."""
-
-    changes_physical_kv_length: ClassVar[bool] = False
-
-    name: str = Field(
-        status="prototype",
-        description="Name of the level policy; selects the policy class.")
-
-
-class NoLevelPolicyConfig(LevelPolicyConfig):
-    """No policy: blocks change level only under memory pressure."""
-
-    name: Literal["none"] = Field(
-        default="none",
-        status="prototype",
-        description="No policy object is created.")
-
-
-class FirstLastNLevelPolicyConfig(LevelPolicyConfig):
-    """Keep the first N and the last N tokens of every sequence in the high-precision GPU level."""
-
-    name: Literal["first_last_n"] = Field(
-        default="first_last_n",
-        status="prototype",
-        description="The first-N / last-N level policy.")
-    first_n: NonNegativeInt = Field(
-        default=256,
-        status="prototype",
-        description=
-        "Leading tokens of every sequence that stay in the high-precision GPU level, "
-        "rounded up to whole cache blocks.")
-    last_n: NonNegativeInt = Field(
-        default=256,
-        status="prototype",
-        description=
-        "Most recent committed tokens of every sequence that stay in the high-precision "
-        "GPU level, widened to whole cache blocks. The tail that speculative decoding may "
-        "rewind is kept on top of it.")
-
-
-class RegisteredLevelPolicyConfig(LevelPolicyConfig):
-    """A level policy added with ``register_level_policy``; nothing is imported by path."""
-
-    name: Literal["registered"] = Field(
-        default="registered",
-        status="prototype",
-        description="A policy registered by name outside the built-in ones.")
-    key: str = Field(
-        min_length=1,
-        status="prototype",
-        description="The name the policy was registered under.")
-    params: Dict[str, Union[bool, int, float, str]] = Field(
-        default_factory=dict,
-        status="prototype",
-        description="Options handed to the policy's factory.")
-
-
-LevelPolicyConfigType: TypeAlias = Annotated[
-    Union[NoLevelPolicyConfig, FirstLastNLevelPolicyConfig, RegisteredLevelPolicyConfig],
-    Field(discriminator="name"),
-]
-
-
-class LevelMixRulesConfig(StrictBaseModel):
-    """Overrides of where pages go under memory pressure (``kv_cache_config.level_mix.rules``)."""
-
-    hot_pressure: Optional[Literal["keep_precision", "demote_first"]] = Field(
-        default=None,
-        status="prototype",
-        description=
-        "Where a full high-precision GPU level sends pages when both a high- and a "
-        "low-precision level exist below it: `keep_precision` (the high-precision levels) "
-        "or `demote_first` (the low-precision levels, the GPU one first). None takes the "
-        "mode's value.")
-    pressure_order: Dict[str, List[str]] = Field(
-        default_factory=dict,
-        status="prototype",
-        description=
-        "Per level name (`gpu.hi`, `gpu.lo`, `host.hi`, `host.lo`, `disk.hi`, `disk.lo`): "
-        "the levels its pages fall to when it is full, warm to cold; the first one that "
-        "is built is used. `drop`, or no built level, drops the pages.")
-    transitions: Dict[str, Literal["pressure", "algorithm", "both", "return",
-                                   "forbidden"]] = Field(
-        default_factory=dict,
-        status="prototype",
-        description=
-        "Overrides of the level transition matrix: who may move a page between two "
-        "levels, one kind per ordered pair written `<from level>-><to level>` (for "
-        "example `gpu.hi->host.lo`). `pressure`: memory pressure takes it. `algorithm`: "
-        "only a level policy takes it, through the level API. `both`: either. `return`: "
-        "a request that needs the page back takes it. `forbidden`: nobody. A pair that "
-        "names a level that is not built is ignored; a rule the matrix cannot hold "
-        "(two pressure entries for one level, a decode asked by an algorithm) is a "
-        "start-up error.")
-
-
-class KvLevelMixConfig(StrictBaseModel):
-    """Cache levels by hardware and precision for KV cache manager v2.
+class KvCacheLevelsConfig(StrictBaseModel):
+    """Shares of the cache levels of KV cache manager v2.
 
     A cache level is one hardware tier at one precision: `gpu.hi` (where new tokens are
-    written), `gpu.lo` (low-precision records attention reads in place), `host.hi`,
-    `host.lo`, `disk.hi`, `disk.lo`. A page lives in one level; changing the precision of
-    a block is moving its page.
-
-    What a user writes here are the SHARES of the levels (`gpu_lo_fraction`,
-    `host_lo_fraction`, `disk_lo_fraction`), for the level method named in
-    `kv_cache_compression_config`; a share that is left out is the method's own default.
-    The method, its parameters and the cells of the transition matrix belong to the
-    method's class. `mode`, `policy` and `rules` are the engineering spelling of a layout
-    without `kv_cache_compression_config`; written next to a method they must agree with it.
+    written), `gpu.lo` (low-precision pages that attention reads in place), `host.hi`,
+    `host.lo`, `disk.hi`, `disk.lo`. A page lives in one level. The levels are built for
+    the mixed-precision KV dtype (`dtype='mixed_nvfp4_<dtype>'`) and for cold-page
+    compression (`kv_cache_compression_config.algorithm='quantization_for_cold_page'`); a
+    share that is left out takes that feature's default.
     """
 
-    mode: Optional[Literal[
-        "offload", "cold_page", "no_requant_cold_page", "first_last_n",
-        "policy"]] = Field(
-            default=None,
-            status="prototype",
-            description=
-            "None (default): the block gives the shares of the cache levels of the level "
-            "method named in `kv_cache_compression_config`. A mode is the engineering "
-            "spelling of a layout: `offload`: high precision everywhere (today's host / "
-            "disk offload). `cold_page`: host and disk hold low-precision pages, decoded "
-            "when they return to the GPU. `no_requant_cold_page`: a low-precision GPU "
-            "level below the high one; under pressure pages are converted once on the "
-            "GPU, copied to host / disk and back, and read in the low GPU level. "
-            "`first_last_n`: the first-N / last-N policy moves the middle of every "
-            "sequence to the low GPU level. `policy`: the policy named in `policy` moves "
-            "blocks.")
     gpu_lo_fraction: Optional[float] = Field(
         default=None,
         ge=0,
@@ -6913,9 +6729,9 @@ class KvLevelMixConfig(StrictBaseModel):
         status="prototype",
         description=
         "Share of the GPU KV budget given to the low-precision GPU level; None takes the "
-        "level method's own default (0.7 where the method states none). A request must "
-        "fit the high-precision GPU level by itself, so a larger share shortens the "
-        "longest request; the start-up log prints both.")
+        "configured feature's default. A request must fit the high-precision GPU level by "
+        "itself, so a larger share shortens the longest request; the start-up log prints "
+        "both.")
     host_lo_fraction: Optional[float] = Field(
         default=None,
         ge=0,
@@ -6923,67 +6739,17 @@ class KvLevelMixConfig(StrictBaseModel):
         status="prototype",
         description=
         "Share of the host cache given to its low-precision level; 1 builds no "
-        "high-precision host level, 0 no low-precision one. None takes the level method's "
-        "own default: the GPU share for a method that moves blocks to the low GPU level "
-        "(so that a high-precision block keeps its precision when it leaves the GPU), 1 "
-        "for the cold-page layouts.")
+        "high-precision host level, 0 no low-precision one. None takes the configured "
+        "feature's default: the GPU share for the mixed-precision KV dtype, 1 for "
+        "cold-page compression.")
     disk_lo_fraction: Optional[float] = Field(
         default=None,
         ge=0,
         le=1,
         status="prototype",
         description=
-        "Share of the disk cache given to its low-precision level; None takes the level "
-        "method's own default (as `host_lo_fraction`, following the host share).")
-    low_format: str = Field(
-        default="auto",
-        status="prototype",
-        description=
-        "Name of the low-precision page format. `auto` takes the model's own: the "
-        "record format attention can read on the GPU.")
-    gpu_lo_only_read_in_place: bool = Field(
-        default=True,
-        status="prototype",
-        description=
-        "True (default): layer groups whose pages attention never reads in the "
-        "low-precision GPU level (sliding-window caches and their state, as in "
-        "DeepSeek-V4) hold no pages there, so the whole level goes to the pages that are "
-        "read in it, and under memory pressure their pages go from the high-precision GPU "
-        "level straight to the next level (the host). A layer group that shares a pool "
-        "group of that level with one that is read there keeps its pages there. False: "
-        "every layer group has its share of the level, as it has of every other level.")
-    policy: Optional[LevelPolicyConfigType] = Field(
-        default=None,
-        status="prototype",
-        description=
-        "Engineering spelling, with `mode` only: the level policy of a layout without "
-        "`kv_cache_compression_config`. None takes the mode's: none for the cold-page "
-        "modes and `offload`, first_last_n(256, 256) for `first_last_n`; `policy` "
-        "requires one.")
-    rules: LevelMixRulesConfig = Field(
-        default_factory=LevelMixRulesConfig,
-        status="prototype",
-        description=
-        "Engineering spelling: overrides of the generated pressure routes.")
-
-    @model_validator(mode="after")
-    def validate_mode(self) -> 'KvLevelMixConfig':
-        if self.mode is None:
-            # The shares of a level method (kv_cache_compression_config names it): they
-            # are checked against the method's layout where the managers are built.
-            if self.policy is not None:
-                raise ValueError(
-                    "kv_cache_config.level_mix.policy is set without level_mix.mode. The "
-                    "level method and its parameters are named in "
-                    "kv_cache_compression_config; level_mix holds the shares of the levels."
-                )
-            return self
-        # The mode table and its rules live with the level plan; importing it loads no
-        # GPU code (standard library only).
-        from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix import (
-            resolve_settings, settings_from_config)
-        resolve_settings(settings_from_config(self))
-        return self
+        "Share of the disk cache given to its low-precision level; None follows the host "
+        "share.")
 
 
 # Mixed-precision KV dtype: "mixed_<low dtype>_<high dtype>". The
@@ -7381,16 +7147,14 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
     )
 
     # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
-    level_mix: Optional[KvLevelMixConfig] = Field(
+    cache_levels: Optional[KvCacheLevelsConfig] = Field(
         default=None,
         status="prototype",
         description=
         "KV cache manager v2: the shares of the cache levels (a cache level is one "
-        "hardware at one precision) for the level method named in "
-        "`kv_cache_compression_config`. None (default): the method's own default "
-        "shares; without a level method the cache tiers are built as before. The "
-        "environment variable TRTLLM_KV_LEVEL_MIX overrides it for experiments (`off` "
-        "turns it off).")
+        "hardware at one precision) of the mixed-precision KV dtype or of cold-page "
+        "compression. None (default): that feature's default shares; without either "
+        "feature the cache tiers are built as before.")
 
     def _to_pybind(self):
         config = _KvCacheConfig(
@@ -7657,39 +7421,25 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         return self
 
     @model_validator(mode='after')
-    def validate_level_mix(self) -> 'KvCacheConfig':
-        level_mix = self.level_mix
-        if level_mix is None:
+    def validate_cache_levels(self) -> 'KvCacheConfig':
+        cache_levels = self.cache_levels
+        if cache_levels is None:
             return self
         if self.use_kv_cache_manager_v2 is False:
             raise ValueError(
-                "kv_cache_config.level_mix requires use_kv_cache_manager_v2")
-        if level_mix.mode == "offload":
-            return self
-        # Shares only (no mode) next to the mixed-precision dtype: the shares of the levels
-        # of the first N / last N method that dtype runs as.
-        if self.mixed_precision_kv is not None and level_mix.mode is not None:
-            raise ValueError(
-                f"kv_cache_config.level_mix cannot be combined with dtype={self.dtype!r} "
-                "(the mixed-precision KV dtype); enable one mixed-precision mechanism.")
+                "kv_cache_config.cache_levels requires use_kv_cache_manager_v2")
         if self.remote_cache_config is not None and self.remote_cache_config.level is not None:
             raise ValueError(
-                "kv_cache_config.level_mix builds low-precision levels and cannot be "
+                "kv_cache_config.cache_levels builds low-precision levels and cannot be "
                 "combined with remote_cache_config.level.")
-        if level_mix.host_lo_fraction is not None and self.host_cache_size == 0:
+        if cache_levels.host_lo_fraction is not None and self.host_cache_size == 0:
             raise ValueError(
-                "kv_cache_config.level_mix.host_lo_fraction is set but host_cache_size is 0 "
+                "kv_cache_config.cache_levels.host_lo_fraction is set but host_cache_size is 0 "
                 "(no host cache level).")
-        if level_mix.disk_lo_fraction is not None and not self.disk_cache_size:
+        if cache_levels.disk_lo_fraction is not None and not self.disk_cache_size:
             raise ValueError(
-                "kv_cache_config.level_mix.disk_lo_fraction is set but disk_cache_size is "
+                "kv_cache_config.cache_levels.disk_lo_fraction is set but disk_cache_size is "
                 "not (no disk cache level).")
-        if (level_mix.mode in ("cold_page", "no_requant_cold_page")
-                and self.host_cache_size == 0 and not self.disk_cache_size):
-            raise ValueError(
-                f"kv_cache_config.level_mix.mode={level_mix.mode!r} needs a host or disk "
-                "cache level below the GPU, but host_cache_size is 0 and no disk cache "
-                "is configured.")
         return self
 
     @model_validator(mode='after')
@@ -8992,6 +8742,7 @@ class PrefillCudaGraphBackend(StrEnum):
 
 _DEFAULT_PREFILL_CAPTURE_NUM_TOKENS = [2**i for i in range(8)
                                        ] + [i for i in range(256, 3073, 256)]
+_PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS = 8192
 
 
 class TorchCompileConfig(StrictBaseModel):
@@ -9990,58 +9741,35 @@ class TorchLlmArgs(BaseLlmArgs):
         return self
 
     @model_validator(mode="after")
-    def validate_level_mix(self) -> 'TorchLlmArgs':
-        """Reject, before the model is loaded, what kv_cache_config.level_mix cannot be combined with.
-
-        The KV cache manager refuses the rest when it is built, where the model's
-        cache manager, the GPU and the resolved features are known.
-        """
+    def validate_cache_levels(self) -> 'TorchLlmArgs':
+        """Reject a kv_cache_config.cache_levels that no configured feature builds levels for."""
+        cache_levels = self.kv_cache_config.cache_levels
         compression = self.kv_cache_compression_config
-        is_level_method = isinstance(compression, KvLevelMethodConfig)
-        level_mix = self.kv_cache_config.level_mix
-        if is_level_method:
-            # A level method is named the way main names a compression algorithm, and
-            # kv_cache_config.level_mix gives the shares of its levels. NOTHING is
-            # written into the user's configuration here: the level layout is derived
-            # where the managers are built, from the method's class (level_layout).
-            # Checked now: what the two configurations say about each other.
-            if self.kv_cache_config.use_kv_cache_manager_v2 is False:
-                raise ValueError(
-                    f"kv_cache_compression_config.algorithm={compression.algorithm!r} is "
-                    "a level method of KV cache manager v2; it requires "
-                    "kv_cache_config.use_kv_cache_manager_v2.")
-            level_mix = compression.level_layout(level_mix)
-        elif (level_mix is not None and level_mix.mode is None
-              and self.kv_cache_config.mixed_precision_kv is None
-              and getattr(compression, "algorithm",
-                          None) != "quantization_for_cold_page"):
-            # (The mixed-precision dtype and cold-page compression run as level methods:
-            # the shares are those of their levels.)
+        cold_page = getattr(compression, "algorithm",
+                            None) == "quantization_for_cold_page"
+        if getattr(compression, "cold_page_v2",
+                   False) and self.max_beam_width != 1:
             raise ValueError(
-                "kv_cache_config.level_mix gives the shares of the cache levels, but no "
-                "level method is named. Name one in kv_cache_compression_config (for "
-                "example {algorithm: first_last_n}), or remove level_mix.")
-        if level_mix is None or level_mix.mode in (None, "offload"):
+                "kv_cache_compression_config.cold_page_v2 requires single-beam execution."
+            )
+        if getattr(compression, "cold_page_v2",
+                   False) and self.sleep_config is not None:
+            # Mixed-precision KV, the other way to build a low-precision GPU
+            # level, is refused with sleep_config by validate_mixed_precision_kv.
+            raise ValueError(
+                "kv_cache_compression_config.cold_page_v2 with sleep_config is not "
+                "supported: sleep moves the held pages of every GPU cache level to "
+                "the host or disk by layer group, not by precision, so a page of "
+                "the low-precision GPU level could land where it cannot be stored "
+                "or taken back.")
+        if cache_levels is None:
             return self
-        if (compression is not None and not is_level_method
-                and compression.algorithm != "quantization_for_cold_page"):
-            # The low-precision levels take one cold-page codec: the model family's
-            # own, or main's cold-page quantization with the options given here.
-            # Whether the family uses the latter is known once its cache manager is.
+        if self.kv_cache_config.mixed_precision_kv is None and not cold_page:
             raise ValueError(
-                "kv_cache_config.level_mix cannot be combined with "
-                f"kv_cache_compression_config.algorithm={compression.algorithm!r}: "
-                "the low-precision levels take one cold-page codec, and only "
-                "quantization_for_cold_page is one. Enable one of the two.")
-        if level_mix.mode == "cold_page":
-            return self
-        # A low-precision GPU level, where the model family can read one. Which
-        # attention backends read it is the family's answer: a deployment whose
-        # backend cannot runs without that level.
-        if self.max_beam_width != 1:
-            raise ValueError(
-                f"kv_cache_config.level_mix.mode={level_mix.mode!r} requires "
-                "single-beam execution.")
+                "kv_cache_config.cache_levels gives the shares of the cache levels of the "
+                "mixed-precision KV dtype (kv_cache_config.dtype='mixed_nvfp4_<dtype>') or "
+                "of cold-page compression (kv_cache_compression_config.algorithm="
+                "'quantization_for_cold_page'); neither is configured.")
         return self
 
     @model_validator(mode="after")
@@ -10075,8 +9803,9 @@ class TorchLlmArgs(BaseLlmArgs):
                 f"{feature} is not supported together with a KV connector.")
         if self.sleep_config is not None:
             raise ValueError(
-                f"{feature} requires KVCacheManagerV2, which does not support "
-                "sleep_config.")
+                f"{feature} with sleep_config is not supported; "
+                "pool restoration for this configuration has not been qualified."
+            )
         sparse = self.sparse_attention_config
         if sparse is not None and sparse.algorithm not in ("dsa",
                                                            "deepseek_v4"):
@@ -10923,6 +10652,15 @@ class TorchLlmArgs(BaseLlmArgs):
                 "checkpoint_format will be set to HF.")
             self.checkpoint_format = CheckpointFormat.HF
 
+        beam_loader = self.checkpoint_format == "beam_nvfp4"
+        if self.checkpoint_loader is not None:
+            from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import \
+                BeamNvfp4CheckpointLoader
+            beam_loader = isinstance(self.checkpoint_loader,
+                                     BeamNvfp4CheckpointLoader)
+        if beam_loader and self.modeling_v2 != "require":
+            raise ValueError(
+                "Beam NVFP4 checkpoint loading requires modeling_v2='require'")
         return self
 
     @model_validator(mode="after")
@@ -11015,16 +10753,45 @@ class TorchLlmArgs(BaseLlmArgs):
 
     @model_validator(mode="after")
     def validate_per_layer_dynamic_eplb_cuda_graph(self) -> 'TorchLlmArgs':
-        """Per-layer dynamic EPLB plans cannot be captured in CUDA graphs."""
-        if getattr(self.moe_config.load_balancer, "mode",
-                   None) != "per_layer_dynamic":
+        """Restrict CUDA graphs with per-layer dynamic EPLB.
+
+        Decode CUDA graphs are off. Prefill graphs must be breakable, whose
+        eager breaks leave the MoE layers in captured segments. A planner whose
+        layers join them through the parent MoE graph (HALO-Q) needs its fixed
+        capture bucket under attention DP. HALO-R's layer calls hand the device
+        a constant READY value and route target, so it needs neither.
+        """
+        load_balancer = self.moe_config.load_balancer
+        if not isinstance(load_balancer, MoePerLayerDynamicLoadBalancerConfig):
             return self
-        if self.prefill_cuda_graph_backend != PrefillCudaGraphBackend.DISABLED:
+        if self.prefill_cuda_graph_backend == PrefillCudaGraphBackend.PIECEWISE:
             raise ValueError(
-                "per-layer dynamic EPLB does not support prefill CUDA graphs")
+                "per-layer dynamic EPLB does not support piecewise prefill CUDA graphs"
+            )
+        if self.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE:
+            from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry import \
+                PER_LAYER_DYNAMIC_PLANNERS
+            planner = PER_LAYER_DYNAMIC_PLANNERS[load_balancer.planner]
+            if not planner.supports_breakable_prefill_cuda_graphs:
+                capturable_planners = " or ".join(
+                    f"planner='{name}'"
+                    for name, spec in PER_LAYER_DYNAMIC_PLANNERS.items()
+                    if spec.supports_breakable_prefill_cuda_graphs)
+                raise ValueError(
+                    "per-layer dynamic EPLB does not support breakable prefill "
+                    f"CUDA graphs except with {capturable_planners}")
+            bucket = _PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS
+            if planner.uses_parent_moe_graph and (
+                    self.prefill_capture_num_tokens != [bucket]
+                    or not self.enable_attention_dp):
+                raise ValueError(
+                    "per-layer dynamic EPLB with breakable prefill requires "
+                    f"prefill_capture_num_tokens=[{bucket}] and enable_attention_dp=True"
+                )
         if self.cuda_graph_config is not None:
-            logger.warning("per-layer dynamic EPLB does not support CUDA "
-                           "graphs; setting cuda_graph_config to None.")
+            logger.warning(
+                "per-layer dynamic EPLB does not support decode CUDA "
+                "graphs; setting cuda_graph_config to None.")
             self.cuda_graph_config = None
         return self
 

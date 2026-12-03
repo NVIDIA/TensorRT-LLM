@@ -10,7 +10,11 @@ from typing import TYPE_CHECKING, Dict, Optional, Set, Tuple
 import torch
 
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
-from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import get_level_mix_reader
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import get_cache_levels_reader
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsv4 import (
+    Dsv4CacheLevelsBatch,
+    Dsv4CacheLevelsRead,
+)
 from tensorrt_llm._torch.utils import maybe_compile
 from tensorrt_llm._utils import prefer_pinned
 
@@ -21,7 +25,6 @@ from ..offload import (
     get_sparse_offload_metadata_layers,
 )
 from .indexer import DeepseekV4Indexer
-from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_dsv4_read import Dsv4LevelMixBatch, Dsv4LevelMixRead
 from .params import (
     DEEPSEEK_V4_SLIDING_ATTENTION,
     DEEPSEEK_V4_SPARSE_RATIO,
@@ -379,21 +382,21 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
         # Draft-sized sparse buffers for one-model MTP separate draft KV cache.
         self._init_draft_sparse_buffers()
 
-        self._init_dsv4_level_mix()
+        self._init_dsv4_cache_levels()
 
-    def _init_level_mix(self, capture_graph: bool) -> None:
-        """The DSA base sets up its own two-level read here; DeepSeek-V4's is `_init_dsv4_level_mix`."""
+    def _init_cache_levels(self, capture_graph: bool) -> None:
+        """The DSA base sets up its own two-level read here; DeepSeek-V4's is `_init_dsv4_cache_levels`."""
         return
 
-    def _init_dsv4_level_mix(self) -> None:
-        """Level-mix: the two-level read state (`level_mix.py`), when the cache manager keeps part of the
-        compressed history in a read-in-place GPU level; `self.level_mix` stays None everywhere else.
+    def _init_dsv4_cache_levels(self) -> None:
+        """Cache levels: the two-level read state (`levels/read/sparse_dsv4.py`), when the cache manager keeps part
+        of the compressed history in a read-in-place GPU level; `self.cache_levels` stays None everywhere else.
 
-        Asked of the manager (the reader its level-mix runtime attached), never of the process. A manager
+        Asked of the manager (the reader its cache-levels runtime attached), never of the process. A manager
         with a read-in-place level and no reader raises in the lookup."""
-        reader = get_level_mix_reader(self.kv_cache_manager)
-        if isinstance(reader, Dsv4LevelMixRead):
-            self.level_mix = Dsv4LevelMixBatch(self, reader)
+        reader = get_cache_levels_reader(self.kv_cache_manager)
+        if isinstance(reader, Dsv4CacheLevelsRead):
+            self.cache_levels = Dsv4CacheLevelsBatch(self, reader)
 
     def _init_sparse_offload_state(self) -> None:
         """Validate fixed offload configuration and allocate persistent metadata."""
@@ -815,12 +818,12 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
 
         # For block offsets
         self.prepare_for_block_tables()
-        level_mix = getattr(self, "level_mix", None)
-        if level_mix is not None:
-            # Level-mix: the page table of the blocks that are in the read-in-place level. The one host
-            # check of the step is inside (level_mix_read.check_step_tables): every block of the step has a
+        cache_levels = getattr(self, "cache_levels", None)
+        if cache_levels is not None:
+            # Cache levels: the page table of the blocks that are in the read-in-place level. The one host
+            # check of the step is inside (levels.read.base.check_step_tables): every block of the step has a
             # page in one of the two levels, and no block the step writes is in the read-in-place level.
-            level_mix.prepare(self, kv_lens)
+            cache_levels.prepare(self, kv_lens)
 
         # For indexer k cache (only needed when sparse layers exist)
         if has_sparse_layers:

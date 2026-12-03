@@ -70,14 +70,6 @@ class Inkling2KVCacheManager(KVCacheManagerV2):
     tokens it covers.
     """
 
-    @classmethod
-    def level_mix_low_formats(cls, facts: object) -> tuple:
-        """Level-mix: this family has no low-precision page format. Block reuse is refused (a reused
-        prefix would come without its short-convolution windows), so only the pages of suspended
-        requests ever leave the GPU: every cache level below the GPU holds high precision
-        (pyexecutor/kv_cache/level_mix_wiring.py)."""
-        return ()
-
     def __init__(
         self, *args, pretrained_config=None, mapping=None, max_batch_size: int = 1, **kwargs
     ):

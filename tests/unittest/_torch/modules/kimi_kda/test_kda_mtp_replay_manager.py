@@ -202,22 +202,29 @@ def _manager(manager_cls=KimiK3HybridCacheManager, num_spec=2, **kwargs):
     num_layers = 6
     if manager_cls is Glm5NextCacheManager:
         kwargs.setdefault("index_state_dim", 16)
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
+    mamba_mask = [True] * num_layers + [False]
+    attn_mask = [False] * num_layers + [True]
     return manager_cls(
-        mamba_d_state=DIM,
-        mamba_d_conv=4,
-        mamba_num_heads=6,
-        mamba_n_groups=6,
-        mamba_head_dim=DIM,
-        mamba_num_layers=num_layers,
-        mamba_layer_mask=[True] * num_layers + [False],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=kwargs.pop("ssm_cache_dtype", torch.float32),
+        mamba_params=MambaKVCacheParams(
+            state_size=DIM,
+            conv_kernel=4,
+            num_heads=6,
+            n_groups=6,
+            head_dim=DIM,
+            mamba_layer_mask=mamba_mask,
+            target_full_attention_layer_mask=attn_mask,
+            num_mamba_layers=num_layers,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=kwargs.pop("ssm_cache_dtype", torch.float32),
+        ),
         kv_cache_config=kwargs.pop(
             "kv_cache_config",
             KvCacheConfig(max_tokens=4096, enable_block_reuse=False, max_util_for_resume=1.0),
         ),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=1,
         num_kv_heads=4,
         head_dim=64,
         tokens_per_block=32,
@@ -226,7 +233,7 @@ def _manager(manager_cls=KimiK3HybridCacheManager, num_spec=2, **kwargs):
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         dtype=DataType.HALF,
         spec_config=MTPDecodingConfig(max_draft_len=num_spec),
-        layer_mask=[False] * num_layers + [True],
+        layer_mask=attn_mask,
         vocab_size=1024,
         conv_state_layout="q_k_v",
         kda_replay_num_spec=num_spec,

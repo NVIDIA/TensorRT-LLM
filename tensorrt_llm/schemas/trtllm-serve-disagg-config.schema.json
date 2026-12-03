@@ -824,6 +824,32 @@
     "ColdPageQuantizationCompressionConfig": {
       "additionalProperties": false,
       "description": "Quantize Host and Disk KV pages without changing the active GPU cache.",
+      "else": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "turboquant_bits"
+              ]
+            },
+            {
+              "required": [
+                "turboquant_seed"
+              ]
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "quant": {
+            "const": "turboquant"
+          }
+        },
+        "required": [
+          "quant"
+        ]
+      },
       "properties": {
         "algorithm": {
           "const": "quantization_for_cold_page",
@@ -833,7 +859,7 @@
         },
         "cold_page_v2": {
           "default": false,
-          "description": "True (cold page v2): under GPU memory pressure, quantize full committed pages into a low-precision GPU cache level that attention reads in place, instead of quantizing them on the way to the host. A quantized page is never decoded back: it moves between the low-precision GPU, host and disk levels by plain copies, so each page is quantized once. The low-precision format is the model's own attention-readable format. Requires KV cache manager V2 and a host cache; kv_cache_config.level_mix.gpu_lo_fraction sets the share of the GPU KV cache budget given to the low-precision GPU level.",
+          "description": "True (cold page v2): under GPU memory pressure, quantize full committed pages into a low-precision GPU cache level that attention reads in place, instead of quantizing them on the way to the host. A quantized page is never decoded back: it moves between the low-precision GPU, host and disk levels by plain copies, so each page is quantized once. The low-precision format is the model's own attention-readable format. Requires KV cache manager V2 and a host cache; kv_cache_config.cache_levels.gpu_lo_fraction sets the share of the GPU KV cache budget given to the low-precision GPU level.",
           "status": "prototype",
           "title": "Cold Page V2",
           "type": "boolean"
@@ -866,9 +892,12 @@
           "type": "integer"
         },
         "quant": {
-          "const": "nvfp4",
           "default": "nvfp4",
-          "description": "Quantization format stored in the compressed cache tier.",
+          "description": "Quantization format stored in the compressed cache tier: nvfp4, or turboquant (prototype) for 2 to 4 bits per value.",
+          "enum": [
+            "nvfp4",
+            "turboquant"
+          ],
           "title": "Quant",
           "type": "string"
         },
@@ -891,10 +920,54 @@
         },
         "skip_rope_quantization": {
           "default": false,
-          "description": "True: preserve the position-encoded (RoPE) part of each K vector in its original active-cache precision and quantize the rest to NVFP4. False (default): quantize both parts, using residual RoPE quantization for DeepSeek-V4 when nvfp4_residual_dim is 64. An option to explore; measure its accuracy effect on your model.",
+          "description": "True: preserve the position-encoded (RoPE) part of each K vector in its original active-cache precision and quantize the rest. False (default): quantize both parts, using residual RoPE quantization for DeepSeek-V4 with nvfp4 when nvfp4_residual_dim is 64. An option to explore; measure its accuracy effect on your model.",
           "status": "prototype",
           "title": "Skip Rope Quantization",
           "type": "boolean"
+        },
+        "turboquant_bits": {
+          "default": 4.0,
+          "description": "TurboQuant bits per quantized value (codebook indices), excluding per-vector scales: one of 2, 3, or 4. TurboQuant minimizes the reconstruction error (the paper's TurboQuant-mse).",
+          "enum": [
+            2,
+            3,
+            4
+          ],
+          "status": "prototype",
+          "title": "Turboquant Bits",
+          "type": "number"
+        },
+        "turboquant_seed": {
+          "default": 5,
+          "description": "TurboQuant seed of the random rotation matrices; equal seeds give equal matrices in every process. Every seed has the same expected distortion; the default is one under which the all-equal vector, a common structured input, also gets a typical distortion.",
+          "minimum": 0,
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Turboquant Seed",
+          "type": "integer"
+        }
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "cold_page_v2"
+              ]
+            },
+            {
+              "required": [
+                "nvfp4_residual_dim"
+              ]
+            },
+            {
+              "required": [
+                "scale_checkpoint_path"
+              ]
+            }
+          ]
         }
       },
       "title": "ColdPageQuantizationCompressionConfig",
@@ -2441,6 +2514,9 @@
               }
             }
           }
+        },
+        {
+          "$ref": "#/$defs/DynamicEplbPrefill"
         }
       ],
       "properties": {
@@ -3192,7 +3268,6 @@
             {
               "discriminator": {
                 "mapping": {
-                  "first_last_n": "#/$defs/FirstLastNLevelConfig",
                   "quantization_for_cold_page": "#/$defs/ColdPageQuantizationCompressionConfig",
                   "triattention": "#/$defs/TriAttentionKvCacheCompressionConfig"
                 },
@@ -3207,12 +3282,6 @@
                 },
                 {
                   "$ref": "#/$defs/TriAttentionKvCacheCompressionConfig",
-                  "required": [
-                    "algorithm"
-                  ]
-                },
-                {
-                  "$ref": "#/$defs/FirstLastNLevelConfig",
                   "required": [
                     "algorithm"
                   ]
@@ -4839,6 +4908,105 @@
       "title": "DynamicBatchConfig",
       "type": "object"
     },
+    "DynamicEplbPrefill": {
+      "if": {
+        "properties": {
+          "moe_config": {
+            "properties": {
+              "load_balancer": {
+                "$ref": "#/$defs/MoePerLayerDynamicLoadBalancerConfig",
+                "required": [
+                  "mode"
+                ]
+              }
+            },
+            "required": [
+              "load_balancer"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "moe_config"
+        ],
+        "type": "object"
+      },
+      "then": {
+        "if": {
+          "not": {
+            "properties": {
+              "moe_config": {
+                "properties": {
+                  "load_balancer": {
+                    "properties": {
+                      "planner": {
+                        "enum": [
+                          "halo_r"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "planner"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "load_balancer"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "moe_config"
+            ],
+            "type": "object"
+          },
+          "properties": {
+            "prefill_cuda_graph_backend": {
+              "const": "breakable"
+            }
+          },
+          "required": [
+            "prefill_cuda_graph_backend"
+          ],
+          "type": "object"
+        },
+        "properties": {
+          "prefill_cuda_graph_backend": {
+            "enum": [
+              "disabled",
+              "breakable"
+            ]
+          },
+          "torch_compile_config": {
+            "not": {
+              "properties": {
+                "enable_piecewise_cuda_graph": {
+                  "const": true
+                }
+              },
+              "required": [
+                "enable_piecewise_cuda_graph"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "enable_attention_dp": {
+              "const": true
+            },
+            "prefill_capture_num_tokens": {
+              "const": [
+                8192
+              ]
+            }
+          }
+        }
+      }
+    },
     "Eagle3DecodingConfig": {
       "additionalProperties": false,
       "not": {
@@ -5629,68 +5797,6 @@
       "title": "EncodeExtraInputSpec",
       "type": "object"
     },
-    "FirstLastNLevelConfig": {
-      "additionalProperties": false,
-      "description": "Mixed precision by level: the first N and the last N tokens of every sequence stay\nin the high-precision GPU level, the blocks between them move to the low-precision GPU\nlevel, where attention reads them in place. A token is stored once.",
-      "properties": {
-        "algorithm": {
-          "const": "first_last_n",
-          "default": "first_last_n",
-          "title": "Algorithm",
-          "type": "string"
-        },
-        "first_n": {
-          "default": 256,
-          "description": "Leading tokens of every sequence that stay in the high-precision GPU level, rounded up to whole cache blocks.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "First N",
-          "type": "integer"
-        },
-        "last_n": {
-          "default": 256,
-          "description": "Most recent committed tokens of every sequence that stay in the high-precision GPU level, widened to whole cache blocks. The tail that speculative decoding may rewind is kept on top of it.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "Last N",
-          "type": "integer"
-        }
-      },
-      "title": "FirstLastNLevelConfig",
-      "type": "object"
-    },
-    "FirstLastNLevelPolicyConfig": {
-      "additionalProperties": false,
-      "description": "Keep the first N and the last N tokens of every sequence in the high-precision GPU level.",
-      "properties": {
-        "first_n": {
-          "default": 256,
-          "description": "Leading tokens of every sequence that stay in the high-precision GPU level, rounded up to whole cache blocks.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "First N",
-          "type": "integer"
-        },
-        "last_n": {
-          "default": 256,
-          "description": "Most recent committed tokens of every sequence that stay in the high-precision GPU level, widened to whole cache blocks. The tail that speculative decoding may rewind is kept on top of it.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "Last N",
-          "type": "integer"
-        },
-        "name": {
-          "const": "first_last_n",
-          "default": "first_last_n",
-          "description": "The first-N / last-N level policy.",
-          "status": "prototype",
-          "title": "Name",
-          "type": "string"
-        }
-      },
-      "title": "FirstLastNLevelPolicyConfig",
-      "type": "object"
-    },
     "GenPreemptionConfig": {
       "additionalProperties": false,
       "anyOf": [
@@ -5974,6 +6080,19 @@
           "description": "KV cache manager v2 configuration for block reuse policies.",
           "status": "prototype"
         },
+        "cache_levels": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KvCacheLevelsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "KV cache manager v2: the shares of the cache levels (a cache level is one hardware at one precision) of the mixed-precision KV dtype or of cold-page compression. None (default): that feature's default shares; without either feature the cache tiers are built as before.",
+          "status": "prototype"
+        },
         "cold_tier_offload_min_priority": {
           "anyOf": [
             {
@@ -6216,19 +6335,6 @@
         "kv_pool_rebalance_config": {
           "$ref": "#/$defs/KvPoolRebalanceConfig",
           "description": "Tuning for the KVCacheManagerV2 pool rebalance auto-tuner. Only used when ``enable_kv_pool_rebalance`` is True.",
-          "status": "prototype"
-        },
-        "level_mix": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/KvLevelMixConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "KV cache manager v2: the shares of the cache levels (a cache level is one hardware at one precision) for the level method named in `kv_cache_compression_config`. None (default): the method's own default shares; without a level method the cache tiers are built as before. The environment variable TRTLLM_KV_LEVEL_MIX overrides it for experiments (`off` turns it off).",
           "status": "prototype"
         },
         "mamba_ssm_cache_dtype": {
@@ -6553,9 +6659,9 @@
       "title": "KvCacheConnectorConfig",
       "type": "object"
     },
-    "KvLevelMixConfig": {
+    "KvCacheLevelsConfig": {
       "additionalProperties": false,
-      "description": "Cache levels by hardware and precision for KV cache manager v2.\n\nA cache level is one hardware tier at one precision: `gpu.hi` (where new tokens are\nwritten), `gpu.lo` (low-precision records attention reads in place), `host.hi`,\n`host.lo`, `disk.hi`, `disk.lo`. A page lives in one level; changing the precision of\na block is moving its page.\n\nWhat a user writes here are the SHARES of the levels (`gpu_lo_fraction`,\n`host_lo_fraction`, `disk_lo_fraction`), for the level method named in\n`kv_cache_compression_config`; a share that is left out is the method's own default.\nThe method, its parameters and the cells of the transition matrix belong to the\nmethod's class. `mode`, `policy` and `rules` are the engineering spelling of a layout\nwithout `kv_cache_compression_config`; written next to a method they must agree with it.",
+      "description": "Shares of the cache levels of KV cache manager v2.\n\nA cache level is one hardware tier at one precision: `gpu.hi` (where new tokens are\nwritten), `gpu.lo` (low-precision pages that attention reads in place), `host.hi`,\n`host.lo`, `disk.hi`, `disk.lo`. A page lives in one level. The levels are built for\nthe mixed-precision KV dtype (`dtype='mixed_nvfp4_<dtype>'`) and for cold-page\ncompression (`kv_cache_compression_config.algorithm='quantization_for_cold_page'`); a\nshare that is left out takes that feature's default.",
       "properties": {
         "disk_lo_fraction": {
           "anyOf": [
@@ -6569,7 +6675,7 @@
             }
           ],
           "default": null,
-          "description": "Share of the disk cache given to its low-precision level; None takes the level method's own default (as `host_lo_fraction`, following the host share).",
+          "description": "Share of the disk cache given to its low-precision level; None follows the host share.",
           "status": "prototype",
           "title": "Disk Lo Fraction"
         },
@@ -6585,16 +6691,9 @@
             }
           ],
           "default": null,
-          "description": "Share of the GPU KV budget given to the low-precision GPU level; None takes the level method's own default (0.7 where the method states none). A request must fit the high-precision GPU level by itself, so a larger share shortens the longest request; the start-up log prints both.",
+          "description": "Share of the GPU KV budget given to the low-precision GPU level; None takes the configured feature's default. A request must fit the high-precision GPU level by itself, so a larger share shortens the longest request; the start-up log prints both.",
           "status": "prototype",
           "title": "Gpu Lo Fraction"
-        },
-        "gpu_lo_only_read_in_place": {
-          "default": true,
-          "description": "True (default): layer groups whose pages attention never reads in the low-precision GPU level (sliding-window caches and their state, as in DeepSeek-V4) hold no pages there, so the whole level goes to the pages that are read in it, and under memory pressure their pages go from the high-precision GPU level straight to the next level (the host). A layer group that shares a pool group of that level with one that is read there keeps its pages there. False: every layer group has its share of the level, as it has of every other level.",
-          "status": "prototype",
-          "title": "Gpu Lo Only Read In Place",
-          "type": "boolean"
         },
         "host_lo_fraction": {
           "anyOf": [
@@ -6608,86 +6707,12 @@
             }
           ],
           "default": null,
-          "description": "Share of the host cache given to its low-precision level; 1 builds no high-precision host level, 0 no low-precision one. None takes the level method's own default: the GPU share for a method that moves blocks to the low GPU level (so that a high-precision block keeps its precision when it leaves the GPU), 1 for the cold-page layouts.",
+          "description": "Share of the host cache given to its low-precision level; 1 builds no high-precision host level, 0 no low-precision one. None takes the configured feature's default: the GPU share for the mixed-precision KV dtype, 1 for cold-page compression.",
           "status": "prototype",
           "title": "Host Lo Fraction"
-        },
-        "low_format": {
-          "default": "auto",
-          "description": "Name of the low-precision page format. `auto` takes the model's own: the record format attention can read on the GPU.",
-          "status": "prototype",
-          "title": "Low Format",
-          "type": "string"
-        },
-        "mode": {
-          "anyOf": [
-            {
-              "enum": [
-                "offload",
-                "cold_page",
-                "no_requant_cold_page",
-                "first_last_n",
-                "policy"
-              ],
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "None (default): the block gives the shares of the cache levels of the level method named in `kv_cache_compression_config`. A mode is the engineering spelling of a layout: `offload`: high precision everywhere (today's host / disk offload). `cold_page`: host and disk hold low-precision pages, decoded when they return to the GPU. `no_requant_cold_page`: a low-precision GPU level below the high one; under pressure pages are converted once on the GPU, copied to host / disk and back, and read in the low GPU level. `first_last_n`: the first-N / last-N policy moves the middle of every sequence to the low GPU level. `policy`: the policy named in `policy` moves blocks.",
-          "status": "prototype",
-          "title": "Mode"
-        },
-        "policy": {
-          "anyOf": [
-            {
-              "discriminator": {
-                "mapping": {
-                  "first_last_n": "#/$defs/FirstLastNLevelPolicyConfig",
-                  "none": "#/$defs/NoLevelPolicyConfig",
-                  "registered": "#/$defs/RegisteredLevelPolicyConfig"
-                },
-                "propertyName": "name"
-              },
-              "oneOf": [
-                {
-                  "$ref": "#/$defs/NoLevelPolicyConfig",
-                  "required": [
-                    "name"
-                  ]
-                },
-                {
-                  "$ref": "#/$defs/FirstLastNLevelPolicyConfig",
-                  "required": [
-                    "name"
-                  ]
-                },
-                {
-                  "$ref": "#/$defs/RegisteredLevelPolicyConfig",
-                  "required": [
-                    "name"
-                  ]
-                }
-              ]
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Engineering spelling, with `mode` only: the level policy of a layout without `kv_cache_compression_config`. None takes the mode's: none for the cold-page modes and `offload`, first_last_n(256, 256) for `first_last_n`; `policy` requires one.",
-          "status": "prototype",
-          "title": "Policy"
-        },
-        "rules": {
-          "$ref": "#/$defs/LevelMixRulesConfig",
-          "description": "Engineering spelling: overrides of the generated pressure routes.",
-          "status": "prototype"
         }
       },
-      "title": "KvLevelMixConfig",
+      "title": "KvCacheLevelsConfig",
       "type": "object"
     },
     "KvPoolRebalanceConfig": {
@@ -6796,60 +6821,6 @@
         }
       },
       "title": "LayerwiseBenchmarksConfig",
-      "type": "object"
-    },
-    "LevelMixRulesConfig": {
-      "additionalProperties": false,
-      "description": "Overrides of where pages go under memory pressure (``kv_cache_config.level_mix.rules``).",
-      "properties": {
-        "hot_pressure": {
-          "anyOf": [
-            {
-              "enum": [
-                "keep_precision",
-                "demote_first"
-              ],
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Where a full high-precision GPU level sends pages when both a high- and a low-precision level exist below it: `keep_precision` (the high-precision levels) or `demote_first` (the low-precision levels, the GPU one first). None takes the mode's value.",
-          "status": "prototype",
-          "title": "Hot Pressure"
-        },
-        "pressure_order": {
-          "additionalProperties": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "description": "Per level name (`gpu.hi`, `gpu.lo`, `host.hi`, `host.lo`, `disk.hi`, `disk.lo`): the levels its pages fall to when it is full, warm to cold; the first one that is built is used. `drop`, or no built level, drops the pages.",
-          "status": "prototype",
-          "title": "Pressure Order",
-          "type": "object"
-        },
-        "transitions": {
-          "additionalProperties": {
-            "enum": [
-              "pressure",
-              "algorithm",
-              "both",
-              "return",
-              "forbidden"
-            ],
-            "type": "string"
-          },
-          "description": "Overrides of the level transition matrix: who may move a page between two levels, one kind per ordered pair written `<from level>-><to level>` (for example `gpu.hi->host.lo`). `pressure`: memory pressure takes it. `algorithm`: only a level policy takes it, through the level API. `both`: either. `return`: a request that needs the page back takes it. `forbidden`: nobody. A pair that names a level that is not built is ignored; a rule the matrix cannot hold (two pressure entries for one level, a decode asked by an algorithm) is a start-up error.",
-          "status": "prototype",
-          "title": "Transitions",
-          "type": "object"
-        }
-      },
-      "title": "LevelMixRulesConfig",
       "type": "object"
     },
     "LoadFormat": {
@@ -7409,7 +7380,7 @@
             }
           ],
           "default": "oom",
-          "description": "'oom' reports out-of-memory errors that the executor's own error handling sees and records nothing else; 'full' also records startup, reports when it completes, compares later reports with that point and reports out-of-memory errors seen anywhere in the process; 'off' produces no reports on its own. YAML's unquoted off and on (booleans) and 0 and 1 are read as 'off' and 'full'. Overridden by TLLM_MEM_MONITOR.",
+          "description": "'oom' reports out-of-memory errors that the executor's own error handling sees, with component rows for a matching PyTorch snapshot; 'full' also records startup, reports when it completes, compares later reports with that point and reports out-of-memory errors seen anywhere in the process; 'off' produces no reports on its own. YAML's unquoted off and on (booleans) and 0 and 1 are read as 'off' and 'full'. Overridden by TLLM_MEM_MONITOR.",
           "title": "Mode"
         },
         "oom_report_interval_s": {
@@ -7916,20 +7887,37 @@
     },
     "MoePerLayerDynamicLoadBalancerConfig": {
       "additionalProperties": false,
-      "description": "Configure per-layer dynamic EPLB with Halo-Q scheduling.",
+      "description": "Configure per-layer dynamic EPLB with HALO-Q or HALO-R scheduling.",
+      "else": {
+        "properties": {
+          "auxiliary_sms": {
+            "maximum": 8
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "planner": {
+            "const": "halo_r"
+          }
+        },
+        "required": [
+          "planner"
+        ]
+      },
       "properties": {
         "auxiliary_sms": {
           "default": 4,
-          "description": "Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the HALO-Q scheduler and then the in-switch copy of its plan on the copy stream, one CTA per SM. Must be smaller than the device SM count.",
-          "maximum": 8,
+          "description": "Number of SMs that the routed-input quantization and shared-expert FC12 kernels leave free for the kernel that runs the replica planner and then the copy of its plan on the copy stream, one CTA per SM: the HALO-Q scheduler and the in-switch TMA copy (1 to 8 SMs, 4 by default), or the HALO-R scheduler and its relay copy (2 to 16 SMs, 16 by default). Must be smaller than the device SM count.",
+          "maximum": 16,
           "minimum": 1,
           "status": "prototype",
           "title": "Auxiliary Sms",
           "type": "integer"
         },
         "helper_slot_mode": {
-          "default": "per_layer_resident",
-          "description": "Storage of the helper slots. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass.",
+          "default": "shared_banks",
+          "description": "Storage of the helper slots. `shared_banks` has all MoE layers alternate between two shared helper banks and copy every helper expert in every forward pass. `per_layer_resident` gives every MoE layer its own helper slots and skips copying an expert that a helper slot already holds from that layer's previous forward pass; it costs one helper set per MoE layer, about 6.4 GiB per GPU for DeepSeek-V4-Pro with 3 helper slots per rank. An unset value is `shared_banks`, or `per_layer_resident` with `planner: halo_r`.",
           "enum": [
             "per_layer_resident",
             "shared_banks"
@@ -7952,11 +7940,33 @@
           "status": "prototype",
           "title": "Num Slots",
           "type": "integer"
+        },
+        "planner": {
+          "default": "halo_q",
+          "description": "Replica planner and its helper-weight copy. `halo_q` plans hierarchical broadcast groups and copies helper weights with the TMA copy kernel. `halo_r` moves the routed tokens of each overloaded rank's hottest experts to the lowest-indexed ranks with room for them below the balanced load and copies those experts with a unicast relay over NVLink, in which each receiver pulls its share of the expert from the owner and writes it to every receiver. `halo_r` runs its scheduler and relay copy on `auxiliary_sms` CTAs (2 to 16, 16 by default), supports up to 4 helper slots per rank, an even EP size from 2 to 32 and at least 4 experts per rank.",
+          "enum": [
+            "halo_q",
+            "halo_r"
+          ],
+          "status": "prototype",
+          "title": "Planner",
+          "type": "string"
         }
       },
       "required": [
         "num_slots"
       ],
+      "then": {
+        "properties": {
+          "auxiliary_sms": {
+            "default": 16,
+            "minimum": 2
+          },
+          "helper_slot_mode": {
+            "default": "per_layer_resident"
+          }
+        }
+      },
       "title": "MoePerLayerDynamicLoadBalancerConfig",
       "type": "object"
     },
@@ -8690,22 +8700,6 @@
       "title": "NGramDecodingConfig",
       "type": "object"
     },
-    "NoLevelPolicyConfig": {
-      "additionalProperties": false,
-      "description": "No policy: blocks change level only under memory pressure.",
-      "properties": {
-        "name": {
-          "const": "none",
-          "default": "none",
-          "description": "No policy object is created.",
-          "status": "prototype",
-          "title": "Name",
-          "type": "string"
-        }
-      },
-      "title": "NoLevelPolicyConfig",
-      "type": "object"
-    },
     "Nvfp4GemmConfig": {
       "additionalProperties": false,
       "description": "Configuration for NVFP4 GEMM backend selection.",
@@ -9370,54 +9364,6 @@
         }
       },
       "title": "RayPlacementConfig",
-      "type": "object"
-    },
-    "RegisteredLevelPolicyConfig": {
-      "additionalProperties": false,
-      "description": "A level policy added with ``register_level_policy``; nothing is imported by path.",
-      "properties": {
-        "key": {
-          "description": "The name the policy was registered under.",
-          "minLength": 1,
-          "status": "prototype",
-          "title": "Key",
-          "type": "string"
-        },
-        "name": {
-          "const": "registered",
-          "default": "registered",
-          "description": "A policy registered by name outside the built-in ones.",
-          "status": "prototype",
-          "title": "Name",
-          "type": "string"
-        },
-        "params": {
-          "additionalProperties": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "integer"
-              },
-              {
-                "type": "number"
-              },
-              {
-                "type": "string"
-              }
-            ]
-          },
-          "description": "Options handed to the policy's factory.",
-          "status": "prototype",
-          "title": "Params",
-          "type": "object"
-        }
-      },
-      "required": [
-        "key"
-      ],
-      "title": "RegisteredLevelPolicyConfig",
       "type": "object"
     },
     "RemoteCacheConfig": {
@@ -11181,7 +11127,7 @@
       "type": "object"
     }
   },
-  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc5/_static/schemas/trtllm-serve-disagg-config.schema.json",
+  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc6/_static/schemas/trtllm-serve-disagg-config.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -11442,6 +11388,9 @@
           }
         }
       }
+    },
+    {
+      "$ref": "#/$defs/DynamicEplbPrefill"
     },
     {
       "if": {
@@ -12304,7 +12253,6 @@
         {
           "discriminator": {
             "mapping": {
-              "first_last_n": "#/$defs/FirstLastNLevelConfig",
               "quantization_for_cold_page": "#/$defs/ColdPageQuantizationCompressionConfig",
               "triattention": "#/$defs/TriAttentionKvCacheCompressionConfig"
             },
@@ -12319,12 +12267,6 @@
             },
             {
               "$ref": "#/$defs/TriAttentionKvCacheCompressionConfig",
-              "required": [
-                "algorithm"
-              ]
-            },
-            {
-              "$ref": "#/$defs/FirstLastNLevelConfig",
               "required": [
                 "algorithm"
               ]
@@ -13430,6 +13372,6 @@
     }
   },
   "required": [],
-  "title": "TensorRT-LLM 1.4.0rc5 trtllm-serve disaggregated --config",
+  "title": "TensorRT-LLM 1.4.0rc6 trtllm-serve disaggregated --config",
   "type": "object"
 }

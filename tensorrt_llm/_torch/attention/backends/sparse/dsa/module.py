@@ -15,13 +15,13 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionMetadata,
 )
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsa import cache_levels_of
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, is_torch_compiling
 from tensorrt_llm._utils import get_sm_version, nvtx_range, nvtx_range_debug
 from tensorrt_llm.logger import logger
 
 from ..hooks import MLASparseHooks, register_mla_sparse_hooks
 from ..mixed_precision_high_rows import store_mixed_precision_high_rows
-from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_dsa_read import level_mix_of
 from .metadata import DSAtrtllmAttentionMetadata
 from .params import DSABackendForwardArgs
 
@@ -81,7 +81,7 @@ def forward_context_sparse_attn(
     if (
         getattr(self.mqa, "has_fp4_kv_cache", False)
         or attn_metadata.has_mixed_precision_high_rows
-        or level_mix_of(attn_metadata) is not None
+        or cache_levels_of(attn_metadata) is not None
     ):
         if latent_cache is None:
             raise ValueError("DSA context with a separate KV append requires latent_cache")
@@ -457,7 +457,7 @@ def should_use_short_mha(
     ):
         return False
     effective_len = getattr(attn_metadata, "max_ctx_kv_len", attn_metadata.num_ctx_tokens)
-    if level_mix_of(attn_metadata) is not None:
+    if cache_levels_of(attn_metadata) is not None:
         return False
     return effective_len <= self.short_seq_mha_threshold
 

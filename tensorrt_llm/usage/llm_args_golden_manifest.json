@@ -623,7 +623,6 @@
     {
       "allowed_values": [
         "quantization_for_cold_page",
-        "first_last_n",
         "triattention"
       ],
       "capture_policy": "literal",
@@ -658,16 +657,6 @@
     {
       "capture_policy": "int",
       "kind": "value",
-      "path": "kv_cache_compression_config.first_n"
-    },
-    {
-      "capture_policy": "int",
-      "kind": "value",
-      "path": "kv_cache_compression_config.last_n"
-    },
-    {
-      "capture_policy": "int",
-      "kind": "value",
       "path": "kv_cache_compression_config.mixed_precision_first_n"
     },
     {
@@ -691,7 +680,8 @@
     },
     {
       "allowed_values": [
-        "nvfp4"
+        "nvfp4",
+        "turboquant"
       ],
       "capture_policy": "literal",
       "kind": "categorical",
@@ -701,6 +691,11 @@
       "capture_policy": "bool",
       "kind": "value",
       "path": "kv_cache_compression_config.skip_rope_quantization"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "kv_cache_compression_config.turboquant_bits"
     },
     {
       "capture_policy": "int",
@@ -741,6 +736,21 @@
       "capture_policy": "int",
       "kind": "value",
       "path": "kv_cache_config.block_reuse_config.swa_endpoint_rewind_tokens"
+    },
+    {
+      "capture_policy": "float|none",
+      "kind": "value",
+      "path": "kv_cache_config.cache_levels.disk_lo_fraction"
+    },
+    {
+      "capture_policy": "float|none",
+      "kind": "value",
+      "path": "kv_cache_config.cache_levels.gpu_lo_fraction"
+    },
+    {
+      "capture_policy": "float|none",
+      "kind": "value",
+      "path": "kv_cache_config.cache_levels.host_lo_fraction"
     },
     {
       "capture_policy": "int|none",
@@ -928,67 +938,6 @@
       "capture_policy": "int",
       "kind": "value",
       "path": "kv_cache_config.kv_pool_rebalance_config.target_ratio_update_interval"
-    },
-    {
-      "capture_policy": "float|none",
-      "kind": "value",
-      "path": "kv_cache_config.level_mix.disk_lo_fraction"
-    },
-    {
-      "capture_policy": "float|none",
-      "kind": "value",
-      "path": "kv_cache_config.level_mix.gpu_lo_fraction"
-    },
-    {
-      "capture_policy": "bool",
-      "kind": "value",
-      "path": "kv_cache_config.level_mix.gpu_lo_only_read_in_place"
-    },
-    {
-      "capture_policy": "float|none",
-      "kind": "value",
-      "path": "kv_cache_config.level_mix.host_lo_fraction"
-    },
-    {
-      "allowed_values": [
-        "offload",
-        "cold_page",
-        "no_requant_cold_page",
-        "first_last_n",
-        "policy"
-      ],
-      "capture_policy": "literal|none",
-      "kind": "categorical",
-      "path": "kv_cache_config.level_mix.mode"
-    },
-    {
-      "capture_policy": "int",
-      "kind": "value",
-      "path": "kv_cache_config.level_mix.policy.first_n"
-    },
-    {
-      "capture_policy": "int",
-      "kind": "value",
-      "path": "kv_cache_config.level_mix.policy.last_n"
-    },
-    {
-      "allowed_values": [
-        "first_last_n",
-        "none",
-        "registered"
-      ],
-      "capture_policy": "literal",
-      "kind": "categorical",
-      "path": "kv_cache_config.level_mix.policy.name"
-    },
-    {
-      "allowed_values": [
-        "keep_precision",
-        "demote_first"
-      ],
-      "capture_policy": "literal|none",
-      "kind": "categorical",
-      "path": "kv_cache_config.level_mix.rules.hot_pressure"
     },
     {
       "allowed_values": [
@@ -1399,6 +1348,15 @@
       "capture_policy": "int|none",
       "kind": "value",
       "path": "moe_config.load_balancer.num_slots"
+    },
+    {
+      "allowed_values": [
+        "halo_q",
+        "halo_r"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "moe_config.load_balancer.planner"
     },
     {
       "capture_policy": "int",

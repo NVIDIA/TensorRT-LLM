@@ -20,6 +20,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.attention.backends.trtllm import MlaLatentWriteTarget, TrtllmAttention
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsa import cache_levels_of
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ...fmha.prims_ts_dsa_sparse_mla import prims_ts_reads_nvfp4_mla_records
@@ -33,7 +34,6 @@ from .indexer import (
     transform_local_topk_and_prepare_pool_view,
     transform_local_topk_and_prepare_pool_view_grouped,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_dsa_read import level_mix_of
 from .metadata import DSAtrtllmAttentionMetadata
 from .params import DSAParams
 
@@ -211,10 +211,10 @@ class DSATrtllmAttention(TrtllmAttention):
                 )
             return self._sparse_offload_arena_indices(topk_indices, metadata, forward_args), None
 
-        level_mix = level_mix_of(metadata)
-        if level_mix is not None:
+        cache_levels = cache_levels_of(metadata)
+        if cache_levels is not None:
             return (
-                level_mix.gather_rows(self, metadata, topk_indices, forward_args, is_generation),
+                cache_levels.gather_rows(self, metadata, topk_indices, forward_args, is_generation),
                 None,
             )
 

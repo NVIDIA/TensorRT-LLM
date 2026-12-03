@@ -436,11 +436,11 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             return result
         global_indices = result
 
-        level_mix = getattr(metadata, "level_mix", None)
-        if level_mix is not None and self.compress_ratio > 1:
+        cache_levels = getattr(metadata, "cache_levels", None)
+        if cache_levels is not None and self.compress_ratio > 1:
             # Every selected compressed row is read from the GPU cache level its block is in into FP8
             # scratch rows (prefill, and generation on a kernel that reads one compressed pool).
-            level_mix.gather_rows(
+            cache_levels.gather_rows(
                 self, metadata, compressed_local_indices, req_id, global_indices, forward_args
             )
             return global_indices, None

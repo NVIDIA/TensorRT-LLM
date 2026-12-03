@@ -254,12 +254,10 @@ struct StorageConfig
 
     // KVCacheManagerConfig::cacheTierPrecisions, indexed by level; empty when the level table is off.
     TypedVec<CacheLevel, CachePrecision> cachePrecisions;
-    // KVCacheManagerConfig::levelRoutes.
-    std::optional<LevelRouteConfig> levelRoutes;
+    // KVCacheManagerConfig::transitionCells.
+    std::vector<TransitionCell> transitionCells;
     // KVCacheManagerConfig::cacheTierSkippedLayerGroups; empty, or one list per level.
     std::vector<std::vector<int>> skippedLayerGroups;
-    // KVCacheManagerConfig::readInPlaceLayerGroups.
-    std::optional<std::vector<int>> readInPlaceLayerGroups;
 
     // Map each LifeCycleId → its PoolGroupIndex.
     TypedVec<LifeCycleId, PoolGroupIndex> lifeCycleGrouping() const;

@@ -97,16 +97,12 @@ from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo, valida
 from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
 from tensorrt_llm._torch.disaggregation.nixl.agent import NixlTransferAgent
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
-from tensorrt_llm._torch.disaggregation.resource.levels import (
-    record_handover,
-)
 from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
 from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_physical_pool,
     get_unique_pool_memory_descs,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_switch import level_mix_enabled
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._utils import CUASSERT, nvtx_range
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
@@ -273,11 +269,13 @@ class RecvReqInfo:
     # Single-use token the receiver minted for this writer; echoed in every
     # KV result. Carried as a separate REQUEST_DATA frame, not in to_bytes().
     kv_result_report_token: bytes = field(default=b"", repr=False, compare=False)
-    # The receiver's slots in its low-precision GPU level (gpu.lo), positional like the tables above (see
-    # Chunk.low_block_ids_per_layer_groups). None, and then not on the wire, on a receiver without one.
+    # The receiver's gpu.lo slots (Chunk.low_block_ids_per_layer_groups); None, and then not on the wire,
+    # on a receiver without a low-precision GPU level.
     low_block_ids_per_layer_groups: Optional[list[np.ndarray]] = None
 
     def to_bytes(self) -> bytes:
+        low = self.low_block_ids_per_layer_groups
+        low = {} if low is None else {"low_block_ids_per_layer_groups": [a.tobytes() for a in low]}
         return msgpack.packb(
             {
                 "sender_req_id": self.sender_req_id,
@@ -292,15 +290,7 @@ class RecvReqInfo:
                 "slice_id": self.slice_id,
                 "context_first": self.context_first,
                 **({"wants_no_submission_result": True} if self.wants_no_submission_result else {}),
-                **(
-                    {
-                        "low_block_ids_per_layer_groups": [
-                            arr.tobytes() for arr in self.low_block_ids_per_layer_groups
-                        ]
-                    }
-                    if self.low_block_ids_per_layer_groups is not None
-                    else {}
-                ),
+                **low,
             }
         )
 
@@ -310,10 +300,9 @@ class RecvReqInfo:
         d["block_ids_per_layer_groups"] = [
             np.frombuffer(b, dtype=np.int64).copy() for b in d["block_ids_per_layer_groups"]
         ]
-        if d.get("low_block_ids_per_layer_groups") is not None:
-            d["low_block_ids_per_layer_groups"] = [
-                np.frombuffer(b, dtype=np.int64).copy() for b in d["low_block_ids_per_layer_groups"]
-            ]
+        if "low_block_ids_per_layer_groups" in d:
+            low = d["low_block_ids_per_layer_groups"]
+            d["low_block_ids_per_layer_groups"] = [np.frombuffer(b, np.int64).copy() for b in low]
         from_older_release = _OLDER_RELEASE_REQUEST_KEY in d
         d.pop(_OLDER_RELEASE_REQUEST_KEY, None)
         # The report token comes only from its own checked REQUEST_DATA frame.
@@ -2434,109 +2423,46 @@ class Sender(SenderBase):
     def _low_level_fragments(
         self, task: KVSendTask, req_info: RecvReqInfo, peer_ri: RankInfo
     ) -> list[tuple[np.ndarray, np.ndarray, int, tuple[str, str]]]:
-        """The gpu.lo pages of this piece, paired with the receiver's gpu.lo slots.
-
-        Per layer group held in the low-precision GPU level: ``(source addresses, destination addresses,
-        bytes of one page, (source, destination) memory type)``: whole pages, written as they are. The two
-        levels are paired separately because their pages differ in size, each with the same positional
-        rule (``_paired_ordinals``). A block that is in one level here and for which the receiver prepared
-        a page in the other cannot be written as it is: that fails the request, it is never skipped.
-        Empty without cache levels on either side. Asked only with the level-mix switch on.
-        """
-        self_levels = self._registrar.self_rank_info.levels
-        src_low = task._chunk.low_block_ids_per_layer_groups
-        dst_low = req_info.low_block_ids_per_layer_groups
-        if self_levels is None and peer_ri.levels is None and src_low is None and dst_low is None:
+        """The gpu.lo pages of this piece and the receiver's gpu.lo slots for them, per layer group:
+        ``(source addresses, destination addresses, page bytes, memory types)``, whole pages, paired by
+        the positional rule of level 0. A block in one level here for which the receiver prepared a page
+        in the other level fails the request; it is never skipped."""
+        src = (task._chunk.block_ids_per_layer_groups, task._chunk.low_block_ids_per_layer_groups)
+        dst = (req_info.block_ids_per_layer_groups, req_info.low_block_ids_per_layer_groups)
+        if src[1] is None or dst[1] is None:
             return []
-        if src_low is None or dst_low is None:
-            return []
-        tpb = self._registrar.self_extractor.page_table.tokens_per_block
-        dst_start_block = (
-            req_info.dst_start_token // tpb if req_info.dst_start_token is not None else 0
-        )
-        src_hi = task._chunk.block_ids_per_layer_groups
-        dst_hi = req_info.block_ids_per_layer_groups
-        names = self_levels.names
-        hi_name, lo_name = names[0], names[self_levels.in_place_level]
-        fragments = []
-        for pool in self_levels.low_pools:
-            group = pool.layer_group_id
-            peer_pool = peer_ri.levels.low_pool(group)
-            tables = [
-                np.asarray(table[group], dtype=np.int64) for table in (src_hi, src_low, dst_hi, dst_low)
-            ]
-            if len({table.size for table in tables}) != 1:
-                raise ValueError(
-                    f"positional block tables of layer group {group} differ in length: "
-                    f"src={tables[0].size} src(gpu.lo)={tables[1].size} dst={tables[2].size} "
-                    f"dst(gpu.lo)={tables[3].size}; both sides must span the same prompt"
-                )
-            source_hi, source_lo, destination_hi, destination_lo = tables
-            crossed = ((source_lo >= 0) & (destination_hi >= 0)) | (
-                (source_hi >= 0) & (destination_lo >= 0)
-            )
-            crossed[:dst_start_block] = False
-            if crossed.any():
-                blocks = np.flatnonzero(crossed)
-                block = int(blocks[0])
-                here, there = (lo_name, hi_name) if source_lo[block] >= 0 else (hi_name, lo_name)
-                raise ValueError(
-                    f"request {task._unique_rid}: block {block} of layer group {group} is in {here} "
-                    f"on the context server and the generation server prepared a page in {there} for "
-                    f"it ({blocks.size} such blocks). A page is written only into the same cache "
-                    "level of the peer, as it is; the hand-over of this request fails."
-                )
-            paired = Sender._paired_ordinals(source_lo, destination_lo, dst_start_block)
-            if paired.size == 0:
-                continue
-            fragments.append(
-                (
-                    pool.pool.base_address + source_lo[paired] * pool.pool.slot_stride_bytes,
-                    peer_pool.pool.base_address
-                    + destination_lo[paired] * peer_pool.pool.slot_stride_bytes,
-                    int(pool.pool.slot_bytes),
-                    (pool.pool.memory_type, peer_pool.pool.memory_type),
-                )
-            )
-        return fragments
-
-    def _record_level_handover(
-        self,
-        task: KVSendTask,
-        req_info: RecvReqInfo,
-        peer_ri: RankInfo,
-        level0_bytes: int,
-        low_pages: int,
-        low_bytes: int,
-    ) -> None:
-        """Say what this write carries per cache level (``levels.record_handover``): the pages and bytes
-        that go level 0 to level 0 and gpu.lo to gpu.lo. A level-0 page is one block of one paged layer
-        group that both tables name."""
-        self_ri = self._registrar.self_rank_info
         tpb = self._registrar.self_extractor.page_table.tokens_per_block
         start = req_info.dst_start_token // tpb if req_info.dst_start_token is not None else 0
-        level0_pages = 0
-        for kind, source, destination in zip(
-            task._chunk.kind_per_layer_group,
-            task._chunk.block_ids_per_layer_groups,
-            req_info.block_ids_per_layer_groups,
-        ):
-            if kind == CacheKind.PAGED:
-                level0_pages += int(
-                    Sender._paired_ordinals(
-                        np.asarray(source, dtype=np.int64), np.asarray(destination, dtype=np.int64), start
-                    ).size
+        peer_pools = {low.layer_group_id: low.pool for low in peer_ri.low_pools}
+        fragments = []
+        for low in self._registrar.self_rank_info.low_pools:
+            group, pool, peer_pool = low.layer_group_id, low.pool, peer_pools[low.layer_group_id]
+            src_hi, src_lo, dst_hi, dst_lo = (
+                np.asarray(tables[group], dtype=np.int64) for tables in (*src, *dst)
+            )
+            if not src_hi.size == src_lo.size == dst_hi.size == dst_lo.size:
+                raise ValueError(f"the block tables of layer group {group} differ in length")
+            crossed = ((src_lo >= 0) & (dst_hi >= 0)) | ((src_hi >= 0) & (dst_lo >= 0))
+            crossed[:start] = False
+            if crossed.any():
+                block = int(np.flatnonzero(crossed)[0])
+                here, there = ("gpu.lo", "gpu.hi") if src_lo[block] >= 0 else ("gpu.hi", "gpu.lo")
+                raise ValueError(
+                    f"request {task._unique_rid}: block {block} of layer group {group} is in {here} on "
+                    f"the context server and the generation server prepared a page in {there} for it "
+                    f"({int(crossed.sum())} such blocks); a page is written only into the same level."
                 )
-        hi, lo = self_ri.levels.names[0], self_ri.levels.names[self_ri.levels.in_place_level]
-        record_handover(
-            self_ri.levels,
-            self_ri.instance_rank,
-            "context",
-            task._unique_rid,
-            peer_rank=int(peer_ri.instance_rank),
-            pages={hi: level0_pages, lo: low_pages},
-            bytes={hi: int(level0_bytes), lo: int(low_bytes)},
-        )
+            paired = Sender._paired_ordinals(src_lo, dst_lo, start)
+            if paired.size:
+                fragments.append(
+                    (
+                        pool.base_address + src_lo[paired] * pool.slot_stride_bytes,
+                        peer_pool.base_address + dst_lo[paired] * peer_pool.slot_stride_bytes,
+                        int(pool.slot_bytes),
+                        (pool.memory_type, peer_pool.memory_type),
+                    )
+                )
+        return fragments
 
     @nvtx_range("_build_kv_write_meta")
     def _build_kv_write_meta(self, task: KVSendTask, req_info: RecvReqInfo) -> WriteMeta:
@@ -2665,20 +2591,14 @@ class Sender(SenderBase):
                     (rp.src.memory.ptrs.size, rp.src.memory.bytes_per_region)
                 )
 
-        if level_mix_enabled():
-            # The low-precision GPU level (gpu.lo): its pages go to the receiver's gpu.lo, whole.
-            level0_bytes = sum(count * nbytes for specs in size_specs.values() for count, nbytes in specs)
-            low_pages = low_bytes = 0
+        if getattr(task._chunk, "low_block_ids_per_layer_groups", None) is not None:
+            # The pages of the low-precision GPU level go into the receiver's gpu.lo, whole.
             for src_ptrs, dst_ptrs, page_bytes, memory_types in self._low_level_fragments(
                 task, req_info, peer_ri
             ):
                 src_frag_parts[memory_types].append(src_ptrs)
                 dst_frag_parts[memory_types].append(dst_ptrs)
                 size_specs[memory_types].append((src_ptrs.size, page_bytes))
-                low_pages += int(src_ptrs.size)
-                low_bytes += int(src_ptrs.size) * int(page_bytes)
-            if self_ri.levels is not None:
-                self._record_level_handover(task, req_info, peer_ri, level0_bytes, low_pages, low_bytes)
 
         transfer_groups = []
         if src_frag_parts:
@@ -4511,8 +4431,8 @@ class Receiver(ReceiverBase):
             instance_name=self_ri.instance_name,
             instance_rank=self_ri.instance_rank,
             block_ids_per_layer_groups=task._chunk.block_ids_per_layer_groups,
-            low_block_ids_per_layer_groups=(
-                task._chunk.low_block_ids_per_layer_groups if level_mix_enabled() else None
+            low_block_ids_per_layer_groups=getattr(
+                task._chunk, "low_block_ids_per_layer_groups", None
             ),
             unique_rid=task._unique_rid,
             dst_start_token=None,
@@ -4831,8 +4751,6 @@ class Receiver(ReceiverBase):
                 sender_info = RankInfo.from_bytes(message[0])
                 validate_protocol_version(sender_info)
                 self._registrar.validate_bounded_replay_compatible(sender_info)
-                # Cache levels: aligned or refused (the same levels, low format and gpu.lo page
-                # size per layer group, tokens per block, level method and parameters, block reuse).
                 self._registrar.validate_levels_compatible(sender_info)
                 MambaPolicy.validate_peer_compatible(
                     self._registrar.self_rank_info,
@@ -4874,8 +4792,16 @@ class Receiver(ReceiverBase):
         else:
             return self._sender_ep_instance_map[info_endpoint]
 
-    def send_cancel_to_senders(self, unique_rid: int, sender_endpoints: set[str]) -> set[str]:
-        """Notify senders and return the endpoints whose cancel message was sent."""
+    def send_cancel_to_senders(
+        self, unique_rid: int, sender_endpoints: set[str], *, nonblocking: bool = False
+    ) -> set[str]:
+        """Notify senders and return only successfully queued endpoints.
+
+        Args:
+            unique_rid: Immutable receive identity.
+            sender_endpoints: Writers that still need cancellation notification.
+            nonblocking: Leave backpressured endpoints unsent for later progress.
+        """
         if not sender_endpoints:
             return set()
         message = [MessageType.CANCEL_SESSION, str(unique_rid).encode("ascii")]
@@ -4888,7 +4814,12 @@ class Receiver(ReceiverBase):
         sent = set()
         for endpoint in sender_endpoints:
             try:
-                self._get_or_connect_dealer(endpoint).send(message)
+                dealer = self._get_or_connect_dealer(endpoint)
+                if nonblocking:
+                    if not dealer.try_send(message):
+                        continue
+                else:
+                    dealer.send(message)
                 sent.add(endpoint)
             except Exception as e:
                 logger.warning(f"send_cancel_to_senders: failed for rid={unique_rid}: {e}")
@@ -5422,14 +5353,6 @@ class RxSession(RxSessionBase):
                 self._logical_outcomes.seal()
             return task
 
-    def kv_write_bytes(self) -> tuple[int, int]:
-        """(bytes of the published destinations, bytes the writers attested), over every KV task."""
-        with self.lock:
-            return (
-                sum(int(task.expected_write_bytes or 0) for task in self._kv_tasks),
-                sum(int(task.verified_write_bytes) for task in self._kv_tasks),
-            )
-
     def kv_write_verified(self) -> bool:
         """True when every KV task's published destination bytes are attested written.
 
@@ -5881,17 +5804,36 @@ class RxSession(RxSessionBase):
         with self.lock:
             return set(self._sender_endpoints)
 
-    def notify_cancel(self, sender_endpoints: Optional[set[str]] = None) -> None:
-        with self._publication_lock:
+    def notify_cancel(
+        self, sender_endpoints: Optional[set[str]] = None, *, nonblocking: bool = False
+    ) -> None:
+        """Notify writers after publication, retaining unsent endpoints for retry.
+
+        Args:
+            sender_endpoints: Explicit targets or the session's published writers.
+            nonblocking: Do not wait for publication serialization or socket capacity.
+        """
+        if not self._publication_lock.acquire(blocking=not nonblocking):
+            return
+        try:
             if sender_endpoints is None:
                 sender_endpoints = self.capture_cancel_targets()
             with self.lock:
                 self._cancel_notification_started = True
             if self._enforce_physical_ownership:
                 sender_endpoints = sender_endpoints - self._cancelled_sender_endpoints
-            sent = self._receiver.send_cancel_to_senders(self.disagg_request_id, sender_endpoints)
+            if nonblocking:
+                sent = self._receiver.send_cancel_to_senders(
+                    self.disagg_request_id, sender_endpoints, nonblocking=True
+                )
+            else:
+                sent = self._receiver.send_cancel_to_senders(
+                    self.disagg_request_id, sender_endpoints
+                )
             if self._enforce_physical_ownership and sent:
                 self._cancelled_sender_endpoints.update(sent)
+        finally:
+            self._publication_lock.release()
 
     def process_session_quiesced(self, peer_rank: int) -> None:
         """Settle missing pieces only after every published candidate fences writes."""
@@ -6343,7 +6285,7 @@ class TransferWorker:
         """Forward fatal evidence while rooting all worker-owned resources.
 
         Args:
-            event: Immutable deadline decision; never authorizes resource release.
+            event: Immutable physical-retirement failure; never authorizes resource release.
         """
         callback = self._config.quiescence_fatal_callback
         assert callback is not None
@@ -6414,6 +6356,16 @@ class TransferWorker:
         """Authenticate and cache the context peer without publishing receive buffers."""
         self._receiver._get_sender_info(request.py_disaggregated_params)
 
+    def fail_receive_retirement(self, request_id: int, reason: str) -> None:
+        """Contain a retained receive that cannot enroll in physical ownership.
+
+        Args:
+            request_id: Exact destination request retained by the transceiver.
+            reason: Description of the failed ownership handoff.
+        """
+        assert self._retirement_watchdog is not None
+        self._retirement_watchdog.fail_closed(request_id, "receive", reason)
+
     def create_rx_session(self, request: LlmRequest) -> RxSession:
         params = request.py_disaggregated_params
         assert params is not None
@@ -6441,7 +6393,13 @@ class TransferWorker:
             else None
         )
         self._kv_extractor = KVRegionExtractorV1(kvm)
-        self._peer_registrar = PeerRegistrar(self._rank_info, self._kv_extractor)
+        self._peer_registrar = PeerRegistrar(
+            self._rank_info,
+            self._kv_extractor,
+            requires_embedded_dspark_kv_match=getattr(
+                type(kvm), "requires_embedded_dspark_kv_match", False
+            ),
+        )
 
     def _new_agent(self):
         mapping = self._config.kv_cache_manager.mapping
@@ -6720,35 +6678,22 @@ class TransferWorker:
             memory_descs = get_unique_pool_memory_descs(
                 self._rank_info.page_table, self._rank_info.device_id, memory_type
             )
+            if memory_type == "VRAM" and self._rank_info.low_pools is not None:
+                # The pools of the low-precision GPU level: the peer writes whole pages into them.
+                memory_descs += {
+                    low.pool.base_address: (
+                        low.pool.base_address,
+                        low.pool.num_slots * low.pool.slot_stride_bytes,
+                        self._rank_info.device_id,
+                        f"kv_cache_low_level_pool{low.layer_group_id}",
+                    )
+                    for low in self._rank_info.low_pools
+                }.values()
             if memory_descs:
                 reg_memory_desc = RegMemoryDescs(memory_type, memory_descs)
                 self._agent.register_memory(reg_memory_desc)
                 logger.debug(f"Registered {memory_type} KV cache memory: {memory_descs}")
                 self._registered_mem.append(reg_memory_desc)
-        levels = self._rank_info.levels if level_mix_enabled() else None
-        if levels is not None:
-            # The pools of the low-precision GPU level (gpu.lo), registered as the level-0 pools are:
-            # the peer writes whole pages into them.
-            low_pools = {
-                (pool.pool.base_address, pool.pool.num_slots * pool.pool.slot_stride_bytes): pool
-                for pool in levels.low_pools
-            }
-            for memory_type in ("VRAM", "DRAM"):
-                memory_descs = [
-                    (
-                        address,
-                        size,
-                        0 if memory_type == "DRAM" else self._rank_info.device_id,
-                        f"kv_cache_low_level_pool{pool.layer_group_id}",
-                    )
-                    for (address, size), pool in low_pools.items()
-                    if pool.pool.memory_type == memory_type
-                ]
-                if memory_descs:
-                    reg_memory_desc = RegMemoryDescs(memory_type, memory_descs)
-                    self._agent.register_memory(reg_memory_desc)
-                    logger.debug(f"Registered {memory_type} gpu.lo KV cache memory: {memory_descs}")
-                    self._registered_mem.append(reg_memory_desc)
 
     def _register_aux_buffer(self):
         assert self._aux_buffer is not None

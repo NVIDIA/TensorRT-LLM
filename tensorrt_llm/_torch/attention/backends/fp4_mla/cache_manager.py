@@ -479,13 +479,6 @@ class Fp4MlaV2CacheLayoutPolicy(Fp4MlaLayoutHooks):
 class Fp4MlaKVCacheManagerV2(Fp4MlaV2CacheLayoutPolicy, KVCacheManagerV2):
     """Compatibility manager applying the FP4 MLA V2 layout policy."""
 
-    @classmethod
-    def level_mix_low_formats(cls, facts: object) -> tuple:
-        """Level-mix: this family has no low-precision page format. Level 0 is already NVFP4 (key,
-        block scales, V scales and a BF16 ring of the newest tokens), so nothing is lower: every cache
-        level below the GPU holds high precision (pyexecutor/kv_cache/level_mix_wiring.py)."""
-        return ()
-
     @property
     def is_context_only_cache(self) -> bool:
         return self.fp4_mla_context_only_cache is True

@@ -171,7 +171,7 @@ class _PagedMixedPrecisionKV:
             low_page = cutlass.Int64(tables[0, request, page])
             high_page = cutlass.Int64(tables[1, request, page])
             if cutlass.const_expr(self.write):
-                # Level-mix: a block that sits at cache level 0 has no low page; its new tokens go to
+                # Cache levels: a block that sits at cache level 0 has no low page; its new tokens go to
                 # the high pool only. A mixed-precision layer always has a low page.
                 if low_page >= 0:
                     self.codec.encode(
@@ -190,7 +190,7 @@ class _PagedMixedPrecisionKV:
                     _copy_native(
                         cute.local_tile(high_row, (self.codec.group_size,), (group,)), view_tile
                     )
-                # Level-mix: a block that is in no level (no high page and no low page) is not read. A
+                # Cache levels: a block that is in no level (no high page and no low page) is not read. A
                 # mixed-precision layer always has a low page, so nothing changes for it.
                 elif low_page >= 0:
                     self.codec.decode(
@@ -201,13 +201,13 @@ class _PagedMixedPrecisionKV:
 
 
 class _RawCopyCodec:
-    """Level-mix lossless low format: a low row holds the native bytes of the row."""
+    """Cache levels lossless low format: a low row holds the native bytes of the row."""
 
     group_size = 16
 
     def __init__(self, dtype: torch.dtype, head_dim: int) -> None:
         if head_dim % self.group_size:
-            raise ValueError("Level-mix raw KV rows require head_dim divisible by 16")
+            raise ValueError("Cache levels raw KV rows require head_dim divisible by 16")
         self.group_bytes = self.group_size * torch.empty(0, dtype=dtype).element_size()
 
     @cute.jit
@@ -239,9 +239,9 @@ class _RawCopyCodec:
         )
 
 
-# Low "dtype" of a level-mix cache level that holds the level-0 bytes (the lossless low format).
-LEVEL_MIX_RAW_ROWS = "level_mix_raw_rows"
-_LOW_PRECISION_CODECS = {DataType.NVFP4: _NVFP4Codec, LEVEL_MIX_RAW_ROWS: _RawCopyCodec}
+# Low "dtype" of a cache-levels cache level that holds the level-0 bytes (the lossless low format).
+CACHE_LEVELS_RAW_ROWS = "cache_levels_raw_rows"
+_LOW_PRECISION_CODECS = {DataType.NVFP4: _NVFP4Codec, CACHE_LEVELS_RAW_ROWS: _RawCopyCodec}
 _compiled_kernels = {}
 
 

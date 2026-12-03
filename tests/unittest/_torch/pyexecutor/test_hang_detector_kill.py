@@ -292,7 +292,7 @@ def test_control_request_wait_pauses_detector(with_dwdp, monkeypatch: pytest.Mon
     async def stop_after_poll(_delay: float) -> None:
         raise asyncio.CancelledError
 
-    def complete_control_action():
+    def complete_control_action() -> None:
         nonlocal now
         assert executor.control_request_barrier.is_set()
         now += 2 * executor.hang_detector.timeout

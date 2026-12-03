@@ -576,7 +576,8 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     for (auto const& page : pages)
     {
         CacheLevel const target = storeMgr->lockLevel(*page);
-        if (page->cacheLevel != target && storeMgr->transition(page->cacheLevel, target).kind != TransitionKind::kReturn)
+        if (page->cacheLevel != target
+            && storeMgr->transition(page->cacheLevel, target).kind != TransitionKind::kReturn)
         {
             throw LogicError("A page at cache level " + std::to_string(page->cacheLevel.value())
                 + " cannot be taken back at level " + std::to_string(target.value())

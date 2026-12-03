@@ -2,25 +2,33 @@
 # SPDX-License-Identifier: Apache-2.0
 import importlib
 import importlib.util
+import pickle
 import sys
 import time
 import warnings
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
-from threading import Event, Lock
+from queue import Queue
+from threading import Event, Lock, RLock
 from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import \
+    ExecutorRequestQueue
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
     KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest
 from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
+from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
 
 # isort: off
@@ -28,12 +36,15 @@ from utils.llm_data import llm_models_root
 from utils.util import skip_single_gpu
 # isort: on
 
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, LlmResult
+from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm.executor import base_worker
-from tensorrt_llm.executor.base_worker import BaseWorker
+from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
+from tensorrt_llm.executor.logprobs import LogProbsResult
 from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
-from tensorrt_llm.executor.result import GenerationResult, LogProbsResult
+from tensorrt_llm.executor.result import GenerationResult
 from tensorrt_llm.executor.rpc_proxy_mixin import RpcExecutorMixin
-from tensorrt_llm.executor.utils import (RequestError,
+from tensorrt_llm.executor.utils import (ErrorResponse, RequestError,
                                          context_length_exceeded_message)
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
@@ -60,7 +71,7 @@ def test_response_metrics_are_deserialized_only_when_requested(
         SimpleNamespace(sampling_params=SimpleNamespace(
             return_perf_metrics=return_metrics))
     }
-    monkeypatch.setattr("tensorrt_llm.executor.result._build_perf_metrics_dict",
+    monkeypatch.setattr("tensorrt_llm.executor.utils._build_perf_metrics_dict",
                         lambda value: value)
 
     wrapped = base_worker._maybe_wrap_response(
@@ -1033,6 +1044,91 @@ def test_rpc_submit_rejects_prompt_adapters_before_dispatch(
         assert proxy._results == {7: result, 8: peer_result}
 
 
+@pytest.fixture
+def multimodal_enqueue_case(
+) -> tuple[BaseWorker, GenerationRequest, ExecutorRequestQueue]:
+    queue = ExecutorRequestQueue(SimpleNamespace(rank=0), 8, False, 0)
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.mapping = Mapping()
+    worker.max_seq_len = 128
+    worker.engine = SimpleNamespace(is_generation_model=True,
+                                    enqueue_request=queue.enqueue_request)
+    request = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=1, end_id=2),
+        multimodal_params=MultimodalParams(
+            multimodal_data={
+                "mrope_config": {
+                    "mrope_position_deltas": torch.tensor([[7]],
+                                                          dtype=torch.int32)
+                }
+            }))
+    request.set_id(11)
+    return worker, request, queue
+
+
+@pytest.mark.cpu_only
+def test_enqueue_transfers_media_ownership(
+    multimodal_enqueue_case: tuple[BaseWorker, GenerationRequest,
+                                   ExecutorRequestQueue],
+) -> None:
+    worker, request, queue = multimodal_enqueue_case
+    result = GenerationResult(request)
+    request_id = worker._enqueue_request(request)
+    item = queue.request_queue.get_nowait()
+    assert item.id == request_id
+    envelope = item.request
+    assert envelope is not None
+    assert envelope.inputs.multimodal_data is not None
+    delta = envelope.inputs.multimodal_data["mrope_config"][
+        "mrope_position_deltas"]
+    tensor_ref = weakref.ref(delta)
+    storage_ref = StorageWeakRef(delta.untyped_storage())
+    del delta
+    assert request.multimodal_params is None
+    assert result._generation_request.multimodal_params is None
+    assert torch.equal(tensor_ref(), torch.tensor([[7]], dtype=torch.int32))
+    assert not storage_ref.expired()
+    envelope.inputs.multimodal_data = None
+    assert tensor_ref() is None
+    assert storage_ref.expired()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("accept_first", [False, True])
+def test_failed_enqueue_preserves_media_ownership(
+    multimodal_enqueue_case: tuple[BaseWorker, GenerationRequest,
+                                   ExecutorRequestQueue],
+    accept_first: bool,
+) -> None:
+    worker, request, queue = multimodal_enqueue_case
+    original_params = request.multimodal_params
+    assert original_params is not None
+    assert original_params.multimodal_data is not None
+    assert worker.engine is not None
+
+    def failing_enqueue(envelope: ExecutorRequest) -> None:
+        if accept_first:
+            queue.enqueue_request(envelope)
+        raise RuntimeError("enqueue failed")
+
+    worker.engine.enqueue_request = failing_enqueue
+    with pytest.raises(RequestError, match="enqueue failed"):
+        worker._enqueue_request(request)
+    assert request.multimodal_params is original_params
+    assert torch.equal(
+        original_params.multimodal_data["mrope_config"]
+        ["mrope_position_deltas"], torch.tensor([[7]], dtype=torch.int32))
+    if accept_first:
+        queued_request = queue.request_queue.get_nowait().request
+        assert queued_request is not None
+        assert queued_request.py_multimodal_data is original_params.multimodal_data
+    else:
+        assert queue.request_queue.empty()
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("ignore_eos", [False, True])
 @pytest.mark.parametrize("simple", [False, True])
@@ -1089,3 +1185,163 @@ def test_worker_enqueues_serializable_python_input_envelope(
         assert translated.py_return_routed_experts
         torch.testing.assert_close(translated.py_multimodal_data["embedding"],
                                    torch.ones(2, 4))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("behind_proxy", [False, True])
+def test_only_a_worker_behind_the_proxy_stores_no_result(
+        behind_proxy: bool) -> None:
+    """An RPC or Ray worker fails its pending requests by their results."""
+    request = GenerationRequest(prompt_token_ids=[10, 11],
+                                sampling_params=SamplingParams(max_tokens=1))
+    request.set_id(7)
+    worker = MagicMock(rank=0,
+                       proxy_holds_results=behind_proxy,
+                       postproc_queues=None,
+                       enable_postprocess_parallel=False,
+                       _results={},
+                       _client_id_to_request_id={})
+    worker._get_logprob_params = MethodType(BaseWorker._get_logprob_params,
+                                            worker)
+    worker._handle_background_error = MethodType(lambda self: None, worker)
+
+    result = BaseWorker.submit(worker, request)
+
+    assert (result is None) == behind_proxy
+    assert worker._results == {7: result}
+
+
+def _llm_response(client_id: int,
+                  *,
+                  final: bool = True,
+                  prefill_only: bool = True,
+                  perf_metrics: bool = False,
+                  error: str | None = None,
+                  context_logits: object = None,
+                  prompt_rows: list[torch.Tensor] | None = None,
+                  prompt_last_row: torch.Tensor | None = None) -> LlmResponse:
+    result = None
+    if error is None:
+        py_result = SimpleNamespace(
+            context_logits=context_logits,
+            context_prompt_logprob_rows=prompt_rows,
+            context_prompt_last_logprobs=prompt_last_row)
+        result = LlmResult(b"serialized", py_result, is_final=final)
+        result.ends_after_context = final and prefill_only
+        result.return_perf_metrics = perf_metrics
+    return LlmResponse(request_id=100 + client_id,
+                       error_msg=error,
+                       result=result,
+                       client_id=client_id)
+
+
+@pytest.mark.cpu_only
+def test_other_ranks_pack_final_responses_and_the_leader_forwards_them(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # Packing reads no perf metrics, which would deserialize the result.
+    monkeypatch.setattr(base_worker, "get_metrics_dict",
+                        Mock(side_effect=AssertionError))
+    # The leader finishes these itself: only the final response of a request
+    # that ended after its context pass and asked for no perf metrics is packed.
+    kept = [(104, _llm_response(4, final=False)),
+            (105, _llm_response(5, error="boom")),
+            (106, _llm_response(6, context_logits="logits")),
+            (107, _llm_response(7, prefill_only=False)),
+            (108, _llm_response(8, perf_metrics=True))]
+
+    pairs = base_worker.pack_final_responses([(101, _llm_response(1)), *kept,
+                                              (103, _llm_response(3))])
+
+    assert pairs[:5] == kept
+    (_, packed), = pairs[5:]
+    assert packed.client_ids == [1, 3]
+    first, second = pickle.loads(packed.payload)
+    assert type(first) is LlmResponse and type(second) is LlmResponse
+    assert first.client_id == 1 and first.result.is_final
+    assert second.client_id == 3
+    assert base_worker.pack_final_responses(kept) == kept
+
+    sent = []
+    worker = SimpleNamespace(
+        enable_postprocess_parallel=False,
+        postproc_config=SimpleNamespace(num_postprocess_workers=0),
+        frontend_result_queues=None,
+        result_queue=SimpleNamespace(put=sent.append),
+        _has_background_error=lambda: False,
+        _results={
+            1: None,
+            3: None,
+            9: None
+        },
+        _client_id_to_request_id={
+            1: 101,
+            3: 103,
+            9: 109
+        })
+    worker._results_lock = RLock()
+    worker._pop_result = MethodType(BaseWorker._pop_result, worker)
+
+    AwaitResponseHelper(worker).handle_for_ipc_batched([packed])
+
+    assert sent == [[packed]]
+    assert worker._results == {9: None}
+    assert worker._client_id_to_request_id == {9: 109}
+
+    # A queued background error answers the requests of the next batch instead.
+    sent.clear()
+    errors = Queue()
+    errors.put(RuntimeError("background boom"))
+    worker._error_queue = errors
+    worker._has_background_error = lambda: not errors.empty()
+    worker._results = {1: None, 3: None, 9: None}
+    worker._client_id_to_request_id = {1: 101, 3: 103, 9: 109}
+
+    AwaitResponseHelper(worker).handle_for_ipc_batched([packed, packed])
+
+    assert sent == [[
+        ErrorResponse(1, "background boom", 101),
+        ErrorResponse(3, "background boom", 103), packed
+    ]]
+    assert worker._results == {9: None}
+    assert worker._client_id_to_request_id == {9: 109}
+
+
+@pytest.mark.cpu_only
+def test_leader_sends_packed_finals_after_the_rest_of_a_drain(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A request's streamed chunk reaches the proxy before its packed final."""
+    monkeypatch.setattr(base_worker, "get_metrics_dict", lambda response: {})
+    channel = ResponseChannel()
+    chunk = _llm_response(2, final=False)
+    # Request 1 finishes, then request 2 streams a chunk and finishes, each in
+    # an iteration of its own and all before the leader drains its channel.
+    for responses in ([(101, _llm_response(1))], [(102, chunk)],
+                      [(102, _llm_response(2))]):
+        channel.publish(base_worker.pack_final_responses(responses))
+    drained = channel.await_any(0, is_shutdown=lambda: False)
+
+    sent = []
+    worker = SimpleNamespace(
+        enable_postprocess_parallel=False,
+        postproc_config=SimpleNamespace(num_postprocess_workers=0),
+        frontend_result_queues=None,
+        result_queue=SimpleNamespace(put=sent.append),
+        _refused_client_ids=set(),
+        _has_background_error=lambda: False,
+        _results={
+            1: None,
+            2: None
+        },
+        _client_id_to_request_id={
+            1: 101,
+            2: 102
+        })
+    worker._results_lock = RLock()
+    worker._pop_result = MethodType(BaseWorker._pop_result, worker)
+
+    AwaitResponseHelper(worker).handle_for_ipc_batched(drained)
+
+    (batch, ) = sent
+    order = [getattr(response, "client_ids", response) for response in batch]
+    assert order == [chunk, [1], [2]]
+    assert not worker._results

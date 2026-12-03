@@ -56,8 +56,8 @@ enum class MoveCause : uint8_t
 };
 inline constexpr size_t kNumMoveCauses = 4;
 
-//! What a general transfer did with one block (KvCache::transferBlocks, KvCacheManager::transferReuse). The first
-//! that applies, in this order: kNoPage, kNotAllowed, kAlreadyThere, kBusy, kNoSpace, kMoved.
+//! What a general transfer did with one block (KvCache::transferBlocks). The first that applies, in this order:
+//! kNoPage, kNotAllowed, kAlreadyThere, kBusy, kNoSpace, kMoved.
 enum class TransferResult : uint8_t
 {
     kMoved = 0,        //!< every selected page that was elsewhere is at the destination now
@@ -84,7 +84,6 @@ struct PageInfo
     uint16_t numLockers = 0;     //!< requests (and beams) that share its lock; 0 when not LOCKED
     int32_t slot = -1;           //!< slot id at its level
     uint32_t bytes = 0;          //!< bytes of the page at its level
-    uint64_t queuedSeq = 0;      //!< order key in its queue: within one priority the smaller leaves first; 0 = not queued
     int8_t pressureTarget = -1;  //!< the page's own pressure target (Page::pressureTarget), a cache level; -1 = none
 };
 
@@ -107,9 +106,6 @@ public:
     std::optional<NodeRef> nodeRef; // present → scheduled for eviction
     //! Dedupes the pages of one batched call: the StorageManager::nextVisitStamp() of the last call that took it.
     uint64_t visitStamp = 0;
-    //! Order key in its eviction queue (StorageManager's eviction clock when it was queued); kept when a failed
-    //! eviction puts the page back at the front. Meaningful only while scheduledForEviction().
-    uint64_t queuedSeq = 0;
 
     Page(StorageManager* mgr, LifeCycleId lc, CacheLevel level, Priority prio);
 
@@ -126,11 +122,6 @@ public:
 
     //! Apply a request claim, preserving priority when unspecified and replacing its duration.
     void claimRetention(std::optional<Priority> priority, std::optional<std::chrono::milliseconds> duration);
-    //! The duration of the current claim, if any.
-    [[nodiscard]] std::optional<std::chrono::milliseconds> retentionDuration() const noexcept
-    {
-        return mRetentionDuration;
-    }
 
     //! The page's own pressure target: the level it goes to when memory pressure takes it out of a level whose row
     //! of the transition matrix has a pressure entry to that target. nullopt (the default), or no such entry from
@@ -141,6 +132,7 @@ public:
     {
         return mPressureTarget < 0 ? std::nullopt : std::optional<CacheLevel>{CacheLevel{mPressureTarget}};
     }
+
     void inheritRetention(Page const& source);
     bool hasRetentionConsumers() const;
     FuncGuard<std::function<void()>> borrowRetentionForCopy();
@@ -167,7 +159,7 @@ private:
     friend class StorageManager;
     friend class UncommittedPage; // convertToCommitted() hands the pressure target to the committed page
     Priority mPriority;
-    int8_t mPressureTarget = -1; // a cache level, or -1 = none
+    int8_t mPressureTarget = -1;  // a cache level, or -1 = none
     int mPartialCopyHolders = 0;
     std::optional<std::chrono::milliseconds> mRetentionDuration;
     std::optional<RetentionExpiryQueue::iterator> mRetentionExpiry;

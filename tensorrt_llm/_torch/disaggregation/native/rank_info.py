@@ -21,7 +21,7 @@ import msgpack
 from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxBufferMeta
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import build_page_table_from_manager
-from tensorrt_llm._torch.disaggregation.resource.levels import LevelTable, describe_levels
+from tensorrt_llm._torch.disaggregation.resource.levels import LowPool, describe_low_pools
 from tensorrt_llm._torch.disaggregation.resource.page import KVCachePageTable
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import get_size_in_bytes
@@ -88,9 +88,9 @@ class RankInfo:
     # compares global KV heads; their views reshard like the target's at any
     # attention TP.
     draft_layers_reshard_across_tp: bool = False
-    # The cache levels of a rank whose level method built a low-precision GPU level (gpu.lo): the levels,
-    # the method and, per layer group, the gpu.lo pool. None on every other rank, and then not on the wire.
-    levels: Optional[LevelTable] = None
+    # The pools of the low-precision GPU level (gpu.lo) of a rank that has one; None, and then not on the
+    # wire, on every other rank.
+    low_pools: Optional[List[LowPool]] = None
 
     @property
     def tp_size_per_dp_group(self) -> int:
@@ -109,11 +109,9 @@ class RankInfo:
         if not self.draft_layers_reshard_across_tp:
             # Only a hosting manager's peers need the field.
             data.pop("draft_layers_reshard_across_tp")
-        if self.levels is None:
+        if self.low_pools is None:
             # Preserve the wire shape for ranks without a low-precision GPU level.
-            data.pop("levels")
-        else:
-            data["levels"] = self.levels.to_dict()
+            data.pop("low_pools")
         data["attention"] = self.attention.to_dict() if self.attention is not None else None
         data["aux_meta"] = self.aux_meta.to_dict() if self.aux_meta is not None else None
         data["page_table"] = self.page_table.to_dict() if self.page_table is not None else None
@@ -148,11 +146,17 @@ class RankInfo:
         get_draft_view = getattr(kvm, "get_draft_kv_cache_view", None)
         shares_draft_layers = get_draft_view is not None and get_draft_view() is kvm
         draft_layer_ids = kvm.draft_layer_ids if shares_draft_layers else ()
+        ignored_roles = frozenset(getattr(kvm, "get_disagg_ignored_roles", lambda: ())())
+        if ignored_roles:
+            draft_layer_ids = tuple(
+                layer
+                for layer in draft_layer_ids
+                if not ignored_roles.issuperset(kvm.get_layer_buffer_roles(layer))
+            )
         draft_kv_dtype = None
         if draft_layer_ids:
             dtype = kvm.get_layer_dtype(draft_layer_ids[0])
             draft_kv_dtype = getattr(dtype, "name", str(dtype))
-        page_table = build_page_table_from_manager(kvm)
         return cls(
             instance_name=instance_name,
             instance_rank=m.rank,
@@ -178,12 +182,12 @@ class RankInfo:
                 is_mla=kvm.kv_factor == 1,
             ),
             aux_meta=aux_buffer_meta,
-            page_table=page_table,
-            levels=describe_levels(kvm, page_table),
+            page_table=build_page_table_from_manager(kvm),
+            low_pools=describe_low_pools(kvm),
             bounded_replay_on_generation=getattr(kvm, "bounded_replay_on_generation", False),
             num_draft_layers=len(draft_layer_ids),
             draft_kv_dtype=draft_kv_dtype,
-            draft_layers_reshard_across_tp=shares_draft_layers
+            draft_layers_reshard_across_tp=bool(draft_layer_ids)
             and getattr(kvm, "hosts_unified_draft_layers", False),
         )
 
@@ -200,8 +204,8 @@ class RankInfo:
             unpacked["page_table"] = KVCachePageTable.from_dict(unpacked["page_table"])
         if unpacked.get("aux_meta") is not None:
             unpacked["aux_meta"] = AuxBufferMeta.from_dict(unpacked["aux_meta"])
-        if unpacked.get("levels") is not None:
-            unpacked["levels"] = LevelTable.from_dict(unpacked["levels"])
+        if unpacked.get("low_pools") is not None:
+            unpacked["low_pools"] = [LowPool.from_dict(low) for low in unpacked["low_pools"]]
         # A peer built with a newer RankInfo on the same protocol version can
         # send fields this build does not define; reject it as incompatible.
         unknown = sorted(set(unpacked) - {f.name for f in fields(cls)})

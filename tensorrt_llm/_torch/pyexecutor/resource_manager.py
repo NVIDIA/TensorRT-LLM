@@ -525,8 +525,7 @@ class KVCacheManager(BaseResourceManager):
             "TensorRT-LLM 1.4 (2026-11) and will be removed after the 3-month "
             "migration period; it keeps working until then. Use KV cache "
             "manager V2 (kv_cache_config.use_kv_cache_manager_v2=True, the "
-            "default) for supported features. Sleep mode still requires V1 "
-            "until V2 support is available. See "
+            "default) for supported features. See "
             "https://github.com/NVIDIA/TensorRT-LLM#deprecation-policy",
             key="deprecated_kv_cache_manager_v1")
         self.mapping = mapping
@@ -3114,6 +3113,22 @@ class KVCacheCompressionManager(BaseResourceManager):
     @property
     def level_transition_cells(self) -> Optional[dict[tuple[str, str], str]]:
         """Optional ``{(src_level, dst_level): kind}`` transition matrix cells defined by this method."""
+        return None
+
+    def level_shares(self,
+                     manager: "KVCacheManagerV2") -> Optional[dict[str, float]]:
+        """Optional split of each hardware's KV budget between its two cache levels.
+
+        Asked while ``manager``, a KVCacheManagerV2 this method is handed to, plans its
+        cache levels; the split stays fixed for the life of that manager. Maps a hardware
+        name (``"gpu"``, ``"host"``, ``"disk"``) to the share of that hardware's KV budget
+        given to its low-precision level (``gpu.lo``, ``host.lo``, ``disk.lo``): at least
+        0, less than 1 for ``"gpu"`` (``gpu.hi`` cannot be empty), at most 1 for ``"host"``
+        and ``"disk"``. A share set in ``kv_cache_config.cache_levels`` overrides the share
+        given here; None, a missing key or a None value takes the built-in default. Like a
+        default, the ``"gpu"`` share is lowered when ``gpu.hi`` would otherwise not hold
+        the longest request the configuration allows.
+        """
         return None
 
     def create_cold_page_codec(

@@ -166,8 +166,26 @@ public:
         return mCudaContext;
     }
 
-    // Clear all reusable (committed) blocks from the radix tree.
+    //! Clear reusable blocks. Reject living caches except private, noncommitting graph padding.
     void clearReusableBlocks();
+
+    //! Monotonic reuse epoch. Advances on tree reset and before preserve-mode sleep eviction.
+    [[nodiscard]] uint64_t getReuseStateVersion() const;
+
+    //! Suspend living caches and release GPU backing while retaining their logical state.
+    //! Discard also releases HOST backing, invalidates reusable blocks, and releases stats-excluded cache pages in
+    //! place.
+    void releaseGpuMemory(bool discard = false);
+
+    //! Check capacity after the specified internal caches retire, without changing cache state.
+    void validateMemoryRelease(bool discard = false, std::vector<std::shared_ptr<KvCache>> const& retiring = {}) const;
+
+    //! Whether native backing, caches and Batch bindings are usable. Not serving readiness.
+    [[nodiscard]] bool isMemoryReady() const;
+
+    //! Restore backing and discarded pages. Previously active caches resume, and Batch
+    //! members republish their indices. Unbatched consumers must refresh their own indices.
+    void materializeGpuMemory(bool zero = false);
 
     // ---- KvCache creation -------------------------------------------------
 
@@ -205,43 +223,10 @@ public:
     // Move reuse-matched pages without claiming or extending their request retention policy.
     bool prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest);
 
-    // ---- General operations of an algorithm on pages of the reuse tree (see KvCache::transferBlocks) ----
-
-    //! Move the pages of the reuse tree along the match of a prompt to `dstLevel`: {matched tokens, one result per
-    //! matched block}. Same rules and results as KvCache::transferBlocks for pages no request of the call has
-    //! locked: a page a running request reads is kBusy, a partly filled last block is kNotAllowed.
-    std::pair<int, std::vector<TransferResult>> transferReuse(ReuseScope reuseScope, TokenSpan inputTokens,
-        CacheLevel dstLevel, std::vector<LayerGroupId> const& layerGroups = {}, bool evictDestination = true,
-        bool knownNoDigest = false);
-
-    //! Move the next pages memory pressure would take from `srcLevel` (eviction order: lowest priority first, then
-    //! queued longest) of one layer group to `dstLevel`, at most `maxPages`; returns the pages moved. Pages that an
-    //! algorithm may not move (still written, no slots there) are passed over. Throws std::invalid_argument when
-    //! the transition matrix has no kAlgorithm / kBoth entry for the pair.
-    int transferEvictable(CacheLevel srcLevel, LayerGroupId layerGroup, int maxPages, CacheLevel dstLevel,
-        bool evictDestination = true);
-
-    //! KvCache::setBlockRetention for the pages of the reuse tree along the match of a prompt; returns the pages
-    //! changed.
-    int setReuseRetention(ReuseScope reuseScope, TokenSpan inputTokens, std::optional<Priority> priority,
-        std::optional<std::chrono::milliseconds> duration = std::nullopt,
-        std::vector<LayerGroupId> const& layerGroups = {}, bool knownNoDigest = false);
-
     //! KvCache::setBlockPressureTarget for the pages of the reuse tree along the match of a prompt; returns the
     //! pages changed.
     int setReusePressureTarget(ReuseScope reuseScope, TokenSpan inputTokens, std::optional<CacheLevel> level,
         std::vector<LayerGroupId> const& layerGroups = {}, bool knownNoDigest = false);
-
-    //! What the manager knows about the pages of one layer group along the match of a prompt: {matched tokens, one
-    //! entry per matched block}.
-    std::pair<int, std::vector<PageInfo>> reusePageInfo(
-        ReuseScope reuseScope, TokenSpan inputTokens, LayerGroupId layerGroup, bool knownNoDigest = false);
-
-    //! The first `limit` pages of one layer group in the eviction queue of `level`, in the order pressure takes them.
-    std::vector<PageInfo> queuedPageInfo(CacheLevel level, LayerGroupId layerGroup, int limit) const;
-
-    //! The queuedSeq the next queued page gets.
-    uint64_t evictionClock() const;
 
     // knownNoDigest: from external text_only knowledge, never a scan (see Hasher::update).
     // Defaults false (safe: the scanning path is taken).
@@ -382,11 +367,7 @@ public:
 
     // Get the max possible sequence length limited by GPU memory pools.
     // Mirrors Python's clamp_max_seq_len_for_mem().
-    // With `hotBlocksOfReadInPlaceLifeCycles` and a read-in-place level: a sequence keeps at most that many
-    // blocks of every read-in-place life cycle at the hot level and the rest at the read-in-place level, so both
-    // levels bound the length. Without it (the default) only the hot level is counted, as before.
-    int clampMaxSeqLenForMem(int batchSize, int tokenNumUpperBound,
-        std::optional<int> hotBlocksOfReadInPlaceLifeCycles = std::nullopt) const;
+    int clampMaxSeqLenForMem(int batchSize, int tokenNumUpperBound) const;
 
     // ---- Resize -----------------------------------------------------------
 
@@ -647,6 +628,19 @@ private:
     //! the probes, which otherwise match under the shared lock. Without a failure it reads only atomics.
     void _unlinkPagesIfARemoteLevelFailed();
 
+    enum class MemoryState
+    {
+        kActive,    //!< Backing and bindings are usable.
+        kReleasing, //!< Suspension or backing release is in progress.
+        kReleased,  //!< Backing is released; logical caches remain.
+        kRestoring, //!< Restoration is incomplete; only eligible retries may proceed.
+        kFailed,    //!< Recovery cannot establish validity; shut down the manager.
+    };
+
+    void _validateMemoryRelease(bool discard, std::set<KvCache const*> const& retiring = {}) const;
+    void _restoreGpuMemory(bool zero);
+    void _recoverMemoryRelease();
+
     //! Units a step selects per buffer of this life cycle. The cache must hold a whole
     //! selection on top of everything in flight, so this is what the in-flight headroom is
     //! measured against.
@@ -808,6 +802,14 @@ private:
 
     // Weak references to all living KvCaches.
     std::set<KvCache*> mLivingKvCaches;
+    //! Batches outlive neither their manager nor its storage.
+    std::set<Batch*> mLivingBatches;
+    //! Fix the zeroing policy from the first restore attempt until every binding is restored.
+    std::optional<bool> mMaterializingGpuMemory;
+
+    MemoryState mMemoryState = MemoryState::kActive;
+    bool mSleepDiscard = false;
+    uint64_t mReuseStateVersion = 0;
 
     // Moving averages used for ratio rebalancing.
     MovingAverage mAvgReusedLength;

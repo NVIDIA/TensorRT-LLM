@@ -37,6 +37,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -191,6 +192,9 @@ public:
     // Locality domain whose memory backs a slot of this life cycle at this level; nullopt when not localized.
     [[nodiscard]] std::optional<LocalityDomainId> localityDomainOf(CacheLevel level, LifeCycleId lc, SlotId slot) const;
 
+    //! Initialize a discarded cold slot with the codec's representation of a zero hot page.
+    void initializeColdSlot(LifeCycleId lc, CacheLevel level, Slot& destination);
+
     // ---- Eviction ----------------------------------------------------------
 
     // Schedule a page for eviction (if evictable).
@@ -296,9 +300,9 @@ public:
         return mNumLocalityDomains;
     }
 
-    //! The GPU cache level whose committed attention pages a request reads where they are, if one is
-    //! configured (GpuCacheTierConfig::readInPlace). Such pages are locked at this level, in the cold-page
-    //! format, and are never restored to the hot level for reading.
+    //! The GPU cache level whose committed attention pages a request reads where they are: the LOW level of the
+    //! GPU group of the precision list (readInPlaceLevelOf), if there is one. Such pages are locked at this level,
+    //! in the cold-page format, and are never restored to the hot level for reading.
     [[nodiscard]] std::optional<CacheLevel> readInPlaceLevel() const noexcept
     {
         return mReadInPlaceLevel;
@@ -308,8 +312,8 @@ public:
     //! level for a committed attention page that is at that level, or at a deeper level of the same precision
     //! (a plain copy brings it up); the hot level for every other page, in particular for a page of a HIGH
     //! level below the hot one. Without a read-in-place level this is the hot level and costs one branch.
-    //! The read-in-place level is a preference for a page that is not there yet: when that level cannot make
-    //! room, batchedLockPages() decodes the page into the hot level instead.
+    //! When the read-in-place level cannot make room for a page that is not there yet, the lock fails as a
+    //! level-0 shortage does (batchedLockPages()); nothing is decoded into the hot level instead.
     [[nodiscard]] CacheLevel lockLevel(Page const& page) const
     {
         return mReadInPlaceLevel.has_value() ? _inPlaceLockLevel(page) : kHotLevel;
@@ -320,9 +324,8 @@ public:
     //! level. The page-independent part of lockLevel().
     [[nodiscard]] bool isReadInPlaceLifeCycle(LifeCycleId lifeCycle) const;
 
-    //! The kind part of isReadInPlaceLifeCycle(): the layer groups KVCacheManagerConfig::readInPlaceLayerGroups
-    //! names, or without that list every full-attention life cycle (no sliding window, not recurrent state)
-    //! without a sparse pool. Pool groups below level 0 never mix the two kinds.
+    //! The kind part of isReadInPlaceLifeCycle(): every full-attention life cycle (no sliding window, not
+    //! recurrent state) without a sparse pool. Pool groups below level 0 never mix the two kinds.
     [[nodiscard]] bool isReadInPlaceKind(LifeCycleId lifeCycle) const
     {
         return mReadInPlaceLevel.has_value() && mReadInPlaceKind.at(lifeCycle);
@@ -353,9 +356,6 @@ public:
     //! page nobody holds is dropped and a held page stays.
     [[nodiscard]] std::optional<CacheLevel> pressureTarget(CacheLevel level, LifeCycleId lifeCycle) const;
 
-    //! The levels a page of this life cycle goes through under pressure starting below `level`, in order.
-    [[nodiscard]] std::vector<CacheLevel> pressureChain(CacheLevel level, LifeCycleId lifeCycle) const;
-
     //! The level a committed full page of this life cycle at `level` is locked at when a request takes it back:
     //! the first kReturn destination of the row that is level 0 or where the life cycle is read in place; `level`
     //! itself when the page is read there. lockLevel() without a page.
@@ -369,10 +369,6 @@ public:
     //! holds is dropped instead. With the entries every matrix had before a method could leave out the way from
     //! a LOW level back to level 0 (TransitionMatrix, V8) this is always true.
     [[nodiscard]] bool comesBackFrom(Page const& page, CacheLevel level) const;
-
-    //! The levels at which a running request reads pages of this life cycle: level 0, and the read-in-place level
-    //! for a life cycle that is read there.
-    [[nodiscard]] std::vector<CacheLevel> readLevels(LifeCycleId lifeCycle) const;
 
     //! Whether an algorithm's transfer may bring `page` to `dstLevel`: the matrix has a kAlgorithm / kBoth entry
     //! for the pair, no request writes the page any more (committed and full), its layer group has slots there,
@@ -389,14 +385,11 @@ public:
         return level == kHotLevel || (mReadInPlaceLevel == level && isReadInPlaceLifeCycle(lifeCycle));
     }
 
-    //! Whether the codec of `level` stores the page of this layer group as it is (the codec's skip): always at
-    //! level 0, the codec's own answer below it (IKvCacheColdPageCodec::keepsBytes).
-    [[nodiscard]] bool codecKeepsBytes(CacheLevel level, LifeCycleId lifeCycle) const;
-
     // ---- Counters of what changed level, and why -------------------------------------------------
 
     //! Pages moved from `srcLevel` to `dstLevel` since construction, by the page's own life cycle and the cause.
-    [[nodiscard]] uint64_t movedPages(CacheLevel srcLevel, CacheLevel dstLevel, LifeCycleId lifeCycle, MoveCause cause) const
+    [[nodiscard]] uint64_t movedPages(
+        CacheLevel srcLevel, CacheLevel dstLevel, LifeCycleId lifeCycle, MoveCause cause) const
     {
         return mMoveCounters.at(moveCounterIndex(srcLevel, dstLevel, lifeCycle, cause));
     }
@@ -405,12 +398,6 @@ public:
     [[nodiscard]] uint64_t droppedPages(CacheLevel level, LifeCycleId lifeCycle) const
     {
         return mDropCounters.at(toSizeT(level) * toSizeT(numLifeCycles()) + toSizeT(lifeCycle));
-    }
-
-    //! Grows whenever one of the two counters above grows: a cheap "did anything change" test.
-    [[nodiscard]] uint64_t levelCounterVersion() const noexcept
-    {
-        return mLevelCounterVersion;
     }
 
     // ---- A page's own pressure target (Page::pressureTarget) ------------------------------------
@@ -433,15 +420,6 @@ public:
 
     //! Plain data about one page; `page` may be null (level -1).
     [[nodiscard]] PageInfo pageInfo(Page const* page, bool lockedByCaller = false) const;
-
-    //! The first `limit` pages of this life cycle in the eviction queue of `level`, in the order pressure takes them.
-    [[nodiscard]] std::vector<SharedPtr<Page>> queuedPagesOf(CacheLevel level, LifeCycleId lifeCycle, size_t limit) const;
-
-    //! The queuedSeq the next page to enter a queue gets: (clock - a page's queuedSeq) pages were queued after it.
-    [[nodiscard]] uint64_t evictionClock() const noexcept
-    {
-        return mEvictionClock + 1;
-    }
 
     PoolGroupIndex numPoolGroups() const
     {
@@ -575,14 +553,6 @@ public:
         return !mSkippedPoolGroups.at(level).empty();
     }
 
-    //! The codec of a level below the first: the lossless default one for a HIGH level, the configured one for a
-    //! LOW level (with the level table off: the one codec of the manager). Null for level 0, which has none.
-    [[nodiscard]] IKvCacheColdPageCodec const* coldPageCodec(CacheLevel level) const
-    {
-        TLLM_CHECK(level >= CacheLevel{0} && level < numCacheLevels());
-        return level == kHotLevel ? nullptr : coldLayout(level).codec.get();
-    }
-
     //! Whether a cold level keeps its slots in remote memory (RemoteCacheTierConfig).
     [[nodiscard]] bool hasRemoteLevel() const noexcept
     {
@@ -681,6 +651,21 @@ public:
     SlotCount slotIndexUpperBound(PoolGroupIndex pgIdx, CacheLevel level = kHotLevel) const;
     std::vector<HalfOpenRange<SlotCount>> slotRanges(PoolGroupIndex pgIdx, CacheLevel level = kHotLevel) const;
 
+    //! Release GPU backing, or empty GPU and HOST pools when discarding. Retain GPU virtual addresses.
+    void releaseMemory(bool discard);
+
+    //! Check that the configured cold pools can accept required GPU pages without dropping held pages.
+    void validateReleaseMemory(
+        std::set<Page const*> const& requiredPages, std::set<Page const*> const& retiringPages = {}) const;
+
+    //! Restore saved HOST and GPU pool capacities, optionally zeroing GPU backing.
+    void materializeMemory(bool zero);
+
+    bool hasSavedPoolCapacities() const noexcept
+    {
+        return mSleepingPoolSlots.has_value();
+    }
+
     // Layer-to-lifecycles mapping (for KvCacheManager queries); see StorageConfig::layerToLifeCycleIds().
     std::unordered_map<LayerId, std::vector<LifeCycleId>> const& layerToLifeCycleIds() const noexcept
     {
@@ -731,6 +716,14 @@ private:
     using PageQueue = std::deque<SharedPtr<Page>, PoolAllocator<SharedPtr<Page>>>;
     using PagesByLifeCycle = TypedVec<LifeCycleId, PageQueue>;
     using MigrationBatchKey = std::pair<CacheLevel, LayerGroupId>;
+    using SleepOffloadPlan = TypedVec<CacheLevel, TypedVec<LifeCycleId, SlotCount>>;
+
+    //! Assign required GPU pages to free or droppable non-GPU slots, without mutation.
+    SleepOffloadPlan _planSleepOffload(
+        std::set<Page const*> const& requiredPages, std::set<Page const*> const& retiringPages) const;
+
+    //! Place held pages according to the preflight plan, then offload reusable pages.
+    void _offloadForSleep();
 
     // Minimum per-pool-group slot counts to support a BatchDesc.
     TypedVec<PoolGroupIndex, SlotCount> computePoolGroupSlotsForBatch(
@@ -860,8 +853,8 @@ private:
     //! shallowest of the successor and the levels where pages wait (levels are served in index order, so every
     //! level is planned before any page moves and the eviction stays one transaction). When that is not the
     //! successor, the pages for the successor wait too.
-    [[nodiscard]] std::optional<CacheLevel> _routeFallenPages(CacheLevel level, std::optional<CacheLevel> successor,
-        PagesByLifeCycle& fallenPages, PressureDetours& detours);
+    [[nodiscard]] std::optional<CacheLevel> _routeFallenPages(
+        CacheLevel level, std::optional<CacheLevel> successor, PagesByLifeCycle& fallenPages, PressureDetours& detours);
 
     //! The pages that waited for `level` join `fallenPages` (behind the pages of the chain being served).
     void _takeWaitingPages(CacheLevel level, PagesByLifeCycle& fallenPages, PressureDetours& detours);
@@ -871,10 +864,8 @@ private:
         bool defrag = false, std::optional<LocalityDomainId> dstLocalityDomainId = std::nullopt,
         MoveCause cause = MoveCause::kPressure);
 
-    //! Put a page into the eviction queue of its level and stamp its place in the order.
-    void _enqueueForEviction(Page& page);
-
-    [[nodiscard]] size_t moveCounterIndex(CacheLevel srcLevel, CacheLevel dstLevel, LifeCycleId lifeCycle, MoveCause cause) const
+    [[nodiscard]] size_t moveCounterIndex(
+        CacheLevel srcLevel, CacheLevel dstLevel, LifeCycleId lifeCycle, MoveCause cause) const
     {
         TLLM_CHECK(srcLevel >= CacheLevel{0} && srcLevel < numCacheLevels() && dstLevel >= CacheLevel{0}
             && dstLevel < numCacheLevels() && lifeCycle >= LifeCycleId{0} && lifeCycle < numLifeCycles());
@@ -930,6 +921,7 @@ private:
     template <typename Submit>
     bool submitColdPageCodec(PageIndexLocation location, PageIndexPair const* pageIndices, size_t numPages,
         CUstream stream, Submit&& submit);
+
     //! One cold page representation, shared by every level below the first of one precision class: its codec,
     //! what the codec said about each life cycle, and the pool groups that follow from it.
     struct ColdLayout
@@ -1039,9 +1031,6 @@ private:
     // Plain counters, read without the manager lock.
     std::vector<uint64_t> mMoveCounters;
     std::vector<uint64_t> mDropCounters;
-    uint64_t mLevelCounterVersion{0};
-    // Stamps Page::queuedSeq.
-    uint64_t mEvictionClock{0};
     // Whether any page was ever given a pressure target of its own. Until then the eviction path does not look
     // for one (and is, statement by statement, the path without the feature).
     bool mPressureTargetsInUse{false};
@@ -1094,6 +1083,7 @@ private:
     RetentionExpiryQueue mRetentionExpiries;
     int mNumLocalityDomains{1};
     TypedVec<CacheLevel, CacheLevelManager> mLevels;
+    std::optional<TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>>> mSleepingPoolSlots;
 
     static constexpr size_t kDefaultPageStagingBytes = 64u << 20u;
     static constexpr size_t kPageStagingDepth = 3;
@@ -1133,7 +1123,7 @@ private:
 
     TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;   // per level: keepCopyAfterRestore of that disk tier
     TypedVec<CacheLevel, float> mProtectedCopyFractionAt; // per level: protectedCopyFraction of that disk tier
-    std::optional<CacheLevel> mReadInPlaceLevel; // GpuCacheTierConfig::readInPlace of a GPU tier below the hot one
+    std::optional<CacheLevel> mReadInPlaceLevel;          // readInPlaceLevel()
     //! Retained copies the pool group may hold ahead of pages whose only copy is at \p level.
     [[nodiscard]] SlotCount protectedCopyShare(CacheLevel level, PoolGroupIndex pgIdx) const;
     // Oldest first.

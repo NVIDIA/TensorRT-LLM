@@ -153,15 +153,15 @@ def _plan_kernel_variants(
     return variants, payloads
 
 
-def _level_mix_read_mode(metadata: object = None, attn: object = None) -> Optional[str]:
-    mode = getattr(getattr(metadata, "level_mix", None), "mode", None)
+def _cache_levels_read_mode(metadata: object = None, attn: object = None) -> Optional[str]:
+    mode = getattr(getattr(metadata, "cache_levels", None), "mode", None)
     if mode == "convert":
         return mode
     if attn is None:
         return None
-    from tensorrt_llm._torch.pyexecutor.kv_cache.level_mix_read import announced_level_mix_read
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import announced_cache_levels_read
 
-    return announced_level_mix_read(attn)
+    return announced_cache_levels_read(attn)
 
 
 def get_prims_ts_toolchain_unsupported_reason() -> Optional[str]:
@@ -306,10 +306,10 @@ class PrimsTSSparseMlaFmha(Fmha):
         if fwd.attention_input_type != AttentionInputType.generation_only:
             return "only generation-only requests are served; context stays on the fallback."
         if int(getattr(attn, "compress_ratio", 1)) > 1 and (
-            getattr(metadata, "level_mix", None) is not None
-            or _level_mix_read_mode(metadata, attn) == "convert"
+            getattr(metadata, "cache_levels", None) is not None
+            or _cache_levels_read_mode(metadata, attn) == "convert"
         ):
-            return "level-mix reads the compressed rows of two GPU cache levels through an FP8 scratch."
+            return "cache-levels reads the compressed rows of two GPU cache levels through an FP8 scratch."
         if k is not None or v is not None:
             return "MLA generation takes a fused query only."
         if q.device.type != "cuda" or q.ndim != 2:

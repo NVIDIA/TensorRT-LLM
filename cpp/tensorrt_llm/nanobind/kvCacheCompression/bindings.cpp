@@ -70,33 +70,6 @@ public:
         }
     }
 
-    //! Level framework: whether the pages of a layer group are stored below level 0 as they are. Answered by the
-    //! Python provider when it has `keeps_bytes(codec_state, layer_group_id) -> bool` (a provider knows which
-    //! life cycles it converts and which it leaves to the lossless default). A provider without the method
-    //! (main's own providers) answers false, as before.
-    [[nodiscard]] bool keepsBytes(kv::LayerGroupId layerGroupId) const noexcept override
-    {
-        if (!Py_IsInitialized())
-        {
-            return false;
-        }
-        nb::gil_scoped_acquire acquire;
-        try
-        {
-            auto const provider = nb::borrow<nb::object>(mProvider);
-            if (!nb::hasattr(provider, "keeps_bytes"))
-            {
-                return false;
-            }
-            return nb::cast<bool>(provider.attr("keeps_bytes")(nb::borrow<nb::object>(mCodecState), layerGroupId.value()));
-        }
-        catch (...)
-        {
-            PyErr_Clear();
-            return false;
-        }
-    }
-
 private:
     static std::set<kv::LayerId> readLayerIds(nb::handle codecState)
     {

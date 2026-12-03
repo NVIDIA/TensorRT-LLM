@@ -34,12 +34,10 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     HostCacheTierConfig,
     KVCacheManager,
     KVCacheManagerConfig,
-    LevelRouteConfig,
     MigrationOp,
     ReuseScope,
     TransitionKind,
     _introspection,
-    generate_transition_matrix,
 )
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -64,61 +62,70 @@ def _tiers():
     ]
 
 
-def _window_routes() -> LevelRouteConfig:
-    """Cold page with a kept window: the cells of cold page offloading (level 0 falls into host.lo, quantized;
-    a host.lo page is decoded back into level 0) and a page that names host.hi goes there as it is. The base
-    default has no cell that changes a precision: the method passes all three."""
-    return LevelRouteConfig(
-        transitions=[
-            (0, HOST_LO, TransitionKind.PRESSURE),
-            (HOST_LO, 0, TransitionKind.RETURN),
-            (0, HOST_HI, TransitionKind.PAGE_PRESSURE),
-        ],
-    )
+def _window_cells() -> list:
+    """The cells of cold page with a kept window.
+
+    The cells of cold page offloading (level 0 falls into host.lo, quantized; a host.lo page is decoded back into level
+    0) and a page that names host.hi goes there as it is. The base default has no cell that changes a precision: the
+    method passes all three.
+    """
+    return [
+        (0, HOST_LO, TransitionKind.PRESSURE),
+        (HOST_LO, 0, TransitionKind.RETURN),
+        (0, HOST_HI, TransitionKind.PAGE_PRESSURE),
+    ]
 
 
-def _manager() -> KVCacheManager:
-    config = KVCacheManagerConfig(
+def _config(cells) -> KVCacheManagerConfig:
+    return KVCacheManagerConfig(
         tokens_per_block=TOKENS_PER_BLOCK,
         cache_tiers=_tiers(),
         cache_tier_precisions=[HIGH, HIGH, LOW],
-        level_routes=_window_routes(),
+        transition_cells=cells,
         layers=[
             AttentionLayerConfig(layer_id=0, buffers=[BufferConfig(role="key", size=PAGE_BYTES)])
         ],
         max_util_for_resume=1.0,
     )
+
+
+def _manager() -> KVCacheManager:
     codec = _introspection.create_test_padding_cold_page_codec({0: 2 * PAGE_BYTES})
-    return KVCacheManager(config, cold_page_codec=codec)
+    return KVCacheManager(_config(_window_cells()), cold_page_codec=codec)
+
+
+def _tree(manager: KVCacheManager, prompt: list) -> tuple:
+    """(matched tokens, page info) of the reuse tree along a prompt.
+
+    A suspended cache created for the prompt holds the matched pages where they are; it is closed again.
+    """
+    matched = int(manager.probe_reuse(ReuseScope(), prompt))
+    cache = manager.create_kv_cache(ReuseScope(), prompt)
+    try:
+        info = cache.get_page_info(0)
+    finally:
+        cache.close()
+    blocks = -(-matched // TOKENS_PER_BLOCK)
+    return matched, {name: np.asarray(values)[:blocks] for name, values in info.items()}
 
 
 def test_the_matrix_takes_a_pressure_entry_a_page_has_to_name() -> None:
     assert TransitionKind.PAGE_PRESSURE.value == 5
-    routes = _window_routes()
-    assert routes.transitions[2] == (0, HOST_HI, TransitionKind.PAGE_PRESSURE)
-    matrix = generate_transition_matrix(_tiers(), [HIGH, HIGH, LOW], routes)
+    assert _window_cells()[2] == (0, HOST_HI, TransitionKind.PAGE_PRESSURE)
+    manager = _manager()
+    try:
+        matrix = manager.transition_matrix()
+    finally:
+        manager.shutdown()
     assert matrix[0][HOST_HI] == (TransitionKind.PAGE_PRESSURE, MigrationOp.ENCODE_HIGH)
     assert matrix[0][HOST_LO] == (TransitionKind.PRESSURE, MigrationOp.ENCODE_LOW)
     assert matrix[HOST_HI][0] == (TransitionKind.RETURN, MigrationOp.DECODE_HIGH)
     assert matrix[HOST_LO][0] == (TransitionKind.RETURN, MigrationOp.DECODE_LOW)
     # The row keeps its one successor: an entry a page has to name cannot be the only pressure entry of a row.
     with pytest.raises(ValueError, match="no pressure successor"):
-        generate_transition_matrix(
-            _tiers(),
-            [HIGH, HIGH, LOW],
-            LevelRouteConfig(transitions=[(0, HOST_HI, TransitionKind.PAGE_PRESSURE)]),
-        )
+        _config([(0, HOST_HI, TransitionKind.PAGE_PRESSURE)])
     with pytest.raises(ValueError, match="deeper"):
-        generate_transition_matrix(
-            _tiers(),
-            [HIGH, HIGH, LOW],
-            LevelRouteConfig(
-                transitions=[
-                    (0, HOST_LO, TransitionKind.PRESSURE),
-                    (HOST_LO, 0, TransitionKind.PAGE_PRESSURE),
-                ],
-            ),
-        )
+        _config([(0, HOST_LO, TransitionKind.PRESSURE), (HOST_LO, 0, TransitionKind.PAGE_PRESSURE)])
 
 
 def test_marked_pages_go_to_their_target_under_memory_pressure() -> None:
@@ -127,12 +134,11 @@ def test_marked_pages_go_to_their_target_under_memory_pressure() -> None:
     first = manager.create_kv_cache(None, [])
     second = None
     try:
-        assert manager.transition(0, HOST_HI) == (TransitionKind.PAGE_PRESSURE, MigrationOp.ENCODE_HIGH)
+        assert manager.transition(0, HOST_HI) == (
+            TransitionKind.PAGE_PRESSURE,
+            MigrationOp.ENCODE_HIGH,
+        )
         assert manager.eviction_successor(0) == HOST_LO
-        assert manager.pressure_targets(0) == [HOST_LO, HOST_HI]
-        assert manager.pressure_targets(HOST_HI) == [] and manager.pressure_targets(HOST_LO) == []
-        with pytest.raises(IndexError):
-            manager.pressure_targets(7)
 
         prompt = list(range(4 * TOKENS_PER_BLOCK))
         assert first.resume(stream.cuda_stream) and first.resize(len(prompt))
@@ -185,14 +191,18 @@ def test_marked_pages_go_to_their_target_under_memory_pressure() -> None:
         assert manager.migration_op_pages(0)["DECODE_HIGH"] == 2
         first.close()
 
-        # Pages nobody holds: the same through the prompt.
-        tokens, info = manager.get_reuse_page_info(ReuseScope(), prompt, 0)
-        assert tokens == len(prompt) and info["pressure_target"].tolist() == [HOST_HI, -1, -1, HOST_HI]
+        # Pages nobody runs with: the same through the prompt.
+        tokens, info = _tree(manager, prompt)
+        assert tokens == len(prompt) and info["pressure_target"].tolist() == [
+            HOST_HI,
+            -1,
+            -1,
+            HOST_HI,
+        ]
         assert manager.set_reuse_pressure_target(ReuseScope(), prompt, HOST_HI) == 2
         assert manager.set_reuse_pressure_target(ReuseScope(), prompt, HOST_HI, [0]) == 0
         assert manager.set_reuse_pressure_target(ReuseScope(), prompt, None) == 4
-        assert manager.get_reuse_page_info(ReuseScope(), prompt, 0)[1]["pressure_target"].tolist() == [-1] * 4
-        assert manager.get_queued_page_info(0, 0)["pressure_target"].tolist() == [-1] * 4
+        assert _tree(manager, prompt)[1]["pressure_target"].tolist() == [-1] * 4
     finally:
         for cache in (first, second):
             try:

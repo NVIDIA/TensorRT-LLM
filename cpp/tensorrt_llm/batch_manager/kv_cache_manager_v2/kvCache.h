@@ -54,10 +54,17 @@ class StorageManager;
 //   - nullptr             → no page (block not allocated for this lifecycle/beam)
 //   - SharedPageLock      → locked (ACTIVE inference)
 //   - shared_ptr<PageHolder> → held (suspended, waiting for activation)
+//   - UnmaterializedPage   → discarded storage, retaining its place in the request
 // ---------------------------------------------------------------------------
+struct UnmaterializedPage
+{
+    CacheLevel level;
+};
+
 using BlockPage = std::variant<std::monostate, // nullptr
     SharedPageLock,                            // locked
-    SharedPtr<PageHolder>                      // held
+    SharedPtr<PageHolder>,                     // held
+    UnmaterializedPage                         // storage released
     >;
 
 inline bool blockPageIsNull(BlockPage const& bp) noexcept
@@ -268,7 +275,8 @@ public:
     {
         ACTIVE,
         SUSPENDED,
-        CLOSED
+        CLOSED,
+        UNMATERIALIZED
     };
     enum class CommitState
     {
@@ -307,10 +315,8 @@ public:
     //
     // Refused while the cache belongs to a Batch, for the reason resume() is.
     //
-    // Returns the sparse cache arena lease, which **discards whatever the GPU cache held**.
-    // A lease comes back with every entry free, so a unit whose only copy was in a cell can
-    // no longer be addressed: call Batch::flushSparseUnits() first for anything worth
-    // keeping.
+    // Sparse arena leases belong to Batch rows. Flush history before removing the cache
+    // from its Batch; suspend itself neither owns nor returns an arena lease.
     void suspend();
 
     // Close: release all blocks back to KvCacheManager.
@@ -415,38 +421,11 @@ public:
     std::vector<int> getAggregatedPageIndices(
         LayerGroupId lgId, BeamIndex beamIdx = kDefaultBeamIndex, bool validOnly = false) const;
 
-    // Prototype (level-mix). Slot indices, at the read-in-place cache level, of the blocks this request
-    // reads there, one entry per block; kBadPageIndex for every other block. Such a block has no hot page:
-    // its entry in the base page indices is kBadPageIndex. The entries do not change while the request is
-    // active, except through moveCommittedPagesToReadInPlaceLevel(), resize() and commit().
+    // Slot indices, at the read-in-place cache level, of the blocks this request reads there, one entry per
+    // block; kBadPageIndex for every other block. Such a block has no hot page: its entry in the base page
+    // indices is kBadPageIndex. The entries do not change while the request is active, except through
+    // transferBlocks(), resize() and commit().
     std::vector<int> getInPlacePageIndices(LayerGroupId lgId, BeamIndex beamIdx = kDefaultBeamIndex) const;
-
-    // Prototype (level-mix). Move the full pages this ACTIVE request has committed, and that are still at
-    // the hot level, to the read-in-place level and keep them locked there: the request goes on reading
-    // them in the cold-page format and the hot level gets their slots back. A page another request still
-    // locks at the hot level stays. Returns the number of pages moved; 0 without a read-in-place level.
-    // The base page indices of the moved blocks become kBadPageIndex and getInPlacePageIndices() reports
-    // them. Not for a member of a Batch.
-    // A block that holds one of the first `keepFirstTokens` committed tokens, or one of the last
-    // `keepLastTokens`, stays at the hot level; a later call moves it once it holds none of them.
-    int moveCommittedPagesToReadInPlaceLevel(int keepFirstTokens = 0, int keepLastTokens = 0);
-
-    //! What moveCommittedPagesToReadInPlaceLevel() did with the pages it was asked to move.
-    struct ReadInPlaceMove
-    {
-        int moved = 0;          //!< read at the read-in-place level now
-        int lockedByOthers = 0; //!< still at the hot level: a request outside the call has them locked there
-        int noRoom = 0;         //!< still at the hot level: the read-in-place level had no room
-    };
-
-    //! The same call, saying what stayed behind and why.
-    ReadInPlaceMove moveCommittedPagesToReadInPlaceLevelDetailed(int keepFirstTokens = 0, int keepLastTokens = 0);
-
-    //! The same for several ACTIVE requests of one manager, all between two steps: a page that only these
-    //! requests have locked is moved, and every one of them goes on reading it at the read-in-place level. One
-    //! entry per request, in the order given; a shared page counts for each request that holds it.
-    static std::vector<ReadInPlaceMove> moveCommittedPagesToReadInPlaceLevel(
-        std::vector<KvCache*> const& caches, int keepFirstTokens = 0, int keepLastTokens = 0);
 
     //! The general page transfer of an algorithm: move the named blocks of these requests to `dstLevel`.
     //!
@@ -463,13 +442,6 @@ public:
     static std::vector<std::vector<TransferResult>> transferBlocks(std::vector<KvCache*> const& caches,
         std::vector<std::vector<BlockOrdinal>> const& blocks, CacheLevel dstLevel,
         std::vector<LayerGroupId> const& layerGroups = {}, bool evictDestination = true);
-
-    //! A hint for the traditional path (main's own mechanism, Page::claimRetention): the priority (0..100,
-    //! nullopt keeps it) and how long it holds once nobody uses the page (nullopt: until it is changed) for the
-    //! pages of the named blocks. Lower priorities leave a level first under pressure. Returns the pages changed.
-    int setBlockRetention(std::vector<BlockOrdinal> const& blocks, std::optional<Priority> priority,
-        std::optional<std::chrono::milliseconds> duration = std::nullopt,
-        std::vector<LayerGroupId> const& layerGroups = {});
 
     //! Write the pressure target (Page::pressureTarget) of the pages of the named blocks: the level such a page
     //! goes to when memory pressure takes it out of the level it is in, instead of that level's successor.
@@ -612,6 +584,12 @@ public:
     int numReusableTokensBeforePruning() const noexcept
     {
         return mNumReusableTokensBeforePruning;
+    }
+
+    // Internal diagnostic (see BlockRadixTree::ReuseMatch::numReusableTokensBeforeAlignment).
+    int numReusableTokensBeforeAlignment() const noexcept
+    {
+        return mNumReusableTokensBeforeAlignment;
     }
 
     std::vector<TokenIdExt> const& committedTokens() const noexcept
@@ -796,17 +774,22 @@ public:
     std::optional<RequestIdType> id; // opaque identifier (mirrors Python's id field)
 
 private:
+    friend class KvCacheManager;
     friend class KvCacheIntrospection;
     friend class Batch;
 
-    //! transferBlocks() under the manager's exclusive lock. `pagesPerBlock`, when given, receives per named block
-    //! the number of pages that had to move (0 for a block that had none).
+    //! transferBlocks() under the manager's exclusive lock.
     static std::vector<std::vector<TransferResult>> _transferBlocks(std::vector<KvCache*> const& caches,
         std::vector<std::vector<BlockOrdinal>> const& blocks, CacheLevel dstLevel,
-        std::vector<LayerGroupId> const& layerGroups, bool evictDestination,
-        std::vector<std::vector<int>>* pagesPerBlock = nullptr);
+        std::vector<LayerGroupId> const& layerGroups, bool evictDestination);
     friend std::vector<SharedPageLock> batchedLockPages(
         KvCache& kvCache, std::vector<BatchedLockTarget> const& targets);
+
+    //! Discard uncommitted storage while retaining the suspended cache's logical state and page layout.
+    void releaseMemory();
+
+    //! Allocate replacement pages for released caches atomically, leaving them suspended.
+    static void materializeMemory(std::vector<KvCache*> const& caches);
 
     // Activate: lock active pages at their required levels. mCudaStream must already be set.
     // Internal — called by resume(). Not public (mirrors Python where activate() doesn't exist).
@@ -1027,6 +1010,7 @@ private:
     bool mTextOnly = false;
     int mNumReusableTokensBeforeHybridPruning;
     int mNumReusableTokensBeforePruning;
+    int mNumReusableTokensBeforeAlignment;
     bool mEnableRequestStats = false;
     int mNumCommittedBlocks;
     std::optional<CachedCudaEvent> mFinishEvent;
@@ -1062,11 +1046,8 @@ private:
     // SWA scratch slot support.
     bool mEnableSwaScratchReuse = false;
     TypedVec<LifeCycleId, ScratchSlots> mScratchSlots;
-
-    // This request's slot in the sparse cache arenas, which addresses its cells and the
-    // device-resident residency, recency and write-back scratch describing them in every
-    // life cycle at once. Taken when the cache joins a Batch, returned on removal,
-    // suspend() and close(). Empty unless some life cycle has its fetch path configured.
+    // Previously active caches resume after sleep without new-request utilization gating.
+    bool mResumeAfterSleep = false;
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

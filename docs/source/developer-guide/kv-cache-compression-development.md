@@ -54,7 +54,7 @@ paths through class attributes.
 | Integration path | Manager attribute | Execution point | Example |
 |---|---|---|---|
 | Iteration-driven | `uses_iteration_lifecycle = True` | PyExecutor resource-manager callbacks around model iterations | TriAttention periodic token eviction |
-| Storage-bound | `provides_cold_page_codec = True` | KVCM hot/cold migration | NVFP4 cold-page quantization |
+| Storage-bound | `provides_cold_page_codec = True` | KVCM hot/cold migration | NVFP4 and TurboQuant cold-page quantization |
 
 An iteration-driven method runs compression logic at request or model-iteration
 lifecycle boundaries. A storage-bound method runs when KVCM moves Pages across
@@ -331,62 +331,84 @@ rotary factors, never from theta or `rotary_emb_base`.
 
 Draft-model cold pages ignore both RoPE options and use single NVFP4.
 
-### 3C. Implement a level method
+#### TurboQuant cold pages
 
-A level method decides which committed blocks sit in which cache level of KVCM
-V2. A cache level is one hardware at one precision: `gpu.hi` (new tokens are
-written here), `gpu.lo` (low precision, read in place), `host.hi`, `host.lo`,
-`disk.hi`, `disk.lo`. Mixed precision "first N / last N" (`first_last_n`) is a
-level method. A level method uses both paths above: it is handed to KVCM
-as the cold-page codec provider before any pool exists, which is where KVCM
-reads the levels and transition-matrix cells the method declares, and it is
-registered for the iteration lifecycle.
+TurboQuant (`quant: turboquant`) is a second format on the same provider
+contract. `TurboQuantColdPageQuantizationCompression` shares the cold-page base
+class with the NVFP4 provider, including its row geometry, RoPE placement
+rules, buffer and layer layouts, and codec state, and differs in what it stores
+for each quantized piece and in where it receives Page indices.
 
-The user names the method in `kv_cache_compression_config` and may give the
-shares of the cache levels in `kv_cache_config.level_mix`; nothing else. Which
-levels are built and which cells of the transition matrix exist is declared by
-the method's class, and naming a method never changes a configuration object.
+- Which numbers are quantized: each buffer layout records the piece as
+  `quantized_range_start` and `quantized_range_elements`, as for NVFP4. With
+  `skip_rope_quantization: false` the piece is the whole K or V vector,
+  including widths that are not a power of two, such as the 576-number MLA
+  latent. With `true` the RoPE part is located by the same rules and the same
+  `_SKIP_ROPE_QUANTIZATION_MODEL_TYPES` as for NVFP4 and copied unchanged. The
+  codec refuses a piece that does not start and end on a multiple of 16 numbers,
+  that has 1024 numbers or more, that is wider than 512 numbers with a rest after
+  its 256-number instances that is not a power of two, or that splits into more
+  than four power-of-two pieces.
+- DeepSeek-V4 compressed (CSA) rows follow `skip_rope_quantization` as for
+  NVFP4: the whole 512-number row is quantized, or with `true` the 448 NoPE
+  numbers, and the 64 RoPE numbers are copied unchanged. The indexer cache is
+  always copied unchanged; `nvfp4_residual_dim` has no TurboQuant counterpart
+  and is rejected. An HCA cache co-located with the CSA cache in one
+  lifecycle is stored unchanged by the provider; the other DeepSeek-V4
+  lifecycles keep the lossless fallback.
+- Draft KVCMs ignore `skip_rope_quantization` and quantize whole vectors, as
+  for NVFP4. Every KVCM still gets its own codec state; the seed-determined
+  rotations and codebooks are shared by the KVCMs of one provider.
+- Each vector carries one BF16 scale per TurboQuant instance, computed while
+  encoding from the vector itself: the format needs no calibration artifact or
+  checkpoint metadata.
+- The provider reports `ColdPageIndexLocation.DEVICE`, so KVCM stages each
+  batch's Page-index pairs in device memory and the kernels read them on the
+  supplied stream; the NVFP4 provider uses `HOST`.
+- `validate_kv_cache_compression_compatibility()` requires compute capability
+  8.0 or newer, because the kernels are Triton and use `tl.dot`.
+  `create_kv_cache_compression_manager()` rejects an active NVFP4 KV cache,
+  where the NVFP4 format instead skips cold-page quantization and lets KVCM
+  migrate NVFP4 KV losslessly.
 
-1. Add a `KvLevelMethodConfig` subclass in `llm_args.py` (steps of section 1).
-   The base class answers the three capabilities once: the physical KV length
-   never changes, block reuse and speculative decoding are supported.
-2. Add one factory branch in `create_kv_cache_compression_manager()`, next to
-   the other level methods (before the HELIX check; what a level layout
-   supports is decided when KVCM is built).
-3. Subclass `KvLevelPolicy` in
-   `tensorrt_llm/_torch/kv_cache_compression/<name>/<name>.py`. Declare
-   `requires_levels` and `requires_transfers` (the matrix cells the method
-   defines) and, if it has one, its own default shares
-   (`default_lo_fraction`); override the decision points it needs, and act
-   only through `self.kv`: page information (`blocks`, `block_counters`,
-   `levels`), the general `transfer` to a level, and the retention hints for
-   the engine's own memory-pressure path. A method that declares no
-   low-precision level (it only observes, or gives retention hints) runs on
-   the cache tiers the Host and Disk settings give, as without a method.
-4. Do not edit KVCM, the level-mix runtime, or
-   `kv_cache_compression/level_policy/` for a new method.
+The cold page of a lifecycle is the concatenation, in layer and buffer order, of
+one 16-byte aligned section per hot buffer. A buffer stored unchanged takes its
+raw bytes. A quantized buffer with `R` rows (KV heads times tokens of the Page)
+holds these regions, each padded to 16 bytes:
 
-The executor's resource cycle delivers the five lifecycle hooks as for every
-compression manager, plus `on_step_end` / `on_blocks_committed` (every pass,
-after the commits: the moment blocks may move), `on_request_last_step` (a
-request that finished, while its KV cache is still open: the executor frees a
-finished request before the step end of the pass it ended in, so this is the
-request's last decision point; its default body is `on_step_end` for that one
-request, so a method that decides in `on_step_end` overrides nothing) and
-`on_level_pressure` (polled after the fact). KVCM tells the method what
-happens inside the scheduler's
-pass: admission, resume, suspension, and the closing of a KV cache. These,
-and `on_level_pressure`, are notes: the level API refuses a move in them.
+| Region | Contents |
+|---|---|
+| Code planes | Codes of `b` bits split into 4-, 2- and 1-bit planes (3 bits = 2 + 1). Each plane is chunk-major, `[chunks of C coordinates][R rows][C * w / 8 bytes]`, so every tile of rows writes and reads contiguous bytes. |
+| Scalars | BF16 per row: the least-squares scale of every instance. |
+| Raw elements | The elements of each row outside the quantized range (RoPE), unchanged. |
 
-Rules: a request is admitted when it fits `gpu.hi` by itself; memory pressure
-is the engine's own and never calls or waits for a method; every move is best
-effort. The codec is the model family's by default; a method supplies its own
-by returning a codec from `create_cold_page_codec` (KVCM asks the method) or
-by setting `self.codec_provider`, and either way the codec callbacks live on a
-separate provider object that references neither the method nor KVCM. The
-complete author's guide, with the hook table (the order of a request's hooks
-and what each receives) and the `LevelApi` members, is the module docstring of
-`tensorrt_llm/_torch/kv_cache_compression/level_method.py`.
+Rows whose width is not a power of two (448 = 256 + 128 + 64) are loaded as
+power-of-two pieces and rotated by one full `N x N` matrix: one TurboQuant
+instance per vector. Rows wider than 512 (the 576-value MLA latent) hold
+several instances (256 + 256 + 64), because decoding
+accumulates every output value of an instance in tensor memory (512 fp32
+columns, shared with the staged operand); each instance decodes in its own
+launch over its own chunks of the code planes. A single 512-value instance
+accumulates its output columns in two halves of 256 on SM100-family GPUs, so that
+128-row tiles fit tensor memory; its codes are read once, kept in registers as
+32-bit words, and unpacked again for the second half. All buffers of a
+lifecycle with the same geometry and dtype share one kernel launch, driven by
+a device table of hot base addresses, Slot strides and cold offsets; buffers
+stored unchanged share one copy launch. Kernels are compiled in `configure()`
+and launched without the JIT dispatcher, directly on the KVCM stream.
+
+### 3C. Move Pages between cache levels
+
+A method that moves Pages between the cache levels of KVCacheManagerV2 states the transitions it uses
+with the `level_transition_cells` property of `KVCacheCompressionManager`: a mapping
+`{(source level, destination level): kind}`, where a level is `gpu.hi`, `gpu.lo`, `host.hi`, `host.lo`,
+`disk.hi` or `disk.lo`, and the kind is `algorithm` (the method moves Pages along the pair) or `both`
+(memory pressure uses the pair as well). KVCacheManagerV2 reads these cells when it builds its levels,
+next to the cells of the configured features, and refuses a pair that has no conversion.
+To set how each hardware's KV budget is split between its two levels, a method overrides
+`level_shares(manager)` and returns `{"gpu" | "host" | "disk": share of that budget for the low-precision level}`;
+the split is fixed when the levels are built, a share set in `kv_cache_config.cache_levels` overrides it, and a
+hardware the method leaves out takes the built-in default.
 
 ### 4. Add method-specific kernels
 

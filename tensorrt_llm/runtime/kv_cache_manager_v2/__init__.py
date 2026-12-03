@@ -85,12 +85,9 @@ CacheTier = _cpp.CacheTier
 # Level table: precision per cache level, the conversion between two levels, and where evicted pages fall.
 CachePrecision = _cpp.CachePrecision
 MigrationOp = _cpp.MigrationOp
-HotPressurePreference = _cpp.HotPressurePreference
-LevelRouteConfig = _cpp.LevelRouteConfig
 # Transition matrix (who may take each ordered pair of levels) and the general transfer of an algorithm.
 TransitionKind = _cpp.TransitionKind
 TransferResult = _cpp.TransferResult
-generate_transition_matrix = _cpp.generate_transition_matrix
 CorruptedError = _cpp.CorruptedError
 CuError = _cpp.CuError
 CuOOMError = _cpp.CuOOMError
@@ -153,12 +150,12 @@ class _KVCacheManagerConfigFieldSpec:
     regions: object = None
     host_mem_backing: object = None
     cold_typical_step: object = None
+    reuse_match_alignment: int = 1
     # Level table. Listed here so that dataclasses.replace() keeps them: a field missing from this class is
     # silently dropped by every replace(config, ...), which would turn the level table off without an error.
     cache_tier_precisions: object = None
-    level_routes: object = None
+    transition_cells: object = None
     cache_tier_skipped_layer_groups: object = None
-    read_in_place_layer_groups: object = None
 
 
 KVCacheManagerConfig.__dataclass_fields__ = _KVCacheManagerConfigFieldSpec.__dataclass_fields__
@@ -176,6 +173,7 @@ RemoteMemError = _cpp.RemoteMemError
 RemoteCacheTierConfig = _cpp.RemoteCacheTierConfig
 RemoteTransferConfig = _cpp.RemoteTransferConfig
 RemoteTransport = _cpp.RemoteTransport
+ResourceBusyError = _cpp.ResourceBusyError
 PageIndexConverter = _cpp.PageIndexConverter
 PageIndexMode = _cpp.PageIndexMode
 PageStatus = _cpp.PageStatus
@@ -283,12 +281,9 @@ __all__ = [
     "KVCacheEventManager",
     "KVCacheManager",
     "KVCacheManagerConfig",
-    "HotPressurePreference",
-    "LevelRouteConfig",
     "MigrationOp",
     "TransitionKind",
     "TransferResult",
-    "generate_transition_matrix",
     "KVCacheRemovedData",
     "KVCacheStoredBlockData",
     "KVCacheStoredData",
@@ -307,6 +302,7 @@ __all__ = [
     "RemoteCacheTierConfig",
     "RemoteTransferConfig",
     "RemoteTransport",
+    "ResourceBusyError",
     "PageIndexConverter",
     "PlannedDropHandle",
     "PoolGroupPeakBlockStats",

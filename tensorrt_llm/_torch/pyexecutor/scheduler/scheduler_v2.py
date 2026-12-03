@@ -18,6 +18,7 @@ import os
 from collections import Counter
 from typing import Callable, Optional
 
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.hooks import level_hooks_active
 from tensorrt_llm.llmapi.llm_args import (
     CapacitySchedulerPolicy,
     ContextChunkingPolicy,
@@ -27,8 +28,6 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import RemoteMemError
 
 from ...disaggregation import diagnostics as disagg_diagnostics
-from ..kv_cache.level_mix_api import level_hooks_active
-from ..kv_cache.level_mix_switch import level_mix_enabled
 from ..llm_request import (
     LlmRequest,
     LlmRequestState,
@@ -193,9 +192,9 @@ class KVCacheV2Scheduler(RequestScheduler):
     _lost_kv_error: Optional[RemoteMemError] = None
     # (request, error message) of requests that lost KV pages and cannot recompute them; take_lost_kv_requests.
     _lost_kv_requests: tuple = ()
-    # Level-mix only (None otherwise): the longest request the KV cache manager serves, as read at
-    # construction (for the log and for tests); see _level_mix_refused.
-    _level_mix_request_limit: Optional[int] = None
+    # Cache levels only (None otherwise): the longest request the KV cache manager serves, as read at
+    # construction (for the log and for tests); see _cache_levels_refused.
+    _cache_levels_request_limit: Optional[int] = None
     # Managers whose remote cache level failing stops this rank (recover_lost_kv_per_rank=False); empty otherwise.
     _lockstep_remote_managers: tuple = ()
 
@@ -318,15 +317,16 @@ class KVCacheV2Scheduler(RequestScheduler):
             self.chunking_enabled = True
             self.chunking_policy = ctx_chunk_config[0]
             self.chunk_unit_size = ctx_chunk_config[1]
-        if level_mix_enabled():
-            # Level-mix (off unless kv_cache_config.level_mix or TRTLLM_KV_LEVEL_MIX is set): a request that
-            # cannot fit GPU cache level 0 by itself is refused directly; see _level_mix_refused. Nothing
-            # else of the scheduling changes: chunks, waiting, eviction and recompute are as without it.
-            self._level_mix_request_limit = kv_cache_manager.level_mix_request_limit()
-            if self._level_mix_request_limit is not None:
+        if level_hooks_active():
+            # Cache levels (a KV cache manager of this process runs cache levels; the manager says whether it is
+            # this one): a request that cannot fit GPU cache level 0 by itself is refused directly; see
+            # _cache_levels_refused. Nothing else of the scheduling changes: chunks, waiting, eviction and
+            # recompute are as without it.
+            self._cache_levels_request_limit = kv_cache_manager.cache_levels_request_limit()
+            if self._cache_levels_request_limit is not None:
                 logger.info(
-                    "KVCacheV2Scheduler: level-mix refuses a request longer than "
-                    f"{self._level_mix_request_limit} tokens (prompt and generated tokens), what GPU cache "
+                    "KVCacheV2Scheduler: cache-levels refuses a request longer than "
+                    f"{self._cache_levels_request_limit} tokens (prompt and generated tokens), what GPU cache "
                     "level 0 holds of one request"
                 )
 
@@ -1646,7 +1646,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # under disagg keep their layers in that manager (MTP/Eagle fold them
         # in; DFlash uses explicit draft layer specs). A separate draft manager
         # gets no transfer and no paired-reuse path here.
-        if level_hooks_active() and (self._level_mix_refused(req) or self._incoming_levels_refused(req)):
+        if level_hooks_active() and self._cache_levels_refused(req):
             return ScheduleAction.SKIP, 0
         try:
             prepared = self.kv_cache_manager.prepare_disagg_gen_init(req)
@@ -1682,7 +1682,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         A loading request remains outside the schedulable state range.
         """
         first_chunk = req.is_first_context_chunk
-        if level_hooks_active() and self._level_mix_refused(req):
+        if level_hooks_active() and self._cache_levels_refused(req):
             return ScheduleAction.SKIP, 0, False
         if self.chunking_enabled:
             if (
@@ -2486,7 +2486,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         Returns ``(action, tokens, scheduled_beam_width, req_it_end)``.
         *tokens* is meaningful only when *action* is ``SCHEDULED``.
         """
-        if level_hooks_active() and self._level_mix_refused(req):
+        if level_hooks_active() and self._cache_levels_refused(req):
             return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
         beam_width = (
             1 if self._single_beam else req.get_beam_width_by_iter(for_next_iteration=False)
@@ -2679,10 +2679,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         lost, self._lost_kv_requests = self._lost_kv_requests, ()
         return list(lost)
 
-    def _level_mix_refused(self, req: LlmRequest) -> bool:
-        """Level-mix: fail ``req`` now when it can never fit GPU cache level 0 by itself.
+    def _cache_levels_refused(self, req: LlmRequest) -> bool:
+        """Cache levels: fail ``req`` now when it can never fit GPU cache level 0 by itself.
 
-        The KV cache manager says so (``KVCacheManagerV2.level_mix_refusal``): its prompt plus one generated
+        The KV cache manager says so (``KVCacheManagerV2.cache_levels_refusal``): its prompt plus one generated
         token, or the tokens it has reached while generating, are more than level 0 holds of one request.
         Such a request would otherwise wait for room that never comes, or run its KV cache past the page
         table of one request. It is handed to the executor with the manager's message, on the channel of
@@ -2692,38 +2692,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         Returns:
             Whether the request was refused (the caller skips it).
         """
-        message = self.kv_cache_manager.level_mix_refusal(req)
+        message = self.kv_cache_manager.cache_levels_refusal(req)
         if message is None:
             return False
         logger.warning_once(
             f"[V2Scheduler] Refusing request {req.py_request_id}: {message}",
-            key=f"level_mix_refused_{id(self)}_{req.py_request_id}",
-        )
-        self._clear_request_runtime_state(req)
-        if all(refused is not req for refused, _ in self._lost_kv_requests):
-            self._lost_kv_requests = (*self._lost_kv_requests, (req, message))
-        return True
-
-    def _incoming_levels_refused(self, req: LlmRequest) -> bool:
-        """Level-mix, disaggregated serving: fail ``req`` now when this server can never receive it as the
-        level list of the context server's answer says.
-
-        The pages that arrive in the low-precision GPU level are more than that level holds here, or the
-        list does not fit this server's levels (``disaggregation/resource/levels.py: incoming_refusal``).
-        "No room right now" is not refused: the allocation answers False and the request is tried again in
-        the next pass, as for level 0. Refused as ``_level_mix_refused`` refuses.
-
-        Returns:
-            Whether the request was refused (the caller skips it).
-        """
-        from tensorrt_llm._torch.disaggregation.resource.levels import incoming_refusal
-
-        message = incoming_refusal(self.kv_cache_manager, req)
-        if message is None:
-            return False
-        logger.warning_once(
-            f"[V2Scheduler] Refusing request {req.py_request_id}: {message}",
-            key=f"incoming_levels_refused_{id(self)}_{req.py_request_id}",
+            key=f"cache_levels_refused_{id(self)}_{req.py_request_id}",
         )
         self._clear_request_runtime_state(req)
         if all(refused is not req for refused, _ in self._lost_kv_requests):
