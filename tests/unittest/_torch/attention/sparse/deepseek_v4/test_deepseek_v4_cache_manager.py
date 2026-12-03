@@ -2291,9 +2291,8 @@ def test_sparse_offload_initializes_for_mtp_verify_tokens() -> None:
             for layer in config.layers
             if isinstance(layer, AttentionLayerConfig) and layer.sparse_cache is not None
         }
-        # The default factor doubles per verify token: four selections of eight units
-        # beside the units in flight, in whole cells of 32 units.
-        assert caches == {64}
+        # Both eight-unit selections and the units in flight fit in one 32-unit cell.
+        assert caches == {32}
     finally:
         manager.shutdown()
 

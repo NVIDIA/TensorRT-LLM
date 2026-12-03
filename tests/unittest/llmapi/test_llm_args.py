@@ -6444,7 +6444,7 @@ class TestDeepSeekV4SparseAttentionConfig:
         config = DeepSeekV4SparseAttentionConfig()
 
         assert config.kv_cache_offload_config == SparseKvCacheOffloadConfig()
-        assert config.kv_cache_offload_config.gpu_cache_factor == 2.0
+        assert config.kv_cache_offload_config.gpu_cache_factor is None
         assert config.kv_cache_offload_config.host_history_size is None
         assert config.get_kv_cache_offload_config() is None
         # Defaults stay valid when a dump passes every field back explicitly.

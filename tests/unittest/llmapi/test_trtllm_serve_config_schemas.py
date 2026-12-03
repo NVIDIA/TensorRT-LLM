@@ -2031,7 +2031,16 @@ def test_sparse_offload_linear_mtp_launch(schemas, filename, options, valid):
     "config_name", ["DeepSeekSparseAttentionConfig", "DeepSeekV4SparseAttentionConfig"]
 )
 @pytest.mark.parametrize("enabled", [None, False, True])
-@pytest.mark.parametrize("sizing", [{}, {"gpu_cache_factor": 3.0}, {"host_history_size": 1 << 30}])
+@pytest.mark.parametrize(
+    "sizing",
+    [
+        {},
+        {"gpu_cache_factor": None},
+        {"gpu_cache_factor": 2.0},
+        {"gpu_cache_factor": 3.0},
+        {"host_history_size": 1 << 30},
+    ],
+)
 def test_shared_sparse_offload_sizing_rule(
     schemas: dict[str, dict],
     filename: str,
@@ -2045,7 +2054,7 @@ def test_shared_sparse_offload_sizing_rule(
     values = {"kv_cache_offload_config": sizing}
     if enabled is not None:
         values["enable_kv_cache_offload"] = enabled
-    valid = not sizing or enabled is True
+    valid = sizing in ({}, {"gpu_cache_factor": None}, {"gpu_cache_factor": 2.0}) or enabled is True
     schema = {"$ref": f"#/$defs/{config_name}", "$defs": schemas[filename]["$defs"]}
     assert Draft202012Validator(schema).is_valid(values) == valid
     if valid:

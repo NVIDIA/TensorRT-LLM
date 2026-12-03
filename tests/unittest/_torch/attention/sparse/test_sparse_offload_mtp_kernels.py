@@ -280,7 +280,7 @@ def test_cache_rejects_queries_whose_selections_exceed_the_probe():
 
 
 def test_cache_shrinks_to_the_resolve_the_device_holds():
-    # GLM-5.2 MTP4: the default factor asks for ten selections, which the probe caps at
+    # GLM-5.2 MTP4: a factor of two asks for ten selections, which the probe caps at
     # 16256 units. A device whose resolve holds 15968 entries beside the row gets the
     # most whole 128-unit cells below that, still above all five queries' selections.
     asked = []

@@ -1053,16 +1053,17 @@ class SparseKvCacheOffloadConfig(StrictBaseModel):
     host memory, and each request keeps a GPU cache of the units its selections
     name.
     """
-    gpu_cache_factor: float = Field(
-        default=2.0,
+    gpu_cache_factor: Optional[float] = Field(
+        default=None,
         ge=1.0,
         status="prototype",
         description=
         "GPU cache size per request in multiples of the units selected by all query "
         "tokens in one decode step. A factor of 1 holds their selections and the units "
         "being written, rounded up to whole pages. Larger values retain more history "
-        "between steps. Multi-query decode caps retention at the device resolve limit."
-    )
+        "between steps. When unset, single-query decode retains two selections and "
+        "multi-query decode retains one per query token. Multi-query decode caps "
+        "retention at the device resolve limit.")
     host_history_size: Optional[NonNegativeInt] = Field(
         default=None,
         status="prototype",
@@ -1149,8 +1150,11 @@ class _SparseKvCacheOffloadConfigMixin(StrictBaseModel):
 
     @model_validator(mode="after")
     def _validate_offload_sizing(self) -> "_SparseKvCacheOffloadConfigMixin":
-        if not self.enable_kv_cache_offload and self.kv_cache_offload_config != SparseKvCacheOffloadConfig(
-        ):
+        sizing = self.kv_cache_offload_config
+        # Serialized single-query configurations can carry their default factor of two.
+        if not self.enable_kv_cache_offload and (
+                sizing.gpu_cache_factor not in (None, 2.0)
+                or sizing.host_history_size is not None):
             raise ValueError(
                 "kv_cache_offload_config requires enable_kv_cache_offload=True."
             )

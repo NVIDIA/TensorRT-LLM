@@ -1098,8 +1098,9 @@ default to one.
   `2k`–`4k` is the starting range reported by HiSparse, subject to the configuration minimum.
 
 The Python managers size `N` from `SparseKvCacheOffloadConfig.gpu_cache_factor`, in
-selections per query token. A factor of 1 reserves the worst-case row. The default of 2
-retains up to two selections per query token. For multi-query decode the result is capped at the largest whole-page
+selections per query token. Single-query decode defaults to two selections. Multi-query decode
+defaults to one selection per query, which reserves the worst-case row. An explicit factor
+applies to every query. For multi-query decode the result is capped at the largest whole-page
 cache the probe can name (16,256 token units at 128 per page) and the resolve can hold in the
 device's shared memory beside the row (`sparse_resolve_max_cache_entries`), but never below
 `S * k + H`; a configuration whose floor is above that cap is refused at startup. At GLM-5.2

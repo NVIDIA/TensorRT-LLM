@@ -74,11 +74,19 @@ def _deepseek_v4_config() -> PretrainedConfig:
 
 
 @pytest.mark.parametrize(
-    "sizing",
-    [{}, {"host_history_size": 1 << 30}, {"gpu_cache_factor": 2.0}, {"gpu_cache_factor": 1.0}],
+    "sizing, single_query_units, mtp_units",
+    [
+        ({}, 4224, 8320),
+        ({"gpu_cache_factor": None}, 4224, 8320),
+        ({"host_history_size": 1 << 30}, 4224, 8320),
+        ({"gpu_cache_factor": 2.0}, 4224, 16256),
+        ({"gpu_cache_factor": 1.0}, 2176, 8320),
+    ],
 )
-def test_deepseek_v4_cache_sizing_survives_config_round_trip(tmp_path, monkeypatch, sizing):
-    """Explicit and omitted defaults retain the same number of selections per query."""
+def test_deepseek_v4_cache_sizing_survives_config_round_trip(
+    tmp_path, monkeypatch, sizing, single_query_units, mtp_units
+):
+    """Serialization preserves automatic sizing and explicit per-query retention."""
     monkeypatch.setattr(
         "tensorrt_llm._torch.model_config.load_pretrained_config",
         lambda *args, **kwargs: _deepseek_v4_config(),
@@ -95,15 +103,16 @@ def test_deepseek_v4_cache_sizing_survives_config_round_trip(tmp_path, monkeypat
     ).sparse_attention_config
 
     offload = resolved.kv_cache_offload_config
-    cache = sparse_cache_config(
-        gpu_cache_factor=offload.gpu_cache_factor,
-        num_selected_units=2048,
-        unit_tokens=1,
-        tokens_per_block=128,
-        max_in_flight_tokens=10,
-        queries_per_request=4,
-    )
-    assert cache.max_cached_units == (8320 if sizing.get("gpu_cache_factor") == 1.0 else 16256)
+    for queries, expected in [(1, single_query_units), (4, mtp_units)]:
+        cache = sparse_cache_config(
+            gpu_cache_factor=offload.gpu_cache_factor,
+            num_selected_units=2048,
+            unit_tokens=1,
+            tokens_per_block=128,
+            max_in_flight_tokens=10,
+            queries_per_request=queries,
+        )
+        assert cache.max_cached_units == expected
 
 
 @pytest.mark.parametrize("enabled", [False, True])

@@ -585,6 +585,8 @@ def _serve_schema() -> dict:
         }
     ]
     # Offload sizing requires enablement on every backend that exposes the pair.
+    inactive_sizing = {name: {"const": field["default"]} for name, field in sizing.items()}
+    inactive_sizing["gpu_cache_factor"] = {"enum": [None, 2.0]}
     for config in schema["$defs"].values():
         config_properties = config.get("properties", {})
         if {"enable_kv_cache_offload", "kv_cache_offload_config"} <= config_properties.keys():
@@ -597,10 +599,7 @@ def _serve_schema() -> dict:
                     "else": {
                         "properties": {
                             "kv_cache_offload_config": {
-                                "properties": {
-                                    name: {"const": field["default"]}
-                                    for name, field in sizing.items()
-                                },
+                                "properties": inactive_sizing,
                             },
                         },
                     },

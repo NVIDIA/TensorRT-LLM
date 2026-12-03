@@ -930,9 +930,11 @@ def _test_sparse_offload_long_context(
         gen_server_config["per_request_spec_decode_stats"] = True
         gen_server_config["disable_overlap_scheduler"] = False
     offload_config = copy.deepcopy(gen_server_config)
-    offload_config["sparse_attention_config"].update(
-        enable_kv_cache_offload=True,
-        kv_cache_offload_config={"gpu_cache_factor": 1.0})
+    offload_config["sparse_attention_config"]["enable_kv_cache_offload"] = True
+    if not max_draft_len:
+        offload_config["sparse_attention_config"]["kv_cache_offload_config"] = {
+            "gpu_cache_factor": 1.0
+        }
     deterministic_env = {
         "TLLM_LOG_LEVEL": "info",
         "TLLM_LOG_LEVEL_BY_MODULE": "info:_torch",

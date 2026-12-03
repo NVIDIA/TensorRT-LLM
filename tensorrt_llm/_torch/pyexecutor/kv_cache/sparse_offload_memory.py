@@ -645,7 +645,7 @@ def sparse_cache_config(
     num_selected_units: int,
     unit_tokens: int | None,
     tokens_per_block: int,
-    gpu_cache_factor: float,
+    gpu_cache_factor: float | None,
     max_in_flight_tokens: int,
     selection_id: int | None = None,
     queries_per_request: int = 1,
@@ -665,7 +665,8 @@ def sparse_cache_config(
         unit_tokens: Tokens one unit covers, or None when a unit is a whole page.
             Must divide ``tokens_per_block``.
         tokens_per_block: Tokens per page.
-        gpu_cache_factor: Selections retained per query token, at least 1.
+        gpu_cache_factor: Selections retained per query token, at least 1. None keeps two
+            selections for single-query decode and one per query for multi-query decode.
         max_in_flight_tokens: Tokens a request may hold between its history and its
             capacity. Must be the ``sparse_max_in_flight_tokens`` of the manager
             config the layer goes into: the native manager checks the cache against it.
@@ -697,6 +698,8 @@ def sparse_cache_config(
     # page is one of them. None is this helper's convenience, not the config's.
     resolved_unit_tokens = tokens_per_block // units_per_page
     in_flight_units = sparse_max_in_flight_units(max_in_flight_tokens, resolved_unit_tokens)
+    if gpu_cache_factor is None:
+        gpu_cache_factor = 2.0 if queries_per_request == 1 else 1.0
     cells = sparse_cache_cells(
         gpu_cache_factor, queries_per_request * num_selected_units, units_per_page, in_flight_units
     )
