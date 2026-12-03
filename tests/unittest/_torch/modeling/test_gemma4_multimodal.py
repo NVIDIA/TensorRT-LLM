@@ -491,6 +491,25 @@ def test_gemma4_full_predecoded_video_uses_selected_frame_count() -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "metadata",
+    [{}, {"fps": 10.0, "total_num_frames": 40, "frames_indices": list(range(40))}],
+    ids=["no-metadata", "complete-loader-record"],
+)
+def test_gemma4_complete_video_uses_checkpoint_frame_count(metadata: dict) -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    processor = _make_normalization_processor(None)
+    processor._processor = SimpleNamespace(video_processor=Gemma4VideoProcessor(do_resize=False))
+    video = VideoData([Image.new("RGB", (96, 48))] * 40, metadata)
+    _, output = processor.call_with_text_prompt(
+        {"prompt": "<|video|>", "multi_modal_data": {"video": [video]}}, None
+    )
+    # The checkpoint samples 32 frames from a complete clip unless the request disables sampling.
+    assert output["multimodal_data"]["video"]["num_frames"] == [32]
+
+
+@pytest.mark.cpu_only
 def test_gemma4_video_requires_frame_counts():
     data = _processed_video_data(Gemma4VideoProcessor(max_soft_tokens=70, do_resize=False))
     _with_item_metadata(data, _make_item_input_processor())

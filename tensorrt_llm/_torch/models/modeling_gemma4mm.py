@@ -600,10 +600,10 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         """Report the largest legal encoder item of each modality.
 
         Every image and video frame is padded to its processor's patch count, so all images cost
-        the same. The video processor's ``num_frames`` bounds a video at startup. Under a token
-        budget, a video holds as many frames as fit, even beyond that default: preprocessing keeps
-        every frame the media loader decoded (``do_sample_frames=False``), and admission checks
-        only the budget.
+        the same. The video processor's ``num_frames`` bounds a video at startup, and sampling
+        reduces a complete clip to that count. Under a token budget, a video holds as many frames
+        as fit, even beyond that default: an already sampled clip, or one with sampling disabled,
+        keeps every delivered frame, and admission checks only the budget.
         """
         max_tokens_per_item: dict[str, int] = {}
         if self._image_processor is not None:
