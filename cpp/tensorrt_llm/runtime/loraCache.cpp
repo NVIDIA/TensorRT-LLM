@@ -877,22 +877,45 @@ void LoraCache::copyTask(TaskIdType taskId, LoraCache& deviceCache, bool markDon
     TaskValuePtr otherTaskValue = optOtherTaskValuePtr.value();
 
     std::vector<size_t> newPageIds{};
+
+    struct CopyTaskRollbackGuard
+    {
+        LoraCache& hostCache;
+        LoraCache& deviceCache;
+        TaskIdType taskId;
+        TaskValuePtr const& hostTaskValue;
+        TaskValuePtr const& deviceTaskValue;
+        std::vector<size_t>& claimedDevicePages;
+        bool active{true};
+
+        ~CopyTaskRollbackGuard()
+        {
+            if (!active)
+            {
+                return;
+            }
+            if (!claimedDevicePages.empty())
+            {
+                std::lock_guard<std::mutex> pageLk(deviceCache.mPagesMutex);
+                deviceCache.mCachePageManager->releasePages(claimedDevicePages);
+            }
+            std::scoped_lock lk(hostCache.mCacheMutex, deviceCache.mCacheMutex);
+            deviceCache.mInProgressTasks.erase(deviceTaskValue->it);
+            deviceCache.mCacheMap.erase(taskId);
+            hostTaskValue->loaded = true;
+            if (hostTaskValue->done && hostTaskValue->inProgress)
+            {
+                hostCache.moveTaskToDoneLocked(*hostTaskValue);
+            }
+        }
+    } rollbackGuard{*this, deviceCache, taskId, taskValue, otherTaskValue, newPageIds};
+
     try
     {
         newPageIds = deviceCache.claimPagesWithEvict(neededPages);
     }
-    catch (std::runtime_error& e)
+    catch (std::runtime_error const& e)
     {
-        {
-            std::scoped_lock lk(mCacheMutex, deviceCache.mCacheMutex);
-            deviceCache.mInProgressTasks.erase(otherTaskValue->it);
-            deviceCache.mCacheMap.erase(taskId);
-            taskValue->loaded = true;
-            if (taskValue->done && taskValue->inProgress)
-            {
-                moveTaskToDoneLocked(*taskValue);
-            }
-        }
         throw std::runtime_error("Couldn't claim pages during copyTask -- " + std::string(e.what()));
     }
 
@@ -925,29 +948,21 @@ void LoraCache::copyTask(TaskIdType taskId, LoraCache& deviceCache, bool markDon
         event.synchronize();
     }
 
-    bool otherIsDone;
+    rollbackGuard.active = false;
+
     {
-        // otherTaskValue belongs to deviceCache's mCacheMap, so it must be guarded by
-        // deviceCache's mCacheMutex, not this (host) cache's mCacheMutex.
-        std::lock_guard<std::mutex> lk(deviceCache.mCacheMutex);
-        otherIsDone = otherTaskValue->done;
+        std::scoped_lock lk(mCacheMutex, deviceCache.mCacheMutex);
         otherTaskValue->loadInProgress = false;
         otherTaskValue->loaded = true;
-    }
-    if (otherIsDone)
-    {
-        deviceCache.markTaskDone(taskId);
-    }
-
-    bool isDone;
-    {
-        std::lock_guard<std::mutex> lk(mCacheMutex);
-        isDone = taskValue->done;
+        if (otherTaskValue->done && otherTaskValue->inProgress)
+        {
+            deviceCache.moveTaskToDoneLocked(*otherTaskValue);
+        }
         taskValue->loaded = true;
-    }
-    if (isDone)
-    {
-        markTaskDone(taskId);
+        if (taskValue->done && taskValue->inProgress)
+        {
+            moveTaskToDoneLocked(*taskValue);
+        }
     }
     TLLM_LOG_DEBUG("%s stop", __PRETTY_FUNCTION__);
 }

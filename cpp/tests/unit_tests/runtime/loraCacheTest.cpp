@@ -426,11 +426,28 @@ TEST_F(LoraCacheTest, evictionPreservesCacheOnFailure)
     // the incomplete device entry (concurrency/TSan coverage is verified out-of-tree).
     LoraCachePageManagerConfig smallDevConfig(MemoryType::kGPU, tensorrt_llm::DataType::kFLOAT, 1, 1, 1, 64, 1);
     LoraCache smallDevCache(smallDevConfig, *mModelConfig, *mWorldConfig, *mManager);
-    EXPECT_THAT([&] { cache.copyTask(1, smallDevCache, false); },
+    EXPECT_THAT([&] { cache.copyTask(1, smallDevCache, /*markDone=*/false); },
         testing::Throws<std::runtime_error>(
             testing::Property(&std::runtime_error::what, testing::HasSubstr("Couldn't claim pages during copyTask"))));
     EXPECT_TRUE(cache.isLoaded(1));
     EXPECT_FALSE(smallDevCache.has(1));
+
+    // copyTask with markDone=true transitions the device task to done via moveTaskToDoneLocked,
+    // and markAllDone() moves every remaining loaded in-progress host task to done.
+    LoraCachePageManagerConfig devConfig(MemoryType::kGPU, tensorrt_llm::DataType::kFLOAT, 2, 2, 1, 64, 1);
+    LoraCache devCache(devConfig, *mModelConfig, *mWorldConfig, *mManager);
+    cache.copyTask(1, devCache, /*markDone=*/true);
+    EXPECT_TRUE(devCache.isLoaded(1));
+    EXPECT_TRUE(devCache.isDone(1));
+
+    cache.markAllDone();
+    EXPECT_TRUE(cache.isDone(1));
+    EXPECT_TRUE(cache.isDone(3));
+    // Both tasks in the 4-page host cache are now evictable, so a 4-page task can reclaim them.
+    putSyntheticTask(cache, 4, 4);
+    EXPECT_TRUE(cache.isLoaded(4));
+    EXPECT_FALSE(cache.has(1));
+    EXPECT_FALSE(cache.has(3));
 }
 
 TEST_F(LoraCacheTest, splitTransposeCpu)
