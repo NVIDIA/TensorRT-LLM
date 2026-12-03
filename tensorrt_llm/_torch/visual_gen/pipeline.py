@@ -1163,7 +1163,7 @@ class BasePipeline(nn.Module):
             f"world_size={dist.get_world_size(vgm.vae_group)}"
         )
 
-    def _torch_compile_options(self) -> Optional[Dict[str, Any]]:
+    def _torch_compile_options(self) -> dict[str, str | int | bool] | None:
         """Optional TorchInductor options passed to ``torch.compile``."""
         return None
 
@@ -1183,7 +1183,7 @@ class BasePipeline(nn.Module):
         # does not improve performance a lot.
         compile_mode = "default"
         compile_options = self._torch_compile_options()
-        compile_kwargs: Dict[str, Any] = {
+        compile_kwargs: dict[str, Any] = {
             "dynamic": None,
             "fullgraph": tc_config.enable_fullgraph,
         }

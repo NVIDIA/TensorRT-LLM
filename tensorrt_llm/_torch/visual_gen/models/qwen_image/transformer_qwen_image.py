@@ -233,7 +233,10 @@ class AdaLayerNormContinuous(nn.Module):
             self.norm = RMSNorm(hidden_size=embedding_dim, eps=eps, has_weights=elementwise_affine)
         else:
             raise ValueError(f"unknown norm_type {norm_type}")
-        self.batch_invariant_compile = False
+        self._batch_invariant_compile = False
+
+    def set_batch_invariant_compile(self, enabled: bool) -> None:
+        self._batch_invariant_compile = enabled
 
     def _forward_impl(self, x: torch.Tensor, conditioning_embedding: torch.Tensor) -> torch.Tensor:
         emb = self.linear(self.silu(conditioning_embedding).to(x.dtype))
@@ -254,7 +257,7 @@ class AdaLayerNormContinuous(nn.Module):
         return self._forward_impl(x, conditioning_embedding)
 
     def forward(self, x: torch.Tensor, conditioning_embedding: torch.Tensor) -> torch.Tensor:
-        if self.batch_invariant_compile:
+        if self._batch_invariant_compile:
             return self._forward_batch_invariant(x, conditioning_embedding)
         return self._forward_default(x, conditioning_embedding)
 
@@ -1307,6 +1310,9 @@ class QwenImageTransformer2DModel(BaseDiffusionModel):
         # Prompt lengths and request boundaries can create many distinct layouts.
         # Bound their retained graphs without evicting live CFG output tensors.
         runner.register_extra_key_fn("request_batch", request_batch_key, max_graphs=16)
+
+    def set_batch_invariant_compile(self, enabled: bool) -> None:
+        self.norm_out.set_batch_invariant_compile(enabled)
 
     def post_load_weights(self) -> None:
         for name, module in self.named_modules():

@@ -2,8 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Numerical-shape and graph-cache contracts for Qwen request batching."""
 
+import copy
 import json
+from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
@@ -233,7 +237,7 @@ def test_latents_match_original_request_rng_shapes():
     assert torch.equal(actual, expected)
 
 
-def test_transformer_forward_preserves_txt_in_request_shapes():
+def test_transformer_forward_preserves_txt_in_request_shapes() -> None:
     torch.manual_seed(0)
     model = (
         QwenImageTransformer2DModel(
@@ -256,7 +260,7 @@ def test_transformer_forward_preserves_txt_in_request_shapes():
         for param in model.parameters():
             param.normal_(std=0.05)
 
-    txt_in_shapes = []
+    txt_in_shapes: list[tuple[int, ...]] = []
     handle = model.txt_in.register_forward_pre_hook(
         lambda _mod, args: txt_in_shapes.append(tuple(args[0].shape))
     )
@@ -269,7 +273,7 @@ def test_transformer_forward_preserves_txt_in_request_shapes():
         t_a = torch.full((1,), 0.5, dtype=dtype)
         t_b = torch.full((2,), 0.5, dtype=dtype)
 
-        with torch.inference_mode():
+        with torch.inference_mode(), torch.compiler.set_stance("force_eager"):
             out_a = model(
                 hidden_states=img_a,
                 encoder_hidden_states=txt_a,
@@ -317,12 +321,12 @@ def test_transformer_forward_preserves_txt_in_request_shapes():
     ],
 )
 def test_qwen_compile_policy_enables_batch_invariance_only_when_batching_active(
-    monkeypatch,
-    pipeline_cls,
-    max_batch_size,
-    cache,
-    expect_batch_invariant,
-):
+    monkeypatch: pytest.MonkeyPatch,
+    pipeline_cls: type[QwenImagePipeline],
+    max_batch_size: int,
+    cache: TeaCacheConfig | None,
+    expect_batch_invariant: bool,
+) -> None:
     import torch._inductor.compile_fx as compile_fx_mod
 
     from tensorrt_llm._torch.visual_gen.cache import teacache
@@ -355,16 +359,18 @@ def test_qwen_compile_policy_enables_batch_invariance_only_when_batching_active(
     )
     pipeline = pipeline_cls(pipeline_config)
     pipeline.scheduler = FlowMatchEulerDiscreteScheduler()
-    pipeline.transformer.to_inference_dtype().eval()
+    assert isinstance(pipeline.transformer, QwenImageTransformer2DModel)
+    transformer = pipeline.transformer
+    transformer.to_inference_dtype().eval()
     with torch.no_grad():
-        for param in pipeline.transformer.norm_out.parameters():
+        for param in transformer.norm_out.parameters():
             param.normal_(std=0.05)
 
     pipeline.post_load_weights()
 
-    recorded_kwargs = []
+    recorded_kwargs: list[dict[str, Any]] = []
 
-    def fake_compile(module, **kwargs):
+    def fake_compile(module: torch.nn.Module, **kwargs: Any) -> torch.nn.Module:
         recorded_kwargs.append(kwargs)
         return module
 
@@ -381,9 +387,14 @@ def test_qwen_compile_policy_enables_batch_invariance_only_when_batching_active(
             assert not opts.get("batch_invariant")
             assert not opts.get("deterministic")
 
-    seen_patches = []
+    seen_patches: list[dict[str, Any]] = []
 
-    def fake_compile_fx(gm, example_inputs, config_patches=None, **kwargs):
+    def fake_compile_fx(
+        gm: torch.fx.GraphModule,
+        example_inputs: list[Any],
+        config_patches: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Callable[..., Any]:
         seen_patches.append(dict(config_patches or {}))
         return gm.forward
 
@@ -410,7 +421,60 @@ def test_qwen_compile_policy_enables_batch_invariance_only_when_batching_active(
     assert torch.isfinite(out).all()
 
 
-def test_pipeline_config_from_pretrained_propagates_batching_config(tmp_path):
+def test_ada_layer_norm_continuous_deepcopy_uses_clone_weights() -> None:
+    torch.manual_seed(0)
+    model = (
+        QwenImageTransformer2DModel(
+            model_config=DiffusionModelConfig(device="cpu", attention={"backend": "VANILLA"}),
+            patch_size=2,
+            in_channels=16,
+            out_channels=4,
+            num_layers=1,
+            attention_head_dim=16,
+            num_attention_heads=2,
+            joint_attention_dim=16,
+            axes_dims_rope=(4, 6, 6),
+        )
+        .to_inference_dtype()
+        .eval()
+    )
+    norm = model.norm_out
+    with torch.no_grad():
+        for param in norm.parameters():
+            param.normal_(std=0.05)
+
+    norm.set_batch_invariant_compile(True)
+    clone = copy.deepcopy(norm)
+    with torch.no_grad():
+        assert clone.linear.bias is not None
+        clone.linear.bias[32:].add_(5.0)
+
+    x = torch.randn(2, 4, 32, dtype=torch.bfloat16)
+    cond = torch.randn(2, 32, dtype=torch.bfloat16)
+
+    with torch.inference_mode():
+        with torch.compiler.set_stance("force_eager"):
+            eager_src = norm(x, cond)
+            eager_clone = clone(x, cond)
+        torch.testing.assert_close(eager_clone - eager_src, torch.full_like(eager_src, 5.0))
+
+        torch._dynamo.reset()
+        try:
+            import torch._inductor.compile_fx as compile_fx_mod
+
+            with patch.object(
+                compile_fx_mod, "compile_fx", side_effect=lambda gm, *_a, **_k: gm.forward
+            ):
+                compiled_src = norm(x, cond)
+                compiled_clone = clone(x, cond)
+        finally:
+            torch._dynamo.reset()
+        torch.testing.assert_close(compiled_src, eager_src)
+        torch.testing.assert_close(compiled_clone, eager_clone)
+        torch.testing.assert_close(compiled_clone - compiled_src, torch.full_like(eager_src, 5.0))
+
+
+def test_pipeline_config_from_pretrained_propagates_batching_config(tmp_path: Path) -> None:
     (tmp_path / "model_index.json").write_text(
         json.dumps({"_class_name": "QwenImagePipeline", "transformer": ["diffusers", "Qwen"]})
     )
