@@ -609,9 +609,12 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
                 f"Cannot match {slots} encoder prompt embedding slots to "
                 f"per-item embedding lengths {list(embedding_lengths)}"
             )
-        refs, layout = spans
-        layout.item_types = [0 if modality == "image" else 1 for modality, _ in refs]
-        return layout
+        refs, item_spans = spans
+        return MultimodalInputLayout(
+            prompt_token_ids=torch.as_tensor(prompt_token_ids).tolist(),
+            **item_spans._asdict(),
+            item_types=[0 if modality == "image" else 1 for modality, _ in refs],
+        )
 
     def build_disagg_prefill_multimodal_inputs(
         self,

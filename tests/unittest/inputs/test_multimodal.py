@@ -1191,6 +1191,19 @@ def test_item_spans_from_expanded_prompt(ids, refs, counts, options, expected):
     assert layout.special_token_offsets == [i for i, token in enumerate(owned_ids) if token >= 8]
 
 
+def test_item_spans_reject_non_integer_token_ids():
+    """Spans keep the integer check that the prompt layout made on every token."""
+    processor = _KwargsHashFakeProcessor(
+        config=SimpleNamespace(image_token_id=7),
+        get_vocab_size=lambda: 12,
+        get_mm_token_ids=lambda: torch.tensor([7]),
+    )
+    _, spans = processor.find_mm_item_positions([1, 7, 7, 2], [_IMAGE], None)
+    assert spans.multimodal_run_positions == [1]
+    with pytest.raises(TypeError, match="prompt_token_ids must contain only integers"):
+        processor.find_mm_item_positions([1.0, 7.0, 7.0, 2.0], [_IMAGE], None)
+
+
 def test_attached_embeddings_share_item_metadata_and_prompt_layout():
     """Sparse E/P inputs use the same params as local encoder results."""
     handles = [{"tensor_size": (3, 16)}]
