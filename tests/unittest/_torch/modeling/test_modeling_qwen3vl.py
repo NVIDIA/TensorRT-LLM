@@ -1720,6 +1720,64 @@ def test_qwen_vl_embeddings_with_image_grid_match_processor_path(model, sizes):
 
 
 @pytest.mark.cpu_only
+def test_qwen2_5_image_and_video_embeddings_match_processor_path() -> None:
+    """An image then a video in one Qwen2.5-VL prompt match the raw-media ids and mRoPE."""
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    processor = _make_qwen_media_processor("qwen2.5")
+    tokenizer = processor.processor.tokenizer
+    processor._tokenizer = tokenizer
+    for key, token in (
+        ("image_token_id", "<|image_pad|>"),
+        ("video_token_id", "<|video_pad|>"),
+        ("vision_start_token_id", "<|vision_start|>"),
+        ("vision_end_token_id", "<|vision_end|>"),
+    ):
+        setattr(processor.config, key, tokenizer.convert_tokens_to_ids(token))
+    frames = np.random.default_rng(0).integers(0, 256, (4, 64, 64, 3), dtype=np.uint8)
+    prompt = (
+        "<|vision_start|><|image_pad|><|vision_end|>x<|vision_start|><|video_pad|><|vision_end|>"
+    )
+    media = {"image": [Image.fromarray(frames[0])], "video": [VideoData(frames, {})]}
+    # A sampled rate of 0.5 fps gives each temporal patch 4 s, so time is scaled.
+    options = {"fps": 0.5}
+    hf = processor._preprocess(prompt, media, options)
+    ref_ids, ref = processor.call_with_text_prompt(
+        {"prompt": prompt, "multi_modal_data": media, "mm_processor_kwargs": options},
+        SamplingParams(),
+    )
+    width = processor.config.text_config.hidden_size
+    image_grid, video_grid = hf["image_grid_thw"][0], hf["video_grid_thw"][0]
+    second_per_grid = float(hf["second_per_grid_ts"][0])
+    assert second_per_grid != 1.0
+    ids, extra = processor.attach_multimodal_embeddings(
+        {"prompt": prompt},
+        {
+            "image": [
+                {
+                    "mm_embeddings": torch.zeros(int(image_grid.prod()) // 4, width),
+                    "image_grid_thw": image_grid,
+                }
+            ],
+            "video": [
+                {
+                    "mm_embeddings": torch.zeros(int(video_grid.prod()) // 4, width),
+                    "video_grid_thw": video_grid,
+                    "second_per_grid_ts": second_per_grid,
+                }
+            ],
+        },
+        SamplingParams(),
+    )
+
+    assert ids == ref_ids
+    ref_mrope = ref["multimodal_data"]["mrope_config"]
+    mrope = extra["multimodal_data"]["mrope_config"]
+    torch.testing.assert_close(mrope["mrope_position_ids"], ref_mrope["mrope_position_ids"])
+    torch.testing.assert_close(mrope["mrope_position_deltas"], ref_mrope["mrope_position_deltas"])
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("model", ["qwen2.5", "qwen3"])
 @pytest.mark.parametrize("as_dict", [False, True], ids=["tensor", "dict"])
 def test_qwen_vl_embeddings_without_image_grid_raise(model, as_dict):

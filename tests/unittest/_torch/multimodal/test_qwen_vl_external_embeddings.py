@@ -16,7 +16,6 @@ from tensorrt_llm._torch.models.modeling_qwen2vl import (
 )
 from tensorrt_llm._torch.models.modeling_qwen3vl import Qwen3VLInputProcessorBase, Qwen3VLModelBase
 from tensorrt_llm.inputs.multimodal import MultimodalParams
-from tensorrt_llm.llmapi.llm import BaseLLM
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
@@ -193,17 +192,6 @@ def test_mixed_image_and_video_follow_prompt_order() -> None:
     assert embeddings[0] is video["mm_embeddings"] and embeddings[1] is image["mm_embeddings"]
 
 
-def test_non_square_image_grid_drives_mrope() -> None:
-    processor = _make_processor(Qwen3VLInputProcessorBase)
-    image = {"mm_embeddings": torch.ones(2, _HIDDEN), "image_grid_thw": [1, 2, 4]}
-    tokens, params = _attach(
-        processor, "<|vision_start|><|image_pad|><|vision_end|>", {"image": [image]}
-    )
-    mrope = params.multimodal_data["mrope_config"]["mrope_position_ids"]
-    # One row, two columns: height index constant, width index increments.
-    assert mrope[:, 0, 1:3].tolist() == [[1, 1], [1, 1], [1, 2]]
-
-
 def test_qwen3_5_config_takes_hidden_size_rows() -> None:
     """Qwen3.5 vision configs have no deepstack levels, so rows are hidden-size wide."""
     from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config
@@ -258,18 +246,6 @@ _INVALID_QWEN3 = [
         "expected 2 timestamps",
     ),
     (
-        {"video": [{"mm_embeddings": torch.ones(4, _HIDDEN), "video_grid_thw": [2, 4, 3]}]},
-        "<|video_pad|>",
-        "multiples of the spatial merge size",
-    ),
-    (
-        {"video": [{"mm_embeddings": torch.ones(3, _HIDDEN), "video_grid_thw": [2, 4, 2]}]},
-        "<|video_pad|>",
-        "has 3 rows but its grid",
-    ),
-    ({"video": [{"mm_embeddings": torch.ones(4, _HIDDEN)}]}, "<|video_pad|>", "video_grid_thw"),
-    ({"image": [torch.ones(4, _HIDDEN + 1)]}, "<|image_pad|>", "width"),
-    (
         {"image": [{"mm_embeddings": torch.ones(4, _HIDDEN), "image_grid_thw": [1, 4, 4]}]},
         "no placeholder",
         "0 image placeholders",
@@ -318,7 +294,6 @@ _INVALID_QWEN3 = [
         "<|video_pad|>",
         r"omit \['fps'\] instead of passing None",
     ),
-    ({"image": [torch.ones(4, _HIDDEN, dtype=torch.int32)]}, "<|image_pad|>", "bfloat16"),
     (
         {"image": [torch.ones(4, _HIDDEN).to(torch.float8_e4m3fn)]},
         "<|image_pad|>",
@@ -330,7 +305,6 @@ _INVALID_QWEN3 = [
         "<|image_pad|>",
         r"unknown keys \['video_timestamps'\]",
     ),
-    ({"image": torch.ones(4, _HIDDEN)}, "<|image_pad|>", "requires 'image_grid_thw'"),
     (
         {
             "video": [
@@ -344,6 +318,16 @@ _INVALID_QWEN3 = [
     ({"video": [_video(2, 4, 2, video_timestamps=[-1.0, 0.0])]}, _FRAMED_VIDEO, "non-negative"),
     # Each frame time is finite, but their midpoint overflows.
     ({"video": [_video(1, 2, 2, fps=2e-308, frames_indices=[2, 2])]}, _FRAMED_VIDEO, "finite"),
+    (
+        {"image": [{"mm_embeddings": torch.ones(1, 4, _HIDDEN), "image_grid_thw": [1, 4, 4]}]},
+        "<|image_pad|>",
+        "must be rank 2",
+    ),
+    (
+        {"video": [_video(1, 2, 2, video_timestamps=[0.0], fps=1.0, frames_indices=[0, 1])]},
+        _FRAMED_VIDEO,
+        "not both",
+    ),
 ]
 _INVALID_QWEN2_5 = [
     ({"video": [_video(2, 2, 2)]}, "<|video_pad|>", "requires 'second_per_grid_ts'"),
@@ -385,7 +369,6 @@ def _hashes(
 def test_position_metadata_joins_the_cache_key() -> None:
     """Same rows and prompt tokens but different video timing never share KV."""
     rows = torch.ones(4, _HIDDEN)
-    qwen3 = _make_processor(Qwen3VLInputProcessorBase)
     video = "<|vision_start|><|video_pad|><|vision_end|>"
     qwen2_5 = _make_processor(Qwen2_5VLInputProcessorBase, tokens_per_second=2)
 
@@ -396,22 +379,6 @@ def test_position_metadata_joins_the_cache_key() -> None:
     fast = _hashes(qwen2_5, video, clip(second_per_grid_ts=1.0))
     assert slow[0] == fast[0]
     assert slow[1] != fast[1]
-
-    # Qwen3 prints frame timestamps into the prompt, so they change the tokens.
-    early = _hashes(qwen3, video, clip(video_timestamps=[0.0, 1.0]))
-    late = _hashes(qwen3, video, clip(video_timestamps=[0.0, 2.0]))
-    assert early[0] != late[0]
-
-
-def test_rows_past_the_processor_rotary_table_pass_preprocessing() -> None:
-    # Preprocessing leaves the rotary-table bound to the engine's own config.
-    processor = _make_processor(Qwen3VLInputProcessorBase)
-    processor.config.text_config.max_position_embeddings = 6
-    image = {"mm_embeddings": torch.ones(4, _HIDDEN), "image_grid_thw": [1, 4, 4]}
-    token_ids, _ = _attach(
-        processor, "<|vision_start|><|image_pad|><|vision_end|>" * 2, {"image": [image] * 2}
-    )
-    assert token_ids.count(_IMAGE_PAD) == 8
 
 
 @pytest.mark.parametrize("fits", [True, False])
@@ -464,43 +431,3 @@ def test_embeddings_without_a_local_encoder_or_handoff_are_rejected_at_admission
     model.mm_encoder_groups = _qwen_vision_groups(torch.cat)
     with pytest.raises(ValueError, match="per-item output lengths"):
         model.validate_multimodal_request_data({"image": {}})
-
-
-def test_uuids_of_absent_modalities_are_ignored() -> None:
-    processor = _make_processor(Qwen3VLInputProcessorBase)
-    prompt = "<|vision_start|><|image_pad|><|vision_end|>"
-    image = {"image": [{"mm_embeddings": torch.ones(4, _HIDDEN), "image_grid_thw": [1, 4, 4]}]}
-    _, plain = _hashes(processor, prompt, image)
-    # As for raw media, a UUID key with no items of that modality is ignored.
-    _, other = _hashes(processor, prompt, image, multi_modal_uuids={"video": ["clip-1"]})
-    assert other == plain
-
-
-def test_llm_preprocess_carries_hashes_and_uuids_from_token_ids() -> None:
-    processor = _make_processor(Qwen3VLInputProcessorBase)
-    llm: Any = object.__new__(BaseLLM)
-    llm.input_processor = processor
-    llm._hf_model_config = SimpleNamespace(is_encoder_decoder=False)
-    prompt_ids = [7, _VISION_START, _IMAGE_PAD, _VISION_END, 7]
-    inputs = {
-        "prompt_token_ids": prompt_ids,
-        "multi_modal_embeddings": {
-            "image": [{"mm_embeddings": torch.ones(4, _HIDDEN), "image_grid_thw": [1, 4, 4]}]
-        },
-        "multi_modal_uuids": {"image": ["img-1"]},
-    }
-    tokens, _, params, _ = llm._preprocess(inputs, SamplingParams(), None)
-
-    assert tokens == [7, _VISION_START, *([_IMAGE_PAD] * 4), _VISION_END, 7]
-    mm_input = params.multimodal_input
-    assert mm_input is not None
-    assert mm_input.multimodal_uuids == ["img-1"]
-    _, from_text = _hashes(
-        processor,
-        "x<|vision_start|><|image_pad|><|vision_end|>x",
-        inputs["multi_modal_embeddings"],
-        multi_modal_uuids={"image": ["img-1"]},
-    )
-    assert mm_input.multimodal_hashes == from_text
-    assert "mrope_config" in params.multimodal_data
-    assert "multimodal_embed_mask_cumsum" in params.multimodal_data

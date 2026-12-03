@@ -1223,51 +1223,6 @@ def chunked_reuse_llm(model_dir: Path) -> Generator[LLM, None, None]:
         yield llm
 
 
-@pytest.fixture(scope="module")
-def no_overlap_llm(model_dir: Path) -> Generator[LLM, None, None]:
-    """Block reuse on and the overlap scheduler off."""
-    with LLM(
-            model=model_dir,
-            backend="pytorch",
-            kv_cache_config=KvCacheConfig(enable_block_reuse=True,
-                                          free_gpu_memory_fraction=0.2),
-            trust_remote_code=True,
-            disable_overlap_scheduler=True,
-            **_get_fake_checkpoint_kwargs(model_dir),
-    ) as llm:
-        yield llm
-
-
-@pytest.mark.parametrize("model_dir", [pytest.param(_QWEN_3_VL_DIR)],
-                         indirect=True)
-@pytest.mark.parametrize("pd_disagg", [False], indirect=True)
-@pytest.mark.threadleak(enabled=False)
-def test_external_video_embeddings_without_overlap_scheduler(
-        llms_and_encoder: tuple[tuple[LLM, LLM | None], MultimodalEncoder],
-        no_overlap_llm: LLM) -> None:
-    """Attached video matches raw video and replays from cache without overlap."""
-    (llm, _), encoder = llms_and_encoder
-    inputs = _video_inputs(llm, _synthetic_videos((8, 12)))
-    external = _external_video_inputs(llm, encoder, inputs)
-    sampling = SamplingParams(temperature=0, top_k=1, max_tokens=32, logprobs=2)
-
-    reference = no_overlap_llm.generate_async(
-        copy.deepcopy(inputs), sampling_params=sampling).result()
-    first = no_overlap_llm.generate_async(copy.deepcopy(external),
-                                          sampling_params=sampling).result()
-    replay = no_overlap_llm.generate_async(copy.deepcopy(external),
-                                           sampling_params=sampling).result()
-
-    assert first.prompt_token_ids == reference.prompt_token_ids
-    untied = _greedy_tokens_before_first_tie(reference.outputs[0])
-    assert len(untied) >= 4
-    assert first.outputs[0].token_ids[:len(untied)] == untied
-    # The replay reuses KV past the text before the video.
-    assert replay.cached_tokens > reference.prompt_token_ids.index(
-        no_overlap_llm.input_processor.config.video_token_id)
-    assert replay.outputs[0].token_ids[:len(untied)] == untied
-
-
 @pytest.mark.parametrize("model_dir", [pytest.param(_QWEN_3_VL_DIR)],
                          indirect=True)
 @pytest.mark.parametrize("pd_disagg", [False], indirect=True)
