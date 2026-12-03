@@ -687,6 +687,29 @@ def test_snapshot_of_a_full_row_links_every_checkpoint_file(tmp_path: Path) -> N
     assert snapshot.name == ArtifactIdentity.from_checkpoint(model_path).digest
 
 
+def test_snapshot_of_a_full_row_keeps_a_hub_revision_identity(tmp_path: Path) -> None:
+    revision = "0123456789abcdef0123456789abcdef01234567"
+    snapshots = tmp_path / "models--org--tiny" / "snapshots"
+    snapshots.mkdir(parents=True)
+    model_path = _sharded_checkpoint(snapshots / revision)
+
+    snapshot = build_canonical_snapshot(_case(), model_path, tmp_path / "run")
+
+    # The hub snapshot's revision names it, not a hash of its linked files.
+    assert snapshot.name == ArtifactIdentity.from_checkpoint(model_path).digest
+
+
+def test_snapshot_of_a_full_row_rejects_a_nested_symlinked_directory(tmp_path: Path) -> None:
+    model_path = _sharded_checkpoint(tmp_path / "model")
+    tokenizer = tmp_path / "tokenizer"
+    tokenizer.mkdir()
+    (tokenizer / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (model_path / "tokenizer").symlink_to(tokenizer, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="nested symlinked directories"):
+        build_canonical_snapshot(_case(), model_path, tmp_path / "run")
+
+
 def _copy_of(snapshot: Path, destination: Path) -> Path:
     """Copy a snapshot's files, following its symlinks, into a plain directory."""
     destination.mkdir()

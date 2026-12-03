@@ -36,7 +36,7 @@ profiles:
 | `qwen3-moe-for-causal-lm-bf16-cutlass-target-v1` | `Qwen3MoeForCausalLM` | `Qwen3MoeForCausalLM` / `qwen3_moe` | Target model | 1 | `trtllm-qwen3-moe-cutlass-target-layout-v1` | Single-node MoE BF16, unquantized weights and KV cache, TRTLLM attention, CUTLASS MoE backend, default fused QK-norm/RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, sparse attention, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
 | `deepseek-v3-for-causal-lm-bf16-cutlass-target-v1` | `DeepseekV3ForCausalLM` | `DeepseekV3ForCausalLM` / `deepseek_v3` | Target model | 1 | `trtllm-deepseek-v3-mla-cutlass-target-layout-v1` | Single-node MoE BF16, unquantized weights and KV cache, TRTLLM attention, CUTLASS MoE backend, a dense first layer and MoE in every later layer, default fused RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, sparse attention, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
 | `qwen3_5-moe-for-conditional-generation-bf16-cutlass-complete-v1` | `Qwen3_5MoeVLModel` | `Qwen3_5MoeForConditionalGeneration` / `qwen3_5_moe` | Complete model | 1 | `trtllm-qwen3_5-moe-vl-cutlass-complete-layout-v1` | Single-node MoE BF16 vision-language model with its vision encoder, unquantized weights and KV cache, TRTLLM attention, CUTLASS MoE backend, fused QK-norm/M-RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, sparse attention, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
-| `glm-moe-dsa-for-causal-lm-fp8-block-sm90-cutlass-target-v1` | `GlmMoeDsaForCausalLM` | `GlmMoeDsaForCausalLM` / `glm_moe_dsa` | Target model | 1 | `trtllm-glm5-dsa-fp8-block-sm90-target-layout-v1` | Single-node MoE BF16, FP8 block-scale (128x128) weights and unquantized KV cache, SM90 only, TRTLLM DSA sparse attention with an indexer in every layer and fp32 indexer projections, CUTLASS MoE backend, dense first three layers and MoE in every later layer, default fused RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
+| `glm-moe-dsa-for-causal-lm-fp8-block-sm90-cutlass-target-v1` | `GlmMoeDsaForCausalLM` | `GlmMoeDsaForCausalLM` / `glm_moe_dsa` | Target model | 1 | `trtllm-glm5-dsa-fp8-block-sm90-target-layout-v1` | Single-node MoE BF16, FP8 block-scale (128x128) weights and unquantized KV cache, SM90 only, TRTLLM DSA sparse attention with an indexer in every layer and fp32 indexer `wk` and `weights_proj` projections, CUTLASS MoE backend, dense first three layers and MoE in every later layer, default fused RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
 
 The registry matches the exact root class, the architecture/model type captured
 from the resolved config before model construction, the transfer scope that
@@ -193,13 +193,12 @@ match even though they reuse this implementation: Kimi K2 declares
 `DeepseekV32ForCausalLM`, and GLM-5 (`GlmMoeDsaForCausalLM`, which has its own
 profile below) and Mistral Large 3 (`MistralLarge3ForCausalLM`) are subclasses
 of the root, which the exact-class match excludes. The profile pins the CUTLASS
-MoE backend like the Qwen3 MoE
-profile, which also keeps the router correction bias in FP32 and the shared
-experts separate from the routed experts; the same TP=2 MoE TP and MoE EP
-partitions apply. Multi-token prediction (MTP) and other speculative decoding,
-context parallelism, attention DP, FP8, and the TRTLLM MoE backend fall back.
-The checkpoint's MTP tensors are never read when no speculative configuration
-builds the MTP layers.
+MoE backend like the Qwen3 MoE profile, which also keeps the router correction
+bias in FP32 and the shared experts separate from the routed experts; the same
+TP=2 MoE TP and MoE EP partitions apply. Multi-token prediction (MTP) and other
+speculative decoding, context parallelism, attention DP, FP8, and the TRTLLM
+MoE backend fall back. The checkpoint's MTP tensors are never read when no
+speculative configuration builds the MTP layers.
 
 The GLM-5 identity covers Hugging Face-format FP8 checkpoints that resolve to
 the exact `GlmMoeDsaForCausalLM` / `glm_moe_dsa` pair. MX captures the pair
@@ -541,8 +540,9 @@ today, so those profiles are covered by their smoke rows until one is added. The
 bare Qwen3-30B-A3B GSM8K and MMLU entries are shared with its quantized variants
 and have no recorded PyTorch-backend measurement, so Qwen3 MoE is covered by its
 smoke rows too, as are DeepSeek-V3 and the four-layer GLM-5 rows, and the Qwen3
-FP8 block-scale profile has no accuracy canary either. A Qwen3.5 canary must also size its donor exactly like
-its receiver, because `SourceIdentity` binds `max_num_tokens` for that root.
+FP8 block-scale profile has no accuracy canary either. A Qwen3.5 canary must
+also size its donor exactly like its receiver, because `SourceIdentity` binds
+`max_num_tokens` for that root.
 
 The rows are registered as `stage: post_merge` entries in
 `tests/integration/test_lists/test-db/l0_model_express.yml`, so they run in
@@ -739,7 +739,10 @@ path.
   layer's DSA top-k, with `TRTLLM_DSA_INDEXER_BF16=1`, with MTP or other
   speculative decoding, context parallelism, attention DP, a quantized KV
   cache, or an explicitly requested MoE backend other than CUTLASS. On
-  Blackwell, `AUTO` also selects the TRTLLM MoE backend for these checkpoints.
+  SM100-family GPUs (B200, B300, GB200, GB300), `AUTO` also selects the TRTLLM
+  MoE backend for these checkpoints. GLM-5.2 and GLM-5.3 checkpoints declare the
+  same root but share each indexer across layers (`index_topk_freq: 4`), so they
+  always fall back.
 - The MX server and Redis lifecycle is external to TensorRT LLM. Every
   TensorRT LLM instance must be able to reach the configured MX server URL.
 - The MX server coordinates source discovery but does not store model weights.

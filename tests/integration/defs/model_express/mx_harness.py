@@ -333,20 +333,21 @@ _SNAPSHOT_IDENTITIES: dict[
 
 def _snapshot_identity(
     model_path: Path,
-    file_stats: tuple[tuple[str, int, int | str], ...],
-    snapshot: Path,
+    file_fingerprints: tuple[tuple[str, int, int | str], ...],
+    identity_source: Path,
 ) -> ArtifactIdentity:
     """Hash the files of a donor snapshot once per session.
 
     `ArtifactIdentity.from_checkpoint` reads every byte of a local checkpoint,
     and several rows can share one, such as the Qwen3 MoE rows of one stage.
-    `file_stats` holds the relative path, size, and modification time of every
-    linked checkpoint file, and the content digest of every generated one, so
-    a cached identity is reused only for an unchanged file set.
+    `identity_source` is the directory whose identity names the snapshot.
+    `file_fingerprints` holds the relative path, size, and modification time of
+    every linked checkpoint file, and the size and content digest of every
+    generated one, so a cached identity is reused only for an unchanged file set.
     """
-    key = (model_path, file_stats)
+    key = (model_path, file_fingerprints)
     if key not in _SNAPSHOT_IDENTITIES:
-        _SNAPSHOT_IDENTITIES[key] = ArtifactIdentity.from_checkpoint(snapshot)
+        _SNAPSHOT_IDENTITIES[key] = ArtifactIdentity.from_checkpoint(identity_source)
     return _SNAPSHOT_IDENTITIES[key]
 
 
@@ -416,8 +417,8 @@ def build_canonical_snapshot(case: MxE2ECase, model_path: Path, run_dir: Path) -
         )
 
     run_id = uuid.uuid4().hex[:12]
-    # The files are linked under a staging name first: the snapshot's name is
-    # the identity of exactly these files.
+    # The files are linked under a staging name first, and the directory takes
+    # its identity as its name once that is known.
     staging = run_dir / "donor-hf-cache" / f"staging-{run_id}"
     for path in files:
         destination = staging / path.relative_to(model_path)
@@ -425,14 +426,19 @@ def build_canonical_snapshot(case: MxE2ECase, model_path: Path, run_dir: Path) -
         destination.symlink_to(path.resolve())
     for relative_path, content in generated_files.items():
         (staging / relative_path).write_bytes(content)
-    file_stats = tuple(
+    file_fingerprints = tuple(
         (str(path.relative_to(model_path)), path.stat().st_size, path.stat().st_mtime_ns)
         for path in files
     ) + tuple(
         (relative_path, len(content), hashlib.sha256(content).hexdigest())
         for relative_path, content in generated_files.items()
     )
-    source_identity = _snapshot_identity(model_path, file_stats, staging)
+    # A snapshot of the whole checkpoint is named by the checkpoint directory's own
+    # identity, which keeps a Hugging Face hub revision and rejects what
+    # `ArtifactIdentity.from_checkpoint` rejects; a first-layers snapshot is named
+    # by the identity of exactly its files.
+    identity_source = staging if generated_files else model_path
+    source_identity = _snapshot_identity(model_path, file_fingerprints, identity_source)
     repository_cache_name = f"{case.repository_cache_prefix}-{run_id}"
     snapshot = (
         run_dir / "donor-hf-cache" / repository_cache_name / "snapshots" / source_identity.digest
@@ -1285,6 +1291,7 @@ __all__ = [
     "MX_ROLES",
     "PROBES",
     "ROLES",
+    "SAFETENSORS_INDEX",
     "SELF_CHECK_FAILED_EXIT_CODE",
     "TRANSFER_TIER_KINDS",
     "WEIGHT_SUFFIXES",
@@ -1306,8 +1313,10 @@ __all__ = [
     "collect_available_payloads",
     "collect_weight_manifests",
     "donor_session",
+    "first_layers_checkpoint_files",
     "load_payload",
     "log_tail",
+    "model_worker_args",
     "models_root",
     "moe_worker_args",
     "mx_metadata_ports",

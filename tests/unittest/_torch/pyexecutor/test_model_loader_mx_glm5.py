@@ -14,6 +14,7 @@
 # limitations under the License.
 """MX post-transform qualification tests for the GLM-5 DSA + FP8 block-scale MoE root on SM90."""
 
+from collections.abc import Callable
 from unittest.mock import MagicMock
 
 import pytest
@@ -29,7 +30,7 @@ from utils.post_transform_qualification import (
     module_state_snapshot,
     mx_canonical_parameter_catalog,
 )
-from utils.util import getSMVersion
+from utils.util import skip_no_hopper
 
 import tensorrt_llm.mapping as mapping_mod
 from tensorrt_llm._torch import distributed as distributed_mod
@@ -65,13 +66,6 @@ _FIRST_K_DENSE_REPLACE = 3
 _NUM_LAYERS = _FIRST_K_DENSE_REPLACE + 1
 _MOE_LAYER = _FIRST_K_DENSE_REPLACE
 _FP8_BLOCK_SIZE = 128
-
-# The profile admits only the SM90 FP8 block-scale layouts, and the routed
-# experts run the DeepGEMM Hopper kernels.
-_requires_sm90 = pytest.mark.skipif(
-    not torch.cuda.is_available() or getSMVersion() != 90,
-    reason="the GLM-5 profile qualifies the SM90 FP8 block-scale layout only",
-)
 
 
 class _UnqualifiedGlmMoeDsaForCausalLM(modeling_deepseekv3_mod.GlmMoeDsaForCausalLM):
@@ -249,7 +243,7 @@ def _block_scale(shape: tuple[int, int], index: int) -> torch.Tensor:
     return ((values + index) % 5 + 1) / 48
 
 
-def _hf_state_dict(**config_overrides: object) -> dict[str, torch.Tensor]:
+def _hf_state_dict() -> dict[str, torch.Tensor]:
     """Return the tiny config's checkpoint tensors in the GLM-5-FP8 Hugging Face layout.
 
     Every Linear that the checkpoint quantizes stores E4M3 weights and FP32
@@ -258,13 +252,12 @@ def _hf_state_dict(**config_overrides: object) -> dict[str, torch.Tensor]:
     routed experts are stored per expert. Every value is positive, so no
     loaded tensor can equal the factory's fill, which is centered on zero.
     """
-    config = _hf_config(**config_overrides)
+    config = _hf_config()
     hidden = config.hidden_size
     heads = config.num_attention_heads
     qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
     kv_lora = config.kv_lora_rank
     moe_inter = config.moe_intermediate_size
-    pattern = config.to_dict().get("index_topk_pattern") or "F" * config.num_hidden_layers
     fp8_shapes: dict[str, tuple[int, int]] = {}
     bf16_shapes: dict[str, tuple[int, ...]] = {
         "model.embed_tokens.weight": (config.vocab_size, hidden),
@@ -290,20 +283,19 @@ def _hf_state_dict(**config_overrides: object) -> dict[str, torch.Tensor]:
             attention + "q_a_proj": (config.q_lora_rank, hidden),
             attention + "q_b_proj": (heads * qk_head_dim, config.q_lora_rank),
         }
-        if str(pattern[layer]).upper() != "S":
-            indexer = attention + "indexer."
-            fp8_shapes |= {
-                indexer + "wq_b": (
-                    config.index_n_heads * config.index_head_dim,
-                    config.q_lora_rank,
-                ),
-                indexer + "wk": (config.index_head_dim, hidden),
-            }
-            bf16_shapes |= {
-                indexer + "weights_proj.weight": (config.index_n_heads, hidden),
-                indexer + "k_norm.weight": (config.index_head_dim,),
-                indexer + "k_norm.bias": (config.index_head_dim,),
-            }
+        indexer = attention + "indexer."
+        fp8_shapes |= {
+            indexer + "wq_b": (
+                config.index_n_heads * config.index_head_dim,
+                config.q_lora_rank,
+            ),
+            indexer + "wk": (config.index_head_dim, hidden),
+        }
+        bf16_shapes |= {
+            indexer + "weights_proj.weight": (config.index_n_heads, hidden),
+            indexer + "k_norm.weight": (config.index_head_dim,),
+            indexer + "k_norm.bias": (config.index_head_dim,),
+        }
         if layer < config.first_k_dense_replace:
             fp8_shapes |= {
                 prefix + "mlp.gate_proj": (config.intermediate_size, hidden),
@@ -338,7 +330,7 @@ def _hf_state_dict(**config_overrides: object) -> dict[str, torch.Tensor]:
     return state_dict
 
 
-def _hf_checkpoint_loader(state_dict: dict[str, torch.Tensor]):
+def _hf_checkpoint_loader(state_dict: dict[str, torch.Tensor]) -> Callable[[nn.Module], None]:
     """Return a `prepare_producer` hook that runs the real `DeepseekV3WeightLoader`."""
 
     def _load(model: nn.Module) -> None:
@@ -613,7 +605,9 @@ def _lifecycle_case(
         _hf_checkpoint_loader(_hf_state_dict())
     )
 
-    def factory(model_class: type[nn.Module] = modeling_deepseekv3_mod.GlmMoeDsaForCausalLM):
+    def factory(
+        model_class: type[nn.Module] = modeling_deepseekv3_mod.GlmMoeDsaForCausalLM,
+    ) -> nn.Module:
         return _tiny_model(
             monkeypatch,
             model_class=model_class,
@@ -637,7 +631,7 @@ def _lifecycle_case(
     return case, factory_parameters
 
 
-@_requires_sm90
+@skip_no_hopper
 def test_glm5_profile_qualifies_full_staged_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
     """A staged receiver matches a producer that ran the real `DeepseekV3WeightLoader`.
 
@@ -653,6 +647,16 @@ def test_glm5_profile_qualifies_full_staged_lifecycle(monkeypatch: pytest.Monkey
     # `v_b_proj` is a view of `kv_b_proj.weight`, so the loader overwrites it
     # through the V rows even though no factory byte of it is checked on its own.
     assert_every_parameter_was_loaded(producer, _without_activation_scales(factory_parameters))
+    # The v1 ABI fixes each indexer `wk` as loaded: the checkpoint's E4M3 values cast
+    # to fp32, without its `weight_scale_inv` block scale (never 1 in this state dict).
+    state_dict = _hf_state_dict()
+    for index, layer in enumerate(producer.model.layers):
+        wk = layer.self_attn.indexer.wk.weight
+        checkpoint_wk = state_dict[f"model.layers.{index}.self_attn.indexer.wk.weight"]
+        assert torch.equal(wk, checkpoint_wk.float().to(wk.device)), (
+            f"layer {index}: the loaded indexer `wk` changed; new `wk` bytes need a new "
+            "GLM-5 transform ABI id"
+        )
     decision = _qualify(receiver)
     assert decision.transform_abi_id == GLM5_DSA_FP8_BLOCK_SM90_POST_TRANSFORM_LAYOUT_ABI_V1
     assert (
@@ -725,7 +729,7 @@ _TP2_PARTITIONS = (
 )
 
 
-@_requires_sm90
+@skip_no_hopper
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("moe_ep_size, moe_tp_size", _TP2_PARTITIONS)
 def test_glm5_profile_qualifies_tp2_rank_lifecycle(
@@ -782,7 +786,7 @@ def test_glm5_profile_qualifies_tp2_rank_lifecycle(
     )
 
 
-@_requires_sm90
+@skip_no_hopper
 @pytest.mark.parametrize(
     "tp_size, rank, moe_ep_size",
     [
@@ -811,7 +815,7 @@ def test_glm5_staged_receiver_matches_routed_expert_output(
     assert_post_transform_lifecycle_equivalent(case)
 
 
-@_requires_sm90
+@skip_no_hopper
 def test_glm5_receiver_restores_v_b_proj_alias_before_transfer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -848,7 +852,7 @@ def test_glm5_receiver_restores_v_b_proj_alias_before_transfer(
     }
 
 
-@_requires_sm90
+@skip_no_hopper
 def test_staged_glm5_finalization_preserves_mx_tensor_catalog(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -885,7 +889,7 @@ def test_staged_glm5_finalization_preserves_mx_tensor_catalog(
     } <= registered_catalog.keys()
 
 
-@_requires_sm90
+@skip_no_hopper
 def test_glm5_qualification_uses_the_pre_construction_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -903,7 +907,7 @@ def test_glm5_qualification_uses_the_pre_construction_identity(
     assert _qualify(model).qualified
 
 
-@_requires_sm90
+@skip_no_hopper
 def test_mx_prepares_the_qualified_glm5_receiver(monkeypatch: pytest.MonkeyPatch) -> None:
     """MX asks for receiver preparation, and so the `v_b_proj` restore, for the GLM-5 root."""
     model = _tiny_model(monkeypatch, filled=False)
@@ -922,7 +926,7 @@ def test_mx_prepares_the_qualified_glm5_receiver(monkeypatch: pytest.MonkeyPatch
     )
 
 
-@_requires_sm90
+@skip_no_hopper
 def test_glm5_profile_rejects_shared_dsa_indexers(monkeypatch: pytest.MonkeyPatch) -> None:
     """A checkpoint whose layers reuse another layer's top-k falls back.
 
@@ -946,7 +950,7 @@ def test_glm5_profile_rejects_shared_dsa_indexers(monkeypatch: pytest.MonkeyPatc
     assert decision.unsupported_runtime_dimensions == frozenset({"dsa_indexer_sharing"})
 
 
-@_requires_sm90
+@skip_no_hopper
 def test_glm5_profile_rejects_bf16_indexer_projections(monkeypatch: pytest.MonkeyPatch) -> None:
     """`TRTLLM_DSA_INDEXER_BF16=1` builds BF16 indexer projections, which the ABI does not hold."""
     monkeypatch.setenv("TRTLLM_DSA_INDEXER_BF16", "1")
@@ -964,7 +968,7 @@ def test_glm5_profile_rejects_bf16_indexer_projections(monkeypatch: pytest.Monke
     assert decision.unsupported_runtime_dimensions == frozenset({"dsa_indexer_projection_dtype"})
 
 
-@_requires_sm90
+@skip_no_hopper
 @pytest.mark.parametrize("sm_version", [100, 103, 120])
 def test_glm5_profile_rejects_a_load_on_another_sm(
     monkeypatch: pytest.MonkeyPatch, sm_version: int
@@ -980,7 +984,7 @@ def test_glm5_profile_rejects_a_load_on_another_sm(
     assert decision.unsupported_runtime_dimensions == frozenset({"sm_version"})
 
 
-@_requires_sm90
+@skip_no_hopper
 def test_glm5_source_identity_separates_transform_abis(monkeypatch: pytest.MonkeyPatch) -> None:
     """The same model under the DeepSeek-V3 transform ABI does not share weights."""
     model = _tiny_model(monkeypatch)
@@ -1193,7 +1197,10 @@ def test_glm5_profile_rejects_unsupported_moe_features(feature: PostTransformFea
 def test_glm5_auto_backend_resolves_to_the_pinned_literal_only_on_hopper(
     monkeypatch: pytest.MonkeyPatch, sm_100f: bool, expected_backend: str
 ) -> None:
-    """`AUTO` resolves GLM-5 FP8 to the pinned `CUTLASS` on Hopper and to `TRTLLM` on Blackwell."""
+    """`AUTO` resolves GLM-5 FP8 to the pinned `CUTLASS` on Hopper.
+
+    On SM100-family GPUs (B200, B300, GB200, GB300) it resolves to `TRTLLM`.
+    """
     monkeypatch.setattr(model_config_mod, "is_sm_100f", lambda *_args, **_kwargs: sm_100f)
 
     resolved = ModelConfig.resolve_moe_backend(

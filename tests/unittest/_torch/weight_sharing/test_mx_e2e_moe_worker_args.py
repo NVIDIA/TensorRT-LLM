@@ -15,8 +15,8 @@
 """Unit tests for MX qualification worker settings and MoE partition checks.
 
 Every role of one donor/receiver row must load the model with the same MoE
-partition and finalize setting, and rows without MoE settings pass no MoE
-keyword arguments to `LLM`. The harness then reads the final weight manifests
+partition, finalize setting, and checkpoint config overrides (`model_kwargs`),
+and rows without MoE settings pass no MoE keyword arguments to `LLM`. The harness then reads the final weight manifests
 to check that every rank realized the partition the row names.
 """
 
