@@ -7791,10 +7791,12 @@ class KVCacheManagerV2(BaseResourceManager):
         """True when some GPU page can still be evicted to make room.
 
         Counts, across all pool groups, suspended pages still on GPU when a
-        tier below exists, and reusable cached blocks. With a live tier below
-        GPU, False therefore means no suspended request has pages left on GPU;
-        without one, held pages stay on GPU and are not counted. True does not
-        say whose pages they are.
+        tier below exists, and reusable cached blocks. A failed allocation
+        evicts nothing, so this can stay True with too few evictable pages to
+        help. With a live tier below GPU, False means no suspended request has
+        pages left on GPU. Every CP rank gets the same answer under aggregated
+        Helix, since one ledger block is one page per rank and quotas are
+        MIN-synced.
         """
         return any(stats.evictable > 0 for stats in self._get_storage_statistics(GPU_LEVEL))
 
