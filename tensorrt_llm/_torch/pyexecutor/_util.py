@@ -2792,6 +2792,7 @@ class KvCacheCreator:
         estimating_kv_cache = estimating_kv_cache and not self._skip_est
         unified_layer_specs = None
         shared_draft_block_width = None
+        private_dflash_reason = None
         if not draft_specs:
             self._check_shared_draft_kv_request()
             is_dflash = (self._speculative_config is not None
@@ -2806,7 +2807,9 @@ class KvCacheCreator:
                     "share one KV cache manager "
                     f"({len(unified_layer_specs)} layers, disagg={self._is_disagg})."
                 )
-            elif (self._is_disagg and not is_dflash
+            elif is_dflash:
+                private_dflash_reason = private_reason
+            elif (self._is_disagg
                   and os.environ.get("TRTLLM_DISAGG_SHARED_DRAFT_KV")
                   in ("1", "auto")):
                 # The request check above only rejects the variable set to 1 with a
@@ -2862,14 +2865,14 @@ class KvCacheCreator:
                 self._max_seq_len = kv_cache_manager.max_seq_len
 
         if (final_build and kv_cache_manager is not None and self._is_disagg
-                and is_dflash and private_reason is not None
+                and private_dflash_reason is not None
                 and not getattr(self._model_engine.model,
                                 "supports_draft_kv_transfer", False)):
             # Standalone workers may accept generation requests without a declared role.
             role = os.environ.get("TRTLLM_DISAGG_ROLE", "").lower()
             if not role or role.startswith("gen"):
                 logger.warning_once(
-                    f"DFlash keeps the draft KV private because {private_reason}. "
+                    f"DFlash keeps the draft KV private because {private_dflash_reason}. "
                     "The generation worker drafts without the prefill worker's "
                     "prompt context, which can lower draft-token acceptance.",
                     key="dflash_disagg_private_draft_kv")
