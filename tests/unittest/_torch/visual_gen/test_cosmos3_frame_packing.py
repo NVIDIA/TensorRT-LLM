@@ -42,12 +42,12 @@ def test_interleave_packs_frame_major_and_vision_unpacks():
         a_slice, v_slice = packing.frame_slices(f)
         assert torch.equal(packed[0, a_slice, 0], action[0, f * A : (f + 1) * A, 0])
         assert torch.equal(packed[0, v_slice, 0], vision[0, f * H * W : (f + 1) * H * W, 0])
-    assert torch.equal(packing.vision(packed), vision)
-    # One frame's vision tokens are contiguous in the packed chunk: a view, no copy.
-    one = FramePacking(num_frames=1, action_tokens=A, vision_tokens=H * W)
-    packed_one = one.interleave(vision[:, : H * W], action[:, :A])
-    assert torch.equal(one.vision(packed_one), vision[:, : H * W])
-    assert one.vision(packed_one).data_ptr() == packed_one[:, A:].data_ptr()
+    # The vision tokens come back one frame per row, as a view of the packed chunk.
+    unpacked = packing.vision(packed)
+    assert unpacked.shape == (1, 3, H * W, dim)
+    assert torch.equal(unpacked.reshape(1, -1, dim), vision)
+    assert unpacked.data_ptr() == packed[:, A:].data_ptr()
+    assert unpacked.untyped_storage().data_ptr() == packed.untyped_storage().data_ptr()
     with pytest.raises(ValueError):
         packing.interleave(vision[:, :-1], action)
 
