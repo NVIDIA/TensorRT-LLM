@@ -255,14 +255,17 @@ facts below they do not check for a recurrent manager class:
 | `has_state_layers(manager)` in `pyexecutor/connectors/kv_cache_layout.py` | `PyExecutor`, when a KV connector is configured on a V2 cache | Whether the layout has an `SsmLayerConfig` layer. A connector has nothing to transfer for such a layer, so the setup is rejected |
 | `prepare_expect_snapshot_points(requests)` | `PyExecutor`, before it schedules the active requests | Fill `LlmRequest.expect_snapshot_points`. The hybrid managers set the snapshot points; `MambaHybridCacheManagerV2` also aligns them to the attention layout and, with block reuse, adds branch-snapshot and waiter points |
 | `is_context_only_cache` | Decoder warmup, dummy requests and the executor | `True` when the cache omits generation-only state, so its worker runs context requests only: the KDA draft-verification buffers, or the FP4 MLA V scales and packed V. The KDA and FP4 MLA managers report their own flags. A CSA2 cache pruned for a context worker reports `context_swa_layer_limit` instead |
+| `keeps_recurrent_state` / `cache_keeps_recurrent_state(manager)` | `KvCacheTransceiverV2` (`_resolve_pipelined_transfer`) and spec recompute-tail clamping | `True` on every recurrent cache manager class, including ranks with no local recurrent layers, so pipelined transfer is rejected consistently across pipeline stages |
+| `get_request_state_slot(request_id, layer_group_id=None)` | `KvCacheTransceiverV2`, when describing a request's local `CacheKind.STATE` group | Implemented on `KVCacheManagerV2` from the active V2 cache's SSM base block (`MambaHybridCacheManagerV2` defaults `layer_group_id=None` to `ssm_layer_group_id`); returns `None` when the rank holds no recurrent layers or the request is not active |
 | `resets_recurrent_state_in_context` on the causal LM | The CUDA-graph runner, before it promotes a one-token context request into a decode graph | A class flag, `True` when only the context forward resets the state of a fresh slot. The runner also reads `has_ple` from the decoder, which is how Qwen4-exp reports active PLE |
 
-`prepare_expect_snapshot_points` and `on_state_transfer_complete` are steps of
-`BaseResourceManager`, which does nothing in either, and `is_context_only_cache` is `False` there.
-Such a default goes there and not on a KV cache manager base: `MambaHybridCacheManagerV2` derives
-from `KVCacheManagerV2` before the `MambaHybridCacheManager` mixin, so a default on the KV base
-would shadow the mixin's implementation. The executor calls both steps on the primary KV cache
-manager only.
+`prepare_expect_snapshot_points`, `on_state_transfer_complete` and `get_request_state_slot` are
+methods of `BaseResourceManager`, where the two steps do nothing and `get_request_state_slot`
+returns `None`; `is_context_only_cache` and `keeps_recurrent_state` are `False` there.
+Defaults overridden by the `MambaHybridCacheManager` mixin go on `BaseResourceManager` rather than
+on a KV cache manager base: `MambaHybridCacheManagerV2` derives from `KVCacheManagerV2` before
+`MambaHybridCacheManager`, so a default on the KV base would shadow the mixin. The executor calls
+both steps on the primary KV cache manager only.
 
 Decoder warmup and per-step metadata still check the manager class. So does `PyExecutor` in two
 places, both on V1 caches: the connector setup, which has no layout to ask, and `_schedule`, which
@@ -352,6 +355,25 @@ Workers under `modeling_v2` that replace the step of a main-tree worker still ch
 manager and call `update_mamba_states()` and the registered handlers themselves, so a manager's
 `AUXILIARY_STATE` answer is not reached from them. A `modeling_v2` model whose kernels apply the
 acceptance themselves does not raise the event either.
+
+## Disaggregation
+
+V2 disaggregated transfer reads recurrent-state metadata through manager declarations and the
+runtime layout rather than checking for `MambaHybridCacheManagerV2`:
+
+- **Layer-group classification and request slots.** `disaggregation/resource/kv_extractor.py`
+  marks a layer group as `CacheKind.STATE` when its layers carry `SsmLayerConfig` in
+  `impl.init_config.layers`. `KvCacheTransceiverV2` queries `get_request_state_slot(request_id,
+  layer_group_id=...)` for each transferable `CacheKind.STATE` group and checks
+  `cache_keeps_recurrent_state()` when rejecting pipelined transfer.
+- **Role layouts, ignored roles and peer validation.** Role sharding, untransferred roles and
+  receiver-rebuilt roles are stated in `page_table_spec()` alongside the `get_disagg_*` hooks; see
+  `../PAGE_TABLE_SPEC_GUIDE.md`. After filtering ignored roles, peer validation and pool matching
+  reject transferable `CacheKind.STATE` roles declared on only one side of a shared global layer,
+  while preserving pipeline splits, one-sided draft layers and context-only caches.
+- **Replay and side regions.** Speculative replay buffers are declared as regions and never
+  transferred across workers (receiving workers either seed them in `on_state_transfer_complete()`
+  or reset them on admission); see `../REGIONS_DEVELOPER_GUIDE.md`.
 
 ## Adding a recurrent family
 

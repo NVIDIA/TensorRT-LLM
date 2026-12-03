@@ -1789,6 +1789,9 @@ def test_v2_disagg_slice_reads_state_index_without_refreshing_batch_mask():
     manager.kv_connector_manager = None
     manager.is_estimating_kv_cache = False
     manager.local_num_mamba_layers = 1
+    manager.ssm_layer_group_id = 0
+    manager.impl = SimpleNamespace(buffer_grouping=[()])
+    manager.kv_cache_map = {123: _SlotCache(7)}
     manager._request_id_to_state_index = {123: 7}
     manager.get_state_indices = MagicMock(
         side_effect=AssertionError("state-index lookup must not refresh the dummy mask")
@@ -6236,6 +6239,15 @@ def test_v2_hybrid_private_ssm_buffer_uses_buffer_group_lookups():
         assert mgr.get_state_indices([123], [False]) == [
             kv_cache.get_ssm_block_base_index(required)
         ]
+        assert mgr.get_request_state_slot(123) == kv_cache.get_ssm_block_base_index(required)
+        assert mgr.get_request_state_slot(123, layer_group_id=required) == (
+            kv_cache.get_ssm_block_base_index(required)
+        )
+        assert mgr.get_request_state_slot(123, layer_group_id=private) == (
+            kv_cache.get_ssm_block_base_index(private)
+        )
+        assert mgr.get_request_state_slot(123, layer_group_id=attention) is None
+        assert mgr.get_request_state_slot(999999) is None
         assert kv_cache.get_ssm_block_base_index(private) >= 0
         private_view = mgr._get_state_buffer(0, private_role, torch.uint8, [256])
         num_private_pages = mgr.impl.get_page_index_upper_bound(LayerId(0), private_role)
@@ -6872,6 +6884,7 @@ def _v2_kda_replay_stub(num_slots=4, manager_cls=KimiK3HybridCacheManager, draft
     mgr._dummy_request_mask_host = torch.zeros(num_slots, dtype=torch.bool)
     mgr.kv_cache_map = {}
     mgr.ssm_layer_group_id = 0
+    mgr.impl = SimpleNamespace(buffer_grouping=[()])
     mgr._kda_replay.prev_num_accepted_tokens = torch.zeros(num_slots, dtype=torch.int32)
     for name in _KDA_REPLAY_BUFFERS:
         setattr(mgr._kda_replay, name, torch.zeros(1, num_slots, 2, 4))
@@ -7004,6 +7017,7 @@ def test_v2_kda_replay_disagg_generation_request_suspends_its_transferred_state(
 
     mgr.suspend_request(request)
     assert (1 in mgr._request_id_to_state_index) == seeded
+    assert mgr.get_request_state_slot(1) is None
     assert mgr._kda_replay.seed_on_resume == (set() if seeded else {1})
     assert not mgr.kv_cache_map[1].is_active
     if not seeded:
@@ -7013,6 +7027,9 @@ def test_v2_kda_replay_disagg_generation_request_suspends_its_transferred_state(
 
     mgr.kv_cache_map[1].slot = 2
     mgr.kv_cache_map[1].is_active = True
+    # Before _setup_state_indices refreshes _request_id_to_state_index, the active
+    # cache already holds the resumed slot.
+    assert mgr.get_request_state_slot(1) == 2
     mgr.all_conv_states[0][2] = window
     mgr._setup_state_indices([request], num_contexts=0)
     if seeded:

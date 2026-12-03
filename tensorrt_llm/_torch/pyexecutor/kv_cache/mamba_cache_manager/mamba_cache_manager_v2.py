@@ -149,11 +149,6 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         (see ``_append_layers``)."""
         return False
 
-    # Recurrent (conv/SSM) state summarizes the whole matched prefix, so the
-    # cache manager __init__ coerces a positive spec recompute tail to a full
-    # re-prefill (see _has_recurrent_state on the attention-only base classes).
-    _has_recurrent_state = True
-
     # Mixed-precision high layers are appended like any attention layer group.
     _supports_mixed_precision_kv = True
     # KVCacheManagerV2.__init__ sets this per instance; the class default
@@ -599,6 +594,16 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         """
         return 0
 
+    def _recurrent_role_geometry(self) -> tuple[tuple[int, ...], int]:
+        """Return ``(conv_section_bytes, ssm_bytes_per_head)`` for this rank's recurrent layers."""
+        d_conv_m1 = int(self.conv_state_shape[1])
+        _, head_dim, d_state = self.ssm_state_shape
+        section_bytes = tuple(
+            int(dim) * d_conv_m1 * self.conv_state_dtype.itemsize for dim in self.conv_section_dims
+        )
+        bytes_per_head = int(head_dim) * int(d_state) * self.ssm_state_dtype.itemsize
+        return section_bytes, bytes_per_head
+
     @override
     def page_table_spec(self) -> PageTableSpec:
         """Lay out the recurrent roles as well.
@@ -611,21 +616,17 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         """
         spec = super().page_table_spec()
         if self.local_num_mamba_layers > 0:
-            d_conv_m1 = int(self.conv_state_shape[1])
-            _, head_dim, d_state = self.ssm_state_shape
+            section_bytes, bytes_per_head = self._recurrent_role_geometry()
             spec = replace(
                 spec,
                 role_layouts={
                     **spec.role_layouts,
                     MambaRole.CONV_STATE: Sectioned(
-                        tuple(
-                            int(dim) * d_conv_m1 * self.conv_state_dtype.itemsize
-                            for dim in self.conv_section_dims
-                        ),
+                        section_bytes,
                         dtype=self.conv_state_dtype,
                     ),
                     MambaRole.SSM_STATE: ByHead(
-                        head_bytes=int(head_dim) * int(d_state) * self.ssm_state_dtype.itemsize,
+                        head_bytes=bytes_per_head,
                         dtype=self.ssm_state_dtype,
                     ),
                 },
@@ -705,19 +706,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             layouts.update(layout_policy.disagg_role_layouts(self))
         if self.local_num_mamba_layers == 0:
             return layouts
-        d_conv_m1 = int(self.conv_state_shape[1])
-        _, head_dim, d_state = self.ssm_state_shape
+        section_bytes, bytes_per_head = self._recurrent_role_geometry()
         layouts.update(
             {
-                MambaRole.CONV_STATE: RoleLayout(
-                    section_bytes=tuple(
-                        int(dim) * d_conv_m1 * self.conv_state_dtype.itemsize
-                        for dim in self.conv_section_dims
-                    )
-                ),
-                MambaRole.SSM_STATE: RoleLayout(
-                    bytes_per_head=int(head_dim) * int(d_state) * self.ssm_state_dtype.itemsize
-                ),
+                MambaRole.CONV_STATE: RoleLayout(section_bytes=section_bytes),
+                MambaRole.SSM_STATE: RoleLayout(bytes_per_head=bytes_per_head),
             }
         )
         return layouts
@@ -1502,6 +1495,16 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         both with ``DeviceCopyBuffer.update``.
         """
         return False
+
+    @override
+    def get_request_state_slot(
+        self, request_id: int, layer_group_id: int | None = None
+    ) -> int | None:
+        if layer_group_id is None:
+            if self.local_num_mamba_layers == 0 or self.ssm_layer_group_id is None:
+                return None
+            layer_group_id = self.ssm_layer_group_id
+        return super().get_request_state_slot(request_id, layer_group_id)
 
     @override
     def get_state_indices(
