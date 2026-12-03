@@ -100,7 +100,9 @@ def test_softmax_statistics_require_helix_generation(
     num_rows = sum(sequence_lengths)
     request_ids = [0, 1]
     cached_tokens = 4
-    mapping = Mapping(world_size=1, tp_size=1, rank=0)
+    mapping = (Mapping(
+        world_size=2, cp_size=2, rank=0, cp_config={"cp_type": CpType.HELIX})
+               if num_contexts else Mapping(world_size=1, tp_size=1, rank=0))
     generator = torch.Generator(device="cuda").manual_seed(42)
     manager = KVCacheManagerV2(
         KvCacheConfig(max_tokens=128,
@@ -134,6 +136,7 @@ def test_softmax_statistics_require_helix_generation(
         )
         with model_extra_attrs({}):
             metadata.prepare()
+        assert (metadata._helix_runtime is not None) == bool(num_contexts)
         cache = manager.get_buffers(0, kv_layout=metadata.kv_layout)
         assert cache is not None
         cache.normal_(generator=generator)
