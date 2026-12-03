@@ -707,6 +707,38 @@ class TestOpenAIChatIntegration:
         postproc = server._create_chat_response.call_args.args[1].postproc_args
         assert postproc.tool_parser_grammar_constrained is enforced
 
+    @pytest.mark.parametrize("backend", [None, "llguidance"])
+    def test_kimi_k3_strict_auto_stays_unconstrained_without_xgrammar(
+        self, chat_client, monkeypatch, backend
+    ):
+        from tensorrt_llm.serve import chat_utils
+
+        # Keep text-only routing independent of multimodal model initialization.
+        monkeypatch.setattr(
+            chat_utils.MULTIMODAL_PLACEHOLDER_REGISTRY, "get_content_format", lambda _: None
+        )
+        client, _, rendered = chat_client
+        server = client.app.state.server
+        type(server.model_config).model_type = "kimi_k3"
+        server.tool_parser = "kimi_k3"
+        server.generator.args.reasoning_parser = "kimi_k3"
+        server.generator.args.guided_decoding_backend = backend
+        params = {"type": "object", "properties": {"q": {"type": "string"}}}
+        body = self.required_body()
+        body["tool_choice"] = "auto"
+        body["tools"] = [
+            {"type": "function", "function": {"name": "a", "parameters": params, "strict": True}}
+        ]
+
+        response = client.post("/v1/chat/completions", json=body)
+
+        assert response.status_code == 200, response.text
+        # The strict structural tag is only compiled by xgrammar, so the request
+        # runs unconstrained and the parser keeps its recovery path.
+        assert rendered["generation"]["sampling_params"].guided_decoding is None
+        postproc = server._create_chat_response.call_args.args[1].postproc_args
+        assert postproc.tool_parser_grammar_constrained is False
+
     @pytest.mark.parametrize(
         ("additional_properties", "constrained"), [(False, True), (True, False)]
     )
