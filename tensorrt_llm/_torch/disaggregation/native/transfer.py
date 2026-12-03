@@ -1397,11 +1397,14 @@ class Sender(SenderBase):
                 self._loaded_remote_agents.discard(name)
             self._agent.load_remote_agent(name, descriptor)
         except RuntimeError as error:
-            if disconnects.get(name, 0) > 0 and not self._peer_heard_since_last_failure_locked(
-                name
-            ):
+            disconnected = disconnects.get(name, 0) > 0
+            heard = disconnected and self._peer_heard_since_last_failure_locked(name)
+            if disconnected:
+                self.__dict__.setdefault("_peer_disconnect_heard_seq", {})[name] = getattr(
+                    self, "_peer_heard_seq", {}
+                ).get(name, 0)
+            if disconnected and not heard:
                 logger.warning(f"Reloading NIXL peer {name} after a disconnect failed: {error}")
-                getattr(self, "_peer_load_failures", {}).pop(name, None)
                 self._defer_disconnected_peer_locked(name, descriptor)
                 return
             self._deferred_remote_agents[name] = (descriptor, time.monotonic() + 1.0)

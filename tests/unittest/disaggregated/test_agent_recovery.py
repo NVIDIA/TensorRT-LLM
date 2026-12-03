@@ -812,6 +812,8 @@ def test_disconnect_reload_failures_stay_peer_local_until_peer_is_heard_from(
     now = [0.0]
     monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
 
+    # Peer was already heard from during registration before the disconnect.
+    sender._note_peer_heard("decode11")
     agent.submit_transfer_requests.return_value = _disconnect_status()
     assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
     assert sender._deferred_remote_agents["decode11"] == (b"peer", 1.0)
@@ -833,7 +835,9 @@ def test_disconnect_reload_failures_stay_peer_local_until_peer_is_heard_from(
             submit(sender, task, 0)
         assert agent.load_remote_agent.call_count == calls_before
 
-    # Deliver a REQUEST_DATA from decode11 so the sender knows the peer is alive.
+    # Deliver a REQUEST_DATA before each counted reload, with one unheard reload in between:
+    # heard-fail (1), unheard-fail (stays peer-local without resetting load count),
+    # heard-fail (2), heard-fail (3 -> rebuild).
     req_info = SimpleNamespace(
         sender_req_id=99,
         instance_name="decode",
@@ -845,20 +849,67 @@ def test_disconnect_reload_failures_stay_peer_local_until_peer_is_heard_from(
     )
     monkeypatch.setattr(transfer.RecvReqInfo, "from_bytes", Mock(return_value=req_info))
     monkeypatch.setattr(transfer, "_check_kv_result_report_token", Mock(return_value=b"tok"))
-    sender._respond_with_kv(b"", [transfer.MessageType.REQUEST_DATA, b"", b"tok"])
 
-    # Now three consecutive failed reloads escalate to the existing #22530 local-agent rebuild.
+    def deliver_request_data() -> None:
+        sender._respond_with_kv(b"", [transfer.MessageType.REQUEST_DATA, b"", b"tok"])
+
+    # 1st heard-fail
+    deliver_request_data()
     now[0] = next_retry
-    for attempt in range(1, transfer._PEER_LOAD_ATTEMPTS_BEFORE_RECOVERY + 1):
+    with pytest.raises(transfer._TransferNotSubmittedError):
+        submit(sender, task, 0)
+    sender._recover_agent.assert_not_called()
+    assert not sender._agent_failed
+    assert sender._peer_load_failures["decode11"] == 1
+
+    # Unheard fail: stays peer-local and preserves _peer_load_failures == 1
+    now[0] = sender._deferred_remote_agents["decode11"][1]
+    with pytest.raises(transfer._TransferNotSubmittedError):
+        submit(sender, task, 0)
+    sender._recover_agent.assert_not_called()
+    assert not sender._agent_failed
+    assert sender._peer_load_failures["decode11"] == 1
+
+    # 2nd heard-fail
+    deliver_request_data()
+    now[0] = sender._deferred_remote_agents["decode11"][1]
+    with pytest.raises(transfer._TransferNotSubmittedError):
+        submit(sender, task, 0)
+    sender._recover_agent.assert_not_called()
+    assert not sender._agent_failed
+    assert sender._peer_load_failures["decode11"] == 2
+
+    # 3rd heard-fail escalates to the existing #22530 local-agent rebuild.
+    deliver_request_data()
+    now[0] = sender._deferred_remote_agents["decode11"][1]
+    with pytest.raises(transfer._TransferNotSubmittedError):
+        submit(sender, task, 0)
+    assert sender._agent_failed
+    sender._recover_agent.assert_called_once_with(0)
+
+
+def test_single_late_heard_message_after_disconnect_does_not_trigger_rebuild(
+    worker, task, monkeypatch
+):
+    sender, agent = worker._sender, worker._agent
+    sender._agent_failed = False
+    sender._recover_agent = Mock()
+    now = [0.0]
+    monkeypatch.setattr(transfer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    sender._note_peer_heard("decode11")
+    agent.submit_transfer_requests.return_value = _disconnect_status()
+    assert submit(sender, task, 0) == (False, "NIXL_ERR_REMOTE_DISCONNECT")
+
+    # One late message arrives right after disconnect (e.g. just before SIGKILL), then silence.
+    sender._note_peer_heard("decode11")
+    agent.load_remote_agent.side_effect = RuntimeError("Connection refused")
+    for _ in range(5):
+        now[0] = sender._deferred_remote_agents["decode11"][1]
         with pytest.raises(transfer._TransferNotSubmittedError):
             submit(sender, task, 0)
-        if attempt < transfer._PEER_LOAD_ATTEMPTS_BEFORE_RECOVERY:
-            sender._recover_agent.assert_not_called()
-            assert not sender._agent_failed
-            now[0] += 1.0
-        else:
-            assert sender._agent_failed
-            sender._recover_agent.assert_called_once_with(0)
+        sender._recover_agent.assert_not_called()
+        assert not sender._agent_failed
 
 
 def test_timed_out_probe_defers_peer_and_applies_backoff_and_hold(worker, task, monkeypatch):
