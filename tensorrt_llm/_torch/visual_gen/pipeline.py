@@ -518,7 +518,10 @@ class BasePipeline(nn.Module):
             )
             model.register_cuda_graph_extra_key_fns(runner)
             logger.info(f"CUDA graph runner: wrapping {name}.forward{compile_note}")
-            model.forward = runner.wrap(model.forward)
+            model.forward = runner.wrap(
+                model.forward,
+                replay_guard=getattr(getattr(model, "sharder", None), "graph_replay", None),
+            )
             self._cuda_graph_runners[name] = runner
 
     def _uses_blockwise_cuda_graphs(self) -> bool:

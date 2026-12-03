@@ -68,6 +68,8 @@ NCCL reduce-scatter (:meth:`TokenShardedTP.uses_ce_reduce_scatter`).
 """
 
 import math
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from types import ModuleType
 from typing import TYPE_CHECKING, Literal, NamedTuple, get_args
@@ -1136,6 +1138,15 @@ class TokenShardedTP:
             if rs_state.transport is not None:
                 rs_state.transport.drain()
 
+    @contextmanager
+    def graph_replay(self) -> Iterator[None]:
+        """Contain failures while copying graph inputs or submitting recorded CE work."""
+        with ExitStack() as stack:
+            for state in (self._ce_state, self._rs_state):
+                if state is not None and state.transport is not None:
+                    stack.enter_context(state.transport.graph_replay())
+            yield
+
     def _ensure_ce_state(self) -> "CeGatherState":
         if self._ce_state is None:
             mod = _ce_gather_module()
@@ -1365,6 +1376,10 @@ class TokenShardedSequenceSharder(SequenceSharder):
     def close(self) -> None:
         """Release the TP helper's copy-engine states (:meth:`TokenShardedTP.close`)."""
         self._tp.close()
+
+    def graph_replay(self):
+        """Guard graph input copies and submission through the owning TP helper."""
+        return self._tp.graph_replay()
 
     def gather(
         self, tensor: torch.Tensor, dim: int = 1, *, unpad_to: int | None = None
