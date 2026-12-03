@@ -1631,7 +1631,7 @@ def test_attention_dp_encoder_pass_graph(parallel_moe_executor: MPIPoolExecutor 
 
 
 @torch.inference_mode()
-def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> bool:
+def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
     import os
 
     from tensorrt_llm._torch.distributed import allgather, ep2_ctx_p2p
@@ -1641,6 +1641,18 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> bool:
     local_comm = MPI.COMM_WORLD.Split_type(MPI.COMM_TYPE_SHARED)
     local_rank = local_comm.Get_rank()
     local_comm.Free()
+
+    # Check device availability collectively before any rank calls set_device or probes P2P.
+    device_count = torch.cuda.device_count()
+    local_skip = (
+        None
+        if device_count > local_rank
+        else f"rank {rank} needs local device {local_rank}, only {device_count} visible"
+    )
+    skip_reasons = [r for r in MPI.COMM_WORLD.allgather(local_skip) if r is not None]
+    if skip_reasons:
+        return skip_reasons[0]
+
     torch.cuda.set_device(local_rank)
     device = torch.device("cuda", local_rank)
 
@@ -1649,8 +1661,9 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> bool:
         rank=rank,
         tp_size=2,
         enable_attention_dp=True,
-        gpus_per_node=max(2, torch.cuda.device_count()),
+        gpus_per_node=max(2, device_count),
     )
+    tp_group = list(getattr(mapping, "tp_group"))
 
     saved_env = os.environ.get("TRTLLM_ENGRAM_EP2_P2P")
     try:
@@ -1680,10 +1693,30 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> bool:
             assert ep2_ctx_p2p.probe_ep2_p2p_capability(mapping) is False
         ep2_ctx_p2p.reset_ep2_p2p_state()
 
-        # 4. Default-ON probe on real 2xGB300 NVLink-5 cluster.
-        capable = ep2_ctx_p2p.probe_ep2_p2p_capability(mapping)
-        if not capable:
+        # 3b. Single-rank peer-access RuntimeError must still join tp_allgather and fall back cleanly.
+        from tensorrt_llm import _ipc_utils
+
+        def _fail_on_rank0(m):
+            if rank == 0:
+                raise RuntimeError("simulated cudaDeviceCanAccessPeer failure")
             return True
+
+        with patch.object(_ipc_utils, "can_access_peer", side_effect=_fail_on_rank0):
+            assert ep2_ctx_p2p.probe_ep2_p2p_capability(mapping) is False
+        ep2_ctx_p2p.reset_ep2_p2p_state()
+
+        # 4. Determine SM103 + P2P hardware prerequisites independently of probe_ep2_p2p_capability
+        #    so a probe regression on a supported GB300 target fails instead of passing silently.
+        sm103_built = bool(getattr(torch.ops.trtllm, "engram_sm103_supported", lambda: False)())
+        local_prereq_ok = sm103_built and ep2_ctx_p2p._local_nvlink_p2p_capable(mapping)
+        all_prereqs_ok = all(MPI.COMM_WORLD.allgather(local_prereq_ok))
+        capable = ep2_ctx_p2p.probe_ep2_p2p_capability(mapping)
+        if not all_prereqs_ok:
+            assert capable is False
+            return "EP=2 SM103 NVLink P2P prerequisites unavailable on this cluster"
+        assert capable is True, (
+            "probe_ep2_p2p_capability returned False on supported SM103 NVLink GPUs"
+        )
 
         # 5. EP=2 NVLink-5 P2P AllGather vs NCCL allgather: 100% bitwise exact across shapes.
         ag_cases = [
@@ -1705,7 +1738,7 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> bool:
             assert torch.equal(actual, expected), f"EP2 P2P AllGather mismatch for sizes={sizes}"
 
         # 6. Fused EngramLookupDirectP2P vs packed lookup + NCCL alltoallv_tokens (MXFP4 & MXFP8)
-        #    plus M476 multi-stream decoupled-epoch stress (64 steps across 2-slot & 16-slot rings).
+        #    plus M476 multi-stream decoupled-epoch stress with distinct payloads per step.
         num_heads = 24
         dim = 256
         buckets = [64 + (h * 17) % 61 for h in range(num_heads)]
@@ -1749,7 +1782,7 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> bool:
                 packed_ref = table.empty_packed(r0 + r1, device)
                 table.forward_packed(full_ids, None, out=packed_ref)
                 expected_rows = torch.ops.trtllm.alltoallv_tokens(
-                    packed_ref, [r0, r1], list(mapping.tp_group), rank
+                    packed_ref, [r0, r1], tp_group, rank
                 )
 
                 # Under test: fused direct P2P on side stream + decoupled wait/release
@@ -1776,28 +1809,38 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> bool:
                     f"Direct P2P mismatch mxfp4={mxfp4} sizes={(r0, r1)}"
                 )
 
-            # M476 stress: 64 rapid back-to-back steps with cross-rank workload jitter.
+            # M476 stress: 64 rapid back-to-back steps using 5 distinct precomputed payloads
+            # (coprime to both 2-slot buffer and 16-slot ready ring so stale reads cannot pass).
             if mxfp4:
-                g_ids = torch.Generator().manual_seed(1234)
-                stress_ids = torch.cat(
-                    [
-                        torch.randint(0, n, (4200, 1), dtype=torch.int64, generator=g_ids)
-                        for n in buckets
-                    ],
-                    dim=1,
-                ).to(device)
-                packed_ref = table.empty_packed(4200, device)
-                table.forward_packed(stress_ids, None, out=packed_ref)
-                expected_stress = torch.ops.trtllm.alltoallv_tokens(
-                    packed_ref, [2100, 2100], list(mapping.tp_group), rank
-                )
+                num_payloads = 5
+                stress_ids_list: list[torch.Tensor] = []
+                expected_stress_list: list[torch.Tensor] = []
+                for p_idx in range(num_payloads):
+                    g_ids = torch.Generator().manual_seed(1234 + p_idx * 97)
+                    s_ids = torch.cat(
+                        [
+                            torch.randint(0, n, (4200, 1), dtype=torch.int64, generator=g_ids)
+                            for n in buckets
+                        ],
+                        dim=1,
+                    ).to(device)
+                    packed_ref = table.empty_packed(4200, device)
+                    table.forward_packed(s_ids, None, out=packed_ref)
+                    exp_s = torch.ops.trtllm.alltoallv_tokens(
+                        packed_ref, [2100, 2100], tp_group, rank
+                    )
+                    stress_ids_list.append(s_ids)
+                    expected_stress_list.append(exp_s)
+                torch.cuda.synchronize()
+
                 for step in range(64):
+                    p_idx = step % num_payloads
                     main_stream = torch.cuda.current_stream()
                     side_stream.wait_stream(main_stream)
                     with torch.cuda.stream(side_stream):
                         info = ep2_ctx_p2p.ep2_engram_direct_lookup_launch(
                             table,
-                            stress_ids,
+                            stress_ids_list[p_idx],
                             (2100, 2100),
                             mapping,
                             max_ctas=32,
@@ -1808,7 +1851,7 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> bool:
                         done_ev.record()
                     main_stream.wait_event(done_ev)
                     got = ep2_ctx_p2p.ep2_engram_direct_wait(info, device, auto_ack=False)
-                    if step in (0, 15, 16, 31, 32, 63):
+                    if step in (0, 2, 15, 16, 17, 31, 32, 63):
                         snap = got.clone()
                     else:
                         snap = None
@@ -1818,12 +1861,85 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> bool:
                         ep2_ctx_p2p.ep2_engram_direct_release(info, device)
                     if snap is not None:
                         torch.cuda.synchronize()
-                        assert torch.equal(snap, expected_stress), (
-                            f"M476 stress mismatch step={step}"
+                        assert torch.equal(snap, expected_stress_list[p_idx]), (
+                            f"M476 stress mismatch step={step} payload={p_idx}"
                         )
                 torch.cuda.synchronize()
 
-        # 7. SM103 256-bit EngramAdpExchange at dim=256, capacity=2048 (zero_copy + owned + CG).
+        # 6b. End-to-end DeepseekV41Engram.precompute_lookup() + project_lookup() with [0, 2049]
+        #     across two distinct rounds verifying direct P2P staging, WKV parity, and slot reuse.
+        engram_cfg = EngramConfig(
+            max_ngram_size=4,
+            n_head_per_ngram=num_heads // 3,
+            n_embed_per_ngram=(num_heads // 3) * dim,
+            layer_ids=[1],
+            hidden_size=128,
+            hc_mult=4,
+            dtype=torch.bfloat16,
+        )
+        with torch.device(device):
+            staged_engram = DeepseekV41Engram(
+                1,
+                engram_cfg,
+                mapping=mapping,
+                vocab_sizes_flat=buckets,
+                stream=torch.cuda.Stream(device=device),
+                table_mxfp4=True,
+            )
+        gen_w = torch.Generator().manual_seed(2028)
+        w_tbl = torch.randint(
+            0, 256, (total_tbl_rows, dim // 2), dtype=torch.uint8, generator=gen_w
+        )
+        s_tbl = torch.randint(
+            120, 134, (total_tbl_rows, dim // 32), dtype=torch.uint8, generator=gen_w
+        )
+        staged_engram.multi_head_embedding.load_weights(
+            [{"weight": w_tbl, "scale": s_tbl.view(torch.float8_e8m0fnu)}]
+        )
+        in_f = num_heads * dim
+        out_f = (engram_cfg.hc_mult + 1) * engram_cfg.hidden_size
+        w_kv = (torch.randn((out_f, in_f), generator=gen_w) * 0.1).to(torch.float8_e4m3fn)
+        s_kv = torch.randint(
+            122, 128, (out_f // 32, in_f // 32), dtype=torch.uint8, generator=gen_w
+        )
+        staged_engram.kv_proj.load_weights([{"weight": w_kv, "scale": s_kv}])
+        staged_engram.post_load_weights()
+
+        staged_counts = [0, 2049]
+        prev_kv_r1: torch.Tensor | None = None
+        for round_idx in range(2):
+            g_st = torch.Generator().manual_seed(3000 + round_idx * 17 + rank)
+            local_h = torch.cat(
+                [
+                    torch.randint(0, n, (staged_counts[rank], 1), dtype=torch.int64, generator=g_st)
+                    for n in buckets
+                ],
+                dim=1,
+            ).to(device)
+            p2p_lookup = staged_engram.precompute_lookup(
+                local_h, staged_counts, max_ctas=32, allow_p2p=True
+            )
+            assert p2p_lookup.direct_p2p_info is not None
+            p2p_kv = staged_engram.project_lookup(p2p_lookup).kv
+            torch.cuda.current_stream().wait_event(staged_engram.sync_event)
+
+            nccl_lookup = staged_engram.precompute_lookup(
+                local_h, staged_counts, max_ctas=32, allow_p2p=False
+            )
+            assert nccl_lookup.direct_p2p_info is None
+            nccl_kv = staged_engram.project_lookup(nccl_lookup).kv
+            torch.cuda.current_stream().wait_event(staged_engram.sync_event)
+            torch.cuda.synchronize()
+
+            assert torch.equal(p2p_kv, nccl_kv), (
+                f"Staged WKV direct-P2P vs NCCL mismatch on round={round_idx}"
+            )
+            if rank == 1:
+                if prev_kv_r1 is not None:
+                    assert not torch.equal(p2p_kv, prev_kv_r1)
+                prev_kv_r1 = p2p_kv.clone()
+
+        # 7. SM103 256-bit EngramAdpExchange at dim=256, capacity=2048 (row 2047 boundary).
         exchange = adp_exchange.EngramAdpExchange.create(
             mapping,
             group_start=0,
@@ -1864,7 +1980,7 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> bool:
         tbl_adp.load_weights([ckpt4])
         tbl_full.load_weights([ckpt4])
 
-        adp_counts = [512, 1024]
+        adp_counts = [2048, 1024]
         g_adp = torch.Generator().manual_seed(800 + rank)
         h_layers = [
             torch.cat(
@@ -1891,8 +2007,7 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> bool:
         ep2_ctx_p2p.reset_ep2_p2p_state()
         gc.collect()
         torch.cuda.synchronize()
-        MPI.COMM_WORLD.Barrier()
-        return True
+        return None
     finally:
         ep2_ctx_p2p.reset_ep2_p2p_state()
         if saved_env is None:
@@ -1912,9 +2027,13 @@ def test_ep2_engram_p2p_and_adp_v256() -> None:
     if external_world > 1:
         if external_world != 2:
             pytest.skip(f"MPI launch has {external_world} ranks, test requires 2")
-        assert _run_ep2_p2p_and_adp_v256_rank()
+        skip_reason = _run_ep2_p2p_and_adp_v256_rank()
+        if skip_reason is not None:
+            pytest.skip(skip_reason)
         return
     if torch.cuda.device_count() < 2:
         pytest.skip("need 2 local GPUs or an external 2-rank MPI launch")
     with MPIPoolExecutor(max_workers=2) as executor:
-        assert all(executor.map(_run_ep2_p2p_and_adp_v256_rank, range(2)))
+        skip_reasons = [r for r in executor.map(_run_ep2_p2p_and_adp_v256_rank, range(2)) if r]
+        if skip_reasons:
+            pytest.skip(skip_reasons[0])

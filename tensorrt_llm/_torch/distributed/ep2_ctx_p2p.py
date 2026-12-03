@@ -64,20 +64,34 @@ def _engram_sm103_supported() -> bool:
     return bool(op is not None and op())
 
 
+def _tp_group(mapping: Mapping) -> list[int]:
+    return list(getattr(mapping, "tp_group"))
+
+
 def _local_nvlink_p2p_capable(mapping: Mapping) -> bool:
     """Probe local GPU-to-peer NVLink / P2P (or MNNVL) capability for a TP=2 group."""
     if mapping.tp_size != 2:
         return False
     if mapping.is_multi_node():
-        return PeerBuffers._group_transport(mapping) is not None
+        try:
+            return PeerBuffers._group_transport(mapping) is not None
+        except RuntimeError as exc:
+            logger.warning(
+                f"EP=2 multi-node peer transport probe failed on rank {mapping.rank}: {exc}"
+            )
+            return False
 
     from tensorrt_llm._ipc_utils import can_access_peer, cudart
 
-    if not can_access_peer(mapping):
+    try:
+        if not can_access_peer(mapping):
+            return False
+    except RuntimeError as exc:
+        logger.warning(f"EP=2 peer access probe failed on device {mapping.local_rank}: {exc}")
         return False
 
     src_dev = mapping.local_rank
-    peer_global_rank = mapping.tp_group[1 - mapping.tp_rank]
+    peer_global_rank = _tp_group(mapping)[1 - mapping.tp_rank]
     dst_dev = mapping.get_local_rank(peer_global_rank)
     if src_dev == dst_dev:
         return False
@@ -115,7 +129,9 @@ def probe_ep2_p2p_capability(mapping: Optional[Mapping]) -> bool:
     if mapping is None or int(mapping.tp_size) != 2:
         return False
     enabled = is_ep2_p2p_enabled()
-    cache_key = (tuple(mapping.tp_group), int(mapping.tp_rank), enabled)
+    tp_group = _tp_group(mapping)
+    tp_group_key = tuple(tp_group)
+    cache_key = (tp_group_key, int(mapping.tp_rank), enabled)
     cached = _CAPABILITY_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -132,14 +148,14 @@ def probe_ep2_p2p_capability(mapping: Optional[Mapping]) -> bool:
     if len(enabled_flags) != 1:
         raise RuntimeError(
             f"Inconsistent {_EP2_P2P_ENV} configuration across EP=2 ranks "
-            f"(tp_group={mapping.tp_group}, enabled_per_rank={[s[0] for s in rank_states]}). "
+            f"(tp_group={tp_group}, enabled_per_rank={[s[0] for s in rank_states]}). "
             f"All ranks must agree on {_EP2_P2P_ENV} to avoid P2P/NCCL deadlock."
         )
 
     if not enabled:
         logger.info_once(
             f"EP=2 Engram NVLink-5 P2P disabled via {_EP2_P2P_ENV}=0; using standard NCCL.",
-            key=("ep2_p2p_disabled", tuple(mapping.tp_group)),
+            key=("ep2_p2p_disabled", tp_group_key),
         )
         _CAPABILITY_CACHE[cache_key] = False
         return False
@@ -149,15 +165,15 @@ def probe_ep2_p2p_capability(mapping: Optional[Mapping]) -> bool:
     capable = all_sm103 and all_hw
     if not capable:
         logger.warning_once(
-            f"EP=2 Engram NVLink-5 P2P unavailable across TP=2 group {mapping.tp_group} "
+            f"EP=2 Engram NVLink-5 P2P unavailable across TP=2 group {tp_group} "
             f"(sm103={[s[1] for s in rank_states]}, nvlink_p2p={[s[2] for s in rank_states]}); "
             "falling back cleanly to standard NCCL.",
-            key=("ep2_p2p_fallback", tuple(mapping.tp_group)),
+            key=("ep2_p2p_fallback", tp_group_key),
         )
     else:
         logger.info_once(
-            f"EP=2 Engram NVLink-5 P2P verified and enabled for TP=2 group {mapping.tp_group}.",
-            key=("ep2_p2p_enabled", tuple(mapping.tp_group)),
+            f"EP=2 Engram NVLink-5 P2P verified and enabled for TP=2 group {tp_group}.",
+            key=("ep2_p2p_enabled", tp_group_key),
         )
     _CAPABILITY_CACHE[cache_key] = capable
     return capable
@@ -213,7 +229,7 @@ def get_ep2_ctx_channel(
     if not probe_ep2_p2p_capability(mapping):
         return None
     slot_aligned = ((int(slot_bytes) + 255) // 256) * 256
-    key = (name, tuple(mapping.tp_group), int(mapping.tp_rank), slot_aligned)
+    key = (name, tuple(_tp_group(mapping)), int(mapping.tp_rank), slot_aligned)
     if key in _CHAN_CACHE:
         return _CHAN_CACHE[key]
     if torch.cuda.is_current_stream_capturing():
@@ -274,8 +290,8 @@ def ep2_engram_direct_lookup_launch(
     my_tokens = r0 if rank == 0 else r1
     ctas = _DEFAULT_DIRECT_CTAS if max_ctas is None else min(_DEFAULT_DIRECT_CTAS, int(max_ctas))
 
-    channel.host_epoch += 1
-    slot = channel.host_epoch & 1
+    next_epoch = channel.host_epoch + 1
+    slot = next_epoch & 1
     torch.ops.trtllm.ep2_engram_lookup_direct_p2p(
         weight.view(torch.uint8),
         scale.view(torch.uint8),
@@ -297,6 +313,7 @@ def ep2_engram_direct_lookup_launch(
         bool(getattr(table, "mxfp4", False)),
         True,
     )
+    channel.host_epoch = next_epoch
     return (channel, slot, my_tokens, row_bytes)
 
 
@@ -381,7 +398,7 @@ def ep2_allgather_dim0_p2p(
     if not tensor.is_contiguous():
         tensor = tensor.contiguous()
 
-    channel.host_epoch += 1
+    next_epoch = channel.host_epoch + 1
 
     # 1-way fast paths: sender avoids local copy; receiver unpacks into an owned tensor
     # so the symmetric P2P slot is released strictly after the unpack finishes.
@@ -402,6 +419,7 @@ def ep2_allgather_dim0_p2p(
             channel.spin_ns,
             channel.use_pdl,
         )
+        channel.host_epoch = next_epoch
         return tensor
 
     out = torch.empty((total_rows,) + tail_shape, dtype=tensor.dtype, device=tensor.device)
@@ -422,6 +440,7 @@ def ep2_allgather_dim0_p2p(
             channel.spin_ns,
             channel.use_pdl,
         )
+        channel.host_epoch = next_epoch
         return out
 
     my_off = 0 if rank == 0 else r0 * row_bytes
@@ -442,11 +461,14 @@ def ep2_allgather_dim0_p2p(
         channel.spin_ns,
         channel.use_pdl,
     )
+    channel.host_epoch = next_epoch
     return out
 
 
 def reset_ep2_p2p_state() -> None:
-    """Clear cached EP=2 P2P channels and capability probe results (for tests/shutdown)."""
+    """Drain device work and clear cached EP=2 P2P channels and capability probe results."""
+    if _CHAN_CACHE and torch.cuda.is_available():
+        torch.cuda.synchronize()
     _CHAN_CACHE.clear()
     _CAPABILITY_CACHE.clear()
 

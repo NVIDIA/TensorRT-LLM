@@ -774,8 +774,8 @@ __launch_bounds__(320, kHasPost ? 3 : 4) __global__ void fusedEngramGateCollapse
 // ============================================================================
 template <bool kAddResidual, bool kUsePdl>
 __launch_bounds__(320, 4) __global__
-    void engramGateSm103Kernel(__nv_bfloat16 const* __restrict__ hiddenPtr, __nv_bfloat16 const* __restrict__ kvPtr,
-        float const* __restrict__ weightProdPtr, __nv_bfloat16* __restrict__ outputPtr, float eps, int32_t hcMult)
+    void engramGateSm103Kernel(__nv_bfloat16 const* hiddenPtr, __nv_bfloat16 const* __restrict__ kvPtr,
+        float const* __restrict__ weightProdPtr, __nv_bfloat16* outputPtr, float eps, int32_t hcMult)
 {
 #if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
     __trap();

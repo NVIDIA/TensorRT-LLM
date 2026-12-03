@@ -49,6 +49,7 @@ constexpr int64_t kOffWaitEpoch = 64;     // uint32_t (consumer wait only)
 constexpr int64_t kOffRelEpoch = 68;      // uint32_t (consumer release only)
 constexpr int64_t kOffUnpackCtaDone = 72; // uint32_t (unpack CTA barrier)
 constexpr int64_t kOffCachedPeerPtr = 80; // uint64_t (peer base pointer)
+constexpr int64_t kOffCreditArmed = 88;   // uint32_t (1 once two epochs have launched; wrap-safe)
 constexpr int64_t kOffAckEpoch = 128;     // uint32_t (isolated Cache Line 1, written by peer)
 
 constexpr int32_t kLookupDim = 256;
@@ -153,9 +154,11 @@ __launch_bounds__(1024, 1) __global__ void ep2EngramLookupDirectP2pKernel(uint8_
             reinterpret_cast<uint64_t*>(ctrlBase + kOffCachedPeerPtr), reinterpret_cast<uint64_t>(peerBase));
     }
 
-    // 2-slot credit back-pressure: before overwriting slot = epoch & 1, guarantee
-    // both peer and local consumers have released epoch - 2.
-    if (checkAck != 0 && epoch > 2U)
+    // 2-slot credit back-pressure: once two epochs have launched (kOffCreditArmed != 0,
+    // remaining active across 32-bit epoch wrap), guarantee both peer and local consumers
+    // have released epoch - 2 before overwriting slot = epoch & 1.
+    auto* const creditArmedPtr = reinterpret_cast<uint32_t*>(ctrlBase + kOffCreditArmed);
+    if (checkAck != 0 && detail::ldRlxGpuU32(creditArmedPtr) != 0U)
     {
         uint32_t const need = epoch - 2U;
         if (tid == 0)
@@ -280,6 +283,10 @@ __launch_bounds__(1024, 1) __global__ void ep2EngramLookupDirectP2pKernel(uint8_
         uint32_t const done = detail::atomAcqRelGpuAddU32(&state[1], 1U) + 1U;
         if (done == static_cast<uint32_t>(gridDim.x))
         {
+            if (epoch == 2U)
+            {
+                detail::stRlxGpuU32(creditArmedPtr, 1U);
+            }
             detail::stRlxGpuU32(&state[1], 0U);
             detail::stRelGpuU32(&state[0], epoch);
             __threadfence_system();
@@ -372,12 +379,14 @@ __launch_bounds__(256, 4) __global__ void ep2P2pPushKernel(uint8_t const* __rest
     __trap();
 #else
     uint32_t const epoch = detail::ldAcqGpuU32(&state[0]) + 1U;
-    if (epoch > 2U)
+    uint8_t* const ctrlBase = localBase + 2 * slotBytes;
+    auto* const creditArmedPtr = reinterpret_cast<uint32_t*>(ctrlBase + kOffCreditArmed);
+    if (detail::ldRlxGpuU32(creditArmedPtr) != 0U)
     {
         uint32_t const need = epoch - 2U;
         if (threadIdx.x == 0)
         {
-            auto const* const myAck = reinterpret_cast<uint32_t const*>(localBase + 2 * slotBytes + kOffAckEpoch);
+            auto const* const myAck = reinterpret_cast<uint32_t const*>(ctrlBase + kOffAckEpoch);
             while (static_cast<int32_t>(detail::ldRlxSysU32(myAck) - need) < 0)
             {
                 detail::nanoSleep(spinNs);
@@ -408,6 +417,10 @@ __launch_bounds__(256, 4) __global__ void ep2P2pPushKernel(uint8_t const* __rest
         uint32_t const done = detail::atomAcqRelGpuAddU32(&state[1], 1U) + 1U;
         if (done == static_cast<uint32_t>(gridDim.x))
         {
+            if (epoch == 2U)
+            {
+                detail::stRlxGpuU32(creditArmedPtr, 1U);
+            }
             detail::stRlxGpuU32(&state[1], 0U);
             detail::stRelGpuU32(&state[0], epoch);
             __threadfence_system();

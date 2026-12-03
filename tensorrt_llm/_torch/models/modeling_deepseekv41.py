@@ -935,6 +935,9 @@ class DeepseekV41Engram(Engram):
             hash_indices, all_rank_num_tokens, allow_p2p=allow_p2p
         )
         caller_stream = torch.cuda.current_stream()
+        stream = self.stream
+        lookup_event = self._context_lookup_event
+        assert stream is not None and lookup_event is not None
         if (
             allow_p2p
             and self.tp_size == 2
@@ -943,9 +946,9 @@ class DeepseekV41Engram(Engram):
         ):
             from ..distributed.ep2_ctx_p2p import ep2_engram_direct_lookup_launch
 
-            self.stream.wait_stream(caller_stream)
-            hash_indices.record_stream(self.stream)
-            with torch.cuda.stream(self.stream):
+            stream.wait_stream(caller_stream)
+            hash_indices.record_stream(stream)
+            with torch.cuda.stream(stream):
                 direct_info = ep2_engram_direct_lookup_launch(
                     self.multi_head_embedding,
                     hash_indices,
@@ -954,50 +957,72 @@ class DeepseekV41Engram(Engram):
                     max_ctas,
                 )
                 if direct_info is not None:
-                    self._context_lookup_event.record()
+                    lookup_event.record()
                     return _StagedEngramLookup(None, group_num_tokens, direct_p2p_info=direct_info)
         # Outputs come from the caller's pool, which reuses them; the Engram stream only writes.
         rows = self.multi_head_embedding.empty_packed(hash_indices.shape[0], hash_indices.device)
-        self.stream.wait_stream(caller_stream)
-        hash_indices.record_stream(self.stream)
-        rows.record_stream(self.stream)
-        with torch.cuda.stream(self.stream):
+        stream.wait_stream(caller_stream)
+        hash_indices.record_stream(stream)
+        rows.record_stream(stream)
+        with torch.cuda.stream(stream):
             self.multi_head_embedding.forward_packed(hash_indices, max_ctas, out=rows)
-            self._context_lookup_event.record()
+            lookup_event.record()
         return _StagedEngramLookup(rows, group_num_tokens)
 
     def project_lookup(self, lookup: _StagedEngramLookup) -> _PrecomputedEngramKV:
         """Send each rank its tokens' rows on the caller's stream, then project them on the
         Engram stream; ``sync_event`` marks the projection's completion."""
         caller_stream = torch.cuda.current_stream()
-        caller_stream.wait_event(self._context_lookup_event)
-        if lookup.direct_p2p_info is not None:
-            from ..distributed.ep2_ctx_p2p import ep2_engram_direct_release, ep2_engram_direct_wait
+        stream = self.stream
+        lookup_event = self._context_lookup_event
+        sync_event = self.sync_event
+        assert stream is not None and lookup_event is not None and sync_event is not None
+        caller_stream.wait_event(lookup_event)
+        direct_info = lookup.direct_p2p_info
+        device = torch.device("cuda", torch.cuda.current_device())
+        if direct_info is not None:
+            from ..distributed.ep2_ctx_p2p import ep2_engram_direct_wait
 
             rows = ep2_engram_direct_wait(
-                lookup.direct_p2p_info,
-                torch.device("cuda", torch.cuda.current_device()),
+                direct_info,
+                device,
                 auto_ack=False,
             )
         else:
+            assert lookup.rows is not None
             rows = torch.ops.trtllm.alltoallv_tokens(
                 lookup.rows,
                 list(lookup.all_rank_num_tokens),
                 self._exchange_ranks(),
                 self.tp_rank - self.exchange_start,
             )
-        kv = torch.empty(
-            (rows.shape[1], self.kv_proj.out_features), dtype=torch.bfloat16, device=rows.device
-        )
-        self.stream.wait_stream(caller_stream)
-        rows.record_stream(self.stream)
-        kv.record_stream(self.stream)
-        with torch.cuda.stream(self.stream):
-            self.kv_proj.forward_packed(rows, out=kv)
-            self.sync_event.record()
-            if lookup.direct_p2p_info is not None:
-                ep2_engram_direct_release(lookup.direct_p2p_info, rows.device)
-        return _PrecomputedEngramKV(kv)
+        released = False
+        try:
+            kv = torch.empty(
+                (rows.shape[1], self.kv_proj.out_features),
+                dtype=torch.bfloat16,
+                device=rows.device,
+            )
+            stream.wait_stream(caller_stream)
+            rows.record_stream(stream)
+            kv.record_stream(stream)
+            with torch.cuda.stream(stream):
+                self.kv_proj.forward_packed(rows, out=kv)
+                sync_event.record()
+                if direct_info is not None:
+                    from ..distributed.ep2_ctx_p2p import ep2_engram_direct_release
+
+                    ep2_engram_direct_release(direct_info, rows.device)
+                    released = True
+            return _PrecomputedEngramKV(kv)
+        except Exception:
+            if direct_info is not None and not released:
+                from ..distributed.ep2_ctx_p2p import ep2_engram_direct_release
+
+                stream.wait_stream(caller_stream)
+                with torch.cuda.stream(stream):
+                    ep2_engram_direct_release(direct_info, device)
+            raise
 
     def _lookup_embeddings(
         self,
@@ -1045,12 +1070,15 @@ class DeepseekV41Engram(Engram):
         """Launch the WKV projection of combined lookups ``[rows, H * D]`` on the Engram stream
         after the caller's work so far; ``sync_event`` marks the result (as ``precompute_kv``)."""
         caller_stream = torch.cuda.current_stream()
+        stream = self.stream
+        sync_event = self.sync_event
+        assert stream is not None and sync_event is not None
         projection, sharded = self._kv_projection_for(embeddings.shape[0])
-        self.stream.wait_stream(caller_stream)
-        embeddings.record_stream(self.stream)
-        with torch.cuda.stream(self.stream):
+        stream.wait_stream(caller_stream)
+        embeddings.record_stream(stream)
+        with torch.cuda.stream(stream):
             kv = projection(embeddings)
-            self.sync_event.record()
+            sync_event.record()
         kv.record_stream(caller_stream)
         return _EngramKvShard(kv) if sharded else kv
 
@@ -1086,6 +1114,7 @@ class DeepseekV41Engram(Engram):
             return self.kv_proj(embeddings)
         if isinstance(precomputed_kv, _EngramKvShard):
             # precompute_kv shards only what the gather takes; every rank gathers the same shape.
+            assert self._ll_allgather is not None
             return self._ll_allgather.gather(precomputed_kv.shard)
         if isinstance(precomputed_kv, _EngramKvPairShard):
             return precomputed_kv.pair.take(precomputed_kv.index)
@@ -1443,13 +1472,13 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         attn_coeff_event = None
         layer_input_mxfp8 = None
         skip_bf16 = False
-        used_fused_engram = False
 
         # SM103 fused 1-ahead L2-prefetch EngramGate + mHC Collapse + RMSNorm
         # (+ optional deferred mhcPost, + optional MXFP8, + M297/M364 dynamic live rows).
         if (
             self.engram is not None
             and engram_embeddings is not None
+            and pre_mix is not None
             and _engram_sm103_supported()
             and not (capture_this_layer and not dspark_capture)
             and self.hidden_size == 5120
@@ -1459,7 +1488,8 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         ):
             dev = residual.device
             res_in = residual.reshape(num_rows, 4, 5120).contiguous()
-            res_cur = torch.empty_like(res_in) if deferred else res_in
+            # Always use a distinct output buffer so __restrict__ hiddenIn/residualOut never alias.
+            res_cur = torch.empty_like(res_in)
             pre_in = pre_mix.reshape(num_rows, 4).to(torch.float32).contiguous()
             nw = self.input_layernorm.weight.to(torch.bfloat16).contiguous()
             norm_eps = self.input_layernorm.variance_epsilon
@@ -1469,17 +1499,18 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 gnp = (
                     self.engram.query_norm_weight.float() * self.engram.key_norm_weight.float()
                 ).contiguous()
-            x_prev_in = hc_state.reduced_x_prev().contiguous() if deferred else None
-            pm_in = (
-                hc_state.post_mix.reshape(num_rows, 4).to(torch.float32).contiguous()
-                if deferred
-                else None
-            )
-            cm_in = (
-                hc_state.comb_mix.reshape(num_rows, 16).to(torch.float32).contiguous()
-                if deferred
-                else None
-            )
+            if deferred:
+                reduced_x = hc_state.reduced_x_prev()
+                assert (
+                    reduced_x is not None
+                    and hc_state.post_mix is not None
+                    and hc_state.comb_mix is not None
+                )
+                x_prev_in = reduced_x.contiguous()
+                pm_in = hc_state.post_mix.reshape(num_rows, 4).to(torch.float32).contiguous()
+                cm_in = hc_state.comb_mix.reshape(num_rows, 16).to(torch.float32).contiguous()
+            else:
+                x_prev_in = pm_in = cm_in = None
             is_live_graph = engram_embeddings is _LIVE_ENGRAM
             mxfp8 = (
                 not is_live_graph
@@ -1497,6 +1528,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             if is_live_graph:
                 live = kwargs["live_rows"]
                 layer_idx = self.layer_idx
+                engram_mod = self.engram
 
                 def _apply_fused_engram(xp, rp, pmp, cmp, prep, rc, yb, imask) -> None:
                     rows = live.rows
@@ -1511,7 +1543,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                                 event = live.engram_events.get(layer_idx)
                                 if event is not None:
                                     event.wait(torch.cuda.current_stream())
-                                kv = self.engram.resolve_kv(rows, live.engram[layer_idx])
+                                kv = engram_mod.resolve_kv(rows, live.engram[layer_idx])
                     tmask = (
                         (~imask[:rows]).view(torch.uint8).contiguous()
                         if (imask is not None and rows > 0)
@@ -1585,9 +1617,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             layer_input = y_bf16
             if mxfp8:
                 layer_input_mxfp8 = MxFp8QuantizedTensor(y_fp8, y_sf, is_sf_swizzled=True)
-            used_fused_engram = True
-
-        if not used_fused_engram:
+        else:
             # Engram and non-DSpark capture need the residual before the fused entry. DSpark captures
             # the fused entry's residual, which is the post update bit for bit.
             needs_resolved = (self.engram is not None and engram_embeddings is not None) or (
@@ -1892,6 +1922,7 @@ class DeepseekV41Model(DeepseekV4Model):
     # Models built without __init__ (test stubs) do not overlap the Engram context work.
     _engram_context_overlap = False
     _engram_ep2_p2p_ready = False
+    _engram_ep2_p2p_active: bool | None = None
     _engram_projection_layers: dict[int, int] = {}
     _engram_wkv_gather_event: torch.cuda.Event | None = None
     _engram_pair_on_consumer = False
@@ -2318,15 +2349,26 @@ class DeepseekV41Model(DeepseekV4Model):
     ) -> torch.Tensor | _AttentionDPEngramEmbeddings | _StagedEngramLookup | _ExchangedEngramLookup:
         engram = self.layers[layer_id].engram
         if self._use_engram_context_overlap(attn_metadata):
-            kvm = getattr(attn_metadata, "kv_cache_manager", None)
-            impl = getattr(kvm, "impl", None) if kvm is not None else None
-            # Defer P2P buffer allocation until after KV cache profiling so KV quota is untouched.
-            allow_p2p = bool(
-                self._engram_ep2_p2p_ready
-                and impl is not None
-                and hasattr(impl, "get_quota")
-                and impl.get_quota(0) > (16 << 30)
-            )
+            allow_p2p = False
+            if self._engram_ep2_p2p_ready and not torch.cuda.is_current_stream_capturing():
+                if self._engram_ep2_p2p_active is None:
+                    kvm = getattr(attn_metadata, "kv_cache_manager", None)
+                    impl = getattr(kvm, "impl", None) if kvm is not None else None
+                    local_quota = (
+                        int(impl.get_quota(0))
+                        if (impl is not None and hasattr(impl, "get_quota"))
+                        else 0
+                    )
+                    # Collectively agree on post-profiling KV quota across TP=2 ranks once so
+                    # both ranks always choose the same transport with zero steady-state overhead.
+                    from ..distributed.communicator import Distributed
+
+                    rank_quotas = Distributed.get(self.model_config.mapping).tp_allgather(
+                        (local_quota > 0, local_quota > (16 << 30))
+                    )
+                    if all(has_kv for has_kv, _ in rank_quotas):
+                        self._engram_ep2_p2p_active = all(ok for _, ok in rank_quotas)
+                allow_p2p = bool(self._engram_ep2_p2p_active)
             return engram.precompute_lookup(
                 hash_indices,
                 attn_metadata.all_rank_num_tokens,
