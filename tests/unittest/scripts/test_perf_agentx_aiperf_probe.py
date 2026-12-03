@@ -15,6 +15,7 @@
 """Tests for the AgentX client's check that the installed aiperf is the agentx fork."""
 
 import importlib.util
+import json
 import subprocess
 import sys
 from contextlib import nullcontext
@@ -44,27 +45,40 @@ def client() -> ModuleType:
     return module
 
 
-def _write_stub_site(root: Path, *, fork: bool, datasets_version: str = "4.7.0") -> None:
-    """Stand-in packages: an upstream-like aiperf, or the fork with its scenario."""
+def _write_stub_site(
+    root: Path,
+    *,
+    fork: bool,
+    datasets_version: str = "4.7.0",
+    url: str = "https://github.com/SemiAnalysisAI/agentx-harness.git",
+) -> None:
+    """Stand-in packages: PyPI aiperf 0.13+, or the fork installed from its repository.
+
+    Both ship the AgentX scenario registry (PyPI aiperf does since 0.13.0); only
+    the fork has the PEP 610 record of an install from the agentx-harness repo.
+    """
     for name in _STUB_MODULES:
         version = datasets_version if name == "datasets" else "1.0.0"
         (root / name).mkdir()
         (root / name / "__init__.py").write_text(f"__version__ = {version!r}\n")
-    (root / "aiperf").mkdir()
-    (root / "aiperf" / "__init__.py").write_text("")
+    registry = root / "aiperf" / "common" / "scenario"
+    registry.mkdir(parents=True)
+    for package in (root / "aiperf", root / "aiperf" / "common", registry):
+        (package / "__init__.py").write_text("")
+    (registry / "registry.py").write_text(
+        "SCENARIOS = {'inferencex-agentx-mvp': object()}\n"
+        "def get_scenario(name):\n"
+        "    return SCENARIOS[name]\n"
+    )
+    dist_info = root / "aiperf-0.13.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: aiperf\nVersion: 0.13.0\n")
     if fork:
-        registry = root / "aiperf" / "common" / "scenario"
-        registry.mkdir(parents=True)
-        (root / "aiperf" / "common" / "__init__.py").write_text("")
-        (registry / "__init__.py").write_text("")
-        (registry / "registry.py").write_text(
-            "SCENARIOS = {'inferencex-agentx-mvp': object()}\n"
-            "def get_scenario(name):\n"
-            "    return SCENARIOS[name]\n"
-        )
+        record = {"url": url, "vcs_info": {"vcs": "git", "commit_id": "754356e"}}
+        (dist_info / "direct_url.json").write_text(json.dumps(record))
 
 
-def _probe(client: ModuleType, monkeypatch, site: Path) -> tuple[bool, str]:
+def _probe(client: ModuleType, monkeypatch, site: Path, ref: str = "") -> tuple[bool, str]:
     """Run aiperf_is_usable with only the stub packages importable; return (usable, log)."""
     real_run = subprocess.run
 
@@ -77,18 +91,23 @@ def _probe(client: ModuleType, monkeypatch, site: Path) -> tuple[bool, str]:
         )
 
     logged = []
+    if ref:
+        monkeypatch.setenv("AGENTX_AIPERF_REF", ref)
+    else:
+        monkeypatch.delenv("AGENTX_AIPERF_REF", raising=False)
     monkeypatch.setattr(client.subprocess, "run", run)
     monkeypatch.setattr(client, "_log", logged.append)
     return client.aiperf_is_usable(), "\n".join(logged)
 
 
 def test_upstream_aiperf_is_not_usable(client: ModuleType, monkeypatch, tmp_path: Path):
-    # requirements-dev.txt installs the PyPI aiperf, which has no AgentX scenario
-    # and rejects --scenario; it must trigger the fork install, not skip it.
+    # requirements-dev.txt installs the PyPI aiperf. Since 0.13.0 it ships the
+    # AgentX scenario too, but not the fork's CLI (--warmup-requests-per-lane);
+    # it must trigger the fork install, not skip it.
     _write_stub_site(tmp_path, fork=False)
     usable, log = _probe(client, monkeypatch, tmp_path)
     assert not usable
-    assert "aiperf.common.scenario.registry" in log
+    assert "not installed from https://github.com/SemiAnalysisAI/agentx-harness.git" in log
 
 
 def test_agentx_fork_is_usable(client: ModuleType, monkeypatch, tmp_path: Path):
@@ -96,6 +115,52 @@ def test_agentx_fork_is_usable(client: ModuleType, monkeypatch, tmp_path: Path):
     usable, log = _probe(client, monkeypatch, tmp_path)
     assert usable
     assert log == ""
+
+
+@pytest.mark.parametrize(
+    "ref, recorded, usable",
+    [
+        # pip records the URL without credentials (and without the revision).
+        (
+            "git+https://user:token@git.example.com/org/agentx-harness.git@754356e",
+            "https://git.example.com/org/agentx-harness.git",
+            True,
+        ),
+        (
+            "git+https://user:token@git.example.com/org/agentx-harness.git",
+            "https://git.example.com/org/agentx-harness.git",
+            True,
+        ),
+        # A revision may contain slashes.
+        (
+            "git+https://github.com/SemiAnalysisAI/agentx-harness.git@refs/pull/123/head",
+            "https://github.com/SemiAnalysisAI/agentx-harness.git",
+            True,
+        ),
+        # Quotes and braces in the ref must not reach the probe's source.
+        (
+            "git+file:///data/o'neil/{x}/agentx-harness@754356e",
+            "file:///data/o'neil/{x}/agentx-harness",
+            True,
+        ),
+        # Another repository is rejected, and the diagnostic carries no credentials.
+        (
+            "git+https://user:token@git.example.com/org/agentx-harness.git@754356e",
+            "https://git:secret@other.example.com/org/agentx-harness.git",
+            False,
+        ),
+    ],
+)
+def test_fork_from_an_overridden_ref(
+    client: ModuleType, monkeypatch, tmp_path: Path, ref: str, recorded: str, usable: bool
+):
+    _write_stub_site(tmp_path, fork=True, url=recorded)
+    result, log = _probe(client, monkeypatch, tmp_path, ref)
+    assert result is usable, log
+    if not usable:
+        assert "not installed from https://git.example.com/org/agentx-harness.git" in log
+        assert "installed from: https://other.example.com/org/agentx-harness.git" in log
+    assert "token" not in log and "secret" not in log
 
 
 def test_fork_without_the_scenario_is_reported(client: ModuleType, monkeypatch, tmp_path: Path):
@@ -123,7 +188,10 @@ def test_probe_timeout_attempts_one_recovery(
 ) -> None:
     """A timed-out probe allows one install and still rejects an unusable stack."""
     timeout = subprocess.TimeoutExpired([sys.executable, "-c", "probe"], timeout=120)
-    after_install = subprocess.CompletedProcess([], 0) if recovered_after_install else timeout
+    fork_url = "https://github.com/SemiAnalysisAI/agentx-harness.git\n"
+    after_install = (
+        subprocess.CompletedProcess([], 0, stdout=fork_url) if recovered_after_install else timeout
+    )
     run = Mock(side_effect=[timeout, after_install])
     install = Mock()
     heartbeat = Mock(return_value=nullcontext())
