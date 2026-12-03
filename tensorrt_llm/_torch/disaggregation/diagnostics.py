@@ -212,10 +212,14 @@ def get_request_id(request: LlmRequest) -> int | None:
 
 
 def get_request_side(request: LlmRequest) -> str | None:
-    """Return the disaggregated request's role, or None for an ordinary request."""
+    """Return the role of a CTX-only or GEN-only disaggregated request."""
     if request.py_disaggregated_params is None:
         return None
-    return "ctx" if request.is_context_only_request else "gen"
+    if request.is_context_only_request:
+        return "ctx"
+    if request.is_generation_only_request:
+        return "gen"
+    return None
 
 
 def emit_request_event(
@@ -475,8 +479,10 @@ class _AsyncDiagnosticSink:
                     "dropped_events": dropped,
                 }
             )
-        except Exception:
-            # Preserve overflow accounting across transient output failures.
+        except Exception as error:
+            # The next record can be a qualification checkpoint even if the
+            # loss notice failed. Latch that failure before the writer proceeds.
+            _record_capture_error(error)
             self._record_dropped(dropped)
             raise
 

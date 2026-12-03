@@ -65,6 +65,37 @@ def test_qualification_capture_mirrors_the_stdout_writer_and_keeps_sequence(
         assert {key: captured[key] for key in logged} == logged
 
 
+def test_qualification_checkpoint_latches_unreported_stdout_loss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
+    records = []
+    diagnostics.install_qualification_observers(records.append)
+    write = MagicMock(
+        side_effect=[OSError("event lost"), OSError("drop notice lost"), None, None, None]
+    )
+    monkeypatch.setattr(diagnostics._AsyncDiagnosticSink, "_write", staticmethod(write))
+    with closing(diagnostics._get_sink(os.getpid())) as sink:
+        diagnostics.emit_event("logical_cancellation_accepted", side="ctx", request_id=17)
+        for _ in range(2):
+            diagnostics.emit_event("qualification_checkpoint", side="ctx", request_id=None)
+        sink.flush()
+
+    assert [call.args[0]["event"] for call in write.call_args_list] == [
+        "logical_cancellation_accepted",
+        "diagnostics_events_dropped",
+        "qualification_checkpoint",
+        "diagnostics_events_dropped",
+        "qualification_checkpoint",
+    ]
+    first, retried_notice, later = records
+    assert first["event"] == later["event"] == "qualification_checkpoint"
+    assert first["capture_sequence"] == 1
+    assert first["capture_errors"] == 1
+    assert retried_notice["dropped_events"] == 1
+    assert later["capture_errors"] == first["capture_errors"]
+
+
 @pytest.mark.parametrize("failure", ["write", "prepare", "submitted"])
 def test_qualification_latches_errors_without_changing_request_progress(
     monkeypatch: pytest.MonkeyPatch, failure: str
@@ -155,6 +186,28 @@ def test_suppress_diagnostic_errors_does_not_interrupt_request_progress() -> Non
 
     progress.append("request_progressed")
     assert progress == ["diagnostic_started", "request_progressed"]
+
+
+@pytest.mark.parametrize(
+    ("request_type", "side"),
+    [
+        ("context_only", "ctx"),
+        ("generation_only", "gen"),
+        ("context_and_generation", None),
+        (None, None),
+    ],
+)
+def test_request_side_requires_a_disaggregated_leg(
+    request_type: str | None, side: str | None
+) -> None:
+    request = SimpleNamespace(
+        py_disaggregated_params=SimpleNamespace(request_type=request_type)
+        if request_type
+        else None,
+        is_context_only_request=request_type == "context_only",
+        is_generation_only_request=request_type == "generation_only",
+    )
+    assert diagnostics.get_request_side(request) == side
 
 
 def test_disabled_emit_event_does_no_diagnostic_work(monkeypatch: pytest.MonkeyPatch) -> None:
