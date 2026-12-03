@@ -33,7 +33,9 @@ from torchvision.transforms import Normalize, Resize, ToTensor
 from transformers.image_processing_backends import TorchvisionBackend
 
 from tensorrt_llm._torch.modules.embedding import Embedding
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import (MultimodalParams,
+                                            get_multimodal_item_metadata)
+from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.logger import logger
 
 
@@ -172,10 +174,33 @@ def _is_mm_disagg() -> bool:
     return os.getenv(_MULTIMODAL_ENV_NAME, "0") == "1"
 
 
+# Encoder inputs in a modality's dict. A model's item record can declare others.
+_RAW_MEDIA_INPUT_KEYS = ("pixel_values", "pixel_values_videos",
+                         "patch_pixel_values", "audio_features",
+                         "input_audio_features", "input_features",
+                         "encoder_input_features", "waveforms")
+
+
 def has_raw_multimodal_payload(param: MultimodalParams) -> bool:
+    """Whether a request carries media for a local encoder.
+
+    Metadata sent with attached embeddings, such as grids or EVS ids, is not media.
+    """
     multimodal_data = param.multimodal_data or {}
-    return any(
-        multimodal_data.get(m) is not None for m in ("image", "video", "audio"))
+    for modality in MEDIA_MODALITIES:
+        payload = multimodal_data.get(modality)
+        if not isinstance(payload, dict):
+            if payload is not None:
+                return True
+            continue
+        metadata = get_multimodal_item_metadata(multimodal_data)
+        declared = metadata.input_partitions.get(modality,
+                                                 {}) if metadata else {}
+        if any(
+                payload.get(key) is not None
+                for key in (*_RAW_MEDIA_INPUT_KEYS, *declared)):
+            return True
+    return False
 
 
 # Processor *output* keys that transformers 5.x's
