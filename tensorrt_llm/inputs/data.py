@@ -113,7 +113,10 @@ class TokensPrompt(TypedDict):
     decoding, attention data parallelism and context parallelism are rejected.
     Disaggregated serving needs the V2 manager; the generation-only request
     takes the identity from the context result's ``disaggregated_params`` and
-    needs no rows (any it passes must match). CSA2 remote-tail replay
+    needs no rows (any it passes must match). With ``generation_first``
+    scheduling no context result exists yet, so the generation-only request
+    must carry the same prompt_embeds as the context request, or neither may;
+    the transfer fails otherwise. CSA2 remote-tail replay
     (DeepSeek-V4.1 disaggregated serving) does not take prompt_embeds.
     """
 
