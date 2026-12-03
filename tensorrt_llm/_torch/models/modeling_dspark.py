@@ -1379,6 +1379,73 @@ class CompactTPArgmax:
             with torch.cuda.device(head.weight.device):
                 self._prepare_weights(head, markov)
 
+    def prewarm_fused_k1(self, head: LMHead, max_rows: int) -> int:
+        """Pre-compile reachable fused K=1 add-base argmax buckets up to ``max_rows`` rows."""
+        if max_rows <= 0 or not head.weight.is_cuda or not self.supports_head(head):
+            return 0
+        rank, ranks = _vocab_split(head)
+        del rank
+        vocab = head.num_embeddings
+        if ranks != 1 or head.bias is not None or head.out_features != vocab:
+            return 0
+        from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+        if not IS_CUTLASS_DSL_AVAILABLE:
+            return 0
+        from ..kernels.blackwell.argmax_epilogue import (
+            bf16_argmax_bucket_rows,
+            bf16_head_argmax_add_base,
+            is_bf16_argmax_ready,
+            is_mxfp8_argmax_ready,
+            mxfp8_argmax_bucket_rows,
+            mxfp8_head_argmax_add_base,
+            supports_bf16_argmax_head,
+            supports_blackwell_fused_argmax,
+            supports_mxfp8_argmax_head,
+        )
+
+        device = head.weight.device
+        if not supports_blackwell_fused_argmax(device):
+            return 0
+        hidden = head.weight.shape[1]
+        compiled = 0
+        with torch.cuda.device(device):
+            if self._head_fp8 is not None:
+                _, values, swizzled = self._head_fp8
+                reps = mxfp8_argmax_bucket_rows(max_rows, vocab, add_base=True)
+                if not reps:
+                    return 0
+                key_buf = self._ensure_argmax_keys(max(reps), device)
+                for rep_m in reps:
+                    if is_mxfp8_argmax_ready(rep_m, vocab, device, add_base=True):
+                        continue
+                    x_zero = torch.zeros((rep_m, hidden), dtype=torch.bfloat16, device=device)
+                    act, act_scale = torch.ops.trtllm.mxfp8_quantize(x_zero, True)
+                    if not supports_mxfp8_argmax_head(rep_m, vocab, act.shape[1], act, values):
+                        continue
+                    bias_zero = torch.zeros((rep_m, vocab), dtype=torch.bfloat16, device=device)
+                    mxfp8_head_argmax_add_base(
+                        act, act_scale, values, swizzled, bias_zero, valid_n=vocab, keys=key_buf
+                    )
+                    compiled += 1
+            else:
+                reps = bf16_argmax_bucket_rows(max_rows, vocab, add_base=True)
+                if not reps:
+                    return 0
+                key_buf = self._ensure_argmax_keys(max(reps), device)
+                for rep_m in reps:
+                    if is_bf16_argmax_ready(rep_m, vocab, device, add_base=True):
+                        continue
+                    x_zero = torch.zeros((rep_m, hidden), dtype=torch.bfloat16, device=device)
+                    if not supports_bf16_argmax_head(rep_m, vocab, hidden, x_zero, head.weight):
+                        continue
+                    bias_zero = torch.zeros((rep_m, vocab), dtype=torch.bfloat16, device=device)
+                    bf16_head_argmax_add_base(
+                        x_zero, head.weight, bias_zero, valid_n=vocab, keys=key_buf
+                    )
+                    compiled += 1
+        return compiled
+
     def _prepare_weights(self, head: LMHead, markov: VanillaMarkov) -> None:
         from ..custom_ops.torch_custom_ops import IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE
 
@@ -1476,13 +1543,7 @@ class CompactTPArgmax:
             local_vocab = head.out_features
             offset = rank * local_vocab
             vocab = head.num_embeddings
-            if (
-                block_size == 1
-                and ranks == 1
-                and head.bias is None
-                and local_vocab == vocab
-                and torch.cuda.get_device_capability(normalized.device) in ((10, 0), (10, 3))
-            ):
+            if block_size == 1 and ranks == 1 and head.bias is None and local_vocab == vocab:
                 from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
                 if IS_CUTLASS_DSL_AVAILABLE:
@@ -1492,62 +1553,74 @@ class CompactTPArgmax:
                         is_mxfp8_argmax_ready,
                         mxfp8_head_argmax_add_base,
                         supports_bf16_argmax_head,
+                        supports_blackwell_fused_argmax,
                         supports_mxfp8_argmax_head,
                     )
 
-                    x2d = normalized.reshape(batch, normalized.shape[-1])
-                    keys_ready = (
-                        self._argmax_keys is not None
-                        and self._argmax_keys.device == x2d.device
-                        and self._argmax_keys.numel() >= batch
-                    )
-                    if self._head_fp8 is not None:
-                        _, values, swizzled = self._head_fp8
-                        act, act_scale = torch.ops.trtllm.mxfp8_quantize(x2d, True)
-                        if supports_mxfp8_argmax_head(batch, vocab, act.shape[1], act, values) and (
+                    if supports_blackwell_fused_argmax(normalized.device):
+                        x2d = normalized.reshape(batch, normalized.shape[-1])
+                        keys_ready = (
+                            self._argmax_keys is not None
+                            and self._argmax_keys.device == x2d.device
+                            and self._argmax_keys.numel() >= batch
+                        )
+                        if self._head_fp8 is not None:
+                            _, values, swizzled = self._head_fp8
+                            act, act_scale = torch.ops.trtllm.mxfp8_quantize(x2d, True)
+                            if supports_mxfp8_argmax_head(
+                                batch, vocab, act.shape[1], act, values
+                            ) and (
+                                not capturing
+                                or (
+                                    keys_ready
+                                    and is_mxfp8_argmax_ready(
+                                        batch, vocab, act.device, add_base=True
+                                    )
+                                )
+                            ):
+                                key_buf = self._ensure_argmax_keys(batch, act.device)
+                                latent = torch.empty(
+                                    (batch, markov.markov_rank),
+                                    device=act.device,
+                                    dtype=torch.bfloat16,
+                                )
+                                tp_argmax.masked_embedding(bonus_tokens.long(), self._w1, latent)
+                                bias = F.linear(latent, self._w2)
+                                tokens = mxfp8_head_argmax_add_base(
+                                    act,
+                                    act_scale,
+                                    values,
+                                    swizzled,
+                                    bias,
+                                    valid_n=vocab,
+                                    keys=key_buf,
+                                )
+                                if not capturing:
+                                    self._warmed_shapes.add(warmup_key)
+                                return tokens.unsqueeze(1)
+                        elif supports_bf16_argmax_head(
+                            batch, vocab, x2d.shape[1], x2d, head.weight
+                        ) and (
                             not capturing
                             or (
                                 keys_ready
-                                and is_mxfp8_argmax_ready(
-                                    batch, vocab, act.device, add_base=True, external_keys=True
-                                )
+                                and is_bf16_argmax_ready(batch, vocab, x2d.device, add_base=True)
                             )
                         ):
-                            key_buf = self._ensure_argmax_keys(batch, act.device)
+                            key_buf = self._ensure_argmax_keys(batch, x2d.device)
                             latent = torch.empty(
-                                (batch, markov.markov_rank), device=act.device, dtype=torch.bfloat16
+                                (batch, markov.markov_rank),
+                                device=x2d.device,
+                                dtype=torch.bfloat16,
                             )
                             tp_argmax.masked_embedding(bonus_tokens.long(), self._w1, latent)
                             bias = F.linear(latent, self._w2)
-                            tokens = mxfp8_head_argmax_add_base(
-                                act, act_scale, values, swizzled, bias, valid_n=vocab, keys=key_buf
+                            tokens = bf16_head_argmax_add_base(
+                                x2d, head.weight, bias, valid_n=vocab, keys=key_buf
                             )
                             if not capturing:
                                 self._warmed_shapes.add(warmup_key)
                             return tokens.unsqueeze(1)
-                    elif supports_bf16_argmax_head(
-                        batch, vocab, x2d.shape[1], x2d, head.weight
-                    ) and (
-                        not capturing
-                        or (
-                            keys_ready
-                            and is_bf16_argmax_ready(
-                                batch, vocab, x2d.device, add_base=True, external_keys=True
-                            )
-                        )
-                    ):
-                        key_buf = self._ensure_argmax_keys(batch, x2d.device)
-                        latent = torch.empty(
-                            (batch, markov.markov_rank), device=x2d.device, dtype=torch.bfloat16
-                        )
-                        tp_argmax.masked_embedding(bonus_tokens.long(), self._w1, latent)
-                        bias = F.linear(latent, self._w2)
-                        tokens = bf16_head_argmax_add_base(
-                            x2d, head.weight, bias, valid_n=vocab, keys=key_buf
-                        )
-                        if not capturing:
-                            self._warmed_shapes.add(warmup_key)
-                        return tokens.unsqueeze(1)
             base = self._fp8_head_logits(head, normalized)
             if base is None:
                 # Keep the shared target head's gather_output behavior unchanged.

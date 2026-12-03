@@ -216,6 +216,7 @@ def test_dspark_replicated_bf16_fused_target_head_e2e(temperature_only):
             is_all_greedy_sample=not temperature_only,
             is_all_temperature_only=False,
             temperature_only=temperature_only,
+            local_all_temperature_only=temperature_only,
             watermark_ready=False,
             temperatures=torch.full((rows,), 0.8 if temperature_only else 0.0, device=device),
             seeds=torch.full((rows,), 4242, dtype=torch.int64, device=device),
@@ -378,3 +379,48 @@ def test_dspark_replicated_bf16_fused_target_head_e2e(temperature_only):
             assert not sharded and fp32_logits.dtype == torch.float32
             assert fp32_logits.shape == (rows, vocab)
             assert torch.all(fp32_logits.argmax(dim=-1) == 20)
+
+            # Pipeline parallelism: non-last PP stages strip LMHead weights/bias via remove_weights,
+            # and samples_fused_target_temperature must stay False on all PP stages to avoid
+            # asymmetric temperature-only CUDA graph capture warmup hangs.
+            from tensorrt_llm._torch.models.modeling_utils import remove_weights
+
+            for pp_rank in (0, 1):
+                pp_map = Mapping(world_size=2, pp_size=2, rank=pp_rank)
+                pp_worker = DSv4DSparkWorker(worker.spec_config, pp_map)
+                pp_head = LMHead(vocab, hidden, dtype=torch.bfloat16, mapping=pp_map).to(device)
+                if pp_rank == 0:
+                    remove_weights(pp_head)
+                pp_worker.prepare_vocab_sharded_sampling(pp_head)
+                assert pp_worker.samples_fused_target_temperature is False
+                assert pp_worker.takes_fused_target_head(pp_head, attn, spec) is (pp_rank == 1)
+                pp_model = SimpleNamespace(
+                    spec_worker=pp_worker,
+                    lm_head=pp_head,
+                    draft_model=None,
+                    logits_processor=LogitsProcessor(),
+                    model_config=SimpleNamespace(mapping=pp_map),
+                )
+                if pp_rank == 0:
+                    assert (
+                        SpecDecOneEngineForCausalLM.prewarm_decode_kernels(pp_model, 64, True) == 0
+                    )
+
+            # prewarm_decode_kernels populates both greedy and Gumbel buckets for eager serving,
+            # and spec_samples_sharded_temperature reports True for replicated fused BF16 heads.
+            from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import is_bf16_argmax_ready
+
+            worker.prepare_vocab_sharded_sampling(lm_head)
+            custom_lp = type("CustomLogitsProcessor", (), {})()
+            prewarm_model = SimpleNamespace(
+                spec_worker=worker,
+                lm_head=lm_head,
+                draft_model=None,
+                logits_processor=custom_lp,
+                model_config=SimpleNamespace(mapping=mapping),
+            )
+            assert SpecDecOneEngineForCausalLM.spec_samples_sharded_temperature.fget(prewarm_model)
+            SpecDecOneEngineForCausalLM.prewarm_decode_kernels(prewarm_model, 200, True)
+            for check_m in (1, 64, 200):
+                assert is_bf16_argmax_ready(check_m, vocab, device, gumbel=False)
+                assert is_bf16_argmax_ready(check_m, vocab, device, gumbel=True)

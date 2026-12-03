@@ -516,8 +516,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
 
         # Setup A/B/C stage count in shared memory and ACC stage count in tensor memory.
         # argmax_out never stages C to SMEM, so sC is reclaimed for sBase/sArgmax and A/B stages.
+        # Pad sBase row stride to 72 BF16 elems (144 B) to avoid 8-way SMEM bank conflicts.
         self._add_base_sbase_elems = (self.cta_tile_shape_mnk[0] *
-                                      64 if self.argmax_add_base else 0)
+                                      72 if self.argmax_add_base else 0)
         sargmax_elems = self.argmax_mslots * 128 * 4 if self.argmax_out else 0
         self._argmax_sc_elems = (max(1, self._add_base_sbase_elems +
                                      sargmax_elems) if self.argmax_out else 0)
@@ -1128,7 +1129,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             sBase_raw = cute.make_tensor(
                 storage.sC.data_ptr(),
                 cute.make_layout((self.cta_tile_shape_mnk[0], 64),
-                                 stride=(64, 1)),
+                                 stride=(72, 1)),
             )
         if cutlass.const_expr(self.q_fp8_fusion):
             sQFp8 = storage.sQFp8.get_tensor(q_fp8_smem_layout.outer,
@@ -2439,10 +2440,10 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                         base_g_ptr +
                         cutlass.Int64(tile_row + r3) * base_row_bytes +
                         col_bytes,
-                        sbase_ptr + cutlass.Uint32(r0 * 128) + scol_bytes,
-                        sbase_ptr + cutlass.Uint32(r1 * 128) + scol_bytes,
-                        sbase_ptr + cutlass.Uint32(r2 * 128) + scol_bytes,
-                        sbase_ptr + cutlass.Uint32(r3 * 128) + scol_bytes,
+                        sbase_ptr + cutlass.Uint32(r0 * 144) + scol_bytes,
+                        sbase_ptr + cutlass.Uint32(r1 * 144) + scol_bytes,
+                        sbase_ptr + cutlass.Uint32(r2 * 144) + scol_bytes,
+                        sbase_ptr + cutlass.Uint32(r3 * 144) + scol_bytes,
                     )
             else:
                 for ri in cutlass.range_constexpr(8):
@@ -2452,7 +2453,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                         ldg_bf16x8_to_smem(
                             base_g_ptr + cutlass.Int64(r_glb) * base_row_bytes +
                             col_bytes,
-                            sbase_ptr + cutlass.Uint32(r_loc * 128) +
+                            sbase_ptr + cutlass.Uint32(r_loc * 144) +
                             scol_bytes,
                         )
         else:

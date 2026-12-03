@@ -2239,16 +2239,51 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
 
     @property
     def spec_samples_sharded_temperature(self) -> bool:
-        """Whether the spec worker draws the target tokens of temperature-only
-        batches on the LM head's vocab shard, so the engine captures the
-        temperature-only CUDA graph variant for it. A model that replaces the
-        plain logits processor keeps the gathered logits (the worker checks
-        the processor per step), so it captures no variant it would not use.
-        Configuration only: identical on every TP rank."""
+        """Whether the spec worker captures a dedicated ``temperature_only`` CUDA graph variant:
+        either sampling temperature-only batches from vocabulary shards (stock ``LogitsProcessor``)
+        or drawing directly in a replicated fused Gumbel-Max target head.
+        Configuration only: identical on every rank."""
         return self.spec_worker is not None and (
             (self.spec_worker.samples_sharded_temperature
-             and type(self.logits_processor) is LogitsProcessor) or getattr(
-                 self.spec_worker, "samples_fused_target_temperature", False))
+             and type(self.logits_processor) is LogitsProcessor)
+            or self.spec_worker.samples_fused_target_temperature)
+
+    def prewarm_decode_kernels(self, max_num_tokens: int,
+                               verify_batches: bool) -> int:
+        """Pre-compile reachable fused Blackwell LM-head kernels before serving."""
+        if (self.model_config.mapping is not None
+                and not self.model_config.mapping.is_last_pp_rank()):
+            return 0
+        compiled = 0
+        if verify_batches and self.spec_worker is not None:
+            try:
+                compiled += self.spec_worker.prewarm_fused_heads(
+                    self.lm_head, max_num_tokens)
+            except Exception as e:
+                logger.warning(
+                    f"Fused target head prewarm skipped: {type(e).__name__}: {e}"
+                )
+        compact = getattr(self.draft_model, "_compact_tp_argmax", None)
+        if compact is not None and hasattr(compact, "prewarm_fused_k1"):
+            try:
+                draft_head = getattr(self.draft_model, "lm_head", None)
+                compiled += compact.prewarm_fused_k1(
+                    self.lm_head if draft_head is None else draft_head,
+                    max_num_tokens,
+                )
+            except Exception as e:
+                logger.warning(
+                    f"Fused K=1 draft head prewarm skipped: {type(e).__name__}: {e}"
+                )
+        draft_head = getattr(self.spec_worker, "draft_head", None)
+        if draft_head is not None and hasattr(draft_head, "prewarm_fused_gemm"):
+            try:
+                compiled += draft_head.prewarm_fused_gemm(max_num_tokens)
+            except Exception as e:
+                logger.warning(
+                    f"MXFP8DraftHead persistent GEMM prewarm skipped: {type(e).__name__}: {e}"
+                )
+        return compiled
 
     def setup_aliases(self) -> None:
         if (self.draft_model is not None
@@ -2289,8 +2324,9 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
     def _verify_logits(
             self, hidden_states: torch.Tensor, attn_metadata: AttentionMetadata,
             spec_metadata: SpecMetadata) -> Tuple[torch.Tensor, bool]:
-        """The target logits the worker verifies, and whether they are this rank's vocabulary
-        columns, which the worker samples without the head's gather."""
+        """The target logits the worker verifies (or a ``[rows, 0]`` sentinel when target tokens
+        were computed in a fused argmax/Gumbel epilogue), and whether they are this rank's
+        vocabulary columns."""
         gather_ids = spec_metadata.gather_ids
         if (spec_metadata.skip_verify_row_gather
                 and attn_metadata.num_contexts == 0
@@ -2315,13 +2351,11 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
             ), False
         if vocab_sharded:
             head = worker.vocab_sharded_head(self.lm_head, spec_metadata)
+        elif worker.takes_fused_target_head(self.lm_head, attn_metadata,
+                                            spec_metadata):
+            head = worker.fused_target_head(self.lm_head, spec_metadata)
         else:
-            takes_fused = getattr(worker, "takes_fused_target_head", None)
-            fused_head = getattr(worker, "fused_target_head", None)
-            head = (fused_head(self.lm_head, spec_metadata)
-                    if takes_fused is not None and fused_head is not None
-                    and takes_fused(self.lm_head, attn_metadata, spec_metadata)
-                    else self.lm_head)
+            head = self.lm_head
         logits = self.logits_processor.forward(
             rows,
             head,

@@ -31,13 +31,27 @@ An epilogue thread holding one accumulator row folds each subtile into a 64-bit 
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import Any, Callable, Optional
 
 import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+from ...cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from ...cute_dsl_utils import gmem_ptr as _gmem_ptr
+from ...pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
+
+try:
+    import triton
+    import triton.language as tl
+
+    _TRITON_OK = True
+except ImportError:
+    triton = None
+    tl = None
+    _TRITON_OK = False
 
 __all__ = [
     "GREEDY_TEMPERATURE_THRESHOLD",
@@ -47,6 +61,7 @@ __all__ = [
     "argmax_fold_gumbel_row",
     "argmax_red_max",
     "argmax_tokens_from_keys",
+    "bf16_argmax_bucket_rows",
     "bf16_head_argmax",
     "bf16_head_argmax_add_base",
     "bf16_head_argmax_keys",
@@ -58,17 +73,17 @@ __all__ = [
     "is_mxfp8_argmax_ready",
     "ldg_bf16x8_4rows_to_smem",
     "ldg_bf16x8_to_smem",
+    "mxfp8_argmax_bucket_rows",
     "mxfp8_head_argmax",
     "mxfp8_head_argmax_add_base",
     "mxfp8_head_argmax_keys",
     "mxfp8_head_gumbel",
     "mxfp8_head_gumbel_keys",
     "supports_bf16_argmax_head",
+    "supports_blackwell_fused_argmax",
     "supports_mxfp8_argmax_head",
 ]
 
-# Temperatures at or below this threshold degenerate to exact greedy argmax.
-GREEDY_TEMPERATURE_THRESHOLD: float = 1e-4
 LOG2_E: float = 1.4426950408889634
 
 # Canonical FP32 bit-pattern -> 32-bit unsigned total-order key:
@@ -92,15 +107,15 @@ _PHILOX4X32_10 = "".join(_PHILOX_ROUND + (_PHILOX_BUMP if r < 9 else "") for r i
 
 
 def _ptx(
-    ret_type,
-    operands: list,
+    ret_type: Any,
+    operands: list[Any],
     asm: str,
     constraints: str,
     *,
     has_side_effects: bool = False,
-    loc=None,
-    ip=None,
-):
+    loc: Any = None,
+    ip: Any = None,
+) -> Any:
     return llvm.inline_asm(
         ret_type,
         operands,
@@ -114,13 +129,24 @@ def _ptx(
     )
 
 
+if _TRITON_OK:
+
+    @triton.jit
+    def _decode_and_zero_u64_keys_kernel(keys_ptr, tokens_ptr, n_rows, BLOCK: tl.constexpr):
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_rows
+        packed = tl.load(keys_ptr + offs, mask=mask, other=0)
+        tl.store(tokens_ptr + offs, (~packed) & 0xFFFFFFFF, mask=mask)
+        tl.store(keys_ptr + offs, tl.zeros((BLOCK,), dtype=tl.int64), mask=mask)
+
+
 def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     if a.device != b.device or a.numel() == 0 or b.numel() == 0:
         return False
     a_start = a.data_ptr()
     b_start = b.data_ptr()
-    a_end = a_start + (a.storage_offset() * 0 + a.numel()) * a.element_size()
-    b_end = b_start + (b.storage_offset() * 0 + b.numel()) * b.element_size()
+    a_end = a_start + a.numel() * a.element_size()
+    b_end = b_start + b.numel() * b.element_size()
     if not a.is_contiguous():
         a_end = (
             a_start
@@ -201,9 +227,16 @@ def argmax_tokens_from_keys(
         with torch.cuda.device(keys.device):
             if tokens is None:
                 tokens = torch.empty_like(keys)
-            torch.bitwise_not(keys, out=tokens)
-            tokens.bitwise_and_(0xFFFFFFFF)
-            keys.zero_()
+            n_rows = keys.numel()
+            if _TRITON_OK and n_rows > 0 and keys.is_contiguous():
+                block = 256
+                _decode_and_zero_u64_keys_kernel[(triton.cdiv(n_rows, block),)](
+                    keys, tokens, n_rows, BLOCK=block
+                )
+            else:
+                torch.bitwise_not(keys, out=tokens)
+                tokens.bitwise_and_(0xFFFFFFFF)
+                keys.zero_()
             return tokens
     if tokens is None:
         tokens = torch.empty_like(keys)
@@ -728,7 +761,7 @@ def _lg2_approx(x: cutlass.Float32, *, loc=None, ip=None) -> cutlass.Float32:
     )
 
 
-def _reduce_tensor_tree(tensor: cute.Tensor, count: int, op):
+def _reduce_tensor_tree(tensor: cute.Tensor, count: int, op: Callable[[Any, Any], Any]) -> Any:
     """Balanced binary tree reduction over ``count`` elements at CuTe-DSL trace time."""
     nodes = [tensor[i] for i in range(count)]
     while len(nodes) > 1:
@@ -944,12 +977,6 @@ def _device_index(device: torch.device) -> int:
     return device.index if device.index is not None else torch.cuda.current_device()
 
 
-def _gmem_ptr(tensor: torch.Tensor, dtype, align: int) -> cute.Pointer:
-    from cutlass.cute.runtime import make_ptr
-
-    return make_ptr(dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=align)
-
-
 def _key_scratch(rows: int, device: torch.device) -> torch.Tensor:
     with torch.cuda.device(device):
         if torch.cuda.is_current_stream_capturing():
@@ -969,11 +996,59 @@ def _key_scratch(rows: int, device: torch.device) -> torch.Tensor:
         return keys
 
 
-def _supports_blackwell_cuda(device: torch.device) -> bool:
-    return device.type == "cuda" and torch.cuda.get_device_capability(device) in (
-        (10, 0),
-        (10, 3),
+def supports_blackwell_fused_argmax(device: torch.device) -> bool:
+    """Return True when ``device`` supports CuTe-DSL Blackwell fused argmax / Gumbel-Max kernels."""
+    return (
+        IS_CUTLASS_DSL_AVAILABLE
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
     )
+
+
+def _supports_blackwell_cuda(device: torch.device) -> bool:
+    return supports_blackwell_fused_argmax(device)
+
+
+def bf16_argmax_bucket_rows(max_rows: int, n: int, *, add_base: bool = False) -> list[int]:
+    """Return the minimal representative row count for each distinct BF16 compile bucket <= max_rows."""
+    if max_rows <= 0:
+        return []
+    candidates = (1, 129, 257) if add_base else (1, 64, 129, 257, 2049)
+    seen: set[tuple[tuple[int, int], tuple[int, int], bool, int]] = set()
+    reps: list[int] = []
+    for rows in candidates:
+        if rows > max_rows:
+            break
+        spec = _select_bf16_spec(rows, n, add_base=add_base)
+        if spec not in seen:
+            seen.add(spec)
+            reps.append(rows)
+    return reps
+
+
+def mxfp8_argmax_bucket_rows(
+    max_rows: int, n: int, *, gumbel: bool = False, add_base: bool = False, min_rows: int = 1
+) -> list[int]:
+    """Return the minimal representative row count for each distinct MXFP8 compile bucket in range."""
+    if max_rows < min_rows or max_rows <= 0:
+        return []
+    candidates = (
+        (min_rows, 129, 257)
+        if add_base
+        else (min_rows, 64, 129, 257, 449, 513, 897, 1153, 1665, 2049)
+    )
+    seen: set[tuple[tuple[int, int], tuple[int, int], bool, bool, int]] = set()
+    reps: list[int] = []
+    for rows in candidates:
+        if rows < min_rows:
+            continue
+        if rows > max_rows:
+            break
+        spec = _select_mxfp8_spec(rows, n, gumbel=gumbel, add_base=add_base)
+        if spec not in seen:
+            seen.add(spec)
+            reps.append(rows)
+    return reps
 
 
 def _select_bf16_spec(
@@ -1117,10 +1192,8 @@ def is_bf16_argmax_ready(
     *,
     gumbel: bool = False,
     add_base: bool = False,
-    external_keys: bool = False,
 ) -> bool:
     """Return True when the compiled BF16 kernel is cached and ready for CUDA graph capture."""
-    del external_keys
     mode = "gumbel" if gumbel else ("base" if add_base else "argmax")
     return _bf16_cache_key(mode, rows, n, device) in _COMPILED_HEADS
 
@@ -1132,15 +1205,20 @@ def is_mxfp8_argmax_ready(
     *,
     gumbel: bool = False,
     add_base: bool = False,
-    external_keys: bool = False,
 ) -> bool:
     """Return True when the compiled MXFP8 kernel is cached and ready for CUDA graph capture."""
-    del external_keys
     mode = "gumbel" if gumbel else ("base" if add_base else "argmax")
     return _mxfp8_cache_key(mode, rows, n, device) in _COMPILED_HEADS
 
 
-def _compile_bf16_head(mode: str, rows: int, n: int, device: torch.device, dims, ptrs):
+def _compile_bf16_head(
+    mode: str,
+    rows: int,
+    n: int,
+    device: torch.device,
+    dims: tuple[Any, ...],
+    ptrs: tuple[cute.Pointer, ...],
+) -> Any:
     import cuda.bindings.driver as cuda
 
     from .dense_gemm_persistent import PersistentDenseGemmKernel
@@ -1176,7 +1254,14 @@ def _compile_bf16_head(mode: str, rows: int, n: int, device: torch.device, dims,
     return compiled
 
 
-def _compile_mxfp8_head(mode: str, rows: int, n: int, device: torch.device, dims, ptrs):
+def _compile_mxfp8_head(
+    mode: str,
+    rows: int,
+    n: int,
+    device: torch.device,
+    dims: tuple[Any, ...],
+    ptrs: tuple[cute.Pointer, ...],
+) -> tuple[Any, torch.Tensor, Any]:
     import cuda.bindings.driver as cuda
 
     from .dense_blockscaled_gemm_persistent import Sm100BlockScaledPersistentDenseGemmKernel
@@ -1404,7 +1489,12 @@ def bf16_head_argmax_add_base(
 
 
 def _validate_mxfp8_scales(
-    rows: int, weight_rows: int, k: int, act_scale: torch.Tensor, weight_scale: torch.Tensor, device
+    rows: int,
+    weight_rows: int,
+    k: int,
+    act_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    device: torch.device,
 ) -> tuple[int, int, int]:
     sf_m, sf_n, sf_k = _pad(rows, 128) // 128, _pad(weight_rows, 128) // 128, _pad(k // 32, 4) // 4
     valid_dtypes = (torch.uint8, torch.float8_e8m0fnu)

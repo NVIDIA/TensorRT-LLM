@@ -463,6 +463,36 @@ class GroupShardedVerify:
         self._count = 0
         self._sampled = False
 
+    def prewarm_fused_argmax(self, max_rows: int) -> int:
+        """Pre-compile reachable BF16 fused slice-argmax buckets up to ``group_size * max_rows``."""
+        if self._local_keys is None or max_rows <= 0:
+            return 0
+        from ..kernels.blackwell.argmax_epilogue import (
+            bf16_argmax_bucket_rows,
+            bf16_head_argmax_keys,
+            is_bf16_argmax_ready,
+        )
+
+        total_cap = min(self.group_size * max_rows, self._local_keys.numel())
+        compiled = 0
+        with torch.cuda.device(self.weight.device):
+            for rep_m in bf16_argmax_bucket_rows(total_cap, self.local_vocab):
+                if is_bf16_argmax_ready(rep_m, self.local_vocab, self.weight.device):
+                    continue
+                x_zero = torch.zeros(
+                    (rep_m, self.hidden), dtype=torch.bfloat16, device=self.weight.device
+                )
+                bf16_head_argmax_keys(
+                    x_zero,
+                    self.weight,
+                    self._local_keys,
+                    valid_n=self.local_vocab,
+                    vocab_offset=self.vocab_offset,
+                )
+                self._local_keys[:rep_m].zero_()
+                compiled += 1
+        return compiled
+
     @staticmethod
     def buffer_layout(group_size: int, max_rows: int, hidden: int) -> dict:
         """Byte offsets of the peer buffer's regions; ``end`` is its size."""
@@ -522,9 +552,11 @@ class GroupShardedVerify:
         seeds: Optional[torch.Tensor] = None,
         offsets: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """This rank's vocabulary slice of the group's logits, ``[G * R, vocab / G]`` in member order. With
-        ``temperatures`` (and the rows' Philox ``seeds`` / ``offsets``) rows above the greedy threshold are drawn by
-        :meth:`sample`; without them every row is greedy."""
+        """This rank's vocabulary slice of the group's logits, ``[G * R, vocab / G]`` in member order
+        (or a ``[G * R, 0]`` sentinel when greedy keys were computed in the fused Blackwell BF16
+        argmax epilogue and held in ``self._local_keys``). With ``temperatures`` (and the rows'
+        Philox ``seeds`` / ``offsets``) rows above the greedy threshold are drawn by :meth:`sample`;
+        without them every row is greedy."""
         count = rows.shape[0]
         rows = rows.contiguous()
         self._count = count
@@ -564,7 +596,7 @@ class GroupShardedVerify:
             )
 
             if not torch.cuda.is_current_stream_capturing() or is_bf16_argmax_ready(
-                total_rows, self.local_vocab, self.weight.device, external_keys=True
+                total_rows, self.local_vocab, self.weight.device
             ):
                 bf16_head_argmax_keys(
                     self.rows[:total_rows],

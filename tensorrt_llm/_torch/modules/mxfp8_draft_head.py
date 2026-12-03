@@ -20,7 +20,8 @@ max over TP ranks is the global argmax with ties to the smallest id. ``exchange_
 or NCCL all-gather + ``decode_keys`` turn the keys into token ids and re-arm the key buffer to INT64_MIN.
 
 Only the draft logits change (the target head stays BF16), which can change the acceptance length.
-The GEMV keeps the activation in registers, so it takes at most ``MAX_ROWS`` (16) rows.
+Passes of up to ``MAX_ROWS`` (16) rows use the register-resident GEMV; larger batches on Blackwell
+(SM100/SM103 with CuTe DSL) use the persistent MXFP8 GEMM argmax epilogue on quantized activations.
 """
 
 from __future__ import annotations
@@ -301,26 +302,32 @@ class MXFP8DraftHead:
         self._gemm_signed_keys: Optional[torch.Tensor] = None
         self._retired_gemm_keys: list[torch.Tensor] = []
         self._gemm_supported = False
-        if (
-            self.k % 128 == 0
-            and valid > 0
-            and self.vocab_offset >= 0
-            and self.vocab_offset + valid < (1 << 31)
-            and self.values.data_ptr() % 32 == 0
-        ):
-            pad_rows = (-valid) % 128
-            scales_for_gemm = (
-                torch.nn.functional.pad(self.scales, (0, 0, 0, pad_rows))
-                if pad_rows
-                else self.scales
-            )
-            self._gemm_scales = torch.ops.trtllm.block_scale_interleave(scales_for_gemm)
-            cap = max(getattr(key_exchange, "MAX_ROWS", 0) or 0, 512)
-            self._gemm_u64_keys = torch.zeros((cap,), dtype=torch.int64, device=weight.device)
-            self._gemm_signed_keys = torch.full(
-                (cap,), INT64_MIN, dtype=torch.int64, device=weight.device
-            )
-            self._gemm_supported = True
+        from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+        if IS_CUTLASS_DSL_AVAILABLE:
+            from ..kernels.blackwell.argmax_epilogue import supports_blackwell_fused_argmax
+
+            if (
+                supports_blackwell_fused_argmax(weight.device)
+                and self.k % 128 == 0
+                and valid > 0
+                and self.vocab_offset >= 0
+                and self.vocab_offset + valid < (1 << 31)
+                and self.values.data_ptr() % 32 == 0
+            ):
+                pad_rows = (-valid) % 128
+                scales_for_gemm = (
+                    torch.nn.functional.pad(self.scales, (0, 0, 0, pad_rows))
+                    if pad_rows
+                    else self.scales
+                )
+                self._gemm_scales = torch.ops.trtllm.block_scale_interleave(scales_for_gemm)
+                cap = max(getattr(key_exchange, "MAX_ROWS", 0) or 0, 512)
+                self._gemm_u64_keys = torch.zeros((cap,), dtype=torch.int64, device=weight.device)
+                self._gemm_signed_keys = torch.full(
+                    (cap,), INT64_MIN, dtype=torch.int64, device=weight.device
+                )
+                self._gemm_supported = True
         logger.info(
             f"MXFP8 draft head: rows {valid} of {local_vocab} (offset {self.vocab_offset}), K {self.k}, "
             f"{self.values.numel() / 2**20:.1f} MiB values + {self.scales.numel() / 2**20:.1f} MiB scales"
@@ -329,19 +336,39 @@ class MXFP8DraftHead:
     def supports(self, rows: int) -> bool:
         if 0 < rows <= MAX_ROWS:
             return self.k % 512 == 0
-        if rows > MAX_ROWS and getattr(self, "_gemm_supported", False):
+        if rows > MAX_ROWS and self._gemm_supported:
             if torch.cuda.is_current_stream_capturing():
                 from ..kernels.blackwell.argmax_epilogue import is_mxfp8_argmax_ready
 
                 return (
                     self._gemm_u64_keys is not None
                     and self._gemm_u64_keys.numel() >= rows
-                    and is_mxfp8_argmax_ready(
-                        rows, self._valid_vocab, self.values.device, external_keys=True
-                    )
+                    and is_mxfp8_argmax_ready(rows, self._valid_vocab, self.values.device)
                 )
             return True
         return False
+
+    def prewarm_fused_gemm(self, max_rows: int) -> int:
+        """Pre-compile reachable MXFP8 persistent-GEMM argmax buckets for ``rows > MAX_ROWS``."""
+        if not self._gemm_supported or max_rows <= MAX_ROWS:
+            return 0
+        from ..kernels.blackwell.argmax_epilogue import (
+            is_mxfp8_argmax_ready,
+            mxfp8_argmax_bucket_rows,
+        )
+
+        device = self.values.device
+        compiled = 0
+        with torch.cuda.device(device):
+            for rep_m in mxfp8_argmax_bucket_rows(
+                max_rows, self._valid_vocab, min_rows=MAX_ROWS + 1
+            ):
+                if is_mxfp8_argmax_ready(rep_m, self._valid_vocab, device):
+                    continue
+                x_zero = torch.zeros((rep_m, self.k), dtype=torch.bfloat16, device=device)
+                self.local_keys(x_zero)
+                compiled += 1
+        return compiled
 
     def local_keys(self, x: torch.Tensor) -> torch.Tensor:
         """This rank's packed argmax keys ``[M]`` int64 (a view of the persistent key buffer)."""
@@ -359,7 +386,7 @@ class MXFP8DraftHead:
                 use_pdl=self.use_pdl,
             )
             return keys
-        if not getattr(self, "_gemm_supported", False) or self._gemm_scales is None:
+        if not self._gemm_supported or self._gemm_scales is None:
             raise ValueError(
                 f"MXFP8DraftHead persistent GEMM path unsupported for M={m}, K={self.k}"
             )

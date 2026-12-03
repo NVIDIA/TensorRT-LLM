@@ -224,6 +224,15 @@ class PersistentDenseGemmKernel:
         - MMA tiler N: 32-256, step 32
         - Cluster M must be multiple of 2 if 2CTA
         - Cluster M*N <= 16, positive powers of 2
+        - argmax_out: Fuse row-wise BF16 argmax into the epilogue and emit 64-bit ordered keys
+          via ``red.max.u64`` with zero logits writeback; implied by ``argmax_gumbel`` and
+          ``argmax_add_base``.
+        - argmax_add_base: Fuse ``argmax(base + bf16(acc))`` with a BF16 base tensor loaded
+          through shared memory.
+        - argmax_gumbel: Fuse exact Block-32/64 Gumbel-Max sampling (falling back to greedy
+          argmax when ``temperature <= GREEDY_TEMPERATURE_THRESHOLD``).
+        - argmax_mslots: Number of M-tile rows cached in shared memory before global flush
+          (0 uses a single-register cache with zero shared-memory overhead).
     """
 
     def __init__(
@@ -1332,8 +1341,15 @@ class PersistentDenseGemmKernel:
                                     am_v,
                                 )
 
-            # Wait for C store complete and deallocate TMEM
-            if cutlass.const_expr(not self.argmax_out):
+            # Wait for C store complete and deallocate TMEM.
+            # In argmax/Gumbel mode the four epilogue warps fold independently, so synchronize
+            # them before warp 0 deallocates TMEM.
+            if cutlass.const_expr(self.argmax_out):
+                cute.arch.barrier(
+                    barrier_id=self.epilog_sync_bar_id,
+                    number_of_threads=32 * len(self.epilogue_warp_id),
+                )
+            else:
                 c_pipeline.producer_tail()
 
             tmem.relinquish_alloc_permit()
