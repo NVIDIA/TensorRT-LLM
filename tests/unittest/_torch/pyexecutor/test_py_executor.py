@@ -2424,7 +2424,7 @@ def _make_adp_ranks_at_shutdown(
         executor._packed_sync_enabled = packed_sync
         executor._kv_load_tracker = KvLoadTracker(None, rank=rank, enabled=False)
         executor.dist = types.SimpleNamespace(
-            rank=rank, tp_rank=rank, cp_config={}, cp_rank=0, cp_size=1
+            rank=rank, tp_rank=rank, world_size=2, cp_config={}, cp_rank=0, cp_size=1
         )
         executor.kv_cache_transceiver = None
         executor.canceled_req_ids = []
