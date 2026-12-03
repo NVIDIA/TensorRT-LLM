@@ -1124,9 +1124,16 @@ def test_failed_startup_is_labelled(monkeypatch):
             raise torch.OutOfMemoryError(_TORCH_OOM)
     assert reports == [], "expired cached snapshot must not be published after reuse"
 
-    # report_startup_oom sets _reporting.active while publishing so logging cannot re-enter.
+    # report_startup_oom sets _reporting.active while publishing so logging cannot re-enter,
+    # and tolerates a failing render_stage_lines by omitting stage lines instead of aborting.
     reporting_flags = []
     with monkeypatch.context() as m:
+        m.setenv("TLLM_MEM_MONITOR", "1")
+        m.setattr(
+            mod.startup_state,
+            "render_stage_lines",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("stage fmt error")),
+        )
         m.setattr(
             mod,
             "report_now",
@@ -1139,19 +1146,35 @@ def test_failed_startup_is_labelled(monkeypatch):
     assert reporting_flags == [True] and not getattr(mod._reporting, "active", False)
 
     # A foreign thread OOM while a startup window is open still records into _recent_failures
-    # when an armed serving executor is active and unsuspended.
+    # when an armed serving executor is active and unsuspended, deduplicates by (device, size),
+    # and caps self.foreign to _MAX_RECENT_FAILURES.
     with monkeypatch.context() as m:
         m.setattr(mod, "_armed", mod._Armed(owner=None, rank=0, device=0, hooks=True))
         m.setattr(mod, "_suspended", 0)
         m.setattr(mod, "_recent_failures", {})
         with mod.startup_snapshot_window():
-            worker = threading.Thread(
-                target=mod._on_out_of_memory, args=(0, 1 << 30, 80 * GIB, 64 * MB)
-            )
-            worker.start()
-            worker.join()
+            win = mod._startup_thread.window
+            for _ in range(5):
+                worker = threading.Thread(
+                    target=mod._on_out_of_memory, args=(0, 1 << 30, 80 * GIB, 64 * MB)
+                )
+                worker.start()
+                worker.join()
             assert (0, 1 << 30) in mod._recent_failures
-            assert mod._startup_thread.window.foreign
+            assert len(win.foreign) == 1
+            for i in range(1, mod._MAX_RECENT_FAILURES + 3):
+                win.record_foreign(0, i << 30)
+            assert len(win.foreign) == mod._MAX_RECENT_FAILURES
+            assert win.foreign_overflow_until > clock[0]
+
+    # startup_snapshot_window is a no-op for an unmonitored executor and does not overwrite
+    # _active_startup.
+    with mod.startup_snapshot_window(rank=0):
+        outer_active = mod._active_startup
+        with monkeypatch.context() as m:
+            m.setattr(mod.providers, "unmonitored_executor_current", lambda: True)
+            with mod.startup_snapshot_window(rank=1):
+                assert mod._active_startup is outer_active
 
     # Nested startup_snapshot_window restores outer thread/active state, and rank filter applies.
     with mod.startup_snapshot_window(rank=0):
@@ -1170,7 +1193,8 @@ def test_failed_startup_is_labelled(monkeypatch):
             assert getattr(mod._startup_thread, "window", None) is not None
 
     # In default oom mode, an incomplete capture (has_capture=False) returns False
-    # from report_startup_oom without publishing an empty notice.
+    # from report_startup_oom without publishing an empty notice, does not burn the
+    # capture budget, and preserves original taken_at on same-key retries.
     with monkeypatch.context() as m:
         m.setattr(
             mod,
@@ -1192,18 +1216,35 @@ def test_failed_startup_is_labelled(monkeypatch):
         reports.clear()
         with pytest.raises(torch.OutOfMemoryError):
             with mod.startup_snapshot_window(), tagging.startup_window():
+                win = mod._startup_thread.window
+                t0 = clock[0]
                 mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 512 * MB)
+                assert len(win.captures) == 0, "failed capture must not burn startup budget"
+                clock[0] += 10.0
+                mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 512 * MB)
+                assert win.recent[(0, 1 << 30)][1] == t0, (
+                    "failed retry must keep original taken_at so competitors still expire"
+                )
                 raise torch.OutOfMemoryError(_TORCH_OOM)
         assert reports == []
 
+        # Serving path also rolls back _recent_captures on has_capture=False.
+        m.setattr(mod, "_armed", mod._Armed(owner=None, rank=0, device=0, hooks=True))
+        m.setattr(mod, "_suspended", 0)
+        m.setattr(mod, "_recent_failures", {})
+        m.setattr(mod, "_recent_captures", mod.collections.deque())
+        mod._on_out_of_memory(0, 1 << 30, 80 * GIB, 512 * MB)
+        assert len(mod._recent_captures) == 0
+
     # report_now(tag="out_of_memory") with empty incident in default oom mode and force=False
-    # passes force=True to capture() so the post-failure breakdown is built, and if capture()
-    # raises it still falls through to the unavailable-notice fallback with the headline.
+    # passes force=True to capture() with post_note joined by "\n" (not "\n  "), and if
+    # capture() raises it still falls through to the unavailable-notice fallback with headline.
     with monkeypatch.context() as m:
-        seen_force = []
-        m.setattr(mod, "capture", lambda **kw: seen_force.append(kw["force"]) or None)
+        seen_kw = []
+        m.setattr(mod, "capture", lambda **kw: seen_kw.append(kw) or None)
         real_report_now(tag="out_of_memory", rank=0, headline="OOM", save=False)
-        assert seen_force == [True]
+        assert [k["force"] for k in seen_kw] == [True]
+        assert seen_kw[0]["headline"].startswith("OOM\nNo matching fault-time")
 
         m.setattr(
             mod, "capture", lambda **kw: (_ for _ in ()).throw(RuntimeError("nvml read failed"))

@@ -444,6 +444,17 @@ def test_startup_window(monkeypatch):
         )
         assert multi_gpu.owner_of(0x1000, 64, frame_gpu0) == "model"
         assert multi_gpu.owner_of(0x1000, 64, frame_gpu1) is None
+        # Out-of-range device_index must select no traces rather than falling back to other GPUs.
+        out_of_range = tagging.freeze_tag_map(
+            {
+                "device_traces": [
+                    [{"action": "alloc", "addr": 0x1000, "size": 64, "user_metadata": "model"}]
+                ],
+                "segments": [],
+            },
+            device_index=3,
+        )
+        assert out_of_range.owner_of(0x1000, 64) is None
         # warn_on_wrap=False suppresses repeated ring-wrap warnings during startup probes.
         wrap_warns = []
         m.setattr(tagging, "_max_entries", 1)

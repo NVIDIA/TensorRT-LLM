@@ -364,8 +364,10 @@ def freeze_tag_map(
         windows.append((start_us, max(now_us, start_us + 1.0), label))
     window_label = _window_lookup(windows)
     device_traces = snapshot.get("device_traces") or []
-    if device_index is not None and 0 <= device_index < len(device_traces):
-        selected_traces = [device_traces[device_index]]
+    if device_index is not None:
+        selected_traces = (
+            [device_traces[device_index]] if 0 <= device_index < len(device_traces) else []
+        )
     else:
         selected_traces = list(device_traces)
     for device_trace in selected_traces:

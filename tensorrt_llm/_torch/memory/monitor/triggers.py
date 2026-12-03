@@ -474,7 +474,7 @@ def report_now(
             "No matching fault-time memory snapshot available; "
             "the breakdown below was taken after the failure."
         )
-        effective_headline = f"{headline}\n  {post_note}" if headline else post_note
+        effective_headline = f"{headline}\n{post_note}" if headline else post_note
 
     selected = (
         torch.cuda.device(device_index) if device_index is not None else contextlib.nullcontext()
@@ -707,8 +707,11 @@ class _StartupCapture:
     #: evicted from ``recent`` before expiring.
     overflow_until: float = 0.0
     #: Failures observed on other threads while this startup window is open:
-    #: ``(at, device, requested_bytes)``.
-    foreign: list[tuple[float, int, int]] = field(default_factory=list)
+    #: ``(device, requested_bytes) -> latest_at``, bounded to :data:`_MAX_RECENT_FAILURES`.
+    foreign: dict[tuple[int, int], float] = field(default_factory=dict)
+    #: Until this timestamp, matching is paused because a competing foreign entry
+    #: was evicted from ``foreign`` before expiring.
+    foreign_overflow_until: float = 0.0
     #: Cached match decision ``(error, failed)`` shared between
     #: :func:`has_matching_startup_oom` and :func:`report_startup_oom` so
     #: full mode decides once per escaping exception.
@@ -742,18 +745,21 @@ class _StartupCapture:
                 )
                 return
         want_snapshot = len(self.captures) < _MAX_RECENT_FAILURES
-        if want_snapshot:
-            self.captures.append(now)
         allocation = _capture_allocation(
             device, size, limit, free, rank=self.rank, snapshot_on_oom=want_snapshot, startup=True
         )
+        if want_snapshot and allocation.has_capture:
+            self.captures.append(now)
         if key not in self.recent and len(self.recent) >= _MAX_RECENT_FAILURES:
             oldest = min(self.recent, key=lambda k: self.recent[k][1])
             _, dropped_at, _ = self.recent.pop(oldest)
             self.overflow_until = max(self.overflow_until, dropped_at + _FAILED_ALLOCATION_WINDOW_S)
+        taken_at = (
+            cached[1] if (cached is not None and not allocation.has_capture) else allocation.at
+        )
         self.recent[key] = (
             allocation.snapshot_summary if allocation.has_capture else "",
-            allocation.at,
+            taken_at,
             allocation.has_capture,
         )
         self.failed = (
@@ -762,11 +768,18 @@ class _StartupCapture:
 
     def record_foreign(self, device: int, size: int) -> None:
         now = time.monotonic()
+        key = (device, size)
         with self._lock:
-            self.foreign = [
-                entry for entry in self.foreign if now - entry[0] <= _FAILED_ALLOCATION_WINDOW_S
-            ]
-            self.foreign.append((now, device, size))
+            self.foreign = {
+                k: at for k, at in self.foreign.items() if now - at <= _FAILED_ALLOCATION_WINDOW_S
+            }
+            if key not in self.foreign and len(self.foreign) >= _MAX_RECENT_FAILURES:
+                oldest = min(self.foreign, key=self.foreign.__getitem__)
+                dropped_at = self.foreign.pop(oldest)
+                self.foreign_overflow_until = max(
+                    self.foreign_overflow_until, dropped_at + _FAILED_ALLOCATION_WINDOW_S
+                )
+            self.foreign[key] = now
 
     def match(self, error: BaseException) -> _FailedAllocation | None:
         failed = self.failed
@@ -793,12 +806,15 @@ class _StartupCapture:
         ):
             return None
         with self._lock:
-            foreign = list(self.foreign)
+            foreign_overflow_until = self.foreign_overflow_until
+            foreign = list(self.foreign.items())
+        if now <= foreign_overflow_until:
+            return None
         if any(
             now - at <= _FAILED_ALLOCATION_WINDOW_S
             and device == failed.device
             and any(replace(failed, requested_bytes=size).is_reported_by(msg) for msg in messages)
-            for at, device, size in foreign
+            for (device, size), at in foreign
         ):
             return None
         return failed
@@ -822,7 +838,11 @@ def startup_snapshot_window(rank: int | None = None) -> Iterator[None]:
     """
     global _active_startup
     resolved_rank = current_rank() if rank is None else rank
-    if not oom_reports_enabled(resolved_rank) or not oom_snapshot_enabled():
+    if (
+        providers.unmonitored_executor_current()
+        or not oom_reports_enabled(resolved_rank)
+        or not oom_snapshot_enabled()
+    ):
         yield
         return
     window = _StartupCapture(resolved_rank)
@@ -897,9 +917,13 @@ def report_startup_oom(error: Exception) -> bool:
         headline = _startup_oom_headline(failed, error)
         incident = failed.snapshot_summary
         if full_mode(window.rank):
-            steps = startup_state.render_stage_lines(
-                startup_state.stages(), startup_state.failed_stage()
-            )
+            try:
+                steps = startup_state.render_stage_lines(
+                    startup_state.stages(), startup_state.failed_stage()
+                )
+            except Exception as exc:
+                logger.debug(f"memory monitor: could not format startup stages ({exc})")
+                steps = []
             if steps:
                 incident = "\n".join(
                     [
@@ -1074,6 +1098,7 @@ def _on_out_of_memory(
             dropped = _recent_failures.pop(oldest)
             _overflow_until = max(_overflow_until, dropped.at + _FAILED_ALLOCATION_WINDOW_S)
         want_snapshot = armed.snapshot_on_oom and device == armed.device
+        capture_ts: float | None = None
         if want_snapshot:
             while _recent_captures and now - _recent_captures[0] > _FAILED_ALLOCATION_WINDOW_S:
                 _recent_captures.popleft()
@@ -1087,6 +1112,7 @@ def _on_out_of_memory(
             elif len(_recent_captures) >= _MAX_RECENT_FAILURES:
                 want_snapshot = False
             else:
+                capture_ts = now
                 _recent_captures.append(now)
         pending = _FailedAllocation(
             device, requested_bytes, pytorch_limit, device_free, None, None, now, ambiguous=True
@@ -1101,6 +1127,9 @@ def _on_out_of_memory(
         snapshot_on_oom=want_snapshot,
     )
     with _arm_lock:
+        if capture_ts is not None and not allocation.has_capture:
+            with contextlib.suppress(ValueError):
+                _recent_captures.remove(capture_ts)
         if _armed is armed and _recent_failures.get(key) is pending:
             _recent_failures[key] = replace(
                 pending,
