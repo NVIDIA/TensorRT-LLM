@@ -11,7 +11,7 @@ Run the same selected case on both nodes, with LLM_MODELS_ROOT set::
         python -m pytest stress_test/disaggregated/test_multinode.py \
         --output-dir=/path/to/results -sv
 
-Hardware requirements and worker settings come from each case's YAML.
+Worker settings and phase timeouts come from each case's YAML.
 Node 0 owns the context worker, frontend and client; node 1 owns the generation
 worker. The nodes need HTTP and NIXL/UCX connectivity and a shared working
 filesystem for collecting all process logs.
@@ -24,19 +24,19 @@ import socket
 import time
 from collections import deque
 from collections.abc import Iterator
-from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
 import yaml
 from defs.common import enforce_aiperf_error_rate
 from defs.conftest import skip_pre_blackwell, skip_x86
-from defs.stress_test.gsm8k import Gsm8kConfig, check_acceptance_length, evaluate_gsm8k_server
+from defs.deepseek_v41_gsm8k import evaluate_gsm8k_server
+from defs.deepseek_v41_serving import baseline_env, model_kwargs
 from multinode_utils import (
-    archive_logs,
     check_peer,
     log_writer_stack,
     peer_connection,
@@ -57,7 +57,6 @@ pytestmark = [
 ]
 
 CTX_PORT, GEN_PORT, FRONTEND_PORT, CONTROL_PORT = 8001, 8002, 8000, 8003
-TEST_TIMEOUT = 10800
 
 
 @dataclass(frozen=True)
@@ -86,16 +85,12 @@ class _Workload:
 @dataclass(frozen=True)
 class _StressConfig:
     model: str
-    hardware: dict[str, int]
     timeouts: dict[str, int]
     worker_config: dict[str, object]
     context_config: dict[str, object]
     generation_config: dict[str, object]
     env: dict[str, str]
-    unset_env_prefixes: list[str]
     stress: _Workload
-    accuracy: Gsm8kConfig
-    min_acceptance_length: float | None = None
 
     @classmethod
     def from_yaml(cls, path: Path) -> "_StressConfig":
@@ -104,8 +99,35 @@ class _StressConfig:
         if not isinstance(data, dict):
             raise ValueError(f"Stress config must be a YAML mapping: {path}")
         data["stress"] = _Workload(**data["stress"])
-        data["accuracy"] = Gsm8kConfig(**data["accuracy"])
-        return cls(**data)
+        config = cls(**data)
+        phases = {
+            "worker_startup",
+            "frontend_startup",
+            "stress",
+            "accuracy",
+            "warmup",
+            "post_stress_warmup",
+            "peer_completion",
+        }
+        if set(config.timeouts) != phases or any(
+            type(value) is not int or value <= 0 for value in config.timeouts.values()
+        ):
+            raise ValueError("Timeouts must specify a positive integer for every phase")
+        return config
+
+    @property
+    def test_timeout(self) -> int:
+        # Include sequential readiness waits, both warmup requests, both completion
+        # waits, setup handshakes, writer shutdown, and an archival margin.
+        return (
+            sum(self.timeouts.values())
+            + self.timeouts["worker_startup"]
+            + self.timeouts["warmup"]
+            + self.timeouts["peer_completion"]
+            + 2 * 300
+            + 2 * 60
+            + 600
+        )
 
 
 def _load_stress_config(test_name: str) -> _StressConfig:
@@ -120,17 +142,16 @@ def stress_config(request: pytest.FixtureRequest) -> _StressConfig:
 
 def _worker_config(config: _StressConfig, generation: bool) -> dict[str, object]:
     overrides = config.generation_config if generation else config.context_config
-    return deepcopy({**config.worker_config, **overrides})
+    baseline = model_kwargs(attention_dp=True)
+    common = deepcopy(config.worker_config)
+    common["kv_cache_config"] = {**baseline["kv_cache_config"], **common["kv_cache_config"]}
+    return deepcopy({**baseline, **common, **overrides})
 
 
 def _worker_env(config: _StressConfig) -> dict[str, str]:
     from test_common.cluster_env import apply_ucx_env
 
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith(tuple(config.unset_env_prefixes))
-    }
+    env = baseline_env(dict(os.environ))
     apply_ucx_env(env)
     env = {
         key: value
@@ -175,11 +196,19 @@ def _check_aiperf_cancellations(artifacts: Path, min_cancelled_requests: int | N
     )
 
 
-def _print_process_logs(artifacts: Path) -> None:
-    for path in sorted(artifacts.glob("*.log")):
-        with path.open(errors="replace") as log:
-            tail = "".join(deque(log, maxlen=100))
-        print(f"Last 100 lines of {path}:\n{tail}", flush=True)
+def _print_process_logs(directory: Path, rank: int) -> None:
+    from defs.disaggregated.test_disaggregated import print_first_fatal_log_context
+
+    names = ("worker_gen_0.log",) if rank else ("worker_ctx_0.log", "disagg_server.log")
+    for name in names:
+        path = directory / name
+        try:
+            print_first_fatal_log_context([SimpleNamespace(log_path=str(path))])
+            with path.open(errors="replace") as log:
+                tail = "".join(deque(log, maxlen=100))
+            print(f"Last 100 lines of {path}:\n{tail}", flush=True)
+        except OSError as error:
+            print(f"Could not read {path}: {error}", flush=True)
 
 
 @dataclass
@@ -192,13 +221,15 @@ class _Cluster:
     model_path: str
     artifacts: Path
     config: _StressConfig
+    succeeded: bool = False
 
     def check_local(self) -> None:
         for server in (self.worker, self.frontend):
             if server is not None:
-                assert server.proc is not None and server.proc.poll() is None, (
-                    f"Server exited unexpectedly; inspect {server.log_path}"
-                )
+                from test_common.http_utils import fail_if_proc_died
+
+                assert server.proc is not None
+                fail_if_proc_died(server.proc, "Local server", [server.log_path])
 
     def check(self) -> None:
         self.check_local()
@@ -220,17 +251,13 @@ def disagg_cluster(
     request: pytest.FixtureRequest, output_dir: str, stress_config: _StressConfig
 ) -> Iterator[_Cluster]:
     from defs.common import resolve_llm_model_path
-    from defs.conftest import get_sm_version
     from openai_server import RemoteDisaggOpenAIServer, RemoteOpenAIServer
     from test_common.http_utils import wait_for_endpoint_ready
 
     from tensorrt_llm.llmapi.disagg_utils import ServerRole
 
     rank, hosts = slurm_topology(os.environ)
-    hardware = stress_config.hardware
     timeouts = stress_config.timeouts
-    if get_sm_version() < hardware["min_sm"]:
-        pytest.skip(f"Each node must satisfy the stress config hardware requirements: {hardware}")
     model_path = resolve_llm_model_path(stress_config.model)
     test_name = re.sub(r"[^A-Za-z0-9._-]+", "_", request.node.name)[:200]
     artifacts = Path(output_dir) / "disagg-logs" / test_name
@@ -240,60 +267,75 @@ def disagg_cluster(
         peer_connection(rank, hosts[0], CONTROL_PORT, request.node.nodeid, log_root) as connection,
         shared_log_directory(rank, connection, log_root) as work_dir,
     ):
-        with ExitStack() as stack:
-            stack.callback(_print_process_logs, work_dir)
-            if rank == 0:
-                stack.callback(archive_logs, work_dir, artifacts)
-            servers = stack.enter_context(
-                log_writer_stack(rank, connection, work_dir, timeouts["peer_completion"])
-            )
-            worker = servers.enter_context(
-                RemoteOpenAIServer(
-                    model_path,
-                    host="0.0.0.0",
-                    port=GEN_PORT if rank else CTX_PORT,
-                    role=ServerRole.GENERATION if rank else ServerRole.CONTEXT,
-                    rank=0,
-                    env=_worker_env(stress_config),
-                    extra_config=_worker_config(stress_config, generation=bool(rank)),
-                    log_path=str(work_dir / ("worker_gen_0.log" if rank else "worker_ctx_0.log")),
-                    wait=False,
-                )
-            )
-            cluster = _Cluster(
-                rank, hosts, connection, worker, None, model_path, artifacts, stress_config
-            )
-            assert worker.log_path is not None
-            wait_for_endpoint_ready(
-                f"http://127.0.0.1:{worker.port}/health",
-                timeout=timeouts["worker_startup"],
-                server_proc=worker.proc,
-                check_files=[worker.log_path],
-            )
-            if rank == 0:
-                wait_for_signal(connection, b"R", timeouts["worker_startup"], cluster.check_local)
-                cluster.frontend = servers.enter_context(
-                    RemoteDisaggOpenAIServer(
-                        ctx_servers=[f"{hosts[0]}:{CTX_PORT}"],
-                        gen_servers=[f"{hosts[1]}:{GEN_PORT}"],
-                        port=FRONTEND_PORT,
+        with log_writer_stack(
+            rank, connection, work_dir, timeouts["peer_completion"], destination=artifacts
+        ) as servers:
+            cluster = None
+            try:
+                worker = servers.enter_context(
+                    RemoteOpenAIServer(
+                        model_path,
+                        host="0.0.0.0",
+                        port=GEN_PORT if rank else CTX_PORT,
+                        role=ServerRole.GENERATION if rank else ServerRole.CONTEXT,
+                        rank=0,
                         env=_worker_env(stress_config),
-                        log_path=str(work_dir / "disagg_server.log"),
-                        wait_ready=False,
-                        server_start_timeout=timeouts["frontend_startup"],
+                        extra_config=_worker_config(stress_config, generation=bool(rank)),
+                        log_path=str(
+                            work_dir / ("worker_gen_0.log" if rank else "worker_ctx_0.log")
+                        ),
+                        wait=False,
                     )
                 )
-                assert cluster.frontend.log_path is not None
-                wait_for_endpoint_ready(
-                    f"http://127.0.0.1:{FRONTEND_PORT}/health",
-                    timeout=timeouts["frontend_startup"],
-                    server_proc=cluster.frontend.proc,
-                    additional_server_procs=[(worker.proc, "Context worker")],
-                    check_files=[cluster.frontend.log_path, worker.log_path],
+                cluster = _Cluster(
+                    rank, hosts, connection, worker, None, model_path, artifacts, stress_config
                 )
-            else:
-                connection.sendall(b"R")
-            yield cluster
+                assert worker.log_path is not None
+                generation_ready = False
+
+                def check_startup_peer() -> None:
+                    nonlocal generation_ready
+                    allowed = b"R" if rank == 0 and not generation_ready else b""
+                    if check_peer(connection, allowed=allowed):
+                        generation_ready = True
+
+                wait_for_endpoint_ready(
+                    f"http://127.0.0.1:{worker.port}/health",
+                    timeout=timeouts["worker_startup"],
+                    server_proc=worker.proc,
+                    check_files=[worker.log_path],
+                    health_check=check_startup_peer,
+                )
+                if rank == 0:
+                    wait_for_signal(
+                        connection, b"R", timeouts["worker_startup"], cluster.check_local
+                    )
+                    cluster.frontend = servers.enter_context(
+                        RemoteDisaggOpenAIServer(
+                            ctx_servers=[f"{hosts[0]}:{CTX_PORT}"],
+                            gen_servers=[f"{hosts[1]}:{GEN_PORT}"],
+                            port=FRONTEND_PORT,
+                            env=_worker_env(stress_config),
+                            log_path=str(work_dir / "disagg_server.log"),
+                            wait_ready=False,
+                            server_start_timeout=timeouts["frontend_startup"],
+                        )
+                    )
+                    assert cluster.frontend.log_path is not None
+                    wait_for_endpoint_ready(
+                        f"http://127.0.0.1:{FRONTEND_PORT}/health",
+                        timeout=timeouts["frontend_startup"],
+                        server_proc=cluster.frontend.proc,
+                        additional_server_procs=[(worker.proc, "Context worker")],
+                        check_files=[cluster.frontend.log_path, worker.log_path],
+                        health_check=lambda: check_peer(connection),
+                    )
+                else:
+                    connection.sendall(b"R")
+                yield cluster
+            finally:
+                if cluster is None or not cluster.succeeded:
+                    _print_process_logs(work_dir, rank)
 
 
 def _run_stress_test(cluster: _Cluster) -> None:
@@ -304,7 +346,8 @@ def _run_stress_test(cluster: _Cluster) -> None:
         wait_for_signal(
             cluster.connection,
             b"D",
-            sum(
+            timeouts["warmup"]
+            + sum(
                 timeouts[phase]
                 for phase in (
                     "worker_startup",
@@ -355,16 +398,18 @@ def _run_stress_test(cluster: _Cluster) -> None:
     )
     _check_aiperf_cancellations(artifacts, workload.min_cancelled_requests)
     cluster.check()
-    result = evaluate_gsm8k_server(
+    cluster.check_logs()
+    from tensorrt_llm.tokenizer import load_custom_tokenizer
+
+    tokenizer = load_custom_tokenizer("deepseek_v41", cluster.model_path, local_files_only=True)
+    assert tokenizer is not None
+    evaluate_gsm8k_server(
         server.url,
         cluster.model_path,
-        cluster.config.accuracy,
+        tokenizer,
         cluster.artifacts / "gsm8k",
         timeout=timeouts["accuracy"],
-        collect_acceptance_stats=cluster.config.min_acceptance_length is not None,
     )
-    if cluster.config.min_acceptance_length is not None:
-        check_acceptance_length(result, cluster.config.min_acceptance_length)
     assert warmup_inference(
         server.url,
         cluster.model_path,
@@ -377,9 +422,10 @@ def _run_stress_test(cluster: _Cluster) -> None:
     wait_for_signal(cluster.connection, b"P", timeouts["peer_completion"], cluster.check_local)
 
 
-@pytest.mark.timeout(TEST_TIMEOUT)
+@pytest.mark.timeout(_load_stress_config("test_deepseek_v41_flash_1p1d_dep4").test_timeout)
 @pytest.mark.skip_less_device(4)
 @pytest.mark.skip_less_device_memory(140000)
-def test_deepseek_v41_flash_1p1d_tp4(disagg_cluster: _Cluster) -> None:
+def test_deepseek_v41_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
     """Gate cross-node KV-transfer stability under 8k/1k load and post-stress accuracy."""
     _run_stress_test(disagg_cluster)
+    disagg_cluster.succeeded = True

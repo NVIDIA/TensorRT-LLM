@@ -3,6 +3,7 @@
 
 """Bounded coordination for two-node stress tests with one pytest task per node."""
 
+import errno
 import hashlib
 import hmac
 import json
@@ -18,6 +19,8 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+
+from test_common.socket_utils import recv_exact
 
 
 def _expand_nodelist(nodelist: str) -> list[str]:
@@ -88,18 +91,34 @@ def wait_for_signal(
         raise RuntimeError(f"Expected peer message {expected!r}, received {bytes(received)!r}")
 
 
-def check_peer(connection: socket.socket) -> None:
-    """Fail if the peer task exits or sends an unexpected message during load."""
+def check_peer(connection: socket.socket, allowed: bytes = b"") -> bytes:
+    """Fail on peer exit; consume and return an explicitly allowed readiness byte.
+
+    Args:
+        connection: Authenticated control socket.
+        allowed: Readiness bytes permitted at this protocol stage. Consuming
+            readiness allows subsequent polls to detect EOF behind it.
+    """
     if select.select([connection], [], [], 0)[0]:
         message = connection.recv(1, socket.MSG_PEEK)
-        raise RuntimeError(f"Peer task stopped during stress work (message={message!r})")
+        if not message or message[0] not in allowed:
+            raise RuntimeError(f"Peer task stopped during test work (message={message!r})")
+        return connection.recv(1)
+    return b""
 
 
 @contextmanager
 def shared_log_directory(
     rank: int, connection: socket.socket, base: Path, timeout: float = 300
 ) -> Iterator[Path]:
-    """Share one runtime directory on the nodes' shared working filesystem."""
+    """Share one runtime directory on the nodes' shared working filesystem.
+
+    Args:
+        rank: Node rank, 0 for coordinator and 1 for generation.
+        connection: Authenticated control connection.
+        base: Shared root for runtime logs and the allocation's private control key.
+        timeout: Log-path handoff budget in seconds.
+    """
     previous_timeout = connection.gettimeout()
     connection.settimeout(timeout)
     directory = None
@@ -137,41 +156,82 @@ def shared_log_directory(
         yield directory
     finally:
         connection.settimeout(previous_timeout)
-        if directory is not None:
-            (directory / f"node-{rank}.done").touch()
-            if rank == 0:
-                deadline = time.monotonic() + timeout
-                while published and not (directory / "node-1.done").exists():
-                    if time.monotonic() >= deadline:
-                        print(f"Peer cleanup incomplete; retaining logs in {directory}", flush=True)
-                        break
-                    time.sleep(0.1)
-                else:
-                    if not published or (directory / "archive.complete").is_file():
-                        shutil.rmtree(directory)
-                    else:
-                        print(f"Archive incomplete; retaining logs in {directory}", flush=True)
+        if directory is not None and rank == 0:
+            if not published or (
+                (directory / "archive.complete").is_file() and (directory / "node-1.done").is_file()
+            ):
+                shutil.rmtree(directory, ignore_errors=True)
+            else:
+                print(f"Cleanup incomplete; retaining logs in {directory}", flush=True)
+
+
+def _append_status(directory: Path, message: str) -> None:
+    try:
+        with (directory / "archive_status.log").open("a") as stream:
+            stream.write(message + "\n")
+    except OSError as error:
+        print(f"Could not record archive status in {directory}: {error}: {message}", flush=True)
 
 
 def archive_logs(directory: Path, destination: Path) -> None:
-    """Retain source logs unless closed writers were archived without copy errors."""
-    destination.mkdir(parents=True, exist_ok=True)
+    """Copy all available logs, retaining sources on any incomplete archival.
+
+    Args:
+        directory: Shared runtime log directory.
+        destination: Persistent pytest artifact directory.
+    """
+    failed = False
+    status = directory / "archive_status.log"
+    try:
+        destination.mkdir(parents=True, exist_ok=True)
+        _append_status(destination, "Archive in progress")
+    except OSError as error:
+        _append_status(directory, f"Could not create archive destination: {error}")
+        return
     closed = all((directory / f"node-{rank}.closed").is_file() for rank in (0, 1))
     if not closed:
-        (directory / "archive_status.log").write_text(
-            "Incomplete archive: not all log writers confirmed closure.\n"
-        )
+        _append_status(directory, "Incomplete archive: not all log writers confirmed closure")
+
+    def copy(path: Path) -> None:
+        nonlocal failed
+        try:
+            shutil.copy2(path, destination / path.name)
+        except OSError as error:
+            failed = True
+            message = f"Could not archive {path}: {error}"
+            print(message, flush=True)
+            _append_status(directory, message)
+            _append_status(destination, message)
+
+    if status.exists():
+        copy(status)
     for path in sorted(directory.glob("*.log")):
-        shutil.copy2(path, destination / path.name)
-    if closed and not (directory / "archive_status.log").exists():
-        (directory / "archive.complete").touch()
+        if path != status:
+            copy(path)
+    if status.exists():
+        copy(status)
+    if closed and not failed and not status.exists():
+        try:
+            (destination / "archive_status.log").unlink(missing_ok=True)
+            (directory / "archive.complete").touch()
+        except OSError as error:
+            _append_status(directory, f"Could not confirm archive completion: {error}")
+            _append_status(destination, str(error))
 
 
 @contextmanager
 def log_writer_stack(
-    rank: int, connection: socket.socket, directory: Path, timeout: float
+    rank: int, connection: socket.socket, directory: Path, timeout: float, *, destination: Path
 ) -> Iterator[ExitStack]:
-    """Publish closure only after every server context finishes teardown successfully."""
+    """Close servers and archive before allowing the generation task to exit.
+
+    Args:
+        rank: Node rank (0 or 1).
+        connection: Authenticated peer connection, half-closed on teardown.
+        directory: Shared runtime log directory.
+        timeout: Single peer teardown budget in seconds, after local servers close.
+        destination: Persistent archive location, written only by rank 0.
+    """
     servers = ExitStack()
     try:
         yield servers
@@ -181,42 +241,50 @@ def log_writer_stack(
             servers.close()
             closed = True
         finally:
-            finish_log_writers(rank, connection, directory, timeout, closed=closed)
+            _finish_log_writers(rank, connection, directory, timeout, closed, destination)
 
 
-def finish_log_writers(
+def _wait_for_marker(directory: Path, names: tuple[str, ...], deadline: float) -> bool:
+    while not any((directory / name).exists() for name in names):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.1, remaining))
+    return True
+
+
+def _finish_log_writers(
     rank: int,
     connection: socket.socket,
     directory: Path,
-    timeout: float = 300,
-    *,
-    closed: bool = True,
+    timeout: float,
+    closed: bool,
+    destination: Path,
 ) -> None:
-    """Close local writers before archiving, releasing a peer waiting for completion."""
+    """Publish local writer state, then synchronize archival within one deadline."""
+    deadline = time.monotonic() + timeout
     try:
         connection.shutdown(socket.SHUT_WR)
     except OSError:
         pass
-    (directory / f"node-{rank}.{'closed' if closed else 'failed'}").touch()
-    if not closed:
-        (directory / "archive_status.log").write_text(
-            f"Incomplete archive: node {rank} server teardown failed.\n"
-        )
-    if rank == 0:
-        deadline = time.monotonic() + timeout
-        while not (directory / "node-1.closed").exists():
-            if (directory / "node-1.failed").exists():
-                break
-            if time.monotonic() >= deadline:
-                (directory / "archive_status.log").write_text(
-                    "Incomplete archive: generation log writer did not confirm closure.\n"
-                )
-                print(
-                    f"Generation log writer did not close; archiving available logs in {directory}",
-                    flush=True,
-                )
-                break
-            time.sleep(0.1)
+    try:
+        if closed or rank == 1:
+            (directory / f"node-{rank}.{'closed' if closed else 'failed'}").touch()
+        if not closed:
+            _append_status(directory, f"Incomplete archive: node {rank} server teardown failed")
+        if rank == 0:
+            if not _wait_for_marker(directory, ("node-1.closed", "node-1.failed"), deadline):
+                _append_status(directory, "Generation log writer did not confirm closure")
+            archive_logs(directory, destination)
+            (directory / "archive.finished").touch()
+            if not _wait_for_marker(directory, ("node-1.done",), deadline):
+                _append_status(directory, "Generation task did not acknowledge archive completion")
+        else:
+            if not _wait_for_marker(directory, ("archive.finished",), deadline):
+                _append_status(directory, "Coordinator did not confirm archive completion")
+            (directory / "node-1.done").touch()
+    except OSError as error:
+        _append_status(directory, f"Log teardown incomplete: {error}")
 
 
 @contextmanager
@@ -226,7 +294,12 @@ def _control_key(rank: int, base: Path, identity: bytes, deadline: float) -> Ite
     key_path = directory / "key"
     if rank == 0:
         base.mkdir(parents=True, exist_ok=True)
+        if directory.is_symlink():
+            directory.unlink()
+        elif directory.exists():
+            shutil.rmtree(directory)
         directory.mkdir(mode=0o700)
+        directory.chmod(0o700)
     try:
         if rank == 0:
             key = secrets.token_bytes(32)
@@ -236,10 +309,11 @@ def _control_key(rank: int, base: Path, identity: bytes, deadline: float) -> Ite
         else:
             while True:
                 try:
-                    permissions = directory.stat()
+                    permissions = directory.lstat()
                     if (
-                        permissions.st_uid != os.getuid()
-                        or stat.S_IMODE(permissions.st_mode) != 0o700
+                        not stat.S_ISDIR(permissions.st_mode)
+                        or permissions.st_uid != os.getuid()
+                        or permissions.st_mode & 0o077
                     ):
                         raise PermissionError(
                             "Control key directory must be private to the QA account"
@@ -256,7 +330,7 @@ def _control_key(rank: int, base: Path, identity: bytes, deadline: float) -> Ite
     finally:
         if rank == 0:
             key_path.unlink(missing_ok=True)
-            directory.rmdir()
+            shutil.rmtree(directory, ignore_errors=True)
 
 
 def _authenticate_peer(connection: socket.socket, rank: int, key: bytes, identity: bytes) -> None:
@@ -264,17 +338,10 @@ def _authenticate_peer(connection: socket.socket, rank: int, key: bytes, identit
     deadline = time.monotonic() + (connection.gettimeout() or 5)
 
     def receive() -> bytes:
-        payload = bytearray()
-        while len(payload) < 32:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Control peer authentication timed out")
-            connection.settimeout(remaining)
-            chunk = connection.recv(32 - len(payload))
-            if not chunk:
-                raise ConnectionError("Peer disconnected during authentication")
-            payload.extend(chunk)
-        return bytes(payload)
+        try:
+            return recv_exact(connection, 32, max(0, deadline - time.monotonic()))
+        except EOFError as error:
+            raise ConnectionError("Peer disconnected during authentication") from error
 
     if rank == 0:
         challenge = secrets.token_bytes(32)
@@ -293,45 +360,86 @@ def _authenticate_peer(connection: socket.socket, rank: int, key: bytes, identit
             raise PermissionError("Coordinator authentication failed")
 
 
+def _retryable_connection_error(error: OSError) -> bool:
+    if isinstance(error, socket.gaierror):
+        return error.errno == socket.EAI_AGAIN
+    return isinstance(error, (ConnectionError, TimeoutError, FileNotFoundError)) or error.errno in (
+        errno.EHOSTUNREACH,
+        errno.ENETUNREACH,
+    )
+
+
 @contextmanager
 def peer_connection(
     rank: int, host: str, port: int, test_id: str, base: Path, timeout: float = 300
 ) -> Iterator[socket.socket]:
-    """Authenticate both tasks within the same Slurm job, step, and selected test."""
+    """Authenticate both tasks in the same Slurm job, step, and selected test.
+
+    Args:
+        rank: Node rank, 0 for coordinator or 1 for generation.
+        host: Routable coordinator hostname used by rank 1.
+        port: Control listener port; rank 0 binds all interfaces.
+        test_id: Pytest node ID scoped to this invocation.
+        base: Shared filesystem root holding logs and the private control key.
+        timeout: Overall key publication, connection and authentication budget.
+    """
     deadline = time.monotonic() + timeout
     step = os.environ.get("SLURM_STEP_ID") or os.environ["SLURM_STEPID"]
     identity = hashlib.sha256(f"{os.environ['SLURM_JOB_ID']}:{step}:{test_id}".encode()).digest()
-    with _control_key(rank, base, identity, deadline) as key:
-        if rank == 0:
-            with socket.socket() as listener:
-                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                listener.bind((host, port))
-                listener.listen(4)
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError("No authenticated generation task connected")
-                    listener.settimeout(remaining)
-                    connection, _ = listener.accept()
-                    connection.settimeout(min(5, remaining))
-                    try:
-                        _authenticate_peer(connection, rank, key, identity)
-                        break
-                    except (ConnectionError, PermissionError, TimeoutError):
-                        connection.close()
-                        print("Rejected unauthenticated stress control peer", flush=True)
-        else:
+    if rank == 0:
+        with _control_key(rank, base, identity, deadline) as key, socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("", port))
+            listener.listen(4)
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError(f"Could not connect to coordinator at {host}:{port}")
+                    raise TimeoutError("No authenticated generation task connected")
+                listener.settimeout(remaining)
                 try:
-                    connection = socket.create_connection((host, port), timeout=min(5, remaining))
+                    connection, _ = listener.accept()
+                except TimeoutError as error:
+                    raise TimeoutError("No authenticated generation task connected") from error
+                try:
+                    connection.settimeout(min(5, max(0.001, deadline - time.monotonic())))
+                    _authenticate_peer(connection, rank, key, identity)
                     break
-                except (ConnectionRefusedError, TimeoutError):
-                    time.sleep(min(1, remaining))
+                except (ConnectionError, PermissionError, TimeoutError):
+                    connection.close()
+                    print("Rejected unauthenticated stress control peer", flush=True)
+            # A retry cannot read this attempt's key after its peer has paired.
+            (base.resolve() / f".control-{identity.hex()}" / "key").unlink(missing_ok=True)
+            with connection:
+                connection.settimeout(5)
+                yield connection
+    else:
+        last_error = None
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Could not authenticate with coordinator at {host}:{port}"
+                ) from last_error
+            connection = None
+            try:
+                with _control_key(rank, base, identity, deadline) as key:
+                    remaining = deadline - time.monotonic()
+                    connection = socket.create_connection(
+                        (host, port), timeout=min(5, max(0.001, remaining))
+                    )
+                    connection.settimeout(min(5, max(0.001, deadline - time.monotonic())))
+                    _authenticate_peer(connection, rank, key, identity)
+                break
+            except OSError as error:
+                if connection is not None:
+                    connection.close()
+                # A stale key can fail authentication while the coordinator restarts.
+                if not _retryable_connection_error(error) and not (
+                    isinstance(error, PermissionError) and "authentication failed" in str(error)
+                ):
+                    raise
+                last_error = error
+                time.sleep(min(1, max(0, deadline - time.monotonic())))
         with connection:
             connection.settimeout(5)
-            if rank == 1:
-                _authenticate_peer(connection, rank, key, identity)
             yield connection

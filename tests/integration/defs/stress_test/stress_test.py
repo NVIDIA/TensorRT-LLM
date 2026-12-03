@@ -1030,7 +1030,10 @@ def run_aiperf_process(cmd,
         test_timeout: Timeout for the test in seconds
         server_config: Server configuration object
         request_counter: Optional counter to track requests
-        health_check: Optional additional cluster check; raises on failure.
+        health_check: Optional cluster check run on every 0.5 s poll and after
+            a zero exit; raises on failure. When supplied, cleanup immediately
+            kills the process tree instead of sending SIGTERM and waiting for
+            GRACEFUL_TERMINATION_TIMEOUT.
 
     Returns:
         Boolean indicating whether the process completed successfully
