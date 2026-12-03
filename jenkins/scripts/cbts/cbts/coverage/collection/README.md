@@ -56,7 +56,7 @@ top-level directories when the configured include patterns name literal top-leve
 - not a perf stage, a Ray stage (`-Ray-` in the name), or a TensorRT / CPP stage
 - single-GPU and single-node multi-GPU stages, including pre-merge-labeled stages run there
 - functional multi-node stages collect through shared-workspace rank synchronization using
-  the GPU and node counts passed to the Slurm launcher
+  the topology already exported by Slurm or the EFA launcher
 - not listed in `CBTS_EXCLUDE_STAGES`
 
 Non-CBTS stages get an empty `.coveragerc` and run uninstrumented.

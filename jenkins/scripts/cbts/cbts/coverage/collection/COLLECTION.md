@@ -230,10 +230,10 @@ role-local synchronization and global rank identity.
 
 The multi-node launcher creates one pytest coordinator and 8 or 16 persistent MGMN
 service ranks. The coordinator alone receives `CBTS_PROCESS_ROLE=outer_pytest`:
-the assignment is passed as part of the launcher's task command, after the MPI
-launcher, rather than inherited by the sibling rank services. The separate
-`CBTS_MPI_WORLD_SIZE`, `CBTS_MPI_NODE_COUNT` and `CBTS_MARKER_FILE` settings reach
-all ranks before interpreter startup and survive coordinator-side MPI cleanup.
+the assignment is part of the MPI launcher's pytest task command. Aggregated
+runs read `SLURM_NTASKS` and `SLURM_JOB_NUM_NODES`. The EFA stage uses the
+launcher's full-job `totalGpus` and `totalNodes` values across all role-local
+steps. The context marker lives in the coverage data directory.
 
 `multi_node.py` exchanges requests over the existing shared Slurm workspace:
 

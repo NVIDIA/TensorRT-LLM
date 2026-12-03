@@ -399,17 +399,13 @@ def getShortenedJenkinsInstanceName() {
     return trtllm_utils.getShortenedInstanceName(env.JENKINS_URL ?: Jenkins.instance.rootUrl)
 }
 
-def isDisaggFunctionalOnlyStage(String stageName) {
-    return stageName.contains("-Disagg-PerfSanity-FUNCTIONAL-ONLY-")
-}
-
 def isCbtsStage(String stageName) {
     // The pipeline-level kill switch is propagated by L0_MergeRequest.groovy.
     if (!(testFilter[(CBTS_COVERAGE)] ?: false)) {
         return false
     }
     // Skip performance measurements and keep functional-only disaggregated tests eligible.
-    if (stageName.contains("Perf") && !isDisaggFunctionalOnlyStage(stageName)) {
+    if (stageName.contains("Perf") && !stageName.contains("-Disagg-PerfSanity-FUNCTIONAL-ONLY-")) {
         return false
     }
     if (stageName.contains("-Ray-")) {
@@ -1812,14 +1808,12 @@ def getPytestBaseCommandLine(
     String pytestUtil = "",
     List<String> extraArgs = [],
     int containerPortStart = 0,
-    int containerPortNum = 0,
-    int gpuCount = 1,
-    int nodeCount = 1
+    int containerPortNum = 0
 ) {
     def extraInternalEnv = ""
     def pytestTestTimeout = "3600"
     def cbtsMode = isCbtsStage(stageName)
-    def cbtsMultiNode = cbtsMode && nodeCount > 1
+    def cbtsMpiLauncher = cbtsMode && pytestUtil.endsWith("/trtllm-llmapi-launch")
 
     // TRT uses half of the host logic cores for engine building which is bad for multi-GPU machines.
     extraInternalEnv = "__LUNOWUD=\"-thread_pool_size=${TESTER_CORES}\""
@@ -1855,13 +1849,7 @@ def getPytestBaseCommandLine(
         // process is. sitecustomize.py consumes the role, so the pool workers and servers this
         // pytest spawns start unlabelled and are treated as product processes.
         extraInternalEnv += " CBTS_STAGE=${stageName}"
-        if (cbtsMultiNode) {
-            extraInternalEnv += " CBTS_MPI_WORLD_SIZE=${gpuCount} CBTS_MPI_NODE_COUNT=${nodeCount}"
-            extraInternalEnv += " CBTS_MARKER_FILE=${outputPath}/cbts_current_test.txt"
-            if (isDisaggFunctionalOnlyStage(stageName)) {
-                extraInternalEnv += " CBTS_DISAGG_FUNCTIONAL=1"
-            }
-        } else {
+        if (!cbtsMpiLauncher) {
             extraInternalEnv += " CBTS_PROCESS_ROLE=outer_pytest"
         }
     }
@@ -1886,7 +1874,7 @@ def getPytestBaseCommandLine(
         extraInternalEnv,
         portEnvVars,
         pytestUtil,
-        cbtsMultiNode ? "env CBTS_PROCESS_ROLE=outer_pytest pytest" : "pytest",
+        cbtsMpiLauncher ? "env CBTS_PROCESS_ROLE=outer_pytest pytest" : "pytest",
         "-vv",
         testFilter[(DETAILED_LOG)] ? "-s" : "",
         "--timeout-method=thread",
@@ -2628,8 +2616,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     "$jobWorkspace/.coveragerc",
                     pytestUtil,
                     extraArgs,
-                    0, 0,  // containerPortStart, containerPortNum
-                    gpuCount, nodeCount
                 )
                 def infraDryRunTargets = getInfraDryRunPytestTargets(testListPathLocal)
                 // run_tests.py takes the targets separately so its --collect-only step is narrowed too.

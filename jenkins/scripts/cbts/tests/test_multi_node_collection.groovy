@@ -16,7 +16,7 @@
 
 // Run from the repository root with GroovyMain; no Jenkins service is needed.
 def source = new File('jenkins/L0_Test.groovy').text
-def policy = source.substring(source.indexOf('def isDisaggFunctionalOnlyStage('),
+def policy = source.substring(source.indexOf('def isCbtsStage('),
                               source.indexOf('def freezeCbtsCoverage('))
 def transfer = source.substring(source.indexOf('def pullCbtsCoverageArchive('),
                                 source.indexOf('// Print the last `lines`'))
