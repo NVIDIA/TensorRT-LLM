@@ -83,21 +83,29 @@ def merge_llm_args(base: dict, override: dict) -> dict:
 
 
 def cache_regions(kv_cache_manager) -> list[torch.Tensor]:
-    """Byte views of every GPU cache pool: KV, indexer and recurrent state alike."""
+    """Byte views of every GPU cache pool: KV, indexer and recurrent state alike.
+
+    KV cache manager V2: host-backed pools (sparse KV offload) are skipped, and a pool with
+    unmapped holes between its domains gives one view per mapped range.
+    """
     impl = getattr(kv_cache_manager, "impl", None)
     if impl is not None and hasattr(impl, "pool_group_descs"):  # KVCacheManagerV2 family
-        return [
-            convert_to_torch_tensor(
-                TensorWrapper(
-                    int(pool.base_address),
-                    torch.uint8,
-                    [int(group.num_slots) * int(pool.slot_bytes)],
-                )
-            )
-            for group in impl.pool_group_descs
-            for pool in group.pools
-            if int(group.num_slots) * int(pool.slot_bytes)
-        ]
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier
+
+        regions = []
+        for group in impl.pool_group_descs:
+            for pool in group.pools:
+                if pool.storage_medium != CacheTier.GPU_MEM:
+                    continue
+                size = int(group.num_slots) * int(pool.slot_bytes)
+                ranges = getattr(pool, "mapped_ranges", None) or ((0, size),)
+                for start, end in ranges:
+                    start, end = int(start), min(int(end), size)
+                    if end > start:
+                        address = int(pool.base_address) + start
+                        wrapper = TensorWrapper(address, torch.uint8, [end - start])
+                        regions.append(convert_to_torch_tensor(wrapper))
+        return regions
     pool = kv_cache_manager.get_unique_primary_pool()
     return [pool.view(torch.uint8).view(-1)]
 
@@ -303,25 +311,28 @@ class EngineRunner:
             self._nvtx_message = nvtx_message if expect_graph else None
             if events is not None and not expect_graph:
                 events[0].record()
-            with (
-                nvtx.annotate(nvtx_message)
-                if nvtx_message is not None and not expect_graph
-                else contextlib.nullcontext()
-            ):
-                with torch.inference_mode():
-                    outputs = self.model_engine.forward(
-                        batch,
-                        self.resource_manager,
-                        None,
-                        enable_spec_decode=enable_spec_decode,
-                        runtime_draft_len=draft_len,
-                    )
-                if events is not None:
-                    events[1].record()
-            if self._nvtx_message is not None and self._replayed is not None:
-                nvtx.pop_range()
-            self._start_event = None
-            self._nvtx_message = None
+            try:
+                with (
+                    nvtx.annotate(nvtx_message)
+                    if nvtx_message is not None and not expect_graph
+                    else contextlib.nullcontext()
+                ):
+                    with torch.inference_mode():
+                        outputs = self.model_engine.forward(
+                            batch,
+                            self.resource_manager,
+                            None,
+                            enable_spec_decode=enable_spec_decode,
+                            runtime_draft_len=draft_len,
+                        )
+                    if events is not None:
+                        events[1].record()
+            finally:
+                # The hook opened the range if it ran; a failed step leaves no hook state behind.
+                if self._nvtx_message is not None and self._replayed is not None:
+                    nvtx.pop_range()
+                self._start_event = None
+                self._nvtx_message = None
             if expect_graph and not checked[0]:
                 # A miss runs eagerly (other MoE kernels plus launch overhead); a padded replay
                 # runs a larger batch. Either measures another shape.

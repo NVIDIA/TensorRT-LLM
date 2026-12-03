@@ -175,7 +175,7 @@ NP=4 ./mpi_launch.sh ./run.sh config_gen.yaml --balance-method ImbalancedExperts
 
 ### Engine backend
 
-A modeling_v2 target (Kimi K3.1 on SM107, for example) runs its layers as one forward over its own caches and metadata, so `model.model.layers[i]` does not exist. For such models `--backend engine` builds the first N layers through the serving executor and replays its generation step; `--backend auto` (the default) picks it for every architecture modeling_v2 routes. The run flow, the CLI and the output stay the same.
+A modeling_v2 target (Kimi K3.1 on SM107, for example) runs its layers as one forward over its own caches and metadata, so `model.model.layers[i]` does not exist. For such models `--backend engine` builds the first N layers through the serving executor and replays its generation step; `--backend auto` (the default) picks it where a modeling_v2 target is built: `modeling_v2: require` in `llm_args` on a routed architecture, or an architecture with no built-in model (K3.1); built-in models stay on the layers backend. The run flow, the CLI and the output stay the same.
 
 - **Weights:** `load_format` defaults to `AUTO` here: modeling_v2 targets (K3.1 among them) prepare their decode weights while loading the checkpoint, so a `DUMMY` build fails at the first forward.
 - **Layers:** `layer_indices` must be `0..N-1`. The config, the checkpoint and the ModelOpt per-layer quantization config are cut to the first N layers while the model loads, and nothing else is built. A window `[a, b)` is the difference of two runs.

@@ -57,7 +57,8 @@ parser.add_argument(
     help='How layers are built and run. "layers": call model.model.layers[i] directly.'
     ' "engine": build the first N layers (layer_indices must be 0..N-1) through the serving'
     " executor and replay its generation step, for models without per-layer modules"
-    ' (modeling_v2 targets). Default "auto": "engine" for architectures modeling_v2 routes.',
+    ' (modeling_v2 targets). Default "auto": "engine" with modeling_v2: require on a routed'
+    ' architecture, or for an architecture with no built-in model; "layers" otherwise.',
 )
 parser.add_argument(
     "--llm-args",
