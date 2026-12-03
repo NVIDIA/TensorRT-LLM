@@ -355,14 +355,7 @@ def get_kv_cache_manager_cls(
             raise ValueError("FP4 MLA requires the TRTLLM attention backend.")
         if is_disagg:
             # Only the Python NIXL transceiver moves the V2 FP4 MLA roles.
-            backend, runtime = _resolve_disagg_transceiver_route(
-                cache_transceiver_config)
-            if runtime != "PYTHON" or backend != "NIXL":
-                raise ValueError(
-                    "FP4 MLA disaggregated serving requires "
-                    "cache_transceiver_config backend='NIXL' with "
-                    "transceiver_runtime='PYTHON' (got "
-                    f"backend={backend!r}, transceiver_runtime={runtime!r}).")
+            _require_python_nixl("FP4 MLA", cache_transceiver_config)
         if (is_hybrid_linear(config)
                 and model_config.get_num_mamba_layers() > 0):
             # Kimi K3 is the hybrid linear-attention family with an FP4 MLA

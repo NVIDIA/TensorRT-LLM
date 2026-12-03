@@ -19,6 +19,7 @@ from ..manifest import (
     excluded_prefixes,
     expert_ids,
     load_unquantized,
+    output_head_entry,
 )
 from .ops import Fp8Projection, Nvfp4Projection
 
@@ -328,11 +329,7 @@ def load(model: Any, weights: Mapping[str, Any]) -> None:
         raise ValueError(
             "The mixed-precision decoder requires the native calibrated FP8 output head"
         )
-    width = head.weight.shape[0]
-    if width * core.tp_size != core.w["embed"].shape[0]:
-        raise ValueError("The vocabulary must divide evenly across output-head ranks")
-    start = core.slices["tp_rank"] * width
-    copy_checked(head.weight, weights["lm_head.weight"][start : start + width], "lm_head.weight")
+    load_unquantized(head.weight, output_head_entry(core, head.weight), weights)
     _copy_scalar(weights, "lm_head.input_scale", head.input_scale)
     _copy_scalar(weights, "lm_head.weight_scale", head.weight_scale)
     head.inv_input_scale.copy_(head.input_scale.reciprocal())
