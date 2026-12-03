@@ -4399,6 +4399,7 @@ class TestSparseMultiQueryFetch(unittest.TestCase):
 
                 write_shape = (2, len(buffers), self.IN_FLIGHT_UNITS)
                 write = torch.full(write_shape, 12345, dtype=torch.int32, device="cuda")
+                torch.cuda.synchronize()
                 batch.prepare_sparse_write_indices(buffers, write, handle)
                 torch.cuda.synchronize()
                 held = write[0, 0].tolist()
@@ -4422,6 +4423,7 @@ class TestSparseMultiQueryFetch(unittest.TestCase):
                         (2, len(buffers), width), 12345, dtype=torch.int32, device="cuda"
                     )
                     again = torch.full(write_shape, 12345, dtype=torch.int32, device="cuda")
+                    torch.cuda.synchronize()
                     batch.fetch_sparse_pages(buffers, selected, out, handle)
                     batch.prepare_sparse_write_indices(buffers, again, handle)
                     torch.cuda.synchronize()
@@ -4486,6 +4488,7 @@ class TestSparseMultiQueryFetch(unittest.TestCase):
                     out = torch.full(
                         (2, len(buffers), width), 12345, dtype=torch.int32, device="cuda"
                     )
+                    torch.cuda.synchronize()
                     if width == queries * self.SELECTED:
                         batch.fetch_sparse_pages(buffers, selected, out, handle)
                         continue
@@ -4514,6 +4517,7 @@ class TestSparseMultiQueryFetch(unittest.TestCase):
                 batch.publish()
                 selected = torch.tensor([row, [-1] * width], dtype=torch.int32, device="cuda")
                 out = torch.full((2, len(buffers), width), 12345, dtype=torch.int32, device="cuda")
+                torch.cuda.synchronize()
                 batch.fetch_sparse_pages(buffers, selected, out, handle)
                 torch.cuda.synchronize()
                 return batch.peek_sparse_cache_peak_use(layer)
@@ -4559,13 +4563,17 @@ class TestSparseMultiQueryFetch(unittest.TestCase):
             check=False,
         )
         output = result.stdout + result.stderr
-        # A RuntimeError the host raises carries no CUDA error; only a stopped device does.
-        self.assertRegex(result.stdout, rf"(?s){_FETCH_STOPPED}: .*CUDA", output)
+        self.assertRegex(result.stdout, rf"(?s){_FETCH_STOPPED}: .*(?:{_DEVICE_STOP})", output)
         self.assertNotIn(_FETCH_RETURNED, result.stdout, output)
 
 
 _FETCH_STOPPED = "SPARSE_FETCH_STOPPED"
 _FETCH_RETURNED = "SPARSE_FETCH_RETURNED"
+# What a kernel that stops the device leaves the process: the trap of a sparse precondition,
+# or the device-side assert ahead of it where asserts are compiled in. An error the host
+# raises names none of these, and neither does a CUDA error raised while submitting the
+# work, such as running out of memory.
+_DEVICE_STOP = "unspecified launch failure|device-side assert triggered|illegal instruction"
 
 
 def _env_outside_the_mpi_job() -> dict[str, str]:
@@ -4595,6 +4603,7 @@ def _fetch_a_row_that_does_not_fit() -> None:
             [list(range(width)), [-1] * width], dtype=torch.int32, device="cuda"
         )
         out = torch.full((2, len(buffers), width), 12345, dtype=torch.int32, device="cuda")
+        torch.cuda.synchronize()
         batch.wait_published()
         batch.publish()
         try:
@@ -5168,6 +5177,7 @@ class TestSparseDataPath(unittest.TestCase):
         ):
             batch.publish()
             out = torch.full((1, 1, self.SELECTED), 12345, dtype=torch.int32, device="cuda")
+            torch.cuda.synchronize()
 
             def fetch(*units: int) -> list[int]:
                 row = list(units) + [-1] * (self.SELECTED - len(units))
@@ -5298,6 +5308,7 @@ class TestSparseDataPath(unittest.TestCase):
                 batch.publish()
                 selected = torch.tensor([[ordinal, -1]] * rows, dtype=torch.int32, device="cuda")
                 out = torch.full((rows, 1, self.SELECTED), 12345, dtype=torch.int32, device="cuda")
+                torch.cuda.synchronize()
                 batch.fetch_sparse_pages([BufferId(0, "key")], selected, out, handle)
                 torch.cuda.synchronize()
 
@@ -5517,6 +5528,7 @@ class TestSparseWriteIndices(unittest.TestCase):
                 batch.publish()
 
                 out = torch.full((1, 1, 1), 12345, dtype=torch.int32, device="cuda")
+                torch.cuda.synchronize()
                 batch.prepare_sparse_write_indices([BufferId(0, "key")], out, handle)
                 torch.cuda.synchronize()
                 index = int(out[0][0][0])
@@ -5597,6 +5609,7 @@ class TestSparseWriteIndices(unittest.TestCase):
                         batch.publish()
 
                         out = torch.full((1, 1, width), 12345, dtype=torch.int32, device="cuda")
+                        torch.cuda.synchronize()
                         batch.prepare_sparse_write_indices([BufferId(0, "key")], out, handle)
                         torch.cuda.synchronize()
                         cells = out[0][0].tolist()
@@ -5605,6 +5618,12 @@ class TestSparseWriteIndices(unittest.TestCase):
                             BAD_PAGE_INDEX, live, f"a unit in flight has no cell: {cells}"
                         )
                         self.assertEqual(len(set(live)), len(live), f"units share a cell: {cells}")
+                        # The bytes below go to arena + cell * unit_bytes, so a cell must lie in
+                        # the one row's arena: CELLS cells of a page's units each.
+                        self.assertTrue(
+                            all(0 <= cell < self.CELLS * units_per_page for cell in live),
+                            f"a unit in flight names a cell outside the arena: {cells}",
+                        )
                         # Entry i is unit history_units + i, so the entries past the span name
                         # units capacity does not reach.
                         self.assertEqual(
@@ -5845,6 +5864,7 @@ class TestSparseWriteIndices(unittest.TestCase):
                 seen = []
                 for _ in range(3):
                     out = torch.full((1, 1, 1), 12345, dtype=torch.int32, device="cuda")
+                    torch.cuda.synchronize()
                     batch.prepare_sparse_write_indices([BufferId(0, "key")], out, handle)
                     torch.cuda.synchronize()
                     seen.append(int(out[0][0][0]))
@@ -5881,6 +5901,7 @@ class TestSparseWriteIndices(unittest.TestCase):
                 batch.publish()
 
                 out = torch.full((2, 1, 1), 12345, dtype=torch.int32, device="cuda")
+                torch.cuda.synchronize()
                 batch.prepare_sparse_write_indices([BufferId(0, "key")], out, handle)
                 torch.cuda.synchronize()
                 self.assertEqual(
@@ -5962,6 +5983,7 @@ class TestSparseWriteIndices(unittest.TestCase):
 
                 in_flight_units = manager.get_sparse_cache_max_in_flight_units(LayerId(0))
                 out = torch.full((1, 2, in_flight_units), 12345, dtype=torch.int32, device="cuda")
+                torch.cuda.synchronize()
                 batch.prepare_sparse_write_indices(
                     [BufferId(0, "key"), BufferId(0, "value")], out, handle
                 )
@@ -6047,6 +6069,7 @@ class TestSparseWriteIndices(unittest.TestCase):
                 indices = []
                 for layer in range(layers):
                     out = torch.full((1, 1, 1), 12345, dtype=torch.int32, device="cuda")
+                    torch.cuda.synchronize()
                     batch.prepare_sparse_write_indices(
                         [BufferId(LayerId(layer), "key")], out, handle
                     )
@@ -6113,6 +6136,7 @@ class TestSparseWriteIndices(unittest.TestCase):
                 batch.publish()
 
                 out = torch.full((1, 1, 1), 12345, dtype=torch.int32, device="cuda")
+                torch.cuda.synchronize()
                 batch.prepare_sparse_write_indices([BufferId(0, "key")], out, handle)
                 torch.cuda.synchronize()
                 index = int(out[0][0][0])
@@ -6146,6 +6170,7 @@ class TestSparseWriteIndices(unittest.TestCase):
                 torch.cuda.synchronize()
 
                 after = torch.full((1, 1, 1), 12345, dtype=torch.int32, device="cuda")
+                torch.cuda.synchronize()
                 batch.prepare_sparse_write_indices([BufferId(0, "key")], after, handle)
                 torch.cuda.synchronize()
                 self.assertEqual(int(after[0][0][0]), index, "the fetch moved the in-flight cell")
@@ -6575,6 +6600,7 @@ class TestSparseFlush(unittest.TestCase):
                 batch.publish()
 
                 first = torch.full((1, 1, in_flight_units), 12345, dtype=torch.int32, device="cuda")
+                torch.cuda.synchronize()
                 batch.prepare_sparse_write_indices(buffers, first, handle)
                 torch.cuda.synchronize()
                 cell = int(first[0][0][dropped - history // self.TPB])
@@ -6615,6 +6641,7 @@ class TestSparseFlush(unittest.TestCase):
 
                 self.assertEqual(list(batch.resize([full], [history])), [1])
                 again = torch.full((1, 1, in_flight_units), 12345, dtype=torch.int32, device="cuda")
+                torch.cuda.synchronize()
                 batch.prepare_sparse_write_indices(buffers, again, handle)
                 torch.cuda.synchronize()
                 self.assertEqual(
@@ -7062,6 +7089,8 @@ class TestSparseHistoryAdvance(unittest.TestCase):
         with self._rig() as rig:
             rig.seat(self.HISTORY, self.CAPACITY)
             advances = rig.torch.zeros(1, dtype=rig.torch.int32, device="cuda")
+            # The fill runs on torch's stream, which the Batch's stream does not follow.
+            rig.torch.cuda.synchronize()
             with self.assertRaisesRegex(Exception, "publish"):
                 rig.batch.advance_sparse_history(advances)
             self.assertFalse(rig.batch.history_on_device(0))
@@ -7081,6 +7110,8 @@ class TestSparseHistoryAdvance(unittest.TestCase):
                 rig.batch.advance_sparse_history(advances)
             count = rig.torch.zeros(1, dtype=rig.torch.int32, device="cuda")
             row = rig.torch.zeros(1, dtype=rig.torch.int32, device="cuda")
+            # The fills run on torch's stream, which the Batch's stream does not follow.
+            rig.torch.cuda.synchronize()
             with self.assertRaisesRegex(Exception, "left since"):
                 rig.batch.advance_sparse_history(count, row)
             self.assertFalse(rig.batch.history_on_device(0))
@@ -7137,6 +7168,7 @@ class TestSparseHistoryAdvance(unittest.TestCase):
             rig.manager.materialize_gpu_memory()
 
             self.assertTrue(rig.manager.is_memory_ready())
+            self.assertIsNone(cache.batch_row, "the dropped Batch still holds the member")
             self.assertTrue(cache.is_active)
             self.assertEqual(cache.history_length, self.HISTORY + 2)
 
@@ -7226,8 +7258,7 @@ class TestSparseHistoryAdvance(unittest.TestCase):
             check=False,
         )
         output = result.stdout + result.stderr
-        # A RuntimeError the host raises carries no CUDA error; only a stopped device does.
-        self.assertRegex(result.stdout, rf"(?s){_ADVANCE_STOPPED}: .*CUDA", output)
+        self.assertRegex(result.stdout, rf"(?s){_ADVANCE_STOPPED}: .*(?:{_DEVICE_STOP})", output)
         self.assertNotIn(_ADVANCE_RETURNED, result.stdout, output)
 
 

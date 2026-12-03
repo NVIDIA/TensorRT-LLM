@@ -352,6 +352,13 @@ public:
     //! check and needs no slots -- both the stale range and the scratch range are monotone
     //! in history, so raising it only releases. Its result is still 0: the row is not at the
     //! state that was asked for.
+    //!
+    //! For a row whose history the device advances, the member's count -- all a lower
+    //! capacity is checked against -- may be behind the device's, which only the device
+    //! knows. The caller keeps such a row's capacity at or above the history its queued
+    //! advances can reach: below it, the next resolve finds the row's in-flight span negative
+    //! and stops the device. Handing back only the capacity a step did not use, once its count
+    //! is taken up, stays above it.
     std::vector<uint8_t> resize(
         std::vector<std::optional<int>> const& capacities, std::vector<std::optional<int>> const& historyLengths);
 
@@ -453,7 +460,14 @@ public:
     //!   takes up the count before it is seated again.
     //! - move() refuses the row.
     //!
-    //! Throws when the manager has no sparse cache.
+    //! Throws when the manager has no sparse cache, and when a life cycle with a fetch path
+    //! includes partial units, even for a one-token advance: a growing unit is written back by
+    //! the token, which only flushSparseUnits() stages, so such a cache advances its history
+    //! with flushSparseUnits() and resize().
+    //!
+    //! A write-back that fails to launch after the advance is queued poisons the manager: the
+    //! device has taken the count, so the rows' histories pass units no copy reaches, and
+    //! neither a removal nor a repeated advance could tell that from a completed one.
     void advanceSparseHistory(int32_t const* advances, std::span<int32_t const> batchRows = {});
 
     //! Whether the device has advanced this row's history since its member was seated, so
@@ -1068,6 +1082,12 @@ private:
     //! after a publish. An eager warmup that ran the same layers before the capture leaves
     //! counts that never reach a replay, so it must not make the capture's first resolve of
     //! a selection record a clear; a second resolve within the capture must record one.
+    //!
+    //! That holds only while no eager resolve of the same life cycle runs between a publish
+    //! and the replay that follows it. A replay passes nothing through the host, so this
+    //! record cannot see it, and its first resolve of a selection would add to the eager
+    //! count; past the list's capacity, the resolve stops the device. The PyTorch backend
+    //! publishes before every forward and runs each forward either eagerly or as one replay.
     std::vector<uint8_t> mFetchResolvedBy;
 
     //! Per life cycle, fixed at construction. Only scratch-slot substitution can make one

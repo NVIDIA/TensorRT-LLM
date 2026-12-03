@@ -3303,7 +3303,12 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "capacity its row already had - capacity this call grants makes room for tokens written "
             "after it. A row whose growth fails still takes its history advance, which needs no "
             "slots and lets the units below it be written back; its result is still 0, since the "
-            "row is not at the state that was asked for.")
+            "row is not at the state that was asked for.\n\n"
+            "For a row whose history the device advances, the member's count -- all a lower capacity "
+            "is checked against -- may be behind the device's. Keep such a row's capacity at or above "
+            "the history its queued advances can reach: below it, the next resolve stops the device. "
+            "Handing back only the capacity a step did not use, once its count is taken up, stays "
+            "above it.")
         .def(
             "flush_sparse_units",
             [](kv::Batch& self, std::vector<int> const& newHistoryLengths)
@@ -3363,7 +3368,12 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "the number the device was given. remove_kv_cache() keeps no write-back record to hold the member's "
             "history to, so the member may leave before or after taking the count up; it takes the count up "
             "before it is seated again, since a row is seeded from its member's own history. move() refuses the "
-            "row.")
+            "row.\n\n"
+            "Raises when the manager has no sparse cache, and when a life cycle with a fetch path sets "
+            "include_partial_units, even for a one-token advance: only flush_sparse_units() writes back a "
+            "growing unit, so such a cache advances with flush_sparse_units() and resize(). A write-back that "
+            "fails to launch after the advance is queued poisons the manager, since the device has taken the "
+            "count by then.")
         .def(
             "history_on_device", [](kv::Batch const& self, int row) { return self.historyOnDevice(kv::BatchRow{row}); },
             nb::arg("row"),
@@ -3408,11 +3418,14 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "fetch can evict it and a unit that capacity drops and later covers again is reported at "
             "the same cell.\n\n"
             "buffers is one layer's sparse buffers, exactly as for fetch_sparse_pages. out is "
-            "int32[batch, len(buffers), units], written in full, in the same expanded index space "
-            "fetch_sparse_pages produces and relative to the same get_sparse_cache_base_address "
-            "region, where units is get_sparse_cache_max_in_flight_units for the layer. Entry i of a "
-            "row is the cell of unit history_units + i, and BAD_PAGE_INDEX where the row holds no "
-            "reservation or that unit is not below capacity_units.\n\n"
+            "int32[batch, len(buffers), units], in the same expanded index space fetch_sparse_pages "
+            "produces and relative to the same get_sparse_cache_base_address region, where units is "
+            "get_sparse_cache_max_in_flight_units for the layer. A buffer's indices land in the slice "
+            "sparse_out_slots gives it, the assignment a fetch uses: buffers that share a slice are "
+            "written once, and slices no buffer uses are left untouched, so read only the slices "
+            "sparse_out_slots returns. Entry i of a row is the cell of unit history_units + i, and "
+            "BAD_PAGE_INDEX where the row holds no reservation or that unit is not below "
+            "capacity_units.\n\n"
             "Device-driven and stream-ordered: enqueues and returns, and every shape is static, so a "
             "CUDA graph can capture it.")
         .def(
@@ -3485,6 +3498,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "fetched in order, since a layer's selection comes from the one before it. Name a stream "
             "only to run ahead of that, and then order it against the batch's stream yourself: the "
             "resolve's scratch and counters are batch state the step clears on that stream.\n\n"
+            "A CUDA graph that captured resolves relies on publish() for that clear: replay it after a "
+            "publish() with no eager resolve of the same life cycle in between, since a replay's first "
+            "resolve of a selection adds to the count an eager one left, and a count past the miss list "
+            "stops the device. Eager warmup before a capture is fine; the publish() ahead of the replay "
+            "clears it.\n\n"
             "unit_masks is int32[batch, topk], the chunks (for M3, the KV heads) that read each selected "
             "unit, one bit per chunk; None reads every chunk. A resident cell lacking a chunk named here is "
             "filled for that chunk alone, and a miss copies only the chunks named, so every reader of a "
@@ -3523,8 +3541,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "selection_id: they resolve once between them and then fetch a layer at a time. "
             "buffers names any one member layer -- the residency and the miss list belong to the "
             "selection, not to the layer that happened to name it.\n\n"
-            "The miss list it leaves behind is read by every fetch_resolved_pages that follows, "
-            "and is overwritten by the next resolve of the same selection.\n\n"
+            "The miss list and per-slot cell mapping it leaves behind are read by every "
+            "fetch_resolved_pages that follows, and they belong to the life cycle rather than to the "
+            "selection: the next resolve of any selection in the same life cycle overwrites them. "
+            "Fetch every member layer before resolving another selection there, or those fetches "
+            "copy the later selection's units.\n\n"
             "unit_masks is as fetch_sparse_pages describes it, and a row carrying masks names each unit "
             "at most once.")
         .def(

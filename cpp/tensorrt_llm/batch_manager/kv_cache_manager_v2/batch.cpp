@@ -951,6 +951,9 @@ bool Batch::historyOnDevice(BatchRow row) const
 
 void Batch::advanceSparseHistory(int32_t const* advances, std::span<int32_t const> batchRows)
 {
+    // A call whose write-back failed to launch poisons the manager below, and a repeated
+    // advance would then add its count a second time.
+    KVCM2_REJECT_IF_POISONED();
     TLLM_CHECK_WITH_INFO(!mSleeping, "Batch memory is released");
     TLLM_CHECK_WITH_INFO(advances != nullptr, "Batch::advanceSparseHistory: advances must be provided");
     TLLM_CHECK_WITH_INFO(mFlushRanges != nullptr,
@@ -1013,8 +1016,7 @@ void Batch::advanceSparseHistory(int32_t const* advances, std::span<int32_t cons
     args.flushRanges = mFlushRanges;
     launchSparseHistoryAdvance(args, cudaStream());
     // Only now, with the advance queued: a launch refused above leaves every row's history
-    // with the host. A write-back that fails below keeps the mark, since the device has taken
-    // the advance by then.
+    // with the host.
     for (BatchRow row{0}; row < mRows.size(); ++row)
     {
         if (mRows[row] != nullptr && !mHistoryOnDevice[row])
@@ -1026,19 +1028,32 @@ void Batch::advanceSparseHistory(int32_t const* advances, std::span<int32_t cons
 
     // Launched whether or not any row crossed a unit, which only the device knows: a row
     // whose range is empty leaves the scan at its first check.
-    for (LifeCycleId lcId{0}; lcId < mManager->numLifeCycles(); ++lcId)
+    //
+    // The device has taken the advance by now, so a write-back that fails to launch leaves
+    // rows whose history has passed units no copy will reach. Nothing after this tells that
+    // apart from a completed advance: removal would hand back the lease, and a repeated
+    // advance would add its count again. The failure poisons the manager instead.
+    try
     {
-        if (!mManager->hasSparseFetchPath(lcId))
+        for (LifeCycleId lcId{0}; lcId < mManager->numLifeCycles(); ++lcId)
         {
-            continue;
+            if (!mManager->hasSparseFetchPath(lcId))
+            {
+                continue;
+            }
+            if (mFlushCountersDirty)
+            {
+                auto const& scratch = mScratch[lcId];
+                cuCheck(cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(scratch.flushWork.total), 0U,
+                    static_cast<size_t>(scratch.flushWork.numLists), cudaStream()));
+            }
+            writeBackSparseUnits(lcId, cudaStream());
         }
-        if (mFlushCountersDirty)
-        {
-            auto const& scratch = mScratch[lcId];
-            cuCheck(cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(scratch.flushWork.total), 0U,
-                static_cast<size_t>(scratch.flushWork.numLists), cudaStream()));
-        }
-        writeBackSparseUnits(lcId, cudaStream());
+    }
+    catch (std::exception const& error)
+    {
+        Poison::set(__PRETTY_FUNCTION__, error.what());
+        throw;
     }
     mFlushCountersDirty = true;
     // A later flushSparseUnits() uploads the same ranges from another stream, so it waits

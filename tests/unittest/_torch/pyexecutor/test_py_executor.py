@@ -1333,6 +1333,72 @@ def test_forward_step_updates_kv_after_model_stream_join(
     executor._wait_for_model_engine_input_copy = Mock(
         side_effect=lambda: events.append("input_copy")
     )
+    result = _run_forward_step_on(executor, batch, caller_stream)
+    if forward_fails:
+        assert result is None
+        assert events == ["forward"]
+        executor._handle_errors.assert_called_once_with("forward failed")
+    else:
+        assert result is logits
+        assert events == ["forward", "join"] + (["input_copy", "history"] if is_v2 else [])
+        executor._handle_errors.assert_not_called()
+        # The join is on the event recorded after the forward, not the one before it: only
+        # that one covers the device tensors handed to the KV cache manager.
+        completed = executor._stream_ordering_events[1]
+        completed.record.assert_called_once_with(executor.execution_stream)
+        caller_stream.wait_event.assert_called_once_with(completed)
+    if is_v2 and not forward_fails:
+        kv_cache_manager.update_forward_resources.assert_called_once_with(
+            batch,
+            wait_for_input_copy=executor._wait_for_model_engine_input_copy,
+            forward_outputs=logits if returns_dict else None,
+        )
+    else:
+        kv_cache_manager.update_forward_resources.assert_not_called()
+        executor._wait_for_model_engine_input_copy.assert_not_called()
+
+
+def test_forward_step_reports_outputs_the_kv_cache_manager_rejects() -> None:
+    """A forward the KV cache manager cannot take its outputs from fails the step.
+
+    The model has run, so its work is on the device, but the manager refuses the outputs,
+    as sparse offload does when they lack the Batch row map it advances history by. The
+    step reports the error and returns nothing, so the caller samples nothing from it.
+    """
+    batch = ScheduledRequests()
+    events = []
+    outputs = {"new_tokens_lens": object()}
+
+    def forward(*args: object, **kwargs: object) -> object:
+        events.append("forward")
+        return outputs
+
+    caller_stream = Mock()
+    caller_stream.wait_event.side_effect = lambda event: events.append("join")
+    kv_cache_manager = Mock()
+    kv_cache_manager.update_forward_resources.side_effect = RuntimeError("no Batch row map")
+    executor = _forward_step_executor(types.SimpleNamespace(route_capture=None, forward=forward))
+    executor.kv_cache_manager = kv_cache_manager
+    executor._is_kv_manager_v2 = True
+    executor._wait_for_model_engine_input_copy = Mock()
+
+    result = _run_forward_step_on(executor, batch, caller_stream)
+
+    assert result is None
+    assert events == ["forward", "join"]
+    kv_cache_manager.update_forward_resources.assert_called_once_with(
+        batch,
+        wait_for_input_copy=executor._wait_for_model_engine_input_copy,
+        forward_outputs=outputs,
+    )
+    executor._handle_errors.assert_called_once_with("no Batch row map")
+    executor._kv_connector_wait_for_save.assert_not_called()
+
+
+def _run_forward_step_on(
+    executor: types.SimpleNamespace, batch: ScheduledRequests, caller_stream: Mock
+) -> object:
+    """Run ``PyExecutor._forward_step`` with ``caller_stream`` as the current stream."""
     with (
         patch("torch.cuda.current_stream", return_value=caller_stream),
         patch("torch.cuda.stream", return_value=nullcontext()),
@@ -1346,24 +1412,7 @@ def test_forward_step_updates_kv_after_model_stream_join(
         ),
         patch("tensorrt_llm._torch.pyexecutor.py_executor.ExpertStatistic.set_iter"),
     ):
-        result = PyExecutor._forward_step(executor, batch)
-    if forward_fails:
-        assert result is None
-        assert events == ["forward"]
-        executor._handle_errors.assert_called_once_with("forward failed")
-    else:
-        assert result is logits
-        assert events == ["forward", "join"] + (["input_copy", "history"] if is_v2 else [])
-        executor._handle_errors.assert_not_called()
-    if is_v2 and not forward_fails:
-        kv_cache_manager.update_forward_resources.assert_called_once_with(
-            batch,
-            wait_for_input_copy=executor._wait_for_model_engine_input_copy,
-            forward_outputs=logits if returns_dict else None,
-        )
-    else:
-        kv_cache_manager.update_forward_resources.assert_not_called()
-        executor._wait_for_model_engine_input_copy.assert_not_called()
+        return PyExecutor._forward_step(executor, batch)
 
 
 class MockPyExecutor:

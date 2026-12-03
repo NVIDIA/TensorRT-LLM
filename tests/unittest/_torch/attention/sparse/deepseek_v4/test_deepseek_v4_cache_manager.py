@@ -1721,6 +1721,11 @@ def test_sparse_history_follows_what_each_step_keeps_under_the_overlap_scheduler
     """
     case = speculative_offload_case
     manager, caches = case.manager, case.caches
+    # Admission reserves the drafter's D - 1 extra KV positions above the history, and every
+    # settlement below must leave them in place.
+    extra = DRAFT_SLOTS - 1
+    for cache in caches.values():
+        cache.capacity = cache.history_length + extra
 
     first = case.schedule(20, 10)
     manager.prepare_resources(first)
@@ -1754,17 +1759,18 @@ def test_sparse_history_follows_what_each_step_keeps_under_the_overlap_scheduler
         cache.resize = resized_after_upload(cache)
     case.read_results(first, [2, 4])
     manager.update_resources(first)
-    # History is what the first step kept, and capacity keeps the second step's tokens.
-    assert (caches[20].history_length, caches[20].capacity) == (102, 102 + 1 + DRAFT_SLOTS)
-    assert (caches[10].history_length, caches[10].capacity) == (132, 132 + 1 + DRAFT_SLOTS)
+    # History is what the first step kept, and capacity keeps the second step's tokens and
+    # the drafter's positions.
+    assert (caches[20].history_length, caches[20].capacity) == (102, 102 + 1 + DRAFT_SLOTS + extra)
+    assert (caches[10].history_length, caches[10].capacity) == (132, 132 + 1 + DRAFT_SLOTS + extra)
     # The delayed update leaves both requests seated for the step in flight.
     assert batch.rows[:2] == [caches[20], caches[10]] and not batch.leaves
     assert case.settlement.unsettled_steps == {20: 1, 10: 1}
 
     case.read_results(second, [3, 1])
     manager.update_resources(second)
-    assert (caches[20].history_length, caches[20].capacity) == (103, 103)
-    assert (caches[10].history_length, caches[10].capacity) == (135, 135)
+    assert (caches[20].history_length, caches[20].capacity) == (103, 103 + extra)
+    assert (caches[10].history_length, caches[10].capacity) == (135, 135 + extra)
     assert not case.settlement.unsettled_steps
     assert not manager._inflight_draft_lens
     # Each cache ends where the device advanced its row to.

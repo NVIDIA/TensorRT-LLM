@@ -939,6 +939,11 @@ class _KVCache:
         reclaims stale recovery pages even at unchanged history length. Returns
         False on page exhaustion, rolling back capacity, history, and recovery
         state together. ``commit`` also reports completed recovery.
+
+        A member of a Batch row whose history the device advances may hold a count behind
+        the device's, and a lower capacity is checked against this count only. Keep the
+        capacity at or above the history the row's queued advances can reach; see
+        :meth:`Batch.resize`.
         """
         ...
     @property
@@ -1498,6 +1503,13 @@ class Batch:
         A row whose growth fails still takes its history advance, which needs no slots and
         is what lets the units below it be written back; its result stays ``0``, since the
         row is not at the state that was asked for.
+
+        For a row whose history the device advances (:meth:`history_on_device`), the
+        member's count -- all a lower capacity is checked against -- may be behind the
+        device's. Keep such a row's capacity at or above the history its queued advances can
+        reach: below it, the next resolve finds the row's in-flight span negative and stops
+        the device. Handing back only the capacity a step did not use, once its count is
+        taken up, stays above it.
         """
 
     def flush_sparse_units(self, new_history_lengths: Sequence[int]) -> None:
@@ -1566,7 +1578,14 @@ class Batch:
           again.
         - :meth:`move` refuses the row.
 
-        Raises when the manager has no sparse cache.
+        Raises when the manager has no sparse cache, and when a life cycle with a fetch path
+        sets ``include_partial_units``, even for a one-token advance: only
+        :meth:`flush_sparse_units` writes back a growing unit, so such a cache advances with
+        :meth:`flush_sparse_units` and :meth:`_KVCache.resize`.
+
+        A write-back that fails to launch after the advance is queued poisons the manager: the
+        device has taken the count by then, so the rows' histories pass units no copy reaches,
+        and neither a removal nor a repeated advance could tell that from a completed one.
         """
 
     def history_on_device(self, row: BatchRow) -> bool:
@@ -1674,6 +1693,12 @@ class Batch:
         early can do so on its own -- and then order it against the batch's stream
         yourself: the resolve's scratch and counters are batch state the step clears on
         that stream.
+
+        A CUDA graph that captured resolves relies on :meth:`publish` for that clear: replay
+        it after a :meth:`publish` with no eager resolve of the same life cycle in between.
+        A replay's first resolve of a selection adds to the count an eager one left, and a
+        count past the miss list stops the device. Eager warmup before a capture is fine,
+        since the :meth:`publish` ahead of the replay clears it.
 
         ``buffers`` must be exactly one layer's sparse buffers, in the order
         :meth:`get_mem_pool_base_address` numbers them. One layer, not one layer group:
