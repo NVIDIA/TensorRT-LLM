@@ -680,6 +680,64 @@ def test_v41_attention_query_has_no_per_head_rmsnorm(monkeypatch):
     torch.testing.assert_close(captured["q"][..., :2], q[..., :2])
 
 
+@pytest.mark.cpu_only
+def test_v41_mxfp8_load_preserves_scalar_ring_attention(monkeypatch):
+    model = DSv41DSparkDraftModel.__new__(DSv41DSparkDraftModel)
+    nn.Module.__init__(model)
+    rng = torch.Generator().manual_seed(24)
+    fp8_weights = {
+        name: (torch.randn((32, 32), generator=rng) * 0.25).to(torch.float8_e4m3fn)
+        for name in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b")
+    }
+    scale = torch.full((1, 1), 0.5)
+    weights = {f"mtp.0.attn.{name}.weight": w for name, w in fp8_weights.items()}
+    weights.update({f"mtp.0.attn.{name}.scale": scale for name in fp8_weights})
+    weights["mtp.0.attn.q_norm.weight"] = torch.ones(32)
+    weights["mtp.0.attn.kv_norm.weight"] = torch.ones(32)
+    weights["mtp.0.attn.attn_sink"] = torch.ones(1)
+    stage = SimpleNamespace(input_layernorm=SimpleNamespace(weight=torch.empty(32)))
+    model.mtp_layers = [stage]
+    mxfp8 = object()
+
+    def bind_mxfp8(_weights):
+        stage._dspark_attn_mxfp8 = mxfp8
+
+    monkeypatch.setattr(model, "_cache_mxfp8_weights", bind_mxfp8)
+    monkeypatch.setattr(model, "_cache_fp8_prep_weights", lambda _: None)
+    model._bind_bf16_attn_projections(weights)
+
+    params = dict(
+        n_heads=1,
+        head_dim=32,
+        rope_head_dim=2,
+        n_groups=1,
+        o_lora_rank=32,
+        window_size=4,
+        eps=1e-6,
+        softmax_scale=32**-0.5,
+        freqs_cis=modeling_dspark.precompute_dspark_freqs_cis(2, 16),
+        persist=True,
+        q_b_norm_enabled=False,
+    )
+    x = torch.randn((1, 3, 32), generator=rng, dtype=torch.bfloat16)
+    main_x = torch.randn((1, 1, 32), generator=rng, dtype=torch.bfloat16)
+    window = torch.randn((1, 4, 32), generator=rng, dtype=torch.bfloat16)
+    expected_window = window.clone()
+    expected_projections = dict(stage._dspark_attn)
+    expected_projections.update(
+        {name: (weight.float() * scale).bfloat16() for name, weight in fp8_weights.items()}
+    )
+    reference = modeling_dspark.dspark_attention_forward(
+        x, main_x, 5, expected_window, **expected_projections, **params
+    )
+    actual = modeling_dspark.dspark_attention_forward(
+        x, main_x, 5, window, **stage._dspark_attn, **params
+    )
+    assert stage._dspark_attn_mxfp8 is mxfp8
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    torch.testing.assert_close(window, expected_window, rtol=0, atol=0)
+
+
 def test_v41_draft_csa2_layout_has_no_target_cache_sources(monkeypatch):
     from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Mode
     from tensorrt_llm.llmapi.llm_args import CSA2SparseAttentionConfig

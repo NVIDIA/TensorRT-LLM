@@ -4276,8 +4276,8 @@ class DSv4DSparkDraftModel(nn.Module):
 
         Dequantizes the raw ``mtp.{s}.attn.*`` checkpoint tensors with the
         checkpoint's FP8 block size and disables the FP8 projection paths of
-        :meth:`_bind_attn_projections`. Under attention DP the MXFP8 operands of
-        :meth:`_cache_mxfp8_weights`, where they exist, replace the BF16 ``wq_a``/``wq_b``.
+        :meth:`_bind_attn_projections`. Scalar attention reads the BF16 query
+        weights. Batched attention DP uses the cached MXFP8 operands when available.
         Only :meth:`post_load_weights` calls this, and only when the BF16
         backend is selected.
         """
@@ -4291,12 +4291,11 @@ class DSv4DSparkDraftModel(nn.Module):
                 scale = weights[f"{prefix}{name}.scale"].to(device)
                 return self._block_dequant(weight, scale, block=self.checkpoint_fp8_block_size)
 
-            bf16_q = stage._dspark_attn_mxfp8 is None
             stage._dspark_context_wkv_slice = None
             stage._dspark_attn = dict(
-                wq_a=dequant("wq_a") if bf16_q else None,
+                wq_a=dequant("wq_a"),
                 q_norm_w=weights[f"{prefix}q_norm.weight"].to(device=device, dtype=torch.bfloat16),
-                wq_b=dequant("wq_b") if bf16_q else None,
+                wq_b=dequant("wq_b"),
                 wkv=dequant("wkv"),
                 kv_norm_w=weights[f"{prefix}kv_norm.weight"].to(
                     device=device, dtype=torch.bfloat16
