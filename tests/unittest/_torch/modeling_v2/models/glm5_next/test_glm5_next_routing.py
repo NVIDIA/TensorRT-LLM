@@ -186,6 +186,24 @@ def test_flash_routes_with_or_without_the_multimodal_encoder(
     assert _qualified(modeling_v2_resolve(config, llm_args)) == target
 
 
+def test_text_only_target_sets_disable_mm_encoder_on_its_frozen_config(monkeypatch):
+    """The engine reads the encoder setting from the target's config, which is frozen by then."""
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_nvfp4__sm_100__default import (
+        modeling,
+    )
+
+    def build_nothing(self, model_config):
+        torch.nn.Module.__init__(self)
+        self.model_config = model_config
+
+    monkeypatch.setattr(modeling.Glm5NextForCausalLM, "__init__", build_nothing)
+    config = _model_config(_flash_config())
+    config._frozen = True
+    target = modeling.ModelingV2Glm53FlashNvfp4Sm100Default
+    target.__init__(object.__new__(target), config)
+    assert config.disable_mm_encoder
+
+
 @pytest.mark.parametrize(
     "text_overrides, quant_algo, spec_config, mapping_kwargs, missed",
     [

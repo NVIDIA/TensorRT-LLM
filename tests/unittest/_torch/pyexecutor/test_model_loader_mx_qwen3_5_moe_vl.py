@@ -651,17 +651,14 @@ def test_qwen3_5_moe_vl_qualification_requires_preconstruction_identity(
 
 
 @_requires_cutlass_bf16_moe
-@pytest.mark.parametrize("encoder_mode", ["disable_mm_encoder", "mm_disaggregated"])
 def test_qwen3_5_moe_vl_without_local_encoder_falls_back(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, encoder_mode: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Without its local encoder the root carries only the language model and falls back."""
-    if encoder_mode == "mm_disaggregated":
-        monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
     model = _tiny_moe_vl_model(
         _write_tiny_moe_checkpoint_config(tmp_path / "ckpt"),
         monkeypatch,
-        disable_mm_encoder=encoder_mode == "disable_mm_encoder",
+        disable_mm_encoder=True,
     )
 
     assert model.mm_encoder is None

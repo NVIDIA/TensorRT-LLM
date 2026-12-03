@@ -68,7 +68,6 @@ from .modeling_multimodal_mixin import (
     encode_multimodal_by_groups,
 )
 from .modeling_multimodal_utils import (
-    _is_mm_disagg,
     filter_mm_token_from_input_ids,
     find_input_mm_embeds,
     fuse_input_embeds,
@@ -3019,8 +3018,8 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         # to be the LLM-only config and no longer has vision_config /
         # sound_config / force_image_size / etc.
         mm_pretrained = self._mm_model_config.pretrained_config
-        # Normal workers own encoders. MM E/P handoff uses attached embeddings.
-        is_multimodal_encoder_worker = not _is_mm_disagg()
+        # A worker without encoders uses attached embeddings.
+        is_multimodal_encoder_worker = not self._mm_model_config.disable_mm_encoder
         if self.vision_encoder is None and is_multimodal_encoder_worker:
             self.vision_encoder = NemotronHVisionEncoder(self._mm_model_config).eval().to("cuda")
         sound_config = getattr(mm_pretrained, "sound_config", None)

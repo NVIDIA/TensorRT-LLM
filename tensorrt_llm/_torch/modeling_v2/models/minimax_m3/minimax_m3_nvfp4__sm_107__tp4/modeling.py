@@ -5641,6 +5641,8 @@ class ModelingV2MiniMaxM3Nvfp4Sm107Tp4(
                 )
         self._spec_fold = spec_fold
         self.runtime_hooks = _runtime_hooks(spec_fold)
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def load_weights(self, weights: Dict, *args, **kwargs) -> None:
         _weights.MODEL_WEIGHTS.load(self, weights)

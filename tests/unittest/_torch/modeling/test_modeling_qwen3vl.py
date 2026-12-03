@@ -404,7 +404,6 @@ def test_qwenvl_breakable_prefill_rejects_custom_decoder(monkeypatch, wrapper_cl
     class CustomWrapper(wrapper_cls):
         pass
 
-    monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
     # Checking Qwen2 must leave an unrelated lazy decoder registration untouched.
     monkeypatch.setitem(sys.modules, "tensorrt_llm._torch.models.modeling_exaone4", None)
     config = ModelConfig(
@@ -416,7 +415,8 @@ def test_qwenvl_breakable_prefill_rejects_custom_decoder(monkeypatch, wrapper_cl
             num_hidden_layers=0,
             rms_norm_eps=1e-6,
             dtype=torch.bfloat16,
-        )
+        ),
+        disable_mm_encoder=True,
     )
     stock = wrapper_cls(config, disable_fuse_rope=True)
     assert type(stock.language_model) is Qwen2ForCausalLM

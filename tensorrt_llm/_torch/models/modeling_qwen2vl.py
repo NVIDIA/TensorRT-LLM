@@ -28,7 +28,6 @@ from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import \
     BaseWeightMapper
 from tensorrt_llm._torch.models.checkpoints.hf.qwen2vl_weight_mapper import \
     Qwen2VLHfWeightMapper
-from tensorrt_llm._torch.models.modeling_multimodal_utils import _is_mm_disagg
 from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm.functional import PositionEmbeddingType
@@ -2473,8 +2472,8 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
         llm_model_config.pretrained_config.architectures = ["Qwen2ForCausalLM"]
         self.llm = AutoModelForCausalLM.from_config(llm_model_config)
 
-        # Normal worker owns encoder. MM E/P prefill worker gets attached embeddings.
-        if not _is_mm_disagg():
+        # A worker without an encoder gets attached embeddings.
+        if not model_config.disable_mm_encoder:
             mm_encoder_config = make_multimodal_encoder_model_config(
                 model_config)
             self.mm_encoder = Qwen2VisionModelBase(

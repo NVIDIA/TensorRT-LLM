@@ -261,10 +261,11 @@ def test_exaone4_5_language_model_shares_attention_registry(monkeypatch) -> None
 
     built = []
     monkeypatch.setattr(modeling_exaone4_5.AutoModelForCausalLM, "from_config", built.append)
-    # Without a local vision encoder; only the language model's config matters here.
-    monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
     config = Exaone4_5Config(**copy.deepcopy(EXAONE_4_5_TEST_CONFIG))
-    model_config = ModelConfig(pretrained_config=config, attn_backend="TRTLLM")
+    # Without a local vision encoder; only the language model's config matters here.
+    model_config = ModelConfig(
+        pretrained_config=config, attn_backend="TRTLLM", disable_mm_encoder=True
+    )
 
     Exaone4_5_ForConditionalGeneration(model_config)
 

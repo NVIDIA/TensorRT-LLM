@@ -1103,6 +1103,8 @@ class ModelingV2Glm53FlashNvfp4Sm10xTp4(
             self._temperature_only = sampling == AdvancedSamplingMode.NO_TOPK_NO_TOPP
             # TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS, read once as the runtime's workers do
             self._force_accept = get_force_num_accepted_tokens_float()
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def set_guided_decoder(self, guided_decoder) -> bool:
         """The engine's hook for a guided decoder inside one-model speculative decoding: refused,

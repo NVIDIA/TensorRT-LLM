@@ -58,7 +58,7 @@ from tensorrt_llm.sampling_params import LogitsProcessor, SamplingParams
 MODEL_PATH = str(os.path.join(llm_models_root(), "NVIDIA-Nemotron-Nano-12B-v2-VL-BF16"))
 
 
-def _make_minimal_nano_model_config():
+def _make_minimal_nano_model_config(disable_mm_encoder=False):
     llm_config = SimpleNamespace(vocab_size=128)
     pretrained_config = SimpleNamespace(
         llm_config=llm_config,
@@ -73,6 +73,7 @@ def _make_minimal_nano_model_config():
         quant_config=SimpleNamespace(exclude_modules=None),
         quant_config_dict=None,
         video_pruning_rate=None,
+        disable_mm_encoder=disable_mm_encoder,
     )
 
 
@@ -161,17 +162,17 @@ def test_nemotron_nano_epd_handoff_preserves_non_contiguous_video_runs(
 
 
 @pytest.mark.parametrize(
-    "env_value, expects_encoder",
+    "disable_mm_encoder, expects_encoder",
     [
         # Normal worker: the vision encoder must be built and loaded for raw MM prefill.
-        ("0", True),
+        (False, True),
         # MM E/P/D full-model worker: consumes attached embeddings, so the encoder is deferred.
-        ("1", False),
+        (True, False),
     ],
     ids=["normal_worker", "mm_epd_worker"],
 )
 @pytest.mark.cpu_only
-def test_nemotron_nano_multimodal_encoder_load_by_worker_role(env_value, expects_encoder):
+def test_nemotron_nano_multimodal_encoder_load_by_worker_role(disable_mm_encoder, expects_encoder):
     """Encoder load depends on whether the worker runs raw MM prefill or consumes embeddings."""
     fake_encoder = MagicMock()
     fake_encoder.eval.return_value = fake_encoder
@@ -182,7 +183,7 @@ def test_nemotron_nano_multimodal_encoder_load_by_worker_role(env_value, expects
     mapper_cls = MagicMock(return_value=fake_mapper)
 
     model = SimpleNamespace(
-        _mm_model_config=_make_minimal_nano_model_config(),
+        _mm_model_config=_make_minimal_nano_model_config(disable_mm_encoder),
         vision_encoder=None,
         sound_encoder=None,
         llm=MagicMock(),
@@ -195,7 +196,6 @@ def test_nemotron_nano_multimodal_encoder_load_by_worker_role(env_value, expects
     }
 
     with (
-        mock.patch.dict(os.environ, {"TLLM_MULTIMODAL_DISAGGREGATED": env_value}),
         mock.patch.object(nemotron_h_multimodal, "NemotronHVisionEncoder", vision_encoder_cls),
         mock.patch.object(nemotron_h_multimodal, "NemotronHHfWeightMapper", mapper_cls),
     ):
@@ -1438,10 +1438,7 @@ def test_nemotron_nano_frees_the_modelopt_projector_shard():
         }
     )
 
-    with (
-        mock.patch.dict(os.environ, {"TLLM_MULTIMODAL_DISAGGREGATED": "0"}),
-        mock.patch.object(nemotron_h_multimodal, "NemotronHHfWeightMapper", MagicMock()),
-    ):
+    with mock.patch.object(nemotron_h_multimodal, "NemotronHHfWeightMapper", MagicMock()):
         NemotronHMultimodalModel.load_weights(model, weights)
 
     assert "vision_projector.mlp1.linear1.weight" not in weights
