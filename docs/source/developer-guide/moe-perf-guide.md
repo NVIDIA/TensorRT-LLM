@@ -122,6 +122,8 @@ Default selection (`AUTO`)
        └─ ALLGATHER            final fallback
 ```
 
+DeepEP candidates reject unsupported hardware and configurations during preflight, allowing selection to continue. A failure inside DeepEP collective initialization stops startup; it cannot safely fall back while peers may still be initializing.
+
 To override the default, set `TRTLLM_FORCE_COMM_METHOD` on every rank:
 
 ```bash

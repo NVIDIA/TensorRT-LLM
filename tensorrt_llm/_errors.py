@@ -169,3 +169,7 @@ class RuntimeInitError(_CategorizedError, RuntimeError):
     """Bringing up the runtime failed: worker processes, distributed setup or kernels."""
 
     category = "runtime_init"
+
+
+class CollectiveInitError(RuntimeInitError):
+    """Collective setup failed; retrying initialization or changing backends is unsafe."""

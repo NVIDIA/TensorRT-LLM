@@ -790,3 +790,116 @@ def test_nccl_ep_falls_back_for_unsupported_quantized_configuration(
     context = comm._ctx = object()
     comm.set_quant_config(QuantConfig(quant_algo=quant_algo))
     assert comm._ctx is context
+
+
+@pytest.mark.parametrize("backend", ["DeepEP", "DeepEPLowLatency"])
+def test_auto_selection_does_not_fallback_after_deepep_init_failure(monkeypatch, backend):
+    from tensorrt_llm._torch.moe.fused_moe.deep_ep_utils import DeepEPBootstrapError
+
+    monkeypatch.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
+    monkeypatch.setenv("TRTLLM_CAN_USE_DEEP_EP", "1")
+    monkeypatch.setattr(communication_factory, "NVLinkOneSided", _strategy_unavailable)
+    monkeypatch.setattr(communication_factory, "NVLinkTwoSided", _strategy_unavailable)
+    monkeypatch.setattr(
+        communication_factory.CommunicationFactory,
+        "_get_nccl_ep_unavailable_reason",
+        lambda *args: "unavailable in this test",
+    )
+    deep = Mock(side_effect=RuntimeError("unsupported before collective setup"))
+    low = Mock()
+    low.MAX_TOP_K = 16
+    monkeypatch.setattr(communication_factory, "DeepEP", deep)
+    monkeypatch.setattr(communication_factory, "DeepEPLowLatency", low)
+    failed = deep if backend == "DeepEP" else low
+    failed.side_effect = DeepEPBootstrapError("collective init failed")
+    fallback = Mock()
+    monkeypatch.setattr(communication_factory, "AllGatherReduceScatter", fallback)
+
+    with pytest.raises(DeepEPBootstrapError, match="collective init failed"):
+        communication_factory.CommunicationFactory.create_strategy(
+            _make_model_config(),
+            num_experts=32,
+            num_slots=32,
+            top_k=8,
+            expert_size_per_partition=16,
+            hidden_size=4096,
+        )
+    fallback.assert_not_called()
+    if backend == "DeepEP":
+        low.assert_not_called()
+
+
+@pytest.mark.parametrize("using_torch_group", [False, True], ids=["mpi", "torch_group"])
+@pytest.mark.parametrize(
+    "ep_size,num_slots,pooled_experts",
+    [(12, 48, None), (8, 49, None), (8, 32, 64)],
+    ids=["partial_node", "uneven_experts", "pooled_experts_mismatch"],
+)
+def test_auto_selection_falls_back_before_deepep_bootstrap(
+    monkeypatch, using_torch_group: bool, ep_size: int, num_slots: int, pooled_experts: int | None
+) -> None:
+    import weakref
+
+    from tensorrt_llm._torch.moe.fused_moe import deep_ep_utils
+    from tensorrt_llm._torch.moe.fused_moe.communication import deep_ep_low_latency
+
+    monkeypatch.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
+    monkeypatch.setenv("TRTLLM_CAN_USE_DEEP_EP", "1")
+    monkeypatch.setattr(communication_factory, "NVLinkOneSided", _strategy_unavailable)
+    monkeypatch.setattr(communication_factory, "NVLinkTwoSided", _strategy_unavailable)
+    monkeypatch.setattr(communication_factory, "DeepEP", _strategy_unavailable)
+    monkeypatch.setattr(
+        communication_factory.CommunicationFactory,
+        "_get_nccl_ep_unavailable_reason",
+        lambda *args: "not installed",
+    )
+    monkeypatch.setattr(
+        deep_ep_low_latency.DeepEPLowLatency, "is_platform_supported", staticmethod(lambda: True)
+    )
+    monkeypatch.setattr(deep_ep_utils, "mpi_disabled", lambda: using_torch_group)
+    group = SimpleNamespace(size=lambda: ep_size, rank=lambda: 0)
+    mapping = Mock(
+        moe_ep_size=ep_size,
+        moe_ep_rank=0,
+        tp_size=ep_size,
+        moe_tp_size=1,
+        enable_attention_dp=True,
+        dp_size=ep_size,
+        tp_group_pg=group,
+    )
+    mapping.has_cp_helix.return_value = False
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda output, value, group: output.__setitem__(slice(None), [value] * ep_size),
+    )
+    world = Mock()
+    world.Split.return_value.Get_size.return_value = ep_size
+    monkeypatch.setattr(deep_ep_utils, "mpi_comm", lambda: world)
+    pool = deep_ep_utils.BufferPool()
+    monkeypatch.setattr(deep_ep_low_latency, "buffer_pool", pool)
+
+    class Existing:
+        num_experts = pooled_experts
+
+    existing = Existing()
+    if pooled_experts is not None:
+        pool.low_latency_buffers[mapping] = weakref.ref(existing)
+    native = Mock(side_effect=AssertionError("native bootstrap must not start"))
+    native.get_low_latency_rdma_size_hint.return_value = 1024
+    monkeypatch.setattr(deep_ep_utils, "Buffer", native, raising=False)
+    fallback = Mock()
+    monkeypatch.setattr(communication_factory, "AllGatherReduceScatter", fallback)
+    config = _make_model_config()
+    config.mapping = mapping
+    result = communication_factory.CommunicationFactory.create_strategy(
+        config,
+        num_experts=ep_size * 4,
+        num_slots=num_slots,
+        top_k=8,
+        expert_size_per_partition=4,
+        hidden_size=4096,
+    )
+    assert result is fallback.return_value
+    native.assert_not_called()
+    fallback.assert_called_once_with(mapping)
