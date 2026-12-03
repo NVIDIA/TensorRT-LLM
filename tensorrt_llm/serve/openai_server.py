@@ -2898,6 +2898,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 sampling_params=sampling_params,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
+                _allow_unenforced_guided_decoding=True,
                 streaming=request.stream,
                 lora_request=request.lora_request,
                 disaggregated_params=disaggregated_params,
@@ -3590,6 +3591,7 @@ class OpenAIServer(_VideoRoutesMixin):
                     inputs=tokens_prompt,
                     sampling_params=sampling_params,
                     _postproc_params=postproc_params,
+                    _allow_unenforced_guided_decoding=True,
                     streaming=request.stream,
                     lora_request=request.lora_request,
                     disaggregated_params=disaggregated_params,
@@ -3767,6 +3769,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 sampling_params=sampling_params,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
+                _allow_unenforced_guided_decoding=True,
                 streaming=bool(request.stream),
                 lora_request=request.lora_request,
                 scheduling_params=scheduling_params,
@@ -4061,6 +4064,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 kv_hints=request.kv_hints,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
+                _allow_unenforced_guided_decoding=True,
             )
             _record_input_processing("total", input_started)
             input_started = None

@@ -862,6 +862,8 @@ class BaseLLM:
         cache_salt: Optional[str] = None,
         priority: float = DEFAULT_REQUEST_PRIORITY,
         kv_hints: Optional[KvHintsInput] = None,
+        *,
+        _allow_unenforced_guided_decoding: bool = False,
     ) -> RequestOutput:
         """Generate output for the given prompt in the asynchronous mode.
         Asynchronous generation accepts single prompt only.
@@ -948,9 +950,12 @@ class BaseLLM:
         arrival_time = steady_clock_now(
         ) if self.args.return_perf_metrics else None
 
-        self._check_arguments(len(prompt_token_ids),
-                              sampling_params,
-                              is_gen_only=is_gen_only)
+        self._check_arguments(
+            len(prompt_token_ids),
+            sampling_params,
+            is_gen_only=is_gen_only,
+            allow_unenforced_guided_decoding=_allow_unenforced_guided_decoding,
+        )
         if _postproc_params:
             _postproc_params.postproc_args.num_prompt_tokens = len(
                 prompt_token_ids)
@@ -1694,8 +1699,22 @@ class BaseLLM:
         if reason is not None:
             raise RequestError(reason)
 
-    def _check_arguments(self, prompt_len: int, sampling_params: SamplingParams,
-                         is_gen_only: bool) -> None:
+    def _check_arguments(
+            self,
+            prompt_len: int,
+            sampling_params: SamplingParams,
+            is_gen_only: bool,
+            *,
+            allow_unenforced_guided_decoding: bool = False) -> None:
+
+        if (sampling_params.guided_decoding is not None
+                and not allow_unenforced_guided_decoding
+                and getattr(self.args, "guided_decoding_backend", None) is None
+                and sampling_params._get_guided_decoding_params() is not None):
+            raise ValueError(
+                "Guided decoding requires `guided_decoding_backend` to be "
+                "configured (set `guided_decoding_backend` to 'xgrammar' or "
+                "'llguidance').")
 
         # Check prompt length against max_num_tokens to filter illegal requests.
         # Skip check for gen-only requests.
