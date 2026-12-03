@@ -1591,6 +1591,38 @@ def test_stable_kernels_are_the_shared_launchers(check, cell) -> None:
     check(cell)
 
 
+#: Prefill-sized appends on the multi-row kernel, over a contiguous pool and a 292-column table.
+_KV_FUSED = {**qsa_paged_kv_store.CELLS[0].spec, "hole": None, "width": 292}
+_KV_ROWS_SPECS = {
+    "65536 rows, one KV head": dict(
+        _KV_FUSED, hkv=1, heads_q=6, row_pad_heads=0, segments=((0, 8192),) * 8, pages=2600
+    ),
+    "8197 rows, fp8 pool, masked last program": dict(
+        _KV_FUSED, segments=((2047, 7169), (0, 1028)), pages=1200, cache_dtype=torch.float8_e4m3fn
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(_KV_ROWS_SPECS))
+def test_stable_multirow_kv_store_is_the_shared_launcher(name) -> None:
+    """From `_KV_STORE_ROWS_MIN` rows the append runs `_qsa_kv_store_rows_stable_kernel`; it
+    writes the shared launcher's bits, rows that resolve to no slot included (negative and
+    out-of-table requests and positions, a page past the pool, an unallocated page)."""
+    spec = _KV_ROWS_SPECS[name]
+    args, _ = _kv_store_build(spec, seed=_seed(name))
+    requests, positions = args["request_indices"], args["logical_positions"]
+    tpb = spec["tokens_per_block"]
+    requests[100], requests[101] = -1, spec["slots"]
+    positions[102], positions[103] = -3, spec["width"] * tpb
+    for row, entry in ((300, spec["pages"] + 7), (900, -1)):
+        args["block_table"][int(requests[row]), int(positions[row]) // tpb] = entry
+    names = ("k", "v", "k_cache", "v_cache", "request_indices", "logical_positions", "block_table")
+    assert _stable._kv_store_rows_layout(*(args[n] for n in names))
+    shared = _stable.qsa_paged_kv_store.reference(**args)
+    _stable.qsa_paged_kv_store(**args)
+    _kv_store_compare((args["k_cache"], args["v_cache"]), shared)
+
+
 # `DecodeTarget._attention_block` at the checkpoint's shapes for one rank of a layout.
 
 PRL_DEV, PRL_BF, PRL_F8 = "cuda", torch.bfloat16, torch.float8_e4m3fn

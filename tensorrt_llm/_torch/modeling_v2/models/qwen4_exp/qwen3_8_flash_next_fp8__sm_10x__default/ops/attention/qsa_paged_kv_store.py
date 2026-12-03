@@ -101,7 +101,8 @@ def _engine(base: dict, member: str, segments, pages: int, **overrides) -> dict:
 class QsaPagedKvStore(OpWrapper):
     """Scatter every row's K and V into its request's page of the HND pool.
 
-    One Triton launch over `(rows, Hkv)`. For row t::
+    One Triton launch over `(rows, Hkv)`, or from 2048 rows over `(cdiv(rows, 16), Hkv)`.
+    For row t::
 
         page = block_table[request_indices[t], logical_positions[t] // tokens_per_block]
         slot = logical_positions[t] % tokens_per_block
@@ -162,7 +163,10 @@ class QsaPagedKvStore(OpWrapper):
     )
 
     note = """
-    Source: `qsa_triton_kernels__stable_jit._qsa_kv_store_stable_kernel` (Triton JIT).
+    Source: `qsa_triton_kernels__stable_jit._qsa_kv_store_stable_kernel` (Triton JIT), and
+    from 2048 rows `_qsa_kv_store_rows_stable_kernel` (16 rows of one KV head a program; unit
+    inner strides, a power-of-two head dim and contiguous metadata, else the one-row kernel).
+    Both are moves with one conversion, so they write the same bits.
 
     Preconditions:
       - destination slots are unique across the batch; two rows naming one (page, slot) both
@@ -171,7 +175,7 @@ class QsaPagedKvStore(OpWrapper):
         no stride for them.
       - both are cast to int32 in the kernel, so positions must stay below 2^31 (the engine's
         stay below 2^14).
-    Pool/table extents, the table's row stride and the row count are runtime ints, so one
+    Pool/table extents, the table's row stride and the row count are runtime ints, so each
     compiled kernel serves every pool and batch; CUDA-graph capturable, and a replay follows
     positions rewritten in place. Page ids are widened to int64 before the stride product.
 

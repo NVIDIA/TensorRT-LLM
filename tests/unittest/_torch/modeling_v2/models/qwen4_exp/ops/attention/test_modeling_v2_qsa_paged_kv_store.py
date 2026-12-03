@@ -16,8 +16,9 @@ shows. A cell's pool is one of two:
   always one of them. The reference runs on a dense copy of those pages, and every other mapped
   byte is checked unchanged.
 
-Beyond the cells: graph replay at the 32 MTP7 verify blocks and at 128 tep4 decode rows over
-the engine pool, and the contiguity guard on the row metadata.
+Beyond the cells: graph replay at the 32 MTP7 verify blocks, at 128 tep4 decode rows over
+the engine pool and at an 8192-row step, the multi-row store bitwise QSA's kernel, and the
+contiguity guard on the row metadata.
 """
 
 import zlib
@@ -26,6 +27,10 @@ import cuda.bindings.driver as cuda_drv
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.backends.sparse.qsa import kernels as qsa_kernels
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention import (
+    qsa_paged_kv_store as op_module,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_kv_store import (  # noqa: E501
     qsa_paged_kv_store as op,
 )
@@ -322,14 +327,24 @@ def _decode_args(seed: int, **overrides):
 _MTP7_32 = next(c.spec for c in op.CELLS if c.why.startswith("fp8 decode MTP7: 32 requests"))
 _MTP7_BATCH = {key: _MTP7_32[key] for key in ("segments", "pages", "slots")}
 
+#: An 8192-row context step on the multi-row store: a chunk from mid-page to position 9215 and
+#: a request's first 1023 tokens.
+_PREFILL_BATCH = dict(segments=((2047, 7169), (0, 1023)), pages=1200, width=292)
+
 #: The tep4 decode cell of 128 rows, over its engine pool.
 _TEP4_128 = next(c.spec for c in op.CELLS if c.why.startswith("tep4 decode, 128 rows"))
 
 
-def test_cuda_graph_replay_follows_updated_positions() -> None:
-    """Captured once at 32 MTP7 verify blocks, replayed against new positions written
-    into the same buffer."""
-    args, pool = _decode_args(seed=9, **_MTP7_BATCH)
+@pytest.mark.parametrize(
+    "batch, multirow",
+    [(_MTP7_BATCH, False), (_PREFILL_BATCH, True)],
+    ids=["32 MTP7 verify blocks", "8192-row step"],
+)
+def test_cuda_graph_replay_follows_updated_positions(batch, multirow) -> None:
+    """Captured once at 32 MTP7 verify blocks, or at an 8192-row step on the multi-row store,
+    replayed against new positions written into the same buffer."""
+    args, pool = _decode_args(seed=9, **batch)
+    assert op_module._rows_layout(**args) == multirow
     positions = args["logical_positions"]
     saved = positions.clone()
     positions.zero_()
@@ -382,6 +397,52 @@ def test_cuda_graph_replay_on_the_tep4_engine_pool() -> None:
         pool.assert_rest_unchanged()
     finally:
         pool.close()
+
+
+#: Prefill-sized steps over a contiguous pool and a 292-column table: k/v off the fused
+#: projection row (hkv 2, row stride 14080) or a tp4 rank's packed row (hkv 1).
+_FUSED = {**op.CELLS[0].spec, "hole": None, "width": 292}
+_MULTIROW_SPECS = {
+    "2048 rows, the first multi-row launch": dict(_FUSED, segments=((5, 2048),), pages=200),
+    "8197 rows, fp8 pool, masked last program": dict(
+        _FUSED, segments=((2047, 7169), (0, 1028)), pages=1200, cache_dtype=torch.float8_e4m3fn
+    ),
+    "65536 rows, one KV head": dict(
+        _FUSED, hkv=1, heads_q=6, row_pad_heads=0, segments=((0, 8192),) * 8, pages=2600
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(_MULTIROW_SPECS))
+def test_multirow_store_is_bitwise_qsa(name) -> None:
+    """From `_ROWS_MIN` rows the entry runs `_kv_store_rows_kernel`; it writes the bits QSA's
+    one-row kernel and the reference write, rows that resolve to no slot included (negative and
+    out-of-table requests and positions, a page past the pool, an unallocated page)."""
+    spec = _MULTIROW_SPECS[name]
+    args, pool = _build(spec, seed=zlib.crc32(name.encode()))
+    requests, positions = args["request_indices"], args["logical_positions"]
+    tpb = spec["tokens_per_block"]
+    requests[100], requests[101] = -1, spec["slots"]
+    positions[102], positions[103] = -3, spec["width"] * tpb
+    for row, entry in ((300, spec["pages"] + 7), (900, -1)):
+        args["block_table"][int(requests[row]), int(positions[row]) // tpb] = entry
+    assert op_module._rows_layout(**args)
+    qsa_pool = pool.clone()
+    ref = op.reference(**args)
+
+    op(**args)
+    qsa_kernels.triton_qsa_paged_kv_store(
+        **{**args, "k_cache": qsa_pool[:, 0], "v_cache": qsa_pool[:, 1]}
+    )
+
+    assert torch.equal(_bits(pool), _bits(qsa_pool))
+    _compare((args["k_cache"], args["v_cache"]), ref)
+
+
+def test_decode_steps_keep_the_one_row_kernel() -> None:
+    """A decode step's rows (at most 1024: 128 MTP7 verify blocks) take QSA's kernel."""
+    args, _ = _decode_args(seed=3, segments=((5, 1024),))
+    assert not op_module._rows_layout(**args)
 
 
 def test_guard_refuses_strided_row_metadata() -> None:
