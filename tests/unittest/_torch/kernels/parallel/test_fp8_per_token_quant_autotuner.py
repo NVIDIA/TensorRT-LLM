@@ -335,13 +335,15 @@ def _assert_bitwise_equal(q, scale, reference_q, reference_scale):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("enable_pdl", [False, True])
-def test_warp_fp8_quant_reference(dtype, enable_pdl):
+# 3072 gives every lane the same vector count; 520 and 136 do not, and 136 idles lanes for 16-bit.
+@pytest.mark.parametrize("width", [3072, 520, 136])
+def test_warp_fp8_quant_reference(dtype, enable_pdl, width):
     """Warp quantization versus FP32 rowwise math and the existing kernel."""
     import tensorrt_llm  # noqa: F401
 
     torch.manual_seed(53)
     rows = torch.cuda.get_device_properties(0).multi_processor_count * 16 + 1
-    x = torch.randn(rows, 3072, device="cuda", dtype=dtype)
+    x = torch.randn(rows, width, device="cuda", dtype=dtype)
     x[0].zero_()
     x[1].fill_(1e-6)  # The smallest fp16 subnormal is 6e-8, so 1e-8 would round to zero.
     x[2].fill_(32)
