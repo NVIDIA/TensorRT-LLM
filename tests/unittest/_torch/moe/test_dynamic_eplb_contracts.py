@@ -2300,7 +2300,8 @@ def test_on_autotune_builds_balanced_powerlaw_input(request):
     torch = pytest.importorskip("torch")
     original_num_threads = torch.get_num_threads()
     request.addfinalizer(lambda: torch.set_num_threads(original_num_threads))
-    torch.set_num_threads(4)
+    # Parallel CPU log can segfault while generating the Gumbel samples.
+    torch.set_num_threads(1)
     helpers = _autotune_helpers(torch)
     kwargs = dict(
         num_tokens=8192,
@@ -2318,6 +2319,12 @@ def test_on_autotune_builds_balanced_powerlaw_input(request):
     per_rank = counts.sum(1)
     assert int(per_rank.max() - per_rank.min()) <= 1
     assert bool((counts[:, -1] > 0).all())
+
+    # The helper-enabled profile concentrates more routes on each rank's hottest expert.
+    helper_alpha = helpers["_autotune_pl_alpha"](helper_expert_count=1)
+    helper_routes = helpers["synthesize_profiling_topk"](**{**kwargs, "alpha": helper_alpha})
+    helper_counts = torch.bincount(helper_routes.flatten(), minlength=8 * 52).view(8, 52)
+    assert (helper_counts[:, -1] > counts[:, -1]).all()
 
     uniform = helpers["synthesize_profiling_topk"](**{**kwargs, "alpha": 0.0})
     expected = (torch.arange(8192 * 6) % (8 * 52)).view(8192, 6)
