@@ -88,4 +88,4 @@ Kimi K3 SM107 constants: kimi_k3_nvfp4__sm_107__<layout> (<n>): <field>=<value>,
 - **Accuracy.** `tests/integration/defs/accuracy/modeling_v2/kimi_k3_vl/<target>/`: full GSM8K
   through the disaggregated perf-sanity harness, one deployment per case (context servers on the
   tp1 target, generation on one of the other three), listed in
-  `tests/integration/test_lists/qa/llm_perf_multinode.txt`.
+  `tests/integration/test_lists/qa/llm_perf_multinode.yml`.

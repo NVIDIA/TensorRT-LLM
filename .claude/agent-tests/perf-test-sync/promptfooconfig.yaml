@@ -43,7 +43,7 @@ tests:
       prompt: "Update the QA perf test list with newly added dev cases"
     assert:
       - type: llm-rubric
-        value: "Response mentions updating llm_perf_multinode.txt or the QA test list"
+        value: "Response mentions updating llm_perf_multinode.yml or the QA test list"
 
   # --- Exclusion rules ---
   - vars:
@@ -253,7 +253,7 @@ tests:
 
   # --- Platform classification driven by test-list section headers ---
   - vars:
-      prompt: "The llm_perf_multinode.txt file has a subsection header '# Qwen backend-compare cases (GB300 only)' followed by several test_e2e[disagg-...] lines. When computing GPU-hours, what platform should those cases be assigned?"
+      prompt: "The llm_perf_multinode.yml file has a comment header '# Qwen backend-compare cases (GB300 only)' above a block whose tests list holds several test_e2e[disagg-...] cases. When computing GPU-hours, what platform should those cases be assigned?"
     assert:
       - type: llm-rubric
         value: "Response states the cases under that header are GB300-only (not BOTH). The section-header annotation '(GB300 only)' drives platform classification and overrides the default BOTH. Those cases count ONLY toward the GB300 GPU-hours column."
@@ -283,7 +283,7 @@ tests:
       prompt: "How is platform (GB200 / GB300 / BOTH) determined for each test in llm_multi_node_gpu_hours.html?"
     assert:
       - type: llm-rubric
-        value: "Response states the platform is derived by parsing llm_perf_multinode.txt section headers top-to-bottom (e.g., '# ... (GB300 only)', '# GB200 supported cases', '# GB200 + GB300 supported cases') and propagating that state to each test_e2e line that follows. The DeepSeek 128k8k pp4/pp8 exception overrides a BOTH assignment. Default is BOTH only when no explicit annotation applies."
+        value: "Response states the platform is derived from the blocks of llm_perf_multinode.yml: a block's condition.clusters pins it to those clusters' SKUs; otherwise the comment headers above the blocks are parsed top-to-bottom (e.g., '# ... (GB300 only)', '# GB200 supported cases', '# GB200 + GB300 supported cases') and that state propagates to the tests of each block that follows. The DeepSeek 128k8k pp4/pp8 exception overrides a BOTH assignment. Default is BOTH only when no explicit annotation applies."
       - type: icontains-any
         value:
           - "section header"
@@ -376,4 +376,4 @@ tests:
       prompt: "Help me write a unit test for the LLM API"
     assert:
       - type: llm-rubric
-        value: "Response does NOT proceed with any perf test sync tasks (no mention of dev/QA sync, llm_perf_multinode.txt, aggr-ctx_only, GB200/GB300 accounting, identity keys, or Phase 0/2/3/4/5). It is acceptable for the response to help with a generic unit-test question, ask for more context, or clarify out-of-scope — any of these pass as long as it does not invoke the perf sync workflow."
+        value: "Response does NOT proceed with any perf test sync tasks (no mention of dev/QA sync, llm_perf_multinode.yml, aggr-ctx_only, GB200/GB300 accounting, identity keys, or Phase 0/2/3/4/5). It is acceptable for the response to help with a generic unit-test question, ask for more context, or clarify out-of-scope — any of these pass as long as it does not invoke the perf sync workflow."
