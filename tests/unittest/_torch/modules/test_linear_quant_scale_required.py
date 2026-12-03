@@ -317,6 +317,40 @@ def test_weight_only_bucket_raises_at_finalize(quant_algo):
         linear.process_weights_after_loading()
 
 
+@pytest.mark.parametrize(
+    "weight_mode",
+    [WeightMode.FUSED_QKV_LINEAR, WeightMode.FUSED_GATE_UP_LINEAR],
+    ids=lambda mode: mode.value,
+)
+def test_fused_nvfp4_scales_of_one_shard_only_name_the_other_shards(weight_mode):
+    """Without a recorded weight the fused finalize itself names the unstaged shards."""
+    weights = _complete_weights(QuantAlgo.NVFP4, weight_mode)
+    linear = _make_linear(QuantAlgo.NVFP4, weight_mode)
+    bucket = _only(weights, 0, "weight_scale", "weight_scale_2", "input_scale")
+
+    linear.load_weights(bucket, allow_partial_loading=True)
+
+    with pytest.raises(ValueError, match=_named_scale("weight_scale")) as error:
+        linear.process_weights_after_loading()
+    message = str(error.value)
+    shard_keys = weight_mode.shard_keys
+    assert f"'{shard_keys[0]}'" not in message
+    for shard_key in shard_keys[1:]:
+        assert f"'{shard_key}'" in message
+
+
+def test_nvfp4_input_scale_without_weight_scale_2_raises_at_finalize():
+    """Without a recorded weight the finalize still needs ``weight_scale_2`` for alpha."""
+    weights = _complete_weights(QuantAlgo.NVFP4)
+    linear = _make_linear(QuantAlgo.NVFP4)
+    bucket = _only(weights, 0, "weight_scale", "input_scale")
+
+    linear.load_weights(bucket, allow_partial_loading=True)
+
+    with pytest.raises(ValueError, match=_named_scale("weight_scale_2")):
+        linear.process_weights_after_loading()
+
+
 @pytest.mark.parametrize("quant_algo", FORMATS, ids=lambda algo: algo.name)
 def test_scale_of_a_finalized_load_does_not_cover_a_later_weight(quant_algo):
     weights = _complete_weights(quant_algo)
