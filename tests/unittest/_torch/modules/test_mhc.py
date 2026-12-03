@@ -2894,14 +2894,14 @@ def test_split_boundary_side_stream_in_cuda_graph() -> None:
 
 
 @skip_pre_blackwell
-@pytest.mark.parametrize("m", [24, 48, 96])
+@pytest.mark.parametrize("m", [24, 48, 96, 130])
 @torch.inference_mode()
 def test_mhc_zero_sf_ring_and_tma_pad_bitwise(m: int) -> None:
-    """ZERO_SF static 2-slot MXFP8 SF ring matches mxfp8_quantize bit for bit across all 128
-    padded rows, alternates ping-pong slots, survives CUDA graph capture, and backs M=24/48 with
-    M720 TMA-aligned storage on SM103."""
-    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+    """In-kernel ZERO_SF matches mxfp8_quantize bit for bit across all 128-row padded scale
+    tiles (even from dirty allocator memory), keeps detached scale aliases independent across
+    subsequent calls, replays in CUDA graphs, and backs M=24/48 with M720 TMA-aligned storage."""
     from tensorrt_llm._torch.modules.mxfp8_swapab import tma_padded_row_target
+    from tensorrt_llm.math_utils import pad_up
 
     torch.manual_seed(m)
     x, res, post, comb, pre, weight = _split_inputs(m)
@@ -2910,19 +2910,26 @@ def test_mhc_zero_sf_ring_and_tma_pad_bitwise(m: int) -> None:
     ref_q, ref_sf = torch.ops.trtllm.mxfp8_quantize(ref_li, True)
     ref_sf_flat = ref_sf.view(torch.uint8).reshape(-1)
 
+    # Pre-dirty the CUDA allocator with 0xFF of the exact scale buffer size so any unwritten
+    # padding scale byte in [m, pad_up(m, 128)) would surface as non-zero.
+    nbytes = pad_up(m, 128) * V41_REAL_HIDDEN_SIZE // 32
+    dirty = torch.full((nbytes,), 0xFF, dtype=torch.uint8, device=x.device)
+    del dirty
+
     _, li0, (q0, sf0) = mhc_post_collapse_norm(*args, mxfp8=True)
+    # Retain only a detached alias and drop sf0; subsequent calls must never overwrite its storage.
+    sf0_alias = sf0.detach()
+    del sf0
     _, li1, (q1, sf1) = mhc_post_collapse_norm(*args, mxfp8=True)
-    # Retaining sf0/sf1 across a third call with scaled weights must never overwrite them.
     scaled_weight = (weight.float() * 256.0).to(torch.bfloat16)
     scaled_args = (x, res, post, comb, pre, scaled_weight, V41_RMS_NORM_EPS)
     _, scaled_ref_li = mhc_post_collapse_norm(*scaled_args)
     scaled_ref_q, scaled_ref_sf = torch.ops.trtllm.mxfp8_quantize(scaled_ref_li, True)
     _, li2, (q2, sf2) = mhc_post_collapse_norm(*scaled_args, mxfp8=True)
-    assert sf0.data_ptr() != sf1.data_ptr()
-    assert sf2.data_ptr() not in (sf0.data_ptr(), sf1.data_ptr())
-    # Bitwise match on ALL scale bytes including zeroed padding rows [m, 128).
+
+    # Bitwise match on ALL scale bytes including zeroed padding rows [m, pad_up(m, 128)).
     assert torch.equal(q0.view(torch.uint8), ref_q.view(torch.uint8).view(q0.shape))
-    assert torch.equal(sf0, ref_sf_flat)
+    assert torch.equal(sf0_alias, ref_sf_flat)
     assert torch.equal(sf1, ref_sf_flat)
     assert torch.equal(q2.view(torch.uint8), scaled_ref_q.view(torch.uint8).view(q2.shape))
     assert torch.equal(sf2, scaled_ref_sf.view(torch.uint8).reshape(-1))
@@ -2933,44 +2940,15 @@ def test_mhc_zero_sf_ring_and_tma_pad_bitwise(m: int) -> None:
     assert q0.shape == (m, V41_REAL_HIDDEN_SIZE)
     assert q0.untyped_storage().nbytes() >= target * V41_REAL_HIDDEN_SIZE
 
-    # Release retained tensors and verify 2-slot ping-pong reuse on supported Blackwell devices.
-    del q0, sf0, q1, sf1, q2, sf2
-    if mhc_lowm._device_supported():
-        _, _, (_, r0) = mhc_post_collapse_norm(*args, mxfp8=True)
-        ptr0 = r0.data_ptr()
-        del r0
-        _, _, (_, r1) = mhc_post_collapse_norm(*args, mxfp8=True)
-        ptr1 = r1.data_ptr()
-        del r1
-        _, _, (_, r2) = mhc_post_collapse_norm(*args, mxfp8=True)
-        ptr2 = r2.data_ptr()
-        del r2
-        assert ptr0 != ptr1 and ptr2 == ptr0
-
-    # CUDA graph capture safety (warmed ring + cold-capture fallback).
+    # CUDA graph capture and replay preserve exact bitwise scale parity.
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         _, _, (cap_q, cap_sf) = mhc_post_collapse_norm(*args, mxfp8=True)
+    cap_sf.fill_(0xFF)
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(cap_q.view(torch.uint8), ref_q.view(torch.uint8).view(cap_q.shape))
     assert torch.equal(cap_sf, ref_sf_flat)
-
-    # Cold capture without prior ring entry must fall back cleanly without polluting the cache.
-    key = (x.device.index, m, V41_REAL_HIDDEN_SIZE)
-    saved = mhc_lowm._STATIC_MXFP8_SF_RING.pop(key, None)
-    try:
-        cold_graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(cold_graph):
-            _, _, (cold_q, cold_sf) = mhc_post_collapse_norm(*args, mxfp8=True)
-        cold_graph.replay()
-        torch.cuda.synchronize()
-        assert key not in mhc_lowm._STATIC_MXFP8_SF_RING
-        assert torch.equal(cold_q.view(torch.uint8), ref_q.view(torch.uint8).view(cold_q.shape))
-        assert torch.equal(cold_sf, ref_sf_flat)
-    finally:
-        if saved is not None:
-            mhc_lowm._STATIC_MXFP8_SF_RING[key] = saved
 
 
 @skip_pre_blackwell

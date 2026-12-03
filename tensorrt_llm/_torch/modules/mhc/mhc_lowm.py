@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import functools
 import os
-import sys
 from dataclasses import dataclass
 
 import torch
@@ -135,49 +134,6 @@ def _compiled_post_collapse_norm(
     )
 
 
-# Static 2-slot pre-zeroed MXFP8 scale-factor ping-pong ring for low-M non-128-aligned steps
-# (ZERO_SF): padding rows [M, pad_up(M, 128)) remain permanently zero without per-step memset.
-_STATIC_MXFP8_SF_RING: dict[tuple[int, int, int], list] = {}
-_ZERO_SF_MAX_TOKENS = 256
-
-
-def _acquire_mxfp8_ring_slot(entry: list) -> torch.Tensor | None:
-    """Return an unreferenced slot from the 2-slot ring (rotating ping-pong order), or None if
-    callers still retain references to both slots."""
-    idx = entry[2]
-    for offset in (0, 1):
-        slot = idx ^ offset
-        # Refcount == 2 means only ``entry[slot]`` and the getrefcount call argument hold it.
-        if sys.getrefcount(entry[slot]) == 2:
-            entry[2] = slot ^ 1
-            return entry[slot]
-    return None
-
-
-def _get_mxfp8_scale_buffer(m: int, hidden: int, device: torch.device) -> torch.Tensor:
-    sf_row_bytes = hidden // 32
-    padded_rows = pad_up(m, 128)
-    nbytes = padded_rows * sf_row_bytes
-    if m % 128 == 0:
-        return torch.empty((nbytes,), dtype=torch.uint8, device=device)
-    if m <= _ZERO_SF_MAX_TOKENS and _device_supported():
-        key = (device.index, m, hidden)
-        entry = _STATIC_MXFP8_SF_RING.get(key)
-        if entry is None and not torch.cuda.is_current_stream_capturing():
-            entry = _STATIC_MXFP8_SF_RING[key] = [
-                torch.zeros((nbytes,), dtype=torch.uint8, device=device),
-                torch.zeros((nbytes,), dtype=torch.uint8, device=device),
-                0,
-            ]
-        if entry is not None:
-            sf = _acquire_mxfp8_ring_slot(entry)
-            if sf is not None:
-                return sf
-    sf = torch.empty((nbytes,), dtype=torch.uint8, device=device)
-    sf[(m // 128) * 128 * sf_row_bytes :].zero_()
-    return sf
-
-
 def _quantized_outputs(
     m: int, hidden: int, device: torch.device, mxfp8: bool, nvfp4_scale: torch.Tensor | None
 ) -> tuple[str | None, tuple[torch.Tensor, torch.Tensor] | None, int]:
@@ -188,11 +144,10 @@ def _quantized_outputs(
         from ..mxfp8_swapab import alloc_tma_padded
 
         q, _ = alloc_tma_padded(m, hidden, dtype=torch.float8_e4m3fn, device=device)
-        return (
-            "mxfp8",
-            (q, _get_mxfp8_scale_buffer(m, hidden, device)),
-            0,
-        )
+        # Padding scale rows [m, pad_up(m, 128)) are zeroed in-kernel (no per-step memset or
+        # shared static buffer aliasing).
+        sf = torch.empty((pad_up(m, 128) * hidden // 32,), dtype=torch.uint8, device=device)
+        return ("mxfp8", (q, sf), 0)
     if nvfp4_scale is not None:
         assert nvfp4_scale.dtype == torch.float32 and nvfp4_scale.numel() == 1
         return (
@@ -612,7 +567,7 @@ def mhc_post_collapse_norm(
     Returns ``(residual, layer_input)``: the boundary's residual ``[M, 4, H]`` (``residual_prev``
     itself without a post update) and ``rmsnorm(sum_j pre[j] * residual[:, j], norm_weight)``.
     With ``mxfp8`` a third element holds ``torch.ops.trtllm.mxfp8_quantize(layer_input, True)``
-    (the scales of the swizzled layout's padding rows, which no product reads, are left unwritten);
+    (padding rows' scales in the 128x4 swizzled layout are zeroed in-kernel);
     with an FP32 ``nvfp4_scale [1]`` it holds ``fp4_quantize(layer_input, nvfp4_scale, 16, False,
     False)``. With a post update the kernel reads ``residual_prev`` before its
     programmatic-dependency wait unless ``residual_after_wait`` (see ``mHC.split_hc_lagged``).

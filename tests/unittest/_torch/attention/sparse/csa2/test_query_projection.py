@@ -348,3 +348,80 @@ def test_fp8_query_gemm_tma_pad_and_autotuner_bitwise(monkeypatch, with_amax):
     assert fp8_query_gemm(*padded_inputs, sliced_out, word, output_padded_rows=0, tune=False)
     assert torch.equal(sliced_out.view(torch.uint8), expected.view(torch.uint8))
     assert bool((sentinel_buf[m:] == 0x5A).all())
+
+
+@skip_pre_blackwell
+@torch.inference_mode()
+def test_rank_divergent_tuning_uses_no_group_collectives(monkeypatch):
+    """Under a multi-rank TP/CP tuning group (attention DP), rank-local FP8 query and grouped O-A
+    tuning must issue zero group collectives inside choose_one() so divergent peers never stall,
+    while agree_mxfp8_tactics() still merges both ops across ranks after warmup."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+        CSA2_GROUPED_OUTPUT_AUTOTUNED_OP,
+        grouped_output_mxfp8,
+        mxfp8_weight_scale,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.query_projection import (
+        CSA2_FP8_QUERY_AUTOTUNED_OP,
+        fp8_query_gemm,
+    )
+    from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.custom_ops.mxfp8_gemm import agree_mxfp8_tactics
+    from tensorrt_llm.mapping import Mapping
+
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("MXFP8 CuTe DSL GEMMs require SM100/SM103")
+
+    class _FailOnCollectiveDist:
+        def tp_cp_allgather(self, obj):
+            raise AssertionError("Rank-divergent choose_one() must not call tp_cp_allgather")
+
+        def tp_cp_broadcast(self, obj, root=0):
+            raise AssertionError("Rank-divergent choose_one() must not call tp_cp_broadcast")
+
+    tuner = AutoTuner()
+    tuner.mapping = Mapping(world_size=2, rank=0, tp_size=2)
+    tuner._dist = _FailOnCollectiveDist()  # type: ignore[assignment]
+    assert tuner._is_distributed()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+
+    # Rank 0 tunes FP8 Q-B alone (peer rank 1 took BF16 Q-B and never enters choose_one).
+    q_inputs = _problem(48, 8, k=256, seed=101, nan_padding=True)
+    quant_q = torch.empty((48, 8 * 512), dtype=torch.float8_e4m3fn, device="cuda")
+    assert fp8_query_gemm(*q_inputs, quant_q, None, tune=True)
+
+    # Rank 0 tunes grouped O-A alone (peer rank 1 took a different output path).
+    groups, rank, depth, rows = 2, 256, 2048, 24
+    gen = torch.Generator(device="cuda").manual_seed(102)
+    w = (torch.randn(groups, rank, depth, device="cuda", generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    s = torch.exp2(
+        torch.randint(
+            -9, -4, (groups, rank // 128, depth // 128), device="cuda", generator=gen
+        ).float()
+    )
+    ws = mxfp8_weight_scale(s)
+    assert ws is not None
+    out = torch.randn(rows, groups * depth, device="cuda", dtype=torch.bfloat16, generator=gen)
+    pos = torch.randint(0, 64, (rows,), device="cuda", dtype=torch.int32, generator=gen)
+    cos_sin = (torch.rand(64, 2, 32, device="cuda", generator=gen) * 2 - 1).contiguous()
+    alpha = torch.ones(1, device="cuda")
+    res = grouped_output_mxfp8(out, pos, cos_sin, w, ws, alpha, quantize_output=True, tune=True)
+    assert res is not None
+
+    ops_tuned = {k[0] for k in tuner.profiling_cache.cache}
+    assert CSA2_FP8_QUERY_AUTOTUNED_OP in ops_tuned
+    assert CSA2_GROUPED_OUTPUT_AUTOTUNED_OP in ops_tuned
+
+    # Post-warmup collective merge cleanly agrees on both ops when peer rank 1 has an empty entry.
+    merged_scopes = []
+
+    class _MergeDist:
+        def tp_cp_allgather(self, obj):
+            merged_scopes.append({k[0] for k in obj})
+            return [obj, {}]
+
+    tuner._dist = _MergeDist()  # type: ignore[assignment]
+    agree_mxfp8_tactics("test::mxfp8_rank_divergent")
+    assert merged_scopes == [{CSA2_FP8_QUERY_AUTOTUNED_OP, CSA2_GROUPED_OUTPUT_AUTOTUNED_OP}]
