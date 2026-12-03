@@ -400,7 +400,7 @@ public:
     MemAddress getMemPoolBaseAddress(LayerId layerId, DataRole role) const;
 
     void copySlotData(LifeCycleId lifeCycle, CacheLevel dstLevel, CacheLevel srcLevel, SlotId dstSlotId,
-        SlotId srcSlotId, CUstream stream);
+        SlotId srcSlotId, CUstream stream, std::shared_ptr<DiskIoTicket>* outTicket = nullptr);
     // Pool group base address without per-layer offset.
     MemAddress getMemPoolBaseAddress(PoolGroupIndex pgIdx, PoolIndex poolIdx) const;
 

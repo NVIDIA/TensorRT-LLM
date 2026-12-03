@@ -1164,7 +1164,7 @@ DiskReadStatus KvCache::pollDiskReads(bool wait) const
         }
         else
         {
-            storageMgr.reapDiskIo();
+            storageMgr.waitForPageIo(*page);
             return DiskReadStatus::kFailed;
         }
     }
@@ -1722,9 +1722,11 @@ CommittedPage* KvCache::_copyPageToTreeBlock(
             newSlot.readyEvent = CachedCudaEvent(reinterpret_cast<CudaStream>(stream));
             storageMgr.releaseSlot(lcIdx, lvl, std::move(newSlot));
         };
+        std::shared_ptr<DiskIoTicket> copyTicket;
         try
         {
-            storageMgr.copySlotData(lcIdx, lvl, srcPage->cacheLevel, newSlot.slotId(), srcPage->slotId(), stream);
+            storageMgr.copySlotData(lcIdx, lvl, srcPage->cacheLevel, newSlot.slotId(), srcPage->slotId(), stream,
+                storageMgr.cacheTier(lvl) == CacheTier::DISK ? &copyTicket : nullptr);
         }
         catch (RemoteMemError const&)
         {
@@ -1735,6 +1737,11 @@ CommittedPage* KvCache::_copyPageToTreeBlock(
         {
             releaseNewSlot();
             throw;
+        }
+        if (copyTicket && copyTicket->wait() != DiskReadStatus::kOk)
+        {
+            releaseNewSlot();
+            continue;
         }
 
         newSlot.readyEvent = CachedCudaEvent(reinterpret_cast<CudaStream>(stream));

@@ -250,6 +250,22 @@ def test_check_resumed_disk_reads_waits_on_pending_and_raises_on_failure():
     assert failed_cache.poll_wait_args == [False, True]
 
 
+def test_try_allocate_generation_rejects_failed_resumed_disk_read():
+    """Resuming a suspended generation cache must check disk reads before returning True."""
+    failed_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.FAILED])
+    failed_cache.is_active = False
+    failed_cache.resume = Mock(return_value=True)
+    manager = _manager()
+    manager._stream = SimpleNamespace(cuda_stream=0)
+    manager._restore_page_index_bufs = Mock()
+    manager.kv_cache_map[5] = failed_cache
+
+    with pytest.raises(RuntimeError, match="disk read failed for request 5"):
+        manager.try_allocate_generation(_request(5))
+    assert failed_cache.poll_wait_args == [False, True]
+    manager._restore_page_index_bufs.assert_not_called()
+
+
 def test_cancel_free_and_shutdown_close_pending_onboard_caches():
     kv_cache_1 = _FakeKvCache([DiskReadStatus.PENDING])
     kv_cache_2 = _FakeKvCache([DiskReadStatus.PENDING])

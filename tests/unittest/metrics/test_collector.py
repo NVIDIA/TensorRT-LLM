@@ -1447,12 +1447,34 @@ class TestLogIterationStatsKvCacheIteration:
         assert (
             _get_counter_value(collector, "kv_cache_disk_write_bytes_total", dp_rank=1) == 1 << 18
         )
+        assert (
+            _get_counter_value(collector, "kv_cache_disk_required_write_bytes_total", dp_rank=1)
+            == 1 << 16
+        )
+        assert (
+            _get_counter_value(collector, "kv_cache_disk_background_write_bytes_total", dp_rank=1)
+            == 3 << 16
+        )
+        assert _get_counter_value(collector, "kv_cache_disk_read_ops_total", dp_rank=1) == 1
+        assert _get_counter_value(collector, "kv_cache_disk_write_ops_total", dp_rank=1) == 2
+        assert _get_counter_value(collector, "kv_cache_disk_read_errors_total", dp_rank=1) == 0
+        assert _get_counter_value(collector, "kv_cache_disk_write_errors_total", dp_rank=1) == 0
         assert _get_counter_value(
             collector, "kv_cache_disk_busy_seconds_total", dp_rank=1
         ) == pytest.approx(0.25)
+        assert _get_counter_value(collector, "kv_cache_disk_failed_pages_total", dp_rank=1) == 0
+        assert (
+            _get_counter_value(collector, "kv_cache_host_reserve_written_pages_total", dp_rank=1)
+            == 1
+        )
+        assert (
+            _get_counter_value(collector, "kv_cache_host_reserve_deferred_pages_total", dp_rank=1)
+            == 2
+        )
         assert (
             _get_counter_value(collector, "kv_cache_disk_onboarded_requests_total", dp_rank=1) == 3
         )
+        assert _get_counter_value(collector, "kv_cache_disk_onboard_failures_total", dp_rank=1) == 0
         assert _get_gauge_value(collector, "kv_cache_disk_pending_write_bytes", dp_rank=1) == 8192
         assert _get_gauge_value(collector, "kv_cache_disk_queue_depth", dp_rank=1) == 7
         assert _get_gauge_value(collector, "kv_cache_disk_retained_copies", dp_rank=1) == 4

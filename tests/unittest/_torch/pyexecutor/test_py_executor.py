@@ -4033,8 +4033,8 @@ def test_encoder_decoder_disagg_wait_and_transfer_states_are_not_schedulable(sta
 
 def test_context_request_onboarding_from_disk_is_not_schedulable():
     """A request waiting for disk reads leaves the rank without forward work, like a disagg wait."""
-    for with_transceiver in (True, False):
-        stub = _make_adp_executor()
+    for with_transceiver, scheduler_aware in ((True, True), (False, True), (True, False)):
+        stub = _make_adp_executor(enable_scheduler_aware_adp_dummy=scheduler_aware)
         if not with_transceiver:
             stub.kv_cache_transceiver = None
         request = _make_adp_request(LlmRequestState.CONTEXT_INIT)

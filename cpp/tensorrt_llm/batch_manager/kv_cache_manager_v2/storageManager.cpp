@@ -1562,11 +1562,23 @@ void StorageManager::recordDroppedPage(Page const& page, bool belowPriorityThres
 }
 
 void StorageManager::copySlotData(LifeCycleId lifeCycle, CacheLevel dstLevel, CacheLevel srcLevel, SlotId dstSlotId,
-    SlotId srcSlotId, CUstream stream)
+    SlotId srcSlotId, CUstream stream, std::shared_ptr<DiskIoTicket>* outTicket)
 {
+    if (outTicket != nullptr)
+    {
+        outTicket->reset();
+    }
     LayerGroupId const batchingLayerGroupId = getMigrationBatchingLayerGroupId(dstLevel, srcLevel, lifeCycle);
     PageIndexPair const pageIndex{slotIdToPageIndexValue(dstSlotId), slotIdToPageIndexValue(srcSlotId)};
-    submitMigrationBatch(dstLevel, srcLevel, batchingLayerGroupId, &pageIndex, 1, stream);
+    std::vector<std::shared_ptr<DiskIoTicket>> pageTickets;
+    bool const collectTicket
+        = outTicket != nullptr && (cacheTier(dstLevel) == CacheTier::DISK || cacheTier(srcLevel) == CacheTier::DISK);
+    submitMigrationBatch(
+        dstLevel, srcLevel, batchingLayerGroupId, &pageIndex, 1, stream, collectTicket ? &pageTickets : nullptr);
+    if (collectTicket && !pageTickets.empty())
+    {
+        *outTicket = std::move(pageTickets.front());
+    }
     if (dstLevel < srcLevel)
     {
         recordMigration(dstLevel, srcLevel, batchingLayerGroupId, 1);
@@ -3688,10 +3700,11 @@ size_t StorageManager::maintainHostReserve()
                     }
                 }
                 remainingBudget = remainingBudget > usedBytes ? remainingBudget - usedBytes : 0;
-                if (allowed == 0 && pendingBytes == 0 && !grantedOversizedPage && shortfall[pgIdx] > 0)
+                if (allowed == 0 && pendingBytes == 0 && remainingBudget == budget && !grantedOversizedPage
+                    && shortfall[pgIdx] > 0)
                 {
-                    // With nothing queued, allow at most one oversized page per call across all groups so progress
-                    // cannot stall when maxPendingWriteBytes is smaller than a single page.
+                    // With nothing queued and no bytes selected yet in this call, allow at most one oversized page
+                    // across all groups so progress cannot stall when maxPendingWriteBytes is smaller than a page.
                     allowed = SlotCount{1};
                     grantedOversizedPage = true;
                     remainingBudget = 0;

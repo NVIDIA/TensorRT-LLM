@@ -7030,6 +7030,8 @@ class KVCacheManagerV2(BaseResourceManager):
         if not kv_cache.is_active:
             if not kv_cache.resume(self._stream.cuda_stream):
                 return False
+            if self._disk_tier_enabled:
+                self._check_resumed_disk_reads(req.py_request_id, kv_cache)
             self._restore_page_index_bufs(req.py_request_id, kv_cache)
 
         if not self._ensure_generation_beam_width(req, kv_cache):

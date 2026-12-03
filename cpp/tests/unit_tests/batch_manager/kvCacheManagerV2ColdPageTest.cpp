@@ -2031,19 +2031,30 @@ TEST_F(KvCacheManagerV2DiskIoTest, FailedFencedWriteRejectsRestore)
     auto const apiLock = mManager->lockExclusive();
     std::vector<TokenIdExt> tokens;
     auto const tokenSpan = makeTokenSpan(tokens, 8);
-    ASSERT_EQ(commitPrefix(tokenSpan, 8).size(), 2u);
+    auto const pages = commitPrefix(tokenSpan, 8);
+    ASSERT_EQ(pages.size(), 2u);
     pressure(kHotLevel);
+    static_cast<void>(mManager->getAndResetDiskIoStats());
 
+    // Keep the fenced host->disk write pending until resume() begins waiting on its producer ticket.
+    setDiskIoPausedForTesting(true);
     injectDiskIoFaultsForTesting(/*readFailures=*/0, /*writeFailures=*/1ULL << 20);
     pressure(kHostLevel);
-    // Let the fenced host->disk write execute and fail before clearing the fault injector, without reaping yet.
-    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-    injectDiskIoFaultsForTesting(0, 0);
+    ASSERT_NE(pages[0]->diskIoTicket, nullptr);
+    EXPECT_EQ(pages[0]->diskIoTicket->query(), DiskReadStatus::kPending);
 
-    // Without an intervening reapDiskIo(), resume() must still observe the failed fenced write and refuse restore.
     auto reader = mManager->createKvCache({}, tokenSpan, mNextCacheId++);
     ASSERT_EQ(reader->numCommittedTokens(), 8);
+    std::thread unpauseThread(
+        []()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            setDiskIoPausedForTesting(false);
+        });
+    auto joinThread = FuncGuard([&]() { unpauseThread.join(); });
     EXPECT_THROW(static_cast<void>(reader->resume(reinterpret_cast<CUstream>(mStream))), TllmException);
+    joinThread.run();
+    injectDiskIoFaultsForTesting(0, 0);
     EXPECT_FALSE(reader->isActive());
     reader->close();
 
@@ -2052,6 +2063,7 @@ TEST_F(KvCacheManagerV2DiskIoTest, FailedFencedWriteRejectsRestore)
     fresh->close();
     auto const stats = mManager->getAndResetDiskIoStats();
     EXPECT_GE(stats.writeErrors, 1u);
+    EXPECT_EQ(stats.readOps, 0u);
     EXPECT_GE(stats.failedPages, 1u);
 }
 
