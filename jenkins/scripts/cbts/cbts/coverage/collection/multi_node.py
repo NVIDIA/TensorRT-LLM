@@ -36,8 +36,11 @@ def _slurm_topology(stage: str) -> tuple[int, int]:
     if is_disagg_functional_stage(stage):
         world, nodes = os.environ.get("totalGpus", "0"), os.environ.get("totalNodes", "0")
     else:
-        world = os.environ.get("SLURM_NTASKS", "0")
-        nodes = os.environ.get("SLURM_JOB_NUM_NODES", "0")
+        world = os.environ.get("SLURM_NTASKS")
+        nodes = os.environ.get("SLURM_JOB_NUM_NODES")
+        if world is None or nodes is None:
+            # The launcher removes SLURM_* from the outer pytest process.
+            world, _, nodes = os.environ.get("CBTS_SLURM_TOPOLOGY", "").partition(":")
     try:
         return int(world), int(nodes)
     except ValueError:
