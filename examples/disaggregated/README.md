@@ -690,21 +690,3 @@ A: Check that the container includes the NIXL LIBFABRIC plugin and the dependenc
 3. **Custom libfabric version mismatch**: Ensure the loaded runtime libfabric satisfies the plugin's ABI requirements. The container plugin is built against the 1.21.0 baseline; custom plugins built against newer libraries can require newer runtime symbols.
 4. **Using a pre-compiled plugin**: If you have a compatible `libplugin_LIBFABRIC.so`, set `NIXL_PLUGIN_DIR` to point to its directory.
 5. **KV cache V2 with CUDA VMM**: Plugin loading alone does not establish transfer compatibility. For EFA, check both the NIXL and EFA runtime versions against [LIBFABRIC Backend Setup](#libfabric-backend-setup), including the libraries actually loaded by the workers.
-
-### Multi-NIC OpenMPI TCP Broadcast Hangs
-
-**Q: Why do multi-node disaggregated workers launched with OpenMPI `pml=ob1` / `btl=self,tcp` hang in `safe_broadcast` (`comm.Bcast`) on large multimodal or long-context requests while small requests succeed?**
-
-A: When launching with `mpirun --mca pml ob1 --mca btl self,tcp` without restricting TCP interfaces, OpenMPI greedily establishes TCP connections over every active IP interface on the host—including secondary RoCE/InfiniBand interfaces shared with UCX RDMA—and stripes multi-fragment rendezvous broadcasts (payloads above `btl_tcp_eager_limit`, 64 KiB by default) across all of them. Any MTU mismatch, asymmetric routing (`rp_filter=1`), or congestion on a secondary RDMA interface can stall a large `MPI_Bcast` while small eager messages continue to pass.
-
-Pin both OpenMPI TCP data-plane and PRRTE out-of-band control traffic to the node's management/pod interface (do not hardcode an interface name across clusters with different NIC naming):
-
-```bash
-mpirun ... \
-  --mca pml ob1 \
-  --mca btl self,tcp \
-  --mca btl_tcp_if_include <mgmt_interface> \
-  --mca oob_tcp_if_include <mgmt_interface>
-```
-
-Equivalently, set `OMPI_MCA_btl_tcp_if_include=<mgmt_interface>` and `PRTE_MCA_oob_tcp_if_include=<mgmt_interface>` in the launcher environment before `mpirun` starts.
