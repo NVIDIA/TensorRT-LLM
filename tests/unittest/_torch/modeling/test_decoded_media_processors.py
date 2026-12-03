@@ -12,6 +12,7 @@ from PIL import Image
 from tensorrt_llm._torch.models import modeling_vila
 from tensorrt_llm._torch.models.modeling_hyperclovax import HCXVisionInputProcessor
 from tensorrt_llm._torch.models.modeling_llama import Llama4InputProcessor
+from tensorrt_llm.inputs.multimodal import MULTIMODAL_ENCODER_ITEM_METADATA_KEY
 from tensorrt_llm.inputs.multimodal_data import VideoData
 from tensorrt_llm.sampling_params import SamplingParams
 
@@ -22,16 +23,18 @@ def test_llama4_rescales_decoded_png():
     png = BytesIO()
     image = Image.new("RGB", (4, 8))
     image.save(png, format="PNG")
-    adapter = Mock()
+    adapter = Mock(image_token_index=7, image_token_start_index=8, image_token_end_index=9)
     adapter.processor.return_value = {
-        "input_ids": torch.tensor([[1]]),
+        "input_ids": torch.tensor([[8, 7, 9, 8, 7, 9]]),
         "pixel_values": torch.zeros(1),
     }
     with Image.open(png) as decoded_png:
-        Llama4InputProcessor.call_with_text_prompt(
+        _, extra = Llama4InputProcessor.call_with_text_prompt(
             adapter, {"multi_modal_data": {"image": [decoded_png, image]}}, SamplingParams()
         )
     assert adapter.processor.call_args.kwargs["do_rescale"] is True
+    metadata = extra["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
+    assert metadata.output_embedding_lengths == (1, 1)
 
 
 def test_hyperclovax_preserves_rgba_tensor_pixels():
