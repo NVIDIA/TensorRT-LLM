@@ -350,8 +350,9 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
         fake_gatherer._drain_registrations(time.monotonic() + 10.0)
         assert recv_count[0] == 0, "stop event must stop registration drain"
 
-        # Worker DEALER reconnects via a local TCP proxy: dropping after a gather,
-        # dropping before any gather, and blackholing both legs (recovered by ZMTP heartbeat).
+        # Worker DEALER and coordinator ROUTER recover via a local TCP proxy:
+        # dropping after a gather, dropping before any gather, and freezing a live
+        # pair without closing it (recovered on both ends by ZMTP heartbeats).
         class _TcpProxy:
             def __init__(self, target_port: int):
                 self._target_port = target_port
@@ -364,7 +365,7 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
                 self._stop = threading.Event()
                 self._lock = threading.Lock()
                 self._pairs: list[tuple[socket.socket, socket.socket]] = []
-                self._blackhole = False
+                self._frozen: list[tuple[socket.socket, socket.socket]] = []
                 self._connected = threading.Event()
                 self._thread = threading.Thread(target=self._run, daemon=True)
                 self._thread.start()
@@ -373,10 +374,10 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
                 while not self._stop.is_set():
                     with self._lock:
                         conns = [s for pair in self._pairs for s in pair]
-                    rlist = [self._srv] + ([] if self._blackhole else conns)
+                    rlist = [self._srv] + conns
                     try:
                         readable, _, _ = select.select(rlist, [], [], 0.02)
-                    except OSError:
+                    except (OSError, ValueError):
                         continue
                     for sock in readable:
                         if sock is self._srv:
@@ -431,23 +432,32 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
                         with contextlib.suppress(OSError):
                             s.close()
 
-            def set_blackhole(self, enabled: bool):
+            def freeze(self) -> list[tuple[socket.socket, socket.socket]]:
                 with self._lock:
-                    self._blackhole = enabled
+                    frozen, self._pairs = list(self._pairs), []
+                    self._frozen.extend(frozen)
+                return frozen
 
             def close(self):
                 self._stop.set()
                 self.drop_connections()
+                with self._lock:
+                    frozen, self._frozen = list(self._frozen), []
+                for p in frozen:
+                    for s in p:
+                        with contextlib.suppress(OSError):
+                            s.close()
                 with contextlib.suppress(OSError):
                     self._srv.close()
                 self._thread.join(timeout=2.0)
 
         # (a) Drop proxied connection after a first gather, (b) before any gather,
-        # and (c) blackhole both legs with lowered ZMTP heartbeat.
+        # and (c) freeze the live pair without closing it so ZMTP heartbeats recover
+        # the worker and close the stale connection on the coordinator router.
         with monkeypatch.context() as m:
             m.setattr(mm_mod, "_HEARTBEAT_IVL_MS", 200)
             m.setattr(mm_mod, "_HEARTBEAT_TIMEOUT_MS", 600)
-            for scenario in ("after_first_gather", "before_any_gather", "heartbeat_blackhole"):
+            for scenario in ("after_first_gather", "before_any_gather", "heartbeat_frozen"):
                 pk = os.urandom(32)
                 pg = MemoryReportGatherer("tcp://127.0.0.1:*", pk, world_size=1)
                 proxy = _TcpProxy(pg.port)
@@ -462,6 +472,7 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
                 try:
                     pm._start_report_listener()
                     assert proxy._connected.wait(2.0), scenario
+                    frozen_pairs: list[tuple[socket.socket, socket.socket]] = []
                     if scenario == "after_first_gather":
                         assert pg.gather(timeout=2.0)[0]["status"] == "ok"
                         proxy.drop_connections()
@@ -470,12 +481,33 @@ def test_the_worker_is_one_monitored_executor_from_load_to_shutdown(monkeypatch)
                         proxy.drop_connections()
                     else:
                         assert pg.gather(timeout=2.0)[0]["status"] == "ok"
-                        proxy.set_blackhole(True)
-                        # Let heartbeat detect dead peer and reconnect after we un-blackhole.
-                        time.sleep(0.9)
-                        proxy.drop_connections()
-                        proxy.set_blackhole(False)
+                        # Keep both TCP legs open while forwarding nothing; new
+                        # connections still pass through once heartbeats fire.
+                        frozen_pairs = proxy.freeze()
+                        assert frozen_pairs
                     assert pg.gather(timeout=4.0)[0]["status"] == "ok", scenario
+                    if frozen_pairs:
+                        # Coordinator ROUTER heartbeat must also close the frozen leg.
+                        router_leg = frozen_pairs[0][1]
+                        deadline = time.monotonic() + 5.0
+                        eof = False
+                        while time.monotonic() < deadline:
+                            ready, _, _ = select.select(
+                                [router_leg], [], [], max(0.0, deadline - time.monotonic())
+                            )
+                            if not ready:
+                                break
+                            try:
+                                chunk = router_leg.recv(65536)
+                            except OSError:
+                                eof = True
+                                break
+                            if chunk == b"":
+                                eof = True
+                                break
+                        assert eof, (
+                            "coordinator ROUTER must close frozen peer connection via heartbeat"
+                        )
                 finally:
                     pm._stop_report_listener()
                     proxy.close()

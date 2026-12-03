@@ -55,8 +55,9 @@ _BUILD_FAILED_REASON = "the report could not be built; see this rank's log"
 #: Per-peer ZMQ message HWM on the report ROUTER socket (caps queued control
 #: messages per peer rather than byte volume).
 _PEER_HWM = 64
-#: ZMTP heartbeat settings for worker DEALER sockets so a silently dropped
-#: multi-node TCP connection reconnects and re-registers promptly.
+#: ZMTP heartbeat settings applied to both the coordinator ROUTER and worker
+#: DEALER sockets so a silently dropped multi-node TCP connection closes on
+#: both ends, reconnects, and re-registers promptly.
 _HEARTBEAT_IVL_MS = 5000
 _HEARTBEAT_TIMEOUT_MS = 15000
 #: Monotonic registration stamp shared across listeners in this process so the
@@ -99,9 +100,13 @@ class MemoryReportGatherer:
             is_server=True,
             name="visualgen-memory-report-router",
             use_hmac_encryption=True,
+            socket_options={
+                zmq.SNDHWM: _PEER_HWM,
+                zmq.RCVHWM: _PEER_HWM,
+                zmq.HEARTBEAT_IVL: _HEARTBEAT_IVL_MS,
+                zmq.HEARTBEAT_TIMEOUT: _HEARTBEAT_TIMEOUT_MS,
+            },
         )
-        if self._queue.socket is not None:
-            self._queue.socket.set_hwm(_PEER_HWM)
         # ``ZeroMqQueue`` binds immediately on ``__init__`` and records the
         # OS-assigned port when ``bind_addr`` uses ``:*``.
         self.port: int = int(self._queue.address_endpoint.rsplit(":", 1)[1])
