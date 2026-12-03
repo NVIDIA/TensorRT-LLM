@@ -2701,7 +2701,7 @@ class DSv4DSparkDraftModel(nn.Module):
                 hc_mult=self.hc_mult,
             )
 
-    def disable_stage0_table_for_refit(self) -> bool:
+    def disable_stage0_table_for_refit(self, retire_graphs: Callable[[], None] | None) -> None:
         """Disable the token table before refit can overwrite its source weights.
 
         Graphs that captured the gather must be retired. Check for a table that
@@ -2710,11 +2710,12 @@ class DSv4DSparkDraftModel(nn.Module):
         if self._stage0_disabled_for_refit or (
             self._stage0_table is None and self._stage0_ready is None
         ):
-            return False
+            return
         torch.cuda.synchronize()
+        if retire_graphs is not None:
+            retire_graphs()
         self._stage0_disabled_for_refit = True
         self._stage0_table, self._stage0_ready = None, False
-        return True
 
     def _tp_attention_step(
         self,

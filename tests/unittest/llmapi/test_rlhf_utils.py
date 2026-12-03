@@ -75,7 +75,23 @@ def test_begin_weight_update_retires_dspark_stage0_graphs(table_ready, monkeypat
     synchronize = MagicMock()
     monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
     extension = WorkerExtension.__new__(WorkerExtension)
-    extension.engine = SimpleNamespace(model_engine=model_engine)
+    monkeypatch.setattr(
+        extension, "engine", SimpleNamespace(model_engine=model_engine), raising=False
+    )
+
+    if table_ready:
+        table = draft._stage0_table
+        release_graphs = model_engine._runner.release_graphs
+        release_graphs.side_effect = RuntimeError("could not release graphs")
+        with pytest.raises(RuntimeError, match="could not release graphs"):
+            extension.begin_weight_update()
+        assert draft._stage0_table is table
+        assert draft._stage0_ready is True
+        assert not draft._stage0_disabled_for_refit
+        model_engine.model_loader.begin_update_weights.assert_not_called()
+        release_graphs.side_effect = None
+        release_graphs.reset_mock()
+        synchronize.reset_mock()
 
     extension.begin_weight_update()
 
