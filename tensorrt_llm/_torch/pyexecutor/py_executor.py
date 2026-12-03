@@ -533,6 +533,32 @@ KV_POOL_REBALANCE_CHECK_INTERVAL = 10
 # are enabled (see PyExecutor._plan_idle_heartbeat_wait).
 IDLE_HEARTBEAT_PERIOD_S = 1.0
 
+# Longest time IterationStats.gpu_mem_usage may lag the device.
+_GPU_MEM_USAGE_REFRESH_INTERVAL_S = 2.0
+
+
+class _GpuMemUsageSampler:
+    """Device-wide GPU memory in use (total - free), throttled per interval.
+
+    cudaMemGetInfo takes a driver lock that other processes on the node can hold
+    for tens of milliseconds. Reading it on every iteration stalls the executor
+    loop and every rank waiting at the next collective whenever they do.
+    """
+
+    def __init__(self,
+                 refresh_interval_s: float = _GPU_MEM_USAGE_REFRESH_INTERVAL_S):
+        self._refresh_interval_s = refresh_interval_s
+        self._used_bytes = 0
+        self._next_refresh_time = -math.inf
+
+    def get(self) -> int:
+        now = time.monotonic()
+        if now >= self._next_refresh_time:
+            free_bytes, total_bytes = torch.cuda.mem_get_info()
+            self._used_bytes = total_bytes - free_bytes
+            self._next_refresh_time = now + self._refresh_interval_s
+        return self._used_bytes
+
 
 def _sleep_wakeup_ack_filter(source, expected_op_id, expected_phase):
 
@@ -1762,6 +1788,7 @@ class PyExecutor:
 
         self.stats_lock = threading.Lock()
         self.stats = []
+        self._gpu_mem_usage = _GpuMemUsageSampler()
         self._pending_rank_observations: Dict[int, dict] = {}
         self._latest_kv_iter_stats = None
         self._last_kv_iter_stats_fetch_iter = None
@@ -4074,8 +4101,12 @@ class PyExecutor:
         stats.num_completed_requests = num_completed_requests
         stats.max_num_active_requests = self.max_num_active_requests
 
-        end, total_gpu_memory = torch.cuda.mem_get_info()
-        stats.gpu_mem_usage = total_gpu_memory - end
+        gpu_mem_sampler = getattr(self, "_gpu_mem_usage", None)
+        if isinstance(gpu_mem_sampler, _GpuMemUsageSampler):
+            stats.gpu_mem_usage = gpu_mem_sampler.get()
+        else:
+            end, total_gpu_memory = torch.cuda.mem_get_info()
+            stats.gpu_mem_usage = total_gpu_memory - end
         stats.cpu_mem_usage = 0
         stats.pinned_mem_usage = 0
 
