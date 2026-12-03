@@ -129,6 +129,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
     MambaCacheManager,
     MambaHybridCacheManagerV2,
     MambaRole,
+    MambaStateLayout,
     MixedMambaHybridCacheManager,
     PythonMambaCacheManager,
     _estimate_mamba_hybrid_cache_cost,
@@ -497,18 +498,18 @@ def test_kimi_explicit_v2_manager_geometry(monkeypatch: pytest.MonkeyPatch) -> N
     manager, args, kwargs = _capture_kimi_v2_manager_ctor(monkeypatch)
     assert args == ()
     assert isinstance(kwargs, dict)
-    mamba_params = kwargs["mamba_params"]
-    assert isinstance(mamba_params, MambaKVCacheParams)
-    assert mamba_params.state_size == 8
-    assert mamba_params.conv_kernel == 4
-    assert mamba_params.num_heads == 4
-    assert mamba_params.n_groups == 4
-    assert mamba_params.head_dim == 8
-    assert mamba_params.num_mamba_layers == 2
-    assert mamba_params.mamba_layer_mask == [True, False, True, False]
-    assert mamba_params.dtype == torch.bfloat16
-    assert mamba_params.mamba_ssm_cache_dtype == torch.float32
-    assert kwargs["mamba_layer_mask"] == [True, False, True, False]
+    state_layout = kwargs["state_layout"]
+    assert isinstance(state_layout, MambaStateLayout)
+    assert state_layout.layer_mask == (True, False, True, False)
+    assert state_layout.mamba_pp_layers == (0, 2)
+    assert state_layout.conv_state_shape == (96, 3)
+    assert state_layout.ssm_state_shape == (4, 8, 8)
+    assert state_layout.conv_section_dims == (32, 32, 32)
+    assert state_layout.conv_state_dtype == torch.bfloat16
+    assert state_layout.ssm_state_dtype == torch.float32
+    assert state_layout.global_n_groups == 4
+    assert state_layout.n_groups_per_rank == 4
+    assert kwargs["conv_state_layout"] == "q_k_v"
     assert kwargs["kv_cache_type"] == CacheTypeCpp.SELFKONLY
     assert kwargs["layer_mask"] == [False, True, False, True]
     assert kwargs["num_kv_heads"] == 1

@@ -1665,11 +1665,10 @@ def test_kda_affine_estimator_includes_replay_scratch(
 
     monkeypatch.setattr(common, "_get_local_mamba_cache_layout", local_layout)
     monkeypatch.setattr(kda_module, "_get_local_mamba_cache_layout", local_layout)
+    monkeypatch.setattr(glm_module, "_get_local_mamba_cache_layout", local_layout)
     monkeypatch.setattr(
         kda_module, "get_kda_replay_num_spec", lambda *args, **kwargs: 2 if replay else None
     )
-    monkeypatch.setattr(glm_module, "extract_mamba_kv_cache_params", lambda *args, **kwargs: params)
-    monkeypatch.setattr(glm_module, "get_pp_layers", lambda *args, **kwargs: ([0, 1], None))
     config = SimpleNamespace(
         pretrained_config=SimpleNamespace(index_head_dim=128),
         quant_config=SimpleNamespace(mamba_ssm_stochastic_rounding=stochastic_rounding),
