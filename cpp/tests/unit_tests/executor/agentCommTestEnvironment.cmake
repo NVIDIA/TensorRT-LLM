@@ -14,7 +14,8 @@
 # limitations under the License.
 
 # This runs after gtest discovery has created the test, unlike configure-time
-# test-property commands with PRE_TEST discovery.
+# test-property commands with PRE_TEST discovery. NO_PRETTY_VALUES keeps this
+# exact discovered name stable even for non-numeric parameter values.
 set_tests_properties(
   "AvailableBackends/AgentCommTest.RequestBoundCompletionDoesNotUseStandaloneNotify/nixl"
   PROPERTIES ENVIRONMENT "TRTLLM_NIXL_ENABLE_REQUEST_BOUND_COMPLETION=1")
