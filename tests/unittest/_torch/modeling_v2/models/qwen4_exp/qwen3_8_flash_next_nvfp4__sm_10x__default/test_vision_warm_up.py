@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test of the default target's vision tower warm-up: after `VisionTower.warm_up`, which
-`post_load_weights` runs, a media request of any grid compiles no Triton kernel.
+"""GPU tests of the default target's vision tower: after `VisionTower.warm_up`, which
+`post_load_weights` runs, a media request of any grid compiles no Triton kernel; and a call that
+reads rotary tables kept from an earlier call returns the rows of one that builds them.
 
 The tower is one block deep (the block's kernels are every block's) over random weights at the
 checkpoint's shapes, built from the weight table's own `vis_*` declarations.
@@ -106,3 +107,36 @@ def test_after_warm_up_no_grid_compiles_a_kernel():
         torch.cuda.synchronize()
         assert out.shape == (rows // 4, HIDDEN_OUT) and bool(torch.isfinite(out).all()), grid
         assert _variants() == warmed, f"{grid} compiled a kernel after the warm-up"
+
+
+def test_kept_rotary_tables_leave_the_rows_bitwise_unchanged(monkeypatch):
+    """The second call of a grid reads the first call's tables and returns its rows bit for bit;
+    a call on another stream keeps tables of its own; every kept table stays as built."""
+    keep = V._cached_rope_tables
+    keep.cache_clear()
+    tower = _tower()
+    grid = [(1, 62, 90), (2, 8, 12)]
+    rows = sum(t * h * w for t, h, w in grid)
+    gen = torch.Generator(device="cuda").manual_seed(13)
+    pixels = torch.randn(rows, tower.pixel_width, generator=gen, device="cuda").to(tower.dtype)
+    grid_thw = torch.tensor(grid, dtype=torch.int64)
+    outs = [tower(pixels, grid_thw), tower(pixels, grid_thw)]
+    info = keep.cache_info()
+    assert (info.hits, info.misses, info.currsize) == (1, 1, 1)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        tower(pixels, grid_thw)
+    torch.cuda.current_stream().wait_stream(side)
+    assert keep.cache_info().currsize == 2
+
+    # Every call builds its tables afresh.
+    monkeypatch.setattr(V, "_cached_rope_tables", lambda *key: V._rope_tables(*key[:-1]))
+    fresh = tower(pixels, grid_thw)
+    for out in outs:
+        assert torch.equal(out, fresh)
+    key = (tuple(grid), tower.merge, V.VISION_ROPE_THETA, tower.head_dim, pixels.device)
+    for stream in (torch.cuda.current_stream(), side):
+        kept, built = keep(*key, stream), V._rope_tables(*key)
+        assert torch.equal(kept[0], built[0]) and torch.equal(kept[1], built[1])
+    keep.cache_clear()

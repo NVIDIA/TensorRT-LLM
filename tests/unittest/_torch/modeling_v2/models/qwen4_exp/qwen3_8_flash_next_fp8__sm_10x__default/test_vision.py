@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The FP8 target's vision path: the tower's two entries over their certified cells, the
-tower against HuggingFace on the checkpoint's weights, request admission and the multimodal splice.
+tower against HuggingFace on the checkpoint's weights, request admission, the multimodal splice
+and the rotary tables the tower keeps across calls.
 """
 
 from __future__ import annotations
@@ -893,3 +894,66 @@ def test_a_chunked_request_runs_each_frame_once(chunk):
     assert spliced == MIXED_ROWS
     assert tower.patches == 68, (tower.calls, tower.patches)
     assert V._TOWER_ROWS_KEY not in params.multimodal_data
+
+
+@pytest.fixture
+def kept_tables():
+    """`_cached_rope_tables`, empty when the test starts and when it ends."""
+    tables = V._cached_rope_tables
+    tables.cache_clear()
+    yield tables
+    tables.cache_clear()
+
+
+@pytest.mark.cpu_only
+def test_a_kept_table_is_the_angle_table_and_every_call_shares_it(kept_tables):
+    grid = ((3, 8, 8), (1, 16, 24))
+    cos, sin = kept_tables(grid, MERGE, THETA, HEAD_DIM, "cpu", None)
+    again = kept_tables(grid, MERGE, THETA, HEAD_DIM, "cpu", None)
+    assert again[0] is cos and again[1] is sin
+    want_cos, want_sin = _angle_table(torch.tensor(grid), MERGE, THETA, HEAD_DIM, "cpu")
+    assert torch.equal(cos, want_cos) and torch.equal(sin, want_sin)
+
+
+def _random_tower() -> V.VisionTower:
+    """The tower over random `vis_*` weights at the checkpoint's shapes, one block deep."""
+    vcfg = Qwen4ExpVisionConfig(**dict(_VISION, depth=1))
+    d = _dims(vcfg)
+    gen = torch.Generator(device="cuda").manual_seed(7)
+    w = {"embed": torch.empty(8, HIDDEN_OUT, dtype=torch.bfloat16, device="cuda")}
+    for entry in _vision_entries():
+        for key, _, _ in W.MODEL_WEIGHTS._targets(entry, d):
+            weight = torch.randn(*entry.shape(d), generator=gen, device="cuda") * 0.02
+            w[key] = weight.to(entry.dtype or d.dtype)
+    return V.VisionTower(w, vcfg)
+
+
+@_needs_gpu
+def test_kept_rotary_tables_leave_the_rows_bitwise_unchanged(kept_tables, monkeypatch):
+    """The second call of a grid reads the first call's tables and returns its rows bit for bit;
+    a call on another stream keeps tables of its own; every kept table stays as built."""
+    tower = _random_tower()
+    grid = [(1, 62, 90), (2, 8, 12)]
+    gen = torch.Generator(device="cuda").manual_seed(13)
+    pixels = torch.randn(_num_tokens(grid), tower.pixel_width, generator=gen, device="cuda")
+    pixels = pixels.to(tower.dtype)
+    grid_thw = torch.tensor(grid, dtype=torch.int64)
+    outs = [tower(pixels, grid_thw), tower(pixels, grid_thw)]
+    info = kept_tables.cache_info()
+    assert (info.hits, info.misses, info.currsize) == (1, 1, 1)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        tower(pixels, grid_thw)
+    torch.cuda.current_stream().wait_stream(side)
+    assert kept_tables.cache_info().currsize == 2
+
+    # Every call builds its tables afresh.
+    monkeypatch.setattr(V, "_cached_rope_tables", lambda *key: V._rope_tables(*key[:-1]))
+    fresh = tower(pixels, grid_thw)
+    for out in outs:
+        assert torch.equal(out, fresh), _mismatch(out, fresh)
+    key = (tuple(grid), tower.merge, V.VISION_ROPE_THETA, tower.head_dim, pixels.device)
+    for stream in (torch.cuda.current_stream(), side):
+        kept, built = kept_tables(*key, stream), V._rope_tables(*key)
+        assert torch.equal(kept[0], built[0]) and torch.equal(kept[1], built[1])

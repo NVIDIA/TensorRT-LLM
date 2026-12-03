@@ -149,6 +149,24 @@ def test_the_angle_table_is_the_rotary_entrys_certified_table(grid):
         assert torch.equal(got, want)
 
 
+@pytest.fixture
+def kept_tables():
+    """`_cached_rope_tables`, empty when the test starts and when it ends."""
+    tables = V._cached_rope_tables
+    tables.cache_clear()
+    yield tables
+    tables.cache_clear()
+
+
+def test_a_kept_table_is_the_built_table_and_every_call_shares_it(kept_tables):
+    args = (((1, 62, 90),), 2, V.VISION_ROPE_THETA, 72, "cpu")
+    cos, sin = kept_tables(*args, None)
+    again = kept_tables(*args, None)
+    assert again[0] is cos and again[1] is sin
+    want_cos, want_sin = V._rope_tables(*args)
+    assert torch.equal(cos, want_cos) and torch.equal(sin, want_sin)
+
+
 # ---------------------------------------------------------------- tower calls ---
 
 HIDDEN = 3
