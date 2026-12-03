@@ -149,11 +149,6 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         (see ``_append_layers``)."""
         return False
 
-    # Recurrent (conv/SSM) state summarizes the whole matched prefix, so the
-    # cache manager __init__ coerces a positive spec recompute tail to a full
-    # re-prefill (see _has_recurrent_state on the attention-only base classes).
-    _has_recurrent_state = True
-
     # Mixed-precision high layers are appended like any attention layer group.
     _supports_mixed_precision_kv = True
     # KVCacheManagerV2.__init__ sets this per instance; the class default
@@ -1502,6 +1497,16 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         both with ``DeviceCopyBuffer.update``.
         """
         return False
+
+    @override
+    def get_request_state_slot(
+        self, request_id: int, layer_group_id: int | None = None
+    ) -> int | None:
+        if layer_group_id is None:
+            if self.local_num_mamba_layers == 0 or self.ssm_layer_group_id is None:
+                return None
+            layer_group_id = self.ssm_layer_group_id
+        return super().get_request_state_slot(request_id, layer_group_id)
 
     @override
     def get_state_indices(
