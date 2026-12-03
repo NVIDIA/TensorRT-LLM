@@ -855,6 +855,7 @@ _CONFIG_REGISTRY: dict[str, type[transformers.PretrainedConfig]] = LazyConfigDic
     k3_dspark="K3DsparkConfig",
     kimi_k31="KimiK31Config",
     laguna="LagunaConfig",
+    spark2_5="Spark2_5Config",
 )  # NOTE: HF config.json uses deepseek_v32 as model_type but with same DSV3 config class
 
 _NEMOTRON_H_LEGACY_LAYER_TYPES = {
