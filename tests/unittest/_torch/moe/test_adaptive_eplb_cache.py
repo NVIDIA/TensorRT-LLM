@@ -11,6 +11,7 @@ import numpy as np
 import pynvml
 import pytest
 import torch
+from _torch.moe.test_adaptive_eplb_balancer import _calibration
 
 import tensorrt_llm
 from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb import calibrate
@@ -69,44 +70,53 @@ def test_concurrent_reinstall_preserves_the_winning_library_and_cache_key(cache_
     assert key() != before
 
 
-def _entry(folder: Path, n: int, schema=calibrate.CALIBRATION[0]) -> Path:
+def _entry(folder: Path, n: int) -> Path:
     """A calibration file of write time ``n`` s with its times, named like the cache's."""
     path = folder / f"{calibrate.digest(n)}.json"
-    path.write_text(json.dumps(dict(schema=schema, version=1)))
-    path.with_suffix(".times.json").write_text("{}")
+    path.write_text(_calibration())
+    path.with_suffix(".times.json").write_text(
+        json.dumps({"8": {"model_us": [1.0], "us": [[2.0]]}})
+    )
     for part in (path, path.with_suffix(".times.json")):
         os.utime(part, ns=(n * 10**9, n * 10**9))
     return path
 
 
 def test_eviction_keeps_the_newest_and_never_touches_another_file(tmp_path):
-    old = [_entry(tmp_path, n) for n in range(1, 6)]
-    written = _entry(tmp_path, 0)  # the file just written, whatever its write time says
-    foreign = [_entry(tmp_path, 9, schema="another.tool")]
-    foreign += [tmp_path / f"{'0' * 64}.json", tmp_path / "notes.json", tmp_path / "a.txt"]
-    foreign[1].write_text("not json")
-    foreign[2].write_text(json.dumps(dict(schema=calibrate.CALIBRATION[0])))  # not a cache name
-    foreign[3].write_text("")
-    everything = set(tmp_path.iterdir())
-    assert calibrate.evict(written, 0) == [] and set(tmp_path.iterdir()) == everything
-    assert calibrate.evict(written, 3) == []
-    kept = [written, *old[-2:]]
-    gone = {p for e in old[:-2] for p in (e, e.with_suffix(".times.json"))}
-    assert set(tmp_path.iterdir()) == everything - gone
-    assert all(p.with_suffix(".times.json").exists() for p in kept + foreign[:1])
+    written = tmp_path / f"{'0' * 64}.json"
+    assert calibrate.evict(written, 1) == [] and not list(tmp_path.iterdir())
+    written.write_text("{}")  # keep=1 repro: the just-written key and another key's orphan
+    foreign = tmp_path / f"{'a' * 64}.times.json"
+    foreign.write_text("{}")
+    old = _entry(tmp_path, 2)
+    for name, text in (("notes.json", _calibration()), ("a.txt", ""), ("b" * 64 + ".json", "{")):
+        (tmp_path / name).write_text(text)
+    for n, change in enumerate(
+        ({"schema": "other"}, {"version": 2}, {"buckets": []}, {"rates": {}})
+    ):
+        path = _entry(tmp_path, 10 + n)
+        path.write_text(json.dumps(dict(json.loads(_calibration()), **change)))
+    for n, row in enumerate(
+        ([], {"8": 1.0}, {"8": {"us": [[1]]}}, {"8": {"model_us": [1], "us": [[]]}})
+    ):
+        (tmp_path / f"{calibrate.digest(('bad', n))}.times.json").write_text(json.dumps(row))
+    old.with_suffix(".times.json").write_text("{}")  # foreign even beside a recognizable model
+    before = set(tmp_path.iterdir())
+    assert calibrate.evict(written, 1) == [] and set(tmp_path.iterdir()) == before - {old}
 
 
 def test_eviction_counts_times_without_their_calibration_by_their_own_write_time(tmp_path):
-    cal = {n: _entry(tmp_path, n) for n in range(1, 5)}
-    written = _entry(tmp_path, 0)
-    for n in (2, 4):  # no bucket held: the times stay alone
-        cal[n].unlink()
-    foreign = [tmp_path / f"{calibrate.digest(n)}.times.json" for n in ("list", "layout")]
-    foreign[0].write_text("[]")
-    foreign[1].write_text(json.dumps({"8": 1.0}))
+    written, old, orphan, kept, newest = [_entry(tmp_path, n) for n in range(5)]
+    orphan.unlink()
+    newest.unlink()
+    before = set(tmp_path.iterdir())
+    assert calibrate.evict(written, 0) == [] and set(tmp_path.iterdir()) == before
     assert calibrate.evict(written, 3) == []
-    left = [written, cal[3], *(p.with_suffix(".times.json") for p in (written, cal[3], cal[4]))]
-    assert sorted(tmp_path.iterdir()) == sorted(left + foreign)
+    assert set(tmp_path.iterdir()) == before - {
+        old,
+        old.with_suffix(".times.json"),
+        orphan.with_suffix(".times.json"),
+    }
 
 
 def test_eviction_tolerates_a_concurrent_delete_and_reports_a_failed_one(tmp_path, monkeypatch):

@@ -131,6 +131,39 @@ def write_cache(path: Path | str, text: str) -> str | None:
     return None
 
 
+def _cache_entry(path: Path, times: bool) -> bool:
+    """Recognize the on-disk model or replay layout before counting or unlinking it."""
+    from .balancer import _calibration_buckets
+
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        text = path.read_text()
+        doc = json.loads(text)
+        if not isinstance(doc, dict) or not doc:
+            return False
+        if not times:
+            if set(doc) != {"schema", "version", "identity", "measurement", "rates", "buckets"}:
+                return False
+            tokens = [b["tokens"] for b in doc["buckets"]]
+            parsed, _, _ = _calibration_buckets(text, path, doc["identity"], tokens)
+            return type(doc["version"]) is int and parsed == doc
+        for token, row in doc.items():
+            if not re.fullmatch(r"[1-9][0-9]*", token) or set(row) != {"model_us", "us"}:
+                return False
+            model, reps = row["model_us"], row["us"]
+            if not isinstance(model, list) or not model or not isinstance(reps, list) or not reps:
+                return False
+            for values in (model, *reps):
+                if not isinstance(values, list) or len(values) != len(model):
+                    return False
+                if not all(type(v) in (int, float) and 0 <= v < float("inf") for v in values):
+                    return False
+        return True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return False
+
+
 def evict(written: Path, keep: int) -> list[str]:
     """Delete all but the ``keep`` newest calibrations beside ``written`` (by write time; never
     ``written``), each with its ``.times.json`` first; 0 keeps all. A ``.times.json`` without its
@@ -147,13 +180,7 @@ def evict(written: Path, keep: int) -> list[str]:
             if not name or path == written or times and path.with_name(f"{name[1]}.json").exists():
                 continue
             try:
-                doc = json.loads(path.read_text())
-                rows = doc.values() if times and isinstance(doc, dict) else [doc]
-                if all(
-                    isinstance(r, dict)
-                    and ("us" in r if times else r.get("schema") == CALIBRATION[0])
-                    for r in rows
-                ):
+                if _cache_entry(path, times):
                     entries.append((path.stat().st_mtime_ns, path.name, path, not times))
             except (OSError, ValueError):  # gone, or not ours
                 continue
@@ -162,6 +189,8 @@ def evict(written: Path, keep: int) -> list[str]:
     for *_, path, whole in sorted(entries, reverse=True)[keep - 1 :]:
         for part in (path.with_suffix(".times.json"), path) if whole else (path,):
             try:
+                if part != path and not _cache_entry(part, True):
+                    continue
                 part.unlink()
             except FileNotFoundError:
                 pass
