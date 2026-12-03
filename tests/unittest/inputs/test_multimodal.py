@@ -284,6 +284,7 @@ def test_processor_can_decline_item_encoding_for_a_request():
         ({"sizes": MultimodalItemPartition(item_axis=False)}, TypeError),
         ({"sizes": MultimodalItemPartition(item_axis=True)}, TypeError),
         ({"sizes": MultimodalItemPartition(item_axis=1, item_lengths=(True,))}, ValueError),
+        ({"sizes": MultimodalItemPartition(item_axis=1, item_lengths=("1",))}, ValueError),
     ],
 )
 def test_processor_rejects_invalid_field_partition_even_for_one_item(partitions, error):

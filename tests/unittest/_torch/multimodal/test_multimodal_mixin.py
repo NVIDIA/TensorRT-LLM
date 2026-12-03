@@ -976,24 +976,33 @@ def test_build_multimodal_encoder_input_slices_audio_input_features():
     torch.testing.assert_close(residual_audio["input_features_mask"], mask[[1, 0]])
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "mm_data, error, expected_match",
     [
         # `_encoder_cache_modality` returns None -> single-modality guard fires.
         ({}, NotImplementedError, "cannot infer the modality"),
-        # Modality present but layout is neither pattern A (image_sizes) nor pattern B
-        # (grid_thw); default has nothing to dispatch on.
+        # An undeclared field is reported before a declared field is selected.
         (
-            {"image": {"pixel_values": torch.zeros(2)}},
+            {
+                "image": {"pixel_values": torch.zeros(2), "image_sizes": [[1, 2]]},
+                MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                    [("image", 0)],
+                    output_embedding_lengths=[1],
+                    input_partitions={
+                        "image": {"pixel_values": MultimodalItemPartition(item_lengths=(3,))}
+                    },
+                ),
+            },
             ValueError,
-            "Missing input partitions for image",
+            r"Missing input partitions for image: \['image_sizes'\]",
         ),
-        # Audio modality but no `input_features`; default falls through.
-        ({"audio": {"nonsense": torch.zeros(2)}}, ValueError, "Missing input partitions for audio"),
     ],
-    ids=["no_modality", "unhandled_image_layout", "unhandled_audio_layout"],
+    ids=["no_modality", "undeclared_field"],
 )
-def test_build_multimodal_encoder_input_unhandled_layout_raises(mm_data, error, expected_match):
+def test_build_multimodal_encoder_input_unhandled_layout_raises(
+    mm_data, error, expected_match
+) -> None:
     param = MultimodalParams(multimodal_data=mm_data)
     model = DummyMultimodalModel(make_embedding(hidden_size=1), torch.tensor([0]))
     with pytest.raises(error, match=expected_match):

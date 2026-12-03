@@ -917,17 +917,11 @@ class MultimodalModelMixin:
                 f"multimodal_data[{modality!r}] must be a dict, got {type(modality_data).__name__}"
             )
         item_partitions = self.get_multimodal_item_partitions(param, modality)
-        if item_partitions is None:
-            raise _MissingItemPartition(f"Missing input partitions for {modality}")
-        try:
-            sliced = select_multimodal_fields(modality_data, item_partitions, local_item_indices)
-        except KeyError as error:
-            missing = modality_data.keys() - item_partitions.keys()
-            if not missing:
-                raise
-            raise _MissingItemPartition(
-                f"Missing input partitions for {modality}: {sorted(missing)}"
-            ) from error
+        # Check every field before selecting any, so the outcome does not depend on field order.
+        undeclared = sorted(modality_data.keys() - (item_partitions or {}).keys())
+        if item_partitions is None or undeclared:
+            raise _MissingItemPartition(f"Missing input partitions for {modality}: {undeclared}")
+        sliced = select_multimodal_fields(modality_data, item_partitions, local_item_indices)
 
         # Metadata slicing must not rewrite the original request's hashes.
         residual_input = (

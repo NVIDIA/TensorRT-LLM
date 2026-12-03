@@ -114,8 +114,9 @@ def _apply_mm_input_partitions(
     }
     if raw_modalities != counts.keys() or raw_modalities != partitions.keys():
         raise ValueError(
-            "Input partitions and item references must cover all processed modalities"
-        )
+            "Input partitions and item references must cover all processed "
+            f"modalities: processed={sorted(raw_modalities)}, "
+            f"items={sorted(counts)}, partitions={sorted(partitions)}")
     for modality, count in counts.items():
         fields = processed[modality]
         declarations = partitions[modality]
@@ -131,7 +132,7 @@ def _apply_mm_input_partitions(
             if not isinstance(partition, MultimodalItemPartition):
                 raise TypeError(
                     f"Expected MultimodalItemPartition for {modality}.{name}")
-            axis, lengths = partition
+            axis, item_lengths = partition
             if axis is not None and (isinstance(axis, bool)
                                      or not isinstance(axis, int)):
                 raise TypeError(
@@ -148,18 +149,24 @@ def _apply_mm_input_partitions(
                 raise ValueError(
                     f"Invalid item axis {axis} for {modality}.{name}")
             has_item_axis = True
-            if lengths is not None and len(lengths) != count:
+            if item_lengths is not None and (len(item_lengths) != count or any(
+                    not isinstance(n, int) or isinstance(n, bool) or n < 0
+                    for n in item_lengths)):
                 raise ValueError(
-                    f"Item lengths must align with {modality}.{name}")
-            if size != (count if lengths is None else sum(lengths)):
+                    f"{modality}.{name} needs {count} non-negative integer "
+                    f"item lengths, got {item_lengths}")
+            expected = count if item_lengths is None else sum(item_lengths)
+            if size != expected:
                 raise ValueError(
-                    f"Item partition does not cover {modality}.{name}")
-            if metadata.encoder_token_lengths is None and lengths is not None:
-                if packed_lengths is not None and packed_lengths != lengths:
+                    f"Item partition for {modality}.{name} covers {expected} "
+                    f"entries on axis {axis}, but the field has {size}")
+            if (metadata.encoder_token_lengths is None
+                    and item_lengths is not None):
+                if packed_lengths is not None and packed_lengths != item_lengths:
                     raise ValueError(
                         f"Different packed lengths in {modality} require explicit encoder_token_lengths"
                     )
-                packed_lengths = lengths
+                packed_lengths = item_lengths
         if metadata.encoder_token_lengths is None:
             if not has_item_axis:
                 raise ValueError(
@@ -168,12 +175,12 @@ def _apply_mm_input_partitions(
             costs_by_modality[
                 modality] = packed_lengths if packed_lengths is not None else (
                     1, ) * count
-    lengths = metadata.encoder_token_lengths
-    if lengths is None:
-        lengths = tuple(costs_by_modality[modality][index]
-                        for modality, index in metadata.item_refs)
+    costs = metadata.encoder_token_lengths
+    if costs is None:
+        costs = tuple(costs_by_modality[modality][index]
+                      for modality, index in metadata.item_refs)
     return replace(metadata,
-                   encoder_token_lengths=lengths,
+                   encoder_token_lengths=costs,
                    input_partitions=partitions)
 
 
