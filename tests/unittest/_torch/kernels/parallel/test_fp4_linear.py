@@ -385,16 +385,18 @@ def test_nvfp4_gemm_unified_all_tactics(mnk: Tuple[int, int, int],
         entries_by_backend[backend_name].append(entry)
 
     expected_backends = {"cutlass"}
-    if seq_len <= 8:
+    max_cuda_core_m = torch_custom_ops.CudaCoreNVFP4Runner.MAX_M_DIMENSION
+    if seq_len <= max_cuda_core_m:
         expected_backends.add("cuda_core")
-        # Also verify the exact upper cutoff M=9 excludes cuda_core.
-        x9, w9, x9_sf, w9_sf, alpha9 = _quantize_nvfp4_operands(
-            9, 256, 256, dtype)
+        # Also verify the exact upper cutoff MAX_M_DIMENSION + 1 excludes cuda_core.
+        x_over, w_over, x_over_sf, w_over_sf, alpha_over = (
+            _quantize_nvfp4_operands(max_cuda_core_m + 1, 256, 256, dtype))
         unified_runner = torch_custom_ops.NVFP4GemmUnifiedRunner(
             0, dtype, ["cutlass", "cuda_core"])
-        tactics_m9 = unified_runner.get_valid_tactics(
-            [x9, w9, x9_sf, w9_sf, alpha9], OptimizationProfile())
-        assert all(backend != "cuda_core" for backend, _ in tactics_m9)
+        tactics_over = unified_runner.get_valid_tactics(
+            [x_over, w_over, x_over_sf, w_over_sf, alpha_over],
+            OptimizationProfile())
+        assert all(backend != "cuda_core" for backend, _ in tactics_over)
     else:
         assert "cuda_core" not in entries_by_backend
     if IS_CUBLASLT_AVAILABLE:
