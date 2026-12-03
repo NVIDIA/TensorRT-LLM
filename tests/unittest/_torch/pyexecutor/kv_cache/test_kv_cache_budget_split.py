@@ -1489,7 +1489,9 @@ class TestRemoteLevelOwnership:
     """
 
     @staticmethod
-    def _add_remote_level(is_draft, tmp_path, monkeypatch, transport="nixl"):
+    def _add_remote_level(
+        is_draft, tmp_path, monkeypatch, transport="nixl", *, donation_prefers_gpu_node: bool = True
+    ):
         from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
 
         transport_cls = Mock(options_from=remote_donor.DONOR_TRANSPORTS[transport].options_from)
@@ -1509,6 +1511,7 @@ class TestRemoteLevelOwnership:
         monkeypatch.setattr(kv_cache_manager_v2.torch.cuda, "current_device", lambda: 0)
         manager = make_host_cache_manager()
         manager.is_draft = is_draft
+        manager._donation_prefers_gpu_node = donation_prefers_gpu_node
         config = RemoteCacheConfig(
             directory=str(tmp_path),
             level={"size": 4 * GB},
@@ -1523,7 +1526,17 @@ class TestRemoteLevelOwnership:
         manager, tiers, donor_cls = self._add_remote_level(False, tmp_path, monkeypatch)
         assert len(tiers) == 1
         donor_cls.assert_called_once()
+        assert donor_cls.call_args.kwargs["prefer_gpu_numa_node"] is True
         manager._remote_donor.start_in_background.assert_called_once_with()
+
+    def test_strict_host_tier_disables_donation_gpu_numa_preference(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        _, _, donor_cls = self._add_remote_level(
+            False, tmp_path, monkeypatch, donation_prefers_gpu_node=False
+        )
+        donor_cls.assert_called_once()
+        assert donor_cls.call_args.kwargs["prefer_gpu_numa_node"] is False
 
     @pytest.mark.parametrize(
         "transport, options",
