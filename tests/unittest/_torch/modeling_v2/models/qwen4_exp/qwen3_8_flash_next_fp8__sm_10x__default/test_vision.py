@@ -483,6 +483,8 @@ def _reference_outputs(models, media):
     out = {}
     with torch.inference_mode():
         for name, (px, grid) in media.items():
+            # HF's vision model derives its position indices on `grid_thw`'s device.
+            grid = grid.to(px.device)
             with _ieee_fp32():
                 ref = hf32(px.float(), grid_thw=grid).pooler_output
             floors = {}
