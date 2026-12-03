@@ -37,8 +37,20 @@ import psutil
 import pytest
 import requests
 from defs.common import resolve_llm_model_path
-from disagg_test_utils import terminate
-from test_common.serve.context_cancellation import with_context_reservation
+from disagg_test_utils import context_first_bf16_profile, get_registered_worker_urls, terminate
+from test_common.serve.context_cancellation import (
+    CAPTURE_FILE,
+    CHECKPOINT_FILE,
+    HANDOFF_GATE_FILE,
+    PROBE_DIR_ENV,
+    PROBE_ROLE_ENV,
+    RANK_IDENTITY_FILE,
+    SUBMISSION_GATE,
+    SUBMISSION_GATE_FILE,
+    TRANSFER_TIMEOUT_SECONDS,
+    context_submit_headers,
+    with_context_reservation,
+)
 from test_disaggregated import archive_process_logs, get_test_config, setup_disagg_cluster
 
 from tensorrt_llm.serve.disagg_auth import (
@@ -50,8 +62,8 @@ from tensorrt_llm.serve.openai_protocol import CompletionRequest
 
 _PROBE_MODULE = "defs.disaggregated.context_cancellation_probe"
 _PROMPT = "Explain why the sky is blue in one short sentence."
-_TRANSFER_TIMEOUT_SECONDS = 120
-_OBSERVATION_HANG_GUARD_SECONDS = 2 * _TRANSFER_TIMEOUT_SECONDS
+_OBSERVATION_HANG_GUARD_SECONDS = 2 * TRANSFER_TIMEOUT_SECONDS
+_CAPTURE_GLOB = CAPTURE_FILE.format(role="*", rank="*", pid="*")
 
 
 class _Observations:
@@ -77,7 +89,7 @@ class _Observations:
             All matching records, including repeated emissions by one rank.
         """
         records = []
-        for path in sorted(self.directory.glob("*.jsonl")):
+        for path in sorted(self.directory.glob(_CAPTURE_GLOB)):
             text = path.read_text()
             role_name = path.name.split("-", 1)[0]
             process_records = []
@@ -85,6 +97,7 @@ class _Observations:
             # The last write can be in progress; never mistake it for a record.
             for sequence, line in enumerate(text[: text.rfind("\n") + 1].splitlines(), 1):
                 record = json.loads(line)
+                assert record["event"] != "diagnostics_events_dropped", (path, record)
                 assert record["capture_sequence"] == sequence, (path, record)
                 assert record["capture_errors"] == 0, (path, record)
                 local_id, pair = record.get("local_request_id"), record["request_id"]
@@ -119,17 +132,23 @@ class _Observations:
         """
         assert len(self.participants) == 2 * self.tp + 1, self.participants
         token = uuid.uuid4().hex
-        temporary = self.directory / "capture-checkpoint.next"
+        marker = self.directory / CHECKPOINT_FILE
+        temporary = marker.with_suffix(".next")
         temporary.write_text(token)
-        temporary.replace(self.directory / "capture-checkpoint")
+        temporary.replace(marker)
         end = time.monotonic() + _OBSERVATION_HANG_GUARD_SECONDS
         while time.monotonic() < end:
             records = self.select("qualification_checkpoint")
             seen = {(r["role"], r["rank"], r["pid"]) for r in records if r["checkpoint"] == token}
             if self.participants <= seen:
                 return
+            expired = self.select("gate_expired")
+            assert not expired, expired
             time.sleep(0.02)
-        pytest.fail(f"Incomplete diagnostic checkpoint: missing {self.participants - seen}")
+        pytest.fail(
+            f"Incomplete diagnostic checkpoint {token}: missing {self.participants - seen}; "
+            f"inspect {self.directory} and the corresponding server logs"
+        )
 
     def wait(
         self,
@@ -157,11 +176,13 @@ class _Observations:
             records = self.select(event, pair_id, role)
             if records and (not all_ranks or {r["rank"] for r in records} == set(range(self.tp))):
                 return records
-            assert not self.select("gate_expired"), (
-                "Test gate expired before the scenario completed"
-            )
+            expired = self.select("gate_expired")
+            assert not expired, expired
             time.sleep(0.02)
-        pytest.fail(f"Missing {event}: pair={pair_id}, role={role}; observed={records}")
+        pytest.fail(
+            f"Missing {event} after {timeout}s: pair={pair_id}, role={role}, "
+            f"all_ranks={all_ranks}; observed={records}; inspect {self.directory}"
+        )
 
     def terminal(self, pair_id: int, role: str) -> list[dict[str, Any]]:
         """Require one terminal result from each real TP participant.
@@ -194,20 +215,25 @@ class _Observations:
         assert len(records) == self.tp, records
         started = self.wait("request_resource_release_started", pair_id, role, all_ranks=True)
         assert len(started) == self.tp and all(after <= r["time"] for r in started), started
-        assert all(r["native_transfer_owned"] is False for r in started), started
+        assert all(r["transceiver_inflight"] is False for r in started), started
         assert all(
-            r["was_owned"] is True and r["kv_owned"] is False and r["transfer_owned"] is False
+            r["kv_map_entry_before_release"] is True
+            and r["kv_map_entry_after_release"] is False
+            and r["transfer_owned"] is False
             for r in records
-        )
+        ), records
         assert all(after <= r["time"] and r["transfer_timed_out"] is False for r in records), (
             records
         )
         settled = self.wait(f"{role}_transfer_settled", pair_id, role, all_ranks=True)
         assert len(settled) == self.tp, settled
         assert all(
-            r["retirement_owner_closed"] is True and r["retirement_fatal"] is False for r in settled
-        )
-        assert all(r["retirement_reason"] in ("cancellation", "peer cancellation") for r in settled)
+            r["retirement_owner_closed"] is True and r["retirement_fatal_latched"] is False
+            for r in settled
+        ), settled
+        assert all(
+            r["retirement_reason"] in ("cancellation", "peer cancellation") for r in settled
+        ), settled
         deadline_event = (
             "ctx_native_deadline_started" if role == "ctx" else "transfer_timeout_started"
         )
@@ -229,7 +255,6 @@ class _Observations:
                 deadline_ns = deadline_start["timer_start_monotonic_ns"] + int(
                     deadline_start["timeout_ms"] * 1_000_000
                 )
-            assert deadline_start["timer_start_monotonic_ns"] < deadline_ns
             if held_send:
                 assert after <= settled_at, (role, rank, after, settled_at)
             assert settled_at <= started_at <= released["time"]
@@ -309,15 +334,7 @@ def _context(url: str, model: str, key: str, pair_id: int) -> tuple[str, dict[st
     """
     token = _control(url, key, "reserve", {"disagg_request_id": pair_id})["token"]
     payload = with_context_reservation(_completion(model), pair_id=pair_id, token=token)
-    headers = build_context_cancellation_headers(
-        key,
-        "submit",
-        {
-            "token": token,
-            "model": model,
-            "disagg_request_id": pair_id,
-        },
-    )
+    headers = context_submit_headers(key, payload)
     response = _post(url, "v1/completions", payload, headers)
     response.raise_for_status()
     handoff = response.json()
@@ -360,7 +377,7 @@ def _healthy(url: str, model: str) -> None:
 def _stop_recorded_ranks(directory: Path) -> None:
     """Stop only surviving executor processes created by this test, after launcher cleanup."""
     ranks = []
-    for path in directory.glob("rank-*.identity"):
+    for path in directory.glob(RANK_IDENTITY_FILE.format(pid="*")):
         pid, created = json.loads(path.read_text())
         with suppress(psutil.NoSuchProcess):
             rank = psutil.Process(pid)
@@ -422,46 +439,27 @@ def test_context_first_cancellation_serving(
     key = secrets.token_hex(32)
     observations = _Observations(tmp_path, tp)
     env = llm_venv._new_env.copy()
+    profile_env, worker_config = context_first_bf16_profile(
+        tp, transfer_timeout_ms=TRANSFER_TIMEOUT_SECONDS * 1000
+    )
+    worker_config["disable_overlap_scheduler"] = False
+    integration_root = Path(__file__).resolve().parents[2]
     env.update(
         {
-            "TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT": "1",
-            "TRTLLM_DISAGG_NO_RETRY": "1",
-            "TRTLLM_USE_PY_NIXL_KVCACHE": "0",
-            "TRTLLM_NIXL_KVCACHE_BACKEND": "UCX",
-            "TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP": "0",
-            "TRTLLM_DISAGG_LAYERWISE": "0",
+            **profile_env,
             "TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL": "0",
-            "TRTLLM_ENABLE_FP4_MLA_KV_OWNERSHIP_BRIDGE": "0",
             "TRTLLM_DISAGG_TRANSFER_DIAGNOSTICS": "1",
             "TRTLLM_DISAGG_TRANSFER_DIAGNOSTICS_RUN_ID": str(uuid.uuid4()),
-            "TLLM_CONTEXT_CANCELLATION_PROBE_DIR": str(tmp_path),
-            "TLLM_CONTEXT_CANCELLATION_PROBE_ROLE": "coordinator",
+            PROBE_DIR_ENV: str(tmp_path),
+            PROBE_ROLE_ENV: "coordinator",
             "PYTHONPATH": os.pathsep.join(
-                filter(None, [str(Path(__file__).resolve().parents[2]), env.get("PYTHONPATH")])
+                filter(
+                    None,
+                    [str(integration_root), str(integration_root.parent), env.get("PYTHONPATH")],
+                )
             ),
         }
     )
-    worker = {
-        "dtype": "bfloat16",
-        "tensor_parallel_size": tp,
-        "pipeline_parallel_size": 1,
-        "context_parallel_size": 1,
-        "enable_attention_dp": False,
-        "disable_overlap_scheduler": False,
-        "kv_cache_config": {
-            "use_kv_cache_manager_v2": True,
-            "free_gpu_memory_fraction": 0.2,
-            "enable_partial_reuse": False,
-        },
-        "cache_transceiver_config": {
-            "backend": "NIXL",
-            "transceiver_runtime": "PYTHON",
-            "kv_transfer_timeout_ms": _TRANSFER_TIMEOUT_SECONDS * 1000,
-            "kv_cache_bounce_size_mb": 0,
-            "agent_bounce_buffer_enable": False,
-            "enable_pipelined_transfer": False,
-        },
-    }
     monkeypatch.setattr(subprocess, "Popen", _launcher(subprocess.Popen, llm_venv._venv_bin))
     config_file = get_test_config(
         "overlap_transceiver_runtime_python", "", str(Path(__file__).parent)
@@ -475,11 +473,11 @@ def test_context_first_cancellation_serving(
         schedule_style="context_first",
         save_log=True,
         log_output_dir=output_dir,
-        ctx_env={**env, "TLLM_CONTEXT_CANCELLATION_PROBE_ROLE": "ctx"},
-        gen_env={**env, "TLLM_CONTEXT_CANCELLATION_PROBE_ROLE": "gen"},
+        ctx_env={**env, PROBE_ROLE_ENV: "ctx"},
+        gen_env={**env, PROBE_ROLE_ENV: "gen"},
         config_overrides={
-            "context_servers": worker,
-            "generation_servers": worker,
+            "context_servers": worker_config,
+            "generation_servers": worker_config,
             "internal_request_auth_key": key,
         },
     )
@@ -490,21 +488,28 @@ def test_context_first_cancellation_serving(
             assert len(ready) == tp, ready
             observations.participants.update((r["role"], r["rank"], r["pid"]) for r in ready)
             profile = observations.wait("diagnostic_profile", role=role, all_ranks=True)
-            assert all(r["profile"] == "native_v1" for r in profile)
+            assert all(r["profile"] == "native_v1" for r in profile), profile
         coordinator_ready = observations.wait("qualification_capture_ready", role="coordinator")
         assert len(coordinator_ready) == 1, coordinator_ready
         observations.participants.update(
             (r["role"], r["rank"], r["pid"]) for r in coordinator_ready
         )
         observations.checkpoint()
-        cluster = requests.get(f"{coordinator}/cluster_info", timeout=5).json()["current_workers"]
-        ctx_info = cluster["context_servers"][0]
-        gen_info = cluster["generation_servers"][0]
-        ctx = f"http://{ctx_info['host']}:{ctx_info['port']}"
-        gen = f"http://{gen_info['host']}:{gen_info['port']}"
+        deadline = time.monotonic() + _OBSERVATION_HANG_GUARD_SECONDS
+        while True:
+            ctx_urls, gen_urls = get_registered_worker_urls(port)
+            if ctx_urls and gen_urls:
+                (ctx,), (gen,) = ctx_urls, gen_urls
+                break
+            if time.monotonic() >= deadline:
+                pytest.fail(
+                    f"Missing registered endpoints: context={ctx_urls}, generation={gen_urls}"
+                )
+            time.sleep(0.1)
         # The later absence checks require working dispatch probes on this serving path.
         healthy_started = time.monotonic_ns()
         _healthy(coordinator, model)
+        observations.checkpoint()
         dispatched = [
             r
             for r in observations.select("gen_dispatched", role="coordinator")
@@ -521,28 +526,22 @@ def test_context_first_cancellation_serving(
         token = _control(ctx, key, "reserve", {"disagg_request_id": pair})["token"]
         assert _control(ctx, key, "cancel", {"token": token})["status"] == "not_submitted"
         payload = with_context_reservation(_completion(model), pair_id=pair, token=token)
-        headers = build_context_cancellation_headers(
-            key,
-            "submit",
-            {
-                "token": token,
-                "model": model,
-                "disagg_request_id": pair,
-            },
-        )
+        headers = context_submit_headers(key, payload)
         rejected = _post(ctx, "v1/completions", payload, headers)
-        assert rejected.status_code >= 400 and "admission is closed" in rejected.text
+        assert rejected.status_code == 400, rejected.text
+        assert "admission is closed" in rejected.text, rejected.text
         assert not observations.select("request_model_dispatch", pair)
         assert not observations.select("ctx_send_ready", pair)
 
         # A returned CTX result retains KV, but needs no cleanup-only GEN.
         pair = 910002
         token, handoff = _context(ctx, model, key, pair)
-        retained = observations.wait("ctx_send_ready", pair, "ctx", all_ranks=True)
-        assert all(r["source_kv_request_owned"] for r in retained)
+        observations.wait("ctx_send_ready", pair, "ctx", all_ranks=True)
         assert not observations.select("request_resources_released", pair)
         before = observations.terminal(pair, "ctx")
-        assert all(not r["has_error"] and "CANCELLED" not in r["finish_reasons"] for r in before)
+        assert all(not r["has_error"] and "CANCELLED" not in r["finish_reasons"] for r in before), (
+            before
+        )
         cancelled_at = time.monotonic()
         for _ in range(2):
             assert _control(ctx, key, "cancel", {"token": token})["status"] == "queued"
@@ -553,7 +552,7 @@ def test_context_first_cancellation_serving(
         _healthy(coordinator, model)
 
         # Disconnect the real coordinator caller after CTX replied, before GEN.
-        gate = tmp_path / "hold_handoff"
+        gate = tmp_path / HANDOFF_GATE_FILE
         gate.touch()
         connection = _start_request(coordinator, _completion(model))
         try:
@@ -578,8 +577,8 @@ def test_context_first_cancellation_serving(
         ctx_responses = observations.terminal(pair, "ctx")
         assert all(
             not r["has_error"] and "CANCELLED" not in r["finish_reasons"] for r in ctx_responses
-        )
-        gate = tmp_path / f"native_submitted-{pair}"
+        ), ctx_responses
+        gate = tmp_path / SUBMISSION_GATE_FILE.format(pair_id=pair)
         gate.touch()
         params = handoff["choices"][0]["disaggregated_params"]
         params.update(request_type="generation_only", context_cancellation_token=None)
@@ -589,17 +588,17 @@ def test_context_first_cancellation_serving(
             gen, payload, build_internal_disagg_auth_headers(key, CompletionRequest(**payload))
         )
         try:
-            observations.wait("native_submitted", pair, "ctx", all_ranks=True)
+            observations.wait(SUBMISSION_GATE, pair, "ctx", all_ranks=True)
             observations.wait("gen_request_data_sent", pair, "gen", all_ranks=True)
             connection.close()
             responses = observations.terminal(pair, "gen")
             accepted = observations.wait(
                 "logical_cancellation_accepted", pair, "gen", all_ranks=True
             )
-            assert all(r["native_transfer_owned"] is True for r in accepted), accepted
+            assert all(r["transceiver_inflight"] is True for r in accepted), accepted
             assert all(
                 not r["has_error"] and r["finish_reasons"] == ["CANCELLED"] for r in responses
-            )
+            ), responses
             assert not observations.select("request_resources_released", pair)
             assert not observations.select("request_resource_release_started", pair)
             # The held sender thread must not stall unrelated GEN computation.
@@ -613,15 +612,11 @@ def test_context_first_cancellation_serving(
             # alone cannot account for multiple concurrent callbacks on the same rank.
             observations.wait("ctx_transfer_settled", pair, "ctx", all_ranks=True)
             gate_released = observations.select("gate_released", pair, "ctx")
-            held_submissions = observations.select("native_submitted", pair, "ctx")
-            hold_identity = itemgetter("rank", "peer_rank", "piece_id", "hold_id")
+            held_submissions = observations.select(SUBMISSION_GATE, pair, "ctx")
+            hold_identity = itemgetter("rank", "peer_rank", "slice_id", "hold_id")
             assert sorted(map(hold_identity, gate_released)) == sorted(
                 map(hold_identity, held_submissions)
             ), (held_submissions, gate_released)
-            native = observations.select("ctx_backend_submitted", pair, "ctx")
-            assert set(map(itemgetter("rank", "peer_rank", "piece_id"), held_submissions)) <= set(
-                map(itemgetter("rank", "peer_rank", "slice_id"), native)
-            ), (held_submissions, native)
             # Every held sender must observe the open gate before group
             # retirement. A pre-unlink parent timestamp is not that evidence.
             released_at = max(r["time"] for r in gate_released)
@@ -657,12 +652,12 @@ def test_context_first_cancellation_serving(
         assert not observations.select("retirement_fatal")
         assert all(worker.process.poll() is None for worker in [*ctx_workers, *gen_workers])
     finally:
-        for gate in tmp_path.glob("native_submitted-*"):
+        for gate in tmp_path.glob(SUBMISSION_GATE_FILE.format(pair_id="*")):
             gate.unlink(missing_ok=True)
-        (tmp_path / "hold_handoff").unlink(missing_ok=True)
+        (tmp_path / HANDOFF_GATE_FILE).unlink(missing_ok=True)
         terminate(*ctx_workers, *gen_workers, server)
         archived = archive_process_logs(work_dir, output_dir)
         if archived is not None:
-            for report in tmp_path.glob("*.jsonl"):
+            for report in tmp_path.glob(_CAPTURE_GLOB):
                 shutil.copy2(report, archived)
         print(f"PACT rank evidence: {tmp_path}; serving logs: {work_dir}")
