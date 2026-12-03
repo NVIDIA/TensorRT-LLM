@@ -46,6 +46,7 @@ from ..attention.backends.interface import AttentionMetadata
 from ..attention.backends.trtllm import TrtllmAttentionMetadata
 from ..speculative.spec_sampler_base import SampleStateTensorsSpec, StepOutputRows
 from .llm_request import get_draft_token_length
+from .numa_pinned import numa_pinned_zeros
 
 if TYPE_CHECKING:
     from ..modules.engram.engram import DecodeRefreshPlan, EngramHashProvider
@@ -821,7 +822,7 @@ class SteadyMtpPrepare:
         # the slab goes through a device copy.
         self.zero_copy = prefer_pinned()
         self.host_slabs = [
-            torch.zeros(self.slab_capacity, dtype=torch.int32, pin_memory=self.zero_copy)
+            numa_pinned_zeros(self.slab_capacity, dtype=torch.int32, pin_memory=self.zero_copy)
             for _ in range(_RING)
         ]
         self.host_views = [slab.numpy() for slab in self.host_slabs]
@@ -839,7 +840,7 @@ class SteadyMtpPrepare:
 
             self.rng_span = int(_RNG_SLOT_SPAN)
             self.host_rng_slabs = tuple(
-                torch.zeros(2 * max_requests, dtype=torch.int64, pin_memory=self.zero_copy)
+                numa_pinned_zeros(2 * max_requests, dtype=torch.int64, pin_memory=self.zero_copy)
                 for _ in range(_RING)
             )
             self.host_rng_views = tuple(slab.numpy() for slab in self.host_rng_slabs)

@@ -49,6 +49,7 @@ class H2DSkipCache:
 
     def __init__(self, changed_span: bool = False) -> None:
         self.changed_span = changed_span
+        self._generation: int = 0
         # Device storage address -> (the storage, kept alive so the address is not reused; the view key; the host
         # values). Keyed by storage rather than by view base: tensors made under inference mode do not record their
         # base.
@@ -57,8 +58,14 @@ class H2DSkipCache:
         # last tail fill).
         self._tails: dict[int, tuple[object, tuple, tuple[int, int]]] = {}
 
+    @property
+    def generation(self) -> int:
+        """Monotonic counter bumped on every :meth:`clear`, so external shadows can invalidate."""
+        return self._generation
+
     def clear(self) -> None:
         """Forget every shadow, so the next copy to each destination is issued (e.g. after a discarded step)."""
+        self._generation += 1
         self._shadow.clear()
         self._tails.clear()
 
@@ -164,6 +171,11 @@ def active(cache: Optional[H2DSkipCache]) -> Iterator[None]:
         yield
     finally:
         _active.reset(token)
+
+
+def current() -> Optional[H2DSkipCache]:
+    """Return the active :class:`H2DSkipCache` for the calling context, or None."""
+    return _active.get()
 
 
 def enabled() -> bool:
