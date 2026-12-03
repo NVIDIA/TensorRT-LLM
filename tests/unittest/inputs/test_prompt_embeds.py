@@ -406,6 +406,10 @@ def test_llm_takes_prebuilt_snapshot() -> None:
     for inputs in bad:
         with pytest.raises(ValueError, match="PrebuiltPromptEmbeds needs"):
             _split_prompt_embeds(inputs)
+    with pytest.raises(ValueError, match="cannot carry multi_modal_data"):
+        _split_prompt_embeds(
+            {"prompt_token_ids": ids, "prompt_embeds": snapshot, "multi_modal_data": {"image": []}}
+        )
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])

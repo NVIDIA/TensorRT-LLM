@@ -1037,6 +1037,11 @@ class BaseLLM:
             for key in self._PROMPT_EMBEDS_MULTIMODAL_KEYS
             if inputs.get(key) is not None
         }
+        if multimodal and isinstance(inputs["prompt_embeds"],
+                                     PrebuiltPromptEmbeds):
+            raise ValueError(
+                "A PrebuiltPromptEmbeds cannot carry multi_modal_data; pass "
+                "a prompt_embeds tensor with prompt_embeds_mask instead.")
         if multimodal and ("prompt_token_ids" not in inputs
                            or inputs.get("prompt_embeds_mask") is None):
             raise ValueError(
