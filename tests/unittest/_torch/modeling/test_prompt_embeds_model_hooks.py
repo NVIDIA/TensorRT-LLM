@@ -13,6 +13,7 @@ import torch
 from tensorrt_llm._torch.models._arch_index import MODEL_ARCH_TO_MODULE
 from tensorrt_llm._torch.models.modeling_exaone4_5 import Exaone4_5_ForConditionalGeneration
 from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4AssistantForCausalLM, Gemma4ForCausalLM
+from tensorrt_llm._torch.models.modeling_gpt_oss import Transformer
 from tensorrt_llm._torch.models.modeling_llama import Llama4ForConditionalGeneration
 from tensorrt_llm._torch.models.modeling_minimaxm3 import MiniMaxM3VLForConditionalGeneration
 from tensorrt_llm._torch.models.modeling_qwen3vl import Qwen3VLModelBase
@@ -92,7 +93,8 @@ def test_llama4_image_rows_over_prompt_embeds(
     model = object.__new__(Llama4ForConditionalGeneration)
     image = torch.full((2, 4), 5.0)
     object.__setattr__(model, "mm_encoder", SimpleNamespace(forward=lambda params: [image]))
-    inputs_embeds = torch.zeros(4, 4)
+    inputs_embeds = torch.arange(16.0).reshape(4, 4)
+    text = inputs_embeds[[0, 3]].clone()
 
     def language_model(
         self: object,
@@ -122,7 +124,16 @@ def test_llama4_image_rows_over_prompt_embeds(
                 forward()
             return
         out = forward()
-    assert out[[1, 2]].eq(5.0).all() and out[[0, 3]].eq(0.0).all()
+    assert out[[1, 2]].eq(5.0).all() and torch.equal(out[[0, 3]], text)
+
+
+def test_gpt_oss_takes_inputs_embeds() -> None:
+    # A multi-element tensor has no truth value, so selection must test for None.
+    embeds = torch.ones(3, 4)
+    from_ids = torch.zeros(3, 4)
+    model = SimpleNamespace(block=[], embedding=lambda input_ids: from_ids)
+    assert Transformer.forward(model, None, inputs_embeds=embeds) is embeds
+    assert Transformer.forward(model, None, input_ids=IDS[:3]) is from_ids
 
 
 @pytest.mark.parametrize(

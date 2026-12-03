@@ -376,6 +376,7 @@ def test_generation_only_rows_must_match_the_context_identity(gen_rows: str) -> 
         if gen_rows == "different":
             with pytest.raises(ValueError, match="must match"):
                 BaseLLM.generate_async(llm, inputs, disaggregated_params=params)
+            llm._executor.generate_async.assert_not_called()
             return
         BaseLLM.generate_async(llm, inputs, disaggregated_params=params)
     submitted = llm._executor.generate_async.call_args.kwargs["prompt_embeds"]
