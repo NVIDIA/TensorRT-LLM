@@ -874,6 +874,20 @@ def test_seed_prompt_matches_reference(
     assert not state.prompt_mask[others].any()
 
 
+@pytest.mark.parametrize("ignore_length", [0, 1, 4])
+@pytest.mark.parametrize("dtype", [torch.int64, torch.int32], ids=["int64", "int32"])
+def test_seed_prompt_ignores_out_of_vocab_ids(ignore_length: int, dtype: torch.dtype) -> None:
+    # Only dropped ids, so a clamped id that leaked into counts or the mask (at 0 or
+    # vocab_size - 1) cannot hide behind a valid id that sets the same entry.
+    vocab_size = 33
+    meta = _seed_metadata(vocab_size)
+    state = meta.penalty_state
+    prompt = torch.tensor([-1, vocab_size, vocab_size + 40, -5], dtype=dtype, pin_memory=True)
+    seed_prompt(meta, 1, prompt, ignore_length)
+    assert not state.counts.any()
+    assert not state.prompt_mask.any()
+
+
 @pytest.mark.parametrize("ignore_length", [0, 64])
 def test_seed_prompt_does_not_synchronize(ignore_length: int) -> None:
     vocab_size = 4096
