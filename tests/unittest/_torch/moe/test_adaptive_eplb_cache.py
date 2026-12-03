@@ -4,6 +4,7 @@
 
 import json
 import os
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -21,35 +22,18 @@ IDENTITY = dict(device="GPU", ep_size=4, tactics={"8": "a"})
 
 
 @pytest.fixture
-def key(monkeypatch, tmp_path):
-    """The cache file name of a run whose package keeps ``libs/libth_common.so`` under ``tmp_path``,
-    on a stubbed NVML (driver 580.178.04, CUDA 13.0); ``key.lib`` is that library."""
-    package = tmp_path / "tensorrt_llm"
-    (package / "libs").mkdir(parents=True)
-    monkeypatch.setattr(tensorrt_llm, "__file__", str(package / "__init__.py"))
+def cache_key(tmp_path, monkeypatch):
+    lib = tmp_path / "libs" / "libth_common.so"
+    lib.parent.mkdir()
+    monkeypatch.setattr(tensorrt_llm, "__file__", str(tmp_path / "__init__.py"))
     monkeypatch.setattr(pynvml, "nvmlInit", lambda: None)
     monkeypatch.setattr(pynvml, "nvmlShutdown", lambda: None)
     monkeypatch.setattr(pynvml, "nvmlSystemGetDriverVersion", lambda: b"580.178.04")
     monkeypatch.setattr(pynvml, "nvmlSystemGetCudaDriverVersion", lambda: 13000)
     config = MoeAdaptiveLoadBalancerConfig(num_slots=16, calibration_cache_dir=str(tmp_path))
-
-    def name():
-        return calibrate.cache_path(config, IDENTITY).name
-
-    name.lib = package / "libs" / "libth_common.so"
-    return name
-
-
-def test_the_same_library_reinstalled_keeps_the_key_and_other_bytes_change_it(key):
-    key.lib.write_bytes(b"kernels" * 1000)
-    before = key()
-    reinstalled = key.lib.with_name("new.so")  # a new file: another inode and write time
-    reinstalled.write_bytes(b"kernels" * 1000)
-    os.utime(reinstalled, ns=(1, 1))
-    os.replace(reinstalled, key.lib)
-    assert key() == before
-    key.lib.write_bytes(b"kernelz" * 1000)  # one byte of another build, same size
-    assert key() != before
+    key = partial(calibrate.cache_path, config, IDENTITY)
+    lib.write_text("kernels" * 1000)
+    return lib, key, key()
 
 
 @pytest.mark.parametrize(
@@ -61,10 +45,27 @@ def test_the_same_library_reinstalled_keeps_the_key_and_other_bytes_change_it(ke
         (np, "__version__", "0.0.1"),
     ],
 )
-def test_a_driver_cuda_or_numpy_change_makes_a_new_key(key, monkeypatch, module, name, value):
-    key.lib.write_bytes(b"kernels")
-    before = key()
+def test_a_driver_cuda_or_numpy_change_makes_a_new_key(cache_key, monkeypatch, module, name, value):
+    _, key, before = cache_key
     monkeypatch.setattr(module, name, value)
+    assert key() != before
+
+
+def test_concurrent_reinstall_preserves_the_winning_library_and_cache_key(cache_key, monkeypatch):
+    lib, key, before = cache_key
+    changed = "kernelz" * 1000
+
+    def interrupted(part, target, replace=os.replace):
+        monkeypatch.setattr(os, "replace", replace)
+        assert calibrate.write_cache(target, lib.read_text()) is None
+        os.utime(target, ns=(1, 1))
+        assert key() == before and part.read_text() == changed
+        raise PermissionError("outer writer failed")
+
+    monkeypatch.setattr(os, "replace", interrupted)
+    assert "PermissionError" in calibrate.write_cache(lib, changed)
+    assert key() == before and list(lib.parent.iterdir()) == [lib]
+    lib.write_text(changed)
     assert key() != before
 
 
