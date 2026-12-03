@@ -17,7 +17,6 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
 from tensorrt_llm._torch.models.checkpoints.model_hooks import call_load_weights
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import EncoderGroup, MultimodalModelMixin
-from tensorrt_llm._torch.models.modeling_multimodal_utils import _is_mm_disagg
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm.inputs.multimodal import select_multimodal_inputs
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
@@ -159,11 +158,6 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
                 decoder's text config and any per-layer KV cache specs set by the decoder.
         """
         super().__init__()
-        if _is_mm_disagg():
-            raise ValueError(
-                f"{type(self).__name__} does not support encoder/prefill disaggregation "
-                "(TLLM_MULTIMODAL_DISAGGREGATED=1)"
-            )
         composite = model_config.pretrained_config
         if not isinstance(composite, PretrainedConfig):
             raise ValueError("model_config.pretrained_config must be a PretrainedConfig")
