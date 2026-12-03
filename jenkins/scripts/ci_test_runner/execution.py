@@ -217,6 +217,8 @@ def run_pytest(
             # Always join so cancelled timers never outlive run_pytest() and
             # timed-out timers finish _kill_process_tree() before raising.
             timer.join(timeout=20)
+        if proc.poll() is None:
+            _kill_process_tree(proc)
 
     rc = proc.returncode
     elapsed = time.monotonic() - t0
