@@ -341,6 +341,41 @@ def _split_prompt_embeds(inputs: Dict[str, Any]) -> Any:
     return BaseLLM._split_prompt_embeds(llm, inputs)
 
 
+@pytest.mark.parametrize("gen_rows", ["matching", "omitted", "different"])
+def test_generation_only_rows_must_match_the_context_identity(gen_rows: str) -> None:
+    """A disaggregated generation request may resend its rows only if their digest matches."""
+    from unittest.mock import MagicMock, patch
+
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.llmapi.llm import BaseLLM, RequestOutput
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    ids, mask = [5, 0, 0, 6], [False, True, True, False]
+    _, context = build_prompt_embeds(ids, _rows(2), mask)
+    llm = MagicMock(_encode_only=False)
+    llm._executor.is_shutdown.return_value = False
+    llm._prepare_sampling_params.return_value = SamplingParams(max_tokens=4)
+    llm._split_prompt_embeds.side_effect = _split_prompt_embeds
+    llm._preprocess.return_value = (ids, None, None, None)
+    llm.args.return_perf_metrics = False
+    inputs = {"prompt_token_ids": ids}
+    if gen_rows != "omitted":
+        rows = _rows(2) * (2 if gen_rows == "different" else 1)
+        inputs.update(prompt_embeds=rows, prompt_embeds_mask=mask)
+    params = DisaggregatedParams(
+        request_type="generation_only", prompt_embeds=context.identity_only()
+    )
+    with patch.object(RequestOutput, "_from_generation_result"):
+        if gen_rows == "different":
+            with pytest.raises(ValueError, match="must match"):
+                BaseLLM.generate_async(llm, inputs, disaggregated_params=params)
+            return
+        BaseLLM.generate_async(llm, inputs, disaggregated_params=params)
+    submitted = llm._executor.generate_async.call_args.kwargs["prompt_embeds"]
+    assert submitted.digest == context.digest
+    assert (submitted.embeds is not None) == (gen_rows == "matching")
+
+
 def test_llm_takes_prebuilt_snapshot() -> None:
     """The LLM API takes a prebuilt snapshot as is and refuses one that does not fit its prompt."""
     ids, snapshot = prebuild_prompt_embeds(
