@@ -27,6 +27,8 @@ an SM runs, not by one row's latency.
 
 from __future__ import annotations
 
+import os
+
 import cutlass
 import cutlass.cute as cute
 import torch
@@ -1285,6 +1287,8 @@ def _wide_config(rows: int, device, ordered: bool = False, context: bool = False
     takes the shortest windows: one CTA an SM up to two waves, two past them. A `context` call
     (`takes_context`) runs `CONTEXT_CTAS` CTAs of `CONTEXT_THREADS` an SM without the window
     cache, the bound from all lanes. The same selection every way."""
+    if os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "0") == "1" and rows > CONTEXT_MIN_ROWS:
+        return (768, 2, True, ordered, True)
     if context:
         return (CONTEXT_THREADS, CONTEXT_CTAS, True, False, True)
     sms = _sms(device)
@@ -1339,7 +1343,13 @@ def launch(
         return sel
     pdl = bool(pdl and get_env_enable_pdl())
     keys = scores.view(torch.int32)
-    context = bool(context) and takes_context(scores, block_topk)
+    _w768 = (
+        os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "0") == "1"
+        and width > MAX_WIDTH
+        and rows > CONTEXT_MIN_ROWS
+        and 768 >= block_topk
+    )
+    context = False if _w768 else (bool(context) and takes_context(scores, block_topk))
     if context:
         row_order = None
     key = (

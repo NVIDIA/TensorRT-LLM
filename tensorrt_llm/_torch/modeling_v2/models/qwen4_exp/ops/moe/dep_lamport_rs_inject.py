@@ -63,6 +63,19 @@ Slots, by the workspace's protocol (`DepRoundTrip.steps`):
   them, as the device-counter form does. The workspace's other host-index launches clean their own
   vectors and record 0. Every receive issues its first probe of every peer before it waits on any.
 
+Registers and residency (`fold`, compile-time): the `fin` grid must be resident at once, and
+`fin_resident` counts `FIN_CTAS_PER_SM` CTAs an SM, measured at 4 and 8 ranks. The receive holds a
+vector of every rank (`W * 8` bf16) and the first probe of every peer, so past 8 ranks the kernel
+needs more registers than two 320-thread CTAs an SM leave, one CTA an SM is resident, and a grid
+of more than one CTA an SM waits forever on the peers' CTAs that never start (16 ranks at 64 rows a
+rank: 256 CTAs, 152 resident; the dep16 build check hung there). With `fold` the receive adds each
+peer's vector into the chain as it arrives instead of holding all of them, which is the same sum in
+the same order because the poll order is the sum order (`PEER_ORDER[1:] + (rank,)` equals the
+ring's `SUM_ORDER`), and the launch is compiled for `FIN_CTAS_PER_SM` CTAs an SM
+(`min_blocks_per_mp`: ptxas keeps the registers there, spilling if it must), so the count
+`fin_resident` assumes holds by construction. `build` folds the `fin` launches past 8 ranks; the
+launches at 4 and 8 ranks are compiled as before.
+
 Collective: every rank of the group launches a reduce-scatter (this one, its `fin` form or the
 plain one) at the same point with the same row count. The plain launch publishes from its `c == 0`
 CTAs, which come first in launch order, so a grid past its resident wave (`streams_per_cta`'s
@@ -240,9 +253,12 @@ def _rs_inject_kernel(
     FIN: cutlass.Constexpr[bool],
     TOPK: cutlass.Constexpr[int],
     PDL: cutlass.Constexpr[bool],
+    FOLD: cutlass.Constexpr[bool],
+    AHEAD: cutlass.Constexpr[int],
 ):
     """Grid `(rows, HC / SPP)`, N / 8 threads a CTA: CTA `(row, c)` holds streams
-    `[c * SPP, (c + 1) * SPP)` of the row."""
+    `[c * SPP, (c + 1) * SPP)` of the row. `FOLD`: the receive sums as it polls (the module
+    docstring); only where the poll order is the sum order."""
     if cutlass.const_expr(PDL):
         # A PDL launch waits for its predecessors before anything else: what it gains is its
         # launch and CTA ramp under the predecessor's tail. Keep it the first statement.
@@ -380,9 +396,10 @@ def _rs_inject_kernel(
                             alignment=_ALIGN,
                             is_volatile=True,
                         )
-    parts = cutlass.Array(cutlass.BFloat16, WORLD_SIZE * _VEC, alignment=_ALIGN)
-    for lane in cutlass.range_constexpr(_VEC):
-        parts[LOCAL_RANK * _VEC + lane] = own[lane]
+    if cutlass.const_expr(not FOLD):
+        parts = cutlass.Array(cutlass.BFloat16, WORLD_SIZE * _VEC, alignment=_ALIGN)
+        for lane in cutlass.range_constexpr(_VEC):
+            parts[LOCAL_RANK * _VEC + lane] = own[lane]
     # The site's first projection (launched with PDL) may start streaming its weight; every CTA
     # of this grid is resident once every CTA has issued this.
     cute.arch.griddepcontrol_launch_dependents()
@@ -405,27 +422,76 @@ def _rs_inject_kernel(
 
     # ---- the receive and the ring's chain: bf16 after every add (the reduce-scatter's).
     first = []
-    if cutlass.const_expr(STEP):
+    # `AHEAD` (folded receive only): at most this many peers' first probes are in flight; the
+    # probe of peer ordinal j + AHEAD is issued when peer j is polled (0: every peer's up front).
+    window = FOLD and STEP and 0 < AHEAD < WORLD_SIZE - 1
+    if cutlass.const_expr(window):
+        for k in cutlass.range_constexpr(1, AHEAD + 1):
+            first.append(
+                local_buffer.load(
+                    ping_base + cutlass.Int64(PEER_ORDER[k]) * workspace_numel_i64 + base_idx_i64,
+                    _VEC,
+                    alignment=_ALIGN,
+                    is_volatile=True,
+                )
+            )
+    elif cutlass.const_expr(STEP):
         first = _rt._first_probes(
             local_buffer, ping_base, workspace_numel_i64, base_idx_i64, PEER_ORDER, WORLD_SIZE
         )
-    for peer_ordinal in cutlass.range_constexpr(1, WORLD_SIZE):
-        source_rank = PEER_ORDER[peer_ordinal]
-        offset = ping_base + cutlass.Int64(source_rank) * workspace_numel_i64 + base_idx_i64
-        if cutlass.const_expr(STEP):
-            got = _rt._poll_from(local_buffer, offset, first[peer_ordinal - 1])
-        else:
-            got = _rt._poll(local_buffer, offset)
+    if cutlass.const_expr(FOLD):
+        # The chain as the vectors arrive: peer ordinals 1 .. W - 1 are SUM_ORDER[0 .. W - 2] and
+        # this rank's own vector SUM_ORDER[W - 1] (checked at compile), so this is the loop below
+        # with nothing held but the chain.
+        chain = []
+        for peer_ordinal in cutlass.range_constexpr(1, WORLD_SIZE):
+            if cutlass.const_expr(window and peer_ordinal + AHEAD <= WORLD_SIZE - 1):
+                ahead = PEER_ORDER[peer_ordinal + AHEAD]
+                first.append(
+                    local_buffer.load(
+                        ping_base + cutlass.Int64(ahead) * workspace_numel_i64 + base_idx_i64,
+                        _VEC,
+                        alignment=_ALIGN,
+                        is_volatile=True,
+                    )
+                )
+            source_rank = PEER_ORDER[peer_ordinal]
+            offset = ping_base + cutlass.Int64(source_rank) * workspace_numel_i64 + base_idx_i64
+            if cutlass.const_expr(STEP):
+                got = _rt._poll_from(local_buffer, offset, first[peer_ordinal - 1])
+            else:
+                got = _rt._poll(local_buffer, offset)
+            for lane in cutlass.range_constexpr(_VEC):
+                if cutlass.const_expr(peer_ordinal == 1):
+                    chain.append(got[lane])
+                else:
+                    chain[lane] = (
+                        chain[lane].to(cutlass.Float32) + got[lane].to(cutlass.Float32)
+                    ).to(cutlass.BFloat16)
+        routed = []
         for lane in cutlass.range_constexpr(_VEC):
-            parts[source_rank * _VEC + lane] = got[lane]
-    routed = []
-    for lane in cutlass.range_constexpr(_VEC):
-        acc = parts[SUM_ORDER[0] * _VEC + lane]
-        for k in cutlass.range_constexpr(1, WORLD_SIZE):
-            acc = (
-                acc.to(cutlass.Float32) + parts[SUM_ORDER[k] * _VEC + lane].to(cutlass.Float32)
-            ).to(cutlass.BFloat16)
-        routed.append(acc.to(cutlass.Float32))
+            acc = (chain[lane].to(cutlass.Float32) + own[lane].to(cutlass.Float32)).to(
+                cutlass.BFloat16
+            )
+            routed.append(acc.to(cutlass.Float32))
+    else:
+        for peer_ordinal in cutlass.range_constexpr(1, WORLD_SIZE):
+            source_rank = PEER_ORDER[peer_ordinal]
+            offset = ping_base + cutlass.Int64(source_rank) * workspace_numel_i64 + base_idx_i64
+            if cutlass.const_expr(STEP):
+                got = _rt._poll_from(local_buffer, offset, first[peer_ordinal - 1])
+            else:
+                got = _rt._poll(local_buffer, offset)
+            for lane in cutlass.range_constexpr(_VEC):
+                parts[source_rank * _VEC + lane] = got[lane]
+        routed = []
+        for lane in cutlass.range_constexpr(_VEC):
+            acc = parts[SUM_ORDER[0] * _VEC + lane]
+            for k in cutlass.range_constexpr(1, WORLD_SIZE):
+                acc = (
+                    acc.to(cutlass.Float32) + parts[SUM_ORDER[k] * _VEC + lane].to(cutlass.Float32)
+                ).to(cutlass.BFloat16)
+            routed.append(acc.to(cutlass.Float32))
 
     # ---- the combine `fma(sigmoid(gate), shared, routed)` rounded once, then per stream
     # `fma(inject, block, hc)` rounded once into `hc_out` and the lane partials of its sum of
@@ -558,6 +624,9 @@ def _rs_inject(
     FIN: cutlass.Constexpr[bool],
     TOPK: cutlass.Constexpr[int],
     PDL: cutlass.Constexpr[bool],
+    FOLD: cutlass.Constexpr[bool],
+    MIN_CTAS: cutlass.Constexpr[int],
+    AHEAD: cutlass.Constexpr[int],
 ) -> None:
     inj = cute.make_tensor(inj_ptr, cute.make_layout((rows, HC), stride=(s_inj, 1)))
     gate = cute.make_tensor(gate_ptr, cute.make_layout((rows,), stride=(s_gate,)))
@@ -591,16 +660,49 @@ def _rs_inject(
         FIN,
         TOPK,
         PDL,
+        FOLD,
+        AHEAD,
     )
-    kernel.launch(grid=(rows, HC // SPP, 1), block=(N // _VEC, 1, 1), stream=stream, use_pdl=PDL)
+    if cutlass.const_expr(MIN_CTAS > 0):
+        kernel.launch(
+            grid=(rows, HC // SPP, 1),
+            block=(N // _VEC, 1, 1),
+            stream=stream,
+            use_pdl=PDL,
+            min_blocks_per_mp=MIN_CTAS,
+        )
+    else:
+        kernel.launch(
+            grid=(rows, HC // SPP, 1), block=(N // _VEC, 1, 1), stream=stream, use_pdl=PDL
+        )
 
 
-#: Compiled launches by `(rank, world, device, hidden, hc, sum order, spp, step, fin, topk, pdl)`.
+#: Compiled launches by `(rank, world, device, hidden, hc, sum order, spp, step, fin, topk, pdl)`,
+#: and with `fold` (`(..., pdl, fold, min_ctas)`) the folded receive at `min_ctas` CTAs an SM.
 _COMPILED: dict = {}
 
 
+def _peer_order(rank: int, world: int) -> tuple:
+    """The order a rank publishes to and polls its peers in (its own rank first)."""
+    return tuple((rank + k) % world for k in range(world))
+
+
+def _folds(rank: int, world: int, order) -> bool:
+    """Whether the receive can sum as it polls: the poll order then this rank is the sum order."""
+    return tuple(order) == _peer_order(rank, world)[1:] + (rank,)
+
+
+def fold_by_default(rank: int, world: int, order) -> bool:
+    """`build`'s `fold` when not given: past `FOLD_MAX_UNFOLDED_WORLD` ranks, where the sum order
+    is the poll order (the ring order `dep_lamport_round_trip` builds by default)."""
+    return world > FOLD_MAX_UNFOLDED_WORLD and _folds(rank, world, order)
+
+
 def _compile(key):
-    rank, world, device_index, hidden, hc, order, spp, step, fin, topk, pdl = key
+    rank, world, device_index, hidden, hc, order, spp, step, fin, topk, pdl, *more = key
+    fold, min_ctas, ahead = (tuple(more) + (0,))[:3] if more else (False, 0, 0)
+    if fold and not _folds(rank, world, order):
+        raise ValueError(f"fold: sum order {tuple(order)} is not rank {rank}'s poll order")
     fn = _COMPILED.get(key)
     if fn is not None:
         return fn
@@ -650,7 +752,7 @@ def _compile(key):
         hidden,
         rank,
         world,
-        tuple((rank + k) % world for k in range(world)),
+        _peer_order(rank, world),
         tuple(order),
         hc,
         spp,
@@ -658,6 +760,9 @@ def _compile(key):
         bool(fin),
         int(topk),
         bool(pdl),
+        bool(fold),
+        int(min_ctas),
+        int(ahead),
         options="--enable-tvm-ffi",
     )
     _COMPILED[key] = fn
@@ -685,8 +790,14 @@ def streams_per_cta(rows: int, hc_count: int, layouts) -> int:
 
 
 #: CTAs of a `fin` launch one SM holds: 320 threads at up to 96 registers (79 / 91 / 96 at 1 / 2 /
-#: 4 streams a CTA, sm_103a, CuTe DSL 4.8.0), two of them in the 64K register file.
+#: 4 streams a CTA, sm_103a, CuTe DSL 4.8.0, at 4 and 8 ranks), two of them in the 64K register
+#: file. Past `FOLD_MAX_UNFOLDED_WORLD` ranks the `fin` launch is compiled for this count (`fold`).
 FIN_CTAS_PER_SM = 2
+#: The largest group whose `fin` launch keeps the unfolded receive (measured resident at 2 CTAs an
+#: SM); larger groups take `fold`.
+FOLD_MAX_UNFOLDED_WORLD = 8
+#: Peers' first probes the folded receive keeps in flight (0: every peer's, issued up front).
+FOLD_PROBE_AHEAD = 6
 
 
 def fin_resident(rows: int, hc_count: int, layouts, sm_count: int) -> bool:
@@ -850,20 +961,33 @@ class RsInject:
         return self._launch(fn, g2, hc, inject, norm_weight, eps, shared, gate_logits, e2p, w)
 
 
-def build(trip, hc_count: int, layouts, fin: bool = False, topk: int = 10, pdl: bool = False):
+def build(
+    trip,
+    hc_count: int,
+    layouts,
+    fin: bool = False,
+    topk: int = 10,
+    pdl: bool = False,
+    fold: bool | None = None,
+):
     """Compile this rank's fused launches over `trip` (a `dep_lamport_round_trip.DepRoundTrip`):
     one a layout `streams_per_cta` can pick, and with `fin` the finalize forms too (`pdl`: those
-    launch with programmatic dependent launch). Rank-local: it allocates nothing shared and
-    exchanges nothing. Call it outside graph capture."""
+    launch with programmatic dependent launch; `fold`: those take the folded receive at
+    `FIN_CTAS_PER_SM` CTAs an SM -- None: past `FOLD_MAX_UNFOLDED_WORLD` ranks, where the sum
+    order allows it). Rank-local: it allocates nothing shared and exchanges nothing. Call it
+    outside graph capture."""
     hidden = trip.hidden
     assert supported(hidden, hc_count), (hidden, hc_count)
     step = trip.steps is not None
+    if fold is None:
+        fold = fold_by_default(trip.rank, trip.world, trip.order)
+    fold_key = (True, FIN_CTAS_PER_SM, FOLD_PROBE_AHEAD) if fold else ()
     fns, fin_fns = {}, {}
     for spp in sorted({spp for spp, _ in layouts if hc_count % spp == 0} | {hc_count}):
         base = (trip.rank, trip.world, trip.buffer.device.index, hidden, hc_count, trip.order, spp)
         fns[spp] = _compile((*base, step, False, int(topk), False))
         if fin:
-            fin_fns[spp] = _compile((*base, step, True, int(topk), bool(pdl)))
+            fin_fns[spp] = _compile((*base, step, True, int(topk), bool(pdl), *fold_key))
     return RsInject(
         trip=trip,
         hc_count=hc_count,

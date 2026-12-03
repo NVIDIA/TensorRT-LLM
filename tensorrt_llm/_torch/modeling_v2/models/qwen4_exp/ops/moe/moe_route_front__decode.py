@@ -32,7 +32,13 @@ dispatch serves; the target serves the wider rows at dep8 by default (`DP_HICAP_
 
 `route_front_only(..., ids_in=True)` (past `LEAN_MAX_ROWS`) takes rows their owners already
 routed (`IDS_ROW_SLOTS` int16 a row: the experts, then their weight bits, which the attention-DP
-packed gather forms with the kernel's own `route_one_token`) and builds the same tables.
+packed gather forms with the kernel's own `route_one_token`) and builds the same tables. With
+`ids32=True` it reads them as an all-to-all dispatch receives them instead: the experts `[rows, 10]`
+int32 (-1: an empty slot) and the weights `[rows, 10]` bf16 (`wts_in`), the same tables. `ids32` also
+takes the rows the other forms do not route: up to `LEAN_MAX_ROWS` on the default table build
+(clusters of 8, one token a warp) instead of the lean one, and past `WIDE_MAX_ROWS` up to
+`IDS32_MAX_ROWS` (five to eight tokens a warp; the routing warps only store a row's slots and set its
+mask bits).
 
 Bitwise: the experts and weights are `renorm_moe_routing_op`'s, the codes and scales
 `fp4_quantize`'s; the tables match the runner's own routing up to the row order inside an
@@ -60,6 +66,8 @@ TOP_K = 10
 MAX_ROWS = 1024
 LEAN_MAX_ROWS = 256
 WIDE_MAX_ROWS = 2048
+#: Rows an `ids32` routing-only launch takes (routed rows as an all-to-all dispatch receives them).
+IDS32_MAX_ROWS = 6144 if os.environ.get("TRTLLM_QWEN4_EXP_DEP16_ROUTE_6144") == "1" else 4096
 #: "1": the lean form releases FC1 right after its wait instead of at its start (opt-in, bitwise).
 LEAN_WAIT_ENV = "TRTLLM_QWEN4_EXP_DP_ROUTE_FRONT_LEAN_WAIT"
 _SF_VEC = 16
@@ -111,7 +119,16 @@ IDS_ROW_SLOTS = 24
 
 
 def _key(
-    rows, hidden, row_stride, num_local, tile, fast2, route_only=False, ids_in=False, early=False
+    rows,
+    hidden,
+    row_stride,
+    num_local,
+    tile,
+    fast2,
+    route_only=False,
+    ids_in=False,
+    early=False,
+    ids32=False,
 ) -> tuple:
     form = int(fast2) if rows >= FAST2_MIN_ROWS else 0
     if form not in (0, 1, 2):
@@ -119,13 +136,16 @@ def _key(
     pdl = bool(get_env_enable_pdl())
     # `early` moves only the release past the lean rows, and only with PDL.
     early = bool(early) and pdl and rows > LEAN_MAX_ROWS
-    # `LEAN_WAIT_ENV` moves only the lean rows' release, and only with PDL.
-    lean_wait = pdl and rows <= LEAN_MAX_ROWS and os.environ.get(LEAN_WAIT_ENV, "") == "1"
+    # `LEAN_WAIT_ENV` moves only the lean rows' release, and only with PDL (`ids32` never runs lean).
+    lean_wait = (
+        pdl and rows <= LEAN_MAX_ROWS and not ids32 and os.environ.get(LEAN_WAIT_ENV, "") == "1"
+    )
     return (
         # form 1 keys as `True`, as before form 2 existed
         (rows, hidden, row_stride, num_local, tile, pdl, form if form != 1 else True)
         + (("route",) if route_only else ())
         + (("ids",) if ids_in else ())
+        + (("ids32",) if ids32 else ())
         + (("early",) if early else ())
         + (("leanwait",) if lean_wait else ())
     )
@@ -141,14 +161,17 @@ def compile_front(
     route_only: bool = False,
     ids_in: bool = False,
     early: bool = False,
+    ids32: bool = False,
 ):
     """Compile (once) the launch of `rows` gathered rows of `hidden` (row stride `row_stride`)
     for a window of `num_local` experts at tile `tile` (`fast2`: two tokens a warp on the
     one-token fast path, `2` with the second token's logits loaded first; `route_only`: the
     routing cluster alone, `route_front_only`; `ids_in`: with it, over routed rows past
-    `LEAN_MAX_ROWS`; `early`: past them, the release right after the wait); False where the
-    kernel does not take the shape. Outside CUDA-graph capture only; `__call__` then finds it."""
-    key = _key(rows, hidden, row_stride, num_local, tile, fast2, route_only, ids_in, early)
+    `LEAN_MAX_ROWS`; `early`: past them, the release right after the wait; `ids32`: with `ids_in`,
+    the routing as int32 experts + bf16 weights, also up to `LEAN_MAX_ROWS` (the default table
+    build, clusters of 8) and up to `IDS32_MAX_ROWS`); False where the kernel does not take the
+    shape. Outside CUDA-graph capture only; `__call__` then finds it."""
+    key = _key(rows, hidden, row_stride, num_local, tile, fast2, route_only, ids_in, early, ids32)
     if key in _COMPILED:
         return _COMPILED[key] is not None
     assert not torch.cuda.is_current_stream_capturing(), "compile outside graph capture"
@@ -163,7 +186,9 @@ def compile_front(
         MoeRouteFrontKernel,
     )
 
-    lean = rows <= LEAN_MAX_ROWS
+    small = rows <= LEAN_MAX_ROWS
+    # `ids32` takes its rows up to LEAN_MAX_ROWS on the default table build (clusters of 8).
+    lean = small and not ids32
     config = dict(
         num_rows=rows,
         k_extent=hidden,
@@ -172,14 +197,16 @@ def compile_front(
         num_local=num_local,
         tile=tile,
         a_stride=row_stride,
-        cluster=ROUTE_CLUSTER if lean else ROUTE_CLUSTER_WIDE,
-        quant_clusters=7 if lean else 3,
+        cluster=ROUTE_CLUSTER if small else ROUTE_CLUSTER_WIDE,
+        quant_clusters=7 if small else 3,
         threads=_threads(rows, hidden, num_local) if lean else ROUTE_THREADS,
         lean=lean,
     )
     if (
-        not 1 <= rows <= WIDE_MAX_ROWS
+        not 1 <= rows <= (IDS32_MAX_ROWS if ids32 else WIDE_MAX_ROWS)
+        or (rows > 4096 and (rows != 6144 or num_local != 32))
         or (ids_in and not route_only)
+        or (ids32 and not ids_in)
         or not MoeRouteFrontKernel.supports(ids_in=ids_in, fast2=int(key[6]), **config)
     ):
         _COMPILED[key] = None
@@ -191,6 +218,7 @@ def compile_front(
         ids_in=ids_in,
         early="early" in key,
         lean_wait="leanwait" in key,
+        ids32=ids32,
         **config,
     )
     z = cutlass.Int64(0)
@@ -370,24 +398,37 @@ def route_front_only(
     fast2: bool | int = False,
     ids_in: bool = False,
     early: bool = False,
+    ids32: bool = False,
+    wts_in: torch.Tensor | None = None,
 ):
     """`moe_route_front`'s routing alone, for rows whose NVFP4 form the caller has already (the
     attention-DP packed gather): `ids, wts` and the tables written into `tables`, bitwise the full
     launch's over the same logits (the same routing cluster; its quantization clusters are not
     launched). With `ids_in`, `logits` is the rows' routing instead, `[rows, IDS_ROW_SLOTS]` int16
     (contiguous) formed from their logits by the kernel's `route_one_token`: the same `ids, wts`
-    and tables. `early`: the launch compiled with the release right after its wait.
-    `compile_front(rows, hidden, hidden, num_local, tile, fast2, True, ids_in, early)` first.
+    and tables. `ids32` (with `ids_in`): `logits` is the experts `[rows, 10]` int32 (-1: an empty
+    slot, outside every window) and `wts_in` their weights `[rows, 10]` bf16, as an all-to-all dispatch
+    receives them: the same tables, `ids` the experts as given. `early`: the launch compiled with the
+    release right after its wait.
+    `compile_front(rows, hidden, hidden, num_local, tile, fast2, True, ids_in, early, ids32)` first.
     Not an entry of its own: `moe_route_front`'s test holds it to that launch."""
     import cuda.bindings.driver as cuda
     import cutlass
 
     rows = logits.shape[0]
-    if ids_in:
+    if ids32:
+        # the kernel reads both at a fixed row pitch of TOP_K elements
+        assert ids_in and logits.dtype is torch.int32 and logits.is_contiguous(), logits.dtype
+        assert tuple(logits.shape) == (rows, TOP_K), tuple(logits.shape)
+        assert wts_in is not None and wts_in.dtype is torch.bfloat16 and wts_in.is_contiguous()
+        assert tuple(wts_in.shape) == (rows, TOP_K), tuple(wts_in.shape)
+    elif ids_in:
         # the kernel reads 16-bit slots at a fixed row pitch: a logits tensor here reads garbage
         assert logits.dtype is torch.int16 and logits.is_contiguous(), logits.dtype
         assert tuple(logits.shape) == (rows, IDS_ROW_SLOTS), tuple(logits.shape)
-    fn = _COMPILED.get(_key(rows, hidden, hidden, num_local, tile, fast2, True, ids_in, early))
+    fn = _COMPILED.get(
+        _key(rows, hidden, hidden, num_local, tile, fast2, True, ids_in, early, ids32)
+    )
     assert fn is not None, f"no routing-only front compiled for {rows} rows: `compile_front`"
     dev = logits.device
     ids = torch.empty([rows, TOP_K], dtype=torch.int32, device=dev)
@@ -396,7 +437,7 @@ def route_front_only(
     p64 = lambda t: cutlass.Int64(t.data_ptr())  # noqa: E731
     fn(
         p64(logits),
-        z,
+        p64(wts_in) if ids32 else z,
         z,
         z,
         z,

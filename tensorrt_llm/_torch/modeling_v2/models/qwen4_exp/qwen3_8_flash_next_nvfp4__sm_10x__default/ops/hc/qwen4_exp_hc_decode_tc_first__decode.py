@@ -50,6 +50,8 @@ CTA a (row tile, stream) also writes rstd `[rows, C]` for the up projection.
 
 from __future__ import annotations
 
+import os
+
 import struct
 
 import cuda.bindings.driver as cuda
@@ -1330,7 +1332,7 @@ def precompile_rowsn(k, rank, hc_count, device, bns, injects=(True,)) -> None:
 #: M tile (<= 128 rows) runs 16-way (7 x 16 = 112 CTAs); two M tiles run 8-way, so
 #: the grid (7 x 8 x 2 = 112 CTAs) stays one wave of one CTA an SM. Up to 4 rows the
 #: split is 10-way (7 x 10 = 70 CTAs).
-_TILES = ((4, (48, 10)), (128, (48, 16)), (256, (48, 8)), (MAX_ROWS, (48, 5)))
+_TILES = ((4, (48, 10)), (128, (48, 16)), (256, (48, 8)), (MAX_ROWS, (32, 4) if os.environ.get("TRTLLM_QWEN4_EXP_HC1_384_TUNE", "0") == "1" else (48, 5)))
 #: Every K split `_TILES` uses (16, 10, 8) divides K into 64-wide tiles per CTA when K
 #: does by this.
 _K_ALIGN = 64 * 80
@@ -1535,6 +1537,8 @@ class Qwen4ExpHcDecodeTcFirst(OpWrapper):
             assert normed.shape[0] <= TILE64_MAX_ROWS, normed.shape
             return hc_decode_tc_first(normed, first, rank, hc_count, with_inject, *_TILE64, 64)
         assert tm == 128, tm
+        if os.environ.get("TRTLLM_QWEN4_EXP_HC1_384_TM64", "0") == "1" and normed.shape[0] >= 256:
+            return hc_decode_tc_first(normed, first, rank, hc_count, with_inject, 64, 4, 64)
         return hc_decode_tc_first(
             normed, first, rank, hc_count, with_inject, *_tile(normed.shape[0])
         )
