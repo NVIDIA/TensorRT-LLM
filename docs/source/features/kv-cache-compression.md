@@ -348,17 +348,25 @@ three quarters use `turboquant_bits - 0.5` bits, each group with its own
 rotation, codebook, and scale. With the two BF16 scales, a 128-value vector
 then takes `turboquant_bits` bits per value, as in the paper; 3.5 bits, for
 example, is 32 channels at 4 bits and 96 at 3 bits plus 2 x 16 scale bits. For
-each layer, buffer, and KV head, the codec sums the energy of every channel over
-the first 1024 tokens it encodes, without any offline calibration, and then
-keeps the split it chose; every page stores the split of each KV head as a
-channel mask. Because the split stays the same, a page that is decoded and
-encoded again gets the same codes, so pages that migrate repeatedly do not
-accumulate error. The default, 3.5 bits, is the setting at which the
-paper reports quality neutrality for the KV cache.
+each layer, buffer, and KV head, the codec chooses the split once, without any
+offline calibration: from the energy of every channel over the first tokens of
+the head that it encodes (at most 1024, from the first encode that holds
+non-zero values of the head). It keeps that split for the life of the KV cache,
+and every page stores the split of each KV head as a channel mask. Because a KV
+head's split never changes after its first page is encoded, a page that is
+decoded and encoded again is coded with the split its codes came from, so pages
+that migrate repeatedly do not accumulate error. The paper reports quality
+neutrality for the KV cache at 3.5 bits; the default is 4 bits. Fractional
+bit widths need quantized widths divisible by 64 (not, for example, head
+dimension 96, or 128 with 32 RoPE values kept by `skip_rope_quantization`) and
+a head-major KV cache (not `attn_backend: VANILLA`); other configurations fail
+at startup.
 
 The rotations depend only on `turboquant_seed` and the vector
-width and are generated the same way in every process, so equal configurations
-produce equal cold pages.
+width and are generated the same way in every process, so with integer bit
+widths equal configurations produce equal cold pages. With fractional bit widths
+a cold page also depends on the channel split, which follows the first values
+the process encodes.
 
 ```yaml
 kv_cache_config:
@@ -372,7 +380,7 @@ kv_cache_compression_config:
 | Field | Values | Default | Meaning |
 | --- | --- | --- | --- |
 | `quant` | `nvfp4`, `turboquant` | `nvfp4` | Cold-page format |
-| `turboquant_bits` | `2`, `2.5`, `3`, `3.5`, `4` | `3.5` | Bits per quantized value: codebook bits plus one BF16 scale per vector for 2, 3, and 4; for 2.5 and 3.5, a quarter of the channels at one bit more and two BF16 scales per 128 values, as in the paper |
+| `turboquant_bits` | `2`, `2.5`, `3`, `3.5`, `4` | `4` | Bits per quantized value: codebook bits plus one BF16 scale per vector for 2, 3, and 4; for 2.5 and 3.5, a quarter of the channels at one bit more and two BF16 scales per 128 values, as in the paper |
 | `turboquant_seed` | Integer `>= 0` | `5` | Seed of the random rotations |
 | `skip_rope_quantization` | `true`, `false` | `false` | Same as for NVFP4; see [Skipping RoPE Quantization](#skipping-rope-quantization) |
 
@@ -387,7 +395,7 @@ FP16, BF16, or FP8 active KV cache.
 | `turboquant_bits` | Stored for each vector of `n` quantized values | Bits per value, `n` = 128 |
 | --- | --- | --- |
 | `2`, `3`, `4` | `n * b` codebook bits and one BF16 scale | 2.125, 3.125, 4.125 |
-| `2.5`, `3.5` | `n/4 * (b + 0.5)` plus `3n/4 * (b - 0.5)` codebook bits and two BF16 scales, plus one `n`-bit channel mask per group | 2.53, 3.53[^turboquant-mask] |
+| `2.5`, `3.5` | `n/4 * (b + 0.5)` plus `3n/4 * (b - 0.5)` codebook bits and two BF16 scales, plus one `n`-bit channel mask per KV head and page | 2.53, 3.53[^turboquant-mask] |
 | NVFP4, for comparison | `n` FP4 values and one E4M3 scale per 16 values | 4.5 |
 
 [^turboquant-mask]: With `tokens_per_block` of 32, the default; the channel
@@ -424,8 +432,8 @@ For example, Llama-3.1-8B (32 layers, 8 KV heads, head dimension 128) with
 1,081,344 bytes at 4 bits and 819,200 bytes at 3 bits, compared with
 1,179,648 bytes for NVFP4.
 
-TurboQuant supports the same cache layouts as NVFP4 cold-page quantization: K
-and V of MHA, MQA, and GQA; the key-only MLA latent, including widths that are
+TurboQuant supports the same cache layouts as NVFP4 cold-page quantization (with
+the limits of fractional bit widths above): K and V of MHA, MQA, and GQA; the key-only MLA latent, including widths that are
 not a power of two such as DeepSeek's 576 values; and DeepSeek-V4 compressed
 (CSA) rows, whose 448 NoPE values are quantized, and their 64 RoPE values too
 unless `skip_rope_quantization` is set; the indexer cache is stored losslessly.
@@ -452,10 +460,11 @@ change over 16 round trips.
 With integer bit widths, encode and decode are bound by the host link for
 conventional K/V Pages, so they take about the NVFP4 time scaled by the cold-page size. MLA
 latents and DeepSeek-V4 CSA rows need more decode work; with a fast host link (about 200 GB/s)
-their decode takes about 1.1-1.25x the NVFP4 time. Fractional bit widths, including the default,
-code every KV head of a Page on its own: on GB300 they take
-about 0.6-1.2x the NVFP4 time for conventional K/V and DeepSeek-V4 CSA Pages, and for MLA latents
-about 2.3-2.7x to encode and 4.4x to decode.
+their decode takes about 1.1-1.25x the NVFP4 time. Fractional bit widths code every KV head of a
+Page on its own and are bound by compute: on GB300, with the cold pages on the GPU's own CPU
+socket, they take 0.9-1.7x the NVFP4 time for conventional K/V and DeepSeek-V4 CSA Pages, and for
+MLA latents 3.6-4.2x to encode and about 6.2x to decode (0.6-1.2x, 2.3-2.7x, and 4.4x on the other
+socket, where NVFP4 is slower).
 
 For measured quality, encode and decode times, an end-to-end smoke test, a complete configuration,
 and how to confirm that Pages pass through the cold tier, see the

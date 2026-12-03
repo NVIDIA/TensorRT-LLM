@@ -18,6 +18,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import DataType
 from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm.llmapi.llm_args import (
     ColdPageQuantizationCompressionConfig,
+    MiniMaxM3SparseAttentionConfig,
     TorchLlmArgs,
     update_llm_args_with_extra_dict,
 )
@@ -46,6 +47,8 @@ def _create(
     *,
     active_kv_quant: QuantConfig | None = None,
     kv_dtype: str = "auto",
+    attn_backend: str = "TRTLLM",
+    sparse_attention_config: object = None,
 ) -> tuple[object, PretrainedConfig]:
     pretrained_config = PretrainedConfig(num_hidden_layers=2, num_key_value_heads=2, head_dim=128)
     pretrained_config.model_type = "llama"
@@ -54,7 +57,10 @@ def _create(
         spec_config=None,
         model=SimpleNamespace(
             model_config=SimpleNamespace(
-                quant_config=active_kv_quant, pretrained_config=pretrained_config
+                quant_config=active_kv_quant,
+                pretrained_config=pretrained_config,
+                attn_backend=attn_backend,
+                sparse_attention_config=sparse_attention_config,
             )
         ),
     )
@@ -79,7 +85,7 @@ def _admit(
 
 def test_defaults_and_dumps_keep_each_format_to_its_own_options() -> None:
     turboquant = _turboquant()
-    assert turboquant.turboquant_bits == 3.5
+    assert turboquant.turboquant_bits == 4.0
     assert type(turboquant.turboquant_bits) is float
     assert turboquant.turboquant_seed == 5
     assert not turboquant.skip_rope_quantization
@@ -91,7 +97,7 @@ def test_defaults_and_dumps_keep_each_format_to_its_own_options() -> None:
         "skip_rope_quantization": False,
         "mixed_precision_first_n": 0,
         "mixed_precision_last_n": 0,
-        "turboquant_bits": 3.5,
+        "turboquant_bits": 4.0,
         "turboquant_seed": 5,
     }
     # NVFP4 stays the default format, and its dump holds only the shared and the NVFP4 options.
@@ -189,7 +195,7 @@ def test_unsupported_settings_are_rejected_at_construction(options, match) -> No
     ("bits", "width", "error", "match"),
     [
         (4, 24, ValueError, "divisible by 16"),  # alignment of integer widths
-        (2.5, 96, ValueError, "divisible by 64"),  # fractional widths: a quarter in 16s
+        (2.5, 96, ValueError, "turboquant_bits=2.5 needs quantized widths divisible by 64"),
         (4, 560, NotImplementedError, "power-of-two rest"),  # 2 x 256 + 48
         (4, 1024, NotImplementedError, "fewer than 1024"),  # instance size
         (4, 496, NotImplementedError, "at most 4 power-of-two pieces"),  # 256+128+64+32+16
@@ -219,6 +225,65 @@ def test_codec_state_rejects_unsupported_vector_widths(bits, width, error, match
             num_kv_heads_per_layer=(1,),
             head_dim_per_layer=(width,),
         )
+
+
+@pytest.mark.parametrize("layout", ("head_dim_96", "skip_rope_128_with_32_rope"))
+def test_default_bits_keep_layouts_that_fractional_bits_reject(layout) -> None:
+    """Fractional bits need quantized widths divisible by 64; the default (4 bits) needs 16."""
+    skip_rope = layout == "skip_rope_128_with_32_rope"
+    if skip_rope:
+        head_dim = 128
+        pretrained_config = PretrainedConfig(
+            hidden_size=1024, num_attention_heads=8, head_dim=128, partial_rotary_factor=0.25
+        )
+        pretrained_config.model_type = "qwen3_5"
+    else:  # e.g. Phi-3-mini
+        head_dim, pretrained_config = 96, SimpleNamespace(model_type="phi3")
+    cache_config = SimpleNamespace(
+        tokens_per_block=32,
+        layers=(
+            AttentionLayerConfig(
+                layer_id=0,
+                buffers=[
+                    BufferConfig(role=role, size=32 * head_dim * 2) for role in ("key", "value")
+                ],
+            ),
+        ),
+    )
+
+    def build(config: ColdPageQuantizationCompressionConfig) -> object:
+        provider = TurboQuantColdPageQuantizationCompression(
+            config, pretrained_config=pretrained_config
+        )
+        return provider.build_codec_state(
+            cache_config,
+            runtime_dtype=DataType.BF16,
+            pp_layers=(0,),
+            num_kv_heads_per_layer=(1,),
+            head_dim_per_layer=(head_dim,),
+        )
+
+    state = build(_turboquant(skip_rope_quantization=skip_rope))
+    assert state.layer_layouts[0].buffers[0].quantized_range_elements == 96
+    with pytest.raises(
+        ValueError,
+        match=r"turboquant_bits=3.5 needs quantized widths divisible by 64; layer 0 key has 96\. "
+        r"Set kv_cache_compression_config.turboquant_bits to 2, 3, or 4",
+    ):
+        build(_turboquant(turboquant_bits=3.5, skip_rope_quantization=skip_rope))
+
+
+@pytest.mark.parametrize("bits", (2.5, 3.5))
+def test_fractional_bits_reject_a_token_major_kv_cache(bits) -> None:
+    """Fractional bits code each KV head of a Page together, so they need head-major Pages."""
+    with pytest.raises(ValueError, match="head-major KV cache, but attn_backend='VANILLA'"):
+        _create(_turboquant(turboquant_bits=bits), attn_backend="VANILLA")
+    minimax = MiniMaxM3SparseAttentionConfig(implementation="triton")
+    with pytest.raises(ValueError, match="head-major KV cache, but MiniMax-M3"):
+        _create(_turboquant(turboquant_bits=bits), kv_dtype="fp8", sparse_attention_config=minimax)
+    # Integer bits code every row on its own, in either layout; MiniMax-M3 keeps BF16 head-major.
+    assert _create(_turboquant(turboquant_bits=3), attn_backend="VANILLA")[0] is not None
+    assert _create(_turboquant(turboquant_bits=bits), sparse_attention_config=minimax)[0]
 
 
 def test_factory_builds_the_turboquant_provider() -> None:

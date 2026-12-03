@@ -919,8 +919,8 @@
           "type": "boolean"
         },
         "turboquant_bits": {
-          "default": 3.5,
-          "description": "TurboQuant bits per quantized value: one of 2, 2.5, 3, 3.5, or 4. 2, 3, and 4 are codebook bits per value, plus one BF16 scale per vector. 2.5 and 3.5 follow the paper: a quarter of the channels, those with the largest energy, take one bit more than the rest, so that with two BF16 scales a 128-value vector takes 2.5 or 3.5 bits per value. TurboQuant minimizes the reconstruction error (the paper's TurboQuant-mse).",
+          "default": 4.0,
+          "description": "TurboQuant bits per quantized value: one of 2, 2.5, 3, 3.5, or 4. 2, 3, and 4 are codebook bits per value, plus one BF16 scale per vector. 2.5 and 3.5 follow the paper: a quarter of the channels, those with the largest energy, take one bit more than the rest, so that with two BF16 scales a 128-value vector takes 2.5 or 3.5 bits per value; they need quantized widths divisible by 64 and a head-major KV cache. TurboQuant minimizes the reconstruction error (the paper's TurboQuant-mse).",
           "enum": [
             2,
             2.5,

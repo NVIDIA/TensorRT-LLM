@@ -6103,7 +6103,7 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         "one, with the same sink pages): the high layers would share that layer's "
         "page group, which the cold-page codec cannot split.")
     turboquant_bits: float = Field(
-        default=3.5,
+        default=4.0,
         status="prototype",
         json_schema_extra={"enum": list(_TURBOQUANT_BITS)},
         description=
@@ -6111,7 +6111,8 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         "2, 3, and 4 are codebook bits per value, plus one BF16 scale per vector. "
         "2.5 and 3.5 follow the paper: a quarter of the channels, those with the "
         "largest energy, take one bit more than the rest, so that with two BF16 "
-        "scales a 128-value vector takes 2.5 or 3.5 bits per value. TurboQuant "
+        "scales a 128-value vector takes 2.5 or 3.5 bits per value; they need "
+        "quantized widths divisible by 64 and a head-major KV cache. TurboQuant "
         "minimizes the reconstruction error (the paper's TurboQuant-mse).")
     turboquant_seed: NonNegativeInt = Field(
         default=5,

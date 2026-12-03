@@ -5328,6 +5328,33 @@ def validate_kv_cache_compression_compatibility(
             f"mode {mode.name}; use {guidance}")
 
 
+def _reject_token_major_kv_for_fractional_bits(bits: float,
+                                               model_config: ModelConfig,
+                                               active_kv_is_fp8: bool) -> None:
+    """Reject fractional TurboQuant bits for a token-major main K/V cache.
+
+    Fractional bits choose a channel split per KV head and code each head's
+    rows of a Page together, so they need head-major Pages
+    ([heads, tokens, dim]).
+    """
+    layout = None
+    if model_config.attn_backend.upper() == "VANILLA":
+        layout = "attn_backend='VANILLA'"
+    sparse = model_config.sparse_attention_config
+    if getattr(sparse, "algorithm", None) == "minimax_m3":
+        from ..attention.backends.sparse.minimax_m3 import \
+            MiniMaxM3KVCacheManagerV2
+        dtype = tensorrt_llm.bindings.DataType.FP8 if active_kv_is_fp8 else None
+        if not MiniMaxM3KVCacheManagerV2.main_kv_is_head_major(sparse, dtype):
+            layout = ("MiniMax-M3 sparse attention with the triton "
+                      "implementation and an FP8 KV cache")
+    if layout is not None:
+        raise ValueError(
+            f"turboquant_bits={bits:g} needs a head-major KV "
+            f"cache, but {layout} stores K and V token-major. Set "
+            "kv_cache_compression_config.turboquant_bits to 2, 3, or 4.")
+
+
 def create_kv_cache_compression_manager(
     config: Optional[KvCacheCompressionConfig],
     *,
@@ -5368,11 +5395,14 @@ def create_kv_cache_compression_manager(
                     "TurboQuant cold pages of an FP8 KV cache require a device "
                     "with compute capability 8.9 or newer; use an FP16 or BF16 "
                     "KV cache on this device.")
+            model_config = model_engine.model.model_config
+            if config.turboquant_bits % 1:
+                _reject_token_major_kv_for_fractional_bits(
+                    config.turboquant_bits, model_config, active_kv_is_fp8)
             # The TurboQuant codec imports Triton; keep executor startup lazy.
             from ..kv_cache_compression.quantization_for_cold_page.turboquant_quantization import \
                 TurboQuantColdPageQuantizationCompression
 
-            model_config = model_engine.model.model_config
             return TurboQuantColdPageQuantizationCompression(
                 config, pretrained_config=model_config.pretrained_config)
         if active_kv_is_nvfp4:
