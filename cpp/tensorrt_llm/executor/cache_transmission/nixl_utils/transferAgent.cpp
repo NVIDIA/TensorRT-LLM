@@ -1178,6 +1178,9 @@ NixlTransferAgent::NixlTransferAgent(BaseAgentConfig const& config)
     , mProgressThreadDelayUs{config.progressThreadDelayUs}
     , mNumWorkers{resolveNumWorkers(config)}
 {
+    TLLM_CHECK_WITH_INFO(mProgressThreadDelayUs <= static_cast<uint64_t>(std::numeric_limits<int>::max()),
+        "NIXL progressThreadDelayUs must be <= %d, got %llu", std::numeric_limits<int>::max(),
+        static_cast<unsigned long long>(mProgressThreadDelayUs));
     bool const mpiEnabled = !common::getBoolEnv("TLLM_DISABLE_MPI");
     TLLM_CHECK_WITH_INFO(config.rank.has_value() == config.worldSize.has_value(),
         "NIXL agent config fields 'rank' and 'worldSize' must be specified together");
@@ -1471,13 +1474,18 @@ void NixlTransferAgent::loadRemoteAgent(std::string const& name, AgentDesc const
         }
     }
     auto const& dramRegions = agentDesc.getDramRegions();
-    if (!dramRegions.empty())
+    if (dramRegions.empty())
     {
-        auto& remoteDramMap = mRemoteDramRegionInfo[name];
+        mRemoteDramRegionInfo.erase(name);
+    }
+    else
+    {
+        VramRegionMap remoteDramMap;
         for (auto const& r : dramRegions)
         {
             remoteDramMap[r.baseAddr] = {r.totalLen, r.chunkSize};
         }
+        mRemoteDramRegionInfo[name] = std::move(remoteDramMap);
     }
 }
 
@@ -1595,6 +1603,7 @@ bool NixlTransferAgent::peerSupportsBounce(std::string const& name) const
     auto [xferSrc, xferDst] = VmmDescSplitter::splitAndCoalesceTransferDescs(request.getSrcDescs(),
         request.getDstDescs(), localRegionMap, remoteRegionMap, !common::getEnvNixlDisableCoalesce());
 
+    mLastSubmittedDescCount.store(xferSrc.getDescs().size(), std::memory_order_relaxed);
     auto status = postXferRequest(request.getOp(), xferSrc, xferDst, request.getRemoteName(), request.getSyncMessage());
     TLLM_CHECK_WITH_INFO(status != nullptr,
         " rank: %d createXferReq failed (see warning above) selfname: %s remoteAgent name: %s", mRank, mName.c_str(),

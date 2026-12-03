@@ -225,9 +225,21 @@ TEST(AgentDescTest, SerializeDeserializeWithDramRegions)
     EXPECT_EQ(decoded.getDramRegions()[1].baseAddr, 0x550040000000UL);
     EXPECT_EQ(decoded.getDramRegions()[1].totalLen, 536870912U);
 
-    // Empty DRAM regions must keep the legacy wire representation unchanged.
+    // Empty DRAM regions must keep the legacy wire representation byte-for-byte unchanged
+    // (ending right after the bounce handshake, with no trailing DRAM region count).
     AgentDesc const noDram{nixlBlob, vramRegions};
-    EXPECT_LT(noDram.serialize().size(), serialized.size());
+    std::string expectedLegacy;
+    appendSize(expectedLegacy, nixlBlob.size());
+    expectedLegacy += nixlBlob;
+    appendSize(expectedLegacy, vramRegions.size());
+    for (auto const& r : vramRegions)
+    {
+        expectedLegacy.append(reinterpret_cast<char const*>(&r.baseAddr), sizeof(r.baseAddr));
+        appendSize(expectedLegacy, r.totalLen);
+        appendSize(expectedLegacy, r.chunkSize);
+    }
+    appendSize(expectedLegacy, 0); // empty bounce handshake
+    EXPECT_EQ(noDram.serialize(), expectedLegacy);
     EXPECT_TRUE(AgentDesc::deserialize(noDram.serialize()).getDramRegions().empty());
 
     // Malformed DRAM region counts and geometry must be rejected before allocation, matching VRAM bounds.

@@ -402,6 +402,7 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
         )
         cpp_agent.assert_called_once_with(base_config.return_value)
 
+    @pytest.mark.cpu_only
     @patch(f"{_AGENT_CPP_MODULE}.CppNixlTransferAgent")
     @patch(f"{_AGENT_CPP_MODULE}.BaseAgentConfig")
     def test_nixl_tuning_and_worker_precedence_forwarded(self, base_config, cpp_agent):
@@ -447,6 +448,8 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
 
         with self.assertRaises(ValueError):
             BindingsNixlTransferAgent("negDelay", progress_thread_delay_us=-1)
+        with self.assertRaises(ValueError):
+            BindingsNixlTransferAgent("overflowDelay", progress_thread_delay_us=(1 << 31))
         with self.assertRaises(ValueError):
             BindingsNixlTransferAgent("zeroWorkers", num_workers=0)
 

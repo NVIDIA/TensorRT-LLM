@@ -792,6 +792,7 @@
         "nixl_progress_thread_delay_us": {
           "default": 2000,
           "description": "Event-wait timeout in microseconds for the NIXL progress thread (nixlAgentConfig::pthrDelay) on disaggregated KV transceiver agents. Default 2000 us lets the progress thread wait for worker events instead of busy-spinning a CPU core when idle; set to 0 to revert to standard NIXL zero-timeout polling. Isolated per agent so KVCM2 remote-cache NIXL agents keep 0 us polling.",
+          "maximum": 2147483647,
           "minimum": 0,
           "title": "Nixl Progress Thread Delay Us",
           "type": "integer"
