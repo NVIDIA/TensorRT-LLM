@@ -528,7 +528,8 @@ class RequestBroadcaster:
             # Preserve the original envelopes on rank 0.
             self._broadcast_requests(new_requests)
         else:
-            new_requests = self._broadcast_requests(new_requests)
+            with self.hang_detector.pause():
+                new_requests = self._broadcast_requests(new_requests)
         return new_requests
 
     def _single_round(self, prefer_cpu: bool) -> bool:

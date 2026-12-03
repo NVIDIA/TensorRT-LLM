@@ -83,7 +83,7 @@ from ..disaggregation.orchestration.pp_termination import \
     DisaggPPTerminationHandler
 from ..disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from ..distributed import Distributed
-from ..distributed.communicator import ReduceOp, get_safe_broadcast_status_dump
+from ..distributed.communicator import ReduceOp
 from ..distributed.mpi_polling import recv_until, try_recv
 from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import settings as monitor_settings
@@ -1629,8 +1629,6 @@ class PyExecutor:
 
         self.hang_detector = HangDetector(timeout=hang_detection_timeout,
                                           on_detected=on_detected)
-        self.hang_detector.register_status_provider(
-            get_safe_broadcast_status_dump)
         (self._hang_diagnostics, self._hang_diagnostic_forward_event
          ) = create_executor_hang_diagnostics(self.global_rank,
                                               self.hang_detector,
