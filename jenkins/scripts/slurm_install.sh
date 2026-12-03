@@ -176,7 +176,8 @@ slurm_install_setup() {
             retry_command --timeout 2700 bash -c "cd $llmSrcNode && pip3 install --retries 10 -r requirements-grpc-smg.txt"
             retry_command --timeout 2700 bash -c "cd $resourcePathNode && pip3 install --retries 10 --force-reinstall --no-deps TensorRT-LLM/tensorrt_llm-*.whl"
         fi
-        if [[ -n "${MODEL_EXPRESS_VERSION:-}" && "$stageName" == *-ModelExpress-* ]]; then
+        # The sbatch launch script exports MODEL_EXPRESS_VERSION for ModelExpress stages only.
+        if [[ -n "${MODEL_EXPRESS_VERSION:-}" ]]; then
             # The wheel goes in with --no-deps, so its `mx` extra never applies.
             retry_command --timeout 2700 pip3 install --retries 10 "modelexpress==${MODEL_EXPRESS_VERSION}"
         fi

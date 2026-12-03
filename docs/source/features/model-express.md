@@ -442,9 +442,10 @@ Qwen3 profile rows `qwen3-tied-bf16-tp1` / `qwen3-tied-bf16-tp2` load the tied
 Qwen3-4B checkpoint, with an optional model path override in
 `TRTLLM_MX_QWEN3_TIED_MODEL`.
 
-The dedicated CI stages own isolated Redis and ModelExpress 0.5.1
-sidecars. Coverage is tiered so that pull requests pay for one lightweight
-end-to-end canary while every qualified family still runs on each main commit:
+The H100 stages run isolated Redis and ModelExpress 0.5.1 servers as pod
+sidecars; the Blackwell stage runs them as Slurm job steps (below). Coverage is
+tiered so that pull requests pay for one lightweight end-to-end canary while
+every qualified family still runs on each main commit:
 
 | Stage | When it runs | Rows |
 | --- | --- | --- |
@@ -453,8 +454,8 @@ end-to-end canary while every qualified family still runs on each main commit:
 | `DGX_H100-4_GPUs-PyTorch-ModelExpress-OnDemand-1` | On demand only | Every TP=2 row |
 | `DGX_B200-2_GPUs-PyTorch-ModelExpress-OnDemand-1` | On demand only | `llama-bf16-tp1` and `qwen3-bf16-tp1` on Blackwell |
 
-The two-GPU stages are classified as multi-GPU, so running either of them on a
-pull request requires the `ci: full pre-merge approved` label; the pre-merge
+Every ModelExpress stage is multi-GPU, so running any of them on a pull
+request requires the `ci: full pre-merge approved` label; the pre-merge
 stage is also selected automatically when a multi-GPU file changes. Trigger
 them directly with:
 
