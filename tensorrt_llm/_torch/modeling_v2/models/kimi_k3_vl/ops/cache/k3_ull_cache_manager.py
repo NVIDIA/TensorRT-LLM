@@ -528,19 +528,18 @@ class K3UllCacheManager(KimiK3HybridCacheManager):
     docstring)."""
 
     @override
-    def __init__(self, *args, **kwargs) -> None:
-        # kv_cache_config is MambaHybridCacheManagerV2's tenth positional parameter.
-        kv_cache_config = kwargs.get("kv_cache_config", args[9] if len(args) > 9 else None)
+    def __init__(self, **pool_args) -> None:
+        kv_cache_config = pool_args.get("kv_cache_config")
         if getattr(kv_cache_config, "enable_kv_pool_rebalance", False):
             raise ValueError(
                 "KDA checkpoint views are bound once to the SSM pool's slot count: set "
                 "kv_cache_config.enable_kv_pool_rebalance=False"
             )
-        if kwargs.get("kda_draft_records", False):
+        if pool_args.get("kda_draft_records", False):
             raise ValueError("KDA checkpoints replace the KDA draft records")
-        if kwargs.get("mamba_ssm_stochastic_rounding", False):
+        if pool_args.get("mamba_ssm_stochastic_rounding", False):
             raise ValueError("KDA checkpoints do not round the recurrent state stochastically")
-        super().__init__(*args, **kwargs)
+        super().__init__(**pool_args)
 
     @override
     def _initialize_spec_state(self) -> K3UllKdaCheckpointState | None:
