@@ -96,7 +96,14 @@ def validate_video_frame_indices(indices: list[int], frame_count: int, frame_bud
 
 def _source_metadata(record: Mapping[str, Any], count: int) -> dict[str, Any]:
     total = record.get("total_num_frames")
-    total = count if total is None else operator.index(total)
+    indices = record.get("frames_indices")
+    if total is not None:
+        total = operator.index(total)
+    elif indices is not None:
+        # Without a source count, the clip ends at its last delivered frame.
+        total = max([count, *(operator.index(i) + 1 for i in indices)])
+    else:
+        total = count
     fps = record.get("fps")
     duration = record.get("duration")
     if total <= 0 or count <= 0:
@@ -108,7 +115,6 @@ def _source_metadata(record: Mapping[str, Any], count: int) -> dict[str, Any]:
     if fps is not None and (not math.isfinite(fps) or fps <= 0):
         raise ValueError("Video source FPS must be finite and positive")
 
-    indices = record.get("frames_indices")
     if indices is None:
         if total != count:
             # Legacy sparse arrays carry only their duration. Use a uniform local timeline.
@@ -150,6 +156,21 @@ def video_metadata_records(records: Any, count: int) -> Sequence[Mapping[str, An
     return records
 
 
+def _apply_video_metadata(
+    attached: Mapping[str, Any], record: Mapping[str, Any]
+) -> Mapping[str, Any]:
+    """Replace the decoder's record only when the request names its source frames."""
+    given = {key: value for key, value in record.items() if value is not None}
+    if "total_num_frames" in given or "frames_indices" in given:
+        return record
+    merged = dict(attached)
+    if "fps" in given or "duration" in given:
+        # The decoder derived its duration from its FPS. Replace the clock as a unit.
+        merged.pop("fps", None)
+        merged.pop("duration", None)
+    return {**merged, **given}
+
+
 def prepare_video_inputs(
     videos: Sequence[VideoData],
     kwargs: Mapping[str, Any],
@@ -160,8 +181,14 @@ def prepare_video_inputs(
     options = video_sampling_options(kwargs)
     records = options.get("video_metadata")
     if records is None:
-        records = [getattr(video, "metadata", {}) for video in videos]
-    records = video_metadata_records(records, len(videos))
+        records = video_metadata_records(
+            [getattr(video, "metadata", {}) for video in videos], len(videos)
+        )
+    else:
+        records = [
+            _apply_video_metadata(getattr(video, "metadata", None) or {}, record)
+            for video, record in zip(videos, video_metadata_records(records, len(videos)))
+        ]
     frames = []
     metadata = []
     for video, record in zip(videos, records):
