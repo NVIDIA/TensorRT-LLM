@@ -1192,11 +1192,15 @@ def test_prompt_embeds_admission(case: str, match: str | None) -> None:
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
 @pytest.mark.parametrize("v2", [True, False], ids=["v2", "v1"])
-def test_prompt_embeds_disaggregated_deployment_checks(request_type: str,
-                                                       v2: bool) -> None:
-    # Both roles pass the full checks; the V1 transceiver cannot key blocks by rows.
+@pytest.mark.parametrize("schedule_style",
+                         [None, "CONTEXT_FIRST", "GENERATION_FIRST"])
+def test_prompt_embeds_disaggregated_deployment_checks(
+        request_type: str, v2: bool, schedule_style: str | None) -> None:
+    # Both roles pass the full checks; the V1 transceiver cannot key blocks by rows,
+    # and with generation_first neither role can check the other's rows.
     # The generation role holds only the identity of float32 rows for a float16 model.
-    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.disaggregated_params import (DisaggregatedParams,
+                                                   DisaggScheduleStyle)
     from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 
     _, pe = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
@@ -1205,10 +1209,18 @@ def test_prompt_embeds_disaggregated_deployment_checks(request_type: str,
         SamplingParams(max_tokens=1),
         prompt_embeds=pe.identity_only()
         if request_type == "generation_only" else pe,
-        disaggregated_params=DisaggregatedParams(request_type=request_type),
+        disaggregated_params=DisaggregatedParams(
+            request_type=request_type,
+            schedule_style=None
+            if schedule_style is None else DisaggScheduleStyle[schedule_style],
+        ),
     )
     worker = _prompt_embeds_worker("float16", keys_rows=v2)
-    if v2:
+    if schedule_style == "GENERATION_FIRST":
+        with pytest.raises(RequestError,
+                           match="schedule_style generation_first"):
+            BaseWorker._check_prompt_embeds(worker, request)
+    elif v2:
         BaseWorker._check_prompt_embeds(worker, request)
     else:
         with pytest.raises(RequestError, match="use_kv_cache_manager_v2"):
