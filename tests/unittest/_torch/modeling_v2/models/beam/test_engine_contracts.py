@@ -102,7 +102,7 @@ def test_route_requires_loader_before_reading_checkpoint(route_setup) -> None:
         with pytest.raises(NoTarget, match="checkpoint_loader=BeamNvfp4CheckpointLoader"):
             routing.route(model_config, llm_args, (10, 3))
     assert reads == []
-    llm_args.checkpoint_loader = object.__new__(weights.BeamNvfp4CheckpointLoader)
+    llm_args.checkpoint_loader = weights.BeamNvfp4CheckpointLoader()
     assert routing.route(model_config, llm_args, (10, 3)) is Target
     llm_args.checkpoint_loader = None
     llm_args.checkpoint_format = "beam_nvfp4"

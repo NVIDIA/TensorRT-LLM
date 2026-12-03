@@ -19,6 +19,7 @@ def _worker(req_to_slot):
         _ctx_buf_inited=True,
         _req_to_slot=dict(req_to_slot),
         _req_ctx_pos={},
+        _pending_disagg_imports={},
         _free_slots=[],
         _graph_dummy_id_floor=1 << 30,
         _dummy_slot=DUMMY_SLOT,

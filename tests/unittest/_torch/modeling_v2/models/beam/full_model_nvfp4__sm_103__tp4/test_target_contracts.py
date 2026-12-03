@@ -73,6 +73,7 @@ def test_checkpoint_digests_follow_diagnostic_mode(diagnostics, tmp_path) -> Non
     target = SimpleNamespace(
         checkpoint_dir=checkpoint,
         model=SimpleNamespace(diagnostics=diagnostics, load=load),
+        draft_model=None,
         load_record=None,
         kv_cache_quant_algo=None,
     )

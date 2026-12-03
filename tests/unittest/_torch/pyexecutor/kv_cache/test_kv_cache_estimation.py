@@ -630,6 +630,7 @@ def _make_creator(
     c._max_beam_width = max_beam_width
     c._net_max_seq_len = 2048
     c._speculative_config = None
+    c._is_disagg = False
     c._dummy_reqs = dummy_reqs
 
     c._mapping = Mock(enable_attention_dp=enable_attention_dp, tp_size=tp_size, cp_config={})
