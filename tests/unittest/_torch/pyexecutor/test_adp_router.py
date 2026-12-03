@@ -2801,3 +2801,101 @@ class TestDefaultADPRouterGraphBucketGuard:
             )
             is None
         )
+
+    @pytest.mark.parametrize(
+        ("cuda_graphs_enabled", "expected_sizes"),
+        [(True, (4, 8, 16)), (False, None)],
+        ids=["enabled", "disabled"],
+    )
+    def test_py_executor_forwards_cuda_graph_batch_sizes_to_adp_router(
+        self, monkeypatch, cuda_graphs_enabled, expected_sizes
+    ):
+        from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+        from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+
+        class _StopAtRouterCreate(Exception):
+            pass
+
+        captured: list[object] = []
+
+        def fake_create(**kwargs):
+            captured.append(kwargs.get("cuda_graph_batch_sizes"))
+            raise _StopAtRouterCreate
+
+        import torch
+
+        stream = SimpleNamespace(wait_stream=Mock())
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(torch.cuda, "Stream", lambda: stream)
+        monkeypatch.setattr(torch.cuda, "Event", Mock())
+        monkeypatch.setattr(py_executor_mod, "ExecutorRequestQueue", Mock())
+        monkeypatch.setattr(py_executor_mod, "mpi_disabled", lambda: True)
+        monkeypatch.setattr(py_executor_mod.ADPRouter, "create", staticmethod(fake_create))
+
+        active_cfg = object() if cuda_graphs_enabled else None
+        kv_manager = SimpleNamespace(
+            is_estimating_kv_cache=False,
+            event_buffer_max_size=0,
+            enable_block_reuse=False,
+            tokens_per_block=128,
+            get_kv_cache_stats=lambda: SimpleNamespace(max_num_blocks=0),
+            get_max_resource_count=lambda: 0,
+        )
+        resource_manager = SimpleNamespace(
+            resource_managers={ResourceManagerType.KV_CACHE_MANAGER: kv_manager}
+        )
+        scheduler = SimpleNamespace(set_retiring_gen_receives_probe=lambda probe: None)
+        dist = SimpleNamespace(
+            rank=0,
+            tp_rank=0,
+            tp_size=2,
+            world_size=2,
+            pp_size=1,
+            cp_size=1,
+            mapping=object(),
+            barrier=Mock(),
+        )
+        engine = SimpleNamespace(
+            enable_attention_dp=True,
+            spec_config=None,
+            is_spec_decode=False,
+            enable_in_graph_sampling=False,
+            enable_overlap_headroom=False,
+            mm_encoder_item_scheduling_enabled=False,
+            spec_decode_fast_paths=False,
+            uses_torch_compile=False,
+            cuda_graph_config=active_cfg,
+            _cuda_graph_batch_sizes=[16, 4, 8, 4],
+            cuda_graph_runner=SimpleNamespace(enabled=cuda_graphs_enabled),
+            model=SimpleNamespace(),
+            llm_args=SimpleNamespace(
+                max_stats_len=1,
+                max_num_tokens=32,
+                print_iter_log=False,
+                enable_iter_perf_stats=False,
+                enable_iter_req_stats=False,
+                iter_perf_stats_interval=1,
+                stream_interval=1,
+                return_perf_metrics=False,
+                attention_dp_config=None,
+                kv_connector_config=None,
+                cuda_graph_config=active_cfg,
+                batch_wait_timeout_ms=0,
+                batch_wait_timeout_iters=0,
+                batch_wait_max_tokens_ratio=0,
+                enable_client_io_during_gpu_wait=False,
+            ),
+            get_max_num_sequences=lambda: 8,
+        )
+
+        with pytest.raises(_StopAtRouterCreate):
+            py_executor_mod.PyExecutor(
+                resource_manager,
+                scheduler,
+                engine,
+                SimpleNamespace(warmup=lambda model_engine: None),
+                dist,
+                max_num_sequences=8,
+            )
+
+        assert captured == [expected_sizes]
