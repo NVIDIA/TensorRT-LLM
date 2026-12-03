@@ -92,7 +92,21 @@ def intervals_mapped(
     bad: int,
     scratch: np.ndarray | None,
 ) -> bool:
-    """Return ``True`` when every page in every interval is mapped across all pools."""
+    """Return ``True`` when every page in every interval is mapped across all pools.
+
+    Args:
+        host: Contiguous CPU ``int32`` table of shape ``[pools, rows, kv_factor, columns]``.
+        host_pools: 1-D integer sequence of host table pool indices to inspect.
+        scratch_pools: 1-D integer sequence of compact pool indices matching ``scratch`` axis 0.
+        batch_rows: 1-D integer sequence mapping batch row indices to ``host`` axis 1.
+        row_ids: 1-D integer sequence of batch row indices for each interval.
+        begin: 1-D integer sequence of starting column indices for each interval.
+        counts: 1-D integer sequence of column counts for each interval.
+        limit: Exclusive valid column bound in ``host``.
+        bad: Sentinel page index representing an unmapped page.
+        scratch: Optional contiguous CPU ``int32`` array of shape ``[scratch_pools, rows, 2]``
+            holding ``[begin, end)`` SWA scratch ranges, or ``None``.
+    """
     module = _module if _available else _resolve_module()
     if module is None:
         return False
@@ -132,7 +146,24 @@ def page_check(
     block: int,
     bad: int,
 ) -> int:
-    """Return ``1`` when every checked step page is mapped, else ``0`` for Python fallback."""
+    """Return ``1`` when every checked step page is mapped, else ``0`` for Python fallback.
+
+    Args:
+        starts: 1-D integer sequence of query write start token positions.
+        lengths: 1-D integer sequence of query write lengths.
+        floors: 1-D integer sequence of minimum writable SWA token positions.
+        allocated: 1-D integer sequence of allocated token capacities per request.
+        owner_starts: 1-D integer sequence of compression source start positions.
+        owner_ends: 1-D integer sequence of compression source end positions.
+        ratios: Contiguous CPU ``int64`` 1-D array of unique compression ratios.
+        group_pools: Contiguous CPU ``int64`` 1-D array of host pool indices to check.
+        group_of: Contiguous CPU ``int64`` 1-D array mapping each pool entry to its group index.
+        batch_rows: 1-D integer sequence of host table row indices for the checked requests.
+        host: Contiguous CPU ``int32`` table of shape ``[pools, rows, kv_factor, columns]``.
+        page_count: Exclusive valid column bound for page tables.
+        block: Tokens per cache block.
+        bad: Sentinel page index representing an unmapped page.
+    """
     module = _module if _available else _resolve_module()
     if module is None:
         return 0
@@ -423,7 +454,24 @@ def host_lengths(
     out_totals: np.ndarray,
     out_request_types: np.ndarray,
 ) -> int | None:
-    """Populate per-sequence host lengths and return max host KV length, or ``None`` on fallback."""
+    """Populate per-sequence host lengths and return max host KV length, or ``None`` on fallback.
+
+    Args:
+        prompt_lens: 1-D integer sequence of prompt lengths (length ``n``).
+        cached: 1-D integer sequence of cached token counts per sequence (length ``n``).
+        seq_lens_kv: Contiguous CPU ``int32`` 1-D array of current step KV token counts (``[n]``).
+        num_contexts: Number of leading context requests (``0 <= num_contexts <= n``).
+        extra: Extra reserved KV tokens added only to ``out_host_kv``.
+        out_prompt: Contiguous CPU ``int32`` 1-D output buffer (length ``>= n``) for prompt lengths.
+        out_kv: Contiguous CPU ``int32`` 1-D output buffer (length ``>= n``) for ``cached + seq_lens_kv``
+            without ``extra``.
+        out_host_kv: Contiguous CPU ``int32`` 1-D output buffer (length ``>= n``) for
+            ``out_kv + extra`` (host reservation lengths).
+        out_totals: Contiguous CPU ``int32`` 1-D output buffer (length ``>= 2``) receiving
+            ``[sum(out_kv[:num_contexts]), sum(out_kv[num_contexts:n])]``.
+        out_request_types: Contiguous CPU ``int32`` 1-D output buffer (length ``>= n``) receiving
+            ``0`` for context rows and ``1`` for generation rows.
+    """
     module = _module if _available else _resolve_module()
     if module is None:
         return None
