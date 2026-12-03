@@ -33,7 +33,9 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     _is_disagg_context_server,
     _mamba_effective_tp_size,
     _promote_intermediate_states,
+    _resolve_base_geometry_from_params,
     _stack_state_views,
+    resolve_mamba_base_geometry,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
     MambaHybridCacheManagerV2,
@@ -626,12 +628,37 @@ class KDAReplayState:
         )
         if not local_layers:
             return None
-        tp_size = _mamba_effective_tp_size(mapping)
+        from tensorrt_llm._torch.models.modeling_utils import get_model_config_recurrent_state_spec
+        from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
+        geometry = None
+        if isinstance(params, MambaKVCacheParams):
+            spec = get_model_config_recurrent_state_spec(model_config)
+            geometry = (
+                resolve_mamba_base_geometry(spec, mapping)
+                if spec is not None
+                else _resolve_base_geometry_from_params(params, mapping, conv_state_layout="q_k_v")
+            )
+        if geometry is not None:
+            num_heads, head_v_dim, head_k_dim = geometry.ssm_state_shape
+            conv_window = geometry.conv_state_shape[1]
+            model_dtype = geometry.conv_state_dtype
+            ssm_cache_dtype = geometry.ssm_state_dtype
+        else:
+            tp_size = _mamba_effective_tp_size(mapping)
+            num_heads = params.num_heads // tp_size
+            head_v_dim = params.head_dim
+            head_k_dim = params.state_size
+            conv_window = params.conv_kernel - 1
+            model_dtype = getattr(params, "dtype", None)
+            # Kimi K3 keeps an fp32 recurrent state unless the cache
+            # configuration opts in to bf16 (resolve_kimi_ssm_cache_dtype).
+            ssm_cache_dtype = params.mamba_ssm_cache_dtype or torch.float32
         quant_config = model_config.quant_config
         stochastic_rounding = kwargs.get(
             "mamba_ssm_stochastic_rounding",
             getattr(quant_config, "mamba_ssm_stochastic_rounding", False)
-            and params.mamba_ssm_cache_dtype == torch.float16,
+            and ssm_cache_dtype == torch.float16,
         )
         kda_mtp_replay = kwargs.get("kda_mtp_replay")
         if kda_mtp_replay is None:
@@ -641,29 +668,26 @@ class KDAReplayState:
             )
         state = cls(num_spec, draft_records=kwargs.get("kda_draft_records", False))
         if kda_mtp_replay:
-            num_heads = params.num_heads // tp_size
             reason = kda_mtp_replay_unsupported_reason(
                 tokens_per_gen_step=num_spec + 1,
                 decoding_type=getattr(spec_config, "decoding_type", None),
                 num_heads=num_heads,
-                head_k_dim=params.state_size,
-                head_v_dim=params.head_dim,
-                conv_window=params.conv_kernel - 1,
-                model_dtype=params.dtype,
-                # Kimi K3 keeps an fp32 recurrent state unless the cache
-                # configuration opts in to bf16 (resolve_kimi_ssm_cache_dtype).
-                ssm_cache_dtype=params.mamba_ssm_cache_dtype or torch.float32,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                conv_window=conv_window,
+                model_dtype=model_dtype,
+                ssm_cache_dtype=ssm_cache_dtype,
                 stochastic_rounding=stochastic_rounding,
                 draft_records=state.draft_records,
             )
             if reason is None:
-                layout = _kda_mtp_replay_layout(num_spec + 1, num_heads, params.head_dim)
+                layout = _kda_mtp_replay_layout(num_spec + 1, num_heads, head_v_dim)
                 return layout, local_layers, False
         layout = _kda_replay_layout(
             num_spec,
-            params.num_heads // tp_size,
-            params.head_dim,
-            params.conv_kernel - 1,
+            num_heads,
+            head_v_dim,
+            conv_window,
             draft_records=state.draft_records,
         )
         return layout, local_layers, stochastic_rounding

@@ -26,7 +26,9 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     _is_disagg_context_server,
     _mamba_effective_tp_size,
     _promote_intermediate_states,
+    _resolve_base_geometry_from_params,
     _stack_state_views,
+    resolve_mamba_base_geometry,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
     MambaHybridCacheManagerV2,
@@ -1271,27 +1273,55 @@ def _estimated_gdn_replay_state(
     )
     if not local_layers:
         return None
-    ssm_cache_dtype = params.mamba_ssm_cache_dtype or params.dtype
+    from tensorrt_llm._torch.models.modeling_utils import get_model_config_recurrent_state_spec
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
+    geometry = None
+    if isinstance(params, MambaKVCacheParams):
+        spec = get_model_config_recurrent_state_spec(model_config)
+        geometry = (
+            resolve_mamba_base_geometry(spec, mapping)
+            if spec is not None
+            else _resolve_base_geometry_from_params(params, mapping, conv_state_layout="q_k_v")
+        )
+    if geometry is not None:
+        ssm_cache_dtype = geometry.ssm_state_dtype
+        conv_state_dtype = geometry.conv_state_dtype
+        conv_state_shape = geometry.conv_state_shape
+        ssm_state_shape = geometry.ssm_state_shape
+        conv_section_dims = geometry.conv_section_dims
+        n_groups_per_rank = geometry.n_groups_per_rank
+        global_n_groups = geometry.global_n_groups
+    else:
+        tp_size = _mamba_effective_tp_size(mapping)
+        ssm_cache_dtype = params.mamba_ssm_cache_dtype or params.dtype
+        conv_state_dtype = params.dtype
+        conv_state_shape = ()
+        ssm_state_shape = (params.num_heads // tp_size, params.head_dim, params.state_size)
+        conv_section_dims = ()
+        n_groups_per_rank = params.n_groups // tp_size
+        global_n_groups = params.n_groups
     use_replay, _ = _gdn_replay_gate(spec_config, ssm_cache_dtype)
     if not use_replay:
         return None
-    tp_size = _mamba_effective_tp_size(mapping)
     layer_ids = tuple(range(local_layers))
     layout = MambaStateLayout(
         layer_mask=(True,) * local_layers,
         pp_layers=layer_ids,
         mamba_pp_layers=layer_ids,
         mapping=mapping,
-        conv_state_shape=(),
-        ssm_state_shape=(params.num_heads // tp_size, params.head_dim, params.state_size),
-        conv_state_dtype=params.dtype,
+        conv_state_shape=conv_state_shape,
+        ssm_state_shape=ssm_state_shape,
+        conv_state_dtype=conv_state_dtype,
         ssm_state_dtype=ssm_cache_dtype,
-        n_groups_per_rank=params.n_groups // tp_size,
+        n_groups_per_rank=n_groups_per_rank,
         max_batch_size=0,
         state_index_capacity=0,
         slot_capacity=None,
         spec_config=spec_config,
+        conv_section_dims=conv_section_dims,
         conv_state_layout="q_k_v",
+        global_n_groups=global_n_groups,
     )
     requested, reason = _flashinfer_ring_replay_reason(layout, spec_config, use_replay)
     if requested and reason is None:

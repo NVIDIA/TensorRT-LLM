@@ -103,6 +103,8 @@ from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            MambaHybridCacheManagerV2,
                                            MixedMambaHybridCacheManager,
                                            use_py_mamba_cache_manager)
+from .kv_cache.mamba_cache_manager.common import (resolve_mamba_layer_masks,
+                                                  resolve_mamba_state_layout)
 from .llm_request import ExecutorResponse, LlmRequestState
 from .model_engine import ModelEngine
 from .py_executor import PyExecutor, PyExecutorResources
@@ -5099,29 +5101,35 @@ def _create_kv_cache_manager(
         if max_beam_width > 1:
             raise ValueError(
                 "MambaHybridCacheManager + beam search is not supported yet.")
-        mamba_params = (extract_mamba_kv_cache_params(
-            _model_config, spec_config=spec_config) if isinstance(
-                _model_config, ModelConfig) else extract_mamba_kv_cache_params(
-                    config,
-                    spec_config=spec_config,
-                    quant_config=quant_config,
-                ))
-        mamba_layer_mask, full_attention_layer_mask = (
-            _get_mamba_cache_layer_masks(
-                mamba_params,
-                mapping,
-                spec_config,
-                is_draft,
-            ))
         model = model_engine.model if model_engine is not None else None
-        # V2 family managers take MambaKVCacheParams and derive their own
-        # attention geometry and options in __init__ from model_config, model
-        # and sparse_attention_config; V1 hybrid managers resolve them in
+        # V2 family managers take a resolved MambaStateLayout and derive their
+        # own attention geometry and options in __init__ from model_config,
+        # model and sparse_attention_config; V1 hybrid managers resolve them in
         # legacy.py.
         if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-            kv_cache_manager = construct_manager(
-                mamba_params=mamba_params,
+            use_separate_draft_kv_cache = (
+                not mapping.enable_attention_dp
+                and should_use_separate_draft_kv_cache(spec_config))
+            mamba_layer_mask, full_attention_layer_mask = (
+                resolve_mamba_layer_masks(
+                    recurrent_state_spec,
+                    spec_config=spec_config,
+                    is_draft=is_draft,
+                    use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+                ))
+            state_layout = resolve_mamba_state_layout(
+                recurrent_state_spec,
+                mapping,
                 mamba_layer_mask=mamba_layer_mask,
+                full_attention_layer_mask=full_attention_layer_mask,
+                max_batch_size=max_batch_size,
+                spec_config=spec_config,
+                num_reserved_index_slots=manager_extra_kwargs.get(
+                    "num_reserved_index_slots", 0),
+                is_disagg=is_disagg,
+            )
+            kv_cache_manager = construct_manager(
+                state_layout=state_layout,
                 kv_cache_config=kv_cache_config,
                 kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.
                 CacheType.SELF,
@@ -5144,6 +5152,21 @@ def _create_kv_cache_manager(
                 **manager_extra_kwargs,
             )
         else:
+            mamba_params = (extract_mamba_kv_cache_params(
+                _model_config, spec_config=spec_config) if isinstance(
+                    _model_config, ModelConfig) else
+                            extract_mamba_kv_cache_params(
+                                config,
+                                spec_config=spec_config,
+                                quant_config=quant_config,
+                            ))
+            mamba_layer_mask, full_attention_layer_mask = (
+                _get_mamba_cache_layer_masks(
+                    mamba_params,
+                    mapping,
+                    spec_config,
+                    is_draft,
+                ))
             from .kv_cache.mamba_cache_manager.legacy import \
                 legacy_recurrent_manager_arguments
             (attention_cache_type, attention_num_kv_heads, attention_head_dim,
