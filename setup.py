@@ -74,6 +74,27 @@ def sanity_check():
         raise ImportError(
             'The checked-in private OpenEngine bindings are missing. Please check the package integrity.'
         )
+    engine_v1_gen = (tensorrt_llm_path / "contracts" / "engine" / "v1" /
+                     "_generated")
+    missing_engine_v1 = [
+        name for name in (
+            "__init__.py",
+            "capabilities_pb2.py",
+            "common_pb2.py",
+            "control_pb2.py",
+            "disagg_pb2.py",
+            "output_pb2.py",
+            "request_pb2.py",
+            "session_pb2.py",
+            "stats_pb2.py",
+        ) if not (engine_v1_gen / name).is_file()
+    ]
+    if missing_engine_v1:
+        raise ImportError(
+            'Generated trtllm.engine.v1 protobuf bindings are missing '
+            f'under {engine_v1_gen} ({", ".join(missing_engine_v1)}). '
+            'Run `scripts/build_wheel.py` or '
+            '`python3 scripts/generate_contract_protos.py` before packaging.')
 
 
 def get_version():
@@ -215,6 +236,10 @@ package_data += [
     'grpc/openengine/proto/manifest.json',
     'grpc/openengine/proto/openengine/v1/*.proto',
     'grpc/openengine/proto/trtllm/openengine/v1/*.proto',
+    'contracts/engine/v1/_generated/*.py',
+    'contracts/engine/v1/_generated/*.pyi',
+    'contracts/engine/v1/_generated/.contracts-generated',
+    'contracts/engine/v1/manifest.json',
 ]
 
 # MSA packages staged under 3rdparty/ by scripts/build_wheel.py from the msa_vllm
@@ -334,6 +359,7 @@ def should_skip_precompiled_package_data(filename: str) -> bool:
     return filename.startswith((
         "tensorrt_llm/grpc/openengine/_generated/",
         "tensorrt_llm/grpc/openengine/proto/",
+        "tensorrt_llm/contracts/engine/v1/manifest.json",
     ))
 
 
@@ -349,11 +375,13 @@ def warn_on_build_skew(precompiled_location: str) -> None:
     import subprocess
 
     NATIVE_BUILD_INPUTS = [
+        "contracts/",
         "cpp/",
         "3rdparty/",
         "setup.py",
         "scripts/build_wheel.py",
         "requirements.txt",
+        "tensorrt_llm/executor/native/",
         ":(glob)tensorrt_llm/_torch/modeling_v2/models/**/csrc/**",
         ":(glob)tensorrt_llm/_torch/visual_gen/modeling_v2/catalog/**/csrc/**",
         ":(glob)tensorrt_llm/_torch/visual_gen/modeling_v2/models/**/csrc/**",
@@ -483,12 +511,16 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
                 if should_skip_precompiled_package_data(dst_file):
                     continue
 
-                # Skip .py files EXCEPT for generated C++ extension wrappers
-                # (deep_gemm, deep_ep, flash_mla Python files are generated during build)
+                # Skip .py files EXCEPT for build-generated extension wrappers and
+                # contract bindings (generated during CMake build, verified against
+                # the local proto tree_digest afterwards).
                 if dst_file.endswith(".py"):
-                    allowed_dirs = ("tensorrt_llm/deep_gemm/",
-                                    "tensorrt_llm/deep_ep/",
-                                    "tensorrt_llm/flash_mla/")
+                    allowed_dirs = (
+                        "tensorrt_llm/deep_gemm/",
+                        "tensorrt_llm/deep_ep/",
+                        "tensorrt_llm/flash_mla/",
+                        "tensorrt_llm/contracts/engine/v1/_generated/",
+                    )
                     if not any(dst_file.startswith(d) for d in allowed_dirs):
                         continue
 
@@ -691,13 +723,15 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
                 wheel.extract(file, path=dst_nccl_extensions)
                 continue
 
-            # Skip .py files EXCEPT for generated C++ extension wrappers
-            # (deep_gemm, deep_ep, flash_mla Python files are generated during build)
+            # Skip .py files EXCEPT for build-generated extension wrappers and
+            # contract bindings (generated during CMake build, verified against
+            # the local proto tree_digest afterwards).
             if file.filename.endswith(".py"):
                 allowed_dirs = (
                     "tensorrt_llm/deep_gemm/",
                     "tensorrt_llm/deep_ep/",
                     "tensorrt_llm/flash_mla/",
+                    "tensorrt_llm/contracts/engine/v1/_generated/",
                 )
                 if not any(file.filename.startswith(d) for d in allowed_dirs):
                     continue
@@ -722,6 +756,79 @@ use_precompiled: bool = (precompiled is not None
                          and precompiled != "0") or (precompiled_location
                                                      is not None)
 
+
+def _maybe_generate_engine_v1_contract_bindings() -> None:
+    """Generate tensorrt_llm/contracts/engine/v1/_generated/ when building from a checkout.
+
+    scripts/build_wheel.py populates `_generated/` from CMake's `engine_wire_proto`
+    target before invoking setuptools (and in out-of-tree staging does not copy `contracts/`
+    or `scripts/`). When installing directly from a source checkout (e.g.
+    `TRTLLM_USE_PRECOMPILED=1 pip install -e .`), reuse pre-populated `_generated/` only
+    when all expected files are present and `.contracts-generated` matches the live SHA-256
+    tree digest of `contracts/engine/v1/*.proto`; otherwise regenerate from source.
+    """
+    import hashlib
+
+    repo_root = Path(__file__).resolve().parent
+    gen_dir = (repo_root / "tensorrt_llm" / "contracts" / "engine" / "v1" /
+               "_generated")
+    proto_dir = repo_root / "contracts" / "engine" / "v1"
+    generator = repo_root / "scripts" / "generate_contract_protos.py"
+    if not (proto_dir.is_dir() and generator.is_file()):
+        return
+
+    proto_names = (
+        "capabilities",
+        "common",
+        "control",
+        "disagg",
+        "output",
+        "request",
+        "session",
+        "stats",
+    )
+    h = hashlib.sha256()
+    for name in proto_names:
+        proto_file = proto_dir / f"{name}.proto"
+        if not proto_file.is_file():
+            return
+        digest = hashlib.sha256(proto_file.read_bytes()).hexdigest()
+        h.update(f"engine/v1/{name}.proto\0{digest}\n".encode("utf-8"))
+    live_digest = f"sha256-tree-v1:{h.hexdigest()}"
+
+    expected_files = (
+        "__init__.py",
+        ".contracts-generated",
+        *(f"{name}_pb2.py" for name in proto_names),
+        *(f"{name}_pb2.pyi" for name in proto_names),
+    )
+    marker = gen_dir / ".contracts-generated"
+    if (all((gen_dir / name).is_file() for name in expected_files)
+            and f"tree_digest={live_digest}"
+            in marker.read_text(encoding="utf-8").splitlines()):
+        return
+
+    if gen_dir.is_symlink():
+        gen_dir.unlink()
+    elif gen_dir.is_dir():
+        # Clear individual file symlinks (e.g. stale precompiled link-mode entries)
+        # before regenerating into a clean owned directory.
+        for entry in list(gen_dir.iterdir()):
+            if entry.is_symlink():
+                entry.unlink()
+        if not any(entry.name != "__pycache__" for entry in gen_dir.iterdir()):
+            import shutil
+            shutil.rmtree(gen_dir)
+    subprocess.check_call([
+        sys.executable,
+        str(generator),
+        "--proto-root",
+        str(repo_root / "contracts"),
+        "--out-dir",
+        str(gen_dir),
+    ])
+
+
 if use_precompiled:
     from tempfile import TemporaryDirectory
     with TemporaryDirectory() as tempdir:
@@ -730,6 +837,7 @@ if use_precompiled:
             precompiled_location = download_precompiled(tempdir, version)
         extract_from_precompiled(precompiled_location, package_data, tempdir)
 
+_maybe_generate_engine_v1_contract_bindings()
 sanity_check()
 
 with open("README.md", "r", encoding="utf-8") as fh:

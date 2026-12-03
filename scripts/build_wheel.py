@@ -1562,6 +1562,16 @@ def main(*,
     binding_lib_file_name = binding_lib_dir.name
     install_file(binding_lib_dir, pkg_dir)
 
+    engine_v1_generated_src = (build_dir / "tensorrt_llm" / "nanobind" /
+                               "engine_wire" / "generated_py")
+    if not (engine_v1_generated_src / "common_pb2.py").is_file():
+        raise FileNotFoundError(
+            f"Generated trtllm.engine.v1 Python bindings missing at "
+            f"{engine_v1_generated_src}; CMake target engine_wire_proto "
+            "did not populate them.")
+    install_tree(engine_v1_generated_src,
+                 pkg_dir / "contracts" / "engine" / "v1" / "_generated")
+
     with (build_dir / "tensorrt_llm" / "deep_ep" /
           "cuda_architectures.txt").open() as f:
         deep_ep_cuda_architectures = f.read().strip().strip(";")
