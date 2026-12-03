@@ -159,6 +159,31 @@ class KVCacheV2SsmLifeCycleIterationStats:
 
 
 @dataclass(slots=True)
+class DiskIoIterationStats:
+    """Disk tier I/O, host-reserve, and context-onboarding stats for one iteration."""
+
+    read_bytes: int = 0
+    write_bytes: int = 0
+    required_write_bytes: int = 0
+    background_write_bytes: int = 0
+    read_ops: int = 0
+    write_ops: int = 0
+    read_errors: int = 0
+    write_errors: int = 0
+    busy_time_ns: int = 0
+    queue_depth: int = 0
+    pending_write_bytes: int = 0
+    reserve_evicted_pages: int = 0
+    reserve_deferred_pages: int = 0
+    failed_pages: int = 0
+    onboarded_requests: int = 0
+    onboard_failures: int = 0
+    retained_copies: int = 0
+    onboard_wait_ms: float = 0.0
+    onboards_in_flight: int = 0
+
+
+@dataclass(slots=True)
 class KVCacheV2IterationStatsReport:
     by_window_size: dict[int, Any]
     by_pool_group: dict[int, KVCacheV2PoolGroupIterationStats]
@@ -175,6 +200,9 @@ class KVCacheV2IterationStatsReport:
     # Blocks the disk-prefetch mechanism actually migrated from disk to host during this
     # iteration. Counts prefetch movement only, not reuse hits served from disk.
     disk_prefetch_blocks: int = 0
+    # Disk tier I/O, host-reserve, and context-onboarding stats for this iteration;
+    # None when no disk tier is configured.
+    disk_io_stats: DiskIoIterationStats | None = None
     # Initial current-residency cached-token attribution for requests admitted during this
     # iteration, indexed by cache level so entry i is the i-th configured tier.
     cached_tokens_by_level: list[int] = field(default_factory=list)
@@ -226,6 +254,32 @@ def serialize_kv_cache_iteration_stats(stats, keys: tuple[str, ...] | None = Non
     if keys is None:
         return fields
     return {key: fields[key] for key in keys}
+
+
+def serialize_disk_io_iteration_stats(
+    stats: DiskIoIterationStats,
+) -> dict[str, int | float]:
+    return {
+        "readBytes": stats.read_bytes,
+        "writeBytes": stats.write_bytes,
+        "requiredWriteBytes": stats.required_write_bytes,
+        "backgroundWriteBytes": stats.background_write_bytes,
+        "readOps": stats.read_ops,
+        "writeOps": stats.write_ops,
+        "readErrors": stats.read_errors,
+        "writeErrors": stats.write_errors,
+        "busyTimeMs": stats.busy_time_ns / 1e6,
+        "queueDepth": stats.queue_depth,
+        "pendingWriteBytes": stats.pending_write_bytes,
+        "reserveEvictedPages": stats.reserve_evicted_pages,
+        "reserveDeferredPages": stats.reserve_deferred_pages,
+        "failedPages": stats.failed_pages,
+        "onboardedRequests": stats.onboarded_requests,
+        "onboardFailures": stats.onboard_failures,
+        "retainedCopies": stats.retained_copies,
+        "onboardWaitMs": stats.onboard_wait_ms,
+        "onboardsInFlight": stats.onboards_in_flight,
+    }
 
 
 def serialize_ssm_snapshot_iteration_stats(
@@ -280,6 +334,8 @@ def append_kv_cache_iteration_stats(stats_dict: dict, kv_iter_stats) -> None:
     stats_dict["iterSuspendedRequests"] = kv_iter_stats.suspended_requests
     stats_dict["iterResumedRequests"] = kv_iter_stats.resumed_requests
     stats_dict["iterDiskPrefetchBlocks"] = kv_iter_stats.disk_prefetch_blocks
+    if kv_iter_stats.disk_io_stats is not None:
+        stats_dict["iterDiskIo"] = serialize_disk_io_iteration_stats(kv_iter_stats.disk_io_stats)
     stats_dict["iterCachedTokensByLevel"] = list(kv_iter_stats.cached_tokens_by_level)
     if kv_iter_stats.cache_level_tiers:
         stats_dict["kvCacheLevelTiers"] = list(kv_iter_stats.cache_level_tiers)

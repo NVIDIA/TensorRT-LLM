@@ -18,6 +18,7 @@ import hashlib
 import math
 import os
 import sys
+import time
 import weakref
 from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field, replace
@@ -98,6 +99,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     CacheTierConfig,
     DataRole,
     DiskCacheTierConfig,
+    DiskReadStatus,
     GpuCacheTierConfig,
     HalfOpenRange,
     HostCacheTierConfig,
@@ -138,6 +140,7 @@ from ..connectors.kv_cache_connector import KvCacheConnectorManager
 from ..conversation_activity import request_conversation_key
 from ..kv_cache_events import StreamingKVCacheEventManager, validate_streaming_support
 from ..kv_cache_stats import (
+    DiskIoIterationStats,
     KVCacheV2IterationStatsReport,
     KVCacheV2LifeCycleIterationStats,
     KVCacheV2PoolGroupIterationStats,
@@ -238,6 +241,41 @@ _RESERVED_REQUEST_IDS = frozenset({_GUARD_PAGE_REQUEST_ID})
 
 # Storage dtypes accepted as the history half of a mixed-precision KV cache.
 _MIXED_PRECISION_LOW_DTYPES = {"nvfp4": DataType.NVFP4}
+
+# Seconds between a rank's disk tier activity log lines.
+_DISK_IO_LOG_INTERVAL_S = 60.0
+
+
+def _merge_disk_io_stats(target: DiskIoIterationStats, sample: DiskIoIterationStats) -> None:
+    """Accumulate ``sample`` into ``target``: deltas sum, gauges take the latest value."""
+    target.read_bytes += sample.read_bytes
+    target.write_bytes += sample.write_bytes
+    target.required_write_bytes += sample.required_write_bytes
+    target.background_write_bytes += sample.background_write_bytes
+    target.read_ops += sample.read_ops
+    target.write_ops += sample.write_ops
+    target.read_errors += sample.read_errors
+    target.write_errors += sample.write_errors
+    target.busy_time_ns += sample.busy_time_ns
+    target.queue_depth = sample.queue_depth
+    target.pending_write_bytes = sample.pending_write_bytes
+    target.reserve_evicted_pages += sample.reserve_evicted_pages
+    target.reserve_deferred_pages += sample.reserve_deferred_pages
+    target.failed_pages += sample.failed_pages
+    target.onboarded_requests += sample.onboarded_requests
+    target.onboard_failures += sample.onboard_failures
+    target.retained_copies = sample.retained_copies
+    target.onboard_wait_ms += sample.onboard_wait_ms
+    target.onboards_in_flight = sample.onboards_in_flight
+
+
+@dataclass(slots=True)
+class _ContextOnboard:
+    """A context request whose reusable prefix is being read from disk into host memory."""
+
+    request: LlmRequest
+    kv_cache: _KVCache
+    start_time: float
 
 
 def _max_admissible_sequences(
@@ -960,6 +998,20 @@ def _raise_on_every_rank(error: Optional[Exception], mapping: Mapping, what: str
         raise error
     if status != _KVCacheManagerInitStatus.OK:
         raise RuntimeError(f"{what} failed on another rank; see the other ranks' logs.")
+
+
+_DEFAULT_DISK_HOST_RESERVE_FRACTION = 0.1
+
+
+def _disk_host_reserve_fraction(kv_cache_config: KvCacheConfig, host_quota: int) -> float:
+    """Keep a 10% background host-reserve buffer when async disk I/O runs without write-through."""
+    if (
+        host_quota > 0
+        and kv_cache_config.disk_io_threads > 0
+        and not kv_cache_config.disk_write_through
+    ):
+        return _DEFAULT_DISK_HOST_RESERVE_FRACTION
+    return 0.0
 
 
 def _check_disk_tier_space(path: str, quota: int, mapping: Mapping) -> None:
@@ -2513,6 +2565,10 @@ class KVCacheManagerV2(BaseResourceManager):
     # at run time when a transfer or their donor fails (see can_evict).
     _can_evict: bool = False
     _only_remote_below_gpu: bool = False
+    # Whether a disk tier is configured. Resume, preparation and request release read it, so it is
+    # on the class for instances built without running __init__; context onboarding exists only
+    # with it.
+    _disk_tier_enabled: bool = False
     # Host history pages the smallest rank's pool has for requests once dummy
     # requests are set aside, the most one request can be given; None when no
     # rank offloads sparse history.
@@ -3359,11 +3415,14 @@ class KVCacheManagerV2(BaseResourceManager):
             if kv_cache_config.host_cache_bind_to_gpu_numa_node:
                 host_tier_numa_node = _host_tier_numa_node(int(host_quota), mapping)
             cache_tiers.append(HostCacheTierConfig(quota=int(host_quota)))
+        self._context_onboards: dict[int, _ContextOnboard] = {}
         disk_cache_size = kv_cache_config.disk_cache_size
-        if disk_cache_size is not None and disk_cache_size > 0:
+        self._disk_tier_enabled = disk_cache_size is not None and disk_cache_size > 0
+        if self._disk_tier_enabled:
             disk_cache_path = kv_cache_config.disk_cache_path
             assert disk_cache_path is not None
             _check_disk_tier_space(disk_cache_path, int(disk_cache_size), mapping)
+            host_reserve_fraction = _disk_host_reserve_fraction(kv_cache_config, int(host_quota))
             cache_tiers.append(
                 DiskCacheTierConfig(
                     quota=int(disk_cache_size),
@@ -3372,6 +3431,8 @@ class KVCacheManagerV2(BaseResourceManager):
                     keep_copy_after_restore=kv_cache_config.disk_keep_copy_after_restore,
                     write_through=kv_cache_config.disk_write_through,
                     protected_copy_fraction=kv_cache_config.disk_protected_copy_fraction,
+                    direct_io=True,
+                    host_reserve_fraction=host_reserve_fraction,
                 )
             )
             logger.info(
@@ -3379,7 +3440,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"at {disk_cache_path} (io_threads={kv_cache_config.disk_io_threads}, "
                 f"keep_copy_after_restore={kv_cache_config.disk_keep_copy_after_restore}, "
                 f"write_through={kv_cache_config.disk_write_through}, "
-                f"protected_copy_fraction={kv_cache_config.disk_protected_copy_fraction})"
+                f"protected_copy_fraction={kv_cache_config.disk_protected_copy_fraction}, "
+                f"host_reserve_fraction={host_reserve_fraction})"
             )
         if kv_cache_config.remote_cache_config is not None and remote_init_error is None:
             try:
@@ -3592,6 +3654,15 @@ class KVCacheManagerV2(BaseResourceManager):
         self._on_allocation_stream: set[int] = set()
         self._allocation_ready: dict[int, torch.cuda.Event] = {}
         self._request_stats_enabled_ids: set[int] = set()
+        self._iter_onboarded_requests = 0
+        self._iter_onboard_failures = 0
+        self._iter_onboard_wait_s = 0.0
+        # Disk tier counters drained from the native manager but not yet reported, one window for
+        # the iteration stats and one for the periodic log line.
+        self._disk_io_stats_window: DiskIoIterationStats | None = None
+        self._disk_io_log_window: DiskIoIterationStats | None = None
+        self._disk_io_log_peak_pending_write_bytes = 0
+        self._disk_io_log_start = time.monotonic()
 
         # Lazily built map of layer-group id -> sliding window size, restricted
         # to groups that are actually windowed. Only used by the debug-level
@@ -7118,8 +7189,26 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         ):
             return False
+        if self._disk_tier_enabled:
+            self._check_resumed_disk_reads(req_id, kv_cache)
         self._restore_page_index_bufs(req_id, kv_cache)
         return True
+
+    @staticmethod
+    def _check_resumed_disk_reads(req_id: int, kv_cache: _KVCache) -> None:
+        """Make sure no page this cache just locked came from a failed disk read.
+
+        A page still on disk at resume is read on the way to the GPU, and the forward pass would
+        consume whatever the read left behind. Context onboarding normally moves those pages to
+        host first, so the wait here is rare. A failed read raises rather than serve wrong KV.
+        """
+        status = kv_cache.poll_disk_reads()
+        if status == DiskReadStatus.PENDING:
+            status = kv_cache.poll_disk_reads(wait=True)
+        if status == DiskReadStatus.FAILED:
+            raise RuntimeError(
+                f"KV cache disk read failed for request {req_id}; its reused KV cannot be used"
+            )
 
     def _resume_context_cache(self, req: LlmRequest, kv_cache: _KVCache) -> bool:
         """Resume context pages; subclasses may select model-specific reuse groups."""
@@ -8031,6 +8120,11 @@ class KVCacheManagerV2(BaseResourceManager):
         # would cost a page index gather per context request for nothing.
         if self.kv_connector_manager is not None and not self.kv_connector_manager.capacity_only:
             self._run_kv_connector_hooks(scheduled_batch)
+        if self._disk_tier_enabled:
+            # After this iteration's allocations, so the next one finds host slots whose disk
+            # writes already ran.
+            self.maintain_host_reserve()
+            self._maybe_log_disk_io()
 
     def _run_kv_connector_hooks(self, scheduled_batch: ScheduledRequests) -> None:
         """Serve final-batch queries for connectors without source reservations."""
@@ -9431,6 +9525,7 @@ class KVCacheManagerV2(BaseResourceManager):
             return None
 
         disk_prefetch_blocks = self.impl.get_and_reset_iteration_disk_prefetch_blocks()
+        disk_io_stats = self._drain_disk_io_stats() if self._disk_tier_enabled else None
         cached_tokens_by_level = self.impl.get_and_reset_iteration_cached_tokens_by_level()
         connector_cached_tokens = self.impl.get_and_reset_iteration_connector_cached_tokens()
         reused_blocks_by_level = self.impl.get_and_reset_iteration_reused_blocks_by_level()
@@ -9534,6 +9629,7 @@ class KVCacheManagerV2(BaseResourceManager):
             suspended_requests=suspended_requests,
             resumed_requests=resumed_requests,
             disk_prefetch_blocks=disk_prefetch_blocks,
+            disk_io_stats=disk_io_stats,
             cached_tokens_by_level=list(cached_tokens_by_level),
             cache_level_tiers=self._stats_cache_level_tier_names(),
             num_conversations=(
@@ -9566,6 +9662,97 @@ class KVCacheManagerV2(BaseResourceManager):
             connector_cached_tokens=(
                 connector_cached_tokens if self._connector_reports_cached_tokens() else None
             ),
+        )
+
+    def _current_disk_retained_copies(self) -> int:
+        """Total retained disk copies across all configured disk levels."""
+        cache_tiers = getattr(self.impl, "cache_tier_list", ())
+        total = 0
+        for level, tier in enumerate(cache_tiers):
+            if tier == CacheTier.DISK:
+                total += sum(
+                    int(getattr(stat, "retained_copies", 0))
+                    for stat in self._get_storage_statistics(CacheLevel(level))
+                )
+        return total
+
+    def _drain_disk_io_stats(self) -> DiskIoIterationStats:
+        """Disk tier counters for this iteration window."""
+        self._collect_disk_io_stats()
+        stats = self._disk_io_stats_window
+        self._disk_io_stats_window = None
+        assert stats is not None
+        return stats
+
+    def _collect_disk_io_stats(self) -> None:
+        """Move the native disk tier counters into both reporting windows."""
+        io = self.impl.get_and_reset_disk_io_stats()
+        sample = DiskIoIterationStats(
+            read_bytes=int(io.read_bytes),
+            write_bytes=int(io.write_bytes),
+            required_write_bytes=int(io.required_write_bytes),
+            background_write_bytes=int(io.background_write_bytes),
+            read_ops=int(io.read_ops),
+            write_ops=int(io.write_ops),
+            read_errors=int(io.read_errors),
+            write_errors=int(io.write_errors),
+            busy_time_ns=int(io.busy_time_ns),
+            queue_depth=int(io.queue_depth),
+            pending_write_bytes=int(io.pending_write_bytes),
+            reserve_evicted_pages=int(io.reserve_evicted_pages),
+            reserve_deferred_pages=int(io.reserve_deferred_pages),
+            failed_pages=int(io.failed_pages),
+            onboarded_requests=self._iter_onboarded_requests,
+            onboard_failures=self._iter_onboard_failures,
+            retained_copies=self._current_disk_retained_copies(),
+            onboard_wait_ms=self._iter_onboard_wait_s * 1e3,
+            onboards_in_flight=len(self._context_onboards),
+        )
+        self._iter_onboarded_requests = 0
+        self._iter_onboard_failures = 0
+        self._iter_onboard_wait_s = 0.0
+        if self._disk_io_stats_window is None:
+            self._disk_io_stats_window = replace(sample)
+        else:
+            _merge_disk_io_stats(self._disk_io_stats_window, sample)
+        if self._disk_io_log_window is None:
+            self._disk_io_log_window = replace(sample)
+        else:
+            _merge_disk_io_stats(self._disk_io_log_window, sample)
+        self._disk_io_log_peak_pending_write_bytes = max(
+            self._disk_io_log_peak_pending_write_bytes, sample.pending_write_bytes
+        )
+
+    def _maybe_log_disk_io(self) -> None:
+        """Log this rank's disk tier activity once per ``_DISK_IO_LOG_INTERVAL_S``."""
+        now = time.monotonic()
+        elapsed = now - self._disk_io_log_start
+        if elapsed < _DISK_IO_LOG_INTERVAL_S:
+            return
+        self._collect_disk_io_stats()
+        window = self._disk_io_log_window
+        peak_pending = self._disk_io_log_peak_pending_write_bytes
+        self._disk_io_log_window = None
+        self._disk_io_log_peak_pending_write_bytes = 0
+        self._disk_io_log_start = now
+        assert window is not None
+        gib = float(1 << 30)
+        logger.info(
+            f"KV cache manager v2 disk tier, last {elapsed:.0f} s: "
+            f"wrote {window.write_bytes / gib:.2f} GiB "
+            f"(required {window.required_write_bytes / gib:.2f} GiB, "
+            f"background {window.background_write_bytes / gib:.2f} GiB), "
+            f"read {window.read_bytes / gib:.2f} GiB; "
+            f"ops read={window.read_ops} write={window.write_ops}, "
+            f"errors read={window.read_errors} write={window.write_errors}; "
+            f"host reserve wrote {window.reserve_evicted_pages} pages "
+            f"and deferred {window.reserve_deferred_pages} (summed over steps); "
+            f"pending writes {window.pending_write_bytes / gib:.2f} GiB, "
+            f"peak {peak_pending / gib:.2f} GiB, queue depth {window.queue_depth}; "
+            f"failed {window.failed_pages} pages; "
+            f"retained copies {window.retained_copies}; "
+            f"onboarded {window.onboarded_requests} requests, "
+            f"{window.onboard_failures} failed"
         )
 
     def _connector_reports_cached_tokens(self) -> bool:
@@ -10099,6 +10286,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # its saves drain, and a dead entry here would block every later
         # preemption through has_pending_preemption.
         self._pending_preemption.pop(request.py_request_id, None)
+        if self._disk_tier_enabled:
+            self.cancel_context_onboard(request.py_request_id)
         if self.kv_connector_manager is not None and not self.is_draft:
             self.kv_connector_manager.release_unstarted_prefix_loads(request)
             if self.kv_connector_manager.has_pending_load(request):
@@ -10549,6 +10738,11 @@ class KVCacheManagerV2(BaseResourceManager):
         for kv_cache in self.kv_cache_map.values():
             kv_cache.close()
         self.kv_cache_map.clear()
+        if self._disk_tier_enabled:
+            for onboard in self._context_onboards.values():
+                onboard.kv_cache.close()
+                onboard.request.py_kv_onboard_pending = False
+            self._context_onboards.clear()
         self._disagg_receive_ready.clear()
         self._on_allocation_stream.clear()
         self._allocation_ready.clear()
@@ -11737,6 +11931,125 @@ class KVCacheManagerV2(BaseResourceManager):
         if self.conversation_manager is not None:
             self.conversation_manager.clear()
 
+    @property
+    def can_gate_context_onboards(self) -> bool:
+        """Whether a request may wait outside the batch for its onboarding.
+
+        Holding a request back is a local scheduling decision. That is only safe where each rank
+        schedules its own requests: attention TP of 1, no PP, no CP. Elsewhere onboarding still
+        runs, but without the gate.
+        """
+        attention_tp_size = 1 if self.mapping.enable_attention_dp else self.mapping.tp_size
+        return attention_tp_size == 1 and self.mapping.pp_size == 1 and self.mapping.cp_size == 1
+
+    @property
+    def num_context_onboards(self) -> int:
+        return len(self._context_onboards)
+
+    def maintain_host_reserve(self) -> int:
+        """Settle finished disk transfers and refill the host reserve when disk tier is enabled."""
+        if not self._disk_tier_enabled:
+            return 0
+        return int(self.impl.maintain_host_reserve())
+
+    def has_disk_resident_prefix(self, req: LlmRequest) -> bool:
+        """Read-only check whether ``req``'s matched prefix currently needs disk reads."""
+        if (
+            not self._disk_tier_enabled
+            or not self.enable_block_reuse
+            or req.py_request_id in self._context_onboards
+        ):
+            return False
+        tokens = self._context_reuse_tokens(req)
+        if len(tokens) == 0:
+            return False
+        reuse_salt = self._derive_reuse_salt(req.cache_salt)
+        return bool(
+            self.impl.has_disk_resident_prefix(
+                ReuseScope(lora_id=req.lora_task_id, salt=reuse_salt), tokens
+            )
+        )
+
+    def start_context_onboard(self, req: LlmRequest) -> bool:
+        """Start reading the disk-resident blocks of ``req``'s reusable prefix into host memory.
+
+        A transient cache holds the matched blocks, so they cannot be dropped while the reads run.
+        It never resumes, so it costs no GPU pages. Returns True while reads are in flight; the
+        request then appears in a later poll_context_onboards(). Returns False when no matched
+        block is on disk, or the host tier cannot take them. In that case the request reads at
+        resume, as without onboarding.
+        """
+        if (
+            not self._disk_tier_enabled
+            or not self.enable_block_reuse
+            or not self.can_evict
+            or req.py_request_id in self._context_onboards
+        ):
+            return False
+        tokens = self._context_reuse_tokens(req)
+        if len(tokens) == 0:
+            return False
+        # Same salt derivation as _create_kv_cache, so the transient cache matches the same blocks.
+        reuse_salt = self._derive_reuse_salt(req.cache_salt)
+        kv_cache = self.impl.create_kv_cache(
+            ReuseScope(lora_id=req.lora_task_id, salt=reuse_salt), tokens
+        )
+        try:
+            try:
+                prefetched = kv_cache.prefetch(CACHE_LEVEL1)
+            except RemoteMemError as error:
+                logger.warning(f"prefetch for request {req.py_request_id} failed: {error}")
+                return False
+            if not prefetched:
+                return False
+            status = kv_cache.poll_disk_reads()
+            if status == DiskReadStatus.PENDING:
+                self._context_onboards[req.py_request_id] = _ContextOnboard(
+                    request=req, kv_cache=kv_cache, start_time=time.monotonic()
+                )
+                kv_cache = None
+                return True
+            if status == DiskReadStatus.FAILED:
+                self._iter_onboard_failures += 1
+                logger.warning(
+                    f"KV cache disk onboarding failed for request {req.py_request_id}; "
+                    "its unreadable blocks will be recomputed"
+                )
+            return False
+        finally:
+            if kv_cache is not None:
+                kv_cache.close()
+
+    def poll_context_onboards(self) -> list[LlmRequest]:
+        """Return the requests whose onboarding finished since the last call, without blocking.
+
+        A failed read leaves the affected blocks out of the radix tree, so the request recomputes
+        them like any other miss.
+        """
+        finished = []
+        for request_id, onboard in list(self._context_onboards.items()):
+            status = onboard.kv_cache.poll_disk_reads()
+            if status == DiskReadStatus.PENDING:
+                continue
+            onboard.kv_cache.close()
+            del self._context_onboards[request_id]
+            self._iter_onboarded_requests += 1
+            self._iter_onboard_wait_s += time.monotonic() - onboard.start_time
+            if status == DiskReadStatus.FAILED:
+                self._iter_onboard_failures += 1
+                logger.warning(
+                    f"KV cache disk onboarding failed for request {request_id}; "
+                    "its unreadable blocks will be recomputed"
+                )
+            finished.append(onboard.request)
+        return finished
+
+    def cancel_context_onboard(self, request_id: int) -> None:
+        onboard = self._context_onboards.pop(request_id, None)
+        if onboard is not None:
+            onboard.kv_cache.close()
+            onboard.request.py_kv_onboard_pending = False
+
     def reset_reuse_state(
         self,
         *,
@@ -11744,6 +12057,11 @@ class KVCacheManagerV2(BaseResourceManager):
     ):
         # A deferred close commits its pages for reuse, which must not outlive the clear.
         self.flush_deferred_closes()
+        if self._disk_tier_enabled:
+            for onboard in self._context_onboards.values():
+                onboard.kv_cache.close()
+                onboard.request.py_kv_onboard_pending = False
+            self._context_onboards.clear()
         try:
             self.impl.clear_reusable_blocks()
             self._clear_reuse_metadata(on_cleared)

@@ -43,7 +43,9 @@ from .scheduler import (
     _get_forced_context_chunk_size,
     _get_lora_task_id,
     _is_forced_context_chunk_boundary,
+    drop_context_requests_waiting_for_kv_onboard,
     drop_decoder_context_requests_waiting_for_encoder_output,
+    is_context_request_waiting_for_kv_onboard,
 )
 
 
@@ -620,6 +622,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._raise_if_lockstep_remote_level_failed()
         self._failed_requests: RequestList = []
         active_requests = drop_decoder_context_requests_waiting_for_encoder_output(active_requests)
+        active_requests = drop_context_requests_waiting_for_kv_onboard(active_requests)
         # Main scheduling loop
         (
             scheduled_encoder,
@@ -912,6 +915,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 req_state_value == self._encoder_init_state_value
                 or req_state_value == self._context_init_state_value
             ):
+                if is_context_request_waiting_for_kv_onboard(req):
+                    req_it += 1
+                    continue
                 # Defer to phase 2 so gen PEFT budget is settled first.
                 pending_ctx.append(req)
                 pending_ctx_index[req.py_request_id] = req_it

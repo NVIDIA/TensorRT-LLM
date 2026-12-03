@@ -1101,6 +1101,9 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.is_cuda_graph_dummy = False
         self.py_kv_transfer_start_time = None
         self.py_kv_transfer_timed_out = False
+        # Set while the KV cache reads this request's reused prefix from disk;
+        # the scheduler skips this request until the reads land.
+        self.py_kv_onboard_pending: bool = False
         # Transfer evidence for accounting, never permission to release KV.
         # A peer cancellation counts as an error only without a matching client abort.
         self.py_kv_transfer_committed_cause: Optional[Literal[

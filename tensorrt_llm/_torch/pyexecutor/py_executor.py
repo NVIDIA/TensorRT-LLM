@@ -6430,26 +6430,78 @@ class PyExecutor:
 
     @nvtx_range("_prefetch_for_context_requests")
     def _prefetch_for_context_requests(self) -> None:
-        """Pre-stage disk blocks to host for upcoming context requests with block reuse."""
+        """Move reused cold blocks into host memory before context runs.
+
+        When a disk tier is configured, a request whose matched prefix has
+        blocks on disk waits outside the batch (``py_kv_onboard_pending``)
+        until the reads land, so its forward pass copies from host rather than
+        blocking the step on disk I/O. ``disk_prefetch_num_reqs`` bounds the
+        requests onboarding at once. Without a disk tier (for example, a remote
+        cold tier), this falls back to ``prefetch_for_context_tokens``.
+        """
         if not self._is_kv_manager_v2:
             return
-        if not self.kv_cache_manager.enable_block_reuse:
+        kv_cache_manager = self.kv_cache_manager
+        if not kv_cache_manager.enable_block_reuse:
             return
-        if self.kv_cache_manager.disk_prefetch_num_reqs <= 0:
+        if kv_cache_manager.disk_prefetch_num_reqs <= 0:
             return
-        max_prefetch = self.kv_cache_manager.disk_prefetch_num_reqs
-        candidates = []
-        for req in self.active_requests:
-            if len(candidates) >= max_prefetch:
-                break
-            if (req.is_first_context_chunk and req.py_request_id
-                    not in self.kv_cache_manager.kv_cache_map
-                    and req.py_request_id not in self._prefetched_request_ids):
-                candidates.append(req)
-                self._prefetched_request_ids.add(req.py_request_id)
+        if getattr(kv_cache_manager, "_disk_tier_enabled", True) is False:
+            max_prefetch = kv_cache_manager.disk_prefetch_num_reqs
+            candidates = []
+            for req in self.active_requests:
+                if len(candidates) >= max_prefetch:
+                    break
+                if (req.is_first_context_chunk and not req.is_dummy
+                        and not req.is_disagg_generation_init_state and
+                        req.py_request_id not in kv_cache_manager.kv_cache_map
+                        and req.py_request_id
+                        not in self._prefetched_request_ids):
+                    candidates.append(req)
+                    self._prefetched_request_ids.add(req.py_request_id)
+            if candidates:
+                kv_cache_manager.prefetch_for_context_tokens(candidates)
+            return
 
-        if candidates:
-            self.kv_cache_manager.prefetch_for_context_tokens(candidates)
+        for request in kv_cache_manager.poll_context_onboards():
+            request.py_kv_onboard_pending = False
+
+        gate = kv_cache_manager.can_gate_context_onboards
+        budget = (kv_cache_manager.disk_prefetch_num_reqs -
+                  kv_cache_manager.num_context_onboards)
+        for req in self.active_requests:
+            if (not req.is_first_context_chunk or req.is_dummy
+                    or req.is_disagg_generation_init_state
+                    or req.py_request_id in kv_cache_manager.kv_cache_map
+                    or req.py_request_id in self._prefetched_request_ids):
+                continue
+            if budget > 0:
+                self._prefetched_request_ids.add(req.py_request_id)
+                if kv_cache_manager.start_context_onboard(req):
+                    budget -= 1
+                    req.py_kv_onboard_pending = gate
+                else:
+                    req.py_kv_onboard_pending = False
+            elif gate:
+                if req.py_kv_onboard_pending:
+                    continue
+                if kv_cache_manager.has_disk_resident_prefix(req):
+                    req.py_kv_onboard_pending = True
+                else:
+                    self._prefetched_request_ids.add(req.py_request_id)
+                    req.py_kv_onboard_pending = False
+            else:
+                break
+
+    def _maintain_kv_disk_tier(self) -> None:
+        """Settle finished disk transfers and emit periodic disk I/O logs."""
+        if not self._is_kv_manager_v2:
+            return
+        kv_cache_manager = self.kv_cache_manager
+        if getattr(kv_cache_manager, "_disk_tier_enabled", False) is not True:
+            return
+        kv_cache_manager.maintain_host_reserve()
+        kv_cache_manager._maybe_log_disk_io()
 
     def _commit_kv_cache_stats(self,
                                scheduled_batch: ScheduledRequests) -> None:
@@ -6637,9 +6689,11 @@ class PyExecutor:
 
         iter_stats = self._init_iter_stats_if_sampled(len(new_requests))
 
-        self._pad_attention_dp_dummy_request()
-
+        # Before the attention-DP padding, which must see requests held back
+        # for onboarding as unschedulable.
         self._prefetch_for_context_requests()
+
+        self._pad_attention_dp_dummy_request()
 
         if self.drafter is not None:
             # Honor permanent disable flag based on rolling acceptance first
@@ -7991,6 +8045,7 @@ class PyExecutor:
                     self._process_close_out_iter_stats(iter_stats,
                                                        iter_start_time)
                 if not can_queue:
+                    self._maintain_kv_disk_tier()
                     self._maybe_emit_quiescent_stats(engine_idle=False)
                 # Same lockstep guarantee for iter-stats; no-op when
                 # TLLM_METRICS_ALL_RANKS=0.
@@ -9224,6 +9279,7 @@ class PyExecutor:
                     self.kv_cache_manager.flush_deferred_closes()
 
                 if not can_queue:
+                    self._maintain_kv_disk_tier()
                     if self.previous_batch is None:
                         self._maybe_emit_quiescent_stats(engine_idle=False)
                     self.disagg.pace_idle()
