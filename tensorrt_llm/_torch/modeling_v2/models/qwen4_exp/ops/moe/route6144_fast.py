@@ -197,8 +197,40 @@ _CACHE: dict = {}
 _PART_BUFS: dict = {}
 
 
+_EPLB_DUMP_STATE: dict = {}
+
+
+def _maybe_start_eplb_dumper(dev_idx: int, local_offset: int, num_local: int):
+    import os as _os_ep, threading as _th_ep, time as _tm_ep
+    ddir = _os_ep.environ.get("TRTLLM_QWEN4_EXP_EPLB_DUMP_DIR", "")
+    if not ddir:
+        return None
+    st = _EPLB_DUMP_STATE.get(dev_idx)
+    if st is None:
+        buf = torch.zeros((48, num_local), dtype=torch.int64, device=f"cuda:{dev_idx}")
+        _os_ep.makedirs(ddir, exist_ok=True)
+        rk = local_offset // num_local
+        dst = _os_ep.path.join(ddir, f"eplb_r{rk:02d}.pt")
+        def _snap_loop():
+            while True:
+                _tm_ep.sleep(15)
+                try:
+                    c = buf.cpu()
+                    if int(c.sum().item()) > 0:
+                        tmp = dst + ".tmp"
+                        torch.save(c, tmp)
+                        _os_ep.replace(tmp, dst)
+                except Exception:
+                    pass
+        t = _th_ep.Thread(target=_snap_loop, daemon=True)
+        t.start()
+        st = (buf, t)
+        _EPLB_DUMP_STATE[dev_idx] = st
+    return st[0]
+
+
 def route6144_ids32_fast(
-    ids: torch.Tensor, tables: torch.Tensor, tile: int, local_offset: int, num_local: int, ncta: int = 64
+    ids: torch.Tensor, tables: torch.Tensor, tile: int, local_offset: int, num_local: int, ncta: int = 64, layer_idx: int = -1
 ):
     """Drop-in vectorized 128-bit 64-CTA 2-pass replacement for `route_front_only(..., ids_in=True, ids32=True)`."""
     rows, k = int(ids.shape[0]), int(ids.shape[1])
@@ -226,3 +258,7 @@ def route6144_ids32_fast(
     st = cuda.CUstream(torch.cuda.current_stream(ids.device).cuda_stream)
     f1(ids.data_ptr(), part.data_ptr(), int(local_offset), st)
     f2(ids.data_ptr(), part.data_ptr(), tables.data_ptr(), int(local_offset), st)
+    if layer_idx >= 0:
+        _ebuf = _maybe_start_eplb_dumper(dev_idx, int(local_offset), int(num_local))
+        if _ebuf is not None and layer_idx < _ebuf.shape[0]:
+            _ebuf[layer_idx].add_(part.sum(dim=0, dtype=torch.int64))

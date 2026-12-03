@@ -1875,6 +1875,8 @@ def build(comm, rank: int, world: int, hidden: int, topk: int, hc_count: int, pd
         closer=torch.cuda.Stream(device=dev),
     )
 
+import os as _os_2k
+from cutlass._mlir.dialects import llvm as llvm
 
 # ==============================================================================================
 # 2-KERNEL PDL-OVERLAPPED COMBINE+FINALIZE+INJECT (100% DEADLOCK-FREE AT ANY SLOTS = 384..4096!)
@@ -2085,6 +2087,7 @@ def _a2a_fold_poll_kernel(
     rs_base: cutlass.Int64,
     ids_base: cutlass.Int64,
     ids_set: cutlass.Int64,
+    done_cnt_base: cutlass.Int64,
     N: cutlass.Constexpr[int],
     ME: cutlass.Constexpr[int],
     W: cutlass.Constexpr[int],
@@ -2302,6 +2305,14 @@ def _a2a_fold_poll_kernel(
             )
     if cutlass.const_expr(PDL):
         cute.arch.griddepcontrol_launch_dependents()
+    # T1: fold C4 epoch advance into the last finishing CTA of fold_poll (eliminates 48x `_epoch_kernel` = -0.030 ms!)
+    if done_cnt_base != 0:
+        cute.arch.sync_threads()
+        if tidx == 0:
+            prev_c = _atom_add_acqrel_gpu(done_cnt_base, one)
+            if prev_c == slots - 1:
+                _atom_add_acqrel_gpu(done_cnt_base, z32 - slots)
+                _epoch_add(rs_base)
 
 
 @cute.jit
@@ -2327,7 +2338,7 @@ def _a2a_fold_poll_entry(
     hco_base: cutlass.Int64, nrm_base: cutlass.Int64,
     slots: cutlass.Int32, local: cutlass.Int32, s_inj: cutlass.Int32, s_gate: cutlass.Int32,
     s_hc: cutlass.Int32, s_sh: cutlass.Int32, eps: cutlass.Float32,
-    rs_base: cutlass.Int64, ids_base: cutlass.Int64, ids_set: cutlass.Int64,
+    rs_base: cutlass.Int64, ids_base: cutlass.Int64, ids_set: cutlass.Int64, done_cnt_base: cutlass.Int64,
     stream: cuda.CUstream,
     N: cutlass.Constexpr[int], ME: cutlass.Constexpr[int], W: cutlass.Constexpr[int],
     TOPK: cutlass.Constexpr[int], HC: cutlass.Constexpr[int], FIN: cutlass.Constexpr[bool],
@@ -2338,7 +2349,7 @@ def _a2a_fold_poll_entry(
     _a2a_fold_poll_kernel(
         mInj, mGate, ws_base, ws_stride, land_off, tgt_base, src_base, e2p_base, fw_base,
         out_base, hc_base, w_base, sh_base, hco_base, nrm_base,
-        slots, local, s_hc, s_sh, eps, rs_base, ids_base, ids_set,
+        slots, local, s_hc, s_sh, eps, rs_base, ids_base, ids_set, done_cnt_base,
         N, ME, W, TOPK, HC, FIN, INJECT, PDL,
     ).launch(grid=(1, slots, 1), block=(N // _VEC, 1, 1), stream=stream, use_pdl=PDL)
 
@@ -2377,7 +2388,7 @@ def _compile_poll_2k(key):
         *([cutlass.Int64(p)] * 13),
         cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(1),
         cutlass.Float32(1e-6),
-        cutlass.Int64(p), cutlass.Int64(p), cutlass.Int64(p),
+        cutlass.Int64(p), cutlass.Int64(p), cutlass.Int64(p), cutlass.Int64(p),
         make_fake_stream(),
         hidden, rank, world, topk, hc, bool(fin), bool(inject), bool(pdl),
         options="--enable-tvm-ffi",
@@ -2407,6 +2418,10 @@ def run_2k(fold, slots, local, src, fin=None, site=None, operands=None, eps=1e-6
         g2.data_ptr(), 0 if e2p is None else e2p.data_ptr(), 0 if w is None else w.data_ptr(),
         slots, stream,
     )
+    _inline_ep = (not close_cpp) and _os_2k.environ.get("TRTLLM_QWEN4_EXP_FOLD2K_INLINE_EPOCH", "0") == "1"
+    if _inline_ep and not hasattr(fold, "_epoch_done_cnt"):
+        fold._epoch_done_cnt = torch.zeros((1,), dtype=torch.int32, device=dev)
+    done_ptr = fold._epoch_done_cnt.data_ptr() if _inline_ep else 0
     f_poll(
         inj.data_ptr() if inject else 0, gate2.data_ptr() if inject else 0,
         fold.ws_base, fold.ws_stride, fold.land_off, ws + fold.tgt_off,
@@ -2417,13 +2432,13 @@ def run_2k(fold, slots, local, src, fin=None, site=None, operands=None, eps=1e-6
         slots, local,
         inj.stride(0) if inject else 0, gate2.stride(0) if inject else 0,
         hc.stride(0) if inject else 0, shared.stride(0) if inject else 0,
-        float(eps), ws + fold.state_off, ws + fold.ids_off, fold.ids_set, stream,
+        float(eps), ws + fold.state_off, ws + fold.ids_off, fold.ids_set, done_ptr, stream,
     )
     if close_cpp:
         fold.close(slots, local, None)
         post = torch.cuda.Event(); post.record(); fold.closer.wait_event(post)
         with torch.cuda.stream(fold.closer):
             _compile_epoch(dev.index)(ws + fold.state_off, _raw_stream(dev.index))
-    else:
+    elif not _inline_ep:
         _compile_epoch(dev.index)(ws + fold.state_off, stream)
     return (hc_out, normed) if inject else out

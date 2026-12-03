@@ -780,6 +780,26 @@ def _routing_space(d) -> tuple[int, int]:
     return 0, d.num_experts
 
 
+
+_EPLB_PERM_CACHE = None
+
+
+def _eplb_perm() -> list[list[int]] | None:
+    """Optional zero-overhead static per-layer expert permutation (`TRTLLM_QWEN4_EXP_EPLB_PERM_JSON`)."""
+    global _EPLB_PERM_CACHE
+    if _EPLB_PERM_CACHE is not None:
+        return None if _EPLB_PERM_CACHE is False else _EPLB_PERM_CACHE
+    import json as _je, os as _oe
+    p = _oe.environ.get("TRTLLM_QWEN4_EXP_EPLB_PERM_JSON", "").strip()
+    if not p:
+        _EPLB_PERM_CACHE = False
+        return None
+    data = _je.load(open(p))
+    perms = data["perm"] if isinstance(data, dict) else data
+    _EPLB_PERM_CACHE = perms
+    return perms
+
+
 def _experts(prefix, *suffixes, window):
     """One source per expert of `window(d)`, written at its local index; a pair of
     suffixes hands the transform both tensors together. The checkpoint key depends on
@@ -788,9 +808,12 @@ def _experts(prefix, *suffixes, window):
     def build(d, i):
         start, count = window(d)
         base = prefix(i)
+        perms = _eplb_perm() if (i is not None and window in (_trunk_window, _routing_space)) else None
+        perm_i = perms[i] if (perms is not None and i < len(perms)) else None
         out = []
         for local in range(count):
-            keys = tuple(f"{base}.experts.{start + local}.{s}" for s in suffixes)
+            orig_e = perm_i[start + local] if perm_i is not None else (start + local)
+            keys = tuple(f"{base}.experts.{orig_e}.{s}" for s in suffixes)
             out.append((keys if len(keys) > 1 else keys[0], (local,)))
         return out
 
@@ -1542,9 +1565,12 @@ class Qwen4ExpDefaultWeights:
         checkpoint, so a key that belongs to a real weight can never land here."""
         out = set()
         start, count = _trunk_window(d)
+        perms = _eplb_perm()
         for i in range(d.num_layers):
+            owned = set(perms[i][start : start + count]) if (perms is not None and i < len(perms)) else None
             for e in range(d.num_experts):
-                if not start <= e < start + count:
+                in_win = (e in owned) if owned is not None else (start <= e < start + count)
+                if not in_win:
                     out.update(f"{_trunk_mlp(i)}.experts.{e}.{t}" for t in _NVFP4_EXPERT_TENSORS)
         if not d.mtp_enabled:
             return out | {k for k in keys if k.startswith(f"{_MTP}.")}
@@ -1659,6 +1685,13 @@ class Qwen4ExpDefaultWeights:
                 continue
             for ckpt_key, index, cut, transform in sources:
                 fill(core.w[param_key], ckpt_key, index, cut, transform)
+            if param_key.startswith("l") and param_key.endswith("_router") and param_key[1:-7].isdigit():
+                _perms_r = _eplb_perm()
+                if _perms_r is not None:
+                    _li = int(param_key[1:-7])
+                    if _li < len(_perms_r):
+                        _idx = torch.tensor(_perms_r[_li], dtype=torch.long, device=core.w[param_key].device)
+                        core.w[param_key].data.copy_(core.w[param_key].data.index_select(0, _idx))
             if param_key.endswith(_RELEASE_AFTER):
                 torch.cuda.empty_cache()
 

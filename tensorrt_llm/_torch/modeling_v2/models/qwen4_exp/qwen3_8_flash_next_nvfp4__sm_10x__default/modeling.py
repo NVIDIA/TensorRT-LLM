@@ -7316,7 +7316,27 @@ def _mtp_moe_block(
                     logits, topk=core.topk, output_dtype=chunk.dtype
                 )
             xq, xsf = fp8_quantize_1x128(chunk, use_ue8m0=_MTP_MOE_USE_UE8M0)
-            parts.append(
+            if (
+                os.environ.get("TRTLLM_QWEN4_EXP_DRAFT_MOE_FAST", "0") == "1"
+                and core.mtp_local_experts == 32
+                and core.topk == 10
+                and core.moe_inter == 640
+                and 64 <= chunk.shape[0] <= 2048
+                and xsf.shape == (core.hidden // 128, chunk.shape[0])
+                and xsf.is_contiguous()
+            ):
+                from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fp8_draft_moe_fast import (
+                    fp8_draft_moe_fast,
+                )
+                parts.append(
+                    fp8_draft_moe_fast(
+                        logits, xq, xsf, M.fc1_w, M.fc1_s, M.fc2_w, M.fc2_s,
+                        core.mtp_expert_offset, core.mtp_local_experts, core.topk,
+                        bm=32, exact_requant_y1=True,
+                    )
+                )
+            else:
+                parts.append(
                 fp8_block_scale_moe_runner(
                     routing_logits=logits if route else None,
                     routing_bias=None,
@@ -9895,6 +9915,7 @@ def _dp_a2a_routed_front(core, a2a: _DpA2a, L: _LayerWeights, padded: int, rq, r
             int(st.tactics[g][0]),
             core.expert_offset,
             core.local_experts,
+            layer_idx=layer,
         )
         ids2, wts2 = ids, wts
     else:
@@ -10487,6 +10508,7 @@ def _selection(
         _ro = getattr(core, "_step_topk_ro", None) if (not context and not draft and scores.shape[0] >= 256) else None
         if _ro is not None and _ro.shape[0] != scores.shape[0]:
             _ro = None
+        _pq_sel = (out is not None and out.shape[1] == topk_indices.shape[1] + 1)
         qsa_topk_expand_decode(
             scores,
             visible_blocks,
@@ -10498,6 +10520,7 @@ def _selection(
             out=out,
             row_order=_ro,
             context=context,
+            packed_quads=_pq_sel,
         )
         return
     if context:
@@ -11050,7 +11073,7 @@ def _sparse_gqa_decode(
     measured at): the caller then runs `_sparse_gqa` and the gate apart."""
     if kv.k_scale is not None:
         return None
-    bitmap = getattr(core, "dp_gqa_bitmap", 0) if trunk else 0
+    bitmap = (getattr(core, "dp_gqa_bitmap", 0) if (trunk and selected.shape[1] != core.block_topk + 1) else 0)
     if bitmap and _gqa_bitmap_serves(bitmap, kv, q, block_table, selected, req_idx, tpb, gate, p):
         return fp8_sparse_gqa_verify_grouped(
             q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, p,
@@ -11077,13 +11100,15 @@ def _sparse_gqa_decode(
             q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, gate
         )
     min_requests = getattr(core, "dp_gqa_min_requests", _GROUPED_DECODE_MIN_REQUESTS)
+    _pq_gqa = (selected.shape[1] == core.block_topk + 1)
     if (
         p > 1
         and q.shape[0] >= min_requests * p
-        and qsa_sparse_gqa_grouped_cute.serves(q, kv.k, selected, p, min_groups=min_requests)
+        and (_pq_gqa or qsa_sparse_gqa_grouped_cute.serves(q, kv.k, selected, p, min_groups=min_requests))
     ):
         return qsa_sparse_gqa_grouped_cute(
-            q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, p, gate
+            q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, p, gate,
+            packed_quads=_pq_gqa,
         )
     if _splitk_serves(core, q, kv.k, selected):
         # A tep4 shard the op's table leaves out names its reach, so the first call compiles
@@ -13207,8 +13232,18 @@ class DecodeTarget:
                 p,
                 behind_prologue=prologue,
             )
+            _pq384 = (
+                os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_PACKED_QUADS_384", "0") == "1"
+                and p == 4
+                and num_tokens >= 256
+                and scores.shape[1] > 4096
+                and core.compress_ratio == 4
+                and core.token_topk == 4 * topk_indices.shape[1]
+                and kv.k.dtype == torch.float8_e4m3fn
+            )
+            _sel_cols = (topk_indices.shape[1] + 1) if _pq384 else (core.token_topk + core.compress_ratio - 1)
             selected = torch.empty(
-                [num_tokens, core.token_topk + core.compress_ratio - 1],
+                [num_tokens, _sel_cols],
                 dtype=torch.int32,
                 device=proj.device,
             )

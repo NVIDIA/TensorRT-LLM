@@ -496,6 +496,7 @@ class _TopkExpandWideKernel:
         order=False,
         window_cache=True,
         lane_bound=False,
+        packed_quads=False,
     ):
         self.width, self.key_stride, self.k, self.cr, self.token_topk, self.pdl = (
             width,
@@ -506,7 +507,8 @@ class _TopkExpandWideKernel:
             pdl,
         )
         assert threads % 32 == 0 and _SCAN_THREADS <= threads <= 1024, threads
-        self.final = token_topk + compress - 1
+        self.packed_quads = bool(packed_quads)
+        self.final = (block_topk + 1) if self.packed_quads else (token_topk + compress - 1)
         self.threads = threads
         self.warps = threads // 32
         self.slab = KPT * threads
@@ -788,12 +790,16 @@ class _TopkExpandWideKernel:
                 taken_before = taken_before + 1
             if sel == 1:
                 mTopk[row, pos] = e
-                for j in cutlass.range_constexpr(self.cr):
-                    tok = e * self.cr + j
-                    val = cutlass.Int32(-1)
-                    if tok < seqlen:
-                        val = tok
-                    mSel[row, pos * self.cr + j] = val
+                if const_expr(self.packed_quads):
+                    cnt = cutlass.min(cutlass.max(seqlen - e * 4, 0), 4)
+                    mSel[row, pos] = (e << 4) | ((cutlass.Int32(1) << cnt) - 1)
+                else:
+                    for j in cutlass.range_constexpr(self.cr):
+                        tok = e * self.cr + j
+                        val = cutlass.Int32(-1)
+                        if tok < seqlen:
+                            val = tok
+                        mSel[row, pos * self.cr + j] = val
 
     @cute.jit
     def _select_listed(
@@ -1245,22 +1251,35 @@ class _TopkExpandWideKernel:
             if slot < k:
                 if slot >= total:
                     mTopk[row, slot] = cutlass.Int32(-1)
-        tail_start = (visible // cr) * cr
-        tail_count = visible - tail_start
-        body = total * cr
-        if body > self.token_topk:
-            body = cutlass.Int32(self.token_topk)
-        for c in cutlass.range_constexpr(-(-self.final // nt)):
-            col = tidx + c * nt
-            if col < self.final:
-                if col >= body:
-                    off = col - body
-                    val = cutlass.Int32(-1)
-                    if off < cr - 1:
-                        if off < tail_count:
-                            if tail_start + off < seqlen:
-                                val = tail_start + off
-                    mSel[row, col] = val
+        if const_expr(self.packed_quads):
+            tail_gid = visible // 4
+            tail_cnt = cutlass.max(cutlass.min(visible, seqlen) - tail_gid * 4, 0)
+            for c in cutlass.range_constexpr(-(-self.final // nt)):
+                slot = tidx + c * nt
+                if slot < self.final:
+                    if slot >= total:
+                        desc = cutlass.Int32(0)
+                        if slot == total:
+                            if tail_cnt > 0:
+                                desc = (tail_gid << 4) | ((cutlass.Int32(1) << tail_cnt) - 1)
+                        mSel[row, slot] = desc
+        else:
+            tail_start = (visible // cr) * cr
+            tail_count = visible - tail_start
+            body = total * cr
+            if body > self.token_topk:
+                body = cutlass.Int32(self.token_topk)
+            for c in cutlass.range_constexpr(-(-self.final // nt)):
+                col = tidx + c * nt
+                if col < self.final:
+                    if col >= body:
+                        off = col - body
+                        val = cutlass.Int32(-1)
+                        if off < cr - 1:
+                            if off < tail_count:
+                                if tail_start + off < seqlen:
+                                    val = tail_start + off
+                        mSel[row, col] = val
 
 
 #: One compiled launch per score-table geometry, k, compress ratio, token budget, index
@@ -1327,18 +1346,18 @@ def launch(
     out=None,
     row_order=None,
     context=False,
+    packed_quads=False,
 ):
     """The launch behind `QsaTopkExpandDecode.__call__`: writes `topk_indices` and returns the
-    token selection `[rows, token_topk + compress_ratio - 1]` int32 (`out` when given).
-    `row_order`: int32 `[rows]`, a permutation of the rows, longest window first. `context`: the
-    rows are a context chunk's (`takes_context`; `row_order` is then not read)."""
+    token selection (`[rows, block_topk + 1]` packed quad descriptors when `packed_quads=True`,
+    else `[rows, token_topk + compress_ratio - 1]` token indices)."""
     rows, width = scores.shape
     block_topk = topk_indices.shape[1]
+    pq = bool(packed_quads and width > MAX_WIDTH and compress_ratio == 4 and token_topk == 4 * block_topk)
+    out_cols = (block_topk + 1) if pq else (token_topk + compress_ratio - 1)
     sel = out
     if sel is None:
-        sel = torch.empty(
-            (rows, token_topk + compress_ratio - 1), dtype=torch.int32, device=scores.device
-        )
+        sel = torch.empty((rows, out_cols), dtype=torch.int32, device=scores.device)
     if rows == 0:
         return sel
     pdl = bool(pdl and get_env_enable_pdl())
@@ -1361,6 +1380,7 @@ def launch(
         query_positions.dtype,
         sequence_lengths.dtype,
         pdl,
+        pq,
         None
         if width <= MAX_WIDTH
         else _wide_config(rows, scores.device, row_order is not None, context),
@@ -1396,6 +1416,7 @@ def launch(
                 order=order,
                 window_cache=not ctx,
                 lane_bound=ctx,
+                packed_quads=pq,
             )
         fn = _COMPILED[key] = cute.compile(
             kernel,
@@ -1689,6 +1710,7 @@ class QsaTopkExpandDecode(OpWrapper):
         out=None,
         row_order=None,
         context=False,
+        packed_quads=False,
     ):
         return launch(
             scores,
@@ -1701,6 +1723,7 @@ class QsaTopkExpandDecode(OpWrapper):
             out=out,
             row_order=row_order,
             context=context,
+            packed_quads=packed_quads,
         )
 
     def reference(
