@@ -64,6 +64,7 @@ from .layout import (
     check_drafter_config,
     checkpoint_dir_of,
     read_config,
+    read_quant_config,
 )
 from .model import MAX_NUM_TOKENS, NUM_LAYERS, BeamFullModelNvfp4Sm103Tp4, LogitRows
 
@@ -240,9 +241,6 @@ class VerifyTarget(_Target):
 # whose drafter pages travel as draft layers of the target's KV cache manager.
 DISAGG_HANDOFF_VERSION = 2
 
-# Checkpoint files whose bytes define the target's weights layout, quantization recipe and
-# vocabulary; hashed once per worker, never the weights themselves.
-_TARGET_MANIFEST_FILES = ("config.json", "hf_quant_config.json", "model.safetensors.index.json")
 _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "generation_config.json")
 
 
@@ -593,8 +591,17 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
                 ("draft", self.kv_cache_record.get("draft_scales")),
             )
         }
+        config = read_config(self.checkpoint_dir)
+        config["quantization_config"] = read_quant_config(self.checkpoint_dir, config)
         parts = {
-            "target_manifest": _files_sha256(self.checkpoint_dir, _TARGET_MANIFEST_FILES),
+            "target_manifest": _canonical_sha256(
+                {
+                    "config": config,
+                    "weight_index": _files_sha256(
+                        self.checkpoint_dir, ["model.safetensors.index.json"]
+                    ),
+                }
+            ),
             "tokenizer": _files_sha256(
                 self.checkpoint_dir,
                 [
