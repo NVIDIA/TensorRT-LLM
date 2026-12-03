@@ -7,9 +7,7 @@ through a live MoE layer. ``per_active_slot_us`` is the read cost of a slot with
 designs show (:func:`read_cost`) and ``scale`` the slope of the times on the model's times at that
 cost; the bucket holds when the scale of every fourth design, held out, agrees with the others'
 within ``holdout_z`` standard errors (:func:`fit_bucket`). ``route_us`` is what the route op adds to
-a layer once its route table holds a replica (:func:`fixed_costs`). Every check that can fail runs
-before the first launch and ends in a vote; the ranks time in one order and fit the same times, so
-they compute the same calibration, which they vote on before rank 0 caches it.
+a layer once its route table holds a replica (:func:`fixed_costs`). Ranks vote before timing and share rank 0's fit.
 """
 
 from __future__ import annotations
@@ -19,6 +17,7 @@ import importlib.metadata
 import json
 import os
 import re
+import tempfile
 import time
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -123,9 +122,10 @@ def write_cache(path: Path | str, text: str) -> str | None:
         return path
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        part = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        part.write_text(text)
-        os.replace(part, path)
+        with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+            part = Path(staging, path.name)
+            part.write_text(text)
+            os.replace(part, path)
     except OSError as error:
         return f"{path} is not writable ({type(error).__name__}: {error})"
     return None
