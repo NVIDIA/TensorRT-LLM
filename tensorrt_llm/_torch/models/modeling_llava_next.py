@@ -236,9 +236,10 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
             # "split" means what a single mm_token in the input_ids should represent
             # image: one split --> one frame
             # video: one split --> N frames
-            num_frames, mm_feature_length, mm_hidden_dim = mm_features.shape
+            num_frames, mm_feature_length, _ = mm_features.shape
             mm_lengths_per_split = [mm_feature_length * num_frames]
             mm_lengths_per_frame = [mm_feature_length]
+            items = [mm_features]
         elif isinstance(mm_features, list):
             # 1 prompt + N media
             if not mm_features or any(f.dim() not in (2, 3)
@@ -254,13 +255,18 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
             mm_lengths_per_frame = [
                 f.shape[0] if f.dim() == 2 else f.shape[1] for f in mm_features
             ]
-            mm_hidden_dim = mm_features[0].shape[-1]
-            mm_features = torch.cat(mm_features, dim=0)
+            items = mm_features
         else:
             raise ValueError(
                 f"Invalid multimodal features type: {type(mm_features)}")
+        for item in items:
+            if item.shape[-1] != model_hidden_size:
+                raise ValueError(
+                    f"Multimodal embedding width {item.shape[-1]} must match "
+                    f"model hidden size {model_hidden_size}")
+        if isinstance(mm_features, list):
+            mm_features = torch.cat(mm_features, dim=0)
         mm_total_length = sum(mm_lengths_per_split)
-        assert mm_hidden_dim == model_hidden_size, "Multimodal embedding_dim must match model hidden_size"
 
         ## split input_ids into segments by isolating mm tokens
         mm_split_positions = torch.cat(
