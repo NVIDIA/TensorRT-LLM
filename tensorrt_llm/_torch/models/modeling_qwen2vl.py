@@ -5,8 +5,10 @@ import base64
 import copy
 import math
 import re
+from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
+from typing import (Any, Callable, ClassVar, Dict, FrozenSet, List, Mapping,
+                    Optional, Tuple, Union)
 
 import numpy as np
 import torch
@@ -32,11 +34,9 @@ from tensorrt_llm._torch.models.modeling_multimodal_utils import _is_mm_disagg
 from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm.functional import PositionEmbeddingType
-from tensorrt_llm.inputs.external_embeddings import (ExternalEmbeddingItem,
-                                                     parse_external_embeddings)
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
-    MultimodalItemPartition, MultimodalParams)
+    MultimodalItemPartition, MultimodalParams, split_multimodal_embedding_items)
 
 from ..._utils import async_tensor_h2d, nvtx_range
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
@@ -213,6 +213,130 @@ def _pad_qwen_vl_mrope_deltas(inputs: Dict[str, Any]) -> Dict[str, Any]:
     inputs["mrope_config"] = dict(mrope_config,
                                   mrope_position_deltas=padded_deltas)
     return inputs
+
+
+# Attached embedding dtypes. Batching concatenates items before casting to the
+# model dtype, and float8 does not promote with other dtypes.
+_ATTACHED_EMBEDDING_DTYPES = (torch.float16, torch.bfloat16, torch.float32,
+                              torch.float64)
+
+
+@dataclass(frozen=True)
+class _AttachedItem:
+    """One attached image or video, validated against its prompt placeholder."""
+
+    modality: str
+    index: int
+    """Position among the given items of this modality."""
+    embedding: torch.Tensor
+    """Embedding rows in prompt order, shape ``[rows, width]``."""
+    grid_thw: Tuple[int, int, int]
+    """Pre-merge patch grid ``(t, h, w)``."""
+    timing: Dict[str, Any]
+    """Resolved video timing (empty for an image)."""
+
+    @property
+    def num_rows(self) -> int:
+        """Number of embedding rows, which is the number of prompt pads."""
+        return int(self.embedding.shape[0])
+
+
+def _attached_length(value: Any) -> Optional[int]:
+    """Length of a list, tuple or tensor, read before converting it."""
+    if isinstance(value, torch.Tensor):
+        return value.numel()
+    if isinstance(value, (list, tuple)):
+        return len(value)
+    return None
+
+
+def _as_int_tuple(value: Any,
+                  name: str,
+                  max_len: Optional[int] = None) -> Tuple[int, ...]:
+    """Convert a list, tuple or tensor of integers to a tuple of Python ints."""
+    if isinstance(value, torch.Tensor):
+        if value.dtype.is_floating_point or value.dtype.is_complex:
+            raise ValueError(f"{name} must hold integers, got {value.dtype}")
+        if max_len is not None and value.numel() > max_len:
+            raise ValueError(
+                f"{name} has {value.numel()} entries, at most {max_len}")
+        value = value.reshape(-1).tolist()
+    if not isinstance(value, (list, tuple)):
+        raise TypeError(f"{name} must be a list, tuple or tensor of integers")
+    result = []
+    for entry in value:
+        if isinstance(entry, bool) or not isinstance(entry, int):
+            raise ValueError(
+                f"{name} must hold integers, got {type(entry).__name__}")
+        result.append(int(entry))
+    return tuple(result)
+
+
+def _as_float_tuple(value: Any, name: str) -> Tuple[float, ...]:
+    """Convert a list, tuple or tensor of numbers to a tuple of finite floats.
+
+    Floating tensors must be float64: a value computed in lower precision can
+    print to different digits than the float64 value HF computes.
+    """
+    if isinstance(value, torch.Tensor):
+        if value.dtype.is_complex or (value.dtype.is_floating_point
+                                      and value.dtype != torch.float64):
+            raise ValueError(
+                f"{name} must be float64 or integer, got {value.dtype}; "
+                "compute the values in float64 (.double() or .tolist() of a "
+                "lower-precision tensor does not restore them)")
+        value = value.reshape(-1).tolist()
+    if not isinstance(value, (list, tuple)):
+        raise TypeError(f"{name} must be a list, tuple or tensor of numbers")
+    result = []
+    for entry in value:
+        if isinstance(entry, bool) or not isinstance(entry, (int, float)):
+            raise ValueError(
+                f"{name} must hold numbers, got {type(entry).__name__}")
+        entry = float(entry)
+        if not math.isfinite(entry):
+            raise ValueError(f"{name} must hold finite numbers")
+        result.append(entry)
+    return tuple(result)
+
+
+def _as_positive_float(value: Any, name: str) -> float:
+    """Convert a scalar to a finite positive float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number, got {type(value).__name__}")
+    value = float(value)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be finite and positive, got {value}")
+    return value
+
+
+def _check_attached_embedding(embedding: Any, name: str) -> torch.Tensor:
+    """Check the dense floating rank-2 tensor contract of an attached embedding."""
+    if not isinstance(embedding, torch.Tensor):
+        raise TypeError(
+            f"{name} must be a torch.Tensor, got {type(embedding).__name__}")
+    if embedding.layout != torch.strided:
+        raise ValueError(
+            f"{name} must be a dense tensor, got layout {embedding.layout}")
+    if embedding.device.type not in ("cpu", "cuda"):
+        raise ValueError(
+            f"{name} must be on cpu or cuda, got {embedding.device.type}")
+    # A broadcast view (stride 0) claims more rows than its storage holds.
+    if (embedding.untyped_storage().nbytes()
+            < embedding.numel() * embedding.element_size()):
+        raise ValueError(f"{name} must not be a self-overlapping view; "
+                         "pass a contiguous copy")
+    if embedding.dtype not in _ATTACHED_EMBEDDING_DTYPES:
+        raise ValueError(
+            f"{name} must be a float16, bfloat16, float32 or float64 tensor, "
+            f"got {embedding.dtype}")
+    if embedding.dim() != 2:
+        raise ValueError(
+            f"{name} must be rank 2, got shape {tuple(embedding.shape)}")
+    if embedding.shape[0] <= 0 or embedding.shape[1] <= 0:
+        raise ValueError(
+            f"{name} must be non-empty, got shape {tuple(embedding.shape)}")
+    return embedding
 
 
 class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
@@ -1374,43 +1498,41 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
     _VISION_START = "<|vision_start|>"
     _VISION_END = "<|vision_end|>"
 
+    # Video metadata keys besides video_grid_thw. Qwen2-VL / Qwen2.5-VL scale
+    # the mRoPE time axis by the seconds per temporal patch.
+    _VIDEO_TIMING_KEYS: ClassVar[FrozenSet[str]] = frozenset(
+        {"second_per_grid_ts"})
+
     def _external_embedding_width(self) -> int:
         """Row width of an attached embedding: the text hidden size."""
         return self.config.text_config.hidden_size
 
-    def _resolve_external_video_metadata(
-            self, item: ExternalEmbeddingItem) -> Dict[str, Any]:
-        """Validate video timing and return what prompt and MRoPE need.
+    def _resolve_external_video_timing(
+            self, name: str, grid: Tuple[int, int, int],
+            metadata: Dict[str, Any]) -> Dict[str, Any]:
+        """Validate video timing and return what prompt and mRoPE need.
 
-        Qwen2-VL / Qwen2.5-VL scale the MRoPE time axis by the seconds per
-        temporal patch, ``second_per_grid_ts``, which HF derives as
-        ``temporal_patch_size / fps`` from the sampled frame rate. Rows and
-        grid do not determine it, so it is required.
+        HF derives ``second_per_grid_ts`` as ``temporal_patch_size / fps``
+        from the sampled frame rate. Rows and grid do not determine it, so it
+        is required.
         """
-        if (item.timestamps is not None or item.frames_indices is not None
-                or item.fps is not None):
-            raise ValueError(
-                f"{type(self).__name__} takes 'second_per_grid_ts' "
-                "(temporal_patch_size / sampled fps) for video embeddings, not "
-                "'timestamps' / 'fps' / 'frames_indices'")
-        if item.second_per_grid_ts is None:
-            raise ValueError(
-                f"video embedding of grid {item.grid_thw} requires "
-                "'second_per_grid_ts' (temporal_patch_size / sampled fps)")
-        second_per_grid_t = item.second_per_grid_ts
-        # MRoPE takes the time scale as float32.
+        if "second_per_grid_ts" not in metadata:
+            raise ValueError(f"{name} requires 'second_per_grid_ts' "
+                             "(temporal_patch_size / sampled fps)")
+        second_per_grid_t = _as_positive_float(metadata["second_per_grid_ts"],
+                                               "second_per_grid_ts")
+        # mRoPE takes the time scale as float32.
         if second_per_grid_t > torch.finfo(torch.float32).max:
             raise ValueError(
-                f"video embedding of grid {item.grid_thw}: time scale "
-                f"{second_per_grid_t} seconds per grid overflows float32")
+                f"{name}: time scale {second_per_grid_t} seconds per grid "
+                "overflows float32")
         return {"second_per_grid_t": second_per_grid_t}
 
     def _expand_external_video_placeholder(
-            self, item: ExternalEmbeddingItem, video_metadata: Dict[str, Any],
-            framed: bool) -> Tuple[str, List[int]]:
+            self, item: _AttachedItem, framed: bool) -> Tuple[str, List[int]]:
         """Prompt text for one video with one pad per run, and the run lengths.
 
-        MRoPE gives video positions only to pads that follow vision start, so
+        mRoPE gives video positions only to pads that follow vision start, so
         a bare placeholder is rejected rather than given text positions.
         """
         if not framed:
@@ -1420,36 +1542,57 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         return (self._VISION_START + self._VIDEO_PAD + self._VISION_END,
                 [item.num_rows])
 
-    def _validate_external_embedding_grid(
-        self,
-        item: ExternalEmbeddingItem,
-        index: int,
-    ) -> Tuple[int, int, int]:
-        """Check the item's grid against its rows."""
-        merge = self.config.vision_config.spatial_merge_size
-        name = f"{item.modality} embedding {index}"
-        grid = item.grid_thw
-        if grid is None:
-            # MRoPE positions depend on the grid, which the rows alone do not
+    def _validate_attached_item(self, modality: str, index: int, embedding: Any,
+                                metadata: Dict[str, Any]) -> _AttachedItem:
+        """Check one item's keys, tensor and grid, then resolve its timing."""
+        name = f"{modality} embedding {index}"
+        grid_key = f"{modality}_grid_thw"
+        allowed = {grid_key}
+        if modality == "video":
+            allowed |= self._VIDEO_TIMING_KEYS
+        unknown = set(metadata) - allowed
+        if unknown:
+            raise ValueError(f"{name} has unknown keys {sorted(unknown)}; "
+                             f"{type(self).__name__} takes {sorted(allowed)}")
+        # The cache key hashes the metadata as passed, and None has no hash.
+        absent = sorted(key for key, value in metadata.items() if value is None)
+        if absent:
+            raise ValueError(f"{name}: omit {absent} instead of passing None")
+        embedding = _check_attached_embedding(embedding, name)
+        width = self._external_embedding_width()
+        if embedding.shape[1] != width:
+            raise ValueError(f"{name} has width {embedding.shape[1]}, "
+                             f"expected {width}")
+        if grid_key not in metadata:
+            # mRoPE positions depend on the grid, which the rows alone do not
             # give; take it from the model's image or video processor.
             raise ValueError(
-                f"{name} requires '{item.modality}_grid_thw' for mRoPE "
-                "positions; pass the item as {'mm_embeddings': rows, "
-                f"'{item.modality}_grid_thw': (t, h, w), ...}}")
+                f"{name} requires '{grid_key}' for mRoPE positions; pass the "
+                f"item as {{'mm_embeddings': rows, '{grid_key}': (t, h, w), "
+                "...}")
+        grid = _as_int_tuple(metadata[grid_key], grid_key, max_len=3)
+        if len(grid) != 3:
+            raise ValueError(f"{name}: {grid_key} must have 3 entries "
+                             f"(t, h, w), got {grid}")
+        if any(dim <= 0 for dim in grid):
+            raise ValueError(
+                f"{name}: {grid_key} entries must be positive, got {grid}")
         t, h, w = grid
-        if item.modality == "image" and t != 1:
+        if modality == "image" and t != 1:
             raise ValueError(
                 f"{name}: image_grid_thw must have t == 1, got {t}")
+        merge = self.config.vision_config.spatial_merge_size
         if h % merge or w % merge:
             raise ValueError(
                 f"{name}: grid height and width must be multiples of the "
                 f"spatial merge size {merge}, got {grid}")
         expected_rows = t * (h // merge) * (w // merge)
-        if expected_rows != item.num_rows:
-            raise ValueError(
-                f"{name} has {item.num_rows} rows but its grid {grid} gives "
-                f"{expected_rows}")
-        return grid
+        if expected_rows != embedding.shape[0]:
+            raise ValueError(f"{name} has {embedding.shape[0]} rows but its "
+                             f"grid {grid} gives {expected_rows}")
+        timing = (self._resolve_external_video_timing(name, grid, metadata)
+                  if modality == "video" else {})
+        return _AttachedItem(modality, index, embedding, grid, timing)
 
     def _attach_multimodal_embeddings_impl(
         self,
@@ -1459,10 +1602,13 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
     ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
         """Build a request from precomputed image / video embeddings.
 
-        The prompt is expanded exactly as the HF processor expands it for the
-        equivalent raw media (including Qwen3 frame timestamps). The request
-        carries MRoPE positions; the wrapper keys each item by its rows and the
-        metadata passed with them.
+        Each modality holds a tensor, an item dict ``{"mm_embeddings": rows,
+        "<modality>_grid_thw": (t, h, w), ...timing}``, or a list of them, in
+        the order of that modality's prompt placeholders. The prompt is
+        expanded exactly as the HF processor expands it for the equivalent raw
+        media (including Qwen3 frame timestamps). The request carries mRoPE
+        positions; the wrapper keys each item by its rows and the metadata
+        passed with them.
         """
         # Processors that build disaggregated prefill prompts from embedding
         # handles also expand attached embeddings.
@@ -1470,39 +1616,36 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             raise NotImplementedError(
                 f"{type(self).__name__} does not support external multimodal embeddings"
             )
-        items_by_modality = parse_external_embeddings(
-            multimodal_embedding,
-            temporal_patch_size=self.config.vision_config.temporal_patch_size)
+        if not isinstance(multimodal_embedding, dict):
+            raise ValueError("multimodal_embedding must be a dictionary")
+        unsupported = set(multimodal_embedding) - {"image", "video"}
+        if unsupported:
+            raise ValueError(
+                f"Unsupported modalities {sorted(unsupported)} for external "
+                "multimodal embeddings; supported: ['image', 'video']")
+        given: Dict[str, Tuple[List[Any], List[Dict[str, Any]]]] = {}
+        for modality, entries in multimodal_embedding.items():
+            if not isinstance(entries, (torch.Tensor, dict, list, tuple)):
+                raise TypeError(
+                    f"multi_modal_embeddings['{modality}'] must be a tensor, "
+                    "dict, or a list of them")
+            given[modality] = split_multimodal_embedding_items(entries)
+        if not any(tensors for tensors, _ in given.values()):
+            raise ValueError("At least one multimodal embedding is required")
         text_prompt = inputs.get("prompt")
         if not text_prompt:
             raise ValueError("Text prompt is required but not provided")
 
-        width = self._external_embedding_width()
-        grids: Dict[str, List[Tuple[int, int, int]]] = {}
-        video_metadata: List[Dict[str, Any]] = []
-        for modality, items in items_by_modality.items():
-            for index, item in enumerate(items):
-                if item.embedding.shape[1] != width:
-                    raise ValueError(
-                        f"{modality} embedding {index} has width "
-                        f"{item.embedding.shape[1]}, expected {width}")
-                grids.setdefault(modality, []).append(
-                    self._validate_external_embedding_grid(item, index))
-                if modality == "video":
-                    video_metadata.append(
-                        self._resolve_external_video_metadata(item))
-
-        # Expand each placeholder in prompt order; items of one modality are
-        # consumed in the order given. HF replaces framed video placeholders
-        # before bare ones, so a mix of both forms would reorder videos.
+        # Pair each placeholder with the next item of its modality, in prompt
+        # order. HF replaces framed video placeholders before bare ones, so a
+        # mix of both forms would reorder videos.
         matches = list(self._EXTERNAL_PLACEHOLDER_RE.finditer(text_prompt))
         if {"video", "framed_video"} <= {m.lastgroup for m in matches}:
             raise ValueError(
                 "Prompt mixes bare <|video_pad|> and framed "
                 "<|vision_start|><|video_pad|><|vision_end|> placeholders; "
                 "use one form for all videos")
-        ordered_items: List[ExternalEmbeddingItem] = []
-        item_refs: List[Tuple[str, int]] = []
+        items: List[_AttachedItem] = []
         consumed = {"image": 0, "video": 0}
         pieces: List[str] = []
         # Rows each pad of the compact prompt expands to, in prompt order.
@@ -1510,19 +1653,19 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         last_end = 0
         for match in matches:
             modality = "image" if match.lastgroup == "image" else "video"
-            items = items_by_modality.get(modality, [])
+            tensors, metadata = given.get(modality, ([], []))
             index = consumed[modality]
-            if index >= len(items):
+            if index >= len(tensors):
                 raise ValueError(
-                    f"Prompt has more {modality} placeholders than {modality} embeddings ({len(items)})"
-                )
+                    f"Prompt has more {modality} placeholders than {modality} "
+                    f"embeddings ({len(tensors)})")
             consumed[modality] += 1
-            item = items[index]
-            ordered_items.append(item)
-            item_refs.append((modality, index))
+            item = self._validate_attached_item(modality, index, tensors[index],
+                                                metadata[index])
+            items.append(item)
             pieces.append(text_prompt[last_end:match.start()])
             if modality == "image":
-                # MRoPE gives image positions only to pads that follow vision
+                # mRoPE gives image positions only to pads that follow vision
                 # start, so an unframed image would get text positions.
                 if not (text_prompt.endswith(self._VISION_START, 0,
                                              match.start()) and
@@ -1534,17 +1677,16 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                 pad_runs.append(item.num_rows)
             else:
                 text, runs = self._expand_external_video_placeholder(
-                    item, video_metadata[index],
-                    match.lastgroup == "framed_video")
+                    item, match.lastgroup == "framed_video")
                 pieces.append(text)
                 pad_runs.extend(runs)
             last_end = match.end()
         pieces.append(text_prompt[last_end:])
-        for modality, items in items_by_modality.items():
-            if consumed[modality] != len(items):
+        for modality, (tensors, _) in given.items():
+            if consumed[modality] != len(tensors):
                 raise ValueError(
                     f"Prompt has {consumed[modality]} {modality} placeholders "
-                    f"but {len(items)} {modality} embeddings were given")
+                    f"but {len(tensors)} {modality} embeddings were given")
         # The pads are added special tokens, so tokenizing one pad per run and
         # repeating its id gives the ids of the fully expanded text.
         compact_ids = self.tokenizer("".join(pieces),
@@ -1568,32 +1710,36 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         if next(runs, None) is not None:
             raise ValueError("Prompt tokenized to fewer image / video pads "
                              "than the attached embeddings")
-        # MRoPE reads the token after every vision start.
+        # mRoPE reads the token after every vision start.
         if prompt_token_ids[-1:] == [self.config.vision_start_token_id]:
             raise ValueError(
                 "Prompt ends with <|vision_start|>; each vision start needs a "
                 "following image or video placeholder")
 
-        rows = [item.num_rows for item in ordered_items]
+        def grids(modality: str) -> Optional[torch.Tensor]:
+            """Grids of one modality's items, in prompt order."""
+            rows = [
+                item.grid_thw for item in items if item.modality == modality
+            ]
+            return torch.tensor(rows, dtype=torch.long) if rows else None
 
-        image_grid_thw = (torch.tensor(grids["image"], dtype=torch.long)
-                          if grids.get("image") else None)
-        video_grid_thw = (torch.tensor(grids["video"], dtype=torch.long)
-                          if grids.get("video") else None)
-        second_per_grid_ts = None
-        if video_metadata and "second_per_grid_t" in video_metadata[0]:
-            second_per_grid_ts = torch.tensor(
-                [meta["second_per_grid_t"] for meta in video_metadata],
-                dtype=torch.float32)
+        time_scales = [
+            item.timing["second_per_grid_t"] for item in items
+            if "second_per_grid_t" in item.timing
+        ]
+        second_per_grid_ts = (torch.tensor(time_scales, dtype=torch.float32)
+                              if time_scales else None)
         mrope_input_ids = torch.tensor(prompt_token_ids,
                                        dtype=torch.long).unsqueeze(0)
         multimodal_data = {
-            "multimodal_embedding": [item.embedding for item in ordered_items],
+            "multimodal_embedding": [item.embedding for item in items],
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY:
-            MultimodalItemMetadata(item_refs, output_embedding_lengths=rows),
+            MultimodalItemMetadata(
+                [(item.modality, item.index) for item in items],
+                output_embedding_lengths=[item.num_rows for item in items]),
             "mrope_config":
-            self.get_mrope_config(mrope_input_ids, image_grid_thw,
-                                  video_grid_thw,
+            self.get_mrope_config(mrope_input_ids, grids("image"),
+                                  grids("video"),
                                   torch.ones_like(mrope_input_ids),
                                   second_per_grid_ts),
         }

@@ -112,7 +112,7 @@ def _video(t: int, h: int, w: int, width: int = _HIDDEN, seed: int = 0, **meta: 
 
 def test_qwen3_video_prompt_has_per_frame_timestamps_and_runs() -> None:
     processor = _make_processor(Qwen3VLInputProcessorBase)
-    video = _video(2, 4, 2, timestamps=[0.25, 1.25])
+    video = _video(2, 4, 2, video_timestamps=[0.25, 1.25])
     tokens, params = _attach(
         processor, "a<|vision_start|><|video_pad|><|vision_end|>b", {"video": [video]}
     )
@@ -145,8 +145,8 @@ def test_qwen3_video_prompt_has_per_frame_timestamps_and_runs() -> None:
     [
         {"fps": 29.97, "frames_indices": [0, 7, 15, 22, 30]},  # odd count: HF pads the last
         {"fps": 1.0, "frames_indices": [0, 1, 1_000_001, 1_000_001]},
-        {"timestamps": torch.tensor([0.25, 1.25], dtype=torch.float64)},
-        {"timestamps": torch.tensor([0, 1])},
+        {"video_timestamps": torch.tensor([0.25, 1.25], dtype=torch.float64)},
+        {"video_timestamps": torch.tensor([0, 1])},
     ],
 )
 def test_qwen3_timestamp_markers_match_hf(meta: dict) -> None:
@@ -157,7 +157,7 @@ def test_qwen3_timestamp_markers_match_hf(meta: dict) -> None:
             None, list(meta["frames_indices"]), meta["fps"], 2
         )
     else:
-        expected = meta["timestamps"].tolist()
+        expected = meta["video_timestamps"].tolist()
     processor = _make_processor(Qwen3VLInputProcessorBase)
     tokens, _ = _attach_framed_video(processor, _video(len(expected), 4, 2, **meta))
     markers = [t for t in tokens if t not in _SPECIAL_IDS.values() and t != 7]
@@ -168,7 +168,7 @@ def test_mixed_image_and_video_follow_prompt_order() -> None:
     processor = _make_processor(Qwen3VLInputProcessorBase, deepstack_levels=1)
     width = 2 * _HIDDEN
     image = {"mm_embeddings": torch.ones(2, width), "image_grid_thw": [1, 2, 4]}
-    video = _video(1, 2, 2, width=width, timestamps=[0.0])
+    video = _video(1, 2, 2, width=width, video_timestamps=[0.0])
     prompt = (
         "<|vision_start|><|video_pad|><|vision_end|>x<|vision_start|><|image_pad|><|vision_end|>"
     )
@@ -251,7 +251,11 @@ def _attach_framed_video(processor: Any, video: dict) -> tuple:
 _FRAMED_VIDEO = "<|vision_start|><|video_pad|><|vision_end|>"
 _INVALID_QWEN3 = [
     ({"video": [_video(2, 4, 2)]}, "<|video_pad|>", "timestamps"),
-    ({"video": [_video(2, 4, 2, timestamps=[0.0])]}, "<|video_pad|>", "expected 2 timestamps"),
+    (
+        {"video": [_video(2, 4, 2, video_timestamps=[0.0])]},
+        "<|video_pad|>",
+        "expected 2 timestamps",
+    ),
     (
         {"video": [{"mm_embeddings": torch.ones(4, _HIDDEN), "video_grid_thw": [2, 4, 3]}]},
         "<|video_pad|>",
@@ -299,9 +303,9 @@ _INVALID_QWEN3 = [
         "image_grid_thw has 1000000 entries, at most 3",
     ),
     (
-        {"video": [_video(2, 4, 2, timestamps=torch.tensor([0.25, 0.45]))]},
+        {"video": [_video(2, 4, 2, video_timestamps=torch.tensor([0.25, 0.45]))]},
         "<|video_pad|>",
-        "timestamps must be float64 or integer, got torch.float32",
+        "video_timestamps must be float64 or integer, got torch.float32",
     ),
     (
         {"video": [_video(1, 2, 2, fps=1.0, frames_indices=list(range(10**6)))]},
@@ -309,7 +313,7 @@ _INVALID_QWEN3 = [
         "frames_indices has 1000000 entries for 1 temporal patches",
     ),
     (
-        {"video": [_video(1, 2, 2, timestamps=[0.0], fps=None)]},
+        {"video": [_video(1, 2, 2, video_timestamps=[0.0], fps=None)]},
         "<|video_pad|>",
         r"omit \['fps'\] instead of passing None",
     ),
@@ -321,22 +325,27 @@ _INVALID_QWEN3 = [
     ),
     ({"audio": [torch.ones(4, _HIDDEN)]}, "<|image_pad|>", "Unsupported modalities"),
     (
-        {"image": [{"mm_embeddings": torch.ones(4, _HIDDEN), "timestamps": [0.0]}]},
+        {"image": [{"mm_embeddings": torch.ones(4, _HIDDEN), "video_timestamps": [0.0]}]},
         "<|image_pad|>",
-        "only applies to video",
+        r"unknown keys \['video_timestamps'\]",
     ),
     ({"image": torch.ones(4, _HIDDEN)}, "<|image_pad|>", "requires 'image_grid_thw'"),
     (
-        {"video": [_video(1, 2, 2, timestamps=[0.0]), _video(1, 2, 2, timestamps=[1.0])]},
+        {
+            "video": [
+                _video(1, 2, 2, video_timestamps=[0.0]),
+                _video(1, 2, 2, video_timestamps=[1.0]),
+            ]
+        },
         "<|video_pad|>" + _FRAMED_VIDEO,
         "framed",
     ),
-    ({"video": [_video(2, 4, 2, timestamps=[-1.0, 0.0])]}, _FRAMED_VIDEO, "non-negative"),
+    ({"video": [_video(2, 4, 2, video_timestamps=[-1.0, 0.0])]}, _FRAMED_VIDEO, "non-negative"),
 ]
 _INVALID_QWEN2_5 = [
     ({"video": [_video(2, 2, 2)]}, "<|video_pad|>", "requires 'second_per_grid_ts'"),
     # VideoData's fps is the source rate; Qwen2.5 needs the sampled one.
-    ({"video": [_video(2, 2, 2, fps=24.0)]}, "<|video_pad|>", "not 'timestamps' / 'fps'"),
+    ({"video": [_video(2, 2, 2, fps=24.0)]}, "<|video_pad|>", r"unknown keys \['fps'\]"),
     ({"video": [_video(8, 2, 2, second_per_grid_ts=1e9)]}, _FRAMED_VIDEO, "do not fit int32"),
     ({"video": [_video(8, 2, 2, second_per_grid_ts=1e300)]}, _FRAMED_VIDEO, "overflows float32"),
     ({"video": [_video(2, 2, 2, second_per_grid_ts=1.0)]}, "<|video_pad|>", "framed"),
@@ -386,8 +395,8 @@ def test_position_metadata_joins_the_cache_key() -> None:
     assert slow[1] != fast[1]
 
     # Qwen3 prints frame timestamps into the prompt, so they change the tokens.
-    early = _hashes(qwen3, video, clip(timestamps=[0.0, 1.0]))
-    late = _hashes(qwen3, video, clip(timestamps=[0.0, 2.0]))
+    early = _hashes(qwen3, video, clip(video_timestamps=[0.0, 1.0]))
+    late = _hashes(qwen3, video, clip(video_timestamps=[0.0, 2.0]))
     assert early[0] != late[0]
 
 
