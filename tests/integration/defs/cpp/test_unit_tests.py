@@ -125,8 +125,6 @@ def test_haloq_planner_unit_tests(build_haloq_planner_tests: None,
     )
 
 
-@pytest.mark.parametrize("build_modeling_v2_moe_routing_padding_tests", ["100"],
-                         indirect=True)
 def test_modeling_v2_moe_routing_padding_unit_tests(
         build_modeling_v2_moe_routing_padding_tests: None,
         build_dir: _pl.Path) -> None:
