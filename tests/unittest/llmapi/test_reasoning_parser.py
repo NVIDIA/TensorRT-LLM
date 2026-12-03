@@ -1504,9 +1504,12 @@ G4_OPEN, G4_CLOSE = "<|channel>", "<channel|>"
     [
         # No reasoning block: everything is content.
         ("hello world", "hello world", ""),
-        # Channel block wrapping reasoning, followed by content.
-        (f"{G4_OPEN}thought\nreasoning{G4_CLOSE}answer", "answer",
-         "thought\nreasoning"),
+        # Channel block wrapping reasoning, followed by content. The
+        # channel's "thought" label is not reasoning.
+        (f"{G4_OPEN}thought\nreasoning{G4_CLOSE}answer", "answer", "reasoning"),
+        # Only a leading label is dropped.
+        (f"{G4_OPEN}thought\nthought\n{G4_CLOSE}a", "a", "thought\n"),
+        (f"{G4_OPEN}a thought\n{G4_CLOSE}b", "b", "a thought\n"),
         # Content before and after the reasoning block.
         (f"pre{G4_OPEN}r{G4_CLOSE}post", "prepost", "r"),
         # Unterminated channel: remainder treated as reasoning.
@@ -1514,7 +1517,9 @@ G4_OPEN, G4_CLOSE = "<|channel>", "<channel|>"
         # Multiple interleaved channel blocks.
         (f"a{G4_OPEN}r1{G4_CLOSE}b{G4_OPEN}r2{G4_CLOSE}c", "abc", "r1r2"),
         # Empty reasoning block (e.g. prefilled when enable_thinking=False).
-        (f"{G4_OPEN}thought\n{G4_CLOSE}answer", "answer", "thought\n"),
+        (f"{G4_OPEN}thought\n{G4_CLOSE}answer", "answer", ""),
+        # Unterminated channel keeps the label out as well.
+        (f"{G4_OPEN}thought\nabc", "", "abc"),
     ],
 )
 def test_gemma4_reasoning_parser(text: str, content: str,
@@ -1545,6 +1550,14 @@ def test_gemma4_reasoning_parser(text: str, content: str,
         ),
         # Partial close tag at end of delta buffered.
         ([f"{G4_OPEN}reason<chan", "nel|>tail"], ["", "tail"], ["reason", ""]),
+        # The "thought" label is dropped, also when split across deltas.
+        ([f"{G4_OPEN}thought\nr{G4_CLOSE}c"], ["c"], ["r"]),
+        ([G4_OPEN, "thought", "\nr", G4_CLOSE, "c"], ["", "", "", "", "c"
+                                                      ], ["", "", "r", "", ""]),
+        ([G4_OPEN, "tho", "ught\n", "r"], ["", "", "", ""], ["", "", "", "r"]),
+        # Text that only starts like the label is reasoning.
+        ([G4_OPEN, "tho", "se", G4_CLOSE], ["", "", "", ""
+                                            ], ["", "", "those", ""]),
     ],
 )
 def test_gemma4_reasoning_parser_stream(delta_texts: list, content: list,
@@ -1558,6 +1571,16 @@ def test_gemma4_reasoning_parser_stream(delta_texts: list, content: list,
         assert result.reasoning_content == reasoning_content[i], (
             f"Step {i}: delta={delta!r} expected reasoning="
             f"{reasoning_content[i]!r} got {result.reasoning_content!r}")
+
+
+def test_gemma4_needs_raw_special_tokens():
+    """<|channel> and <channel|> are special tokens in the Gemma 4 tokenizer.
+
+    With the default skip_special_tokens=True the detokenizer drops them, the
+    parser sees no channel, and the reasoning is returned as content. The
+    serving layer keeps them only for parsers that ask for raw special tokens.
+    """
+    assert ReasoningParserFactory.needs_raw_special_tokens("gemma4") is True
 
 
 def test_gemma4_reasoning_parser_finish_flushes_buffer():

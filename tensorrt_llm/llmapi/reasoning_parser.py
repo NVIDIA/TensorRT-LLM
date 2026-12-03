@@ -1140,14 +1140,20 @@ class Gemma4ReasoningParser(BaseReasoningParser):
     the model decides when to open/close the channel and may emit multiple
     channel blocks interleaved with content.
 
-    Because ``<|channel>`` / ``<channel|>`` are registered special tokens in
-    the Gemma 4 tokenizer, callers must set ``skip_special_tokens=False`` (or
-    use a tool parser with ``needs_raw_special_tokens=True``) to ensure the
-    delimiters appear in the decoded text stream.
+    ``<|channel>`` and ``<channel|>`` are registered special tokens in the
+    Gemma 4 tokenizer, so the parser asks the serving layer to decode with
+    ``skip_special_tokens=False`` (``needs_raw_special_tokens``).
+
+    ``thought`` is the channel's name, not part of the reasoning: the chat
+    template writes it back itself (``<|channel>thought\n`` + reasoning) when
+    it replays a turn's reasoning, so it is left out of ``reasoning_content``.
     """
+
+    needs_raw_special_tokens = True
 
     CHANNEL_OPEN = "<|channel>"
     CHANNEL_CLOSE = "<channel|>"
+    CHANNEL_LABEL = "thought\n"
 
     def __init__(self,
                  *,
@@ -1155,6 +1161,13 @@ class Gemma4ReasoningParser(BaseReasoningParser):
         super().__init__(chat_template_kwargs=chat_template_kwargs)
         self.in_reasoning = False
         self._buffer = ""
+        # Whether the channel opened last may still start with its label.
+        self._at_channel_start = False
+
+    def _strip_label(self, body: str) -> str:
+        if body.startswith(self.CHANNEL_LABEL):
+            return body[len(self.CHANNEL_LABEL):]
+        return body
 
     def parse(self, text: str) -> ReasoningParserResult:
         content_parts: list[str] = []
@@ -1171,10 +1184,11 @@ class Gemma4ReasoningParser(BaseReasoningParser):
             close_idx = text.find(self.CHANNEL_CLOSE, body_start)
             if close_idx == -1:
                 # Unterminated channel: remainder is reasoning.
-                reasoning_parts.append(text[body_start:])
+                reasoning_parts.append(self._strip_label(text[body_start:]))
                 i = n
                 break
-            reasoning_parts.append(text[body_start:close_idx])
+            reasoning_parts.append(self._strip_label(
+                text[body_start:close_idx]))
             i = close_idx + len(self.CHANNEL_CLOSE)
         return ReasoningParserResult(
             content="".join(content_parts),
@@ -1198,7 +1212,15 @@ class Gemma4ReasoningParser(BaseReasoningParser):
                 content_parts.append(self._buffer[:idx])
                 self._buffer = self._buffer[idx + len(self.CHANNEL_OPEN):]
                 self.in_reasoning = True
+                self._at_channel_start = True
             else:
+                if self._at_channel_start:
+                    if (len(self._buffer) < len(self.CHANNEL_LABEL)
+                            and self.CHANNEL_LABEL.startswith(self._buffer)):
+                        # The label may still be arriving.
+                        break
+                    self._buffer = self._strip_label(self._buffer)
+                    self._at_channel_start = False
                 idx = self._buffer.find(self.CHANNEL_CLOSE)
                 if idx == -1:
                     hold = _trailing_partial_marker(self._buffer,
