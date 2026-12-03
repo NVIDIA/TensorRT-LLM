@@ -29,6 +29,7 @@ from collections.abc import Iterator
 import pytest
 import torch
 
+from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
@@ -76,26 +77,29 @@ class _UndeclaredAnchorManager(_WindowStateManager):
 
 
 def _build(manager_cls: type, *, attention: bool = True) -> MambaHybridCacheManagerV2:
+    mamba_layer_mask = [True, False] if attention else [True]
     return manager_cls(
-        mamba_d_state=8,
-        mamba_d_conv=4,
-        mamba_num_heads=4,
-        mamba_n_groups=1,
-        mamba_head_dim=8,
-        mamba_num_layers=1,
-        mamba_layer_mask=[True, False] if attention else [True],
-        mamba_cache_dtype=torch.float16,
-        mamba_ssm_cache_dtype=torch.float16,
+        mamba_params=MambaKVCacheParams(
+            state_size=8,
+            conv_kernel=4,
+            num_heads=4,
+            n_groups=1,
+            head_dim=8,
+            mamba_layer_mask=mamba_layer_mask,
+            target_full_attention_layer_mask=[not recurrent for recurrent in mamba_layer_mask],
+            num_mamba_layers=1,
+            num_draft_layers=0,
+            dtype=torch.float16,
+            mamba_ssm_cache_dtype=torch.float16,
+        ),
         kv_cache_config=KvCacheConfig(max_tokens=512),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=1 if attention else 0,
         num_kv_heads=4,
         head_dim=64,
         tokens_per_block=32,
         max_seq_len=128,
         max_batch_size=4,
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
-        layer_mask=[False, True] if attention else [False],
         dtype=DataType.HALF,
     )
 
