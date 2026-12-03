@@ -21,9 +21,44 @@ from tensorrt_llm.serve.serving_extensions import (
 )
 
 
-@register_serving_extension(model_types=("nemotron_h", "nemotron_h_omni"))
+@register_serving_extension(
+    model_types=("nemotron_h", "nemotron_h_omni", "nemotron4", "nemotron4_text"),
+    reasoning_parsers=("nemotron-v3", "nano-v3"),
+)
 class NemotronServingExtension(ServingExtension):
     """Use mandatory tool-call grammars for native Nemotron chat requests."""
 
     def required_tool_choice_mode(self) -> RequiredToolChoiceMode:
         return "grammar"
+
+    def structured_output_format(self, content: dict, chat_template_kwargs: dict | None):
+        """Place the constraint after the reasoning block for Nemotron templates.
+
+        When ``enable_thinking`` is explicitly set, the rendered template has
+        already emitted ``<think>`` (True) or ``<think></think>`` (False). When
+        omitted, keep the default forced ``<think>...</think>`` wrapper until
+        the server resolves the rendered prompt.
+        """
+        kwargs = chat_template_kwargs or {}
+        if "enable_thinking" not in kwargs or kwargs["enable_thinking"] is None:
+            return {
+                "type": "sequence",
+                "elements": [
+                    {
+                        "type": "tag",
+                        "begin": "<think>",
+                        "content": {"type": "any_text"},
+                        "end": "</think>",
+                    },
+                    content,
+                ],
+            }
+        if not kwargs["enable_thinking"]:
+            return None
+        return {
+            "type": "sequence",
+            "elements": [
+                {"type": "tag", "begin": "", "content": {"type": "any_text"}, "end": "</think>"},
+                content,
+            ],
+        }
