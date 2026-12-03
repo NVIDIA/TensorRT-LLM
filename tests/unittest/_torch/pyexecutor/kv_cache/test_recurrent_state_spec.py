@@ -45,7 +45,14 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
     mamba_effective_tp_size,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaRole
+from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import (
+    ByHead,
+    Replicated,
+    RoleLayoutV2,
+    Sectioned,
+)
 from tensorrt_llm._torch.recurrent_state_spec import (
     LayerKind,
     LayerStateSpec,
@@ -656,6 +663,32 @@ def test_construction_rejects_a_manager_class_that_holds_no_recurrent_state():
         _create_manager(model_config, KVCacheManagerV2)
 
 
+def _expected_role_layout_from_state_plane(plane: StatePlaneSpec, num_shards: int) -> RoleLayoutV2:
+    """Derive the expected ``RoleLayoutV2`` of a declared ``StatePlaneSpec`` on one rank."""
+    if isinstance(num_shards, bool) or num_shards < 1:
+        raise ValueError(f"num_shards must be a positive int, got {num_shards!r}")
+    axis = plane.shard.axis
+    if axis is None:
+        return Replicated()
+    if axis != 0:
+        raise ValueError(
+            f"Plane {plane.role!r} shards on axis {axis}; only axis 0 maps to a RoleLayoutV2"
+        )
+    local_shape = plane.local_shape(num_shards)
+    trailing_bytes = math.prod(local_shape[1:]) * plane.dtype.itemsize
+    if plane.shard.sections:
+        if any(section % num_shards != 0 for section in plane.shard.sections):
+            raise ValueError(
+                f"Sections {plane.shard.sections} of plane {plane.role!r} are not evenly "
+                f"divisible by {num_shards} shards"
+            )
+        return Sectioned(
+            tuple(section * trailing_bytes for section in plane.local_sections(num_shards)),
+            dtype=plane.dtype,
+        )
+    return ByHead(head_bytes=trailing_bytes, dtype=plane.dtype)
+
+
 @skip_no_cuda
 @pytest.mark.parametrize("family", sorted(_TEXT_MODELS))
 @pytest.mark.parametrize(
@@ -670,12 +703,14 @@ def test_manager_state_buffers_match_declaration(monkeypatch, family, mapping_kw
         pretrained_config=config, mapping=mapping, quant_config=QuantConfig()
     )
     spec = resolve_recurrent_state_spec(config, quant_config=model_config.quant_config)
+    assert spec is not None
     num_shards = mamba_effective_tp_size(mapping)
 
     manager = _create_manager(
         model_config, get_kv_cache_manager_cls(model_config, _kv_cache_config())
     )
     try:
+        assert isinstance(manager, MambaHybridCacheManagerV2)
         recurrent_layers = [
             layer_idx
             for layer_idx, is_recurrent in enumerate(spec.recurrent_layer_mask)
@@ -695,7 +730,14 @@ def test_manager_state_buffers_match_declaration(monkeypatch, family, mapping_kw
                 ssm.dtype,
             )
             assert tuple(manager.conv_section_dims) == conv.local_sections(num_shards)
+        page_spec = manager.page_table_spec()
+        first_planes = spec.layers[recurrent_layers[0]].planes
+        for plane in first_planes:
+            assert page_spec.layout_of(str(plane.role)) == _expected_role_layout_from_state_plane(
+                plane, num_shards
+            )
         if family == "qwen4":
+            assert isinstance(manager, Qwen4ExpHybridCacheManager)
             ple = {plane.role: plane for plane in spec.layers[0].planes[2:]}
             ple_conv_state, ple_ngram_context = manager.ple_layer_cache(0)
             assert (tuple(ple_conv_state.shape[1:]), ple_conv_state.dtype) == (
