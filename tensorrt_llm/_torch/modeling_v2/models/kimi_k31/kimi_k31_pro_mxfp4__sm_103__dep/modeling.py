@@ -7008,6 +7008,9 @@ class K31VLWrapper(PreTrainedModel):
         tower = self._local_tower
         if tower is not None:
             tower.validate_multimodal_data(mm_data)
+        elif mm_data.get("image") is not None:
+            # The checkpoint had no tower weights (``weights.py``).
+            raise ValueError(_NO_LOCAL_TOWER)
 
     def load_weights(self, weights, weight_mapper=None, **kwargs) -> None:
         """The explicit key split of ``weights.py``: text model, vision tower, unknown keys fail.

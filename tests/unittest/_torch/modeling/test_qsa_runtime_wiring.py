@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 import torch
+from _torch.helpers import MultimodalInputProcessorStub
 
 from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
 from tensorrt_llm._torch.attention.backends.sparse.hooks import get_sparse_attention_hooks
@@ -21,7 +21,6 @@ from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCa
 from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager, get_kv_cache_manager_cls
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm.bindings import DataType
-from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.llmapi.llm_args import (
     KvCacheConfig,
     QSASparseAttentionConfig,
@@ -342,7 +341,7 @@ def test_qwen4_cache_manager_uses_only_qsa_index_geometry(
         model=model,
         attn_runtime_features=SimpleNamespace(chunked_prefill=False),
         max_cuda_graph_batch_size=None,
-        input_processor=MagicMock(spec=BaseMultimodalInputProcessor),
+        input_processor=MultimodalInputProcessorStub(),
     )
 
     manager = _create_kv_cache_manager(

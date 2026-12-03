@@ -1018,13 +1018,8 @@ def test_a_refusal_at_construction_falls_back_unless_required(monkeypatch, mode)
 
     monkeypatch.setattr(modeling_auto, "get_registered_model_class", lambda arch: _BuiltIn)
     monkeypatch.setitem(_RESOLVED_MODES, _RefusingTarget, ModelingV2Mode(mode))
-    # The target only implements the text backbone of this multimodal checkpoint.
     monkeypatch.delenv("TLLM_MULTIMODAL_DISAGGREGATED", raising=False)
-    config = replace(
-        _model_config(_qwen4_exp_config()),
-        modeling_v2_target=_RefusingTarget,
-        has_local_mm_encoder=False,
-    )
+    config = replace(_model_config(_qwen4_exp_config()), modeling_v2_target=_RefusingTarget)
     config.extra_attrs["nvfp4_gemm_allowed_backends"] = ["cutlass"]
     if mode == "require":
         with pytest.raises(NoTarget, match="not the one the target is written for"):
@@ -1033,6 +1028,7 @@ def test_a_refusal_at_construction_falls_back_unless_required(monkeypatch, mode)
     model = AutoModelForCausalLM.from_config(config)
     assert isinstance(model, _BuiltIn)
     assert model.config.modeling_v2_target is None
+    # The built-in model gets the user's settings and runs its encoder.
     assert model.config.has_local_mm_encoder
     # The loader's settings reach the built-in model.
     assert model.config.extra_attrs["nvfp4_gemm_allowed_backends"] == ["cutlass"]
@@ -1422,10 +1418,10 @@ def test_minimax_m3_pr_runtime_resolves_to_the_target(monkeypatch, mode, tp):
 
     monkeypatch.setattr(routing, "_quant_algo", lambda cfg: QuantAlgo.MIXED_PRECISION)
     config = _m3_resolve_config(_m3_sparse(), None, tp)
-    assert config.has_local_mm_encoder
     target = modeling_v2_resolve(config, _m3_llm_args(mode, "nvfp4"))
     assert target.__name__ == f"ModelingV2MiniMaxM3Nvfp4Sm103Tp{tp}"
-    assert not config.has_local_mm_encoder
+    # The text-only target, not its route, turns the encoder off once built.
+    assert config.has_local_mm_encoder
 
 
 @pytest.mark.usefixtures("_minimax_m3_sm")

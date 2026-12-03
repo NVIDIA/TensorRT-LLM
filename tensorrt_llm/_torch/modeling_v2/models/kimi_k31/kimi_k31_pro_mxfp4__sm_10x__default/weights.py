@@ -184,8 +184,7 @@ def load(model, weights) -> None:
             model.mm_encoder = build_vision_tower(
                 model._vlm_pretrained_config, getattr(weights, "checkpoint_dir", None)
             )
-        model.model_config.has_local_mm_encoder = model.mm_encoder.load_weights(weights)
-        if not model.model_config.has_local_mm_encoder:
+        if not model.mm_encoder.load_weights(weights):
             logger.warning(
                 "Kimi K3.1: the checkpoint has no vision tower weights for local image prefill."
             )

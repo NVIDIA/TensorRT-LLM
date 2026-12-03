@@ -311,6 +311,11 @@ if its model declares `support_mm_disagg`.
 The Qwen composites encode their own media and reject attached embeddings during
 prefill. M-RoPE positions alone require no encoder. Generation-only requests
 skip encoder checks. Admission reads `ModelConfig.has_local_mm_encoder` for the worker.
+Nothing sets it: a multimodal model class has a local encoder unless the worker sets
+`disable_mm_encoder`, and `TLLM_MULTIMODAL_DISAGGREGATED=1` means the same on every
+worker but the encoder worker. A text-only target sets `disable_mm_encoder` on its
+own `model_config`, which admission reads, as the last step of its construction, so
+a target that refuses there leaves the user's setting to the built-in fallback.
 
 | Media architecture | Composite | Existing encoder | Text-only targets |
 | --- | --- | --- | --- |
@@ -320,6 +325,8 @@ skip encoder checks. Admission reads `ModelConfig.has_local_mm_encoder` for the 
 | Kimi K3.1 Pro | — | MXFP4 TEP/DEP on sm103, MXFP4 and NVFP4 default on sm10x, NVFP4 DEP16/TEP8 on sm107 | NVFP4 helix8 on sm107 |
 | MiniMax-M3 | — | — | NVFP4 TP4/TP8 on sm103 and TP2/TP4/TP8 on sm107 |
 | MiniMax-M3.1-Flash (sm107) | — | DEP | TP2, TP4, TP8, TP2 context and DEP2 context |
+| Mistral Large 4 | — | NVFP4 TP, TEP and DEP on sm103 and sm107 | — |
+| Qwen3.8-27B (sm120) | — | — | NVFP4 TP1 |
 
 The Qwen processor supplies M-RoPE positions, item partitions and merged output lengths.
 Both Qwen towers support encoder caching and GPU vision normalization and encode

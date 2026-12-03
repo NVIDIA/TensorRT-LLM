@@ -403,9 +403,6 @@ def route(
         raise NoTarget("MiniMax-M3 sparse KV offload requires the built-in MSA implementation")
     pretrained_config = model_config.pretrained_config
     mapping = model_config.mapping
-    # Only the M3.1 DEP target builds the native VL wrapper.
-    if not _dep(mapping):
-        model_config.has_local_mm_encoder = False
     spec_config = model_config.spec_config
     kv_cache_quant_algo = engine_kv_cache_quant_algo(model_config, llm_args)
     text_config = getattr(pretrained_config, "text_config", None)
