@@ -226,9 +226,22 @@ def test_numa_pinned_allocators_unpinned_path_skips_context(monkeypatch, alloc_f
     assert entered == []
 
 
-@pytest.mark.parametrize("alloc_fn", [numa_pinned.numa_pinned_zeros, numa_pinned.numa_pinned_empty])
-def test_numa_pinned_allocators_pinned_path_enters_context_and_zero_touches(monkeypatch, alloc_fn):
-    events: list[tuple[str, object]] = []
+@pytest.mark.parametrize(
+    ("alloc_fn", "factory_name"),
+    [
+        (numa_pinned.numa_pinned_zeros, "zeros"),
+        (numa_pinned.numa_pinned_empty, "empty"),
+    ],
+)
+def test_numa_pinned_allocators_pinned_path_enters_context_and_zero_touches(
+    monkeypatch, alloc_fn, factory_name
+):
+    events: list[tuple[object, ...]] = []
+
+    class _RecordingTensor(torch.Tensor):
+        def zero_(self):
+            events.append(("zero_",))
+            return super().zero_()
 
     @numa_pinned.contextlib.contextmanager
     def fake_ctx(device=None):
@@ -238,15 +251,58 @@ def test_numa_pinned_allocators_pinned_path_enters_context_and_zero_touches(monk
         finally:
             events.append(("exit", device))
 
-    monkeypatch.setattr(numa_pinned, "prefer_pinned", lambda: False)
+    def fake_factory(*shape, dtype, device, pin_memory):
+        events.append(("alloc", factory_name, device, pin_memory))
+        return torch.full(shape, 7, dtype=dtype, device="cpu").as_subclass(_RecordingTensor)
+
+    expected = torch.zeros((2, 5), dtype=torch.int32)
+    monkeypatch.setattr(numa_pinned, "prefer_pinned", lambda: True)
     monkeypatch.setattr(numa_pinned, "numa_local_pin_context", fake_ctx)
+    monkeypatch.setattr(numa_pinned.torch, factory_name, fake_factory)
 
     t = alloc_fn(2, 5, dtype=torch.int32, device=0, pin_memory=True)
     assert tuple(t.shape) == (2, 5)
     assert t.dtype == torch.int32
     assert t.device.type == "cpu"
-    assert torch.equal(t, torch.zeros((2, 5), dtype=torch.int32))
-    assert events == [("enter", 0), ("exit", 0)]
+    assert torch.equal(t, expected)
+    assert events == [
+        ("enter", 0),
+        ("alloc", factory_name, "cpu", True),
+        ("zero_",),
+        ("exit", 0),
+    ]
+
+
+@pytest.mark.parametrize(("arch", "expected_sysno"), [("x86_64", 238), ("aarch64", 237)])
+@pytest.mark.parametrize(
+    ("preferred_rc", "expected_result"),
+    [(0, True), (-1, False)],
+    ids=["preferred_fallback_succeeds", "both_fail"],
+)
+def test_set_mempolicy_node_falls_back_from_bind_to_preferred(
+    monkeypatch, arch: str, expected_sysno: int, preferred_rc: int, expected_result: bool
+):
+    calls: list[tuple[int, int, int, int]] = []
+
+    class FakeLibc:
+        def syscall(self, sysno, mode, mask_arg, maxnode):
+            calls.append(
+                (int(sysno.value), int(mode.value), int(mask_arg._obj.value), int(maxnode.value))
+            )
+            if int(mode.value) == numa_pinned._MPOL_BIND:
+                return -1
+            if int(mode.value) == numa_pinned._MPOL_PREFERRED:
+                return preferred_rc
+            raise AssertionError(f"Unexpected mode {mode.value}")
+
+    monkeypatch.setattr(numa_pinned.platform, "machine", lambda: arch)
+    monkeypatch.setattr(numa_pinned, "_get_libc", lambda: FakeLibc())
+
+    assert numa_pinned._set_mempolicy_node(2) is expected_result
+    assert calls == [
+        (expected_sysno, numa_pinned._MPOL_BIND, 1 << 2, 64),
+        (expected_sysno, numa_pinned._MPOL_PREFERRED, 1 << 2, 64),
+    ]
 
 
 def test_pointer_numa_node_rejects_nonpositive_pointer():
