@@ -583,6 +583,29 @@ def test_third_version_is_as_accurate_as_the_second_inputs(kind) -> None:
     assert _total_error(third.double(), exact) < 1.05 * second_error + 1e-3
 
 
+@pytest.mark.parametrize("keys", [512, 8192])
+def test_third_version_preserves_weight_after_an_early_score_peak(keys) -> None:
+    """A zero query attends uniformly even when group centering gives the first tile high scores."""
+    _require_blackwell()
+    q = torch.zeros((1, 128, 2, 128), device="cuda", dtype=torch.bfloat16)
+    q[:, :, 1] = 2.0
+    k = q.new_zeros((1, keys, 1, 128))
+    k[:, :TILE] = -2.0
+    v = torch.ones_like(k)
+    v[:, :TILE] = 0.0
+
+    inputs = plpa_prepare(q, k, v, bias_in_values=True, v3=True)
+    out = torch.empty_like(q)
+    cute_dsl_fmha_plpa_fwd(inputs, out, exact_keys=0, v2=True, v3=True)
+
+    # For the zero query the exact output is the fraction of values equal to one.
+    expected = 1 - TILE / keys
+    uniform_head = out[:, :, 0]
+    torch.testing.assert_close(
+        uniform_head, torch.full_like(uniform_head, expected), atol=0.01, rtol=0
+    )
+
+
 @pytest.mark.parametrize(
     "shape", [(1, 1100, 200, 64, 8), (2, 300, 520, 4, 2), (1, 70, 1, 2, 1), (1, 257, 129, 6, 2)]
 )

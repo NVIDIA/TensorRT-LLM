@@ -2942,12 +2942,9 @@ class BlackwellPlpaAttentionForwardV3:
 
     @cute.jit
     def key_tile_slot(self, logical_tile, prime):
-        # Apply the transpositions in reverse to map a logical tile to its physical slot.
-        # Only complete tiles are selected, so terminal masking is unchanged.
-        src = logical_tile
-        for index in cutlass.range_constexpr(self.priority_tiles - 1, -1, -1):
-            src = self.swap_key_tile(src, index, prime[index])
-        return src
+        # The key tiles are taken in slot order: the slots hold the keys of a KV head in groups
+        # of decreasing weight factor, which the row references that only move up rely on.
+        return logical_tile
 
     @cute.jit
     def scheduled_query_row(self, coordinate, stage, lane, seqlen_q):

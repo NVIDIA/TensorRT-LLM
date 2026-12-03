@@ -308,6 +308,8 @@ class PlpaQuantized:
     With `bias_in_values`, k_bias is zero: the weight of key j is exp(score) times a factor
     of the key, at most 1, that multiplies the key's value row before it is scaled and cast;
     key_digits is (B, S_k, H_k, 2), two E4M3 values whose sum is V8_SCALE times that factor.
+    key_gap is (B, S_k, H_k) FP32: how far the bias of a key is below the largest bias of its
+    KV head, before the bias is limited to KEY_BIAS_SPAN.
     """
 
     q: torch.Tensor
@@ -330,6 +332,7 @@ class PlpaQuantized:
     bias_in_values: bool = False
     key_digits: torch.Tensor | None = None
     balanced: bool = False
+    key_gap: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -362,10 +365,12 @@ class PlpaInputs:
     packed_kv and kv_bound (from `plpa_pack_v3` or `plpa_prepare(..., v3=True)`, inputs of the
     third version of the kernel): per (batch, KV head, 128-key tile) a slot of PACKED_KV_SLOT
     bytes with that tile's K codes, K scales and value rows, and the key bound word of the slot
-    (int32). The third version reads K and V from them only: `plpa_prepare(..., v3=True)` leaves
-    one-byte placeholders in k4, k_sf and v4. `wide_qk` says the K codes of the slots are
-    128-byte swizzled rows, which the third version built with wide_qk reads, instead of
-    32-byte swizzled panels.
+    (int32). The slots of a KV head hold its keys in groups of increasing key_gap (group edges
+    KEY_GROUP_OCTAVES of the preparation kernels), each group in key order: the third version
+    takes the keys with the largest weight factors first. It reads K and V from the slots only:
+    `plpa_prepare(..., v3=True)` leaves one-byte placeholders in k4, k_sf and v4 and no
+    key_gap. `wide_qk` says the K codes of the slots are 128-byte swizzled rows, which the
+    third version built with wide_qk reads, instead of 32-byte swizzled panels.
     """
 
     q: torch.Tensor
@@ -394,6 +399,7 @@ class PlpaInputs:
     packed_qsf: torch.Tensor | None = None
     balanced: bool = False
     wide_qk: bool = False
+    key_gap: torch.Tensor | None = None
 
 
 def plpa_quantize(
@@ -460,11 +466,13 @@ def plpa_quantize(
         sampled = slice(None, None, -(-q.shape[1] // QUERY_SAMPLES))
     qm = qf[:, sampled].mean(1, keepdim=True)
     key_gain = None
+    key_gap = None
     km = kf.mean(1, keepdim=True)
     kc = kf - km
     if bias_in_values:
         group_mean = qm.unflatten(2, (heads_k, group)).mean(3) * GROUP_CENTER_SHARE
         key_bias = torch.einsum("bhd,bjhd->bjh", group_mean[:, 0], kc) * scale
+        key_gap = key_bias.amax(1, keepdim=True) - key_bias
         span = key_bias.amax(1) - key_bias.amin(1)
         fit = (KEY_BIAS_SPAN / span.clamp_min(1e-30)).clamp_max(1.0)
         group_mean = group_mean * fit[:, None, :, None]
@@ -564,6 +572,7 @@ def plpa_quantize(
         bias_in_values=bias_in_values,
         key_digits=key_digits,
         balanced=balanced,
+        key_gap=key_gap,
     )
 
 
@@ -650,6 +659,7 @@ def plpa_pack(quantized: PlpaQuantized) -> PlpaInputs:
         unit_scores=quantized.unit_scores,
         bias_in_values=quantized.bias_in_values,
         balanced=quantized.balanced,
+        key_gap=quantized.key_gap,
     )
 
 
@@ -1029,7 +1039,32 @@ def plpa_pack_v3(inputs: PlpaInputs) -> PlpaInputs:
     stream = torch.cuda.current_stream(inputs.k4.device)
     packed_kv, kv_bound = _packed_kv_buffers(batch, num_keys, heads_k, inputs.k4.device)
     wide_qk = _wide_qk(inputs.k4.device, inputs.q4.shape[2], inputs.q4.shape[1], num_keys)
-    _launch_pack_kv(inputs, packed_kv, kv_bound, stream, wide_qk)
+    # The keys of every KV head are repacked in groups of decreasing weight factor, as the
+    # preparation kernels do; the other operands keep the original key order.
+    gap = inputs.key_gap.transpose(1, 2).float()
+    edges = torch.tensor(
+        [octaves * math.log(2.0) for octaves in fmha_plpa_prepare.KEY_GROUP_OCTAVES],
+        dtype=torch.float32,
+        device=gap.device,
+    )
+    group = (gap.unsqueeze(-1) >= edges).sum(-1)
+    order = torch.argsort(group, dim=-1, stable=True)
+    pad = (-num_keys) % TILE
+    if pad:
+        stripped = torch.arange(num_keys, num_keys + pad, device=order.device)
+        order_pad = torch.cat([order, stripped.view(1, 1, -1).expand(batch, heads_k, -1)], dim=-1)
+    else:
+        order_pad = order
+    sorted_v = inputs.v4.gather(-1, order_pad.unsqueeze(2).expand_as(inputs.v4))
+    sorted_k = inputs.k4.gather(1, order.transpose(1, 2).unsqueeze(-1).expand_as(inputs.k4))
+    tiles = (num_keys + pad) // TILE
+    logical = inputs.k_sf.reshape(batch, heads_k, tiles, 4, 32, 4, 4)
+    logical = logical.permute(0, 1, 2, 5, 4, 3, 6).reshape(batch, heads_k, num_keys + pad, 16)
+    logical = logical.gather(2, order_pad.unsqueeze(-1).expand_as(logical))
+    sorted_sf = logical.reshape(batch, heads_k, tiles, 4, 32, 4, 4)
+    sorted_sf = sorted_sf.permute(0, 1, 2, 5, 4, 3, 6).contiguous().reshape_as(inputs.k_sf)
+    to_pack = replace(inputs, v4=sorted_v, k4=sorted_k, k_sf=sorted_sf)
+    _launch_pack_kv(to_pack, packed_kv, kv_bound, stream, wide_qk)
     packed_q4, packed_qsf = _pack_query_tail(inputs.q4, inputs.q_sf, heads_k, stream)
     return replace(
         inputs,
@@ -1277,7 +1312,19 @@ def plpa_prepare(
             key_ctas = max(1, min(sms // heads_k, -(-num_keys // tile_rows)))
             q_stats = empty((heads_q, query_ctas, 3, HEAD_DIM), torch.float32)
             k_stats = empty((heads_k, key_ctas, 3, HEAD_DIM), torch.float32)
-            bias_ends = empty((heads_k, key_ctas, 2), torch.float32)
+            bias_ends = empty(
+                (((heads_k * (2 * key_ctas + num_keys) + 3) // 4) * 4 + heads_k * num_keys,),
+                torch.float32,
+            )
+            order = empty((heads_k, num_keys) if v3 else (1,), torch.int32)
+            if v3:
+                block_counts = empty(
+                    (heads_k, -(-num_keys // fmha_plpa_prepare.PARTITION_ROWS)), torch.int32
+                )
+                local_ranks = empty((heads_k, num_keys), torch.int32)
+            key_bias = bias_ends[((heads_k * (2 * key_ctas + num_keys) + 3) // 4) * 4 :].view(
+                num_keys, heads_k
+            )
         else:
             q_stats = empty((heads_q, -(-sampled // TILE), 3, HEAD_DIM), torch.float32)
             k_stats = empty((heads_k, keys_padded // TILE, 3, HEAD_DIM), torch.float32)
@@ -1288,6 +1335,7 @@ def plpa_prepare(
             key_partials = empty(
                 (heads_k, keys_padded // TILE, fmha_plpa_prepare.KEY_PARTIALS), torch.int32
             )
+        key_gaps = []
         for b in range(batch):
             q_size, k_size = (num_queries, heads_q), (num_keys, heads_k)
             sampled_size = (sampled, heads_q)
@@ -1351,7 +1399,7 @@ def plpa_prepare(
                     "key_statistics",
                     (
                         lambda: fmha_plpa_prepare.PlpaPrepareKeyCenters(
-                            group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN
+                            group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN, zero_bound=True, partition=v3
                         )
                     )
                     if balanced
@@ -1370,8 +1418,7 @@ def plpa_prepare(
                         *maxima,
                         _cute_view(bias_max),
                         _cute_view(v_scale[b]),
-                        # Not written.
-                        _cute_view(bias_max),
+                        _cute_view(order),
                         (sampled, heads_q, num_keys, heads_k),
                         scale,
                         0,
@@ -1415,6 +1462,39 @@ def plpa_prepare(
                     ),
                 ),
                 (
+                    "partition_counts",
+                    (lambda: fmha_plpa_prepare.PlpaPartitionCounts()) if v3 else None,
+                    (
+                        _cute_view(bias_ends),
+                        _cute_view(block_counts.view(-1)),
+                        _cute_view(local_ranks.view(-1)),
+                        _cute_view(key_bias.view(-1)),
+                        num_keys,
+                        heads_k,
+                        key_ctas,
+                        -(-num_keys // fmha_plpa_prepare.PARTITION_ROWS),
+                        scale,
+                        side_stream,
+                    )
+                    if v3
+                    else (),
+                ),
+                (
+                    "partition_order",
+                    (lambda: fmha_plpa_prepare.PlpaPartitionOrder()) if v3 else None,
+                    (
+                        _cute_view(block_counts.view(-1)),
+                        _cute_view(local_ranks.view(-1)),
+                        _cute_view(order.view(-1)),
+                        num_keys,
+                        heads_k,
+                        -(-num_keys // fmha_plpa_prepare.PARTITION_ROWS),
+                        side_stream,
+                    )
+                    if v3
+                    else (),
+                ),
+                (
                     "keys",
                     (
                         lambda: fmha_plpa_prepare.PlpaPrepareBalancedKeys(
@@ -1432,6 +1512,7 @@ def plpa_prepare(
                         # With `v3` the keys go straight to the slots of this batch element.
                         words(packed_kv.view(batch, -1)[b] if v3 else k4[b]),
                         _cute_view(key_partials) if v3 else words(k_sf[b]),
+                        *([_cute_view(order)] if balanced else []),
                         *bias,
                         _cute_view(k_mean),
                         _cute_view(q_mean),
@@ -1444,18 +1525,19 @@ def plpa_prepare(
                 ),
                 (
                     "largest",
-                    lambda: fmha_plpa_prepare.PlpaPrepareWeightedLargest(),
+                    lambda: fmha_plpa_prepare.PlpaPrepareWeightedLargest(balanced),
                     (_cute_view(v[b]), *bias, _cute_view(v_scale[b]), k_size, side_stream),
                 ),
                 (
                     "values",
                     (lambda: fmha_plpa_prepare.PlpaPreparePackedValueTiles())
                     if v3
-                    else (lambda: fmha_plpa_prepare.PlpaPrepareValueTiles()),
+                    else (lambda: fmha_plpa_prepare.PlpaPrepareValueTiles(balanced)),
                     (
                         _cute_view(v[b]),
                         words(packed_kv.view(batch, -1)[b]),
                         _cute_view(key_partials),
+                        _cute_view(order),
                         _cute_view(kv_bound),
                         *bias,
                         _cute_view(v_scale[b]),
@@ -1521,11 +1603,19 @@ def plpa_prepare(
             for name, make, args in launches:
                 if make is None:
                     continue
-                if name == "keys":
+                if name == ("partition_counts" if v3 else "keys"):
                     # Fork after the centers, the last launch both branches depend on. The
                     # second stream's kernels go first: the queries' grid would take every SM.
                     side.wait_stream(main_stream)
                 kernels[name](*args)
+            if balanced and bias_in_values and not v3:
+                # Distance of each key's projection from its KV head's strongest one, in the
+                # units of the scores (the order in which `plpa_pack_v3` groups the keys).
+                strongest = bias_ends[: heads_k * key_ctas * 2].view(heads_k, key_ctas, 2)[:, 0, 0]
+                raw = bias_ends[
+                    heads_k * key_ctas * 2 : heads_k * key_ctas * 2 + heads_k * num_keys
+                ].view(heads_k, num_keys)
+                key_gaps.append(((strongest[:, None] - raw) * HEAD_DIM**-0.5).transpose(0, 1))
         unused_bias = empty((batch, heads_q, keys_padded), torch.float32)
         prepared = PlpaInputs(
             q=q,
@@ -1549,6 +1639,7 @@ def plpa_prepare(
             unit_scores=True,
             bias_in_values=True,
             balanced=balanced,
+            key_gap=torch.stack(key_gaps) if key_gaps else None,
         )
         if v3:
             # The query tail is packed on the stream of the queries.
