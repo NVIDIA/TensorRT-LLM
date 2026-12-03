@@ -255,6 +255,7 @@ def _step(
         tuple(r.py_request_id for r in out.generation_requests),
         tuple(r.py_request_id for r in out.paused_requests),
         tuple(r.py_request_id for r in out.recompute_paused_requests),
+        manager.has_evictable_gpu_pages(),
     )
 
     batch = ScheduledRequests()
@@ -346,7 +347,7 @@ def test_agg_helix_preempts_identically_and_re_prefills_correctly(
             for cp_rank, ((manager, scheduler), rank_active) in enumerate(zip(ranks, active))
         ]
         assert all(d == decisions[0] for d in decisions), decisions
-        ctx, gen, paused, recompute_paused = decisions[0]
+        ctx, gen, paused, recompute_paused, _ = decisions[0]
         assert paused == ()
 
         for request in active[0]:
@@ -532,7 +533,7 @@ def test_agg_helix_suspends_and_resumes_identically(host_cache_size: Optional[in
             for cp_rank, ((manager, scheduler), rank_active) in enumerate(zip(ranks, active))
         ]
         assert all(d == decisions[0] for d in decisions), decisions
-        ctx, gen, paused, recompute_paused = decisions[0]
+        ctx, gen, paused, recompute_paused, _ = decisions[0]
         recompute_checks.update(active, ctx, recompute_paused)
         for request_id in recompute_paused:
             suspended_at_tokens.pop(request_id, None)
@@ -614,7 +615,7 @@ def test_agg_helix_chunked_prefill_with_host_tier(scenario_name: str) -> None:
             for cp_rank, ((manager, scheduler), rank_active) in enumerate(zip(ranks, active))
         ]
         assert all(d == decisions[0] for d in decisions), decisions
-        ctx, gen, paused, recompute_paused = decisions[0]
+        ctx, gen, paused, recompute_paused, _ = decisions[0]
         had_mixed_step = had_mixed_step or bool(ctx and gen)
         recompute_checks.update(active, ctx, recompute_paused)
 
@@ -780,7 +781,7 @@ def test_suspended_prefill_preempts_a_newer_prefill_to_resume() -> None:
         for cp_rank, ((manager, scheduler), rank_active) in enumerate(zip(ranks, active))
     ]
     assert all(d == decisions[0] for d in decisions), decisions
-    assert decisions[0] == ((), (), (), (2,))
+    assert decisions[0][:4] == ((), (), (), (2,))
 
     resumed_at = None
     for _ in range(MAX_ITERATIONS):
@@ -874,7 +875,7 @@ def test_full_host_tier_recompute_pauses_a_suspended_request_holding_gpu_pages()
             for cp_rank, ((manager, scheduler), rank_active) in enumerate(zip(ranks, active))
         ]
         assert all(d == decisions[0] for d in decisions), decisions
-        _, _, paused, recompute_paused = decisions[0]
+        _, _, paused, recompute_paused, _ = decisions[0]
         recompute_paused_after_suspend.extend(r for r in recompute_paused if r in suspended)
         suspended.update(paused)
 
@@ -982,6 +983,7 @@ def _hybrid_step(
         tuple(r.py_request_id for r in out.generation_requests),
         tuple(r.py_request_id for r in out.paused_requests),
         tuple(r.py_request_id for r in out.recompute_paused_requests),
+        manager.has_evictable_gpu_pages(),
     )
     for request in out.recompute_paused_requests:
         request.reset_for_recompute(1 << 20)
@@ -1069,7 +1071,7 @@ def test_agg_helix_kda_state_survives_suspend_and_restarts_on_recompute(
             for (manager, scheduler), rank_active, rank_markers in zip(ranks, active, markers)
         ]
         assert all(d == decisions[0] for d in decisions), decisions
-        ctx, gen, paused, recompute_paused = decisions[0]
+        ctx, gen, paused, recompute_paused, _ = decisions[0]
         recompute_checks.update(active, ctx, recompute_paused)
 
         for request_id, start_position, _ in ctx:
