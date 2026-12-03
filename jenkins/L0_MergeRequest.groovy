@@ -607,7 +607,7 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
         testFilter[(AUTO_TRIGGER_TAG_LIST)] = getAutoTriggerTagList(pipeline, testFilter, globalVars)
         testFilter[(CBTS_RESULT)] = getCbtsResult(pipeline, testFilter, globalVars)
         // L0_Test applies stage eligibility after the pipeline-level gate.
-        testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE && (env.JOB_NAME ==~ /.*PostMerge.*/)
+        testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE
     }
     pipeline.echo("CBTS coverage eligible: ${testFilter[(CBTS_COVERAGE)]}")
     testFilter[(OSS_COMPLIANCE_FILE_CHANGED)] = getOssComplianceFileChanged(pipeline, globalVars)
@@ -3505,6 +3505,10 @@ pipeline {
                 if (!isReleaseCheckMode &&
                     !GEN_POST_MERGE_BUILDS_ONLY &&
                     runMode != "nightly_release") {
+                    if (globalVars[GITHUB_PR_API_URL]?.endsWith("/23281")) {
+                        echo "CBTS validation: forcing FAILURE before artifact collection (temporary)."
+                        currentBuild.result = 'FAILURE'
+                    }
                     collectTestResults(this, testFilter, globalVars)
                 }
             }
