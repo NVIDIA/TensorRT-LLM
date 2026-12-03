@@ -40,7 +40,7 @@ No ``[N, N]`` mask is built and no key is gathered more than once per query.
 """
 
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -317,6 +317,39 @@ def attention_with_lse(
         lse = scores.logsumexp(dim=-1)  # [B, H, Nq]
         out = torch.matmul((scores - lse[..., None]).exp(), v_t.to(compute)).to(q.dtype)
     return out.transpose(1, 2), lse.transpose(1, 2)
+
+
+# VisualGen attention backends whose ``forward_with_lse`` can run the passes, with the axis
+# order of the LSE each returns: ``"BHS"`` is ``[B, H, Nq]``, ``"BSH"`` is ``[B, Nq, H]``. All
+# take NHD ``[B, N, H, D]`` Q/K/V and return a float32 natural-log LSE; FLASHINFER accepts only
+# float16/bfloat16 Q/K/V. CUTEDSL is not listed: its ``forward_with_lse`` returns a base-2 LSE.
+LSE_BACKEND_LAYOUTS = {"FA4": "BHS", "FLASHINFER": "BHS", "CUDNN": "BSH"}
+
+
+def backend_attention_with_lse(backend: Any, lse_layout: str) -> AttentionWithLse:
+    """:data:`AttentionWithLse` running an NHD attention backend's ``forward_with_lse``.
+
+    Args:
+        backend: a VisualGen attention backend built for the head counts of the Q/K/V it is
+            given; its ``support_lse()`` must be true.
+        lse_layout: the axis order of the backend's LSE, a value of :data:`LSE_BACKEND_LAYOUTS`.
+
+    Raises:
+        ValueError: on a backend without LSE output or an unknown layout.
+    """
+    if not backend.support_lse():
+        raise ValueError(
+            f"Cosmos3 multiview attention: {type(backend).__name__} does not return the LSE."
+        )
+    if lse_layout not in ("BHS", "BSH"):
+        raise ValueError(f"Cosmos3 multiview attention: unknown LSE layout {lse_layout!r}.")
+    heads_first = lse_layout == "BHS"
+
+    def attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
+        out, lse = backend.forward_with_lse(q, k, v)
+        return out, (lse.transpose(1, 2) if heads_first else lse)
+
+    return attend
 
 
 def merge_attention_outputs(
