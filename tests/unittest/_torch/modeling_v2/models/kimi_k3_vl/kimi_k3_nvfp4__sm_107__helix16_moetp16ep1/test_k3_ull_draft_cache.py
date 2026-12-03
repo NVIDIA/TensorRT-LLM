@@ -33,8 +33,9 @@ pytestmark = pytest.mark.cpu_only
 
 _REPO = pathlib.Path(__file__).resolve().parents[7]
 _GATE = (
-    _REPO / "tests/scripts/perf-sanity/disaggregated/"
-    "vr200_kimi-k3-nvfp4-dspark_gsm8k_ctx12_dwdp12_gen1_helix16_moetp16ep1_bs4_dspark7.yaml"
+    _REPO / "tests/scripts/perf/disaggregated/"
+    "vr200_kimi-k3-nvfp4-dspark_8k1k_con4_ctx12_dwdp12_"
+    "gen1_helix16_moetp16ep1_eplb0_dspark7_ccb-NIXL.yaml"
 )
 TARGET_LAYERS, DRAFT_LAYERS, LATENT, PAGE = 93, 5, 512 + 64, 128
 

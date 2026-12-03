@@ -39,6 +39,10 @@ _HELIX8_TP2EP4_RECIPE = (
 _HELIX8_EP8_RECIPE = (
     "vr200_kimi-k3-nvfp4-dspark_8k1k_con8_ctx16_dwdp16_gen1_helix8_moeep8_eplb0_dspark7_ccb-NIXL"
 )
+_ULL_RECIPE = (
+    "vr200_kimi-k3-nvfp4-dspark_8k1k_con4_ctx12_dwdp12_"
+    "gen1_helix16_moetp16ep1_eplb0_dspark7_ccb-NIXL"
+)
 
 # Recipe file stem -> (context target, generation target).
 _RECIPE_TARGETS = {
@@ -54,7 +58,7 @@ _RECIPE_TARGETS = {
         "kimi_k3_nvfp4__sm_107__tp1",
         "kimi_k3_nvfp4__sm_107__helix8_moeep8",
     ),
-    "vr200_kimi-k3-nvfp4-dspark_gsm8k_ctx12_dwdp12_gen1_helix16_moetp16ep1_bs4_dspark7": (
+    _ULL_RECIPE: (
         "kimi_k3_nvfp4__sm_107__tp1",
         "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1",
     ),
