@@ -319,6 +319,23 @@ def _cross_field_rules(definitions: dict) -> None:
             ),
         ]
     )
+    # StoreHostDonorConfig._check_lends_something() and _check_numa_nodes().
+    donor = definitions["StoreHostDonorConfig"]
+    donor.setdefault("allOf", []).extend(
+        [
+            when(
+                _is_set_to("late_size_per_node", {"const": "auto"}),
+                _is_set_to("late_auto", {"type": "object"}),
+            ),
+            when(
+                _is_set_to("late_auto", {"type": "object"}),
+                _is_set_to("late_size_per_node", {"const": "auto"}),
+            ),
+        ]
+    )
+    for branch in donor["properties"]["numa_nodes"]["anyOf"]:
+        if branch.get("type") == "array":
+            branch.update(minItems=1, uniqueItems=True)
     # SchedulerConfig.validate_waiting_queue_max_wait_s().
     definitions["SchedulerConfig"].setdefault("allOf", []).append(
         when(
