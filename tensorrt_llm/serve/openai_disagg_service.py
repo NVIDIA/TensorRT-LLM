@@ -13,9 +13,7 @@
 # limitations under the License.
 
 import asyncio
-import json
 import os
-import re
 import time
 from typing import Callable, Optional
 
@@ -34,7 +32,7 @@ from tensorrt_llm.serve.anthropic_protocol import (
     AnthropicCountTokensResponse,
 )
 from tensorrt_llm.serve.disagg_coordinator import CoordinatorClient, DisaggCoordinator
-from tensorrt_llm.serve.openai_client import OpenAIClient
+from tensorrt_llm.serve.openai_client import OpenAIClient, _SseErrorObserver
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -116,57 +114,6 @@ def _drop_ctx_handoff(response: UCompletionResponse) -> None:
         response.prompt_token_ids = None
         response.prompt_token_ids_b64 = None
         response.finish_reason = None
-
-
-class _SseErrorObserver:
-    """Observe worker error events without changing the forwarded SSE bytes."""
-
-    _EVENT_END = re.compile(rb"\r?\n\r?\n")
-
-    def __init__(self, *, responses_api: bool = False) -> None:
-        """Retain only the incomplete event between network chunks."""
-        self._pending = bytearray()
-        self._scan_from = 0
-        self._responses_api = responses_api
-
-    def feed(self, chunk: str | bytes) -> bool:
-        """Report a complete top-level error event in LF/CRLF worker SSE.
-
-        Args:
-            chunk: Original stream data, possibly splitting an event or UTF-8 character.
-
-        Returns:
-            Whether a complete event contains the worker's JSON error envelope.
-        """
-        self._pending.extend(chunk.encode("utf-8") if isinstance(chunk, str) else chunk)
-        event_start = 0
-        scan_from = self._scan_from
-        found_error = False
-        while match := self._EVENT_END.search(self._pending, scan_from):
-            event = self._pending[event_start : match.start()]
-            event_start = scan_from = match.end()
-            data = b"\n".join(
-                line[5:].removeprefix(b" ")
-                for line in event.splitlines()
-                if line.startswith(b"data:")
-            )
-            try:
-                payload = json.loads(data)
-            except ValueError:
-                continue
-            if not isinstance(payload, dict):
-                continue
-            found_error = isinstance(payload.get("error"), dict) or (
-                self._responses_api and payload.get("type") in ("error", "response.failed")
-            )
-            if found_error:
-                break
-        # Compact once per feed, not once per event in a coalesced chunk.
-        del self._pending[:event_start]
-        # An early error leaves the tail unscanned. Otherwise only a split
-        # delimiter needs revisiting; CRLF/CRLF has at most three prior bytes.
-        self._scan_from = 0 if found_error else max(0, len(self._pending) - 3)
-        return found_error
 
 
 class OpenAIDisaggregatedService(OpenAIService):

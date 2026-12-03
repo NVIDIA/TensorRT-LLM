@@ -2716,6 +2716,13 @@ def test_a_forwarded_request_keeps_the_field_names_it_arrived_with():
     assert ResponsesRequest.model_validate(body).text.format.schema_ == {"type": "object"}
 
 
+# What a worker sends when its engine fails after a stream has started.
+_WORKER_ERROR_EVENT = (
+    b'data: {"error": {"message": "Engine has died", '
+    b'"type": "ServiceUnavailableError", "code": 503, "param": null}}\n\n'
+)
+
+
 class TestRequestCleanup:
     @pytest.fixture
     def client(self, openai_client):
@@ -2916,6 +2923,42 @@ class TestRequestCleanup:
         client._metrics_collector.error_requests.inc.assert_not_called()
         client._metrics_collector.completed_requests.inc.assert_called_once_with()
         http_response.__aexit__.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "layout",
+        [
+            pytest.param(
+                [
+                    b'data: {"id":"c","choices":[]}\n\n',
+                    _WORKER_ERROR_EVENT,
+                    b"data: [DONE]\n\n",
+                ],
+                id="separate_done",
+            ),
+            pytest.param(
+                [_WORKER_ERROR_EVENT[:20], _WORKER_ERROR_EVENT[20:] + b"data: [DONE]\n\n"],
+                id="split_event",
+            ),
+        ],
+    )
+    async def test_stream_that_reports_an_engine_error_fails(
+        self, client, streaming_completion_request, mock_session, mock_router, layout
+    ):
+        """An error event after HTTP 200 fails the request even though [DONE] follows."""
+
+        async def chunks():
+            for chunk in layout:
+                yield chunk
+
+        mock_session.post.return_value = self._response(chunks)
+        response = await client.send_request(streaming_completion_request, req_id=42)
+        assert b"".join([chunk async for chunk in response]) == b"".join(layout)
+
+        mock_router.finish_request.assert_awaited_once_with(
+            streaming_completion_request, mock_session, success=False, req_id=42
+        )
+        client._metrics_collector.error_requests.inc.assert_called_once_with()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("cancel_stage", ["headers", "body", "exit"])
