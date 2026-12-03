@@ -386,6 +386,18 @@ def test_deepseek_v4_base_checkpoint_detection(
     assert ModelConfig._is_deepseek_v4_base_checkpoint(str(tmp_path)) is expected_is_base
 
 
+def test_auto_moe_backend_for_qwen3_5_moe_nvfp4_on_sm120(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AUTO runs Qwen3.5/3.6 MoE NVFP4 experts on CUTEDSL (b12x) on SM120 only."""
+    from tensorrt_llm._torch import model_config as model_config_module
+
+    monkeypatch.delenv("OVERRIDE_QUANT_ALGO", raising=False)
+    quant_config = QuantConfig(quant_algo=QuantAlgo.MIXED_PRECISION)
+    arch = "Qwen3_5MoeForConditionalGeneration"
+    for sm_version, expected in ((120, "CUTEDSL"), (100, "CUTLASS")):
+        monkeypatch.setattr(model_config_module, "get_sm_version", lambda: sm_version)
+        assert ModelConfig.resolve_moe_backend("AUTO", arch, quant_config) == expected
+
+
 def test_nvfp4_plus_override_selects_only_the_cutedsl_moe(monkeypatch: pytest.MonkeyPatch) -> None:
     """Under the override AUTO resolves to CUTEDSL, while another explicit backend
     and a checkpoint that names NVFP4_PLUS are rejected as the config loads.

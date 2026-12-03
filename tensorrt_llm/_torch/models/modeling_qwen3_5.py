@@ -566,7 +566,10 @@ def _normalize_qwen35_quant_config_dict(
     On SM100/SM103, W4A16_NVFP4 routed experts AND dense MLP projections
     (gate_proj/up_proj/down_proj) are promoted to NVFP4 so the CuteDSL/TRTLLM
     GEMM path can consume the checkpoint's packed FP4 weights and static input
-    scales -- provided the checkpoint uses 16-element scale blocks. 32-element
+    scales -- provided the checkpoint uses 16-element scale blocks. On SM120/121
+    the routed experts are promoted too: the b12x NVFP4 leaf runs the
+    checkpoint's calibrated W4A4 mode (CUTLASS NVFP4 takes prefill chunks),
+    while dense MLP and lm_head stay on Marlin W4A16. 32-element
     dense weight-only exports (``group_size=32``) stay on the W4A16
     dequantization path because the W4A4 GEMMs cannot consume them. MoE expert
     entries with 32-element blocks are rejected before promotion. Dense MLP keys of
@@ -595,7 +598,12 @@ def _normalize_qwen35_quant_config_dict(
         return
 
     n_hidden_layers = getattr(model_config.pretrained_config, "num_hidden_layers", None)
-    convert_to_nvfp4 = get_sm_version() in (100, 103)
+    sm_version = get_sm_version()
+    # SM100/103 promote every W4A16_NVFP4 entry the W4A4 GEMMs can take
+    # (routed experts, dense MLP, lm_head). SM120/121 promote only the routed
+    # experts, for the b12x NVFP4 leaf; dense MLP and lm_head keep Marlin W4A16.
+    convert_to_nvfp4 = sm_version in (100, 103)
+    convert_experts_to_nvfp4 = convert_to_nvfp4 or is_sm_120f(sm_version)
 
     normalized = {}
     in_proj_fp8 = {}
@@ -646,7 +654,7 @@ def _normalize_qwen35_quant_config_dict(
         if name.endswith(".mlp.experts"):
             ModelConfig._validate_nvfp4_group_size(cfg, name)
         if (
-            convert_to_nvfp4
+            convert_experts_to_nvfp4
             and name.endswith(".mlp.experts")
             and cfg.quant_algo == QuantAlgo.W4A16_NVFP4
         ):
