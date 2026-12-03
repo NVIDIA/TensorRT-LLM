@@ -236,8 +236,9 @@ def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
     switch(type)
     {
     case "build":
+    case "build-debug":
         // The Debug build uses more memory than the other wheel builds.
-        def buildMemoryRequest = stageName == "Build With Build Type Debug" ? "48Gi" : BUILD_MEMORY_REQUEST
+        def buildMemoryRequest = type == "build-debug" ? "48Gi" : BUILD_MEMORY_REQUEST
         containerConfig = """
                   - name: trt-llm
                     image: ${image}
@@ -1035,7 +1036,7 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
         parallelJobs += [
         (key): {
             script {
-                trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(LLM_DOCKER_IMAGE, "build", k8s_cpu, key), "trt-llm", {
+                trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(LLM_DOCKER_IMAGE, "build-debug", k8s_cpu, key), "trt-llm", {
                     stage(key) {
                         stage("[${key}] Run") {
                             echoNodeAndGpuInfo(pipeline, key)
