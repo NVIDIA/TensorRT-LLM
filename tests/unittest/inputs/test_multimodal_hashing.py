@@ -4,6 +4,7 @@
 
 import hashlib
 import struct
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -104,8 +105,11 @@ def _reference_content(item: object) -> bytes:
         keys = ("frames_indices", "frame_indices", "fps", "duration", "total_num_frames")
         meta = {k: item.metadata[k] for k in keys if k in item.metadata}
         out += [b"<video>", _reference_serialize(meta)]
-        for frame in item.frames:
-            out += [b"<frame>", _reference_serialize(frame)]
+        if item.raw_bytes_hash is not None:
+            out += [b"<raw_bytes>", item.raw_bytes_hash.encode("utf-8")]
+        else:
+            for frame in item.frames:
+                out += [b"<frame>", _reference_serialize(frame)]
         if item.audio is not None:
             out += [b"<audio>", _reference_serialize((item.audio.samples, item.audio.sample_rate))]
     else:
@@ -558,3 +562,19 @@ def test_attached_embedding_digest_goldens():
             processor, metadata, embedding, {"image": [item]}, None, {"size": 2}
         )
         assert result.hashes["image"] == [expected]
+
+
+def test_attached_embeddings_hash_on_four_threads(mocker):
+    processor = SimpleNamespace(get_cache_fingerprint=lambda: bytes(range(32)))
+    # 2 MiB, large enough for BLAKE3 to split the input across its threads.
+    embedding = torch.rand(512, 2048).bfloat16()
+    metadata = MultimodalItemMetadata([("image", 0)], output_embedding_lengths=[512])
+    spy = mocker.spy(MultimodalHasher, "apply_mm_hashes")
+    result = MultimodalHasher.hash_attached_embeddings(
+        processor, metadata, embedding, {"image": [embedding]}, None, {}
+    )
+    args, kwargs = spy.call_args
+    hash_lib = kwargs.get("hash_lib")
+    assert isinstance(hash_lib, partial) and hash_lib.func is blake3
+    assert hash_lib.keywords == {"max_threads": 4}
+    assert MultimodalHasher.apply_mm_hashes(*args, **{**kwargs, "hash_lib": blake3}) == result

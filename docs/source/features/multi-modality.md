@@ -60,9 +60,10 @@ key includes the chosen size.
 The Python API decodes image file paths, HTTP(S) URLs and base64 data URLs
 with the server image loader. For RGB output it preserves the stored
 orientation and composites transparency onto white. `load_image` and
-`load_video` return editable media. Submitting a decoded video
-reads its current frames on every submission, including when the object
-carries a digest of its original file.
+`load_video` return editable media. A video from `load_video` carries
+a digest of its source file in `raw_bytes_hash`, and its cache key uses
+that digest and the sampling metadata instead of the frames. Set
+`raw_bytes_hash` to `None` after editing the frames.
 
 See [multimodal KV cache identity](kvcache.md#multimodal-uuid-support-for-cache-identification)
 for the cache behavior when item hashes or token runs are unavailable.

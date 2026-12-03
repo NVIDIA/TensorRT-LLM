@@ -9,7 +9,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, get_args
 
@@ -37,6 +37,13 @@ _VIDEO_HASH_METADATA_FIELDS = (
     "duration",
     "total_num_frames",
 )
+
+# Attached embeddings are MiB-sized, so each one is hashed on its own pool of a
+# few threads. A fixed thread count builds the pool per hasher; BLAKE3's AUTO
+# mode would share one global pool, which hangs a child forked after it started.
+# The digest does not depend on the thread count.
+_ATTACHED_EMBEDDING_HASH_THREADS = 4
+attached_embedding_hasher = partial(blake3, max_threads=_ATTACHED_EMBEDDING_HASH_THREADS)
 
 
 def _mm_data_to_counts(mm_data: dict[str, Any]) -> dict[str, int]:
@@ -145,6 +152,8 @@ class MultimodalHasher:
         yield from cls._iter_serialized_item(
             {k: video.metadata[k] for k in _VIDEO_HASH_METADATA_FIELDS if k in video.metadata}
         )
+        # The source digest and the sampling metadata identify the decoded frames.
+        source_hash = source_hash or video.raw_bytes_hash
         if source_hash is None:
             for frame in video.frames:
                 yield b"<frame>"
@@ -509,7 +518,12 @@ class MultimodalHasher:
                 (embedding, extra) if extra else embedding
             )
         scope = cls._settings_digest(processor, processor_kwargs, b"<attached embeddings>")
-        return cls.apply_mm_hashes(items_by_modality, multimodal_uuids, settings_digest=scope)
+        return cls.apply_mm_hashes(
+            items_by_modality,
+            multimodal_uuids,
+            hash_lib=attached_embedding_hasher,
+            settings_digest=scope,
+        )
 
     @staticmethod
     def validate_mm_uuids(item_counts: dict[str, int], mm_uuids: dict) -> None:
@@ -656,9 +670,10 @@ class VideoData(BaseModalityData):
         raw_bytes_hash: BLAKE3 hex digest of the source video bytes when
             available. Populated by media loaders that hold the source
             (e.g. `VideoMediaIO`); `None` when the `VideoData` is
-            constructed from a frame list directly. Request preprocessing uses
-            this digest only for private loader results. For videos supplied
-            by the caller, it hashes the current frames.
+            constructed from a frame list directly. When set, it acts as
+            the source anchor in `update_hash` — combined with the
+            sampling metadata, it uniquely identifies the decoded frame
+            content without walking pixels.
     """
 
     frames: list[Image.Image] | list[torch.Tensor] | np.ndarray

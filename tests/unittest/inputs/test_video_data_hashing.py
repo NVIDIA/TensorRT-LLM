@@ -1,26 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Hash private loader records by source and public videos by their current frames."""
+"""Hash loaded videos by source digest and sampling metadata, others by frames."""
 
 import pytest
 import torch
-from blake3 import blake3
 
-from tensorrt_llm.inputs.multimodal_data import (
-    AudioData,
-    MultimodalHasher,
-    VideoData,
-    _DecodedMedia,
-)
+from tensorrt_llm.inputs.multimodal_data import AudioData, MultimodalHasher, VideoData
 
 pytestmark = pytest.mark.cpu_only
 
 
 def _hex(video: VideoData) -> str:
-    item = video
-    if video.raw_bytes_hash is not None:
-        item = _DecodedMedia(video, bytes.fromhex(video.raw_bytes_hash), ())
-    return MultimodalHasher.apply_mm_hashes({"video": [item]}).hashes["video"][0]
+    return MultimodalHasher.apply_mm_hashes({"video": [video]}).hashes["video"][0]
 
 
 def _make_video(raw_bytes_hash=None, audio=None, frames=None, meta=None):
@@ -65,11 +56,6 @@ def test_source_anchor_hash_stable_across_frame_content():
         raw_bytes_hash="deadbeef" * 8, frames=[torch.ones((3, 4, 4)) for _ in range(2)]
     )
     assert _hex(v1) == _hex(v2)
-    # A caller holding either decoded video can edit its frames.
-    first, second = blake3(), blake3()
-    v1.update_hash(first)
-    v2.update_hash(second)
-    assert first.hexdigest() != second.hexdigest()
 
 
 def test_metadata_change_alters_hash():
