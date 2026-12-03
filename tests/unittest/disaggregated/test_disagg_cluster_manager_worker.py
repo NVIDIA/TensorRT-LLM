@@ -4,6 +4,7 @@
 import asyncio
 import secrets
 import subprocess
+import sys
 import tempfile
 import time
 from unittest.mock import ANY, AsyncMock, patch
@@ -18,6 +19,7 @@ from tensorrt_llm.serve.cluster_storage import (WatchEventType,
                                                 create_cluster_storage,
                                                 create_cluster_storage_client,
                                                 key_time)
+from tensorrt_llm.serve.coordinator_auth import CoordinatorAuthError
 from tensorrt_llm.serve.disagg_auto_scaling import (DisaggClusterManager,
                                                     DisaggClusterWorker)
 
@@ -55,6 +57,63 @@ async def test_registration_failure_without_retry_returns_false():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("starts", [False, True],
+                         ids=["startup", "registration"])
+async def test_a_server_that_fails_to_start_or_register_raises(
+        tmp_path, monkeypatch, starts):
+    """A server that could not start or register exits with an error."""
+    from test_common.serve.app_factory import AggConfig, isolated_serve_env
+
+    from tensorrt_llm.serve import openai_server
+
+    class _Uvicorn:
+        started = False
+        should_exit = False
+
+        async def serve(self, sockets=None):
+            # Before uvicorn 0.50, serve() returns after a failed startup.
+            self.started = starts
+            while starts and not self.should_exit:
+                await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(openai_server, "create_uvicorn_server",
+                        lambda config: _Uvicorn())
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig(role=ServerRole.CONTEXT))
+        storage = AsyncMock()
+        storage.set.side_effect = CoordinatorAuthError("refused")
+        worker = DisaggClusterWorker(ServerRole.CONTEXT, "127.0.0.1", 8001,
+                                     worker_config(), storage)
+        server.disagg_cluster_worker = worker
+        if starts:
+            # The server raises the error that ended its registration.
+            raised = pytest.raises(CoordinatorAuthError, match="refused")
+        else:
+            raised = pytest.raises(RuntimeError, match="failed to start")
+        with raised:
+            await asyncio.wait_for(server("127.0.0.1", 0), 10)
+        # The registration task ended with the server.
+        for task in asyncio.all_tasks():
+            assert "_register_after_serving" not in repr(task.get_coro())
+
+
+@pytest.mark.asyncio
+async def test_registration_retries_past_the_recursion_limit():
+    config = worker_config()
+    storage = AsyncMock()
+    refusals = sys.getrecursionlimit() + 100
+    storage.set.side_effect = [False] * refusals + [True]
+    worker = DisaggClusterWorker(ServerRole.CONTEXT, "127.0.0.1", 8001, config,
+                                 storage)
+    try:
+        assert await worker.register_worker(retry_interval=1e-6)
+    finally:
+        await worker.deregister_worker()
+
+    assert storage.set.await_count == refusals + 1
+
+
+@pytest.mark.asyncio
 async def test_heartbeat_recovery_overwrites_stale_registration():
     config = worker_config()
     storage = AsyncMock()
@@ -82,6 +141,33 @@ async def test_heartbeat_recovery_overwrites_stale_registration():
                                          ANY,
                                          overwrite_if_exists=True,
                                          ttl=config.inactive_timeout_sec)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_signature_after_startup_stops_neither_heartbeat_nor_shutdown(
+):
+    config = worker_config()
+    storage = AsyncMock()
+    worker = DisaggClusterWorker(ServerRole.CONTEXT, "127.0.0.1", 8001, config,
+                                 storage)
+    worker._last_heartbeat = 0
+    worker._registration_expires_at = key_time() + config.inactive_timeout_sec
+    refused = CoordinatorAuthError("refused")
+
+    async def refuse_once(*args, **kwargs):
+        if storage.expire.await_count == 1:
+            raise refused
+        worker._stop = True
+        return True
+
+    storage.expire.side_effect = refuse_once
+    # The heartbeat beats again after the refusal.
+    await asyncio.wait_for(worker._heartbeat(),
+                           timeout=config.inactive_timeout_sec * 2)
+    assert storage.expire.await_count == 2
+    # Deregistering reports the refusal instead of raising it into the shutdown.
+    storage.delete.side_effect = refused
+    assert not await worker.deregister_worker()
 
 
 @pytest.mark.asyncio
