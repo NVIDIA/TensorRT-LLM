@@ -28,6 +28,9 @@ pytestmark = pytest.mark.skipif(
 
 #: A boundary and a typical cell of ``op.CELLS``.
 _CELLS = sample_cells(op.CELLS, size_key="batch")[:2]
+#: The die-aware build also on real-valued data, where a key computed from the wrong page or a
+#: second writer to its column shows up as a different value instead of the same integer.
+_DIE_CELLS = list(_CELLS) + [c for c in op.CELLS if c.spec["data"] == "randn"][-1:]
 
 
 _SENTINEL = 12345.0
@@ -82,3 +85,42 @@ def test_certified_cells(cell, certifying):  # noqa: F811
         assert torch.equal(first[causal], ref[causal])
         return
     inputs.check_paged_logits(first, ref, args, args["q"].shape[1], args["context_lens"])
+
+
+def _page_die(num_pages: int, layout: str, gen: torch.Generator) -> torch.Tensor:
+    if layout == "random":
+        die = torch.randint(0, 2, (num_pages,), generator=gen)
+    elif layout == "halves":
+        die = (torch.arange(num_pages) >= num_pages // 2).long()
+    else:
+        die = torch.zeros(num_pages, dtype=torch.long)
+    return die.to(torch.int32).cuda()
+
+
+@pytest.mark.parametrize("layout", ["random", "halves", "one"])
+@pytest.mark.parametrize("cell", _DIE_CELLS, ids=[c.why[:48] for c in _DIE_CELLS])
+def test_die_aware_matches_plain(cell, layout, certifying):  # noqa: F811
+    """Placement only steers which die reads a page: every page-to-die map gives the plain logits."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.rubin_die_logits_plan import (  # noqa: E501
+        allocate_plan,
+        build_rubin_die_logits_plan,
+    )
+
+    certifying(op)
+    args = _build(cell.spec, inputs.seed_of(cell))
+    plain = op(**args).clone()
+    gen = torch.Generator().manual_seed(inputs.seed_of(cell) + 1)
+    page_die = _page_die(args["kv_cache"].shape[0], layout, gen)
+    plan = allocate_plan(
+        args["q"].shape[0], args["block_table"].shape[1], torch.cuda.current_device()
+    )
+    build_rubin_die_logits_plan(
+        args["block_table"], args["context_lens"], page_die, args["kv_cache"].shape[1], plan
+    )
+    causal = torch.isfinite(op.reference(**args))
+    # Twice: the first launch's last CTA rearms the ticket counters for the second.
+    for _ in range(2):
+        die_aware = op(**dict(args, out=_out(*plain.shape), die_plan=plan))
+        torch.cuda.synchronize()
+        assert torch.equal(die_aware[causal], plain[causal])
+    assert int(plan.die_state[:3].abs().sum()) == 0, "the ticket counters were not rearmed"
