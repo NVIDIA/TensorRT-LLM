@@ -881,7 +881,10 @@ def test_encoder_decoder_rejection_releases_each_export_once(monkeypatch, source
     llm = object.__new__(BaseLLM)
     llm._encode_only = False
     llm.args = SimpleNamespace(
-        mm_encoder_only=False, return_perf_metrics=False, multimodal_config=None
+        mm_encoder_only=False,
+        disable_mm_encoder=False,
+        return_perf_metrics=False,
+        multimodal_config=None,
     )
     llm.input_processor = SimpleNamespace(requires_encoder_features=failure == "missing_features")
     llm._executor = Mock()
@@ -1000,7 +1003,10 @@ def test_batched_generate_isolates_scalar_disaggregated_params_and_rejects_share
     llm._encode_only = False
     llm.tokenizer = None
     llm.args = SimpleNamespace(
-        mm_encoder_only=False, return_perf_metrics=False, multimodal_config=None
+        mm_encoder_only=False,
+        disable_mm_encoder=False,
+        return_perf_metrics=False,
+        multimodal_config=None,
     )
     llm.input_processor = processor
     llm._is_encoder_decoder_model = Mock(return_value=False)

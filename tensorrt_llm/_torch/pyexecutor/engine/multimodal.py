@@ -26,7 +26,10 @@ from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
     _active_encoder_layout,
     resolve_mm_encoder_embedding_dtype,
 )
-from tensorrt_llm._torch.models.modeling_multimodal_utils import _concat_embeddings
+from tensorrt_llm._torch.models.modeling_multimodal_utils import (
+    _concat_embeddings,
+    raw_media_modalities,
+)
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.models.multimodal_encoder_data_parallel import (
     EncoderDpStatus,
@@ -182,18 +185,29 @@ def check_layer_registries_in_language_model(model: nn.Module, language_model: n
 
 
 def _validate_multimodal_input(model: nn.Module, mm_data: dict) -> None:
-    """Check prefill media and embeddings against the routed Modeling V2 worker."""
+    """Check prefill media and embeddings against a worker without a local encoder.
+
+    A routed Modeling V2 worker counts each media entry as encoder input. It also checks
+    embeddings when it has its encoder. Other models count only encoder inputs, because
+    attached embeddings can come with metadata such as grids.
+    """
     model = getattr(model, "_orig_mod", model)
     config = getattr(model, "model_config", None)
-    if config is None or getattr(config, "modeling_v2_target", None) is None:
+    if config is None:
         return
+    routed = getattr(config, "modeling_v2_target", None) is not None
 
-    if config.disable_mm_encoder:
-        media = [modality for modality in MEDIA_MODALITIES if mm_data.get(modality) is not None]
+    if mm_encoder_disabled(model):
+        if routed:
+            media = [modality for modality in MEDIA_MODALITIES if mm_data.get(modality) is not None]
+        else:
+            media = raw_media_modalities(mm_data)
         if media:
             raise ValueError(
                 f"{type(model).__name__} has no local multimodal encoder for {', '.join(media)}"
             )
+    elif not routed:
+        return
     if mm_data.get("multimodal_embedding") is not None and not getattr(
         model, "support_mm_disagg", False
     ):
