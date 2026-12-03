@@ -653,46 +653,41 @@ _UUID_HASH_SNAPSHOT = {
 }
 
 
-def test_request_rejected_by_both_paths_does_not_latch_hashing_off() -> None:
+def test_hashing_probe_latches_off_only_when_the_basic_path_alone_succeeds() -> None:
     class Processor(_KwargsHashFakeProcessor):
         multimodal_hashing_supported = None
         reject = True
+        concurrent_probe = False
 
         def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
             if self.reject:
                 raise ValueError("prompt too long")
+            if self.concurrent_probe:
+                # A concurrent first-time probe succeeds while this fallback runs.
+                self.multimodal_hashing_supported = True
             return [10, 101, 102, 20], {"multimodal_data": {"image": {}}}
 
     processor = Processor()
     wrapped = create_input_processor_with_hash(processor)
     inputs = {"prompt": "unused", "multi_modal_data": {"image": [np.array([1], dtype=np.uint8)]}}
+    two_uuids = {**inputs, "multi_modal_uuids": {"image": ["a", "b"]}}
+    # A request both paths reject says nothing about hashing support.
     with pytest.raises(ValueError, match="prompt too long"):
         wrapped(inputs, None)
     assert processor.multimodal_hashing_supported is None
-
     processor.reject = False
     _, extra = wrapped(inputs, None)
     assert processor.multimodal_hashing_supported is True
     assert extra["multimodal_input"].multimodal_hashes
-
-
-def test_failed_probe_does_not_overwrite_a_concurrent_successful_probe() -> None:
-    class Processor(_KwargsHashFakeProcessor):
-        multimodal_hashing_supported = None
-
-        def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
-            # A concurrent first-time probe succeeds while this fallback runs.
-            self.multimodal_hashing_supported = True
-            return [10, 101, 102, 20], {"multimodal_data": {"image": {}}}
-
-    processor = Processor()
-    wrapped = create_input_processor_with_hash(processor)
-    inputs = {"prompt": "unused", "multi_modal_data": {"image": [np.array([1], dtype=np.uint8)]}}
     # Two UUIDs for one image fail the hashing path only.
-    wrapped({**inputs, "multi_modal_uuids": {"image": ["a", "b"]}}, None)
+    processor.multimodal_hashing_supported = None
+    wrapped(two_uuids, None)
+    assert processor.multimodal_hashing_supported is False
+    # A concurrent probe's success stands.
+    processor.multimodal_hashing_supported = None
+    processor.concurrent_probe = True
+    wrapped(two_uuids, None)
     assert processor.multimodal_hashing_supported is True
-    _, extra = wrapped(inputs, None)
-    assert extra["multimodal_input"].multimodal_hashes
 
 
 def test_mixed_hashing_uses_processor_metadata_without_frontend_order() -> None:

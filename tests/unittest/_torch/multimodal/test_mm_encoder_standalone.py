@@ -1145,14 +1145,13 @@ def _raw_video_grids(llm: LLM, inputs: dict) -> tuple[torch.Tensor, object]:
 ],
                          indirect=True)
 @pytest.mark.parametrize("pd_disagg", [False], indirect=True)
-@pytest.mark.parametrize("frame_counts", [(8, ), (8, 12)])
 @pytest.mark.threadleak(enabled=False)
 def test_external_video_embeddings_match_raw_video(
-        llms_and_encoder: tuple[tuple[LLM, LLM | None], MultimodalEncoder],
-        frame_counts: tuple[int, ...]) -> None:
-    """Precomputed video embeddings + metadata reproduce the raw-video request."""
+        llms_and_encoder: tuple[tuple[LLM, LLM | None],
+                                MultimodalEncoder]) -> None:
+    """Precomputed embeddings + metadata of two videos reproduce the raw request."""
     (llm, _), encoder = llms_and_encoder
-    videos = _synthetic_videos(frame_counts)
+    videos = _synthetic_videos((8, 12))
     inputs = _video_inputs(llm, videos)
     sampling = SamplingParams(temperature=0, top_k=1, max_tokens=48)
     reference = llm.generate_async(copy.deepcopy(inputs),

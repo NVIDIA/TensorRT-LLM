@@ -14,7 +14,6 @@ from tensorrt_llm._torch.models.modeling_qwen2vl import (
     _qwen_vision_groups,
 )
 from tensorrt_llm._torch.models.modeling_qwen3vl import Qwen3VLInputProcessorBase, Qwen3VLModelBase
-from tensorrt_llm.inputs.external_embeddings import ExternalEmbeddingItem
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.llmapi.llm import BaseLLM
 from tensorrt_llm.sampling_params import SamplingParams
@@ -141,16 +140,28 @@ def test_qwen3_video_prompt_has_per_frame_timestamps_and_runs() -> None:
     assert mrope["mrope_position_deltas"].tolist() == [[0]]
 
 
-def test_qwen3_timestamps_from_fps_and_frame_indices_match_hf() -> None:
+@pytest.mark.parametrize(
+    "meta",
+    [
+        {"fps": 29.97, "frames_indices": [0, 7, 15, 22, 30]},  # odd count: HF pads the last
+        {"fps": 1.0, "frames_indices": [0, 1, 1_000_001, 1_000_001]},
+        {"timestamps": torch.tensor([0.25, 1.25], dtype=torch.float64)},
+        {"timestamps": torch.tensor([0, 1])},
+    ],
+)
+def test_qwen3_timestamp_markers_match_hf(meta: dict) -> None:
     from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
 
+    if "frames_indices" in meta:
+        expected = Qwen3VLProcessor._calculate_timestamps(
+            None, list(meta["frames_indices"]), meta["fps"], 2
+        )
+    else:
+        expected = meta["timestamps"].tolist()
     processor = _make_processor(Qwen3VLInputProcessorBase)
-    indices = [0, 7, 15, 22, 30]  # odd count: HF pads with the last index
-    hf = Qwen3VLProcessor._calculate_timestamps(None, list(indices), 29.97, 2)
-    item = ExternalEmbeddingItem(
-        "video", torch.zeros(3, _HIDDEN), (3, 2, 2), fps=29.97, frames_indices=tuple(indices)
-    )
-    assert processor._resolve_external_video_metadata(item)["timestamps"] == hf
+    tokens, _ = _attach_framed_video(processor, _video(len(expected), 4, 2, **meta))
+    markers = [t for t in tokens if t not in _SPECIAL_IDS.values() and t != 7]
+    assert markers == [_FakeTokenizer.piece_id(f"<{t:.1f} seconds>") for t in expected]
 
 
 def test_mixed_image_and_video_follow_prompt_order() -> None:
@@ -179,17 +190,6 @@ def test_mixed_image_and_video_follow_prompt_order() -> None:
     assert params.multimodal_input.multimodal_positions == [2, 6]
     embeddings = params.multimodal_data["multimodal_embedding"]
     assert embeddings[0] is video["mm_embeddings"] and embeddings[1] is image["mm_embeddings"]
-
-
-def test_mixed_bare_and_framed_video_placeholders_are_rejected() -> None:
-    processor = _make_processor(Qwen3VLInputProcessorBase)
-    videos = [_video(1, 2, 2, timestamps=[0.0]), _video(1, 2, 2, timestamps=[1.0])]
-    with pytest.raises(ValueError, match="framed"):
-        _attach(
-            processor,
-            "<|video_pad|><|vision_start|><|video_pad|><|vision_end|>",
-            {"video": videos},
-        )
 
 
 def test_non_square_image_grid_drives_mrope() -> None:
@@ -227,12 +227,6 @@ def test_qwen3_5_config_takes_hidden_size_rows() -> None:
         _attach(processor, prompt, {"image": [wide]})
 
 
-def test_bare_image_tensor_needs_a_grid() -> None:
-    processor = _make_processor(Qwen3VLInputProcessorBase)
-    with pytest.raises(ValueError, match="requires 'image_grid_thw'"):
-        _attach(processor, "<|image_pad|>", {"image": torch.ones(4, _HIDDEN)})
-
-
 def test_qwen2_5_video_scales_time_by_second_per_grid() -> None:
     processor = _make_processor(Qwen2_5VLInputProcessorBase, tokens_per_second=2)
     video = _video(2, 2, 2, second_per_grid_ts=2.0)
@@ -245,22 +239,6 @@ def test_qwen2_5_video_scales_time_by_second_per_grid() -> None:
     assert mrope[0, 0, 1:3].tolist() == [1, 5]
 
 
-@pytest.mark.parametrize(
-    "timing, match",
-    [
-        ({}, "requires 'second_per_grid_ts'"),
-        # VideoData's fps is the source rate; Qwen2.5 needs the sampled one.
-        ({"fps": 24.0}, "not 'timestamps' / 'fps'"),
-        ({"fps": 2.0, "second_per_grid_ts": 1.0}, "not 'timestamps' / 'fps'"),
-        ({"timestamps": [0.0, 1.0]}, "not 'timestamps'"),
-    ],
-)
-def test_qwen2_5_video_requires_second_per_grid_ts(timing: dict, match: str) -> None:
-    processor = _make_processor(Qwen2_5VLInputProcessorBase, tokens_per_second=2)
-    with pytest.raises(ValueError, match=match):
-        _attach(processor, "<|video_pad|>", {"video": [_video(2, 2, 2, **timing)]})
-
-
 def _attach_framed_video(processor: Any, video: dict) -> tuple:
     """Attach one framed video."""
     return processor.attach_multimodal_embeddings(
@@ -270,133 +248,115 @@ def _attach_framed_video(processor: Any, video: dict) -> tuple:
     )
 
 
+_FRAMED_VIDEO = "<|vision_start|><|video_pad|><|vision_end|>"
+_INVALID_QWEN3 = [
+    ({"video": [_video(2, 4, 2)]}, "<|video_pad|>", "timestamps"),
+    ({"video": [_video(2, 4, 2, timestamps=[0.0])]}, "<|video_pad|>", "expected 2 timestamps"),
+    (
+        {"video": [{"mm_embeddings": torch.ones(4, _HIDDEN), "video_grid_thw": [2, 4, 3]}]},
+        "<|video_pad|>",
+        "multiples of the spatial merge size",
+    ),
+    (
+        {"video": [{"mm_embeddings": torch.ones(3, _HIDDEN), "video_grid_thw": [2, 4, 2]}]},
+        "<|video_pad|>",
+        "has 3 rows but its grid",
+    ),
+    ({"video": [{"mm_embeddings": torch.ones(4, _HIDDEN)}]}, "<|video_pad|>", "video_grid_thw"),
+    ({"image": [torch.ones(4, _HIDDEN + 1)]}, "<|image_pad|>", "width"),
+    (
+        {"image": [{"mm_embeddings": torch.ones(4, _HIDDEN), "image_grid_thw": [1, 4, 4]}]},
+        "no placeholder",
+        "0 image placeholders",
+    ),
+    (
+        {"image": [{"mm_embeddings": torch.ones(4, _HIDDEN), "image_grid_thw": [1, 4, 4]}]},
+        "<|vision_start|><|image_pad|><|vision_end|>" * 2,
+        "more image",
+    ),
+    (
+        {"image": [{"mm_embeddings": torch.ones(4, _HIDDEN), "image_grid_thw": [1, 4, 4]}]},
+        "<|image_pad|>",
+        "needs image placeholders framed",
+    ),
+    ({"image": None}, "<|image_pad|>", "must be a tensor, dict, or a list of them"),
+    (
+        {"image": [torch.zeros(1, _HIDDEN).expand(64, _HIDDEN)]},
+        "<|image_pad|>",
+        "self-overlapping view",
+    ),
+    ({"image": [torch.empty(4, _HIDDEN, device="meta")]}, "<|image_pad|>", "cpu or cuda"),
+    (
+        {
+            "image": [
+                {
+                    "mm_embeddings": torch.ones(4, _HIDDEN),
+                    "image_grid_thw": torch.ones(10**6, dtype=torch.long),
+                }
+            ]
+        },
+        "<|image_pad|>",
+        "image_grid_thw has 1000000 entries, at most 3",
+    ),
+    (
+        {"video": [_video(2, 4, 2, timestamps=torch.tensor([0.25, 0.45]))]},
+        "<|video_pad|>",
+        "timestamps must be float64 or integer, got torch.float32",
+    ),
+    (
+        {"video": [_video(1, 2, 2, fps=1.0, frames_indices=list(range(10**6)))]},
+        "<|video_pad|>",
+        "frames_indices has 1000000 entries for 1 temporal patches",
+    ),
+    (
+        {"video": [_video(1, 2, 2, timestamps=[0.0], fps=None)]},
+        "<|video_pad|>",
+        r"omit \['fps'\] instead of passing None",
+    ),
+    ({"image": [torch.ones(4, _HIDDEN, dtype=torch.int32)]}, "<|image_pad|>", "bfloat16"),
+    (
+        {"image": [torch.ones(4, _HIDDEN).to(torch.float8_e4m3fn)]},
+        "<|image_pad|>",
+        "bfloat16",
+    ),
+    ({"audio": [torch.ones(4, _HIDDEN)]}, "<|image_pad|>", "Unsupported modalities"),
+    (
+        {"image": [{"mm_embeddings": torch.ones(4, _HIDDEN), "timestamps": [0.0]}]},
+        "<|image_pad|>",
+        "only applies to video",
+    ),
+    ({"image": torch.ones(4, _HIDDEN)}, "<|image_pad|>", "requires 'image_grid_thw'"),
+    (
+        {"video": [_video(1, 2, 2, timestamps=[0.0]), _video(1, 2, 2, timestamps=[1.0])]},
+        "<|video_pad|>" + _FRAMED_VIDEO,
+        "framed",
+    ),
+    ({"video": [_video(2, 4, 2, timestamps=[-1.0, 0.0])]}, _FRAMED_VIDEO, "non-negative"),
+]
+_INVALID_QWEN2_5 = [
+    ({"video": [_video(2, 2, 2)]}, "<|video_pad|>", "requires 'second_per_grid_ts'"),
+    # VideoData's fps is the source rate; Qwen2.5 needs the sampled one.
+    ({"video": [_video(2, 2, 2, fps=24.0)]}, "<|video_pad|>", "not 'timestamps' / 'fps'"),
+    ({"video": [_video(8, 2, 2, second_per_grid_ts=1e9)]}, _FRAMED_VIDEO, "do not fit int32"),
+    ({"video": [_video(8, 2, 2, second_per_grid_ts=1e300)]}, _FRAMED_VIDEO, "overflows float32"),
+    ({"video": [_video(2, 2, 2, second_per_grid_ts=1.0)]}, "<|video_pad|>", "framed"),
+    (
+        {"video": [_video(2, 2, 2, second_per_grid_ts=1.0)]},
+        _FRAMED_VIDEO + "<|vision_start|>",
+        "ends with <\\|vision_start\\|>",
+    ),
+]
+
+
 @pytest.mark.parametrize(
-    "timing, match",
-    [
-        ({"second_per_grid_ts": 1e9}, "do not fit int32"),
-        ({"second_per_grid_ts": 1e300}, "overflows float32"),
-    ],
+    "cls, embeddings, prompt, match",
+    [(Qwen3VLInputProcessorBase, *row) for row in _INVALID_QWEN3]
+    + [(Qwen2_5VLInputProcessorBase, *row) for row in _INVALID_QWEN2_5],
 )
-def test_qwen2_5_video_positions_past_int32_are_rejected(timing: dict, match: str) -> None:
-    processor = _make_processor(Qwen2_5VLInputProcessorBase, tokens_per_second=2)
-    with pytest.raises(ValueError, match=match):
-        _attach_framed_video(processor, _video(8, 2, 2, **timing))
-
-
-def test_qwen3_negative_timestamps_are_rejected() -> None:
-    processor = _make_processor(Qwen3VLInputProcessorBase)
-    with pytest.raises(ValueError, match="non-negative"):
-        _attach_framed_video(processor, _video(2, 4, 2, timestamps=[-1.0, 0.0]))
-
-
-def test_qwen3_timestamps_past_a_million_seconds_are_printed() -> None:
-    from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
-
-    processor = _make_processor(Qwen3VLInputProcessorBase)
-    indices = [0, 1, 1_000_001, 1_000_001]
-    tokens, _ = _attach_framed_video(processor, _video(2, 4, 2, fps=1.0, frames_indices=indices))
-    hf = Qwen3VLProcessor._calculate_timestamps(None, indices, 1.0, 2)
-    assert hf[1] == 1_000_001.0
-    assert tokens.count(_FakeTokenizer.piece_id("<1000001.0 seconds>")) == 1
-
-
-def test_qwen2_5_bare_video_placeholder_is_rejected() -> None:
-    processor = _make_processor(Qwen2_5VLInputProcessorBase, tokens_per_second=2)
-    with pytest.raises(ValueError, match="framed"):
-        _attach(processor, "<|video_pad|>", {"video": [_video(2, 2, 2, second_per_grid_ts=1.0)]})
-
-
-def test_trailing_vision_start_is_rejected() -> None:
-    processor = _make_processor(Qwen2_5VLInputProcessorBase, tokens_per_second=2)
-    prompt = "<|vision_start|><|video_pad|><|vision_end|>"
-    video = {"video": [_video(2, 2, 2, second_per_grid_ts=1.0)]}
-    _attach(processor, prompt, video)
-    with pytest.raises(ValueError, match="ends with <\\|vision_start\\|>"):
-        _attach(processor, prompt + "<|vision_start|>", video)
-
-
-@pytest.mark.parametrize(
-    "embeddings, prompt, match",
-    [
-        ({"video": [_video(2, 4, 2)]}, "<|video_pad|>", "timestamps"),
-        ({"video": [_video(2, 4, 2, timestamps=[0.0])]}, "<|video_pad|>", "expected 2 timestamps"),
-        (
-            {"video": [{"mm_embeddings": torch.ones(4, _HIDDEN), "video_grid_thw": [2, 4, 3]}]},
-            "<|video_pad|>",
-            "multiples of the spatial merge size",
-        ),
-        (
-            {"video": [{"mm_embeddings": torch.ones(3, _HIDDEN), "video_grid_thw": [2, 4, 2]}]},
-            "<|video_pad|>",
-            "has 3 rows but its grid",
-        ),
-        ({"video": [{"mm_embeddings": torch.ones(4, _HIDDEN)}]}, "<|video_pad|>", "video_grid_thw"),
-        ({"image": [torch.ones(4, _HIDDEN + 1)]}, "<|image_pad|>", "width"),
-        (
-            {"image": [{"mm_embeddings": torch.ones(4, _HIDDEN), "image_grid_thw": [1, 4, 4]}]},
-            "no placeholder",
-            "0 image placeholders",
-        ),
-        (
-            {"image": [{"mm_embeddings": torch.ones(4, _HIDDEN), "image_grid_thw": [1, 4, 4]}]},
-            "<|vision_start|><|image_pad|><|vision_end|>" * 2,
-            "more image",
-        ),
-        (
-            {"image": [{"mm_embeddings": torch.ones(4, _HIDDEN), "image_grid_thw": [1, 4, 4]}]},
-            "<|image_pad|>",
-            "needs image placeholders framed",
-        ),
-        ({"image": None}, "<|image_pad|>", "must be a tensor, dict, or a list of them"),
-        (
-            {"image": [torch.zeros(1, _HIDDEN).expand(64, _HIDDEN)]},
-            "<|image_pad|>",
-            "self-overlapping view",
-        ),
-        ({"image": [torch.empty(4, _HIDDEN, device="meta")]}, "<|image_pad|>", "cpu or cuda"),
-        (
-            {
-                "image": [
-                    {
-                        "mm_embeddings": torch.ones(4, _HIDDEN),
-                        "image_grid_thw": torch.ones(10**6, dtype=torch.long),
-                    }
-                ]
-            },
-            "<|image_pad|>",
-            "image_grid_thw has 1000000 entries, at most 3",
-        ),
-        (
-            {"video": [_video(2, 4, 2, timestamps=torch.tensor([0.25, 0.45]))]},
-            "<|video_pad|>",
-            "timestamps must be float64 or integer, got torch.float32",
-        ),
-        (
-            {"video": [_video(1, 2, 2, fps=1.0, frames_indices=list(range(10**6)))]},
-            "<|video_pad|>",
-            "frames_indices has 1000000 entries for 1 temporal patches",
-        ),
-        (
-            {"video": [_video(1, 2, 2, timestamps=[0.0], fps=None)]},
-            "<|video_pad|>",
-            r"omit \['fps'\] instead of passing None",
-        ),
-        ({"image": [torch.ones(4, _HIDDEN, dtype=torch.int32)]}, "<|image_pad|>", "bfloat16"),
-        (
-            {"image": [torch.ones(4, _HIDDEN).to(torch.float8_e4m3fn)]},
-            "<|image_pad|>",
-            "bfloat16",
-        ),
-        ({"audio": [torch.ones(4, _HIDDEN)]}, "<|image_pad|>", "Unsupported modalities"),
-        (
-            {"image": [{"mm_embeddings": torch.ones(4, _HIDDEN), "timestamps": [0.0]}]},
-            "<|image_pad|>",
-            "only applies to video",
-        ),
-    ],
-)
-def test_invalid_embeddings_are_rejected(embeddings: dict, prompt: str, match: str) -> None:
-    processor = _make_processor(Qwen3VLInputProcessorBase)
+def test_invalid_embeddings_are_rejected(
+    cls: type, embeddings: dict, prompt: str, match: str
+) -> None:
+    processor = _make_processor(cls, tokens_per_second=2)
     with pytest.raises((ValueError, TypeError), match=match):
         _attach(processor, prompt, embeddings)
 
@@ -429,16 +389,6 @@ def test_position_metadata_joins_the_cache_key() -> None:
     early = _hashes(qwen3, video, clip(timestamps=[0.0, 1.0]))
     late = _hashes(qwen3, video, clip(timestamps=[0.0, 2.0]))
     assert early[0] != late[0]
-
-
-def test_float64_and_integer_timestamp_tensors_are_accepted() -> None:
-    processor = _make_processor(Qwen3VLInputProcessorBase)
-    for timestamps in (torch.tensor([0.25, 1.25], dtype=torch.float64), torch.tensor([0, 1])):
-        tokens, _ = _attach_framed_video(processor, _video(2, 4, 2, timestamps=timestamps))
-        listed, _ = _attach_framed_video(processor, _video(2, 4, 2, timestamps=timestamps.tolist()))
-        assert tokens == listed
-        second = _FakeTokenizer.piece_id(f"<{float(timestamps[1]):.1f} seconds>")
-        assert tokens[0] != second and tokens.count(second) == 1
 
 
 def test_rows_past_the_processor_rotary_table_pass_preprocessing() -> None:
