@@ -26,7 +26,7 @@ from .skip_softmax_threshold import (
 
 
 def uses_deco_attention(attention_config: AttentionConfig) -> bool:
-    recipe = attention_config.quant_attention_config
+    recipe = getattr(attention_config, "quant_attention_config", None)
     return attention_config.backend == "CUTEDSL" and isinstance(recipe, DeCoQuantAttentionConfig)
 
 
@@ -132,7 +132,7 @@ class H3DenseAttention:
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.scale = 1.0 / math.sqrt(head_dim)
-        self.recipe = config.attention.quant_attention_config
+        self.recipe = getattr(config.attention, "quant_attention_config", None)
         self.deco = uses_deco_attention(config.attention)
         if (
             backend == "CUTEDSL"
@@ -295,7 +295,7 @@ class H3DenseAttention:
 
 
 def create_h3_attention(config, *, num_heads, head_dim, layer_idx, module_name):
-    recipe = config.attention.quant_attention_config
+    recipe = getattr(config.attention, "quant_attention_config", None)
     if recipe is not None and (
         getattr(recipe, "ignore", None) or getattr(recipe, "ignore_steps", None)
     ):
