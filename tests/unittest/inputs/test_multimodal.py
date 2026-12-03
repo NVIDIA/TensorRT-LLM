@@ -51,6 +51,32 @@ def test_null_video_metadata_preserves_attached_source_timing() -> None:
     assert omitted["video_metadata"][0]["fps"] == 30
 
 
+def test_clock_only_video_metadata_keeps_source_indices() -> None:
+    indices = np.linspace(0, 299, 10, dtype=int).tolist()
+    metadata = {"total_num_frames": 300, "fps": 25.0, "duration": 12.0, "frames_indices": indices}
+    video = VideoData(np.zeros((10, 2, 2, 3), dtype=np.uint8), metadata=metadata)
+    sampling = SimpleNamespace(do_sample_frames=True)
+
+    frames, prepared = prepare_video_inputs(
+        [video], {"video_metadata": {"fps": 30}}, sampling, lambda *_: [0, 3, 6, 9]
+    )
+
+    assert len(frames[0]) == 10
+    record = prepared["video_metadata"][0]
+    assert (record["total_num_frames"], record["fps"], record["duration"]) == (300, 30, None)
+    assert record["frames_indices"] == indices
+
+
+def test_sparse_video_metadata_without_source_count() -> None:
+    metadata = {"fps": 30.0, "frames_indices": [0, 30, 60]}
+    video = VideoData(np.zeros((3, 2, 2, 3), dtype=np.uint8), metadata=metadata)
+
+    _, prepared = prepare_video_inputs([video], {})
+
+    record = prepared["video_metadata"][0]
+    assert (record["total_num_frames"], record["frames_indices"]) == (61, [0, 30, 60])
+
+
 def test_predecoded_video_selector_rejects_negative_indices_and_allows_repeats() -> None:
     video = VideoData(np.arange(24, dtype=np.uint8).reshape(2, 2, 2, 3), metadata={})
     options = {"num_frames": 2}
