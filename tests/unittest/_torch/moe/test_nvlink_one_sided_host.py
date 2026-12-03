@@ -128,6 +128,72 @@ def test_sentinel_workspace_layout(payload_format: str) -> None:
         )
 
 
+# The workspace regions after the round flag value, in the order calculateWorkspaceLayout places them.
+_REGIONS_AFTER_FLAG_VAL = (
+    "LOCAL_TOKEN_COUNTER",
+    "SEND_COUNTERS",
+    "RECV_COUNTERS",
+    "DISPATCH_COMPLETION_FLAGS",
+    "TOPK_TARGET_RANKS",
+    "TOPK_TARGET_INDICES",
+    "EPLB_GATHERED_STATS",
+    "DISPATCH_PAYLOAD",
+    "COMBINE_COMPLETION_FLAGS",
+    "COMBINE_INPUT",
+)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        # ep_size, max_num_tokens_per_rank, top_k, dispatch_payload_bytes, combine_input_bytes, EPLB experts
+        (8, 128, 8, 1000, 3000, 288),
+        (36, 77, 6, 4096, 70000, None),
+    ],
+)
+def test_only_rank_mask_layout_has_incomplete_round_word(args: tuple) -> None:
+    """Only a rank-mask layout reserves the incomplete-round word, right after the round flag value."""
+    from tensorrt_llm.bindings import internal as _tllm_internal
+
+    thop = _tllm_internal.thop
+
+    def offset(layout: torch.Tensor, region: str) -> int:
+        return int(layout[getattr(thop, f"MOE_A2A_{region}_OFFSET_INDEX")])
+
+    default = torch.ops.trtllm.moe_a2a_get_workspace_layout(*args)
+    without_mask = torch.ops.trtllm.moe_a2a_get_workspace_layout(*args, rank_mask=False)
+    with_mask = torch.ops.trtllm.moe_a2a_get_workspace_layout(*args, rank_mask=True)
+    assert torch.equal(without_mask, default)
+    assert offset(without_mask, "INCOMPLETE_ROUND") == 0
+
+    # The word follows the round flag value and moves the regions after it, up to the first region
+    # whose alignment padding takes the word's 4 bytes.
+    assert offset(with_mask, "FLAG_VAL") == offset(without_mask, "FLAG_VAL")
+    assert offset(with_mask, "FLAG_VAL") < offset(with_mask, "INCOMPLETE_ROUND")
+    first = _REGIONS_AFTER_FLAG_VAL[0]
+    assert offset(with_mask, "INCOMPLETE_ROUND") < offset(with_mask, first)
+    assert offset(with_mask, first) > offset(without_mask, first)
+    for region in _REGIONS_AFTER_FLAG_VAL:
+        assert offset(with_mask, region) >= offset(without_mask, region)
+    size = int(thop.MOE_A2A_WORKSPACE_SIZE_INDEX)
+    assert with_mask[size] >= without_mask[size]
+    alignment = int(thop.MOE_A2A_WORKSPACE_ALIGNMENT)
+    for region in ("DISPATCH_PAYLOAD", "COMBINE_INPUT"):
+        assert offset(with_mask, region) % alignment == 0
+    unchanged = [
+        int(getattr(thop, f"MOE_A2A_{name}_INDEX"))
+        for name in (
+            "DISPATCH_PAYLOAD_SIZE",
+            "COMBINE_INPUT_SIZE",
+            "MAX_NUM_TOKENS",
+            "TOP_K",
+            "EP_SIZE",
+            "EPLB_STATS_NUM_EXPERTS",
+        )
+    ]
+    assert torch.equal(with_mask[unchanged], without_mask[unchanged])
+
+
 def test_sentinel_row_geometry() -> None:
     hidden_size, top_k = 7168, 8
     # (hidden-state bytes, scale bytes, dispatch blocks per token) per row.
@@ -326,3 +392,21 @@ def test_sentinel_formats_share_a_live_workspace(monkeypatch: pytest.MonkeyPatch
     bf16, bf16_layout = layer("BF16")
     assert bf16.sentinel_max_tokens == 160 and bf16._sentinel_format == "BF16"
     assert not torch.equal(bf16_layout, nvfp4_layout)
+
+
+@pytest.mark.parametrize("phase", ["dispatch", "combine"])
+@pytest.mark.parametrize(
+    "rank_mask", [False, True], ids=["fault_tolerance_off", "fault_tolerance_on"]
+)
+def test_active_rank_mask_argument_refused(phase: str, rank_mask: bool) -> None:
+    """Refuse an active_rank_mask argument rather than run the all-to-all without it."""
+    comm = NVLinkOneSided.__new__(NVLinkOneSided)
+    comm._rank_mask_enabled = rank_mask
+    mask = torch.zeros(1, dtype=torch.uint64)
+    with pytest.raises(
+        ValueError, match="not an argument: .* that enable_wide_ep_fault_tolerance binds"
+    ):
+        if phase == "dispatch":
+            comm.dispatch(None, None, None, None, [1], active_rank_mask=mask)
+        else:
+            comm.combine(None, active_rank_mask=mask)
