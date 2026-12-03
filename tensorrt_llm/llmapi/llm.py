@@ -18,6 +18,7 @@ import base64
 import json
 import math
 import os
+import secrets
 import socket
 import threading
 import time
@@ -919,12 +920,18 @@ class BaseLLM:
             "decoder_start_token_id is required for encoder-decoder models.")
 
     @staticmethod
+    def _carries_media(params: MultimodalParams) -> bool:
+        data = params.multimodal_data or {}
+        return any(
+            data.get(key) is not None
+            for key in (*MEDIA_MODALITIES, "multimodal_embedding",
+                        "input_image_embeds", "input_audio_embeds"))
+
+    @staticmethod
     def _validate_prepared_media(params: MultimodalParams) -> None:
         data = params.multimodal_data or {}
-        if data.get("multimodal_embedding") is not None or not any(
-                data.get(key) is not None
-                for key in (*MEDIA_MODALITIES, "input_image_embeds",
-                            "input_audio_embeds")):
+        if (data.get("multimodal_embedding") is not None
+                or not BaseLLM._carries_media(params)):
             return
         metadata = params.item_metadata
         if metadata is None and params.multimodal_input is None:
@@ -1198,6 +1205,13 @@ class BaseLLM:
             raise ValueError(
                 "prompt_embeds of a generation-only request must match "
                 "the context request's.")
+
+        if (multimodal_params is not None
+                and multimodal_params.multimodal_input is None
+                and self._carries_media(multimodal_params)):
+            # Without a cache identity, equal placeholder tokens would match
+            # KV computed for other media. A private salt keeps it unshared.
+            cache_salt = secrets.token_hex(16)
 
         if (not self.args.mm_encoder_only and disaggregated_params is not None
                 and disaggregated_params.multimodal_input_layout is not None):
