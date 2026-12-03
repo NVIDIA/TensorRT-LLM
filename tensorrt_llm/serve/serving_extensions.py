@@ -203,6 +203,14 @@ class ServingExtension:
         """
         return None
 
+    def decision_unavailable_reason(self) -> Optional[str]:
+        """Return why this model cannot serve first-token decision reads, or None if supported."""
+        return None
+
+    def decision_chat_template_kwargs(self) -> Dict[str, Any]:
+        """Extra chat-template kwargs needed so the generation prompt lands at the answer token."""
+        return {}
+
 
 _BY_MODEL_TYPE: Dict[str, ServingExtension] = {}
 _BY_REASONING_PARSER: Dict[str, ServingExtension] = {}
