@@ -32,7 +32,12 @@ from tensorrt_llm._torch.disaggregation.native.auxiliary import (
     AuxBufferMeta,
     build_aux_transfer_layout,
 )
-from tensorrt_llm._torch.disaggregation.native.transfer import Sender, TransferWorker, WriteMeta
+from tensorrt_llm._torch.disaggregation.native.transfer import (
+    RecvReqInfo,
+    Sender,
+    TransferWorker,
+    WriteMeta,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -72,8 +77,14 @@ def _build_aux_write_meta(
     registrar.get_aux_transfer_layout.return_value = None
     sender = SimpleNamespace(_registrar=registrar)
     task = SimpleNamespace(_perf_timer=None, _slot=src_slot, _unique_rid=7)
-    req_info = SimpleNamespace(
-        instance_name="peer", instance_rank=1, aux_slot=dst_slot, unique_rid=7
+    req_info = RecvReqInfo(
+        sender_req_id=7,
+        instance_name="peer",
+        instance_rank=1,
+        aux_slot=dst_slot,
+        unique_rid=7,
+        block_ids_per_layer_groups=[],
+        wants_no_submission_result=True,
     )
     return Sender._build_aux_write_meta(sender, task, req_info), registrar
 
@@ -139,6 +150,7 @@ def test_real_empty_draft_buffer_is_skipped_during_transfer() -> None:
 
     write_meta, registrar = _build_aux_write_meta(src_buffer, dst_buffer, src_slot=1, dst_slot=2)
 
+    assert write_meta.requires_destination_drain
     expected_indices = np.array([0, 2, 3])
     np.testing.assert_array_equal(
         write_meta.src_ptrs,

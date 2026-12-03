@@ -129,7 +129,8 @@ def test_rank_info_server_rejects_wrong_key_and_consumes_challenge():
     server._rank_info.to_bytes.assert_not_called()
 
 
-def test_receiver_rejects_pre_recovery_protocol_before_registration() -> None:
+@pytest.mark.parametrize("peer_version", [3, 4])
+def test_receiver_rejects_older_protocol_before_registration(peer_version: int) -> None:
     receiver = _make_receiver()
     receiver._rank_info_timeout_s = 60.0
     receiver._rank_info_auth_key = None
@@ -139,10 +140,13 @@ def test_receiver_rejects_pre_recovery_protocol_before_registration() -> None:
     receiver._registrar = Mock()
     receiver._get_or_connect_dealer = Mock()
     messenger = Mock()
-    messenger.receive.return_value = [msgpack.packb({"protocol_version": 3})]
+    messenger.receive.return_value = [msgpack.packb({"protocol_version": peer_version})]
 
     with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger):
-        with pytest.raises(PeerIncompatibleError, match="local=4, peer=3"):
+        with pytest.raises(
+            PeerIncompatibleError,
+            match=f"local={NATIVE_TRANSFER_PROTOCOL_VERSION}, peer={peer_version}",
+        ):
             receiver._get_sender_info(Mock())
 
     assert _ENDPOINT in receiver._incompatible_peers

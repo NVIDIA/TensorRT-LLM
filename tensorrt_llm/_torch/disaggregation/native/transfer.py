@@ -1129,9 +1129,14 @@ class Sender(SenderBase):
             kv_result_report_token=token,
         )
 
-    def _send_aux_failed(self, write_meta: WriteMeta) -> None:
+    def _send_aux_failed(self, write_meta: WriteMeta, *, unsubmitted: bool = False) -> None:
+        result = (
+            AgentResult.NOT_SUBMITTED
+            if unsubmitted and write_meta.requires_destination_drain
+            else AgentResult.FAILED
+        )
         self._get_result_dealer(write_meta.peer_endpoint).send(
-            _make_aux_result_msg(self._instance_rank, write_meta.unique_rid, AgentResult.FAILED)
+            _make_aux_result_msg(self._instance_rank, write_meta.unique_rid, result)
         )
 
     def _send_kv_no_submission(self, write_meta: WriteMeta) -> None:
@@ -1147,7 +1152,7 @@ class Sender(SenderBase):
         if aux_failure is None:
             return
         if aux_failure:
-            self._send_aux_failed(write_meta)
+            self._send_aux_failed(write_meta, unsubmitted=True)
         self._send_kv_no_submission(write_meta)
 
     def _settle_peer_after_aux(self, session: "TxSession", peer_rank: int) -> None:
@@ -1648,12 +1653,15 @@ class Sender(SenderBase):
                             on_submitted()
                     if not status.wait():
                         detail = getattr(status, "last_status_str", lambda: None)()
-                        # The drain ACK may take a transfer timeout; the caller retains
-                        # the status for _poll_in_doubt_transfers instead of blocking here.
+                        # The AUX settlement poller owns the handle and reports the
+                        # drain ACK to the receiver. KV can also settle inline.
                         if (
                             member.op == TransferOp.WRITE
                             and getattr(self._agent, "bounce_enabled", False) is True
-                            and not status.wait_for_bounce_scatter_drain(0)
+                            and (
+                                isinstance(task, AuxSendTask)
+                                or not status.wait_for_bounce_scatter_drain(0)
+                            )
                         ):
                             raise _DestinationDrainUnproven(detail, status)
                         return False, detail
@@ -1839,13 +1847,13 @@ class Sender(SenderBase):
                     if not pending.backend_done:
                         continue
                 if meta.meta_type == WriteMetaType.AUX:
-                    # Without ownership, a receiver takes a drained auxiliary
-                    # write's FAILED as that writer's terminal report.
+                    # Only a receiver using the legacy bounce protocol or physical
+                    # ownership accepts explicit AUX settlement.
                     message = _make_aux_result_msg(
                         self._instance_rank,
                         meta.unique_rid,
                         AgentResult.FAILED
-                        if pending.bounce_status is not None
+                        if pending.bounce_status is not None and not meta.requires_destination_drain
                         else AgentResult.FAILED_QUIESCED,
                     )
                 else:
@@ -2209,7 +2217,7 @@ class Sender(SenderBase):
                 write_meta.task.retire_unsubmitted_physical_operation(write_meta.peer_rank)
             write_meta.task.fail(RuntimeError(msg))
             if not owned:
-                # Nothing was written; the receiver drops a report it already has.
+                # This worker cannot prove what a previous session submitted.
                 self._send_aux_failed(write_meta)
             return
         aux_task = session.aux_task
@@ -2245,13 +2253,7 @@ class Sender(SenderBase):
                 # eligible claimant. Keep the claim at the send boundary so
                 # duplicate dispatch cannot publish contradictory evidence.
                 if session._claim_aux_terminal_result(write_meta.peer_rank):
-                    self._get_result_dealer(write_meta.peer_endpoint).send(
-                        _make_aux_result_msg(
-                            self._instance_rank,
-                            write_meta.unique_rid,
-                            AgentResult.FAILED,
-                        )
-                    )
+                    self._send_aux_failed(write_meta, unsubmitted=True)
                 return
             if timer:
                 timer.record_transfer_start(write_meta.peer_rank)
@@ -2283,7 +2285,7 @@ class Sender(SenderBase):
                     # Cancellation skipped this started peer's claim; only this
                     # worker can tell the receiver that its slot was never written.
                     if session._claim_aux_terminal_result(write_meta.peer_rank):
-                        self._send_aux_failed(write_meta)
+                        self._send_aux_failed(write_meta, unsubmitted=True)
                     self._settle_peer_after_aux(session, write_meta.peer_rank)
                     return
                 logger.error(
@@ -2291,7 +2293,11 @@ class Sender(SenderBase):
                     f"unique_rid={write_meta.unique_rid} peer_rank={write_meta.peer_rank}: "
                     f"{error}; cause={error.__cause__}"
                 )
-                agent_result = AgentResult.FAILED
+                agent_result = (
+                    AgentResult.NOT_SUBMITTED
+                    if write_meta.requires_destination_drain and not owned
+                    else AgentResult.FAILED
+                )
                 aux_task.fail(error)
             if timer:
                 timer.record_transfer_end(write_meta.peer_rank)
@@ -2309,8 +2315,7 @@ class Sender(SenderBase):
                 )
                 return
             if pending_bounce_status is not None:
-                # The receiver may reuse the slot on this writer's FAILED, so it
-                # is sent only once the remote scatter has drained.
+                # Report physical settlement only after the scatter drain ACK.
                 self._retain_in_doubt_transfer(
                     write_meta, None, bounce_status=pending_bounce_status, session=session
                 )
@@ -2630,6 +2635,7 @@ class Sender(SenderBase):
             peer_endpoint=peer_ri.self_endpoint,
             unique_rid=task._unique_rid,
             meta_type=WriteMetaType.AUX,
+            requires_destination_drain=req_info.wants_no_submission_result,
         )
 
     def dispatch_task(
@@ -3141,11 +3147,12 @@ class Sender(SenderBase):
                             return
                     elif not session._claim_aux_terminal_result(info.instance_rank):
                         return
-                message = _make_aux_result_msg(
-                    self._instance_rank,
-                    info.unique_rid,
-                    AgentResult.FAILED,
+                result = (
+                    AgentResult.NOT_SUBMITTED
+                    if session is not None and info.wants_no_submission_result
+                    else AgentResult.FAILED
                 )
+                message = _make_aux_result_msg(self._instance_rank, info.unique_rid, result)
             self._route_result_messages_to_receiver(
                 info,
                 endpoint,
@@ -3635,7 +3642,12 @@ class TxSession(TxSessionBase):
 
     def _report_unsubmitted_aux_failures(self, req_infos: list[RecvReqInfo]) -> None:
         for info in req_infos:
-            self._sender._send_aux_result_to_receiver(info, AgentResult.FAILED)
+            self._sender._send_aux_result_to_receiver(
+                info,
+                AgentResult.NOT_SUBMITTED
+                if info.wants_no_submission_result
+                else AgentResult.FAILED,
+            )
 
     def pack_aux(self, request: LlmRequest) -> None:
         """Fill the aux buffer slot with token data from the given request."""
@@ -4989,6 +5001,7 @@ class RxSession(RxSessionBase):
         self.kv_cache_size_bytes: int = 0
         self._kv_tasks: list[KVRecvTask] = []
         self._aux_successful_writers: set[int] = set()
+        self._aux_settled_writers: set[int] = set()
         self._aux_expected_writers = 0
         self._aux_writer_reports: set[int] = set()
         self._legacy_quiesced_writers: set[int] = set()
@@ -5552,6 +5565,16 @@ class RxSession(RxSessionBase):
                 self._aux_status = TaskStatus.ERROR
                 self._record_ownership_evidence_error(error)
                 return
+            if self._uses_legacy_bounce and status in (
+                AgentResult.FAILED_QUIESCED,
+                AgentResult.NOT_SUBMITTED,
+            ):
+                if peer_rank not in task._kv_result_report_tokens:
+                    return
+                # A plain FAILED may have arrived first. Record the proof even if
+                # the logical result below is a duplicate.
+                self._aux_settled_writers.add(peer_rank)
+                status = AgentResult.FAILED
             if status == AgentResult.FAILED_QUIESCED:
                 if self._aux_physical_owner is None:
                     raise RuntimeError("received auxiliary settlement without ownership enabled")
@@ -5679,19 +5702,13 @@ class RxSession(RxSessionBase):
                     return False
             elif task.status != TaskStatus.TRANSFERRED and not task._unsubmitted_writers:
                 return False
-            if self._need_aux and self.aux_slot is not None and task.slice_id == 0:
-                aux_writers = (
-                    task._writer_reports.keys()
-                    if task.status == TaskStatus.TRANSFERRED
-                    else writers
-                )
-                if (
-                    aux_writers
-                    - self._aux_successful_writers
-                    - self._legacy_quiesced_writers
-                    - task._unsubmitted_writers
-                ):
-                    return False
+            if (
+                self._need_aux
+                and self.aux_slot is not None
+                and task.slice_id == 0
+                and self._legacy_outstanding_aux_writers(task)
+            ):
+                return False
         return not self._terminal_aux_awaits_writers()
 
     def resources_drained(self) -> bool:
@@ -5727,6 +5744,20 @@ class RxSession(RxSessionBase):
             - task._drained_writers
         )
 
+    def _legacy_outstanding_aux_writers(self, task: KVRecvTask) -> set[int]:
+        writers = (
+            task._writer_reports.keys()
+            if task.status == TaskStatus.TRANSFERRED
+            else task._kv_result_report_tokens.keys()
+        )
+        return (
+            writers
+            - self._aux_successful_writers
+            - self._aux_settled_writers
+            - self._legacy_quiesced_writers
+            - task._unsubmitted_writers
+        )
+
     def _bounce_writers_pending(self) -> bool:
         return self._uses_legacy_bounce and any(
             task._legacy_published and self._legacy_outstanding_writers(task)
@@ -5753,6 +5784,12 @@ class RxSession(RxSessionBase):
         ):
             return False
         first_task = self._kv_tasks[0]
+        if (
+            self._uses_legacy_bounce
+            and self.aux_slot is not None
+            and first_task._kv_result_report_tokens
+        ):
+            return bool(self._legacy_outstanding_aux_writers(first_task))
         if (
             self._terminal_status == SessionStatus.CANCELLED
             or self._legacy_quiesced_writers
@@ -5895,7 +5932,7 @@ class RxSession(RxSessionBase):
         if self._enforce_physical_ownership or not self._logical_outcomes.failed:
             return False
         aux_outstanding = self._terminal_aux_awaits_writers()
-        # A bounce AUX writer reports only after its scatter drained.
+        # Elapsed time cannot settle a bounce AUX write.
         if aux_outstanding and self._uses_legacy_bounce:
             return True
         if self._writer_wait_expired:
