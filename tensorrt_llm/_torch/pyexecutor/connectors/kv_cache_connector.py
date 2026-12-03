@@ -50,7 +50,7 @@ from tensorrt_llm.bindings.internal.batch_manager import LlmRequest
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 
-from ..llm_request import get_draft_token_length
+from ..llm_request import get_draft_token_length, is_unkeyed_request
 from ..scheduler import ScheduledRequests
 from .prefix_load_completion import PrefixLoadCompletionTracker
 
@@ -682,6 +682,10 @@ class KvCacheConnectorSchedulerOutputRequest:
         )
 
 
+def _skip_connector_request(req: LlmRequest, enable_attention_dp: bool) -> bool:
+    return (enable_attention_dp and req.is_dummy_request) or is_unkeyed_request(req)
+
+
 class KvCacheConnectorSchedulerOutputManager:
     def __init__(self, *, enable_attention_dp: bool = False) -> None:
         self.enable_attention_dp = enable_attention_dp
@@ -697,7 +701,7 @@ class KvCacheConnectorSchedulerOutputManager:
         scheduler_output = SchedulerOutput()
 
         for req in scheduled_batch.context_requests:
-            if self.enable_attention_dp and req.is_dummy_request:
+            if _skip_connector_request(req, self.enable_attention_dp):
                 continue
             if req.request_id in new_async_requests.loading_ids:
                 continue
@@ -718,7 +722,7 @@ class KvCacheConnectorSchedulerOutputManager:
                 scheduler_output.cached_requests.append(request_data)
 
         for req in scheduled_batch.generation_requests:
-            if self.enable_attention_dp and req.is_dummy_request:
+            if _skip_connector_request(req, self.enable_attention_dp):
                 continue
             request_data = self.requests[req.request_id].update_and_build_data(
                 req, kv_cache_manager
@@ -905,8 +909,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
     def reserve_prefix(self, request: LlmRequest, local_end: int) -> Optional[PrefixReservation]:
         """Query once per pending attempt and protect the promised source range."""
-        if not self.prefix_reservations_enabled or (
-            self.enable_attention_dp and request.is_dummy_request
+        if not self.prefix_reservations_enabled or _skip_connector_request(
+            request, self.enable_attention_dp
         ):
             return None
         if local_end < 0:
@@ -1108,7 +1112,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         ``KVCacheManagerV2`` holds the Python subclass where it is a method, so
         no single spelling of the check reads correctly in both.
         """
-        if self.enable_attention_dp and request.is_dummy_request:
+        if _skip_connector_request(request, self.enable_attention_dp):
             return 0, False
         if self.capacity_only:
             # No page of this cache is registered, so nothing can be loaded
@@ -1150,7 +1154,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         ``cancel_load``, and a parked request carries no honoured count into
         ``build_connector_meta``.
         """
-        if self.enable_attention_dp and request.is_dummy_request:
+        if _skip_connector_request(request, self.enable_attention_dp):
             return
         if self.capacity_only:
             # Only `build_scheduler_output` consumes `external_loads`, and this
@@ -1185,7 +1189,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         ``LlmRequest`` rather than the ``_torch`` subclass, so only what
         ``nanobind/batch_manager/bindings.cpp`` binds is readable below.
         """
-        if self.capacity_only:
+        if self.capacity_only or is_unkeyed_request(request):
             # Checked ahead of the generation-only refusal, which every request
             # on the disaggregated generation server this role is for would
             # trip. The refusal is about a connector having no story for prompt
@@ -1284,7 +1288,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self.finished_async_loading_requests.pop(request.request_id, None)
         self._deferred_load_terminations.pop(request.request_id, None)
         # The connector's own per-request state is keyed to the allocation too.
-        if self.scheduler is not None:
+        if self.scheduler is not None and not is_unkeyed_request(request):
             self.scheduler.request_reset(request)
 
     def should_add_sequence(self, request: LlmRequest) -> bool:
@@ -1425,7 +1429,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             free_resources on the request.
         """
 
-        if self.enable_attention_dp and req.is_dummy_request:
+        if _skip_connector_request(req, self.enable_attention_dp):
             return False
 
         if req.request_id in self.finished_async_loading_requests:
@@ -1604,7 +1608,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         if (
             self.scheduler is None
             or self.capacity_only
-            or (self.enable_attention_dp and req.is_dummy_request)
+            or _skip_connector_request(req, self.enable_attention_dp)
         ):
             return
         # A cache that reports per layer group is reported that way, whatever

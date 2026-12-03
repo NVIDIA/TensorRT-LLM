@@ -42,11 +42,17 @@ import numpy as np
 import requests
 import soundfile
 import torch
-from blake3 import blake3
 from packaging.version import Version
 from PIL import Image
+from typing_extensions import Self
 
-from tensorrt_llm.inputs.multimodal_data import AudioData, MediaModality, VideoData
+from tensorrt_llm.inputs.multimodal_data import (
+    AudioData,
+    MediaModality,
+    MultimodalHasher,
+    VideoData,
+    _DecodedMedia,
+)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.perf_utils import (
     _record_input_processing,
@@ -172,7 +178,7 @@ async def _close_aiohttp_session() -> None:
         await session.close()
 
 
-# Maximum allowed response size and encoded video input size (200 MiB).
+# Maximum encoded media size (200 MiB).
 _MAX_RESPONSE_BYTES = 200 * 1024 * 1024
 
 # Chunk size used while enforcing the response size cap.
@@ -1118,11 +1124,9 @@ def is_local_media_url(url: str) -> bool:
     return urlparse(url).scheme in ("", "file")
 
 
-# A directory whose entries name this process's open descriptors. A decoder
-# handed ``<dir>/<fd>`` reads the file that is already open and checked, so the
-# request's own path is never looked up again and nothing is copied. ``None``
-# where the platform has no such directory; the open file is then read into
-# memory and decoded from bytes.
+# A directory whose entries name this process's open descriptors. ``load_file``
+# can read through ``<dir>/<fd>`` without looking up the request's path again.
+# Where this directory is unavailable, read directly from the open descriptor.
 _DESCRIPTOR_DIR = next((d for d in ("/proc/self/fd", "/dev/fd") if os.path.isdir(d)), None)
 
 # A directory where ``readlink`` on a descriptor's entry gives the location of
@@ -1364,16 +1368,46 @@ def _safe_read_local_file(location: str, *, max_bytes: int | None = None) -> byt
     return data
 
 
+def _parse_data_uri(path: str, mime_prefix: str | None) -> tuple[str, str]:
+    spec, payload = path.split(",", 1)
+    media_type, _, encoding = spec.partition(";")
+    if encoding != "base64":
+        raise NotImplementedError("Only base64 data URLs are supported for now.")
+    if mime_prefix and media_type and not media_type.lower().startswith(mime_prefix):
+        raise ValueError(
+            f"data URI declares media type {media_type!r}, which does not "
+            f"match the expected {mime_prefix}* type for this content part"
+        )
+    return media_type, payload
+
+
+def read_media_bytes(item: str | Path | bytes) -> bytes:
+    """Read one encoded offline media item under the shared size limit.
+
+    The decoder determines the format of data URI payloads from their bytes.
+    """
+    if isinstance(item, bytes):
+        _check_media_size(len(item), _MAX_RESPONSE_BYTES)
+        return item
+    location = str(item)
+    parsed = urlparse(location)
+    if parsed.scheme in ("http", "https"):
+        return _safe_request_get(location).content
+    if parsed.scheme == "data":
+        _, payload = _parse_data_uri(parsed.path, None)
+        return _decode_base64_with_limit(payload)
+    if parsed.scheme in ("", "file"):
+        return _safe_read_local_file(location, max_bytes=_MAX_RESPONSE_BYTES)
+    raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
+
+
 _MediaT = TypeVar("_MediaT")
 
 
 class BaseMediaIO(ABC, Generic[_MediaT]):
     """Per-modality I/O interface.
 
-    Subclass per modality and override `load_bytes`, `load_base64`, and
-    `load_file` to implement modality-specific decoding. URL scheme dispatch
-    and async coordination live here on the base class and are shared by all
-    modalities.
+    Subclasses decode the bytes supplied by the common locator loader.
     """
 
     # Executor used by `async_load` to run blocking decode work off the
@@ -1436,7 +1470,7 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
         cls,
         default_kwargs: Optional[Dict[str, Any]],
         runtime_kwargs: Optional[Dict[str, Any]],
-    ) -> "BaseMediaIO[_MediaT]":
+    ) -> Self:
         """Merge per-modality kwargs and return a configured instance."""
         merged = cls.merge_kwargs(default_kwargs, runtime_kwargs)
         logger.debug("effective %s kwargs keys: %s", cls.__name__, sorted(merged))
@@ -1459,21 +1493,13 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
         """Decode media from raw bytes."""
         ...
 
-    @abstractmethod
     def load_base64(self, media_type: str, data: str) -> _MediaT:
-        """Decode media from a base64-encoded string."""
-        ...
+        """Decode bounded base64 media."""
+        return self.load_bytes(_decode_base64_with_limit(data))
 
-    @abstractmethod
     def load_file(self, url: str) -> _MediaT:
-        """Load media from a local file URL or bare path.
-
-        Receives the original URL string (not a parsed path) so that
-        subclasses can apply their own normalization — e.g. unquoting
-        `file://` URIs, or passing the string through verbatim to a
-        decoder that handles bare paths.
-        """
-        ...
+        """Read and decode a local file URL or bare path."""
+        return self.load_bytes(_safe_read_local_file(url, max_bytes=_MAX_RESPONSE_BYTES))
 
     async def async_load(self, url: str) -> _MediaT:
         """Fetch and decode media from a URL.
@@ -1490,18 +1516,7 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
                 data = await _safe_aiohttp_get(url, session=session)
             return await self._run_in_executor(self.load_bytes, data)
         elif parsed.scheme == "data":
-            data_spec, b64_data = parsed.path.split(",", 1)
-            parts = data_spec.split(";", 1)
-            media_type = parts[0]
-            encoding = parts[1] if len(parts) > 1 else ""
-            if encoding != "base64":
-                raise NotImplementedError("Only base64 data URLs are supported for now.")
-            prefix = self._data_uri_mime_prefix
-            if prefix and media_type and not media_type.lower().startswith(prefix):
-                raise ValueError(
-                    f"data URI declares media type {media_type!r}, which does not "
-                    f"match the expected {prefix}* type for this content part"
-                )
+            media_type, b64_data = _parse_data_uri(parsed.path, self._data_uri_mime_prefix)
             return await self._run_in_executor(self.load_base64, media_type, b64_data)
         elif parsed.scheme in ("", "file"):
             # No path policy here: this branch serves the offline API, which
@@ -1520,12 +1535,10 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
     async def async_load_allowed_local_file(self, url: str) -> _MediaT:
         """Decode a request-supplied local file under the allowed-directory policy.
 
-        Opens the file with `open_allowed_local_media` and decodes it in the
-        same executor step. The decoder reads it through the descriptor's own
-        path (``/proc/self/fd/<n>``), the way `load_file` reads any local file,
-        so the request's path is never looked up again and nothing is copied.
-        Where the platform has no such path the open file is read into memory
-        and decoded from bytes.
+        Opens the file with `open_allowed_local_media`, reads its bytes into
+        memory under the media size limit, and decodes them in the same
+        executor step. The read uses the checked descriptor and does not
+        resolve the request's path again.
         """
         return await self._run_in_executor(self._load_allowed_local_file, url)
 
@@ -1606,19 +1619,12 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
         )
 
     def load_bytes(self, data: bytes) -> Union[Image.Image, torch.Tensor, np.ndarray]:
+        _check_media_size(len(data), _MAX_RESPONSE_BYTES)
         if self._format in ("np", "pt"):
             decoded = _decode_jpeg_image(data)
             if decoded is not None:
                 return self._postprocess_decoded(decoded)
         return self._postprocess(_load_and_convert_image(BytesIO(data)))
-
-    def load_base64(
-        self, media_type: str, data: str
-    ) -> Union[Image.Image, torch.Tensor, np.ndarray]:
-        return self.load_bytes(base64.b64decode(data))
-
-    def load_file(self, url: str) -> Union[Image.Image, torch.Tensor, np.ndarray]:
-        return self._postprocess(_load_and_convert_image(Path(_normalize_file_uri(url))))
 
 
 class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
@@ -1638,17 +1644,8 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
             )
 
     def load_bytes(self, data: bytes) -> Tuple[np.ndarray, int]:
+        _check_media_size(len(data), _MAX_RESPONSE_BYTES)
         return self._read(BytesIO(data))
-
-    def load_base64(self, media_type: str, data: str) -> Tuple[np.ndarray, int]:
-        return self.load_bytes(_decode_base64_with_limit(data))
-
-    def load_file(self, url: str) -> Tuple[np.ndarray, int]:
-        # Strip `file://` and unquote the path for `file:` URIs; pass
-        # empty-scheme URLs through verbatim.
-        parsed = urlparse(url)
-        path = _normalize_file_uri(url) if parsed.scheme == "file" else url
-        return self._read(path)
 
     def _read(self, source: Union[BytesIO, str]) -> Tuple[np.ndarray, int]:
         if self._decoded_memory_reserver is None:
@@ -1794,6 +1791,8 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
                 merged.pop("num_frames", None)
         return merged
 
+    _hash_source = True
+
     def load_bytes(self, data: bytes) -> VideoData:
         _check_media_size(len(data), _MAX_RESPONSE_BYTES)
         # In-memory fast path when cv2 has a stream-buffered backend; spill
@@ -1801,7 +1800,7 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
         # is unlinked on context exit; the inode survives until cv2 closes
         # its own fd (Linux semantics), so the decode inside the `with`
         # block reads safely.
-        raw_bytes_hash = blake3(data).hexdigest()
+        raw_bytes_hash = MultimodalHasher.source_digest(data).hex() if self._hash_source else None
         cv2_backend = _select_cv2_stream_buffered_backend()
         if cv2_backend is not None:
             return _load_video_by_cv2(
@@ -1831,11 +1830,45 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
                 decoded_memory_reserver=self._decoded_memory_reserver,
             )
 
-    def load_base64(self, media_type: str, data: str) -> VideoData:
-        return self.load_bytes(_decode_base64_with_limit(data))
 
-    def load_file(self, url: str) -> VideoData:
-        return self.load_bytes(_safe_read_local_file(url, max_bytes=_MAX_RESPONSE_BYTES))
+class _VideoDecoder(VideoMediaIO):
+    """Decode request bytes whose identity is managed by the input loader."""
+
+    _hash_source = False
+
+
+class _InputMediaIO(BaseMediaIO[_DecodedMedia]):
+    """Decode a request item and retain the bytes' identity on the same worker."""
+
+    _decoder_type: ClassVar[type[ImageMediaIO | AudioMediaIO | VideoMediaIO]]
+
+    def __init__(self, **kwargs) -> None:
+        self.decoder = self._decoder_type(**kwargs)
+
+    def load_bytes(self, data: bytes) -> _DecodedMedia:
+        return _DecodedMedia.from_bytes(self.decoder.load_bytes(data), data)
+
+    def _load_allowed_local_file(self, url: str) -> _DecodedMedia:
+        return self.load_bytes(read_allowed_local_media(url))
+
+
+class _InputImageMediaIO(_InputMediaIO):
+    _decoder_type = ImageMediaIO
+    _modality = ImageMediaIO._modality
+    _data_uri_mime_prefix = ImageMediaIO._data_uri_mime_prefix
+
+
+class _InputVideoMediaIO(_InputMediaIO):
+    _decoder_type = _VideoDecoder
+    _modality = VideoMediaIO._modality
+    _data_uri_mime_prefix = VideoMediaIO._data_uri_mime_prefix
+    merge_kwargs = VideoMediaIO.merge_kwargs
+
+
+class _InputAudioMediaIO(_InputMediaIO):
+    _decoder_type = AudioMediaIO
+    _modality = AudioMediaIO._modality
+    _data_uri_mime_prefix = AudioMediaIO._data_uri_mime_prefix
 
 
 MEDIA_IO_REGISTRY: Mapping[MediaModality, Type[BaseMediaIO]] = MappingProxyType(
@@ -1844,4 +1877,8 @@ MEDIA_IO_REGISTRY: Mapping[MediaModality, Type[BaseMediaIO]] = MappingProxyType(
         "video": VideoMediaIO,
         "audio": AudioMediaIO,
     }
+)
+
+_INPUT_MEDIA_IO = MappingProxyType(
+    {"image": _InputImageMediaIO, "video": _InputVideoMediaIO, "audio": _InputAudioMediaIO}
 )

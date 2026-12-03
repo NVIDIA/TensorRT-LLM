@@ -303,9 +303,12 @@ def stale_range(manager: KVCacheManagerV2, layer_group: int, history: int) -> tu
     return int(beg), int(end)
 
 
-def keyed_by_placeholders(request: LlmRequest) -> bool:
-    """Whether the request carries multimodal data that the manager keys by its placeholder tokens
-    alone, as ``_augment_tokens_for_block_reuse`` does without a digest, position or length."""
+def lacks_multimodal_identity(request: LlmRequest) -> bool:
+    """Whether the request's multimodal KV cannot be named for another request."""
+    from ...llm_request import is_unkeyed_request
+
+    if is_unkeyed_request(request):
+        return True
     return request.py_multimodal_data is not None and (
         request.multimodal_hashes is None
         or request.multimodal_positions is None
@@ -349,8 +352,6 @@ def block_keys(
 ) -> list[bytes]:
     """The 32-byte reuse keys of the request's first ``count`` whole blocks, over the tokens
     and reuse scope the manager commits with. ``ValueError`` if the request has fewer."""
-    # TODO: reuse keys miss a request's encoder input, multimodal embeddings without digests and
-    # how the input processor treats a digested item, so requests that differ only there share keys.
     if count <= 0:
         return []
     from tensorrt_llm.runtime.kv_cache_manager_v2 import sequence_to_blockchain_keys

@@ -794,6 +794,7 @@ def _build_request_multimodal_input(
         mm_run_positions=request.multimodal_run_positions,
         mm_run_lengths=request.multimodal_run_lengths,
     )
+    multimodal_input.encoder_cache_salt = request.cache_salt
     if params is not None:
         params.multimodal_input = multimodal_input
     return multimodal_input
@@ -2204,19 +2205,8 @@ class MultimodalModelMixin:
             mm_input.multimodal_hashes,
             item_metadata.item_refs,
             item_metadata.output_embedding_lengths,
-            mm_data.get("mm_processor_kwargs_hash"),
+            mm_input.encoder_cache_salt,
         )
-
-    @staticmethod
-    def _encoder_cache_item_key(
-        modality: str,
-        item_hash: Sequence[int],
-        embedding_length: int,
-        kwargs_hash: str,
-    ) -> Hashable:
-        # Sole definition of the key format, so entries written by the
-        # full-request path and the item-scheduling path hit from either.
-        return (modality, tuple(item_hash), int(embedding_length), kwargs_hash)
 
     @classmethod
     def build_encoder_cache_item_keys(
@@ -2224,15 +2214,15 @@ class MultimodalModelMixin:
         multimodal_hashes: Optional[Sequence[Sequence[int]]],
         item_refs: Sequence[tuple[str, int]],
         embedding_lengths: Sequence[int],
-        kwargs_hash: Optional[str],
+        cache_salt: str | None = None,
     ) -> Optional[list[Hashable]]:
         """Build per-item cache keys from request-level item metadata.
 
         The modality comes from each item's `item_refs` entry, so mixed-modality requests are
         keyable per item. Returns `None` when the request cannot participate in the cache (missing
-        hashes or kwargs hash, or item counts that do not line up).
+        hashes or inconsistent item counts).
         """
-        if multimodal_hashes is None or kwargs_hash is None:
+        if multimodal_hashes is None:
             return None
         if not (len(multimodal_hashes) == len(item_refs) == len(embedding_lengths)):
             # Malformed metadata rather than a normal miss: the request loses
@@ -2245,8 +2235,8 @@ class MultimodalModelMixin:
                 key="mm_encoder_cache_item_key_count_mismatch",
             )
             return None
-        return [
-            cls._encoder_cache_item_key(modality, item_hash, embedding_length, kwargs_hash)
+        keys = [
+            (modality, tuple(item_hash), int(embedding_length))
             for (modality, _), item_hash, embedding_length in zip(
                 item_refs,
                 multimodal_hashes,
@@ -2254,6 +2244,9 @@ class MultimodalModelMixin:
                 strict=True,
             )
         ]
+        if cache_salt is not None:
+            return [(cache_salt, key) for key in keys]
+        return keys
 
     @classmethod
     def partition_encoder_cache(

@@ -798,19 +798,8 @@ class TestStep3p7VLInputProcessorHooks(unittest.TestCase):
         self.assertEqual(mm_ids[0].item(), self.proc._tllm_multimodal_token_id)
         self.assertEqual(sorted(mm_ids[1:].tolist()), sorted(special.tolist()))
 
-    def test_num_tokens_per_image_matches_processor(self):
-        """The hook delegates to the remote processor's span-length logic."""
-        img = Image.new("RGB", (800, 600))
-        n = self.proc.get_num_tokens_per_image(image=img)
-        self.assertEqual(n, self.proc._processor.get_num_image_tokens(800, 600))
-        self.assertGreater(n, 0)
-        # CHW tensor (h, w) must agree with the PIL (w, h) path.
-        n_tensor = self.proc.get_num_tokens_per_image(image=torch.zeros(3, 600, 800))
-        self.assertEqual(n_tensor, n)
-
     def test_image_span_is_contiguous(self):
-        """End-to-end: the hashing masks cover one contiguous image span whose
-        length equals ``get_num_tokens_per_image``."""
+        """The mask covers the expanded image and its framing tokens."""
         from tensorrt_llm.inputs.multimodal import _compute_mm_masks
         from tensorrt_llm.sampling_params import SamplingParams
 
@@ -826,7 +815,7 @@ class TestStep3p7VLInputProcessorHooks(unittest.TestCase):
             mm_special_token_ids=self.proc.get_mm_special_token_ids(),
         )
 
-        expected = self.proc.get_num_tokens_per_image(image=img)
+        expected = self.proc._processor.get_num_image_tokens(img.width, img.height)
         self.assertEqual(int(mm_mask.sum()), expected)
         # Embed slots (sentinels) + framing tokens partition the span.
         self.assertEqual(int(embed_mask.sum()) + int(special_mask.sum()), expected)

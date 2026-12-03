@@ -349,6 +349,14 @@ def test_asking_for_an_hf_processor_says_why_there_is_none():
         _ = processor.processor
 
 
+def _expanded_count(processor, modality, item):
+    ids, extra = processor.call_with_text_prompt(
+        {"prompt": f"<{modality}>", "multi_modal_data": {modality: [item]}}, SamplingParams()
+    )
+    metadata = processor.get_mm_item_metadata(ids, extra["multimodal_data"])
+    return metadata.output_embedding_lengths[0]
+
+
 def test_a_still_image_counts_one_clip_not_patch_temporal_clips():
     """`patch_temporal` packs frames into a clip; it is not a clip count.
 
@@ -369,7 +377,7 @@ def test_a_still_image_counts_one_clip_not_patch_temporal_clips():
     cfg = processor.config.vision_config
 
     for width, height in ((448, 448), (640, 480), (84, 448), (1296, 968)):
-        reported = processor.get_num_tokens_per_image(image=Image.new("RGB", (width, height)))
+        reported = _expanded_count(processor, "image", Image.new("RGB", (width, height)))
         canvas_w, canvas_h = least_distortion_fit(
             width,
             height,
@@ -382,8 +390,7 @@ def test_a_still_image_counts_one_clip_not_patch_temporal_clips():
             (1, canvas_h // cfg.patch_size, canvas_w // cfg.patch_size), cfg
         )
         assert reported == truth, (
-            f"{width}x{height}: get_num_tokens_per_image says {reported}, "
-            f"the preprocessing says {truth}"
+            f"{width}x{height}: the expanded image has {reported}, the preprocessing says {truth}"
         )
 
 
@@ -621,11 +628,9 @@ def test_the_framework_asks_for_an_image_not_for_its_dimensions():
     processor = _build_processor()
     width, height = 640, 480
 
-    from_pil = processor.get_num_tokens_per_image(image=_pil(width, height))
-    from_chw = processor.get_num_tokens_per_image(image=torch.zeros(3, height, width))
-    from_hwc = processor.get_num_tokens_per_image(
-        image=np.zeros((height, width, 3), dtype=np.uint8)
-    )
+    from_pil = _expanded_count(processor, "image", _pil(width, height))
+    from_chw = _expanded_count(processor, "image", torch.zeros(3, height, width))
+    from_hwc = _expanded_count(processor, "image", np.zeros((height, width, 3), dtype=np.uint8))
 
     assert from_pil > 0
     assert from_pil == from_chw == from_hwc
@@ -641,7 +646,9 @@ def test_the_framework_can_count_a_video():
     processor = _build_processor()
     frames = [_pil(112, 112) for _ in range(8)]
 
-    counted = processor.get_num_tokens_per_video(video=frames, video_metadata={"fps": 4.0})
+    counted = _expanded_count(
+        processor, "video", SimpleNamespace(frames=frames, metadata={"fps": 4.0})
+    )
     _, grid, _ = preprocess_video(frames, 4.0, processor.config.vision_config)
     assert counted == num_placeholder_rows(grid, processor.config.vision_config)
 
@@ -668,8 +675,8 @@ def test_the_checkpoints_declared_video_budget_reaches_the_count(tmp_path):
     frames = [_pil(64, 64) for _ in range(4)]
     metadata = {"fps": 1.0}
 
-    default_count = _build_processor().get_num_tokens_per_video(
-        video=frames, video_metadata=metadata
+    default_count = _expanded_count(
+        _build_processor(), "video", SimpleNamespace(frames=frames, metadata=metadata)
     )
     assert default_count == 2 * 144, "two clips at the 144-token default"
 
@@ -679,14 +686,17 @@ def test_the_checkpoints_declared_video_budget_reaches_the_count(tmp_path):
     declared = MuseSparkInputProcessor(
         model_path=str(tmp_path), config=_tiny_vision_config(), tokenizer=_StubTokenizer()
     )
-    assert declared.get_num_tokens_per_video(video=frames, video_metadata=metadata) == 2 * 256
+    assert (
+        _expanded_count(declared, "video", SimpleNamespace(frames=frames, metadata=metadata))
+        == 2 * 256
+    )
 
 
 def test_counting_a_video_without_a_frame_rate_says_why():
     """No safe default: 2 fps out of the source rate decides the frame count."""
     processor = _build_processor()
     with pytest.raises(ValueError, match="frame rate"):
-        processor.get_num_tokens_per_video(video=[_pil(112, 112)], video_metadata={})
+        _expanded_count(processor, "video", SimpleNamespace(frames=[_pil(112, 112)], metadata={}))
 
 
 class _AudioStubTokenizer(_StubTokenizer):
@@ -715,10 +725,7 @@ def _audio_item(kind):
 
 @pytest.mark.parametrize("kind", ["bare-24k", "pair-16k", "dict-44k1"])
 def test_counting_an_audio_item_matches_its_expansion(kind):
-    """`find_mm_token_lengths` counts each item without the request's
-    processor kwargs, so the expansion must follow from the item alone: a
-    `sample_rate` kwarg must not resample a bare array behind the count's back.
-    """
+    """The audio item metadata agrees with its expanded prompt."""
     pytest.importorskip("librosa")
     from tensorrt_llm._torch.models.modeling_musespark_open_omni import (  # noqa: PLC0415
         MuseSparkInputProcessor,
@@ -732,7 +739,7 @@ def test_counting_an_audio_item_matches_its_expansion(kind):
     )
     item = _audio_item(kind)
 
-    ids, _ = processor.call_with_text_prompt(
+    ids, extra = processor.call_with_text_prompt(
         {
             "prompt": "describe <audio>",
             "multi_modal_data": {"audio": [item]},
@@ -740,7 +747,10 @@ def test_counting_an_audio_item_matches_its_expansion(kind):
         },
         SamplingParams(),
     )
-    assert ids.count(AUDIO_TOKEN_IDS["audio"]) == processor.get_num_tokens_per_audio(audio=item)
+    assert extra is not None
+    metadata = processor.get_mm_item_metadata(ids, extra["multimodal_data"])
+    assert metadata is not None
+    assert metadata.output_embedding_lengths == (ids.count(AUDIO_TOKEN_IDS["audio"]),)
 
 
 def test_the_multimodal_ids_do_not_route_through_the_absent_processor():
@@ -855,7 +865,6 @@ def test_the_geometry_only_copy_builds_without_a_tokenizer():
     processor = MuseSparkInputProcessor(
         model_path="/nonexistent/checkpoint", config=_tiny_vision_config(), tokenizer=None
     )
-    assert processor.get_num_tokens_per_image(image=_pil(448, 448)) > 0
     assert processor.get_mm_max_tokens_per_item()["image"] > 0
     assert (
         processor.get_dummy_mm_data(

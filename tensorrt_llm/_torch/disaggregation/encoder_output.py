@@ -109,16 +109,23 @@ def _input_digest(inputs: EncoderInput) -> str:
 
 def _config_digest(llm: Any) -> str:
     processor = llm.input_processor
-    config = processor.config.to_dict()
+    model_config = getattr(processor, "config", None) or getattr(llm, "_hf_model_config", None)
+    config = model_config.to_dict() if hasattr(model_config, "to_dict") else {}
     config.pop("_name_or_path", None)
-    image_processor = getattr(processor.processor, "image_processor", None)
-    media_io_kwargs = processor.get_preferred_media_io_kwargs()
+    image_processor = getattr(getattr(processor, "processor", None), "image_processor", None)
+    image_config = getattr(image_processor, "to_dict", None)
+    if callable(image_config):
+        image_config = image_config()
+    elif image_processor is not None:
+        image_config = processor.get_cache_fingerprint().hex()
+    media_io = getattr(processor, "get_preferred_media_io_kwargs", None)
+    media_io_kwargs = media_io() if media_io else {}
     _validate_media_io_kwargs(media_io_kwargs)
     identity = {
         "model": config,
         "processor_class": f"{type(processor).__module__}.{type(processor).__qualname__}",
         "media_io": media_io_kwargs,
-        "image_processor": image_processor.to_dict() if image_processor is not None else None,
+        "image_processor": image_config,
     }
     return hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
 
@@ -266,8 +273,12 @@ def _encoder_output_params(
     hashes: list[list[int]] | None,
     mrope: dict[str, dict],
 ) -> DisaggregatedParams:
-    """Apply native hash validation and the missing-hash fallback to a handoff."""
+    """Apply native hash validation to a handoff."""
     try:
+        # Native block keys use eight int32 words per item.
+        assert hashes is None or all(len(digest) == 8 for digest in hashes), (
+            "mm_hash must be a list of 8 integers"
+        )
         return replace(
             params,
             multimodal_embedding_handles=handles,
@@ -292,7 +303,7 @@ def _validate_handoff_metadata(metadata: Any) -> int:
         raise ValueError("invalid encoder embedding layout")
     if "hashes" not in metadata:
         raise ValueError("missing encoder handoff hashes")
-    # Reuse the native hash contract, retaining None's missing-hash fallback.
+    # Reuse the native hash contract. Without hashes, prefill uses a private cache scope.
     if metadata["hashes"] is not None:
         _encoder_output_params(DisaggregatedParams(), [{}] * len(layouts), metadata["hashes"], {})
     return len(layouts)

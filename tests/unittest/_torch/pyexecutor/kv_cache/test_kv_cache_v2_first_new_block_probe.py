@@ -26,12 +26,14 @@ of that contract:
 No GPU: the KV cache manager is stubbed down to the attributes both paths touch.
 """
 
+from typing import cast
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm.executor.request import GenerationRequest
 
 pytestmark = pytest.mark.cpu_only
 
@@ -118,7 +120,6 @@ class StubRequest:
         self.multimodal_item_run_cu_offsets = None
         self.multimodal_run_positions = None
         self.multimodal_run_lengths = None
-        self.py_mm_run_metadata = None
 
     def get_tokens(self, beam=0):
         return list(self._tokens)
@@ -147,7 +148,7 @@ def prepared_tokens_and_scope(mgr, req):
     mgr.prepare_context_cache(req)
     args, _ = mgr.impl.create_kv_cache.call_args
     scope, tokens = args[0], args[1]
-    return list(tokens), scope
+    return None if tokens is None else list(tokens), scope
 
 
 def probed_tokens_and_scope(mgr, req):
@@ -183,16 +184,22 @@ class TestTokenParity:
         req = make_request(tokens)
         assert probed_tokens_and_scope(mgr, req)[0] == tokens[:-1]
 
-    def test_reuse_scope_matches_prepare_context(self):
+    @pytest.mark.parametrize("unkeyed", [False, True])
+    def test_reuse_scope_matches_prepare_context(self, unkeyed):
         mgr = make_stub_manager()
-        req = make_request(range(20), lora_task_id=7, cache_salt="tenant-a")
-        _, probe_scope = probed_tokens_and_scope(mgr, req)
-        _, create_scope = prepared_tokens_and_scope(mgr, req)
-        # Iterate rather than read attributes: both the NamedTuple and the C++
-        # binding are field-iterable (see reuse_scope_to_bytes), lora_id first.
-        assert tuple(probe_scope) == tuple(create_scope)
-        assert tuple(probe_scope)[0] == 7
-        assert tuple(probe_scope)[1] == "tenant-a"
+        salt = "x" * (GenerationRequest.MAX_CACHE_SALT_LEN + 1) if unkeyed else "tenant-a"
+        req = make_request(range(20), lora_task_id=7, cache_salt=salt)
+        tokens, create_scope = prepared_tokens_and_scope(mgr, req)
+        assert tuple(create_scope) == (7, salt)
+        if unkeyed:
+            assert tokens is None
+            assert mgr.probe_first_new_block_key(req) is None
+            cast(Mock, mgr.impl.probe_first_new_block_key).assert_not_called()
+        else:
+            _, probe_scope = probed_tokens_and_scope(mgr, req)
+            assert tuple(probe_scope) == tuple(create_scope)
+        cache = cast(Mock, mgr.kv_cache_map[req.py_request_id])
+        assert cache.stop_committing.called is unkeyed
 
     def test_cache_salt_changes_the_scope(self) -> None:
         """Different reuse namespaces must not dedup against each other."""
@@ -233,6 +240,9 @@ class TestTokenParity:
             req.multimodal_uuids = [uuid]
         req.multimodal_positions = [3]
         req.multimodal_lengths = [2]
+        req.multimodal_item_run_cu_offsets = [0, 1]
+        req.multimodal_run_positions = [3]
+        req.multimodal_run_lengths = [2]
         probed, _ = probed_tokens_and_scope(mgr, req)
         prepared, _ = prepared_tokens_and_scope(mgr, req)
         assert probed == prepared

@@ -134,7 +134,8 @@ _REASON_STOPPED_AT_SHUTDOWN = (
 )
 _REASON_SUSPENDED = "the request's cache is suspended"
 _REASON_PLACEHOLDERS = (
-    "the request carries multimodal data without digests, which its object_keys do not cover"
+    "the request carries multimodal data without digests or exact token runs, "
+    "which its object_keys do not cover"
 )
 _REASON_ENCODER = "the request has encoder input, which its object_keys do not cover"
 _REASON_SCRATCH = (
@@ -790,9 +791,8 @@ class Staging:
         return masks
 
     def _unnamed_input_refusal(self, request: LlmRequest) -> str | None:
-        """Why the request's KV depends on more than its object_keys cover, if it does: multimodal
-        data the manager keys by placeholder tokens alone, or encoder input."""
-        if _manager.keyed_by_placeholders(request):
+        """Explain why the object keys cannot identify the request's media or encoder input."""
+        if _manager.lacks_multimodal_identity(request):
             return _REASON_PLACEHOLDERS
         if _manager.has_encoder_input(request):
             return _REASON_ENCODER
