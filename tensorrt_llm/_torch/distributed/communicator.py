@@ -1702,6 +1702,8 @@ class TorchDist(Distributed):
         handshake. If deploying across versions, drain/recreate process groups
         so every participant runs the same implementation.
         """
+        if not isinstance(op, ReduceOp):
+            raise TypeError(f"op must be a ReduceOp, got {type(op).__name__}")
         is_float = int(isinstance(obj, float) and not isinstance(obj, bool))
 
         def unrepresentable(dtype):
