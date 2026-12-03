@@ -125,3 +125,35 @@ def test_py_executor_shutdown_restores_torch_memory_fraction(
         assert queried_devices == [2]
     else:
         assert queried_devices == []
+
+
+def test_py_executor_shutdown_continues_if_memory_fraction_query_fails(monkeypatch):
+    """A CUDA error while resetting the memory cap must not block shutdown completion."""
+    from unittest.mock import MagicMock
+
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "synchronize", lambda: None)
+
+    def _raise_cuda_error(_device=None):
+        raise RuntimeError("CUDA context lost")
+
+    monkeypatch.setattr(
+        py_executor_mod.torch.cuda, "get_per_process_memory_fraction", _raise_cuda_error
+    )
+
+    executor = object.__new__(py_executor_mod.PyExecutor)
+    executor._closed = False
+    executor._resources_released = True
+    executor._terminal_model_engines = ()
+    executor.device_id = 0
+    executor._torch_mem_fraction = 0.75
+    executor.model_engine = MagicMock()
+    executor.draft_model_engine = None
+
+    executor.shutdown()
+
+    assert executor._closed is True
+    assert not hasattr(executor, "model_engine")

@@ -201,32 +201,48 @@ def test_shared_startup_deadline_carries_remaining_budget_across_phases(monkeypa
 
 
 def test_shared_startup_deadline_expires_at_budget_and_runs_teardown(monkeypatch) -> None:
-    """A live cluster that never becomes ready raises at AUTOSCALING_STARTUP_BUDGET."""
+    """An autoscaling timeout raises at AUTOSCALING_STARTUP_BUDGET and terminates all processes."""
     import test_auto_scaling
 
     clock = _patch_fake_clock(monkeypatch)
-    terminated: list[float] = []
+    terminated_calls: list[tuple[float, tuple]] = []
 
     async def _never_ready(*_args, **_kwargs):
         return False
 
-    monkeypatch.setattr(disagg_test_utils, "_wait_for_disagg_server_status", _never_ready)
-    live = MagicMock()
-    live.poll.return_value = None
-    deadline = time.monotonic() + test_auto_scaling.AUTOSCALING_STARTUP_BUDGET
-    with pytest.raises(TimeoutError):
-        try:
-            asyncio.run(
-                wait_for_disagg_server_ready(
-                    port=1,
-                    timeout=test_auto_scaling._remaining_startup_timeout(deadline),
-                    processes=[ProcessWrapper(live)],
-                )
-            )
-        finally:
-            terminated.append(clock[0])
+    def _live_wrapper() -> ProcessWrapper:
+        proc = MagicMock()
+        proc.poll.return_value = None
+        return ProcessWrapper(proc)
 
-    assert terminated == [pytest.approx(test_auto_scaling.AUTOSCALING_STARTUP_BUDGET)]
+    ctx_w, gen_w, srv_w = _live_wrapper(), _live_wrapper(), _live_wrapper()
+    monkeypatch.setattr(disagg_test_utils, "_wait_for_disagg_server_status", _never_ready)
+    monkeypatch.setattr(test_auto_scaling, "run_ctx_worker", lambda *_a, **_kw: ctx_w)
+    monkeypatch.setattr(test_auto_scaling, "run_gen_worker", lambda *_a, **_kw: gen_w)
+    monkeypatch.setattr(test_auto_scaling, "run_disagg_server", lambda *_a, **_kw: srv_w)
+    monkeypatch.setattr(
+        test_auto_scaling,
+        "terminate",
+        lambda *args, **_kw: terminated_calls.append((clock[0], args)),
+    )
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(
+            test_auto_scaling.test_service_discovery(
+                "dummy-model",
+                {},
+                {},
+                "round_robin",
+                (None, "http://localhost:1"),
+                1,
+                "/unused",
+            )
+        )
+
+    assert len(terminated_calls) == 1
+    at_time, terminated_procs = terminated_calls[0]
+    assert at_time == pytest.approx(test_auto_scaling.AUTOSCALING_STARTUP_BUDGET)
+    assert terminated_procs == (ctx_w, gen_w, srv_w)
 
 
 def test_poll_disagg_server_caps_final_probe_and_wait_for_port_released_honors_timeout(

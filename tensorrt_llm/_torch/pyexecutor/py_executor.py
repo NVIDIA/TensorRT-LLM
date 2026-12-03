@@ -3166,16 +3166,24 @@ class PyExecutor:
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
         if (self._torch_mem_fraction is not None and torch.cuda.is_available()
-                and torch.cuda.is_initialized() and math.isclose(
-                    torch.cuda.get_per_process_memory_fraction(self.device_id),
-                    self._torch_mem_fraction,
-                    rel_tol=0.0,
-                    abs_tol=1e-6)):
+                and torch.cuda.is_initialized()):
             # _adjust_torch_mem_fraction lowers the process-wide allocator cap
             # for this executor's device; restore 1.0 on shutdown when no other
             # in-process workload has superseded that cap.
-            torch.cuda.set_per_process_memory_fraction(1.0,
-                                                       device=self.device_id)
+            try:
+                if math.isclose(torch.cuda.get_per_process_memory_fraction(
+                        self.device_id),
+                                self._torch_mem_fraction,
+                                rel_tol=0.0,
+                                abs_tol=1e-6):
+                    torch.cuda.set_per_process_memory_fraction(
+                        1.0, device=self.device_id)
+            except RuntimeError as exc:
+                logger.warning(
+                    "Failed to restore PyTorch CUDA memory fraction on device %s: %s",
+                    self.device_id,
+                    exc,
+                )
         self._closed = True
         # The snapshot above keeps the model owners reachable for the outer
         # worker's collective terminal cleanup.

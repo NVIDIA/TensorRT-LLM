@@ -34,7 +34,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "jenkins" / "scripts"))
 
 import run_tests  # noqa: E402
-from ci_test_runner import commands, execution, render, results  # noqa: E402
+from ci_test_runner import execution, render, results  # noqa: E402
 from ci_test_runner.execution import RunOutcome  # noqa: E402
 
 ATTENTION_DIR = (
@@ -536,9 +536,38 @@ class RunPytestTest(unittest.TestCase):
         self.assertRegex(captured.getvalue(), r"collecting \.\.\. collected 1 item\b")
         self.assertGreaterEqual(len(cancelled), 1)
 
+    def test_interrupt_during_stream_cleans_up_detached_process_group(self) -> None:
+        output_dir = _tmp_dir(self)
+        pid_file = output_dir / "child.pid"
+        interrupted = False
+
+        class _InterruptOnReady(io.StringIO):
+            def write(self, s):
+                nonlocal interrupted
+                n = super().write(s)
+                if not interrupted and s.strip() == "CHILD_STARTED":
+                    interrupted = True
+                    raise KeyboardInterrupt()
+                return n
+
+        script = (
+            "import os, pathlib, time\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+            "print('CHILD_' + 'STARTED', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        cmd = f"true && {sys.executable} -c {shlex.quote(script)}"
+        with mock.patch.object(execution.sys, "stdout", _InterruptOnReady()):
+            with self.assertRaises(KeyboardInterrupt):
+                execution.run_pytest(cmd, str(output_dir), collection_timeout=10.0)
+        child_pid = int(pid_file.read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
 
 class AppendTargetFilesTest(unittest.TestCase):
     def test_extract_target_files_deduplicates_maps_unittests_and_falls_back(self) -> None:
+        commands = sys.modules["ci_test_runner.commands"]
         work = _tmp_dir(self)
         (work / "test_unittests.py").write_text("")
         (work / "disaggregated").mkdir()
@@ -560,6 +589,7 @@ class AppendTargetFilesTest(unittest.TestCase):
         self.assertEqual(commands.extract_target_files(str(missing_list), str(work)), [])
 
     def test_append_target_files_handles_prefixes_options_and_existing_targets(self) -> None:
+        commands = sys.modules["ci_test_runner.commands"]
         work = _tmp_dir(self)
         outside = _tmp_dir(self)
         present_outside = outside / "present.xml"
