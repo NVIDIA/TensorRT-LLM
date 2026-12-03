@@ -85,7 +85,9 @@ Kimi K3 SM107 constants: kimi_k3_nvfp4__sm_107__<layout> (<n>): <field>=<value>,
 
 - **Unit tests** under `tests/unittest/_torch/modeling_v2/models/kimi_k3_vl/`, by the code they
   cover; the single-GPU ones run in the GR100 stage, the CPU ones in `l0_cpu`.
-- **Accuracy.** `tests/integration/defs/accuracy/modeling_v2/kimi_k3_vl/<target>/`: full GSM8K
-  through the disaggregated perf-sanity harness, one deployment per case (context servers on the
-  tp1 target, generation on one of the other three), listed in
-  `tests/integration/test_lists/qa/llm_perf_multinode.txt`.
+- **Multi-node disaggregated perf.** QA runs 8k1k disaggregated deployments under
+  `tests/scripts/perf/disaggregated/vr200_kimi-k3-nvfp4-dspark_8k1k_*.yaml` (context servers on
+  `tp1`, generation on `dep16`, `helix8_moetp2ep4`, or `helix8_moeep8`), listed in
+  `tests/integration/test_lists/qa/llm_perf_multinode.txt`. Because no CI stage or QA functional
+  launcher runs standalone multi-node Rubin disaggregated accuracy tests, the four SM107 targets
+  are listed in `_WAIVED_ACCURACY_TARGETS` in `test_modeling_v2_ci_selection.py`.
