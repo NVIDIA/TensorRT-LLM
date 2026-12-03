@@ -14,8 +14,8 @@
 # limitations under the License.
 """CPU-only tests for PeriodicJUnitXML reporting and hang tracebacks.
 
-These exercise the pure-Python wiring only (timeout resolution and the watchdog
-that writes output-dir/hang_traceback.txt); they need no GPU or model access.
+These exercise the pure-Python wiring only, including timeout resolution and the watchdog
+that writes output-dir/hang_traceback.txt with stderr as a fallback.
 
 The module under test lives in the integration-test helper package, which is not
 importable as a package here (its ``__init__`` pulls in torch), so it is imported
@@ -25,8 +25,10 @@ by directory the same way ``test_test_to_stage_mapping.py`` imports from
 
 import faulthandler
 import os
+import sys
 import time
 import xml.etree.ElementTree as ET
+from io import StringIO
 from pathlib import Path
 from typing import Callable
 
@@ -156,14 +158,85 @@ def test_effective_timeout_resolution(make_reporter: ReporterFactory) -> None:
     assert reporter._effective_timeout(_Item()) is None
 
 
-def test_hang_dumps_traceback(make_reporter: ReporterFactory) -> None:
+def test_hang_dumps_traceback(
+    make_reporter: ReporterFactory, capfd: pytest.CaptureFixture[str]
+) -> None:
     reporter = make_reporter(hang_dump_fraction=0.1)
     # timeout 2s * 0.1 -> dump after ~0.2s.
     reporter.pytest_runtest_setup(_Item(timeout_opt=2.0))
-    path = reporter._hang_traceback_path()
-    assert _wait_until(lambda: "hang watchdog fired for pkg/test_x.py::test_y" in _read(path))
-    content = _read(path)
-    assert "Thread" in content or 'File "' in content
+    timer = reporter._hang_timer
+    assert timer is not None
+    timer.join(_POLL_TIMEOUT)
+    assert not timer.is_alive()
+
+    content = _read(reporter._hang_traceback_path())
+    assert "hang watchdog fired for pkg/test_x.py::test_y" in content
+    assert "_dump_hang" in content
+    assert "test_hang_dumps_traceback" in content
+    assert "hang watchdog fired" not in capfd.readouterr().err
+
+
+def test_hang_watchdog_arms_when_sidecar_cannot_open(
+    tmp_path: Path, request: pytest.FixtureRequest, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # A regular file where the output directory should be makes opening the
+    # sidecar fail; the watchdog must still arm and dump to stderr.
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("")
+    reporter = PeriodicJUnitXML(
+        xmlpath=str(blocker / "results.xml"),
+        dump_hang_traceback=True,
+        hang_dump_fraction=0.1,
+    )
+    reporter._setup_hang_dump()
+    request.addfinalizer(lambda: _close(reporter))
+    assert reporter._hang_file is None
+
+    reporter.pytest_runtest_setup(_Item(timeout_opt=2.0))
+    timer = reporter._hang_timer
+    assert timer is not None
+    timer.join(_POLL_TIMEOUT)
+    assert not timer.is_alive()
+    stderr = capfd.readouterr().err
+    assert "hang watchdog fired for pkg/test_x.py::test_y" in stderr
+    assert "test_hang_watchdog_arms_when_sidecar_cannot_open" in stderr
+
+
+def test_hang_dump_to_stderr_without_fileno(
+    make_reporter: ReporterFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reporter = make_reporter(hang_dump_fraction=0.1)
+    assert reporter._hang_file is not None
+    reporter._hang_file.close()
+
+    # Use a stream without fileno support alongside the suite's autouse capfd fixture.
+    stderr_stream = StringIO()
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stderr", stderr_stream)
+        reporter.pytest_runtest_setup(_Item(timeout_opt=2.0))
+        timer = reporter._hang_timer
+        assert timer is not None
+        timer.join(_POLL_TIMEOUT)
+        assert not timer.is_alive()
+
+    stderr = stderr_stream.getvalue()
+    assert "hang watchdog fired for pkg/test_x.py::test_y" in stderr
+    # The test thread is distinct from the watchdog running the no-fileno fallback.
+    assert "test_hang_dump_to_stderr_without_fileno" in stderr
+    assert 'File "' in stderr
+
+
+def test_hang_dump_reaches_stderr_when_sidecar_fails(
+    make_reporter: ReporterFactory, capfd: pytest.CaptureFixture[str]
+) -> None:
+    reporter = make_reporter()
+    assert reporter._hang_file is not None
+    reporter._hang_file.close()
+    reporter._dump_hang("pkg/test_x.py::test_y")
+    stderr = capfd.readouterr().err
+    assert "hang watchdog fired for pkg/test_x.py::test_y" in stderr
+    assert "_dump_hang" in stderr
+    assert 'File "' in stderr
 
 
 def test_subsecond_timeout_arms_before_the_kill(make_reporter: ReporterFactory) -> None:

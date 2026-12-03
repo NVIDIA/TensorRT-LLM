@@ -71,6 +71,7 @@ _VG_CUTE = f"{_VG}.cute_dsl_kernels"
 _SPARSE_KERNEL = f"{_VG_CUTE}.blackwell.video_sparse_attention"
 _H3_PROVIDERS = {
     "components/trtllm_attention_prims.py": {
+        f"{_TORCH}.attention.backends.fmha.registry.FMHA_LIB_GROUPS",
         f"{_TORCH}.attention.backends.fmha.registry.FMHA_LIBS",
         f"{_TORCH}.attention.backends.fmha.registry.get_enabled_fmha_lib_classes",
     },

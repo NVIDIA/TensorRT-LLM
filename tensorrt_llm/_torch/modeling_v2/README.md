@@ -3,7 +3,7 @@
 
 # Modeling V2
 
-Modeling V2 is an experimental way to write models in TensorRT-LLM, where each
+Modeling V2 is now the recommended way to write models in TensorRT-LLM, where each
 model family and each deployment-specific ModelCore owns its own code. With coding agents,
 writing specialized model code and kernels is cheap. Reviewing and maintaining
 changes to code that every model shares is the expensive part. Modeling V2
