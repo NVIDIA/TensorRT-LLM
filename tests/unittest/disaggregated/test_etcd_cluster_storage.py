@@ -604,3 +604,370 @@ async def test_without_a_key_records_are_stored_as_given():
     client.callbacks[PREFIX](SimpleNamespace(events=[PutEvent(f"{PREFIX}/b", "plain")]))
     events = await asyncio.wait_for(handle.drain(), 1)
     assert [e.storage_item.value for e in events] == ["plain"]
+
+
+@pytest.mark.asyncio
+async def test_expire_returns_false_without_cached_lease():
+    client = mock.MagicMock()
+    with _connect(client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        assert await storage.expire(f"{PREFIX}/missing", ttl=5) is False
+    client.lease.assert_not_called()
+    client.refresh_lease.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_expire_one_single_lease_preserves_missing_lease_assertion():
+    client = mock.MagicMock()
+    with _connect(client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c", one_single_lease=True)
+        key = f"{PREFIX}/shared"
+        assert await storage.set(key, "v", overwrite_if_exists=True, ttl=5) is True
+        assert client.put.call_args.kwargs["lease"] is None
+        with pytest.raises(AssertionError, match="Lease must be created"):
+            await storage.expire(key, ttl=5)
+    client.lease.assert_not_called()
+    client.refresh_lease.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refresh_result",
+    [
+        iter([SimpleNamespace(TTL=0)]),
+        iter([]),
+        _RpcError(grpc.StatusCode.NOT_FOUND, "etcdserver: requested lease not found"),
+    ],
+)
+async def test_expire_reports_lapsed_lease_and_drops_it(refresh_result):
+    client = mock.MagicMock()
+    lease_1, lease_2 = SimpleNamespace(id=101), SimpleNamespace(id=202)
+    client.lease.side_effect = [lease_1, lease_2]
+    refresh_calls = []
+
+    def refresh_lease(lease_id):
+        refresh_calls.append(lease_id)
+        if lease_id == 101:
+            if isinstance(refresh_result, Exception):
+                raise refresh_result
+            return refresh_result
+        return iter([SimpleNamespace(ID=lease_id, TTL=5)])
+
+    client.refresh_lease.side_effect = refresh_lease
+    with _connect(client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        key = f"{PREFIX}/worker"
+        assert await storage.set(key, "alive", overwrite_if_exists=True, ttl=5) is True
+        assert client.put.call_args.kwargs["lease"] is lease_1
+        assert await storage.expire(key, ttl=5) is False
+        assert await storage.expire(key, ttl=5) is False
+        assert await storage.set(key, "recovered", overwrite_if_exists=True, ttl=5) is True
+        assert client.put.call_args.kwargs["lease"] is lease_2
+        assert await storage.expire(key, ttl=5) is True
+    assert refresh_calls == [101, 202]
+
+
+@pytest.mark.asyncio
+async def test_expire_does_not_drain_stream_after_positive_keepalive():
+    closed = False
+
+    def keepalive_stream(lease_id):
+        nonlocal closed
+        try:
+            yield SimpleNamespace(ID=lease_id, TTL=5)
+            raise cluster_storage.etcd3.exceptions.ConnectionTimeoutError()
+        finally:
+            closed = True
+
+    client = mock.MagicMock()
+    client.lease.return_value = SimpleNamespace(id=77)
+    client.refresh_lease.side_effect = keepalive_stream
+    with _connect(client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        key = f"{PREFIX}/worker"
+        assert await storage.set(key, "alive", overwrite_if_exists=True, ttl=5) is True
+        assert await storage.expire(key, ttl=5) is True
+    assert closed is True
+
+
+@pytest.mark.asyncio
+async def test_set_revokes_new_lease_when_put_if_not_exists_returns_false():
+    client = mock.MagicMock()
+    lease_1, lease_2 = SimpleNamespace(id=55), SimpleNamespace(id=66)
+    client.lease.side_effect = [lease_1, lease_2]
+    client.put_if_not_exists.side_effect = [False, True, False]
+    client.refresh_lease.return_value = iter([SimpleNamespace(ID=66, TTL=300)])
+    with _connect(client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        contested = f"{PREFIX}/contested"
+        owned = f"{PREFIX}/owned"
+        assert await storage.set(contested, "v", overwrite_if_exists=False, ttl=300) is False
+        assert await storage.expire(contested, ttl=300) is False
+
+        assert await storage.set(owned, "v1", overwrite_if_exists=False, ttl=300) is True
+        assert await storage.set(owned, "v2", overwrite_if_exists=False, ttl=300) is False
+        assert await storage.expire(owned, ttl=300) is True
+    client.revoke_lease.assert_called_once_with(55)
+    client.refresh_lease.assert_called_once_with(lease_id=66)
+
+
+class _LeaseTrackingEtcdClient(FakeEtcdClient):
+    """FakeEtcdClient with grant/revoke semantics so revoking a lease deletes its keys."""
+
+    def __init__(self):
+        super().__init__()
+        self._next_lease_id = 100
+        self.key_leases = {}
+        self.revoked = []
+        self.write_hook = None
+
+    def lease(self, ttl):
+        self._next_lease_id += 1
+        return SimpleNamespace(id=self._next_lease_id)
+
+    def revoke_lease(self, lease_id):
+        self.revoked.append(lease_id)
+        for key in [k for k, lid in self.key_leases.items() if lid == lease_id]:
+            self.data.pop(key, None)
+            self.key_leases.pop(key, None)
+
+    def refresh_lease(self, lease_id):
+        ttl = 0 if lease_id in self.revoked else 300
+        return iter([SimpleNamespace(ID=lease_id, TTL=ttl)])
+
+    def put(self, key, value, lease=None):
+        def apply_write():
+            super(_LeaseTrackingEtcdClient, self).put(key, value, lease=lease)
+            if lease is not None:
+                self.key_leases[key] = lease.id
+
+        if self.write_hook is not None:
+            self.write_hook(apply_write)
+        else:
+            apply_write()
+
+    def put_if_not_exists(self, key, value, lease=None):
+        def apply_write():
+            if key in self.data:
+                return False
+            super(_LeaseTrackingEtcdClient, self).put(key, value, lease=lease)
+            if lease is not None:
+                self.key_leases[key] = lease.id
+            return True
+
+        if self.write_hook is not None:
+            return self.write_hook(apply_write)
+        return apply_write()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overwrite_if_exists", [False, True])
+async def test_set_preserves_committed_key_on_applied_then_timeout(overwrite_if_exists):
+    client = _LeaseTrackingEtcdClient()
+
+    def apply_then_timeout(apply_write):
+        apply_write()
+        raise cluster_storage.etcd3.exceptions.ConnectionTimeoutError()
+
+    client.write_hook = apply_then_timeout
+    with _connect(client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        key = f"{PREFIX}/timeout"
+        assert (
+            await storage.set(key, "v", overwrite_if_exists=overwrite_if_exists, ttl=300) is False
+        )
+        assert await storage.get(key) == "v"
+    assert client.revoked == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overwrite_if_exists", [False, True])
+async def test_set_preserves_committed_key_on_applied_then_quota_error(overwrite_if_exists):
+    client = _LeaseTrackingEtcdClient()
+
+    def apply_then_quota(apply_write):
+        apply_write()
+        raise _RpcError(
+            grpc.StatusCode.RESOURCE_EXHAUSTED, "etcdserver: mvcc: database space exceeded"
+        )
+
+    client.write_hook = apply_then_quota
+    with _connect(client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        key = f"{PREFIX}/quota"
+        with pytest.raises(grpc.RpcError):
+            await storage.set(key, "v", overwrite_if_exists=overwrite_if_exists, ttl=300)
+        assert await storage.get(key) == "v"
+    assert client.revoked == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overwrite_if_exists", [False, True])
+async def test_set_revokes_new_lease_on_pre_apply_permission_denied(overwrite_if_exists):
+    client = _LeaseTrackingEtcdClient()
+    denied = _RpcError(grpc.StatusCode.PERMISSION_DENIED, "etcdserver: permission denied")
+
+    def deny_before_apply(apply_write):
+        raise denied
+
+    with _connect(client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        denied_key = f"{PREFIX}/denied"
+        owned_key = f"{PREFIX}/owned"
+
+        client.write_hook = deny_before_apply
+        with pytest.raises(grpc.RpcError):
+            await storage.set(denied_key, "v", overwrite_if_exists=overwrite_if_exists, ttl=300)
+        assert await storage.get(denied_key) is None
+        assert await storage.expire(denied_key, ttl=300) is False
+
+        # Reusing an already-cached lease must not revoke it on a later write error.
+        client.write_hook = None
+        assert (
+            await storage.set(owned_key, "v1", overwrite_if_exists=overwrite_if_exists, ttl=300)
+            is True
+        )
+        client.write_hook = deny_before_apply
+        with pytest.raises(grpc.RpcError):
+            await storage.set(owned_key, "v2", overwrite_if_exists=overwrite_if_exists, ttl=300)
+        assert await storage.get(owned_key) == "v1"
+        assert await storage.expire(owned_key, ttl=300) is True
+    assert client.revoked == [101]
+
+
+@pytest.mark.asyncio
+async def test_revoke_unused_lease_handles_not_found_and_rejected_token():
+    stale, fresh = mock.MagicMock(), mock.MagicMock()
+    stale.lease.side_effect = [SimpleNamespace(id=91), SimpleNamespace(id=92)]
+    stale.put_if_not_exists.return_value = False
+    stale.revoke_lease.side_effect = [
+        _RpcError(grpc.StatusCode.NOT_FOUND, "etcdserver: requested lease not found"),
+        _RpcError(grpc.StatusCode.UNAUTHENTICATED, "etcdserver: invalid auth token"),
+    ]
+    fresh.get.return_value = (b"live", None)
+    with _connect(stale, fresh) as connect:
+        storage = Etcd3ClusterStorage(ETCD_URI, "c", **LOGIN)
+        assert await storage.set(f"{PREFIX}/k1", "v", overwrite_if_exists=False, ttl=300) is False
+        assert connect.call_count == 1
+        assert await storage.set(f"{PREFIX}/k2", "v", overwrite_if_exists=False, ttl=300) is False
+        # The rejected token during revoke triggered reconnect, so the next get succeeds immediately.
+        assert await storage.get(f"{PREFIX}/live") == "live"
+    assert connect.call_count == 2
+    stale.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overwrite_if_exists", [False, True])
+async def test_set_retries_once_with_fresh_lease_on_not_found(overwrite_if_exists):
+    client = mock.MagicMock()
+    stale, fresh = SimpleNamespace(id=11), SimpleNamespace(id=22)
+    client.lease.side_effect = [stale, fresh]
+    err = _RpcError(grpc.StatusCode.NOT_FOUND, "etcdserver: requested lease not found")
+    submitted_ids = []
+
+    def write(key, value, lease=None):
+        submitted_ids.append(lease.id)
+        if len(submitted_ids) == 2:
+            raise err
+        return True
+
+    if overwrite_if_exists:
+        client.put.side_effect = write
+    else:
+        client.put_if_not_exists.side_effect = write
+    client.refresh_lease.return_value = iter([SimpleNamespace(ID=22, TTL=5)])
+    with _connect(client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        key = f"{PREFIX}/worker"
+        assert await storage.set(key, "v1", overwrite_if_exists=overwrite_if_exists, ttl=5) is True
+        assert await storage.set(key, "v2", overwrite_if_exists=overwrite_if_exists, ttl=5) is True
+        assert await storage.expire(key, ttl=5) is True
+    assert submitted_ids == [11, 11, 22]
+    client.refresh_lease.assert_called_once_with(lease_id=22)
+
+
+@pytest.mark.asyncio
+async def test_set_discards_rejected_lease_when_retry_also_fails():
+    client = mock.MagicMock()
+    client.lease.side_effect = [
+        SimpleNamespace(id=11),
+        SimpleNamespace(id=22),
+        SimpleNamespace(id=33),
+    ]
+    err = _RpcError(grpc.StatusCode.NOT_FOUND, "etcdserver: requested lease not found")
+    submitted_ids = []
+
+    def put(key, value, lease=None):
+        submitted_ids.append(lease.id)
+        if lease.id in (11, 22):
+            raise err
+
+    client.put.side_effect = put
+    client.refresh_lease.return_value = iter([SimpleNamespace(ID=33, TTL=5)])
+    with _connect(client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        key = f"{PREFIX}/worker"
+        with pytest.raises(grpc.RpcError):
+            await storage.set(key, "v1", overwrite_if_exists=True, ttl=5)
+        assert await storage.expire(key, ttl=5) is False
+        assert await storage.set(key, "v2", overwrite_if_exists=True, ttl=5) is True
+        assert await storage.expire(key, ttl=5) is True
+    assert submitted_ids == [11, 22, 33]
+    client.refresh_lease.assert_called_once_with(lease_id=33)
+
+
+@pytest.mark.asyncio
+async def test_reconnect_preserves_live_lease_and_drops_expired_lease():
+    first_client, second_client, third_client = (
+        mock.MagicMock(),
+        mock.MagicMock(),
+        mock.MagicMock(),
+    )
+    lease_1, lease_2 = SimpleNamespace(id=1), SimpleNamespace(id=2)
+    first_client.lease.return_value = lease_1
+    second_client.refresh_lease.return_value = iter([SimpleNamespace(ID=1, TTL=5)])
+    third_client.refresh_lease.return_value = iter([SimpleNamespace(ID=1, TTL=0)])
+    third_client.lease.return_value = lease_2
+    with _connect(first_client, second_client, third_client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        key = f"{PREFIX}/worker"
+        assert await storage.set(key, "v1", overwrite_if_exists=True, ttl=5) is True
+        assert first_client.put.call_args.kwargs["lease"] is lease_1
+        storage.reconnect()
+        assert await storage.expire(key, ttl=5) is True
+        second_client.refresh_lease.assert_called_once_with(lease_id=1)
+
+        storage.reconnect()
+        assert await storage.expire(key, ttl=5) is False
+        third_client.refresh_lease.assert_called_once_with(lease_id=1)
+        assert await storage.set(key, "v2", overwrite_if_exists=True, ttl=5) is True
+        assert third_client.put.call_args.kwargs["lease"] is lease_2
+
+
+@pytest.mark.asyncio
+async def test_delete_and_non_ttl_set_clear_per_key_lease():
+    client = mock.MagicMock()
+    client.lease.side_effect = [SimpleNamespace(id=1), SimpleNamespace(id=2), SimpleNamespace(id=3)]
+    refresh_calls = []
+
+    def refresh_lease(lease_id):
+        refresh_calls.append(lease_id)
+        return iter([SimpleNamespace(ID=lease_id, TTL=5)])
+
+    client.refresh_lease.side_effect = refresh_lease
+    with _connect(client):
+        storage = Etcd3ClusterStorage(ETCD_URI, "c")
+        key_keep, key_del, key_nottl = f"{PREFIX}/keep", f"{PREFIX}/del", f"{PREFIX}/nottl"
+        assert await storage.set(key_keep, "v", overwrite_if_exists=True, ttl=5) is True
+        assert await storage.set(key_del, "v", overwrite_if_exists=True, ttl=5) is True
+        assert await storage.set(key_nottl, "v", overwrite_if_exists=True, ttl=5) is True
+
+        await storage.delete(key_del)
+        assert await storage.expire(key_del, ttl=5) is False
+        assert await storage.expire(key_keep, ttl=5) is True
+
+        assert await storage.set(key_nottl, "v2", overwrite_if_exists=True, ttl=-1) is True
+        assert client.put.call_args.kwargs["lease"] is None
+        assert await storage.expire(key_nottl, ttl=5) is False
+        assert await storage.expire(key_keep, ttl=5) is True
+    assert refresh_calls == [1, 1]
