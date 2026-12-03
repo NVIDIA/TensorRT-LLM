@@ -479,6 +479,23 @@ def test_a_wait_that_raised_is_handed_back_and_not_started_again(no_route):
 
 
 @pytest.mark.cpu_only
+def test_a_finished_wait_that_raised_is_not_finished_again(no_route):
+    """The same for the end of the wait: a `done` step that raised is not issued again when
+    the scope hands the layer back, and the next forward runs as usual."""
+    log: list = []
+    layers = EplbLayers()
+    layer = layers.add(EplbLayer(_FailingLayer(True, log=log, name=0, fail="waited"), _slots()))
+    with pytest.raises(RuntimeError, match="waited failed"):
+        with layers.forward_scope():
+            _route(layer, _ids([0, 1]), last=True)
+    assert log == [(0, "wait"), (0, "waited"), (0, "set"), (0, "done")]
+    log.clear()
+    with layers.forward_scope():
+        _route(layer, _ids([0, 1]), last=True)
+    assert log == [(0, "wait"), (0, "waited"), (0, "count"), (0, "set"), (0, "done")]
+
+
+@pytest.mark.cpu_only
 def test_a_hand_back_that_failed_refuses_every_later_forward(no_route):
     """A hand-back that raises leaves the balancer waiting for that layer: the layers handed
     back before it are still joined, and every later scope fails at once, naming why, rather
