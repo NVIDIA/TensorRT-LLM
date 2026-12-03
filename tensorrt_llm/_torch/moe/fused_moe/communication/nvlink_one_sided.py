@@ -976,14 +976,11 @@ class NVLinkOneSided(Communication):
     def _refuse_active_rank_mask(self, kwargs: Dict[str, Any]) -> None:
         """Refuse an ``active_rank_mask`` argument: the active ranks come from the bound execution
         state with enable_wide_ep_fault_tolerance, and there are none to mask without it."""
-        if kwargs.get("active_rank_mask") is None:
-            return
-        if not self._rank_mask_enabled:
-            raise ValueError("active_rank_mask requires committed EP group health")
-        raise ValueError(
-            "active_rank_mask is not an argument: NVLinkOneSided takes the active ranks from its "
-            "bound execution state"
-        )
+        if kwargs.get("active_rank_mask") is not None:
+            raise ValueError(
+                "active_rank_mask is not an argument: NVLinkOneSided takes the active ranks from "
+                "the execution state that enable_wide_ep_fault_tolerance binds to it"
+            )
 
     def _rank_mask_args(self) -> Dict[str, Optional[torch.Tensor]]:
         """Return the rank-mask arguments of the all-to-all ops: the device mask that the rank-mask
