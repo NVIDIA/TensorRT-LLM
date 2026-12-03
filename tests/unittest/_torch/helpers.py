@@ -295,7 +295,10 @@ def create_mock_cuda_graph_runner(
         use_mrope: bool = False,
         max_num_tokens: int = 1,
         static_input_ids: Optional[torch.Tensor] = None,
-        static_position_ids: Optional[torch.Tensor] = None):
+        static_position_ids: Optional[torch.Tensor] = None,
+        num_seq_slots: Optional[int] = None):
+    if num_seq_slots is None:
+        num_seq_slots = batch_size
     config = CUDAGraphRunnerConfig(use_cuda_graph=True,
                                    cuda_graph_padding_enabled=False,
                                    cuda_graph_batch_sizes=[batch_size],
@@ -303,7 +306,7 @@ def create_mock_cuda_graph_runner(
                                    batch_size=batch_size,
                                    max_beam_width=1,
                                    max_num_tokens=max_num_tokens,
-                                   num_seq_slots=batch_size,
+                                   num_seq_slots=num_seq_slots,
                                    use_mrope=use_mrope,
                                    spec_config=None,
                                    enable_attention_dp=False,

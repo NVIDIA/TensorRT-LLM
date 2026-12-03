@@ -34,11 +34,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 from _torch.helpers import create_mock_cuda_graph_runner
+from _torch.pyexecutor.engine_test_utils import DummyModel
 from profiler_test_utils import select_regions
 
 from tensorrt_llm import _profiler as profiler
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.memory_buffer_utils import Buffers
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
+from tensorrt_llm._torch.models.modeling_qwen2vl import _prepare_qwen_vl_mrope_config
 from tensorrt_llm._torch.pyexecutor import cuda_graph_runner as cuda_graph_runner_module
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     EncoderCUDAGraphRunner,
@@ -46,11 +49,14 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     KeyType,
 )
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
+from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.speculative.interface import (
     prepare_attn_metadata_for_draft_replay,
     restore_attn_metadata_after_draft_replay,
 )
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 
@@ -308,6 +314,82 @@ class TestCaptureReplayStaticTensors:
         runner.replay(key, replay_inputs)
 
         assert static_buf[:batch_size].tolist() == [dummy_seq_slot] * batch_size
+
+    def test_replay_reads_mrope_deltas_above_token_budget(self):
+        """Overlap headroom seats more requests than max_num_tokens. A graph
+        replay must read the engine's delta for a seat above that budget, and
+        the zero padding entry after the last seat, as eager execution does.
+        """
+
+        class Model(MultimodalModelMixin, DummyModel):
+            pass
+
+        batch_size = 1
+        max_num_tokens = 8
+        engine = SimpleNamespace(
+            model=Model(torch.float16, rope_scaling={"type": "mrope"}),
+            mapping=Mapping(),
+            batch_size=max_num_tokens,
+            max_num_tokens=max_num_tokens,
+            max_beam_width=1,
+            llm_args=SimpleNamespace(
+                disable_overlap_scheduler=False,
+                kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True),
+            ),
+        )
+        ModelEngine._init_seq_slots(engine)
+        num_seq_slots = engine.max_num_seq_slots
+        seat = num_seq_slots - 1
+        assert seat > max_num_tokens
+        deltas = engine.model._mrope_deltas
+        # A distinct delta per seat, so a wrong index cannot match.
+        deltas[:num_seq_slots] = -torch.arange(
+            1, num_seq_slots + 1, dtype=torch.int32, device="cuda"
+        )
+
+        runner = create_mock_cuda_graph_runner(
+            batch_size, use_mrope=True, max_num_tokens=max_num_tokens, num_seq_slots=num_seq_slots
+        )
+        key = KeyType(batch_size=batch_size, draft_len=0)
+        num_tokens = runner._get_num_tokens_for_key(key)
+        attn_metadata = object()
+
+        def forward_fn(inputs):
+            mrope_config = _prepare_qwen_vl_mrope_config(
+                multimodal_params=[],
+                num_generation_requests=batch_size,
+                position_ids=inputs["position_ids"],
+                rotary_emb=None,
+                mrope_position_deltas_cache=deltas,
+                mrope_rotary_cos_sin_workspace=None,
+                mrope_delta_read_seq_slots=inputs["mrope_delta_read_seq_slots"],
+            )
+            return mrope_config["mrope_position_deltas"]
+
+        runner.capture(
+            key,
+            forward_fn,
+            self._make_inputs(attn_metadata, num_tokens, batch_size, value=0, use_mrope=True),
+        )
+
+        replay_inputs = self._make_inputs(
+            attn_metadata, num_tokens, batch_size, value=seat, use_mrope=True
+        )
+        replayed = runner.replay(key, replay_inputs).clone()
+        torch.testing.assert_close(replayed, forward_fn(replay_inputs))
+        assert replayed.flatten().tolist() == [-num_seq_slots]
+
+        # Without slots, replay reads the padding entry at index num_seq_slots.
+        padding_inputs = self._make_inputs(
+            attn_metadata, num_tokens, batch_size, value=0, use_mrope=True
+        )
+        del padding_inputs["mrope_delta_read_seq_slots"]
+        padded = runner.replay(key, padding_inputs).clone()
+        padding_inputs["mrope_delta_read_seq_slots"] = torch.full(
+            (batch_size,), num_seq_slots, device="cuda", dtype=torch.long
+        )
+        torch.testing.assert_close(padded, forward_fn(padding_inputs))
+        assert padded.flatten().tolist() == [0]
 
     @pytest.mark.skipif(
         not profiler.custom_region_enabled("workflow"),
