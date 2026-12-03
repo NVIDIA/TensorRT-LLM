@@ -251,6 +251,11 @@ _WAIVED_ACCURACY_TARGETS: dict[str, str] = {
         "a disaggregated Helix CP8 generation server behind a DEP16 context server (24 Rubin GPUs "
         "on six trays), which no CI stage or QA launcher can start"
     ),
+    "kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix16_moetp16ep1": (
+        "a disaggregated Helix CP16 MoE TP16 generation server behind 12 DWDP context servers "
+        "(28 Rubin GPUs on seven trays); no CI stage or QA functional launcher starts this "
+        "deployment (multi-node perf coverage runs via qa/llm_perf_multinode.txt)"
+    ),
 }
 
 

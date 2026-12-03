@@ -25,9 +25,17 @@ from tensorrt_llm.mapping import Mapping
 pytestmark = pytest.mark.cpu_only
 
 _REPO = Path(__file__).resolve().parents[6]
-_RECIPES = _REPO / "tests/scripts/perf-sanity/disaggregated"
+_RECIPE_DIRS = (
+    _REPO / "tests/scripts/perf/disaggregated",
+    _REPO / "tests/scripts/perf-sanity/disaggregated",
+)
 _SM107 = (10, 7)
 _FAMILY = "tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl"
+
+_ULL_RECIPE = (
+    "vr200_kimi-k3-nvfp4-dspark_8k1k_con4_ctx12_dwdp12_"
+    "gen1_helix16_moetp16ep1_eplb0_dspark7_ccb-NIXL"
+)
 
 # Recipe file stem -> (context target, generation target).
 _RECIPE_TARGETS = {
@@ -43,7 +51,7 @@ _RECIPE_TARGETS = {
         "kimi_k3_nvfp4__sm_107__tp1",
         "kimi_k3_nvfp4__sm_107__helix8_moeep8",
     ),
-    "vr200_kimi-k3-nvfp4-dspark_gsm8k_ctx12_dwdp12_gen1_helix16_moetp16ep1_bs4_dspark7": (
+    _ULL_RECIPE: (
         "kimi_k3_nvfp4__sm_107__tp1",
         "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1",
     ),
@@ -90,7 +98,11 @@ def _model_config(mapping: Mapping, *, spec: str = "DSPARK", expert_algo: str = 
 
 
 def _worker(stem: str, role: str) -> dict:
-    return yaml.safe_load((_RECIPES / f"{stem}.yaml").read_text())["worker_config"][role]
+    for directory in _RECIPE_DIRS:
+        path = directory / f"{stem}.yaml"
+        if path.is_file():
+            return yaml.safe_load(path.read_text())["worker_config"][role]
+    raise FileNotFoundError(f"{stem}.yaml not found under {_RECIPE_DIRS}")
 
 
 def _mapping(worker: dict) -> Mapping:
