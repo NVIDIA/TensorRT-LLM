@@ -308,6 +308,7 @@ def end_executor(token: ExecutorToken) -> None:
     # Imported here: both modules build on this package.
     from .. import tagging, triggers
 
+    done: Event | None = None
     with _registry_lock:
         if token is not _monitored:
             token._ended = True
@@ -321,6 +322,7 @@ def end_executor(token: ExecutorToken) -> None:
     if in_flight is not None:
         in_flight.wait()
         return
+    assert done is not None
     try:
         # Disarm first: a report still being built reads this executor's providers.
         # Outside the lock: the report threads joined here take it in default_providers().
