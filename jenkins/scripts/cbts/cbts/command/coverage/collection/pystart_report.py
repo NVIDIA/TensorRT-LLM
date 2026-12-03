@@ -23,13 +23,24 @@ import os
 import re
 import sqlite3
 import tempfile
+import time
 from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from fnmatch import fnmatchcase
 from html import escape
+from pathlib import Path
 
 import click
 
-from cbts.coverage.collection.compact_db import SCHEMA_VERSION, canonicalize_path, merge_databases
+from cbts.coverage.collection.compact_db import (
+    SCHEMA_VERSION,
+    canonicalize_path,
+    create_query_indexes,
+    merge_databases_parallel,
+    read_only_uri,
+    validate_database,
+)
 from cbts.coverage.collection.pystart import read_source_config
 
 
@@ -38,12 +49,34 @@ def canon(path: str, repository_root: str | None = None) -> str:
     return canonicalize_path(path, repository_root)
 
 
-def merge_to_sqlite(pattern: str, out_path: str) -> tuple[sqlite3.Connection, int]:
+@contextmanager
+def _timed_phase(phase: str) -> Iterator[None]:
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        click.echo(
+            f"CBTS coverage timing: phase={phase} seconds={time.monotonic() - started:.3f}",
+            err=True,
+        )
+
+
+def merge_to_sqlite(
+    pattern: str, out_path: str, *, workers: int = 1
+) -> tuple[sqlite3.Connection, int]:
     """Union every matching compact DB. Returns ``(connection, input_count)``."""
     # A broad caller glob may observe an atomic writer's in-progress `.sqlite.tmp` file.
     # Only published SQLite paths are valid reducer inputs.
     files = sorted(path for path in glob.glob(pattern) if path.endswith(".sqlite"))
-    return merge_databases(files, out_path), len(files)
+    with _timed_phase("merge"):
+        connection = merge_databases_parallel(files, out_path, workers=workers, query_indexes=False)
+    try:
+        with _timed_phase("indexes"):
+            create_query_indexes(connection)
+        return connection, len(files)
+    except sqlite3.Error:
+        connection.close()
+        raise
 
 
 def _collect_defs(node: ast.AST, prefix: str, rel: str, funcs: set[tuple[str, str]]) -> None:
@@ -224,6 +257,18 @@ def write_json(con: sqlite3.Connection, out_path: str) -> None:
 )
 @click.option("--out-sqlite", default=None, help="indexed compact touch DB for the selector")
 @click.option(
+    "--input-sqlite",
+    type=click.Path(exists=True, dir_okay=False),
+    help="render an existing compact DB read-only, without merging or rewriting it",
+)
+@click.option(
+    "--merge-workers",
+    type=click.IntRange(min=1),
+    default=1,
+    show_default=True,
+    help="experimental parallel merge shards; 1 keeps the serial reducer",
+)
+@click.option(
     "--out-dir",
     default=None,
     help="directory for the split HTML report (index + per-file pages)",
@@ -234,8 +279,34 @@ def write_json(con: sqlite3.Connection, out_path: str) -> None:
     default=None,
     help="source tree; when given, compute file/function coverage rate",
 )
-def main(glob_pattern, out_sqlite, out_dir, out_json, source_root):
+def main(
+    glob_pattern: str,
+    out_sqlite: str | None,
+    input_sqlite: str | None,
+    merge_workers: int,
+    out_dir: str | None,
+    out_json: str | None,
+    source_root: str | None,
+) -> None:
     """Merge compact CBTS coverage databases into a compact touch DB and reports."""
+    if input_sqlite:
+        if out_sqlite or glob_pattern != ".cbtscov.*.sqlite" or merge_workers != 1:
+            raise click.UsageError("--input-sqlite cannot be combined with merge options")
+        if not out_dir and not out_json:
+            raise click.UsageError("--input-sqlite requires --out-dir or --out-json")
+        if out_json and Path(out_json).exists() and os.path.samefile(input_sqlite, out_json):
+            raise click.UsageError("--out-json must not overwrite --input-sqlite")
+        validate_database(input_sqlite)
+        con = sqlite3.connect(read_only_uri(input_sqlite), uri=True)
+        try:
+            n_data_files = int(
+                dict(con.execute("SELECT key, value FROM meta")).get("data_files", 1)
+            )
+            _write_outputs(con, n_data_files, None, out_dir, out_json, source_root, read_only=True)
+        finally:
+            con.close()
+        return
+
     # Merge into a SQLite DB (bounded memory): --out-sqlite directly, else a unique per-invocation temp file.
     keep = out_sqlite is not None
     if keep:
@@ -243,8 +314,28 @@ def main(glob_pattern, out_sqlite, out_dir, out_json, source_root):
     else:
         fd, db_path = tempfile.mkstemp(prefix="cbts_merge_", suffix=".sqlite")
         os.close(fd)
-    con, n_data_files = merge_to_sqlite(glob_pattern, db_path)
+    try:
+        con, n_data_files = merge_to_sqlite(glob_pattern, db_path, workers=merge_workers)
+        try:
+            _write_outputs(con, n_data_files, out_sqlite, out_dir, out_json, source_root)
+        finally:
+            con.close()
+    finally:
+        if not keep:
+            Path(db_path).unlink(missing_ok=True)
 
+
+def _write_outputs(
+    con: sqlite3.Connection,
+    n_data_files: int,
+    out_sqlite: str | None,
+    out_dir: str | None,
+    out_json: str | None,
+    source_root: str | None,
+    *,
+    read_only: bool = False,
+) -> None:
+    """Summarize a compact DB and optionally persist metadata or render reports."""
     n_tests = con.execute(
         "SELECT COUNT(DISTINCT test) FROM touch_rows WHERE test != ''"
     ).fetchone()[0]
@@ -255,7 +346,7 @@ def main(glob_pattern, out_sqlite, out_dir, out_json, source_root):
         "SELECT COUNT(*) FROM (SELECT DISTINCT file, qualname FROM touch_rows WHERE test != '')"
     ).fetchone()[0]
     print(
-        f"CBTS PY_START: merged {n_data_files} data files -> "
+        f"CBTS PY_START: {'loaded' if read_only else 'merged'} {n_data_files} data files -> "
         f"{n_tests} tests, {n_files} product files, {n_funcs} functions touched"
     )
 
@@ -272,13 +363,16 @@ def main(glob_pattern, out_sqlite, out_dir, out_json, source_root):
 
     meta = {
         "schema_version": SCHEMA_VERSION,
+        "data_files": str(n_data_files),
         "tests": str(n_tests),
         "files": str(n_files),
         "functions": str(n_funcs),
     }
-    rate_line = ""
+    stored_meta = dict(con.execute("SELECT key, value FROM meta"))
+    rate_line = stored_meta.get("coverage_rate", "")
     if source_root:
-        coverable_files, all_funcs = enumerate_defs(source_root)
+        with _timed_phase("source-definitions"):
+            coverable_files, all_funcs = enumerate_defs(source_root)
         touched_files = {
             r[0] for r in con.execute("SELECT DISTINCT file FROM touch_rows WHERE test != ''")
         } & coverable_files
@@ -299,26 +393,23 @@ def main(glob_pattern, out_sqlite, out_dir, out_json, source_root):
                 "func_rate_pct": f"{qr:.2f}",
                 "total_files": str(len(coverable_files)),
                 "total_functions": str(len(all_funcs)),
+                "coverage_rate": rate_line,
             }
         )
 
-    con.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", list(meta.items()))
-    con.commit()
-    if keep:
+    if not read_only:
+        con.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", list(meta.items()))
+        con.commit()
+    if out_sqlite:
         print(f"wrote {out_sqlite}")
     if out_json:
-        write_json(con, out_json)
+        with _timed_phase("json"):
+            write_json(con, out_json)
         print(f"wrote {out_json}")
     if out_dir:
-        write_html_tree(out_dir, con, rate_line, n_tests, n_data_files)
+        with _timed_phase("html"):
+            write_html_tree(out_dir, con, rate_line, n_tests, n_data_files)
         print(f"wrote {out_dir}/index.html")
-
-    con.close()
-    if not keep:
-        try:
-            os.remove(db_path)
-        except OSError:
-            pass
 
 
 if __name__ == "__main__":

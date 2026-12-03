@@ -2211,9 +2211,16 @@ def uploadArchCoverage(String arch, pipeline, testFilter) {
                                 PYTHONPATH=${LLM_ROOT}/jenkins/scripts/cbts \
                                 python3 -m cbts.command coverage collection pystart-report \
                                     --glob 'cov/.cbtscov.*.sqlite' \
-                                    --out-sqlite cov/cbts_touchmap.sqlite
+                                    --out-sqlite cov/cbts_touchmap.sqlite \
+                                    --merge-workers="\${CBTS_COVERAGE_MERGE_WORKERS:-1}"
                             """
-                            sh "cd cov && tar czf cbts_pystart_report_${arch}.tar.gz cbts_touchmap.sqlite"
+                            timeCoveragePhase("early-${arch}-pack") {
+                                sh """
+                                    set -o pipefail
+                                    cd cov
+                                    tar cf - cbts_touchmap.sqlite | gzip -1 > cbts_pystart_report_${arch}.tar.gz
+                                """
+                            }
                             trtllm_utils.uploadArtifacts("cov/cbts_pystart_report_${arch}.tar.gz",
                                 testResultsDirTarget("cbts-coverage"), "aws")
                             echo "CBTS early coverage (${arch}): " +
@@ -2240,6 +2247,42 @@ def uploadArchCoverage(String arch, pipeline, testFilter) {
         throw e
     } catch (Exception e) {
         echo "CBTS Single-GPU coverage upload (${arch}) failed (non-fatal): ${e.toString()}"
+    }
+}
+
+def timeCoveragePhase(String phase, Closure action) {
+    def started = System.currentTimeMillis()
+    try {
+        return action()
+    } finally {
+        echo "CBTS coverage timing: phase=${phase} seconds=${(System.currentTimeMillis() - started) / 1000.0}"
+    }
+}
+
+def runCoverageStage(String name, Closure action) {
+    boolean interruptionWasActualInsideTimeout = false
+    try {
+        timeout(time: 10, unit: 'MINUTES') {
+            try {
+                stage(name) {
+                    action()
+                }
+            } catch (FlowInterruptedException e) {
+                interruptionWasActualInsideTimeout = e.isActualInterruption()
+                throw e
+            }
+        }
+    } catch (FlowInterruptedException e) {
+        if (interruptionWasActualInsideTimeout && !e.isActualInterruption() &&
+            e.causes && e.causes.every { it.class.simpleName == 'ExceededTimeout' }) {
+            echo "${name} timed out after 10 min (non-fatal)."
+        } else {
+            throw e
+        }
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "${name} failed (non-fatal): ${e.toString()}"
     }
 }
 
@@ -2272,7 +2315,7 @@ def collectTestResults(pipeline, testFilter, globalVars)
             trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install -r ${LLM_ROOT}/jenkins/scripts/cbts/requirements.txt")
         } // Collect test result stage
 
-        // 2. Parallel: Rerun Report, Test Coverage, and AI Failure Analysis
+        // Publish result artifacts before invoking the shared library's synchronous analysis call.
         def parallelTasks = [:]
         parallelTasks["Rerun Report"] = {
             try {
@@ -2318,51 +2361,72 @@ def collectTestResults(pipeline, testFilter, globalVars)
             }
         }
         parallelTasks["Test Coverage"] = {
-            try {
-            timeout(time: 10, unit: 'MINUTES') {
-            try {
-                stage("Test Coverage") {
-                    sh "ls"
+            boolean coverageReady = false
+            runCoverageStage("Test Coverage DB") {
+                timeCoveragePhase("collect") {
                     sh "rm -rf cov && mkdir -p cov"
-                    // Collect the per-process PY_START data files from every stage's results tarball.
                     sh "find . -type f -name '.cbtscov.*.sqlite' -exec mv -t cov/ {} + || true"
-                    sh "cd cov && ls -la"
-                    def fileCount = sh(returnStdout: true, script: 'find cov -name ".cbtscov.*.sqlite" | wc -l').replaceAll("\\s","").toInteger()
-                    if (fileCount == 0) {
-                        echo "CBTS coverage skipped: no PY_START data files."
-                        return
-                    }
-                    // Merge into the indexed touch DB, a per-file HTML report, and the coverage rate.
+                }
+                def fileCount = sh(returnStdout: true, script: 'find cov -name ".cbtscov.*.sqlite" | wc -l').trim().toInteger()
+                echo "CBTS coverage inputs: ${fileCount} databases"
+                if (fileCount == 0) {
+                    echo "CBTS coverage skipped: no PY_START data files."
+                    return
+                }
+                timeCoveragePhase("merge-and-rate") {
                     sh """
                         PYTHONPATH=llm/jenkins/scripts/cbts \
                         python3 -m cbts.command coverage collection pystart-report \
                             --glob 'cov/.cbtscov.*.sqlite' \
                             --out-sqlite cov/cbts_touchmap.sqlite \
-                            --out-dir cov/cbts_report \
+                            --merge-workers="\${CBTS_COVERAGE_MERGE_WORKERS:-1}" \
                             --source-root llm
                     """
-                    // Upload compressed only: the guardword scanner byte-matches raw files but not archives.
-                    sh "cd cov && tar czf cbts_pystart_report.tar.gz cbts_touchmap.sqlite cbts_report"
+                }
+                coverageReady = true
+                // Upload compressed only: stored product paths must stay inside archives.
+                timeCoveragePhase("db-pack") {
+                    sh '''
+                        set -o pipefail
+                        cd cov
+                        tar cf - cbts_touchmap.sqlite | gzip -1 > cbts_touchmap.tar.gz
+                    '''
+                }
+                timeCoveragePhase("db-upload") {
+                    trtllm_utils.uploadArtifacts("cov/cbts_touchmap.tar.gz", testResultsDirTarget("cbts-coverage"), "aws")
+                }
+                echo "CBTS coverage DB: " +
+                    trtllm_utils.llmArtifactsBrowseUrl("aws", "${UPLOAD_PATH}/cbts-coverage/cbts_touchmap.tar.gz")
+            }
+            if (!coverageReady) {
+                return
+            }
+            runCoverageStage("Test Coverage Report") {
+                timeCoveragePhase("html") {
+                    sh """
+                        PYTHONPATH=llm/jenkins/scripts/cbts \
+                        python3 -m cbts.command coverage collection pystart-report \
+                            --input-sqlite=cov/cbts_touchmap.sqlite \
+                            --out-dir=cov/cbts_report
+                    """
+                }
+                timeCoveragePhase("report-pack") {
+                    sh '''
+                        set -o pipefail
+                        cd cov
+                        tar cf - cbts_touchmap.sqlite cbts_report | gzip -1 > cbts_pystart_report.tar.gz
+                    '''
+                }
+                timeCoveragePhase("report-upload") {
                     trtllm_utils.uploadArtifacts("cov/cbts_pystart_report.tar.gz", testResultsDirTarget("cbts-coverage"), "aws")
-                    echo "CBTS coverage (touch DB + report): " +
-                        trtllm_utils.llmArtifactsBrowseUrl("aws", "${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz")
-                } // Test coverage
-            }
-            catch (InterruptedException e)
-            {
-                throw e
-            }
-            catch (Exception e)
-            {
-                pipeline.echo("Test coverage failed execution.")
-            }
-            } // timeout 10 min
-            } catch (Exception e) {
-                echo "Test Coverage failed or timed out: ${e.toString()}"
+                }
+                echo "CBTS coverage (touch DB + report): " +
+                    trtllm_utils.llmArtifactsBrowseUrl("aws", "${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz")
             }
         }
+        def failureAnalysis = null
         if (currentBuild.currentResult == 'FAILURE') {
-            parallelTasks["AI Failure Analysis"] = {
+            failureAnalysis = {
                 try {
                 timeout(time: 10, unit: 'MINUTES') {
                 stage("AI Failure Analysis") {
@@ -2455,6 +2519,9 @@ def collectTestResults(pipeline, testFilter, globalVars)
             }
         }
         parallel parallelTasks
+        if (failureAnalysis != null) {
+            failureAnalysis()
+        }
     })
 }
 

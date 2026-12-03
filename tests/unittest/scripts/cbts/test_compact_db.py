@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,6 +29,7 @@ from cbts.command.coverage.collection import pystart_report
 from cbts.command.coverage.collection.pystart_report import merge_to_sqlite
 from cbts.coverage.collection.compact_db import (
     merge_databases,
+    merge_databases_parallel,
     validate_database,
     write_leaf_database,
 )
@@ -116,10 +120,117 @@ def _rows(path: Path, query: str) -> list[tuple]:
         connection.close()
 
 
-def _merge(inputs: list[Path], output: Path) -> None:
-    connection = merge_databases(inputs, output)
-    connection.close()
+def _merge(inputs: list[Path], output: Path, *, workers: int = 1) -> None:
+    if workers == 1:
+        merge_databases(inputs, output).close()
+    else:
+        _parallel_merge(inputs, output).check_returncode()
     validate_database(output)
+
+
+def _parallel_merge(inputs: list[Path], output: Path) -> subprocess.CompletedProcess[str]:
+    # Spawned workers import the library by name, independently of pytest's scoped import hook.
+    library = Path(__file__).resolve().parents[4] / "jenkins/scripts/cbts"
+    return subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from cbts.coverage.collection.compact_db import merge_databases_parallel; "
+            "merge_databases_parallel(sys.argv[2:], sys.argv[1], workers=2).close()",
+            str(output),
+            *(str(path) for path in inputs),
+        ],
+        env={**os.environ, "PYTHONPATH": str(library)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def test_report_existing_database_preserves_published_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HTML failure or a second rendering must never rewrite the published DB."""
+    leaf = tmp_path / "leaf.sqlite"
+    write_leaf_database(
+        leaf,
+        stage="stage",
+        process_uid="coordinator",
+        touches={"test": {("tensorrt_llm/model.py", "forward")}},
+        outcomes={"test": "passed"},
+    )
+    source = tmp_path / "source" / "tensorrt_llm"
+    source.mkdir(parents=True)
+    (source / "model.py").write_text("def forward(): pass\n")
+    database = tmp_path / "published.sqlite"
+    combined = tmp_path / "combined"
+    split = tmp_path / "split"
+    runner = CliRunner()
+    result = runner.invoke(
+        pystart_report.main,
+        [
+            "--glob",
+            str(leaf),
+            "--out-sqlite",
+            str(database),
+            "--out-dir",
+            str(combined),
+            "--source-root",
+            str(source),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    before = hashlib.sha256(database.read_bytes()).hexdigest()
+
+    def fail_merge(*args: object, **kwargs: object) -> None:
+        raise AssertionError("read-only rendering must not merge")
+
+    monkeypatch.setattr(pystart_report, "merge_to_sqlite", fail_merge)
+    result = runner.invoke(
+        pystart_report.main, ["--input-sqlite", str(database), "--out-dir", str(split)]
+    )
+    assert result.exit_code == 0, result.output
+    assert {p.relative_to(split): p.read_bytes() for p in split.rglob("*.html")} == {
+        p.relative_to(combined): p.read_bytes() for p in combined.rglob("*.html")
+    }
+
+    def fail_render(*args: object, **kwargs: object) -> None:
+        raise OSError("report disk full")
+
+    monkeypatch.setattr(pystart_report, "write_html_tree", fail_render)
+    result = runner.invoke(
+        pystart_report.main, ["--input-sqlite", str(database), "--out-dir", str(split)]
+    )
+    assert isinstance(result.exception, OSError)
+    assert hashlib.sha256(database.read_bytes()).hexdigest() == before
+    result = runner.invoke(
+        pystart_report.main, ["--input-sqlite", str(database), "--out-json", str(database)]
+    )
+    assert result.exit_code == 2
+    assert hashlib.sha256(database.read_bytes()).hexdigest() == before
+    result = runner.invoke(
+        pystart_report.main,
+        ["--input-sqlite", str(database), "--out-sqlite", str(database)],
+    )
+    assert result.exit_code == 2
+    assert hashlib.sha256(database.read_bytes()).hexdigest() == before
+
+
+def test_parallel_merge_failure_does_not_publish_partial_database(tmp_path: Path) -> None:
+    leaf = tmp_path / "leaf.sqlite"
+    broken = tmp_path / "broken.sqlite"
+    output = tmp_path / "output.sqlite"
+    write_leaf_database(leaf, stage="stage", process_uid="worker", touches={}, outcomes={})
+    broken.write_bytes(b"not a SQLite database")
+    before = leaf.read_bytes()
+    with pytest.raises(ValueError, match="output database is also an input"):
+        merge_databases_parallel([leaf, broken], leaf, workers=2)
+    assert leaf.read_bytes() == before
+    result = _parallel_merge([leaf, broken], output)
+    assert result.returncode != 0
+    assert "compact CBTS database" in result.stderr
+    assert not output.exists()
+    assert not list(tmp_path.glob("cbts_merge_*"))
 
 
 @pytest.mark.parametrize("legacy_view", [False, True])
@@ -345,6 +456,8 @@ class CompactDatabaseTest(unittest.TestCase):
                     }
                 },
                 outcomes={},
+                taints=[(f"{x86_stage}/worker-0", x86_test, "incomplete", "lost context")],
+                diagnostics={f"{x86_stage}/worker-0": {"role": "pool_worker"}},
             )
             write_leaf_database(
                 sbsa_coordinator,
@@ -364,11 +477,13 @@ class CompactDatabaseTest(unittest.TestCase):
             sbsa = root / "sbsa.sqlite"
             hierarchical = root / "hierarchical.sqlite"
             duplicated = root / "duplicated.sqlite"
+            parallel = root / "parallel.sqlite"
             _merge([x86_coordinator, x86_worker, sbsa_coordinator], direct)
             _merge([x86_coordinator, x86_worker], x86)
             _merge([sbsa_coordinator], sbsa)
             _merge([x86, sbsa], hierarchical)
             _merge([x86, x86, sbsa, sbsa], duplicated)
+            _merge([x86_coordinator, x86_worker, sbsa_coordinator, x86_worker], parallel, workers=2)
 
             touch_query = (
                 "SELECT test, file, qualname, stage FROM touch_rows "
@@ -377,10 +492,15 @@ class CompactDatabaseTest(unittest.TestCase):
             meta_query = "SELECT test, stage, outcome FROM test_case_meta ORDER BY test, stage"
             direct_touches = _rows(direct, touch_query)
             direct_metadata = _rows(direct, meta_query)
-            for merged in (hierarchical, duplicated):
+            for merged in (hierarchical, duplicated, parallel):
                 with self.subTest(database=merged.name):
                     self.assertEqual(_rows(merged, touch_query), direct_touches)
                     self.assertEqual(_rows(merged, meta_query), direct_metadata)
+                    for view in ("taint_rows", "process_diagnostic_rows", "test_case_meta"):
+                        query = f"SELECT * FROM {view} ORDER BY 1, 2, 3"
+                        self.assertEqual(_rows(merged, query), _rows(direct, query))
+                    self.assertEqual(_rows(merged, "PRAGMA integrity_check"), [("ok",)])
+                    self.assertEqual(_rows(merged, "PRAGMA foreign_key_check"), [])
 
             self.assertEqual(
                 direct_metadata,
@@ -429,14 +549,14 @@ class CompactDatabaseTest(unittest.TestCase):
                         ("tensorrt_llm/shared.py", "shared"),
                     },
                 )
-                self.assertEqual(database.incomplete_capture_tests(), {sbsa_test})
+                self.assertEqual(database.incomplete_capture_tests(), {x86_test, sbsa_test})
                 self.assertEqual(
                     database.untrusted_tests(
                         "tensorrt_llm/worker.py",
                         (("tensorrt_llm/a.py", "run"),),
                         2,
                     ),
-                    {sbsa_test},
+                    {x86_test, sbsa_test},
                 )
 
 
