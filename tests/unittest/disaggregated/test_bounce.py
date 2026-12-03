@@ -12,10 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU-only unit tests for the native-disagg KV ``bounce`` module.
+"""Unit tests for the native-disagg KV ``bounce`` module, CPU-only except where they need a GPU.
 
 Covers sizing/OOM-guard math, the KV_AGENT_RESULT wire format, the NoBounceTransport
-no-op fallback, and the TP fan-in reserve/record/settle logic (GPU allocators/streams mocked).
+no-op fallback, the TP fan-in reserve/record/settle logic (GPU allocators/streams mocked), and,
+on a GPU, the stream ordering of the batched gather/scatter copy.
 """
 
 import queue
@@ -439,6 +440,89 @@ def test_transport_streams_do_not_sync_with_default_stream(monkeypatch):
 
     assert created == [btr.cudart.cudaStreamNonBlocking] * 2
     assert {transport._send_stream, transport._scatter_stream} == {0x1001, 0x1002}
+
+
+@pytest.mark.skipif(not _HAVE_TRANSPORT, reason="bounce.transport import needs CUDA bindings")
+def test_batched_copy_buffers_not_shared_with_pending_default_stream_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The batched copy's address buffer must not alias work pending on the default stream.
+
+    The copy runs on a non-blocking stream, which does not wait for that work.
+    """
+    torch = pytest.importorskip("torch")
+    from tensorrt_llm._torch.disaggregation.native.bounce import gather_scatter as gs
+
+    if not torch.cuda.is_available() or not gs._HAVE_TRITON:
+        pytest.skip("needs a GPU and Triton")
+    cudart = btr.cudart
+    monkeypatch.setattr(gs, "_meta_buffers", {})
+    # Record the stream that is current when the buffers are allocated; it must be the copy
+    # stream, whether or not the overlap below happens.
+    alloc_streams = []
+    get_meta_buffers = gs._get_meta_buffers
+
+    def recording_get_meta_buffers(
+        stream_handle: int, need: int, dev: "torch.device"
+    ) -> tuple["torch.Tensor", "torch.Tensor"]:
+        alloc_streams.append((torch.cuda.current_stream().cuda_stream, stream_handle))
+        return get_meta_buffers(stream_handle, need, dev)
+
+    monkeypatch.setattr(gs, "_get_meta_buffers", recording_get_meta_buffers)
+    # 1501 fragments need an address buffer of 3 * 1501 int64: an unusual size, so the next
+    # allocation of that size reuses the block freed below (`probe` checks this).
+    n, frag = 1501, 64
+    meta_elems = 3 * n
+    src = torch.randint(0, 256, (n, 2 * frag), dtype=torch.uint8, device="cuda")
+    dst = torch.zeros(n * frag, dtype=torch.uint8, device="cuda")
+    src_ptrs = src.data_ptr() + 2 * frag * np.arange(n, dtype=np.int64)
+    sizes = np.full(n, frag, dtype=np.int64)
+    offsets = frag * np.arange(n, dtype=np.int64)
+    warm_stream = btr.CUASSERT(cudart.cudaStreamCreateWithFlags(cudart.cudaStreamNonBlocking))[0]
+    stream = btr.CUASSERT(cudart.cudaStreamCreateWithFlags(cudart.cudaStreamNonBlocking))[0]
+    try:
+        # Compile the kernel on another stream first, so the call under test launches at once.
+        gs.gather_contiguous(dst.data_ptr(), src_ptrs, sizes, offsets, stream=warm_stream)
+        btr.CUASSERT(cudart.cudaStreamSynchronize(warm_stream))
+        dst.zero_()
+        victim = torch.full((meta_elems,), 7, dtype=torch.int64, device="cuda")
+        victim_ptr = victim.data_ptr()
+        torch.cuda.synchronize()
+
+        # Hold the default stream busy, queue a read of `victim` behind it, then free `victim`:
+        # the allocator hands its block to the next default-stream allocation of its size.
+        torch.cuda._sleep(int(5e8))
+        snapshot = victim.clone()
+        read_done = torch.cuda.Event()
+        read_done.record()
+        del victim
+        probe = torch.empty(meta_elems, dtype=torch.int64, device="cuda")
+        reused = probe.data_ptr() == victim_ptr
+        del probe
+
+        gs.gather_contiguous(dst.data_ptr(), src_ptrs, sizes, offsets, stream=stream)
+        read_queued = not read_done.query()
+        btr.CUASSERT(cudart.cudaStreamSynchronize(stream))
+        torch.cuda.synchronize()
+
+        assert len(alloc_streams) == 2
+        assert all(current == copy for current, copy in alloc_streams), (
+            "the address buffers were allocated with another stream current, not the copy stream"
+        )
+        assert torch.equal(dst, src[:, :frag].reshape(-1))
+        # The overlap happens only if the allocator handed back the freed block and the read was
+        # still queued when the gather ran.
+        if reused and read_queued:
+            assert bool((snapshot == 7).all()), "the copy's address buffer overwrote a pending read"
+    finally:
+        torch.cuda.synchronize()
+        # Free the cached buffers and release their memory while their streams exist: freeing a
+        # pinned buffer records an event on every stream that used it, and releasing an
+        # expandable segment synchronizes its stream.
+        gs._meta_buffers.clear()
+        torch.cuda.empty_cache()
+        btr.CUASSERT(cudart.cudaStreamDestroy(stream))
+        btr.CUASSERT(cudart.cudaStreamDestroy(warm_stream))
 
 
 def _recv_req(block_counts, rid=1, slice_id=0):

@@ -150,15 +150,7 @@ def _launch_batched_copy(
         return False
 
     dev = torch.device("cuda", torch.cuda.current_device())
-    # pack all three address arrays into one pinned buffer and one async copy, so the kernel is
-    # ordered after it
     stream_handle = int(stream)
-    pinned, devt = _get_meta_buffers(stream_handle, 3 * n, dev)
-    host = pinned.numpy()
-    host[:n] = dst_addrs
-    host[n : 2 * n] = src_addrs
-    host[2 * n : 3 * n] = nvec
-
     n_chunks = triton.cdiv(max_nvec, _BLOCK)
     grid = (n, n_chunks)
 
@@ -166,6 +158,17 @@ def _launch_batched_copy(
     # kernel finish before the refill
     ext_stream = torch.cuda.ExternalStream(stream_handle)
     with torch.cuda.stream(ext_stream):
+        # Allocate the buffers with the copy stream current. The caching allocator hands a freed
+        # block to the next allocation on the stream it was allocated on without waiting for that
+        # stream, so a block from the caller's (default) stream pool may still be read or written
+        # by work pending there, which this non-blocking stream does not wait for.
+        pinned, devt = _get_meta_buffers(stream_handle, 3 * n, dev)
+        # pack all three address arrays into one pinned buffer and one async copy, so the kernel
+        # is ordered after it
+        host = pinned.numpy()
+        host[:n] = dst_addrs
+        host[n : 2 * n] = src_addrs
+        host[2 * n : 3 * n] = nvec
         devt[: 3 * n].copy_(pinned[: 3 * n], non_blocking=True)
         _batched_copy_kernel[grid](
             devt[:n],
