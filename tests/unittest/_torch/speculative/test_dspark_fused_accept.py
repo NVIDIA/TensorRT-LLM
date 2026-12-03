@@ -399,28 +399,73 @@ def test_dspark_replicated_bf16_fused_target_head_e2e(temperature_only):
                     lm_head=pp_head,
                     draft_model=None,
                     logits_processor=LogitsProcessor(),
-                    model_config=SimpleNamespace(mapping=pp_map),
+                    model_config=SimpleNamespace(mapping=pp_map, max_batch_size=None),
                 )
                 if pp_rank == 0:
                     assert (
                         SpecDecOneEngineForCausalLM.prewarm_decode_kernels(pp_model, 64, True) == 0
                     )
 
-            # prewarm_decode_kernels populates both greedy and Gumbel buckets for eager serving,
-            # and spec_samples_sharded_temperature reports True for replicated fused BF16 heads.
-            from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import is_bf16_argmax_ready
+            # prewarm_decode_kernels populates both greedy/Gumbel verify buckets and K=1
+            # CompactTPArgmax buckets through the DSv4DSparkForCausalLM wrapper, while
+            # spec_samples_sharded_temperature reports True for replicated fused BF16 heads.
+            from unittest.mock import patch
+
+            from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import (
+                is_bf16_argmax_ready,
+                is_mxfp8_argmax_ready,
+            )
+            from tensorrt_llm._torch.models import modeling_dspark
+            from tensorrt_llm._torch.models.modeling_dspark_v41 import DSv41DSparkDraftModel
+            from tensorrt_llm._torch.models.modeling_speculative import VanillaMarkov
 
             worker.prepare_vocab_sharded_sampling(lm_head)
+            markov = VanillaMarkov(vocab_size=vocab, markov_rank=16).to(device)
+
+            def _make_dspark_wrapper(block_size: int):
+                draft_inner = DSv41DSparkDraftModel.__new__(DSv41DSparkDraftModel)
+                torch.nn.Module.__init__(draft_inner)
+                draft_inner.block_size = block_size
+                draft_inner.lm_head = lm_head
+                draft_inner._compact_tp_argmax = modeling_dspark.CompactTPArgmax()
+                draft_inner.mtp_layers = [SimpleNamespace(markov_head=markov, confidence_head=None)]
+                wrapper = modeling_dspark.DSv4DSparkForCausalLM.__new__(
+                    modeling_dspark.DSv4DSparkForCausalLM
+                )
+                torch.nn.Module.__init__(wrapper)
+                wrapper.dspark_model = draft_inner
+                return wrapper
+
+            k1_wrapper = _make_dspark_wrapper(block_size=1)
+            worker.set_draft_model(k1_wrapper)
             custom_lp = type("CustomLogitsProcessor", (), {})()
             prewarm_model = SimpleNamespace(
                 spec_worker=worker,
                 lm_head=lm_head,
-                draft_model=None,
+                draft_model=k1_wrapper,
                 logits_processor=custom_lp,
-                model_config=SimpleNamespace(mapping=mapping),
+                model_config=SimpleNamespace(mapping=mapping, max_batch_size=160),
             )
             assert SpecDecOneEngineForCausalLM.spec_samples_sharded_temperature.fget(prewarm_model)
-            SpecDecOneEngineForCausalLM.prewarm_decode_kernels(prewarm_model, 200, True)
+            k1_calls: list[int] = []
+            orig_k1 = k1_wrapper.dspark_model._compact_tp_argmax.prewarm_fused_k1
+
+            def _spy_k1(head_arg, max_rows_arg):
+                k1_calls.append(max_rows_arg)
+                return orig_k1(head_arg, max_rows_arg)
+
+            with patch.object(
+                k1_wrapper.dspark_model._compact_tp_argmax, "prewarm_fused_k1", side_effect=_spy_k1
+            ):
+                SpecDecOneEngineForCausalLM.prewarm_decode_kernels(prewarm_model, 200, True)
+            assert k1_calls == [160]
             for check_m in (1, 64, 200):
                 assert is_bf16_argmax_ready(check_m, vocab, device, gumbel=False)
                 assert is_bf16_argmax_ready(check_m, vocab, device, gumbel=True)
+            assert is_bf16_argmax_ready(129, vocab, device, add_base=True) or is_mxfp8_argmax_ready(
+                129, vocab, device, add_base=True
+            )
+
+            # block_size=2 must skip K=1 prewarm completely.
+            k2_wrapper = _make_dspark_wrapper(block_size=2)
+            assert k2_wrapper.prewarm_greedy_proposals(160) == 0

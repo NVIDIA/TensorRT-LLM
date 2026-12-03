@@ -2327,6 +2327,17 @@ class DSv4DSparkDraftModel(nn.Module):
         if self.uses_lagged_pre and is_full_vocab_head(self.lm_head, markov):
             self._compact_tp_argmax.prepare(self.lm_head, markov)
 
+    def prewarm_greedy_proposals(self, max_rows: int) -> int:
+        """Pre-compile reachable fused K=1 greedy proposal buckets up to ``max_rows`` requests."""
+        markov = self.mtp_layers[-1].markov_head
+        if (
+            self.block_size == 1
+            and self.uses_lagged_pre
+            and is_full_vocab_head(self.lm_head, markov)
+        ):
+            return self._compact_tp_argmax.prewarm_fused_k1(self.lm_head, max_rows)
+        return 0
+
     def _prepare_tp_attention(self) -> None:
         """Ready every stage's attention module for :func:`dspark_attention_forward_tp`.
 
@@ -3994,6 +4005,9 @@ class DSv4DSparkForCausalLM(nn.Module):
 
     def prepare_greedy_proposals(self):
         return self.dspark_model.prepare_greedy_proposals()
+
+    def prewarm_greedy_proposals(self, max_rows: int) -> int:
+        return self.dspark_model.prewarm_greedy_proposals(max_rows)
 
     def forks_backfill(self, captured, num_gens, width):
         return self.dspark_model.forks_backfill(captured, num_gens, width)

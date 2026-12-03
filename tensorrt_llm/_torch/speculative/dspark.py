@@ -991,8 +991,10 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 return False
         return True
 
-    def prewarm_fused_heads(self, lm_head: nn.Module, max_rows: int) -> int:
-        """Pre-compile reachable Blackwell fused BF16 verify kernels up to ``max_rows`` tokens."""
+    def prewarm_fused_heads(
+        self, lm_head: nn.Module, max_rows: int, max_requests: Optional[int] = None
+    ) -> int:
+        """Pre-compile reachable Blackwell fused verify and K=1 draft kernels up to capacity."""
         if max_rows <= 0:
             return 0
         compiled = 0
@@ -1002,6 +1004,24 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 compiled += group.prewarm_fused_argmax(max_rows)
             except Exception as e:
                 logger.warning(f"GroupShardedVerify fused argmax prewarm skipped: {e}")
+        draft_model = None if self._draft_model_ref is None else self._draft_model_ref()
+        prewarm_k1 = getattr(draft_model, "prewarm_greedy_proposals", None)
+        if (
+            callable(prewarm_k1)
+            and not self.return_confidence
+            and not self.spec_config.use_rejection_sampling
+            and self.guided_decoder is None
+            and self._d2t is None
+            and self.mapping is not None
+            and (
+                self.mapping.enable_attention_dp
+                or (self.mapping.pp_size == 1 and self.mapping.cp_size == 1)
+            )
+        ):
+            try:
+                compiled += prewarm_k1(max_rows if max_requests is None else max_requests)
+            except Exception as e:
+                logger.warning(f"Fused K=1 draft head prewarm skipped: {e}")
         if not self._supports_replicated_bf16_head(lm_head) or self.spec_config.enable_penalty:
             return compiled
         from ..kernels.blackwell.argmax_epilogue import (

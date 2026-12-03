@@ -2254,31 +2254,21 @@ class SpecDecOneEngineForCausalLM(DecoderModelForCausalLM[TModel, TConfig],
         if (self.model_config.mapping is not None
                 and not self.model_config.mapping.is_last_pp_rank()):
             return 0
+        max_batch_size = getattr(self.model_config, "max_batch_size", None)
+        max_requests = min(max_num_tokens, max_batch_size or max_num_tokens)
         compiled = 0
         if verify_batches and self.spec_worker is not None:
             try:
                 compiled += self.spec_worker.prewarm_fused_heads(
-                    self.lm_head, max_num_tokens)
+                    self.lm_head, max_num_tokens, max_requests=max_requests)
             except Exception as e:
                 logger.warning(
                     f"Fused target head prewarm skipped: {type(e).__name__}: {e}"
                 )
-        compact = getattr(self.draft_model, "_compact_tp_argmax", None)
-        if compact is not None and hasattr(compact, "prewarm_fused_k1"):
-            try:
-                draft_head = getattr(self.draft_model, "lm_head", None)
-                compiled += compact.prewarm_fused_k1(
-                    self.lm_head if draft_head is None else draft_head,
-                    max_num_tokens,
-                )
-            except Exception as e:
-                logger.warning(
-                    f"Fused K=1 draft head prewarm skipped: {type(e).__name__}: {e}"
-                )
         draft_head = getattr(self.spec_worker, "draft_head", None)
         if draft_head is not None and hasattr(draft_head, "prewarm_fused_gemm"):
             try:
-                compiled += draft_head.prewarm_fused_gemm(max_num_tokens)
+                compiled += draft_head.prewarm_fused_gemm(max_requests)
             except Exception as e:
                 logger.warning(
                     f"MXFP8DraftHead persistent GEMM prewarm skipped: {type(e).__name__}: {e}"
