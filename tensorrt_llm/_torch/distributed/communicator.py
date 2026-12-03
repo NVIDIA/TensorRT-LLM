@@ -332,11 +332,17 @@ class Distributed(ABC):
     # (no pickle); the defaults below reuse the object paths, sending plain
     # int lists so the pickled payload stays small on every backend.
 
-    def tp_allgather_int64(self, values: ArrayLike) -> np.ndarray:
+    def tp_allgather_int64(self,
+                           values: ArrayLike,
+                           *,
+                           prefer_cpu: bool = False) -> np.ndarray:
         """All-gather a fixed-size int64 vector across the TP group.
 
         Returns an int64 array of shape ``[tp_size, len(values)]`` whose row
         *i* is rank *i*'s vector. Every rank must pass the same length.
+        ``prefer_cpu`` keeps it on the CPU transport (see :meth:`broadcast`),
+        for example for an error vote that must still work after a CUDA
+        error. Every rank must pass the same value.
         """
         vec = np.asarray(values, dtype=np.int64).reshape(-1)
         gathered = self.tp_allgather(vec.tolist(), small_payload=True)
@@ -958,7 +964,11 @@ class MPIDist(Distributed):
         comm.Bcast([buf, MPI.INT64_T], root=root)
         return buf
 
-    def tp_allgather_int64(self, values: ArrayLike) -> np.ndarray:
+    def tp_allgather_int64(self,
+                           values: ArrayLike,
+                           *,
+                           prefer_cpu: bool = False) -> np.ndarray:
+        # prefer_cpu is a no-op here: MPI buffer collectives are host-side.
         return self._allgather_int64_comm(self.tp_comm, values)
 
     def cp_allgather_int64(self, values: ArrayLike) -> np.ndarray:
@@ -1270,38 +1280,47 @@ class TorchDist(Distributed):
         """
         staging = self._cuda_obj_staging.get(pg)
         if staging is None:
-            staging = {
-                "size_in":
-                torch.empty(1, dtype=torch.int64, device="cuda"),
-                "size_out":
-                torch.empty(pg.size(), dtype=torch.int64, device="cuda"),
-                "pinned_size":
-                torch.empty(1, dtype=torch.int64, pin_memory=prefer_pinned()),
-                "pinned": {},
-                # Broadcast staging (root side). Separate from the allgather
-                # buffers above: the root's copies out of these are
-                # asynchronous and only fenced by ``bcast_fence``, while the
-                # allgather mirrors are rewritten by the host immediately.
-                "bcast_size":
-                torch.empty(1, dtype=torch.int64, device="cuda"),
-                "bcast_pinned_size":
-                torch.empty(1, dtype=torch.int64, pin_memory=prefer_pinned()),
-                "bcast_pinned":
-                None,
-                "bcast_fence":
-                None,
-            }
+            # The buffers outlive the call and are written in place on later
+            # calls, which may run outside inference mode: never allocate them
+            # as inference tensors (the first call can come from a forward).
+            with torch.inference_mode(False):
+                staging = self._new_cuda_obj_staging(pg)
             self._cuda_obj_staging[pg] = staging
         return staging
+
+    @staticmethod
+    def _new_cuda_obj_staging(pg) -> dict:
+        return {
+            "size_in":
+            torch.empty(1, dtype=torch.int64, device="cuda"),
+            "size_out":
+            torch.empty(pg.size(), dtype=torch.int64, device="cuda"),
+            "pinned_size":
+            torch.empty(1, dtype=torch.int64, pin_memory=prefer_pinned()),
+            "pinned": {},
+            # Broadcast staging (root side). Separate from the allgather
+            # buffers above: the root's copies out of these are
+            # asynchronous and only fenced by ``bcast_fence``, while the
+            # allgather mirrors are rewritten by the host immediately.
+            "bcast_size":
+            torch.empty(1, dtype=torch.int64, device="cuda"),
+            "bcast_pinned_size":
+            torch.empty(1, dtype=torch.int64, pin_memory=prefer_pinned()),
+            "bcast_pinned":
+            None,
+            "bcast_fence":
+            None,
+        }
 
     @staticmethod
     def _cuda_obj_pinned(staging: dict, numel: int,
                          dtype: torch.dtype) -> torch.Tensor:
         buf = staging["pinned"].get(dtype)
         if buf is None or buf.numel() < numel:
-            buf = torch.empty(max(numel, 1),
-                              dtype=dtype,
-                              pin_memory=prefer_pinned())
+            with torch.inference_mode(False):
+                buf = torch.empty(max(numel, 1),
+                                  dtype=dtype,
+                                  pin_memory=prefer_pinned())
             staging["pinned"][dtype] = buf
         return buf[:numel]
 
@@ -1452,9 +1471,12 @@ class TorchDist(Distributed):
                 if nbytes:
                     pinned = staging["bcast_pinned"]
                     if pinned is None or pinned.numel() < nbytes:
-                        pinned = torch.empty(nbytes,
-                                             dtype=torch.uint8,
-                                             pin_memory=prefer_pinned())
+                        # Persistent like the staging buffers: never an
+                        # inference tensor (see _cuda_obj_staging_for).
+                        with torch.inference_mode(False):
+                            pinned = torch.empty(nbytes,
+                                                 dtype=torch.uint8,
+                                                 pin_memory=prefer_pinned())
                         staging["bcast_pinned"] = pinned
                     pinned[:nbytes].numpy()[:] = np.frombuffer(data,
                                                                dtype=np.uint8)
@@ -1487,10 +1509,14 @@ class TorchDist(Distributed):
         key = ("bcast_header", width)
         buffers = staging.get(key)
         if buffers is None:
-            buffers = (torch.empty(width, dtype=torch.int64, device="cuda"),
-                       torch.empty(width,
-                                   dtype=torch.int64,
-                                   pin_memory=prefer_pinned()))
+            # Persistent like the staging buffers and rewritten by every later
+            # broadcast of this width: never inference tensors (see
+            # _cuda_obj_staging_for).
+            with torch.inference_mode(False):
+                buffers = (torch.empty(width, dtype=torch.int64, device="cuda"),
+                           torch.empty(width,
+                                       dtype=torch.int64,
+                                       pin_memory=prefer_pinned()))
             staging[key] = buffers
         return buffers
 
@@ -1716,7 +1742,10 @@ class TorchDist(Distributed):
                                    group=self.mapping.tp_group_pg)
             return output_list
 
-    def tp_allgather_int64(self, values: ArrayLike) -> np.ndarray:
+    def tp_allgather_int64(self,
+                           values: ArrayLike,
+                           *,
+                           prefer_cpu: bool = False) -> np.ndarray:
         """Fixed-size int64 TP all-gather on the CUDA-staged CPU-tensor path.
 
         The base implementation ships the vector as a pickled object, which on
@@ -1726,15 +1755,27 @@ class TorchDist(Distributed):
         instead -- one kernel and one sync, the same transport as the
         attention-DP RankState exchange. Falls back to the base path when the
         object-collective groups are unavailable (kill switch, graph capture),
-        a rank-consistent condition (see ``_cuda_obj_pg``).
+        a rank-consistent condition (see ``_cuda_obj_pg``). ``prefer_cpu``
+        gathers the CPU tensor on the TP group's CPU backend instead, with no
+        CUDA work.
         """
-        vote_pg = self._cuda_obj_pg("tp")
-        if vote_pg is None:
-            return super().tp_allgather_int64(values)
+        if prefer_cpu:
+            vote_pg = None
+        else:
+            vote_pg = self._cuda_obj_pg("tp")
+            if vote_pg is None:
+                return super().tp_allgather_int64(values)
         vec = torch.from_numpy(
             np.ascontiguousarray(
                 np.asarray(values, dtype=np.int64).reshape(-1)))
-        rows = self._cuda_allgather_cpu_tensor(vec, vote_pg)
+        if vote_pg is None:
+            rows = [
+                torch.empty_like(vec)
+                for _ in range(self.mapping.tp_group_pg.size())
+            ]
+            dist.all_gather(rows, vec, group=self.mapping.tp_group_pg)
+        else:
+            rows = self._cuda_allgather_cpu_tensor(vec, vote_pg)
         return torch.stack(rows).numpy().astype(np.int64, copy=False).reshape(
             len(rows), -1)
 
