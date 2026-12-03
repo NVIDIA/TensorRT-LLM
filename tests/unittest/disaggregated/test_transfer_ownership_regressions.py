@@ -25,12 +25,14 @@ from unittest.mock import DEFAULT, Mock
 
 import numpy as np
 import pytest
+import torch
 
 import tensorrt_llm._torch.disaggregation.native.transfer as transfer_mod
 import tensorrt_llm._torch.disaggregation.transceiver as transceiver_mod
 from tensorrt_llm import DisaggregatedParams
 from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
+from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxBuffer, prompt_embeds_identity
 from tensorrt_llm._torch.disaggregation.native.extent import CacheExtent, Chunk
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     AgentResult,
@@ -45,6 +47,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
 from tensorrt_llm.bindings import DataType, LlmRequestState
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 
 _KV_RESULT_REPORT_TOKEN = b"report-token-123"
 
@@ -4453,6 +4456,53 @@ def test_receiver_in_doubt_retains_destination_and_closes_admission(
         )
 
     # This test intentionally models evidence that never settles.
+    session._closed = True
+    receiver._sessions.clear()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("matching", [True, False])
+def test_owned_receiver_checks_prompt_embeds_identity(matching: bool) -> None:
+    # Under physical ownership the auxiliary writer settles through the owner,
+    # and a differing prompt_embeds identity still fails the receive.
+    rid = 104
+    receiver = _make_owned_receiver()
+    aux = AuxBuffer(max_slot_num=1, beam_width=1, max_draft_len=0, device="cpu")
+    request = SimpleNamespace(
+        get_last_tokens=lambda: [7],
+        py_draft_tokens=[],
+        py_disaggregated_params=None,
+        prompt_len=2,
+        cached_tokens=0,
+        py_prompt_embeds=build_prompt_embeds([1, 2], torch.ones(2, 4))[1].identity_only(),
+    )
+    session = RxSession(
+        request_id=rid,
+        params=DisaggregatedParams(
+            disagg_request_id=rid, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+        ),
+        receiver=receiver,
+        aux_buffer=aux,
+        prompt_embeds_identity=prompt_embeds_identity(request),
+    )
+    task = session.prepare_receive(_sole_piece())
+    assert task is not None
+    task.expected_transfers = 1
+    assert session.try_begin_transfer(task.slice_id, set(), writer_cohort={0})
+    if not matching:
+        request.py_prompt_embeds = None
+    aux.fill_slot(session.aux_slot, request)
+
+    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+
+    if matching:
+        assert session._aux_status == transfer_mod.TaskStatus.TRANSFERRED
+    else:
+        assert session._aux_status == transfer_mod.TaskStatus.ERROR
+        assert session.status == SessionStatus.ERROR
+        assert "prompt_embeds" in str(session.exception)
+    assert session._aux_physical_owner.resources_drained
+
     session._closed = True
     receiver._sessions.clear()
 
