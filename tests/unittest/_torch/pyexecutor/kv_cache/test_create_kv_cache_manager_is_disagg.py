@@ -16,12 +16,12 @@
 
 It is one of the keyword arguments every branch gives a V2 manager, so it also reaches
 a `MambaHybridCacheManagerV2` subclass that a model declares
-(`RuntimeHooks.kv_cache_manager_cls`) for a configuration the family predicates do not
-mark as hybrid, which the attention-only or MLA branch then builds. V1 managers do not
-read it and are not given it.
+(`RuntimeHooks.kv_cache_manager_cls`) while its model class declares no recurrent
+state, which the attention-only or MLA branch then builds. V1 managers do not read it
+and are not given it.
 
 Each case also checks which branch built the manager, from the shape of the call, so a
-predicate patch that stops applying cannot silently test another branch.
+patch that stops applying cannot silently test another branch.
 """
 
 from types import SimpleNamespace
@@ -30,7 +30,7 @@ from typing import Any
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends.sparse import glm_kpool
+import tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.legacy as legacy
 from tensorrt_llm._torch.pyexecutor import _util
 from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -40,22 +40,14 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, KVCacheManager
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
 
-#: The predicate of `_util` that selects each branch of `_create_kv_cache_manager`.
-_BRANCH_PREDICATES = {
-    "kda": "is_kimi_linear",
-    "glm5_next": None,  # `config_utils.is_glm5_next`, in the KDA branch
-    "mla": "is_mla",
-    "mamba2": "is_nemotron_hybrid",
-    "gdn": "is_qwen3_hybrid",
-    "attention": None,
-}
-_HYBRID_BRANCHES = ("kda", "mamba2", "gdn")
-_ATTENTION_BRANCHES = ("attention", "mla")
-#: A hybrid branch's family, from the conv-state layout (V2) or model type (V1) it passes.
-_HYBRID_FAMILY = {"x_b_c": "mamba2", "nemotron_hybrid": "mamba2", "qwen3_next": "gdn"}
+#: The branches of `_create_kv_cache_manager`: the one for a model class that declares
+#: recurrent state, the MLA one and the attention-only one.
+_BRANCHES = ("recurrent", "mla", "attention")
+_ATTENTION_BRANCHES = ("mla", "attention")
 
 
 def _capturing(manager_cls: type) -> type:
@@ -73,37 +65,40 @@ def _capturing(manager_cls: type) -> type:
 def _branch_of(manager: Any) -> str:
     """The branch that built `manager`, from its call.
 
-    The hybrid branches pass the recurrent-state geometry positionally before the cache
-    config and type, the others only the config and type. The KDA and MLA branches build a
+    The recurrent branch passes keyword arguments alone, with the recurrent-state geometry:
+    `mamba_params` for a V2 manager, `mamba_d_state` and its siblings for a V1 one. The
+    other branches pass the cache config and type positionally; the MLA branch builds a
     key-only cache.
     """
-    key_only = manager.args[-1] == CacheTypeCpp.SELFKONLY
-    if len(manager.args) == 2:
-        return "mla" if key_only else "attention"
-    if key_only:
-        return "glm5_next" if "index_state_dim" in manager.kwargs else "kda"
-    return _HYBRID_FAMILY.get(
-        manager.kwargs.get("model_type") or manager.kwargs.get("conv_state_layout"), "gdn"
-    )
+    if not manager.args:
+        assert "mamba_params" in manager.kwargs or "mamba_d_state" in manager.kwargs
+        return "recurrent"
+    assert len(manager.args) == 2
+    return "mla" if manager.args[1] == CacheTypeCpp.SELFKONLY else "attention"
+
+
+def _legacy_arguments(
+    manager_cls: type,
+    config: object,
+    quant_config: object,
+    mamba_params: MambaKVCacheParams,
+    model: object,
+    *,
+    num_kv_heads: int,
+    head_dim: int,
+) -> tuple:
+    """A V1 hybrid manager's attention geometry, with no family arguments."""
+    return CacheTypeCpp.SELF, num_kv_heads, head_dim, {}
 
 
 def _build(monkeypatch: pytest.MonkeyPatch, branch: str, manager_cls: type, is_disagg: bool) -> Any:
     """Build `manager_cls` through the branch of `_create_kv_cache_manager` named `branch`."""
-    predicates = (
-        "is_kimi_linear",
-        "is_mla",
-        "is_nemotron_hybrid",
-        "is_qwen3_hybrid",
-        "is_qwen4_exp",
+    # The recurrent branch is taken for a model class that declares recurrent state.
+    declaration = (
+        SimpleNamespace(recurrent_layer_mask=[True, False]) if branch == "recurrent" else None
     )
-    for name in predicates:
-        monkeypatch.setattr(_util, name, lambda config: False)
-    monkeypatch.setattr(_util.config_utils, "is_glm5_next", lambda config: branch == "glm5_next")
-    if branch == "glm5_next":
-        monkeypatch.setattr(_util.config_utils, "unwrap_glm5_next_text_config", lambda c: c)
-        monkeypatch.setattr(glm_kpool, "glm_kpool_index_state_dim", lambda model_config: 16)
-    if _BRANCH_PREDICATES[branch] is not None:
-        monkeypatch.setattr(_util, _BRANCH_PREDICATES[branch], lambda config: True)
+    monkeypatch.setattr(_util, "resolve_recurrent_state_spec", lambda config, **kwargs: declaration)
+    monkeypatch.setattr(_util, "is_mla", lambda config: branch == "mla")
     mamba_params = MambaKVCacheParams(
         state_size=16,
         conv_kernel=4,
@@ -120,6 +115,8 @@ def _build(monkeypatch: pytest.MonkeyPatch, branch: str, manager_cls: type, is_d
     monkeypatch.setattr(
         _util, "extract_mamba_kv_cache_params", lambda *args, **kwargs: mamba_params
     )
+    # `legacy.py` takes a V1 hybrid manager's family arguments from the family predicates.
+    monkeypatch.setattr(legacy, "legacy_recurrent_manager_arguments", _legacy_arguments)
     pretrained_config = SimpleNamespace(
         vocab_size=1024,
         hidden_size=64,
@@ -133,7 +130,7 @@ def _build(monkeypatch: pytest.MonkeyPatch, branch: str, manager_cls: type, is_d
     manager = _util._create_kv_cache_manager(
         model_engine=None,
         kv_cache_manager_cls=manager_cls,
-        mapping=SimpleNamespace(enable_attention_dp=False),
+        mapping=Mapping(),
         kv_cache_config=KvCacheConfig(),
         tokens_per_block=32,
         max_seq_len=256,
@@ -153,7 +150,7 @@ def _build(monkeypatch: pytest.MonkeyPatch, branch: str, manager_cls: type, is_d
 
 
 @pytest.mark.parametrize("is_disagg", [True, False])
-@pytest.mark.parametrize("branch", list(_BRANCH_PREDICATES))
+@pytest.mark.parametrize("branch", _BRANCHES)
 def test_a_hybrid_v2_manager_gets_is_disagg_once(
     monkeypatch: pytest.MonkeyPatch, branch: str, is_disagg: bool
 ) -> None:
@@ -171,7 +168,7 @@ def test_an_attention_v2_manager_gets_is_disagg(
 
 @pytest.mark.parametrize(
     "branch, manager_cls",
-    [(branch, CppMambaHybridCacheManager) for branch in _HYBRID_BRANCHES]
+    [("recurrent", CppMambaHybridCacheManager)]
     + [(branch, KVCacheManager) for branch in _ATTENTION_BRANCHES],
 )
 def test_a_v1_manager_gets_no_is_disagg(
