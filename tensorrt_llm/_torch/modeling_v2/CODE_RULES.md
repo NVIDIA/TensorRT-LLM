@@ -290,8 +290,8 @@ Optimizing one kind of step does not affect another.
 
 **Not an exception**
 
-- A kernel choice written in `forward` or in a function it calls, other than a
-  choice between op sequences by row count.
+- A choice between kernels for the same computation, written in `forward` or
+  in a function it calls.
 
 ## Op
 
