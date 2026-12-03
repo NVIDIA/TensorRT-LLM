@@ -4,7 +4,11 @@
 
 import pytest
 import torch
-from _torch.modeling_v2.models.qwen3_5.test_routing import _llm_args, _model_config, _qwen38_config
+from _torch.modeling_v2.models.qwen3_5._qwen38_configs import (
+    _llm_args,
+    _model_config,
+    _qwen38_config,
+)
 
 from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
 

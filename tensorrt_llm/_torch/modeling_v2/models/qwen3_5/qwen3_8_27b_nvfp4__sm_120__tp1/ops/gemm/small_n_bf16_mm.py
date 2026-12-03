@@ -7,15 +7,15 @@ launches N/16 CTAs walking K serially (M 2-4), a dot + reduce pair (M = 1), or s
 plus a separate reduce (M 5-16) -- all latency-bound on a 1 MB weight. Up to
 `GEMV_MAX_ROWS` rows the op runs a Triton CUDA-core GEMV instead (``_small_n_gemv``: one
 program per (weight row, activation row), the whole K unrolled, one short launch); above
-it, cuBLAS (``trtllm::cublas_mm``).
+it, cuBLAS (the catalog's ``cublas_mm``).
 """
 
 from __future__ import annotations
 
 import torch
 
-import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 
 from ._small_n_gemv import small_n_gemv
 
@@ -67,7 +67,7 @@ class SmallNBf16Mm(OpWrapper):
     def __call__(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         if x.shape[0] <= GEMV_MAX_ROWS:
             return small_n_gemv(x, weight)
-        return torch.ops.trtllm.cublas_mm(x, weight.t(), None, None, 0, None)
+        return cublas_mm(x, weight.t())
 
     def reference(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         """fp32-accumulated (TF32 off), one rounding."""
