@@ -1694,6 +1694,13 @@ class TorchDist(Distributed):
         A scalar that neither dtype can hold also fails on every rank, before
         the value collective, so a rank-local conversion error cannot leave
         its peers stuck in a collective.
+
+        Protocol/version note: this path performs an extra metadata all_reduce
+        (int32x3 MAX) before the value all_reduce. All ranks in the same active
+        process group must use the same protocol version/code; mixed old/new
+        ranks will desynchronize collectives. There is no in-call version
+        handshake. If deploying across versions, drain/recreate process groups
+        so every participant runs the same implementation.
         """
         is_float = int(isinstance(obj, float) and not isinstance(obj, bool))
 
@@ -1738,6 +1745,11 @@ class TorchDist(Distributed):
         obj: int | float | torch.Tensor,
         op: ReduceOp = ReduceOp.SUM,
     ):
+        # NOTE: Python int/float scalars use a rank-uniform metadata negotiation
+        # on the CPU fallback (extra collective before the value reduction).
+        # All participating ranks must call with the same kind (all scalars via
+        # this path, or all tensors via the tensor path); mixing a scalar rank
+        # with a tensor rank is not supported and will desynchronize collectives.
         is_base_type = isinstance(obj, int) or isinstance(obj, float)
         if is_base_type:
             vote_pg = self._cuda_obj_pg("world")
@@ -1754,6 +1766,11 @@ class TorchDist(Distributed):
         obj: int | float | torch.Tensor,
         op: ReduceOp = ReduceOp.SUM,
     ):
+        # NOTE: Python int/float scalars use a rank-uniform metadata negotiation
+        # on the CPU fallback (extra collective before the value reduction).
+        # All participating ranks must call with the same kind (all scalars via
+        # this path, or all tensors via the tensor path); mixing a scalar rank
+        # with a tensor rank is not supported and will desynchronize collectives.
         is_base_type = isinstance(obj, int) or isinstance(obj, float)
         if is_base_type:
             vote_pg = self._cuda_obj_pg("tp")

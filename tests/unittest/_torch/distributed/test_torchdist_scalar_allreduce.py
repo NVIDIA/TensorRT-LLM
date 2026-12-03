@@ -77,6 +77,8 @@ def _values(case: str, rank: int) -> tuple[str, Any, Any]:
         return "allreduce", 12 if rank == 0 else 10.5, ReduceOp.BAND
     if case == "overflow_int_rejected":
         return "allreduce", 2**63 if rank == 0 else 1, ReduceOp.SUM
+    if case == "huge_int_float64_overflow_rejected":
+        return "allreduce", (10**400 if rank == 0 else 1.0), ReduceOp.SUM
     raise ValueError(case)
 
 
@@ -129,7 +131,7 @@ def _worker(rank: int, port: int, case: str) -> None:
     if case == "band_float_rejected":
         with pytest.raises(ValueError, match="integer scalars on every rank"):
             getattr(td, method)(value, op=op)
-    elif case == "overflow_int_rejected":
+    elif case in ("overflow_int_rejected", "huge_int_float64_overflow_rejected"):
         with pytest.raises(ValueError, match="not representable"):
             getattr(td, method)(value, op=op)
     else:
@@ -178,6 +180,7 @@ def _run_case(case: str) -> None:
         "tp_sum_int_float",
         "band_float_rejected",
         "overflow_int_rejected",
+        "huge_int_float64_overflow_rejected",
     ],
 )
 def test_scalar_allreduce_cpu_contract(case: str) -> None:
