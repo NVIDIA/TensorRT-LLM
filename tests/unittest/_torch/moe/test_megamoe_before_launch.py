@@ -9,6 +9,7 @@ forward must issue the statistic-allreduce wait once and before every fused laun
 import pytest
 import torch
 
+import tensorrt_llm.bindings.internal.runtime as _tbr
 from tensorrt_llm._torch.utils import ActivationType
 
 _WORLD = 4
@@ -212,6 +213,10 @@ def _eplb_worker_impl(backend_name: str) -> dict:
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.device_count() < _WORLD,
     reason=f"needs {_WORLD} GPUs",
+)
+@pytest.mark.skipif(
+    torch.cuda.is_available() and not _tbr.is_host_accessible_device_memory_supported(),
+    reason="online EPLB needs host-accessible device memory",
 )
 @pytest.mark.threadleak(enabled=False)  # the pool's manager thread persists by design
 @pytest.mark.parametrize("backend_name", sorted(_EPLB_BACKENDS))
