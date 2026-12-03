@@ -2183,8 +2183,14 @@ class SpecWorkerBase(nn.Module, ABC):
         :meth:`takes_fused_target_head` holds."""
         return lm_head
 
-    def prewarm_fused_heads(self, lm_head: nn.Module, max_rows: int) -> int:
-        """JIT-compile reachable fused target/draft head kernels up to ``max_rows`` tokens.
+    def prewarm_fused_heads(
+        self,
+        lm_head: nn.Module,
+        max_rows: int,
+        max_requests: Optional[int] = None,
+    ) -> int:
+        """JIT-compile reachable fused target/draft head kernels up to ``max_rows`` tokens
+        (and ``max_requests`` requests for per-request draft heads).
 
         Called at startup through :meth:`SpecDecOneEngineForCausalLM.prewarm_decode_kernels`
         so eager serving steps never compile inline while peer ranks wait in collectives.
