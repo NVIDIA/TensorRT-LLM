@@ -254,10 +254,12 @@ class _ExecutorMemoryMonitor:
         ]
         if any(sample.process_taken is None for sample in self._samples):
             completed_lines.append(monitor_startup.DEVICE_WIDE_NOTE)
+        failed_name = self.memory_type_friendly_names.get(
+            failed.stage, failed.name)
         msg = "\n".join([
             msg,
             "",
-            f"The following component could not be created: {failed.name}",
+            f"The following component could not be created: {failed_name}",
             f"Total GPU memory (GiB): {self._bytes_to_gib(self._total_gpu_memory_bytes):.2f}",
             f"Free GPU memory before component creation attempt (GiB): {self._bytes_to_gib(failed.free_before):.2f}",
             "",
@@ -279,6 +281,8 @@ class _ExecutorMemoryMonitor:
 
         free_gpu_memory_bytes_pre = torch.cuda.mem_get_info()[0]
         monitor_process_pre = monitor_startup.begin_stage(current_stage.value)
+        friendly_name = self.memory_type_friendly_names.get(
+            current_stage, current_stage.value)
 
         try:
             # Tag what the step allocates so the memory monitor can name its
@@ -288,7 +292,9 @@ class _ExecutorMemoryMonitor:
         except Exception as e:
             failed = monitor_startup.record_stage(current_stage.value,
                                                   free_gpu_memory_bytes_pre,
-                                                  None, monitor_process_pre)
+                                                  None,
+                                                  monitor_process_pre,
+                                                  name=friendly_name)
             explanation = self._maybe_explain_if_oom(e, failed)
             if explanation is None:
                 raise  # not an OOM
@@ -298,7 +304,8 @@ class _ExecutorMemoryMonitor:
             sample = monitor_startup.record_stage(current_stage.value,
                                                   free_gpu_memory_bytes_pre,
                                                   free_gpu_memory_bytes_post,
-                                                  monitor_process_pre)
+                                                  monitor_process_pre,
+                                                  name=friendly_name)
             self._samples.append(sample)
 
 
