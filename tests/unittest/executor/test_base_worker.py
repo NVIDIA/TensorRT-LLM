@@ -1298,12 +1298,14 @@ def test_worker_continues_streamed_request_after_rank_failure(monkeypatch):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "case", ["two_sequences", "logits", "logprobs", "not_streaming"])
+    "case",
+    ["two_sequences", "logits", "logprobs", "perf_metrics", "not_streaming"])
 def test_worker_fails_request_it_cannot_continue(monkeypatch, case):
     """Check that a request a continuation cannot finish gets its RankFailureError after output.
 
     With logprobs, even only the sampled token's (0), the client's cumulative log probability
-    would restart with a continuation.
+    would restart with a continuation; with perf metrics, the client's would time only the
+    continuation.
     """
     worker, helper = _ipc_worker(monkeypatch)
     sampling = {
@@ -1316,6 +1318,9 @@ def test_worker_fails_request_it_cannot_continue(monkeypatch, case):
         },
         "logprobs": {
             "logprobs": 0
+        },
+        "perf_metrics": {
+            "return_perf_metrics": True
         },
         "not_streaming": {},
     }[case]

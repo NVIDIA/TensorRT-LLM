@@ -148,7 +148,8 @@ node's ranks are not in the deployment (check `--rejoin-node`, `--nodes` and the
   request whose prompt is the original prompt plus the tokens already sent, with `max_tokens` and `min_tokens` reduced
   by them, so the client's stream goes on with only new tokens and finishes normally. That holds when the request
   has one sequence (`n` and `best_of` are 1, no beam search) and uses no guided decoding, logits processor, logprobs,
-  prompt logprobs, context or generation logits, routed experts or additional model outputs, and has no multimodal input
+  prompt logprobs, context or generation logits, routed experts, perf metrics or additional model outputs, and has no
+  multimodal input
   and no disaggregated parameters. Any other request that already streamed output cannot continue: it fails with
   HTTP 503 and the error code `rank_failure`, or its started stream ends with an error event of that code, and the
   client discards the output and sends the request again. A request that was resubmitted runs again after each later
