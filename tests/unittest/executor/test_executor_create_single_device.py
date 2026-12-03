@@ -126,13 +126,32 @@ def test_process_pool_session_runs_and_shuts_down():
         session.shutdown(wait=True)
 
 
-def test_process_pool_session_abort_kills_its_workers():
+def _block_after_ready(ready_file):
+    """Source for a worker task that signals it is running, then blocks."""
+    return (
+        "import pathlib, time;"
+        f" pathlib.Path({str(ready_file)!r}).write_text('ready');"
+        " time.sleep(600)"
+    )
+
+
+def _wait_for(path, timeout=30):
+    """Wait for a readiness file, with a protective timeout."""
+    deadline = time.monotonic() + timeout
+    while not os.path.exists(path):
+        assert time.monotonic() < deadline, f"{path} was not created in {timeout} s"
+        time.sleep(0.05)
+
+
+def test_process_pool_session_abort_kills_its_workers(tmp_path):
     session = ProcessPoolExecutorSession(
         n_workers=1, mp_context=multiprocessing.get_context("spawn")
     )
     session.submit_sync(abs, -1)
     workers = list(session.mpi_pool._processes.values())
-    session.submit(time.sleep, 60)
+    ready = tmp_path / "ready"
+    session.submit(exec, _block_after_ready(ready))
+    _wait_for(ready)
 
     session.abort()
 
@@ -143,15 +162,23 @@ def test_process_pool_session_abort_kills_its_workers():
 
 _ABANDON_WITH_A_STUCK_WORKER = """
 import multiprocessing
+import os
+import sys
 import time
 
 from tensorrt_llm.executor.utils import ProcessPoolExecutorSession
 
 if __name__ == "__main__":
+    ready_file, task = sys.argv[1], sys.argv[2]
     session = ProcessPoolExecutorSession(
         n_workers=1, mp_context=multiprocessing.get_context("spawn"))
     session.submit_sync(abs, -1)
-    session.submit(time.sleep, 600)
+    session.submit(exec, task)
+    deadline = time.monotonic() + 30
+    while not os.path.exists(ready_file):
+        if time.monotonic() > deadline:
+            sys.exit("the worker never started its task")
+        time.sleep(0.05)
     session.abandon()
 """
 
@@ -160,7 +187,11 @@ def test_process_pool_session_abandon_lets_the_interpreter_exit(tmp_path):
     """A stuck worker must not hang interpreter exit once a dead engine is abandoned."""
     script = tmp_path / "abandon_with_a_stuck_worker.py"
     script.write_text(_ABANDON_WITH_A_STUCK_WORKER)
-    proc = subprocess.Popen([sys.executable, str(script)], start_new_session=True)
+    ready = tmp_path / "ready"
+    proc = subprocess.Popen(
+        [sys.executable, str(script), str(ready), _block_after_ready(ready)],
+        start_new_session=True,
+    )
     try:
         assert proc.wait(timeout=120) == 0
     finally:
