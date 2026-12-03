@@ -3885,6 +3885,16 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 and not getattr(kernel, "combine_dedup", False)
                 and int(combine_output.shape[0]) > 0
             )
+            if (
+                skip_reduce
+                and _capturing
+                and self.ready_generation_from_device
+                and self.tactic_autotune
+                and (cache_key, "skip_topk_reduce") not in self.__class__.kernel_cache
+            ):
+                # Tuning warms the finalized variant; if the deferred variant was not primed before
+                # parent-graph capture, fall back to the prepared finalized kernel instead of failing.
+                skip_reduce = False
             launch_cache_key = (cache_key, "skip_topk_reduce") if skip_reduce else cache_key
             # The cache key distinguishes helper topology, generation ABI, and skip_topk_reduce.
             cached = self.__class__.kernel_cache.get(launch_cache_key)
@@ -3933,13 +3943,14 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 if getattr(launch_kernel, "fuse_shared", False):
                     ws = launch_kernel._device_workspace
                     sh_reg = launch_kernel.shared_output_region
+                    sh_base = local_workspace.view(torch.uint8)
+                    if ws.region(sh_reg).buffer_space == "tmp":
+                        sh_base = sh_base[_megamoe_tmp_buffer_span(launch_kernel)[0] :]
                     sh_off = int(ws.offset(sh_reg))
                     sh_nbytes = int(ws.nbytes(sh_reg))
                     sh_stride = tuple(int(s) for s in ws.stride(sh_reg))
                     shared_out = torch.as_strided(
-                        local_workspace.view(torch.uint8)[sh_off : sh_off + sh_nbytes].view(
-                            torch.bfloat16
-                        ),
+                        sh_base[sh_off : sh_off + sh_nbytes].view(torch.bfloat16),
                         (rows, int(self.hidden_size)),
                         sh_stride,
                     )

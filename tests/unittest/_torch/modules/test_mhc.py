@@ -2964,6 +2964,13 @@ def test_post_collapse_norm_lossless_fold_bitwise() -> None:
             num_experts=bf_ne,
             single_round=False,
         )
+        assert bf_p.fold_spec(m_v2, hidden, res2.device) == (
+            "bf16_two",
+            topk,
+            True,
+            bf_ne,
+            bf_idx.dtype == torch.int32,
+        )
         out_res, out_li = mhc_post_collapse_norm(
             bf_p, res2, post2, comb2, pre2, weight2, V41_RMS_NORM_EPS
         )
