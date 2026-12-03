@@ -496,6 +496,7 @@ def test_decoder_capture_and_replay_named_capacity(
         config=SimpleNamespace(
             use_mrope=False, prioritize_decode_graphs=False, stage_decode_inputs=False
         ),
+        sparse_config=None,
         max_beam_width=1,
         padding_enabled=True,
         is_warmup_only=warmup_only,
