@@ -612,8 +612,9 @@ class EplbLayer:
         """Finish waiting, once per forward, until the balancer hands the layer to the GPU."""
         self.prepare()
         if not self._taken:
-            self.balancer_layer.done_wait_gpu_stage()
+            # Marked first, as in `prepare`: the balancer counts the step before it runs it.
             self._taken = True
+            self.balancer_layer.done_wait_gpu_stage()
 
     @contextlib.contextmanager
     def call(
