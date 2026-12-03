@@ -159,7 +159,7 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
     };
     auto backendAgentDesc = readBytes("backend descriptor");
     constexpr size_t regionBytes = sizeof(uintptr_t) + 2 * sizeof(size_t);
-    auto const readRegions = [&](char const* field)
+    auto const readRegions = [&](char const* field, bool allowChunking)
     {
         auto const numRegions = readSize(field);
         TLLM_CHECK_WITH_INFO(numRegions <= remainingBytes() / regionBytes,
@@ -173,19 +173,31 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
             auto const baseAddr = su::deserialize<uintptr_t>(is);
             auto const totalLen = su::deserialize<size_t>(is);
             auto const chunkSize = su::deserialize<size_t>(is);
-            // Transfers to and from the peer are split at its chunk boundaries, so a chunk size below 4 KiB would
-            // multiply the descriptors of every transfer. A chunk size of 0 marks memory that is not split.
-            TLLM_CHECK_WITH_INFO(chunkSize == 0 || chunkSize >= kMinRegionChunkBytes,
-                "AgentDesc::deserialize failed: %s region %zu declares a chunk size of %zu bytes (must be 0 or at "
-                "least %zu)",
-                field, i, chunkSize, kMinRegionChunkBytes);
+            if (allowChunking)
+            {
+                // Transfers to and from the peer are split at its chunk boundaries, so a chunk size below 4 KiB would
+                // multiply the descriptors of every transfer. A chunk size of 0 marks memory that is not split.
+                TLLM_CHECK_WITH_INFO(chunkSize == 0 || chunkSize >= kMinRegionChunkBytes,
+                    "AgentDesc::deserialize failed: %s region %zu declares a chunk size of %zu bytes (must be 0 or at "
+                    "least %zu)",
+                    field, i, chunkSize, kMinRegionChunkBytes);
+            }
+            else
+            {
+                // Host DRAM registrations are never VMM-chunked; reject nonzero chunk sizes so a peer cannot force
+                // arbitrary descriptor fragmentation on DRAM transfers.
+                TLLM_CHECK_WITH_INFO(chunkSize == 0,
+                    "AgentDesc::deserialize failed: %s region %zu declares a nonzero chunk size of %zu bytes (must be "
+                    "0)",
+                    field, i, chunkSize);
+            }
             TLLM_CHECK_WITH_INFO(totalLen <= std::numeric_limits<uintptr_t>::max() - baseAddr,
                 "AgentDesc::deserialize failed: %s region %zu ends beyond the address space", field, i);
             out.push_back({baseAddr, totalLen, chunkSize});
         }
         return out;
     };
-    auto regions = readRegions("region table");
+    auto regions = readRegions("region table", /*allowChunking=*/true);
     // Peers built before the handshake field existed end the stream right after the regions. An empty handshake
     // means "bounce not advertised" and the peer stays on standard NIXL (registerPeerHandshake treats it that way).
     std::string bounceHandshake;
@@ -196,7 +208,7 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
     std::vector<VramRegionMeta> dramRegions;
     if (is.peek() != std::char_traits<char>::eof())
     {
-        dramRegions = readRegions("DRAM region table");
+        dramRegions = readRegions("DRAM region table", /*allowChunking=*/false);
     }
     return AgentDesc{
         std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake), std::move(dramRegions)};

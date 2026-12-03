@@ -446,8 +446,10 @@ struct BaseAgentConfig
     uint32_t numWorkers{0};
     /// Pin NIXL agent/backend initialization (and therefore spawned progress, listener, and UCX
     /// threads) to the host NUMA node local to the active CUDA device, intersected with the calling
-    /// thread's current CPU affinity mask. Set to false to revert to default OS thread scheduling.
-    bool enableNumaAffinity{true};
+    /// thread's current CPU affinity mask. Defaults to false so direct C++ callers and
+    /// non-transceiver roles keep OS thread scheduling unless explicitly opted in; disaggregated
+    /// KV transceiver config enables it by default.
+    bool enableNumaAffinity{false};
     /// Optional explicit host NUMA node override when enableNumaAffinity is true. When unset, the
     /// agent auto-detects the host NUMA node closest to the active CUDA device.
     std::optional<int> numaNode{std::nullopt};

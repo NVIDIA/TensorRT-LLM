@@ -24,12 +24,6 @@ import pytest
 
 _RETAINED_IN_PROGRESS_TRANSFER_ROOTS: list[object] = []
 
-# Pin deterministic UCX settings before the native backend selector caches
-# TRTLLM_NIXL_KVCACHE_BACKEND on first agent construction. Deliberately do NOT
-# clear UCX_NET_DEVICES (cluster images pin it to a bindable interface).
-os.environ["TRTLLM_NIXL_KVCACHE_BACKEND"] = "UCX"
-os.environ["UCX_TLS"] = "^ib,gdr_copy"
-
 # Try to import the transfer agent binding module
 try:
     import tensorrt_llm.tensorrt_llm_transfer_agent_binding as tab
@@ -42,6 +36,18 @@ except ImportError:
     HAS_TRANSFER_AGENT = False
     HAS_NIXL = False
     HAS_MOONCAKE = False
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _scoped_ucx_transport_env():
+    """Pin deterministic UCX settings before agent construction and restore on teardown.
+
+    Deliberately does NOT clear UCX_NET_DEVICES (cluster images pin it to a bindable NIC).
+    """
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TRTLLM_NIXL_KVCACHE_BACKEND", "UCX")
+        mp.setenv("UCX_TLS", "^ib,gdr_copy")
+        yield
 
 
 def _host_has_routable_ipv4():
@@ -326,7 +332,7 @@ def test_base_agent_config_default():
     assert config.world_size is None
     assert config.progress_thread_delay_us == 0
     assert config.num_workers == 0
-    assert config.enable_numa_affinity is True
+    assert config.enable_numa_affinity is False
     assert config.numa_node is None
 
 
@@ -343,7 +349,7 @@ def test_base_agent_config_custom():
     world_size = 4
     progress_thread_delay_us = 2000
     num_workers = 4
-    enable_numa_affinity = False
+    enable_numa_affinity = True
     numa_node = 1
 
     config = tab.BaseAgentConfig(
@@ -410,8 +416,8 @@ def test_base_agent_config_readwrite():
     config.num_workers = 3
     assert config.num_workers == 3
 
-    config.enable_numa_affinity = False
-    assert config.enable_numa_affinity is False
+    config.enable_numa_affinity = True
+    assert config.enable_numa_affinity is True
 
     config.numa_node = 0
     assert config.numa_node == 0
@@ -636,13 +642,17 @@ class TestNixlTransferAgent:
         )
 
         transfer_in_flight = False
+        body_ok = False
 
-        def _safe_deregister(agent, reg):
+        def _deregister_memory(agent, reg):
             if transfer_in_flight:
+                return
+            if body_ok:
+                agent.deregister_memory(reg)
                 return
             try:
                 agent.deregister_memory(reg)
-            except Exception:
+            except RuntimeError:
                 pass
 
         with contextlib.ExitStack() as stack:
@@ -652,9 +662,9 @@ class TestNixlTransferAgent:
             stack.callback(agent_b.shutdown)
 
             agent_a.register_memory(src_reg)
-            stack.callback(_safe_deregister, agent_a, src_reg)
+            stack.callback(_deregister_memory, agent_a, src_reg)
             agent_b.register_memory(dst_reg)
-            stack.callback(_safe_deregister, agent_b, dst_reg)
+            stack.callback(_deregister_memory, agent_b, dst_reg)
 
             peer_desc = agent_b.get_local_agent_desc()
             agent_a.load_remote_agent("dram_coal_b", peer_desc)
@@ -703,6 +713,7 @@ class TestNixlTransferAgent:
             assert state_2 == tab.TransferState.SUCCESS
             assert agent_a.last_submitted_desc_count == num_pages
             assert torch.equal(src, dst)
+            body_ok = True
 
 
 # =============================================================================
