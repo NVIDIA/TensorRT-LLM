@@ -588,6 +588,17 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
         storeMgr->prepareFreeSlots(
             kHotLevel, requirements, migrationRecorder, dropRecorder, kvCache.localityDomainId());
         storeMgr->batchedMigrate(kHotLevel, pages, migrationRecorder, kvCache.localityDomainId());
+        if (storeMgr->hasDiskLevel()
+            && std::any_of(
+                pages.begin(), pages.end(), [](SharedPtr<Page> const& p) { return p->diskIoTicket != nullptr; }))
+        {
+            storeMgr->waitForPageIo(pages);
+            for (auto const& page : pages)
+            {
+                TLLM_CHECK_WITH_INFO(
+                    !page->ioFailed, "Disk read failed for KV cache page; refusing to resume with corrupted KV data");
+            }
+        }
     }
 
     // Wait for all ready events on KvCache's stream (deduplicated).

@@ -11960,7 +11960,7 @@ class KVCacheManagerV2(BaseResourceManager):
             or req.py_request_id in self._context_onboards
         ):
             return False
-        tokens = self._context_reuse_tokens(req)
+        tokens = self._context_reuse_tokens(req, self.context_reuse_claim_limit(req))
         if len(tokens) == 0:
             return False
         reuse_salt = self._derive_reuse_salt(req.cache_salt)
@@ -11986,7 +11986,7 @@ class KVCacheManagerV2(BaseResourceManager):
             or req.py_request_id in self._context_onboards
         ):
             return False
-        tokens = self._context_reuse_tokens(req)
+        tokens = self._context_reuse_tokens(req, self.context_reuse_claim_limit(req))
         if len(tokens) == 0:
             return False
         # Same salt derivation as _create_kv_cache, so the transient cache matches the same blocks.

@@ -849,8 +849,8 @@ private:
     bool mUnfencedDiskReads{false};
     bool mUnfencedDiskWrites{false};
     bool mBackgroundDiskWrites{false};
-    float mHostReserveFraction{0.0F};
-    size_t mMaxPendingWriteBytes{size_t{8} << 30};
+    TypedVec<CacheLevel, float> mHostReserveFractionAt;
+    TypedVec<CacheLevel, size_t> mMaxPendingWriteBytesAt;
     uint64_t mReserveEvictedPages{0};
     uint64_t mReserveDeferredPages{0};
     uint64_t mFailedPages{0};

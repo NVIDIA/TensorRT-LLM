@@ -776,7 +776,7 @@ public:
     }
 
     // Called from a stream callback or directly on the host: must not call CUDA APIs or block on I/O.
-    void submit(std::shared_ptr<DiskTransfer> const& transfer, bool fromPendingActivation = false)
+    void submit(std::shared_ptr<DiskTransfer> const& transfer, bool fromPendingActivation = false) noexcept
     {
         auto const chunk = kDiskIoChunkBytes;
         size_t numPieces = 0;
@@ -794,26 +794,45 @@ public:
             }
             return;
         }
+        bool published = false;
         {
             std::lock_guard<std::mutex> lock(mMutex);
-            if (fromPendingActivation)
-            {
-                --mPendingActivations;
-            }
-            mInFlight += numPieces;
             auto& queue = transfer->isRead()
                 ? mReads
                 : (transfer->isBackground && !transfer->promoted.load(std::memory_order_acquire) ? mBackground
                                                                                                  : mWrites);
+            size_t const prevSize = queue.size();
             auto const queued = std::chrono::steady_clock::now();
-            for (size_t task = 0; task < transfer->numTasks(); ++task)
+            try
             {
-                for (ssize_t offset = 0; offset < transfer->numBytes; offset += chunk)
+                for (size_t task = 0; task < transfer->numTasks(); ++task)
                 {
-                    queue.push_back(
-                        Piece{transfer, task, offset, std::min(chunk, transfer->numBytes - offset), queued});
+                    for (ssize_t offset = 0; offset < transfer->numBytes; offset += chunk)
+                    {
+                        queue.push_back(
+                            Piece{transfer, task, offset, std::min(chunk, transfer->numBytes - offset), queued});
+                    }
+                }
+                mInFlight += numPieces;
+                published = true;
+            }
+            catch (...)
+            {
+                queue.resize(prevSize);
+            }
+            if (fromPendingActivation)
+            {
+                --mPendingActivations;
+                if (!published && mInFlight == 0 && mPendingActivations == 0)
+                {
+                    mIdleCv.notify_all();
                 }
             }
+        }
+        if (!published)
+        {
+            transfer->failLaunch(ENOMEM);
+            return;
         }
         mCv.notify_all();
     }
@@ -1122,6 +1141,12 @@ CUresult launchDiskTransferFenced(std::shared_ptr<DiskTransfer> transfer, CUstre
     std::unique_ptr<DiskLaunch> waitLaunch(new (std::nothrow) DiskLaunch{submitted});
     if (!waitLaunch || cuLaunchHostFunc(stream, hostFnWaitDiskTransfer, waitLaunch.get()) != CUDA_SUCCESS)
     {
+        // Neither fence could be installed after activation was queued: drain before returning so the caller cannot
+        // recycle staging or destination buffers while workers still access them.
+        if (cuStreamSynchronize(stream) == CUDA_SUCCESS)
+        {
+            static_cast<void>(submitted->ioTicket->wait());
+        }
         return waitResult;
     }
     static_cast<void>(waitLaunch.release());
@@ -1419,16 +1444,16 @@ CUresult copyDiskToDisk(std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize
     std::shared_ptr<DiskIoTicket>* outTicket) noexcept
 {
     forgetFailedDiskWrites(tasks);
-    if (tasks.empty() || numBytes <= 0)
-    {
-        if (outTicket != nullptr)
-        {
-            *outTicket = DiskIoTicket::makeCompleted();
-        }
-        return CUDA_SUCCESS;
-    }
     try
     {
+        if (tasks.empty() || numBytes <= 0)
+        {
+            if (outTicket != nullptr)
+            {
+                *outTicket = DiskIoTicket::makeCompleted();
+            }
+            return CUDA_SUCCESS;
+        }
         auto transfer = makeCopyTransfer(std::move(tasks), numBytes, /*isBackground=*/false);
         auto ticket = transfer->ioTicket;
         CUresult const result = launchDiskTransferFenced(std::move(transfer), stream);
@@ -1452,16 +1477,16 @@ CUresult copyDiskToHost(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_
 CUresult copyDiskToHost(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream,
     std::shared_ptr<DiskIoTicket>* outTicket) noexcept
 {
-    if (tasks.empty() || numBytes <= 0)
-    {
-        if (outTicket != nullptr)
-        {
-            *outTicket = DiskIoTicket::makeCompleted();
-        }
-        return CUDA_SUCCESS;
-    }
     try
     {
+        if (tasks.empty() || numBytes <= 0)
+        {
+            if (outTicket != nullptr)
+            {
+                *outTicket = DiskIoTicket::makeCompleted();
+            }
+            return CUDA_SUCCESS;
+        }
         auto transfer = makeReadTransfer(std::move(tasks), numBytes);
         auto ticket = transfer->ioTicket;
         CUresult const result = launchDiskTransferFenced(std::move(transfer), stream);
@@ -1486,16 +1511,16 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
     std::shared_ptr<DiskIoTicket>* outTicket) noexcept
 {
     forgetFailedDiskWrites(tasks);
-    if (tasks.empty() || numBytes <= 0)
-    {
-        if (outTicket != nullptr)
-        {
-            *outTicket = DiskIoTicket::makeCompleted();
-        }
-        return CUDA_SUCCESS;
-    }
     try
     {
+        if (tasks.empty() || numBytes <= 0)
+        {
+            if (outTicket != nullptr)
+            {
+                *outTicket = DiskIoTicket::makeCompleted();
+            }
+            return CUDA_SUCCESS;
+        }
         auto transfer = makeWriteTransfer(std::move(tasks), numBytes, /*isBackground=*/false);
         auto ticket = transfer->ioTicket;
         CUresult const result = launchDiskTransferFenced(std::move(transfer), stream);

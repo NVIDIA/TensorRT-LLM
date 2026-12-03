@@ -13279,6 +13279,8 @@ class TestDiskTierUnfencedAndErrors(TestKVCacheManagerV2):
             total_write_ops += stats.write_ops
             total_errors += stats.read_errors + stats.write_errors
             total_failed_pages += stats.failed_pages
+        self.assertEqual(stats.pending_write_bytes, 0)
+        self.assertEqual(stats.queue_depth, 0)
         self.assertGreater(total_write_bytes, 0)
         self.assertGreater(total_read_bytes, 0)
         self.assertGreater(total_read_ops, 0)

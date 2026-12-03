@@ -199,6 +199,12 @@ void CopyEngine::transfer(CacheTier dstTier, CacheTier srcTier, size_t numBytes,
     constexpr auto H = CacheTier::HOST_MEM;
     constexpr auto D = CacheTier::DISK;
 
+    if (taskTickets != nullptr)
+    {
+        // Reserve before submitting so allocation cannot fail after an unfenced worker has started.
+        taskTickets->reserve(taskTickets->size() + tasks.size());
+    }
+
     std::shared_ptr<DiskIoTicket> ticket;
     if (dstTier == G && srcTier == G)
     {

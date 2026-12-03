@@ -1836,6 +1836,21 @@ TEST_F(KvCacheManagerV2DiskIoTest, DiskTierAlignsDefaultColdPagesToDirectIoBound
     EXPECT_EQ(hostSlotBytes, 8192u);
     EXPECT_EQ(diskSlotBytes, 8192u);
     EXPECT_EQ(diskSlotBytes % kDirectIoAlignment, 0u);
+    mManager->shutdown();
+    mManager.reset();
+
+    // Opting out of O_DIRECT keeps compact unaligned cold pages.
+    auto bufferedDisk = defaultAsyncDiskConfig();
+    bufferedDisk.directIo = false;
+    auto bufferedConfig = makeHostDiskTierConfig(std::move(bufferedDisk));
+    std::get<AttentionLayerConfig>(bufferedConfig.layers.front())
+        .buffers.push_back(BufferConfig{"score", 1024, std::nullopt});
+    mManager = std::make_shared<KvCacheManager>(std::move(bufferedConfig));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+    EXPECT_EQ(
+        storage().slotSize(kHostLevel, storage().getPoolGroupIndex(kHostLevel, mLifeCycle)).at(PoolIndex{0}), 5120u);
+    EXPECT_EQ(
+        storage().slotSize(kDiskLevel, storage().getPoolGroupIndex(kDiskLevel, mLifeCycle)).at(PoolIndex{0}), 5120u);
 }
 
 TEST_F(KvCacheManagerV2DiskIoTest, UnfencedPrefetchHoldsNoGpuStreamAndRestoresData)
@@ -1934,7 +1949,57 @@ TEST_F(KvCacheManagerV2DiskIoTest, FailedReadDetachesPagesReportsFailedAndBlocks
     EXPECT_GE(stats.readErrors, 1u);
 }
 
-TEST_F(KvCacheManagerV2DiskIoTest, FailedReadOfPartialReuseSourceReportsFailed)
+TEST_F(KvCacheManagerV2DiskIoTest, FailedDirectDiskResumeRejectsFullAndPartialReuse)
+{
+    auto config = makeHostDiskTierConfig(defaultAsyncDiskConfig());
+    config.enablePartialCommit = true;
+    mManager = std::make_shared<KvCacheManager>(std::move(config));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+    static_cast<void>(mManager->getAndResetDiskIoStats());
+    auto const apiLock = mManager->lockExclusive();
+
+    // Direct DISK -> GPU full-block resume rejects failed reads without prefetch().
+    std::vector<TokenIdExt> fullTokens;
+    auto const fullSpan = makeTokenSpan(fullTokens, 8, /*firstToken=*/0);
+    ASSERT_EQ(commitPrefix(fullSpan, 8).size(), 2u);
+    pressure(kHotLevel);
+    pressure(kHostLevel);
+    storage().flushDiskIo();
+
+    injectDiskIoFaultsForTesting(/*readFailures=*/1ULL << 20, /*writeFailures=*/0);
+    auto fullReader = mManager->createKvCache({}, fullSpan, mNextCacheId++);
+    ASSERT_EQ(fullReader->numCommittedTokens(), 8);
+    EXPECT_THROW(static_cast<void>(fullReader->resume(reinterpret_cast<CUstream>(mStream))), TllmException);
+    EXPECT_FALSE(fullReader->isActive());
+    fullReader->close();
+    injectDiskIoFaultsForTesting(0, 0);
+    auto fullCheck = mManager->createKvCache({}, fullSpan, mNextCacheId++);
+    EXPECT_EQ(fullCheck->numCommittedTokens(), 0);
+    fullCheck->close();
+
+    // Direct DISK -> GPU partial-reuse resume also rejects failed reads and never publishes partial blocks on close().
+    std::vector<TokenIdExt> partialTokens;
+    auto const partialSpan = makeTokenSpan(partialTokens, 8, /*firstToken=*/100);
+    ASSERT_EQ(commitPrefix(partialSpan, 8).size(), 2u);
+    pressure(kHotLevel);
+    pressure(kHostLevel);
+    storage().flushDiskIo();
+
+    injectDiskIoFaultsForTesting(/*readFailures=*/1ULL << 20, /*writeFailures=*/0);
+    auto reader = mManager->createKvCache({}, TokenSpan{partialTokens.data(), 2}, mNextCacheId++);
+    ASSERT_EQ(reader->historyLength(), 2);
+    EXPECT_THROW(static_cast<void>(reader->resume(reinterpret_cast<CUstream>(mStream))), TllmException);
+    EXPECT_FALSE(reader->isActive());
+    reader->close();
+    injectDiskIoFaultsForTesting(0, 0);
+
+    auto partialCheck = mManager->createKvCache({}, TokenSpan{partialTokens.data(), 2}, mNextCacheId++);
+    EXPECT_EQ(partialCheck->historyLength(), 0);
+    partialCheck->close();
+    EXPECT_GE(mManager->getAndResetDiskIoStats().failedPages, 2u);
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, FailedFencedWriteRejectsRestore)
 {
     makeManager();
     auto const apiLock = mManager->lockExclusive();
@@ -1942,18 +2007,26 @@ TEST_F(KvCacheManagerV2DiskIoTest, FailedReadOfPartialReuseSourceReportsFailed)
     auto const tokenSpan = makeTokenSpan(tokens, 8);
     ASSERT_EQ(commitPrefix(tokenSpan, 8).size(), 2u);
     pressure(kHotLevel);
-    pressure(kHostLevel);
-    storage().flushDiskIo();
 
-    injectDiskIoFaultsForTesting(/*readFailures=*/1ULL << 20, /*writeFailures=*/0);
-    auto reader = mManager->createKvCache({}, TokenSpan{tokens.data(), 2}, mNextCacheId++);
-    ASSERT_EQ(reader->historyLength(), 2);
-    ASSERT_TRUE(reader->resume(reinterpret_cast<CUstream>(mStream)));
-    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
-    EXPECT_EQ(reader->pollDiskReads(/*wait=*/true), DiskReadStatus::kFailed);
-    reader->close();
+    injectDiskIoFaultsForTesting(/*readFailures=*/0, /*writeFailures=*/1ULL << 20);
+    pressure(kHostLevel);
+    // Let the fenced host->disk write execute and fail before clearing the fault injector, without reaping yet.
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     injectDiskIoFaultsForTesting(0, 0);
-    EXPECT_GE(mManager->getAndResetDiskIoStats().failedPages, 1u);
+
+    // Without an intervening reapDiskIo(), resume() must still observe the failed fenced write and refuse restore.
+    auto reader = mManager->createKvCache({}, tokenSpan, mNextCacheId++);
+    ASSERT_EQ(reader->numCommittedTokens(), 8);
+    EXPECT_THROW(static_cast<void>(reader->resume(reinterpret_cast<CUstream>(mStream))), TllmException);
+    EXPECT_FALSE(reader->isActive());
+    reader->close();
+
+    auto fresh = mManager->createKvCache({}, tokenSpan, mNextCacheId++);
+    EXPECT_EQ(fresh->numCommittedTokens(), 0);
+    fresh->close();
+    auto const stats = mManager->getAndResetDiskIoStats();
+    EXPECT_GE(stats.writeErrors, 1u);
+    EXPECT_GE(stats.failedPages, 1u);
 }
 
 TEST_F(KvCacheManagerV2DiskIoTest, MaintainHostReserveCapAndKeepOnReadZeroWriteEviction)

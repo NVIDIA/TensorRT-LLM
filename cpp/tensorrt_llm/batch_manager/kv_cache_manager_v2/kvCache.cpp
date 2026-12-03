@@ -2758,6 +2758,13 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
     TLLM_CHECK_DEBUG(mCommitState == CommitState::ALLOWED);
     TLLM_CHECK_DEBUG(ord == mNumCommittedBlocks);
 
+    if (mDeferredCopySourceFailed)
+    {
+        mCommitState = CommitState::USER_STOP;
+        _onStopCommitting();
+        return;
+    }
+
     auto& sb = mBlocks.at(BlockOrdinal{ord});
 
     // Build token block — always slice up to tokens_per_block; is_full tells us
@@ -3141,7 +3148,7 @@ void KvCache::stopCommitting()
     TLLM_CHECK_DEBUG(mCommitState == CommitState::ALLOWED);
 
     int tokensLeft = static_cast<int>(mCommittedTokens.size()) - mNumCommittedBlocks * mTokensPerBlock;
-    if (tokensLeft > 0 && mManager->enablePartialCommit())
+    if (tokensLeft > 0 && mManager->enablePartialCommit() && !mDeferredCopySourceFailed && !mNeverResumed)
     {
         TLLM_CHECK_DEBUG(BlockOrdinal{mNumCommittedBlocks} < mBlocks.size());
         auto scope = recordEventScope();

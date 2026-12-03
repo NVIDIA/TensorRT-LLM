@@ -120,7 +120,9 @@ def _manager(
     manager._disk_io_log_window = None
     manager._disk_io_log_peak_pending_write_bytes = 0
     manager._disk_io_log_start = 0.0
-    manager._context_reuse_tokens = lambda req: [1, 2, 3]
+    manager._context_reuse_tokens = (
+        lambda req, reuse_limit=None: [1, 2, 3] if reuse_limit is None else [1, 2, 3][:reuse_limit]
+    )
     manager._derive_reuse_salt = lambda cache_salt: cache_salt
     manager._get_storage_statistics = lambda _level: [
         SimpleNamespace(retained_copies=retained_copies)
@@ -799,3 +801,18 @@ def test_disk_host_reserve_fraction_policy():
 
     cfg_sync = SimpleNamespace(disk_io_threads=0, disk_write_through=False)
     assert _disk_host_reserve_fraction(cfg_sync, 1 << 30) == 0.0
+
+
+def test_zero_claim_limit_skips_disk_probe_and_onboard():
+    """A zero reuse claim limit must not probe or onboard disk-resident prefixes."""
+    kv_cache = _FakeKvCache([DiskReadStatus.PENDING])
+    manager = _manager(kv_cache)
+    manager.impl.has_disk_resident_prefix.return_value = True
+    manager.context_reuse_claim_limit = lambda _req: 0
+    req = _request(11)
+
+    assert not manager.has_disk_resident_prefix(req)
+    assert not manager.start_context_onboard(req)
+    manager.impl.has_disk_resident_prefix.assert_not_called()
+    manager.impl.create_kv_cache.assert_not_called()
+    assert manager.num_context_onboards == 0
