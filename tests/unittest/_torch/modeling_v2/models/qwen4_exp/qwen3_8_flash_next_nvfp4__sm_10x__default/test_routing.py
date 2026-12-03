@@ -644,9 +644,8 @@ def test_encoder_cuda_graph_requires_a_supported_tower(monkeypatch):
 def test_route_claims_an_encoder_prefill_worker(monkeypatch):
     # The worker runs without a local tower and serves text; admission refuses media per request.
     monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
-    config = _model_config()
-    assert not config.has_local_mm_encoder
-    _claimed(config)
+    # The LLM arguments map the variable onto disable_mm_encoder.
+    _claimed(replace(_model_config(), disable_mm_encoder=True))
 
 
 def test_route_claims_vision_gpu_normalize() -> None:

@@ -189,30 +189,6 @@ def test_gemma4_breakable_inputs_preserve_per_layer_token_ids(use_multimodal_emb
         torch.testing.assert_close(prepared["inputs_embeds"], embedding(input_ids), atol=0, rtol=0)
 
 
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "vision,audio", [(True, False), (False, True), (False, False), (True, True)]
-)
-def test_gemma4_unified_encoder_cache_follows_configured_modalities(vision, audio):
-    model = Gemma4UnifiedForConditionalGeneration.__new__(Gemma4UnifiedForConditionalGeneration)
-    torch.nn.Module.__init__(model)
-    model.model_config = ModelConfig(
-        pretrained_config=SimpleNamespace(
-            architectures=["Gemma4UnifiedForConditionalGeneration"],
-            vision_config={} if vision else None,
-            audio_config={} if audio else None,
-        ),
-        multimodal_config=MultimodalConfig(),
-    )
-
-    if not (vision or audio):
-        # A multimodal checkpoint without encoder configs must be served text only.
-        with pytest.raises(ValueError, match="Set disable_mm_encoder=True"):
-            model.encoder_cache_active
-        return
-    assert model.encoder_cache_active
-
-
 class _Gemma4EncoderCacheHarness(Gemma4MultimodalModelBase):
     """Lightweight Gemma4 encoder-cache harness without model weights."""
 

@@ -6317,7 +6317,7 @@ class K31VLWrapper(PreTrainedModel):
         # serving (disable_mm_encoder) and E/P disaggregation both run without
         # a local vision tower.
         self.mm_encoder: Optional[K31VisionTower] = None
-        self._skip_mm_encoder = not model_config.has_local_mm_encoder
+        self._skip_mm_encoder = model_config.disable_mm_encoder
 
         text_model_config = copy.copy(model_config)
         assert hasattr(config, "text_config"), "Kimi K3.1 config must have text_config"

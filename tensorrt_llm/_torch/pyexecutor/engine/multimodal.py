@@ -97,12 +97,8 @@ def validate_mm_encoder_scheduling_compatibility(
         )
 
 
-def is_multimodal(model_cls: type | None, processor_cls: type | None) -> bool:
-    """True iff a model class with this input processor class is multimodal.
-
-    The engine passes the classes of its model and input processor.
-    ``ModelConfig.has_local_mm_encoder`` passes the classes registered for the
-    checkpoint's architecture.
+def is_multimodal(model: nn.Module, input_processor: InputProcessor) -> bool:
+    """True iff this engine drives a multimodal model.
 
     Primary signal: ``MultimodalModelMixin`` is the canonical marker --
     multimodal LM classes inherit from it. Until every model has migrated
@@ -114,9 +110,9 @@ def is_multimodal(model_cls: type | None, processor_cls: type | None) -> bool:
     ``MultimodalModelMixin``, drop the input-processor fallback so the model
     class itself is the single source of truth.
     """
-    if model_cls is not None and issubclass(model_cls, MultimodalModelMixin):
+    if isinstance(model, MultimodalModelMixin):
         return True
-    return processor_cls is not None and issubclass(processor_cls, BaseMultimodalInputProcessor)
+    return isinstance(input_processor, BaseMultimodalInputProcessor)
 
 
 def keeps_text_prefill_body(model: nn.Module, disable_mm_encoder: bool) -> bool:
@@ -134,7 +130,8 @@ def keeps_text_prefill_body(model: nn.Module, disable_mm_encoder: bool) -> bool:
         return False
     config = getattr(model, "model_config", None)
     if config is not None and getattr(config, "modeling_v2_target", None) is not None:
-        return not config.has_local_mm_encoder
+        # A routed V2 target builds no tower with disable_mm_encoder.
+        return True
     # Some built-in wrappers still run media projections with disable_mm_encoder.
     # A decoder and its positional helper can replay IDs without staging embeddings.
     from tensorrt_llm._torch.attention.rotary_embedding import MRotaryEmbedding
@@ -183,7 +180,7 @@ def _validate_multimodal_input(model: nn.Module, mm_data: dict) -> None:
     if config is None or getattr(config, "modeling_v2_target", None) is None:
         return
 
-    if not config.has_local_mm_encoder:
+    if config.disable_mm_encoder:
         media = [modality for modality in MEDIA_MODALITIES if mm_data.get(modality) is not None]
         if media:
             raise ValueError(
@@ -220,11 +217,7 @@ def mm_item_scheduling_enabled(llm_args: TorchLlmArgs, model: nn.Module) -> bool
         else MultimodalEncoderSchedulingPolicy.DEFAULT
     )
     enabled = (
-        getattr(
-            getattr(model, "model_config", None),
-            "has_local_mm_encoder",
-            not llm_args.disable_mm_encoder,
-        )
+        not llm_args.disable_mm_encoder
         and isinstance(model, MultimodalModelMixin)
         and model.supports_mm_encoder_item_scheduling
         and policy != MultimodalEncoderSchedulingPolicy.DISABLED
