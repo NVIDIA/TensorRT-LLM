@@ -923,11 +923,13 @@ class BaseLLM:
 
         if (disaggregated_params is not None and is_gen_only
                 and disaggregated_params.multimodal_positions is None
+                and disaggregated_params.multimodal_input_layout is None
                 and multimodal_params is not None
                 and multimodal_params.multimodal_input is None and
                 not _multimodal_params_have_encoder_features(multimodal_params)
             ):
             # A decode handoff can retain only expanded tokens after dropping local media.
+            # A layout already marks that media.
             disaggregated_params = replace(disaggregated_params,
                                            multimodal_positions=[],
                                            multimodal_lengths=[])
@@ -1227,6 +1229,15 @@ class BaseLLM:
             # Only the context worker can identify the media represented by transferred KV.
             assert multimodal_params.multimodal_data is not None
             mrope = multimodal_params.multimodal_data.get("mrope_config")
+            if prepared is not None and prepared.multimodal_params is not None:
+                # Reclaim the prepared exports that decode does not submit.
+                exports = prepared.multimodal_params.multimodal_data or {}
+                MultimodalParams(
+                    multimodal_data={
+                        key: value
+                        for key, value in exports.items()
+                        if key != "mrope_config" or value != mrope
+                    }).release_handles()
             multimodal_params = MultimodalParams(
                 multimodal_data={"mrope_config": mrope} if mrope else {})
         if disaggregated_params is not None and layout is not None:

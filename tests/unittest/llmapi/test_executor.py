@@ -356,8 +356,14 @@ def test_decode_checks_expanded_prompt_against_context_mrope(prompt):
 def test_decode_cannot_bind_a_local_identity_to_an_unkeyed_handoff():
     from dataclasses import replace
 
+    import torch
+
     from tensorrt_llm._torch.pyexecutor.llm_request import (LlmResponse,
-                                                            LlmResult)
+                                                            LlmResult,
+                                                            _check_mm_identity)
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    from tensorrt_llm.inputs.multimodal import (_MM_OCCURRENCE_FIELDS,
+                                                MultimodalInputLayout)
     from tensorrt_llm.llmapi.llm import (BaseLLM, PreprocessedInputs,
                                          RequestOutput)
 
@@ -399,26 +405,61 @@ def test_decode_cannot_bind_a_local_identity_to_an_unkeyed_handoff():
                             multimodal_run_lengths=[1])))
     sampling = SamplingParams(max_tokens=1)
     llm._prepare_sampling_params = Mock(return_value=sampling)
+    layout = MultimodalInputLayout(ids, [1], [1], [1], [0, 1], [1], [1])
     with patch.object(RequestOutput, "_from_generation_result"):
         for handoff in (params,
                         replace(params,
                                 multimodal_positions=[1],
-                                multimodal_lengths=[1])):
+                                multimodal_lengths=[1]),
+                        replace(params,
+                                multimodal_positions=None,
+                                multimodal_lengths=None,
+                                multimodal_input_layout=layout)):
             llm.generate_async(local,
                                sampling,
                                disaggregated_params=handoff,
                                cache_salt="tenant")
-    for call, positions in zip(llm._executor.generate_async.call_args_list,
-                               ([], [1]),
-                               strict=True):
+    calls = llm._executor.generate_async.call_args_list
+    for call, positions in zip(calls, ([], [1], None), strict=True):
         assert call.kwargs["multimodal_params"].multimodal_input is None
         assert call.kwargs[
             "disaggregated_params"].multimodal_positions == positions
         assert call.kwargs["cache_salt"] == "tenant"
+    # The layout marks the media, so admission finds no span conflict.
+    _check_mm_identity(
+        SimpleNamespace(
+            multimodal_hashes=None,
+            py_disaggregated_params=calls[-1].kwargs["disaggregated_params"],
+            py_multimodal_data=None,
+            **dict.fromkeys(_MM_OCCURRENCE_FIELDS)), len(ids))
     assert local.multimodal_params is not None
     assert local.multimodal_params.multimodal_input is not None
     assert local.multimodal_params.multimodal_input.multimodal_hashes == [[9] *
                                                                           8]
+
+    # Decode drops the prepared pixels, so it reclaims their export once.
+    media = MultimodalParams(
+        multimodal_data={
+            "image": {
+                "pixel_values": torch.ones(2)
+            },
+            "mrope_config": {
+                "mrope_position_ids": torch.zeros(3, 1, 3),
+                "mrope_position_deltas": torch.zeros(1, 1)
+            }
+        })
+    media.to_handle("multimodal_data")
+    exported = media.multimodal_data
+    with patch.object(RequestOutput, "_from_generation_result"), \
+            patch.object(SharedTensorContainer, "release_dict",
+                         wraps=SharedTensorContainer.release_dict) as release:
+        llm.generate_async(PreprocessedInputs(ids, media),
+                           sampling,
+                           disaggregated_params=params)
+    release.assert_called_once_with(exported["image"]["pixel_values"])
+    sent = llm._executor.generate_async.call_args.kwargs["multimodal_params"]
+    assert sent.multimodal_data == {"mrope_config": exported["mrope_config"]}
+    MultimodalParams(multimodal_data=sent.multimodal_data).release_handles()
 
 
 @pytest.mark.parametrize("postproc", [False, True])
