@@ -35,6 +35,7 @@ from tensorrt_llm._torch.modules.mamba.mamba2_metadata import (
     cu_seqlens_to_chunk_indices_offsets_triton,
 )
 from tensorrt_llm._torch.modules.mamba.replay_metadata import (
+    _FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE,
     REPLAY_WORK_CACHE_BUF_IDX,
     REPLAY_WORK_CACHE_SLOT,
     REPLAY_WORK_ITEM_WIDTH,
@@ -511,7 +512,20 @@ class TestMamba2Metadata:
         assert actual[0, REPLAY_WORK_CACHE_BUF_IDX] == 1
         assert actual[0, REPLAY_WORK_REPLAY_SLOT] == 3
 
-    @pytest.mark.parametrize("num_decodes", [1, 8, 16, 17, 40, 255, 256])
+    @pytest.mark.parametrize(
+        "num_decodes",
+        [
+            1,
+            8,
+            16,
+            17,
+            40,
+            255,
+            256,
+            _FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE - 1,
+            _FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE,
+        ],
+    )
     def test_replay_work_items_triton_matches_torch(self, num_decodes):
         """The two builders must agree everywhere the dispatch may pick either.
 
@@ -625,8 +639,10 @@ class TestMamba2Metadata:
         [
             pytest.param(8, False, id="below-partition-min"),
             pytest.param(16, True, id="partition-min"),
-            pytest.param(256, True, id="fused-max"),
-            pytest.param(257, False, id="above-fused-max"),
+            pytest.param(_FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE, True, id="fused-max"),
+            pytest.param(
+                _FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE + 1, False, id="above-fused-max"
+            ),
         ],
     )
     def test_prepare_gdn_replay_work_items_dispatch_boundary(
@@ -665,11 +681,18 @@ class TestMamba2Metadata:
         [
             pytest.param(1, None, True, id="single"),
             pytest.param(8, None, True, id="small"),
-            pytest.param(256, None, True, id="fused-max"),
-            pytest.param(257, None, False, id="above-fused-max"),
+            pytest.param(_FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE, None, True, id="fused-max"),
+            pytest.param(
+                _FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE + 1, None, False, id="above-fused-max"
+            ),
             pytest.param(8, "prev_num_accepted_tokens", True, id="strided-accepted-counts"),
             pytest.param(8, "cache_buf_idx", True, id="strided-buffer-index"),
-            pytest.param(257, "cache_buf_idx", False, id="strided-above-fused-max"),
+            pytest.param(
+                _FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE + 1,
+                "cache_buf_idx",
+                False,
+                id="strided-above-fused-max",
+            ),
         ],
     )
     def test_prepare_replay_work_items_without_all_layer_commit_dispatch(

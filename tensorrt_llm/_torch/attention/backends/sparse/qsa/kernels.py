@@ -245,7 +245,7 @@ def triton_qsa_decode_token_mapping(
 
 
 # Largest batch the generation token mapping holds in one tile of request lengths.
-QSA_GENERATION_MAPPING_MAX_SEQS = 256
+QSA_GENERATION_MAPPING_MAX_SEQS = 1024
 
 
 @triton.jit(do_not_specialize=["num_seqs", "num_rows"])
@@ -336,7 +336,7 @@ def triton_qsa_generation_token_mapping(
 
     # One specialization covers every batch and verify width (the kernel does not
     # specialize on the request or row count), so no step compiles a variant of its own.
-    block_rows = 32
+    block_rows = 8
     _qsa_generation_token_mapping_kernel[(triton.cdiv(num_rows, block_rows),)](
         kv_lens,
         seq_lens,
