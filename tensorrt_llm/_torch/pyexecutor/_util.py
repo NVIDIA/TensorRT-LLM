@@ -5329,9 +5329,9 @@ def validate_kv_cache_compression_compatibility(
             f"mode {mode.name}; use {guidance}")
 
 
-def _reject_token_major_kv_for_fractional_bits(bits: float,
-                                               model_config: ModelConfig,
-                                               active_kv_is_fp8: bool) -> None:
+def _validate_fractional_turboquant_kv_layout(bits: float,
+                                              model_config: ModelConfig,
+                                              active_kv_is_fp8: bool) -> None:
     """Reject fractional TurboQuant bits for a token-major main K/V cache.
 
     Fractional bits choose a channel split per KV head and code each head's
@@ -5399,7 +5399,7 @@ def create_kv_cache_compression_manager(
             model_config = model_engine.model.model_config
             if (isinstance(config, ColdPageQuantizationCompressionConfig)
                     and config.turboquant_bits % 1):
-                _reject_token_major_kv_for_fractional_bits(
+                _validate_fractional_turboquant_kv_layout(
                     config.turboquant_bits, model_config, active_kv_is_fp8)
             # The TurboQuant codec imports Triton; keep executor startup lazy.
             from ..kv_cache_compression.quantization_for_cold_page.turboquant_quantization import \
