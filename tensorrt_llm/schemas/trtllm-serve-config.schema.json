@@ -5666,7 +5666,7 @@
         },
         "encoder_cache_max_bytes": {
           "default": 134217728,
-          "description": "Target capacity in bytes for reusable multimodal encoder embeddings; 0 disables cross-request reuse. The capacity applies per rank; ranks do not share a cache. With item scheduling, encoder outputs still use the model-owned cache and its capacity is at least one legal encoder iteration; this value can make that cache larger. String values such as '512MB' and '1GiB' use binary units. Both inline encoding and item scheduling cache individual items, including those of mixed-modality requests. Compatible with side-stream prefetch, which requires inline encoding (item scheduling rejects it).",
+          "description": "Target capacity in bytes for reusable multimodal encoder embeddings; 0 disables cross-request reuse. The capacity applies per rank; ranks do not share a cache. With item scheduling, encoder outputs still use the model-owned cache and its capacity is at least one legal encoder iteration; this value can make that cache larger. String values such as '512MB' and '1GiB' use binary units. Both inline encoding and item scheduling cache individual items, including those of mixed-modality requests. Compatible with side-stream prefetch, which uses inline encoding: DEFAULT falls back to it and EAGER rejects the combination.",
           "minimum": 0,
           "status": "prototype",
           "title": "Encoder Cache Max Bytes",
@@ -5692,7 +5692,7 @@
         "encoder_scheduling_policy": {
           "$ref": "#/$defs/MultimodalEncoderSchedulingPolicy",
           "default": "DEFAULT",
-          "description": "MM encoder scheduling policy for models that support item-level encoder scheduling. DISABLED: legacy inline encode (item scheduling and its byte budget off). DEFAULT: item scheduling. EAGER: item scheduling that advances encoder work for active requests before LLM capacity filtering. Ignored for models that do not support item scheduling. Item scheduling does not support pipeline parallelism yet: with pipeline_parallel_size > 1, DEFAULT (explicit or unset) logs a warning and falls back to legacy inline encode, while EAGER raises an error.",
+          "description": "MM encoder scheduling policy for models that support item-level encoder scheduling. DISABLED: legacy inline encode (item scheduling and its byte budget off). DEFAULT: item scheduling. EAGER: item scheduling that advances encoder work for active requests before LLM capacity filtering. Ignored for models that do not support item scheduling. Item scheduling does not support pipeline parallelism or side-stream prefetch yet: with pipeline_parallel_size > 1 or encoder_side_stream_max_ahead > 0, DEFAULT (explicit or unset) logs a warning and falls back to legacy inline encode, while EAGER raises an error.",
           "status": "prototype"
         },
         "encoder_side_stream_max_ahead": {

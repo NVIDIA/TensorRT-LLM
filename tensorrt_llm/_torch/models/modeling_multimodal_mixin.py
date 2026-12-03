@@ -421,8 +421,8 @@ class MultimodalModelMixin:
       payload that the record does not list bypasses the cache.
     * A partially cached `MultimodalParams` is handled by encoding only its miss items
       and interleaving cached items back in original per-item order. The default
-      `build_multimodal_encoder_input` selects fields declared by
-      the input processor.
+      `build_multimodal_encoder_input` selects the fields that the input processor
+      declares. A request with an undeclared field is encoded in full instead.
     """
 
     supports_vision_gpu_normalize: ClassVar[bool] = False
@@ -880,10 +880,14 @@ class MultimodalModelMixin:
         param: MultimodalParams,
         modality: str,
     ) -> dict[str, MultimodalItemPartition] | None:
-        """Declare how items occupy each field of one modality's payload.
+        """Return how items occupy each field of one modality's payload.
 
-        Models declare batched axes, packed item lengths, and shared values.
-        The processor stores declarations in the common request metadata.
+        The input processor declares batched axes, packed item lengths and
+        shared values in `get_mm_input_partitions`, and the wrapper stores them
+        in the request's item metadata. A model can override this to complete a
+        record that lacks them. With `None`, the default
+        `build_multimodal_encoder_input` raises, and a partial cache hit encodes
+        the whole request.
         """
         metadata = param.item_metadata
         return metadata.input_partitions.get(modality) if metadata is not None else None
@@ -1325,7 +1329,7 @@ class MultimodalModelMixin:
         """Stitch cached and newly encoded items, returning requests that need a full encode."""
         encoder_inputs = []
         selected_partials = []
-        full_misses = []
+        needs_full_encode = []
         for param, partition in partials:
             # A failed prefetch can leave raw tensors whose H2D copy is still pending.
             if param.encoder_event is not None:
@@ -1337,12 +1341,12 @@ class MultimodalModelMixin:
                     )
                 )
             except _MissingItemPartition:
-                # Older cacheable requests can lack a declaration for a missing input.
-                full_misses.append(param)
+                # Without a declaration for every field, the misses cannot be selected.
+                needs_full_encode.append(param)
                 continue
             selected_partials.append((param, partition))
         if not selected_partials:
-            return full_misses
+            return needs_full_encode
 
         # Keep one call across requests and modalities so EncoderGroup can
         # batch modalities that share an encoder.
@@ -1376,7 +1380,7 @@ class MultimodalModelMixin:
                 f"cache_writes_rejected={rejected}"
             )
 
-        return full_misses
+        return needs_full_encode
 
     @classmethod
     def _write_encoder_cache_entries(

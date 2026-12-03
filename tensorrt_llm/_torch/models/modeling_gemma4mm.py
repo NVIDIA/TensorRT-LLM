@@ -233,7 +233,7 @@ def _gemma4_input_partitions(
         frame_counts = data.get("num_frames") if modality == "video" else None
         item_lengths = tuple(frame_counts) if frame_counts is not None else None
         if metadata is not None:
-            # Cache-only callers can have older payloads without producer validation.
+            # A record without declarations was not checked by the wrapper; check it here.
             count = (
                 sum(item_lengths)
                 if item_lengths is not None

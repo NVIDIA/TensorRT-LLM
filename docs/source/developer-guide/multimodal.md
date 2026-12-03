@@ -139,8 +139,8 @@ encoder costs or inferring item axes from matching tensor sizes.
 |---|---|
 | Common request metadata | `item_refs` in prompt order. Unknown encoder costs and output rows stay `None`. |
 | Grouped output assembly | Exact `output_embedding_lengths`; `EncoderGroup` needs them to split and reorder rows. |
-| Item scheduling | Exact positive `encoder_token_lengths`, output row counts, and an item-selection implementation. |
-| Persistent item caching | Output row counts and stable content/processor hashes. Partial hits also require correct item selection. |
+| Item scheduling | `get_mm_input_partitions` for every processed field, exact output embedding lengths, and `encoder_token_lengths` when the encoder's work is not the packed length or one per batched item. |
+| Persistent item caching | Output embedding lengths and stable content/processor hashes. Partial hits select misses through the declared partitions; a request without them is encoded in full. |
 
 Startup profiling calls `get_dummy_mm_data` directly, bypassing the normal
 processor wrapper. For grouped encoders, its returned data must include the
@@ -171,13 +171,16 @@ inline encoding directly. The inline encoder can still reuse cached items.
 
 ### Selecting Unusual Payloads
 
-For example, a processor whose audio features and masks are packed by clip
-can declare two clips for the first item and one for the second. The
-normalization coefficients are shared even if their first dimension happens
-to match the number of items.
+`get_mm_input_partitions` declares every field of each raw modality in the
+request, and the wrapper rejects a field it does not declare. For example, an
+audio-only processor whose features and masks are packed by clip can declare
+two clips for the first item and one for the second. The normalization
+coefficients are shared even if their first dimension happens to match the
+number of items. A processor that also emits images or video returns an entry
+for each of those modalities too.
 
 ```python
-def get_mm_input_partitions(self, processed):
+def get_mm_input_partitions(self, processed):  # audio-only processor
     audio = processed.get("audio")
     if audio is None:
         return None
@@ -189,6 +192,10 @@ def get_mm_input_partitions(self, processed):
         "normalization": MultimodalItemPartition(item_axis=None),
     }}
 ```
+
+The packed clip lengths make the default cost one per clip. If the encoder's
+work grows with the number of frames, return those per-item frame counts as
+`encoder_token_lengths` from `get_mm_item_metadata`.
 
 If a payload has multiple item axes, nested variable-length structures, or
 selection that must rebuild sibling fields, override

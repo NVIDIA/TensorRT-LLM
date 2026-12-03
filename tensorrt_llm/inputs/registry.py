@@ -1702,10 +1702,10 @@ def create_input_processor_with_hash(
             "get_mm_encoder_item_metadata() has been removed; implement "
             "get_mm_item_metadata() returning MultimodalItemMetadata instead.")
 
-    base_partitions = BaseMultimodalInputProcessor.get_mm_input_partitions
+    base_hook = BaseMultimodalInputProcessor.get_mm_input_partitions
     declares_partitions = getattr(type(input_processor),
                                   "get_mm_input_partitions",
-                                  base_partitions) is not base_partitions
+                                  base_hook) is not base_hook
 
     def multimodal_hashing_process(
         inputs: TextPrompt, sampling_params: SamplingParams
@@ -1949,6 +1949,8 @@ def create_input_processor_with_hash(
                 # cannot have independently reusable encoder outputs.
                 multimodal_data.pop("mm_processor_kwargs_hash", None)
                 if item_metadata is None:
+                    # An explicit None record tells admission to encode this
+                    # request inline (initialize_multimodal_encoder_request).
                     multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = None
                 else:
                     item_metadata = replace(item_metadata,

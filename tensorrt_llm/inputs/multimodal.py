@@ -135,7 +135,11 @@ def select_multimodal_fields(
     item_partitions: dict[str, MultimodalItemPartition],
     item_indices: Sequence[int],
 ) -> dict[str, Any]:
-    """Select present fields by their declared layout; optional fields may be absent."""
+    """Select present fields by their declared layout; optional fields may be absent.
+
+    Every present field needs a declaration: an undeclared one raises
+    ``KeyError``.
+    """
     return {
         name: item_partitions[name].select(value, item_indices)
         for name, value in modality_data.items()

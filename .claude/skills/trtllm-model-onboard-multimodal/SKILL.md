@@ -119,16 +119,15 @@ When `@support_multimodal_disaggregated` is set and the deployment uses `TLLM_MU
 
 This item-scheduled cache path currently applies only when the encoder and LLM
 run in the same process. `mm_encoder_only` / EPD keeps its existing
-shared-handle transfer path. Item scheduling also rejects side-stream encoder
-prefetch today. In the co-located item-scheduled path with KV cache manager V2
+shared-handle transfer path. In the co-located item-scheduled path with KV cache manager V2
 and chunked prefill, LLM prefill waits only for the items its current context
 chunk uses, and an item's output is released once prefill moves past it.
 KV cache manager V1 keeps whole-request encoder scheduling.
-Item scheduling does not support pipeline parallelism yet: with
-`pipeline_parallel_size > 1`, `encoder_scheduling_policy=DEFAULT` (also the
-value when unset) logs a warning and falls back to the inline encoder path,
+Item scheduling does not support pipeline parallelism or side-stream encoder
+prefetch yet: with `pipeline_parallel_size > 1` or
+`encoder_side_stream_max_ahead > 0`, `encoder_scheduling_policy=DEFAULT` (also
+the value when unset) logs a warning and falls back to the inline encoder path,
 `EAGER` raises `ValueError`, and `DISABLED` keeps the inline path.
-Side-stream support is a separate follow-up.
 
 ### Templates to study
 
@@ -539,8 +538,8 @@ Follow `CONTRIBUTING.md`. Title `[JIRA/NVBUG/None][type] description`, `git comm
 
 **Input processor**
 - [ ] Subclasses both `BaseMultimodalInputProcessor` and `BaseMultimodalDummyInputsBuilder`.
-- [ ] Encoder profiling implements `get_mm_max_tokens_per_item` + `get_dummy_mm_data`. The processor returns `MultimodalItemMetadata` from `get_mm_item_metadata`; item scheduling additionally supplies exact costs/output rows, item selection, and `get_max_mm_encoder_output_embeddings`. The model exposes batched `encode_multimodal_inputs`; encoder metadata capacity comes from `setup_attn_metadata`, not hardcoded `max_num_*` values.
-- [ ] Batched/packed/shared fields have explicit `input_partitions`, or the model overrides selection for its layout. Payload indices are modality-local; metadata indices are prompt-global. Execution reads `item_metadata.item_refs`, not frontend `mm_item_order`.
+- [ ] Encoder profiling implements `get_mm_max_tokens_per_item` + `get_dummy_mm_data`. The processor returns `MultimodalItemMetadata` from `get_mm_item_metadata`; item scheduling additionally declares every processed field in `get_mm_input_partitions`, supplies exact `output_embedding_lengths` (and `encoder_token_lengths` when the encoder's work is not the packed length or one per batched item), and implements `get_max_mm_encoder_output_embeddings`. The model exposes batched `encode_multimodal_inputs`; encoder metadata capacity comes from `setup_attn_metadata`, not hardcoded `max_num_*` values.
+- [ ] `get_mm_input_partitions` declares every field of each raw modality as batched, packed or shared; the wrapper rejects an undeclared field. Override `build_multimodal_encoder_input` only when those layouts cannot express the payload. Payload indices are modality-local; metadata indices are prompt-global. Execution reads `item_metadata.item_refs`, not frontend `mm_item_order`.
 - [ ] `call_with_text_prompt` (not `__call__` — that's the base-class dispatcher) runs HF AutoProcessor + tokenizer, builds `multimodal_data` by modality, computes `mrope_config` on CPU, `_postprocess`-rewrites mm token ids to the OOV sentinel.
 - [ ] `mm_processor_kwargs` flow-through preserved. (Tokenized fast path is optional: set `supports_token_id_mm_expansion = True` + implement `get_text_with_mm_placeholders` / `expand_prompt_token_ids_for_mm`; otherwise the base class detokenizes token-ID inputs automatically.)
 - [ ] `_attach_multimodal_embeddings_impl` implemented (not the `attach_multimodal_embeddings` wrapper) if `@support_multimodal_disaggregated`.

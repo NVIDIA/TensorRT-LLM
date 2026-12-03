@@ -1217,7 +1217,8 @@ class Mistral3VLM(MultimodalModelMixin, PreTrainedModel):
             self, param: MultimodalParams,
             modality: str) -> dict[str, MultimodalItemPartition] | None:
         partitions = super().get_multimodal_item_partitions(param, modality)
-        # Older prepared Pixtral requests only carried the original image sizes.
+        # A record without declarations has the Pixtral layout: one pixel
+        # tensor and one original size per image.
         if partitions is None and modality == "image":
             return _PIXTRAL_IMAGE_PARTITIONS
         return partitions

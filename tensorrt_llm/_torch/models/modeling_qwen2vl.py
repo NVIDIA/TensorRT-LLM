@@ -2310,7 +2310,11 @@ def _qwen_vision_input_partitions(
     modality: str,
     metadata: MultimodalItemMetadata | None = None,
 ) -> dict[str, MultimodalItemPartition]:
-    """Declare patch packing once on the producer, with a legacy fallback."""
+    """Declare packed patches, per-item grids and shared normalization.
+
+    Patch spans come from the record's encoder costs when it has them, and
+    from the grids otherwise.
+    """
     pixel_key, grid_key = (("pixel_values",
                             "image_grid_thw") if modality == "image" else
                            ("pixel_values_videos", "video_grid_thw"))

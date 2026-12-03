@@ -930,8 +930,8 @@ class MultimodalConfig(StrictBaseModel):
          "such as '512MB' and '1GiB' use binary units. Both inline encoding and "
          "item scheduling cache individual items, including those of "
          "mixed-modality requests. "
-         "Compatible with side-stream prefetch, which requires inline encoding "
-         "(item scheduling rejects it)."),
+         "Compatible with side-stream prefetch, which uses inline encoding: "
+         "DEFAULT falls back to it and EAGER rejects the combination."),
         status="prototype",
     )
 
@@ -944,7 +944,8 @@ class MultimodalConfig(StrictBaseModel):
             "EAGER: item scheduling that advances encoder work for active "
             "requests before LLM capacity filtering. Ignored for models that "
             "do not support item scheduling. Item scheduling does not support "
-            "pipeline parallelism yet: with pipeline_parallel_size > 1, "
+            "pipeline parallelism or side-stream prefetch yet: with "
+            "pipeline_parallel_size > 1 or encoder_side_stream_max_ahead > 0, "
             "DEFAULT (explicit or unset) logs a warning and falls back to "
             "legacy inline encode, while EAGER raises an error."),
         status="prototype",
