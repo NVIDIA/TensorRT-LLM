@@ -6162,6 +6162,9 @@ def _v2_kda_draft_record_manager(kda_draft_records, enable_block_reuse):
     mgr.num_local_layers = 2
     mgr.local_num_mamba_layers = 1
     mgr._num_reserved_dummy_slots = 1
+    # No speculative config: one CUDA-graph padding dummy slot, as set above. The
+    # quota error's max_batch_size search recomputes the slots from it.
+    mgr.spec_config = None
     mgr.dtype = DataType.HALF
     mgr.enable_swa_scratch_reuse = False
     mgr.enable_stats = False
