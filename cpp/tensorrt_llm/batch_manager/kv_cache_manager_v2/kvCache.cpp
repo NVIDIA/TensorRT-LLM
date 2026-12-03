@@ -785,6 +785,38 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
 
     bool const anyResident
         = std::any_of(numSlotsNeeded.begin(), numSlotsNeeded.end(), [](SlotCount n) { return n > 0; });
+    // Level table: the page a partly reused block is copied from is held, not locked yet, so the allocation below
+    // could push it out of level 0. Where memory pressure would put it into a level the matrix defines no return
+    // to level 0 from (a LOW level of a method that never decodes: cold page without re-quantization), the copy
+    // would be a decode no behaviour defined. Such a page waits out the allocation outside the eviction queue; it
+    // is locked right after (activate), or queued again when this resume fails.
+    std::vector<SharedPtr<Page>> pinnedSources;
+    auto requeuePinnedSources = FuncGuard(
+        [&]()
+        {
+            for (auto const& page : pinnedSources)
+            {
+                if (page->hasValidSlot() && !page->scheduledForEviction() && storageMgr.isEvictable(*page))
+                    storageMgr.scheduleForEviction(*page);
+            }
+        });
+    if (mNeverResumed && hasPartial && storageMgr.hasLevelTable())
+    {
+        for (LifeCycleId lc{0}; lc < numLc; ++lc)
+        {
+            if (!deferredOrdinals[lc].has_value() || mManager->lifeCycles().isSsm(lc))
+                continue;
+            auto const page = _page(*deferredOrdinals[lc], kDefaultBeamIndex, lc);
+            if (!page || !page->scheduledForEviction())
+                continue;
+            auto const target = storageMgr.pressureTarget(page->cacheLevel, lc);
+            if (target.has_value() && storageMgr.transition(*target, kHotLevel).kind != TransitionKind::kReturn)
+            {
+                storageMgr.excludeFromEviction(*page);
+                pinnedSources.push_back(page);
+            }
+        }
+    }
     {
         TypedVec<LifeCycleId, std::vector<Slot>> tmpSlots(numLc);
         try
@@ -865,6 +897,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
         releaseDeferredSlots();
         throw;
     }
+    requeuePinnedSources.cancel(); // locked now: the lock's release queues them again, as for every page
 
     // Private recovery pages have no reusable source. Their contents are
     // initialized by the caller before inference, after all allocations succeed.

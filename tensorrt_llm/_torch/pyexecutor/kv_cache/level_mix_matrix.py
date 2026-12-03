@@ -49,7 +49,8 @@ GENERATED = "generated"
 #: fills is a start-up error. Between the two GPU levels the base default defines no cell: a page moves there
 #: only through a cell a method defines, and that cell may have any kind the method declares (pressure, a
 #: page's own pressure target, both, return, algorithm): a method that follows the pressure machinery to choose
-#: its pages (cold page without re-quantization) is an algorithm like any other.
+#: its pages (cold page without re-quantization: gpu.hi -> gpu.lo under pressure, and no cell from a
+#: low-precision level back into gpu.hi) is an algorithm like any other.
 #:
 #: The first design's rule (``"generated"``: every convertible pair got a kind from the level list alone) is
 #: gone, here and natively.
@@ -671,6 +672,7 @@ def method_cells(
     hot_pressure: Union[HotPressure, str],
     policy: Optional[str] = None,
     policy_cells: Optional[Mapping[Union[str, Tuple[str, str]], str]] = None,
+    unread_life_cycles: bool = False,
 ) -> List[Tuple[Tuple[str, str], str]]:
     """The cells a configured method writes on top of the base default.
 
@@ -678,12 +680,21 @@ def method_cells(
       is quantized): memory pressure quantizes a level-0 page into the first low-precision level below the
       GPU, and a low page returns to level 0 decoded.
     - A method that moves blocks by transfer (a low GPU level, no "demote first") adds NO pressure cell of
-      its own. With a host that holds low precision only, gpu.hi has no deeper level of its precision and
-      ends its chain there: a page nobody holds is dropped, a held page stays, and nothing is quantized by
-      memory pressure. A low page returns into the low GPU level by the base default and is read there.
-    - Cold page without re-quantization ("demote first"): memory pressure quantizes a level-0 page into the
-      low GPU level, and a low page a request must still write returns to level 0 decoded; every other low
-      page is read where it is.
+      its own where a high-precision level is built below the GPU (the pages it keeps high fall there as
+      they are), or where nothing is built below the GPU (gpu.hi ends its chain). Where the levels below
+      the GPU hold LOW precision only (gpu.hi, gpu.lo, host.lo [, disk.lo]; SCOPE item 26), the pages the
+      method keeps high are quantized when memory pressure takes them: the pressure cell gpu.hi -> gpu.lo
+      of cold page without re-quantization, with the same rule (quantized once, read in the low GPU level,
+      plain copies below it and back, no cell from a low level into level 0). Next to the algorithm's own
+      cell on that pair it is BOTH. A low page returns into the low GPU level by the base default.
+    - Cold page without re-quantization ("demote first" with a low GPU level): memory pressure quantizes a
+      level-0 page into the low GPU level, once. What was quantized NEVER returns to level 0: it is read in the
+      low GPU level, falls to the low levels below by plain copies and comes back to the low GPU level by
+      plain copies (the base default). The method defines NO cell from a low level into level 0. The one
+      exception is not a quantized page: with ``unread_life_cycles`` (the model has a layer group that is not
+      read in the low GPU level, such as a sliding-window cache; its pages pass that level by, keep their
+      bytes below the GPU and are locked at level 0) the low levels BELOW the GPU return to level 0, a cell
+      only such a page takes.
     - Mixed precision (first N / last N) and the hot / cold method: what their policy class declares
       (``policy_cells``: its ``requires_transfers`` as algorithm cells and its ``transition_overrides``), and
       by the policy's name for the two built-in ones (gpu.hi -> gpu.lo, algorithm, quantize).
@@ -701,12 +712,17 @@ def method_cells(
     low_below_gpu = [level for level in low if not levels[level].is_device]
     if preference is HotPressure.DEMOTE_FIRST and low:
         quantize_into = low[0]
-    elif low_below_gpu and not high_below and in_place is None:
-        quantize_into = low_below_gpu[0]
+    elif low_below_gpu and not high_below:
+        # What leaves level 0 can only be stored in low precision: cold page offloading (no low GPU level), or
+        # a transfer method on a layout whose host and disk hold low precision only (into the low GPU level).
+        quantize_into = low_below_gpu[0] if in_place is None else in_place
     if quantize_into is not None:
         cells.append(((names[0], names[quantize_into]), TransitionKind.PRESSURE.value))
-    if low and (preference is HotPressure.DEMOTE_FIRST or in_place is None):
+    if low and in_place is None:
         for level in low:
+            cells.append(((names[level], names[0]), TransitionKind.RETURN.value))
+    elif quantize_into is not None and unread_life_cycles:
+        for level in low_below_gpu:
             cells.append(((names[level], names[0]), TransitionKind.RETURN.value))
     declared = list(BUILT_IN_POLICY_CELLS.get(policy or "", {}).items()) + [
         (parse_pair(pair), kind) for pair, kind in (policy_cells or {}).items()
@@ -907,6 +923,7 @@ def plan_matrix(
     transitions: Optional[Mapping[Union[str, Tuple[str, str]], Union[str, TransitionKind]]] = None,
     policy: Optional[str] = None,
     policy_cells: Optional[Mapping[Union[str, Tuple[str, str]], str]] = None,
+    unread_life_cycles: bool = False,
 ) -> TransitionMatrix:
     """The matrix of a level plan (``level_mix.build_level_plan`` calls this). The plan's GPU level below
     level 0 is read in place (R4: the plan builds one only when the model family has a reader for it).
@@ -915,6 +932,8 @@ def plan_matrix(
         levels: The plan's ``LevelSpec`` list.
         pressure_overrides: The plan's ``pressure_overrides``: (level, the user's destinations).
         transitions: ``rules.transitions`` (with what the policy class asks for).
+        unread_life_cycles: Whether the model has a layer group that is not read in the low GPU level
+            (``method_cells``).
     """
     specs = tuple(
         MatrixLevel(
@@ -935,8 +954,38 @@ def plan_matrix(
         hot_pressure=hot_pressure,
         successor=successor,
         transitions=transitions,
-        cells=method_cells(specs, hot_pressure, policy, policy_cells),
+        cells=method_cells(specs, hot_pressure, policy, policy_cells, unread_life_cycles),
     )
+
+
+def with_unread_returns(matrix: TransitionMatrix) -> TransitionMatrix:
+    """The matrix of a manager that has a layer group which is NOT read in the low GPU level (a sliding-window
+    cache, recurrent state: known only once a native manager is built; its pages hold no slots in that level,
+    pass it by, keep their bytes below the GPU and are locked at level 0).
+
+    Where memory pressure sends level-0 pages into the low GPU level (cold page without re-quantization; a
+    transfer method on a layout whose host and disk hold low precision only), the pages of such a layer group
+    fall from level 0 straight to the low levels below the GPU, and must come back to level 0 from there: one
+    return cell per low level below the GPU, which only such a page takes (``method_cells`` with
+    ``unread_life_cycles``). The low GPU level itself gets no cell into level 0. A matrix whose level 0 does
+    not fall into the low GPU level, or that has the cells already, is returned as it is."""
+    in_place = next((level for level, spec in enumerate(matrix.levels) if spec.read_in_place), None)
+    if in_place is None or matrix.pressure_successor(0) != in_place:
+        return matrix
+    rows = [list(row) for row in matrix.entries]
+    changed = False
+    for level, spec in enumerate(matrix.levels):
+        entry = rows[level][0]
+        if level and not spec.is_high and not spec.is_device and entry.kind is TransitionKind.FORBIDDEN and entry.op is not None:
+            rows[level][0] = Transition(TransitionKind.RETURN, entry.op)
+            changed = True
+    if not changed:
+        return matrix
+    from dataclasses import replace
+
+    with_returns = replace(matrix, entries=tuple(tuple(row) for row in rows))
+    validate_transition_matrix(with_returns)
+    return with_returns
 
 
 def with_algorithm_cell(matrix: TransitionMatrix, src: Union[int, str], dst: Union[int, str]) -> Optional[TransitionMatrix]:

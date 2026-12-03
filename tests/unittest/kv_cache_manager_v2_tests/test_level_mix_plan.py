@@ -1045,10 +1045,13 @@ def test_hot_pressure_override():
             "host.hi": [],
             "host.lo": [],
         }
-    # no_requant_cold_page demotes first by its mode: memory pressure is what fills gpu.lo. The override takes
-    # that cell away, and nothing else puts a page into gpu.lo (memory pressure lowers a precision only where
-    # the method defines it): a start-up error.
-    message = error_of(lambda: make_plan("no_requant_cold_page", quota=GPU_HOST, hot_pressure="keep_precision"))
+    # no_requant_cold_page demotes first by its mode: memory pressure is what fills gpu.lo. With a host that
+    # holds low precision only the override changes nothing: what leaves gpu.hi can only be stored in low
+    # precision, so the pressure cell gpu.hi -> gpu.lo is the layout's (SCOPE item 26). With nothing below the
+    # GPU the override takes the cell away, and nothing else puts a page into gpu.lo: a start-up error.
+    plan = make_plan("no_requant_cold_page", quota=GPU_HOST, hot_pressure="keep_precision")
+    assert routes(plan) == {"gpu.hi": ["gpu.lo", "host.lo"], "gpu.lo": ["host.lo"], "host.lo": []}
+    message = error_of(lambda: make_plan("no_requant_cold_page", quota=GPU, hot_pressure="keep_precision"))
     assert "the low-precision GPU level gpu.lo is built, but no behaviour defines a move into it" in message
     message = error_of(lambda: make_plan("first_last_n", hot_pressure="sideways"))
     assert message == (

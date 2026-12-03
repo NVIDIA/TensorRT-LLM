@@ -905,6 +905,9 @@ def build_level_plan(
         transitions=settings.transitions,
         policy=resolved.policy,
         policy_cells=settings.policy_cells,
+        # A layer group whose pages are not converted for the low GPU level is not read there: its pages pass
+        # that level by and are locked at level 0 (DeepSeek-V4's sliding-window caches and state).
+        unread_life_cycles=GPU_LO in index and len(converted) < len(model.life_cycles),
     )
     # Where the pages of a level fall under memory pressure is ONE thing: the pressure chain of the transition
     # matrix (the base default: the next deeper level of the level's own precision; a method's pressure cell

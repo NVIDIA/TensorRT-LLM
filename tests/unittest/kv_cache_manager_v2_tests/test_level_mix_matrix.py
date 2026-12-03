@@ -55,16 +55,17 @@ METHODS = {
         ("cold_page", "gpu+host", {}),
         [[".", "P enc"], ["R dec", "."]],
     ),
-    # The method's cells: gpu.hi -> gpu.lo pressure, quantize; every low level -> gpu.hi return, decode (for a page
-    # a request must still write). The low chain and the returns into gpu.lo are the base default.
+    # The method's ONE cell: gpu.hi -> gpu.lo pressure, quantize (SCOPE item 25: what was quantized never returns
+    # to gpu.hi, so no cell leads from a low level into gpu.hi). The low chain and the returns into gpu.lo are the
+    # base default.
     "cold page without re-quantization": (
         ["gpu.hi", "gpu.lo", "host.lo", "disk.lo"],
         ("no_requant_cold_page", "gpu+host+disk", {}),
         [
             [".", "P enc", "-", "-"],
-            ["R dec", ".", "P copy", "-"],
-            ["R dec", "R copy", ".", "P copy"],
-            ["R dec", "R copy", "A copy", "."],
+            ["-", ".", "P copy", "-"],
+            ["-", "R copy", ".", "P copy"],
+            ["-", "R copy", "A copy", "."],
         ],
     ),
     # The method's one cell: gpu.hi -> gpu.lo algorithm, quantize. Nothing brings a low page back to gpu.hi.
@@ -95,14 +96,15 @@ METHODS = {
             ["-", "R copy", "-", "A copy", "-", "."],
         ],
     ),
-    # A host that holds low precision only: the method moves blocks by transfer and defines no pressure cell, so
-    # gpu.hi has no deeper level of its precision and ends its chain (nothing is quantized by memory pressure);
-    # a low page goes gpu.lo -> host.lo under pressure and returns into gpu.lo.
+    # A host that holds low precision only (SCOPE item 26): what leaves gpu.hi can only be stored in low
+    # precision, so the pages the method keeps high are quantized when memory pressure takes them: the pressure
+    # cell gpu.hi -> gpu.lo of cold page without re-quantization, BOTH next to the algorithm's own cell. A low
+    # page goes gpu.lo -> host.lo under pressure and returns into gpu.lo; nothing returns to gpu.hi.
     "mixed precision with a low host only": (
         ["gpu.hi", "gpu.lo", "host.lo"],
         ("first_last_n", "gpu+host", {"host": 1.0}),
         [
-            [".", "A enc", "-"],
+            [".", "B enc", "-"],
             ["-", ".", "P copy"],
             ["-", "R copy", "."],
         ],
@@ -164,8 +166,8 @@ def test_between_the_gpu_levels_only_a_methods_cell_exists_and_it_may_have_any_k
     """SCOPE items 21, 22 and 24. Between gpu.hi and gpu.lo a page moves only through a cell a METHOD defines:
     the base default defines none there. That cell may have any kind the method declares. "Cold page without
     re-quantization" follows the pressure machinery to choose its pages (memory pressure quantizes gpu.hi pages
-    into gpu.lo, once; a page a request still writes is decoded back): that is this method's algorithm, and the
-    method is built like every other one."""
+    into gpu.lo, once; SCOPE item 25: what was quantized never returns to gpu.hi, the method defines no cell from
+    a low level into gpu.hi): that is this method's algorithm, and the method is built like every other one."""
     assert "no_requant_cold_page" in lm.MODE_PRESETS and not hasattr(lm, "NO_PRESSURE_BETWEEN_GPU_LEVELS")
     for hardware, levels in (
         ("gpu", ["gpu.hi", "gpu.lo"]),
@@ -176,15 +178,36 @@ def test_between_the_gpu_levels_only_a_methods_cell_exists_and_it_may_have_any_k
         rows = built.matrix.rows()
         assert list(built.names) == levels, built.names
         assert rows[0][1] == "P enc" and built.matrix.pressure_chain(0) == tuple(range(1, len(levels)))
-        # every low level returns to gpu.hi decoded (taken only by a page a request still writes) ...
-        assert [rows[level][0] for level in range(1, len(levels))] == ["R dec"] * (len(levels) - 1)
+        # no cell leads from a low level into gpu.hi (nothing is decoded) ...
+        assert [rows[level][0] for level in range(1, len(levels))] == ["-"] * (len(levels) - 1)
         # ... and a low level below the GPU returns to gpu.lo by a plain copy, where its pages are read
         assert [rows[level][1] for level in range(2, len(levels))] == ["R copy"] * (len(levels) - 2)
         assert tuple(built.pressure_order[0]) == tuple(range(1, len(levels)))
+    # A model with a layer group that is NOT read in gpu.lo (a sliding-window cache: its pages pass gpu.lo by, keep
+    # their bytes below the GPU and are locked at gpu.hi): the low levels below the GPU return to gpu.hi, a cell
+    # only such a page takes. gpu.lo itself never does.
+    windowed = lm.ModelDeclaration(
+        "DeepseekV4CacheManager",
+        (lm.LowFormat("dsv4_records", frozenset({"convert"})),),
+        (lm.LifeCycle("history", (lm.Layer(True),)), lm.LifeCycle("window", (lm.Layer(True, read_in_gpu_lo=False),))),
+    )
+    gib = 1 << 30
+    built = lm.build_level_plan(
+        lm.LevelMixSettings("no_requant_cold_page"),
+        group_quota={"gpu": 60 * gib, "host": 100 * gib, "disk": 400 * gib},
+        model=windowed,
+    )
+    assert built.matrix.rows() == [
+        [".", "P enc", "-", "-"],
+        ["-", ".", "P copy", "-"],
+        ["R dec", "R copy", ".", "P copy"],
+        ["R dec", "R copy", "A copy", "."],
+    ], "\n" + built.matrix.table()
+    assert built.matrix.return_targets("host.lo") == (1, 0) and built.matrix.return_targets("gpu.lo") == ()
     # "Demote first" in a policy mode: the user lets memory pressure quantize into gpu.lo next to the policy's
-    # own cell: the pair is BOTH, and a low page a request must still write comes back decoded.
+    # own cell: the pair is BOTH, and nothing leads from a low level back into gpu.hi.
     built = _method_plan("first_last_n", "gpu+host", {"host": 0.5}, hot_pressure="demote_first")
-    assert built.matrix.rows()[0] == [".", "B enc", "-", "-"] and built.matrix.rows()[3] == ["R dec", "R copy", "-", "."]
+    assert built.matrix.rows()[0] == [".", "B enc", "-", "-"] and built.matrix.rows()[3] == ["-", "R copy", "-", "."]
 
     # The base default defines no cell between the two GPU levels, for any level list ...
     for levels in all_level_lists():
@@ -216,13 +239,15 @@ def test_between_the_gpu_levels_only_a_methods_cell_exists_and_it_may_have_any_k
     # The cells of the mode itself, as the mode writes them.
     levels = ["gpu.hi", "gpu.lo", "host.lo", "disk.lo"]
     cells = mx.method_cells([mx.matrix_level(name, name == "gpu.lo") for name in levels], DEMOTE)
-    assert (("gpu.hi", "gpu.lo"), "pressure") in cells and (("gpu.lo", "gpu.hi"), "return") in cells
+    assert cells == [(("gpu.hi", "gpu.lo"), "pressure")], cells
     assert mx.generate_transition_matrix(levels, hot_pressure=DEMOTE, cells=cells).rows() == [
         [".", "P enc", "-", "-"],
-        ["R dec", ".", "P copy", "-"],
-        ["R dec", "R copy", ".", "P copy"],
-        ["R dec", "R copy", "A copy", "."],
+        ["-", ".", "P copy", "-"],
+        ["-", "R copy", ".", "P copy"],
+        ["-", "R copy", "A copy", "."],
     ]
+    cells = mx.method_cells([mx.matrix_level(name, name == "gpu.lo") for name in levels], DEMOTE, unread_life_cycles=True)
+    assert cells == [(("gpu.hi", "gpu.lo"), "pressure"), (("host.lo", "gpu.hi"), "return"), (("disk.lo", "gpu.hi"), "return")]
     # What stays refused there is refused by the rules every pair has: pressure only falls to a colder level, and
     # a return cell alone does not fill gpu.lo (a request brings back only what a behaviour put there before).
     assert "cannot be a pressure entry" in error_of(
@@ -709,7 +734,7 @@ DISK = {**HOST, "disk": 400 * GIB}
         ("first_last_n", HOST, {"host": 0.5}, ["gpu.hi", "gpu.lo", "host.hi", "host.lo"], [(2,), (3,), (), ()]),
         ("first_last_n", DISK, {"host": 0.5, "disk": 0.5}, SIX, [(2, 4), (3, 5), (4,), (5,), (), ()]),
         # A host that holds low precision only: gpu.hi ends its chain.
-        ("first_last_n", HOST, {"host": 1.0}, ["gpu.hi", "gpu.lo", "host.lo"], [(), (2,), ()]),
+        ("first_last_n", HOST, {"host": 1.0}, ["gpu.hi", "gpu.lo", "host.lo"], [(1, 2), (2,), ()]),
         # The hot / cold method: the same level lists and chains, another policy class.
         ("policy", GPU, {}, ["gpu.hi", "gpu.lo"], [(), ()]),
         ("policy", HOST, {"host": 0.5}, ["gpu.hi", "gpu.lo", "host.hi", "host.lo"], [(2,), (3,), (), ()]),

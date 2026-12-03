@@ -361,6 +361,15 @@ public:
     //! itself when the page is read there. lockLevel() without a page.
     [[nodiscard]] CacheLevel returnLevel(CacheLevel level, LifeCycleId lifeCycle) const;
 
+    //! Whether a request can take `page` back once memory pressure has put it at `level`: `level` is where the
+    //! page is locked from there, or the matrix has a kReturn entry from `level` to that level. A page whose
+    //! content is final (a committed full block) and a page that arrived from a peer are locked at returnLevel();
+    //! a page a request can still write (an uncommitted page, a committed partial block) at level 0. Memory
+    //! pressure puts a page only where this holds: a held page stays where it is (isEvictable), a page nobody
+    //! holds is dropped instead. With the entries every matrix had before a method could leave out the way from
+    //! a LOW level back to level 0 (TransitionMatrix, V8) this is always true.
+    [[nodiscard]] bool comesBackFrom(Page const& page, CacheLevel level) const;
+
     //! The levels at which a running request reads pages of this life cycle: level 0, and the read-in-place level
     //! for a life cycle that is read there.
     [[nodiscard]] std::vector<CacheLevel> readLevels(LifeCycleId lifeCycle) const;

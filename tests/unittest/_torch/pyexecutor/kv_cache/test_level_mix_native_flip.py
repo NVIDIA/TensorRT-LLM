@@ -143,7 +143,10 @@ def test_the_native_default_is_the_base_default():
 # ---- SCOPE item 24: no_requant_cold_page is a method like the others ------------------------------------------------
 
 # (The mode needs a level below the GPU: the arguments refuse it with host_cache_size 0 and no disk cache.)
-NO_REQUANT = [[".", "P enc", "-"], ["R dec", ".", "P copy"], ["R dec", "R copy", "."]]
+NO_REQUANT = [[".", "P enc", "-"], ["-", ".", "P copy"], ["-", "R copy", "."]]
+# DeepSeek-V4: the sliding-window layer groups are not read in gpu.lo (their pages pass it by and keep their bytes
+# below the GPU), so host.lo returns to gpu.hi for them; gpu.lo never does.
+NO_REQUANT_WINDOWS = [[".", "P enc", "-"], ["-", ".", "P copy"], ["R dec", "R copy", "."]]
 
 
 def _moved_by_cause(native):
@@ -172,15 +175,16 @@ def _no_requant_manager(family, host_bytes):
     "family, host_bytes, names, table",
     [
         ("dsa", 64 << 20, ("gpu.hi", "gpu.lo", "host.lo"), NO_REQUANT),
-        ("deepseek_v4", 3 << 30, ("gpu.hi", "gpu.lo", "host.lo"), NO_REQUANT),
+        ("deepseek_v4", 3 << 30, ("gpu.hi", "gpu.lo", "host.lo"), NO_REQUANT_WINDOWS),
     ],
     ids=["dsa-gpu+host", "deepseek_v4-gpu+host"],
 )
 def test_cold_page_without_requantization_builds_its_levels_and_its_matrix(family, host_bytes, names, table):
     """``no_requant_cold_page`` on the two target classes (``DSACacheManagerV2``, ``DeepseekV4CacheManager``): the
-    levels, and the matrix the plan hands over and the native manager follows cell by cell. The method's cells:
-    gpu.hi -> gpu.lo under memory pressure (quantize), and every low level -> gpu.hi as a request's return
-    (decode), which only a page that cannot be read in gpu.lo takes. The rest is the base default."""
+    levels, and the matrix the plan hands over and the native manager follows cell by cell. The method's ONE cell:
+    gpu.hi -> gpu.lo under memory pressure (quantize). No cell leads from gpu.lo into gpu.hi (SCOPE item 25); on
+    DeepSeek-V4 host.lo -> gpu.hi exists for the layer groups that are not read in gpu.lo. The rest is the base
+    default."""
     manager = _no_requant_manager(family, host_bytes)
     try:
         native, plan = manager.impl, manager._level_plan
@@ -189,12 +193,12 @@ def test_cold_page_without_requantization_builds_its_levels_and_its_matrix(famil
         assert matrix.names == names and matrix.rows() == table, matrix.table()
         assert native.read_in_place_level == 1
         assert native.transition(CacheLevel(0), CacheLevel(1))[0] == TransitionKind.PRESSURE
-        assert native.transition(CacheLevel(1), CacheLevel(0))[0] == TransitionKind.RETURN
+        assert native.transition(CacheLevel(1), CacheLevel(0))[0] == TransitionKind.FORBIDDEN
         routes = manager.kv_cache_manager_py_config.level_routes
         assert routes.defined_cells_only
         handed = sorted((int(src), int(dst), kind.name) for src, dst, kind in routes.transitions)
-        low_levels = range(1, len(names))
-        assert handed == sorted([(0, 1, "PRESSURE")] + [(level, 0, "RETURN") for level in low_levels]), handed
+        windows = [(2, 0, "RETURN")] if family == "deepseek_v4" else []
+        assert handed == sorted([(0, 1, "PRESSURE")] + windows), handed
         assert level_mix_matrix.native_differences(matrix, native, kinds=True) == []
         wiring.check_native_levels(native, plan)  # raises when a kind differs
         # Level by level, where memory pressure sends the pages: gpu.hi -> gpu.lo -> host.lo.
@@ -251,8 +255,8 @@ def _reuse(manager, request_id, tokens, prefix_tokens):
 def test_cold_page_without_requantization_moves_pages_only_along_its_cells():
     """``no_requant_cold_page`` on a real ``DSACacheManagerV2`` under memory pressure, by cause: the pages go
     gpu.hi -> gpu.lo by the method's pressure cell (quantized once), gpu.lo -> host.lo by plain copies, and come
-    back host.lo -> gpu.lo by plain copies, where they are read. A page is decoded into gpu.hi only when a request
-    still writes into it (here: the private copy of a partly reused block)."""
+    back host.lo -> gpu.lo by plain copies, where they are read. Nothing is decoded (SCOPE item 25): a prefix that
+    ends inside a low block is reused up to the block boundary and the rest of that block is computed again."""
     manager = _no_requant_manager("dsa", 64 << 20)
     try:
         native = manager.impl
@@ -278,12 +282,14 @@ def test_cold_page_without_requantization_moves_pages_only_along_its_cells():
         assert back.get((2, 1, "RETURN"), 0) == 8, back
         assert ops_back["DECODE_LOW"] == 0
         assert not [key for key in back if key[1] == 0], back  # nothing came up into gpu.hi
-        # A prefix that ends INSIDE a block: the request writes into that block, so its private copy is decoded
-        # into gpu.hi: one page, the method's decode return.
-        assert _reuse(manager, 3, tokens, 5 * BLOCK + BLOCK // 2) == 5 * BLOCK + BLOCK // 2
+        # A prefix that ends INSIDE a low block: the reuse is cut at the block boundary before it (5 blocks) and
+        # the rest is computed again. No private copy of the low page, no decode, no page into gpu.hi.
+        assert _reuse(manager, 3, tokens, 5 * BLOCK + BLOCK // 2) == 5 * BLOCK
         partial, ops_partial = _moved_by_cause(native), native.migration_op_pages()
         print(f"no_requant_cold_page after the partly reused block: moved {partial}; conversions {dict(ops_partial)}")
-        assert ops_partial["DECODE_LOW"] == 1, dict(ops_partial)
+        assert ops_partial["DECODE_LOW"] == 0, dict(ops_partial)
+        assert tuple(native.device_level_moves())[1] == 0
+        assert not [key for key in partial if key[1] == 0], partial
         # Lowering precision stayed the pressure cell's: no algorithm moved a page.
         assert not [key for key in partial if key[2] == "ALGORITHM"], partial
     finally:

@@ -2211,7 +2211,30 @@ bool StorageManager::isEvictable(Page const& page, std::optional<CacheLevel> lev
         return committed.block && !committed.block->isOrphan() && committed.block->holdsPage(committed);
     }
     // A held page cannot drop, so it is evictable only with a level later in its chain that still takes pages.
-    return s == PageStatus::HELD && mHasLiveSuccessor[lvl];
+    if (s != PageStatus::HELD || !mHasLiveSuccessor[lvl])
+    {
+        return false;
+    }
+    if (mHasLevelTable)
+    {
+        // ... and only when a request can take it back from where memory pressure would put it. A page a request
+        // can still write is never put into a LOW level the matrix defines no way back to level 0 from (cold
+        // page without re-quantization): it stays where it is, as a held page does at a level that ends its chain.
+        auto const target = pressureTarget(lvl, page.lifeCycle);
+        if (target.has_value() && !comesBackFrom(page, *target))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool StorageManager::comesBackFrom(Page const& page, CacheLevel level) const
+{
+    bool const readOnly
+        = hasFinalContent(page) || (!page.isCommitted() && static_cast<UncommittedPage const&>(page).incoming);
+    CacheLevel const lock = readOnly ? returnLevel(level, page.lifeCycle) : kHotLevel;
+    return lock == level || mTransitions.at(level, lock).kind == TransitionKind::kReturn;
 }
 
 bool StorageManager::isReadInPlaceLifeCycle(LifeCycleId lifeCycle) const
@@ -2829,8 +2852,14 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
             auto const& page = *iter;
             // Dropped instead of offloaded: an unreferenced page below the priority threshold that would leave
             // the device levels here (with the level table off: a level-0 page; this level is never level 0).
-            if (isDeviceLevel(page->cacheLevel) && !isDeviceLevel(lvlId) && page->status() == PageStatus::DROPPABLE
-                && page->priority() < mColdTierOffloadMinPriority)
+            // Level table: also an unreferenced page that no request could take back from this level (the matrix
+            // has no return entry from here to where the page is locked: comesBackFrom). It is dropped, as at a
+            // level that ends its chain, instead of being put where it could never be used again.
+            bool const belowThreshold = isDeviceLevel(page->cacheLevel) && !isDeviceLevel(lvlId)
+                && page->priority() < mColdTierOffloadMinPriority;
+            bool const noWayBack
+                = mHasLevelTable && holdsLayerGroup(lvlId, page->lifeCycle) && !comesBackFrom(*page, lvlId);
+            if (page->status() == PageStatus::DROPPABLE && (belowThreshold || noWayBack))
             {
                 belowOffloadThreshold.at(page->lifeCycle).push_back(std::move(*iter));
                 iter = pages.erase(iter);
@@ -3264,18 +3293,21 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         // With a level table these pages can come from either device level; record each level's pages apart.
         for (auto const& pages : belowOffloadThreshold)
         {
-            std::map<CacheLevel, std::vector<SharedPtr<Page>>> byLevel;
+            // ... and the pages below the priority threshold apart from the ones that had no way back.
+            std::map<std::pair<CacheLevel, bool>, std::vector<SharedPtr<Page>>> byLevel;
             for (auto const& page : pages)
             {
-                byLevel[page->cacheLevel].push_back(page);
+                bool const belowThreshold = isDeviceLevel(page->cacheLevel) && !isDeviceLevel(lvlId)
+                    && page->priority() < mColdTierOffloadMinPriority;
+                byLevel[{page->cacheLevel, belowThreshold}].push_back(page);
             }
-            for (auto const& [fromLevel, levelPages] : byLevel)
+            for (auto const& [key, levelPages] : byLevel)
             {
                 if (dropRecorder)
                 {
-                    dropRecorder(levelPages, fromLevel);
+                    dropRecorder(levelPages, key.first);
                 }
-                recordDroppedPages(levelPages, true);
+                recordDroppedPages(levelPages, key.second);
             }
         }
     }

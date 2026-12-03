@@ -357,15 +357,20 @@ inline void validateCacheTierPrecisions(
 //!   V7  a LOW level of the GPU group has at least one kPressure / kAlgorithm / kBoth entry into it: a low GPU
 //!       level that no behaviour fills is a configuration error.
 //!   V8  when memory pressure sends the pages of level 0 into a LOW level (the kPressure / kBoth entry of row
-//!       0), that level and every level on its chain has a kReturn entry to level 0: a page a request still
-//!       writes, and a page that is not read in place, fall along that chain and must come back. (A
-//!       kPagePressure entry is taken only by the pages a method marked, which are its own to choose.)
+//!       0) that is NOT read in place, that level and every level on its chain has a kReturn entry to level 0:
+//!       a page a request still writes, and a page that is not read in place, fall along that chain and must
+//!       come back. (A kPagePressure entry is taken only by the pages a method marked, which are its own to
+//!       choose.) When that LOW level IS read in place, the matrix needs no entry back to level 0: memory
+//!       pressure then takes along that chain only a page a request can take back from where it lands
+//!       (StorageManager::comesBackFrom): a page whose content is final is read where it lands or where a plain
+//!       copy brings it; a page a request can still write stays at level 0 while a request holds it and is
+//!       dropped when nobody does. Nothing is decoded.
 //!   Between two levels of the GPU group (gpu.hi, gpu.lo) the base default defines no cell (B1 to B3 never
 //!   produce one) and nothing implicit moves a page there: a page moves between them only through a cell a
 //!   METHOD passes in LevelRouteConfig::transitions. Such a cell may have any kind the method declares
 //!   (kPressure, kPagePressure, kBoth, kReturn, kAlgorithm): a method that follows the pressure machinery to
-//!   choose its pages (cold page without re-quantization: gpu.hi -> gpu.lo under pressure, quantized once; gpu.lo
-//!   -> gpu.hi for a page a request still writes) is an algorithm like any other.
+//!   choose its pages (cold page without re-quantization: gpu.hi -> gpu.lo under pressure, quantized once, read
+//!   there, and no entry from a LOW level back to gpu.hi) is an algorithm like any other.
 //!   A method may define any cell that has a conversion, also one that decodes a LOW page (LOW -> level 0).
 //!   LevelRouteConfig::hotPressure == DEMOTE_FIRST without the method's pressure cell out of level 0 into a LOW
 //!   level is refused, and so is a `successor` entry that would lower a precision without that cell.
@@ -836,10 +841,13 @@ private:
             }
         }
         // V8: where memory pressure can send a page of level 0 into a LOW level, every level it can reach from
-        // there returns to level 0 (a page a request still writes is never read in place).
+        // there returns to level 0 (a page a request still writes is never read in place). Not asked of a chain
+        // that starts in a read-in-place level: only pages that are read there, or come back to where they are
+        // read by the entries the matrix has, are taken along it (StorageManager::comesBackFrom).
         for (CacheLevel first{1}; first < mNumLevels; ++first)
         {
-            if (mPrecisions[first] != CachePrecision::LOW || !isPressure(mEntries[index(kHotLevel, first)].kind))
+            if (mPrecisions[first] != CachePrecision::LOW || !isPressure(mEntries[index(kHotLevel, first)].kind)
+                || mReadInPlace[first])
             {
                 continue;
             }

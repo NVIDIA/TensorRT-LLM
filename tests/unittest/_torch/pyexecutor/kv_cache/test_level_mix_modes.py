@@ -318,7 +318,8 @@ def _push_out(manager, first_id, num_blocks, blocks_each=12):
 @needs_gpu
 def test_cold_page_pages_come_back_to_the_low_gpu_level_and_are_read_there(monkeypatch):
     """``cold_page``: GPU level 0 -> GPU level 1 (converted once) -> host (plain copy) -> GPU level 1 (plain copy),
-    read there; what cannot be read in place (an uncommitted page, the partly reused tail) comes back to level 0."""
+    read there. Nothing returns to level 0 and nothing is decoded (SCOPE item 25): a prefix that ends inside a low
+    block is reused up to the block boundary, and the pages a suspended request still writes stay in level 0."""
     _set_switch(monkeypatch, "cold_page")
     manager = _dsa_manager(cold_page_codec_provider=codec.LevelMixRecordCodecProvider())
     try:
@@ -365,16 +366,20 @@ def test_cold_page_pages_come_back_to_the_low_gpu_level_and_are_read_there(monke
         # ---- a request that reuses the prompt: the 12 full blocks come back to level 1, not to level 0 --------
         second = _request(2, prompt + list(range(5000, 5040)))
         second_cache = _prefill(manager, second)
-        assert int(second_cache.num_committed_tokens) >= 12 * BLOCK
+        # The prompt's 12 full blocks are reused; the 8 tokens the prefix has in the 13th block (a low page) are
+        # not: the reuse is cut at the block boundary and that block is computed again.
+        assert int(second_cache.num_committed_tokens) == 12 * BLOCK
         table0, table1 = reader.page_tables([2], 14)
         assert all(table1[0, block] >= 0 and table0[0, block] == -1 for block in range(12)), (table0, table1)
         assert table0[0, 12] >= 0 and table1[0, 12] == -1  # the block that takes new tokens is in level 0
         back = mover.state()
         print(f"cold_page after the reuse: {back}")
-        # 12 whole blocks and the source of the partly reused block came up from the host by plain copy ...
-        assert back["level1_restored_pages"] - pushed["level1_restored_pages"] in (12, 13)
-        # ... and only the partly reused block was decoded into level 0.
-        assert back["level0_restored_pages"] - pushed["level0_restored_pages"] == 1
+        # The 12 whole blocks came up from the host by plain copy ...
+        assert back["level1_restored_pages"] - pushed["level1_restored_pages"] == 12
+        # ... and nothing was decoded into level 0: the 13th block is a new page of the request.
+        assert back["level0_restored_pages"] - pushed["level0_restored_pages"] == 0
+        assert manager.impl.migration_op_pages()["DECODE_LOW"] == 0
+        assert tuple(manager.impl.device_level_moves())[1] == 0
         for block in range(12):
             slot = int(table1[0, block])
             for layer in range(LAYERS):
@@ -383,14 +388,8 @@ def test_cold_page_pages_come_back_to_the_low_gpu_level_and_are_read_there(monke
                 assert torch.equal(_gather_level1(reader, slot, layer), round_trip(latent)), (block, layer)
                 view = reader.buffer_view(layer, "index_key", INDEX_BYTES)
                 assert torch.equal(view[slot].view(BLOCK, INDEX_BYTES), index), (block, layer)
-        # The partly reused block: its 8 reused tokens were decoded into a new level-0 page.
-        tail_slot = int(table0[0, 12])
-        for layer in range(LAYERS):
-            latent, index = written[12, layer]
-            assert torch.equal(level0.latent_page(tail_slot, layer)[:8], round_trip(latent)[:8]), layer
-            assert torch.equal(level0.index_page(tail_slot, layer)[:8], index[:8]), layer
 
-        # ---- uncommitted pages of a suspended request: pushed out, they come back to level 0 ------------------
+        # ---- uncommitted pages of a suspended request: memory pressure does not take them ---------------------
         third = _request(3, list(range(9000, 9000 + 6 * BLOCK)))
         third_cache = _prefill(manager, third)
         third_slots = list(third_cache.get_base_page_indices(group))[:6]
@@ -409,13 +408,19 @@ def test_cold_page_pages_come_back_to_the_low_gpu_level_and_are_read_there(monke
         print(f"cold_page after the suspended request came back: {after}")
         table0, table1 = reader.page_tables([3], 6)
         assert (table0[0] >= 0).all() and (table1[0] == -1).all(), (table0, table1)
-        assert after["level0_restored_pages"] - before["level0_restored_pages"] == 6
+        # The six pages the request still writes never left level 0 (the same slots), were not quantized and not
+        # decoded: byte for byte what was written.
+        assert [int(slot) for slot in table0[0, :6]] == [int(slot) for slot in third_slots]
+        assert after["level0_restored_pages"] - before["level0_restored_pages"] == 0
+        assert manager.impl.migration_op_pages()["DECODE_LOW"] == 0
+        assert tuple(manager.impl.device_level_moves())[1] == 0
         for block in range(6):
             slot = int(table0[0, block])
             for layer in range(LAYERS):
                 latent, index = third_written[block, layer]
-                assert torch.equal(level0.latent_page(slot, layer), round_trip(latent)), (block, layer)
-                assert torch.equal(level0.index_page(slot, layer), index), (block, layer)
+                page = level0.latent_page(slot, layer)
+                assert torch.equal(page, latent.to(page.device)), (block, layer)
+                assert torch.equal(level0.index_page(slot, layer), index.to(page.device)), (block, layer)
         # The request goes on: its step commits the blocks; nothing is moved by a policy.
         _finish_context_step(manager, third)
         assert int(third_cache.num_committed_tokens) == 6 * BLOCK

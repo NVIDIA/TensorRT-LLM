@@ -2454,6 +2454,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # Request id -> length of the prefix it reused without the high-precision last-N window
     # (0: none), set by its first resume; those window tokens read the history.
     _mixed_precision_low_prefix_len: dict[int, int] = {}
+    # Level-mix: the requests whose KV cache was created with a reuse match and has not been resumed yet
+    # (level_mix_reuse.never_resumed_cut looks at the block their reuse ends in again before the first resume).
+    _level_mix_never_resumed: set[int] = set()
     # Read by KvCacheCreator: a subclass that overrides the context
     # commit/history protocol opts out of generic reuse-match backoff.
     _supports_reuse_match_backoff = True
@@ -3707,6 +3710,17 @@ class KVCacheManagerV2(BaseResourceManager):
                 return cache
             cache.shutdown()
             config.cache_tier_skipped_layer_groups = skipped
+            # A layer group that passes the low GPU level by is locked at level 0. Where memory pressure sends
+            # level-0 pages into the low GPU level (cold page without re-quantization), its pages come back
+            # from the low levels below the GPU to level 0: a cell only such a page takes. A page that was
+            # quantized into the low GPU level never takes it.
+            from .level_mix_api import matrix_routes
+            from .level_mix_matrix import with_unread_returns
+
+            matrix = with_unread_returns(self._level_plan.matrix)
+            if matrix is not self._level_plan.matrix:
+                self._level_plan = replace(self._level_plan, matrix=matrix)
+                config.level_routes = matrix_routes(self._level_plan, config.level_routes)
             return self._allocate_cache_pools(
                 config,
                 event_manager=event_sink,
@@ -6013,6 +6027,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self.mixed_precision_max_seq_len = max_seq_len
         self._shared_kv_layers: set[int] = set()
         self._mixed_precision_low_prefix_len: dict[int, int] = {}
+        self._level_mix_never_resumed: set[int] = set()
         # Tests pass plain config stand-ins that predate the mixed-precision fields.
         mixed = getattr(kv_cache_config, "mixed_precision_kv", None)
         if mixed is not None and self._level_method is not None:
@@ -7792,6 +7807,20 @@ class KVCacheManagerV2(BaseResourceManager):
             if self.conversation_manager is not None:
                 self.conversation_manager.prepare_request(req)
             kv_cache = self.kv_cache_map.get(req.py_request_id)
+            if (
+                kv_cache is not None
+                and self._level_plan is not None
+                and self._level_plan.uses_level_table
+                and req.py_request_id in self._level_mix_never_resumed
+            ):
+                # Level-mix: a cache that still waits for its first resume. Memory pressure may have sent the
+                # page of the block its reuse ends in to a low-precision level since it was created; it is
+                # then created again below, with the reuse cut at the block boundary (nothing is decoded).
+                from .level_mix_reuse import never_resumed_cut
+
+                if never_resumed_cut(self, req.py_request_id, kv_cache):
+                    self._remove_kv_cache(req.py_request_id)
+                    kv_cache = None
             self._place_on_allocation_stream(req, kv_cache)
             # Stays None when the cache was resumed rather than freshly
             # matched, which is also the case where no branch point applies.
@@ -7860,6 +7889,7 @@ class KVCacheManagerV2(BaseResourceManager):
                         kv_cache = create(tokens)
                         if kv_cache is None:
                             return None
+                    self._level_mix_never_resumed.add(req.py_request_id)
                 if locality_domain_id is not None:
                     # Only localized placement has a domain to honor; the non-localized
                     # path leaves locality_domain_id None and has nothing to check.
@@ -7915,6 +7945,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 return None
             if not self._resume_context_cache(req, kv_cache):
                 return None
+            self._level_mix_never_resumed.discard(req.py_request_id)
             return kv_cache.num_committed_tokens
 
         # Subsequent chunk: cache must exist from first chunk. It may be
@@ -10650,6 +10681,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if self._sharing is not None:
             self._sharing._on_free(request_id, kv_cache)
         self._mixed_precision_low_prefix_len.pop(request_id, None)
+        self._level_mix_never_resumed.discard(request_id)
         if self._level_mix_handover:
             self._level_mix_handover.discard(request_id)  # its hand-over ends with its KV cache
         if level_hooks_active() and self._level_mix_mover is not None:

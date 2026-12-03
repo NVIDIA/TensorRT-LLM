@@ -94,8 +94,9 @@ def _successors(manager):
 TRADITIONAL = [[".", "P pack"], ["R unpack", "."]]
 # cold page offloading defines: gpu.hi -> host.lo pressure, quantize; host.lo -> gpu.hi return, decode
 COLD_PAGE = [[".", "P enc"], ["R dec", "."]]
-# cold page without re-quantization defines: gpu.hi -> gpu.lo pressure, quantize; low -> gpu.hi return, decode
-NO_REQUANT = [[".", "P enc", "-"], ["R dec", ".", "P copy"], ["R dec", "R copy", "."]]
+# cold page without re-quantization defines ONE cell: gpu.hi -> gpu.lo pressure, quantize (SCOPE item 25: no cell
+# from a low level into gpu.hi)
+NO_REQUANT = [[".", "P enc", "-"], ["-", ".", "P copy"], ["-", "R copy", "."]]
 # mixed precision / hot-cold define: gpu.hi -> gpu.lo algorithm, quantize. Nothing brings a low page back up.
 TWO_LEVELS = [[".", "A enc"], ["-", "."]]
 # a host that holds low precision only: the method defines no pressure cell, so gpu.hi ends its chain (a
@@ -220,14 +221,18 @@ def test_rules_transitions_reach_the_manager_and_the_api():
     level_mix_switch.apply_level_mix_config(None, reset=True)
 
     # "both" for gpu.hi -> gpu.lo: the user lets memory pressure lower the precision inside the GPU (what the
-    # engine did before the matrix): gpu.lo is the pressure successor of gpu.hi again. Memory pressure into a low
-    # level needs the way back to gpu.hi from every level of that chain (a page a request still writes falls
-    # along it and is never read in place): the method (first N / last N) defines no such cell, so the user
-    # writes the two return cells too. Without them the native manager refuses the layout when it is built (its
-    # rule V8, since the native flip's build of 14:42Z; the Python plan does not check it).
+    # engine did before the matrix): gpu.lo is the pressure successor of gpu.hi again. Since SCOPE items 25 and 26
+    # memory pressure into the low GPU level needs no way back to gpu.hi (what was quantized is read in gpu.lo; a
+    # page a request still writes is not taken), and with a host that holds low precision only the cell is the
+    # layout's own: the rule alone builds, and the user may still write the two decode returns.
     rules = {"transitions": {"gpu.hi->gpu.lo": "both"}}
-    with pytest.raises(ValueError, match="cache level 1 has no return entry to level 0"):
-        _dsa_manager(kv_cache_config=_kv(_first_last_n(rules=rules)), cold_page_codec_provider=codec_provider())
+    manager = _dsa_manager(kv_cache_config=_kv(_first_last_n(rules=rules)), cold_page_codec_provider=codec_provider())
+    try:
+        api = manager._level_mix_mover.policy.kv
+        assert api.matrix.rows() == [[".", "B enc", "-"], ["-", ".", "P copy"], ["-", "R copy", "."]]
+        assert _successors(manager) == [1, 2, None]
+    finally:
+        manager.shutdown()
     level_mix_switch.apply_level_mix_config(None, reset=True)
     rules = {"transitions": {"gpu.hi->gpu.lo": "both", "gpu.lo->gpu.hi": "return", "host.lo->gpu.hi": "return"}}
     manager = _dsa_manager(kv_cache_config=_kv(_first_last_n(rules=rules)), cold_page_codec_provider=codec_provider())

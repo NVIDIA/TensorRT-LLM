@@ -180,12 +180,24 @@ LevelRouteConfig coldPageOffloadingCells(std::vector<Lv> const& levels)
     return routes;
 }
 
-//! Cold page without re-quantization (gpu.hi, gpu.lo, host.lo(, disk.lo)): memory pressure quantizes a level-0
-//! page into gpu.lo; every LOW level returns to level 0 decoded, a cell only a page that cannot be read in gpu.lo
-//! takes (a page a request still writes). The method's cell gpu.hi -> gpu.lo follows the pressure machinery to
-//! choose its pages: that is this method's algorithm (SCOPE item 24), and a cell a method passes between the two
-//! GPU levels may have any kind.
+//! Cold page without re-quantization (gpu.hi, gpu.lo, host.lo(, disk.lo)), the owner's rule of SCOPE item 25:
+//! memory pressure quantizes a level-0 page into gpu.lo, ONCE; the page is read there, falls to the LOW levels
+//! below by plain copies and comes back only as far as gpu.lo, by plain copies (the base default). The method
+//! passes ONE cell, gpu.hi -> gpu.lo under pressure: no cell leads from a LOW level into gpu.hi, nothing is
+//! decoded. The cell follows the pressure machinery to choose its pages: that is this method's algorithm (SCOPE
+//! item 24).
 LevelRouteConfig noRequantColdPageCells(std::vector<Lv> const& levels)
+{
+    LevelRouteConfig routes;
+    routes.hotPressure = HotPressurePreference::DEMOTE_FIRST;
+    routes.transitions.push_back({0, indexOf(levels, Lv::kGpuLo), TransitionKind::kPressure});
+    return routes;
+}
+
+//! Memory pressure quantizes a level-0 page into gpu.lo AND every LOW level returns to level 0 decoded (what the
+//! method above passed until SCOPE item 25; still a matrix a method may pass): the decode return is taken by a
+//! page that is locked at level 0, which is a page a request still writes.
+LevelRouteConfig pressureWithDecodeReturnCells(std::vector<Lv> const& levels)
 {
     LevelRouteConfig routes;
     routes.hotPressure = HotPressurePreference::DEMOTE_FIRST;
@@ -878,7 +890,7 @@ TEST(KvCacheManagerV2LevelTableTest, ConfigValidatesThePrecisionListAndTheRoutes
     EXPECT_EQ(config.levelRoutes->hotPressure, HotPressurePreference::DEMOTE_FIRST);
     EXPECT_NO_THROW(config.validate());
     // A method's pressure cell gpu.hi -> gpu.lo (cold page without re-quantization) is a cell like any other.
-    config.levelRoutes = noRequantColdPageCells(four);
+    config.levelRoutes = pressureWithDecodeReturnCells(four);
     EXPECT_NO_THROW(config.validate());
     config.levelRoutes = everyCell(four, HotPressurePreference::DEMOTE_FIRST);
     config.levelRoutes->successor = {LevelRouteConfig::kGenerated, 2, LevelRouteConfig::kNone, LevelRouteConfig::kNone};
@@ -2261,9 +2273,15 @@ TEST(KvCacheManagerV2TransitionTest, RulesMatricesOfTheMethods)
         (Rows{". P:enc -", "R:dec . P:copy", "R:dec A:copy ."}));
     // Cold page without re-quantization: pressure quantizes into lv1; low pages return to lv1 by a plain copy;
     // the decode returns are the method's, for a page a request must still write.
+    // Cold page without re-quantization (SCOPE item 25): no cell from a LOW level into gpu.hi.
     EXPECT_EQ(render(matrixOf(noRequant, noRequantColdPageCells(noRequant))),
-        (Rows{". P:enc - -", "R:dec . P:copy -", "R:dec R:copy . P:copy", "R:dec R:copy A:copy ."}));
+        (Rows{". P:enc - -", "- . P:copy -", "- R:copy . P:copy", "- R:copy A:copy ."}));
     EXPECT_EQ(render(matrixOf(lowHost, noRequantColdPageCells(lowHost))),
+        (Rows{". P:enc -", "- . P:copy", "- R:copy ."}));
+    // The same pressure cell with the decode returns a method may still pass.
+    EXPECT_EQ(render(matrixOf(noRequant, pressureWithDecodeReturnCells(noRequant))),
+        (Rows{". P:enc - -", "R:dec . P:copy -", "R:dec R:copy . P:copy", "R:dec R:copy A:copy ."}));
+    EXPECT_EQ(render(matrixOf(lowHost, pressureWithDecodeReturnCells(lowHost))),
         (Rows{". P:enc -", "R:dec . P:copy", "R:dec R:copy ."}));
     // Mixed precision (first N / last N) and hot / cold: the algorithm defines lv0 -> lv1. No pressure cell of
     // its own, lv1 -> lv0 is not defined, pressure never changes a precision.
@@ -2314,15 +2332,13 @@ TEST(KvCacheManagerV2TransitionTest, RulesMatricesOfTheMethods)
         routes.transitions.push_back({3, 0, kOnReturn});
         EXPECT_EQ(refusalOf(four, routes), "");
     }
-    // V8: memory pressure into a LOW level needs the way back to level 0 from every level of that chain (a page a
-    // request still writes falls along it and is never read in place). "Cold page without re-quantization"
-    // without its decode returns left a suspended request stuck; it is refused at construction now.
-    EXPECT_NE(refusalOf(lowHost, routesOf(kDemote, {{0, 1, kByPressure}})).find("cache level 1 has no return entry to level 0"),
-        std::string::npos)
-        << refusalOf(lowHost, routesOf(kDemote, {{0, 1, kByPressure}}));
-    EXPECT_NE(refusalOf(noRequant, routesOf(kDemote, {{0, 1, kByPressure}, {1, 0, kOnReturn}, {2, 0, kOnReturn}}))
-                  .find("cache level 3 has no return entry to level 0"),
-        std::string::npos);
+    // V8: memory pressure into a LOW level that is not read in place needs the way back to level 0 from every
+    // level of that chain (a page a request still writes falls along it and is never read in place). Into a
+    // read-in-place level (gpu.lo) it needs none (SCOPE item 25): a page that could not be taken back from there
+    // is not taken along that chain (StorageManager::comesBackFrom), so "cold page without re-quantization"
+    // passes its pressure cell alone, or with any of the decode returns.
+    EXPECT_EQ(refusalOf(lowHost, routesOf(kDemote, {{0, 1, kByPressure}})), "");
+    EXPECT_EQ(refusalOf(noRequant, routesOf(kDemote, {{0, 1, kByPressure}, {1, 0, kOnReturn}, {2, 0, kOnReturn}})), "");
     EXPECT_NE(refusalOf(coldThree, routesOf(kKeep, {{0, 1, kByPressure}, {1, 0, kOnReturn}})).find("cache level 2 has no return entry"),
         std::string::npos);
 }
@@ -2346,6 +2362,7 @@ TEST(KvCacheManagerV2TransitionTest, RulesHoldForEveryLevelListAndEveryMethod)
         if (hasGpuLo)
         {
             methods.emplace_back("first N / last N", transferMethodCells(levels));
+            methods.emplace_back("pressure into gpu.lo with decode returns", pressureWithDecodeReturnCells(levels));
             methods.emplace_back("cold page without re-quantization", noRequantColdPageCells(levels));
         }
         else if (lowBelowGpu && !highBelowGpu)
@@ -2416,8 +2433,19 @@ TEST(KvCacheManagerV2TransitionTest, RulesHoldForEveryLevelListAndEveryMethod)
                     EXPECT_EQ(precisions[*next], precisions[src]);
                 }
             }
+            if (methodName == "cold page without re-quantization")
+            {
+                // SCOPE item 25: no cell leads from a LOW level into level 0; a LOW page comes back to gpu.lo.
+                for (CacheLevel level{1}; level < matrix.numLevels(); ++level)
+                {
+                    if (precisions[level] == kLow)
+                    {
+                        EXPECT_EQ(matrix.at(level, kHotLevel).kind, TransitionKind::kForbidden) << level.value();
+                    }
+                }
+            }
             // V8: where pressure sends level-0 pages into a LOW level, the whole chain returns to level 0.
-            if (auto const first = matrix.pressureSuccessor(kHotLevel);
+            else if (auto const first = matrix.pressureSuccessor(kHotLevel);
                 first.has_value() && precisions[*first] == kLow)
             {
                 EXPECT_EQ(matrix.at(*first, kHotLevel).kind, kOnReturn);
@@ -2428,9 +2456,9 @@ TEST(KvCacheManagerV2TransitionTest, RulesHoldForEveryLevelListAndEveryMethod)
             }
         }
     }
-    // 32 lists x 2 "every cell", 4 lists without a LOW level with the base default, 16 lists with gpu.lo x 2
+    // 32 lists x 2 "every cell", 4 lists without a LOW level with the base default, 16 lists with gpu.lo x 3
     // methods, and the 3 lists gpu.hi + only LOW levels below the GPU with cold page offloading.
-    EXPECT_EQ(matrices, 32 * 2 + 4 + 16 * 2 + 3);
+    EXPECT_EQ(matrices, 32 * 2 + 4 + 16 * 3 + 3);
 }
 
 // A method's entries: what they change, and one refusal per rule.
@@ -3190,66 +3218,90 @@ TEST(KvCacheManagerV2MethodTest, ColdPageOffloadingQuantizesUnderPressureAndDeco
 // (quantize once) and the decode returns to gpu.hi, which only a page that cannot be read in gpu.lo takes: here
 // the block a suspended request still writes. (Without those returns that request was stuck; the matrix is
 // refused at construction now.)
-TEST(KvCacheManagerV2MethodTest, ColdPageWithoutRequantizationKeepsLowPagesLowAndReturnsWhatIsStillWritten)
+TEST(KvCacheManagerV2MethodTest, ColdPageWithoutRequantizationNeverDecodes)
 {
+    // SCOPE item 25 (the owner): what was quantized never returns to gpu.hi; it is read in gpu.lo, falls to the
+    // LOW levels below by plain copies and comes back only as far as gpu.lo, by plain copies. The page a request
+    // still writes is not a page memory pressure quantizes: it waits in gpu.hi while its request is suspended.
     ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
     std::vector<Lv> const levels{Lv::kGpuHi, Lv::kGpuLo, Lv::kHostLo};
     LevelTableFixture f(levels, noRequantColdPageCells(levels));
     auto const lifeCycle = LevelTableFixture::kLifeCycle;
     CacheLevel const gpuLo = f.at(Lv::kGpuLo);
     CacheLevel const hostLo = f.at(Lv::kHostLo);
-    EXPECT_EQ(render(f.storage->transitionMatrix()), (Rows{". P:enc -", "R:dec . P:copy", "R:dec R:copy ."}));
+    EXPECT_EQ(render(f.storage->transitionMatrix()), (Rows{". P:enc -", "- . P:copy", "- R:copy ."}));
+    EXPECT_TRUE(f.storage->transitionMatrix().returnTargets(gpuLo).empty());
+    EXPECT_EQ(f.storage->transitionMatrix().returnTargets(hostLo), std::vector<CacheLevel>{gpuLo});
     int const tokensPerBlock = f.manager->tokensPerBlock();
     Sequence sequence;
     auto writer = f.write(sequence, 1, 4);
     // A fifth block the request still writes: uncommitted, with a byte pattern of its own.
     ASSERT_TRUE(writer->resize(5 * tokensPerBlock));
+    int const writtenSlot = writer->getBasePageIndices(lifeCycle)[4];
     {
-        SlotId const slot{writer->getBasePageIndices(lifeCycle)[4]};
         auto const hotGroup = f.storage->getPoolGroupIndex(kHotLevel, lifeCycle);
-        auto const address = std::get<MemAddress>(f.storage->slotAddress(kHotLevel, hotGroup, slot, PoolIndex{0}));
+        auto const address
+            = std::get<MemAddress>(f.storage->slotAddress(kHotLevel, hotGroup, SlotId{writtenSlot}, PoolIndex{0}));
         ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(address), 0x77, kPageBytes, f.stream), cudaSuccess);
     }
     // The algorithm has no cell here: lowering precision is memory pressure's in this method.
     EXPECT_EQ(transfer({writer.get()}, {{0, 1}}, gpuLo), (Results{{Tr::kNotAllowed, Tr::kNotAllowed}}));
     writer->suspend();
-    // Pressure: every page of the suspended request goes gpu.hi -> gpu.lo (quantized once), then on to the host
-    // by a plain copy.
-    f.pressure(kHotLevel);
+    // Pressure: the four full committed pages of the suspended request go gpu.hi -> gpu.lo (quantized once). The
+    // block it still writes stays in gpu.hi: nothing could bring it back from a LOW level. So level 0 cannot give
+    // up ALL its slots (the shortage a level that ends its chain has for a held page), and can give up the rest.
+    EXPECT_THROW(f.pressure(kHotLevel), OutOfPagesError);
+    {
+        TypedVec<PoolGroupIndex, SlotCount> goals(f.storage->numPoolGroups(kHotLevel), SlotCount{0});
+        goals[f.storage->getPoolGroupIndex(kHotLevel, lifeCycle)] = f.totalSlots(kHotLevel) - 1;
+        f.storage->prepareFreeSlots(kHotLevel, goals);
+    }
     EXPECT_EQ(f.levelsOf(sequence), std::vector<int>(4, gpuLo.value()));
-    EXPECT_EQ(f.storage->movedPages(kHotLevel, gpuLo, lifeCycle, MoveCause::kPressure), 5U);
-    EXPECT_EQ(f.codec->encodedPages, 5U);
+    EXPECT_EQ(f.storage->movedPages(kHotLevel, gpuLo, lifeCycle, MoveCause::kPressure), 4U);
+    EXPECT_EQ(f.codec->encodedPages, 4U);
+    {
+        auto const info = writer->pageInfo(lifeCycle);
+        ASSERT_EQ(info.size(), 5U);
+        EXPECT_EQ(info[4].level, 0) << "the block still written was not quantized";
+        EXPECT_FALSE(info[4].committed);
+        EXPECT_FALSE(info[4].queued) << "and memory pressure cannot choose it";
+    }
     f.pressure(gpuLo);
     EXPECT_EQ(f.levelsOf(sequence), std::vector<int>(4, hostLo.value()));
-    EXPECT_EQ(f.storage->movedPages(gpuLo, hostLo, lifeCycle, MoveCause::kPressure), 5U);
-    EXPECT_EQ(f.codec->encodedPages, 5U) << "no second quantization on the way to the host";
+    EXPECT_EQ(f.storage->movedPages(gpuLo, hostLo, lifeCycle, MoveCause::kPressure), 4U);
+    EXPECT_EQ(f.codec->encodedPages, 4U) << "no second quantization on the way to the host";
     // The resume: the four committed blocks come back to gpu.lo by a plain copy and are read there; the block the
-    // request still writes takes the method's decode return into level 0. One decode, not five.
+    // request still writes is where it was, byte for byte. No decode, no page in gpu.hi that was low.
     ASSERT_TRUE(writer->resume(f.cuStream()));
     EXPECT_EQ(f.levelsOf(sequence), std::vector<int>(4, gpuLo.value()));
     EXPECT_EQ(f.storage->movedPages(hostLo, gpuLo, lifeCycle, MoveCause::kReturn), 4U);
-    EXPECT_EQ(f.storage->movedPages(hostLo, kHotLevel, lifeCycle, MoveCause::kReturn), 1U);
-    EXPECT_EQ(f.codec->decodedPages, 1U);
+    EXPECT_EQ(f.storage->movedPages(hostLo, kHotLevel, lifeCycle, MoveCause::kReturn), 0U);
+    EXPECT_EQ(f.storage->movedPages(gpuLo, kHotLevel, lifeCycle, MoveCause::kReturn), 0U);
+    EXPECT_EQ(f.codec->decodedPages, 0U);
+    EXPECT_EQ(f.storage->deviceLevelMoves().promotedPages, 0U);
     auto const info = writer->pageInfo(lifeCycle);
     ASSERT_EQ(info.size(), 5U);
     EXPECT_EQ(info[4].level, 0);
     EXPECT_FALSE(info[4].committed);
     EXPECT_EQ(info[0].level, gpuLo.value());
     EXPECT_EQ(writer->getBasePageIndices(lifeCycle)[0], kBadPageIndex.value());
-    ASSERT_NE(writer->getBasePageIndices(lifeCycle)[4], kBadPageIndex.value());
-    // What the request wrote before it was suspended is there again, as the low codec keeps it.
-    EXPECT_TRUE(LevelTableFixture::holds(f.slotBytes(kHotLevel, SlotId{writer->getBasePageIndices(lifeCycle)[4]}),
-        0x77, kPageBytes / 2, HalvingColdPageCodec::kDecodedFill));
+    ASSERT_EQ(writer->getBasePageIndices(lifeCycle)[4], writtenSlot);
+    // What the request wrote before it was suspended is there, untouched (never converted).
+    EXPECT_TRUE(
+        LevelTableFixture::holds(f.slotBytes(kHotLevel, SlotId{writtenSlot}), 0x77, kPageBytes, 0x77));
     for (int block = 0; block < 4; ++block)
     {
         EXPECT_TRUE(f.storedPageIsIntact(sequence, block)) << block;
     }
     writer->close();
-    // A new request reuses the prompt: plain copies into gpu.lo at most, never a decode.
+    // A new request reuses the prompt: plain copies into gpu.lo at most, never a decode; and pressure on gpu.lo and
+    // back again quantizes nothing a second time.
     f.pressure(gpuLo);
     auto reader = f.read(sequence);
     EXPECT_EQ(f.levelsOf(sequence), std::vector<int>(4, gpuLo.value()));
-    EXPECT_EQ(f.codec->decodedPages, 1U);
+    EXPECT_EQ(f.codec->decodedPages, 0U);
+    EXPECT_EQ(f.codec->encodedPages, 4U);
+    EXPECT_EQ(f.storage->deviceLevelMoves().promotedPages, 0U);
     EXPECT_EQ(movedBy(*f.storage, kHotLevel, gpuLo, MoveCause::kAlgorithm), 0U);
     reader->close();
 }
@@ -4297,7 +4349,7 @@ TEST(KvCacheManagerV2GpuLevelsTest, RulesTheBaseDefaultDefinesNoCellThereAndAPas
     EXPECT_EQ(matrix.pressureSuccessor(kHotLevel), gpuLo);
     EXPECT_TRUE(matrix.pressureMay(kHotLevel, gpuLo));
     EXPECT_FALSE(matrix.algorithmMay(kHotLevel, gpuLo));
-    EXPECT_EQ(render(matrixOf(four, noRequantColdPageCells(four))),
+    EXPECT_EQ(render(matrixOf(four, pressureWithDecodeReturnCells(four))),
         (Rows{". P:enc - -", "R:dec . - P:copy", "R:unpack - . -", "R:dec R:copy - ."}));
     matrix = matrixOf(lowHost, routesOf(kDemote, {{0, 1, kByBoth}, {1, 0, kOnReturn}, {2, 0, kOnReturn}}));
     EXPECT_EQ(render(matrix), (Rows{". B:enc -", "R:dec . P:copy", "R:dec R:copy ."}));
@@ -4348,7 +4400,7 @@ TEST(KvCacheManagerV2GpuLevelsTest, APassedCellOfEveryKindIsFollowed)
     // the cell.
     {
         std::vector<Lv> const levels{Lv::kGpuHi, Lv::kGpuLo, Lv::kHostLo};
-        LevelTableFixture f(levels, noRequantColdPageCells(levels));
+        LevelTableFixture f(levels, pressureWithDecodeReturnCells(levels));
         CacheLevel const gpuLo = f.at(Lv::kGpuLo);
         Sequence sequence;
         auto writer = f.write(sequence, 1, 3);

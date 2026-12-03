@@ -116,13 +116,14 @@ SIX = [
 # Cold page offloading defines gpu.hi -> host.lo "P enc" and the low levels -> gpu.hi "R dec".
 COLD_PAGE = [[".", "P enc"], ["R dec", "."]]
 COLD_PAGE_DISK = [[".", "P enc", "-"], ["R dec", ".", "P copy"], ["R dec", "A copy", "."]]
-# Cold page without re-quantization defines gpu.hi -> gpu.lo "P enc" and the low levels -> gpu.hi "R dec".
-NO_REQUANT = [[".", "P enc", "-"], ["R dec", ".", "P copy"], ["R dec", "R copy", "."]]
+# Cold page without re-quantization defines ONE cell, gpu.hi -> gpu.lo "P enc" (SCOPE item 25: what was quantized
+# never returns to gpu.hi; no cell from a low level into gpu.hi).
+NO_REQUANT = [[".", "P enc", "-"], ["-", ".", "P copy"], ["-", "R copy", "."]]
 NO_REQUANT_DISK = [
     [".", "P enc", "-", "-"],
-    ["R dec", ".", "P copy", "-"],
-    ["R dec", "R copy", ".", "P copy"],
-    ["R dec", "R copy", "A copy", "."],
+    ["-", ".", "P copy", "-"],
+    ["-", "R copy", ".", "P copy"],
+    ["-", "R copy", "A copy", "."],
 ]
 
 CASES = {
