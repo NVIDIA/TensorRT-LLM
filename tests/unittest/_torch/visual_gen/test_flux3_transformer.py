@@ -25,6 +25,7 @@ from tensorrt_llm.visual_gen.args import (
     CacheDiTConfig,
     QuantAttentionConfig,
     SolAttentionConfig,
+    VCQuantAttentionConfig,
 )
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="FLUX 3 forward needs CUDA")
@@ -272,9 +273,7 @@ def sol_attention(backend: str, tau: float = 1.0) -> AttentionConfig:
 
 
 def vc_attention(qk_dtype: str, repair_budget: float) -> AttentionConfig:
-    quant = QuantAttentionConfig(
-        qk_dtype=qk_dtype, v_dtype="fp8", vc_attention=True, vc_repair_budget=repair_budget
-    )
+    quant = VCQuantAttentionConfig(qk_dtype=qk_dtype, v_dtype="fp8", repair_budget=repair_budget)
     return AttentionConfig(backend="TRTLLM", quant_attention_config=quant)
 
 
