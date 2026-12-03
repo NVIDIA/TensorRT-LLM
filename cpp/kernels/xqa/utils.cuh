@@ -806,11 +806,9 @@ __device__ __host__ inline void assertClose(half a, half b, float threshold = 0.
     assertClose(__half2float(a), __half2float(b), threshold);
 }
 
-// Exact int8 -> bf16 conversion for 8-bit KV cache words. The generic path (InputElem(int8_t)) compiles to three I2F
-// (one per rounding mode, on the 1/4-rate XU pipe) plus select logic per element on SM80-SM89, which makes the INT8-KV
-// XQA kernel issue-bound. Instead: biased = s8 ^ 0x80 is an unsigned byte u = s8 + 128; prmt places it in the low
-// mantissa byte of 2^23 (0x4B0000uu == 2^23 + u, exact), one FADD subtracts 2^23 + 128 (exact), and
-// cvt.rn.bf16x2.f32 packs two results (exact: |s8| <= 128 fits in the 8-bit bf16 significand).
+// Exact int8 -> bf16 conversion for 8-bit KV cache words: biased = s8 ^ 0x80 is the unsigned byte u = s8 + 128; prmt
+// places it in the low mantissa byte of 2^23, giving the float 2^23 + u exactly; one FADD subtracts 2^23 + 128 (exact),
+// and cvt.rn.bf16x2.f32 packs two results (exact: |s8| <= 128 fits in the 8-bit bf16 significand).
 __device__ inline float int8BiasedByteToFloat(uint32_t biased, uint32_t idxByte)
 {
     uint32_t bits;
