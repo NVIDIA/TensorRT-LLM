@@ -18,10 +18,12 @@ pytest -sv disaggregated/test_server_start_timeout.py
 """
 
 import asyncio
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import disagg_test_utils
 import pytest
+from defs.local_venv import PythonVenvRunnerImpl
 from disagg_test_utils import (
     ProcessWrapper,
     _start_etcd,
@@ -63,6 +65,55 @@ def test_resolve_server_start_timeout():
         if (actual := resolve_server_start_timeout(config, explicit, sm_version)) != expected
     ]
     assert not failures, "\n".join(failures)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "sm_version,expected_timeout,expected_gen_backend",
+    [
+        pytest.param(90, 300, None, id="pre_family"),
+        pytest.param(
+            100,
+            1200,
+            "cute_dsl_mla,fallback",
+            id="explicit_backend",
+        ),
+        pytest.param(101, 300, None, id="other_family_member"),
+        pytest.param(107, 2400, None, id="default_dense_mla"),
+    ],
+)
+def test_fp8_nixl_start_timeout_preserves_backend(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    sm_version: int,
+    expected_timeout: int,
+    expected_gen_backend: str | None,
+) -> None:
+    """Select the dense MLA budget without changing the worker backend override."""
+    import test_disaggregated
+
+    model_root = tmp_path / "weights"
+    model_root.mkdir()
+    runner = PythonVenvRunnerImpl(
+        pip_opts="",
+        venv_dir="",
+        venv_bin="python3",
+        workspace=str(tmp_path / "workspace"),
+    )
+    launch = MagicMock()
+    monkeypatch.setattr(test_disaggregated, "get_sm_version", lambda: sm_version)
+    monkeypatch.setattr(test_disaggregated, "run_disaggregated_test", launch)
+
+    test_disaggregated.test_disaggregated_deepseek_v3_lite_fp8_nixl(
+        disaggregated_test_root=str(tmp_path),
+        disaggregated_example_root=str(tmp_path),
+        llm_venv=runner,
+        deepseek_v3_model_root=str(model_root),
+    )
+
+    assert launch.call_args.kwargs["server_start_timeout"] == expected_timeout
+    gen_env = launch.call_args.kwargs["gen_env"] or {}
+    assert gen_env.get("TLLM_FMHA_LIBS") == expected_gen_backend
 
 
 def _healthy_session(peer_url: str) -> MagicMock:

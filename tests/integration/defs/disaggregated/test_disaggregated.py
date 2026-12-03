@@ -2127,15 +2127,15 @@ def test_disaggregated_deepseek_v3_lite_fp8_nixl(disaggregated_test_root,
     # fails at 1200s). H100 registers in ~138s and its 300s-mark failures are
     # dominated by a separate UCX/NIXL issue, not slow warmup, so keep 300s
     # there rather than delaying those failures.
-    server_start_timeout = 300
-    if get_sm_version() in (100, 103):
+    sm_version = get_sm_version()
+    server_start_timeout = 2400 if sm_version == 107 else 300
+    if sm_version in (100, 103):
         gen_env = {
             "TLLM_LOG_LEVEL": "INFO",
             "TLLM_FMHA_LIBS": "cute_dsl_mla,fallback"
         }
         assert_gen_log_contains = "CuteDSL MLA decode: compiling kernel variant"
         server_start_timeout = 1200
-
     run_disaggregated_test(disaggregated_example_root,
                            "deepseek_v3_lite_fp8_nixl",
                            env=env,

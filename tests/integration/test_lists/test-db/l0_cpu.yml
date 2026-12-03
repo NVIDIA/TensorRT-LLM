@@ -49,6 +49,10 @@ l0_cpu:
   - disaggregated/test_aiperf_gate.py::test_was_cancelled_metadata_fallback
   - disaggregated/test_aiperf_gate.py::test_non_request_records_excluded_from_denominator
   - disaggregated/test_server_start_timeout.py::test_resolve_server_start_timeout
+  - disaggregated/test_server_start_timeout.py::test_fp8_nixl_start_timeout_preserves_backend[pre_family]
+  - disaggregated/test_server_start_timeout.py::test_fp8_nixl_start_timeout_preserves_backend[explicit_backend]
+  - disaggregated/test_server_start_timeout.py::test_fp8_nixl_start_timeout_preserves_backend[other_family_member]
+  - disaggregated/test_server_start_timeout.py::test_fp8_nixl_start_timeout_preserves_backend[default_dense_mla]
   - disaggregated/test_server_start_timeout.py::test_start_etcd_rejects_foreign_health_endpoint
   - disaggregated/test_server_start_timeout.py::test_wait_for_disagg_server_ready_fails_fast_on_exited_process
   - disaggregated/test_server_start_timeout.py::test_terminate_kills_process_group
