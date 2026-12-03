@@ -160,6 +160,10 @@ def disaggregated_params_from_request(
         attrs = _struct_to_dict(session.attributes_struct)
         _validate_kv_session(session, attrs)
         params = DisaggregatedParams(request_type="generation_only")
+        if not request.media:
+            # A decode request repeats the prompt's media, so none means text.
+            params.multimodal_positions = []
+            params.multimodal_lengths = []
         if session.session_id:
             try:
                 params.ctx_request_id = int(session.session_id)
