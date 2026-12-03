@@ -2414,6 +2414,9 @@ def _check_mxfp8_qk(cfg: FmhaConfig) -> None:
         # S0, S1, O0 and O1 fill tensor memory, so the scales borrow the peer
         # S tail. With P in TMEM that tail holds the peer's P until its PV step.
         not cfg.p_in_smem
+        # One 512-byte scale atom per 128-token tile carries one E8M0 scale per
+        # 32 channels for 128 channels, so the QK head dimension must be 128.
+        or cfg.logical_head_dim_qk != 128
         # The pair-wide scale copy ties each QK step to the slower CTA's
         # softmax load. Measured slower than one CTA.
         or cfg.two_cta_umma
