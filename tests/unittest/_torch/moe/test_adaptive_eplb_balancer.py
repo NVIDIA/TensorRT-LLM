@@ -866,3 +866,60 @@ def test_single_pass_capture_is_refused_while_the_balancer_calibrates_between_th
     for balancer in (SimpleNamespace(calibrates_before_capture=False), None):
         graphs._moe_load_balancer = balancer
         assert DecoderCudaGraphs._single_pass_blocker(graphs) is None
+
+
+@pytest.mark.parametrize("phase", ["designs", "fixed"])
+@pytest.mark.parametrize("local_failure", [True, False])
+def test_failed_route_preparation_votes_before_any_timing(monkeypatch, phase, local_failure):
+    timer = object.__new__(calibrate.LiveTimer)
+    timer.rank, timer.settings = 0, calibrate.Settings(4, 2, 3, 10, 2, 3.0)
+    timer.device = torch.device("cpu")
+    timer.sm_clock_mhz = 1000
+    timer.num_experts = 4
+    timing = Mock()
+    timer.backend = SimpleNamespace(slot_id_dtype=torch.int32, prepare_time_decode_steps=lambda *_: timing)
+    error = "out of route memory"
+
+    def ids(*_):
+        if local_failure:
+            raise MemoryError(error)
+        return torch.tensor([[0]], dtype=torch.int32)
+
+    monkeypatch.setattr(timer, "_ids", ids)
+    votes = []
+
+    def gather(local):
+        votes.append(local)
+        return [local, None if local_failure else error]
+
+    timer.gather = gather
+    xs = np.array([[[1, 0, 0], [1, 0, 0]]])
+    with pytest.raises(RuntimeError, match=error):
+        getattr(timer, phase)(1, 1, xs)
+    assert len(votes) == 1
+    assert (votes[0] is not None) == local_failure
+    timing.assert_not_called()
+
+
+def test_live_timer_combines_rank_timings_without_changing_their_order():
+    timer = object.__new__(calibrate.LiveTimer)
+    timer.rank, timer.settings = 0, calibrate.Settings(4, 2, 3, 10, 2, 3.0)
+    timer.host_us, timer.sm_clock_mhz = 1.0, 1000
+    calls = []
+
+    def gather(value):
+        calls.append(value)
+        if value is None:
+            return [None, None]
+        times, _ = value
+        return [value, ([t + 2 for t in times], 7.0)]
+
+    timer.gather = gather
+    def prepare_time_decode_steps(tokens, mhz):
+        assert (tokens, mhz) == (8, 1000)
+        return lambda steps, **kw: ([s() for s in steps], 4.0)
+
+    timer.backend = SimpleNamespace(prepare_time_decode_steps=prepare_time_decode_steps)
+    result = timer._passes(8, lambda: [lambda i=i: i for i in range(4)])
+    np.testing.assert_array_equal(result, [[2, 3, 4, 5]] * 3)
+    assert timer.host_us == 7.0 and len(calls) == 1 + timer.settings.reps

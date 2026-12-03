@@ -246,6 +246,12 @@ class AdaptiveEplbBackend(Protocol):
         """The :class:`~.policy.TimeModel` fields of the backend's decode kernels at ``rates``
         (bytes/s, FLOP/s) of a calibration; ``expert_bytes`` is the size of one expert's weights."""
 
+    def max_sm_clock_mhz(self) -> int:
+        """Maximum SM clock used to price the device sleep during calibration."""
+
+    def prepare_time_decode_steps(self, tokens: int, sm_clock_mhz: int) -> Callable:
+        """Locally allocate the phase inputs and return its collective timing callable."""
+
     def time_decode_steps(self, tokens: int, steps: list, *, warmup: int, iters: int) -> tuple:
         """Microseconds per launch of each step's decode launch, and host microseconds per launch."""
 

@@ -1302,6 +1302,22 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         events. They read the weights and write only this layer's staging and workspaces, which every
         forward rewrites; the caller times every rank in the same order.
         """
+        time_steps = self.prepare_time_decode_steps(tokens, self.max_sm_clock_mhz())
+        return time_steps(steps, warmup=warmup, iters=iters)
+
+    @staticmethod
+    def max_sm_clock_mhz() -> int:
+        import pynvml
+
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(torch.cuda.current_device())
+            return pynvml.nvmlDeviceGetMaxClockInfo(handle, pynvml.NVML_CLOCK_SM)
+        finally:
+            pynvml.nvmlShutdown()
+
+    def prepare_time_decode_steps(self, tokens: int, sm_clock_mhz: int) -> Callable:
+        """Prepare one phase's seeded activation and scales without launching a collective."""
         device = torch.device("cuda", torch.cuda.current_device())
         top_k = int(self.routing_method.experts_per_token)
         generator = torch.Generator(device=device)
@@ -1324,14 +1340,16 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             )
             self.run_moe(context)
 
-        with torch.inference_mode():  # as a forward: the staging is an inference tensor
-            return self._time_decode_launches(launch, steps, warmup, iters)
+        @torch.inference_mode()
+        def time_steps(steps, *, warmup, iters):
+            return self._time_decode_launches(launch, steps, warmup, iters, sm_clock_mhz)
+
+        return time_steps
 
     @staticmethod
     def _time_decode_launches(
-        launch: Callable, steps: List[Callable], warmup: int, iters: int
+        launch: Callable, steps: List[Callable], warmup: int, iters: int, sm_clock_mhz: int
     ) -> Tuple[List[float], float]:
-        device = torch.device("cuda", torch.cuda.current_device())
         launch(steps[0])  # builds the bucket's staging before the host time is taken
         torch.cuda.synchronize()
         start = time.perf_counter()
@@ -1339,14 +1357,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             launch(steps[0])
         host_us = (time.perf_counter() - start) * 1e6 / (warmup + iters)
         torch.cuda.synchronize()
-        import pynvml
-
-        pynvml.nvmlInit()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(device.index)
-        mhz = pynvml.nvmlDeviceGetMaxClockInfo(handle, pynvml.NVML_CLOCK_SM)
-        pynvml.nvmlShutdown()
         # Twice the enqueue time at the highest clock: the launches queue up behind the sleep.
-        cycles = int(2 * host_us * (warmup + iters) * mhz)
+        cycles = int(2 * host_us * (warmup + iters) * sm_clock_mhz)
         events = []
         for step in steps:
             start_event = torch.cuda.Event(enable_timing=True)

@@ -295,6 +295,7 @@ class LiveTimer:
         self.backend, self.rank, self.num_experts = backend, rank, num_experts
         self.settings, self.gather, self.host_us = settings, gather, 0.0
         self.device = torch.device("cuda", torch.cuda.current_device())
+        self.sm_clock_mhz = backend.max_sm_clock_mhz()
 
     def refusal(self) -> str | None:
         """Why the layer cannot launch on forced routes now, if it cannot."""
@@ -306,26 +307,47 @@ class LiveTimer:
         ids = torch.from_numpy(forced_routes(x, self.rank, top_k))
         return ids.to(self.device, self.backend.slot_id_dtype)
 
-    def _passes(self, tokens: int, steps: list[Callable[[], torch.Tensor]]) -> np.ndarray:
+    def _passes(
+        self, tokens: int, prepare: Callable[[], list[Callable[[], torch.Tensor]]]
+    ) -> np.ndarray:
         s = self.settings
-        y = np.empty((s.reps, len(steps)))
-        for rep in range(s.reps):  # the same order on every rank: the kernel is collective
-            order = np.random.default_rng([rep, tokens]).permutation(len(steps))
-            us, host = self.backend.time_decode_steps(
-                tokens, [steps[i] for i in order], warmup=s.warmup, iters=s.iters
-            )
-            y[rep, order] = np.max(np.array(self.gather(us)), 0)
-            self.host_us = max(self.host_us, *self.gather(host))
+        # Prepare one phase at a time. A peer that cannot materialize its routes must
+        # reach the same vote before any rank enters the collective decode kernel.
+        why = None
+        try:
+            steps = prepare()
+            y = np.empty((s.reps, len(steps)))
+            passes = []
+            for rep in range(s.reps):
+                order = np.random.default_rng([rep, tokens]).permutation(len(steps))
+                passes.append((order, [steps[i] for i in order]))
+            time_steps = self.backend.prepare_time_decode_steps(tokens, self.sm_clock_mhz)
+        except Exception as error:  # noqa: BLE001 - all EP ranks must vote
+            why = f"{type(error).__name__}: {error} (EP rank {self.rank}, bucket {tokens})"
+        failure = next((gap for gap in self.gather(why) if gap), None)
+        if failure:
+            raise RuntimeError(failure)
+        for rep, (order, ordered_steps) in enumerate(passes):
+            us, host = time_steps(ordered_steps, warmup=s.warmup, iters=s.iters)
+            measurements = self.gather((us, host))
+            y[rep, order] = np.max([times for times, _ in measurements], axis=0)
+            self.host_us = max(self.host_us, max(h for _, h in measurements))
         return y
 
     def designs(self, tokens: int, top_k: int, xs: np.ndarray) -> np.ndarray:
         """``[reps, N]`` us of designs ``xs``."""
-        steps = [lambda ids=self._ids(x, top_k): ids for x in xs]
-        return self._passes(tokens, steps)
+        def prepare():
+            return [lambda ids=self._ids(x, top_k): ids for x in xs]
+
+        return self._passes(tokens, prepare)
 
     def fixed(self, tokens: int, top_k: int, xs: np.ndarray) -> np.ndarray:
         """``[reps, D, FIXED_PARTS]`` us of home-only designs ``xs``, the route op writing the
         layer's route staging as the balancer's route does, into statistics of its own."""
+        y = self._passes(tokens, lambda: self._fixed_steps(tokens, top_k, xs))
+        return y.reshape(len(y), len(xs), len(FIXED_PARTS))
+
+    def _fixed_steps(self, tokens: int, top_k: int, xs: np.ndarray) -> list[Callable]:
         homes, steps = self.num_experts // len(xs[0]), []
         rows = policy.statistics_buffers(1, self.num_experts, self.device)
         on = torch.ones(1, dtype=torch.int32, device=self.device)
@@ -339,8 +361,7 @@ class LiveTimer:
             for table in tables:
                 split = table.split([self.num_experts] * 2 + [home.numel()] * 2)
                 steps.append(lambda t=split, e=experts: self._route(e, t, weights, stats))
-        y = self._passes(tokens, steps)
-        return y.reshape(len(y), len(xs), len(FIXED_PARTS))
+        return steps
 
     def _route(self, experts, table, weights, stats) -> torch.Tensor:
         staging = self.backend.route_staging(*experts.shape, experts.device)

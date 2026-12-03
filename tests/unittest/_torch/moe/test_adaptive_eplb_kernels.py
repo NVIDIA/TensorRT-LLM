@@ -331,7 +331,10 @@ def test_live_timer_fixed_routes_when_backend_stages_nothing():
     backend = SimpleNamespace(
         slot_id_dtype=torch.int32,
         route_staging=lambda *_: None,
-        time_decode_steps=time_decode_steps,
+        max_sm_clock_mhz=lambda: 1000,
+        prepare_time_decode_steps=lambda tokens, mhz: lambda steps, **kw: time_decode_steps(
+            tokens, steps, **kw
+        ),
     )
     settings = calibrate.Settings(
         designs=4, fixed_designs=2, reps=1, warmup=0, iters=1, holdout_z=3.0
