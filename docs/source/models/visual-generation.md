@@ -232,7 +232,7 @@ are not supported. See the
   `variants/<variant>/*`, then pass the local directory.
 - SOL-Attn is recommended with `tau: 1.0` and `disabled_until_timestep: 0.96`. It requires
   `parallel_config.ulysses_size: 1`.
-- For VC-Attention, `vc_repair_budget: 0.005` runs faster than the default tile means at unchanged
+- For VC-Attention, `repair_budget: 0.005` runs faster than the default tile means at unchanged
   quality; see [VC-Attention](../features/visualgen-quantized-attention.md#vc-attention-in-the-trtllm-backend).
   The tile means require `parallel_config.ulysses_size: 1`.
 - The checkpoints ship only `modular_model_index.json`, so `trtllm-serve` needs
