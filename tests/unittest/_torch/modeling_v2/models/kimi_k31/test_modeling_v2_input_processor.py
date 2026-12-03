@@ -400,7 +400,7 @@ def test_tokenized_media_pad_and_legacy_placeholder_match_text_prompt(processor_
         },
         None,
     )
-    assert lit_ids.count(163605) == proc.get_num_tokens_per_image(image=imgs[0])
+    assert lit_ids.count(163605) == pil_ids.count(163605)
     assert any(
         lit_ids[i : i + len(_KIMI_NATIVE_IDS)] == _KIMI_NATIVE_IDS
         for i in range(len(lit_ids) - len(_KIMI_NATIVE_IDS) + 1)

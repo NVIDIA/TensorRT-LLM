@@ -1028,7 +1028,17 @@ def test_processor_settings_scope_item_identity(monkeypatch, tmp_path):
     request["multi_modal_data"] = {"video": [b"target"]}
     request["multi_modal_uuids"] = {"video": ["clip"]}
     first = identity({})
-    clips[b"target"].metadata["frames_indices"] = [2, 3]
+    # A UUID is hashed with the encoded clip: equal frames from other bytes differ.
+    target = clips[b"target"]
+    clips[b"copy"] = VideoData(target.frames.copy(), dict(target.metadata))
+    request["multi_modal_data"] = {"video": [b"copy"]}
+    assert identity({}) != first
+    request["multi_modal_data"] = {"video": [b"target"]}
+    request["multi_modal_uuids"] = {"video": ["other"]}
+    assert identity({}) != first
+    request["multi_modal_uuids"] = {"video": ["clip"]}
+    assert identity({}) == first
+    target.metadata["frames_indices"] = [2, 3]
     assert identity({}) != first
 
 

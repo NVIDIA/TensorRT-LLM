@@ -1315,6 +1315,11 @@ class KimiK25InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInp
                     media_idx += 1
                 else:
                     new_ids.append(tok)
+            if media_idx != len(tokens_per_media):
+                raise ValueError(
+                    f"Kimi prompt has {media_idx} media placeholders for "
+                    f"{len(tokens_per_media)} media chunks"
+                )
             input_ids = torch.tensor(new_ids, dtype=torch.int32)
 
             if manifest or typed or not (images and videos):

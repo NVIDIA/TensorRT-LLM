@@ -9552,7 +9552,8 @@ class PyExecutor:
         request.raise_if_validation_failed()
         if (getattr(request, "multimodal_hashes", None) is not None
                 or llm_request.is_unkeyed_request(request)):
-            llm_request._check_mm_identity(request, request.prompt_len)
+            # A Helix generation rank holds a prompt slice; runs use full-prompt positions.
+            llm_request._check_mm_identity(request, request.total_input_len_cp)
 
         if getattr(self.model_engine, "_dspark_context_worker", False) is True:
             # Overlap can schedule another step before the context KV is sent.

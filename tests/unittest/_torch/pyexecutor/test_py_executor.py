@@ -1105,6 +1105,56 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
     assert all(req.cache_salt is None for req in (sparse, prepared, framed, text))
 
 
+def test_helix_generation_ranks_admit_full_prompt_media_runs() -> None:
+    from tensorrt_llm._torch.pyexecutor.llm_request import is_unkeyed_request
+    from tensorrt_llm._torch.pyexecutor.request_utils import merge_helix_requests
+    from tensorrt_llm.bindings.executor import Request
+    from tensorrt_llm.bindings.executor import SamplingConfig as NativeSamplingConfig
+    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
+
+    tokens = list(range(1, 17))
+    params = DisaggregatedParams(
+        request_type="generation_only",
+        ctx_request_id=1,
+        first_gen_tokens=[1],
+        multimodal_input_layout=MultimodalInputLayout(
+            prompt_token_ids=tokens,
+            multimodal_positions=[10],
+            multimodal_lengths=[4],
+            multimodal_embedding_lengths=[4],
+            multimodal_item_run_cu_offsets=[0, 1],
+            multimodal_run_positions=[10],
+            multimodal_run_lengths=[4],
+        ),
+    )
+    native = Request(
+        tokens,
+        1,
+        sampling_config=NativeSamplingConfig(num_return_sequences=2),
+        type=params.get_request_type(),
+        context_phase_params=params.get_context_phase_params(),
+    )
+    envelope = ExecutorRequest.adapt(native)
+    envelope.inputs.disaggregated_params = params
+    item = RequestQueueItem(1, envelope, child_req_ids=[2])
+
+    # Each of four ranks holds 4 prompt tokens; the item starts at prompt position 10.
+    for rank in range(4):
+        requests = merge_helix_requests(
+            [item],
+            cp_rank=rank,
+            cp_size=4,
+            tokens_per_block=4,
+            exclude_last_generation_logits=False,
+        )
+        assert len(requests) == 2
+        assert all(is_unkeyed_request(req) for req in requests)
+        assert all(req.total_input_len_cp == len(tokens) for req in requests)
+        executor = _make_admission_executor(None, requests)
+        assert PyExecutor._fetch_and_activate_new_requests(executor) == requests
+        executor._handle_errors.assert_not_called()
+
+
 def test_model_validation_fails_only_the_request_it_rejects() -> None:
     requests = [_make_admission_request(i) for i in range(3)]
 

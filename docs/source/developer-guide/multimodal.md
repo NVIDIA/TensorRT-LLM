@@ -157,13 +157,10 @@ A processor that accepts caller-attached embeddings (`multi_modal_embeddings`)
 stores the same record in the `multimodal_data` that
 `_attach_multimodal_embeddings_impl` returns, under
 `MULTIMODAL_ENCODER_ITEM_METADATA_KEY`, with the number of attached embeddings
-per item in `output_embedding_lengths`. The wrapper hashes the embedding tensor by
-default. A `multi_modal_uuids` entry names the media content and skips content
-hashing. Callers must supply a different UUID whenever the content differs.
-Within one `cache_salt`, matching UUIDs allow reuse of encoder output and KV
-blocks. OpenEngine's `MediaItem.uuid` has the same meaning. Both paths include
-processing settings and per-item metadata
-such as Qwen-VL's `image_grid_thw`, which sets the item's positions. Attached
+per item in `output_embedding_lengths`. The wrapper keys each item by the content
+of its embeddings, any accompanying metadata (such as Qwen-VL's `image_grid_thw`,
+which sets the item's positions), its processing settings, and its `multi_modal_uuids` entry when one
+is given, so KV-cache reuse matches only identical embeddings. Attached
 requests fail for a processor that returns no record. Llama 4 is an exception
 for reuse because its forward keeps cached embeddings. A request
 that reuses the blocks of an identical attached image fails in

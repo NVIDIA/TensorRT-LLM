@@ -1,6 +1,3 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-
 # Adapt from
 # https://github.com/vllm-project/vllm/blob/2e33fe419186c65a18da6668972d61d7bbc31564/vllm/inputs/data.py
 from typing import Any, Dict, List, Union
@@ -24,9 +21,7 @@ class TextPrompt(TypedDict):
     """
     Optional user-provided UUIDs for multimodal items.
     Structure mirrors multi_modal_data: {"image": ["uuid1", None, "uuid3"]}.
-    A UUID identifies the content and skips hashing its bytes. Reusing a UUID
-    for different content can reuse another item's KV within the same cache salt.
-    The original UUID is preserved in KV cache events.
+    When a UUID is provided for an item, it is preserved in KV cache events.
     V1 uses it as the legacy hash value; V2 returns it in the optional uuid
     field while retaining the derived digest as hash. Use None for specific
     items that need content-only hashing. Items attached through
@@ -65,9 +60,7 @@ class TokensPrompt(TypedDict):
     """
     Optional user-provided UUIDs for multimodal items.
     Structure mirrors multi_modal_data: {"image": ["uuid1", None, "uuid3"]}.
-    A UUID identifies the content and skips hashing its bytes. Reusing a UUID
-    for different content can reuse another item's KV within the same cache salt.
-    The original UUID is preserved in KV cache events.
+    When a UUID is provided for an item, it is preserved in KV cache events.
     V1 uses it as the legacy hash value; V2 returns it in the optional uuid
     field while retaining the derived digest as hash. Use None for specific
     items that need content-only hashing. Items attached through

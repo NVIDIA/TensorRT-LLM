@@ -17,14 +17,14 @@ pytestmark = pytest.mark.cpu_only
 
 
 @pytest.mark.parametrize("uuid", ["dynamo-image-v1:0123456789abcdef", "caller-owned"])
-def test_streaming_native_image_uuids_preserve_caller_identity(monkeypatch, uuid):
+def test_streaming_native_image_uuids_preserve_content_sensitive_keys(monkeypatch, uuid):
     red = Image.new("RGB", (32, 32), "red")
     blue = Image.new("RGB", (32, 32), "blue")
     hashes = [
         MultimodalHasher.apply_mm_hashes({"image": [image]}, {"image": [uuid]}).hashes["image"][0]
         for image in (red, blue)
     ]
-    assert hashes[0] == hashes[1]
+    assert hashes[0] != hashes[1], "routing hints must not replace content-sensitive cache keys"
 
     manager = events.StreamingKVCacheEventManager(
         KVEventsConfig(enable_kv_cache_events=True, publisher="null"),

@@ -395,6 +395,29 @@ def test_kimi_chat_template_image_with_video(opening):
     assert ids == [99] * 3
 
 
+@pytest.mark.cpu_only
+def test_kimi_rejects_images_without_placeholders():
+    processor = KimiK25InputProcessor.__new__(KimiK25InputProcessor)
+    processor._config = SimpleNamespace()
+    processor._media_placeholder_token_id = 99
+    processor._processor = mock.Mock(
+        return_value={
+            "input_ids": torch.tensor([[7, 99]]),
+            "grid_thws": torch.tensor([[1, 2, 2], [1, 2, 2]]),
+        }
+    )
+    image = np.zeros((16, 16, 3), dtype=np.uint8)
+
+    with pytest.raises(ValueError, match="1 media placeholders for 2 media chunks"):
+        processor.call_with_text_prompt(
+            {
+                "prompt": "<|media_begin|>image<|media_content|><|media_pad|><|media_end|>",
+                "multi_modal_data": {"image": [image, image]},
+            },
+            sampling_params=None,
+        )
+
+
 class TestKimiK25Structure(unittest.TestCase):
     """Structural tests for Kimi K2.5 — no forward pass."""
 
