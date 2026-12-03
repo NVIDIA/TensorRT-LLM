@@ -339,22 +339,29 @@ def test_host_lengths_parity_and_boundaries() -> None:
         )
         is None
     )
-    big = [1 << 30, 1 << 30]
+    # Use disjoint sentinel outputs with one valid context row and overflowing generation total
+    # so this specifically tests total-overflow rejection (not buffer-overlap rejection).
+    p_guard = np.full(3, -5, dtype=np.int32)
+    kv_guard = np.full(3, -5, dtype=np.int32)
+    hkv_guard = np.full(3, -5, dtype=np.int32)
+    tot_guard = np.full(2, -5, dtype=np.int32)
+    typ_guard = np.full(3, -5, dtype=np.int32)
     assert (
         host_prep.host_lengths(
-            [1, 1],
-            big,
-            np.array([1 << 29, 1 << 29], dtype=np.int32),
-            2,
+            [16, 1, 1],
+            [8, 1 << 30, 1 << 30],
+            np.array([8, 1 << 29, 1 << 29], dtype=np.int32),
+            1,
             0,
-            guard,
-            guard,
-            guard,
-            totals_guard,
-            guard,
+            p_guard,
+            kv_guard,
+            hkv_guard,
+            tot_guard,
+            typ_guard,
         )
         is None
     )
+    assert all(np.all(buf == -5) for buf in (p_guard, kv_guard, hkv_guard, tot_guard, typ_guard))
     assert np.all(guard == -5) and np.all(totals_guard == -5)
 
 
@@ -577,9 +584,34 @@ def test_trtllm_metadata_native_host_lengths_wiring(monkeypatch) -> None:
         assert out.host_request_types.tolist() == [0, 1, 1]
         assert out.helix_context_local_slots is None
 
-    # Repeat prepare() on the same metadata instance to exercise cached NumPy views.
-    native_out.meta.prepare()
-    assert torch.equal(native_out.meta.kv_lens[:n], expected_kv)
+    # Repeated prepare() calls with active native spy: first update a cached length to verify
+    # cached views write new values, then rebind kv_lens to verify the view cache invalidates.
+    repeat_returns: list[int | None] = []
+    real_host_lengths = host_prep.host_lengths
+
+    def _repeat_spy(*a, **kw):
+        ret = real_host_lengths(*a, **kw)
+        repeat_returns.append(ret)
+        return ret
+
+    with monkeypatch.context() as mp:
+        mp.setattr(host_prep, "host_lengths", _repeat_spy)
+        native_out.meta.kv_cache_params = KVCacheParams(
+            use_cache=True, num_cached_tokens_per_seq=[33, 10, 70], num_extra_kv_tokens=0
+        )
+        native_out.meta.prepare()
+        assert repeat_returns == [71]
+        assert native_out.meta.kv_lens[:n].tolist() == [65, 11, 71]
+
+        old_kv_lens = native_out.meta.kv_lens
+        native_out.meta.kv_lens = torch.full((n + 1,), -7, dtype=torch.int32)
+        native_out.meta.kv_cache_params = KVCacheParams(
+            use_cache=True, num_cached_tokens_per_seq=[33, 10, 72], num_extra_kv_tokens=0
+        )
+        native_out.meta.prepare()
+        assert repeat_returns == [71, 73]
+        assert native_out.meta.kv_lens[:n].tolist() == [65, 11, 73]
+        assert old_kv_lens[:n].tolist() == [65, 11, 71]
 
     # Default-off base TrtllmAttentionMetadata must stay on the PyTorch path without calling native.
     opt_out = _run_prepare(disable_native=False, num_extra_kv_tokens=0, enable_opt_in=False)
@@ -812,14 +844,102 @@ def test_csa2_metadata_native_page_wiring() -> None:
         page_count,
     )
 
-    # Bounded replay cached GLOBAL prefix check via batch_intervals_mapped.
-    global_spec = (0, CSA2CacheRole.GLOBAL)
-    prefix_pages = np.array([1, 2], dtype=np.int64)
-    assert manager.batch_intervals_mapped(
-        [global_spec], np.zeros_like(prefix_pages), prefix_pages, page_count
+    # Bounded replay cached GLOBAL prefix readiness through _prepare_owner_tables:
+    # block=128, ratio=2 -> group_page=64; 256 cached replay tokens span 2 prefix pages [0, 1].
+    manager.max_seq_len = block * page_count
+    manager._batch_page_tables = torch.full((6, 2, page_count), 17, dtype=torch.int32)
+    manager.batch_table_live = lambda: np.full(2, page_count, dtype=np.int64)
+    manager.batch_live_columns = lambda: page_count
+    manager.batch_page_table = lambda spec, width: manager._batch_page_tables[
+        spec_to_pool[spec], :, :width
+    ]
+    manager.get_buffers = lambda owner, role: (None, None)
+    meta.num_contexts = 0
+    meta.csa2_replay_mode = "encoder"
+    meta.csa2_replay_cached_lengths = [256, 0]
+    meta.csa2_request_query_ranges = [(0, 64), (64, 128)]
+    meta.csa2_global_source_indices = {}
+    meta._csa2_source_geometry = {}
+    meta._csa2_main_domain_counts = {}
+    meta.csa2_global_page_tables = {}
+    meta.csa2_global_page_sizes = {}
+    meta.csa2_global_max_positions = {}
+    meta.csa2_main_write_slots = {}
+    meta._csa2_compressed_positions = {}
+    meta._csa2_compression = {}
+    meta._get_csa2_buffer = lambda _name, shape, dtype: torch.zeros(shape, dtype=dtype)
+
+    def _replay_copy(_name, value, live=None):
+        return value.clone() if isinstance(value, torch.Tensor) else torch.as_tensor(value)
+
+    # Row 0 maps to host row 2; owner 0 GLOBAL maps to host pool 3.
+    # Removing the 2nd prefix page (col 1) must reject; restoring it must allow prepare to proceed.
+    host[3, 2, 0, 1] = BAD_PAGE_INDEX
+    with pytest.raises(
+        ValueError, match="CSA2 bounded replay requires the cached GLOBAL prefix pages to be ready"
+    ):
+        meta._prepare_owner_tables(
+            _replay_copy,
+            [10, 11],
+            starts,
+            lengths,
+            starts,
+            lengths,
+            starts + lengths,
+            allocated,
+        )
+    host[3, 2, 0, 1] = 0
+    meta._prepare_owner_tables(
+        _replay_copy,
+        [10, 11],
+        starts,
+        lengths,
+        starts,
+        lengths,
+        starts + lengths,
+        allocated,
     )
-    host[3, 0, 0, 1] = BAD_PAGE_INDEX
-    assert not manager.batch_intervals_mapped(
-        [global_spec], np.zeros_like(prefix_pages), prefix_pages, page_count
+    assert 0 in meta.csa2_global_page_tables
+
+    # Non-leading row-1-only steady refresh through _refresh_steady_page_tables:
+    # row 0 stays on its page (length=0), row 1 crosses into col 1 (host_row=0, host pool 2).
+    from contextlib import nullcontext
+
+    meta._csa2_swa_specs = [(0, CSA2CacheRole.SWA)]
+    meta.kv_cache_block_offsets = None
+    meta._csa2_steady_refresh = None
+    meta.csa2_global_page_tables = {}
+    meta._csa2_compression = {}
+    swa_target = torch.full((2, page_count), -9, dtype=torch.int32)
+    meta._csa2_swa_page_tables = {0: swa_target}
+    manager._get_swa_publication = lambda *_a, **_kw: None
+    manager.compute_batch_page_tables = lambda *_a, **_kw: None
+    manager._write_swa_page_tables = lambda _targets: nullcontext()
+    meta._copy_page_tables = lambda _name, targets, sources, *_a, **_kw: [
+        t.copy_(s) for t, s in zip(targets, sources)
+    ]
+
+    row1_starts = np.array([0, 128], dtype=np.int64)
+    row1_lengths = np.array([0, 64], dtype=np.int64)
+    # Plant a hole in row 1's SWA page (host pool 2, host row 0, col 1) while row 0 stays mapped.
+    host[2, 0, 0, 1] = BAD_PAGE_INDEX
+    # With scratch covering compact pool 0, batch row 1 col [1, 2): native check accepts & copies.
+    scratch_row1 = np.zeros((6, 2, 2), dtype=np.int32)
+    scratch_row1[0, 1] = [1, 2]
+    manager._batch_scratch = scratch_row1
+    prev_calls = manager.fallback_calls
+    meta._refresh_steady_page_tables(
+        None, [10, 11], row1_starts, row1_lengths, floors, allocated, page_count, np.zeros(2)
     )
-    host[3, 0, 0, 1] = 0
+    assert manager.fallback_calls == prev_calls
+    assert torch.equal(swa_target, manager._batch_page_tables[0, :, :page_count])
+
+    # Without scratch, the same row-1 hole must raise SWA error BEFORE copying into swa_target.
+    manager._batch_scratch = None
+    swa_target.fill_(-9)
+    with pytest.raises(ValueError, match="writable SWA pages"):
+        meta._refresh_steady_page_tables(
+            None, [10, 11], row1_starts, row1_lengths, floors, allocated, page_count, np.zeros(2)
+        )
+    assert torch.all(swa_target == -9)
+    host[2, 0, 0, 1] = 0
