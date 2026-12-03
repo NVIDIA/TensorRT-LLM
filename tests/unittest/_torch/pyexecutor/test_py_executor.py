@@ -1586,6 +1586,40 @@ def test_generation_only_image_request_activated_without_local_tower(target, mon
     assert kwargs == {"requests": [context], "charge_budget": False}
 
 
+def test_encoder_prefill_worker_serves_text_on_the_qwen_composite(monkeypatch):
+    cls = resolve_name(
+        "tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default"
+        ".modeling:Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2"
+    )
+    monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
+    config = ModelConfig(
+        pretrained_config=PretrainedConfig(
+            architectures=["Qwen4ExpForConditionalGeneration"], vision_config={}
+        ),
+        modeling_v2_target=cls,
+    )
+    decoder = Mock(model_config=config, config=config.pretrained_config)
+    decoder.lm_head.num_embeddings = 8
+    monkeypatch.setattr(cls, "llm_class", Mock(return_value=decoder))
+    model = cls(config)
+    assert not model.mm_encoders
+
+    image, handoff, text = requests = [_make_admission_request(i) for i in range(3)]
+    for request in requests:
+        request.py_prompt_token_bound = 1
+    image.py_multimodal_data = {"image": {"pixel_values": torch.zeros(1)}}
+    handoff.py_multimodal_data = {"multimodal_embedding": torch.ones(1, 4)}
+    executor = _make_admission_executor(model, requests)
+
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [text]
+    errors = executor._handle_errors.call_args_list
+    assert [call.kwargs for call in errors] == [
+        {"requests": [request], "charge_budget": False} for request in (image, handoff)
+    ]
+    assert "no local multimodal encoder for image" in errors[0].args[0]
+    assert "does not accept precomputed multimodal embeddings" in errors[1].args[0]
+
+
 def test_item_scheduling_skips_generation_only_raw_media() -> None:
     from _torch.modeling_v2.test_modeling_v2_multimodal import _model
 

@@ -641,14 +641,12 @@ def test_encoder_cuda_graph_requires_a_supported_tower(monkeypatch):
     _claimed(config, multimodal_config=mm)
 
 
-def test_routed_composite_rejects_encoder_prefill_disaggregation(monkeypatch):
-    config = _model_config()
-    target = modeling_v2_resolve(config, _llm_args("require"))
+def test_route_claims_an_encoder_prefill_worker(monkeypatch):
+    # The worker runs without a local tower and serves text; admission refuses media per request.
     monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
-    _declined(_model_config(), match="TLLM_MULTIMODAL_DISAGGREGATED=1")
-    monkeypatch.setattr(target.llm_class, "__init__", lambda *args: pytest.fail("built decoder"))
-    with pytest.raises(ValueError, match="TLLM_MULTIMODAL_DISAGGREGATED"):
-        target(config)
+    config = _model_config()
+    assert not config.has_local_mm_encoder
+    _claimed(config)
 
 
 def test_route_claims_vision_gpu_normalize() -> None:

@@ -448,13 +448,10 @@ def moe_eplb_mode(config: "ModelConfig") -> Optional[str]:
 
 def _check_encoder_features(config: "ModelConfig", target: type) -> None:
     """Match the requested multimodal features to the routed encoder declarations."""
-    from ..model_config import _is_mm_disagg
     from .multimodal import MultimodalModelForCausalLM
 
     if not issubclass(target, MultimodalModelForCausalLM) or config.mm_encoder_only:
         return
-    if _is_mm_disagg():
-        raise NoTarget(f"{target.__name__} does not support TLLM_MULTIMODAL_DISAGGREGATED=1")
     mm_config = config.multimodal_config
     if mm_config is None:
         return

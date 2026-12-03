@@ -339,8 +339,10 @@ skip encoder checks. Admission reads `ModelConfig.has_local_mm_encoder` for the 
 The Qwen processor supplies M-RoPE positions, item partitions and merged output lengths.
 Both Qwen towers support encoder caching and GPU vision normalization and encode
 inline or with side-stream prefetch. They support neither
-item scheduling nor encoder CUDA graphs. The composites reject encoder/prefill
-disaggregated mode at startup.
+item scheduling nor encoder CUDA graphs. A composite on a worker without a
+local encoder, such as a prefill worker with `TLLM_MULTIMODAL_DISAGGREGATED=1`,
+builds no tower and serves text only. Admission refuses media and attached
+embeddings one request at a time.
 
 Name a new composite `<Target>ForConditionalGenerationV2`. Its decoder
 keeps the name `ModelingV2<Target>`.
