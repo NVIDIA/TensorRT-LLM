@@ -3751,12 +3751,6 @@ class Fp4QuantTactic(enum.IntEnum):
 
     TRTLLM = -1
     FLASHINFER = 1
-    # FlashInfer's CuTe DSL NVFP4 quantizer (SM100f, SM 100-109): 128x4 scales, any token count.
-    FLASHINFER_CUTE_DSL = 2
-
-
-# Saved tactic IDs are only valid for these ordered definitions.
-_FP4_QUANT_TACTIC_SET = tuple((t.name, int(t)) for t in Fp4QuantTactic)
 
 
 def _fp4_quantize_dispatch(input: torch.Tensor, input_scale: torch.Tensor,
@@ -3783,23 +3777,6 @@ def _fp4_quantize_dispatch(input: torch.Tensor, input_scale: torch.Tensor,
                                                        is_sf_swizzled_layout)
         act_sf = act_sf.reshape(expected_sf_shape)
         return act_fp4, act_sf
-    elif tactic == Fp4QuantTactic.FLASHINFER_CUTE_DSL:
-        # The global scale stays a device tensor: no host sync, safe in CUDA graphs.
-        act_fp4, act_sf = _flashinfer_nvfp4_quantize(
-            input,
-            input_scale,
-            do_shuffle=False,
-            sf_vec_size=scaling_vector_size,
-            enable_pdl=get_env_enable_pdl(),
-            backend="cute-dsl",
-            # None, unlike omitting it, keeps 4over6 off whatever the FlashInfer
-            # environment says, so the output matches the TRTLLM tactic.
-            nvfp4_4over6=None,
-        )
-        # The CuTe DSL kernel flattens the leading dims; restore them like the other tactics.
-        output_shape, expected_sf_shape = fp4_utils.get_fp4_shape(
-            input.shape, scaling_vector_size, True)
-        return act_fp4.reshape(output_shape), act_sf.reshape(expected_sf_shape)
     else:
         return torch.ops.trtllm.fp4_quantize(input, input_scale,
                                              scaling_vector_size, sf_use_ue8m0,
@@ -3831,9 +3808,8 @@ class Fp4QuantKernelRunner(TunableRunner):
         self.is_sf_swizzled_layout = is_sf_swizzled_layout
 
     def unique_id(self):
-        # Saved tactic IDs are only valid for this tactic set.
         return (self.scaling_vector_size, self.sf_use_ue8m0,
-                self.is_sf_swizzled_layout, _FP4_QUANT_TACTIC_SET)
+                self.is_sf_swizzled_layout)
 
     def get_valid_tactics(
         self,
@@ -3844,10 +3820,6 @@ class Fp4QuantKernelRunner(TunableRunner):
         # FlashInfer FP4 kernel has no UE8M0 / MXFP4 mode.
         if IS_FLASHINFER_AVAILABLE and not self.sf_use_ue8m0:
             tactics.append(Fp4QuantTactic.FLASHINFER)
-            if (self.is_sf_swizzled_layout and self.scaling_vector_size == 16
-                    and inputs[0].is_cuda and IS_CUTLASS_DSL_AVAILABLE
-                    and is_sm_100f()):
-                tactics.append(Fp4QuantTactic.FLASHINFER_CUTE_DSL)
         return tactics
 
     def forward(
