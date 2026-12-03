@@ -37,6 +37,7 @@ from cbts.coverage.collection.channel import (
     ContextServer,
     safe_print,
 )
+from cbts.coverage.collection.multi_node import is_disagg_functional_stage
 from cbts.coverage.collection.pool import install_pool_env_patch
 
 _server: Optional[ContextServer] = None
@@ -57,7 +58,7 @@ def pytest_configure(config: pytest.Config) -> None:  # noqa: D401 - pytest hook
     try:
         _server = (
             ContextServer.start(strict_stop=True)
-            if os.environ.get("CBTS_DISAGG_FUNCTIONAL") == "1"
+            if is_disagg_functional_stage(os.environ.get("CBTS_STAGE", ""))
             else ContextServer.start()
         )
     except Exception as exc:

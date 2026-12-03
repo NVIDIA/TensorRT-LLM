@@ -25,17 +25,36 @@ if TYPE_CHECKING:
     from cbts.coverage.collection.pystart import PyStartTracker
 
 
+def is_disagg_functional_stage(stage: str) -> bool:
+    """Identify stages that use the EFA role-local rank protocol."""
+    return "-Disagg-PerfSanity-FUNCTIONAL-ONLY-" in stage
+
+
+def _slurm_topology(stage: str) -> tuple[int, int]:
+    # Each EFA role has its own Slurm step. The launcher exports the full
+    # topology separately, including to coordinators that clear the Slurm env.
+    if is_disagg_functional_stage(stage):
+        world, nodes = os.environ.get("totalGpus", "0"), os.environ.get("totalNodes", "0")
+    else:
+        world = os.environ.get("SLURM_NTASKS", "0")
+        nodes = os.environ.get("SLURM_JOB_NUM_NODES", "0")
+    try:
+        return int(world), int(nodes)
+    except ValueError:
+        return 0, 0
+
+
 def process_role(argv: list[str], *, outer_pytest: bool = False) -> str:
     """Identify only MGMN service ranks and the outer pytest coordinator."""
-    world = int(os.environ.get("CBTS_MPI_WORLD_SIZE", "0"))
-    nodes = int(os.environ.get("CBTS_MPI_NODE_COUNT", "0"))
+    stage = os.environ.get("CBTS_STAGE", "")
+    world, nodes = _slurm_topology(stage)
     if world <= 1 or nodes <= 1:
         return ""
     topology = f"world={world},nodes={nodes}"
     modules = {"tensorrt_llm.llmapi.mgmn_leader_node", "tensorrt_llm.llmapi.mgmn_worker_node"}
     if modules.intersection(argv) and "--action" not in argv:
         rank = os.environ.get("SLURM_PROCID", os.environ.get("OMPI_COMM_WORLD_RANK", ""))
-        if os.environ.get("CBTS_DISAGG_FUNCTIONAL") == "1":
+        if is_disagg_functional_stage(stage):
             rank = {"CTX_0": "0", "GEN_0": "1"}.get(os.environ.get("DISAGG_SERVING_TYPE"), "")
         if rank.isdecimal() and 0 <= int(rank) < world:
             return f"mpi-rank={int(rank)},{topology}"
@@ -54,24 +73,25 @@ def _write_json(path: Path, value: dict) -> None:
 class RankSynchronization:
     """Exchange per-test start/flush acknowledgments over the shared Slurm workspace."""
 
-    def __init__(self, tracker: PyStartTracker, marker: str, role: str) -> None:
+    def __init__(self, tracker: PyStartTracker, role: str) -> None:
         self.tracker = tracker
         self.role = role
-        self.directory = Path(tracker.data_dir) / f".cbtscov.{tracker.stage}.ranks"
+        data_dir = Path(tracker.data_dir)
+        self.directory = data_dir / f".cbtscov.{tracker.stage}.ranks"
+        self.marker = data_dir / "cbts_current_test.txt"
         self.scope = ""
-        self.expected_ranks = list(range(int(os.environ["CBTS_MPI_WORLD_SIZE"])))
-        if os.environ.get("CBTS_DISAGG_FUNCTIONAL") == "1":
+        world, _ = _slurm_topology(tracker.stage)
+        self.expected_ranks = list(range(world))
+        if is_disagg_functional_stage(tracker.stage):
             self.scope = os.environ["DISAGG_SERVING_TYPE"]
             self.directory /= self.scope
-            marker += f".{self.scope}"
+            self.marker = self.marker.with_name(f"{self.marker.name}.{self.scope}")
             self.expected_ranks = {"CTX_0": [0], "GEN_0": [1]}.get(self.scope, [])
         self.request = self.directory / "request.json"
-        self.world = int(os.environ["CBTS_MPI_WORLD_SIZE"])
         self.rank = (
             int(role.split(",", 1)[0].split("=", 1)[1]) if role.startswith("mpi-rank=") else None
         )
         self.last_token = ""
-        self.marker = Path(marker)
 
     def synchronize(self, nodeid: str, phase: str) -> bool:
         """Wait for every service rank; failures invalidate coverage, never the test."""
@@ -260,7 +280,7 @@ def rank_completeness(
         for token, expected in tokens.items():
             missing.update(expected - proofs.get((*case, token), set()))
         missing_scopes = []
-        if "FUNCTIONAL-ONLY" in item["stage"]:
+        if is_disagg_functional_stage(item["stage"]):
             missing_scopes = sorted(
                 {"CTX_0", "GEN_0", "DISAGG_SERVER", "BENCHMARK"} - scopes.get(case, set())
             )

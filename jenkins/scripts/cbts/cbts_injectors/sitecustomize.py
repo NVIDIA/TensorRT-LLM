@@ -28,7 +28,11 @@ from typing import TYPE_CHECKING, Iterable, Mapping, Optional
 
 from cbts.coverage.collection import hooks, process_roles
 from cbts.coverage.collection.import_watch import ImportCompletionWatcher
-from cbts.coverage.collection.multi_node import RankSynchronization, process_role
+from cbts.coverage.collection.multi_node import (
+    RankSynchronization,
+    is_disagg_functional_stage,
+    process_role,
+)
 from cbts.coverage.collection.pystart import PyStartTracker, read_source_config
 
 if TYPE_CHECKING:
@@ -97,7 +101,7 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
     # Named by whoever renders the rcfile (make_coveragerc.sh writes it into data_file too, but
     # that copy is a filename, not an interface).
     _stage = os.environ.get("CBTS_STAGE", "").strip() or "stage"
-    _efa_functional = os.environ.get("CBTS_DISAGG_FUNCTIONAL") == "1"
+    _efa_functional = is_disagg_functional_stage(_stage)
 
     try:
         _PERIODIC_SAVE_SECONDS = max(0.1, float(os.environ.get("CBTS_PERIODIC_SAVE_SECONDS", "5")))
@@ -120,11 +124,7 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
         process_role=_multi_role,
     )
 
-    _rank_sync = (
-        RankSynchronization(_tracker, os.environ["CBTS_MARKER_FILE"], _multi_role)
-        if _multi_role
-        else None
-    )
+    _rank_sync = RankSynchronization(_tracker, _multi_role) if _multi_role else None
 
     def _log_taint(nodeid: Optional[str], kind: str, reason: str) -> None:
         """Record and log a taint this process observed about itself.

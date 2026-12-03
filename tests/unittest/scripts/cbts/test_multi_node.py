@@ -33,6 +33,7 @@ from cbts.coverage.collection.multi_node import (  # noqa: E402
 from cbts.coverage.collection.pystart import PyStartTracker  # noqa: E402
 
 _STAGE = "GB200-8_GPUs-2_Nodes-PyTorch-1"
+_EFA_STAGE = "DGX_B300-2_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-FUNCTIONAL-ONLY-1"
 _TEST = "accuracy/test_model.py::test_multi_node"
 
 
@@ -91,16 +92,15 @@ class MultiNodeCoverageTest(unittest.TestCase):
                 CBTS_PROCESS_ROLE="outer_pytest",
                 CBTS_STAGE=_STAGE,
                 CBTS_COVERAGE_CONFIG=str(config),
-                CBTS_MARKER_FILE=str(root / "marker"),
-                CBTS_MPI_WORLD_SIZE="8",
-                CBTS_MPI_NODE_COUNT="2",
+                SLURM_NTASKS="8",
+                SLURM_JOB_NUM_NODES="2",
                 CBTS_RANK_TIMEOUT_SECONDS="0",
             )
             for key in ("CBTS_TEST_ID", "CBTS_STOP_FILE"):
                 environment.pop(key, None)
             if not multi_node:
-                environment.pop("CBTS_MPI_WORLD_SIZE")
-                environment.pop("CBTS_MPI_NODE_COUNT")
+                environment.pop("SLURM_NTASKS")
+                environment.pop("SLURM_JOB_NUM_NODES")
             result = subprocess.run(
                 [
                     sys.executable,
@@ -174,7 +174,7 @@ class MultiNodeCoverageTest(unittest.TestCase):
     def test_role_excludes_launcher_helpers_and_inherited_subprocesses(self) -> None:
         with mock.patch.dict(
             os.environ,
-            {"CBTS_MPI_WORLD_SIZE": "8", "CBTS_MPI_NODE_COUNT": "2", "SLURM_PROCID": "7"},
+            {"SLURM_NTASKS": "8", "SLURM_JOB_NUM_NODES": "2", "SLURM_PROCID": "7"},
             clear=True,
         ):
             self.assertEqual(
@@ -350,9 +350,8 @@ signal.raise_signal(signal.SIGTERM)
                 os.environ,
                 PYTHONPATH=os.pathsep.join((str(_INJECTORS), str(_OUTER), str(root))),
                 CBTS_COVERAGE_CONFIG=str(config),
-                CBTS_STAGE=_STAGE,
+                CBTS_STAGE=_EFA_STAGE,
                 CBTS_CONTEXT_SOCKET=server.address,
-                CBTS_DISAGG_FUNCTIONAL="1",
                 CBTS_PERIODIC_SAVE_SECONDS="3600",
                 READY_FILE=str(root / "ready"),
                 FAIL_SAVE="1" if save_failure else "0",
@@ -425,7 +424,7 @@ signal.raise_signal(signal.SIGTERM)
             self.assertFalse(item["flush_requested"])
 
     def test_disagg_roles_keep_independent_flush_tokens_and_global_rank_ids(self) -> None:
-        stage = "DGX_B300-2_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-FUNCTIONAL-ONLY-1"
+        stage = _EFA_STAGE
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             leaves = []
@@ -436,10 +435,11 @@ signal.raise_signal(signal.SIGTERM)
                 ("BENCHMARK", []),
             ]:
                 environment = dict(
-                    CBTS_MPI_WORLD_SIZE="2",
-                    CBTS_MPI_NODE_COUNT="2",
-                    CBTS_DISAGG_FUNCTIONAL="1",
+                    totalGpus="2",
+                    totalNodes="2",
+                    CBTS_STAGE=stage,
                     DISAGG_SERVING_TYPE=role,
+                    SLURM_NTASKS="1",
                     SLURM_PROCID="0",
                 )
                 host = "node1" if role == "GEN_0" else "node0"
@@ -449,11 +449,10 @@ signal.raise_signal(signal.SIGTERM)
                     with mock.patch.dict(os.environ, environment, clear=True):
                         rank_role = process_role(["-m", "tensorrt_llm.llmapi.mgmn_leader_node"])
                         self.assertTrue(rank_role.startswith(f"mpi-rank={ranks[0]},"))
-                        sync = RankSynchronization(
-                            PyStartTracker([], temporary, stage), str(root / "marker"), rank_role
-                        )
+                        sync = RankSynchronization(PyStartTracker([], temporary, stage), rank_role)
                         self.assertEqual(sync.expected_ranks, ranks)
                         self.assertEqual(sync.directory.name, role)
+                        self.assertEqual(sync.marker, root / f"cbts_current_test.txt.{role}")
                     processes.append((f"{stage}/{rank_role}/{host}.Xworker.pid42", False))
                 for index, (uid, outer) in enumerate(processes):
                     path = root / f"{role}-{index}.sqlite"
@@ -482,13 +481,12 @@ signal.raise_signal(signal.SIGTERM)
         with (
             tempfile.TemporaryDirectory() as temporary,
             mock.patch.dict(
-                os.environ, {"CBTS_MPI_WORLD_SIZE": "8", "CBTS_RANK_TIMEOUT_SECONDS": "0"}
+                os.environ,
+                {"SLURM_NTASKS": "8", "SLURM_JOB_NUM_NODES": "2", "CBTS_RANK_TIMEOUT_SECONDS": "0"},
             ),
         ):
             tracker = PyStartTracker([], temporary, _STAGE)
-            sync = RankSynchronization(
-                tracker, str(Path(temporary) / "marker"), "mpi-coordinator,world=8,nodes=2"
-            )
+            sync = RankSynchronization(tracker, "mpi-coordinator,world=8,nodes=2")
             self.assertFalse(sync.synchronize(_TEST, "start"))
 
     @unittest.skipUnless(
@@ -546,22 +544,23 @@ def drive():
                 "from tensorrt_llm.driver import drive\ndef test_first():\n    drive()\n"
                 "def test_second():\n    drive()\n"
             )
-            config, marker = root / "coverage.ini", root / "marker"
-            config.write_text(f"[run]\nsource = {package}\ndata_file = {root}/.coverage.{_STAGE}\n")
+            stage = _EFA_STAGE if scope else _STAGE
+            config = root / "coverage.ini"
+            config.write_text(f"[run]\nsource = {package}\ndata_file = {root}/.coverage.{stage}\n")
             environment = dict(
                 os.environ,
                 PYTHONPATH=os.pathsep.join((str(_INJECTORS), str(_OUTER), str(root))),
                 CBTS_COVERAGE_CONFIG=str(config),
-                CBTS_MARKER_FILE=str(marker),
-                CBTS_MPI_WORLD_SIZE=str(world),
-                CBTS_MPI_NODE_COUNT=str(nodes),
-                CBTS_STAGE=_STAGE,
+                SLURM_NTASKS=str(workers),
+                SLURM_JOB_NUM_NODES=str(nodes),
+                CBTS_STAGE=stage,
                 CBTS_PERIODIC_SAVE_SECONDS="60",
                 SIM_WORKSPACE=str(root),
                 SIM_WORLD=str(workers),
-                CBTS_DISAGG_FUNCTIONAL="1" if scope else "",
                 DISAGG_SERVING_TYPE=scope,
             )
+            if scope:
+                environment.update(totalGpus=str(world), totalNodes=str(nodes))
             for key in ("CBTS_TEST_ID", "CBTS_STOP_FILE"):
                 environment.pop(key, None)
             processes = []
@@ -595,6 +594,7 @@ def drive():
                         "--noconftest",
                         "-c",
                         os.devnull,
+                        f"--rootdir={root}",
                         str(root / "test_driver.py"),
                     ],
                     cwd=root,
@@ -632,8 +632,8 @@ def drive():
                     self.assertEqual(
                         touched_tests,
                         {
-                            f"{_STAGE}/test_driver.py::test_first",
-                            f"{_STAGE}/test_driver.py::test_second",
+                            f"{stage}/test_driver.py::test_first",
+                            f"{stage}/test_driver.py::test_second",
                         },
                     )
             finally:
