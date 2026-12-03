@@ -1054,6 +1054,37 @@ std::optional<BlockKey> KvCacheManager::probeFirstNewBlockKey(
     return Block::makeKey(previousKey, inputTokens.begin() + begin, static_cast<size_t>(blockSize), knownNoDigest);
 }
 
+bool KvCacheManager::hasDiskResidentPrefix(ReuseScope reuseScope, TokenSpan inputTokens, bool knownNoDigest) const
+{
+    KVCM2_REJECT_IF_POISONED();
+    auto const apiLock = lockShared();
+    if (!mStorage->hasDiskLevel())
+    {
+        return false;
+    }
+    auto const match = matchReuse(reuseScope, inputTokens, knownNoDigest);
+    for (auto const* block : match.blocks)
+    {
+        for (LifeCycleId lc{0}; lc < block->numLifeCycles(); ++lc)
+        {
+            auto const* page = block->getPage(lc);
+            if (page == nullptr)
+            {
+                continue;
+            }
+            if (mStorage->cacheTier(page->cacheLevel) == CacheTier::DISK)
+            {
+                return true;
+            }
+            if (page->diskIoTicket && page->diskIoTicket->query() == DiskReadStatus::kPending)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // ---- Memory pool queries --------------------------------------------------
 
 MemAddress KvCacheManager::getMemPoolBaseAddress(
@@ -1597,6 +1628,24 @@ int64_t KvCacheManager::getAndResetIterationDiskPrefetchBlocks()
     auto const numBlocks = mIterDiskPrefetchBlocks;
     mIterDiskPrefetchBlocks = 0;
     return numBlocks;
+}
+
+size_t KvCacheManager::maintainHostReserve()
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    if (mMemoryState != MemoryState::kActive)
+    {
+        return 0;
+    }
+    return mStorage->maintainHostReserve();
+}
+
+DiskIoStats KvCacheManager::getAndResetDiskIoStats()
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    return mStorage->getAndResetDiskIoStats();
 }
 
 void KvCacheManager::commitCachedTokensByLevel(CountsByLevel const& counts)

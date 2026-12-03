@@ -171,6 +171,10 @@ void DiskCacheTierConfig::validate() const
     {
         throw std::invalid_argument("DiskCacheTierConfig: protectedCopyFraction must be between 0 and 1");
     }
+    if (!(hostReserveFraction >= 0.0F && hostReserveFraction < 1.0F)) // also rejects NaN
+    {
+        throw std::invalid_argument("DiskCacheTierConfig: hostReserveFraction must be in [0, 1)");
+    }
 }
 
 void RemoteCacheTierConfig::validate() const

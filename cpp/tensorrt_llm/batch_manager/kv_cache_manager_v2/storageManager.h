@@ -24,8 +24,10 @@
 #include "kv_cache_manager_v2/evictionController.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
 #include "kv_cache_manager_v2/page.h"
+#include "kv_cache_manager_v2/stats.h"
 #include "kv_cache_manager_v2/storage/config.h"
 #include "kv_cache_manager_v2/storage/core.h"
+#include "kv_cache_manager_v2/utils/copyUtils.h"
 #include "tensorrt_llm/common/assert.h"
 
 #include <cstdint>
@@ -187,6 +189,8 @@ public:
 
     // Release a slot back to its pool.
     void releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot);
+    // Release a slot once `ticket`, the unfenced disk transfer still using it, completes.
+    void releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot, std::shared_ptr<DiskIoTicket> ticket);
     // Locality domain whose memory backs a slot of this life cycle at this level; nullopt when not localized.
     [[nodiscard]] std::optional<LocalityDomainId> localityDomainOf(CacheLevel level, LifeCycleId lc, SlotId slot) const;
 
@@ -321,6 +325,29 @@ public:
     {
         return mHasRemoteLevel;
     }
+
+    //! Whether any configured cache tier is file-backed disk (DiskCacheTierConfig).
+    [[nodiscard]] bool hasDiskLevel() const noexcept
+    {
+        return mHasDiskLevel;
+    }
+
+    //! Settle completed disk transfers: return deferred slots whose I/O landed, and mark/detach failed pages.
+    void reapDiskIo();
+
+    //! Proactively move coldest host pages to disk to keep hostReserveFraction free slots; returns moved page count.
+    size_t maintainHostReserve();
+
+    //! Returns and resets disk I/O counters since the last drain.
+    [[nodiscard]] DiskIoStats getAndResetDiskIoStats();
+
+    //! Wait until any pending disk transfer for the given page(s) completes (settling failures via reapDiskIo).
+    void waitForPageIo(Page const& page);
+    void waitForPageIo(Page& page);
+    void waitForPageIo(std::vector<SharedPtr<Page>> const& pages);
+
+    //! Wait for every in-flight disk transfer owned by this manager and settle all deferred releases.
+    void flushDiskIo();
 
     //! Release the staging leases of remote transfers that have quiesced since their deadline; returns how many
     //! remain out of use.
@@ -597,7 +624,8 @@ private:
 
     std::optional<std::vector<Slot>> _batchedMigrate(CacheLevel dstLevel, CacheLevel srcLevel,
         std::vector<SharedPtr<Page>> const& srcPages, bool updateSrc, MigrationRecorder const& migrationRecorder = {},
-        bool defrag = false, std::optional<LocalityDomainId> dstLocalityDomainId = std::nullopt);
+        bool defrag = false, std::optional<LocalityDomainId> dstLocalityDomainId = std::nullopt,
+        std::vector<std::shared_ptr<DiskIoTicket>>* outPageTickets = nullptr);
 
     // The domain whose allocator serves `level`: 0 unless the level is a localized GPU tier, which
     // then requires an explicit domain. Also the eviction filter for that level, if any.
@@ -613,7 +641,14 @@ private:
     [[nodiscard]] LayerGroupId getMigrationBatchingLayerGroupId(
         CacheLevel dstLevel, CacheLevel srcLevel, LifeCycleId lifeCycle) const;
     void submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
-        PageIndexPair const* pageIndices, size_t numPages, CUstream stream);
+        PageIndexPair const* pageIndices, size_t numPages, CUstream stream,
+        std::vector<std::shared_ptr<DiskIoTicket>>* pageTickets = nullptr, bool fenceDisk = true,
+        bool backgroundDiskWrite = false);
+
+    void recordDiskBatch(std::vector<SharedPtr<Page>> const& pages,
+        std::vector<std::shared_ptr<DiskIoTicket>> const& pageTickets, bool isRead);
+    void detachFailedPage(SharedPtr<Page> const& page);
+    size_t evictForHostReserve(CacheLevel level, TypedVec<PoolGroupIndex, SlotCount> const& numPages);
 
     //! The level's storage when it is a remote level (storage/remoteMem.h), else null.
     [[nodiscard]] RemoteCacheLevelStorage* remoteLevel(CacheLevel level) const;
@@ -762,19 +797,27 @@ private:
         PoolGroupIndex pgIdx;
         Slot slot;
         // Set while a fallen page is about to take this slot back, so reclaiming skips it.
-        bool reserved;
+        bool reserved{false};
         // The write-through that made this copy, while it may still be running; promoted if an eviction takes the
         // copy back before it finishes. Null for copies kept after a restore.
         std::shared_ptr<BackgroundDiskWrites const> write;
+        // Ticket of an unfenced disk transfer (write-through or restore read) still using this slot.
+        std::shared_ptr<DiskIoTicket> ioTicket;
+        // True for write-through copies (host -> disk); false for copies kept after a disk restore.
+        bool isWriteThrough{false};
     };
 
     using RetainedCopyList = std::list<RetainedCopy>;
 
     void addRetainedCopy(Page& page, CacheLevel level, PoolGroupIndex pgIdx, Slot slot,
-        std::shared_ptr<BackgroundDiskWrites const> write = nullptr);
+        std::shared_ptr<BackgroundDiskWrites const> write = nullptr, std::shared_ptr<DiskIoTicket> ioTicket = nullptr,
+        bool isWriteThrough = false);
     //! Takes \p page's retained copy at \p level back as its slot. If the copy's write is still running, it is
-    //! promoted to a required write; the slot's ready event orders the page after it.
-    [[nodiscard]] std::optional<Slot> takeRetainedCopy(Page const& page, CacheLevel level);
+    //! promoted to a required write; when waitInFlight is true, waits for any in-flight unfenced transfer before
+    //! returning the slot.
+    [[nodiscard]] std::optional<Slot> takeRetainedCopy(Page const& page, CacheLevel level, bool waitInFlight = true,
+        std::shared_ptr<DiskIoTicket>* outPendingTicket = nullptr);
+    [[nodiscard]] bool hasRetainedCopy(Page const& page, CacheLevel level) const noexcept;
     //! Whether \p page has a reusable retained copy at \p level: its write is still running, or has finished
     //! without error. A copy whose write failed is released instead. A running write that later fails leaves the
     //! page where a failed required write would.
@@ -782,7 +825,35 @@ private:
     bool reserveRetainedCopy(Page const& page, CacheLevel level, bool reserve) noexcept;
     void releaseRetainedCopies(CacheLevel level, PoolGroupIndex pgIdx, SlotCount count);
     void releaseAllRetainedCopies(std::optional<CacheLevel> level);
-    void eraseRetainedCopy(RetainedCopyList::iterator iter);
+    void eraseRetainedCopy(RetainedCopyList::iterator iter, bool waitInFlight = false);
+
+    struct DiskBatchRecord
+    {
+        bool isRead = false;
+        std::vector<std::shared_ptr<DiskIoTicket>> uniqueTickets;
+        std::vector<std::shared_ptr<DiskIoTicket>> pageTickets;
+        std::vector<WeakPtr<Page>> pages;
+    };
+
+    struct DeferredRelease
+    {
+        CacheLevel level;
+        PoolGroupIndex poolGroup;
+        Slot slot;
+        std::shared_ptr<DiskIoTicket> ticket;
+    };
+
+    bool mHasDiskLevel{false};
+    std::vector<DiskBatchRecord> mInflightDiskBatches;
+    std::vector<DeferredRelease> mDeferredReleases;
+    bool mUnfencedDiskReads{false};
+    bool mUnfencedDiskWrites{false};
+    bool mBackgroundDiskWrites{false};
+    float mHostReserveFraction{0.0F};
+    size_t mMaxPendingWriteBytes{size_t{8} << 30};
+    uint64_t mReserveEvictedPages{0};
+    uint64_t mReserveDeferredPages{0};
+    uint64_t mFailedPages{0};
 
     TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;   // per level: keepCopyAfterRestore of that disk tier
     TypedVec<CacheLevel, float> mProtectedCopyFractionAt; // per level: protectedCopyFraction of that disk tier
@@ -797,9 +868,8 @@ private:
     // Write-through: pages evicted GPU -> host are also copied to free disk slots as retained copies, as background
     // writes. It never evicts or reclaims anything to make room.
     void writeThroughToDisk(CacheLevel hostLevel, std::vector<SharedPtr<Page>> const& pages);
-    // Completion event of a write-through still reading this host page, or a null event. The caller waits for it,
-    // so a pending write is promoted to a required one.
-    [[nodiscard]] CachedCudaEvent pendingDiskWrite(Page const& page) const;
+    // Ticket of an in-flight write-through still reading this host page, or null. Promotes pending writes.
+    [[nodiscard]] std::shared_ptr<DiskIoTicket> pendingDiskWriteTicket(Page const& page) const;
     // If the copy's write is still in flight, promote it to a required write (something is about to wait for it) and
     // return true.
     bool promoteIfPending(RetainedCopy const& copy) const;

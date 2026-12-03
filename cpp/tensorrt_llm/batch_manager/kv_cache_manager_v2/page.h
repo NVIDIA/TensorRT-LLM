@@ -23,6 +23,7 @@
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
 #include "kv_cache_manager_v2/storage/core.h"
 #include "kv_cache_manager_v2/storagePolicy.h"
+#include "kv_cache_manager_v2/utils/copyUtils.h"
 #include "kv_cache_manager_v2/utils/cudaEvent.h"
 #include "kv_cache_manager_v2/utils/funcGuard.h"
 #include "kv_cache_manager_v2/utils/sharedPtr.h"
@@ -65,6 +66,14 @@ public:
     std::optional<NodeRef> nodeRef; // present → scheduled for eviction
     //! Dedupes the pages of one batched call: the StorageManager::nextVisitStamp() of the last call that took it.
     uint64_t visitStamp = 0;
+    //! Disk transfer that produced this page's current data (a read into memory or a write to disk), until observed
+    //! complete. When unfenced, no GPU stream waits on it: readers wait on the ticket on the CPU (waitForPageIo) and
+    //! slot release is deferred until the ticket completes.
+    std::shared_ptr<DiskIoTicket> diskIoTicket;
+    //! An in-flight write-through copy still reading this host slot after its retained copy was removed.
+    std::shared_ptr<DiskIoTicket> pendingWriteOutTicket;
+    //! A disk transfer for this page failed; its data is unusable and it has left the radix tree.
+    bool ioFailed = false;
 
     Page(StorageManager* mgr, LifeCycleId lc, CacheLevel level, Priority prio);
 

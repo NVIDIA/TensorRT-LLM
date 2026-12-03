@@ -221,6 +221,9 @@ public:
     //! selection queries device attributes and will not create one.
     [[nodiscard]] static std::optional<HostMemPlacement> probeHostMemPlacement(
         size_t size, bool allowRemoteNumaFallback);
+
+    static void injectDiskIoFaultsForTesting(uint64_t readFailures, uint64_t writeFailures) noexcept;
+    static void setDiskIoPausedForTesting(bool paused) noexcept;
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

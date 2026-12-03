@@ -334,8 +334,13 @@ public:
     //! before an asynchronous transfer completes.
     void recordConnectorReuse(int tokenBegin, int tokenEnd);
 
-    // Best-effort prefetch active pages to the target cache level.
+    // Best-effort prefetch active pages to the target cache level. Disk reads into host memory complete
+    // asynchronously without fencing a GPU stream; pollDiskReads() reports their status.
     bool prefetch(CacheLevel target);
+
+    // Status of pending disk reads for pages held by this cache: kFailed if any page failed disk I/O, kPending while a
+    // read is in flight (wait=true blocks until none is), and kOk otherwise.
+    [[nodiscard]] DiskReadStatus pollDiskReads(bool wait = false) const;
 
     // ---- Capacity / history ------------------------------------------------
 
@@ -955,6 +960,9 @@ private:
     // allowed.
     std::optional<SharedPageLock> mPendingSsmSnapshot;
     bool mNeverResumed = true;
+    // A deferred partial-reuse copy read a source page whose disk read failed; the private copy replaced that source
+    // page in this cache, so pollDiskReads() and _copyPageToTreeBlock() check this latch too.
+    bool mDeferredCopySourceFailed = false;
 
     PendingStats mPendingStats;
 

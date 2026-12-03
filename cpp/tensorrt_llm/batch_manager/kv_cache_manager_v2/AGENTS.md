@@ -531,9 +531,10 @@ therefore breaks them silently. Build and run them too:
 ```bash
 cd cpp/build
 for t in kvCacheManagerV2ConfigTest kvCacheManagerV2ColdPageTest \
-         kvCacheManagerV2ColdPageCopyTest kvCacheManagerV2TypedIndexTest \
-         kvCacheManagerV2HostMemTest kvCacheManagerV2StatsTest \
-         kvCacheManagerV2ConcurrencyTest kvCacheManagerV2DigestPoolTest; do
+         kvCacheManagerV2ColdPageCopyTest kvCacheManagerV2DiskIoPoolTest \
+         kvCacheManagerV2TypedIndexTest kvCacheManagerV2HostMemTest \
+         kvCacheManagerV2StatsTest kvCacheManagerV2ConcurrencyTest \
+         kvCacheManagerV2DigestPoolTest; do
   cmake --build . --target "$t" -j"$(nproc)" || echo "$t: BUILD FAIL"
 done
 ```
@@ -810,8 +811,9 @@ Use extra review and tests for changes involving:
 
 - Focused C++ unit tests are in `cpp/tests/unit_tests/batch_manager/`, notably
   `radixBlockTreeTest.cpp`, `kvCacheManagerTest.cpp`,
-  `kvCacheManagerV2DigestPoolTest.cpp`, `kvCacheManagerV2HostMemTest.cpp`,
-  `kvCacheManagerV2StatsTest.cpp`, and `kvCacheManagerV2TypedIndexTest.cpp`.
+  `kvCacheManagerV2DigestPoolTest.cpp`, `kvCacheManagerV2DiskIoPoolTest.cpp`,
+  `kvCacheManagerV2HostMemTest.cpp`, `kvCacheManagerV2StatsTest.cpp`, and
+  `kvCacheManagerV2TypedIndexTest.cpp`.
 - Python behavior tests are in `tests/unittest/kv_cache_manager_v2_tests/`, and
   drive this C++ implementation through the nanobind bindings. During
   development, prefer the fast path below: set `PYTHONPATH` to

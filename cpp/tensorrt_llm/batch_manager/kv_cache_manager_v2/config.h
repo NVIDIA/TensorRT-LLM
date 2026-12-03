@@ -114,6 +114,18 @@ struct DiskCacheTierConfig
     //! lower value keeps more distinct pages on disk (capacity-bound deployments).
     float protectedCopyFraction = 1.0F;
 
+    //! Open the disk pool backing file with O_DIRECT when the slot size is a multiple of kDirectIoAlignment and the
+    //! filesystem accepts it; falls back to buffered I/O otherwise.
+    bool directIo = true;
+
+    //! Fraction of the host tier's slots, in [0, 1), that maintainHostReserve() keeps free by writing the coldest host
+    //! pages to disk ahead of demand. Zero disables proactive reserve writes.
+    float hostReserveFraction = 0.0F;
+
+    //! Cap on queued disk-write bytes that maintainHostReserve() stays within; shortfall beyond this cap is deferred
+    //! to a later call rather than dropping pages.
+    size_t maxPendingWriteBytes = size_t{8} << 30;
+
     [[nodiscard]] CacheTier tier() const noexcept
     {
         return CacheTier::DISK;

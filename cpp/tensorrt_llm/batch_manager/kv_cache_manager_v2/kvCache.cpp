@@ -947,6 +947,8 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
             copiedSources[lcIdx] = lock->page();
 
             CacheLevel const sourceLevel = lock->page()->cacheLevel;
+            storageMgr.waitForPageIo(*lock->page());
+            mDeferredCopySourceFailed = mDeferredCopySourceFailed || lock->page()->ioFailed;
             storageMgr.copySlotData(lcIdx, kHotLevel, sourceLevel, newSlot.slotId(), lock->page()->slotId(), cudaStr);
             if ((!mManager->lifeCycles().isSsm(lcIdx)) && (recordManagerStats || recordRequestStats))
             {
@@ -1115,6 +1117,64 @@ bool KvCache::prefetch(CacheLevel target)
         return false;
     }
     return true;
+}
+
+DiskReadStatus KvCache::pollDiskReads(bool wait) const
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = mManager->lockExclusive();
+    auto& storageMgr = mManager->storage();
+    if (!storageMgr.hasDiskLevel())
+    {
+        return DiskReadStatus::kOk;
+    }
+    if (mDeferredCopySourceFailed)
+    {
+        return DiskReadStatus::kFailed;
+    }
+    std::vector<SharedPtr<Page>> pages;
+    for (auto const& activePage : _activePages())
+    {
+        if (auto page = _page(activePage.ordinal, activePage.beamIdx, activePage.lcId))
+        {
+            pages.push_back(std::move(page));
+        }
+    }
+    bool pending = false;
+    for (auto const& page : pages)
+    {
+        if (page->ioFailed)
+        {
+            return DiskReadStatus::kFailed;
+        }
+        auto const& ticket = page->diskIoTicket;
+        if (!ticket)
+        {
+            continue;
+        }
+        DiskReadStatus const status = wait ? ticket->wait() : ticket->query();
+        if (status == DiskReadStatus::kPending)
+        {
+            pending = true;
+        }
+        else if (status == DiskReadStatus::kOk)
+        {
+            page->diskIoTicket.reset();
+        }
+        else
+        {
+            storageMgr.reapDiskIo();
+            return DiskReadStatus::kFailed;
+        }
+    }
+    if (pending)
+    {
+        return DiskReadStatus::kPending;
+    }
+    storageMgr.reapDiskIo();
+    bool const anyFailed
+        = std::any_of(pages.begin(), pages.end(), [](SharedPtr<Page> const& page) { return page->ioFailed; });
+    return anyFailed ? DiskReadStatus::kFailed : DiskReadStatus::kOk;
 }
 
 void KvCache::suspend()
@@ -1628,6 +1688,12 @@ CommittedPage* KvCache::_copyPageToTreeBlock(
     }
 
     auto& storageMgr = mManager->storage();
+    // A page whose disk transfer failed holds unusable data and must never enter the radix tree.
+    storageMgr.waitForPageIo(*srcPage);
+    if (srcPage->ioFailed || mDeferredCopySourceFailed)
+    {
+        return nullptr;
+    }
 
     for (CacheLevel lvl = srcPage->cacheLevel; lvl < storageMgr.numCacheLevels(); ++lvl)
     {

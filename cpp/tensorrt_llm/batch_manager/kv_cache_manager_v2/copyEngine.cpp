@@ -33,14 +33,14 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 // ---------------------------------------------------------------------------
 // dispatchCopy<DstTier, SrcTier> — template that maps CacheTier pair to
 // address types and the underlying copy function via if-constexpr.
-// Replaces 7 near-identical static dispatcher functions.
 // ---------------------------------------------------------------------------
 
 template <CacheTier Tier>
 using TierAddr = std::conditional_t<Tier == CacheTier::DISK, DiskAddress, MemAddress>;
 
 template <CacheTier DstTier, CacheTier SrcTier>
-static void dispatchCopy(std::vector<CopyTask> const& tasks, size_t numBytes, CUstream stream)
+static std::shared_ptr<DiskIoTicket> dispatchCopy(std::vector<CopyTask> const& tasks, size_t numBytes, CUstream stream,
+    bool fenceDisk = true, bool backgroundDiskWrite = false)
 {
     using DstAddr = TierAddr<DstTier>;
     using SrcAddr = TierAddr<SrcTier>;
@@ -48,21 +48,65 @@ static void dispatchCopy(std::vector<CopyTask> const& tasks, size_t numBytes, CU
     std::vector<Task<DstAddr, SrcAddr>> t;
     t.reserve(tasks.size());
     for (auto const& task : tasks)
+    {
         t.push_back({std::get<DstAddr>(task.dst), std::get<SrcAddr>(task.src)});
+    }
 
     constexpr auto G = CacheTier::GPU_MEM;
     constexpr auto H = CacheTier::HOST_MEM;
     constexpr auto D = CacheTier::DISK;
 
-    // clang-format off
-    if constexpr      (DstTier == G && SrcTier == G) cuCheck(copyDeviceToDevice(std::move(t), static_cast<ssize_t>(numBytes), stream));
-    else if constexpr (DstTier == G && SrcTier == H) cuCheck(copyHostToDevice(std::move(t), static_cast<ssize_t>(numBytes), stream));
-    else if constexpr (DstTier == H && SrcTier == G) cuCheck(copyDeviceToHost(std::move(t), static_cast<ssize_t>(numBytes), stream));
-    else if constexpr (DstTier == H && SrcTier == H) cuCheck(copyHostToHost(std::move(t), static_cast<ssize_t>(numBytes), stream));
-    else if constexpr (DstTier == D && SrcTier == D) cuCheck(copyDiskToDisk(std::move(t), static_cast<ssize_t>(numBytes), stream));
-    else if constexpr (DstTier == H && SrcTier == D) cuCheck(copyDiskToHost(std::move(t), static_cast<ssize_t>(numBytes), stream));
-    else if constexpr (DstTier == D && SrcTier == H) cuCheck(copyHostToDisk(std::move(t), static_cast<ssize_t>(numBytes), stream));
-    // clang-format on
+    std::shared_ptr<DiskIoTicket> ticket;
+    if constexpr (DstTier == G && SrcTier == G)
+    {
+        cuCheck(copyDeviceToDevice(std::move(t), static_cast<ssize_t>(numBytes), stream));
+    }
+    else if constexpr (DstTier == G && SrcTier == H)
+    {
+        cuCheck(copyHostToDevice(std::move(t), static_cast<ssize_t>(numBytes), stream));
+    }
+    else if constexpr (DstTier == H && SrcTier == G)
+    {
+        cuCheck(copyDeviceToHost(std::move(t), static_cast<ssize_t>(numBytes), stream));
+    }
+    else if constexpr (DstTier == H && SrcTier == H)
+    {
+        cuCheck(copyHostToHost(std::move(t), static_cast<ssize_t>(numBytes), stream));
+    }
+    else if constexpr (DstTier == D && SrcTier == D)
+    {
+        if (fenceDisk)
+        {
+            cuCheck(copyDiskToDisk(std::move(t), static_cast<ssize_t>(numBytes), stream, &ticket));
+        }
+        else
+        {
+            ticket = copyDiskToDiskUnfenced(std::move(t), static_cast<ssize_t>(numBytes), stream, backgroundDiskWrite);
+        }
+    }
+    else if constexpr (DstTier == H && SrcTier == D)
+    {
+        if (fenceDisk)
+        {
+            cuCheck(copyDiskToHost(std::move(t), static_cast<ssize_t>(numBytes), stream, &ticket));
+        }
+        else
+        {
+            ticket = copyDiskToHostUnfenced(std::move(t), static_cast<ssize_t>(numBytes), stream);
+        }
+    }
+    else if constexpr (DstTier == D && SrcTier == H)
+    {
+        if (fenceDisk)
+        {
+            cuCheck(copyHostToDisk(std::move(t), static_cast<ssize_t>(numBytes), stream, &ticket));
+        }
+        else
+        {
+            ticket = copyHostToDiskUnfenced(std::move(t), static_cast<ssize_t>(numBytes), stream, backgroundDiskWrite);
+        }
+    }
+    return ticket;
 }
 
 // ---------------------------------------------------------------------------
@@ -81,10 +125,10 @@ StagingBufferManager& CopyEngine::pageStagingManager() const
 }
 
 // Two-hop transfer via host staging buffer (e.g., GPU→Disk or Disk→GPU).
-// SrcTier → MidTier (staging) → DstTier.  MidTier is the staging tier (HOST_MEM).
+// SrcTier → MidTier (staging) → DstTier. MidTier is the staging tier (HOST_MEM).
 template <CacheTier DstTier, CacheTier MidTier, CacheTier SrcTier>
-static void twoHopTransfer(
-    StagingBufferManager& manager, size_t numBytes, std::vector<CopyTask> const& tasks, CUstream stream)
+static void twoHopTransfer(StagingBufferManager& manager, size_t numBytes, std::vector<CopyTask> const& tasks,
+    CUstream stream, std::vector<std::shared_ptr<DiskIoTicket>>* taskTickets)
 {
     size_t remaining = tasks.size();
     size_t offset = 0;
@@ -94,18 +138,27 @@ static void twoHopTransfer(
         size_t const maxSize = remaining > std::numeric_limits<size_t>::max() / numBytes
             ? std::numeric_limits<size_t>::max()
             : numBytes * remaining;
-        StagingBuffer buf = manager.acquire(numBytes, maxSize, numBytes, 1, stream);
-        MemAddress addr = buf.address();
-        size_t n = buf.size() / numBytes;
+        // O_DIRECT requires staging pages aligned to kDirectIoAlignment when numBytes is a multiple of it.
+        // The size granularity must be a multiple of the alignment.
+        size_t const alignment = numBytes % kDirectIoAlignment == 0 ? kDirectIoAlignment : 1;
+        StagingBuffer buf = manager.acquire(numBytes, maxSize, numBytes, alignment, stream);
+        MemAddress const addr = buf.address();
+        size_t const n = buf.size() / numBytes;
         TLLM_CHECK_DEBUG(n > 0 && n <= remaining);
+        std::shared_ptr<DiskIoTicket> diskTicket;
 
         // First hop: src → staging
         {
             std::vector<CopyTask> hop1;
             hop1.reserve(n);
             for (size_t i = 0; i < n; ++i)
+            {
                 hop1.push_back({Address{addr + numBytes * i}, tasks[offset + i].src});
-            dispatchCopy<MidTier, SrcTier>(hop1, numBytes, *buf.stream());
+            }
+            if (auto t = dispatchCopy<MidTier, SrcTier>(hop1, numBytes, *buf.stream(), /*fenceDisk=*/true))
+            {
+                diskTicket = std::move(t);
+            }
         }
 
         // Second hop: staging → dst
@@ -113,8 +166,18 @@ static void twoHopTransfer(
             std::vector<CopyTask> hop2;
             hop2.reserve(n);
             for (size_t i = 0; i < n; ++i)
+            {
                 hop2.push_back({tasks[offset + i].dst, Address{addr + numBytes * i}});
-            dispatchCopy<DstTier, MidTier>(hop2, numBytes, *buf.stream());
+            }
+            if (auto t = dispatchCopy<DstTier, MidTier>(hop2, numBytes, *buf.stream(), /*fenceDisk=*/true))
+            {
+                diskTicket = std::move(t);
+            }
+        }
+
+        if (taskTickets != nullptr && diskTicket)
+        {
+            taskTickets->insert(taskTickets->end(), n, diskTicket);
         }
 
         offset += n;
@@ -122,8 +185,8 @@ static void twoHopTransfer(
     }
 }
 
-void CopyEngine::transfer(
-    CacheTier dstTier, CacheTier srcTier, size_t numBytes, std::vector<CopyTask> const& tasks, CUstream stream)
+void CopyEngine::transfer(CacheTier dstTier, CacheTier srcTier, size_t numBytes, std::vector<CopyTask> const& tasks,
+    CUstream stream, std::vector<std::shared_ptr<DiskIoTicket>>* taskTickets, bool fenceDisk, bool backgroundDiskWrite)
 {
     // Nothing to copy. Also guards the two-hop path against a div-by-zero on
     // `buf.size() / numBytes` when numBytes == 0.
@@ -136,26 +199,52 @@ void CopyEngine::transfer(
     constexpr auto H = CacheTier::HOST_MEM;
     constexpr auto D = CacheTier::DISK;
 
+    std::shared_ptr<DiskIoTicket> ticket;
     if (dstTier == G && srcTier == G)
+    {
         dispatchCopy<G, G>(tasks, numBytes, stream);
+    }
     else if (dstTier == G && srcTier == H)
+    {
         dispatchCopy<G, H>(tasks, numBytes, stream);
+    }
     else if (dstTier == G && srcTier == D)
-        twoHopTransfer<G, H, D>(pageStagingManager(), numBytes, tasks, stream);
+    {
+        twoHopTransfer<G, H, D>(pageStagingManager(), numBytes, tasks, stream, taskTickets);
+    }
     else if (dstTier == H && srcTier == G)
+    {
         dispatchCopy<H, G>(tasks, numBytes, stream);
+    }
     else if (dstTier == H && srcTier == H)
+    {
         dispatchCopy<H, H>(tasks, numBytes, stream);
+    }
     else if (dstTier == H && srcTier == D)
-        dispatchCopy<H, D>(tasks, numBytes, stream);
+    {
+        ticket = dispatchCopy<H, D>(tasks, numBytes, stream, fenceDisk, backgroundDiskWrite);
+    }
     else if (dstTier == D && srcTier == G)
-        twoHopTransfer<D, H, G>(pageStagingManager(), numBytes, tasks, stream);
+    {
+        twoHopTransfer<D, H, G>(pageStagingManager(), numBytes, tasks, stream, taskTickets);
+    }
     else if (dstTier == D && srcTier == H)
-        dispatchCopy<D, H>(tasks, numBytes, stream);
+    {
+        ticket = dispatchCopy<D, H>(tasks, numBytes, stream, fenceDisk, backgroundDiskWrite);
+    }
     else if (dstTier == D && srcTier == D)
-        dispatchCopy<D, D>(tasks, numBytes, stream);
+    {
+        ticket = dispatchCopy<D, D>(tasks, numBytes, stream, fenceDisk, backgroundDiskWrite);
+    }
     else
+    {
         throw std::invalid_argument("CopyEngine::transfer: unsupported tier combination");
+    }
+
+    if (taskTickets != nullptr && ticket)
+    {
+        taskTickets->insert(taskTickets->end(), tasks.size(), std::move(ticket));
+    }
 }
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

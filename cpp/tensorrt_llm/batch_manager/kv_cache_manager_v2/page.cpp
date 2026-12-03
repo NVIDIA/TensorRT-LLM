@@ -69,7 +69,17 @@ Page::~Page()
                 s.setSlotId(slotId());
                 s.readyEvent = std::move(readyEvent);
                 resetSlot();
-                manager->releaseSlot(lifeCycle, cacheLevel, std::move(s));
+                auto holdTicket = std::move(diskIoTicket);
+                if (pendingWriteOutTicket && pendingWriteOutTicket->query() == DiskReadStatus::kPending)
+                {
+                    if (holdTicket && holdTicket->query() == DiskReadStatus::kPending
+                        && holdTicket != pendingWriteOutTicket)
+                    {
+                        static_cast<void>(holdTicket->wait());
+                    }
+                    holdTicket = std::move(pendingWriteOutTicket);
+                }
+                manager->releaseSlot(lifeCycle, cacheLevel, std::move(s), std::move(holdTicket));
             }
         });
 }
@@ -565,6 +575,12 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     { kvCache._recordDroppedPages(pages, cacheLevel); };
     if (!pages.empty())
     {
+        storeMgr->waitForPageIo(pages);
+        for (auto const& page : pages)
+        {
+            TLLM_CHECK_WITH_INFO(
+                !page->ioFailed, "Disk read failed for KV cache page; refusing to resume with corrupted KV data");
+        }
         TypedVec<PoolGroupIndex, SlotCount> requirements(storeMgr->numPoolGroups(kHotLevel), 0);
         for (auto const& page : pages)
             if (page->cacheLevel != kHotLevel)
