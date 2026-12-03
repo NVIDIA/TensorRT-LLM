@@ -331,9 +331,10 @@ void sm103LowMRouteQuant(at::Tensor const& parts, at::Tensor const& bias, at::Te
     if (slotOfExpert.has_value() && slotOfExpert->defined())
     {
         checkSameDevice(dev, *slotOfExpert, "sm103_lowm_route_quant", "slot_of_expert");
+        int64_t const minSlotElems = replicas ? (2 * numExperts) : numExperts;
         TORCH_CHECK(slotOfExpert->scalar_type() == at::kInt && slotOfExpert->is_contiguous()
-                && slotOfExpert->numel() >= numExperts,
-            "sm103_lowm_route_quant: slot_of_expert must be contiguous CUDA int32 with >= num_experts elements");
+                && slotOfExpert->numel() >= minSlotElems,
+            "sm103_lowm_route_quant: slot_of_expert must be contiguous CUDA int32 with >= ", minSlotElems, " elements");
     }
     if (countHist.has_value() && countHist->defined())
     {
@@ -356,8 +357,12 @@ void sm103LowMRouteQuant(at::Tensor const& parts, at::Tensor const& bias, at::Te
     if (sharedNvfp4Sf.has_value() && sharedNvfp4Sf->defined())
     {
         checkSameDevice(dev, *sharedNvfp4Sf, "sm103_lowm_route_quant", "shared_nvfp4_sf");
-        TORCH_CHECK(sharedNvfp4Sf->scalar_type() == at::kByte && sharedNvfp4Sf->is_contiguous(),
-            "sm103_lowm_route_quant: shared_nvfp4_sf must be contiguous CUDA uint8");
+        int64_t const reqSharedSfBytes = ((numRows + 127) / 128) * (hiddenSize / 64) * 512;
+        TORCH_CHECK(sharedNvfp4Sf->scalar_type() == at::kByte && sharedNvfp4Sf->is_contiguous()
+                && reinterpret_cast<uintptr_t>(sharedNvfp4Sf->data_ptr()) % 4 == 0
+                && static_cast<int64_t>(sharedNvfp4Sf->nbytes()) >= reqSharedSfBytes,
+            "sm103_lowm_route_quant: shared_nvfp4_sf must be 4-byte aligned contiguous CUDA uint8 with >= ",
+            reqSharedSfBytes, " bytes");
     }
     if (unrouted.has_value() && unrouted->defined())
     {

@@ -426,18 +426,13 @@ def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
     _assert_equal(cg_got[:4], cg_want[:4])
 
     if num_tokens == 24 and num_experts == 384:
-        # Cover int64 staged_ids, 2-replica expert mapping, and count_rows mask with nonzero offset.
-        picked_expert = int(got[0][0, 0].item())
+        # Cover int64 staged_ids, 2-replica expert mapping (asserting nonzero copy index), and count_rows mask.
         meta = []
         slots = []
         for e in range(num_experts):
             off = len(slots)
-            if e == picked_expert:
-                meta.append((2 << 16) | off)
-                slots.extend([e, num_experts])
-            else:
-                meta.append((1 << 16) | off)
-                slots.append(e)
+            meta.append((2 << 16) | off)
+            slots.extend([e, num_experts + e])
         replica_table = torch.tensor(meta + slots, dtype=torch.int32, device="cuda")
         row_offset = 5
         count_rows = torch.zeros(row_offset + num_tokens + 4, dtype=torch.int8, device="cuda")
@@ -454,7 +449,7 @@ def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
         s_sf_ref = torch.empty_like(s_sf_got)
         h_ref = torch.zeros_like(h_got)
 
-        dsv4_route_nvfp4_quant(
+        rep_got = dsv4_route_nvfp4_quant(
             partials,
             bias,
             x,
@@ -485,6 +480,8 @@ def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
             )
         assert native_calls == 3
         assert torch.equal(s_ids_64_got, s_ids_64_ref)
+        assert int(s_ids_64_got[0, 0].item()) == int(rep_got[0][0, 0].item())
+        assert int(s_ids_64_got[1, 0].item()) == int(rep_got[0][1, 0].item()) + num_experts
         assert torch.equal(h_got, h_ref)
 
         # Exercise real router_logit_partials(x, router_weight) producer end-to-end (splits=10 & 8).

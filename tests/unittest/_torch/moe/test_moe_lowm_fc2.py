@@ -955,27 +955,40 @@ def test_sm103_lowm_moe_fc1_fc2_frontiers_and_cuda_graph(num_tokens, monkeypatch
 
         # Non-SM103 fail-closed & mixed-device / non-CUDA device probing check.
         assert not decode_moe.sm103_lowm_moe_supported(torch.device("cpu"))
-        with monkeypatch.context() as mp:
+        active_dev = [-1]
+
+        @contextlib.contextmanager
+        def _track_device(idx):
+            prev = active_dev[0]
+            active_dev[0] = idx
+            try:
+                yield
+            finally:
+                active_dev[0] = prev
+
+        try:
+            with monkeypatch.context() as mp:
+                decode_moe._sm103_lowm_moe_supported_for_device.cache_clear()
+                caps = {0: (10, 0), 1: (10, 3)}
+                mp.setattr(torch.cuda, "get_device_capability", lambda idx: caps[idx])
+                mp.setattr(torch.cuda, "device", _track_device)
+                mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_supported", lambda: active_dev[0] == 1)
+                assert not decode_moe.sm103_lowm_moe_supported(torch.device("cuda:0"))
+                assert decode_moe.sm103_lowm_moe_supported(torch.device("cuda:1"))
+                assert not decode_moe.sm103_lowm_fc1_applies(
+                    args,
+                    0,
+                    top_k=shape.top_k,
+                    local_num_experts=shape.local,
+                    routing_tables=None,
+                    routing_tiles=(),
+                    prerouted=None,
+                    use_dp=False,
+                    do_finalize=False,
+                    output=None,
+                )
+        finally:
             decode_moe._sm103_lowm_moe_supported_for_device.cache_clear()
-            caps = {0: (10, 0), 1: (10, 3)}
-            mp.setattr(torch.cuda, "get_device_capability", lambda idx: caps[idx])
-            mp.setattr(torch.cuda, "device", lambda _idx: contextlib.nullcontext())
-            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_supported", lambda: True)
-            assert not decode_moe.sm103_lowm_moe_supported(torch.device("cuda:0"))
-            assert decode_moe.sm103_lowm_moe_supported(torch.device("cuda:1"))
-            assert not decode_moe.sm103_lowm_fc1_applies(
-                args,
-                0,
-                top_k=shape.top_k,
-                local_num_experts=shape.local,
-                routing_tables=None,
-                routing_tiles=(),
-                prerouted=None,
-                use_dp=False,
-                do_finalize=False,
-                output=None,
-            )
-        decode_moe._sm103_lowm_moe_supported_for_device.cache_clear()
 
 
 @pytest.mark.parametrize("num_tokens", [1, 2, 6, 8])
