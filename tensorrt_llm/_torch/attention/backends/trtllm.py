@@ -77,13 +77,13 @@ from .interface import (AttentionBackend, AttentionForwardArgs,
                         PredefinedAttentionMask, RopeParams,
                         merge_attention_forward_args)
 from .mixed_precision_rows import store_mixed_precision_low_rows
-from .sparse.csa2 import host_prep
 from .sparse.hooks import has_sparse_mla_hooks, prepare_sparse_runtime_params
 from .sparse.params import BlockSparseForwardInputs, SparseParams
 from .sparse.skip_softmax import SkipSoftmaxParams
 from .utils import log_attention_failure_context
 
 _SKIP_CORRECTION_SUPPORTED_SMS = frozenset((100, 103))
+_CSA2_HOST_PREP = None
 
 # Set to 0 to run the locality domains one at a time instead of concurrently.
 # Each domain still uses its own stream, workspace and metadata, so only the
@@ -462,6 +462,10 @@ class TrtllmAttentionMetadata(AttentionMetadata):
     # rows. A subclass that sequences those steps with its own per-step state
     # clears this and calls the builders itself.
     uses_base_ragged_row_hooks: ClassVar[bool] = True
+    # Opt-in flag for native C++ host-length preparation in prepare(). Off by
+    # default on the shared base class; subclasses such as CSA2TrtllmMetadata
+    # enable it once validated.
+    _native_host_lengths: ClassVar[bool] = False
     # Query tokens per generation request this step, in batch order. None
     # denotes the uniform runtime stride.
     ragged_verify_lens: Optional[List[int]] = None
@@ -1993,6 +1997,14 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         Returns ``(max_kv_len, kv_lens)`` on success, or ``None`` with all host
         outputs untouched when any precondition fails so the PyTorch path runs.
         """
+        if not self._native_host_lengths:
+            return None
+        global _CSA2_HOST_PREP
+        host_prep = _CSA2_HOST_PREP
+        if host_prep is None:
+            from .sparse.csa2 import host_prep as _host_prep
+            _CSA2_HOST_PREP = _host_prep
+            host_prep = _host_prep
         num_seqs = self.num_seqs
         kv_cache_params = self.kv_cache_params
         seq_lens_kv = self.seq_lens_kv

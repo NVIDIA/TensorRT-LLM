@@ -29,7 +29,6 @@ I64_MAX = np.iinfo(np.int64).max
 
 def _require_native():
     assert host_prep.available(), "tensorrt_llm.bindings.internal.csa2_host_prep must be built"
-    assert host_prep.ctx_prep_available()
     from tensorrt_llm.bindings.internal import csa2_host_prep
 
     return csa2_host_prep
@@ -853,9 +852,13 @@ def test_intervals_mapped_parity_and_boundaries() -> None:
 
 def test_trtllm_metadata_native_host_lengths_wiring(monkeypatch) -> None:
     _require_native()
+    assert TrtllmAttentionMetadata._native_host_lengths is False
+    assert CSA2TrtllmMetadata._native_host_lengths is True
     n = 3
 
-    def _run_prepare(disable_native: bool, num_extra_kv_tokens: int = 0) -> SimpleNamespace:
+    def _run_prepare(
+        disable_native: bool, num_extra_kv_tokens: int = 0, enable_opt_in: bool = True
+    ) -> SimpleNamespace:
         uploads: dict[str, torch.Tensor] = {}
         recorded_max_blocks: list[int | None] = []
         native_returns: list[int | None] = []
@@ -874,6 +877,7 @@ def test_trtllm_metadata_native_host_lengths_wiring(monkeypatch) -> None:
                 recorded_max_blocks.append(max_blocks)
 
         meta = object.__new__(TrtllmAttentionMetadata)
+        meta._native_host_lengths = enable_opt_in
         meta.kv_cache_manager = _StubKvManager()
         meta.draft_kv_cache_manager = None
         meta.kv_cache_params = KVCacheParams(
@@ -980,7 +984,12 @@ def test_trtllm_metadata_native_host_lengths_wiring(monkeypatch) -> None:
     native_out.meta.prepare()
     assert torch.equal(native_out.meta.kv_lens[:n], expected_kv)
 
-    # Exercise SmallInt64View heap spill (>1024 entries) in host_lengths.
+    # Default-off base TrtllmAttentionMetadata must stay on the PyTorch path without calling native.
+    opt_out = _run_prepare(disable_native=False, num_extra_kv_tokens=0, enable_opt_in=False)
+    assert opt_out.native_returns == []
+    assert torch.equal(opt_out.kv_lens, expected_kv)
+
+    # Exercise SmallInt64View heap spill (>1024 entries) and seq_lens_kv/output overlap rejection.
     big_n = 1100
     big_prompt = list(range(1, big_n + 1))
     big_cached = [i % 17 for i in range(big_n)]
@@ -995,6 +1004,23 @@ def test_trtllm_metadata_native_host_lengths_wiring(monkeypatch) -> None:
     )
     assert big_max == int(max(big_cached) + 1 + 2)
     assert np.array_equal(out_hkv, out_kv + 2)
+    aliased_seq = np.array([1, 2, 3], dtype=np.int32)
+    assert (
+        host_prep.host_lengths(
+            [1, 2, 3],
+            [0, 0, 0],
+            aliased_seq,
+            1,
+            0,
+            aliased_seq,
+            out_kv[:3],
+            out_hkv[:3],
+            out_tot,
+            out_typ[:3],
+        )
+        is None
+    )
+    assert aliased_seq.tolist() == [1, 2, 3]
 
     # When helix is enabled, native fast path must decline cleanly.
     native_out.meta.enable_helix = True

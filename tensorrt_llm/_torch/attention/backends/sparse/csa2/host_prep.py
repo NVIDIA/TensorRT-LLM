@@ -11,15 +11,14 @@ caller can fall back to its Python/NumPy path.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from types import ModuleType
-from typing import Any
+from typing import Protocol
 
 import numpy as np
 
 __all__ = [
     "available",
-    "ctx_prep_available",
     "host_lengths",
     "intervals_mapped",
     "logits_block_splits",
@@ -30,6 +29,40 @@ __all__ = [
     "row_changes_tasks",
     "scratch",
 ]
+
+
+class _RowRecords(Protocol):
+    epoch: np.ndarray
+    version: np.ndarray
+    live: np.ndarray
+
+
+class _MirrorBuffer(Protocol):
+    @property
+    def shape(self) -> tuple[int, ...]: ...
+
+    def data_ptr(self) -> int: ...
+
+    def stride(self, dim: int) -> int: ...
+
+
+class _FusedWriteKernel(Protocol):
+    FUSED_HEADER_WORDS: int
+
+    def _fused_lanes(self, tables: np.ndarray) -> tuple[np.ndarray, np.ndarray]: ...
+
+    def pack_page_table_writes(
+        self,
+        mirror: _MirrorBuffer,
+        tables: np.ndarray,
+        tasks: np.ndarray,
+        uploads: np.ndarray | None,
+        data: np.ndarray | None,
+        bad: int,
+        *,
+        out: Callable[[int], np.ndarray] | None = None,
+    ) -> tuple[np.ndarray, tuple[int, int]]: ...
+
 
 _module: ModuleType | None = None
 _available: bool | None = None
@@ -53,11 +86,6 @@ def _resolve_module() -> ModuleType | None:
 def available() -> bool:
     """Return whether the native ``csa2_host_prep`` submodule is available."""
     return _resolve_module() is not None
-
-
-def ctx_prep_available() -> bool:
-    """Return whether the context-prepare helpers are available."""
-    return available()
 
 
 def logits_block_splits(
@@ -198,7 +226,7 @@ class _Scratch:
     def __init__(self) -> None:
         self.size = 0
         self.data = np.empty(1 << 16, dtype=np.int32)
-        self.tasks: dict[Any, np.ndarray] = {}
+        self.tasks: dict[Hashable, np.ndarray] = {}
         self.upload_rows = np.empty(0, dtype=np.int64)
         self.refreshed = np.empty(0, dtype=np.int64)
         self.epochs = np.empty(0, dtype=np.int64)
@@ -217,24 +245,25 @@ class _Scratch:
             self.meta = np.empty(3 * self.size, dtype=np.int32)
         return self
 
-    def task_buffer(self, key: Any, rows: int) -> np.ndarray:
+    def task_buffer(self, key: Hashable, rows: int) -> np.ndarray:
         buffer = self.tasks.get(key)
         if buffer is None or buffer.size < 5 * rows:
             buffer = self.tasks[key] = np.empty(5 * max(rows, 256), dtype=np.int32)
         return buffer
 
 
-def scratch(owner: Any) -> _Scratch:
+def scratch(owner: object) -> _Scratch:
     """Return the per-owner reusable scratch buffers, creating them on first use."""
-    buffers = owner.__dict__.get("_csa2_host_prep_scratch")
+    owner_dict = owner.__dict__
+    buffers = owner_dict.get("_csa2_host_prep_scratch")
     if buffers is None:
         buffers = _Scratch()
-        owner._csa2_host_prep_scratch = buffers
+        owner_dict["_csa2_host_prep_scratch"] = buffers
     return buffers
 
 
 def mirror_uploads(
-    owner: Any,
+    owner: object,
     rows: np.ndarray,
     epochs: np.ndarray,
     versions: np.ndarray,
@@ -301,9 +330,9 @@ def mirror_uploads(
 
 
 def row_changes_tasks(
-    owner: Any,
-    key: Any,
-    records: Any,
+    owner: object,
+    key: Hashable,
+    records: _RowRecords,
     count: int,
     epochs: np.ndarray,
     versions: np.ndarray,
@@ -339,7 +368,7 @@ def row_changes_tasks(
     return buffer[: 5 * k].reshape(k, 5)
 
 
-def _is_contiguous(array: np.ndarray, dtype: Any, ndim: int) -> bool:
+def _is_contiguous(array: np.ndarray, dtype: np.dtype | type, ndim: int) -> bool:
     return (
         isinstance(array, np.ndarray)
         and array.dtype == dtype
@@ -349,8 +378,8 @@ def _is_contiguous(array: np.ndarray, dtype: Any, ndim: int) -> bool:
 
 
 def pack_page_table_writes(
-    kernel: Any,
-    mirror: Any,
+    kernel: _FusedWriteKernel,
+    mirror: _MirrorBuffer,
     tables: np.ndarray,
     tasks: np.ndarray,
     uploads: np.ndarray | None,
