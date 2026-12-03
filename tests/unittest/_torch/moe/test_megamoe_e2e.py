@@ -594,6 +594,48 @@ def _run(one_round: bool) -> list:
             else f"default schedules {default_kinds}"
         )
 
+        # Verify lossless BF16 deferred-fold capture on both fused-shared (tmp-space shared_output)
+        # and separate-shared DeepseekV4MoE layers (before graph capture locks the shared workspace),
+        # including mhc_post_collapse_norm parity and workspace-epoch invalidation.
+        from tensorrt_llm._torch.modules.mhc.mhc_lowm import MoeCombinePlane, mhc_post_collapse_norm
+
+        _, _, fold_bias, fold_x, fold_counts = calls[0]
+        m_fold = fold_x.shape[0]
+        fold_res = torch.randn((m_fold, 4, _HIDDEN_SIZE), dtype=torch.bfloat16)
+        fold_post = torch.rand((m_fold, 4), dtype=torch.float32)
+        fold_comb = torch.rand((m_fold, 4, 4), dtype=torch.float32)
+        fold_pre = torch.rand((m_fold, 4), dtype=torch.float32)
+        fold_w = torch.randn((_HIDDEN_SIZE,), dtype=torch.bfloat16)
+        for fold_name, fold_moe in (("separate_shared", separate), ("fused_shared", layers[0])):
+            assert fold_moe.gate.e_score_correction_bias is not None
+            fold_moe.gate.e_score_correction_bias.copy_(fold_bias)
+            expected = fold_moe(fold_x, all_rank_num_tokens=fold_counts).clone()
+            plane = fold_moe(fold_x, all_rank_num_tokens=fold_counts, defer_moe_fold=True)
+            problem = None
+            if not isinstance(plane, MoeCombinePlane):
+                problem = f"{fold_name}: expected MoeCombinePlane, got {type(plane).__name__}"
+            elif plane.fold_spec(m_fold, _HIDDEN_SIZE, fold_res.device) is None:
+                problem = f"{fold_name}: fold_spec returned None"
+            else:
+                mat = plane.finalize()
+                if not torch.equal(mat, expected):
+                    problem = f"{fold_name}: finalize() differs from normal forward"
+                else:
+                    got_res, got_li = mhc_post_collapse_norm(
+                        plane, fold_res, fold_post, fold_comb, fold_pre, fold_w, 1e-6
+                    )
+                    ref_res, ref_li = mhc_post_collapse_norm(
+                        expected, fold_res, fold_post, fold_comb, fold_pre, fold_w, 1e-6
+                    )
+                    if not (torch.equal(got_res, ref_res) and torch.equal(got_li, ref_li)):
+                        problem = f"{fold_name}: mhc_post_collapse_norm fold differs"
+            _assert_on_all_ranks(problem)
+            _ = fold_moe(fold_x, all_rank_num_tokens=fold_counts)
+            stale_ok = isinstance(plane, MoeCombinePlane) and (
+                plane.is_live is not None and not plane.is_live()
+            )
+            _assert_on_all_ranks(None if stale_ok else f"{fold_name}: is_live did not invalidate")
+
         for name, schedule in (("again", calls), ("shifted", calls[1:] + calls[:1])):
             if name == "shifted":
                 run(calls[0])  # one more call flips the epoch parity of every later call
