@@ -47,6 +47,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.dense_attention import (
     H3DenseAttention,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
+    ffn_swiglu as ffn_swiglu_module,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.weights import (
     remap_feed_forward_weights,
 )
@@ -1507,8 +1510,8 @@ def test_provider_failure_preserves_unfused_result(monkeypatch):
         calls.append(1)
         raise RuntimeError("test JIT failure")
 
-    monkeypatch.setattr(gated_mlp_module, "quack_gate_up_swiglu", fail)
-    monkeypatch.setattr(gated_mlp_module, "_quack_failed", False)
+    monkeypatch.setattr(ffn_swiglu_module, "quack_gate_up_swiglu", fail)
+    monkeypatch.setattr(ffn_swiglu_module, "_quack_failed", False)
     gen = torch.Generator(device="cuda").manual_seed(7)
     x = torch.randn((3, 32), dtype=torch.bfloat16, device="cuda", generator=gen)
     weight = torch.randn((32, 32), dtype=torch.bfloat16, device="cuda", generator=gen)
@@ -1516,7 +1519,7 @@ def test_provider_failure_preserves_unfused_result(monkeypatch):
     expected = torch.nn.functional.silu(gate) * up
     for _ in range(2):
         torch.testing.assert_close(
-            gated_mlp_module.gate_up_swiglu_quack_bf16(x, weight), expected, atol=0, rtol=0
+            ffn_swiglu_module.gate_up_swiglu_quack_bf16(x, weight), expected, atol=0, rtol=0
         )
     assert len(calls) == 1
 
@@ -1531,7 +1534,7 @@ def test_bf16_configuration_opts_into_the_fused_swiglu_epilogue(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The model decides once: on for BF16 on every block, off for quantized configurations."""
-    monkeypatch.setattr(gated_mlp_module, "gate_up_swiglu_quack_available", lambda: True)
+    monkeypatch.setattr(ffn_swiglu_module, "gate_up_swiglu_quack_available", lambda: True)
     bf16 = h3.MiniMaxH3Transformer3DModel(_make_model_config(num_layers=2, num_refiner_layers=1))
     assert len(_ff_modules(bf16)) == 3
     assert all(ff.fuse_bf16_gate_up_swiglu for ff in _ff_modules(bf16))
@@ -1551,13 +1554,13 @@ def test_bf16_configuration_opts_into_the_fused_swiglu_epilogue(
 )
 def test_bf16_blocks_run_the_fused_swiglu_epilogue(monkeypatch: pytest.MonkeyPatch) -> None:
     """With eligible shapes every refiner and transformer block's FFN takes the fused op once."""
-    monkeypatch.setattr(gated_mlp_module, "_quack_failed", False)
-    assert gated_mlp_module.gate_up_swiglu_quack_available(), "QuACK gemm_act is required"
+    monkeypatch.setattr(ffn_swiglu_module, "_quack_failed", False)
+    assert ffn_swiglu_module.gate_up_swiglu_quack_available(), "QuACK gemm_act is required"
     model = h3.MiniMaxH3Transformer3DModel(
         _make_model_config(num_layers=2, num_refiner_layers=1, **_NVFP4_SHAPES)
     ).to("cuda")
     _initialize_weights(model, scale=0.1)
-    provider = gated_mlp_module.quack_gate_up_swiglu
+    provider = ffn_swiglu_module.quack_gate_up_swiglu
     completed_calls = 0
 
     def tracked(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -1566,7 +1569,7 @@ def test_bf16_blocks_run_the_fused_swiglu_epilogue(monkeypatch: pytest.MonkeyPat
         completed_calls += 1
         return result
 
-    monkeypatch.setattr(gated_mlp_module, "quack_gate_up_swiglu", tracked)
+    monkeypatch.setattr(ffn_swiglu_module, "quack_gate_up_swiglu", tracked)
     hidden_states = torch.randn(7, 32, dtype=torch.bfloat16, device="cuda")
     blocks = _ff_modules(model)
     assert len(blocks) == 3

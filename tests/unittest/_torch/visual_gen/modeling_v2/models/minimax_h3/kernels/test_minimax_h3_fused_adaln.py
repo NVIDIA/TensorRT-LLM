@@ -22,7 +22,10 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.fused_
     h3_adaln_supported,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.adaln import (
+    _pad_mod_rows,
     gate_res_norm_mod,
+    gate_res_norm_mod_ext,
+    gate_res_norm_mod_final,
     norm_mod,
 )
 
@@ -39,11 +42,18 @@ requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA n
 def test_fake_adaln_outputs_use_native_contiguous_layout():
     x = torch.empty(3, 2, 8, device="meta", dtype=torch.bfloat16).transpose(0, 1)
     w, mod = x.new_empty((8,)), x.new_empty((2, 48))
+    gate, mod_final = x.new_empty((2, 8)), x.new_empty((2, 16))
     idx = torch.empty(3, dtype=torch.long, device="meta")
     norm = norm_mod(x, w, mod, idx, 1e-5, 0, 1)
     residual, gated = gate_res_norm_mod(x, x, w, mod, idx, 1e-5, 2, 0, 1)
-    for out in (norm, residual, gated):
+    ext_res, ext_mod = gate_res_norm_mod_ext(x, x, gate, w, mod, idx, 1e-5, 0, 1)
+    final_mod = gate_res_norm_mod_final(x, x, gate, w, mod_final, idx, idx, 1e-5, 1, 0)
+    for out in (norm, residual, gated, ext_res, ext_mod, final_mod):
         assert out.shape == x.shape and out.is_contiguous()
+    mod_short = torch.arange(18, dtype=torch.bfloat16).reshape(3, 6)
+    padded = _pad_mod_rows(mod_short)
+    assert padded.shape == (6, 6)
+    assert torch.equal(padded[:3], mod_short)
 
 
 def _rmsnorm_bf16(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -105,6 +115,40 @@ def test_gate_res_norm_mod_matches_single_rounding_residual_and_norm(hidden, bat
     x1, m = gate_res_norm_mod(x, a, w, mod, idx, 1e-5, 2, 4, 3)
     assert torch.equal(x1, expected_x1)
     assert (x1.float() - eager_x1.float()).abs().max() <= eager_x1.float().abs().max() * 2**-7
+    assert (m.float() - expected_m).abs().max() <= expected_m.abs().max() * 2**-7
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("hidden", "batch"),
+    [(c.spec["hidden"], c.spec["batch"]) for c in gate_res_norm_mod_ext.CELLS],
+)
+def test_gate_res_norm_mod_ext_matches_reference(hidden, batch):
+    x, a, w, mod, idx = _inputs(hidden=hidden, batch=batch)
+    gate = (0.5 * torch.randn((mod.shape[0], hidden), device="cuda")).to(torch.bfloat16)
+    gate_res_norm_mod_ext.is_valid(x, a, gate, w, mod, idx, 1e-5, 1, 0)
+    expected_x1, expected_m = gate_res_norm_mod_ext.reference(x, a, gate, w, mod, idx, 1e-5, 1, 0)
+    x1, m = gate_res_norm_mod_ext(x, a, gate, w, mod, idx, 1e-5, 1, 0)
+    assert torch.equal(x1, expected_x1)
+    assert (m.float() - expected_m).abs().max() <= expected_m.abs().max() * 2**-7
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("hidden", "batch"),
+    [(c.spec["hidden"], c.spec["batch"]) for c in gate_res_norm_mod_final.CELLS],
+)
+def test_gate_res_norm_mod_final_matches_reference(hidden, batch):
+    x, a, w, mod, gate_idx = _inputs(hidden=hidden, batch=batch)
+    gate = (0.5 * torch.randn((mod.shape[0], hidden), device="cuda")).to(torch.bfloat16)
+    mod_final = (0.5 * torch.randn((3, 2 * hidden), device="cuda")).to(torch.bfloat16)
+    mod_idx = torch.randint(0, 3, (x.shape[-2],), device="cuda")
+    gate_res_norm_mod_final.is_valid(x, a, gate, w, mod_final, gate_idx, mod_idx, 1e-5, 1, 0)
+    expected_m = gate_res_norm_mod_final.reference(
+        x, a, gate, w, mod_final, gate_idx, mod_idx, 1e-5, 1, 0
+    )
+    m = gate_res_norm_mod_final(x, a, gate, w, mod_final, gate_idx, mod_idx, 1e-5, 1, 0)
+    assert m.shape == x.shape and m.dtype == torch.bfloat16
     assert (m.float() - expected_m).abs().max() <= expected_m.abs().max() * 2**-7
 
 
