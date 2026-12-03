@@ -219,15 +219,36 @@ def test_v41_engram_gate_parity(monkeypatch: pytest.MonkeyPatch, add_residual: b
             gate_config.norm_eps,
             False,
         )
-        actual_delta = v41.engram_gate(
-            gate_hidden,
-            gate_kv,
-            gate_module.query_norm_weight,
-            gate_module.key_norm_weight,
-            gate_config.norm_eps,
-            add_residual=False,
-            norm_weight_product=gate_module._gate_norm_product,
-        )
+        if engram_functional._engram_sm103_supported():
+            orig_sm103_gate = torch.ops.trtllm.engram_gate_sm103
+            delta_calls: list[bool] = []
+
+            def _spy_sm103_gate(*args, **kwargs):
+                delta_calls.append(bool(args[5]))
+                return orig_sm103_gate(*args, **kwargs)
+
+            with monkeypatch.context() as mp_delta:
+                mp_delta.setattr(torch.ops.trtllm, "engram_gate_sm103", _spy_sm103_gate)
+                actual_delta = v41.engram_gate(
+                    gate_hidden,
+                    gate_kv,
+                    gate_module.query_norm_weight,
+                    gate_module.key_norm_weight,
+                    gate_config.norm_eps,
+                    add_residual=False,
+                    norm_weight_product=gate_module._gate_norm_product,
+                )
+            assert delta_calls == [False]
+        else:
+            actual_delta = v41.engram_gate(
+                gate_hidden,
+                gate_kv,
+                gate_module.query_norm_weight,
+                gate_module.key_norm_weight,
+                gate_config.norm_eps,
+                add_residual=False,
+                norm_weight_product=gate_module._gate_norm_product,
+            )
         torch.testing.assert_close(actual_delta, expected_delta, rtol=8e-3, atol=2e-6)
 
     table_reference = (
@@ -1117,10 +1138,18 @@ def test_sm103_decoder_resolved_fused_engram_matches_fallback(
     image_mask = torch.tensor([False, True], dtype=torch.bool, device="cuda")
     position_ids = torch.arange(num_rows, dtype=torch.int32, device="cuda")
 
-    def run_once(enable_fused: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def run_once(enable_fused: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         captured.clear()
         res_in = residual_orig.clone()
+        orig_fused = torch.ops.trtllm.engram_fused_gate_collapse_norm
+        fused_calls = [0]
+
+        def _spy_fused(*args, **kwargs):
+            fused_calls[0] += 1
+            return orig_fused(*args, **kwargs)
+
         with monkeypatch.context() as mp:
+            mp.setattr(torch.ops.trtllm, "engram_fused_gate_collapse_norm", _spy_fused)
             if not enable_fused:
                 mp.setattr(v41, "_engram_sm103_supported", lambda: False)
             with pytest.raises(_StopAfterAttn):
@@ -1131,17 +1160,63 @@ def test_sm103_decoder_resolved_fused_engram_matches_fallback(
                     engram_embeddings=v41._PrecomputedEngramKV(kv),
                     image_mask=image_mask,
                 )
-        return res_in, captured["residual"], captured["layer_input"]
+        return res_in, captured["residual"], captured["layer_input"], fused_calls[0]
 
-    res_in_after_fused, fused_res, fused_li = run_once(True)
-    _, ref_res, ref_li = run_once(False)
+    res_in_after_fused, fused_res, fused_li, fused_count = run_once(True)
+    _, ref_res, ref_li, fallback_count = run_once(False)
 
+    assert fused_count == 1
+    assert fallback_count == 0
     # Resolved fused path must not mutate the caller's input residual buffer in place.
     assert torch.equal(res_in_after_fused, residual_orig)
     # Masked image row (row 1) must receive zero Engram delta.
     assert torch.equal(fused_res[1], residual_orig[1])
     torch.testing.assert_close(fused_res, ref_res, rtol=8e-3, atol=2e-3)
     torch.testing.assert_close(fused_li, ref_li, rtol=1.6e-2, atol=2e-3)
+
+    # Verify full byte-range overlap check rejects partially overlapping views while
+    # allowing disjoint views from the same backing tensor.
+    base = torch.randn((4, hc, dim), dtype=torch.bfloat16, device="cuda")
+    y_tmp = torch.empty((2, dim), dtype=torch.bfloat16, device="cuda")
+    gnp = engram_mod._gate_norm_product
+    assert gnp is not None
+    with pytest.raises(RuntimeError, match="must not overlap"):
+        torch.ops.trtllm.engram_fused_gate_collapse_norm(
+            None,
+            base[:2],
+            None,
+            None,
+            kv,
+            gnp,
+            pre_mix,
+            norm_weight,
+            base[1:3],
+            y_tmp,
+            None,
+            None,
+            None,
+            engram_mod.norm_eps,
+            norm_eps,
+            2,
+        )
+    torch.ops.trtllm.engram_fused_gate_collapse_norm(
+        None,
+        base[:2],
+        None,
+        None,
+        kv,
+        gnp,
+        pre_mix,
+        norm_weight,
+        base[2:4],
+        y_tmp,
+        None,
+        None,
+        None,
+        engram_mod.norm_eps,
+        norm_eps,
+        2,
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Fallback test requires CUDA")
