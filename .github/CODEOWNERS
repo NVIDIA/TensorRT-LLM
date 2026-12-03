@@ -264,6 +264,7 @@
 /tests/integration/defs/accuracy/*disagg* @NVIDIA/trt-llm-disagg-devs
 /tests/integration/defs/disaggregated @NVIDIA/trt-llm-disagg-devs
 /tests/integration/defs/stress_test/disagg_cancel @NVIDIA/trt-llm-disagg-devs
+/tests/integration/defs/stress_test/disaggregated @NVIDIA/trt-llm-disagg-devs
 /tests/scripts/perf-sanity/disaggregated @NVIDIA/trt-llm-perf-devs @NVIDIA/trt-llm-disagg-devs
 /tests/scripts/perf/disaggregated @NVIDIA/trt-llm-perf-devs @NVIDIA/trt-llm-disagg-devs
 /tests/unittest/_torch/disaggregation @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-disagg-devs
