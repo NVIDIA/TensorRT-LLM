@@ -2687,3 +2687,117 @@ class TestDefaultADPRouterKVBalance:
         queue = _gen_queue([8000, 300, 400])
         chosen, placement = router.pop_requests(queue, _states([20000, 21000], [8, 7]), 1, 8)
         assert _ids(chosen) == [0] and placement == {}
+
+
+class TestDefaultADPRouterGraphBucketGuard:
+    """Tests for CUDA-graph bucket-crossing guard in DefaultADPRouter."""
+
+    def test_avoids_avoidable_graph_bucket_crossing_over_token_load(self):
+        """A rank that stays inside bucket 16 wins over a lower-token rank that would cross to 24."""
+        dist = _mock_dist(tp_size=3)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[1, 2, 4, 8, 16, 24, 32])
+        # expected_num_active_requests = ceil((16 + 15 + 17 + 1) / 3) = 17, so both rank 0 and
+        # rank 1 are eligible; rank 1 stays in bucket 16 while rank 0 would cross into bucket 24.
+        states = [
+            RankState(rank=0, num_active_requests=16, num_active_tokens=1000),
+            RankState(rank=1, num_active_requests=15, num_active_tokens=50000),
+            RankState(rank=2, num_active_requests=17, num_active_tokens=100000),
+        ]
+        req = _gen_item(1, 2000)
+        assignment, _ = router.route_requests(states, [req], max_num_active_requests=32)
+        assert [item.id for item in assignment[0]] == []
+        assert [item.id for item in assignment[1]] == [1]
+        assert [item.id for item in assignment[2]] == []
+
+    def test_disabled_bucket_guard_keeps_token_first_placement(self):
+        """Without cuda_graph_batch_sizes, routing preserves token-first placement."""
+        dist = _mock_dist(tp_size=3)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=None)
+        states = [
+            RankState(rank=0, num_active_requests=16, num_active_tokens=1000),
+            RankState(rank=1, num_active_requests=15, num_active_tokens=50000),
+            RankState(rank=2, num_active_requests=17, num_active_tokens=100000),
+        ]
+        req = _gen_item(1, 2000)
+        assignment, _ = router.route_requests(states, [req], max_num_active_requests=32)
+        assert [item.id for item in assignment[0]] == [1]
+        assert [item.id for item in assignment[1]] == []
+        assert [item.id for item in assignment[2]] == []
+
+    def test_same_bucket_tie_breaks_by_tokens_then_requests(self):
+        """Ranks whose next request lands in the same bucket still pick the lower-token rank."""
+        dist = _mock_dist(tp_size=3)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[8, 16, 32])
+        # expected_num_active_requests = ceil((12 + 10 + 14 + 1) / 3) = 13, so rank 0 and rank 1
+        # are both eligible and both stay inside bucket 16.
+        states = [
+            RankState(rank=0, num_active_requests=12, num_active_tokens=4000),
+            RankState(rank=1, num_active_requests=10, num_active_tokens=9000),
+            RankState(rank=2, num_active_requests=14, num_active_tokens=20000),
+        ]
+        req = _gen_item(7, 1000)
+        assignment, _ = router.route_requests(states, [req], max_num_active_requests=32)
+        assert [item.id for item in assignment[0]] == [7]
+        assert [item.id for item in assignment[1]] == []
+        assert [item.id for item in assignment[2]] == []
+
+    def test_multiple_new_requests_recompute_bucket_after_each_assignment(self):
+        """After rank 1 reaches bucket 16, the next request spills to the lower-token rank."""
+        dist = _mock_dist(tp_size=2)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[8, 16, 24, 32])
+        states = [
+            RankState(rank=0, num_active_requests=16, num_active_tokens=1000),
+            RankState(rank=1, num_active_requests=15, num_active_tokens=50000),
+        ]
+        reqs = [_gen_item(10, 4000), _gen_item(11, 2000)]
+        assignment, _ = router.route_requests(states, reqs, max_num_active_requests=32)
+        # Largest request (id 10) fills rank 1's bucket-16 slot; id 11 then sees both ranks at
+        # bucket 24 and goes to rank 0 (fewer tokens).
+        assert [item.id for item in assignment[1]] == [10]
+        assert [item.id for item in assignment[0]] == [11]
+
+    def test_graph_bucket_above_largest_captured_returns_exact_count(self):
+        router = DefaultADPRouter(dist=_mock_dist(tp_size=2), cuda_graph_batch_sizes=[8, 16, 8, -1])
+        assert router._cuda_graph_batch_sizes == (8, 16)
+        assert router._graph_bucket(1) == 8
+        assert router._graph_bucket(8) == 8
+        assert router._graph_bucket(9) == 16
+        assert router._graph_bucket(17) == 17
+
+    def test_factory_forwards_cuda_graph_batch_sizes_to_default_router(self):
+        router = ADPRouter.create(
+            dist=_mock_dist(tp_size=2),
+            has_seq_slot_headroom=False,
+            cuda_graph_batch_sizes=[32, 8, 16, 8],
+        )
+        assert isinstance(router, DefaultADPRouter)
+        assert router._cuda_graph_batch_sizes == (8, 16, 32)
+
+    def test_resolve_adp_cuda_graph_batch_sizes_gates_on_active_config(self):
+        from tensorrt_llm._torch.pyexecutor.py_executor import _resolve_adp_cuda_graph_batch_sizes
+
+        active_cfg = object()
+        engine = SimpleNamespace(
+            cuda_graph_config=active_cfg,
+            _cuda_graph_batch_sizes=[16, 4, 8, 4, 0, -2, True],
+        )
+        llm_args = SimpleNamespace(cuda_graph_config=active_cfg)
+        assert _resolve_adp_cuda_graph_batch_sizes(engine, llm_args) == (4, 8, 16)
+        assert (
+            _resolve_adp_cuda_graph_batch_sizes(engine, SimpleNamespace(cuda_graph_config=None))
+            is None
+        )
+        assert (
+            _resolve_adp_cuda_graph_batch_sizes(
+                SimpleNamespace(cuda_graph_config=None, _cuda_graph_batch_sizes=[1, 2, 4]),
+                llm_args,
+            )
+            is None
+        )
+        assert (
+            _resolve_adp_cuda_graph_batch_sizes(
+                SimpleNamespace(cuda_graph_config=active_cfg, _cuda_graph_batch_sizes=MagicMock()),
+                llm_args,
+            )
+            is None
+        )
