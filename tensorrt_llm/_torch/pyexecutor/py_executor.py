@@ -74,21 +74,24 @@ from ..disaggregation.kv_cache_transceiver import (
     KvCacheTransceiver, is_disagg_inflight_cancel_enabled)
 from ..disaggregation.orchestration.admission import \
     DisaggTransferAdmissionController
+from ..disaggregation.orchestration.cancellation import ReceiveCancellation
 from ..disaggregation.orchestration.coordinator import (
     DisaggTransferCoordinator, NoopDisaggCoordinator,
-    is_gen_only_no_context_benchmark, transfer_window_bypass_eligible)
+    is_gen_only_no_context_benchmark, transfer_window_bypass_eligible,
+    uses_async_gen_transfer)
 from ..disaggregation.orchestration.pp_termination import \
     DisaggPPTerminationHandler
 from ..disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from ..distributed import Distributed
 from ..distributed.communicator import ReduceOp
-from ..distributed.mpi_polling import recv_until
+from ..distributed.mpi_polling import recv_until, try_recv
 from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import settings as monitor_settings
 from ..memory.monitor import triggers as monitor_triggers
 from ..memory.monitor.ranks import RankReporter
 from ..models.modeling_multimodal_mixin import (
-    MultimodalModelMixin, maybe_prefetch_mm_encoder_for_next_iter)
+    MultimodalModelMixin, _active_encoder_layout, _require_encoder_dp_metadata,
+    maybe_prefetch_mm_encoder_for_next_iter)
 from ..models.modeling_utils import DecoderModelForCausalLM
 from ..modules.decoder_layer import DecoderLayer
 from ..modules.dwdp.dense.manager import DenseDwdpManager
@@ -104,11 +107,13 @@ from ..speculative.utils import get_static_draft_len, update_draft_len
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
+from .breakable_cuda_graph.breakable_cuda_graph import SegmentReplayError
 from .config_utils import is_decode_only
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .connectors.kv_cache_layout import (build_kv_cache_layout_v2,
                                          has_state_layers)
-from .cuda_graph_runner import ADPShapeAgreement
+from .conversation_activity import ConversationActivityTracker
+from .cuda_graph_runner import ADPShapeAgreement, CUDAGraphRunner
 from .disagg_adapter import PyExecutorEffects, PyExecutorRequestRegistry
 from .dwdp import DwdpManager
 from .engine.model_setup import DYNAMO_RECOMPILE_LIMIT
@@ -129,14 +134,19 @@ from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            MixedMambaHybridCacheManager)
 from .kv_cache_load import KvLoadTracker, aggregate_load
-from .kv_cache_stats import append_kv_cache_iteration_stats
+from .kv_cache_stats import (ConversationActivityStats,
+                             append_kv_cache_iteration_stats)
+# yapf: disable
 from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, ExecutorRequest,
                           LlmRequest, LlmRequestState, LlmResponse,
                           MultimodalEncoderRequestError, get_draft_token_length,
                           get_mm_context_chunk_start, get_mm_items_for_chunk,
                           get_mm_pending_items,
                           initialize_multimodal_encoder_request,
-                          is_mm_context_chunk_ready, release_consumed_mm_items)
+                          is_mm_context_chunk_ready,
+                          needs_multimodal_item_encoding,
+                          release_consumed_mm_items)
+# yapf: enable
 from .model_engine import ModelEngine
 from .perf_metrics_manager import PerfMetricsManager
 from .pp_utils import (MpiProgressPump, PPCommTag, get_with_mpi_progress,
@@ -147,9 +157,9 @@ from .request_utils import (RequestBroadcaster,
                             derive_attention_dp_per_rank_request_cap,
                             drain_queued_items, get_from_waiting_queue,
                             get_num_child_requests, merge_requests)
-from .resource_manager import (NoFreeSlotsError, ResourceManager,
-                               ResourceManagerType, is_context_only_kv_cache,
-                               request_context)
+from .resource_manager import (KVCacheManager, NoFreeSlotsError,
+                               ResourceManager, ResourceManagerType,
+                               is_context_only_kv_cache, request_context)
 from .response_utils import prepare_response, publish_execution_metadata
 from .runtime_hooks import ExecutorEvents, RuntimeHooks, runtime_hooks_of
 from .sampler import (AsyncWorkerMixin, Sampler, SamplerEvent, SampleState,
@@ -477,6 +487,7 @@ class _SleepWakeupAction(StrEnum):
     SLEEP = "sleep"
     WAKEUP = "wakeup"
     PREPARE = "prepare"
+    MATERIALIZE = "materialize"
     COMMIT = "commit"
     ABORT = "abort"
     SHUTDOWN = "shutdown"
@@ -499,16 +510,7 @@ KV_POOL_REBALANCE_CHECK_INTERVAL = 10
 IDLE_HEARTBEAT_PERIOD_S = 1.0
 
 
-def _recv_sleep_wakeup_ack_until(comm,
-                                 source: int,
-                                 deadline: float,
-                                 expected_op_id: Optional[str] = None,
-                                 expected_phase: Optional[str] = None) -> dict:
-    """Receive a sleep/wakeup ACK before an absolute monotonic deadline.
-
-    ACKs for another operation or phase are stale: they are logged and
-    dropped, and the wait continues.
-    """
+def _sleep_wakeup_ack_filter(source, expected_op_id, expected_phase):
 
     def accept(ack: dict) -> bool:
         if expected_op_id is not None and ack.get("op_id") != expected_op_id:
@@ -525,12 +527,50 @@ def _recv_sleep_wakeup_ack_until(comm,
             return False
         return True
 
+    return accept
+
+
+def _wait_for_wakeup_commits(comm, ranks, op_id, phase, deadline: float,
+                             rebuilding_peers: set[int]):
+    """Poll every peer for failure; only native V2 KV reconstruction has no deadline."""
+    pending = {
+        rank: _sleep_wakeup_ack_filter(rank, op_id, phase)
+        for rank in ranks
+    }
+    replies = []
+    while pending:
+        for rank, accept in tuple(pending.items()):
+            ready, ack = try_recv(comm, rank, _SleepWakeupTag.ACK, accept)
+            if not ready:
+                continue
+            if ack.get("status") != "ok":
+                raise RuntimeError(
+                    ack.get("error") or f"rank {rank} failed wake {phase}")
+            replies.append(ack)
+            del pending[rank]
+        if pending:
+            timed_peers = pending.keys() - rebuilding_peers
+            if timed_peers and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out waiting for wake {phase} ACK from ranks {sorted(timed_peers)}"
+                )
+            time.sleep(_SLEEP_WAKEUP_ACK_POLL_INTERVAL_S)
+    return replies
+
+
+def _recv_sleep_wakeup_ack_until(comm,
+                                 source: int,
+                                 deadline: float,
+                                 expected_op_id: Optional[str] = None,
+                                 expected_phase: Optional[str] = None) -> dict:
+    """Receive a matching ACK before an absolute monotonic deadline."""
     return recv_until(comm,
                       source,
                       _SleepWakeupTag.ACK,
                       deadline,
                       poll_interval_s=_SLEEP_WAKEUP_ACK_POLL_INTERVAL_S,
-                      accept=accept,
+                      accept=_sleep_wakeup_ack_filter(source, expected_op_id,
+                                                      expected_phase),
                       what="sleep/wakeup ACK")
 
 
@@ -784,6 +824,9 @@ class PyExecutor:
     # Set on a rank that reports completions while requests its first-token
     # check finished, which run no batch, wait for an iteration-stats record.
     _has_close_outs_pending_iter_stats = False
+    # Turns the responses a rank gathers to the leader into what the leader's
+    # consumer forwards. Set to the same callable on every rank, or on none.
+    peer_response_packer: Optional[Callable[[Iterable], list]] = None
 
     # Minimum number of async micro batches for async PP execution.
     # This is a trade-off between memory usage and performance.
@@ -1016,6 +1059,14 @@ class PyExecutor:
         # its loop paths branch on.
         self._mm_encoder_item_scheduling_enabled = (
             model_engine.mm_encoder_item_scheduling_enabled)
+        # Attention-DP ranks share one encoder TP pass, so all of them enter
+        # each encoder step. They skip it together while no rank can have MM
+        # encoder work: the can-queue vote and the new requests keep
+        # _mm_encoder_work_possible the same on every rank.
+        self._mm_encoder_collective = bool(
+            self._mm_encoder_item_scheduling_enabled
+            and model_engine.mm_encoder_collective_required)
+        self._mm_encoder_work_possible = True
         self.scheduler = scheduler
         # Warmup finalization checks disaggregation before request queues and
         # the hang-detector status provider are initialized.
@@ -1051,6 +1102,11 @@ class PyExecutor:
         self._pp_rebalance_drain_iters: Optional[int] = None
         self.enable_early_first_token_response = enable_early_first_token_response
         self.virtual_memory_pools = virtual_memory_pools
+        self._sleeping_memory_tags: set[ExecutorMemoryType] = set()
+        self._sleep_padding_dummies: list[tuple[CUDAGraphRunner,
+                                                tuple[tuple[int, int],
+                                                      ...]]] = []
+        self._sleep_guard_managers: list[KVCacheManagerV2] = []
 
         # enqueue and _fetch_new_requests used data
         self.active = True
@@ -1191,13 +1247,14 @@ class PyExecutor:
 
         self._response_channel = ResponseChannel()
         # If the event-loop thread (PyExecutor._event_loop_wrapper) raises
-        # an exception (e.g. KV cache OOM), it is stashed here and read by
-        # two local consumers so they can surface it instead of hanging:
+        # an exception (e.g. KV cache OOM), it is stashed here so the
+        # response paths can surface it instead of hanging:
         #   - _await_single_response re-raises it as a RuntimeError, and
         #   - BaseWorker.AwaitResponseHelper (the bridge between this
         #     engine and per-request GenerationResult queues) reads it to
         #     broadcast an ErrorResponse to every pending request, waking
         #     callers parked in queue.get() / aqueue.get().
+        #   - RPC workers read execution_error to fail requests on the stream.
         self._event_loop_error: Optional[BaseException] = None
         # Set once the stashed error has been surfaced to a client. Gates the
         # rank-crash hard kill: if the failure is already reportable, killing
@@ -1681,6 +1738,7 @@ class PyExecutor:
 
         self.stats_lock = threading.Lock()
         self.stats = []
+        self._pending_rank_observations: Dict[int, dict] = {}
         self._latest_kv_iter_stats = None
         self._last_kv_iter_stats_fetch_iter = None
         self._kv_iter_stats_interval = getattr(
@@ -1698,7 +1756,20 @@ class PyExecutor:
                 "KV cache iteration stats are reported every "
                 f"{math.lcm(self._kv_iter_stats_interval, self.iter_perf_stats_interval)} "
                 "iterations.")
-        self._adp_iter_stats = ADPIterStatsBuffer()
+        self._conversation_activity = (
+            ConversationActivityTracker() if self.enable_iter_perf_stats and
+            (self.enable_attention_dp or self.dist.rank == 0) else None)
+        self._next_adp_activity_refresh = math.inf
+        self._conversation_activity_refresh = math.inf
+        self._conversation_activity_capture_time = float("-inf")
+        self._conversation_activity_cached: Optional[
+            ConversationActivityStats] = None
+        self._last_rank_observations: Dict[int, tuple[Optional[tuple[
+            int, int, int]], Optional[ConversationActivityStats]]] = {}
+        self._adp_iter_stats = ADPIterStatsBuffer(
+            activity_snapshot=self._snapshot_conversation_activity
+            if self._conversation_activity is not None else None,
+            transfer_outcomes_snapshot=self._snapshot_transfer_outcomes)
         # Per-loop CPU wall and GPU forward time captured by the profile_step
         # closure (see _profiler). Populated whenever enable_iter_perf_stats or
         # print_iter_log is on so the /metrics serializer can read them
@@ -2533,7 +2604,7 @@ class PyExecutor:
         self._rank_reporter = RankReporter(mpi_comm().Dup(), self.dist.rank,
                                            self.dist.world_size, self.device_id)
 
-    def gather_memory_reports(self) -> list[str]:
+    def gather_memory_reports(self) -> list[dict]:
         """GPU memory reports of ranks 1..N-1, gathered by rank 0.
 
         Only rank 0 answers report requests under MPI. Without the monitor's
@@ -2549,26 +2620,30 @@ class PyExecutor:
             return []
         if self._memory_monitor_released:
             return [
-                f"rank {rank}: {RankReporter.SHUTTING_DOWN}"
+                monitor_triggers.unavailable_report(rank,
+                                                    RankReporter.SHUTTING_DOWN)
                 for rank in range(1, dist.world_size)
             ]
         token = self._memory_monitor_token
         if token is not None and not token.monitored:
             return [
-                f"rank {rank}: {monitor_providers.NOT_MONITORED}"
+                monitor_triggers.unavailable_report(
+                    rank, monitor_providers.NOT_MONITORED)
                 for rank in range(1, dist.world_size)
             ]
         if monitor_settings.full_mode_in(self.llm_args.memory_monitor_config):
             # Full mode with no reporter: _rank_reports_wanted declined it.
             return [
-                f"rank {rank}: not gathered; MPI does not provide "
-                "MPI_THREAD_MULTIPLE, which the ranks' report listeners need"
-                for rank in range(1, dist.world_size)
+                monitor_triggers.unavailable_report(
+                    rank,
+                    "not gathered; MPI does not provide MPI_THREAD_MULTIPLE, which the ranks' report listeners need"
+                ) for rank in range(1, dist.world_size)
             ]
         return [
-            f"rank {rank}: not gathered; run with memory_monitor_config.mode='full' "
-            "(or TLLM_MEM_MONITOR=1) to get every rank's report"
-            for rank in range(1, dist.world_size)
+            monitor_triggers.unavailable_report(
+                rank,
+                "not gathered; run with memory_monitor_config.mode='full' (or TLLM_MEM_MONITOR=1) to get every rank's report"
+            ) for rank in range(1, dist.world_size)
         ]
 
     def _release_memory_monitor(self) -> None:
@@ -2652,27 +2727,42 @@ class PyExecutor:
                     f"{_SLEEP_WAKEUP_LISTENER_JOIN_TIMEOUT_S:.1f} seconds on "
                     f"rank {self.dist.rank}.")
 
-    def _record_sleep_wakeup_abort(self, control_id: str,
-                                   error_msg: str) -> None:
+    def _record_sleep_wakeup_abort(self,
+                                   control_id: str,
+                                   error_msg: str,
+                                   *,
+                                   release_active: bool = False) -> None:
         """Remember an early ABORT until the matching control request fires."""
         if not hasattr(self, "_sleep_wakeup_pending_abort_lock"):
             self._sleep_wakeup_pending_abort_lock = threading.Lock()
         if not hasattr(self, "_sleep_wakeup_pending_aborts"):
             self._sleep_wakeup_pending_aborts = {}
         with self._sleep_wakeup_pending_abort_lock:
-            self._sleep_wakeup_pending_aborts[control_id] = error_msg
+            if (release_active and self.control_request_barrier.is_set()
+                    and self._active_control_id == control_id):
+                self.control_request_barrier.clear()
+                self.control_action_done.set()
+            else:
+                self._sleep_wakeup_pending_aborts[control_id] = error_msg
 
     def _pop_sleep_wakeup_abort(self,
-                                control_id: Optional[str]) -> Optional[str]:
+                                control_id: Optional[str],
+                                *,
+                                acknowledge: bool = False) -> Optional[str]:
         """Pop a pending ABORT for a control request, if one arrived early."""
-        if control_id is None:
+        if control_id is None and not acknowledge:
             return None
         if not hasattr(self, "_sleep_wakeup_pending_abort_lock"):
             self._sleep_wakeup_pending_abort_lock = threading.Lock()
         if not hasattr(self, "_sleep_wakeup_pending_aborts"):
             self._sleep_wakeup_pending_aborts = {}
         with self._sleep_wakeup_pending_abort_lock:
-            return self._sleep_wakeup_pending_aborts.pop(control_id, None)
+            error = self._sleep_wakeup_pending_aborts.pop(
+                control_id, None) if control_id is not None else None
+            # Publish readiness atomically with the early-cancellation check.
+            if acknowledge and error is None:
+                self.control_request_barrier.set()
+            return error
 
     def enqueue_requests(
             self,
@@ -3175,8 +3265,207 @@ class PyExecutor:
         return self.executor_request_queue.can_enqueue_cancellation()
 
     def begin_sleep_transition(self, tags: list[ExecutorMemoryType]) -> None:
+        self.validate_sleep_tags(tags)
         self.executor_request_queue.begin_sleep_transition(tag.value
                                                            for tag in tags)
+
+    def validate_sleep_tags(self, tags: list[ExecutorMemoryType]) -> None:
+        """Reject KV sleep while external consumers can access native V2 pools.
+
+        Args:
+            tags: Runtime memory components requested for release.
+        """
+        if ExecutorMemoryType.KV_CACHE not in tags or not self._kv_memory_resources(
+        ):
+            return
+        if any(
+                isinstance(manager, (KVCacheManager, BaseMambaCacheManager))
+                and not isinstance(manager, KVCacheManagerV2) for manager in
+                self.resource_manager.resource_managers.values()):
+            raise ValueError(
+                "KV_CACHE sleep with mixed V1/V2 managers is not supported. "
+                "Exclude KV_CACHE or select a uniform supported manager configuration."
+            )
+        if self.kv_cache_transceiver is not None:
+            raise NotImplementedError(
+                "Sleep of registered V2 KV cache requires remote "
+                "memory re-registration, which is not supported. "
+                "Exclude KV_CACHE when using a cache transceiver.")
+        if self._kv_connector_moves_kv:
+            raise NotImplementedError(
+                "V2 KV cache sleep with a KV-moving connector requires "
+                "connector memory re-registration, which is not supported. "
+                "Exclude KV_CACHE when using a KV-moving connector.")
+
+    def _kv_memory_resources(self) -> list[KVCacheManagerV2]:
+        managers: list[KVCacheManagerV2] = []
+        for manager in self.resource_manager.resource_managers.values():
+            if isinstance(manager, KVCacheManagerV2) and not any(
+                    manager is existing for existing in managers):
+                managers.append(manager)
+        return managers
+
+    def validate_sleep_config(self, tags: list[ExecutorMemoryType]) -> None:
+        """Validate this rank's native KV ownership for any release mode.
+
+        Args:
+            tags: Normalized tags selected for release.
+
+        Raises:
+            ValueError: A selected KV manager has unsupported ownership or tiers.
+        """
+        if ExecutorMemoryType.KV_CACHE not in tags:
+            return
+        mode = self.llm_args.sleep_config.restore_modes[
+            ExecutorMemoryType.KV_CACHE]
+        errors = []
+        for manager in self._kv_memory_resources():
+            try:
+                manager.validate_sleep_config(mode)
+            except ValueError as error:
+                errors.append(str(error))
+        if errors:
+            raise ValueError("Invalid sleep configuration: " +
+                             "; ".join(errors))
+
+    def validate_memory_release(self, tags: list[ExecutorMemoryType]) -> None:
+        """Run non-mutating capacity checks inside the drained control barrier.
+
+        Args:
+            tags: Normalized tags selected for release.
+
+        Raises:
+            ValueError: Native KV capacity preflight fails.
+            RuntimeError: Native ownership or memory state is invalid.
+        """
+        if ExecutorMemoryType.KV_CACHE not in tags:
+            return
+        mode = self.llm_args.sleep_config.restore_modes[
+            ExecutorMemoryType.KV_CACHE]
+        for manager in self._kv_memory_resources():
+            retiring = set()
+            for runner in self._sleep_graph_runners():
+                retiring.update(
+                    runner.retiring_padding_ids(self.resource_manager, manager))
+            manager.validate_memory_release(mode, retiring_padding_ids=retiring)
+
+    def _sleep_graph_runners(self) -> list[CUDAGraphRunner]:
+        runners = []
+        for engine in (getattr(self, "model_engine",
+                               None), getattr(self, "draft_model_engine",
+                                              None)):
+            runner = getattr(engine, "cuda_graph_runner", None)
+            if runner is not None and not any(runner is saved
+                                              for saved in runners):
+                runners.append(runner)
+        return runners
+
+    def _release_sleep_internal_caches(self) -> None:
+        """Retire internal requests while retaining graph-facing storage.
+
+        The caller holds the drained control barrier. Failure leaves admission
+        closed; no partially released request is safe for inference.
+        """
+        torch.cuda.synchronize()
+        self._sleep_padding_dummies = []
+        self._sleep_guard_managers = []
+        for runner in self._sleep_graph_runners():
+            variants = runner.release_padding_dummies(self.resource_manager)
+            self._sleep_padding_dummies.append((runner, variants))
+        for manager in self._kv_memory_resources():
+            if manager.release_guard_page_for_sleep():
+                self._sleep_guard_managers.append(manager)
+
+    def _restore_sleep_internal_caches(self) -> None:
+        """Rebuild prior internal requests before the rank can acknowledge wake.
+
+        Raises:
+            RuntimeError: Required internal resources could not be recreated.
+                Existing all-rank controls must keep admission closed.
+        """
+        for manager in self._sleep_guard_managers:
+            manager.restore_guard_page_after_sleep()
+        for runner, variants in self._sleep_padding_dummies:
+            runner.restore_padding_dummies(self.resource_manager, variants)
+        # Do not add a collective here: MPI can execute the leader's local
+        # operation before dispatching peer commits. Group ACKs gate admission.
+        torch.cuda.synchronize()
+        self._sleep_guard_managers.clear()
+        self._sleep_padding_dummies.clear()
+
+    def release_memory(self, tags: tuple[str, ...]) -> None:
+        """Release native KV pools before tagged auxiliary buffers, while drained.
+
+        The control caller owns manager access while the executor loop waits on
+        control_action_done: the rank-0 worker, MPI peer listener, or Ray actor.
+        Keep the loop parked until the call and any local rollback finish.
+        Exclusive access does not permit thread-affine external consumers to
+        migrate threads; those consumers remain unsupported for KV sleep.
+
+        Args:
+            tags: Normalized runtime tag values selected for release.
+
+        Raises:
+            MemoryReleaseAbortedError: Local execution recovered; a changed reuse
+                epoch still requires distributed failure handling.
+            Exception: Release or rollback failed; admission must remain closed.
+        """
+        from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError
+
+        new_tags = set(ExecutorMemoryType(tag)
+                       for tag in tags) - self._sleeping_memory_tags
+        self._sleeping_memory_tags.update(new_tags)
+        if ExecutorMemoryType.KV_CACHE in new_tags and self._kv_memory_resources(
+        ):
+            self._release_sleep_internal_caches()
+            mode = self.llm_args.sleep_config.restore_modes[
+                ExecutorMemoryType.KV_CACHE]
+            released = []
+            route_capture = getattr(getattr(self, "model_engine", None),
+                                    "route_capture", None)
+            try:
+                for manager in self._kv_memory_resources():
+                    if route_capture is not None and manager is self.kv_cache_manager:
+                        manager.release_memory(
+                            mode, on_cleared=route_capture.clear_shared)
+                    else:
+                        manager.release_memory(mode)
+                    released.append(manager)
+            except MemoryReleaseAbortedError as error:
+                for manager in reversed(released):
+                    manager.materialize_memory()
+                self._restore_sleep_internal_caches()
+                # Both discard and preserve can change prefix contents while releasing.
+                if released:
+                    error.reuse_state_changed = True
+                self._sleeping_memory_tags.difference_update(new_tags)
+                raise
+        self._pp_rebalance_drain_iters = None
+
+    def materialize_memory(self, tags: tuple[str, ...]) -> None:
+        """Restore native KV pools after tagged auxiliary buffers are available.
+
+        Use the same exclusive control-thread handoff as release_memory().
+        The executor loop must remain parked until binding restoration finishes.
+
+        Args:
+            tags: Normalized runtime tag values selected for restoration.
+
+        Raises:
+            Exception: Backing or binding restoration failed. Keep admission closed.
+        """
+        if (ExecutorMemoryType.KV_CACHE in tags
+                and ExecutorMemoryType.KV_CACHE in self._sleeping_memory_tags
+                and self._kv_memory_resources()):
+            for manager in self._kv_memory_resources():
+                manager.materialize_memory()
+        remaining_tags = self._sleeping_memory_tags.difference(tags)
+        # Speculative dummy creation can also write MODEL_ENGINE buffers.
+        # A partial KV wake must wait until every tagged dependency is usable.
+        if not remaining_tags and (self._sleep_guard_managers
+                                   or self._sleep_padding_dummies):
+            self._restore_sleep_internal_caches()
+        self._sleeping_memory_tags.difference_update(tags)
 
     def complete_sleep_transition(self) -> None:
         self.executor_request_queue.complete_sleep_transition()
@@ -3195,6 +3484,8 @@ class PyExecutor:
         self.executor_request_queue.abort_wakeup_transition()
 
     def fail_sleep_wakeup_transition(self) -> None:
+        self._sleeping_memory_tags.update(ExecutorMemoryType)
+        self._pp_rebalance_drain_iters = None
         self.executor_request_queue.fail_sleep_wakeup_transition()
 
     def get_memory_status(self) -> dict[str, object]:
@@ -3213,15 +3504,31 @@ class PyExecutor:
     def get_latest_iteration_stats(self):
         """
         Returns the per-iterations statistics computed since last call to this method.
-        Contains at most iter_stats_max_iterations iterations.
+        Includes the bounded iteration history and the latest changed snapshot per rank.
         """
         if self.enable_iter_perf_stats == False:
             return []
 
-        latest_stats = (IterationStats(), None)
         with self.stats_lock:
-            latest_stats = self.stats
-            self.stats = []
+            latest_stats, self.stats = self.stats, []
+            pending = self._pending_rank_observations
+            if pending:
+                for index in range(len(latest_stats) - 1, -1, -1):
+                    entry = latest_stats[index]
+                    if isinstance(entry, str):
+                        row = json.loads(entry)
+                    elif isinstance(entry, IterationStatsRecord):
+                        if (entry.attention_dp_rank or 0) not in pending:
+                            continue
+                        row = entry.to_dict()
+                    else:
+                        continue
+                    fields = pending.pop(row.get("attentionDpRank", 0), None)
+                    if fields is not None:
+                        row.update(fields)
+                        latest_stats[index] = ("per_rank_dict", row)
+                    if not pending:
+                        break
         return latest_stats
 
     def _read_kv_cache_capacity(self) -> dict:
@@ -3290,6 +3597,11 @@ class PyExecutor:
     def wait_shutdown(self):
         self.shutdown_event.wait()
 
+    @property
+    def execution_error(self) -> BaseException | None:
+        """Return the terminal error, which may be known before response publication ends."""
+        return self._event_loop_error if self._event_loop_error is not None else self._fatal_error
+
     def enqueue_request(
             self,
             request: ExecutorRequest,
@@ -3320,6 +3632,7 @@ class PyExecutor:
     def should_stop_processing(self) -> bool:
         return self.is_shutdown and len(self.active_requests) == 0 and \
             len(self.waiting_queue) == 0 and not self._has_pending_connector_transfers() and \
+            not self._has_pending_native_sends() and \
             not self.disagg.has_retiring_gen_receives and \
             not self._has_pending_context_retirement()
 
@@ -3348,6 +3661,14 @@ class PyExecutor:
         return (connector.has_pending_loads()
                 or (transfers is not None
                     and transfers.has_any_inflight_requests()))
+
+    def _has_pending_native_sends(self) -> bool:
+        # Native-only idle polling currently requires a single-rank worker.
+        if (getattr(self, "kv_connector_manager", None) is not None
+                or self.dist.world_size != 1):
+            return False
+        transfers = getattr(self, "async_transfer_manager", None)
+        return transfers is not None and transfers.has_any_inflight_requests()
 
     # ------------------------------------------------------------------
     # TLLM_EXECUTOR_STAGE_TIMING=1: coarse wall / thread-CPU stage timers of the
@@ -3763,11 +4084,6 @@ class PyExecutor:
         }
         append_kv_cache_iteration_stats(rank_metrics,
                                         self._latest_kv_iter_stats)
-        # Queue-only snapshots keep the rank snapshot of the last measured
-        # iteration: a new one would carry that iteration's KV deltas again.
-        if consume_deltas:
-            self._perf_metrics.collect_rank(rank_metrics,
-                                            capture_iter=self.iter_counter)
 
         paused_requests = (scheduled_batch.paused_requests +
                            scheduled_batch.recompute_paused_requests)
@@ -3808,6 +4124,12 @@ class PyExecutor:
             stats.inflight_batching_stats.num_context_requests +
             stats.inflight_batching_stats.num_gen_requests)
         stats.inflight_batching_stats.num_paused_requests = num_paused_requests
+        # Queue-only snapshots keep the rank snapshot of the last measured
+        # iteration: a new one would carry that iteration's KV deltas again.
+        if consume_deltas:
+            rank_metrics["numPausedRequests"] = num_paused_requests
+            self._perf_metrics.collect_rank(rank_metrics,
+                                            capture_iter=self.iter_counter)
         stats.inflight_batching_stats.avg_num_decoded_tokens_per_iter = 0
         stats.inflight_batching_stats.micro_batch_id = micro_batch_id
 
@@ -4162,13 +4484,6 @@ class PyExecutor:
         # are fanned out pre-serialized by the ADP buffer, so this path leaves
         # it unset.
         attention_dp_rank = None
-        loop_metrics = None
-        runtime_metrics = getattr(self, "_perf_metrics", None)
-        if (attention_dp_rank is None or attention_dp_rank
-                == self.dist.rank) and runtime_metrics is not None:
-            loop = runtime_metrics.latest_loop
-            if loop is not None:
-                loop_metrics = {"kind": "loop", "per_iter": dict(loop.per_iter)}
 
         mm_encoder_stats = self._take_mm_encoder_stats()
         entry = IterationStatsRecord(
@@ -4181,7 +4496,7 @@ class PyExecutor:
             scheduler_mode=scheduler_mode,
             gpu_forward_time_ms=gpu_forward_time_ms,
             mm_encoder_stats=mm_encoder_stats,
-            executor_loop=loop_metrics,
+            executor_loop=PyExecutor._latest_executor_loop_metrics(self),
             fmha_step_stats=(fmha_step_stats(self.kv_cache_manager)
                              if self._fmha_step_stats_enabled else None))
 
@@ -4202,6 +4517,14 @@ class PyExecutor:
                     and len(self.stats) > self.max_stats_len):
                 self.stats.pop(0)
             self.stats.append(entry)
+
+    def _latest_executor_loop_metrics(self) -> Optional[dict]:
+        runtime_metrics = getattr(self, "_perf_metrics", None)
+        loop = runtime_metrics.latest_loop if runtime_metrics is not None else None
+        return {
+            "kind": "loop",
+            "per_iter": dict(loop.per_iter)
+        } if loop is not None else None
 
     def _stats_scheduler_mode(self) -> str:
         """Per-record indicator so consumers can interpret iterLatencyMS without
@@ -4358,7 +4681,9 @@ class PyExecutor:
                 is_rank0=self.dist.rank == 0,
                 host_step_time_ms=host_step_time_ms,
                 prev_device_step_time_ms=prev_device_step_time_ms,
-                gpu_forward_time_ms=gpu_forward_time_ms)
+                gpu_forward_time_ms=gpu_forward_time_ms,
+                executor_loop=(PyExecutor._latest_executor_loop_metrics(self)
+                               if self.dist.rank == 0 else None))
         else:
             self._append_iter_stats(
                 stats,
@@ -4619,8 +4944,7 @@ class PyExecutor:
 
                 self._fail_scheduler_requests(scheduled_batch)
 
-                if (self._mm_encoder_item_scheduling_enabled
-                        and scheduled_batch.scheduled_mm_encoder_items):
+                if self._mm_encoder_item_scheduling_enabled:
                     self._forward_multimodal_encoder_step(scheduled_batch)
 
                 if self._is_kv_manager_v2:
@@ -5038,6 +5362,7 @@ class PyExecutor:
         torch.cuda.set_device(self.device_id)
         CUASSERT(cudart.cudaSetDevice(self.device_id))
         set_thread_local_mpi_comm(self._sleep_wakeup_comm)
+        materialized_op_id = None
         try:
             while True:
                 msg = self._sleep_wakeup_comm.recv(source=0,
@@ -5064,6 +5389,7 @@ class PyExecutor:
                 abort_acknowledged = False
                 release_control_request = True
                 has_mnnvl_resources = False
+                rebuilding_v2_kv = False
                 try:
                     # Decode tags inside the try so KeyError / ValueError from
                     # a malformed message still results in an error ACK being
@@ -5087,19 +5413,15 @@ class PyExecutor:
                         error_msg = (
                             "rank 0 aborted sleep/wakeup before local "
                             f"execution: {msg.get('reason', 'unknown error')}")
-                        active_control_id = getattr(self, "_active_control_id",
-                                                    None)
-                        if op_id is None:
-                            release_control_request = False
-                        else:
-                            if (not self.control_request_barrier.is_set()
-                                    or active_control_id != op_id):
-                                self._record_sleep_wakeup_abort(
-                                    op_id, error_msg)
-                                release_control_request = False
+                        release_control_request = False
+                        if op_id is not None:
+                            self._record_sleep_wakeup_abort(op_id,
+                                                            error_msg,
+                                                            release_active=True)
                             abort_acknowledged = True
                         logger.warning(f"Sleep/wakeup listener: {error_msg}")
                     elif action in (_SleepWakeupAction.PREPARE,
+                                    _SleepWakeupAction.MATERIALIZE,
                                     _SleepWakeupAction.COMMIT,
                                     _SleepWakeupAction.SLEEP,
                                     _SleepWakeupAction.WAKEUP):
@@ -5114,26 +5436,51 @@ class PyExecutor:
                             logger.warning(
                                 f"Sleep/wakeup listener: {error_msg}")
                         else:
+                            if action == _SleepWakeupAction.PREPARE:
+                                # Even failed synchronization leaves PREPARE
+                                # parked until rank 0 sends the matching ABORT.
+                                release_control_request = False
                             torch.cuda.synchronize()
                             if action == _SleepWakeupAction.PREPARE:
+                                if target_action == _SleepWakeupAction.SLEEP:
+                                    self.validate_sleep_tags(tags)
+                                    self.validate_sleep_config(tags)
+                                    self.validate_memory_release(tags)
                                 # Prepared means this rank is quiesced and
                                 # ready to commit, but VMM state is unchanged.
                                 has_mnnvl_resources = (
                                     self._has_mnnvl_checkpoint_resources(tags))
-                                release_control_request = False
+                                rebuilding_v2_kv = (
+                                    target_action == _SleepWakeupAction.WAKEUP
+                                    and ExecutorMemoryType.KV_CACHE in tags
+                                    and bool(
+                                        getattr(self, "_kv_memory_resources",
+                                                lambda: ())()))
                             elif target_action == _SleepWakeupAction.SLEEP:
                                 self._run_mnnvl_checkpoint_resources(
                                     target_action, tags)
                                 self.invalidate_v1_prefix_cache_for_sleep(tags)
-                                release_with_tag(*tags)
+                                release_with_tag(*tags, resource=self)
                                 torch.cuda.synchronize()
                                 gc.collect()
                                 torch.cuda.empty_cache()
                             elif target_action == _SleepWakeupAction.WAKEUP:
-                                materialize_with_tag(*tags)
-                                torch.cuda.synchronize()
-                                self._run_mnnvl_checkpoint_resources(
-                                    target_action, tags)
+                                if action == _SleepWakeupAction.MATERIALIZE:
+                                    release_control_request = False
+                                if msg.get("materialized", False):
+                                    if op_id is None or op_id != materialized_op_id:
+                                        raise RuntimeError(
+                                            "MNNVL wake lacks local materialization"
+                                        )
+                                else:
+                                    materialize_with_tag(*tags, resource=self)
+                                    torch.cuda.synchronize()
+                                if action == _SleepWakeupAction.MATERIALIZE:
+                                    materialized_op_id = op_id
+                                else:
+                                    materialized_op_id = None
+                                    self._run_mnnvl_checkpoint_resources(
+                                        target_action, tags)
                             else:
                                 error_msg = (
                                     f"unknown target action '{target_action}'")
@@ -5144,16 +5491,17 @@ class PyExecutor:
                         error_msg = f"unknown action '{action}'"
                         logger.warning(
                             f"Sleep/wakeup listener: {error_msg}, ignoring.")
-                except (KeyError, TypeError, ValueError, RuntimeError,
-                        TimeoutError, torch.OutOfMemoryError) as exc:
+                except Exception as exc:
+                    # This is the control-message boundary. Native KV errors
+                    # must be ACKed without terminating the listener before ABORT.
                     error_msg = (f"rank {self.dist.rank} '{action}' failed: "
                                  f"{exc}\n{traceback.format_exc()}")
                     logger.error(f"Sleep/wakeup listener: {error_msg}")
                 finally:
                     # Always ACK so rank-0 does not deadlock; carry error
                     # details so rank-0 can raise after all ranks respond.
-                    # If an exception bypassed the narrow except above (e.g.,
-                    # MemoryError, SystemError), detect it via sys.exc_info()
+                    # If a BaseException bypassed the message boundary, detect
+                    # it via sys.exc_info()
                     # so the ACK correctly reflects failure rather than falsely
                     # reporting status=ok while the thread is unwinding.
                     if error_msg is None and sys.exc_info()[0] is not None:
@@ -5186,11 +5534,19 @@ class PyExecutor:
                     }
                     if abort_acknowledged:
                         ack["reason"] = error_msg
+                    if rebuilding_v2_kv:
+                        ack["rebuilding_v2_kv"] = True
                     self._sleep_wakeup_comm.send(
                         ack,
                         dest=0,
                         tag=_SleepWakeupTag.ACK,
                     )
+        except (OSError, RuntimeError):
+            # A failed listener cannot notify a leader waiting without a
+            # deadline for healthy materialization. Terminate the MPI job.
+            propagate_hard_kill(diagnostics=False,
+                                communicator=self._sleep_wakeup_comm)
+            raise
         finally:
             set_thread_local_mpi_comm(None)
 
@@ -5873,6 +6229,15 @@ class PyExecutor:
             # selection, so never reuse their preceding agreement.
             runner.adp_shape_agreement = None
 
+        # With a shared encoder TP pass, the vote also carries whether this
+        # rank has MM encoder work. That decides if the next encoder step
+        # runs; _fetch_new_requests opens it for new requests.
+        mm_column = [
+            int(
+                any(
+                    getattr(request, "py_mm_encoder_state", None) is not None
+                    for request in self.active_requests))
+        ] if getattr(self, "_mm_encoder_collective", False) else []
         if getattr(self, "_enable_remote_tail_adp", False):
             # An idle execution row needs no active-request or sampler slot.
             # Still veto an all-empty fleet (e.g. cancellations after the vote).
@@ -5881,7 +6246,9 @@ class PyExecutor:
             if 0 not in self.model_engine.cuda_graph_runner.padding_dummy_requests:
                 effective_size = -1
             sizes = self.dist.tp_allgather_int64(
-                [effective_size, scheduled_batch.batch_size])
+                [effective_size, scheduled_batch.batch_size] + mm_column)
+            if mm_column:
+                self._mm_encoder_work_possible = bool(sizes[:, -1].any())
             if (sizes[:, 0] < 0).any():
                 raise RuntimeError(
                     "Conditional attention-DP execution lost its reserved "
@@ -5902,8 +6269,11 @@ class PyExecutor:
             # forward together, but their batch sizes can differ: one CP rank
             # can pad a dummy request that its peer failed to allocate. With
             # cp_size == 1 this is the TP gather.
-            batch_sizes = self.dist.tp_cp_allgather_int64(
-                [scheduled_batch.batch_size])[:, 0]
+            rows = self.dist.tp_cp_allgather_int64(
+                [scheduled_batch.batch_size] + mm_column)
+            if mm_column:
+                self._mm_encoder_work_possible = bool(rows[:, -1].any())
+            batch_sizes = rows[:, 0]
             can_queue = bool(batch_sizes.all())
             # Rows are TP-major, CP-minor. The CP peers of this DP rank decide
             # together whether to defer the previous batch.
@@ -5913,6 +6283,18 @@ class PyExecutor:
             can_queue = can_queue_this_rank = scheduled_batch.batch_size > 0
 
         return can_queue, can_queue_this_rank
+
+    def _open_mm_encoder_step_for(
+            self, new_requests: Iterable[RequestQueueItem]) -> None:
+        """Open the next shared encoder step if a new request has raw MM inputs.
+
+        Every rank sees the same new requests, so all ranks agree.
+        """
+        if any(
+                needs_multimodal_item_encoding(
+                    getattr(item.request, "py_multimodal_data", None))
+                for item in new_requests):
+            self._mm_encoder_work_possible = True
 
     def _revert_unexecuted_alloc(self, scheduled_batch):
         """Revert the KV cache growth of a scheduled batch whose forward pass is skipped.
@@ -6117,7 +6499,9 @@ class PyExecutor:
             admission_controller=getattr(
                 self, "_disagg_transfer_admission_controller", None),
             is_kv_manager_v2=is_kv_manager_v2,
-            defer_unready_gen_receives=defer_unready_gen_receives)
+            defer_unready_gen_receives=defer_unready_gen_receives,
+            enable_transfer_metrics=getattr(self, "enable_iter_perf_stats",
+                                            False))
 
     @staticmethod
     def _dist_size(dist, name: str) -> int:
@@ -6133,7 +6517,7 @@ class PyExecutor:
         Args:
             local_status: Caller-defined ``(state, flag)`` pair from this rank.
                 The fill gate uses ``(ready, transfer_progress)`` and the
-                fail-fast path uses ``(all_fetched, terminal_no_fit)``.
+                fail-fast path uses ``(ready_to_fail, local_no_fit)``.
 
         Returns:
             One status pair per TP+CP rank in the current pipeline-parallel
@@ -6173,27 +6557,46 @@ class PyExecutor:
                 progress can unblock a deferred request.
 
         Returns:
-            True when every TP+CP rank has fetched its full benchmark queue and
-            at least one rank has an INIT request that cannot fit KV capacity
-            and has no transfer progress that can unblock it; otherwise False.
+            True when every TP+CP rank has fetched its full benchmark queue,
+            no receive or pending KV release still needs progress, and a rank
+            has an INIT request that cannot fit; otherwise False.
         """
         if (self.benchmark_req_queues_size <= 0 or self.is_warmup
                 or not self._benchmark_fill_phase_active):
             return False
 
+        cancelled = self._cancelled_disagg_model_request_ids()
         local_has_stuck = any(req.is_disagg_generation_init_state
+                              and req.py_request_id not in cancelled
                               for req in self.active_requests)
         local_all_fetched = (self._benchmark_stage_fetched()
                              >= self.benchmark_req_queues_size)
-        local_terminal_no_fit = (local_has_stuck and
-                                 not scheduler_fitting_disagg_gen_init_requests
-                                 and not wait_for_disagg_gen_transfer_progress)
-        local_status = (local_all_fetched, local_terminal_no_fit)
+        local_no_fit = (local_has_stuck
+                        and not scheduler_fitting_disagg_gen_init_requests
+                        and not wait_for_disagg_gen_transfer_progress)
+        # A terminal vote exits every rank. Allow a rank's receive to settle
+        # first, even if only a peer is short of KV: error cleanup otherwise
+        # parks the request and the loop exits before its response or release.
+        # A live vote also owes a poll even if it never acquired local pages.
+        transceiver = self.kv_cache_transceiver
+        drain_pending = False
+        if transceiver is not None and uses_async_gen_transfer():
+            drain_pending = (
+                transceiver.has_cancelling_gen_pages() is True
+                or transceiver.has_pending_gen_cancellation_vote() is True
+                or any(req.is_disagg_generation_transmission_in_progress
+                       for req in self.active_requests))
+        # An already settled cancellation can still hold pages until the
+        # response flush later in this same iteration.
+        release_pending = self._is_kv_manager_v2 and any(
+            self.kv_cache_manager.is_request_active(req.py_request_id)
+            for req in getattr(self, "_pending_response_terminations", ()))
+        local_status = (local_all_fetched and not drain_pending
+                        and not release_pending, local_no_fit)
 
         all_rank_status = self._allgather_model_parallel_status(local_status)
-        all_ranks_fetched = all(status[0] for status in all_rank_status)
-        any_rank_terminal_no_fit = any(status[1] for status in all_rank_status)
-        return all_ranks_fetched and any_rank_terminal_no_fit
+        return all(status[0] for status in all_rank_status) and any(
+            status[1] for status in all_rank_status)
 
     def _prepare_and_schedule_batch(
         self,
@@ -6220,6 +6623,9 @@ class PyExecutor:
         new_requests = self._cancel_waiting_disagg_requests(new_requests)
         self.disagg.prepare_context_schedulable(new_requests)
         self.disagg.poll_gen_transfers()
+        if self.disagg.needs_post_poll_gen_cancellation:
+            # Apply same-iteration decisions without a second empty TP vote.
+            new_requests = self._cancel_waiting_disagg_requests(new_requests)
         self._activate_completed_remote_tails()
         self.disagg.check_transfer_timeouts()
         # After the polls so a transfer that completed this iteration releases
@@ -6359,6 +6765,12 @@ class PyExecutor:
                 # Fail all active and waiting requests on every rank so every
                 # client receives an error instead of hanging.
                 self._handle_errors(error_msg, requests=self.active_requests)
+                if (self.is_shutdown
+                        and self.disagg.supports_group_receive_cancellation
+                        and self.disagg.has_retiring_gen_receives):
+                    # Return no model work while the usual receive poll drains
+                    # the failed destinations before the worker exits.
+                    return ScheduledRequests(), iter_stats
                 return None, None
 
         if self._packed_sync_enabled:
@@ -7034,7 +7446,7 @@ class PyExecutor:
 
         # RankState built exactly as _fetch_new_requests does (next_payload
         # only peeks; finalize consumes once the states are aligned).
-        iter_stats_payload = (self._adp_iter_stats.next_payload()
+        iter_stats_payload = (self._adp_iter_stats.payload_for_exchange()
                               if self.enable_iter_perf_stats else None)
         if self.enable_iter_perf_stats:
             iter_stats_payload = self._with_pending_work_flag(
@@ -7327,8 +7739,7 @@ class PyExecutor:
                     self._flush_pending_transfer_responses()
                     continue
 
-                if (self._mm_encoder_item_scheduling_enabled
-                        and scheduled_batch.scheduled_mm_encoder_items):
+                if self._mm_encoder_item_scheduling_enabled:
                     self._forward_multimodal_encoder_step(scheduled_batch)
 
                 if self._is_kv_manager_v2:
@@ -7807,16 +8218,14 @@ class PyExecutor:
         self.control_requests.pop(0)
         control_id = getattr(pending, "control_id", None)
         self._active_control_id = control_id
-        pending_abort = self._pop_sleep_wakeup_abort(control_id)
+        pending_abort = self._pop_sleep_wakeup_abort(control_id,
+                                                     acknowledge=True)
         if pending_abort is not None:
             logger.warning(
                 f"[control_action] skipping aborted control request {control_id}: "
                 f"{pending_abort}")
-            self.control_request_barrier.set()
-            self.control_request_barrier.clear()
             self._active_control_id = None
             return
-        self.control_request_barrier.set()
         with self.hang_detector.pause():
             self.control_action_done.wait()
         self.control_action_done.clear()
@@ -7897,6 +8306,8 @@ class PyExecutor:
         return early here cannot carry a lasting cadence offset out of it.
         """
         if not self.enable_kv_pool_rebalance:
+            return False
+        if self._sleeping_memory_tags:
             return False
         if self.kv_cache_transceiver is not None:
             return False
@@ -8397,6 +8808,9 @@ class PyExecutor:
         defer_kv_close = self._defer_generation_only_release
         if defer_kv_close:
             self.kv_cache_manager.enable_deferred_close(True)
+        # The events' optional per-iteration call (ExecutorEvents).
+        on_iteration = (getattr(self._executor_events, "on_iteration", None)
+                        if self._executor_events is not None else None)
         with self._overlap_loop_stream_scope(), self._profiler() as profile_step, \
                 self.hang_detector:
             iter_start_time = time.time()
@@ -8407,6 +8821,8 @@ class PyExecutor:
                 self.hang_detector.checkpoint()
                 profile_step()
                 self._stage_begin()
+                if on_iteration is not None:
+                    on_iteration(self.iter_counter)
                 if self.enable_iter_perf_stats:
                     iter_start_time = time.time()
                 self._start_response_staging_iteration()
@@ -8473,8 +8889,7 @@ class PyExecutor:
                         self.kv_cache_manager.flush_deferred_closes()
                     continue
 
-                if (self._mm_encoder_item_scheduling_enabled
-                        and scheduled_batch.scheduled_mm_encoder_items):
+                if self._mm_encoder_item_scheduling_enabled:
                     self._forward_multimodal_encoder_step(scheduled_batch)
 
                 if self._is_kv_manager_v2:
@@ -8980,18 +9395,24 @@ class PyExecutor:
                     f"beam_width={request.py_beam_width}).")
 
     def _validate_embedding_bias(self, request: LlmRequest) -> None:
-        if self._num_embeddings is None:
+        embedding_bias = request.py_embedding_bias
+        if not embedding_bias:
             return
 
-        embedding_bias = request.py_embedding_bias
-        if embedding_bias is not None:
-            for idx, val in embedding_bias:
-                if idx < 0 or idx >= self._num_embeddings:
-                    raise ValueError(
-                        f"Embedding bias index must be in [0, {self._num_embeddings - 1}]"
-                    )
-                if not math.isfinite(val):
-                    raise ValueError("Embedding bias values must be finite")
+        vocab_size = self._num_embeddings
+        if vocab_size is None:
+            # Targets without lm_head can expose their unpadded output vocabulary.
+            vocab_size = getattr(self.model_engine.model,
+                                 "embedding_bias_vocab_size", None)
+        if vocab_size is None:
+            return
+
+        for idx, val in embedding_bias:
+            if not 0 <= idx < vocab_size:
+                raise ValueError(
+                    f"Embedding bias index must be in [0, {vocab_size - 1}]")
+            if not math.isfinite(val):
+                raise ValueError("Embedding bias values must be finite")
 
     def _validate_encoder_output_len(self, request: LlmRequest) -> None:
         """Reject an encoder input that no iteration can serve.
@@ -9129,6 +9550,17 @@ class PyExecutor:
     def _validate_request(self, request: LlmRequest) -> None:
         request.raise_if_validation_failed()
 
+        if getattr(self.model_engine, "_dspark_context_worker", False) is True:
+            # Overlap can schedule another step before the context KV is sent.
+            if (request.is_generation_only_request
+                    or (request.max_new_tokens > 1 and
+                        (not request.is_context_only_request
+                         or not self.disable_overlap_scheduler))):
+                raise ValueError(
+                    "A DeepSeek-V4.1 DSpark context worker cannot run decode. "
+                    "Send generation requests through the disaggregated server."
+                )
+
         if getattr(self, "_decode_only",
                    False) and not request.is_generation_only_request:
             raise ValueError(
@@ -9149,6 +9581,19 @@ class PyExecutor:
             if not 0 <= retention.decode_retention_priority <= 100:
                 raise ValueError(
                     "Decode retention priority must be between 0 and 100")
+            has_retention_duration = (
+                retention.decode_duration_ms is not None
+                or any(r.duration_ms is not None
+                       for r in retention.token_range_retention_configs))
+            if (has_retention_duration
+                    and self.kv_cache_manager.enable_block_reuse
+                    and self.dist.mapping.has_cp_helix()
+                    and self.kv_cache_transceiver is None):
+                raise ValueError(
+                    "KV cache retention duration_ms is not supported with "
+                    "block reuse under aggregated helix context parallelism: "
+                    "each CP rank would expire it on its own clock. Use "
+                    "retention priorities without a duration.")
             if (self._kv_connector_moves_kv
                     and self.kv_cache_manager.num_pools > 1):
                 raise ValueError(
@@ -9255,10 +9700,87 @@ class PyExecutor:
         # handled batch-wide.
         mm_data = getattr(request, 'py_multimodal_data', None)
         if mm_data:
-            validate_mm = getattr(self.model_engine.model,
-                                  'validate_multimodal_request_data', None)
+            validate_mm = getattr(model, 'validate_multimodal_request_data',
+                                  None)
             if validate_mm is not None:
                 validate_mm(mm_data)
+            layout = _active_encoder_layout(model)
+            if (layout is not None and layout.distributes_items
+                    and needs_multimodal_item_encoding(mm_data)):
+                metadata = _require_encoder_dp_metadata(mm_data)
+                if not self._mm_encoder_item_scheduling_enabled:
+                    metadata.validate()
+
+    def _snapshot_conversation_activity(
+            self) -> Optional[ConversationActivityStats]:
+        """Refresh on the executor thread at window expiry or after one second."""
+        tracker = getattr(self, "_conversation_activity", None)
+        if tracker is None or not self.enable_iter_perf_stats:
+            return None
+        now = time.monotonic()
+        if (now >= self._conversation_activity_refresh
+                or now - self._conversation_activity_capture_time >= 1.0):
+            self._conversation_activity_cached = tracker.snapshot_activity(now)
+            self._conversation_activity_capture_time = now
+            self._conversation_activity_refresh = tracker.next_refresh(now)
+        snapshot = self._conversation_activity_cached
+        if snapshot is not None and self.enable_attention_dp and math.isfinite(
+                self._conversation_activity_refresh):
+            return snapshot._replace(refresh_after_ms=max(
+                1, math.ceil((self._conversation_activity_refresh - now) *
+                             1000)))
+        return snapshot
+
+    def _snapshot_transfer_outcomes(self) -> Optional[tuple[int, int, int]]:
+        if not self.enable_iter_perf_stats:
+            return None
+        coordinator = self.__dict__.get("_disagg_coordinator")
+        return coordinator.transfer_outcomes if coordinator is not None else None
+
+    def _publish_rank_observations(self,
+                                   rank_states: Optional[List[RankState]] = None
+                                   ) -> None:
+        """Stage changed endpoint observations for the next exported row on each rank."""
+        if (not getattr(self, "enable_iter_perf_stats", False)
+                or self.dist.rank != 0
+                or not hasattr(self, "_pending_rank_observations")):
+            return
+        if rank_states is None:
+            if self.enable_attention_dp:
+                return
+            snapshots = ((0, self._snapshot_transfer_outcomes(),
+                          self._snapshot_conversation_activity()), )
+        else:
+            snapshots = [(state.rank, state.iter_stats.kv_transfer_outcomes,
+                          state.iter_stats.conversation_activity)
+                         for state in rank_states]
+            refresh_after = min(
+                (activity.refresh_after_ms / 1000
+                 for _, _, activity in snapshots
+                 if activity is not None and activity.refresh_after_ms),
+                default=math.inf)
+            self._next_adp_activity_refresh = time.monotonic() + max(
+                IDLE_HEARTBEAT_PERIOD_S, refresh_after)
+        changed = {}
+        for rank, outcomes, activity in snapshots:
+            if activity is not None and activity.refresh_after_ms:
+                activity = activity._replace(refresh_after_ms=0)
+            snapshot = (outcomes, activity)
+            if snapshot == (
+                    None,
+                    None) or self._last_rank_observations.get(rank) == snapshot:
+                continue
+            fields = {}
+            if outcomes is not None:
+                fields["kvTransferOutcomes"] = dict(
+                    zip(("success", "error", "timeout"), outcomes))
+            if activity is not None:
+                fields["conversationActivity"] = activity.to_dict()
+            changed[rank] = fields
+            self._last_rank_observations[rank] = snapshot
+        if changed:
+            with self.stats_lock:
+                self._pending_rank_observations.update(changed)
 
     def _idle_kv_transfer_poll_timeout(self) -> Optional[datetime.timedelta]:
         """Idle request-queue wait bound while context KV transfers are tracked.
@@ -9347,6 +9869,10 @@ class PyExecutor:
                 None (attention DP off, PP/CP, or non-ADP callers) keeps the
                 probe path unchanged.
         """
+        if (not self.enable_attention_dp
+                and getattr(self, "enable_iter_perf_stats", False)
+                and hasattr(self, "_pending_rank_observations")):
+            self._publish_rank_observations()
         connector = self.kv_connector_manager
         control_pending = len(self.control_requests) != 0
         # Continue the existing broadcast slot for cancellations during drain.
@@ -9595,13 +10121,21 @@ class PyExecutor:
         if not self.enable_attention_dp:
             return timeout, self._idle_heartbeat_tick
         adp_stats = self._adp_iter_stats
-        if adp_stats.next_payload() is not None:
+        payload = adp_stats.next_payload()
+        if payload is not None and payload.has_iter_stats:
             # Ranks that are not aligned yet settle nothing; do not spin.
             return (immediately if adp_stats.last_finalize_settled else
                     at_most(period)), None
         if adp_stats.last_idle_rank_states is not None:
             # This pass fanned out an idle heartbeat: the peers' rows are
             # current.
+            activity_refresh = getattr(self, "_next_adp_activity_refresh",
+                                       math.inf)
+            if math.isfinite(activity_refresh):
+                # One exchange at the next possible change, while the local
+                # heartbeats continue without waking peers.
+                remaining = max(0.0, activity_refresh - time.monotonic())
+                timeout = at_most(datetime.timedelta(seconds=remaining))
             return timeout, self._idle_heartbeat_tick
         due = datetime.timedelta(
             seconds=max(0.0, self._next_idle_heartbeat_time - time.monotonic()))
@@ -9624,6 +10158,7 @@ class PyExecutor:
             rows = self._adp_iter_stats.make_idle_heartbeat_rows(
                 stats, self._stats_scheduler_mode())
         else:
+            PyExecutor._publish_rank_observations(self)
             rows = [self._zero_duration_stats_row(stats)]
         self._publish_idle_heartbeat(rows)
         self._next_idle_heartbeat_time = (time.monotonic() +
@@ -10051,6 +10586,7 @@ class PyExecutor:
             idle_wait_follows: Whether the fleet has no live or waiting request.
         """
         while True:
+            self._publish_rank_observations(all_rank_states)
             self._export_adp_fanout(
                 self._adp_iter_stats.finalize(
                     all_rank_states,
@@ -10060,11 +10596,12 @@ class PyExecutor:
                     and ADPIterStatsBuffer.rank0_sent_payload(all_rank_states)):
                 return
             all_rank_states = self.adp_router.gather_iter_stats(
-                self._adp_iter_stats.next_payload())
+                self._adp_iter_stats.payload_for_exchange())
             if not ADPIterStatsBuffer.rank0_sent_payload(all_rank_states):
                 # Nothing is left to fan out, and finalize() would only
                 # forget what the last fanout was: the idle wait is planned
                 # from it (see _plan_idle_heartbeat_wait).
+                self._publish_rank_observations(all_rank_states)
                 return
 
     @nvtx_range("_fetch_new_requests")
@@ -10098,8 +10635,9 @@ class PyExecutor:
             all_rank_states = getattr(self, "_prefetched_rank_states", None)
             self._prefetched_rank_states = None
             if all_rank_states is None:
-                iter_stats_payload = (self._adp_iter_stats.next_payload()
-                                      if self.enable_iter_perf_stats else None)
+                iter_stats_payload = (
+                    self._adp_iter_stats.payload_for_exchange()
+                    if self.enable_iter_perf_stats else None)
                 if self.enable_iter_perf_stats:
                     iter_stats_payload = self._with_pending_work_flag(
                         iter_stats_payload)
@@ -10238,6 +10776,8 @@ class PyExecutor:
 
         # 6. Schedule requests across ranks (DP only)
         if self.enable_attention_dp:
+            if getattr(self, "_mm_encoder_collective", False):
+                self._open_mm_encoder_step_for(new_requests)
             # Symmetric skip — after _pop_from_waiting_queue all ranks see identical new_requests.
             if self.adp_router.needs_prefix_matches and new_requests:
                 self.adp_router.gather_prefix_matches(new_requests)
@@ -10275,7 +10815,7 @@ class PyExecutor:
         # 7. Merge requests
         if self._kv_load_tracker.enabled and new_requests:
             self._kv_load_tracker.idle_sampled = False
-        return merge_requests(
+        admitted_requests = merge_requests(
             new_requests,
             cp_config=self.dist.cp_config,
             cp_rank=self.dist.cp_rank,
@@ -10286,6 +10826,14 @@ class PyExecutor:
             track_unique_tokens=self.track_unique_tokens,
             vocab_size=self._num_embeddings,
         )
+        activity = getattr(self, "_conversation_activity", None)
+        if activity is not None and admitted_requests:
+            now = time.monotonic()
+            for request in admitted_requests:
+                if not request.is_child and activity.observe_admission(
+                        request, now):
+                    self._conversation_activity_capture_time = -math.inf
+        return admitted_requests
 
     def _cancel_queued_context_requests(self,
                                         waiting_queue: WaitingQueue) -> None:
@@ -10878,10 +11426,14 @@ class PyExecutor:
 
         cancelled_model_ids = self._cancelled_disagg_model_request_ids()
         excluded_model_ids = cancelled_model_ids
+        if (getattr(self, "kv_cache_transceiver", None) is not None
+                and self.disagg.supports_group_receive_cancellation is True):
+            excluded_model_ids = excluded_model_ids | self._retiring_gen_model_ids(
+                self.active_requests)
         held_failures = self._held_transfer_failures()
         if held_failures and self.dist.pp_size == 1:
             held_requests = [req for req, _ in held_failures.values()]
-            excluded_model_ids = cancelled_model_ids | {
+            excluded_model_ids = excluded_model_ids | {
                 req.py_request_id
                 for req in held_requests
             }
@@ -11021,8 +11573,16 @@ class PyExecutor:
 
     def _forward_multimodal_encoder_step(
             self, scheduled_requests: ScheduledRequests) -> None:
-        """Update the MM cache and encode selected items before LLM prefill."""
+        """Update the MM cache and encode selected items before LLM prefill.
+
+        A rank with no items still enters when attention-DP ranks share one
+        encoder TP pass.
+        """
         scheduled_items = scheduled_requests.scheduled_mm_encoder_items or {}
+        if not scheduled_items and not (
+                self.model_engine.mm_encoder_collective_required
+                and getattr(self, "_mm_encoder_work_possible", True)):
+            return
         try:
             self.model_engine.forward_multimodal_encoder_items(
                 self.active_requests, scheduled_items)
@@ -11036,8 +11596,12 @@ class PyExecutor:
                 scheduled_requests, error_msg, failed_request_ids)
 
     def _has_scheduler_transfer_holds(self) -> bool:
-        return bool(self._held_transfer_failures()
-                    ) or self.disagg.has_local_retiring_gen_receives
+        """Include transfer-owned KV even if the request is no longer schedulable."""
+        transceiver = getattr(self, "kv_cache_transceiver", None)
+        return (bool(self._held_transfer_failures())
+                or self.disagg.has_local_retiring_gen_receives
+                or (transceiver is not None
+                    and transceiver.has_cancelling_gen_pages() is True))
 
     def _reset_scheduler_failure_state(self) -> None:
         self._pending_scheduler_failures: set[int] = set()
@@ -11965,6 +12529,7 @@ class PyExecutor:
         if not candidates:
             return
         held = self._held_transfer_failures()
+        retiring_ids = self._retiring_gen_model_ids(candidates)
         closing = []
         for req in candidates:
             # Beam search needs the sampler's beam finalization. Parked
@@ -11972,6 +12537,7 @@ class PyExecutor:
             cancel_id = (req.parent_request_id
                          if req.is_child else req.py_request_id)
             if (req.py_beam_width != 1 or id(req) in held
+                    or req.py_request_id in retiring_ids
                     or cancel_id in self.canceled_req_ids):
                 continue
             reason = self._first_gen_token_finish_reason(req)
@@ -12553,6 +13119,9 @@ class PyExecutor:
                 self._scheduler_progress_since_vote = True
 
             return outputs
+        except SegmentReplayError:
+            # The rank-crash watchdog releases peers waiting for this rank's generation.
+            raise
         except Exception as e:
             self._maybe_record_hang_diagnostic_phase("forward_error",
                                                      scheduled_requests)
@@ -12877,9 +13446,8 @@ class PyExecutor:
             logger.error(
                 f"Fatal error detected, initiating shutdown: {error_msg}")
             requests = None
-            # Failures parked for in-flight transfers no longer wait: the
-            # executor exits instead of reusing their blocks, and they must
-            # be failed with everything else.
+            # Publish parked failures with everything else. Group-owned GEN
+            # receives still pass through physical retirement below.
             self._held_transfer_failures().clear()
 
             # Drain waiting_queue so that queued-but-not-yet-activated
@@ -12965,6 +13533,8 @@ class PyExecutor:
                     "whose KV blocks a transfer still owns")
         for request in failed_requests:
             req_id = request.py_request_id
+            if is_fatal:
+                self.disagg.retain_fatal_gen_receive(request)
             request.state = LlmRequestState.GENERATION_COMPLETE
             # A context request failing before its first chunk completed has
             # written no KV. Tag it so the V1 KV-cache release skips the
@@ -13125,7 +13695,7 @@ class PyExecutor:
                         source_kv_request_owned=False,
                     )
         self._prefetched_request_ids.discard(request.py_request_id)
-        self.disagg.forget_request(request.py_request_id)
+        self.disagg.forget_request(request)
         for engine in (self.model_engine, self.draft_model_engine):
             release = getattr(getattr(engine, "model", None),
                               "release_request_state", None)
@@ -13137,6 +13707,14 @@ class PyExecutor:
         # Cancellation and request-scoped failures can terminate before the
         # normal post-prefill release point, including with a partial buffer.
         self._release_multimodal_resources(request)
+        # Finished requests can remain in the last batch. Generation no longer
+        # needs the retained MRoPE delta, including its CUDA IPC storage.
+        if request.is_finished:
+            if getattr(request, "py_mrope_position_delta", None) is not None:
+                request.py_mrope_position_delta = None
+            mm_data = getattr(request, "py_multimodal_data", None)
+            if mm_data:
+                mm_data.clear()
         if getattr(request, "py_encoder_output", None) is not None:
             request.py_encoder_output = None
             request.py_encoder_output_ready_event = None
@@ -13237,6 +13815,23 @@ class PyExecutor:
                                 requests=[request],
                                 charge_budget=False)
 
+    def _retiring_gen_model_ids(self,
+                                requests: Iterable[LlmRequest]) -> set[int]:
+        """Exclude cancelled model-idle GEN candidates from admission and first-token success."""
+        tc = getattr(self, "kv_cache_transceiver", None)
+        if tc is None or self.disagg.supports_group_receive_cancellation is not True:
+            return set()
+        closed_wires = tc.closed_gen_admission_ids()
+        return {
+            req.py_request_id
+            for req in requests if req.state in (
+                LlmRequestState.DISAGG_GENERATION_INIT,
+                LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE,
+            ) and tc.supports_idle_request_cancellation(req) is True and (
+                req.py_kv_receive_cancel_outcome is not None
+                or get_unique_rid(req) in closed_wires)
+        }
+
     def _cancelled_disagg_model_request_ids(self) -> set[int]:
         """Identify qualified model work whose next scheduling is cancelled.
 
@@ -13251,8 +13846,7 @@ class PyExecutor:
                 or self.kv_cache_transceiver is None or self.dist.pp_size != 1):
             return set()
         replicated_gen_cancel = self.disagg.requires_gen_cancellation_consensus
-        if (getattr(self, "kv_connector_manager", None) is not None
-                and not replicated_gen_cancel):
+        if self._kv_connector_moves_kv and not replicated_gen_cancel:
             return set()
         restricted_model = (
             getattr(self, "is_encoder_decoder", False)
@@ -13271,7 +13865,19 @@ class PyExecutor:
                 continue
             if request.state not in (LlmRequestState.CONTEXT_INIT,
                                      LlmRequestState.GENERATION_IN_PROGRESS):
-                continue
+                # A pending receive cancellation closes future KV admission and
+                # decode too, even before the request has entered a model batch.
+                if not (request.is_generation_only_request and
+                        (self.disagg.supports_group_receive_cancellation
+                         or self.kv_cache_transceiver.
+                         supports_no_context_gen_cancellation(request) is True)
+                        and self.kv_cache_transceiver.
+                        supports_idle_request_cancellation(request) is True
+                        and request.state in (
+                            LlmRequestState.DISAGG_GENERATION_INIT,
+                            LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE,
+                        )):
+                    continue
             if (self.kv_cache_transceiver.supports_idle_request_cancellation(
                     request) is True or replicated_gen):
                 model_ids.add(request.py_request_id)
@@ -13297,8 +13903,7 @@ class PyExecutor:
         if self.kv_cache_transceiver is None:
             return new_requests
         replicated_gen_cancel = self.disagg.requires_gen_cancellation_consensus
-        if (getattr(self, "kv_connector_manager", None) is not None
-                and not replicated_gen_cancel):
+        if self._kv_connector_moves_kv and not replicated_gen_cancel:
             # A connector owns its requests' cancellation, except where the
             # replicated GEN consensus runs: those requests retire only through
             # the rank vote, which this rank must join even with a connector.
@@ -13361,11 +13966,14 @@ class PyExecutor:
             if (generation_waiting
                     and id(request) in self._held_transfer_failures()):
                 # Progress retirement without replacing the earlier executor error.
-                if self.disagg.request_cancellation(request):
+                if self.disagg.request_cancellation(request, failed=True):
                     request.state = LlmRequestState.DISAGG_TRANS_ERROR
                 continue
-            logically_cancelled = (generation_waiting and
-                                   self.disagg.cancel_gen_logically(request))
+            outcome = (self.disagg.cancel_gen_logically(request) if
+                       generation_waiting else ReceiveCancellation.NOT_HANDLED)
+            if outcome is ReceiveCancellation.FAILED:
+                request.state = LlmRequestState.DISAGG_TRANS_ERROR
+            logically_cancelled = outcome is ReceiveCancellation.CANCELLED
             # Even an unsubmitted CTX request may be in the transceiver's
             # peer-info wait set. Cancel there before a late ready can revive it.
             if not logically_cancelled and not self.disagg.request_cancellation(
@@ -13391,6 +13999,12 @@ class PyExecutor:
                 # block the coordinator's rank-synchronized error cleanup.
                 failed_ids.add(request.py_request_id)
                 continue
+            if (getattr(request, "py_kv_transfer_timed_out", False)
+                    or getattr(request, "py_kv_transfer_committed_cause",
+                               None) is not None):
+                # Count a committed transfer outcome; the client still sees a
+                # cancellation.
+                self.disagg.record_cancelled_transfer_outcome(request)
             request.py_kv_transfer_timed_out = False
             request.finish_by_reason(FinishReason.CANCELLED)
             request.decoding_iter = request.py_decoding_iter
@@ -13477,6 +14091,12 @@ class PyExecutor:
                 # Its prior result is immutable; only transfer obligations
                 # remain. The reaper, not this notification, retires them.
                 continue
+            if (getattr(request, "py_kv_transfer_timed_out", False)
+                    or getattr(request, "py_kv_transfer_committed_cause",
+                               None) is not None):
+                # Count a committed transfer outcome; the client still sees a
+                # cancellation.
+                self.disagg.record_cancelled_transfer_outcome(request)
             request.py_kv_transfer_timed_out = False
             request.finish_by_reason(FinishReason.CANCELLED)
             response = prepare_response(request, publish_metadata=True)
@@ -13528,15 +14148,24 @@ class PyExecutor:
                 and id(request) in self._held_transfer_failures()
                 and self.kv_cache_transceiver.
                 supports_idle_request_cancellation(request) is True):
-            if self.disagg.request_cancellation(request):
+            if self.disagg.request_cancellation(request, failed=True):
                 request.state = LlmRequestState.DISAGG_TRANS_ERROR
             return False
 
         # KV-moving connectors can read destination pages when cancellation
         # finishes the request. Keep that handoff behind physical retirement.
-        if (not self._kv_connector_moves_kv
-                and self.disagg.cancel_gen_logically(request)):
+        outcome = (self.disagg.cancel_gen_logically(request)
+                   if not self._kv_connector_moves_kv else
+                   ReceiveCancellation.NOT_HANDLED)
+        if outcome is ReceiveCancellation.CANCELLED:
             return True
+        if outcome is ReceiveCancellation.PENDING:
+            return False
+        if outcome is ReceiveCancellation.FAILED:
+            request.state = LlmRequestState.DISAGG_TRANS_ERROR
+            # The local destination may already be safe while a TP peer is
+            # retaining an accessor. Preserve failure until that access ends.
+            return self.disagg.request_cancellation(request)
         if (connector is None
                 and self.disagg.supports_logical_context_cancellation(request)):
             if request.py_request_id in getattr(self, "inflight_req_ids", ()):
@@ -13552,6 +14181,11 @@ class PyExecutor:
             return False
 
         if not self._is_request_in_transmission(request):
+            if (request.state == LlmRequestState.DISAGG_GENERATION_INIT
+                    and self.kv_cache_transceiver.
+                    supports_no_context_gen_cancellation(request) is True):
+                # Even a session-free INIT may own cache-manager admission work.
+                return self.disagg.request_cancellation(request)
             return True
 
         if self.disagg.inflight_cancel_active():
@@ -13614,19 +14248,33 @@ class PyExecutor:
             py_request_id for request in ready_to_cancel
             if request.py_request_id not in aligned_ids)
         for request in aligned:
+            if (self._kv_connector_moves_kv
+                    and (getattr(request, "py_kv_receive_cancel_outcome",
+                                 None) is ReceiveCancellation.FAILED
+                         or getattr(request, "py_kv_receive_cancel_disposition",
+                                    None) is ReceiveCancellation.FAILED)):
+                # Retirement permits error cleanup, not a save of the failed KV.
+                request.state = LlmRequestState.DISAGG_TRANS_ERROR
+                continue
             if (request.state == LlmRequestState.DISAGG_TRANS_ERROR
                     and request.is_generation_only_request
-                    and self.kv_cache_transceiver is not None
-                    and getattr(self, "kv_connector_manager", None) is None and
-                (self.kv_cache_transceiver.supports_idle_request_cancellation(
-                    request) is True
-                 or getattr(self.kv_cache_transceiver, "_agent_recovery",
-                            False) is True)):
+                    and self.kv_cache_transceiver is not None and
+                ((not self._kv_connector_moves_kv and self.kv_cache_transceiver.
+                  supports_idle_request_cancellation(request) is True) or
+                 (getattr(self, "kv_connector_manager", None) is None
+                  and getattr(self.kv_cache_transceiver, "_agent_recovery",
+                              False) is True))):
                 # Drop the pending cancel so synchronized error cleanup
                 # can report the committed failure without rewriting it.
                 continue
             # Mark requests as finished, then, we reuse all existing code
             # to clean up the KV cache resources.
+            if (getattr(request, "py_kv_transfer_timed_out", False)
+                    or getattr(request, "py_kv_transfer_committed_cause",
+                               None) is not None):
+                # Count a committed transfer outcome; the client still sees a
+                # cancellation.
+                self.disagg.record_cancelled_transfer_outcome(request)
             request.py_kv_transfer_timed_out = False
             request.finish_by_reason(FinishReason.CANCELLED)
             request.decoding_iter = request.py_decoding_iter
@@ -13672,6 +14320,10 @@ class PyExecutor:
 
         if self.enable_attention_dp and self.dist.world_size != 1:
             if not self.gather_all_responses:
+                # vars(): worker_main sets the hook on the instance, which a Mock stand-in is not.
+                packer = vars(self).get("peer_response_packer")
+                if packer and self.dist.rank != 0 and responses:
+                    responses = packer(responses)
                 responses_list = self.dist.tp_gather(responses)
             else:
                 responses_list = self.dist.allgather(responses)
@@ -13914,7 +14566,8 @@ class PyExecutor:
                     new_active_requests.append(request)
                     continue
 
-                is_cancelled = self.disagg.request_cancellation(request)
+                is_cancelled = self.disagg.request_cancellation(request,
+                                                                failed=True)
                 if is_cancelled:
                     # _handle_errors enters response collectives under ADP.
                     # Defer it until the rank-uniform vote below.
@@ -14191,13 +14844,6 @@ class PyExecutor:
             self.draft_kv_cache_manager.reset_reuse_state()
         if route_capture is not None and not clear_routes_in_manager:
             route_capture.clear_shared()
-
-    def validate_sleep_tags(self, tags: List[ExecutorMemoryType]) -> None:
-        """Reject runtime-memory tags unsupported by the active KV manager."""
-        if (self._is_kv_manager_v2 and ExecutorMemoryType.KV_CACHE in tags):
-            raise ValueError(
-                "KV_CACHE sleep is not supported with KVCacheManagerV2 because "
-                "its main pools are not managed by tagged virtual memory.")
 
     def invalidate_v1_prefix_cache_for_sleep(
             self, tags: List[ExecutorMemoryType]) -> None:

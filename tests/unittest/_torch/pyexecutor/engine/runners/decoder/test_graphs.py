@@ -6,6 +6,7 @@ import collections
 import contextlib
 import unittest
 from collections.abc import Iterator
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
@@ -786,6 +787,159 @@ def test_dynamic_warmup_graphs_match_replay_schedule(schedule: dict[int, int]) -
     assert len(graphs) == len(reachable_graphs)
 
 
+@pytest.fixture
+def lora_graph_warmup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[DecoderCudaGraphs, ResourceManager, list[str]]:
+    events: list[str] = []
+    requests = Mock()
+    requests.create_cuda_graph_warmup_request.return_value = ScheduledRequests()
+    requests.release_batch_context.side_effect = lambda request, resources: (
+        contextlib.nullcontext(request)
+    )
+    graphs = decoder_graphs(
+        decoder_config(cuda_graph_batch_sizes=[1, 2]),
+        mapping=Mapping(world_size=2, rank=0, pp_size=2),
+        cuda_graph_runner=Mock(
+            enabled=True, is_warmup_only=True, short_long_seq_len_threshold=None
+        ),
+        dummy_requests=requests,
+        metadata=SimpleNamespace(spec_metadata=None),
+        lora=SimpleNamespace(cuda_graph_manager=object()),
+        forward_warmup=Mock(side_effect=lambda *args, **kwargs: events.append("forward")),
+    )
+    tuner = SimpleNamespace(
+        cache_pp_recv=lambda: events.append("cache_pp_recv"),
+        cache_pp_send=lambda: events.append("cache_pp_send"),
+        clean_pp_flag=lambda: events.append("clean_pp_flag"),
+    )
+    module = "tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs"
+    monkeypatch.delenv("TLLM_AUTOTUNER_CACHE_PATH", raising=False)
+    monkeypatch.setattr(f"{module}.AutoTuner.get", lambda: tuner)
+    monkeypatch.setattr(f"{module}.autotune", lambda **kwargs: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("synchronize"))
+    return graphs, ResourceManager({}), events
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("mode", ["lora", "disabled", "no_lora", "capture"])
+def test_lora_graph_warmup_hands_pp_cache_off_before_each_gpu_wait(
+    lora_graph_warmup: tuple[DecoderCudaGraphs, ResourceManager, list[str]], mode: str
+) -> None:
+    graphs, resources, events = lora_graph_warmup
+    if mode == "disabled":
+        graphs._config = replace(graphs._config, enable_autotuner=False)
+    elif mode == "no_lora":
+        graphs._lora.cuda_graph_manager = None
+    elif mode == "capture":
+        graphs.cuda_graph_runner.is_warmup_only = False
+
+    graphs.run_cuda_graph_warmup(resources)
+
+    if mode == "lora":
+        assert events == [
+            "forward",
+            "cache_pp_recv",
+            "cache_pp_send",
+            "clean_pp_flag",
+            "synchronize",
+        ] * 2 + ["clean_pp_flag"]
+    else:
+        assert events == ["forward", "synchronize"] * 2
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("graphs_enabled", [True, False])
+def test_lora_graph_warmup_without_a_forward_hands_pp_cache_off_once(
+    lora_graph_warmup: tuple[DecoderCudaGraphs, ResourceManager, list[str]],
+    graphs_enabled: bool,
+) -> None:
+    graphs, resources, events = lora_graph_warmup
+    graphs.cuda_graph_runner.enabled = graphs_enabled
+    graphs._dummy_requests.create_cuda_graph_warmup_request.return_value = None
+
+    graphs.run_cuda_graph_warmup(resources)
+
+    assert events == ["cache_pp_recv", "cache_pp_send", "clean_pp_flag"]
+
+
+@pytest.mark.cpu_only
+def test_lora_graph_warmup_failure_does_not_repeat_a_completed_handoff(
+    lora_graph_warmup: tuple[DecoderCudaGraphs, ResourceManager, list[str]],
+) -> None:
+    graphs, resources, events = lora_graph_warmup
+    graphs._forward_warmup.side_effect = [None, RuntimeError("warmup failed")]
+
+    with pytest.raises(RuntimeError, match="warmup failed"):
+        graphs.run_cuda_graph_warmup(resources)
+
+    assert events == [
+        "cache_pp_recv",
+        "cache_pp_send",
+        "clean_pp_flag",
+        "synchronize",
+        "clean_pp_flag",
+    ]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("graphs_enabled", [True, False])
+def test_lora_graph_warmup_failed_handoff_is_not_retried(
+    lora_graph_warmup: tuple[DecoderCudaGraphs, ResourceManager, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    graphs_enabled: bool,
+) -> None:
+    graphs, resources, events = lora_graph_warmup
+    graphs.cuda_graph_runner.enabled = graphs_enabled
+    receive = Mock(side_effect=RuntimeError("cache receive failed"))
+    send = Mock()
+    tuner = SimpleNamespace(
+        cache_pp_recv=receive,
+        cache_pp_send=send,
+        clean_pp_flag=lambda: events.append("clean_pp_flag"),
+    )
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs.AutoTuner.get",
+        lambda: tuner,
+    )
+
+    with pytest.raises(RuntimeError, match="cache receive failed"):
+        graphs.run_cuda_graph_warmup(resources)
+
+    receive.assert_called_once_with()
+    send.assert_not_called()
+    assert events == (["forward"] if graphs_enabled else []) + ["clean_pp_flag"]
+
+
+@pytest.mark.cpu_only
+def test_lora_graph_handoff_covers_additional_warmup_forwards_only_in_scope(
+    lora_graph_warmup: tuple[DecoderCudaGraphs, ResourceManager, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graphs, resources, events = lora_graph_warmup
+
+    def additional_warmup(resource_manager: ResourceManager) -> None:
+        graphs.forward_discarded_warmup(
+            ScheduledRequests(), resource_manager, enable_spec_decode=False, runtime_draft_len=0
+        )
+        torch.cuda.synchronize()
+
+    monkeypatch.setattr(graphs, "_capture_additional_cuda_graphs", additional_warmup)
+
+    graphs.run_cuda_graph_warmup(resources)
+    graphs.forward_discarded_warmup(
+        ScheduledRequests(), resources, enable_spec_decode=False, runtime_draft_len=0
+    )
+
+    assert events == [
+        "forward",
+        "cache_pp_recv",
+        "cache_pp_send",
+        "clean_pp_flag",
+        "synchronize",
+    ] * 3 + ["clean_pp_flag", "forward"]
+
+
 class TestWarmupCleanup(unittest.TestCase):
     @pytest.mark.cpu_only
     def test_cuda_graph_metrics_exclude_piecewise_stages(self) -> None:
@@ -960,6 +1114,91 @@ def test_prefill_capture_skips_break_graphs_without_graphable_breaks(
     # Bucket 128 exceeds max_num_tokens // 4, so only bucket 16 is a candidate.
     captured = [c.args[1] for c in capture_break_graphs.call_args_list]
     assert captured == ([16] if graphable_breaks else [])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("peers_agree", [False, True])
+def test_prefill_capture_gates_are_agreed_across_ranks(peers_agree: bool) -> None:
+    """Each bucket is captured, and its break graphs too, on all ranks or none, so the
+    ranks keep the same buckets and the prefill graph vote picks one for all of them."""
+    dummy_requests = MagicMock()
+    dummy_requests.release_batch_context.return_value.__enter__.return_value = object()
+    graphs = decoder_graphs(
+        decoder_config(
+            prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+            prefill_cuda_graph_num_tokens=[16],
+            max_num_tokens=256,
+        ),
+        dummy_requests=dummy_requests,
+    )
+    graphs._metadata.attn_metadata.decoder_replay_plan = None
+    runner = Mock(metrics={}, num_break_graphs=0)
+    runner.capture.side_effect = lambda num_tokens, forward, scope, can_capture: can_capture()
+    runner.has_graphable_breaks.return_value = True
+    graphs.breakable_cuda_graph_runner = runner
+    graphs._metrics = collections.defaultdict(float)
+    local_flags = []
+
+    def agree_flag(flag: bool) -> bool:
+        # Stand-in for the all-gather: a peer answers peers_agree.
+        local_flags.append(flag)
+        return flag and peers_agree
+
+    with (
+        patch.object(graphs._agreement, "agree_flag", side_effect=agree_flag),
+        patch.object(graphs, "_capture_break_graphs") as capture_break_graphs,
+        patch("torch.cuda.mem_get_info", return_value=(0, 0)),
+        patch("torch.cuda.synchronize"),
+    ):
+        graphs._capture_prefill_cuda_graphs(ResourceManager({}))
+
+    # Capture, then break graphs: this rank says yes to both, and its peer decides.
+    assert local_flags == [True, True]
+    assert capture_break_graphs.call_count == int(peers_agree)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("vote_passed", [False, True])
+def test_prefill_step_reaches_the_staged_input_vote_only_after_the_graph_vote(
+    vote_passed: bool,
+) -> None:
+    """The staged-input agreement runs inside BreakableCUDAGraphRunner.execute, so a step
+    the prefill graph vote turned down runs eagerly with no added all-gather."""
+    from tensorrt_llm._torch.utils import (
+        get_per_request_prefill_cuda_graph_flag,
+        set_per_request_prefill_cuda_graph_flag,
+    )
+
+    graphs = decoder_graphs(
+        decoder_config(
+            prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+            prefill_cuda_graph_num_tokens=[8],
+        )
+    )
+    runner = Mock(is_capturing_break_graphs=False, is_warming_up=False)
+    runner.has_graph.return_value = True
+    graphs.breakable_cuda_graph_runner = runner
+    run_model = Mock()
+    incoming_flag = get_per_request_prefill_cuda_graph_flag()
+    set_per_request_prefill_cuda_graph_flag(vote_passed)
+    try:
+        graphs._run(
+            None,
+            {"input_ids": torch.zeros(8, dtype=torch.int)},
+            run_model,
+            Mock(),
+            attn_metadata=None,
+            draft_kv_cache_manager=None,
+            moe_load_balancer=None,
+            enable_spec_decode=False,
+            gather_context_logits=False,
+            position_id_offsets=None,
+        )
+    finally:
+        set_per_request_prefill_cuda_graph_flag(incoming_flag)
+
+    assert runner.execute.call_count == int(vote_passed)
+    assert run_model.call_count == int(not vote_passed)
 
 
 class _SplitMetadata:
