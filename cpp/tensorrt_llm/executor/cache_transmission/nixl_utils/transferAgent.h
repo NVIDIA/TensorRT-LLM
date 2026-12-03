@@ -220,6 +220,13 @@ public:
         return mNumaNode;
     }
 
+    /// Descriptor count passed to postXferRequest by the most recent submitTransferRequests call
+    /// after VMM splitting and VRAM/DRAM coalescing (programmatic observability for tests).
+    [[nodiscard]] std::size_t getLastSubmittedDescCount() const noexcept
+    {
+        return mLastSubmittedDescCount.load(std::memory_order_relaxed);
+    }
+
 private:
     /// Counts requests admitted by shouldUseBounce (see getBounceSubmitCount).
     std::atomic<std::uint64_t> mBounceSubmitCount{0};
@@ -242,6 +249,7 @@ private:
     uint64_t mProgressThreadDelayUs{0};
     uint32_t mNumWorkers{1};
     std::optional<int> mNumaNode{std::nullopt};
+    std::atomic<std::size_t> mLastSubmittedDescCount{0};
     std::atomic<bool> mShutdown{false};
 
     /// Serializes (a) wrapper-map mutations vs reads and (b) drain-on-shutdown.

@@ -7582,6 +7582,7 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
 
     nixl_progress_thread_delay_us: NonNegativeInt = Field(
         default=2000,
+        le=2_147_483_647,
         description=
         "Event-wait timeout in microseconds for the NIXL progress thread "
         "(nixlAgentConfig::pthrDelay) on disaggregated KV transceiver agents. "

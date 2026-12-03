@@ -33,6 +33,8 @@ from tensorrt_llm.tensorrt_llm_transfer_agent_binding import TransferStatus as C
 
 from ..base.agent import BaseTransferAgent, RegMemoryDescs, TransferRequest, TransferStatus
 
+_MAX_PROGRESS_THREAD_DELAY_US = (1 << 31) - 1
+
 
 class BindingsNixlTransferStatus(TransferStatus):
     """TransferStatus wrapper using C++ bindings with GIL release."""
@@ -148,9 +150,10 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         numa_node: int | None = None,
         **kwargs,
     ):
-        if progress_thread_delay_us < 0:
+        if progress_thread_delay_us < 0 or progress_thread_delay_us > _MAX_PROGRESS_THREAD_DELAY_US:
             raise ValueError(
-                f"progress_thread_delay_us must be non-negative, got {progress_thread_delay_us}"
+                f"progress_thread_delay_us must be in [0, {_MAX_PROGRESS_THREAD_DELAY_US}], "
+                f"got {progress_thread_delay_us}"
             )
         if num_workers is not None and num_workers <= 0:
             raise ValueError(f"num_workers must be positive, got {num_workers}")

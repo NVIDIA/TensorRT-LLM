@@ -12,6 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
+import glob
 import ipaddress
 import os
 import socket
@@ -21,6 +23,12 @@ import numpy as np
 import pytest
 
 _RETAINED_IN_PROGRESS_TRANSFER_ROOTS: list[object] = []
+
+# Pin deterministic UCX settings before the native backend selector caches
+# TRTLLM_NIXL_KVCACHE_BACKEND on first agent construction. Deliberately do NOT
+# clear UCX_NET_DEVICES (cluster images pin it to a bindable interface).
+os.environ["TRTLLM_NIXL_KVCACHE_BACKEND"] = "UCX"
+os.environ["UCX_TLS"] = "^ib,gdr_copy"
 
 # Try to import the transfer agent binding module
 try:
@@ -536,9 +544,37 @@ class TestNixlTransferAgent:
 
     def test_role_isolated_delay_workers_and_numa_affinity(self):
         """Agents in one process keep isolated progress delays, worker counts, and NUMA affinity."""
+        # Values above INT_MAX would turn negative when NIXL/UCX casts to int for poll().
+        with pytest.raises(RuntimeError, match="progressThreadDelayUs"):
+            tab.NixlTransferAgent(
+                tab.BaseAgentConfig(
+                    name="agent_overflow_delay",
+                    use_prog_thread=True,
+                    progress_thread_delay_us=(1 << 31),
+                )
+            )
+
         caller_affinity_before = (
             os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
         )
+
+        # Pick a NUMA node that overlaps but strictly narrows the caller's CPU mask so
+        # affinity narrowing and restoration are actively exercised when topology permits.
+        narrowing_node = None
+        if caller_affinity_before:
+            for path in sorted(glob.glob("/sys/devices/system/node/node*/cpulist")):
+                node_name = os.path.basename(os.path.dirname(path))
+                if not node_name.startswith("node") or not node_name[4:].isdigit():
+                    continue
+                try:
+                    with open(path) as f:
+                        node_cpus = set(tab.NixlTransferAgent.parse_cpu_list(f.read()))
+                except OSError:
+                    continue
+                overlap = caller_affinity_before & node_cpus
+                if overlap and len(overlap) < len(caller_affinity_before):
+                    narrowing_node = int(node_name[4:])
+                    break
 
         disagg_cfg = tab.BaseAgentConfig(
             name="agent_disagg_role",
@@ -547,7 +583,7 @@ class TestNixlTransferAgent:
             progress_thread_delay_us=2000,
             num_workers=2,
             enable_numa_affinity=True,
-            numa_node=0,
+            numa_node=narrowing_node,
         )
         remote_kv_cfg = tab.BaseAgentConfig(
             name="agent_remote_kv_role",
@@ -558,22 +594,25 @@ class TestNixlTransferAgent:
             enable_numa_affinity=False,
         )
 
-        disagg_agent = tab.NixlTransferAgent(disagg_cfg)
-        remote_kv_agent = tab.NixlTransferAgent(remote_kv_cfg)
-        try:
+        with contextlib.ExitStack() as stack:
+            disagg_agent = tab.NixlTransferAgent(disagg_cfg)
+            stack.callback(disagg_agent.shutdown)
+
+            if narrowing_node is not None:
+                assert disagg_agent.numa_node == narrowing_node
+                assert os.sched_getaffinity(0) == caller_affinity_before
+
+            remote_kv_agent = tab.NixlTransferAgent(remote_kv_cfg)
+            stack.callback(remote_kv_agent.shutdown)
+
             assert disagg_agent.progress_thread_delay_us == 2000
             assert disagg_agent.num_workers == 2
             assert remote_kv_agent.progress_thread_delay_us == 0
             assert remote_kv_agent.num_workers == 1
             assert remote_kv_agent.numa_node is None
-            if caller_affinity_before is not None:
-                assert os.sched_getaffinity(0) == caller_affinity_before
-        finally:
-            disagg_agent.shutdown()
-            remote_kv_agent.shutdown()
 
     def test_dram_coalesced_transfer(self):
-        """Contiguous multi-page DRAM transfers coalesce safely within registered regions."""
+        """Contiguous multi-page DRAM transfers coalesce safely and honor peer reload replacement."""
         if not HAS_TORCH:
             pytest.skip("PyTorch required for DRAM tensor allocation")
 
@@ -589,20 +628,37 @@ class TestNixlTransferAgent:
         cfg_b = tab.BaseAgentConfig(
             name="dram_coal_b", use_prog_thread=True, progress_thread_delay_us=2000, num_workers=2
         )
-        agent_a = tab.NixlTransferAgent(cfg_a)
-        agent_b = tab.NixlTransferAgent(cfg_b)
         src_reg = tab.MemoryDescs(
             tab.MemoryType.DRAM, [tab.MemoryDesc(src.data_ptr(), src.numel() * 4, 0)]
         )
         dst_reg = tab.MemoryDescs(
             tab.MemoryType.DRAM, [tab.MemoryDesc(dst.data_ptr(), dst.numel() * 4, 0)]
         )
-        try:
-            agent_a.register_memory(src_reg)
-            agent_b.register_memory(dst_reg)
-            agent_a.load_remote_agent("dram_coal_b", agent_b.get_local_agent_desc())
 
-            # Pass out-of-order contiguous page descriptors across a single registered region.
+        transfer_in_flight = False
+
+        def _safe_deregister(agent, reg):
+            if transfer_in_flight:
+                return
+            try:
+                agent.deregister_memory(reg)
+            except Exception:
+                pass
+
+        with contextlib.ExitStack() as stack:
+            agent_a = tab.NixlTransferAgent(cfg_a)
+            stack.callback(agent_a.shutdown)
+            agent_b = tab.NixlTransferAgent(cfg_b)
+            stack.callback(agent_b.shutdown)
+
+            agent_a.register_memory(src_reg)
+            stack.callback(_safe_deregister, agent_a, src_reg)
+            agent_b.register_memory(dst_reg)
+            stack.callback(_safe_deregister, agent_b, dst_reg)
+
+            peer_desc = agent_b.get_local_agent_desc()
+            agent_a.load_remote_agent("dram_coal_b", peer_desc)
+
             order = list(range(num_pages - 1, -1, -1))
             src_descs = tab.MemoryDescs(
                 tab.MemoryType.DRAM,
@@ -613,14 +669,40 @@ class TestNixlTransferAgent:
                 [tab.MemoryDesc(dst.data_ptr() + i * page_bytes, page_bytes, 0) for i in order],
             )
             req = tab.TransferRequest(tab.TransferOp.WRITE, src_descs, dst_descs, "dram_coal_b")
+            transfer_in_flight = True
             status = agent_a.submit_transfer_requests(req)
-            assert status.wait(timeout_ms=5000) == tab.TransferState.SUCCESS
+            state = status.wait(timeout_ms=5000)
+            if state != tab.TransferState.IN_PROGRESS:
+                transfer_in_flight = False
+                status.release()
+            assert state == tab.TransferState.SUCCESS
+            assert agent_a.last_submitted_desc_count == 1
             assert torch.equal(src, dst)
-        finally:
-            agent_a.deregister_memory(src_reg)
-            agent_b.deregister_memory(dst_reg)
-            agent_a.shutdown()
-            agent_b.shutdown()
+
+            # Reload the same peer with a backend-only descriptor (no DRAM region table):
+            # stale DRAM bounds must be erased so the transfer falls back to uncoalesced spans.
+            dst.zero_()
+            agent_a.load_remote_agent("dram_coal_b", tab.AgentDesc(peer_desc.backend_agent_desc))
+            src_descs_2 = tab.MemoryDescs(
+                tab.MemoryType.DRAM,
+                [tab.MemoryDesc(src.data_ptr() + i * page_bytes, page_bytes, 0) for i in order],
+            )
+            dst_descs_2 = tab.MemoryDescs(
+                tab.MemoryType.DRAM,
+                [tab.MemoryDesc(dst.data_ptr() + i * page_bytes, page_bytes, 0) for i in order],
+            )
+            req_2 = tab.TransferRequest(
+                tab.TransferOp.WRITE, src_descs_2, dst_descs_2, "dram_coal_b"
+            )
+            transfer_in_flight = True
+            status_2 = agent_a.submit_transfer_requests(req_2)
+            state_2 = status_2.wait(timeout_ms=5000)
+            if state_2 != tab.TransferState.IN_PROGRESS:
+                transfer_in_flight = False
+                status_2.release()
+            assert state_2 == tab.TransferState.SUCCESS
+            assert agent_a.last_submitted_desc_count == num_pages
+            assert torch.equal(src, dst)
 
 
 # =============================================================================

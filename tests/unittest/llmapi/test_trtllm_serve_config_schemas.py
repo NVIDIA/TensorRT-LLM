@@ -332,6 +332,11 @@ _COLD_PAGE_FORMAT_CASES = [
         ),
         (
             generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"nixl_progress_thread_delay_us": 2_147_483_648}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
             {"cache_transceiver_config": {"nixl_num_workers": 0}},
             False,
         ),

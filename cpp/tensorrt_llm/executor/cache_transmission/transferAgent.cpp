@@ -275,6 +275,17 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
     if (srcVec.empty())
         return {srcDescs, dstDescs};
 
+    if (!isVram)
+    {
+        for (size_t i = 0; i < srcVec.size(); ++i)
+        {
+            if (srcVec[i].getLen() != dstVec[i].getLen() || srcVec[i].getLen() == 0)
+            {
+                return {srcDescs, dstDescs};
+            }
+        }
+    }
+
     // Sort pair indices by (src deviceId, src addr) so pairs that are contiguous in memory become
     // adjacent, maximizing coalescing regardless of input order. Pairs are independent transfers,
     // so reordering is safe. The sort only serves coalescing; with it disabled, keep input order.
@@ -298,14 +309,16 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
     outDst.reserve(dstVec.size());
 
     // Region info of the last emitted piece. Invariant: every emitted desc lies within a single
-    // chunk on both sides, so a merge is legal iff the new piece is contiguous, in the same region,
-    // and does not start on a chunk boundary (starting on a boundary means the merge would cross it).
+    // chunk and a single registered region on both sides, so a merge is legal iff the new piece
+    // is contiguous, in the same region, stays within that region's totalLen, and does not start
+    // on a chunk boundary (starting on a boundary means the merge would cross it).
     size_t prevSrcChunkSize = 0, prevDstChunkSize = 0;
     uintptr_t prevSrcBase = 0, prevDstBase = 0;
+    size_t prevSrcTotalLen = 0, prevDstTotalLen = 0;
 
-    auto emitPiece
-        = [&](uintptr_t srcAddr, uintptr_t dstAddr, size_t len, uint32_t srcDev, uint32_t dstDev, size_t srcChunkSize,
-              uintptr_t srcBase, size_t dstChunkSize, uintptr_t dstBase, bool regionsKnown)
+    auto emitPiece = [&](uintptr_t srcAddr, uintptr_t dstAddr, size_t len, uint32_t srcDev, uint32_t dstDev,
+                         size_t srcChunkSize, uintptr_t srcBase, size_t srcTotalLen, size_t dstChunkSize,
+                         uintptr_t dstBase, size_t dstTotalLen, bool regionsKnown)
     {
         if (enableCoalesce && regionsKnown && !outSrc.empty())
         {
@@ -313,11 +326,20 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
             auto const& lastDst = outDst.back();
             bool contiguous = lastSrc.getAddr() + lastSrc.getLen() == srcAddr && lastSrc.getDeviceId() == srcDev
                 && lastDst.getAddr() + lastDst.getLen() == dstAddr && lastDst.getDeviceId() == dstDev;
-            bool sameSrcRegion = srcChunkSize == prevSrcChunkSize && srcBase == prevSrcBase;
-            bool sameDstRegion = dstChunkSize == prevDstChunkSize && dstBase == prevDstBase;
+            bool sameSrcRegion
+                = srcChunkSize == prevSrcChunkSize && srcBase == prevSrcBase && srcTotalLen == prevSrcTotalLen;
+            bool sameDstRegion
+                = dstChunkSize == prevDstChunkSize && dstBase == prevDstBase && dstTotalLen == prevDstTotalLen;
             bool srcWithinChunk = srcChunkSize == 0 || (srcAddr - srcBase) % srcChunkSize != 0;
             bool dstWithinChunk = dstChunkSize == 0 || (dstAddr - dstBase) % dstChunkSize != 0;
-            if (contiguous && sameSrcRegion && sameDstRegion && srcWithinChunk && dstWithinChunk)
+            bool srcWithinRegion = lastSrc.getAddr() >= prevSrcBase
+                && lastSrc.getLen() <= prevSrcTotalLen - (lastSrc.getAddr() - prevSrcBase)
+                && len <= prevSrcTotalLen - (lastSrc.getAddr() - prevSrcBase) - lastSrc.getLen();
+            bool dstWithinRegion = lastDst.getAddr() >= prevDstBase
+                && lastDst.getLen() <= prevDstTotalLen - (lastDst.getAddr() - prevDstBase)
+                && len <= prevDstTotalLen - (lastDst.getAddr() - prevDstBase) - lastDst.getLen();
+            if (contiguous && sameSrcRegion && sameDstRegion && srcWithinChunk && dstWithinChunk && srcWithinRegion
+                && dstWithinRegion)
             {
                 outSrc.back() = MemoryDesc{lastSrc.getAddr(), lastSrc.getLen() + len, srcDev};
                 outDst.back() = MemoryDesc{lastDst.getAddr(), lastDst.getLen() + len, dstDev};
@@ -328,8 +350,10 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
         outDst.emplace_back(dstAddr, len, dstDev);
         prevSrcChunkSize = srcChunkSize;
         prevSrcBase = srcBase;
+        prevSrcTotalLen = srcTotalLen;
         prevDstChunkSize = dstChunkSize;
         prevDstBase = dstBase;
+        prevDstTotalLen = dstTotalLen;
     };
 
     // One-entry region cache per side: after sorting, consecutive pairs almost always fall in the
@@ -342,27 +366,36 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
         bool valid = false;
     };
 
-    // Returns {chunkSize, regionBase, found}. A miss means the address is not covered by any
-    // region metadata (e.g. the peer did not send its region info). Two misses both look like
-    // {0, 0} yet may belong to two distinct regions, so pieces with a missed lookup on either
-    // side are never merged — a merge could silently cross a chunk or registration boundary.
-    auto cachedLookup = [](uintptr_t addr, VramRegionMap const& regionMap, RegionCache& cache)
+    // Returns {chunkSize, regionBase, totalLen, found}. A miss means the address (or full span when
+    // requireFullSpan is true) is not covered by a single known registration (e.g. overlapping DRAM
+    // registrations or a peer without region metadata). Two misses both look like {0, 0, 0} yet may
+    // belong to distinct regions, so pieces with a missed lookup on either side are never merged.
+    auto cachedLookup
+        = [](uintptr_t addr, size_t len, bool requireFullSpan, VramRegionMap const& regionMap, RegionCache& cache)
     {
-        if (cache.valid && addr >= cache.base && addr - cache.base < cache.totalLen)
+        auto covers = [addr, len, requireFullSpan](uintptr_t base, size_t totalLen) noexcept -> bool
         {
-            return std::tuple<size_t, uintptr_t, bool>{cache.chunkSize, cache.base, true};
+            if (addr < base || addr - base >= totalLen)
+            {
+                return false;
+            }
+            return !requireFullSpan || len <= totalLen - (addr - base);
+        };
+        if (cache.valid && covers(cache.base, cache.totalLen))
+        {
+            return std::tuple<size_t, uintptr_t, size_t, bool>{cache.chunkSize, cache.base, cache.totalLen, true};
         }
         auto it = regionMap.upper_bound(addr);
         if (it != regionMap.begin())
         {
             --it;
-            if (addr >= it->first && addr - it->first < it->second.totalLen)
+            if (covers(it->first, it->second.totalLen))
             {
                 cache = {it->first, it->second.totalLen, it->second.chunkSize, true};
-                return std::tuple<size_t, uintptr_t, bool>{cache.chunkSize, cache.base, true};
+                return std::tuple<size_t, uintptr_t, size_t, bool>{cache.chunkSize, cache.base, cache.totalLen, true};
             }
         }
-        return std::tuple<size_t, uintptr_t, bool>{0, 0, false};
+        return std::tuple<size_t, uintptr_t, size_t, bool>{0, 0, 0, false};
     };
 
     RegionCache srcCache, dstCache;
@@ -371,8 +404,10 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
     {
         auto const& src = srcVec[idx];
         auto const& dst = dstVec[idx];
-        auto [srcChunkSize, srcBase, srcFound] = cachedLookup(src.getAddr(), localRegionMap, srcCache);
-        auto [dstChunkSize, dstBase, dstFound] = cachedLookup(dst.getAddr(), remoteRegionMap, dstCache);
+        auto [srcChunkSize, srcBase, srcTotalLen, srcFound]
+            = cachedLookup(src.getAddr(), src.getLen(), !isVram, localRegionMap, srcCache);
+        auto [dstChunkSize, dstBase, dstTotalLen, dstFound]
+            = cachedLookup(dst.getAddr(), dst.getLen(), !isVram, remoteRegionMap, dstCache);
 
         uintptr_t srcAddr = src.getAddr();
         uintptr_t dstAddr = dst.getAddr();
@@ -394,7 +429,7 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
 
             size_t pieceSize = std::min({remaining, srcPieceSize, dstPieceSize});
             emitPiece(srcAddr, dstAddr, pieceSize, src.getDeviceId(), dst.getDeviceId(), srcChunkSize, srcBase,
-                dstChunkSize, dstBase, srcFound && dstFound);
+                srcTotalLen, dstChunkSize, dstBase, dstTotalLen, srcFound && dstFound);
             srcAddr += pieceSize;
             dstAddr += pieceSize;
             remaining -= pieceSize;

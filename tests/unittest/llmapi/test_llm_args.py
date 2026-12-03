@@ -5181,6 +5181,11 @@ class TestStrictBaseModelArbitraryArgs:
         with pytest.raises(ValidationError):
             CacheTransceiverConfig(nixl_progress_thread_delay_us=-1)
         with pytest.raises(ValidationError):
+            CacheTransceiverConfig(nixl_progress_thread_delay_us=2_147_483_648)
+        assert CacheTransceiverConfig(
+            nixl_progress_thread_delay_us=2_147_483_647
+        ).nixl_progress_thread_delay_us == 2_147_483_647
+        with pytest.raises(ValidationError):
             CacheTransceiverConfig(nixl_num_workers=0)
         with pytest.raises(ValidationError):
             CacheTransceiverConfig(nixl_num_workers=-2)
