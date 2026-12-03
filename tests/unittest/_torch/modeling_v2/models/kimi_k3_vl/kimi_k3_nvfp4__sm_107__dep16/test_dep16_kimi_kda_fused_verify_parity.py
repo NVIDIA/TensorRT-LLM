@@ -188,7 +188,7 @@ def _reference_verify(rt, x2d, num_steps, layer_cache, conv_pool, ssm_pool, slot
     the layer's own projections in front and its gated output RMSNorm behind. Each step's conv
     window and state go to ``layer_cache``'s intermediate buffers. Returns the normalized core
     ``[tokens, H, D]``."""
-    from fla.ops.kda import fused_recurrent_kda
+    from test_common.fla_utils import fused_recurrent_kda_reference as fused_recurrent_kda
 
     d, hd, heads = rt.proj_size, rt.head_dim, rt.num_heads
     batch = x2d.shape[0] // num_steps
@@ -309,25 +309,29 @@ def _make_kvcm_replay_manager(num_heads):
     from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.cache.k3_sm107_cache_manager import (  # noqa: E501
         KimiK3Sm107CacheManager,
     )
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
     from tensorrt_llm.mapping import Mapping
 
     return KimiK3Sm107CacheManager(
-        mamba_d_state=K,
-        mamba_d_conv=W,
-        mamba_num_heads=num_heads,
-        mamba_n_groups=num_heads,
-        mamba_head_dim=K,
-        mamba_num_layers=2,
-        mamba_layer_mask=[True, True],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=K,
+            conv_kernel=W,
+            num_heads=num_heads,
+            n_groups=num_heads,
+            head_dim=K,
+            mamba_layer_mask=[True, True],
+            target_full_attention_layer_mask=[False, False],
+            num_mamba_layers=2,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(
             max_tokens=128, host_cache_size=64 << 20, enable_block_reuse=False
         ),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=0,
         num_kv_heads=0,
         head_dim=K,
         tokens_per_block=32,
@@ -428,10 +432,10 @@ def test_fused_vs_sequential_two_rounds(request, num_heads, large_state_stride, 
     cache_seq = _make_seq_layer_cache(B, num_heads=num_heads)
     cache_fused = _make_fused_layer_cache(B, conv_pool_fused, num_heads=num_heads)
     fused_slots = slot_indices
+    request_ids = list(range(101, 101 + B))
     replay_manager = _make_kvcm_replay_manager(num_heads) if kvcm_replay else None
     if replay_manager is not None:
         request.addfinalizer(replay_manager.shutdown)
-        request_ids = list(range(101, 101 + B))
         replay_manager.add_dummy_requests(request_ids, token_nums=[32] * B, is_gen=False)
         fused_slots = torch.tensor(
             replay_manager.get_state_indices(request_ids), dtype=torch.int32, device="cuda"
