@@ -494,6 +494,8 @@ def test_cancel_request_in_transmission():
     kv_cache_transceiver_gen = create_kv_cache_transceiver(
         mapping, dist, kv_cache_manager_gen, AttentionTypeCpp.DEFAULT,
         cache_transceiver_config)
+    assert kv_cache_transceiver_ctx is not None
+    assert kv_cache_transceiver_gen is not None
 
     fill_kv_cache_buffer(kv_cache_manager_ctx)
 
@@ -536,9 +538,9 @@ def test_cancel_request_in_transmission():
     # send gen request
     kv_cache_transceiver_gen.request_and_receive_async(gen_request)
 
-    # Block the main thread due to the async operation
-    time.sleep(2)
-    kv_cache_transceiver_gen.check_gen_transfer_status(0)
+    wait_for_transfer_completion(
+        lambda: kv_cache_transceiver_gen.check_gen_transfer_status(0),
+        kv_cache_transceiver_gen.check_gen_transfer_complete)
     assert gen_request.state == LlmRequestState.DISAGG_TRANS_ERROR
 
 
