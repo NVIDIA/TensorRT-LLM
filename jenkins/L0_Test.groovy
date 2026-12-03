@@ -399,17 +399,8 @@ def getShortenedJenkinsInstanceName() {
     return trtllm_utils.getShortenedInstanceName(env.JENKINS_URL ?: Jenkins.instance.rootUrl)
 }
 
-def functionalMultiNodeCoverageTopology(String stageName) {
-    if (stageName ==~ /GB200-8_GPUs-2_Nodes-PyTorch-(?:[1-2]|Post-Merge-[1-3])/) {
-        return [8, 2]
-    }
-    if (stageName ==~ /GB300-(?:8_GPUs-2_Nodes|16_GPUs-4_Nodes)-PyTorch-SingleNvlinkDomain-Post-Merge-[1-3]/) {
-        return stageName.contains("16_GPUs") ? [16, 4] : [8, 2]
-    }
-    if (stageName == "DGX_B300-2_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-FUNCTIONAL-ONLY-1") {
-        return [2, 2]
-    }
-    return null
+def isDisaggFunctionalOnlyStage(String stageName) {
+    return stageName.contains("-Disagg-PerfSanity-FUNCTIONAL-ONLY-")
 }
 
 def isCbtsStage(String stageName) {
@@ -417,9 +408,8 @@ def isCbtsStage(String stageName) {
     if (!(testFilter[(CBTS_COVERAGE)] ?: false)) {
         return false
     }
-    // PerfSanity stages skip coverage to avoid skewing measurements.
-    def functionalMultiNode = functionalMultiNodeCoverageTopology(stageName)
-    if (stageName.contains("Perf") && !functionalMultiNode) {
+    // Skip performance measurements and keep functional-only disaggregated tests eligible.
+    if (stageName.contains("Perf") && !isDisaggFunctionalOnlyStage(stageName)) {
         return false
     }
     if (stageName.contains("-Ray-")) {
@@ -427,10 +417,6 @@ def isCbtsStage(String stageName) {
     }
     // Skip stages with no product Python coverage: TensorRT (legacy) and CPP (gtest).
     if (stageName.contains("TensorRT") || stageName.contains("CPP")) {
-        return false
-    }
-    // Only functional multi-node shards have shared-workspace rank synchronization.
-    if (stageName.contains("_Nodes") && !functionalMultiNode) {
         return false
     }
     return !CBTS_EXCLUDE_STAGES.contains(stageName)
@@ -1826,11 +1812,14 @@ def getPytestBaseCommandLine(
     String pytestUtil = "",
     List<String> extraArgs = [],
     int containerPortStart = 0,
-    int containerPortNum = 0
+    int containerPortNum = 0,
+    int gpuCount = 1,
+    int nodeCount = 1
 ) {
     def extraInternalEnv = ""
     def pytestTestTimeout = "3600"
     def cbtsMode = isCbtsStage(stageName)
+    def cbtsMultiNode = cbtsMode && nodeCount > 1
 
     // TRT uses half of the host logic cores for engine building which is bad for multi-GPU machines.
     extraInternalEnv = "__LUNOWUD=\"-thread_pool_size=${TESTER_CORES}\""
@@ -1866,11 +1855,10 @@ def getPytestBaseCommandLine(
         // process is. sitecustomize.py consumes the role, so the pool workers and servers this
         // pytest spawns start unlabelled and are treated as product processes.
         extraInternalEnv += " CBTS_STAGE=${stageName}"
-        if (stageName.contains("_Nodes")) {
-            def topology = functionalMultiNodeCoverageTopology(stageName)
-            extraInternalEnv += " CBTS_MPI_WORLD_SIZE=${topology[0]} CBTS_MPI_NODE_COUNT=${topology[1]}"
+        if (cbtsMultiNode) {
+            extraInternalEnv += " CBTS_MPI_WORLD_SIZE=${gpuCount} CBTS_MPI_NODE_COUNT=${nodeCount}"
             extraInternalEnv += " CBTS_MARKER_FILE=${outputPath}/cbts_current_test.txt"
-            if (stageName.contains("FUNCTIONAL-ONLY")) {
+            if (isDisaggFunctionalOnlyStage(stageName)) {
                 extraInternalEnv += " CBTS_DISAGG_FUNCTIONAL=1"
             }
         } else {
@@ -1898,7 +1886,7 @@ def getPytestBaseCommandLine(
         extraInternalEnv,
         portEnvVars,
         pytestUtil,
-        cbtsMode && stageName.contains("_Nodes") ? "env CBTS_PROCESS_ROLE=outer_pytest pytest" : "pytest",
+        cbtsMultiNode ? "env CBTS_PROCESS_ROLE=outer_pytest pytest" : "pytest",
         "-vv",
         testFilter[(DETAILED_LOG)] ? "-s" : "",
         "--timeout-method=thread",
@@ -2640,6 +2628,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     "$jobWorkspace/.coveragerc",
                     pytestUtil,
                     extraArgs,
+                    0, 0,  // containerPortStart, containerPortNum
+                    gpuCount, nodeCount
                 )
                 def infraDryRunTargets = getInfraDryRunPytestTargets(testListPathLocal)
                 // run_tests.py takes the targets separately so its --collect-only step is narrowed too.

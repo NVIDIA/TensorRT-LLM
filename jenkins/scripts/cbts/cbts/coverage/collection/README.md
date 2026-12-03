@@ -55,8 +55,8 @@ top-level directories when the configured include patterns name literal top-leve
 
 - not a perf stage, a Ray stage (`-Ray-` in the name), or a TensorRT / CPP stage
 - single-GPU and single-node multi-GPU stages, including pre-merge-labeled stages run there
-- the twelve functional multi-node shards additionally collect through shared-workspace
-  rank synchronization; other multi-node stages remain excluded
+- functional multi-node stages collect through shared-workspace rank synchronization using
+  the GPU and node counts passed to the Slurm launcher
 - not listed in `CBTS_EXCLUDE_STAGES`
 
 Non-CBTS stages get an empty `.coveragerc` and run uninstrumented.
@@ -340,7 +340,7 @@ coordinator evidence and existing outcome/taint metadata. Old periodic snapshots
 cannot stand in for a missing final flush. Missing acknowledgments taint coverage
 without changing pytest's result. See `COLLECTION.md` for CI acceptance checks.
 
-The eligible scope comprises five GB200 shards (17 configured cases), three
+The twelve measured stages include five GB200 shards (17 configured cases), three
 GB300 2-node/8-GPU shards (17), three GB300 4-node/16-GPU shards (10), and
 `DGX_B300-2_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-FUNCTIONAL-ONLY-1` (1).
 The EFA shard is functional despite its name; actual performance stages remain

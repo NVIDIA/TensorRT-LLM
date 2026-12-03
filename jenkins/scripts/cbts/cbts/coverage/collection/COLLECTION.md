@@ -165,7 +165,7 @@ These rows describe execution, not every test that depends on a shared fixture. 
 | C++ / nanobind implementations                 | PY_START only sees Python frames; the C++ side of KV cache manager, scheduler and decoder is invisible                                                     |
 | Other test bodies and helpers                  | Under `tests/`, the default include patterns select only `test_common/` and `conftest.py`                                                                  |
 | Ray stages                                     | excluded from coverage collection                                                                                                                          |
-| Other multi-node stages                        | excluded; only the twelve functional multi-node shards use the shared-workspace pilot described below |
+| Multi-node performance stages                  | excluded from coverage collection |
 | A channel failure inside an inner-pytest batch | `test_unittests_v2` has no `cbts_plugin` (§3's `inner_pytest` row), so nothing records a taint if a subscriber it spawns falls behind                      |
 
 ---
@@ -207,7 +207,7 @@ whether or not the record is sound.
 - official post-merge pipeline only (`ENABLE_CBTS_COVERAGE && JOB_NAME ==~ /.*PostMerge.*/`)
 - not a perf stage, a Ray stage (`-Ray-` in the name), or a TensorRT / CPP stage
 - single-GPU and single-node multi-GPU stages, including pre-merge-labeled stages run there
-- the twelve functional multi-node shards described below; other multi-node stages excluded
+- functional multi-node stages use the configured Slurm GPU and node counts
 - not listed in `CBTS_EXCLUDE_STAGES`
 
 The per-process files ride back inside `results-<stage>.tar.gz`. Post-merge architecture
@@ -221,7 +221,7 @@ continues to use the single-GPU architecture checkpoints.
 
 ## Functional multi-node pilot
 
-The twelve functional multi-node shards collect in eligible pipelines: five
+The twelve measured functional multi-node shards include five
 GB200 2-node shards, three GB300 2-node and three GB300 4-node shards, plus the
 B300 EFA FUNCTIONAL-ONLY shard. Other PerfSanity stages stay excluded. The
 single-node channel, schema and CBTS selection policy are unchanged; the selector
