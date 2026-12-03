@@ -12,8 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Valid agent_bounce_params keys and a model's bounce defaults. Must stay dependency-free:
-imported from the llm_args validator, where the transfer-agent bindings may not be loadable."""
+"""Valid agent_bounce_params keys. Must stay dependency-free: imported from the
+llm_args validator, where the transfer-agent bindings may not be loadable."""
 
 import os
 
@@ -52,9 +52,7 @@ ORDER_STREAM_DEFAULTS: dict = {
 _model_defaults: dict = {}
 
 
-# MV2-EXCEPTION(modelcore): engine KV transfer - bounce_knobs.set_model_scatter_on_order_stream: the engine applies
-# RuntimeHooks.bounce_scatter_on_order_stream here before the transfer agent is created (see that field); no model calls
-# it.
+# Applied by the engine from RuntimeHooks.bounce_scatter_on_order_stream before the transfer agent is created.
 def set_model_scatter_on_order_stream(enabled: bool) -> None:
     """Apply (or drop) the order-stream defaults to transfer agents created from now on."""
     _model_defaults.clear()

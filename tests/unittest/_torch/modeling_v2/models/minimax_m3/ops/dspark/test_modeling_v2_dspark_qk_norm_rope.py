@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""ops/dspark/dspark_qk_norm_rope: the drafter block's q / k RMSNorm + partial NeoX RoPE in one launch is within a bf16
-rounding of DFlashForCausalLM.dflash_forward's flashinfer-RoPE branch (modeling_dflash.dflash_qk_norm_rope: q_norm,
-k_norm, then flashinfer_apply_rope_with_cos_sin_cache_inplace), at the drafter's per-rank head counts, 16 seeds,
-rows 3..56, real-scale activations with tiny / huge / all-zero heads, eager and in a CUDA graph. The append form
+"""ops/dspark/dspark_qk_norm_rope: the drafter block's q / k RMSNorm + partial NeoX RoPE in one launch is within a
+bf16 rounding of DFlashForCausalLM.dflash_forward's flashinfer-RoPE branch (q_norm, k_norm, then
+flashinfer_apply_rope_with_cos_sin_cache_inplace), at the drafter's per-rank head counts, 16 seeds, rows 3..56,
+real-scale activations with tiny / huge / all-zero heads, eager and in a CUDA graph. The append form
 (``qk_norm_rope_append``): the same launch's K / V pages are bit for bit flashinfer.page.append_paged_kv_cache's
 (HND), with blocks crossing page boundaries, slots re-written, int32 / int64 indices. The launch is the family op
 minimax_m31_dspark_qk_norm_rope (no Triton)."""
@@ -11,12 +11,14 @@ minimax_m31_dspark_qk_norm_rope (no Triton)."""
 import pytest
 import torch
 
+from tensorrt_llm._torch.custom_ops import (
+    flashinfer_apply_rope_with_cos_sin_cache_inplace as fi_rope,
+)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark.dspark_qk_norm_rope import (
     append_supported,
     qk_norm_rope,
     qk_norm_rope_append,
 )
-from tensorrt_llm._torch.models.modeling_dflash import dflash_qk_norm_rope
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 
 pytestmark = pytest.mark.skipif(
@@ -70,9 +72,12 @@ def _qkv(T, hq, hkv, seed):
     return x.reshape(T, width).bfloat16(), pos
 
 
-def _reference(qkv, hq, hkv, qn, kn, pos):
-    """dflash_forward's q / k norm + flashinfer RoPE lines (the helper it calls)."""
-    return dflash_qk_norm_rope(qkv, hq * HD, hkv * HD, HD, qn, kn, pos, _cs(), True)
+def _stock(qkv, hq, hkv, qn, kn, pos):
+    qs, ks = hq * HD, hkv * HD
+    q = qn(qkv[:, :qs].reshape(-1, HD)).view(-1, qs)
+    k = kn(qkv[:, qs : qs + ks].reshape(-1, HD)).view(-1, ks)
+    fi_rope(pos, q, k, HD, _cs(), True)
+    return q, k
 
 
 # Within one bf16 rounding of the stock lines (rtol = 2**-8, one bf16 step relative). The op repeats flashinfer's
@@ -87,7 +92,7 @@ def _eager(hq, hkv):
         qn, kn = _norms(seed)
         for T in (3, 4, 7, 8, 12, 24, 28, 32, 56):
             qkv, pos = _qkv(T, hq, hkv, 100 * seed + T)
-            rq, rk = _reference(qkv, hq, hkv, qn, kn, pos)
+            rq, rk = _stock(qkv, hq, hkv, qn, kn, pos)
             got = qk_norm_rope(qkv, hq * HD, hkv * HD, HD, qn, kn, pos, _cs(), True)
             assert got is not None
             torch.testing.assert_close(got[0], rq, **TOL, msg=lambda m: f"q {seed} {T}: {m}")
@@ -108,7 +113,7 @@ def _in_a_cuda_graph(hq, hkv):
     q2, p2 = _qkv(32, hq, hkv, 2)
     qkv.copy_(q2), pos.copy_(p2)
     g.replay()
-    rq, rk = _reference(qkv, hq, hkv, qn, kn, pos)
+    rq, rk = _stock(qkv, hq, hkv, qn, kn, pos)
     torch.cuda.synchronize()
     torch.testing.assert_close(got[0], rq, **TOL)
     torch.testing.assert_close(got[1], rk, **TOL)
@@ -145,10 +150,10 @@ def _paged(B, K, hkv, pps, ctx, seed, idx_dtype=torch.int32):
     return cache, bidx, apos, kv_indices, kv_indptr
 
 
-def _reference_append(qkv, hq, hkv, qn, kn, pos, cache, bidx, apos, kv_indices, kv_indptr):
+def _stock_append(qkv, hq, hkv, qn, kn, pos, cache, bidx, apos, kv_indices, kv_indptr):
     import flashinfer
 
-    q, k = _reference(qkv, hq, hkv, qn, kn, pos)
+    q, k = _stock(qkv, hq, hkv, qn, kn, pos)
     qs, ks = hq * HD, hkv * HD
     v = qkv[:, qs + ks : qs + 2 * ks].reshape(-1, hkv, HD)
     seq = torch.bincount(bidx.long(), minlength=kv_indptr.numel() - 1)
@@ -175,7 +180,7 @@ def test_append_pages_bitwise_to_flashinfer(hq, hkv, idx_dtype):
             qkv, pos = _qkv(T, hq, hkv, 500 * seed + 10 * B + ctx[0])
             cache, bidx, apos, kvi, kvp = _paged(B, K, hkv, pps, ctx, seed, idx_dtype)
             ref_cache = cache.clone()
-            rq, rk = _reference_append(qkv, hq, hkv, qn, kn, pos, ref_cache, bidx, apos, kvi, kvp)
+            rq, rk = _stock_append(qkv, hq, hkv, qn, kn, pos, ref_cache, bidx, apos, kvi, kvp)
             assert append_supported(qkv, hkv * HD, cache, bidx, apos, kvi, kvp)
             got = qk_norm_rope_append(qkv, hq * HD, hkv * HD, HD, qn, kn, pos, _cs(), True, cache, bidx, apos, kvi,
                                       kvp)  # fmt: skip
@@ -185,7 +190,7 @@ def test_append_pages_bitwise_to_flashinfer(hq, hkv, idx_dtype):
             assert torch.equal(cache.view(torch.int16), ref_cache.view(torch.int16)), (seed, B, ctx)
             # Slot reuse: the same rows written again with new values (a rejected draft's slots are re-appended).
             qkv2, _ = _qkv(T, hq, hkv, 777 + seed)
-            _reference_append(qkv2, hq, hkv, qn, kn, pos, ref_cache, bidx, apos, kvi, kvp)
+            _stock_append(qkv2, hq, hkv, qn, kn, pos, ref_cache, bidx, apos, kvi, kvp)
             qk_norm_rope_append(
                 qkv2, hq * HD, hkv * HD, HD, qn, kn, pos, _cs(), True, cache, bidx, apos, kvi, kvp
             )

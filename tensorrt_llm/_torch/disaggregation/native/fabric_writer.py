@@ -37,7 +37,6 @@ Knobs (environment):
   TRTLLM_KV_FABRIC_WRITE_OPS_PER_BATCH=1024 copies per cudaMemcpyBatchAsync call
   TRTLLM_KV_FABRIC_WRITE_MIN_AVG_BYTES=65536  average fragment size gate (smaller -> transfer agent)
   TRTLLM_KV_FABRIC_WRITE_MAX_SPAN_BYTES=64MiB coalesced copy size cap
-  TRTLLM_KV_FABRIC_WRITE_STATS_INTERVAL_S=60  periodic stats line (0 = off)
   TRTLLM_KV_FABRIC_WRITE_IDLE_UNMAP_S=300   unmap a peer's chunks after this many idle seconds (0 = never)
 """
 
@@ -98,8 +97,6 @@ def _env_float(name: str, default: float) -> float:
 _model_default = False
 
 
-# MV2-EXCEPTION(modelcore): engine KV transfer - fabric_writer.set_model_default: the engine applies
-# RuntimeHooks.kv_fabric_write here before the KV cache transceiver is created (see that field); no model calls it.
 def set_model_default(enabled: bool) -> None:
     """Use ``enabled`` (a model's opt-in) when TRTLLM_KV_FABRIC_WRITE is unset. Call it before the KV cache
     transceiver is created: the receiver's pool export and the sender's writer both read it there."""
@@ -120,7 +117,6 @@ class FabricWriteConfig:
         self.max_span_bytes = max(
             1 << 20, _env_int("TRTLLM_KV_FABRIC_WRITE_MAX_SPAN_BYTES", 64 << 20)
         )
-        self.stats_interval_s = _env_float("TRTLLM_KV_FABRIC_WRITE_STATS_INTERVAL_S", 60.0)
         # A peer mapping no job used for this long is unmapped; the peer's next write re-imports it.
         # A peer that died without unregistering (a crashed or killed generation instance) then
         # stops pinning its KV pool on this GPU. 0 keeps every mapping until the peer leaves.
@@ -480,8 +476,6 @@ class FabricJob:
         # proven): the job then never falls back and keeps its peer mapping pinned.
         self.quiesced = True
         self.done = threading.Event()
-        self.t_submit = 0.0
-        self.t_done = 0.0
 
 
 class FabricStatus:
@@ -509,7 +503,6 @@ class FabricStatus:
                 self._result = False
                 return False
             if self._job.resubmit is not None:
-                self._writer._count_fallback()
                 ok, detail = self._job.resubmit(self._job.fallback())
                 if not ok:
                     self._detail = (
@@ -518,7 +511,6 @@ class FabricStatus:
                 self._result = bool(ok)
                 return self._result
             if self._fallback_status is None:
-                self._writer._count_fallback()
                 request = self._job.fallback()
                 self._fallback_status = self._writer._agent.submit_transfer_requests(request)
             ok = self._fallback_status.wait()
@@ -632,9 +624,6 @@ class FabricWriter:
         self._import_q: collections.deque = collections.deque()
         self._importer: Optional[threading.Thread] = None
         self._broken: Optional[str] = None
-        self._engaged_logged = False
-        self._stats = collections.Counter()
-        self._last_stats = time.monotonic()
         self._logged_reasons: set = set()
         logger.info(f"KV fabric writer ready: device={device_id} {config}")
 
@@ -677,7 +666,7 @@ class FabricWriter:
                 # A new instance on the GPU of an earlier peer: the earlier one is presumably gone
                 # (restarted), and its mapping would pin its pool there.
                 for p in [p for p in self._peers.values() if p.name != name and p.gpu == gpu]:
-                    self._unmap_locked(p, "peers_replaced", f"replaced on its GPU by {name}")
+                    self._unmap_locked(p, f"replaced on its GPU by {name}")
         self._release_retired()
 
     def unmap_peer(self, name: str, reason: str) -> None:
@@ -691,10 +680,10 @@ class FabricWriter:
             peer = self._peers.get(name)
             if peer is None:
                 return
-            self._unmap_locked(peer, "peers_unmapped_on_failure", reason)
+            self._unmap_locked(peer, reason)
         self._release_retired()
 
-    def _unmap_locked(self, p: _PeerMap, stat: str, reason: str) -> None:
+    def _unmap_locked(self, p: _PeerMap, reason: str) -> None:
         """Retire ``p`` and keep its export dormant (caller holds the lock and then releases the
         retired peers)."""
         del self._peers[p.name]
@@ -702,7 +691,6 @@ class FabricWriter:
         self._retired.append(p)
         if p.blob is not None:
             self._dormant[p.name] = (p.digest, p.blob)
-        self._stats[stat] += 1
         logger.info(
             f"KV fabric write: peer {p.name} {reason}, unmapped {p.nbytes} bytes "
             "(its next write re-imports it)"
@@ -743,7 +731,7 @@ class FabricWriter:
             if p.ready and p.inflight == 0 and p.blob is not None and now - p.last_used >= idle_s
         ]
         for p in idle:
-            self._unmap_locked(p, "peers_idle_unmapped", f"idle for {now - p.last_used:.0f} s")
+            self._unmap_locked(p, f"idle for {now - p.last_used:.0f} s")
         return bool(idle)
 
     def _idle_sweep_loop(self) -> None:
@@ -785,7 +773,6 @@ class FabricWriter:
             except Exception as error:
                 peer.disabled = f"import failed: {error}"
                 peer.release()
-                self._stats["peers_failed"] += 1
                 logger.warning(
                     f"KV fabric write: peer {peer.name} import failed, staying on NIXL: {error}"
                 )
@@ -795,7 +782,6 @@ class FabricWriter:
                     peer.release()
                     continue
                 peer.ready = True
-                self._stats["peers_ready"] += 1
             logger.info(
                 f"KV fabric write: peer {peer.name} mapped chunks={peer.nchunks} bytes={peer.nbytes} "
                 f"runs={peer.rstart.size} in {(time.perf_counter() - t0) * 1e3:.1f} ms"
@@ -815,27 +801,20 @@ class FabricWriter:
         return p is not None and p.ready and p.disabled is None
 
     # ---- routing ----
-    def _ineligible(self, reason: str) -> None:
-        self._stats[f"inelig_{reason}"] += 1
-
     def prepare(self, write_meta, fallback: Callable) -> Optional[FabricJob]:
         """A FabricJob for ``write_meta`` or None (the caller then uses the transfer agent)."""
         if self._broken is not None:
-            self._ineligible("broken")
             return None
         if self._stop:
             # Once the writer drains, later writes take the transfer agent directly.
-            self._ineligible("stopped")
             return None
         n = int(write_meta.sizes.size)
         if n == 0:
             return None
         if write_meta.dst_device_id is None:
-            self._ineligible("no_dst_device")
             return None
         nbytes = int(write_meta.sizes.sum())
         if nbytes < self.config.min_avg_bytes * n:
-            self._ineligible("small_fragments")
             return None
         # Eligibility and the pin are one step under the lock: a pinned mapping is never released,
         # and a retired or released mapping is never pinned.
@@ -860,13 +839,11 @@ class FabricWriter:
         if swept:
             self._release_retired()
         if reason is not None:
-            self._ineligible(reason)
             return None
         try:
             sizes = write_meta.sizes.astype(np.uint64)
             dst = peer.translate(write_meta.dst_ptrs.astype(np.uint64), sizes)
             if dst is None:
-                self._ineligible("dst_unmapped")
                 self._unpin(peer)
                 return None
             src, dst, sizes = coalesce(
@@ -883,7 +860,6 @@ class FabricWriter:
         self._release_retired()
 
     def submit(self, job: FabricJob) -> FabricStatus:
-        job.t_submit = time.perf_counter()
         with self._cv:
             if self._dispatcher is None:
                 self._dispatcher = threading.Thread(
@@ -926,7 +902,6 @@ class FabricWriter:
         self._release_retired()
 
     def _finish_locked(self, job: FabricJob) -> None:
-        job.t_done = time.perf_counter()
         peer = job.peer
         if job.quiesced:
             peer.inflight -= 1
@@ -936,15 +911,7 @@ class FabricWriter:
                 f"KV fabric write: request to peer {peer.name} could not be quiesced after "
                 f"{job.error}; it fails without a NIXL retry and its mapping stays pinned"
             )
-        if job.error is None:
-            self._stats["requests"] += 1
-            self._stats["bytes"] += job.nbytes
-            self._stats["descs"] += job.ndescs
-            self._stats["ops"] += job.n
-            self._stats["batches"] += job.batches
-            self._stats["lat_ms_sum"] += (job.t_done - job.t_submit) * 1e3
-        else:
-            self._stats["copy_errors"] += 1
+        if job.error is not None:
             if peer.disabled is None:
                 peer.disabled = f"copy error: {job.error}"
                 logger.warning(
@@ -1021,7 +988,6 @@ class FabricWriter:
             with self._cv:
                 while not self._queue and not inflight and not self._stop:
                     self._cv.wait(timeout=1.0)
-                    self._maybe_log_stats_locked()
                 if self._stop and not self._queue and not inflight:
                     break
             # Issue: FIFO head first, at most `window` batches in flight process wide.
@@ -1069,15 +1035,6 @@ class FabricWriter:
                     drain()
                     self._fail_all(f"event wait failed: {err}", slots)
                     return
-            if not self._engaged_logged and self._stats["requests"] > 0:
-                self._engaged_logged = True
-                logger.info(
-                    f"KV fabric write engaged: device={self._device_id} {cfg} "
-                    f"first request descs={self._stats['descs']} ops={self._stats['ops']} "
-                    f"bytes={self._stats['bytes']} batches={self._stats['batches']}"
-                )
-            with self._lock:
-                self._maybe_log_stats_locked()
         self._release_retired()
 
     def _fail_all(self, reason: str, slots) -> None:
@@ -1091,38 +1048,11 @@ class FabricWriter:
                     self._finish_locked(job)
         logger.warning(f"KV fabric write disabled for this process: {reason}")
 
-    # ---- stats / lifecycle ----
-    def _count_fallback(self) -> None:
-        with self._lock:
-            self._stats["fallbacks"] += 1
-
+    # ---- lifecycle ----
     def _note_once(self, key: str, msg: str) -> None:
         if key not in self._logged_reasons:
             self._logged_reasons.add(key)
             logger.info(msg)
-
-    def stats(self) -> Dict[str, float]:
-        with self._lock:
-            return dict(self._stats)
-
-    def _maybe_log_stats_locked(self) -> None:
-        iv = self.config.stats_interval_s
-        now = time.monotonic()
-        if iv <= 0 or now - self._last_stats < iv:
-            return
-        self._last_stats = now
-        s = self._stats
-        if not s:
-            return
-        reqs = s["requests"]
-        inelig = " ".join(f"{k[7:]}={v}" for k, v in sorted(s.items()) if k.startswith("inelig_"))
-        logger.info(
-            f"KV fabric write stats: device={self._device_id} requests={reqs} bytes={s['bytes']} "
-            f"descs={s['descs']} ops={s['ops']} batches={s['batches']} "
-            f"lat_ms_avg={(s['lat_ms_sum'] / reqs) if reqs else 0:.2f} fallbacks={s['fallbacks']} "
-            f"copy_errors={s['copy_errors']} peers_ready={s['peers_ready']} "
-            f"peers_failed={s['peers_failed']} ineligible[{inelig}]"
-        )
 
     # Bound on how long shutdown waits for issued copies to land before it fail-stops.
     _shutdown_timeout_s = 300.0

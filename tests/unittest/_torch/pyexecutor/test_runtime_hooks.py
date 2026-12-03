@@ -1033,10 +1033,8 @@ def test_releasing_the_graphs_calls_the_release_hook_after_clearing_them():
     model = types.SimpleNamespace(
         runtime_hooks=RuntimeHooks(prefill_graphs_released=lambda m: events.append(("hook", m)))
     )
-    # The graphs read the model's hooks once, when they are built (DecoderCudaGraphs.runtime_hooks).
     graphs = types.SimpleNamespace(
         model=model,
-        runtime_hooks=model.runtime_hooks,
         cuda_graph_runner=types.SimpleNamespace(clear=lambda **kwargs: events.append("decode")),
         breakable_cuda_graph_runner=types.SimpleNamespace(
             clear=lambda **kwargs: events.append("prefill")
@@ -1064,65 +1062,3 @@ def test_ctx_batch_wait_skip_holds_waiting_or_active_context_work(
     ]
     executor.active_requests = [types.SimpleNamespace(is_context_init_state=s) for s in states]
     assert executor._holds_context_work() is held
-
-
-def test_reset_process_overrides_clears_every_registry(monkeypatch):
-    """A model built later in the same process does not inherit an earlier model's overrides."""
-    from tensorrt_llm._torch.autotuner import AutoTuner
-    from tensorrt_llm._torch.models import modeling_dflash
-    from tensorrt_llm._torch.modules import logits_processor
-    from tensorrt_llm._torch.pyexecutor.model_overrides import reset_process_overrides
-    from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as flashinfer_ops
-    from tensorrt_llm._torch.speculative import dspark
-    from tensorrt_llm._torch.speculative import interface as spec_interface
-
-    registries = [
-        (
-            spec_interface,
-            "_CHAIN_SPEC_OVERRIDE",
-            spec_interface.set_chain_speculative_sampling_override,
-        ),
-        (
-            spec_interface,
-            "_CHAIN_SPEC_SLOT_OVERRIDE",
-            spec_interface.set_chain_speculative_sampling_slot_override,
-        ),
-        (spec_interface, "_PADDING_FILL_OVERRIDE", spec_interface.set_padding_rows_fill_override),
-        (flashinfer_ops, "_SOFTMAX_OVERRIDE", flashinfer_ops.set_softmax_override),
-        (flashinfer_ops, "_TOP_P_RENORM_OVERRIDE", flashinfer_ops.set_top_p_renorm_override),
-        (
-            flashinfer_ops,
-            "_SAMPLING_FROM_PROBS_OVERRIDE",
-            flashinfer_ops.set_sampling_from_probs_override,
-        ),
-        (dspark, "_ANCESTRAL_GLUE_OVERRIDE", dspark.set_ancestral_glue_override),
-        (dspark, "_ANCESTRAL_BLOCK_OVERRIDE", dspark.set_ancestral_block_override),
-        (logits_processor, "_LOGITS_WIDEN_OVERRIDE", logits_processor.set_logits_widen_override),
-        (
-            modeling_dflash,
-            "_MERGE_FUTURE_OVERRIDE",
-            modeling_dflash.set_dflash_merge_future_override,
-        ),
-    ]
-
-    def sentinel(*args, **kwargs):
-        return None
-
-    for module, name, _ in registries:
-        monkeypatch.setattr(module, name, getattr(module, name))
-    monkeypatch.setattr(spec_interface, "_CHEAP_PADDING_ROWS", spec_interface._CHEAP_PADDING_ROWS)
-    # A stand-in tuner: constructing the real one queries a CUDA device.
-    monkeypatch.setattr(AutoTuner, "_instance", types.SimpleNamespace(bundle_reporter=None))
-
-    for module, name, setter in registries:
-        setter(sentinel)
-        assert getattr(module, name) is sentinel, name
-    spec_interface.set_cheap_padding_rows(True)
-    AutoTuner.get().bundle_reporter = object()
-
-    reset_process_overrides()
-
-    for module, name, _ in registries:
-        assert getattr(module, name) is None, name
-    assert spec_interface._CHEAP_PADDING_ROWS is False
-    assert AutoTuner.get().bundle_reporter is None

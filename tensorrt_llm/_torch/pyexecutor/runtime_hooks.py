@@ -511,13 +511,10 @@ class RuntimeHooks:
     # max_batch_size so KV lands while decoding; read before any pool is sized.
     disagg_gen_prefetch_requests: int = 0
     # A disaggregated generation worker's KV cache manager V2 with no tier below GPU reserves each admitted
-    # generation-only request's completion headroom (and frees a failed admission's matched pages) without
-    # kv_cache_config.enable_disagg_completion_reservation, which keeps working (it also arms the connector prefill
-    # reservation). The KV cache creator passes it to the target manager; TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION=1
-    # / 0 overrides it either way.
+    # generation-only request's completion headroom (and frees a failed admission's matched pages). The KV cache
+    # creator passes it to the target manager; TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION=1 / 0 overrides it either way.
     # MV2-EXCEPTION(modelcore): engine KV cache manager - disagg_gen_completion_reservation: a generation worker with no
-    # lower tier reserves completion headroom per admitted request; not the same as
-    # kv_cache_config.enable_disagg_completion_reservation (no connector prefill reservation).
+    # lower tier reserves completion headroom per admitted request.
     disagg_gen_completion_reservation: bool = False
     # Pin the executor thread to this many dedicated physical cores on its GPU's NUMA node (host_stall.py; 0: no pin).
     # Read at executor loop entry; TRTLLM_EXECUTOR_THREAD_PIN_CORES overrides it either way.

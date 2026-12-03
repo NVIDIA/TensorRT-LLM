@@ -690,8 +690,6 @@ class MXFP8GemmRunner(TunableRunner):
         cache = tuner.profiling_cache.get_specific_custom_op(
             _MXFP8_AUTOTUNED_OP)
         runners = {str(key): runner for key, runner in cls.runner_dict.items()}
-        # The cache leaves out bundle entries not looked up yet (their tactic
-        # index is unchecked); the native runner keeps its default tactic there.
         for cache_key, (_runner_id, tactic, _min_time) in cache.items():
             _, cached_runner_name, cached_unique_id, profile = cache_key
             if cached_runner_name != cls.__name__:

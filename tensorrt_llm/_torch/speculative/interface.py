@@ -1718,20 +1718,21 @@ class SpecMetadata:
                 f"(num_seq_slots={self.num_seq_slots}, "
                 f"max_num_requests={self.max_num_requests}, "
                 f"is_cuda_graph={self.is_cuda_graph})")
-        index_fill = getattr(self, "context_onehot_index_fill", False)
-        if index_fill:
+        if getattr(self, "context_onehot_index_fill", False):
             # A device tensor built from a list blocks the host until the
             # stream drains; a pinned upload does not.
             slots = torch.tensor(padding_slot_ids,
                                  dtype=torch.long,
                                  pin_memory=prefer_pinned()).to(
                                      self.draft_probs.device, non_blocking=True)
-        else:
-            slots = torch.tensor(padding_slot_ids,
-                                 dtype=torch.long,
-                                 device=self.draft_probs.device)
-        _fill_onehot_draft_prob_rows(self.draft_probs, slots, draft_len,
-                                     onehot_vocab, index_fill)
+            _fill_onehot_draft_prob_rows(self.draft_probs, slots, draft_len,
+                                         onehot_vocab)
+            return
+        slots = torch.tensor(padding_slot_ids,
+                             dtype=torch.long,
+                             device=self.draft_probs.device)
+        self.draft_probs[slots, :draft_len, :onehot_vocab] = 0.0
+        self.draft_probs[slots, :draft_len, 0] = 1.0
 
     def dp_num_tokens(self) -> int:
         """Return the attention-DP token count for the current batch.
@@ -2227,14 +2228,10 @@ def _padded_gen_draft_tokens(spec_metadata: SpecMetadata, num_gens: int,
 
 
 def _fill_onehot_draft_prob_rows(draft_probs: torch.Tensor, slots: torch.Tensor,
-                                 draft_len: int, vocab: int,
-                                 index_fill: bool) -> None:
+                                 draft_len: int, vocab: int) -> None:
     """Set ``draft_probs[slots, :draft_len]`` to the one-hot distribution on
-    token 0 over the first ``vocab`` entries."""
-    if not index_fill:
-        draft_probs[slots, :draft_len, :vocab] = 0.0
-        draft_probs[slots, :draft_len, 0] = 1.0
-        return
+    token 0 over the first ``vocab`` entries
+    (SpecMetadata.context_onehot_index_fill)."""
     # index_fill_ takes the value as a kernel argument. Assigning a Python
     # scalar through an advanced index stages it as a pageable host tensor and
     # blocks the host until the stream drains.
@@ -3519,22 +3516,8 @@ class SpecWorkerBase(nn.Module, ABC):
             rows_per_request: int,
             *,
             packed_verify: bool = False) -> Optional[torch.Tensor]:
-        """Bool mask over ``num_rows`` sampling rows marking CUDA-graph padding requests.
-
-        Padding requests are the ones ``populate_sampling_params_for_one_model``
-        routed to ``dummy_slot_row`` (``py_seq_slot is None``), so this needs no
-        extra host-side state. Shapes are static: CUDA-graph safe. None while
-        ``dummy_slot_row`` is still 0, which is a live request's row rather than
-        a padding marker (``prepare_rejection_sampling_buffers`` and
-        ``prepare_penalty_buffers`` are the two places that publish it), and
-        when the rows do not match the batch layout.
-
-        Args:
-            num_rows: rows of the logits / probs the mask is applied to.
-            rows_per_request: rows each request contributes.
-            packed_verify: use the ragged verification lengths for target rows;
-                draft-step rows retain their uniform layout.
-        """
+        """Bool mask over ``num_rows`` rows marking the CUDA-graph padding
+        requests of ``_zero_padding_rows``, or None where it is a no-op."""
         slot_ids = getattr(spec_metadata, "batch_slot_ids", None)
         dummy_slot_row = getattr(spec_metadata, "dummy_slot_row", 0)
         num_gens = batch_size - num_contexts
@@ -3564,18 +3547,18 @@ class SpecWorkerBase(nn.Module, ABC):
                            rows_per_request: int,
                            *,
                            packed_verify: bool = False) -> torch.Tensor:
-        """Replace the logits rows belonging to CUDA-graph padding requests.
+        """Zero the logits rows belonging to CUDA-graph padding requests.
 
         A padding request decodes from an uninitialized KV/hidden state, so its
         logits can be non-finite and its probs NaN, which no acceptance kernel
         can sample from. Zeroed logits are legal.
 
-        Zeroed logits give a uniform distribution, though, which is the worst
-        case of the radix top-p renormalization: every entry falls in one
-        bucket, and the launch lasts as long as its slowest row. The rows
-        therefore get a one-hot logits row (token 0), which the filters pass
-        through cheaply; the caller then restores the uniform probs that zeroed
-        logits give with ``_uniform_padding_probs``.
+        Padding requests are the ones ``populate_sampling_params_for_one_model``
+        routed to ``dummy_slot_row`` (``py_seq_slot is None``), so this needs no
+        extra host-side state. Shapes are static: CUDA-graph safe. No-op while
+        ``dummy_slot_row`` is still 0, which is a live request's row rather than
+        a padding marker; ``prepare_rejection_sampling_buffers`` and
+        ``prepare_penalty_buffers`` are the two places that publish it.
 
         Args:
             logits: ``[num_generation_tokens, vocab]``.
@@ -3583,7 +3566,7 @@ class SpecWorkerBase(nn.Module, ABC):
             packed_verify: use the ragged verification lengths for target logits;
                 draft-step logits retain their uniform layout.
         Returns:
-            ``logits`` with the padding requests' rows replaced.
+            ``logits`` with the padding requests' rows zeroed.
         """
         is_padding = SpecWorkerBase._padding_row_mask(
             spec_metadata,
@@ -4113,10 +4096,6 @@ class SpecWorkerBase(nn.Module, ABC):
                 # fill included), and the kernel's outputs are fresh tensors
                 # nothing else holds, so the in-place updates after this point
                 # (forced acceptance, the ragged clamp) see the same values.
-                tail_bookkeep_log_once(
-                    "accept_outputs_as_result",
-                    "rejection outputs returned as the result (no "
-                    "ones fill + 2 copies)")
                 accepted_tokens = gen_accepted
                 num_accepted_tokens = gen_num_accepted
             else:
@@ -4450,10 +4429,6 @@ class SpecWorkerBase(nn.Module, ABC):
             # hold its values K times (tail_bookkeep_draft_len), so read-only
             # views replace the four repeats. The rejection accept reads the
             # same buffers' views.
-            tail_bookkeep_log_once(
-                "draft_param_views",
-                "draft-block sampling params as per-token views (no "
-                "repeat copies)")
             temps = spec_metadata.temperatures[:K]
             top_ks = spec_metadata.top_ks[:K]
             top_ps = spec_metadata.top_ps[:K]
@@ -4573,9 +4548,12 @@ class SpecWorkerBase(nn.Module, ABC):
         else:
             onehot_vocab = spec_metadata.draft_probs_vocab_size
             spec_metadata.draft_probs_last_dim = onehot_vocab
-        _fill_onehot_draft_prob_rows(
-            spec_metadata.draft_probs, ctx_slot_ids, draft_len, onehot_vocab,
-            getattr(spec_metadata, "context_onehot_index_fill", False))
+        if getattr(spec_metadata, "context_onehot_index_fill", False):
+            _fill_onehot_draft_prob_rows(spec_metadata.draft_probs,
+                                         ctx_slot_ids, draft_len, onehot_vocab)
+            return
+        spec_metadata.draft_probs[ctx_slot_ids, :draft_len, :onehot_vocab] = 0.0
+        spec_metadata.draft_probs[ctx_slot_ids, :draft_len, 0] = 1.0
 
     def sample_draft_tokens(self,
                             logits,
@@ -4667,13 +4645,8 @@ class SpecWorkerBase(nn.Module, ABC):
                 tail_int32 = (getattr(spec_metadata, "tail_bookkeep", False)
                               and tokens.dtype == torch.int32
                               and tokens.is_contiguous())
-                if self._d2t is None and (self._block_tokens_keep_int32
-                                          or tail_int32):
-                    if tail_int32:
-                        tail_bookkeep_log_once(
-                            "int32_draft_tokens",
-                            "int32 draft tokens without the int64 round trip")
-                else:
+                if not (self._d2t is None and
+                        (self._block_tokens_keep_int32 or tail_int32)):
                     tokens = tokens.long()
             else:
                 tokens = self.advanced_sample_draft(logits,

@@ -365,12 +365,12 @@ class DecoderWarmup:
         # KernelBuilder's build mode: as calls reach new shapes, ops build their kernels on
         # worker processes before they go on, and the workers stop when the pass ends.
         try:
-            with scope:
-                with (
-                    self._warmup_timer,
-                    KernelBuilder.get().warmup_pass(self._warmup_timer.purpose),
-                ):
-                    return self._warmup_scheduled(resource_manager, kv_cache_manager)
+            with (
+                scope,
+                self._warmup_timer,
+                KernelBuilder.get().warmup_pass(self._warmup_timer.purpose),
+            ):
+                return self._warmup_scheduled(resource_manager, kv_cache_manager)
         finally:
             # Serving runs on the executor's worker thread, whose padded low-M GEMM launches stage
             # their rows in buffers of its own: free the ones the warmup forwards left on this thread.

@@ -409,10 +409,8 @@ def _refuse_speculation_next_to_connector(
 
     Rejected draft tokens free page slots that the next allocating request
     takes, but the connector only learns of appended pages, so it would keep
-    addressing a slot another request owns. The speculative-prefill-only mode,
-    a connector declared `context_only` (a disaggregated context server, which
-    never rejects a draft token) and a capacity-only connector, which registers
-    no KV pages, are exempt.
+    addressing a slot another request owns. The speculative-prefill-only mode
+    and a capacity-only connector, which registers no KV pages, are exempt.
 
     Args:
         spec_config: The resolved speculative config, or None.
@@ -433,9 +431,7 @@ def _refuse_speculation_next_to_connector(
         "One-model MTP or EAGLE3 is supported on a disaggregated "
         "context server when the connector scheduler and worker "
         "both declare supports_speculative_prefill=True. Otherwise "
-        "disable speculative decoding, or declare "
-        "kv_connector_config.context_only on a disaggregated context "
-        "server.")
+        "disable speculative decoding to run a connector.")
 
 
 def _validate_speculative_connector(spec_config: Optional[SpeculativeConfig],
@@ -1525,13 +1521,6 @@ def _create_py_executor(
         # Model loading has resolved "auto". Executor initialization checks
         # the actual manager too, since incompatible features can select V1.
         v2_selection = kv_cache_config.use_kv_cache_manager_v2
-
-        if (kv_connector_config.context_only
-                and not is_disagg_enabled(cache_transceiver_config)):
-            logger.warning(
-                "kv_connector_config.context_only is meant for a disaggregated "
-                "context server; requests other than context-only or one-token "
-                "requests are rejected at admission.")
 
         # V1 registers a single pool. V2 checks its resolved layer groups
         # during executor initialization.

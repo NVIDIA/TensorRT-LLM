@@ -8,8 +8,6 @@ import torch
 from torch.fx import Node
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
-from tensorrt_llm.logger import logger
-
 from ..cuda_tile_utils import IS_CUDA_TILE_AVAILABLE
 
 
@@ -39,21 +37,12 @@ def is_call_function(node: Node, target: Union[List[Callable], Callable]):
 
 
 def get_optional_trtllm_op(op_name: str) -> Optional[Callable]:
-    """The default overload of ``op_name``, or None when it is not registered.
-
-    ``op_name`` is looked up in ``torch.ops.trtllm`` unless it is qualified as
-    ``"<namespace>::<name>"`` (a modeling_v2 target registers its ops in a
-    namespace of its own, and only once the target is imported). A miss is
-    logged once per name at debug level, so a renamed op shows up there.
-    """
+    # A "<namespace>::<name>" op_name is looked up in that namespace instead of
+    # torch.ops.trtllm (a modeling_v2 target registers its ops in its own).
     namespace, _, name = op_name.rpartition("::")
     try:
         return getattr(getattr(torch.ops, namespace or "trtllm"), name).default
     except AttributeError:
-        logger.debug_once(
-            f"Optional op {op_name} is not registered; its in-place and "
-            "piecewise handling is skipped.",
-            key=f"get_optional_trtllm_op:{op_name}")
         return None
 
 

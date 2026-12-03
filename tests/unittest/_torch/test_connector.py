@@ -334,26 +334,6 @@ def test_scheduler_output_keeps_deltas_while_the_allocation_lives():
     assert again.cached_requests[0].new_block_ids == []
 
 
-def test_context_only_scheduler_output_refuses_a_generation_request():
-    """A connector declared context_only (a disaggregated context server, which
-    never runs a generation step) fails loudly when a generation request
-    reaches it instead of tracking a page list that drafts may shrink."""
-    worker = MagicMock()
-    worker.capacity_only = False
-    manager = KvCacheConnectorManager(worker,
-                                      _FlatOnlyScheduler(),
-                                      context_only=True)
-
-    req = MagicMock()
-    req.request_id = 11
-    req.is_dummy_request = False
-    batch = ScheduledRequests()
-    batch.generation_requests = [req]
-    with pytest.raises(RuntimeError, match="context_only"):
-        manager.scheduler_output_manager.build_scheduler_output(
-            batch, AsyncRequests(dict(), dict()), MagicMock())
-
-
 def test_scheduler_output_num_scheduled_tokens_with_mtp():
     """Test that num_scheduled_tokens is correctly set for MTP (multi-token prediction)."""
     NUM_DRAFT_TOKENS = 3

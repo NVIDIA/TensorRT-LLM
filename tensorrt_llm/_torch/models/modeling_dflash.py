@@ -553,58 +553,6 @@ def resolve_draft_logit_transform(dflash_config: Dict) -> tuple[float, Optional[
 _NO_ALLREDUCE = AllReduceParams(enable_allreduce=False)
 
 
-def dflash_cache_indices(num_ctx_per_req, ctx_cache_batch_idx, batch_size: int, block_size: int):
-    """``(cache_seqlens, cache_batch_idx, seq_lens_after)`` in int32: each request's cached length before the block's
-    K/V are stored, its cache slot, and its length after them."""
-    cache_seqlens_i32 = num_ctx_per_req[:batch_size].to(torch.int32)
-    cache_batch_idx_i32 = ctx_cache_batch_idx.to(torch.int32)
-    seq_lens_after = cache_seqlens_i32 + block_size
-    return cache_seqlens_i32, cache_batch_idx_i32, seq_lens_after
-
-
-def dflash_paged_kv_indices(
-    batch_size: int, pages_per_slot: int, seq_lens_after, page_size: int, device
-):
-    """``(kv_indptr, kv_last_page_len)`` of the paged block attention: one fixed-width page row per request."""
-    kv_indptr = torch.arange(
-        0,
-        (batch_size + 1) * pages_per_slot,
-        pages_per_slot,
-        dtype=torch.int32,
-        device=device,
-    )
-    kv_last_page_len = ((seq_lens_after - 1) % page_size) + 1
-    return kv_indptr, kv_last_page_len
-
-
-def dflash_paged_append_positions(cache_seqlens_i32, block_offsets):
-    """The cache position of each block row of the paged path, flattened request-major."""
-    return (cache_seqlens_i32.view(-1, 1) + block_offsets).reshape(-1).contiguous()
-
-
-def dflash_query_positions_flat(query_positions):
-    """The query positions flattened to int32, as the fused q / k norm + RoPE kernels take them."""
-    return query_positions.reshape(-1).to(torch.int32)
-
-
-def dflash_qk_norm_rope(
-    qkv,
-    q_size: int,
-    kv_size: int,
-    head_dim: int,
-    q_norm,
-    k_norm,
-    positions,
-    cos_sin_cache,
-    is_neox: bool,
-):
-    """Per-head RMSNorm of q and k (new contiguous tensors), then flashinfer's in-place RoPE on both."""
-    q = q_norm(qkv[:, :q_size].reshape(-1, head_dim)).view(-1, q_size)
-    k = k_norm(qkv[:, q_size : q_size + kv_size].reshape(-1, head_dim)).view(-1, kv_size)
-    _flashinfer_rope(positions, q, k, head_dim, cos_sin_cache, is_neox)
-    return q, k
-
-
 def _dflash_ar_residual_norm(linear, partial, residual, norm, op=None):
     """All-reduce a row-parallel ``linear``'s partial sum, add ``residual`` and RMSNorm with ``norm``'s weight, in one
     fused launch: a target's ``op`` when it takes the operands (see DFlashWorker.enable_fused_ar_norm_op), else the
@@ -1963,7 +1911,6 @@ class DFlashForCausalLM(nn.Module):
             [B * block_size, hidden_size]
         """
         is_paged = self.dflash_attention_backend in ("TRTLLM", "FA4")
-        trtllm_gen_ops = None
         if is_paged:
             if ctx_kv_cache is None or ctx_page_table is None:
                 raise RuntimeError(
@@ -2020,7 +1967,7 @@ class DFlashForCausalLM(nn.Module):
             q_rope_cos, q_rope_sin = self._get_rope_cos_sin(query_positions, dtype=rope_dtype)
         _rope = RotaryEmbedding.apply_rotary_pos_emb
 
-        # A target's one-launch index prelude for the paged decode: the same int32 tensors as the stock lines, or None.
+        # cache_seqlens BEFORE the block's K/V are stored.
         fused_indices = (
             self._dflash_fused_indices(
                 num_ctx_per_req[:B],
@@ -2036,13 +1983,10 @@ class DFlashForCausalLM(nn.Module):
         if fused_indices is not None:
             cache_seqlens_i32, cache_batch_idx_i32, seq_lens_after = fused_indices[:3]
         else:
-            cache_seqlens_i32, cache_batch_idx_i32, seq_lens_after = dflash_cache_indices(
-                num_ctx_per_req, ctx_cache_batch_idx, B, block_size
-            )
+            cache_seqlens_i32 = num_ctx_per_req[:B].to(torch.int32)
+            cache_batch_idx_i32 = ctx_cache_batch_idx.to(torch.int32)
+            seq_lens_after = cache_seqlens_i32 + block_size
 
-        # Paged geometry; the VANILLA path reads none of it.
-        kv_indices = kv_indptr = None
-        pages_per_slot = page_size = 0
         if is_paged:
             max_batch_size = ctx_page_table.size(0)
             if self.dflash_attention_backend == "TRTLLM":
@@ -2071,16 +2015,23 @@ class DFlashForCausalLM(nn.Module):
             if fused_indices is not None:
                 kv_indptr, kv_last_page_len = fused_indices[3:5]
             else:
-                kv_indptr, kv_last_page_len = dflash_paged_kv_indices(
-                    B, pages_per_slot, seq_lens_after, page_size, hidden_states.device
+                kv_indptr = torch.arange(
+                    0,
+                    (B + 1) * pages_per_slot,
+                    pages_per_slot,
+                    dtype=torch.int32,
+                    device=hidden_states.device,
                 )
+                kv_last_page_len = ((seq_lens_after - 1) % page_size) + 1
             batch_indices = self._dflash_batch_indices
             append_batch_indices = batch_indices[:B].reshape(-1)
             if fused_indices is not None:
                 append_positions = fused_indices[5]
             else:
-                append_positions = dflash_paged_append_positions(
-                    cache_seqlens_i32, self._dflash_block_offsets
+                append_positions = (
+                    (cache_seqlens_i32.view(-1, 1) + self._dflash_block_offsets)
+                    .reshape(-1)
+                    .contiguous()
                 )
         else:  # VANILLA
             # Slot and column that each block K/V row occupies
@@ -2097,10 +2048,11 @@ class DFlashForCausalLM(nn.Module):
                 (cache_seqlens_i32.view(-1, 1) + self._dflash_block_offsets).reshape(-1).long()
             )
 
+        # Flatten query positions once for the fused QK-norm-RoPE kernel.
         if fused_indices is not None:
             query_positions_flat_i32 = fused_indices[6]
         else:
-            query_positions_flat_i32 = dflash_query_positions_flat(query_positions)
+            query_positions_flat_i32 = query_positions.reshape(-1).to(torch.int32)
 
         residual = None
         has_block_conv = self.has_block_conv
@@ -2163,9 +2115,6 @@ class DFlashForCausalLM(nn.Module):
                 k_noise_bshd = k_noise_2d.reshape(B, block_size, num_kv_heads_per_rank, head_dim)
                 v_noise_bshd = v_noise_2d.reshape(B, block_size, num_kv_heads_per_rank, head_dim)
             elif use_fused_rope:
-                # A target's one-launch q / k norm + RoPE: the same new q / k as the lines below, or None. With the
-                # append form (TRTLLM backend), the same launch also writes the block's K / V into this layer's
-                # paged cache.
                 fused_qk = (
                     self._dflash_fused_qk_norm_rope_append(
                         qkv_query,
@@ -2203,15 +2152,20 @@ class DFlashForCausalLM(nn.Module):
                 if fused_qk is not None:
                     q, k = fused_qk
                 else:
-                    # The RoPE shares its cos/sin cache with precompute_context_kv.
-                    q, k = dflash_qk_norm_rope(
-                        qkv_query,
-                        q_size,
-                        kv_size,
-                        head_dim,
-                        attn_mod.q_norm,
-                        attn_mod.k_norm,
+                    # Per-head RMSNorm on q/k (returns new contiguous tensors),
+                    # then flashinfer in-place RoPE sharing the same cos/sin cache
+                    # as precompute_context_kv.
+                    q = attn_mod.q_norm(qkv_query[:, :q_size].reshape(-1, head_dim)).view(
+                        -1, q_size
+                    )
+                    k = attn_mod.k_norm(
+                        qkv_query[:, q_size : q_size + kv_size].reshape(-1, head_dim)
+                    ).view(-1, kv_size)
+                    _flashinfer_rope(
                         query_positions_flat_i32,
+                        q,
+                        k,
+                        head_dim,
                         self._get_cos_sin_cache(),
                         self._is_neox,
                     )
@@ -2401,10 +2355,20 @@ class DFlashForCausalLM(nn.Module):
                 attn_output, hs_normed_flat, attn_mod, num_heads_per_rank, head_dim
             )
 
+            if fuse_ar_norm:
+                # The all-reduce runs fused with the post-attention add + RMSNorm below.
+                hidden_out = attn_mod.o_proj(attn_output, all_reduce_params=_NO_ALLREDUCE)
+            else:
+                # o_proj (flat 2D, handles all-reduce internally)
+                hidden_out = attn_mod.o_proj(attn_output)
+            if has_block_conv:
+                hidden_out = self.attention_convs[layer_idx].finish(
+                    hidden_out, attn_conv_coefficients, block_size
+                )
+
+            # Post-attention layernorm + MLP (flat 2D)
             res_flat = residual.reshape(-1, residual.shape[-1])
             if fuse_ar_norm:
-                # The all-reduce runs fused with the post-attention add + RMSNorm.
-                hidden_out = attn_mod.o_proj(attn_output, all_reduce_params=_NO_ALLREDUCE)
                 hidden_out, res_flat = _dflash_ar_residual_norm(
                     attn_mod.o_proj,
                     hidden_out,
@@ -2413,14 +2377,6 @@ class DFlashForCausalLM(nn.Module):
                     self._dflash_fused_ar_norm_op,
                 )
             else:
-                # o_proj (flat 2D, handles all-reduce internally)
-                hidden_out = attn_mod.o_proj(attn_output)
-                if has_block_conv:
-                    hidden_out = self.attention_convs[layer_idx].finish(
-                        hidden_out, attn_conv_coefficients, block_size
-                    )
-
-                # Post-attention layernorm + MLP (flat 2D)
                 hidden_out, res_flat = layer.post_attention_layernorm(hidden_out, res_flat)
             if has_block_conv:
                 hidden_out, mlp_conv_coefficients = self.mlp_convs[layer_idx].prepare(

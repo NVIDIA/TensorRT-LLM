@@ -21,7 +21,6 @@ DISABLE_ENV = "TRTLLM_DISABLE_NOAUX_TC_FP32_WEIGHT"
 TOPK_CONFIGS = [
     (72, 1, 1, 6),
     (128, 1, 1, 8),
-    (256, 8, 4, 8),
     (512, 1, 1, 22),
     (1024, 1, 1, 32),
 ]

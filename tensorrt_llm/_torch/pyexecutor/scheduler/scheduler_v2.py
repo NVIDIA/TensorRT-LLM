@@ -19,7 +19,7 @@ import time
 from collections import Counter
 from typing import Callable, Optional
 
-from tensorrt_llm._utils import env_switch, mpi_rank
+from tensorrt_llm._utils import env_switch
 from tensorrt_llm.llmapi.llm_args import (
     CapacitySchedulerPolicy,
     ContextChunkingPolicy,
@@ -56,43 +56,13 @@ from .scheduler import (
 # prepare/resize work until a count rises, the token budget or chunk cap would give a smaller
 # chunk than the failed one, or MAX_SKIP + (request id mod MAX_SKIP) passes have gone by. A
 # replayed out-of-pages failure still calls preempt_for_pages exactly as an attempt does, so
-# preemption sees the same calls and picks the same victims; when a decoder-hold window or the
-# connector completion reservation could defer the attempt instead, it attempts for real. The
+# preemption sees the same calls and picks the same victims; when a decoder-hold window could
+# defer the attempt instead, it attempts for real. The
 # gate stands aside once the deadlock detector has counted half its threshold, so it never
 # pushes a pass to a deadlock declaration. Scheduling only; the decisions use state identical on every TP rank.
-#   default                                       gate off; on by model opt-in
-#                                                 (RuntimeHooks.ctx_oop_retry_gate)
-#   TRTLLM_CTX_OOP_RETRY_GATE=1 / 0               gate on / off either way
-#   TRTLLM_DISABLE_CTX_OOP_RETRY_GATE=1           every pass attempts (kill switch)
-#   TRTLLM_CTX_OOP_RETRY_GATE_MAX_SKIP            default 16
-
-
-def _env_number(name: str, default, cast):
-    """``name`` parsed with ``cast`` (int or float), else ``default``; a value ``cast`` rejects
-    raises ValueError."""
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return cast(raw)
-    except ValueError:
-        kind = "an integer" if cast is int else "a number"
-        raise ValueError(f"{name} must be {kind}, got {raw!r}") from None
-
-
-def _env_int(name: str, default: int, minimum: int = 0) -> int:
-    """An integer from ``name``, else ``default``; at least ``minimum``."""
-    return max(_env_number(name, default, int), minimum)
-
-
-def _env_float(name: str, default: float) -> float:
-    """A number from ``name``, else ``default``."""
-    return _env_number(name, default, float)
-
-
-_OOP_GATE_MAX_SKIP = _env_int("TRTLLM_CTX_OOP_RETRY_GATE_MAX_SKIP", 16, 1)
-# Window of the scheduler's periodic statistics logs.
-_STATS_LOG_INTERVAL_S = 60.0
+# Off by default; on by model opt-in (RuntimeHooks.ctx_oop_retry_gate);
+# TRTLLM_CTX_OOP_RETRY_GATE=1 / 0 turns it on / off either way.
+_OOP_GATE_MAX_SKIP = 16
 
 
 class ScheduleAction(enum.Enum):
@@ -110,33 +80,6 @@ class _RecomputePauseState:
     def __init__(self, frontier: int):
         self.frontier = frontier
         self.victim_indices: set[int] = set()
-
-
-class _CtxFillStats:
-    """Context fill counters, accumulated over one logging window.
-
-    Attributes:
-        async_shrunk: First chunks shrunk to one unit for an asynchronously served prefix.
-        sync_shrunk: First chunks shrunk to the tail past a synchronously served prefix.
-        budget_returned: Budget tokens those shrinks returned to the step.
-    """
-
-    __slots__ = (
-        "async_shrunk",
-        "sync_shrunk",
-        "budget_returned",
-    )
-
-    def __init__(self) -> None:
-        for name in self.__slots__:
-            setattr(self, name, 0)
-
-    def add(self, other: "_CtxFillStats") -> None:
-        for name in self.__slots__:
-            setattr(self, name, getattr(self, name) + getattr(other, name))
-
-    def __str__(self) -> str:
-        return " ".join(f"{name}={getattr(self, name)}" for name in self.__slots__)
 
 
 class BudgetTracker:
@@ -242,16 +185,11 @@ class BudgetTracker:
         self._seen_peft_task_ids.add(lora_task_id)
 
 
-def _env_switch(names: tuple, default: bool, kill_names: tuple = ()) -> bool:
-    """An on/off knob: the first of ``names`` set on or off (``env_switch``) decides, else any of
-    ``kill_names`` set on turns it off, else ``default`` (a model's opt-in, for example)."""
-    for name in names:
-        value = env_switch(name)
-        if value is not None:
-            return value
-    if any(env_switch(name) is True for name in kill_names):
-        return False
-    return default
+def _env_switch(name: str, default: bool) -> bool:
+    """An on/off knob: ``name`` set on or off (``env_switch``) decides, else ``default`` (a model's
+    opt-in, for example)."""
+    value = env_switch(name)
+    return default if value is None else value
 
 
 class _StoreLeaseTouch:
@@ -269,31 +207,21 @@ class _StoreLeaseTouch:
 
     It only works when the connector's probe renews leases
     (``KvCacheConnectorScheduler.probe_num_matched_tokens``); with the base
-    probe it is inert. TLLM_STORE_LEASE_TOUCH_S (default 20 s) should stay
-    below the store's lease TTL.
+    probe it is inert. ``interval_s`` should stay below the store's lease TTL.
 
     Attention DP only: without it the probe is a leader broadcast, and
     wall-clock due times could differ across ranks.
     On where the model opts in (RuntimeHooks.store_lease_touch);
     TLLM_STORE_LEASE_TOUCH=1 / 0 turns it on / off either way.
-    TLLM_STORE_LEASE_TOUCH_S, TLLM_STORE_LEASE_TOUCH_FIRST_S and
-    TLLM_STORE_LEASE_TOUCH_MAX_PER_PASS set the three limits.
     """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
-        self.interval_s = max(_env_float("TLLM_STORE_LEASE_TOUCH_S", 20.0), 0.1)
-        self.first_s = min(
-            max(_env_float("TLLM_STORE_LEASE_TOUCH_FIRST_S", 1.0), 0.0), self.interval_s
-        )
-        self.max_per_pass = _env_int("TLLM_STORE_LEASE_TOUCH_MAX_PER_PASS", 8, 1)
+        self.interval_s = 20.0
+        self.first_s = 1.0
+        self.max_per_pass = 8
         self.clock = clock
         # Clock time of each waiting first-chunk request's last probe.
         self.last: dict[int, float] = {}
-        # Counted over one log interval.
-        self.touches = 0
-        self.shrunk = 0
-        self.lost_tokens = 0
-        self._last_log = clock()
 
     @staticmethod
     def engages(connector) -> bool:
@@ -307,18 +235,6 @@ class _StoreLeaseTouch:
     def note_probe(self, request_id: int) -> None:
         """A ranking probe just looked this request up, so its leases are fresh."""
         self.last[request_id] = self.clock()
-
-    def maybe_log(self, now: float) -> None:
-        if now - self._last_log < _STATS_LOG_INTERVAL_S:
-            return
-        if self.touches:
-            logger.info(
-                f"KVCacheV2Scheduler store lease touch: touches={self.touches} "
-                f"prefixes_shrunk={self.shrunk} lost_tokens={self.lost_tokens} "
-                f"in the last {now - self._last_log:.0f} s"
-            )
-        self.touches = self.shrunk = self.lost_tokens = 0
-        self._last_log = now
 
 
 def _in_other_locality_domain(victim, locality_domain_id) -> bool:
@@ -359,7 +275,6 @@ class KVCacheV2Scheduler(RequestScheduler):
     _oop_gate_track = False
     _oop_gate_enabled = False
     _oop_gate_iter = 0
-    _oop_gate_cnt: Counter = Counter()
 
     def __init__(
         self,
@@ -385,7 +300,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         exact_context_demotion: bool = False,
         enable_context_only_preemption: Optional[bool] = None,
         preempt_least_prefill_progress: Optional[bool] = None,
-        store_aware_ranking: Optional[bool] = None,
         store_lease_touch: Optional[bool] = None,
         srpt_aging: Optional[bool] = None,
         ctx_oop_retry_gate: Optional[bool] = None,
@@ -401,7 +315,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self.max_num_requests = (
             scheduler_capacity if scheduler_capacity is not None else max_batch_size
         )
-        from ..kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, ctx_fill_disabled
+        from ..kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
         assert isinstance(kv_cache_manager, KVCacheManagerV2), (
             f"KVCacheV2Scheduler requires KVCacheManagerV2, got {type(kv_cache_manager).__name__}"
@@ -433,7 +347,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # least finished prefill, instead of the newest eligible request. See
         # _try_preempt_for_pages.
         self._ctx_preempt_least_progress = _env_switch(
-            ("TLLM_V2_CTX_PREEMPT_LEAST_PROGRESS",), bool(preempt_least_prefill_progress)
+            "TLLM_V2_CTX_PREEMPT_LEAST_PROGRESS", bool(preempt_least_prefill_progress)
         )
         # Opt-in (the constructor argument; TLLM_V2_CTX_ONLY_PREEMPTION=1 / 0 turns it on / off
         # either way).
@@ -446,7 +360,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # more passes than the in-flight window below covers, so it stays off
         # there.
         enable_context_only_preemption = _env_switch(
-            ("TLLM_V2_CTX_ONLY_PREEMPTION",), bool(enable_context_only_preemption)
+            "TLLM_V2_CTX_ONLY_PREEMPTION", bool(enable_context_only_preemption)
         )
         pp_size = getattr(getattr(kv_cache_manager, "mapping", None), "pp_size", 1)
         self._ctx_only_preempt = (
@@ -636,127 +550,76 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._sched_iter = 0
         # Reuse probe results of this scheduling pass, by request id (_uncached_tokens).
         self._reuse_probes: dict[int, Optional[int]] = {}
-        # Opt-in (the constructor argument; TLLM_CTX_SHORTEST_FIRST_STORE_AWARE, or its alias
-        # TLLM_CTX_SRPT_STORE_AWARE, set to 1 / 0 turns it on / off either way):
-        # shortest-uncached-first also counts the prefix a KV connector can load, so a request
-        # its store holds is not ranked as a cold prompt. Otherwise it ranks on the local cache only.
+        # Opt-in (TLLM_CTX_SRPT_STORE_AWARE=1): shortest-uncached-first also counts the prefix a
+        # KV connector can load, so a request its store holds is not ranked as a cold prompt.
+        # Otherwise it ranks on the local cache only.
         self._ctx_store_aware = self._ctx_shortest_first and _env_switch(
-            ("TLLM_CTX_SHORTEST_FIRST_STORE_AWARE", "TLLM_CTX_SRPT_STORE_AWARE"),
-            bool(store_aware_ranking),
+            "TLLM_CTX_SRPT_STORE_AWARE", False
         )
         # End of the connector-served prefix of each ranked first-chunk request
         # (None: nothing to load), by request id. Probed once per request.
         self._store_probes: dict[int, Optional[int]] = {}
-        # Whether the connector answered a probe yet, and the probes it left unanswered before
-        # (_note_store_probe_answer).
-        self._store_probe_answered = False
-        self._store_probes_unanswered = 0
         # The local depth each store probe was measured from, which the lease touch re-probes from.
         self._store_probe_local_end: dict[int, int] = {}
         # Lease renewal for the stored prefixes of waiting first-chunk requests (opt-in: the
         # constructor argument; TLLM_STORE_LEASE_TOUCH=1 / 0 turns it on / off either way).
         self._lease_touch: Optional[_StoreLeaseTouch] = (
             _StoreLeaseTouch()
-            if _env_switch(
-                ("TLLM_STORE_LEASE_TOUCH",),
-                bool(store_lease_touch),
-                ("TLLM_DISABLE_STORE_LEASE_TOUCH",),
-            )
+            if _env_switch("TLLM_STORE_LEASE_TOUCH", bool(store_lease_touch))
             else None
         )
-        # Shortest-uncached-first aging. Age is counted from the pass a request first waits in
-        # the context state, and an aged request stays aged until its prefill completes.
-        # Counting from the last chunk instead (TLLM_CTX_SRPT_AGE_FROM_ARRIVAL=0) gives a
-        # started long prompt one chunk per TLLM_CTX_SRPT_MAX_WAIT_PASSES passes while shorter
-        # prompts keep arriving, so a very long cold prompt holds its pages for a very long time.
-        age_from_arrival = env_switch("TLLM_CTX_SRPT_AGE_FROM_ARRIVAL") is not False
-        # A context request that has waited TLLM_CTX_SRPT_MAX_WAIT_PASSES scheduling passes moves
-        # ahead of the shortest-first order, so a long cold prompt cannot be crowded out
-        # indefinitely. Aging also keeps unstarted requests from preempting started ones (see
-        # preempt_for_pages). 0 disables both. Off by default; the constructor argument (a model's
-        # RuntimeHooks.ctx_srpt_aging) turns it on, and the env variable sets it either way.
-        # Aged requests take budget from short prompts, so aging from arrival defaults to a
-        # longer wait.
+        # Shortest-uncached-first aging, off by default; the constructor argument (a model's
+        # RuntimeHooks.ctx_srpt_aging) turns it on, and TLLM_CTX_SRPT_MAX_WAIT_PASSES sets it
+        # either way (0 disables). A context request that has waited that many scheduling passes
+        # since it first waited in the context state, or 120 s where each rank schedules its own
+        # requests (a clock is read per rank), is aged until its prefill completes: the oldest
+        # aged request goes ahead of the shortest-first order, so a long cold prompt cannot be
+        # crowded out indefinitely, and the rest follow it in arrival order. Aging also keeps
+        # unstarted requests from preempting started ones (see preempt_for_pages).
+        max_wait_passes = os.environ.get("TLLM_CTX_SRPT_MAX_WAIT_PASSES", "").strip()
         self._ctx_srpt_max_wait_passes = (
-            _env_int(
-                "TLLM_CTX_SRPT_MAX_WAIT_PASSES",
-                (600 if age_from_arrival else 128) if srpt_aging else 0,
-            )
+            max(int(max_wait_passes) if max_wait_passes else (600 if srpt_aging else 0), 0)
             if self._ctx_shortest_first
             else 0
         )
+        ctx_srpt_aging = self._ctx_srpt_max_wait_passes > 0
         self._ctx_srpt_pass = 0
-        self._ctx_srpt_age_from_arrival = self._ctx_srpt_max_wait_passes > 0 and age_from_arrival
-        # Pass at which each waiting context request started waiting (from arrival), or last
-        # received context tokens (TLLM_CTX_SRPT_AGE_FROM_ARRIVAL=0).
+        # Pass at which each waiting context request started waiting.
         self._ctx_srpt_waiting_since: dict[int, int] = {}
-        # Wall-clock bound on the same age, so it holds when passes slow down: a request
-        # TLLM_CTX_SRPT_MAX_WAIT_S seconds past arrival is aged too (0 disables). A clock is
-        # read per rank, so the bound is used only where each rank schedules its own requests.
-        self._ctx_srpt_max_wait_s = 0.0
-        if self._ctx_srpt_age_from_arrival and self._ranks_schedule_independently(kv_cache_manager):
-            max_wait_s = _env_float("TLLM_CTX_SRPT_MAX_WAIT_S", 120.0)
-            self._ctx_srpt_max_wait_s = max_wait_s if max_wait_s > 0 else 0.0
+        self._ctx_srpt_max_wait_s = (
+            120.0
+            if ctx_srpt_aging and self._ranks_schedule_independently(kv_cache_manager)
+            else 0.0
+        )
         self._ctx_srpt_arrival_s: dict[int, float] = {}
         self._ctx_srpt_now = 0.0
         # An admitted request whose prefix a KV connector loads asynchronously leaves the
         # context state until the load lands (DISAGG_GENERATION_TRANS_IN_PROGRESS), then comes
-        # back started. Its age is kept across that excursion when aging from arrival;
-        # restarting it would make the request wait out the aging bound a second time while its
-        # loaded pages stay pinned.
+        # back started. Its age is kept across that excursion.
         self._ctx_srpt_keep_state_value = (
-            LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS.value
-            if self._ctx_srpt_age_from_arrival
-            else None
+            LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS.value if ctx_srpt_aging else None
         )
-        # How many aged requests go ahead of the shortest-first order, oldest (started first)
-        # first. Each takes at most its chunk cap per pass, so the rest of the step still
-        # serves short prompts first; aged requests beyond the slots follow the shortest-first
-        # requests in arrival order and take what budget is left. 0 puts every aged request
-        # first. Used with TLLM_CTX_SRPT_AGE_FROM_ARRIVAL only.
-        self._ctx_srpt_aged_slots = (
-            _env_int("TLLM_CTX_SRPT_AGED_SLOTS", 1) if self._ctx_srpt_age_from_arrival else 0
-        )
+        # Aged requests that go ahead of the shortest-first order.
+        self._ctx_srpt_aged_slots = 1 if ctx_srpt_aging else 0
         # Context fill: a first chunk whose store probe predicts a connector-served prefix is
         # charged only the tokens its forward pass can compute (see _ctx_fill_chunk). Without
         # it an asynchronously loaded store hit leaves the batch after scheduling and the
         # budget it was charged stays unused for that step.
         # TRTLLM_DISABLE_CTX_FILL=1 (alias TRTLLM_M31_DISABLE_CTXFILL=1) charges the full chunk.
-        self._ctx_fill = self._ctx_store_aware and not ctx_fill_disabled()
-        self._ctx_fill_stats = _CtxFillStats()
-        self._ctx_fill_totals = _CtxFillStats()
-        self._ctx_fill_last_log = time.monotonic()
-        if self._ctx_shortest_first:
-            logger.info(
-                f"KVCacheV2Scheduler: ctx_srpt_max_wait_passes={self._ctx_srpt_max_wait_passes}, "
-                f"ctx_srpt_age_from_arrival={self._ctx_srpt_age_from_arrival}, "
-                f"ctx_srpt_max_wait_s={self._ctx_srpt_max_wait_s:g}, "
-                f"ctx_srpt_aged_slots={self._ctx_srpt_aged_slots}, "
-                f"ctx_store_aware={self._ctx_store_aware}, ctx_fill={self._ctx_fill}"
-            )
+        self._ctx_fill = self._ctx_store_aware and not any(
+            env_switch(name) is True
+            for name in ("TRTLLM_DISABLE_CTX_FILL", "TRTLLM_M31_DISABLE_CTXFILL")
+        )
 
         # Opt-in (default off): while several context requests are pending, cap each one's
-        # chunk at max(TLLM_CTX_REQUEST_CHUNK_CAP, its even share of the step budget), so long
-        # prompts interleave with shorter ones instead of taking the whole step. A lone pending
-        # context request keeps the full budget. Forced (snapshot) chunking is not capped.
+        # chunk at max(TLLM_CTX_REQUEST_CHUNK_CAP, its even share of the budget still left
+        # among the context requests still able to take a chunk this pass), so long prompts
+        # interleave with shorter ones instead of taking the whole step. A lone pending context
+        # request keeps the full budget. Forced (snapshot) chunking is not capped.
         self._ctx_request_chunk_cap = self._resolve_ctx_request_chunk_cap(
             os.environ.get("TLLM_CTX_REQUEST_CHUNK_CAP", "")
         )
         self._ctx_chunk_cap_this_pass: Optional[int] = None
-        # The cap's even share is of the budget still left, divided among the context requests
-        # still able to take a chunk this pass rather than every pending one, so budget that
-        # held or deferred requests cannot use goes to the others.
-        # TLLM_CTX_CHUNK_CAP_ELIGIBLE_SHARE=0 keeps one share of the whole budget per pending
-        # request.
-        self._ctx_chunk_cap_eligible_share = (
-            self._ctx_request_chunk_cap is not None
-            and env_switch("TLLM_CTX_CHUNK_CAP_ELIGIBLE_SHARE") is not False
-        )
-        if self._ctx_request_chunk_cap is not None:
-            logger.info(
-                "KVCacheV2Scheduler: context chunk cap share over eligible requests "
-                f"{self._ctx_chunk_cap_eligible_share} (TLLM_CTX_CHUNK_CAP_ELIGIBLE_SHARE)"
-            )
         # In-forward Mamba snapshots (the GDN cache manager's): staging rows
         # per batch, and those left in the batch being scheduled.
         self._inforward_snapshot_rows = kv_cache_manager.inforward_snapshot_rows
@@ -782,11 +645,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Decoder window whose final-window chunks this pass holds (ctx_decoder_batch.py); 0: none.
         self._ctx_decoder_hold_window = 0
         self._ctx_decoder_held = False
-        self._oop_gate_enabled = _env_switch(
-            ("TRTLLM_CTX_OOP_RETRY_GATE",),
-            bool(ctx_oop_retry_gate),
-            ("TRTLLM_DISABLE_CTX_OOP_RETRY_GATE",),
-        )
+        self._oop_gate_enabled = _env_switch("TRTLLM_CTX_OOP_RETRY_GATE", bool(ctx_oop_retry_gate))
         self._oop_gate_init()
 
     def _resolve_ctx_request_chunk_cap(self, raw: str) -> Optional[int]:
@@ -796,18 +655,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             raise ValueError(
                 f"TLLM_CTX_REQUEST_CHUNK_CAP must be an integer, got {raw!r}"
             ) from None
-        if cap <= 0:
-            return None
-        if not self.chunking_enabled:
-            logger.warning("TLLM_CTX_REQUEST_CHUNK_CAP is ignored: chunked prefill is disabled")
+        if cap <= 0 or not self.chunking_enabled:
             return None
         unit = max(self.chunk_unit_size, 1)
-        cap = max(unit, cap // unit * unit)
-        logger.info(
-            f"KVCacheV2Scheduler: per-request context chunk cap {cap} tokens while other "
-            "context requests are pending (TLLM_CTX_REQUEST_CHUNK_CAP)"
-        )
-        return cap
+        return max(unit, cap // unit * unit)
 
     @staticmethod
     def _ranks_schedule_independently(kv_cache_manager) -> bool:
@@ -1072,8 +923,6 @@ class KVCacheV2Scheduler(RequestScheduler):
             }
         if self._lease_touch is not None:
             self._lease_touch_pass(active_requests, scheduled_ctx)
-        if self._oop_gate_cnt:
-            self._oop_gate_maybe_log()
 
         # Sort by LoRA task ID
         scheduled_encoder.sort(key=_get_lora_task_id)
@@ -1463,8 +1312,6 @@ class KVCacheV2Scheduler(RequestScheduler):
                         break
                     if other.py_request_id in demoted_ids:
                         protected.add(other.py_request_id)
-            # Shortest-uncached-first moves unstarted requests ahead of started ones; letting
-            # them also take a started request's pages would discard its finished chunks.
             return self._try_preempt_for_pages(
                 requests_list,
                 protected,
@@ -1565,7 +1412,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 for req in reqs
                 if req.py_request_id not in uncounted_ids
             )
-            if self._ctx_chunk_cap_eligible_share and self._ctx_chunk_cap_this_pass is not None
+            if self._ctx_chunk_cap_this_pass is not None
             else None
         )
 
@@ -1624,13 +1471,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if req.py_request_id in preempted_ids:
                     uncount(req)
                     continue
-                # It waits out of this pass's remote mode: the eligible count
-                # already leaves it out.
-                if not self._may_take_ctx_chunk(
-                    req, defer_remote_tail_context, exclusive_remote_mode
-                ):
-                    continue
                 remote_mode = getattr(req, "py_csa2_remote_tail_mode", None)
+                if defer_remote_tail_context and remote_mode is not None:
+                    continue
+                if exclusive_remote_mode is not None and remote_mode != exclusive_remote_mode:
+                    continue
                 if eligible_left is not None:
                     self._ctx_chunk_cap_this_pass = self._ctx_chunk_cap_for_share(
                         budget.remaining_tokens, eligible_left
@@ -1741,9 +1586,6 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         self._prev_first_chunk_contributors = first_chunk_contributors
         self._ctx_chunk_cap_this_pass = None
-        if self._ctx_srpt_max_wait_passes > 0 and not self._ctx_srpt_age_from_arrival:
-            for req in scheduled_ctx:
-                self._ctx_srpt_waiting_since[req.py_request_id] = self._ctx_srpt_pass
 
         made_progress = bool(
             scheduled_gen
@@ -1910,8 +1752,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         A first-chunk request has not claimed its reusable prefix yet, so its
         remaining length still counts it; the prefix is probed once per
         scheduling pass, without claiming pages, and capped like the claim
-        (``context_reuse_claim_limit``). With store-aware ranking the prefix a
-        KV connector can load counts too (see _store_prefix_end).
+        (``context_reuse_claim_limit``).
         """
         remaining = req.context_remaining_length
         if not req.is_first_context_chunk:
@@ -1930,27 +1771,6 @@ class KVCacheV2Scheduler(RequestScheduler):
             reusable = min(reusable, limit)
         return remaining - min(max(reusable - req.context_current_position, 0), remaining)
 
-    # Store probes after which a connector that never answered one is reported as not implementing the probe.
-    _INERT_PROBE_REPORT_AFTER = 64
-
-    def _note_store_probe_answer(self, offered: Optional[int]) -> None:
-        """Report once that store-aware ranking (and the lease touch) is inert: the connector never answers the
-        probe (``KvCacheConnectorScheduler.probe_num_matched_tokens`` returns None)."""
-        if offered is not None:
-            self._store_probe_answered = True
-            return
-        if self._store_probe_answered:
-            return
-        unanswered = self._store_probes_unanswered + 1
-        self._store_probes_unanswered = unanswered
-        if unanswered == self._INERT_PROBE_REPORT_AFTER:
-            logger.warning(
-                f"KV cache V2 scheduler: the KV connector answered none of {unanswered} prefix probes "
-                "(probe_num_matched_tokens); store-aware context ranking"
-                + (" and the store lease touch are" if self._lease_touch is not None else " is")
-                + " inert with this connector"
-            )
-
     def _store_prefix_end(self, req: LlmRequest, local_reusable: Optional[int]) -> Optional[int]:
         """End of the prompt prefix the KV connector can load for *req*, or None.
 
@@ -1965,7 +1785,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         local_end = max(local_reusable or 0, req.context_current_position)
         self._store_probe_local_end[request_id] = local_end
         offered = self.kv_cache_manager.probe_connector_prefix(req, local_end)
-        self._note_store_probe_answer(offered)
         if self._lease_touch is not None:
             self._lease_touch.note_probe(request_id)
         store_end = min(local_end + offered, req.prompt_len - 1) if offered else None
@@ -2026,17 +1845,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                 offered = manager.probe_connector_prefix(req, local_end)
                 if offered is None:
                     continue
-                lease.touches += 1
                 # A stored prefix shorter than the ranking probe saw was lost while queued.
                 ranked_end = self._store_probes.get(request_id)
                 if ranked_end is not None:
                     now_end = min(local_end + offered, req.prompt_len - 1) if offered else local_end
                     if now_end < ranked_end:
-                        lease.shrunk += 1
-                        lease.lost_tokens += ranked_end - now_end
                         # Rank and fill from the renewed offer, not the stale one.
                         self._store_probes[request_id] = now_end if offered else None
-            lease.maybe_log(now)
         except Exception as error:  # noqa: BLE001 - a lease renewal must never fail scheduling
             logger.warning(
                 f"KVCacheV2Scheduler store lease touch off after an error: "
@@ -2091,25 +1906,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             fill = -(-(req.prompt_len - store_end) // unit) * unit
         if fill >= chunk_size or store_end < position + fill:
             return chunk_size
-        stats = self._ctx_fill_stats
-        if loads_async:
-            stats.async_shrunk += 1
-        else:
-            stats.sync_shrunk += 1
-        stats.budget_returned += chunk_size - fill
-        self._maybe_log_ctx_fill()
         return fill
-
-    def _maybe_log_ctx_fill(self) -> None:
-        now = time.monotonic()
-        if now - self._ctx_fill_last_log < _STATS_LOG_INTERVAL_S:
-            return
-        window_s = now - self._ctx_fill_last_log
-        self._ctx_fill_last_log = now
-        window, totals = self._ctx_fill_stats, self._ctx_fill_totals
-        totals.add(window)
-        logger.info(f"ctx fill: window_s={window_s:.0f} {window}; total {totals}")
-        self._ctx_fill_stats = _CtxFillStats()
 
     # ---- Shortest-uncached-first aging ----
 
@@ -2166,19 +1963,16 @@ class KVCacheV2Scheduler(RequestScheduler):
     def _order_ctx_shortest_first(self, pending_ctx: RequestList) -> RequestList:
         """Order context requests by uncached prompt tokens, fewest first.
 
-        Aged requests (see _is_ctx_srpt_aged) are not probed. By default age counts
-        from arrival and the first TLLM_CTX_SRPT_AGED_SLOTS aged requests go first,
-        started ones before unstarted ones, then in arrival order. The other aged
-        requests follow every unaged one in the same order, so they take the budget
-        the shortest-first requests leave. With TLLM_CTX_SRPT_AGE_FROM_ARRIVAL=0, or
-        TLLM_CTX_SRPT_AGED_SLOTS=0, every aged request goes first, in arrival order.
-        The sort is stable, so requests with equal counts keep their arrival order.
-        A list with encoder requests keeps arrival order.
+        The sort is stable, so requests with equal counts keep their arrival
+        order. A list with encoder requests keeps arrival order.
         """
         if any(req.state_value != self._context_init_state_value for req in pending_ctx):
             return pending_ctx
         slots = self._ctx_srpt_aged_slots
         if slots > 0:
+            # Aged requests (see _is_ctx_srpt_aged) are not probed. The first ``slots`` of them
+            # go first, started ones before unstarted ones, then in arrival order; the others
+            # follow every unaged one, so they take the budget the shortest-first requests leave.
             aged = []
             fresh = []
             for pos, req in enumerate(pending_ctx):
@@ -2194,14 +1988,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 + [req for _, _, req in aged[slots:]]
             )
         keyed = sorted(
-            (
-                (
-                    (0, 0) if self._is_ctx_srpt_aged(req) else (1, self._uncached_tokens(req)),
-                    pos,
-                    req,
-                )
-                for pos, req in enumerate(pending_ctx)
-            ),
+            ((self._uncached_tokens(req), pos, req) for pos, req in enumerate(pending_ctx)),
             key=lambda item: item[:2],
         )
         return [req for _, _, req in keyed]
@@ -2439,49 +2226,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 disagg_diagnostics.emit_kv_admission_result(
                     req, self.kv_cache_manager, admitted=False
                 )
-            # Only the completion reservation can refuse a request indefinitely,
-            # so the refusal count lives on the request only while it is armed.
-            loud = getattr(
-                self.kv_cache_manager, "disagg_completion_reservation_armed", False
-            ) is True and self._count_refusal(req, "py_gen_init_refusals")
-            if loud:
-                refusals = req.py_gen_init_refusals
-                logger.info(
-                    f"Generation-init request {req.py_request_id} refused admission "
-                    f"{refusals} times (KV capacity or completion reservation)"
-                )
-            else:
-                logger.debug("prepare_disagg_gen_init failed for request %s", req.py_request_id)
+            logger.debug("prepare_disagg_gen_init failed for request %s", req.py_request_id)
             return ScheduleAction.SKIP, 0
         return ScheduleAction.SCHEDULED, 0
-
-    # Refusal counts from which every power of two is logged at info level.
-    _REFUSAL_LOG_MIN = 1024
-
-    @classmethod
-    def _count_refusal(cls, req: LlmRequest, attr: str) -> bool:
-        """Count one more refusal of ``req`` in its ``attr`` (a ``py_*`` attribute set on first
-        use); True when the count is a power of two from ``_REFUSAL_LOG_MIN`` on, so a request
-        that never fits shows up at a bounded log rate."""
-        count = getattr(req, attr, 0)
-        count = (count if isinstance(count, int) else 0) + 1
-        setattr(req, attr, count)
-        return count >= cls._REFUSAL_LOG_MIN and count & (count - 1) == 0
-
-    @classmethod
-    def _log_context_reservation_refusal(cls, req: LlmRequest) -> None:
-        """Log a context request the completion reservation defers; rate limited to powers of two."""
-        if cls._count_refusal(req, "py_ctx_reservation_refusals"):
-            refusals = req.py_ctx_reservation_refusals
-            logger.info(
-                f"Context request {req.py_request_id} deferred {refusals} times: admitted "
-                "requests hold the completion headroom"
-            )
-        else:
-            logger.debug(
-                "Deferring context request %s: admitted requests hold the completion headroom",
-                req.py_request_id,
-            )
 
     def _try_schedule_context(
         self,
@@ -2499,12 +2246,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         Source reservations advance the prefix before budget checks. Destination
         pages are allocated here; loads are accepted after the final batch trims.
         A loading request remains outside the schedulable state range.
-
-        On a disaggregated server without an eviction tier whose connector
-        declares `requires_completion_reservation`, or whose
-        `kv_cache_config.enable_disagg_completion_reservation` is set, a
-        connector first chunk can be deferred for completion headroom; the
-        rollback below also drops its bound.
         """
         first_chunk = req.is_first_context_chunk
         gate = False
@@ -2640,11 +2381,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         # V2 resizes KV cache directly in the scheduler (no separate
         # prepareResources for main cache), so include draft tokens.
         req.context_chunk_size = context_tokens
-        if not self.kv_cache_manager.reserve_context_completion(req):
-            # Admitted requests own the completion headroom. Defer this prompt
-            # instead of preempting one of them to make room for it.
-            self._log_context_reservation_refusal(req)
-            return ScheduleAction.SKIP, 0, False
         if not self._try_allocate_context(req, context_tokens + draft_len):
             # Out of pages. Give up one started request so this one can
             # proceed, and retry next iteration: a failed resize leaves a
@@ -2888,10 +2624,6 @@ class KVCacheV2Scheduler(RequestScheduler):
                 chunk_tokens += draft_len
                 resize_tokens += draft_len
 
-        if not self.kv_cache_manager.reserve_context_completion(req):
-            # As in _try_schedule_context_full: wait for headroom, do not preempt.
-            self._log_context_reservation_refusal(req)
-            return ScheduleAction.SKIP, 0, False
         # V2 resizes KV cache directly in the scheduler, so include
         # draft tokens for last chunk.
         if not self._try_allocate_context(req, resize_tokens):
@@ -3573,9 +3305,6 @@ class KVCacheV2Scheduler(RequestScheduler):
     ) -> bool:
         """Release one started request's KV cache so another can allocate.
 
-        ``protect_started`` also protects every started context request; their set is built only
-        when a victim search actually runs.
-
         The fallback for a pool that suspension cannot drain; see
         `KVCacheManagerV2.preempt_request`. With a cache tier below GPU, this
         waits while an active decode request holds GPU pages; under helix it
@@ -3587,12 +3316,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         `reset_for_recompute` rewrites the prompt. Pausing the request here
         instead would leave the slot owned by SeqSlotManager while
         `py_seq_slot` is None, which asserts on the next schedule.
-
-        The victim is the newest eligible request, so the requests closest to
-        completing keep their pages and the pool drains instead of thrashing.
-        With ``preempt_least_prefill_progress`` it is the eligible request with
-        the least prefill progress (see `_prefill_progress`), the newest of them
-        on a tie, so the pass discards the least finished prefill.
 
         Returns True when pages became available in this iteration.
         """
@@ -3610,14 +3333,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             ):
                 return False
         # A disaggregated generation worker received its context KV rather
-        # than computing it, so it cannot replay a prefill at all. Without
-        # recompute pause only a context-only request still mid-prefill is a
-        # victim, and only with context-only preemption (see __init__).
+        # than computing it, so it cannot replay a prefill at all.
+        # Context-only preemption keeps context-only requests as victims (see __init__).
         ctx_only = not self.enable_recompute_pause
         if ctx_only and not self._ctx_only_preempt:
             return False
 
         if protect_started:
+            # Unstarted requests never take a started request's pages.
             protected_ids = protected_ids | self._started_context_ids(requests_list)
         # Newest first, so the requests closest to completing keep their
         # pages and the pool drains instead of thrashing.
@@ -3647,23 +3370,24 @@ class KVCacheV2Scheduler(RequestScheduler):
         ]
         if active or not self.kv_cache_manager.has_cache_tier_below_gpu:
             candidates = active
-        if not candidates:
-            return False
-        victim = candidates[0]
-        if self._ctx_preempt_least_progress:
-            # min() keeps the first of equal values, the newest.
-            victim = min(candidates, key=self._prefill_progress)
-        if not self._preempt_or_defer(victim, recompute_paused):
-            # A connector save parks the victim; it may still be on this pass's
-            # pending context list, and scheduling it there would size a chunk
-            # for a request outside the context phase.
+        if self._ctx_preempt_least_progress and candidates:
+            # The least prefill progress; min() keeps the first of equal values, the newest.
+            candidates = [min(candidates, key=self._prefill_progress)]
+        for victim in candidates:
+            if not self._preempt_or_defer(victim, recompute_paused):
+                # A connector save parks the victim; it may still be on this pass's
+                # pending context list, and scheduling it there would size a chunk
+                # for a request outside the context phase.
+                preempted_ids.add(victim.py_request_id)
+                return False
+            logger.debug(
+                f"[V2Scheduler] Preempting request {victim.py_request_id} "
+                f"(state={victim.state.name})"
+            )
             preempted_ids.add(victim.py_request_id)
-            return False
-        logger.debug(
-            f"[V2Scheduler] Preempting request {victim.py_request_id} (state={victim.state.name})"
-        )
-        preempted_ids.add(victim.py_request_id)
-        return True
+            return True
+
+        return False
 
     def _is_ctx_only_victim(self, req: LlmRequest) -> bool:
         """A context-only request still in its prefill and idle.
@@ -4189,35 +3913,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._oop_gate_fail_kind = None
         self._oop_gate_fail_chunk = 0
         self._oop_gate_fail_replay = 0
-        self._oop_gate_retry_reason: dict = {}
-        self._oop_gate_cnt = Counter()
-        self._oop_gate_tot = Counter()
-        self._oop_gate_last_log = time.monotonic()
-        self._oop_gate_rank = mpi_rank()
-        sig_len = -1
         if self._oop_gate_track:
             try:
-                sig_len = len(self._oop_gate_signature())
-                why = None if sig_len > 0 else "no pool reports page counts"
-            except Exception as exc:  # noqa: BLE001 - any failure leaves the gate off
-                why = f"{type(exc).__name__}: {exc}"
-            if why is not None:
+                # The gate stays off where no pool reports page counts.
+                self._oop_gate_track = len(self._oop_gate_signature()) > 0
+            except Exception:  # noqa: BLE001 - any failure leaves the gate off
                 self._oop_gate_track = False
-                logger.warning(
-                    f"Context out-of-pages retry gate disabled on rank {self._oop_gate_rank}: "
-                    f"page counts unavailable ({why})"
-                )
             self._oop_gate_sig_cache = None
-        logger.debug(
-            f"Context out-of-pages retry gate: rank={self._oop_gate_rank} "
-            f"active={int(self._oop_gate_track)} max_skip={_OOP_GATE_MAX_SKIP} "
-            f"chunked={int(self.chunking_enabled)} "
-            f"ctx_only_preempt={int(self._ctx_only_preempt)} "
-            f"recompute_pause={int(self.enable_recompute_pause)} "
-            f"tier_below_gpu={int(bool(self.kv_cache_manager.has_cache_tier_below_gpu))} "
-            f"draft={int(self.draft_kv_cache_manager is not None)} counts={sig_len} "
-            f"stall_bypass={self._DEADLOCK_STALL_ITERS // 2}"
-        )
 
     def _oop_gate_signature(self) -> tuple:
         """(available, evictable) page counts of every pool group at every cache level, target
@@ -4239,14 +3941,10 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     def _oop_gate_begin_phase2(self, pending_ctx: RequestList) -> None:
         self._oop_gate_sig_cache = None  # phase 1 grew the generation requests
-        self._oop_gate_retry_reason.clear()
         if self._oop_gate_fail:
             live = {r.py_request_id for r in pending_ctx}
             for rid in [rid for rid in self._oop_gate_fail if rid not in live]:
                 del self._oop_gate_fail[rid]
-        if pending_ctx:
-            self._oop_gate_cnt["phase2_waiting"] += 1
-            self._oop_gate_cnt["pending_sum"] += len(pending_ctx)
 
     def _oop_gate_check(
         self,
@@ -4286,47 +3984,30 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if len(sig) != len(sig_rec) or any(a > b for a, b in zip(sig, sig_rec)):
                     reason = "rise"
         if reason is None and kind_rec == "alloc" and self._oop_gate_attempt_guards(req):
-            # The attempt's own guards (the decoder hold window, the connector completion
-            # reservation) could defer it instead of preempting: let it attempt.
+            # The attempt's own guard (the decoder hold window) could defer it instead of
+            # preempting: let it attempt.
             reason = "guard"
         if reason is not None:
-            self._oop_gate_cnt["retry_" + reason] += 1
-            self._oop_gate_retry_reason[rid] = reason
             return None
-        self._oop_gate_cnt["gated"] += 1
-        self._oop_gate_cnt["gated_" + kind_rec] += 1
         if kind_rec == "alloc" and preempt_for_pages(req):
             # An attempt reaches the out-of-pages branch and preempts the same victim; it ends
             # the pass and the next pass attempts for real.
             self._oop_gate_sig_cache = None
-            self._oop_gate_cnt["gated_preempt"] += 1
             del self._oop_gate_fail[rid]
             return ScheduleAction.STOP
         return ScheduleAction.SKIP
 
     def _oop_gate_attempt_guards(self, req: LlmRequest) -> bool:
         """Whether a real attempt applies a per-pass guard before it would preempt."""
-        if self._ctx_decoder_hold_window:
-            return True
-        return self.kv_cache_manager.context_completion_reservation_applies(req) is True
+        return bool(self._ctx_decoder_hold_window)
 
     def _oop_gate_record(self, req: LlmRequest, first_chunk: bool, action: ScheduleAction) -> None:
         rid = req.py_request_id
         self._oop_gate_sig_cache = None  # the attempt may have changed the pool
         kind, self._oop_gate_fail_kind = self._oop_gate_fail_kind, None
-        cnt = self._oop_gate_cnt
-        cnt["attempts"] += 1
-        reason = self._oop_gate_retry_reason.pop(rid, None)
-        if action is ScheduleAction.SCHEDULED:
-            if self._oop_gate_fail.pop(rid, None) is not None:
-                cnt["retry_ok"] += 1
-                cnt["retry_ok_" + (reason or "none")] += 1
-            return
-        if not first_chunk or kind is None:
+        if action is ScheduleAction.SCHEDULED or not first_chunk or kind is None:
             self._oop_gate_fail.pop(rid, None)
             return
-        cnt["fails"] += 1
-        cnt["fail_" + kind] += 1
         self._oop_gate_fail[rid] = (
             self._oop_gate_signature(),
             self._oop_gate_fail_chunk if kind == "alloc" else 0,
@@ -4334,48 +4015,3 @@ class KVCacheV2Scheduler(RequestScheduler):
             kind,
             self._oop_gate_iter,
         )
-
-    def _oop_gate_maybe_log(self) -> None:
-        now = time.monotonic()
-        elapsed = now - self._oop_gate_last_log
-        first = not self._oop_gate_tot and self._oop_gate_cnt["gated"] > 0
-        if elapsed < _STATS_LOG_INTERVAL_S and not first:
-            return
-        self._oop_gate_last_log = now
-        w = self._oop_gate_cnt
-        self._oop_gate_tot.update(w)
-        t = self._oop_gate_tot
-        keys = (
-            "phase2_waiting",
-            "attempts",
-            "fails",
-            "fail_alloc",
-            "fail_prepare",
-            "gated",
-            "gated_alloc",
-            "gated_prepare",
-            "gated_preempt",
-            "retry_rise",
-            "retry_chunk",
-            "retry_cap",
-            "retry_stall",
-            "retry_state",
-            "retry_guard",
-            "retry_ok",
-            "retry_ok_rise",
-            "retry_ok_chunk",
-            "retry_ok_cap",
-            "retry_ok_stall",
-            "retry_ok_state",
-            "retry_ok_guard",
-        )
-        pw = max(1, w["phase2_waiting"])
-        logger.debug(
-            f"Context out-of-pages retry gate: rank={self._oop_gate_rank} "
-            f"it={self._oop_gate_iter} window_s={elapsed:.0f} "
-            f"pending_mean={w['pending_sum'] / pw:.2f} tracked={len(self._oop_gate_fail)} "
-            + " ".join(f"{k}={w[k]}" for k in keys)
-            + " | total "
-            + " ".join(f"{k}={t[k]}" for k in ("attempts", "fails", "gated", "retry_ok"))
-        )
-        self._oop_gate_cnt = Counter()

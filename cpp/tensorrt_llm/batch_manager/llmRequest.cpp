@@ -106,22 +106,24 @@ std::optional<executor::Result> LlmRequest::createResult()
         {
             firstGenTokens.push_back(getTokens().at(beam).back());
         }
-        auto draftTokens = hasDraftTokens() ? std::optional<VecTokens>(*getDraftTokens()) : std::nullopt;
-        if (mContextPhaseParams.has_value())
-        {
-            auto& contextPhaseParams = mContextPhaseParams.value();
-            result.contextPhaseParams = executor::ContextPhaseParams{std::move(firstGenTokens), mRequestId,
-                contextPhaseParams.releaseState(), std::move(draftTokens), contextPhaseParams.getCtxDpRank(),
-                contextPhaseParams.getDisaggInfoEndpoint()};
-        }
-        else
+        if (!mContextPhaseParams.has_value())
         {
             // A request cancelled before its KV transfer was set up has no params; its result carries no
             // transfer state.
-            TLLM_LOG_DEBUG("Context-only request %lu has no context phase params in state %d", mRequestId,
-                static_cast<int>(mState));
-            result.contextPhaseParams
-                = executor::ContextPhaseParams{std::move(firstGenTokens), mRequestId, std::move(draftTokens)};
+            result.contextPhaseParams = executor::ContextPhaseParams{std::move(firstGenTokens), mRequestId,
+                hasDraftTokens() ? std::optional<VecTokens>(*getDraftTokens()) : std::nullopt};
+        }
+        else if (!hasDraftTokens())
+        {
+            result.contextPhaseParams = executor::ContextPhaseParams{std::move(firstGenTokens), mRequestId,
+                mContextPhaseParams.value().releaseState(), std::nullopt, mContextPhaseParams.value().getCtxDpRank(),
+                mContextPhaseParams.value().getDisaggInfoEndpoint()};
+        }
+        else
+        {
+            result.contextPhaseParams = executor::ContextPhaseParams{std::move(firstGenTokens), mRequestId,
+                mContextPhaseParams.value().releaseState(), *getDraftTokens(),
+                mContextPhaseParams.value().getCtxDpRank(), mContextPhaseParams.value().getDisaggInfoEndpoint()};
         }
     }
 

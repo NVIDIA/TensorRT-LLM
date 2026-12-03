@@ -600,8 +600,6 @@ def make_kv_cache_manager(
     mgr.has_pending_preemption.return_value = False
     # No deferred close is pending unless a test queues one.
     mgr.flush_deferred_closes.return_value = False
-    # Completion headroom is plentiful unless a test says otherwise.
-    mgr.reserve_context_completion.return_value = True
     return mgr
 
 
@@ -2089,8 +2087,8 @@ class TestKVCacheFailuresCtxChunked:
         managers = (mgr, draft_mgr, cross_mgr)
         for manager in managers:
             manager.kv_cache_map[0] = Mock(is_active=False)
-            manager.free_resources.side_effect = lambda req, manager=manager: (
-                manager.kv_cache_map.pop(req.py_request_id)
+            manager.free_resources.side_effect = (
+                lambda req, manager=manager: manager.kv_cache_map.pop(req.py_request_id)
             )
         sched = make_scheduler(
             mgr,
@@ -2840,35 +2838,6 @@ class TestPreemptionDefersToConnectorSaves:
             sched.schedule_request(reqs, set())
 
 
-def test_completion_reservation_deferral_preserves_started_context() -> None:
-    """A new prompt waiting for completion headroom must let admitted prefill finish."""
-    manager = make_kv_cache_manager(has_cache_tier_below_gpu=False)
-    # Only the new prompt is refused, whatever order the pass consults them in.
-    manager.reserve_context_completion.side_effect = lambda req: req.py_request_id != 0
-    scheduler = make_scheduler(
-        manager,
-        max_num_tokens=1000,
-        ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 64),
-    )
-    waiting = make_ctx_request(0, 500)
-    started = make_ctx_request(99, 100, is_first_context_chunk=False)
-
-    batch = scheduler.schedule_request([waiting, started], set())
-
-    assert ids(batch.context_requests) == [99]
-    assert batch.paused_requests == []
-    manager.preempt_request.assert_not_called()
-    manager.resize_context.assert_called_once_with(started, 100)
-    started.pause.assert_not_called()
-
-    # Once headroom returns, admission accepts the queued prompt.
-    manager.reserve_context_completion.side_effect = None
-    manager.reserve_context_completion.return_value = True
-    resumed = scheduler.schedule_request([waiting], set())
-    assert ids(resumed.context_requests) == [0]
-    manager.preempt_request.assert_not_called()
-
-
 class TestDeadlockDetection:
     """The scheduler must fail loudly rather than spin scheduling nothing.
 
@@ -3609,8 +3578,8 @@ class TestCrossKVAllocationFailures:
         failed_cache = Mock(capacity=0)
         failed_cache.resize.return_value = failure != "resize"
         cross_mgr.kv_cache_map[0] = failed_cache
-        cross_mgr._resume_and_restore.side_effect = lambda req_id, cache: (
-            not (failure == "resume" and cache is failed_cache)
+        cross_mgr._resume_and_restore.side_effect = lambda req_id, cache: not (
+            failure == "resume" and cache is failed_cache
         )
 
         def prepare_context(req: Mock, reuse_limit: int | None = None) -> bool:
@@ -3619,8 +3588,8 @@ class TestCrossKVAllocationFailures:
 
         self_mgr.prepare_context.side_effect = prepare_context
         for manager in (self_mgr, cross_mgr):
-            manager.free_resources.side_effect = lambda req, manager=manager: (
-                manager.kv_cache_map.pop(req.py_request_id)
+            manager.free_resources.side_effect = (
+                lambda req, manager=manager: manager.kv_cache_map.pop(req.py_request_id)
             )
         sched = make_encoder_scheduler(
             self_mgr,

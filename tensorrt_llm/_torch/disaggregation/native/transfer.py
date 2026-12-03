@@ -63,11 +63,8 @@ from tensorrt_llm._torch.disaggregation.base.transfer import (
     WaitResult,
 )
 from tensorrt_llm._torch.disaggregation.draft_kv import (
-    FALLBACK_CTX_RANK_DIVERGENCE,
-    FALLBACK_DRAFT_FRAGMENT_ERROR,
     FALLBACK_PEER_DRAFT_GEOMETRY,
     FALLBACK_PEER_NOT_ENGAGED,
-    FALLBACK_RECEIVER_NOT_ASKED,
 )
 from tensorrt_llm._torch.disaggregation.lifecycle.retirement import (
     QuiescenceFatalEvent,
@@ -1073,8 +1070,6 @@ class Sender(_DraftPeerGate, SenderBase):
     _RETIRED_SESSION_TTL_S = 600.0
     # The standalone drafter's pool registrar (see TransferWorker); None ships the target set only.
     _draft_registrar: Optional[PeerRegistrar] = None
-    # draft_kv counters of the context side (disaggregation/draft_kv.py), set by the transceiver.
-    _draft_kv_counters = None
     # Fabric batch writer (native/fabric_writer.py); None = transfer agent only.
     _fabric = None
 
@@ -1608,7 +1603,8 @@ class Sender(_DraftPeerGate, SenderBase):
         return self._get_or_connect_thread_dealer(endpoint)
 
     def _check_write_descs(self, requests) -> None:
-        """Raise unless the peer's descriptors of every WRITE in *requests* are available."""
+        """Raise unless the peer's descriptors of every WRITE in *requests* are available (the
+        same check ``_submit_transfer`` runs, for a fabric job's transfer-agent retry)."""
         for member in requests:
             if member.op == TransferOp.WRITE and not self._agent.check_remote_descs(
                 member.remote_name, member.dst_descs
@@ -1872,7 +1868,11 @@ class Sender(_DraftPeerGate, SenderBase):
     ) -> tuple[bool, Optional[str]]:
         try:
             # This query cannot submit a transfer. Reject before acquiring backend ownership.
-            self._check_write_descs(requests)
+            for member in requests:
+                if member.op == TransferOp.WRITE and not self._agent.check_remote_descs(
+                    member.remote_name, member.dst_descs
+                ):
+                    raise RuntimeError("NIXL WRITE remote descriptors unavailable")
         except Exception as error:
             if owned:
                 task.retire_unsubmitted_physical_operation(peer_rank)
@@ -2867,7 +2867,6 @@ class Sender(_DraftPeerGate, SenderBase):
         src_draft = getattr(task._chunk, "draft_block_ids_per_layer_groups", None)
         dst_draft = getattr(req_info, "draft_block_ids_per_layer_groups", None)
         draft_registrar = self._draft_registrar
-        counters = self._draft_kv_counters
         disabled = (self._draft_disabled_peers or {}).get(
             peer_ri.instance_name + str(peer_ri.instance_rank)
         )
@@ -2885,32 +2884,15 @@ class Sender(_DraftPeerGate, SenderBase):
                     "but this sender does not engage it; sending the target set only",
                     key=f"draft-kv-unasked-{peer_ri.instance_name}",
                 )
-            if counters is not None and (disabled is not None or dst_draft is not None):
-                counters.record_fallback(
-                    disabled[0] if disabled is not None else FALLBACK_PEER_NOT_ENGAGED,
-                    f"rid={req_info.unique_rid}",
-                )
             return
         if not task._chunk.is_last:
             return
         if disabled is not None:
             # Registration disabled the window toward this peer, and the receiver asked for none.
-            if src_draft is not None and counters is not None:
-                counters.record_fallback(disabled[0], f"rid={req_info.unique_rid} {disabled[1]}")
             return
         if src_draft is None or dst_draft is None:
-            if (src_draft is None) != (dst_draft is None) and counters is not None:
-                # Either this context rank decided otherwise than the rank whose response the
-                # receiver followed (it ships nothing the receiver asked for), or the receiver asked
-                # for none although this rank ships: its state never arrived (receiver_not_asked).
-                # No draft bytes move either way; the receiver's byte attestation catches the first.
-                counters.record_fallback(
-                    FALLBACK_RECEIVER_NOT_ASKED
-                    if src_draft is not None
-                    else FALLBACK_CTX_RANK_DIVERGENCE,
-                    f"rid={req_info.unique_rid} peer_rank={peer_ri.instance_rank} "
-                    f"sender_ships={src_draft is not None}",
-                )
+            # No draft bytes move; when only one side has a table, the receiver's byte attestation
+            # falls the window back.
             return
         peer_draft_ri = draft_registrar.get_peer_rank_info(
             peer_ri.instance_name, peer_ri.instance_rank
@@ -2953,10 +2935,6 @@ class Sender(_DraftPeerGate, SenderBase):
                 f"rid={req_info.unique_rid}: drafter window fragments failed ({error}); "
                 "sending the target set only"
             )
-            if counters is not None:
-                counters.record_fallback(
-                    FALLBACK_DRAFT_FRAGMENT_ERROR, f"rid={req_info.unique_rid}"
-                )
 
     @nvtx_range("_build_kv_write_meta")
     def _build_kv_write_meta(self, task: KVSendTask, req_info: RecvReqInfo) -> WriteMeta:
@@ -4759,9 +4737,6 @@ class Receiver(_DraftPeerGate, ReceiverBase):
     # The standalone drafter's pool registrar (see TransferWorker); None receives the target set only.
     # Its _draft_disabled_peers are keyed by the context peer's info endpoint.
     _draft_registrar: Optional[PeerRegistrar] = None
-    # draft_kv counters of the generation side, set by the transceiver on a rank that does not
-    # engage the window (an engaged rank counts in the transceiver as it seeds).
-    _draft_kv_counters = None
 
     # Set once this rank's KV pool fabric export is attached to its RankInfo (or not wanted).
     _fabric_export_done = True
@@ -5347,15 +5322,6 @@ class Receiver(_DraftPeerGate, ReceiverBase):
             if endpoint is not None:
                 peer_disabled = self._draft_disabled_peers.get(endpoint)
         if draft_ids is None:
-            if (
-                peer_disabled is not None
-                and self._draft_registrar is None
-                and self._draft_kv_counters is not None
-            ):
-                # This rank does not engage the window but the context peer does.
-                self._draft_kv_counters.record_fallback(
-                    peer_disabled[0], f"rid={receiver_req.unique_rid}"
-                )
             return None
         disabled = getattr(self._registrar.self_rank_info, "draft_receive_disabled", None)
         if disabled is None and peer_disabled is not None:
@@ -6908,10 +6874,7 @@ class TransferWorker:
         kvm = config.kv_cache_manager
         draft_kvm = config.draft_kv_cache_manager
         self._aux_buffer = _make_aux_buffer(
-            kvm,
-            config.max_concurrent_sessions,
-            config.max_draft_len,
-            draft_ctx=draft_kvm is not None,
+            kvm, config.max_concurrent_sessions, config.max_draft_len, draft_kvm is not None
         )
         self._rank_info = RankInfo.from_kv_cache_manager(
             config.instance_name,
@@ -7393,12 +7356,6 @@ class TransferWorker:
         """The draft pool's page table when the drafter context window ships, else None."""
         rank_info = getattr(self, "_rank_info", None)
         return getattr(rank_info, "draft_page_table", None)
-
-    def set_draft_kv_counters(self, ctx_counters, gen_counters) -> None:
-        """Counters the sender (context role) and receiver (generation role) record draft-window
-        outcomes into."""
-        self._sender._draft_kv_counters = ctx_counters
-        self._receiver._draft_kv_counters = gen_counters
 
     def set_scatter_order_stream(self, stream_handle: int) -> bool:
         """Order the transfer-agent bounce receive scatters on ``stream_handle`` (a cudaStream_t).

@@ -152,15 +152,9 @@ class DecoderMetadata:
             draft_kv_cache_manager, "skip_unchanged_draft_block_offsets"
         ):
             return
-        if not draft_kv_cache_manager.skip_unchanged_draft_block_offsets:
-            draft_kv_cache_manager.skip_unchanged_draft_block_offsets = True
-            logger.info("Draft block-offset copy skipped when unchanged")
-        if (
-            self.runtime_hooks.patch_unchanged_draft_block_offsets
-            and not draft_kv_cache_manager.patch_unchanged_draft_block_offsets
-        ):
+        draft_kv_cache_manager.skip_unchanged_draft_block_offsets = True
+        if self.runtime_hooks.patch_unchanged_draft_block_offsets:
             draft_kv_cache_manager.patch_unchanged_draft_block_offsets = True
-            logger.info("Draft block-offset changes patched with one row copy")
 
     def _arm_msa_policy(self, kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None) -> None:
         """Hand the model's MiniMax-M3 MSA preparation choices to the metadata and the KV cache."""

@@ -222,21 +222,10 @@ public:
     /// Thread-safe.
     bool setOrderStream(cudaStream_t stream);
 
-    /// Scatters that ran on the order stream / on a private copy stream (observability and tests).
+    /// Scatters that ran on the order stream (tests).
     [[nodiscard]] std::uint64_t orderedScatterCount() const noexcept
     {
         return mOrderedScatters.load(std::memory_order_relaxed);
-    }
-
-    [[nodiscard]] std::uint64_t privateScatterCount() const noexcept
-    {
-        return mPrivateScatters.load(std::memory_order_relaxed);
-    }
-
-    /// Chunks scattered by the copy engines (scatter_copy_engine).
-    [[nodiscard]] std::uint64_t copyEngineScatterCount() const noexcept
-    {
-        return mCopyEngineScatters.load(std::memory_order_relaxed);
     }
 
 private:
@@ -279,9 +268,8 @@ private:
     /// so the caller can take the copy engines instead of a kernel on ctx->stream.
     [[nodiscard]] cudaError_t launchScatter(
         ExecCtx* ctx, std::size_t n, cudaStream_t& launchStream, bool& eventRecorded, bool* orderUnavailable = nullptr);
-    /// Exception recovery for one scatter job (worker thread): drain the launched copy, release a
-    /// still-held exec context, NACK unless an ACK or NACK was already attempted, and push the
-    /// ScatterDone (reporting whether the destination drained) unless already pushed.
+    /// Exception recovery for one scatter job (worker thread): release a still-held exec context,
+    /// NACK unless an ACK or NACK was already attempted, and push the ScatterDone unless already pushed.
     void recoverScatterJob(ScatterJob const& job, ExecCtx* ctx, cudaStream_t launchStream, bool eventRecorded,
         bool acked, bool nackSent, bool donePushed, bool destinationDrained, char const* what);
     /// Waits for a launched scatter: on ctx->event when it was recorded on the order stream, else on
@@ -323,8 +311,6 @@ private:
     cudaStream_t mOrderStream{nullptr};
     std::atomic<bool> mWarnedCaptureFallback{false};
     std::atomic<std::uint64_t> mOrderedScatters{0};
-    std::atomic<std::uint64_t> mPrivateScatters{0};
-    std::atomic<std::uint64_t> mCopyEngineScatters{0};
     std::atomic<bool> mWarnedCopyEngineFallback{false};
 };
 
@@ -613,16 +599,6 @@ public:
     [[nodiscard]] std::uint64_t orderedScatterCount() const noexcept
     {
         return mReceiver.orderedScatterCount();
-    }
-
-    [[nodiscard]] std::uint64_t privateScatterCount() const noexcept
-    {
-        return mReceiver.privateScatterCount();
-    }
-
-    [[nodiscard]] std::uint64_t copyEngineScatterCount() const noexcept
-    {
-        return mReceiver.copyEngineScatterCount();
     }
 
     /// Stop threads, fail any in-flight requests, and join. Idempotent.

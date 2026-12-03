@@ -23,16 +23,13 @@ The draft set ships only when all of these hold:
 
 * the target model opts in through ``RuntimeHooks.disagg_draft_kv`` (off for every model by default);
 * a separate draft KV cache manager exists on both peers (if only one side engages, registration
-  still succeeds: only the target KV moves, the request is counted as ``peer_not_engaged``, and the
-  generation worker drafts from an empty window);
+  still succeeds: only the target KV moves and the generation worker drafts from an empty
+  window);
 * ``TRTLLM_DISABLE_DISAGG_DRAFT_KV`` is unset or false.
 
 This module reads no model or manager state at import, so the environment contract is testable alone.
 """
 
-import threading
-import time
-from collections import Counter
 from typing import List, Optional, Tuple
 
 from tensorrt_llm._utils import env_switch
@@ -91,19 +88,13 @@ FALLBACK_CTX_LEN_MISMATCH = "ctx_len_mismatch"  # the drafter did not store the 
 FALLBACK_REUSE_BASE = "reuse_base"  # ctx_base outside the prompt's pages
 FALLBACK_PAGE_MISMATCH = "page_mismatch"  # the context side lacks a window page
 FALLBACK_NO_STATE = "no_ctx_state"  # generation side: no state arrived for the request
-# Generation side: the received state is outside the request's prompt (ctx_len or ctx_base).
-FALLBACK_INVALID_STATE = "invalid_ctx_state"
 # The context TP ranks disagreed about a request (one shipped its slice, another did not), seen
-# by the sender as a draft table on one side only, and by the generation ranks as a short draft
-# write or an unusable state on some rank; every generation rank then falls back together.
+# by the generation ranks as a short draft write or an unusable state on some rank; every
+# generation rank then falls back together.
 FALLBACK_CTX_RANK_DIVERGENCE = "ctx_rank_divergence"
 FALLBACK_UNVERIFIED_WRITE = "unverified_write"  # the receive's byte attestation did not cover it
 FALLBACK_PEER_NOT_ENGAGED = "peer_not_engaged"  # only one peer engages the drafter window
 FALLBACK_PEER_DRAFT_GEOMETRY = "peer_draft_geometry"  # the draft views do not pair with the peer's
-# The draft fragment write failed; only the window is dropped.
-FALLBACK_DRAFT_FRAGMENT_ERROR = "draft_fragment_error"
-# This rank ships, but the receiver asked for no window.
-FALLBACK_RECEIVER_NOT_ASKED = "receiver_not_asked"
 # The generation side receives synchronously (TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP=1) with TP
 # ranks that share requests: that path has no cross-rank agreement on a window's usability, so it
 # receives none (target only) rather than let its ranks draft from different windows.
@@ -152,57 +143,3 @@ def draft_ctx_state_in_bounds(
     both sides apply this rule, so a state that fails it is never seeded.
     """
     return ctx_len == prompt_len and 0 <= ctx_base <= -(-int(prompt_len) // int(tokens_per_block))
-
-
-class DraftKvCounters:
-    """``draft_kv_sent`` / ``draft_kv_fallback{reason}`` for one side, logged periodically.
-
-    One info line per ``interval_s`` (and on the first event) so the serving log carries the
-    fallback rate; each fallback is also logged at debug level.
-    """
-
-    def __init__(self, role: str, interval_s: float = 60.0) -> None:
-        self.role = role
-        self.interval_s = interval_s
-        self.sent = 0
-        self.fallback: Counter = Counter()
-        self._last_log: Optional[float] = None
-        # The sender's worker threads count divergences too.
-        self._lock = threading.Lock()
-
-    def record_sent(self) -> None:
-        with self._lock:
-            self.sent += 1
-        self._maybe_log()
-
-    def record_fallback(self, reason: str, detail: str = "") -> None:
-        with self._lock:
-            first = self.fallback[reason] == 0
-            self.fallback[reason] += 1
-        message = f"Drafter context window ({self.role}) falls back: reason={reason} {detail}"
-        if first:
-            # The first of each reason at info, with its detail; the rest at debug.
-            logger.info(message)
-        else:
-            logger.debug(message)
-        self._maybe_log()
-
-    def summary(self) -> str:
-        with self._lock:
-            sent = self.sent
-            fallback = dict(self.fallback)
-        reasons = ",".join(f"{reason}={count}" for reason, count in sorted(fallback.items()))
-        return (
-            f"Drafter context window ({self.role}): draft_kv_sent={sent} "
-            f"draft_kv_fallback={sum(fallback.values())} "
-            f"draft_kv_fallback_by_reason={{{reasons}}}"
-        )
-
-    def _maybe_log(self) -> None:
-        now = time.monotonic()
-        with self._lock:
-            if self._last_log is not None and now - self._last_log < self.interval_s:
-                return
-            self._last_log = now
-        # summary() takes the lock itself.
-        logger.info(self.summary())

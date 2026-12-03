@@ -445,9 +445,6 @@ def _make_remote_tail_executor_and_request(
         py_csa2_remote_tail_start=None,
         py_csa2_remote_tail_split=None,
     )
-    executor._validate_context_only_connector = types.MethodType(
-        PyExecutor._validate_context_only_connector, executor
-    )
     return executor, request
 
 
@@ -906,10 +903,6 @@ def _make_admission_executor(model, requests):
     )
     executor._validate_request = types.MethodType(PyExecutor._validate_request, executor)
     executor._respond_if_invalid = types.MethodType(PyExecutor._respond_if_invalid, executor)
-    executor._validate_context_only_connector = types.MethodType(
-        PyExecutor._validate_context_only_connector, executor
-    )
-    executor._emit_gen_ingress = types.MethodType(PyExecutor._emit_gen_ingress, executor)
     return executor
 
 

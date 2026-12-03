@@ -206,31 +206,54 @@ class AuxBuffer(AuxBufferBase):
         self._prompt_token_counts_buffer = torch.zeros(
             self._max_slot_num, 2, dtype=data_type, device=self._device
         )
-        buffers = [
-            self._first_tokens_buffer,
-            self._draft_tokens_buffer,
-            self._token_counts_buffer,
-            self._prompt_token_counts_buffer,
-        ]
-        # The context side's standalone-drafter (ctx_len, ctx_base, valid) per slot, only when
-        # the drafter context window ships (disaggregation/draft_kv.py); otherwise the layout is
-        # exactly the four buffers above. valid=0 means the window was not shipped for the
-        # request: the generation side's drafter starts empty.
-        self._draft_ctx_buffer: Optional[torch.Tensor] = None
-        if draft_ctx:
-            self._draft_ctx_buffer = torch.zeros(
-                self._max_slot_num, 3, dtype=data_type, device=self._device
-            )
-            buffers.append(self._draft_ctx_buffer)
 
         self._meta = AuxBufferMeta(
-            ptrs=np.array([buf.data_ptr() for buf in buffers], dtype=np.int64),
-            size=np.array([buf.numel() * buf.element_size() for buf in buffers], dtype=np.int64),
+            ptrs=np.array(
+                [
+                    self._first_tokens_buffer.data_ptr(),
+                    self._draft_tokens_buffer.data_ptr(),
+                    self._token_counts_buffer.data_ptr(),
+                    self._prompt_token_counts_buffer.data_ptr(),
+                ],
+                dtype=np.int64,
+            ),
+            size=np.array(
+                [
+                    self._first_tokens_buffer.numel() * self._first_tokens_buffer.element_size(),
+                    self._draft_tokens_buffer.numel() * self._draft_tokens_buffer.element_size(),
+                    self._token_counts_buffer.numel() * self._token_counts_buffer.element_size(),
+                    self._prompt_token_counts_buffer.numel()
+                    * self._prompt_token_counts_buffer.element_size(),
+                ],
+                dtype=np.int64,
+            ),
             item_sizes=np.array(
-                [buf[0].numel() * buf.element_size() for buf in buffers], dtype=np.int64
+                [
+                    self._first_tokens_buffer[0].numel() * self._first_tokens_buffer.element_size(),
+                    self._draft_tokens_buffer[0].numel() * self._draft_tokens_buffer.element_size(),
+                    self._token_counts_buffer[0].numel() * self._token_counts_buffer.element_size(),
+                    self._prompt_token_counts_buffer[0].numel()
+                    * self._prompt_token_counts_buffer.element_size(),
+                ],
+                dtype=np.int64,
             ),
             device=self._device,
         )
+
+        # The context side's standalone-drafter (ctx_len, ctx_base, valid) per slot, only when
+        # the drafter context window ships (disaggregation/draft_kv.py): appended after the four
+        # buffers above, so without it the layout is unchanged. valid=0 means the window was not
+        # shipped for the request: the generation side's drafter starts empty.
+        self._draft_ctx_buffer: Optional[torch.Tensor] = None
+        if draft_ctx:
+            buf = torch.zeros(self._max_slot_num, 3, dtype=data_type, device=self._device)
+            self._draft_ctx_buffer = buf
+            meta = self._meta
+            meta.ptrs = np.append(meta.ptrs, np.int64(buf.data_ptr()))
+            meta.size = np.append(meta.size, np.int64(buf.numel() * buf.element_size()))
+            meta.item_sizes = np.append(
+                meta.item_sizes, np.int64(buf[0].numel() * buf.element_size())
+            )
 
     def alloc_slot(self) -> AuxSlot:
         if not self._free_slots:

@@ -2317,18 +2317,14 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
         token drawn before it (the anchor for k = 0), and that distribution is
         stored as the position's proposal in ``draft_probs``. ``gen_logits`` are the
         raw ``[num_gens, K, vocab]`` block logits. Returns the ``[num_gens, K]``
-        int32 draft tokens and the stored vocab width. On a worker that opted in
-        (:meth:`enable_ancestral_override`), an installed ancestral block
-        override (``set_ancestral_block_override``) draws the block first and
-        may decline. When the deployment drops the sampling filters (the
-        ``NO_TOPK_NO_TOPP`` sampling mode) drafts take the fused
+        int32 draft tokens and the stored vocab width. When the deployment drops
+        the sampling filters (the ``NO_TOPK_NO_TOPP`` sampling mode) drafts take the fused
         :func:`markov_sampled_chain`; other sampled drafts take a per-position
-        sampler loop (whose glue an ancestral glue override may replace) and
-        only with ``use_ancestral_draft_sampling`` or an installed override the
-        worker opted into.
-        Otherwise (:meth:`_samples_block_ancestrally` false, or no option) the
-        DFlash path (greedy-chained :meth:`_refine_block_logits`, then the
-        scorer and the block sampler) applies.
+        sampler loop and only with ``use_ancestral_draft_sampling``. Otherwise,
+        without a Markov head, for argmax drafts, or for a drafter that also
+        carries a DFlash 2 candidate scorer (LiLiCorr or the selector), the DFlash path
+        (greedy-chained :meth:`_refine_block_logits`, then the scorer and the
+        block sampler) applies.
         """
         # Deploy-time unfiltered drafts take the fused chain, which costs no more
         # than the block sampler, so they are drawn ancestrally without the option.
@@ -2417,8 +2413,14 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
             if draft_probs is not None:
                 spec_metadata.draft_probs_last_dim = vocab
             return tokens, vocab
+        # A model's ancestral glue override (set_ancestral_glue_override) replaces the
+        # per-position bias, add and store below where it takes them.
         glue = _ANCESTRAL_GLUE_OVERRIDE if overrides_on else None
         prev_tokens = inputs["first_prev_tokens"]
+        # Only the anchor can be out of vocab (-1 for a row with no accepted
+        # token); every token drawn below is a valid row of the table.
+        if glue is None:
+            emb = markov_prev_embeddings(inputs["first_prev_tokens"], markov_w1)
         drawn = []
         for step in range(num_drafts):
             if glue is not None:
@@ -2429,16 +2431,9 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
                 if step_logits is None:
                     step_logits = gen_logits[:, step] + bias.to(gen_logits.dtype)
             else:
-                # Only the anchor can be out of vocab (-1 for a row with no
-                # accepted token); every token drawn below is a valid row of the
-                # table. The add promotes the Markov head's (bf16) bias to the
-                # float32 logits itself; the trailing cast only acts on a head
-                # wider than the logits, so no separate cast kernel runs otherwise.
-                emb = (
-                    markov_prev_embeddings(prev_tokens, markov_w1)
-                    if step == 0
-                    else torch.nn.functional.embedding(prev_tokens, markov_w1)
-                )
+                # The add promotes the Markov head's (bf16) bias to the float32
+                # logits itself; the trailing cast only acts on a head wider than
+                # the logits, so no separate cast kernel runs otherwise.
                 step_logits = (gen_logits[:, step] + torch.nn.functional.linear(emb, markov_w2)).to(
                     gen_logits.dtype
                 )
@@ -2455,6 +2450,8 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
                 draft_probs[slots, step, :vocab] = probs
             drawn.append(tokens)
             prev_tokens = tokens
+            if glue is None and step + 1 < num_drafts:
+                emb = torch.nn.functional.embedding(tokens, markov_w1)
         if draft_probs is not None:
             spec_metadata.draft_probs_last_dim = vocab
         return torch.stack(drawn, dim=1).to(torch.int32), vocab

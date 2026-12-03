@@ -40,13 +40,11 @@ from tensorrt_llm._torch.disaggregation.base.transfer import (
 from tensorrt_llm._torch.disaggregation.draft_kv import (
     FALLBACK_CTX_LEN_MISMATCH,
     FALLBACK_CTX_RANK_DIVERGENCE,
-    FALLBACK_INVALID_STATE,
     FALLBACK_NO_STATE,
     FALLBACK_NO_STORE_EVENT,
     FALLBACK_PAGE_MISMATCH,
     FALLBACK_REUSE_BASE,
     FALLBACK_UNVERIFIED_WRITE,
-    DraftKvCounters,
     decode_draft_ctx_state,
     draft_ctx_state_in_bounds,
     draft_receive_disabled_reason,
@@ -445,10 +443,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     _draft_page_table = None
     # The speculative worker holding the drafter's per-request context state (DFlashWorker).
     _draft_ctx_owner: Optional[Any] = None
-    # draft_kv_sent / draft_kv_fallback{reason}: what the context side shipped, and what the
-    # generation side seeded.
-    _draft_kv_ctx_counters: Optional[DraftKvCounters] = None
-    _draft_kv_gen_counters: Optional[DraftKvCounters] = None
 
     @property
     def consumes_transfer_buffer(self) -> bool:
@@ -498,17 +492,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         )
         self._check_compatible()
         _validate_rank_info_auth_key(cache_transceiver_config._rank_info_auth_key)
-        if draft_kv_cache_manager is not None:
-            if draft_ctx_owner is None or not isinstance(draft_kv_cache_manager, KVCacheManagerV2):
-                raise ValueError(
-                    "the disagg drafter context-window transfer needs a KVCacheManagerV2 draft "
-                    "pool and the speculative worker that owns the drafter context"
-                )
-            if draft_kv_cache_manager.enable_joint_kv_cache_reuse:
-                raise ValueError(
-                    "the disagg drafter context-window transfer requires an unpaired draft pool "
-                    "(enable_joint_kv_cache_reuse=False)"
-                )
         (
             enforce_physical_ownership,
             self._context_first_ownership,
@@ -596,14 +579,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     self._fail_unproven_transfer if recovery_enabled else None
                 ),
             )
-        )
-        # Per rank: under TP-attention every CTX (and GEN) TP rank counts each request once. A
-        # rank without a drafter window of its own still counts the requests whose peer engages
-        # one (peer_not_engaged).
-        self._draft_kv_ctx_counters = DraftKvCounters(f"context, rank {self._mapping.rank}")
-        self._draft_kv_gen_counters = DraftKvCounters(f"generation, rank {self._mapping.rank}")
-        self._transfer_worker.set_draft_kv_counters(
-            self._draft_kv_ctx_counters, self._draft_kv_gen_counters
         )
         if draft_kv_cache_manager is not None:
             self._engage_draft_kv(draft_kv_cache_manager, draft_ctx_owner)
@@ -1898,9 +1873,6 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         if self._need_aux_transfer(req):
             session.pack_aux(req)
             session.send_aux()
-        # Context-first: the drafter window decision (req.py_draft_ctx_aux) reaches the generation
-        # request through the response's DisaggregatedParams.draft_ctx_state (LlmRequest
-        # create_response), never opaque_state, which C++ parses as a DataTransceiverState.
         req.context_phase_params = ContextPhaseParams(
             first_gen_tokens=[],
             req_id=rid,
@@ -2074,14 +2046,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         if reason is None:
             _, ctx_len, ctx_base = ready
             req.py_draft_ctx_aux = (int(ctx_len), int(ctx_base), True)
-            self._draft_kv_ctx_counters.record_sent()
             return extent
         req.py_draft_ctx_aux = (0, 0, False)
-        self._draft_kv_ctx_counters.record_fallback(
-            reason,
-            f"rid={get_unique_rid(req)} prompt_len={req.prompt_len} "
-            f"state={None if ready is None else ready[1:]}",
-        )
         return CacheExtent(
             name=extent.name, local=replace(chunk, draft_block_ids_per_layer_groups=None)
         )
@@ -2140,26 +2106,16 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         state = self._received_draft_ctx_state(req)
         tpb = self._draft_page_table.tokens_per_block
         if veto is not None:
-            # The veto names the cause even when no state arrived (e.g. a peer that does not
-            # engage the window ships none: peer_not_engaged, not no_ctx_state).
             state = None
-            reason = veto
         elif state is not None and not draft_ctx_state_in_bounds(
             state[0], state[1], req.prompt_len, tpb
         ):
             # The state comes from the request, so it is checked like the context side checks it.
             state = None
-            reason = FALLBACK_INVALID_STATE
-        else:
-            reason = FALLBACK_NO_STATE
         if state is None:
-            self._draft_kv_gen_counters.record_fallback(
-                reason, f"rid={get_unique_rid(req)} prompt_len={req.prompt_len}"
-            )
             # No seed: the worker starts the slot the same way as without the transfer.
             owner.seed_disagg_empty_window(req.py_request_id, req.prompt_len, tpb)
             return
-        self._draft_kv_gen_counters.record_sent()
         ctx_len, ctx_base = state
         owner.seed_disagg_draft_ctx(req.py_request_id, ctx_len, ctx_base, req.prompt_len)
 

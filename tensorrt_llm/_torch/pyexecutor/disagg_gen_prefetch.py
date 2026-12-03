@@ -44,8 +44,6 @@ has landed would take a running request's place in the forward batch.
 """
 
 import os
-import time
-from typing import Dict, Iterable, Optional
 
 from tensorrt_llm._utils import env_switch
 from tensorrt_llm.logger import logger
@@ -62,8 +60,6 @@ DISABLE_ENV = "TRTLLM_M31_DISABLE_KVPREFETCH_N1"
 _model_default = DEFAULT_DISAGG_GEN_PREFETCH_REQUESTS
 # Read with the same rule as ``scheduler_v2`` so both agree on whether it is on.
 PRIORITIZE_FIRST_TOKEN_ENV = "TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN"  # nosec B105 - env var name
-
-LOG_TAG = "[disagg_gen_prefetch]"
 
 
 def _prioritize_first_token_enabled() -> bool:
@@ -153,124 +149,6 @@ def resolve_disagg_gen_prefetch_requests(
             )
         return 0
     return requested
-
-
-def _is_landed(request) -> bool:
-    """KV received: transmission complete, or already handed to generation."""
-    if getattr(request, "is_disagg_generation_transmission_complete", False):
-        return True
-    return not (
-        getattr(request, "is_disagg_generation_init_state", False)
-        or getattr(request, "is_disagg_generation_transmission_in_progress", False)
-    )
-
-
-def _is_decoding(request) -> bool:
-    return (
-        not getattr(request, "is_disagg_generation_init_state", False)
-        and not getattr(request, "is_disagg_generation_transmission_in_progress", False)
-        and not getattr(request, "is_disagg_generation_transmission_complete", False)
-    )
-
-
-class PrefetchEngagement:
-    """Engagement log for the prefetch slots (rank 0 only).
-
-    ``note_admitted`` records a request admitted beyond ``max_batch_size``;
-    ``observe`` (once per executor iteration, a no-op while nothing is
-    tracked) logs when that request's KV has landed and whether other requests
-    were decoding at that moment, i.e. whether the transfer overlapped decode.
-    The first ``detail_lines`` events of each kind are logged one line each,
-    then every ``every``-th; a cumulative summary line follows every
-    ``summary_s`` seconds.
-    """
-
-    def __init__(
-        self,
-        enabled: bool,
-        prefetch: int,
-        max_batch_size: int,
-        detail_lines: int = 20,
-        every: int = 200,
-        summary_s: float = 60.0,
-    ) -> None:
-        self.enabled = enabled
-        self.prefetch = prefetch
-        self.max_batch_size = max_batch_size
-        self.detail_lines = detail_lines
-        self.every = max(int(every), 1)
-        self.summary_s = summary_s
-        self._pending: Dict[int, tuple] = {}
-        self.admitted = 0
-        self.landed_during_decode = 0
-        self.landed_idle = 0
-        self.gone = 0
-        self._next_summary = time.monotonic() + summary_s
-
-    def _detail(self, count: int) -> bool:
-        return count <= self.detail_lines or count % self.every == 0
-
-    def note_admitted(self, request_id: int, num_active: int) -> None:
-        if not self.enabled:
-            return
-        self.admitted += 1
-        self._pending[request_id] = (time.monotonic(), num_active)
-        if self._detail(self.admitted):
-            logger.debug(
-                f"{LOG_TAG} admit rid={request_id} active_before={num_active} "
-                f"cap={self.max_batch_size}+{self.prefetch} n_admitted={self.admitted}"
-            )
-
-    def observe(self, active_requests: Iterable) -> None:
-        if not self.enabled:
-            return
-        if self._pending:
-            by_id = {}
-            decoding = 0
-            for req in active_requests:
-                rid = getattr(req, "py_request_id", None)
-                if rid in self._pending:
-                    by_id[rid] = req
-                elif _is_decoding(req):
-                    decoding += 1
-            now = time.monotonic()
-            for rid in list(self._pending):
-                req = by_id.get(rid)
-                if req is None:
-                    self._pending.pop(rid)
-                    self.gone += 1
-                    continue
-                if not _is_landed(req):
-                    continue
-                start, _ = self._pending.pop(rid)
-                if decoding > 0:
-                    self.landed_during_decode += 1
-                    count = self.landed_during_decode
-                else:
-                    self.landed_idle += 1
-                    count = self.landed_idle
-                if self._detail(count):
-                    logger.debug(
-                        f"{LOG_TAG} landed rid={rid} during_decode={int(decoding > 0)} "
-                        f"decoding={decoding} wait_ms={(now - start) * 1e3:.0f} "
-                        f"n_during_decode={self.landed_during_decode} n_idle={self.landed_idle}"
-                    )
-        if self.admitted and time.monotonic() >= self._next_summary:
-            self._next_summary = time.monotonic() + self.summary_s
-            logger.debug(self.summary())
-
-    def summary(self) -> str:
-        return (
-            f"{LOG_TAG} summary admitted={self.admitted} "
-            f"landed_during_decode={self.landed_during_decode} "
-            f"landed_idle={self.landed_idle} gone={self.gone} pending={len(self._pending)}"
-        )
-
-
-def make_engagement(prefetch: int, max_batch_size: int, rank: Optional[int]) -> PrefetchEngagement:
-    return PrefetchEngagement(
-        enabled=prefetch > 0 and (rank or 0) == 0, prefetch=prefetch, max_batch_size=max_batch_size
-    )
 
 
 def disagg_gen_prefetch_leases(*, is_disagg: bool, mapping) -> int:

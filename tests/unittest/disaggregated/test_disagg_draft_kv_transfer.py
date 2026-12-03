@@ -31,7 +31,6 @@ from tensorrt_llm import DisaggregatedParams
 from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.draft_kv import (
     DISABLE_DISAGG_DRAFT_KV_ENV,
-    DraftKvCounters,
     encode_draft_ctx_state,
     select_disagg_draft_kv_cache_manager,
 )
@@ -218,7 +217,6 @@ class _Context:
         self.sender._registrar = PeerRegistrar(
             self.rank_info, KVRegionExtractorV1(self.rank_info.page_table)
         )
-        self.sender._draft_kv_counters = DraftKvCounters("context")
         if with_draft:
             draft_ri = self.rank_info.draft_view()
             self.sender._draft_registrar = PeerRegistrar(
@@ -320,8 +318,6 @@ def _transceiver(rank_info, worker) -> KvCacheTransceiverV2:
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._draft_ctx_owner = worker
     transceiver._draft_page_table = rank_info.draft_page_table
-    transceiver._draft_kv_ctx_counters = DraftKvCounters("context")
-    transceiver._draft_kv_gen_counters = DraftKvCounters("generation")
     return transceiver
 
 
@@ -370,7 +366,6 @@ def test_draft_window_lands_head_sliced_and_bitwise(gen_tp, prompt_len, reuse_pr
     ctx = _Context(prompt_len, reuse_prefix=reuse_prefix)
     base = _blocks(reuse_prefix, _DRAFT_TPB)
     transceiver, ctx_request, chunk = _context_decision(ctx, _Worker(prompt_len, base), style)
-    assert transceiver._draft_kv_ctx_counters.sent == 1
     assert ctx_request.py_draft_ctx_aux == (prompt_len, base, True)
 
     gen_request = _generation_request(prompt_len, style, ctx_request)
@@ -425,12 +420,15 @@ def test_a_window_that_cannot_be_served_moves_no_draft_byte(ctx_len, ctx_base, h
         draft_table = ctx.draft_table.copy()
         draft_table[-1] = -1
         chunk = replace(chunk, draft_block_ids_per_layer_groups=[draft_table])
-    transceiver, request, chunk = _context_decision(
-        ctx, _Worker(ctx_len, ctx_base), DisaggScheduleStyle.GENERATION_FIRST, chunk
+    worker = _Worker(ctx_len, ctx_base)
+    ready = worker.ready.get(_RID)
+    transceiver, request, published = _context_decision(
+        ctx, worker, DisaggScheduleStyle.GENERATION_FIRST, chunk
     )
+    assert transceiver._draft_ctx_fallback_reason(request, ready, chunk) == reason
+    chunk = published
     assert request.py_draft_ctx_aux == (0, 0, False)
     assert chunk.draft_block_ids_per_layer_groups is None
-    assert transceiver._draft_kv_ctx_counters.fallback == {reason: 1}
     gen = _Generation(4097, 4, 1)
     ctx.register(gen.rank_info)
     _assert_target_only_write(ctx.write(gen, chunk), gen, 4097, 4, 1)
@@ -443,7 +441,6 @@ def test_mixed_peers_degrade_to_target_only(ctx_draft):
     ctx.register(gen.rank_info)  # never raises
     meta = ctx.write(gen, ctx.chunk(with_draft=ctx_draft), with_draft=not ctx_draft)
     _assert_target_only_write(meta, gen, 4097, 4, 0)
-    assert ctx.sender._draft_kv_counters.fallback == {"peer_not_engaged": 1}
 
 
 @pytest.mark.parametrize("mutate", ["fp16_vs_bf16", "pipeline_parallel", "none"])

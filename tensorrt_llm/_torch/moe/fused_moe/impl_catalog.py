@@ -18,30 +18,20 @@ The MoE performance guide embeds what :func:`moe_impl_catalog_markdown`
 renders between :data:`CATALOG_BEGIN` and :data:`CATALOG_END`, and
 ``scripts/generate_moe_impl_catalog.py`` rewrites that block, so the
 reference users read follows the registry rather than a hand-kept list.
-
-It lists the implementations this package ranks itself
-(:data:`~.moe_resolution.BUILTIN_IMPLS`). A leaf a model family ranks through
-:func:`~.moe_resolution.register_impl_ahead_of` is selectable only once that
-family is imported, so it is left out, and the catalog reads the same whatever
-has been imported before it.
 """
 
 from dataclasses import fields
 
 from . import moe_resolution
 from .impl_identity import MOE_IMPL_REGISTRY, MoEImplId
-from .moe_resolution import MoEImplClass, backend_family_of
+from .moe_resolution import BACKEND_FAMILY, MoEImplClass, backend_family_of
 
 CATALOG_BEGIN = "<!-- BEGIN GENERATED MOE IMPL CATALOG: scripts/generate_moe_impl_catalog.py -->"
 CATALOG_END = "<!-- END GENERATED MOE IMPL CATALOG -->"
 
 
 def _ranked_impls() -> list[tuple[int, MoEImplClass, MoEImplId]]:
-    """Every registered built-in implementation with its 1-based rank among them.
-
-    The rank follows ``IMPL_PRIORITY`` as it stands at the call. A family leaf
-    ranked ahead of a built-in one does not shift the built-in ranks.
-    """
+    """Every registered implementation with its 1-based rank in ``IMPL_PRIORITY``."""
     priority = moe_resolution.IMPL_PRIORITY
     family_leaves = set(priority) - moe_resolution.BUILTIN_IMPLS
     registered = {
@@ -69,10 +59,10 @@ def moe_impl_catalog_markdown() -> str:
     Rows are grouped by backend family, in ``BACKEND_FAMILY`` order, so the
     rows of one ``moe_config.backend`` value sit together. The shortest tactic
     is :meth:`MoEImplRegistry.shortest_query`, the fewest segments naming that
-    implementation alone among the listed ones. Priority is the rank resolution
-    tries the matches of a tactic in.
+    implementation alone. Priority is the global rank resolution tries the
+    matches of a tactic in.
     """
-    family_order = {name: index for index, name in enumerate(moe_resolution.BACKEND_FAMILY)}
+    family_order = {name: index for index, name in enumerate(BACKEND_FAMILY)}
     ranked = _ranked_impls()
     identities = [identity for _, _, identity in ranked]
 

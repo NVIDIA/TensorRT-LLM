@@ -4191,8 +4191,7 @@ class MXFP8LinearMethod(LinearMethodBase):
         if self.use_cutlass:
             input = input.contiguous()
             if self._autotune_dispatch():
-                # Profiling is controlled by flashinfer_mxfp8_autotune; the
-                # native and CuTe DSL dispatch scopes keep their own GEMM.
+                # Profiling is controlled by flashinfer_mxfp8_autotune.
                 output = mxfp8_quantize_gemm_autotuned(
                     input,
                     module.weight,
@@ -4202,7 +4201,7 @@ class MXFP8LinearMethod(LinearMethodBase):
                 )
             else:
                 # Dynamic MXFP8 activation quantization (swizzled SF layout),
-                # then the block-scaled e4m3xe4m3 GEMM.
+                # then the CUTLASS block-scaled e4m3xe4m3 GEMM.
                 act_e4m3, act_sf = mxfp8_quantize_activation(input)
                 output = self._gemm_quantized(module, act_e4m3, act_sf)
             if bias is not None:

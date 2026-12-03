@@ -300,10 +300,10 @@ class MoEImplRegistry:
     ) -> MoEImplQuery:
         """The query of fewest segments that matches ``identity`` and no other id.
 
-        The other ids are ``among`` when given, else every registered one. Ties
-        go to the earlier fields in canonical order, ``provider`` first, so the
-        answer is fixed for a given set of ids. It holds for the implementations
-        registered now; one registered later can match the same query.
+        Ties go to the earlier fields in canonical order, ``provider`` first, so
+        the answer is fixed for a given registry. It holds for the
+        implementations registered now; one registered later can match the same
+        query. ``among`` limits the other ids to those given.
 
         Raises:
             KeyError: ``identity`` is not registered.

@@ -152,8 +152,8 @@ static __device__ __forceinline__ float noAuxTcRoutingWeight(float s, float S, d
 // clock drop applies; TRTLLM_DISABLE_NOAUX_TC_FP32_WEIGHT=1 keeps the FP64 expression there too.
 static bool noAuxTcFp32WeightEnabled()
 {
-    static bool const enabled = tensorrt_llm::common::getSMVersion() == 107
-        && !getEnvSwitch("TRTLLM_DISABLE_NOAUX_TC_FP32_WEIGHT").value_or(false);
+    static bool const enabled
+        = tensorrt_llm::common::getSMVersion() == 107 && !getBoolEnv("TRTLLM_DISABLE_NOAUX_TC_FP32_WEIGHT");
     return enabled;
 }
 
@@ -271,8 +271,12 @@ __device__ __forceinline__ void deepseek_v3_topk_block(InputT* scores, OutputT* 
             int32_t expertIdx = laneIdx < topk ? topExperts[laneIdx] : MaxNumExperts - 1;
             float scoreNorm = laneIdx < topk ? smemScoreSigmoid[expertIdx] : 0.F;
             auto redNorm = cg::reduce(warp, scoreNorm, cg::plus<float>{});
-            storeTopkWeight<Fp32Weight>(
-                laneIdx, topk, expertIdx, scoreNorm, redNorm, routedScalingFactor, topkValues, topkIndices);
+            auto finalScore = static_cast<OutputT>(scoreNorm * routedScalingFactor / (redNorm + 1e-20));
+            if (laneIdx < topk)
+            {
+                topkValues[laneIdx] = static_cast<OutputT>(finalScore);
+                topkIndices[laneIdx] = expertIdx;
+            }
         }
     }
     else if constexpr (!SmallBatch)
@@ -472,16 +476,10 @@ __global__ void deepseek_v3_topk_fp32_weight_kernel(InputT* scores, OutputT* top
     int64_t const numExperts, int64_t const numExpertsPerGroup, double const routedScalingFactor)
 {
     static_assert(std::is_same_v<OutputT, float>, "the FP32 routing weight reproduces float weights only");
+    static_assert(!UseGroups, "the FP32 routing weight covers the ungrouped kernels only");
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
     cudaGridDependencySynchronize();
 #endif
-    if constexpr (UseGroups)
-    {
-        if (threadIdx.x / WARP_SIZE >= numGroup)
-        {
-            return;
-        }
-    }
     deepseek_v3_topk_block<InputT, BiasT, OutputT, IdxT, MaxNumExperts, UseGroups, MaxNumTopExperts, MaxNumTopGroups,
         SmallBatch, true>(scores, topkValues, topkIndices, routingBias, numTokens, numGroup, topkGroup, topk,
         numExperts, numExpertsPerGroup, routedScalingFactor, blockIdx.x);
@@ -601,19 +599,19 @@ void invokeNoAuxTc(InputT* scores, BiasT* bias, OutputT* topk_values, IdxT* topk
 
         bool const fp32Weight = noAuxTcFp32WeightEnabled();
         cudaLaunchConfig_t config;
-        auto* kernel_instance = selectTopkKernel<InputT, BiasT, OutputT, IdxT, NumDeepseekExperts, true>(fp32Weight);
+        auto* kernel_instance = &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT, NumDeepseekExperts, true>;
         int num_threads = NumDeepseekExperts;
 
         if (is_multi_group)
         {
             if (experts_per_group * topk_group <= DefaultMaxNumTopGroups * WARP_SIZE)
             {
-                kernel_instance = selectTopkKernel<InputT, BiasT, OutputT, IdxT, NumDeepseekExperts, true>(fp32Weight);
+                kernel_instance = &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT, NumDeepseekExperts, true>;
             }
             else
             {
-                kernel_instance = selectTopkKernel<InputT, BiasT, OutputT, IdxT, NumDeepseekExperts, true,
-                    DefaultMaxNumTopExperts, LargeMaxNumTopGroups>(fp32Weight);
+                kernel_instance = &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT, NumDeepseekExperts, true,
+                    DefaultMaxNumTopExperts, LargeMaxNumTopGroups>;
             }
             num_threads = NumDeepseekExperts;
         }

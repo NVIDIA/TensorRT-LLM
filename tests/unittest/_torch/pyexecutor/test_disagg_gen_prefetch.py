@@ -12,7 +12,6 @@ from tensorrt_llm._torch.pyexecutor.disagg_gen_prefetch import (
     DISABLE_ENV,
     DISAGG_GEN_PREFETCH_REQUESTS_ENV,
     PRIORITIZE_FIRST_TOKEN_ENV,
-    PrefetchEngagement,
     disagg_gen_prefetch_leases,
     set_model_default,
 )
@@ -67,9 +66,6 @@ def _executor(max_num_active_requests, prefetch):
     ex.is_benchmark_disagg = False
     ex._benchmark_fill_phase_active = False
     ex.active_requests = []
-    ex._disagg_gen_prefetch_engagement = PrefetchEngagement(
-        enabled=prefetch > 0, prefetch=prefetch, max_batch_size=max_num_active_requests
-    )
     ex.dist = Mock()
     ex.dist.tp_size = 4
     return ex

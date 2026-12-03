@@ -310,8 +310,8 @@ def top_p_sampling_from_probs_op(
 
 # The four ops below wrap the mask -> softmax -> renorm pipeline stages 1:1.
 # The wrappers exist so callers stay importable without flashinfer installed
-# (the flashinfer import above is guarded); ``_softmax`` makes the PDL env
-# decision for the softmax paths.
+# (the flashinfer import above is guarded); softmax_op additionally centralizes
+# the PDL env decision.
 
 
 @_compiler_disable
@@ -365,7 +365,7 @@ def compute_probs_from_logits_op(
     """
     if top_k is not None:
         logits = flashinfer.sampling.top_k_mask_logits(logits, top_k)
-    probs = _softmax(logits, temperatures)
+    probs: torch.Tensor = _softmax(logits, temperatures)
     if top_p is not None:
         probs = _top_p_renorm_probs(probs, top_p)
     return probs

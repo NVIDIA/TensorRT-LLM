@@ -31,9 +31,8 @@ LONG = 800_000
 ENV = (
     "TLLM_V2_CTX_PREEMPT_LEAST_PROGRESS",
     "TLLM_V2_CTX_ONLY_PREEMPTION",
-    "TLLM_CTX_SHORTEST_FIRST_STORE_AWARE",
+    "TLLM_CTX_SRPT_STORE_AWARE",
     "TLLM_CTX_REQUEST_CHUNK_CAP",
-    "TLLM_CTX_CHUNK_CAP_ELIGIBLE_SHARE",
     "TRTLLM_DISABLE_CTX_FILL",
     "TLLM_STORE_LEASE_TOUCH",
 )
@@ -125,9 +124,7 @@ def test_context_only_preemption_never_frees_pages_still_in_use(monkeypatch, pro
 
 
 def _store_sched(monkeypatch, store_tokens, tokens_per_block=128, **env):
-    _set_env(
-        monkeypatch, TLLM_CTX_REQUEST_CHUNK_CAP=CAP, TLLM_CTX_SHORTEST_FIRST_STORE_AWARE=1, **env
-    )
+    _set_env(monkeypatch, TLLM_CTX_REQUEST_CHUNK_CAP=CAP, TLLM_CTX_SRPT_STORE_AWARE=1, **env)
     mgr = make_kv_cache_manager(enable_block_reuse=True, tokens_per_block=tokens_per_block)
     mgr.probe_context_reuse.side_effect = lambda req: 0
     mgr.probe_connector_prefix.side_effect = lambda req, n: store_tokens.get(req.py_request_id, 0)

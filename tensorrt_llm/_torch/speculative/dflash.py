@@ -810,10 +810,6 @@ class DFlashSpecMetadata(SpecMetadata):
                         continue
                     seed = seeds.pop(rid, None) if seeds else None
                     if seed is not None:
-                        if worker._disagg_draft_kv_engaged:
-                            # A received window lives in the draft pool: the
-                            # drafter must be pool-bound.
-                            worker._check_disagg_draft_ctx_pool_bound()
                         if worker._ctx_block_tables is not None:
                             # Only a pool-bound context addresses the draft
                             # pool's pages; the private arena numbers every
@@ -829,11 +825,6 @@ class DFlashSpecMetadata(SpecMetadata):
                                 continue
                             # A window past the drafter's context capacity cannot be
                             # read; the slot starts as without a received window.
-                            logger.debug(
-                                f"DFlash: dropping the received drafter window of request {rid} "
-                                f"(ctx_len={ctx_len}, ctx_base={ctx_base}, "
-                                f"max_ctx={worker._max_ctx})"
-                            )
                     if self.host_position_ids is None or self.seq_lens is None:
                         raise RuntimeError(
                             f"DFlash: no host positions to seed the slot of generation request {rid}"
@@ -1005,9 +996,8 @@ class DFlashWorker(SpecWorkerBase):
     # __init__ never seed.
     _disagg_draft_ctx_seeds: Optional[Dict[int, Tuple[int, int, int]]] = None
     # Windowed context store: the drafter's widest attention window in rows (0: a layer attends the full context),
-    # None until resolved, with the per-layer left windows.
+    # None until resolved.
     _windowed_ctx_store_reach: Optional[int] = None
-    _windowed_ctx_store_lefts: Tuple[int, ...] = ()
 
     # A model's opt-ins (the enable_* methods): lean glue, and its one-launch
     # replacements of stock steps (None keeps the stock lines). Class-level so
@@ -2241,15 +2231,6 @@ class DFlashWorker(SpecWorkerBase):
         self._disagg_draft_ctx_ready = {}
         self.engage_disagg_gen_init_window()
 
-    def _check_disagg_draft_ctx_pool_bound(self) -> None:
-        """The transferred window lives in the draft KV pool; a private arena is out of reach."""
-        if self._ctx_block_tables is None:
-            raise RuntimeError(
-                "DFlash: the disagg drafter context-window transfer needs the drafter context in "
-                "the managed draft KV pool, but it is on the private arena (FA4 or a pool "
-                "shape mismatch); set TRTLLM_DISABLE_DISAGG_DRAFT_KV=1 to serve without it"
-            )
-
     @staticmethod
     def _bound_disagg_draft_ctx_map(entries: dict) -> None:
         while len(entries) > _DISAGG_DRAFT_CTX_MAP_CAP:
@@ -2270,7 +2251,6 @@ class DFlashWorker(SpecWorkerBase):
         request_ids = spec_metadata.request_ids
         if not request_ids:
             return
-        self._check_disagg_draft_ctx_pool_bound()
         event = torch.cuda.Event()
         event.record()
         ready = self._disagg_draft_ctx_ready
@@ -2680,9 +2660,16 @@ class DFlashWorker(SpecWorkerBase):
         the worker conditions are read per store, since the transceiver engages and the draft pool binds after the first
         (warmup) stores: every drafter layer windowed, the drafter context in the managed draft pool, unpaired (nothing
         published for reuse), and this worker shipping the window (disagg)."""
+        if (
+            _WINDOWED_CTX_STORE_OFF
+            or not self._disagg_draft_kv_engaged
+            or self._ctx_block_tables is None
+            or self._ctx_reuse_addressable
+        ):
+            return 0
         window = self._windowed_ctx_store_reach
         if window is None:
-            window, lefts = 0, []
+            window = 0
             resolve = getattr(draft_model, "_resolve_block_attention", None)
             num_layers = len(getattr(getattr(draft_model, "model", None), "layers", []) or [])
             if resolve is not None and num_layers > 0:
@@ -2690,26 +2677,7 @@ class DFlashWorker(SpecWorkerBase):
                 if min(lefts) >= 0:
                     window = max(lefts) + 1
             self._windowed_ctx_store_reach = window
-            self._windowed_ctx_store_lefts = tuple(lefts)
-        why = None
-        if _WINDOWED_CTX_STORE_OFF:
-            why = "killed (TRTLLM_DFLASH_DISABLE_WINDOWED_CTX_STORE=1)"
-        elif window <= 0:
-            why = f"a drafter layer attends the full context (left windows {self._windowed_ctx_store_lefts})"
-        elif not self._disagg_draft_kv_engaged:
-            why = "the drafter window is not shipped (not a disagg draft-window worker)"
-        elif self._ctx_block_tables is None:
-            why = "the drafter context is not in the managed draft pool"
-        elif self._ctx_reuse_addressable:
-            why = "the draft pool is paired with target reuse (stored rows are reusable)"
-        if why is None:
-            logger.info_once(
-                "DFlash: windowed context store taken: prompt rows more than "
-                f"{window + _WINDOWED_CTX_STORE_MARGIN} behind the prompt end are not stored (drafter left windows "
-                f"{self._windowed_ctx_store_lefts}, margin {_WINDOWED_CTX_STORE_MARGIN})",
-                key="dflash_windowed_ctx_store_taken",
-            )
-        return 0 if why is not None else window + _WINDOWED_CTX_STORE_MARGIN
+        return window + _WINDOWED_CTX_STORE_MARGIN if window > 0 else 0
 
     def _windowed_ctx_store_skips(
         self, draft_model, spec_metadata, attn_metadata, num_contexts: int
@@ -2768,8 +2736,9 @@ class DFlashWorker(SpecWorkerBase):
         if captured_hs is None:
             return
 
-        # Project context tokens through fc + hidden_norm. Windowed context store: only the rows the drafter can read;
-        # proj_row[i] is where request i's first kept row sits in ctx_proj (its chunk offset when nothing is skipped).
+        # Project context tokens through fc + hidden_norm
+        # (windowed context store: only the rows the drafter can read; proj_row[i] is
+        # where request i's first kept row sits in ctx_proj).
         ctx_hs = captured_hs[:num_ctx_tokens]
         skips = self._windowed_ctx_store_skips(
             draft_model, spec_metadata, attn_metadata, attn_metadata.num_contexts
@@ -2808,13 +2777,12 @@ class DFlashWorker(SpecWorkerBase):
         num_contexts = attn_metadata.num_contexts
         # A context write addresses pages through row i of the block table, so
         # it must fit that row's allocation as well as the arena's length.
-        # Built once for the whole loop (on the host only with
-        # enable_host_ctx_alloc); the lengths themselves come from _ctx_len_host,
-        # so the loop body stays sync-free.
+        # One tolist() for the whole loop: the lengths themselves come from
+        # _ctx_len_host, so the loop body below stays sync-free.
         ctx_alloc = (
-            None
-            if self._ctx_block_tables is None
-            else self._ctx_alloc_tokens(attn_metadata, num_contexts)
+            self._ctx_alloc_tokens(attn_metadata, num_contexts)
+            if self._ctx_block_tables is not None
+            else None
         )
         # A target's per-chunk fused store (enable_fused_prefill_store): paged caches only; the stock lines run for
         # any chunk it declines. With it installed, the chunk's position copy is made only where it is read (no
@@ -2913,7 +2881,7 @@ class DFlashWorker(SpecWorkerBase):
             # even when the slot is full so the next chunk still reads as a
             # continuation.
             self._req_ctx_pos[req_id] = first_pos + slen
-            if actual > 0:
+            if actual > 0 and skip:
                 # Windowed context store: the context length covers the whole chunk; the skipped leading rows are
                 # never read.
                 ctx_len_updates[slot] = end
@@ -2924,6 +2892,7 @@ class DFlashWorker(SpecWorkerBase):
                     self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
                 )
                 chunk_proj_cast = chunk_proj[:actual].to(cache_dtype)
+                ctx_len_updates[slot] = end
                 # Manager block tables are keyed by batch position, the
                 # private arena's by slot. See _ctx_paged_index_args.
                 if fused_prefill is not None and fused_prefill(
@@ -3161,8 +3130,6 @@ class DFlashWorker(SpecWorkerBase):
             total_target_tokens=total_target_tokens,
         )
 
-        # The draft logits' width; set only when the step has generation requests.
-        vocab_size = None
         if num_gens > 0:
             with self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager):
                 if hasattr(draft_model, "_dflash_cache_rows"):
@@ -3241,7 +3208,9 @@ class DFlashWorker(SpecWorkerBase):
                         # before any refinement: a DSpark Markov bias is added to
                         # the transformed logits.
                         gen_logits = draft_model.apply_draft_logit_transform(gen_logits)
-                        gen_logits = gen_logits.reshape(num_gens, K, gen_logits.shape[-1])
+
+                        vocab_size = gen_logits.shape[-1]
+                        gen_logits = gen_logits.reshape(num_gens, K, vocab_size)
 
                     gen_draft_tokens, vocab_size = self._sample_block_draft_tokens(
                         draft_model,
@@ -3485,6 +3454,7 @@ class DFlashWorker(SpecWorkerBase):
                 inputs["first_prev_tokens"],
                 spec_metadata,
             )
+
         tokens = self.sample_draft_tokens(
             gen_logits, spec_metadata, batch_size, num_contexts=num_contexts
         )
@@ -3779,7 +3749,6 @@ class DFlashWorker(SpecWorkerBase):
                         capacity_counts=self._ctx_block_counts if bound else None,
                         max_col=None if bound else self._max_ctx - 1,
                     )
-                int32_stored = int32_counts and fused_stored
                 if not fused_stored:
                     if gen_num_accepted_long is None:
                         gen_num_accepted_long = gen_num_accepted.long()
@@ -3881,44 +3850,37 @@ class DFlashWorker(SpecWorkerBase):
                     if gen_num_accepted_long is None:
                         gen_num_accepted_long = gen_num_accepted.long()
                     self._advance_ctx_len(slots, gen_num_accepted_long)
-                elif int32_stored:
-                    logger.info_once(
-                        f"{self._int32_accept_counts} the int32 accept counts went to the fused "
-                        "context store and advance (no int64 copy)",
-                        key="dflash_int32_accept_counts",
-                    )
 
+            # A model's fused advance (above) already gave the read lengths and rows.
+            num_ctx_per_req_t = self._ctx_len[slots] if fused_num_ctx is None else fused_num_ctx
+            ctx_page_table = self._ctx_page_table
             if fused_num_ctx is not None:
-                num_ctx_per_req_t = fused_num_ctx
                 ctx_page_table = self._ctx_block_tables_read
-            else:
-                num_ctx_per_req_t = self._ctx_len[slots]
-                ctx_page_table = self._ctx_page_table
-                if self._ctx_block_tables is not None:
-                    # The write above clamps columns to the request's allocation, so
-                    # a context that outruns it has its tail written over the last
-                    # valid slot. Truncate what is advertised to match, or the read
-                    # attends that clobbered value -- or another request's page.
-                    allocated = dflash_allocated_ctx_limit(
-                        self._ctx_block_counts, self._ctx_page_size, block_size
+            elif self._ctx_block_tables is not None:
+                # The write above clamps columns to the request's allocation, so
+                # a context that outruns it has its tail written over the last
+                # valid slot. Truncate what is advertised to match, or the read
+                # attends that clobbered value -- or another request's page.
+                allocated = dflash_allocated_ctx_limit(
+                    self._ctx_block_counts, self._ctx_page_size, block_size
+                )
+                if self._ctx_unified_cache:
+                    self._check_block_within_allocation(
+                        num_ctx_per_req_t, allocated[gen_rows_out], block_size
                     )
-                    if self._ctx_unified_cache:
-                        self._check_block_within_allocation(
-                            num_ctx_per_req_t, allocated[gen_rows_out], block_size
-                        )
-                    num_ctx_per_req_t = torch.minimum(num_ctx_per_req_t, allocated[gen_rows_out])
-                    # Pages below a slot's base hold no drafter K/V: the read
-                    # numbers from the base instead (dflash_rebased_ctx_view).
-                    # Writes above keep the absolute table.
-                    self._ctx_block_tables_read[gen_rows_out], num_ctx_per_req_t = (
-                        dflash_rebased_ctx_view(
-                            self._ctx_block_tables[gen_rows_out],
-                            self._ctx_base_pages[slots],
-                            num_ctx_per_req_t,
-                            self._ctx_page_size,
-                        )
+                num_ctx_per_req_t = torch.minimum(num_ctx_per_req_t, allocated[gen_rows_out])
+                # Pages below a slot's base hold no drafter K/V: the read
+                # numbers from the base instead (dflash_rebased_ctx_view).
+                # Writes above keep the absolute table.
+                self._ctx_block_tables_read[gen_rows_out], num_ctx_per_req_t = (
+                    dflash_rebased_ctx_view(
+                        self._ctx_block_tables[gen_rows_out],
+                        self._ctx_base_pages[slots],
+                        num_ctx_per_req_t,
+                        self._ctx_page_size,
                     )
-                    ctx_page_table = self._ctx_block_tables_read
+                )
+                ctx_page_table = self._ctx_block_tables_read
             noise_embedding = noise_embed_2d
             query_positions = query_position_ids.long()
 

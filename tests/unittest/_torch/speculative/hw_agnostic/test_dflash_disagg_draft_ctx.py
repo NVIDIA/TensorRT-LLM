@@ -117,9 +117,6 @@ def _gen_worker(num_slots=2):
     )
     worker._assign_slot = partial(DFlashWorker._assign_slot, worker)
     worker._seed_generation_slot = partial(DFlashWorker._seed_generation_slot, worker)
-    worker._check_disagg_draft_ctx_pool_bound = partial(
-        DFlashWorker._check_disagg_draft_ctx_pool_bound, worker
-    )
     worker._bound_disagg_draft_ctx_map = DFlashWorker._bound_disagg_draft_ctx_map
     worker.seed = partial(DFlashWorker.seed_disagg_draft_ctx, worker)
     return worker

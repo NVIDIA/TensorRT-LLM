@@ -2,20 +2,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """Disaggregated completion reservation in KVCacheManagerV2.
 
-With no eviction tier and a KV connector whose worker declares
-``requires_completion_reservation``, or ``kv_cache_config.enable_disagg_completion_reservation``
-set, a full-attention disaggregated server reserves the pages an admitted request still needs to
-finish: a decode request its output growth, a connector prefill its remaining prompt. A new
-request is admitted only if the reservation of every admitted request still fits. Without either
-opt-in, admission does not reserve completion pages.
+With no eviction tier and the model's generation-init opt-in
+(``RuntimeHooks.disagg_gen_completion_reservation``), a full-attention disaggregated server
+reserves the pages an admitted decode request still needs for its output growth. A new request
+is admitted only if the reservation of every admitted request still fits. Without the opt-in,
+admission does not reserve completion pages.
 """
-
-from types import SimpleNamespace
 
 import pytest
 import torch
 
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    GEN_COMPLETION_RESERVATION_ENV,
+    KVCacheManagerV2,
+)
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
 from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
@@ -25,32 +25,9 @@ from tensorrt_llm.mapping import Mapping
 gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
-class _ConnectorDouble:
-    """Connector surface used here: offers no prefix and holds no load."""
-
-    def __init__(self) -> None:
-        self.prefix_reservations_enabled = False
-        self.capacity_only = False
-        self.admission_query_capable = False
-        self.requires_block_aligned_reuse = False
-        self.worker = SimpleNamespace(requires_completion_reservation=True)
-
-    def release_unstarted_prefix_loads(self, request: LlmRequest) -> None:
-        pass
-
-    def has_pending_load(self, request: LlmRequest) -> bool:
-        return False
-
-    def release_prefix_reservation(self, request: LlmRequest) -> None:
-        pass
-
-    def reset_request_state(self, request: LlmRequest) -> None:
-        pass
-
-
 def _real_manager() -> KVCacheManagerV2:
-    """A one-layer manager whose tiny GPU pool makes page pressure reachable; its connector
-    declares the reservation."""
+    """A one-layer manager whose tiny GPU pool makes page pressure reachable; it opts in to the
+    generation-init reservation."""
     torch.cuda.init()
     return KVCacheManagerV2(
         KvCacheConfig(
@@ -71,7 +48,7 @@ def _real_manager() -> KVCacheManagerV2:
         dtype=DataType.HALF,
         vocab_size=4096,
         is_disagg=True,
-        kv_connector_manager=_ConnectorDouble(),
+        gen_completion_reservation=True,
     )
 
 
@@ -89,8 +66,11 @@ def _gen_init_request(request_id: int, prompt: int, output: int) -> LlmRequest:
 
 @gpu
 @pytest.mark.parametrize("reserve_growth", [False, True])
-def test_disagg_generation_progress_under_real_gpu_page_pressure(reserve_growth: bool) -> None:
+def test_disagg_generation_progress_under_real_gpu_page_pressure(
+    reserve_growth: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The guarded path defers a second long prompt; the unguarded control exhausts the pool."""
+    monkeypatch.delenv(GEN_COMPLETION_RESERVATION_ENV, raising=False)
     manager = _real_manager()
     try:
         assert manager._disagg_completion_pool_counts == {0: 1}

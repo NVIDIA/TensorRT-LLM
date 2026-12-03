@@ -181,23 +181,11 @@ from .sparse_offload_memory import (
     validate_sparse_max_seq_len,
 )
 
-
-def env_flag_set(*names: str) -> bool:
-    """Whether any of ``names`` (a knob and its aliases) is set on (``env_switch``)."""
-    return any(env_switch(name) is True for name in names)
-
-
-def ctx_fill_disabled() -> bool:
-    """The context fill kill switch, with its TRTLLM_M31_DISABLE_CTXFILL alias."""
-    return env_flag_set("TRTLLM_DISABLE_CTX_FILL", "TRTLLM_M31_DISABLE_CTXFILL")
-
-
 GEN_COMPLETION_RESERVATION_ENV = "TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION"
 
 
 def gen_completion_reservation_default(model_opt_in: bool) -> bool:
-    """Whether a qualifying disaggregated manager reserves generation-init completion headroom
-    without the configuration's or the connector's opt-in.
+    """Whether a qualifying disaggregated manager reserves generation-init completion headroom.
 
     ``TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION=1`` / ``0`` decides either way; unset,
     ``model_opt_in`` (the model's RuntimeHooks.disagg_gen_completion_reservation) decides.
@@ -311,9 +299,7 @@ def _compute_index_mapper_capacity(
     requests get reserved slots, and the guard page, held by a permanent
     sequence, gets a slot of its own so that it does not change which requests
     the scheduler admits. Requests paused in place by GEN slot preemption stay
-    resident, so ``gen_preemption_headroom`` more sequences are admissible, and
-    a disaggregated generation worker that prefetches KV for requests beyond
-    ``max_batch_size`` (see ``disagg_gen_prefetch``) holds ``prefetch_headroom`` more.
+    resident, so ``gen_preemption_headroom`` more sequences are admissible.
     Sparse cache leases do not follow this count: only requests seated in the
     attention Batch hold one.
     """
@@ -2514,10 +2500,6 @@ class KVCacheManagerV2(BaseResourceManager):
     # Standalone-drafter opt-ins (DRAFT_KV_OPT_IN_KWARGS); off for instances built without __init__.
     _draft_kv_reserve_guard: bool = False
     _draft_pool_fixes: bool = False
-    # Whether draft_kv_reserve_guard forced the guard page (see __init__), and the
-    # pages it held when sleep retired it; wake must hand back the same pages.
-    _draft_guard_forced: bool = False
-    _draft_guard_pages_before_sleep: Optional[dict[int, int]] = None
 
     @classmethod
     def accepts_appended_draft_layers(cls) -> bool:
@@ -2574,9 +2556,6 @@ class KVCacheManagerV2(BaseResourceManager):
     # executor and sampler were sized with; generation-init requests are then
     # held to it on arrival (see `cap_to_clamped_max_seq_len`).
     _disagg_max_seq_len_clamped_after_warmup: bool = False
-    # Whether connector first chunks reserve too; the decode reservation alone
-    # does not turn this on (see __init__).
-    _disagg_context_completion_reservation: bool = False
     # Read by KvCacheCreator: a subclass that overrides the context
     # commit/history protocol opts out of generic reuse-match backoff.
     _supports_reuse_match_backoff = True
@@ -2669,8 +2648,6 @@ class KVCacheManagerV2(BaseResourceManager):
     skip_unchanged_draft_block_offsets: bool = False
     _block_offset_guard: Optional[dict] = None
     _block_offset_host: Optional[np.ndarray] = None
-    block_offset_copies: int = 0
-    block_offset_skips: int = 0
     # With skip_unchanged_draft_block_offsets, opt-in (RuntimeHooks.patch_unchanged_draft_block_offsets): a
     # decode-only copy whose destination view and rows equal the last copy's and whose rows' page indices differ in
     # at most BLOCK_OFFSET_PATCH_MAX entries rewrites those rows from host-transformed values with one host-to-device
@@ -3078,11 +3055,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 draft_kv_reserve_guard=draft_kv_reserve_guard,
             )
         )
-        if self.is_draft and spec_config is not None and draft_kv_reserve_guard:
-            logger.info(
-                "KVCacheManagerV2 (draft): generation reserve "
-                f"{self._kv_reserve_draft_tokens} tokens, including the drafter block width"
-            )
 
         self.event_buffer_max_size = kv_cache_config.event_buffer_max_size
         self.enable_stats = enable_stats
@@ -3280,7 +3252,6 @@ class KVCacheManagerV2(BaseResourceManager):
             # pages and CUDA-graph warmups unchanged.
             self._guard_page_fill = "zero"
             self._guard_page_value = _parse_kv_fill_value("zero", "TRTLLM_KV_GUARD_PAGE")
-            self._draft_guard_forced = True
         self._guard_page_by_layer: dict[int, int] = {}
         self._fresh_page_fill = _parse_kv_fill_value(
             os.environ.get("TRTLLM_KV_FRESH_PAGE_FILL", "").strip().lower(),
@@ -3303,8 +3274,6 @@ class KVCacheManagerV2(BaseResourceManager):
             disable_overlap_scheduler=disable_overlap_scheduler,
             num_reserved_index_slots=num_reserved_index_slots,
             has_guard_page=self._guard_page_value is not None,
-            # A disaggregated generation worker that prefetches KV for requests
-            # beyond max_batch_size holds that many more leases at once.
             gen_preemption_headroom=self.gen_preemption_headroom,
             prefetch_headroom=disagg_gen_prefetch_leases(is_disagg=is_disagg, mapping=mapping),
         )
@@ -3832,48 +3801,18 @@ class KVCacheManagerV2(BaseResourceManager):
 
         self.enable_block_reuse = kv_cache_config.enable_block_reuse
         # With no eviction tier, an admitted full-attention request must keep
-        # the pages it needs to finish: decode its output growth and, when a
-        # connector or the configuration asks for it, a connector prefill its
-        # remaining prompt, so a final-batch restore is not truncated by other
-        # requests' chunks. Bounds are logical; no page is allocated early.
-        # The connector is bound above, so the gate can read its declaration.
-        self.enable_disagg_completion_reservation = (
-            kv_cache_config.enable_disagg_completion_reservation
-        )
+        # the pages it needs to finish its output growth. Bounds are logical;
+        # no page is allocated early.
         self._disagg_completion_limits = {}
         self._disagg_completion_pool_counts = {}
-        self._disagg_context_completion_reservation = False
         if self._disagg_completion_reservation_applies():
             # One slot per ledger block per life cycle, as in get_num_free_blocks.
             slots_per_block: dict[int, int] = defaultdict(int)
             for pool_id in self.impl.get_life_cycle_pool_group_indices(GPU_LEVEL):
                 slots_per_block[int(pool_id)] += 1
             self._disagg_completion_pool_counts = dict(slots_per_block)
-            self._disagg_context_completion_reservation = (
-                self._disagg_completion_reservation_opted_in()
-            )
             if not self.is_estimating_kv_cache:
                 self._clamp_max_seq_len_to_completion_pool()
-        elif (
-            self.enable_disagg_completion_reservation
-            and not self.is_draft
-            and not self.is_estimating_kv_cache
-        ):
-            # Do not keep the existing admission silently. The common miss is a
-            # server without a connector that keeps the automatic host tier.
-            # The estimation manager is built without the connector, so only
-            # the final manager can tell whether the setting applies.
-            logger.warning(
-                "kv_cache_config.enable_disagg_completion_reservation is ignored: it "
-                "applies only to a disaggregated server with no cache tier below GPU "
-                "(host_cache_size=0 and no disk tier), beam width 1, a single pipeline "
-                "stage and full attention on every layer."
-            )
-        if self._disagg_completion_pool_counts and not self.is_estimating_kv_cache:
-            logger.info(
-                "KVCacheManagerV2 disagg completion reservation on: "
-                f"connector_prefill={self._disagg_context_completion_reservation}"
-            )
         self.disk_prefetch_num_reqs = kv_cache_config.disk_prefetch_num_reqs
         enable_conversation_manager = (
             self.enable_block_reuse
@@ -4009,8 +3948,6 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         if _GUARD_PAGE_REQUEST_ID not in self.kv_cache_map:
             return False
-        if self._draft_guard_forced:
-            self._draft_guard_pages_before_sleep = dict(self._guard_page_by_layer)
         self._remove_kv_cache(_GUARD_PAGE_REQUEST_ID)
         self._guard_page_by_layer.clear()
         return True
@@ -4025,15 +3962,6 @@ class KVCacheManagerV2(BaseResourceManager):
         self._reserve_guard_page()
         if not self._guard_page_by_layer:
             raise RuntimeError("Could not recreate the KV cache guard page after sleep")
-        expected, self._draft_guard_pages_before_sleep = self._draft_guard_pages_before_sleep, None
-        if expected is not None and self._guard_page_by_layer != expected:
-            # The draft guard keeps the page the block-offset copy writes for
-            # unallocated entries away from every request; another page would
-            # let a request own it and have its drafter K/V overwritten.
-            raise RuntimeError(
-                "The draft KV guard page moved across sleep "
-                f"({expected} -> {self._guard_page_by_layer})"
-            )
 
     def _reserve_guard_page(self) -> None:
         """Diagnostic: park masked-out page-table entries on a page nobody owns.
@@ -5913,26 +5841,6 @@ class KVCacheManagerV2(BaseResourceManager):
             f"{self._host_history_budget / (1 << 30):.2f}GiB budget."
         )
 
-    def _kv_connector_declares(self, capability: str) -> bool:
-        """Whether the attached KV connector's worker declares ``capability`` exactly True.
-
-        Read through ``getattr``: partially built managers may bind no connector, or a
-        connector without a worker, and only an explicit True counts, so a mock's truthy
-        attribute changes nothing. A capacity-only connector serves nothing, so it never
-        reshapes local reuse or admission.
-
-        Args:
-            capability: Name of a ``KvCacheConnectorWorker`` declaration, such as
-                ``"requires_completion_reservation"``.
-
-        Returns:
-            True only when a serving connector's worker sets ``capability`` to True.
-        """
-        connector = getattr(self, "kv_connector_manager", None)
-        if connector is None or getattr(connector, "capacity_only", False) is True:
-            return False
-        return getattr(getattr(connector, "worker", None), capability, False) is True
-
     def _connector_reuse_match_alignment(self) -> int:
         """Alignment a whole-block KV connector needs of every local prefix match.
 
@@ -7338,13 +7246,7 @@ class KVCacheManagerV2(BaseResourceManager):
     def revert_allocate_context(self, req: LlmRequest) -> bool:
         """Undo this iteration's context resize. False means the cache was dropped,
         not shrunk (history outran pre-resize capacity); the caller drops any draft pool.
-
-        Also returns an unconsumed first chunk's completion bound, for a context
-        chunk dropped after scheduling or a disaggregated generation-init request
-        that DisaggCoordinator.revert_deferred_gen_init or the CP admission
-        alignment did not admit.
         """
-        self._release_unconsumed_context_reservation(req)
         if self._connector_reservations_enabled():
             if self.kv_connector_manager.get_prefix_reservation(req) is not None:
                 self.drop_context_allocation(req)
@@ -8003,7 +7905,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 self.drop_context_allocation(req)
             elif req.is_first_context_chunk:
                 kv_cache.suspend()
-                self._release_unconsumed_context_reservation(req)
             return False
         self._fill_fresh_kv_pages(req.py_request_id)
         self._log_window_crossing(req, kv_cache, pre_cap, capacity, "context")
@@ -8033,28 +7934,12 @@ class KVCacheManagerV2(BaseResourceManager):
         req.py_draft_ctx_pre_resize_cap = pre_cap if target > pre_cap else None
         return True
 
-    def _disagg_completion_reservation_opted_in(self) -> bool:
-        """Whether the connector or the configuration asks for the full reservation.
-
-        The attached KV connector's worker declares ``requires_completion_reservation``,
-        or ``kv_cache_config.enable_disagg_completion_reservation`` is set. Only this
-        opt-in turns on the connector prefill reservation.
-        """
-        return self._kv_connector_declares("requires_completion_reservation") or bool(
-            self.enable_disagg_completion_reservation
-        )
-
     def _disagg_completion_reservation_applies(self) -> bool:
         """Whether admission reserves each request's completion headroom.
 
-        The reservation is opt-in: the attached KV connector's worker declares
-        ``requires_completion_reservation``, or
-        ``kv_cache_config.enable_disagg_completion_reservation`` is set (see
-        `_disagg_completion_reservation_opted_in`). The decode (generation-init)
-        reservation is also on where `gen_completion_reservation_default` says
-        so (the model's opt-in this manager was built with, or its variable);
-        the connector prefill reservation still needs the opt-in above. Beyond
-        that, only a
+        The decode (generation-init) reservation is on where
+        `gen_completion_reservation_default` says so (the model's opt-in this
+        manager was built with, or its variable). Beyond that, only a
         disaggregated target manager without a tier below GPU, beam search or
         pipeline parallelism, whose layers all use full attention, qualifies;
         the configuration does not relax these conditions. Windowed and
@@ -8071,10 +7956,7 @@ class KVCacheManagerV2(BaseResourceManager):
             and not self.is_draft
             and self.max_beam_width == 1
             and self.mapping.pp_size == 1
-            and (
-                gen_completion_reservation_default(self.gen_completion_reservation)
-                or self._disagg_completion_reservation_opted_in()
-            )
+            and gen_completion_reservation_default(self.gen_completion_reservation)
             and all(
                 isinstance(layer, AttentionLayerConfig)
                 and (
@@ -8085,53 +7967,6 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         )
 
-    @property
-    def disagg_completion_reservation_armed(self) -> bool:
-        """Whether admission reserves completion headroom (see `_disagg_completion_reservation_applies`)."""
-        return bool(self._disagg_completion_pool_counts)
-
-    def context_completion_reservation_applies(self, req: LlmRequest) -> bool:
-        """Whether ``reserve_context_completion`` checks ``req``'s bound (no side effect)."""
-        return bool(
-            self._disagg_context_completion_reservation
-            and self._disagg_completion_pool_counts
-            and req.is_first_context_chunk
-            and self._connector_may_serve(req)
-            and not self._connector_reservations_enabled()
-        )
-
-    def reserve_context_completion(self, req: LlmRequest) -> bool:
-        """Reserve a connector prefill's completion headroom before chunk allocation.
-
-        Applies on a disaggregated full-attention server without an eviction
-        tier whose connector declares ``requires_completion_reservation`` or
-        whose configuration enables the reservation (see
-        `_disagg_completion_reservation_opted_in`), to the first chunk of a
-        request the connector may serve, and only
-        for connectors without source reservations: those are queried after the
-        final batch has allocated its chunks (``_run_kv_connector_hooks``), so
-        every admitted request's full restore must stay allocatable. No page is
-        allocated here.
-
-        Args:
-            req: Context request about to allocate its first chunk.
-
-        Returns:
-            False to defer ``req``: its bound does not fit beside the admitted
-            requests' bounds. The scheduler skips it instead of preempting, and
-            its rollback frees the claim it held. True otherwise, including
-            when no reservation applies.
-        """
-        if not self.context_completion_reservation_applies(req):
-            return True
-        if req.py_request_id in self._disagg_completion_limits:
-            return True
-        limit = self._disagg_completion_limit(req.prompt_len)
-        if not self._can_reserve_disagg_completion(req.py_request_id, limit):
-            return False
-        self._disagg_completion_limits[req.py_request_id] = limit
-        return True
-
     def release_disagg_completion_reservation(self, req: LlmRequest) -> None:
         """Drop the completion bound of a cancelled receive; its pages stay allocated.
 
@@ -8139,15 +7974,6 @@ class KVCacheManagerV2(BaseResourceManager):
         must not keep other requests out while its destination awaits retirement.
         """
         self._disagg_completion_limits.pop(req.py_request_id, None)
-
-    def _release_unconsumed_context_reservation(self, req: LlmRequest) -> None:
-        """Drop the bound of a first chunk that neither a load nor a forward consumed."""
-        if (
-            req.py_request_id in self._disagg_completion_limits
-            and req.is_first_context_chunk
-            and not req.py_connector_allocation_reported
-        ):
-            del self._disagg_completion_limits[req.py_request_id]
 
     def _disagg_generation_limit(self, req: LlmRequest, prompt_len: int) -> int:
         """Completion bound of a disaggregated decode request, in ledger blocks."""
@@ -8235,7 +8061,7 @@ class KVCacheManagerV2(BaseResourceManager):
         retains. A request whose bound exceeds the free pool would be refused on every
         pass. The decode bound is capped by ``max_seq_len``, so clamping it here
         covers every request that may run to ``max_seq_len``. A prompt whose own
-        bound (decode or connector prefill) still exceeds the free pool is rejected
+        bound still exceeds the free pool is rejected
         when it arrives (``get_request_kv_block_budget``). The page-table width
         keeps its startup value, which only over-covers the clamped length.
         """
@@ -8280,9 +8106,8 @@ class KVCacheManagerV2(BaseResourceManager):
         ``available`` is free plus evictable slots: it already excludes resident
         prompts, generation KV and outgoing transfers, and counts droppable
         reusable pages as free. Add only the unallocated part of each admitted
-        request's bound, including incoming transfers and connector first chunks
-        awaiting their restore. ``own_blocks`` stands for the request's blocks when it has no cache
-        yet.
+        request's bound, including incoming transfers. ``own_blocks`` stands
+        for the request's blocks when it has no cache yet.
         """
         if own_blocks is None:
             own_blocks = self.kv_cache_map[request_id].num_blocks
@@ -8307,8 +8132,7 @@ class KVCacheManagerV2(BaseResourceManager):
         Allocates capacity for the full prompt (+ draft) and sets
         ``kv_cache.history_length`` to ``prompt_len``. Returns True on
         success, False if preparation or resize failed (cache is suspended
-        on resize failure), or if the request's completion bound does not fit
-        beside the admitted requests' bounds (cache is freed, not suspended).
+        on resize failure).
 
         With sparse KV cache offload and no cache tier below the GPU, the
         request is admitted only if the host history pool holds its history
@@ -11443,8 +11267,7 @@ class KVCacheManagerV2(BaseResourceManager):
         return 0
 
     def kv_block_budget_applies(self) -> bool:
-        # Offloaded sparse history and the disagg completion reservation have a
-        # request-level budget here.
+        # Offloaded sparse history and the disagg completion reservation have a request-level budget.
         return (
             self._host_history_capacity_blocks is not None
             or self._disagg_completion_cap_blocks is not None
@@ -11453,9 +11276,8 @@ class KVCacheManagerV2(BaseResourceManager):
     def _disagg_completion_budget(self, request: LlmRequest) -> Optional[Tuple[int, int]]:
         """The completion bound ``request`` would reserve and the cap, in ledger blocks.
 
-        A generation-only request reserves its decode bound, and with the connector-prefill
-        reservation on a context request reserves its prompt's bound. Either is refused on every
-        pass when it exceeds the cap, so such a request is rejected when it arrives instead.
+        A generation-only request reserves its decode bound. It is refused on every pass when it
+        exceeds the cap, so such a request is rejected when it arrives instead.
         None when no reservation applies to ``request``.
         """
         cap_blocks = self._disagg_completion_cap_blocks
@@ -11464,33 +11286,26 @@ class KVCacheManagerV2(BaseResourceManager):
         prompt_len = request.orig_prompt_len
         if request.is_generation_only_request:
             end = max(prompt_len, min(self.max_seq_len, prompt_len + request.max_new_tokens))
-        elif self._disagg_context_completion_reservation:
-            end = prompt_len
         else:
             return None
         return self._disagg_completion_limit(end), cap_blocks
 
     def get_request_kv_block_budget(self, request: LlmRequest) -> Optional[Tuple[int, int]]:
-        """Return the pages ``request`` needs and the most it can be given.
+        """Return the host history pages ``request`` needs and the most it can be given.
 
         With sparse KV cache offload, a request must hold its history through
-        its last output token in the history pool when it runs alone. With the
-        disagg completion reservation, its completion bound must fit the empty
-        GPU pool. A request needing more than either would wait forever, so the
-        executor rejects it when it arrives. Returns ``None`` when neither applies.
+        its last output token in the history pool when it runs alone. One that
+        needs more pages than the smallest rank's pool holds would wait forever,
+        so the executor rejects it when it arrives. Returns ``None`` without
+        offload.
         """
-        host_budget = None
-        if self._host_history_capacity_blocks is not None:
-            host_budget = (
-                self._get_host_history_blocks(request),
-                self._host_history_capacity_blocks,
-            )
+        # The disagg completion reservation's bound must fit the empty GPU pool too.
         completion_budget = self._disagg_completion_budget(request)
-        if completion_budget is not None and (
-            host_budget is None or completion_budget[0] > completion_budget[1]
-        ):
+        if self._host_history_capacity_blocks is None:
             return completion_budget
-        return host_budget
+        if completion_budget is not None and completion_budget[0] > completion_budget[1]:
+            return completion_budget
+        return self._get_host_history_blocks(request), self._host_history_capacity_blocks
 
     # TODO: refactor get_cache_size_per_token and get_cache_bytes_per_token to use the same logic
     @classmethod
@@ -12241,7 +12056,7 @@ class KVCacheManagerV2(BaseResourceManager):
             guard.pop(storage, None)
             if self._block_offset_images is not None:
                 self._block_offset_images.pop(storage, None)
-            return self._count_block_offset_copy(skipped=False)
+            return False
         rows = copy_idx.tolist()
         key = (
             dst_tensor.data_ptr(),
@@ -12257,7 +12072,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if last is not None and last[0] == key:
             changed = last[1] != current
             if not changed.any():
-                return self._count_block_offset_copy(skipped=True)
+                return True
             if (
                 self.patch_unchanged_draft_block_offsets
                 and np.count_nonzero(changed) <= self.BLOCK_OFFSET_PATCH_MAX
@@ -12265,11 +12080,11 @@ class KVCacheManagerV2(BaseResourceManager):
             ):
                 guard[storage] = (key, current, storage_ref)
                 self.block_offset_patches += 1
-                return self._count_block_offset_copy(skipped=True)
+                return True
         guard[storage] = (key, current, storage_ref)
         if self._block_offset_images is not None:
             self._block_offset_images.pop(storage, None)
-        return self._count_block_offset_copy(skipped=False)
+        return False
 
     def _block_offset_transform(self, values: np.ndarray, pools: np.ndarray) -> tuple:
         """The copy kernel's K / V entries for field-0 page indices ``values`` of pools ``pools`` (int32 arrays of one
@@ -12356,34 +12171,6 @@ class KVCacheManagerV2(BaseResourceManager):
         entry[2].record(stream)
         entry[3] = True
         return True
-
-    def forget_block_offset_copies(self) -> None:
-        """Drop the records that let copy_batch_block_offsets skip or patch a copy.
-
-        Call after a memory release or restore: the destinations may be tagged
-        buffers whose bytes did not survive, so the next copy must be issued.
-        """
-        self._block_offset_guard = None
-        self._block_offset_images = None
-
-    def _count_block_offset_copy(self, skipped: bool) -> bool:
-        """Count one guarded copy (``skipped``: not issued) and log the counts whenever the calls reach a power of
-        two; returns ``skipped``."""
-        if skipped:
-            self.block_offset_skips += 1
-        else:
-            self.block_offset_copies += 1
-        calls = self.block_offset_skips + self.block_offset_copies
-        if calls & (calls - 1) == 0:
-            logger.debug(
-                f"KVCacheManagerV2 block-offset copies skipped when unchanged: {self.block_offset_skips} of {calls}"
-                + (
-                    f", patched {self.block_offset_patches}"
-                    if self.patch_unchanged_draft_block_offsets
-                    else ""
-                )
-            )
-        return skipped
 
     # Trailing blocks of a request that a decode step can change at an unchanged block count: a step appends at
     # most one block and the rewind of its rejected drafts frees at most one, so only the last block can come back
@@ -12649,18 +12436,8 @@ class KVCacheManagerV2(BaseResourceManager):
             mode: The restore mode configured for the KV_CACHE tag.
 
         Raises:
-            ValueError: Unsupported locality domains, an attached lender, a
-                disaggregated completion reservation or draft KV receive, or no
-                backup tier.
+            ValueError: Unsupported locality domains, an attached lender, or no backup tier.
         """
-        if self._disagg_completion_pool_counts or self._disagg_draft_kv_receive:
-            # Both size or address GPU pages from measurements and registrations
-            # that a release would invalidate (the cache transceiver they need
-            # already rejects KV_CACHE sleep).
-            raise ValueError(
-                "KV_CACHE sleep with the disaggregated completion reservation or "
-                "draft KV receive is not supported. Exclude KV_CACHE."
-            )
         if self.num_locality_domains > 1:
             raise ValueError(
                 "KV_CACHE sleep with multiple locality domains is not supported. "

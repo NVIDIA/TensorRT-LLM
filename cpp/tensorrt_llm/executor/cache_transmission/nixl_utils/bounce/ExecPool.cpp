@@ -34,9 +34,7 @@ ExecPool::ExecPool(std::uint32_t count, std::size_t maxDescsPerChunk, int device
     // Gather/scatter copies sit on the KV-transfer critical path but share the GPU with model
     // kernels (prefill/decode). At default priority a copy kernel queues behind those (measured
     // ~260us avg, >1ms tail, vs ~65us of actual copy time). Greatest priority lets its blocks be
-    // scheduled as soon as any SM frees up, without preempting running work. The priority class is
-    // configurable (copy_stream_priority) for deployments where copy blocks must not jump ahead of
-    // model kernels.
+    // scheduled as soon as any SM frees up, without preempting running work.
     int leastPriority = 0;
     int greatestPriority = 0;
     TLLM_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&leastPriority, &greatestPriority));

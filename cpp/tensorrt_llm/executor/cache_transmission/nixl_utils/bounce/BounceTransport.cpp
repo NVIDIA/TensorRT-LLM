@@ -146,8 +146,8 @@ std::pair<std::string, std::uint64_t> splitKey(std::string const& key)
 // (gather or scatter); the data region (arena offset) is encoded into the srcs/dsts by the caller.
 // zeroCopy (default on) skips the H2D of the plan arrays — the kernel reads them straight from
 // pinned host via ctx->hostPinnedDev, removing the H2D-then-kernel serialization. Off stages them
-// in device scratch first (faster on machines where mapped-host reads are slow). Every operation
-// goes to `stream` (ctx->stream, or the receiver's order stream for scatters).
+// in device scratch first (faster on machines where mapped-host reads are slow).
+// Every operation goes to `stream` (ctx->stream, or the receiver's order stream for scatters).
 cudaError_t launchPrepared(ExecCtx* ctx, std::size_t n, bool zeroCopy, cudaStream_t stream)
 {
     if (n == 0)
@@ -735,7 +735,6 @@ cudaError_t BounceReceiver::launchScatter(
             *orderUnavailable = true;
             return cudaErrorNotReady;
         }
-        mPrivateScatters.fetch_add(1, std::memory_order_relaxed);
         return launchPrepared(ctx, n, mCtx.cfg.useZeroCopyArguments, ctx->stream);
     }
     launchStream = order;
@@ -776,9 +775,8 @@ void BounceReceiver::recoverScatterJob(ScatterJob const& job, ExecCtx* ctx, cuda
         static_cast<int>(nackSent), static_cast<int>(donePushed));
     if (ctx != nullptr)
     {
-        // A scatter kernel may still be reading the region: drain it before the ScatterDone below lets
-        // the scheduler re-grant it. Best effort — the error (if any) is already logged. A copy on the
-        // order stream is drained through its event (the private stream never saw it).
+        // A scatter kernel may still be reading the region: drain the stream before the ScatterDone
+        // below lets the scheduler re-grant it. Best effort — the error (if any) is already logged.
         destinationDrained = waitScatter(ctx, launchStream, eventRecorded) == cudaSuccess;
         (void) cudaGetLastError();
         mCtx.exec->release(ctx);
@@ -943,7 +941,6 @@ void BounceReceiver::scatterWorkerLoop()
                         launchErr = cudaSuccess;
                         launchStream = ctx->stream;
                         eventRecorded = false;
-                        mCopyEngineScatters.fetch_add(1, std::memory_order_relaxed);
                         return true;
                     }
                     // Nothing may still read the region when the kernel path re-issues the chunk.
@@ -962,61 +959,57 @@ void BounceReceiver::scatterWorkerLoop()
                 {
                     copyEngineDone = tryCopyEngine();
                 }
-                // tryCopyEngine() already set launchErr/launchStream; the sync leg waits on ctx->stream.
-                if (!copyEngineDone)
+                // After a copy-engine scatter (tryCopyEngine() set launchErr/launchStream) the kernel plan is skipped.
+                std::size_t nTotal = 0;
+                std::uint64_t seen = 0;
+                for (std::uint32_t i = 0; i < n && srcInBounds && !copyEngineDone; ++i)
                 {
-                    std::size_t nTotal = 0;
-                    std::uint64_t seen = 0;
-                    for (std::uint32_t i = 0; i < n && srcInBounds; ++i)
+                    auto const& e = job.entries[i];
+                    for (std::uint32_t p = 0; p < e.count; ++p)
+                    {
+                        ++seen;
+                        nTotal += piecesFor(
+                            e.pieceSize, splitBudget(nTotal, static_cast<std::size_t>(rawPieces - seen), maxEntries));
+                    }
+                }
+                if (srcInBounds && nTotal > 0 && nTotal <= maxEntries)
+                {
+                    auto const bufs = planBufs(ctx, nTotal);
+                    std::size_t idx = 0;
+                    seen = 0;
+                    for (std::uint32_t i = 0; i < n; ++i)
                     {
                         auto const& e = job.entries[i];
                         for (std::uint32_t p = 0; p < e.count; ++p)
                         {
                             ++seen;
-                            nTotal += piecesFor(e.pieceSize,
-                                splitBudget(nTotal, static_cast<std::size_t>(rawPieces - seen), maxEntries));
+                            appendSplitInto(bufs, idx,
+                                regionBase + e.bounceOffset + static_cast<std::uint64_t>(p) * e.bounceStride,
+                                e.dstAddr + static_cast<std::uint64_t>(p) * e.dstStride, e.pieceSize,
+                                splitBudget(idx, static_cast<std::size_t>(rawPieces - seen), maxEntries));
                         }
                     }
-                    if (srcInBounds && nTotal > 0 && nTotal <= maxEntries)
+                    // With the copy engines on, a scatter routed to the order stream that finds it cleared or
+                    // capturing at launch takes the copy engines, not a kernel on ctx->stream that could wait
+                    // for SMs a persistent forward grid holds; the private kernel remains their fallback.
+                    bool orderUnavailable = false;
+                    bool const copyEngineFallback = mCtx.cfg.scatterCopyEngine && orderRegistered;
+                    launchErr = launchScatter(
+                        ctx, nTotal, launchStream, eventRecorded, copyEngineFallback ? &orderUnavailable : nullptr);
+                    if (orderUnavailable && !tryCopyEngine())
                     {
-                        auto const bufs = planBufs(ctx, nTotal);
-                        std::size_t idx = 0;
-                        seen = 0;
-                        for (std::uint32_t i = 0; i < n; ++i)
-                        {
-                            auto const& e = job.entries[i];
-                            for (std::uint32_t p = 0; p < e.count; ++p)
-                            {
-                                ++seen;
-                                appendSplitInto(bufs, idx,
-                                    regionBase + e.bounceOffset + static_cast<std::uint64_t>(p) * e.bounceStride,
-                                    e.dstAddr + static_cast<std::uint64_t>(p) * e.dstStride, e.pieceSize,
-                                    splitBudget(idx, static_cast<std::size_t>(rawPieces - seen), maxEntries));
-                            }
-                        }
-                        // With the copy engines on, a scatter routed to the order stream that finds it cleared or
-                        // capturing at launch takes the copy engines, not a kernel on ctx->stream that could wait
-                        // for SMs a persistent forward grid holds; the private kernel remains their fallback.
-                        bool orderUnavailable = false;
-                        bool const copyEngineFallback = mCtx.cfg.scatterCopyEngine && orderRegistered;
-                        launchErr = launchScatter(
-                            ctx, nTotal, launchStream, eventRecorded, copyEngineFallback ? &orderUnavailable : nullptr);
-                        if (orderUnavailable && !tryCopyEngine())
-                        {
-                            launchErr = launchScatter(ctx, nTotal, launchStream, eventRecorded);
-                        }
+                        launchErr = launchScatter(ctx, nTotal, launchStream, eventRecorded);
                     }
-                    else if (srcInBounds && nTotal == 0)
-                    {
-                        launchErr = cudaSuccess; // empty plan: nothing to scatter (0 runs) -> vacuous success
-                    }
+                }
+                else if (srcInBounds && nTotal == 0)
+                {
+                    launchErr = cudaSuccess; // empty plan: nothing to scatter (0 runs) -> vacuous success
                 }
             }
             cudaError_t syncErr = cudaSuccess;
             if (launchErr == cudaSuccess)
             {
-                // Sync leg: the actual GPU wait (kernel queueing + run time). On the order stream this
-                // includes the work queued there ahead of the scatter.
+                // Sync leg: the actual GPU wait (kernel queueing + run time on the exec stream).
                 BounceNvtxScope syncScope(kNvtxScatterSync, "scatterSync rid=%llu chunk=%u",
                     static_cast<unsigned long long>(job.rid), job.chunkIdx);
                 syncErr = waitScatter(ctx, launchStream, eventRecorded);

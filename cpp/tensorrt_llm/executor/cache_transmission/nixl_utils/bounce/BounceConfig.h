@@ -257,16 +257,6 @@ struct BounceConfig
         return std::nullopt;
     }
 
-    [[nodiscard]] static char const* toString(StreamPriority p)
-    {
-        switch (p)
-        {
-        case StreamPriority::kGreatest: return "greatest";
-        case StreamPriority::kDefault: return "default";
-        }
-        return "?";
-    }
-
     /// Apply one knob given as a (key, value) string pair. Returns false when the key is unknown.
     /// A value that fails to parse or is out of range keeps the current field value and warns
     /// (`origin` names the source — the env var or the config dict — for the log line).

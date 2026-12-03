@@ -542,10 +542,6 @@ def _wired_receiver(owns_transfers: bool = False) -> Receiver:
     receiver._messenger = MagicMock()
     receiver.dispatch_task = MagicMock()
     receiver.send_cancel_to_senders = MagicMock()
-    receiver._registrar = SimpleNamespace(
-        self_rank_info=SimpleNamespace(instance_name="gen", instance_rank=0)
-    )
-    receiver._sender_ep_instance_map = {}
     return receiver
 
 

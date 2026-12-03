@@ -190,10 +190,6 @@ class KvCacheConnectorWorker(ABC):
     # Opt in only when transfers, endpoints and completion are owner-local,
     # and the backend can safely share compatible cache content across owners.
     supports_attention_dp: bool = False
-    # Set True to have KV cache manager v2 reserve each admitted request's
-    # completion pages on a disaggregated server, as
-    # kv_cache_config.enable_disagg_completion_reservation does.
-    requires_completion_reservation: bool = False
     #: Opt in to run next to one-model speculative decoding (MTP or EAGLE3) on
     #: a disaggregated context server; see
     #: `KvCacheConnectorManager.speculative_prefill_only`. Declare it only when
@@ -464,10 +460,6 @@ class KvCacheConnectorScheduler(ABC):
     # ADP creates one adapter per rank. Adapters may connect to the same
     # logical storage pool; their request and allocation state stays local.
     supports_attention_dp: bool = False
-    # Whether ``get_num_new_matched_tokens`` loads the prefix asynchronously,
-    # declared ahead of the query; None when the connector does not say.
-    # Context fill needs a bool here (read by KVCacheManagerV2).
-    loads_async: Optional[bool] = None
     #: Opt in to run next to one-model speculative decoding; see
     #: `KvCacheConnectorWorker.supports_speculative_prefill`. A draft writes KV
     #: from following prompt tokens, and the runtime backs off external matches
@@ -813,9 +805,7 @@ class KvCacheConnectorSchedulerOutputRequest:
 
 
 class KvCacheConnectorSchedulerOutputManager:
-    def __init__(self, *, enable_attention_dp: bool = False, context_only: bool = False) -> None:
-        self.enable_attention_dp = enable_attention_dp
-        self.context_only = context_only
+    def __init__(self) -> None:
         self.requests = defaultdict(KvCacheConnectorSchedulerOutputRequest)
         self.external_loads = dict()
 
@@ -851,11 +841,6 @@ class KvCacheConnectorSchedulerOutputManager:
         for req in scheduled_batch.generation_requests:
             if _is_dummy_request(req):
                 continue
-            if self.context_only:
-                raise RuntimeError(
-                    f"internal error: admission should have rejected generation request "
-                    f"{req.request_id} on a context_only KV connector."
-                )
             request_data = self.requests[req.request_id].update_and_build_data(
                 req, kv_cache_manager
             )
@@ -984,9 +969,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
         self._scheduler_output = None
         self._allocation_fence: Optional[AllocationFence] = None
-        self.scheduler_output_manager = KvCacheConnectorSchedulerOutputManager(
-            enable_attention_dp=enable_attention_dp, context_only=self.context_only
-        )
+        self.scheduler_output_manager = KvCacheConnectorSchedulerOutputManager()
         self.prefix_reservations_enabled = False
         self._prefix_capability = None
         self._next_prefix_reservation_id = 1

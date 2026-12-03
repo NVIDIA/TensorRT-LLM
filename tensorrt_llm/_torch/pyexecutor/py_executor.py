@@ -57,8 +57,8 @@ from tensorrt_llm.llmapi.llm_args import (CapacitySchedulerPolicy,
                                           GenPreemptionConfig, PeftCacheConfig,
                                           PrefillCudaGraphBackend,
                                           WaitingQueuePolicy)
-from tensorrt_llm.llmapi.utils import (
-    _reapply_current_thread_affinity_to_all_threads, worker_affinity_managed)
+from tensorrt_llm.llmapi.utils import \
+    _reapply_current_thread_affinity_to_all_threads
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import CpType
 from tensorrt_llm.metrics.perf import PerfMetricsCollector
@@ -118,7 +118,6 @@ from .connectors.kv_cache_layout import (build_kv_cache_layout_v2,
 from .conversation_activity import ConversationActivityTracker
 from .cuda_graph_runner import ADPShapeAgreement, CUDAGraphRunner
 from .disagg_adapter import PyExecutorEffects, PyExecutorRequestRegistry
-from .disagg_gen_prefetch import PrefetchEngagement, make_engagement
 from .dwdp import DwdpManager
 from .engine.model_setup import DYNAMO_RECOMPILE_LIMIT
 from .error_classification import ErrorBudget
@@ -152,8 +151,7 @@ from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, ExecutorRequest,
                           release_consumed_mm_items)
 # yapf: enable
 from .model_engine import ModelEngine
-from .perf_metrics_manager import (PerfMetricsManager, arm_gpu_timestamps,
-                                   disarm_gpu_timestamps)
+from .perf_metrics_manager import PerfMetricsManager, arm_gpu_timestamps
 from .pp_utils import (MpiProgressPump, PPCommTag, get_with_mpi_progress,
                        make_mpi_progress_exit_hook, make_mpi_progress_pump)
 from .profiling import ProfileController, PyExecutorProfileManager
@@ -830,17 +828,6 @@ def _without_batch_idx_first(requests: List[LlmRequest]) -> List[LlmRequest]:
     ]
 
 
-def _observe_conversation_admissions(executor, admitted_requests: list) -> None:
-    """Record newly admitted requests in the executor's conversation activity tracker."""
-    activity = getattr(executor, "_conversation_activity", None)
-    if activity is not None and admitted_requests:
-        now = time.monotonic()
-        for request in admitted_requests:
-            if not request.is_child and activity.observe_admission(
-                    request, now):
-                executor._conversation_activity_capture_time = -math.inf
-
-
 class PyExecutor:
     # Requests generate tokens, rather than finish after one forward.
     is_generation_model = True
@@ -869,19 +856,15 @@ class PyExecutor:
     # Set in __init__; None on an executor built without it, which then has no
     # scheduler to report held-back context batches to.
     scheduler: Optional[RequestScheduler] = None
-    # Cancelled context-only requests given placeholder context phase params;
-    # see _attach_cancel_ctx_phase_params.
-    _cancel_ctx_params_attached = 0
     # Whether an FMHA library that keeps per-step counters is enabled
     # (TLLM_FMHA_LIBS); read once at construction, False by default.
     _fmha_step_stats_enabled = False
     # The model's executor events (RuntimeHooks.executor_events); read once at
     # construction.
     _executor_events: Optional[ExecutorEvents] = None
-    # Generation-only requests admitted beyond max_num_active_requests and
-    # their engagement tracker; set at construction.
+    # Generation-only requests admitted beyond max_num_active_requests; set at
+    # construction.
     disagg_gen_prefetch_requests = 0
-    _disagg_gen_prefetch_engagement: Optional[PrefetchEngagement] = None
     # The executor-thread CPU pin's remask thread and its stop event; set by
     # host_stall.arm_executor_thread.
     _pin_remask_stop: Optional[threading.Event] = None
@@ -1280,10 +1263,6 @@ class PyExecutor:
             self._postlaunch_admission_opted_in = True
         if model_hooks.gpu_timestamps:
             arm_gpu_timestamps()
-        else:
-            # GPU timestamps are process state: disarm them so a model without
-            # the hook times with CUDA events.
-            disarm_gpu_timestamps()
         timing_side_stream = False
         if model_hooks.perf_metrics_timing_side_stream:
             timing_side_stream = True
@@ -1496,16 +1475,6 @@ class PyExecutor:
         self.disagg_gen_prefetch_requests = (getattr(
             model_engine, "disagg_gen_prefetch_requests",
             0) if kv_cache_transceiver is not None else 0)
-        self._disagg_gen_prefetch_engagement = make_engagement(
-            self.disagg_gen_prefetch_requests, self.max_num_active_requests,
-            self.dist.rank)
-        if self.disagg_gen_prefetch_requests > 0 and self.dist.rank == 0:
-            logger.info(
-                f"Disagg generation KV prefetch: admitting up to "
-                f"{self.disagg_gen_prefetch_requests} generation-only requests "
-                f"beyond max_num_active_requests={self.max_num_active_requests} "
-                f"to receive their KV while the batch decodes; the forward "
-                f"batch stays capped at max_batch_size.")
         self._enable_remote_tail_adp = False
         self._remote_tail_phase = RemoteTailPhase.NONE
         self.active_requests: List[LlmRequest] = []
@@ -2200,9 +2169,7 @@ class PyExecutor:
                     "One-model MTP or EAGLE3 is supported on a disaggregated "
                     "context server when the connector scheduler and worker "
                     "both declare supports_speculative_prefill=True. Otherwise "
-                    "disable speculative decoding, or declare "
-                    "kv_connector_config.context_only on a disaggregated "
-                    "context server.")
+                    "disable speculative decoding to run a connector.")
 
             scheduler_config = getattr(self.llm_args, 'scheduler_config', None)
             capacity_scheduler_policy = getattr(scheduler_config,
@@ -2345,11 +2312,6 @@ class PyExecutor:
             ctx_dp_rank=ctx_dp_rank,
             disagg_info_endpoint="",
         )
-        self._cancel_ctx_params_attached += 1
-        logger.info(
-            f"Cancelled context-only request {request.py_request_id} got "
-            f"placeholder context phase params (state {request.state}, "
-            f"total {self._cancel_ctx_params_attached})")
 
     @staticmethod
     def _reject_connector_prefix_without_block_reuse(kv_cache_manager) -> None:
@@ -2672,8 +2634,7 @@ class PyExecutor:
         The model opts in with ``RuntimeHooks.postlaunch_admission``;
         ``TRTLLM_DISABLE_POSTLAUNCH_ADMISSION=1`` turns both off.
         ``TRTLLM_POSTLAUNCH_ADMISSION_MIN_TOKENS`` (default 0) stages only
-        prompts at least that long. Each post-launch pass is logged at debug
-        level.
+        prompts at least that long.
         """
 
         self._postlaunch_items = []
@@ -2696,11 +2657,6 @@ class PyExecutor:
             and getattr(transceiver, "_gen_need_sync", True) is False)
         self._postlaunch_min_tokens = int(
             os.environ.get("TRTLLM_POSTLAUNCH_ADMISSION_MIN_TOKENS", "0"))
-        if transceiver is not None and self.dist.rank == 0:
-            logger.info(
-                f"Post-launch admission: build={self._postlaunch_build} "
-                f"genprep={self._postlaunch_genprep} "
-                f"min_tokens={self._postlaunch_min_tokens}")
 
     def _report_unprocessed_context(self, batch: Optional[BatchState]) -> None:
         """Tell the scheduler which context requests sit in ``batch``, the
@@ -2756,7 +2712,13 @@ class PyExecutor:
                                is_disagg=self.kv_cache_transceiver is not None,
                                track_unique_tokens=self.track_unique_tokens,
                                vocab_size=self._num_embeddings)
-        _observe_conversation_admissions(self, built)
+        activity = getattr(self, "_conversation_activity", None)
+        if activity is not None and built:
+            now = time.monotonic()
+            for request in built:
+                if not request.is_child and activity.observe_admission(
+                        request, now):
+                    self._conversation_activity_capture_time = -math.inf
         validated = [
             request for request in built
             if not self._respond_if_invalid(request)
@@ -2780,7 +2742,6 @@ class PyExecutor:
             # Counted once built and validated; the pending count carries them
             # into the next record taken.
             self._pending_num_new_active_requests += len(built)
-        self._emit_gen_ingress(built)
         gen_init, self._postlaunch_gen_init = self._postlaunch_gen_init, []
         # A failed step (_handle_errors) may have completed a parked request;
         # rank-local filter, as receive_gen_init runs no collective here.
@@ -2797,13 +2758,6 @@ class PyExecutor:
             # input copy of the step just launched may still read.
             self._wait_for_model_engine_input_copy()
             self.disagg.receive_gen_init(gen_init)
-        if logger.is_debug_enabled():
-            tokens = sum(req.prompt_len
-                         for req in built) + sum(req.prompt_len
-                                                 for req in gen_init)
-            logger.debug(f"Post-launch admission: rank={self.dist.rank} "
-                         f"iter={self.iter_counter} built={len(built)} "
-                         f"gen_init={len(gen_init)} tokens={tokens}")
 
     def _validate_moe_a2a_checkpoint_support(self) -> None:
         """Reject sleep/wakeup up front when a MoE resource cannot checkpoint.
@@ -2842,7 +2796,8 @@ class PyExecutor:
                 # after configure_cpu_affinity(). Refresh the existing-thread
                 # snapshot immediately before launching executor threads.
                 # Explicit affinity opt-out must remain a true opt-out.
-                if worker_affinity_managed():
+                if os.environ.get("TLLM_NUMA_AWARE_WORKER_AFFINITY") in (None,
+                                                                         "1"):
                     _reapply_current_thread_affinity_to_all_threads()
                 if self.dist.pp_size > 1:
                     self.executed_batch_queue: Queue[BatchStatePP] = Queue(
@@ -3835,10 +3790,6 @@ class PyExecutor:
         Raises:
             Exception: Backing or binding restoration failed. Keep admission closed.
         """
-        # A skipped block-offset copy trusts its destination's bytes, which a
-        # released tag of any kind may not have kept.
-        for manager in self._kv_memory_resources():
-            manager.forget_block_offset_copies()
         if (ExecutorMemoryType.KV_CACHE in tags
                 and ExecutorMemoryType.KV_CACHE in self._sleeping_memory_tags
                 and self._kv_memory_resources()):
@@ -4231,8 +4182,6 @@ class PyExecutor:
 
         New requests only join the pending count here; the record takes it
         over once its batch is queued (_take_pending_new_active_requests).
-        Requests built after launch (post-launch admission) join the pending
-        count when built, so they land in the next record taken.
         """
         if not self.enable_iter_perf_stats:
             return None
@@ -7015,8 +6964,6 @@ class PyExecutor:
         """
         self._release_unused_connector_reservations()
         self._poll_encoder_steps()
-        assert not (self._postlaunch_items or self._postlaunch_gen_init), (
-            "post-launch admission work outlived its iteration")
         new_requests = self._fetch_and_activate_new_requests()
         if self.should_stop_processing:
             self._kv_connector_drain_shutdown()
@@ -7143,10 +7090,10 @@ class PyExecutor:
                 self.disagg.align_gen_admission_across_cp(
                     admitted_disagg_gen_init_requests))
             # Prepare KV cache manager resources only for requests admitted
-            # into the transfer window this iteration. Post-launch admission
-            # runs it after the forward is launched instead; the requests stay
-            # in DISAGG_GENERATION_INIT, outside every batch, until then.
+            # into the transfer window this iteration.
             if self._postlaunch_genprep and self._postlaunch_in_loop:
+                # Post-launch admission runs it after the forward is launched;
+                # the requests stay in DISAGG_GENERATION_INIT until then.
                 self._postlaunch_gen_init.extend(
                     admitted_disagg_gen_init_requests)
             else:
@@ -10948,7 +10895,6 @@ class PyExecutor:
         regular = self.max_num_active_requests - total_num_active_requests
         cut = len(new_requests)
         used = 0
-        prefetched = []
         for idx, item in enumerate(new_requests):
             used += 1 + len(item.child_req_ids or ())
             if used <= regular:
@@ -10958,13 +10904,8 @@ class PyExecutor:
                     != RequestType.REQUEST_TYPE_GENERATION_ONLY):
                 cut = idx
                 break
-            prefetched.append(item)
         if cut < len(new_requests):
             waiting_queue.prepend_requests(new_requests[cut:])
-        engagement = self._disagg_gen_prefetch_engagement
-        if engagement is not None:
-            for item in prefetched:
-                engagement.note_admitted(item.id, total_num_active_requests)
         return new_requests[:cut]
 
     def _configure_benchmark_req_queues_size(self) -> None:
@@ -11229,10 +11170,6 @@ class PyExecutor:
         mm_admission = getattr(self, "_mm_encoder_item_scheduling_enabled",
                                False)
         prefetch = getattr(self, "disagg_gen_prefetch_requests", 0)
-        if prefetch > 0:
-            engagement = self._disagg_gen_prefetch_engagement
-            if engagement is not None:
-                engagement.observe(self.active_requests)
         # The KV prefetch limit and the multimodal encoder admission may put
         # popped requests back, so they report admissions themselves.
         new_requests = get_from_waiting_queue(
@@ -11514,7 +11451,13 @@ class PyExecutor:
             track_unique_tokens=self.track_unique_tokens,
             vocab_size=self._num_embeddings,
         )
-        _observe_conversation_admissions(self, admitted_requests)
+        activity = getattr(self, "_conversation_activity", None)
+        if activity is not None and admitted_requests:
+            now = time.monotonic()
+            for request in admitted_requests:
+                if not request.is_child and activity.observe_admission(
+                        request, now):
+                    self._conversation_activity_capture_time = -math.inf
         return admitted_requests
 
     def _cancel_queued_context_requests(self,
@@ -11655,9 +11598,10 @@ class PyExecutor:
         return self.should_exclude_last_generation_logits
 
     def _respond_if_invalid(self, request: LlmRequest) -> bool:
-        """Immediately fail an invalid request.
+        """Immediately fail invalid request.
 
-        Return True if an invalid request was encountered and handled.
+        Return True if invalid request was encountered and
+        handled.
         """
         try:
             self._validate_request(request)
@@ -11691,31 +11635,25 @@ class PyExecutor:
                                        or self.control_requests):
             # Shutdown and control requests read active_requests right after
             # this fetch; activate staged requests now so they see them.
-            # They are returned with the new requests and counted with them.
             validated_requests.extend(self._build_staged_requests())
-        self._emit_gen_ingress(validated_requests)
+        if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
+            with disagg_diagnostics.suppress_diagnostic_errors():
+                for request in validated_requests:
+                    if not request.is_disagg_generation_init_state:
+                        continue
+                    prompt_tokens = getattr(request, "total_input_len_cp", None)
+                    if prompt_tokens is None:
+                        prompt_tokens = request.prompt_len
+                    disagg_diagnostics.emit_request_event(
+                        "gen_ingress",
+                        request,
+                        side="gen",
+                        rank=self.global_rank,
+                        dist=self.dist,
+                        prompt_tokens=prompt_tokens,
+                        state=request.state.name,
+                    )
         return validated_requests
-
-    def _emit_gen_ingress(self, requests) -> None:
-        """Emit the gen_ingress diagnostic of each generation-init request that became active."""
-        if not disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
-            return
-        with disagg_diagnostics.suppress_diagnostic_errors():
-            for request in requests:
-                if not request.is_disagg_generation_init_state:
-                    continue
-                prompt_tokens = getattr(request, "total_input_len_cp", None)
-                if prompt_tokens is None:
-                    prompt_tokens = request.prompt_len
-                disagg_diagnostics.emit_request_event(
-                    "gen_ingress",
-                    request,
-                    side="gen",
-                    rank=self.global_rank,
-                    dist=self.dist,
-                    prompt_tokens=prompt_tokens,
-                    state=request.state.name,
-                )
 
     def _add_kv_cache_events(self):
         kv_cache_manager = self.resource_manager.resource_managers.get(

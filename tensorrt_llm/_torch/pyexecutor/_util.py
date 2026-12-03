@@ -21,9 +21,8 @@ import os
 import types
 from contextlib import (AbstractContextManager, ExitStack, contextmanager,
                         nullcontext)
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List
-from typing import Mapping as TypingMapping
-from typing import Optional, Sequence, Union
+from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterator, List,
+                    Optional, Sequence, Union)
 
 import numpy as np
 import torch
@@ -116,7 +115,7 @@ from .py_executor import PyExecutor, PyExecutorResources
 from .resource_manager import (BaseResourceManager, KVCacheCompressionManager,
                                KVCacheManager, PeftCacheManager,
                                ResourceManager, ResourceManagerType)
-from .runtime_hooks import RuntimeHooks, runtime_hooks_of
+from .runtime_hooks import runtime_hooks_of
 from .sampler import TorchSampler
 from .sampler.penalties import PenaltyStore
 from .scheduler import (BindCapacityScheduler, BindMicroBatchScheduler,
@@ -1264,7 +1263,7 @@ def _fit_draft_pool_ratio(
         draft_kv_config.pool_ratio = [1.0]
 
 
-def _draft_kv_opt_ins(hooks: RuntimeHooks) -> dict:
+def _draft_kv_opt_ins(hooks) -> dict:
     """The standalone-drafter KV-cache options ``hooks`` opt into, as keyword
     arguments for the draft ``KVCacheManagerV2`` and its sizing classmethods
     (``DRAFT_KV_OPT_IN_KWARGS``). Empty for a model that declares none; its draft
@@ -1275,8 +1274,7 @@ def _draft_kv_opt_ins(hooks: RuntimeHooks) -> dict:
     }
 
 
-def _with_draft_kv_opt_ins(manager_cls, opt_ins: TypingMapping[str, bool],
-                           kwargs: dict) -> dict:
+def _with_draft_kv_opt_ins(manager_cls, opt_ins, kwargs: dict) -> dict:
     """``kwargs`` plus the draft opt-ins when ``manager_cls`` is a V2 manager,
     which is the only one that takes them; other managers run without."""
     if not opt_ins:
@@ -1329,7 +1327,7 @@ class KvCacheCreator:
     _encoder_transient_bytes: int = 0
     # The model's standalone-drafter KV-cache opt-ins (``_draft_kv_opt_ins``);
     # none without a drafter.
-    _draft_kv_opt_ins: TypingMapping[str, bool] = types.MappingProxyType({})
+    _draft_kv_opt_ins: types.MappingProxyType = types.MappingProxyType({})
 
     # This rank's donation (remote_cache_config.donor), started before the
     # estimation so that clients do not wait out the warmup; the final target
@@ -3907,22 +3905,12 @@ class KvCacheCreator:
             if not kv_cache_config.enable_block_reuse:
                 return per_token_cost
             tokens_per_mirror = self._max_seq_len + headroom
-            reason = ("block reuse lets the target share prompt tokens the "
-                      "drafter stores per request")
         else:
             tokens_per_mirror = (window + self._max_num_tokens + 2 * headroom +
                                  tokens_per_block)
-            reason = (f"the drafter's {window}-token window bounds what a "
-                      "mirror keeps beyond the chunk it is computing")
-        cost = self._standalone_draft_pool_worst_case_cost(
+        return self._standalone_draft_pool_worst_case_cost(
             per_token_cost.slope, tokens_per_block, tokens_per_mirror,
             num_mirrors, kv_cache_config.max_util_for_resume)
-        logger.info_once(
-            "Separate draft KV cache of the standalone drafter is funded for "
-            f"{num_mirrors} mirrors of {tokens_per_mirror} tokens "
-            f"({cost.intercept / GB:.2f} GiB): {reason}.",
-            key="draft_pool_funding")
-        return cost
 
     @staticmethod
     def _standalone_draft_pool_worst_case_cost(
@@ -5130,13 +5118,9 @@ def _create_kv_cache_manager(
         **draft_cache_kwargs) -> KVCacheManager:
     """
     Args:
-        gen_completion_reservation: the model's generation-init completion
-            reservation opt-in (RuntimeHooks.disagg_gen_completion_reservation),
-            passed to a V2 manager only.
-        draft_cache_kwargs: ``draft_*`` keyword arguments for the V2 manager:
-            the unified standalone draft cache arguments
-            (``unified_draft_cache_kwargs``) and the standalone-drafter
-            KV-cache opt-ins (``DRAFT_KV_OPT_IN_KWARGS``); empty otherwise.
+        draft_cache_kwargs: ``draft_*`` keyword arguments a manager class
+            declares for a unified standalone draft cache
+            (``unified_draft_cache_kwargs``); empty otherwise.
 
     Returns:
         A KVCacheManager instance for the given model engine or model config
@@ -5799,9 +5783,6 @@ def engage_disagg_gen_init_window(model, draft_kv_cache_manager) -> bool:
     worker.engage_disagg_gen_init_window()
     draft_kv_cache_manager.engage_disagg_gen_init_window(
         worker.seed_disagg_empty_window)
-    logger.info(
-        "Disagg: gen-init draft mirrors hold the drafter window behind the prompt end"
-    )
     return True
 
 
@@ -6019,14 +6000,12 @@ def create_py_executor_resources(
     resources[ResourceManagerType.SEQ_SLOT_MANAGER] = SeqSlotManager(
         max_num_sequences)
 
-    draft_kv_cache_manager = resources.get(
-        ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
     compression_manager = resources.get(
         ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
     if compression_manager is not None:
         compression_manager.bind_kv_cache_managers(
             resources[ResourceManagerType.KV_CACHE_MANAGER],
-            draft_kv_cache_manager,
+            resources.get(ResourceManagerType.DRAFT_KV_CACHE_MANAGER),
         )
     resource_manager = ResourceManager(resources)
 
@@ -6093,6 +6072,8 @@ def create_py_executor_resources(
 
     if isinstance(kv_cache_manager, KVCacheManagerV2):
         # V2: interleaved scheduler handles both capacity and budget
+        draft_kv_cache_manager = resources.get(
+            ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
         model_hooks = runtime_hooks_of(model_engine.model)
         scheduler_policy = (scheduler_config.capacity_scheduler_policy
                             if scheduler_config is not None else
@@ -6127,7 +6108,8 @@ def create_py_executor_resources(
             max_gen_init_admissions_per_pass=(
                 scheduler_config.max_gen_init_admissions_per_pass
                 if scheduler_config is not None else None),
-            exact_context_demotion=model_hooks.exact_context_demotion,
+            exact_context_demotion=runtime_hooks_of(
+                model_engine.model).exact_context_demotion,
             store_lease_touch=model_hooks.store_lease_touch,
             enable_context_only_preemption=model_hooks.ctx_only_preemption,
             # Least-progress victims where context-only preemption applies
@@ -6248,6 +6230,8 @@ def create_py_executor_resources(
         fabric_writer.set_model_default(transfer_hooks.kv_fabric_write)
         bounce_knobs.set_model_scatter_on_order_stream(
             transfer_hooks.bounce_scatter_on_order_stream)
+        draft_kv_cache_manager = resources.get(
+            ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
         engage_disagg_gen_init_window(model_engine.model,
                                       draft_kv_cache_manager)
         disagg_draft_kv_cache_manager = select_disagg_draft_kv_cache_manager(

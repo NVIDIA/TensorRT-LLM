@@ -31,8 +31,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import (Any, Callable, Dict, Hashable, List, Optional, Protocol,
-                    Set, Tuple, Union)
+from typing import (Any, Callable, Dict, Hashable, List, Optional, Set, Tuple,
+                    Union)
 
 import torch
 from cuda.bindings import driver
@@ -734,16 +734,6 @@ def _exclusive_cache_lock(lock_path: Path):
             os.close(fd)
 
 
-class BundleReporter(Protocol):
-    """Receives bundled cache entries that no tactic matches and shapes that a bundle did not cover."""
-
-    def unresolved(self, cache_key: Tuple, name: Optional[str]) -> None:
-        ...
-
-    def retune(self, custom_op: str, shapes: Any) -> None:
-        ...
-
-
 class AutoTunerProfilingCache:
     """AutoTunerCache for caching profiling results.
 
@@ -819,8 +809,6 @@ class AutoTunerProfilingCache:
     ) -> Tuple[bool, int, int, Dict[str, Any], OptimizationProfile]:
         """Search for cached profiling results matching the current configuration.
 
-        See ``_search_cache_with_key``, which also returns the matched cache key.
-
         Args:
             custom_op (str): The name of the custom operation to be tuned
             runners (List[TunableRunner]): List of candidate implementations to profile
@@ -833,26 +821,13 @@ class AutoTunerProfilingCache:
             [is_cache_hit, runner_id, tactic, stored_profile]
             runner_id is the index in the current runners list
         """
-        return self._search_cache_with_key(custom_op, runners, input_shapes,
-                                           tuning_config,
-                                           apply_map_to_tuning_buckets)[0]
-
-    def _search_cache_with_key(
-        self,
-        custom_op: str,
-        runners: List[TunableRunner],
-        input_shapes: Tuple[torch.Size],
-        tuning_config: TuningConfig,
-        apply_map_to_tuning_buckets: bool = True,
-    ) -> Tuple[Tuple, Optional[Tuple]]:
-        """``(search_cache's result, the matched cache key or None)``."""
         # Under PARALLEL each rank of the tuning group times a share of the
         # (runner, tactic) pairs and records its own fastest, so after the
         # merge a shape can hold one entry per runner: the winner is the
         # fastest of them, not the first runner in the list.
         parallel = (tuning_config.distributed_tuning_strategy ==
                     DistributedTuningStrategy.PARALLEL)
-        found = found_key = None
+        found = None
         for idx, r in enumerate(runners):
             if (cache_key := self.get_cache_key(
                     custom_op, r, input_shapes, tuning_config,
@@ -860,14 +835,13 @@ class AutoTunerProfilingCache:
                 # Return the current index in runners list, not the cached runner_id
                 cached_runner_id, tactic, min_time = self.cache[cache_key]
                 if not parallel:
-                    return (True, idx, tactic, min_time), cache_key
+                    return True, idx, tactic, min_time
                 if found is None or min_time < found[3]:
                     found = (True, idx, tactic, min_time)
-                    found_key = cache_key
         if found is not None:
-            return found, found_key
+            return found
 
-        return (False, *self.fallback_entry()), None
+        return False, *self.fallback_entry()
 
     def get_cache_key(
         self,
@@ -895,19 +869,11 @@ class AutoTunerProfilingCache:
         return cache_key
 
     def merge_cache_data(self, cache_data: Dict[Tuple, Tuple]):
-        """Take entries from other ranks; they were tuned or checked there, so a received key
-        drops this rank's pending bundled name instead of being checked against it."""
         self.cache.update(cache_data)
         for key in cache_data:
             self.bundled_names.pop(key, None)
 
     def get_specific_custom_op(self, custom_op: str) -> Dict[Tuple, Tuple]:
-        """The entries of ``custom_op``, without bundled entries not looked up yet.
-
-        Such an entry's tactic has not been checked against its bundled name
-        (``bundled_names``), so it is neither shared with other ranks nor
-        registered in a runner's own tactic cache.
-        """
         return {
             k: v
             for k, v in self.cache.items()
@@ -941,10 +907,7 @@ class AutoTunerProfilingCache:
             - shared_cache: entries for non-INDEPENDENT ops (BROADCAST, MERGE, PARALLEL)
             - rank_cache: entries for INDEPENDENT ops
             Entries belonging to `self.excluded_op` are dropped from both
-            partitions so they never reach disk. Bundle entries still in
-            `self.bundled_names` are dropped too: their tactic index has not
-            been checked against the bundled name yet, and on disk the name
-            would be lost.
+            partitions so they never reach disk.
         """
         shared_cache = {}
         rank_cache = {}
@@ -1086,9 +1049,8 @@ class AutoTunerProfilingCache:
             IOError: If file cannot be read
 
         Note:
-            Loading replaces the current cache contents, except bundled entries
-            the file does not cover, which are kept. The cache is loaded from
-            JSON format.
+            Loading will replace the current cache contents. The cache is loaded
+            from JSON format.
         """
         file_path = Path(file_path)
         if not file_path.exists():
@@ -1384,7 +1346,7 @@ class AutoTuner:
         self.warmup = warmup
         self.stream_delay_micro_secs = stream_delay_micro_secs
         self.profiling_cache = AutoTunerProfilingCache()
-        self.bundle_reporter: Optional[BundleReporter] = None
+        self.bundle_reporter: Optional[Any] = None
         self._primed_cached_tactics: set[tuple[str, str, str, str]] = set()
         # Cache keys whose runner ran in this process (so any JIT it drives
         # has happened here), as opposed to keys loaded from disk or peers.
@@ -1724,9 +1686,6 @@ class AutoTuner:
             def profile_one(p: OptimizationProfile) -> None:
                 nonlocal new_tuning_failure_occurred
                 if is_pending(p):
-                    if self.bundle_reporter is not None:
-                        self.bundle_reporter.retune(custom_op,
-                                                    p.get_opt_shapes())
                     tensors = self._prepare_input_tensors(p, inputs)
                     # Initialize runner and tactic as None in case of no valid tactic or runners are found
                     with nvtx_range(f"{custom_op}, shape {p.get_opt_shapes()}"):
@@ -2146,23 +2105,20 @@ class AutoTuner:
         A hit that does not resolve is dropped from the cache, so the search repeats and may find another
         runner's entry (PARALLEL keeps one per runner); with none left it returns the fallback entry.
         """
-        if not self.profiling_cache.bundled_names:
-            return self.profiling_cache.search_cache(
-                custom_op,
-                runners,
-                input_shapes,
-                tuning_config,
-                apply_map_to_tuning_buckets=apply_map_to_tuning_buckets)
         while True:
-            result, cache_key = self.profiling_cache._search_cache_with_key(
+            result = self.profiling_cache.search_cache(
                 custom_op,
                 runners,
                 input_shapes,
                 tuning_config,
                 apply_map_to_tuning_buckets=apply_map_to_tuning_buckets)
             is_cache_hit, runner_id = result[0], result[1]
-            if (not is_cache_hit
-                    or cache_key not in self.profiling_cache.bundled_names):
+            if not is_cache_hit or not self.profiling_cache.bundled_names:
+                return result
+            cache_key = self.profiling_cache.get_cache_key(
+                custom_op, runners[runner_id], input_shapes, tuning_config,
+                apply_map_to_tuning_buckets)
+            if cache_key not in self.profiling_cache.bundled_names:
                 return result
             if self._resolve_bundled(cache_key, runners[runner_id], inputs,
                                      profile, **kwargs):
@@ -3383,7 +3339,6 @@ class AutoTuner:
         Returns how many of this rank's tactics changed."""
         if not self._is_distributed():
             return 0
-        # Bundled entries not looked up yet are unchecked raw indices: never shared.
         mine = {
             key: value
             for key, value in self.profiling_cache.cache.items()

@@ -56,12 +56,6 @@ def arm_gpu_timestamps() -> bool:
     return _GPU_TIMESTAMPS
 
 
-def disarm_gpu_timestamps() -> None:
-    """Time the executor with timed CUDA events again (an executor whose model does not opt in)."""
-    global _GPU_TIMESTAMPS
-    _GPU_TIMESTAMPS = False
-
-
 # Follower streams of GpuTimestamps that were collected, per device: a new GpuTimestamp takes one
 # instead of creating a stream, so the stream count stays at the high-water mark of live stamps.
 _FOLLOWER_POOL: dict = {}
@@ -179,7 +173,7 @@ class PerfMetricsManager:
     # Marks the current stream's position for the side stream to wait on; reused every record.
     _fork_event: Optional[torch.cuda.Event] = None
 
-    def __init__(self, enabled: bool, timing_side_stream: bool = False) -> None:
+    def __init__(self, enabled: bool, timing_side_stream: bool = False):
         self.enabled = enabled
         if enabled and timing_side_stream:
             self._timing_stream = torch.cuda.Stream()

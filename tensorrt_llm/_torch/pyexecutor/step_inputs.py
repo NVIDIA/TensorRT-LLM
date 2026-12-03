@@ -49,11 +49,6 @@ wait, so per-step device flags can be tagged with it instead of being cleared be
 With ``prologue_op`` (``RuntimeHooks.pack_prologue_op``, on top of ``early_copy``) the prologue is the model's one
 launch, ``prologue_op(gdev, epoch, MAX_DESC)``, in place of the two scatter launches and the header fill: it writes the
 same bytes, zeroes the same header and increments the epoch the same once per replay (and once at warm-up).
-
-With ``cpp_scatter`` (a model's own pack, ``RuntimeHooks.step_input_pack_factory``) the pack launches no Triton
-kernel: every eager flush takes the native serial scatter (``trtllm::step_inputs_scatter``, the same bytes), and the
-in-graph prologue is kept only with the model's ``prologue_op`` (otherwise the pack is issued eagerly before the
-replay).
 """
 
 from __future__ import annotations
@@ -168,8 +163,6 @@ class StepInputPack:
     ALIGN = 16
     # The pinned window a graph's prologue copies (in_graph): the header, the descriptors and up to ~10 KB of data.
     GRAPH_WINDOW = 1 << 14
-    # Class-level default: a pack built without __init__ takes the Triton scatters where they apply.
-    cpp_scatter = False
     # A model's own pack (RuntimeHooks.step_input_pack_factory) may set this on its class; the stock pack keeps it
     # off. The engine then issues the pack right after the step's input preparation, before it records the
     # input-copy event, instead of at the graph replay, and the uploads routed through ``copy_metadata_`` join it.
@@ -234,11 +227,11 @@ class StepInputPack:
         self.staged: list[torch.Tensor] = []
         self._graph_staged: list[torch.Tensor] = []
         self.used = self.data_start
-        # (in_graph implies parallel_scatter; the native scatter compiles nothing.)
-        if parallel_scatter and not cpp_scatter:
-            self._warm_up(device)
-        if self.in_graph:
-            self._warm_up_graph_kernel()
+        if parallel_scatter:
+            if not cpp_scatter:
+                self._warm_up(device)
+            if self.in_graph:
+                self._warm_up_graph_kernel()
 
     def _warm_up(self, device: torch.device) -> None:
         """Compile the parallel scatter now, not on a serving step's flush."""

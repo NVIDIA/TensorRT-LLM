@@ -41,7 +41,6 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <nanobind/nanobind.h>
@@ -319,8 +318,7 @@ constexpr size_t kGilFastPathMaxProbeTokens = size_t{1} << 18;
 
 static bool gilFastPathEnabled()
 {
-    static bool const enabled
-        = !tensorrt_llm::common::getEnvSwitch("TRTLLM_KVCM2_DISABLE_GIL_FASTPATH").value_or(false);
+    static bool const enabled = !tensorrt_llm::common::getBoolEnv("TRTLLM_KVCM2_DISABLE_GIL_FASTPATH");
     return enabled;
 }
 

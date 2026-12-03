@@ -179,7 +179,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             rank=rank,
             world_size=world_size,
             agent_buffer_size_mb=agent_buffer_size_mb,
-            bounce_params=agent_bounce_params,
+            bounce_params=agent_bounce_params or {},
         )
         self._cpp_agent = CppNixlTransferAgent(config)
         self.name = name
@@ -188,7 +188,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             f"use_prog_thread={use_prog_thread} num_threads={num_threads} "
             f"enable_telemetry={enable_telemetry} backend_params={backend_params} "
             f"agent_buffer_size_mb={agent_buffer_size_mb} "
-            f"agent_bounce_params={agent_bounce_params} "
+            f"agent_bounce_params={agent_bounce_params or {}} "
             f"UCX_TLS={os.environ.get('UCX_TLS', '<unset>')} "
             f"UCX_LOG_LEVEL={os.environ.get('UCX_LOG_LEVEL', '<unset>')}"
         )
