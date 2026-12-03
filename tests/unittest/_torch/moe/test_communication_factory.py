@@ -617,6 +617,7 @@ def test_one_sided_runs_rank_mask_kernels_only_with_fault_tolerance(
     monkeypatch: pytest.MonkeyPatch, forced: bool, fault_tolerance: bool
 ):
     """NVLinkOneSided runs the rank-mask kernels exactly when the model is fault tolerant."""
+    monkeypatch.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
     model_config = _make_model_config()
     model_config.enable_wide_ep_fault_tolerance = fault_tolerance
     one_sided = Mock()
@@ -628,6 +629,7 @@ def test_one_sided_runs_rank_mask_kernels_only_with_fault_tolerance(
 
 def test_fault_tolerance_reports_one_sided_error(monkeypatch: pytest.MonkeyPatch):
     """Fault tolerance runs only on NVLinkOneSided, so its construction error is not swallowed."""
+    monkeypatch.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
     model_config = _make_model_config(torch.float16)
     model_config.enable_wide_ep_fault_tolerance = True
     monkeypatch.setattr(communication_factory, "NVLinkOneSided", _strategy_unavailable)

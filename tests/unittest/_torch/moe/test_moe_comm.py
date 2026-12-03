@@ -55,7 +55,7 @@ import threading
 import traceback
 from contextlib import nullcontext
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from types import SimpleNamespace
 from typing import ContextManager, Dict, List, Optional, Set, Tuple
 from unittest.mock import MagicMock, patch
@@ -285,6 +285,12 @@ def _read_nvlink_topk_target_indices(
         offset : offset + max_num_tokens * top_k * 4,
     ]
     return raw.view(torch.int32).view(max_num_tokens, top_k).cpu()
+
+
+def _read_nvlink_flag_val(comm: NVLinkOneSided) -> int:
+    """Read this rank's round flag value from NVLinkOneSided workspace."""
+    offset = int(comm.moe_a2a_metainfo[comm.FLAG_VAL_OFFSET_INDEX])
+    return int(comm.workspace[comm.ep_rank, offset : offset + 4].view(torch.int32).item())
 
 
 def _run_nvlink_rank_mask_dispatch(
@@ -1421,34 +1427,39 @@ def _worker_rank_mask_all_active_matches_no_mask(config: CommTestConfig) -> dict
         payload = _make_rank_mask_payload(local_num_tokens, config.hidden_size, rank)
         all_active_mask = _ep_mask_words(config.ep_size, dead_ranks=set())
 
-        with pytest.raises(RuntimeError, match="requires enable_rank_mask"):
-            _run_nvlink_rank_mask_dispatch(
+        # Dispatch and combine refuse a mask they cannot use before any kernel advances the round.
+        combine_payload = torch.zeros(
+            (config.ep_size, local_num_tokens, config.hidden_size),
+            dtype=payload.dtype,
+            device="cuda",
+        )
+        refused_ops = (
+            partial(
+                _run_nvlink_rank_mask_dispatch,
                 comm,
                 token_selected_experts,
                 payload,
                 local_num_tokens,
-                enable_rank_mask=False,
-                active_rank_mask=all_active_mask,
-            )
-        with pytest.raises(RuntimeError, match="active_rank_mask must be defined"):
-            _run_nvlink_rank_mask_dispatch(
+            ),
+            partial(
+                _run_nvlink_rank_mask_combine,
                 comm,
-                token_selected_experts,
-                payload,
+                combine_payload,
                 local_num_tokens,
-                enable_rank_mask=True,
-                active_rank_mask=None,
-            )
-        # The kernels read the mask when they run, so it must be in device memory.
-        with pytest.raises(RuntimeError, match="must be on the workspace device"):
-            _run_nvlink_rank_mask_dispatch(
-                comm,
-                token_selected_experts,
-                payload,
                 local_num_tokens,
-                enable_rank_mask=True,
-                active_rank_mask=all_active_mask.cpu(),
-            )
+                int(comm.moe_a2a_metainfo[comm.COMBINE_INPUT_OFFSET_INDEX]),
+            ),
+        )
+        flag_val = _read_nvlink_flag_val(comm)
+        for refused_op in refused_ops:
+            with pytest.raises(RuntimeError, match="requires enable_rank_mask"):
+                refused_op(enable_rank_mask=False, active_rank_mask=all_active_mask)
+            with pytest.raises(RuntimeError, match="active_rank_mask must be defined"):
+                refused_op(enable_rank_mask=True, active_rank_mask=None)
+            # The kernels read the mask when they run, so it must be in device memory.
+            with pytest.raises(RuntimeError, match="must be on the workspace device"):
+                refused_op(enable_rank_mask=True, active_rank_mask=all_active_mask.cpu())
+        refusals_kept_flag_val = _read_nvlink_flag_val(comm) == flag_val
 
         out_no_mask, topk_no_mask, _ = _run_nvlink_rank_mask_dispatch_combine(
             comm,
@@ -1469,6 +1480,7 @@ def _worker_rank_mask_all_active_matches_no_mask(config: CommTestConfig) -> dict
 
         return {
             "rank": rank,
+            "refusals_kept_flag_val": refusals_kept_flag_val,
             "output_eq": torch.equal(out_no_mask, out_all_active),
             "topk_eq": torch.equal(topk_no_mask, topk_all_active),
         }
@@ -1535,13 +1547,15 @@ def _worker_rank_mask_one_rank_masked(
         )
         # Every dispatch needs its combine: the next round's flag values and
         # receive-counter bank assume the two alternate.
-        _, masked_target_ranks, masked_send_indices = _run_nvlink_rank_mask_dispatch_combine(
-            comm,
-            masked_routes,
-            _make_rank_mask_payload(local_num_tokens, config.hidden_size, rank),
-            local_num_tokens,
-            enable_rank_mask=True,
-            active_rank_mask=mask,
+        masked_combined, masked_target_ranks, masked_send_indices = (
+            _run_nvlink_rank_mask_dispatch_combine(
+                comm,
+                masked_routes,
+                _make_rank_mask_payload(local_num_tokens, config.hidden_size, rank),
+                local_num_tokens,
+                enable_rank_mask=True,
+                active_rank_mask=mask,
+            )
         )
 
         live_expert_ids = torch.tensor(
@@ -1591,6 +1605,7 @@ def _worker_rank_mask_one_rank_masked(
             "status": "alive",
             "masked_target_ranks": masked_target_ranks[:local_num_tokens],
             "masked_send_indices": masked_send_indices[:local_num_tokens],
+            "masked_combined": masked_combined,
             "combined": combined,
             "expected": expected,
             "topk_target_ranks": topk_target_ranks,
@@ -2610,6 +2625,9 @@ def _run_rank_mask_all_active_test(
 
     for result in results:
         rank = result["rank"]
+        assert result["refusals_kept_flag_val"], (
+            f"rank {rank}: a refused dispatch or combine changed the round flag value"
+        )
         assert result["output_eq"], (
             f"rank {rank}: combine output differs between no-mask and all-active mask"
         )
@@ -2651,6 +2669,9 @@ def _run_rank_mask_one_rank_masked_test(
         )
         assert torch.all(result["masked_send_indices"] == -1), (
             f"rank {rank}: dispatch allocated a send slot for masked rank {dead_rank}"
+        )
+        assert torch.all(result["masked_combined"] == 0), (
+            f"rank {rank}: combine of tokens routed only to masked rank {dead_rank} is not zero"
         )
         combined = result["combined"]
         expected = result["expected"]

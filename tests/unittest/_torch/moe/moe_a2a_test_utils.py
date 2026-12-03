@@ -30,8 +30,10 @@ def a2a_workspace(ep_size: int, tokens: int = CAPACITY) -> tuple[torch.Tensor, .
     workspace = torch.zeros((ep_size, size), dtype=torch.uint8, device="cuda")
     torch.ops.trtllm.moe_a2a_initialize(workspace, meta, 0, ep_size, barrier=False)
     experts = torch.zeros((tokens, 1), dtype=torch.int32, device="cuda")
-    payload = torch.arange(tokens * HIDDEN, dtype=torch.bfloat16, device="cuda")
-    return workspace, meta, experts, payload.reshape(tokens, HIDDEN)
+    # Row t holds 2**t * (1 + h / HIDDEN): values distinct across the payload and exact in bf16
+    # while HIDDEN is a power of two no larger than 128.
+    payload = 2.0 ** torch.arange(tokens).unsqueeze(1) * (1 + torch.arange(HIDDEN) / HIDDEN)
+    return workspace, meta, experts, payload.to(device="cuda", dtype=torch.bfloat16)
 
 
 def a2a_dispatch(
