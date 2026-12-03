@@ -130,21 +130,11 @@ def calibration_identity(
     )
 
 
-def load_time_model(
-    backend: object,
-    path: str,
-    expert_bytes: int,
-    identity: dict,
-    tokens: Sequence[int],
-    text: str,
-) -> tuple[TimeModel | None, str | None]:
-    """The decode time model of ``backend`` from the calibration ``text`` that ``path`` names (per
-    CUDA graph bucket a scale and, where it gives them, :data:`TERMS`); ``(None, why)`` when it
-    does not hold for the ``identity`` of this run or a decode bucket of ``tokens`` tokens per GPU.
-    ``ValueError`` when the calibration is malformed."""
+def _calibration_buckets(text, path, identity, tokens):
+    """Validate the cached data against the serving kernels before asking the backend to price it."""
     doc = json.loads(text)
     if not isinstance(doc, dict) or (doc.get("schema"), doc.get("version")) != CALIBRATION:
-        return None, f"{path} is not a calibration file of version {CALIBRATION[1]}"
+        raise ValueError(f"{path} is not a calibration file of version {CALIBRATION[1]}")
     parts = [doc.get(key) for key in ("identity", "rates", "measurement")]
     buckets = doc.get("buckets")
     if not (
@@ -159,18 +149,21 @@ def load_time_model(
     def real(x, low=0.0):  # a finite number, above 0 or at least low
         return type(x) in (int, float) and (x > 0 or x >= low) and x < math.inf
 
-    reals = {f"rates.{k}": parts[1].get(k) for k in ("hbm_bytes_per_s", "fp4_dense_flops_per_s")}
-    bad = [key for key, x in reals.items() if not real(x, math.inf)]
-    sizes = {f"buckets[{i}].tokens": b.get("tokens") for i, b in enumerate(buckets)}
-    bad += [key for key, x in sizes.items() if type(x) is not int or x <= 0]
-    if bad:  # the rates positive and the tokens integers, or the file is malformed
-        raise ValueError(f"{path}: {', '.join(bad)} out of range")
-    for b in buckets:  # a scale not positive or a cost negative: no model there, as when refused
+    for key in ("hbm_bytes_per_s", "fp4_dense_flops_per_s"):
+        if not real(parts[1].get(key), math.inf):
+            raise ValueError(f"{path}: rates.{key} out of range")
+    for b in buckets:
+        if type(b.get("tokens")) is not int or b["tokens"] <= 0:
+            raise ValueError(f"{path}: invalid bucket tokens")
+        if type(b.get("held", True)) is not bool:
+            raise ValueError(f"{path}: invalid bucket held flag")
         if not (real(b.get("scale"), math.inf) and all(real(b[k]) for k in TERMS if k in b)):
             b.update(held=False, scale=1.0, **{k: 0.0 for k in TERMS if k in b})
     theirs, per_bucket = doc["identity"], ("tactics", "launch_buckets", "tile_rows")
     wrong = [key for key in identity if key not in per_bucket and theirs.get(key) != identity[key]]
     bucket_of = {b["tokens"]: b for b in buckets}
+    if len(bucket_of) != len(buckets):
+        raise ValueError(f"{path} has duplicate decode buckets")
     wrong += [f"bucket {t}" for t in tokens if t not in bucket_of]
     wrong += [
         f"{key} of bucket {t}"
@@ -180,19 +173,37 @@ def load_time_model(
         and (theirs.get(key) or {}).get(str(t)) != identity.get(key, {}).get(str(t))
     ]
     if wrong:
-        return None, f"{path} does not hold for this run: {', '.join(wrong)} differ or are missing"
-    rates = (doc["rates"]["hbm_bytes_per_s"], doc["rates"]["fp4_dense_flops_per_s"])
+        raise ValueError(f"{path}: missing or mismatched {', '.join(wrong)}")
+    bucket_of = {t: bucket_of[t] for t in tokens}
+    if not any(b.get("held", True) for b in bucket_of.values()):
+        raise ValueError(f"{path} has no trusted decode bucket for this run")
     known = identity.get("tile_rows", {})
-    tiles = {t: b.get("tile_rows") or known.get(str(t)) for t, b in bucket_of.items()}
-    if not all(tiles.values()):
-        raise ValueError(
-            f"{path}: no tile rows for buckets {[t for t, n in tiles.items() if not n]}"
-        )
+    tiles = {t: b.get("tile_rows", known.get(str(t))) for t, b in bucket_of.items()}
+    for t, tile in tiles.items():
+        if type(tile) is not int or tile <= 0 or tile != known.get(str(t)):
+            raise ValueError(f"{path}: invalid tile rows for bucket {t}")
+    return doc, bucket_of, tiles
+
+
+def load_time_model(
+    backend: object,
+    path: str,
+    expert_bytes: int,
+    identity: dict,
+    tokens: Sequence[int],
+    text: str,
+) -> tuple[TimeModel | None, str | None]:
+    """Price validated serving buckets. An invalid cache can be refitted; a backend failure propagates."""
+    try:
+        doc, bucket_of, tiles = _calibration_buckets(text, path, identity, tokens)
+    except (ValueError, TypeError, AttributeError) as error:
+        return None, str(error)
+    rates = (doc["rates"]["hbm_bytes_per_s"], doc["rates"]["fp4_dense_flops_per_s"])
     fields = backend.decode_time_model(expert_bytes, rates, tile_rows=tiles[max(tiles)])
     own = dict(zip(TERMS, (fields["per_active_slot_us"], 0.0)))  # a bucket without them keeps these
     by_rows = tuple(  # a bucket with its measured read cost solves the shares by time
         (t * identity["top_k"], float(b["scale"]), *(float(b.get(k, x)) for k, x in own.items()))
-        + (TERMS[0] in b, tiles[t], b.get("held", True) is not False)
+        + (TERMS[0] in b, tiles[t], b.get("held", True))
         for t, b in sorted(bucket_of.items())
     )
     if doc["measurement"].get("trtllm_version") != tensorrt_llm.__version__:
@@ -626,16 +637,19 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
         why = next((f"{gap} (EP rank {rank})" for rank, (gap, *_) in enumerate(votes) if gap), None)
         if why is None and len({digest for _, digest, _ in votes}) > 1:
             why = "the EP ranks resolve different decode kernels"
-        if why is None and votes[0][2] is not None:  # one text, one identity: one outcome
+        if why is None and votes[0][2] is not None:
             try:
                 model, stale = load_time_model(
                     backend, str(path), expert_bytes, identity, tokens, votes[0][2]
                 )
-            except Exception as error:  # noqa: BLE001 - a file that does not parse is stale
-                stale = f"{type(error).__name__}: {error}"
-            logger.info(
-                f"adaptive EPLB time model cached at {path}" + (f": {stale}" if stale else "")
-            )
+            except Exception as error:  # noqa: BLE001 - valid cache, local backend failure
+                why = f"{type(error).__name__}: {error} (EP rank {self.ep_rank})"
+            else:
+                logger.info(f"adaptive EPLB time model cached at {path}: {stale or 'valid'}")
+            outcomes = self.transport.allgather((why, model is not None))
+            why = next((gap for gap, _ in outcomes if gap), None)
+            if not all(valid for _, valid in outcomes):
+                model = None
         if why is None and model is None:
             model, why = self._calibrate(backend, identity, expert_bytes, tokens, path)
         if why is not None:
@@ -647,10 +661,18 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
 
     def _calibrate(self, backend, identity, expert_bytes, tokens, path) -> tuple:
         """``(time model, None)`` calibrated and cached, or ``(None, why)``. Collective over EP."""
-        planes = [backend.get_parameter(name) for name, _ in backend.slot_weight_planes()]
-        state = [self._route_tables, *(self._statistics or {}).values(), self._recording_flag]
-        state = [t for t in state + planes if t is not None]
-        before, model = calibrate.snapshot(state), None
+        model, why = None, None
+        try:
+            planes = [backend.get_parameter(name) for name, _ in backend.slot_weight_planes()]
+            state = [self._route_tables, *(self._statistics or {}).values(), self._recording_flag]
+            state = [t for t in state + planes if t is not None]
+            before = calibrate.snapshot(state)
+            settings = calibrate.Settings.of(self.config)
+        except Exception as error:  # noqa: BLE001 - vote before entering calibration
+            why = f"{type(error).__name__}: {error} (EP rank {self.ep_rank})"
+        why = next((gap for gap in self.transport.allgather(why) if gap), None)
+        if why:
+            return None, why
         try:
             text, why, times = calibrate.calibrate(
                 backend,
@@ -661,7 +683,7 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
                 num_slots=self.num_slots,
                 rank=self.ep_rank,
                 gather=self.transport.allgather,
-                settings=calibrate.Settings.of(self.config),
+                settings=settings,
             )
             if times and isinstance(path, Path) and self.ep_rank == 0:  # the times, to replay
                 calibrate.write_cache(path.with_suffix(".times.json"), json.dumps(times))
@@ -676,13 +698,19 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
                     backend, str(path), expert_bytes, identity, tokens, text
                 )
         except Exception as error:  # noqa: BLE001 - voted below
-            why = f"{type(error).__name__}: {error}"
-        changed = not calibrate.unchanged(before, calibrate.snapshot(state))
-        votes = self.transport.allgather((changed, None if model is not None else why))
+            why = f"{type(error).__name__}: {error} (EP rank {self.ep_rank})"
+        try:
+            changed = not calibrate.unchanged(before, calibrate.snapshot(state))
+        except Exception as error:  # noqa: BLE001 - retain the group invariant check
+            changed, why = True, f"state verification failed on EP rank {self.ep_rank}: {error}"
+        votes = self.transport.allgather((changed, why))
         if any(c for c, _ in votes):  # every rank raises, none waits in a collective
             changed = [rank for rank, (c, _) in enumerate(votes) if c]
-            raise RuntimeError(f"the calibration changed the weights or balancer state: {changed}")
-        why = next((f"{gap} (EP rank {rank})" for rank, (_, gap) in enumerate(votes) if gap), None)
+            reason = next((gap for c, gap in votes if c and gap), None)
+            raise RuntimeError(
+                reason or f"the calibration changed the weights or balancer state: {changed}"
+            )
+        why = next((gap for _, gap in votes if gap), None)
         if why is not None:
             return None, f"the calibration failed: {why}"
         failed = calibrate.write_cache(path, text) if self.ep_rank == 0 else None

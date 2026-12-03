@@ -113,7 +113,7 @@ def platform_versions() -> dict:
 def read_cache(path: Path | str) -> str | None:
     try:
         return path.read_text() if isinstance(path, Path) else None
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
 
 
@@ -369,46 +369,33 @@ def calibrate(
     timer: object = None,
     rates: tuple[float, float] | None = None,
 ) -> tuple[str | None, str | None, dict]:
-    """Calibrate ``backend``'s decode time model for every decode bucket. Collective over EP.
-
-    Args:
-        backend: A live MoE backend of the model (``AdaptiveEplbBackend``).
-        tokens: Tokens per GPU per forward of every decode bucket.
-        identity: What the calibration holds for (``balancer.calibration_identity``).
-        expert_bytes: Bytes of one expert's weights.
-        num_experts: Routed experts of a layer.
-        num_slots: Expert slots of a layer over the EP group.
-        rank: This rank's index in the EP group.
-        gather: Every rank's value of its argument, by rank.
-        settings: Designs, passes, launches and the hold-out bound.
-        timer: What times the designs (default :class:`LiveTimer`).
-        rates: Bytes/s and FLOP/s to price the model at, the read cost a prior at them; by default
-            the rates of one microsecond per slot read and per row, without a prior read cost.
-
-    Returns:
-        ``(calibration file text, None)`` that every rank computed alike, or ``(None, why)``; and
-        every bucket's design times and model times.
-    """
-    start, ep, top_k = time.perf_counter(), int(identity["ep_size"]), int(identity["top_k"])
-    tokens = sorted({int(t) for t in tokens})
-    tiles = {t: identity["tile_rows"].get(str(t)) for t in tokens}  # each bucket's tactic's
-    unknown = [t for t, tile in tiles.items() if not tile]
-    why = f"no launch resolved the tactic of buckets {unknown}" if unknown else None
-    timer = timer or LiveTimer(backend, rank, num_experts, settings, gather)
-    why = getattr(timer, "refusal", lambda: None)() or why
-    prior = np.r_[float(rates is not None), 1, 1, 1]
-    if rates is None:  # one microsecond per slot read and per row: the fit's units
-        probe = backend.decode_time_model(expert_bytes, (1e6, 1e6), tile_rows=1)
-        rates = (1e6 * probe["per_active_slot_us"], 1e6 * probe["per_row_us"])
-    plans = {}
-    for t in tokens if why is None else ():  # every rank draws the same designs
-        g = SimpleNamespace(ep=ep, M=num_slots // ep, T=t, K=top_k, tile=tiles[t])
-        rng = np.random.default_rng([ep, t])
-        xs = make_designs(g, settings.designs, rng)
-        homes = SimpleNamespace(**dict(vars(g), M=num_experts // ep))
-        own = make_designs(homes, settings.fixed_designs, rng)
-        plans[t] = xs, np.concatenate([own, np.zeros((*own.shape[:2], g.M - homes.M), int)], 2)
-    votes = gather((why, digest(identity), digest({t: x.tolist() for t, (x, _) in plans.items()})))
+    """Collectively return the calibration text, refusal reason and per-bucket design timings."""
+    try:
+        start, ep, top_k = time.perf_counter(), int(identity["ep_size"]), int(identity["top_k"])
+        tokens = sorted({int(t) for t in tokens})
+        tiles = {t: identity["tile_rows"].get(str(t)) for t in tokens}  # each bucket's tactic's
+        unknown = [t for t, tile in tiles.items() if not tile]
+        why = f"no launch resolved the tactic of buckets {unknown}" if unknown else None
+        timer = timer or LiveTimer(backend, rank, num_experts, settings, gather)
+        why = getattr(timer, "refusal", lambda: None)() or why
+        prior = np.r_[float(rates is not None), 1, 1, 1]
+        if rates is None:  # one microsecond per slot read and per row: the fit's units
+            probe = backend.decode_time_model(expert_bytes, (1e6, 1e6), tile_rows=1)
+            rates = (1e6 * probe["per_active_slot_us"], 1e6 * probe["per_row_us"])
+        plans, units = {}, {}
+        for t in tokens if why is None else ():  # every rank draws the same designs
+            fields = backend.decode_time_model(expert_bytes, rates, tile_rows=tiles[t])
+            units[t] = np.array([fields[k] for k in KEYS]) * prior
+            g = SimpleNamespace(ep=ep, M=num_slots // ep, T=t, K=top_k, tile=tiles[t])
+            rng = np.random.default_rng([ep, t])
+            xs = make_designs(g, settings.designs, rng)
+            homes = SimpleNamespace(**dict(vars(g), M=num_experts // ep))
+            own = make_designs(homes, settings.fixed_designs, rng)
+            plans[t] = xs, np.concatenate([own, np.zeros((*own.shape[:2], g.M - homes.M), int)], 2)
+        vote = why, digest(identity), digest({t: x.tolist() for t, (x, _) in plans.items()})
+    except Exception as error:  # noqa: BLE001 - every rank must reach the design vote
+        vote = f"{type(error).__name__}: {error} (EP rank {rank})", None, None
+    votes = gather(vote)
     why = next((w for w, *_ in votes if w), None)
     if why is None and len({v[1:] for v in votes}) > 1:
         why = "the EP ranks resolve different decode kernels or designs"
@@ -419,8 +406,7 @@ def calibrate(
         y = timer.designs(t, top_k, xs)
         route = fixed_costs(timer.fixed(t, top_k, own))["route_us"]
         terms = model_terms(xs, tiles[t])
-        fields = backend.decode_time_model(expert_bytes, rates, tile_rows=tiles[t])
-        unit = np.array([fields[k] for k in KEYS]) * prior
+        unit = units[t]
         theta, held_fit, held_own = read_cost(terms, unit, ym := np.median(y, 0))
         p = (terms @ np.r_[theta, unit[1:]]).max(1)
         k, se, z = fit_bucket(p, ym, np.random.default_rng([ep, t, 1]))

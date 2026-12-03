@@ -2718,6 +2718,7 @@ def _gsm8k_dep4_megamoe_cutedsl(model_name,
                                 extra_evaluator_kwargs,
                                 spec_config,
                                 acceptance_key,
+                                *,
                                 enable_nvmmh: bool = False,
                                 load_balancer=None):
     """Run GSM8K on a DeepSeek-V4-Pro NVFP4 export, MegaMoE CuTe DSL DEP4.
@@ -2834,10 +2835,13 @@ class TestDeepSeekV4Pro(LlmapiAccuracyTestHarness):
         with open(f"{self.NVFP4_MODEL_PATH}/config.json") as f:
             num_experts = json.load(f)["n_routed_experts"]
         _gsm8k_dep4_megamoe_cutedsl(
-            self.MODEL_NAME, self.NVFP4_MODEL_PATH, self.EXTRA_EVALUATOR_KWARGS,
+            self.MODEL_NAME,
+            self.NVFP4_MODEL_PATH,
+            self.EXTRA_EVALUATOR_KWARGS,
             MTPDecodingConfig(max_draft_len=3, moe_backend="AUTO"),
             "TestDeepSeekV4Pro::test_gsm8k_dep4_megamoe_cutedsl_mtp",
-            MoeAdaptiveLoadBalancerConfig(num_slots=num_experts + 4 * 4))
+            load_balancer=MoeAdaptiveLoadBalancerConfig(num_slots=num_experts +
+                                                        4 * 4))
 
 
 @pytest.mark.timeout(14400)
@@ -2979,12 +2983,15 @@ class TestDeepSeekV4ProDSpark(LlmapiAccuracyTestHarness):
         with open(f"{self.NVFP4_MODEL_PATH}/config.json") as f:
             num_experts = json.load(f)["n_routed_experts"]
         _gsm8k_dep4_megamoe_cutedsl(
-            self.MODEL_NAME, self.NVFP4_MODEL_PATH, self.EXTRA_EVALUATOR_KWARGS,
+            self.MODEL_NAME,
+            self.NVFP4_MODEL_PATH,
+            self.EXTRA_EVALUATOR_KWARGS,
             DSparkDecodingConfig(max_draft_len=5,
                                  speculative_model=self.NVFP4_MODEL_PATH,
                                  moe_tactic=MEGAMOE_CUTEDSL_TACTIC),
             "TestDeepSeekV4ProDSpark::test_gsm8k_dep4_megamoe_cutedsl",
-            MoeAdaptiveLoadBalancerConfig(num_slots=num_experts + 4 * 4))
+            load_balancer=MoeAdaptiveLoadBalancerConfig(num_slots=num_experts +
+                                                        4 * 4))
 
 
 @pytest.mark.timeout(14400)

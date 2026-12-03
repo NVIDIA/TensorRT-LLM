@@ -6,6 +6,7 @@ import json
 import multiprocessing
 import os
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -222,13 +223,7 @@ def test_balance_off_runs_every_layer_as_without_a_balancer(monkeypatch):
 FIELDS = dict(zip(TimeModel.__dataclass_fields__, (1.0, 2.0, 3.0, 4.0, 0.9, 8)))
 
 
-def _fields(rates, tile_rows):
-    """The fake backend's decode time model at ``rates`` and ``tile_rows``."""
-    tiles = {k: FIELDS[k] * tile_rows / 8 for k in ("per_extra_tile_us", "hot_slot_extra_tile_us")}
-    return dict(FIELDS, per_active_slot_us=4e12 / rates[0], tile_rows=tile_rows, **tiles)
-
-
-def _prepare(monkeypatch, tokens=(8, 16), domain=(None, 1), others=(), **fake):
+def _prepare(monkeypatch, tokens=(8, 16), domain=(None, 1), others=(), *, capture=False, **fake):
     """``prepare_runtime`` of rank ``fake["rank"]`` (0) of ``fake["layers"]`` (1) layers on fakes,
     under ``time_model`` ``fake["mode"]`` (auto) and the config ``fake["config"]``, with
     ``fake["cached"]`` as rank 0's cached calibration if given; see the other ``fake`` keys below;
@@ -247,7 +242,10 @@ def _prepare(monkeypatch, tokens=(8, 16), domain=(None, 1), others=(), **fake):
 
     def time_model(expert_bytes, rates, tile_rows):
         seen["priced"] = (expert_bytes, rates)
-        return _fields(rates, tile_rows)
+        tiles = {
+            k: FIELDS[k] * tile_rows / 8 for k in ("per_extra_tile_us", "hot_slot_extra_tile_us")
+        }
+        return dict(FIELDS, per_active_slot_us=4e12 / rates[0], tile_rows=tile_rows, **tiles)
 
     weights = {"w": torch.arange(8.0)}
     backend = SimpleNamespace(
@@ -297,10 +295,12 @@ def _prepare(monkeypatch, tokens=(8, 16), domain=(None, 1), others=(), **fake):
     warnings = []
     monkeypatch.setattr(module.logger, "warning", warnings.append)
     balancer.prepare_runtime("model", list(tokens))
+    if capture:
+        balancer.before_capture()
     return balancer, layer, seen, warnings
 
 
-def _calibration(**identity) -> str:
+def _calibration(bucket_fields=None, **identity) -> str:
     """A calibration of buckets of 8 and 16 tokens per GPU for the fakes of :func:`_prepare`."""
     mine = dict(device="NVIDIA GB300", sm=103, sm_count=152, ep_size=EP_SIZE, hosts=1, top_k=2)
     mine.update(num_slots=NUM_SLOTS, tile_rows={"8": 8, "16": 8})
@@ -309,6 +309,8 @@ def _calibration(**identity) -> str:
     doc.update(rates=dict(hbm_bytes_per_s=4e12, fp4_dense_flops_per_s=1e16))
     doc.update(buckets=[dict(tokens=8, scale=0.8, per_active_slot_us=0, route_us=1.5)])
     doc["buckets"].append(dict(tokens=16, scale=1.1))  # without its own costs: the model's
+    for bucket in doc["buckets"]:
+        bucket.update(bucket_fields or {})
     doc.update(measurement=dict(trtllm_version=tensorrt_llm.__version__))
     return json.dumps(doc)
 
@@ -330,8 +332,7 @@ def test_prepare_runtime_moves_the_weights_and_leaves_an_uncached_calibration_to
 
 def test_a_cached_calibration_prices_every_decode_bucket_at_its_own_scale(monkeypatch):
     cached = _calibration(device="NVIDIA B200")
-    balancer, _, seen, warnings = _prepare(monkeypatch, device="B200", cached=cached)
-    balancer.before_capture()
+    balancer, _, seen, warnings = _prepare(monkeypatch, device="B200", cached=cached, capture=True)
     model = seen["start"][0]
     assert seen["priced"] == (1000, (4e12, 1e16)) and not warnings
     # A bucket's read cost from the calibration's held-out checks also solves its shares by time.
@@ -397,12 +398,9 @@ def test_without_a_time_model_adaptive_eplb_stays_off(monkeypatch):
 def test_a_calibration_of_another_layout_or_run_gives_no_time_model(broken):
     """Cached or just measured, such a calibration is stale: the warmup calibrates anew."""
     text = json.dumps(broken(json.loads(_calibration())))
-    backend = SimpleNamespace(
-        decode_time_model=lambda b, rates, tile_rows: _fields(rates, tile_rows)
-    )
     run = json.loads(_calibration())["identity"]
     try:
-        model, why = module.load_time_model(backend, "cached", 1000, run, [8, 16], text)
+        model, why = module.load_time_model(None, "cached", 1000, run, [8, 16], text)
     except ValueError as error:
         model, why = None, str(error)
     assert model is None and "cached" in why
@@ -416,14 +414,29 @@ def _vote(rank, error, barrier, folder):
         n = next(rounds)
         (folder / f"vote{n}.{rank}").write_text(json.dumps(vote))
         barrier.wait()
-        return [tuple(json.loads((folder / f"vote{n}.{r}").read_text())) for r in range(2)]
+        return [json.loads((folder / f"vote{n}.{r}").read_text()) for r in range(2)]
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(torch.ops.trtllm, "adaptive_eplb_route_into", reference.route_into, False)
         mp.setattr(torch.ops.trtllm, "adaptive_eplb_record", reference.record, False)
-        balancer, *_ = _prepare(mp, rank=rank, allgather=allgather, error=error)
-        balancer.before_capture()  # the warmup names the tactics: rank 1 raises there
-        (folder / f"off{rank}").write_text(balancer.off_reason)
+
+        for phase in ("identity", "cache", "probe"):
+            cached = _calibration() if phase == "cache" else None
+            timer = _timer(touch=pytest.fail)  # neither rank may enter timing
+            balancer, _, seen, _ = _warmup(
+                mp,
+                timer=timer,
+                capture=False,
+                rank=rank,
+                allgather=allgather,
+                cached=cached,
+                error=error if phase == "identity" else None,
+            )
+            if error and phase != "identity":
+                mp.setattr(balancer._pending[0], "decode_time_model", Mock(side_effect=error))
+            balancer.before_capture()
+            assert "start" not in seen and len(timer.made) == int(phase == "probe")
+            (folder / f"{phase}{rank}").write_text(balancer.off_reason)
 
 
 def test_every_rank_votes_whatever_one_rank_raises(monkeypatch, tmp_path):
@@ -434,15 +447,15 @@ def test_every_rank_votes_whatever_one_rank_raises(monkeypatch, tmp_path):
     context = multiprocessing.get_context("spawn")  # a fork would share this process's MPI state
     barrier = context.Barrier(2, timeout=120)
     votes = [(0, None), (1, error)]
-    run = "import runpy; runpy.run_path(test)['_vote'](*vote, barrier, folder)"
-    spawn = [dict(test=__file__, vote=v, barrier=barrier, folder=tmp_path) for v in votes]
-    ranks = [context.Process(target=exec, args=(run, scope)) for scope in spawn]
+    ranks = [context.Process(target=_vote, args=(*vote, barrier, tmp_path)) for vote in votes]
     for process in ranks:
         process.start()
     for process in ranks:
         process.join(300)
     assert [process.exitcode for process in ranks] == [0, 0]
-    assert all("(EP rank 1)" in (tmp_path / f"off{rank}").read_text() for rank in range(2))
+    for phase in ("identity", "cache", "probe"):
+        reasons = [(tmp_path / f"{phase}{rank}").read_text() for rank in range(2)]
+        assert reasons[0] == reasons[1] and reasons[0].endswith(f"{error} (EP rank 1)")
 
 
 def test_a_model_without_a_balanced_layer_serves_with_adaptive_eplb_off(monkeypatch):
@@ -639,11 +652,17 @@ def _timer(read=6.0, held_out=1.0, touch=None, tiles=None, off=(8, 16)):
 SMALL = dict(calibration_designs=32, calibration_fixed_designs=4)
 
 
+def _warmup(monkeypatch, cache_dir=None, *, timer=None, capture=True, config=None, **fake):
+    settings = dict(SMALL, **(config or {}))
+    if cache_dir is not None:
+        settings["calibration_cache_dir"] = str(cache_dir)
+    monkeypatch.setattr(calibrate, "LiveTimer", timer or _timer())
+    return _prepare(monkeypatch, config=settings, capture=capture, **fake)
+
+
 def test_a_miss_calibrates_in_the_warmup_and_caches_it_for_the_next_start(monkeypatch, tmp_path):
     timer = _timer()
-    monkeypatch.setattr(calibrate, "LiveTimer", timer)
-    config = dict(SMALL, calibration_cache_dir=str(tmp_path))
-    balancer, _, seen, warnings = _prepare(monkeypatch, config=config)
+    balancer, _, seen, warnings = _warmup(monkeypatch, tmp_path, timer=timer, capture=False)
     assert "start" not in seen and not timer.made and not list(tmp_path.iterdir())
     balancer.before_capture()
     model, *_ = seen["start"]
@@ -656,23 +675,20 @@ def test_a_miss_calibrates_in_the_warmup_and_caches_it_for_the_next_start(monkey
     buckets = {str(b["tokens"]) for b in json.loads(cached.read_text())["buckets"]}
     assert set(json.loads(times.read_text())) == buckets
     # The next start of the same run takes the cached calibration and calibrates nothing.
-    balancer, _, seen, _ = _prepare(monkeypatch, config=config)
-    balancer.before_capture()
+    balancer, _, seen, _ = _warmup(monkeypatch, tmp_path, timer=timer)
     assert seen["start"][0] == model and balancer.off_reason is None and len(timer.made) == 1
     # Another identity (here its decode buckets) misses: its file is another one.
-    balancer, _, seen, _ = _prepare(monkeypatch, tokens=(8,), config=config)
-    balancer.before_capture()
+    balancer, _, seen, _ = _warmup(monkeypatch, tmp_path, timer=timer, tokens=(8,))
     assert (
         "start" in seen and len(timer.made) == 2 and len(list(tmp_path.glob("*[0-9a-f].json"))) == 2
     )
 
 
 def test_a_new_calibration_evicts_the_oldest_beyond_the_cache_entries(monkeypatch, tmp_path):
-    monkeypatch.setattr(calibrate, "LiveTimer", _timer())
-    config = dict(SMALL, calibration_cache_dir=str(tmp_path), calibration_cache_max_entries=1)
-    _prepare(monkeypatch, config=config)[0].before_capture()
+    limit = {"calibration_cache_max_entries": 1}
+    _warmup(monkeypatch, tmp_path, config=limit)
     (first,) = tmp_path.glob("*[0-9a-f].json")
-    _prepare(monkeypatch, tokens=(8,), config=config)[0].before_capture()  # another identity
+    _warmup(monkeypatch, tmp_path, config=limit, tokens=(8,))  # another identity
     (second,) = tmp_path.glob("*[0-9a-f].json")
     left = [second, second.with_suffix(".times.json")]  # the first went with its times
     assert second != first and sorted(tmp_path.iterdir()) == left
@@ -680,15 +696,13 @@ def test_a_new_calibration_evicts_the_oldest_beyond_the_cache_entries(monkeypatc
 
 def test_an_unreadable_driver_version_calibrates_without_the_cache(monkeypatch, tmp_path):
     timer = _timer()
-    monkeypatch.setattr(calibrate, "LiveTimer", timer)
-    config = dict(SMALL, calibration_cache_dir=str(tmp_path))
-    _prepare(monkeypatch, config=config)[0].before_capture()
+    _warmup(monkeypatch, tmp_path, timer=timer)
     cached = sorted(tmp_path.iterdir())
 
     def no_nvml():
         raise RuntimeError("NVML Shared Library Not Found")
 
-    balancer, _, seen, warnings = _prepare(monkeypatch, config=config)
+    balancer, _, seen, warnings = _warmup(monkeypatch, tmp_path, timer=timer, capture=False)
     monkeypatch.setattr(calibrate, "platform_versions", no_nvml)
     balancer.before_capture()  # the cached calibration is not read: it may be another driver's
     assert "start" in seen and balancer.off_reason is None and len(timer.made) == 2
@@ -698,9 +712,7 @@ def test_an_unreadable_driver_version_calibrates_without_the_cache(monkeypatch, 
 
 def test_buckets_of_different_tiles_calibrate_and_price_each_at_its_own(monkeypatch, tmp_path):
     tiles = {8: 8, 16: 16}  # tokens per GPU: rows of the MMA tile of the bucket's tactic
-    monkeypatch.setattr(calibrate, "LiveTimer", _timer(tiles=tiles))
-    balancer, _, seen, _ = _prepare(monkeypatch, config=SMALL, tiles=tiles)
-    balancer.before_capture()
+    balancer, _, seen, _ = _warmup(monkeypatch, timer=_timer(tiles=tiles), tiles=tiles)
     model, *_ = seen["start"]
     assert [bucket[5] for bucket in model.scales] == [8, 16]
     assert [read for _, _, read, *_ in model.scales] == pytest.approx([6.0, 6.0], rel=0.05)
@@ -712,10 +724,8 @@ def test_buckets_of_different_tiles_calibrate_and_price_each_at_its_own(monkeypa
 def test_a_bucket_failing_its_hold_out_check_has_no_model_and_the_others_serve(
     monkeypatch, tmp_path
 ):
-    monkeypatch.setattr(calibrate, "LiveTimer", _timer(held_out=1.5, off=(16,)))
-    config = dict(SMALL, calibration_cache_dir=str(tmp_path))
-    balancer, _, seen, warnings = _prepare(monkeypatch, config=config)
-    balancer.before_capture()
+    timer = _timer(held_out=1.5, off=(16,))
+    balancer, _, seen, warnings = _warmup(monkeypatch, tmp_path, timer=timer)
     model, *_ = seen["start"]
     assert [trusted for *_, trusted in model.scales] == [True, False]
     assert (
@@ -728,22 +738,21 @@ def test_a_bucket_failing_its_hold_out_check_has_no_model_and_the_others_serve(
     assert not model.at(32).trusted and model.at(16).trusted
 
 
-def test_every_bucket_failing_its_hold_out_check_keeps_adaptive_eplb_off(monkeypatch, tmp_path):
-    monkeypatch.setattr(calibrate, "LiveTimer", _timer())
+@pytest.mark.parametrize(
+    "bad_bucket",
+    [None, {"held": False}, {"scale": 0}, {"held": "false"}, {"tile_rows": -1}, {"tile_rows": 16}],
+)
+def test_no_trusted_bucket_keeps_adaptive_eplb_off(monkeypatch, tmp_path, bad_bucket):
     monkeypatch.setattr(calibrate, "fit_bucket", lambda p, y, rng: (0.01, 0.001, 9.0))  # z beyond 3
-    config = dict(SMALL, calibration_cache_dir=str(tmp_path))
-    balancer, _, seen, warnings = _prepare(monkeypatch, config=config)
-    balancer.before_capture()
+    cache = {"cached": _calibration(bad_bucket)} if bad_bucket else {}
+    balancer, _, seen, warnings = _warmup(monkeypatch, tmp_path, **cache)
     assert "start" not in seen and "held-out designs" in balancer.off_reason and warnings
     assert [p.name.endswith(".times.json") for p in tmp_path.iterdir()] == [True]  # no cache
 
 
 def test_an_unwritable_cache_keeps_the_calibration_in_memory(monkeypatch, tmp_path):
-    monkeypatch.setattr(calibrate, "LiveTimer", _timer())
     (tmp_path / "taken").write_text("")  # a file where the cache directory would be
-    config = dict(SMALL, calibration_cache_dir=str(tmp_path / "taken"))
-    balancer, _, seen, warnings = _prepare(monkeypatch, config=config)
-    balancer.before_capture()
+    balancer, _, seen, warnings = _warmup(monkeypatch, tmp_path / "taken")
     assert "start" in seen and "in memory only" in warnings[0]
 
 
@@ -752,9 +761,9 @@ def test_the_calibration_must_leave_the_weights_and_the_balancer_state_unchanged
     monkeypatch, tmp_path, touched
 ):
     tensors = {}
-    monkeypatch.setattr(calibrate, "LiveTimer", _timer(touch=lambda: tensors[touched].add_(1)))
+    timer = _timer(touch=lambda: tensors[touched].add_(1))
     monkeypatch.setattr(calibrate, "DIGEST_WORDS", 2)  # the weights by their digest
-    balancer, _, seen, _ = _prepare(monkeypatch, config=SMALL)
+    balancer, _, seen, _ = _warmup(monkeypatch, timer=timer, capture=False)
     tensors.update(
         route_tables=balancer.route_tables("cpu"), statistics=balancer._statistics["rows"]
     )
@@ -769,8 +778,7 @@ def test_a_state_change_on_another_rank_raises_on_every_rank_after_the_vote(monk
         after = isinstance(vote, tuple) and len(vote) == 2 and type(vote[0]) is bool
         return [vote, (True, None) if after else vote]
 
-    monkeypatch.setattr(calibrate, "LiveTimer", _timer())
-    balancer, _, seen, _ = _prepare(monkeypatch, config=SMALL, allgather=allgather)
+    balancer, _, seen, _ = _warmup(monkeypatch, capture=False, allgather=allgather)
     with pytest.raises(RuntimeError, match=r"balancer state: \[1\]"):
         balancer.before_capture()
     assert "start" not in seen
@@ -780,31 +788,25 @@ def test_a_state_change_on_another_rank_raises_on_every_rank_after_the_vote(monk
 def test_a_bucket_of_a_degenerate_scale_has_no_model_and_the_others_serve(monkeypatch, scale):
     fits = iter([(0.01, 0.001, 0.0), (scale, 0.001, 0.0)])  # the buckets of 8 and 16 tokens
     monkeypatch.setattr(calibrate, "fit_bucket", lambda p, y, rng: next(fits))
-    monkeypatch.setattr(calibrate, "LiveTimer", _timer())
-    balancer, _, seen, _ = _prepare(monkeypatch, config=SMALL)
-    balancer.before_capture()
+    balancer, _, seen, _ = _warmup(monkeypatch)
     assert [trusted for *_, trusted in seen["start"][0].scales] == [True, False]
 
 
 def test_a_cached_bucket_out_of_range_has_no_model_and_the_others_serve(monkeypatch):
     doc = json.loads(_calibration())
     doc["buckets"][0].update(scale=-1.0, route_us=float("inf"))
-    balancer, _, seen, _ = _prepare(monkeypatch, cached=json.dumps(doc))
-    balancer.before_capture()
+    balancer, _, seen, _ = _prepare(monkeypatch, cached=json.dumps(doc), capture=True)
     assert [trusted for *_, trusted in seen["start"][0].scales] == [False, True]
 
 
 def test_a_cache_that_does_not_parse_is_stale_and_recalibrated(monkeypatch, tmp_path):
     timer = _timer()
-    monkeypatch.setattr(calibrate, "LiveTimer", timer)
-    config = dict(SMALL, calibration_cache_dir=str(tmp_path))
-    _prepare(monkeypatch, config=config)[0].before_capture()
+    _warmup(monkeypatch, tmp_path, timer=timer)
     (cached,) = tmp_path.glob("*[0-9a-f].json")
     doc = json.loads(cached.read_text())
     doc["identity"]["tile_rows"] = list(doc["identity"]["tile_rows"])  # a field of another type
     cached.write_text(json.dumps(doc))
-    balancer, _, seen, _ = _prepare(monkeypatch, config=config)
-    balancer.before_capture()
+    balancer, _, seen, _ = _warmup(monkeypatch, tmp_path, timer=timer)
     assert "start" in seen and len(timer.made) == 2
 
 
@@ -827,9 +829,7 @@ def test_one_slow_pass_of_one_design_leaves_the_read_cost(monkeypatch):
             y[0, 5] *= 15.0  # one stalled launch: one pass of one design 15 times slower
             return y
 
-    monkeypatch.setattr(calibrate, "LiveTimer", Timer)
-    balancer, _, seen, _ = _prepare(monkeypatch, config=SMALL)
-    balancer.before_capture()
+    balancer, _, seen, _ = _warmup(monkeypatch, timer=Timer)
     model, *_ = seen["start"]
     assert [read for _, _, read, *_ in model.scales] == pytest.approx([6.0, 6.0], rel=0.05)
 
