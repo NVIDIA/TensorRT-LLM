@@ -24,7 +24,9 @@ import tempfile
 import time
 import traceback
 import uuid
+from collections.abc import Sequence
 from functools import wraps
+from typing import Any
 
 import aiohttp
 import openai
@@ -339,17 +341,17 @@ async def _wait_for_disagg_server_status(
 
 
 async def _poll_disagg_server(
-    port,
+    port: int,
     *,
     ready: bool,
     min_ctx_workers: int = -1,
     min_gen_workers: int = -1,
     timeout: float = DEFAULT_SERVER_START_TIMEOUT,
-    processes=None,
-):
+    processes: Sequence[Any] | None = None,
+) -> bool:
     """Poll /cluster_info until ready/worker counts match, failing fast on exits."""
-    start_time = time.monotonic()
-    while (remaining := timeout - (time.monotonic() - start_time)) > 0:
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
         for proc_wrapper in processes or ():
             proc = (
                 proc_wrapper.process if isinstance(proc_wrapper, ProcessWrapper) else proc_wrapper
@@ -359,36 +361,37 @@ async def _poll_disagg_server(
                     f"Process {proc.pid} exited early with code {proc.returncode} "
                     f"while waiting for disagg server on port {port}"
                 )
-        if (
-            await _wait_for_disagg_server_status(
-                port,
-                ready,
-                min_ctx_workers=min_ctx_workers,
-                min_gen_workers=min_gen_workers,
-                request_timeout=min(5.0, remaining),
-            )
-            and time.monotonic() - start_time < timeout
+        if await _wait_for_disagg_server_status(
+            port,
+            ready,
+            min_ctx_workers=min_ctx_workers,
+            min_gen_workers=min_gen_workers,
+            request_timeout=min(5.0, remaining),
         ):
             return True
-        remaining = timeout - (time.monotonic() - start_time)
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         await asyncio.sleep(min(3, remaining))
     raise TimeoutError(f"Timeout after {timeout}s waiting for disagg server on port {port}")
 
 
-async def wait_for_disagg_server_ready(port, timeout=DEFAULT_SERVER_START_TIMEOUT, processes=None):
+async def wait_for_disagg_server_ready(
+    port: int,
+    timeout: float = DEFAULT_SERVER_START_TIMEOUT,
+    processes: Sequence[Any] | None = None,
+) -> bool:
     """Wait for disagg server to be ready, failing fast if any child exits."""
     return await _poll_disagg_server(port, ready=True, timeout=timeout, processes=processes)
 
 
 async def wait_for_disagg_server_status(
-    port,
-    min_ctx_workers=-1,
-    min_gen_workers=-1,
-    timeout=DEFAULT_SERVER_START_TIMEOUT,
-    processes=None,
-):
+    port: int,
+    min_ctx_workers: int = -1,
+    min_gen_workers: int = -1,
+    timeout: float = DEFAULT_SERVER_START_TIMEOUT,
+    processes: Sequence[Any] | None = None,
+) -> bool:
     """Wait for disagg server to have minimum number of workers."""
     return await _poll_disagg_server(
         port,
@@ -411,8 +414,7 @@ async def wait_for_worker_ready(port):
         return False
 
 
-@periodic_check(timeout=300, interval=3)
-async def wait_for_port_released(port):
+async def wait_for_port_released(port: int, timeout: float = 300) -> bool:
     """Wait for port to be released after killing a process.
 
     When we kill a server, the port is not released immediately.
@@ -420,13 +422,20 @@ async def wait_for_port_released(port):
     """
     import socket
 
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("localhost", port))
-            print(f"Port {port} is released")
-            return True
-    except OSError:
-        return False
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("localhost", port))
+                print(f"Port {port} is released")
+                return True
+        except OSError:
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(3, remaining))
+    raise TimeoutError(f"Timeout after {timeout}s waiting for wait_for_port_released")
 
 
 def get_registered_worker_urls(port: int) -> tuple[list[str], list[str]]:

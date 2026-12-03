@@ -1148,7 +1148,7 @@ def setup_disagg_cluster(
                     pass
 
             # Re-raise the first exception. Prefer tick_task's message (it names
-            # the dead worker); fall back to ready_task (timeout error).
+            # the dead worker); fall back to ready_task (timeout or disagg_server exit).
             for t in [tick_task, ready_task]:
                 if t in done and not t.cancelled() and t.exception(
                 ) is not None:

@@ -29,6 +29,7 @@
 #include <nanobind/stl/function.h>
 #include <nanobind/stl/optional.h>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
 namespace nb = nanobind;
@@ -201,7 +202,9 @@ void launchSleepHostFunc(uintptr_t streamPtr, DeviceSleepCtl const& ctl, double 
     cudaError_t const captureErr = cudaStreamIsCapturing(stream, &captureStatus);
     if (captureErr != cudaSuccess)
     {
-        throw std::runtime_error("Failed to query CUDA stream capture status.");
+        (void) cudaGetLastError();
+        throw std::runtime_error(
+            std::string("Failed to query CUDA stream capture status: ") + cudaGetErrorString(captureErr));
     }
     if (captureStatus != cudaStreamCaptureStatusNone)
     {
@@ -211,7 +214,8 @@ void launchSleepHostFunc(uintptr_t streamPtr, DeviceSleepCtl const& ctl, double 
     cudaError_t const err = cudaLaunchHostFunc(stream, cudaSleepHostFuncTrampoline, userData.get());
     if (err != cudaSuccess)
     {
-        throw std::runtime_error("Failed to launch sleep host function.");
+        (void) cudaGetLastError();
+        throw std::runtime_error(std::string("Failed to launch sleep host function: ") + cudaGetErrorString(err));
     }
     userData.release();
 }
@@ -227,6 +231,8 @@ void initHostFuncBindings(nb::module_& m)
         .def_prop_ro("cancellation_requested", &DeviceSleepCtl::cancellationRequested)
         .def("cancel", &DeviceSleepCtl::cancel);
     m.def("launch_sleep_hostfunc", &launchSleepHostFunc, nb::arg("stream_ptr"), nb::arg("ctl"), nb::arg("duration_s"),
-        nb::arg("spin_s") = 0.01, "Launch a GIL-free C++ sleep host function onto a CUDA stream.");
+        nb::arg("spin_s") = 0.01,
+        "Launch a GIL-free C++ sleep host function onto a CUDA stream. Rejects capturing streams and "
+        "non-finite or out-of-range duration_s/spin_s.");
 }
 } // namespace tensorrt_llm::nanobind::runtime

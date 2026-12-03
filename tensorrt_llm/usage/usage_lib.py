@@ -1750,8 +1750,7 @@ def report_exit(
             session.terminal_ready.set()
 
         if session.terminal_completion.wait(timeout=max(0, deadline - time.monotonic())):
-            if isinstance(terminal_thread, threading.Thread):
-                terminal_thread.join(timeout=max(0, deadline - time.monotonic()))
+            terminal_thread.join(timeout=max(0, deadline - time.monotonic()))
         return True
     except Exception:
         return claimed

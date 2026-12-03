@@ -1881,7 +1881,7 @@ def _create_py_executor(
             py_executor.shutdown()
             raise
 
-    _adjust_torch_mem_fraction(
+    py_executor._torch_mem_fraction = _adjust_torch_mem_fraction(
         runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
 
     if mapping.rank == 0:

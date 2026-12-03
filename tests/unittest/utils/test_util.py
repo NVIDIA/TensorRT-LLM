@@ -15,6 +15,7 @@
 import faulthandler
 import subprocess
 import sys
+import textwrap
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -77,20 +78,24 @@ def test_assert_no_cuda_sync(uut_syncs: bool):
 def test_device_sleep_does_not_deadlock_while_holding_gil():
     """A GIL-holding CUDA stream sync must not deadlock with device_sleep."""
     unittest_dir = str(Path(__file__).resolve().parents[1])
-    probe = (
-        "import ctypes, sys, torch; "
-        f"sys.path.insert(0, {unittest_dir!r}); "
-        "from utils.util import DeviceSleepCtl, device_sleep; "
-        "cudart = ctypes.PyDLL('libcudart.so'); "
-        "cudart.cudaStreamSynchronize.argtypes = [ctypes.c_void_p]; "
-        "cudart.cudaStreamSynchronize.restype = ctypes.c_int; "
-        "stream = torch.cuda.Stream(); "
-        "ctl = DeviceSleepCtl(); "
-        "ctx = torch.cuda.stream(stream); ctx.__enter__(); "
-        "device_sleep(0.15, ctl=ctl, spin_s=0.01); "
-        "err = cudart.cudaStreamSynchronize(ctypes.c_void_p(stream.cuda_stream)); "
-        "ctx.__exit__(None, None, None); "
-        "assert err == 0, f'cudaStreamSynchronize returned {err}'")
+    probe = textwrap.dedent(f"""
+        import ctypes, sys, torch
+
+        sys.path.insert(0, {unittest_dir!r})
+        from utils.util import DeviceSleepCtl, device_sleep
+
+        # PyDLL keeps the Python GIL held across the C call.
+        cudart = ctypes.PyDLL("libcudart.so")
+        cudart.cudaStreamSynchronize.argtypes = [ctypes.c_void_p]
+        cudart.cudaStreamSynchronize.restype = ctypes.c_int
+
+        stream = torch.cuda.Stream()
+        ctl = DeviceSleepCtl()
+        with torch.cuda.stream(stream):
+            device_sleep(0.15, ctl=ctl, spin_s=0.01)
+            err = cudart.cudaStreamSynchronize(ctypes.c_void_p(stream.cuda_stream))
+        assert err == 0, f"cudaStreamSynchronize returned {{err}}"
+    """)
     proc = subprocess.Popen([sys.executable, "-c", probe],
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,

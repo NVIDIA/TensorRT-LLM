@@ -972,6 +972,8 @@ class PyExecutor:
     _fetch_may_block = False
     # Holds context final windows across passes when that empties decoder passes (set by __init__).
     ctx_decoder_batcher: Optional[CtxDecoderBatcher] = None
+    # Process-wide PyTorch CUDA memory fraction applied for this executor on creation.
+    _torch_mem_fraction: Optional[float] = None
 
     def __init__(
         self,
@@ -3163,16 +3165,17 @@ class PyExecutor:
                     release_model_owned_graphs=True)
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
-        if torch.cuda.is_available() and torch.cuda.is_initialized():
+        if (self._torch_mem_fraction is not None and torch.cuda.is_available()
+                and torch.cuda.is_initialized() and math.isclose(
+                    torch.cuda.get_per_process_memory_fraction(self.device_id),
+                    self._torch_mem_fraction,
+                    rel_tol=0.0,
+                    abs_tol=1e-6)):
             # _adjust_torch_mem_fraction lowers the process-wide allocator cap
-            # for this executor's device; restore 1.0 on that device on shutdown
-            # so subsequent in-process workloads are not trapped under a stale limit.
-            device_id = getattr(self, "device_id", None)
-            if device_id is not None:
-                torch.cuda.set_per_process_memory_fraction(1.0,
-                                                           device=device_id)
-            else:
-                torch.cuda.set_per_process_memory_fraction(1.0)
+            # for this executor's device; restore 1.0 on shutdown when no other
+            # in-process workload has superseded that cap.
+            torch.cuda.set_per_process_memory_fraction(1.0,
+                                                       device=self.device_id)
         self._closed = True
         # The snapshot above keeps the model owners reachable for the outer
         # worker's collective terminal cleanup.

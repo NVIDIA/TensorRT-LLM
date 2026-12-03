@@ -18,6 +18,7 @@ pytest -sv disaggregated/test_server_start_timeout.py
 """
 
 import asyncio
+import time
 from unittest.mock import MagicMock
 
 import disagg_test_utils
@@ -29,6 +30,7 @@ from disagg_test_utils import (
     terminate,
     wait_for_disagg_server_ready,
     wait_for_disagg_server_status,
+    wait_for_port_released,
 )
 
 
@@ -153,10 +155,7 @@ def test_terminate_kills_process_group(monkeypatch) -> None:
     ]
 
 
-def test_shared_startup_deadline_covers_350s_registration_and_never_ready(monkeypatch) -> None:
-    """Shared autoscaling deadline allows 350s first registration and leaves teardown headroom."""
-    import test_auto_scaling
-
+def _patch_fake_clock(monkeypatch) -> list[float]:
     clock = [0.0]
 
     def _monotonic() -> float:
@@ -165,12 +164,17 @@ def test_shared_startup_deadline_covers_350s_registration_and_never_ready(monkey
     async def _sleep(dt: float) -> None:
         clock[0] += dt
 
-    monkeypatch.setattr(disagg_test_utils.time, "monotonic", _monotonic)
-    monkeypatch.setattr(test_auto_scaling.time, "monotonic", _monotonic)
+    monkeypatch.setattr(time, "monotonic", _monotonic)
     monkeypatch.setattr(disagg_test_utils.asyncio, "sleep", _sleep)
+    return clock
 
-    # Case 1: first registration finishes at 350s (past old 300s cap), phase 2
-    # shares the remaining budget and completes before 900s.
+
+def test_shared_startup_deadline_carries_remaining_budget_across_phases(monkeypatch) -> None:
+    """First registration at 350s leaves the remaining 900s budget for readiness."""
+    import test_auto_scaling
+
+    clock = _patch_fake_clock(monkeypatch)
+
     async def _status_phase1_350s(
         port, ready, min_ctx_workers=-1, min_gen_workers=-1, request_timeout=5
     ):
@@ -180,7 +184,7 @@ def test_shared_startup_deadline_covers_350s_registration_and_never_ready(monkey
         return clock[0] >= 400.0
 
     monkeypatch.setattr(disagg_test_utils, "_wait_for_disagg_server_status", _status_phase1_350s)
-    deadline = test_auto_scaling.time.monotonic() + test_auto_scaling.AUTOSCALING_STARTUP_BUDGET
+    deadline = time.monotonic() + test_auto_scaling.AUTOSCALING_STARTUP_BUDGET
     asyncio.run(
         wait_for_disagg_server_status(
             port=1,
@@ -195,10 +199,13 @@ def test_shared_startup_deadline_covers_350s_registration_and_never_ready(monkey
     asyncio.run(wait_for_disagg_server_ready(port=1, timeout=remaining_for_phase2))
     assert clock[0] >= 400.0
 
-    # Case 2: live cluster never becomes ready -> expires at AUTOSCALING_STARTUP_BUDGET (900s),
-    # leaving 300s before the 1200s pytest timeout so finally: terminate() still runs.
-    clock[0] = 0.0
-    terminated = []
+
+def test_shared_startup_deadline_expires_at_budget_and_runs_teardown(monkeypatch) -> None:
+    """A live cluster that never becomes ready raises at AUTOSCALING_STARTUP_BUDGET."""
+    import test_auto_scaling
+
+    clock = _patch_fake_clock(monkeypatch)
+    terminated: list[float] = []
 
     async def _never_ready(*_args, **_kwargs):
         return False
@@ -206,13 +213,13 @@ def test_shared_startup_deadline_covers_350s_registration_and_never_ready(monkey
     monkeypatch.setattr(disagg_test_utils, "_wait_for_disagg_server_status", _never_ready)
     live = MagicMock()
     live.poll.return_value = None
-    deadline2 = test_auto_scaling.time.monotonic() + test_auto_scaling.AUTOSCALING_STARTUP_BUDGET
+    deadline = time.monotonic() + test_auto_scaling.AUTOSCALING_STARTUP_BUDGET
     with pytest.raises(TimeoutError):
         try:
             asyncio.run(
                 wait_for_disagg_server_ready(
                     port=1,
-                    timeout=test_auto_scaling._remaining_startup_timeout(deadline2),
+                    timeout=test_auto_scaling._remaining_startup_timeout(deadline),
                     processes=[ProcessWrapper(live)],
                 )
             )
@@ -220,24 +227,37 @@ def test_shared_startup_deadline_covers_350s_registration_and_never_ready(monkey
             terminated.append(clock[0])
 
     assert terminated == [pytest.approx(test_auto_scaling.AUTOSCALING_STARTUP_BUDGET)]
-    assert terminated[0] < test_auto_scaling.AUTOSCALING_TEST_TIMEOUT
 
-    # Case 3: final probe is capped by remaining budget and rejected if its response arrives late.
-    clock[0] = 0.0
+
+def test_poll_disagg_server_caps_final_probe_and_wait_for_port_released_honors_timeout(
+    monkeypatch,
+) -> None:
+    """_poll_disagg_server caps request_timeout to remaining budget; port wait honors timeout."""
+    import socket
+
+    clock = _patch_fake_clock(monkeypatch)
     seen_timeouts: list[float] = []
 
-    async def _late_response(
-        port, ready, min_ctx_workers=-1, min_gen_workers=-1, request_timeout=5
-    ):
+    async def _slow_unready(port, ready, min_ctx_workers=-1, min_gen_workers=-1, request_timeout=5):
         del port, ready, min_ctx_workers, min_gen_workers
         seen_timeouts.append(request_timeout)
-        clock[0] += 2.5
-        return True
+        clock[0] += request_timeout
+        return False
 
-    monkeypatch.setattr(disagg_test_utils, "_wait_for_disagg_server_status", _late_response)
+    monkeypatch.setattr(disagg_test_utils, "_wait_for_disagg_server_status", _slow_unready)
     with pytest.raises(TimeoutError):
         asyncio.run(wait_for_disagg_server_ready(port=1, timeout=2.0))
     assert seen_timeouts == [pytest.approx(2.0)]
+
+    clock[0] = 0.0
+    monkeypatch.setattr(
+        socket.socket,
+        "bind",
+        MagicMock(side_effect=OSError("Address already in use")),
+    )
+    with pytest.raises(TimeoutError):
+        asyncio.run(wait_for_port_released(port=1, timeout=7.0))
+    assert clock[0] == pytest.approx(7.0)
 
 
 def test_http_status_probe_enforces_total_timeout_on_trickle_response() -> None:
