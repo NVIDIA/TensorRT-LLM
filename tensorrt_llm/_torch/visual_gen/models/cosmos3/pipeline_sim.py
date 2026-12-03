@@ -26,7 +26,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 from dataclasses import dataclass, replace
-from typing import Any, Optional, Sequence
+from typing import Any, Optional, Sequence, cast
 
 import PIL.Image
 import torch
@@ -55,6 +55,7 @@ from .defaults import VIDEO_RES_SIZE_INFO, resolve_raw_action_dim
 from .parameter_resolver import Cosmos3RolloutSettings
 from .pipeline_cosmos3 import Cosmos3OmniMoTPipeline
 from .sampling import FixedStochasticSchedule
+from .transformer_cosmos3 import Cosmos3VFMTransformer
 
 # Tokens per K/V cache page. The cache takes any power of two; the attention kernels
 # decide: trtllm-gen ships its paged context kernels for 32-token pages, cuDNN's paged
@@ -192,20 +193,21 @@ class _ChunkDecoder:
             yield
 
     def submit(self, chunk: torch.Tensor) -> None:
-        if self.stream is not None:
+        stream, ready = self.stream, None
+        if stream is not None:
             ready = torch.cuda.Event()
             ready.record(torch.cuda.current_stream())
         with self._on_decode_stream():
-            if self.stream is not None:
+            if stream is not None and ready is not None:
                 ready.wait()
-                if chunk.device != self.stream.device:
+                if chunk.device != stream.device:
                     # A copy between GPUs runs on the source GPU's current stream, the
                     # one the chunk's memory is reused from, so it is read before reuse.
-                    chunk = chunk.to(self.stream.device, non_blocking=True)
+                    chunk = chunk.to(stream.device, non_blocking=True)
                 else:
                     # The decoding stream reads the caller's memory: it goes back to the
                     # caller's pool only after that read.
-                    chunk.record_stream(self.stream)
+                    chunk.record_stream(stream)
             frames = postprocess_video_tensor(self.vae.decode_stream_step(chunk))
             if self.host is None:
                 _, _, height, width, channels = frames.shape
@@ -312,9 +314,17 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
     action trajectory. It returns the video, and for forward dynamics the trajectory
     with it."""
 
+    # The checkpoint's rollout settings under the serving config's history window,
+    # set when the components load.
+    sim: Cosmos3RolloutSettings
+
+    @property
+    def _tf(self) -> Cosmos3VFMTransformer:
+        """The loaded generator transformer."""
+        return cast(Cosmos3VFMTransformer, self.transformer)
+
     def __init__(self, pipeline_config):
         super().__init__(pipeline_config)
-        self.sim: Optional[Cosmos3RolloutSettings] = None  # set by load_standard_components
         # The page pool's size; what it holds in frames depends on each request's frame
         # geometry. Until it is settled (by warmup from the memory left after the
         # measured peak, or by the first request when warmup is skipped) it is the size
@@ -686,8 +696,10 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                     domain_name=request.domain_name,
                     require_explicit=True,
                 )
+            latents = prepared.video_latents
+            assert latents is not None, "a Sim request always prepares video latents"
             prepared.action_hidden = self._sim_action_hidden(
-                prepared, prepared.video_latents.shape[2], self.sim.action_tokens_per_frame
+                prepared, latents.shape[2], self.sim.action_tokens_per_frame
             )
         except Exception as error:
             setup_error = error
@@ -785,7 +797,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         row_width = (
             sim.embodiments[embodiment].action_dim
             or resolve_raw_action_dim(domain_name=embodiment)
-            or int(self.transformer.action_dim)
+            or int(self._tf.action_dim)
         )
         rows = num_frames - 1
         with torch.no_grad():
@@ -913,7 +925,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             self._measuring_pool_builds += 1
 
     def _kv_geometry(self) -> dict:
-        tf = self.transformer
+        tf = self._tf
         return dict(
             num_layers=len(tf.gen_layers),
             num_kv_heads=tf.cache_kv_heads,
@@ -985,7 +997,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
 
     def _latent_tokens_per_frame(self, latent_height: int, latent_width: int) -> int:
         """Tokens of one latent frame: its action rows, then its patches."""
-        Hp, Wp, _, _ = self.transformer._pad_to_patch_size(latent_height, latent_width)
+        Hp, Wp, _, _ = self._tf._pad_to_patch_size(latent_height, latent_width)
         return self.sim.action_tokens_per_frame + Hp * Wp
 
     def _shutdown_kv_cache(self) -> None:
@@ -1020,7 +1032,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         runner.register_extra_key_fn("clean_pass", lambda *a, **k: bool(k.get("clean_pass")))
         runner.register_extra_key_fn("packing", lambda *a, **k: k.get("packing"))
         runner.register_extra_key_fn("kv", lambda *a, kv=None, **k: kv.graph_key if kv else None)
-        tf = self.transformer
+        tf = self._tf
         tf._forward_causal_core = runner.wrap(tf._forward_causal_core)
         self._cuda_graph_runners["transformer.forward_causal"] = runner
         logger.info("CUDA graph runner: wrapping transformer.forward_causal")
@@ -1051,7 +1063,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 f"Cosmos3 Sim K/V cache sized without warmup: {self._pool_tokens} pool tokens "
                 f"from {free / (1 << 30):.2f} GiB free at fraction {fraction}."
             )
-        tf = self.transformer
+        tf = self._tf
         attention = tf.gen_layers[0].cross_attention.attn
         if not attention.support_kv_cache_page_size(KV_TOKENS_PER_PAGE, self.dtype):
             raise RuntimeError(
@@ -1091,7 +1103,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         ``cond_ids`` ``[1, L]`` is the prompt without padding."""
         if request.enable_audio:
             raise ValueError("Cosmos3 Sim does not generate audio.")
-        sim, tf = self.sim, self.transformer
+        sim, tf = self.sim, self._tf
         _, C, _, H, W = prepared.video_latents.shape
         tokens_per_frame = self._latent_tokens_per_frame(H, W)
         text_len = cond_ids.shape[1]
@@ -1162,7 +1174,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         chunk's action tokens. The first frame, when the request gives it, keeps its
         latent and is not denoised. Returns the chunk's clean latents
         ``[1, C, f1 - f0, H, W]``."""
-        tf, kv_cache, request, steps = self.transformer, ro.kv_cache, ro.request, ro.steps
+        tf, kv_cache, request, steps = self._tf, ro.kv_cache, ro.request, ro.steps
         k = f1 - f0
         chunk = dict(
             kv_cache=kv_cache,
@@ -1227,7 +1239,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         frame_size = (request.height, request.width, latents.shape[3] * s, latents.shape[4] * s)
         self._report_unwarmed(frame_size)
         A = sim.action_tokens_per_frame
-        self.transformer.reset_cache()
+        self._tf.reset_cache()
         action_hidden = prepared.action_hidden
         if action_hidden is None:
             raise RuntimeError("Cosmos3 Sim request reached the rollout without action tokens.")
@@ -1323,7 +1335,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         embodiment. Frame 0 has nothing before it and gets null (zero) rows in the
         first real row's embodiment; without an action stream every frame gets null
         rows in the request's embodiment."""
-        tf = self.transformer
+        tf = self._tf
         total = num_latent_frames * A
         rows = torch.zeros(1, total, tf.action_dim, device=self.device, dtype=self.dtype)
         runs = [(total, prepared.action_domain_id)]

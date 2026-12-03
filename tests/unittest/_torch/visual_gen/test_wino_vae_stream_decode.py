@@ -42,6 +42,7 @@ def _model(*, identity_post_quant: bool) -> WinoVae:
         conv = vae.post_quant_conv
         with torch.no_grad():
             conv.weight.copy_(torch.eye(conv.out_channels).view_as(conv.weight))
+            assert conv.bias is not None
             conv.bias.zero_()
     return vae.to(device=DEVICE, dtype=DTYPE).eval()
 
