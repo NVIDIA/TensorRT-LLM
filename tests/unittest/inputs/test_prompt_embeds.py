@@ -114,6 +114,13 @@ def test_snapshot_is_owned() -> None:
     assert again.digest == digest
 
 
+def test_snapshot_of_strided_rows() -> None:
+    # Contiguous by PyTorch's rules, but its last stride is 2, not 1.
+    rows = torch.ones(2, dtype=torch.float16).reshape(1, 2).t()
+    _, pe = build_prompt_embeds(None, rows)
+    assert pe.digest == build_prompt_embeds(None, torch.ones(2, 1, dtype=torch.float16))[1].digest
+
+
 def test_digest_covers_values_positions_dtype_and_shape() -> None:
     _, base = build_prompt_embeds([1, 2, 3], _rows(2), [True, True, False])
     _, moved = build_prompt_embeds([1, 2, 3], _rows(2), [True, False, True])
@@ -369,6 +376,7 @@ def test_generation_only_rows_must_match_the_context_identity(gen_rows: str) -> 
         if gen_rows == "different":
             with pytest.raises(ValueError, match="must match"):
                 BaseLLM.generate_async(llm, inputs, disaggregated_params=params)
+            llm._executor.generate_async.assert_not_called()
             return
         BaseLLM.generate_async(llm, inputs, disaggregated_params=params)
     submitted = llm._executor.generate_async.call_args.kwargs["prompt_embeds"]

@@ -230,7 +230,9 @@ def build_prompt_embeds(
                 )
 
     # Later caller writes must not change what is hashed or what the engine reads.
-    embeds = prompt_embeds.detach().to("cpu", copy=True).contiguous()
+    # Canonical strides: a size-1 dim can leave a contiguous tensor with a
+    # last stride other than 1, which the byte view for hashing rejects.
+    embeds = prompt_embeds.detach().to("cpu", copy=True, memory_format=torch.contiguous_format)
     if not _all_finite(embeds):
         raise ValueError("prompt_embeds contains non-finite values")
     row_digests = _row_digests(embeds)
