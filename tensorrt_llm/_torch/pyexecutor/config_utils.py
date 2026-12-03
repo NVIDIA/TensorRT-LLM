@@ -646,19 +646,30 @@ def extract_mamba_kv_cache_params(config,
                                   quant_config=None) -> MambaKVCacheParams:
     """Return the cache geometry that the model class of ``config`` declares."""
     # Imported lazily: both modules import this one.
+    from ..model_config import ModelConfig
     from ..models.modeling_utils import (resolve_model_class,
                                          resolve_recurrent_state_spec)
     from ..recurrent_state_spec import mamba_params_from_recurrent_state_spec
 
-    if resolve_model_class(config) is None:
-        raise ValueError(
-            f"No model class is registered for {type(config).__name__} with "
-            f"architectures={getattr(config, 'architectures', None)!r}; the "
-            "model class declares the recurrent state")
-    spec = resolve_recurrent_state_spec(config, quant_config=quant_config)
+    if isinstance(config, ModelConfig):
+        pretrained_config = config.pretrained_config
+        spec = (config.get_recurrent_state_spec()
+                if quant_config is None or quant_config is config.quant_config
+                else resolve_recurrent_state_spec(pretrained_config,
+                                                  quant_config=quant_config))
+    else:
+        pretrained_config = config
+        spec = resolve_recurrent_state_spec(pretrained_config,
+                                            quant_config=quant_config)
     if spec is None:
+        if resolve_model_class(pretrained_config) is None:
+            raise ValueError(
+                f"No model class is registered for {type(pretrained_config).__name__} with "
+                f"architectures={getattr(pretrained_config, 'architectures', None)!r}; the "
+                "model class declares the recurrent state")
         raise ValueError(
-            f"{type(config).__name__} is not a supported hybrid Mamba config")
+            f"{type(pretrained_config).__name__} is not a supported hybrid Mamba config"
+        )
     num_draft_layers = 0
     if spec_config is not None:
         from ..speculative.utils import get_num_spec_layers

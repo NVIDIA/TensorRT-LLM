@@ -540,13 +540,17 @@ def _get_local_mamba_cache_layout(
     draft-layer count so estimation selects the same combined or per-manager
     layout as runtime.
     """
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.config_utils import extract_mamba_kv_cache_params
 
-    params = extract_mamba_kv_cache_params(
-        model_config.pretrained_config,
-        spec_config=spec_config,
-        quant_config=model_config.quant_config,
-    )
+    if isinstance(model_config, ModelConfig):
+        params = extract_mamba_kv_cache_params(model_config, spec_config=spec_config)
+    else:
+        params = extract_mamba_kv_cache_params(
+            model_config.pretrained_config,
+            spec_config=spec_config,
+            quant_config=model_config.quant_config,
+        )
     mamba_layer_mask, full_attention_layer_mask = params.get_layer_masks(
         is_draft=is_draft,
         use_separate_draft_kv_cache=use_separate_draft_kv_cache,

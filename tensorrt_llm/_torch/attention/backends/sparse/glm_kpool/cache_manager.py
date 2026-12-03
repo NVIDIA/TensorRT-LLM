@@ -633,10 +633,14 @@ class Glm5NextCacheManager(MambaHybridCacheManagerV2):
             **kwargs,
         )
         spec_config = kwargs.get("spec_config")
-        params = extract_mamba_kv_cache_params(
-            model_config.pretrained_config,
-            spec_config=spec_config,
-            quant_config=model_config.quant_config,
+        params = (
+            extract_mamba_kv_cache_params(model_config, spec_config=spec_config)
+            if isinstance(model_config, ModelConfig)
+            else extract_mamba_kv_cache_params(
+                model_config.pretrained_config,
+                spec_config=spec_config,
+                quant_config=model_config.quant_config,
+            )
         )
         kda_mask, attention_mask = params.get_layer_masks(
             is_draft=kwargs.get("is_draft", False),

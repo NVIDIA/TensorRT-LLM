@@ -1429,14 +1429,34 @@ def resolve_recurrent_state_spec(
     return get_spec(pretrained_config, quant_config=quant_config)
 
 
-def declares_recurrent_state(pretrained_config: Any) -> bool:
+def get_model_config_recurrent_state_spec(
+    model_config: Any, ) -> Optional['RecurrentStateSpec']:
+    """Return the cached declaration from a ``ModelConfig``, or resolve from a stub."""
+    if isinstance(model_config, ModelConfig):
+        return model_config.get_recurrent_state_spec()
+    pretrained_config = getattr(model_config, 'pretrained_config', None)
+    if pretrained_config is None:
+        return None
+    quant_config = getattr(model_config, 'quant_config', None)
+    return resolve_recurrent_state_spec(pretrained_config,
+                                        quant_config=quant_config)
+
+
+def declares_recurrent_state(config: Any) -> bool:
     """Whether the model class of a config declares recurrent state.
 
-    True for every declaration :func:`resolve_recurrent_state_spec` returns,
-    including one without a recurrent layer. False when that class declares
-    no recurrent state, or when no class can be found.
+    Accepts a :class:`ModelConfig` (using its cached declaration resolved with
+    ``quant_config``), a lightweight config stand-in carrying
+    ``pretrained_config``, or a ``PretrainedConfig`` directly. True for every
+    declaration :func:`resolve_recurrent_state_spec` returns, including one
+    without a recurrent layer. False when that class declares no recurrent
+    state, or when no class can be found.
     """
-    return resolve_recurrent_state_spec(pretrained_config) is not None
+    if isinstance(config, ModelConfig):
+        return config.declares_recurrent_state()
+    if hasattr(config, 'pretrained_config'):
+        return get_model_config_recurrent_state_spec(config) is not None
+    return resolve_recurrent_state_spec(config) is not None
 
 
 def resolve_recurrent_kv_cache_manager_cls(
