@@ -1540,6 +1540,10 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
                 or self.py_mm_encoder_event is not None):
             raise RuntimeError(
                 "Child requests must be created before MM encoder admission")
+        validated_bias_meta = getattr(self, "_validated_embedding_bias_meta",
+                                      None)
+        has_validated_bias = (validated_bias_meta is not None and
+                              validated_bias_meta[0] is self.py_embedding_bias)
         child = LlmRequest(
             parent_request=self,
             child_id=child_id,
@@ -1564,7 +1568,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
             logprobs_simple_format=self.py_logprobs_simple_format,
             return_routed_experts=self.py_return_routed_experts,
             watermarking=self.py_watermarking,
-            embedding_bias=deepcopy(self.py_embedding_bias),
+            embedding_bias=(self.py_embedding_bias if has_validated_bias else
+                            deepcopy(self.py_embedding_bias)),
             position_ids=deepcopy(self.py_position_ids),
             guided_decoding_params=deepcopy(self.py_guided_decoding_params),
             end_id=self.py_end_id,
@@ -1578,6 +1583,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
             locality_domain_id=self.py_locality_domain_id,
             _validation_error=self._validation_error,
         )
+        if has_validated_bias:
+            child._validated_embedding_bias_meta = validated_bias_meta
         child.py_bad_words = deepcopy(self.py_bad_words)
         child.py_no_repeat_ngram_size = self.py_no_repeat_ngram_size
         child.py_original_end_id = self.py_original_end_id
@@ -1911,23 +1918,42 @@ def _restore_trimmed_prompt(tail_tokens, trimmed_prefix: int) -> np.ndarray:
     return tokens
 
 
-def _normalize_embedding_bias(embedding_bias: torch.Tensor | None,
-                              vocab_size: int | None) -> EmbeddingBias | None:
+def _normalize_embedding_bias_with_meta(
+    embedding_bias: torch.Tensor | None,
+    vocab_size: int | None,
+) -> tuple[EmbeddingBias | None, tuple[EmbeddingBias, int, float] | None]:
     if embedding_bias is None:
-        return None
+        return None, None
 
     embedding_bias = embedding_bias.squeeze()
     if embedding_bias.ndim != 1:
         raise ValueError("Embedding bias tensors must be 1-dimensional.")
-    embedding_bias_list = embedding_bias.tolist()
 
-    if vocab_size is not None and len(embedding_bias_list) != vocab_size:
+    if vocab_size is not None and embedding_bias.numel() != vocab_size:
         raise ValueError(
             f"Length of embedding bias tensor must match vocabulary size ({vocab_size})."
         )
 
-    return tuple([(idx, val) for idx, val in enumerate(embedding_bias_list)
-                  if val != 0])
+    vals = embedding_bias.detach().to(device="cpu", dtype=torch.float64)
+    if not bool(torch.isfinite(vals).all().item()):
+        raise ValueError("Embedding bias values must be finite")
+
+    nz_idx = torch.nonzero(vals, as_tuple=True)[0]
+    if nz_idx.numel() == 0:
+        return (), ((), -1, 0.0)
+
+    nz_vals = vals.index_select(0, nz_idx)
+    max_idx = int(nz_idx[-1].item())
+    max_abs_val = float(nz_vals.abs().max().item())
+    norm_bias = tuple(zip(nz_idx.tolist(), nz_vals.tolist()))
+    return norm_bias, (norm_bias, max_idx, max_abs_val)
+
+
+def _normalize_embedding_bias(embedding_bias: torch.Tensor | None,
+                              vocab_size: int | None) -> EmbeddingBias | None:
+    norm_bias, _ = _normalize_embedding_bias_with_meta(embedding_bias,
+                                                       vocab_size)
+    return norm_bias
 
 
 def executor_request_to_llm_request(
@@ -2053,11 +2079,13 @@ def executor_request_to_llm_request(
     #     not provide per-request error handling, validation errors are deferred until
     #     raise_if_validation_failed() is called.
     embedding_bias = inputs.sparse_embedding_bias
+    embedding_bias_meta = None
     validation_error = None
     try:
         if embedding_bias is None:
-            embedding_bias = _normalize_embedding_bias(
-                executor_request.embedding_bias, vocab_size)
+            embedding_bias, embedding_bias_meta = (
+                _normalize_embedding_bias_with_meta(
+                    executor_request.embedding_bias, vocab_size))
     except Exception as e:
         validation_error = e
 
@@ -2152,6 +2180,8 @@ def executor_request_to_llm_request(
     llm_request.py_uncached_prefill_tokens = inputs.uncached_prefill_tokens
     llm_request.py_kv_hints = inputs.kv_hints
     llm_request.py_prompt_token_bound = prompt_token_bound
+    if embedding_bias_meta is not None:
+        llm_request._validated_embedding_bias_meta = embedding_bias_meta
     if child_req_ids:
         for child_id in child_req_ids:
             llm_request.create_child_request(child_id)

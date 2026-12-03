@@ -3830,6 +3830,7 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
     # (int32, float32) = 8 bytes/entry.
     payload_entry_bytes = 4 + 4
     meta_ring_bytes = EmbeddingBiasCache._META_RING_SLOTS * 5 * max_seq_slots * 8
+    min_scratch_bytes = EmbeddingBiasCache._STREAM_CHUNK_FALLBACKS[-1] * payload_entry_bytes
     for slot in (0, 1, 2, 10, 11):
         cache.release_slot(slot)
     for i in range(40):
@@ -3841,11 +3842,11 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
     torch.cuda.synchronize()
     retained_after_turnover = torch.cuda.memory_allocated() - alloc_before
     assert cache._total_entries <= budget_entries
-    # Allow small allocator block rounding above budget_entries * payload_entry_bytes + meta_ring,
-    # still far below retaining all 40,000 entries.
+    # Allow small allocator block rounding above budget_entries * payload_entry_bytes +
+    # meta_ring + min_scratch, still far below retaining all 40,000 entries.
     assert (
         retained_after_turnover
-        <= budget_entries * payload_entry_bytes + meta_ring_bytes + 16 * 1024
+        <= budget_entries * payload_entry_bytes + meta_ring_bytes + min_scratch_bytes + 16 * 1024
     )
 
     # Step 4b: real torch.OutOfMemoryError during upload drains inactive payloads and retries once.
@@ -3873,15 +3874,17 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
     cache.release_slot(35, request_id=450)
     del oom_logits, oom_expected
 
-    # Step 5: oversized payload lifecycle — release_slot is allocation-free (verified via both
-    # torch.empty guard and CUDA allocator allocation counter), immediately frees the oversized
-    # payload while keeping a surviving request intact, and drops retained memory to 0 when empty.
+    # Step 5: oversized payload lifecycle — hard total GPU entry cap routes req_big (3500 > 2000)
+    # through bounded host-backed chunked streaming rather than exceeding the GPU budget,
+    # release_slot is allocation-free (verified via both torch.empty guard and CUDA allocator
+    # allocation counter), immediately releases the host payload and scratch while keeping
+    # req_small intact on GPU, and drops retained memory to 0 when empty.
     req_big = _mock_request(seq_slot=40, bias=tuple((j, 0.25) for j in range(3500)), request_id=500)
     req_small = _mock_request(
         seq_slot=41, bias=tuple((j * 2, 0.5) for j in range(20)), request_id=501
     )
-    # Also test a skewed batch (1 long 3500-entry bias + 16 short 4-entry biases) under the
-    # 1-D binary-search exact-tile kernel.
+    # Also test a skewed batch (1 long 3500-entry host-streamed bias + 17 short GPU-cached biases)
+    # under the 1-D binary-search exact-tile kernel.
     skewed_reqs = [req_big, req_small] + [
         _mock_request(
             seq_slot=42 + k,
@@ -3891,46 +3894,258 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
         for k in range(16)
     ]
     _apply_and_check(skewed_reqs, [1] * len(skewed_reqs))
+    assert cache._total_entries <= budget_entries
+    assert len(cache._host_payloads) == 1
+    assert cache._stream_scratch is not None
+    scratch_bytes = cache._stream_scratch.capacity * payload_entry_bytes
     for r in skewed_reqs[2:]:
         cache.release_slot(r.py_seq_slot, request_id=r.py_request_id)
     torch.cuda.synchronize()
-    assert torch.cuda.memory_allocated() - alloc_before >= 3520 * payload_entry_bytes
+    assert (
+        torch.cuda.memory_allocated() - alloc_before
+        <= budget_entries * payload_entry_bytes
+        + meta_ring_bytes
+        + min_scratch_bytes
+        + scratch_bytes
+        + 16 * 1024
+    )
 
-    # Releasing req_big must perform zero CUDA allocations and immediately reclaim req_big's
-    # GPU memory without touching req_small.
+    # Releasing req_big must perform zero CUDA allocations and immediately release req_big's
+    # host payload and fast streaming scratch without touching req_small (while up to
+    # max_cached_biases small inactive GPU biases and the 8 KiB min scratch remain cached).
     allocs_before_release = torch.cuda.memory_stats()["allocation.all.allocated"]
     with monkeypatch.context() as mp:
         mp.setattr(torch, "empty", _make_failing_empty(fail_once=False))
         cache.release_slot(40, request_id=500)
     assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs_before_release
+    assert len(cache._host_payloads) == 0
+    assert cache._stream_scratch is None
     gc.collect()
     torch.cuda.synchronize()
     assert (
         torch.cuda.memory_allocated() - alloc_before
-        <= 20 * payload_entry_bytes + meta_ring_bytes + 4096
+        <= (20 + 8 * 4) * payload_entry_bytes + meta_ring_bytes + min_scratch_bytes + 16 * 1024
     )
     _apply_and_check([req_small], [1])
-
-    # Re-trigger oversized alone, then release: drops retained memory cleanly to 0 (including ring).
     cache.release_slot(41, request_id=501)
+
+    # Triggering an oversized (> max_cached_entries) bias alone on an empty cache streams from CPU
+    # and drops retained GPU memory cleanly to 0 (including _meta_ring and _stream_scratch) on release.
+    solo_cache = EmbeddingBiasCache(
+        logit_dtype=dtype,
+        vocab_size=vocab_size,
+        max_seq_slots=max_seq_slots,
+        device=torch.device("cuda"),
+        max_cached_entries=budget_entries,
+        max_cached_biases=8,
+    )
+    gc.collect()
+    torch.cuda.synchronize()
+    solo_alloc_before = torch.cuda.memory_allocated()
     req_big2 = _mock_request(
         seq_slot=40, bias=tuple((j, 0.25) for j in range(3500)), request_id=502
     )
-    _apply_and_check([req_big2], [1])
-    torch.cuda.synchronize()
-    assert torch.cuda.memory_allocated() - alloc_before >= 3500 * payload_entry_bytes
+    _apply_and_check([req_big2], [1], target_cache=solo_cache)
+    assert solo_cache._total_entries == 0
+    assert len(solo_cache._host_payloads) == 1 and solo_cache._stream_scratch is not None
     allocs_before_release2 = torch.cuda.memory_stats()["allocation.all.allocated"]
     with monkeypatch.context() as mp:
         mp.setattr(torch, "empty", _make_failing_empty(fail_once=False))
-        cache.release_slot(40, request_id=502)
+        solo_cache.release_slot(40, request_id=502)
     assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs_before_release2
+    assert len(solo_cache._host_payloads) == 0
+    assert solo_cache._stream_scratch is None
+    assert len(solo_cache._meta_ring) == 0
     gc.collect()
     torch.cuda.synchronize()
-    assert torch.cuda.memory_allocated() - alloc_before == 0
+    assert torch.cuda.memory_allocated() - solo_alloc_before == 0
+    del solo_cache
+
+    # Step 5b: hard GPU memory bound under heavy distinct-bias concurrency (40 concurrent distinct
+    # 500-entry biases = 20,000 live entries = 10x max_cached_entries=2000) with small multi-chunk
+    # streaming scratch (stream_chunk_entries=256), shared host bias across multiple rows, and
+    # chunked metadata ring dispatch (max_meta_rows=4 on 41 rows).
+    burst_cache = EmbeddingBiasCache(
+        logit_dtype=dtype,
+        vocab_size=vocab_size,
+        max_seq_slots=64,
+        max_meta_rows=4,
+        device=torch.device("cuda"),
+        max_cached_entries=2000,
+        max_cached_biases=8,
+        stream_chunk_entries=256,
+    )
+    burst_reqs = [
+        _mock_request(
+            seq_slot=i,
+            bias=tuple(((i * 97 + j * 3) % vocab_size, 0.125 * ((j % 7) - 3)) for j in range(500)),
+            request_id=5500 + i,
+        )
+        for i in range(40)
+    ]
+    # Add a 41st request sharing the last (host-backed) bias to verify host deduplication & multi-row streaming.
+    burst_reqs.append(
+        _mock_request(seq_slot=40, bias=burst_reqs[-1].py_embedding_bias, request_id=5540)
+    )
+    gc.collect()
+    torch.cuda.synchronize()
+    burst_alloc_before = torch.cuda.memory_allocated()
+    _apply_and_check(burst_reqs, [1] * len(burst_reqs), target_cache=burst_cache)
+    torch.cuda.synchronize()
+    assert burst_cache._total_entries <= 2000
+    assert len(burst_cache._bias_payloads) == 4  # 4 * 500 == 2000 on GPU
+    assert len(burst_cache._host_payloads) == 36  # remaining 36 distinct biases deduplicated on CPU
+    burst_meta_bytes = EmbeddingBiasCache._META_RING_SLOTS * 5 * 4 * 8
+    burst_scratch_bytes = 256 * payload_entry_bytes
+    assert (
+        torch.cuda.memory_allocated() - burst_alloc_before
+        <= 2000 * payload_entry_bytes
+        + burst_meta_bytes
+        + min_scratch_bytes
+        + burst_scratch_bytes
+        + 16 * 1024
+    )
+    # Exercise cross-stream safety of _stream_scratch on a second stream.
+    burst_stream = torch.cuda.Stream()
+    with torch.cuda.stream(burst_stream):
+        _apply_and_check(burst_reqs, [1] * len(burst_reqs), target_cache=burst_cache)
+    burst_stream.synchronize()
+    for r in burst_reqs:
+        burst_cache.release_slot(r.py_seq_slot, request_id=r.py_request_id)
+    assert burst_cache._live_entries == 0
+    assert len(burst_cache._host_payloads) == 0
+    assert burst_cache._stream_scratch is None
+    assert burst_cache._total_entries == 2000
+    burst_cache._evict_inactive(force_all=True)
+    assert burst_cache._total_entries == 0
+    assert len(burst_cache._meta_ring) == 0
+    gc.collect()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated() - burst_alloc_before == 0
+    del burst_cache, burst_reqs
+
+    # Step 5c: moving or swapping a host-backed bias between slots in a single batch update must
+    # preserve the payload across both update orders (acquire-before-release) and produce
+    # identical per-row logits; overflow payloads must stay on CPU even under default CUDA device.
+    bias_host_a = tuple((j, 0.25) for j in range(150))
+    bias_host_c = tuple((200 + j, -0.5) for j in range(150))
+    bias_gpu_b = tuple((500 + j, 1.0) for j in range(20))
+    move_results: list[torch.Tensor] = []
+    for reverse_order in (False, True):
+        move_cache = EmbeddingBiasCache(
+            logit_dtype=dtype,
+            vocab_size=vocab_size,
+            max_seq_slots=8,
+            device=torch.device("cuda"),
+            max_cached_entries=100,
+            max_cached_biases=4,
+            stream_chunk_entries=64,
+        )
+        # Seed slot 0 with host-backed bias A (150 > 100).
+        seed_req = _mock_request(seq_slot=0, bias=bias_host_a, request_id=5600)
+        move_cache.apply_bias(
+            torch.zeros((1, vocab_size), dtype=dtype, device="cuda"),
+            [seed_req],
+            torch.tensor([1], dtype=torch.int32),
+        )
+        assert len(move_cache._host_payloads) == 1
+        # Move A from slot 0 -> slot 1 while slot 0 switches to B in one batch, in both orders.
+        req_slot0_b = _mock_request(seq_slot=0, bias=bias_gpu_b, request_id=5601)
+        req_slot1_a = _mock_request(seq_slot=1, bias=bias_host_a, request_id=5602)
+        batch_reqs = [req_slot1_a, req_slot0_b] if reverse_order else [req_slot0_b, req_slot1_a]
+        move_logits = torch.zeros((2, vocab_size), dtype=dtype, device="cuda")
+        move_cache.apply_bias(move_logits, batch_reqs, torch.tensor([1, 1], dtype=torch.int32))
+        assert len(move_cache._host_payloads) == 1
+        assert (move_cache._stream_scratch or move_cache._min_stream_scratch) is not None
+        # Normalize row order to [slot 0 (B), slot 1 (A)] for exact comparison across orders.
+        ordered = move_logits[[1, 0]] if reverse_order else move_logits
+        move_results.append(ordered)
+
+        # Also swap two host-backed biases (slot 0: A, slot 1: C -> slot 0: C, slot 1: A).
+        move_cache.apply_bias(
+            torch.zeros((2, vocab_size), dtype=dtype, device="cuda"),
+            [
+                _mock_request(seq_slot=0, bias=bias_host_a, request_id=5610),
+                _mock_request(seq_slot=1, bias=bias_host_c, request_id=5611),
+            ],
+            torch.tensor([1, 1], dtype=torch.int32),
+        )
+        swap_reqs = [
+            _mock_request(seq_slot=0, bias=bias_host_c, request_id=5612),
+            _mock_request(seq_slot=1, bias=bias_host_a, request_id=5613),
+        ]
+        if reverse_order:
+            swap_reqs = list(reversed(swap_reqs))
+        swap_logits = torch.zeros((2, vocab_size), dtype=dtype, device="cuda")
+        move_cache.apply_bias(swap_logits, swap_reqs, torch.tensor([1, 1], dtype=torch.int32))
+        swap_ordered = swap_logits[[1, 0]] if reverse_order else swap_logits
+        expected_swap = torch.zeros((2, vocab_size), dtype=dtype, device="cuda")
+        for idx, val in bias_host_c:
+            expected_swap[0, idx] = torch.tensor(val, dtype=dtype, device="cuda")
+        for idx, val in bias_host_a:
+            expected_swap[1, idx] = torch.tensor(val, dtype=dtype, device="cuda")
+        torch.testing.assert_close(swap_ordered, expected_swap)
+        move_cache.release_slot(0)
+        move_cache.release_slot(1)
+        del move_cache
+    assert torch.equal(move_results[0], move_results[1])
+    expected_move = torch.zeros((2, vocab_size), dtype=dtype, device="cuda")
+    for idx, val in bias_gpu_b:
+        expected_move[0, idx] = torch.tensor(val, dtype=dtype, device="cuda")
+    for idx, val in bias_host_a:
+        expected_move[1, idx] = torch.tensor(val, dtype=dtype, device="cuda")
+    torch.testing.assert_close(move_results[0], expected_move)
+
+    # Under a CUDA default-device context, overflow payloads must still be allocated on CPU
+    # and GPU memory must stay within the hard cap.
+    with torch.device("cuda"):
+        cuda_default_cache = EmbeddingBiasCache(
+            logit_dtype=dtype,
+            vocab_size=vocab_size,
+            max_seq_slots=8,
+            device=torch.device("cuda"),
+            max_cached_entries=100,
+            max_cached_biases=4,
+            stream_chunk_entries=64,
+        )
+        gc.collect()
+        torch.cuda.synchronize()
+        cd_alloc_before = torch.cuda.memory_allocated()
+        cd_reqs = [
+            _mock_request(seq_slot=0, bias=bias_gpu_b, request_id=5700),
+            _mock_request(seq_slot=1, bias=bias_host_a, request_id=5701),
+            _mock_request(seq_slot=2, bias=bias_host_c, request_id=5702),
+        ]
+        cd_logits = torch.zeros((3, vocab_size), dtype=dtype, device="cuda")
+        cuda_default_cache.apply_bias(
+            cd_logits, cd_reqs, torch.tensor([1, 1, 1], dtype=torch.int32)
+        )
+        assert len(cuda_default_cache._host_payloads) == 2
+        for hp in cuda_default_cache._host_payloads.values():
+            assert hp.indices.device.type == "cpu"
+            assert hp.values.device.type == "cpu"
+        cd_expected = torch.zeros((3, vocab_size), dtype=dtype, device="cuda")
+        for r_idx, b in enumerate((bias_gpu_b, bias_host_a, bias_host_c)):
+            for idx, val in b:
+                cd_expected[r_idx, idx] = torch.tensor(val, dtype=dtype, device="cuda")
+        torch.testing.assert_close(cd_logits, cd_expected)
+        del cd_logits, cd_expected
+        torch.cuda.synchronize()
+        cd_ring_bytes = EmbeddingBiasCache._META_RING_SLOTS * 5 * 8 * 8
+        cd_scratch_bytes = 64 * payload_entry_bytes
+        assert (
+            torch.cuda.memory_allocated() - cd_alloc_before
+            <= 100 * payload_entry_bytes + cd_ring_bytes + cd_scratch_bytes + 16 * 1024
+        )
+        for r in cd_reqs:
+            cuda_default_cache.release_slot(r.py_seq_slot, request_id=r.py_request_id)
+        cuda_default_cache._evict_inactive(force_all=True)
+        del cuda_default_cache
 
     # Step 6: steady-occupancy turnover at AND above the entry budget (20 x 100 = 2000 == budget
-    # and 20 x 105 = 2100 > budget) allocates only the single incoming payload per replacement
-    # without copying any surviving biases, and preserves exact logits on every step.
+    # and 20 x 105 = 2100 > budget) stays strictly within _max_cached_entries, allocates at most
+    # the single incoming payload per replacement without copying surviving biases, and preserves
+    # exact logits on every step.
     for entry_len in (100, 105):
         boundary_cache = EmbeddingBiasCache(
             logit_dtype=dtype,
@@ -3949,6 +4164,7 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
             for i in range(20)
         ]
         _apply_and_check(live_reqs, [1] * 20, target_cache=boundary_cache)
+        assert boundary_cache._total_entries <= 2000
 
         payload_empty_elems = 0
 
@@ -3982,10 +4198,12 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
                 mp.setattr(torch, "empty", _counting_empty)
                 boundary_cache.release_slot(old_req.py_seq_slot, request_id=old_req.py_request_id)
                 boundary_cache.apply_bias(logits_step, live_reqs, steps_20)
+            assert boundary_cache._total_entries <= 2000
             torch.testing.assert_close(logits_step, expected_step)
             del logits_step, expected_step
         # At most the 1 incoming bias (indices + values = 2 * entry_len) is allocated per step
-        # (reusing storage may allocate less); rebuilding all 20 biases would allocate 20x as much.
+        # (reusing storage or host streaming may allocate less); rebuilding all 20 biases would
+        # allocate 20x as much.
         assert payload_empty_elems <= 8 * 2 * entry_len
         for req in live_reqs:
             boundary_cache.release_slot(req.py_seq_slot, request_id=req.py_request_id)
@@ -4009,15 +4227,18 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
         vocab_size=vocab_size,
         max_seq_slots=max_seq_slots,
         device=torch.device("cuda"),
-        max_cached_entries=500,
+        max_cached_entries=2020,
         max_cached_biases=4,
     )
     stream_bias: EmbeddingBias = tuple((j, 1.25) for j in range(2000))
     req_stream = _mock_request(seq_slot=0, bias=stream_bias, request_id=900)
-    # Keep a 1-entry anchor pinned on slot 7 so releasing req_stream (2000 > max_cached_entries=500)
-    # still immediately evicts req_stream's payload while keeping stream_cache._meta_ring alive
-    # across the replacement launch, exercising both payload record_stream and the ring reuse fence.
-    req_anchor = _mock_request(seq_slot=7, bias=((4095, 0.25),), request_id=899)
+    # Keep a 10-entry anchor pinned on slot 7 so releasing req_stream and applying a 12-entry
+    # replacement (2010 + 12 > max_cached_entries=2020) immediately evicts req_stream's GPU
+    # payload while keeping stream_cache._meta_ring alive across the replacement launch,
+    # exercising both payload record_stream and the ring reuse fence.
+    req_anchor = _mock_request(
+        seq_slot=7, bias=tuple((4080 + j, 0.25) for j in range(10)), request_id=899
+    )
     stream_logits = torch.zeros((1, vocab_size), dtype=dtype, device="cuda")
     stream_expected = torch.zeros_like(stream_logits)
     for idx, val in stream_bias:
@@ -4101,23 +4322,27 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
         assert gate_armed["err"] == driver.CUresult.CUDA_SUCCESS
         assert not read_done.query(), "read_stream completed while host flag was 0"
 
-        # 7c: while read_stream is held on gate_flag == 0, release req_stream (evicting its
-        # 2000-entry payload while req_anchor keeps the same _meta_ring alive), rebind slot 0 to
-        # req_rebind on alloc_stream, and run 16 live poison allocations on alloc_stream.
-        rebind_bias: EmbeddingBias = ((2050, 5.0), (2051, -3.0))
+        # 7c: while read_stream is held on gate_flag == 0, release req_stream and rebind slot 0
+        # to a 12-entry req_rebind on alloc_stream (2010 + 12 > 2020 immediately evicts
+        # req_stream's 2000-entry GPU payload while req_anchor keeps _meta_ring alive), then run
+        # 16 live poison allocations on alloc_stream.
+        rebind_bias: EmbeddingBias = tuple(
+            (2050 + j, 5.0 if j % 2 == 0 else -3.0) for j in range(12)
+        )
         req_rebind = _mock_request(seq_slot=0, bias=rebind_bias, request_id=901)
         rebind_logits = torch.zeros((1, vocab_size), dtype=dtype, device="cuda")
         rebind_expected = torch.zeros_like(rebind_logits)
-        rebind_expected[0, 2050] = torch.tensor(5.0, dtype=dtype, device="cuda")
-        rebind_expected[0, 2051] = torch.tensor(-3.0, dtype=dtype, device="cuda")
+        for idx, val in rebind_bias:
+            rebind_expected[0, idx] = torch.tensor(val, dtype=dtype, device="cuda")
         alloc_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(alloc_stream):
             stream_cache.release_slot(req_stream.py_seq_slot, request_id=req_stream.py_request_id)
             assert [slot.buf.data_ptr() for slot in stream_cache._meta_ring] == ring_ptrs_before
-            assert len(stream_cache._bias_payloads) == 1  # req_stream evicted, req_anchor retained
             stream_cache.apply_bias(
                 rebind_logits, [req_rebind], torch.tensor([1], dtype=torch.int32)
             )
+            assert stream_bias not in stream_cache._bias_to_id  # req_stream evicted before poison
+            assert len(stream_cache._bias_payloads) == 2  # req_anchor + req_rebind retained
             for _ in range(16):
                 poison_idx = torch.empty(2000, dtype=torch.int32, device="cuda")
                 poison_val = torch.empty(2000, dtype=torch.float32, device="cuda")
@@ -4138,6 +4363,8 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
     torch.testing.assert_close(stream_logits, stream_expected)
     torch.testing.assert_close(rebind_logits, rebind_expected)
     assert [slot.buf.data_ptr() for slot in stream_cache._meta_ring] == ring_ptrs_before
+    # Release anchor (req_rebind keeps _meta_ring alive) so sat_req_0 + sat_req_1 + req_rebind fit on GPU.
+    stream_cache.release_slot(req_anchor.py_seq_slot, request_id=req_anchor.py_request_id)
 
     # 7d: saturated-ring wait_event ordering with genuinely UNFINISHED readers on BOTH ring slots
     # (no fake .query() patching and no pre-sync): hold read_stream (slot 0) and alloc_stream
@@ -4283,6 +4510,8 @@ def test_embedding_bias_cache_sparse_dedup_and_eviction(
     torch.testing.assert_close(sat_logits_0, stream_expected)
     torch.testing.assert_close(sat_logits_1, sat_expected_1)
     torch.testing.assert_close(busy_logits, rebind_expected)
+    # Release sat_req_0 (2000 entries) so Step 7e's 64-entry upload_bias fits on GPU.
+    stream_cache.release_slot(sat_req_0.py_seq_slot, request_id=sat_req_0.py_request_id)
 
     # 7e: cross-stream upload-to-first-read ordering: prime alloc_stream's caching pool with
     # poisoned buffers so the gated non-blocking H2D copies overwrite recognizable garbage
@@ -4884,7 +5113,9 @@ def test_embedding_bias_precision_duplicates_and_format_binding(
     assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs_before_retry_warm
     assert float(logits_r3[0, 4]) == 6.0
 
-    # Final OOM failure after draining the last inactive payload clears _meta_ring atomically.
+    # Persistent _upload_payloads OOM demotes cleanly to host-backed chunked streaming (no crash),
+    # while total CUDA OOM (exhausting even the minimum streaming scratch step-down) clears
+    # _meta_ring atomically on an empty cache (both strict and batched modes).
     for batched_arg in (None, []):
         ring_retry_cache = EmbeddingBiasCache(
             logit_dtype=torch.float32,
@@ -4904,22 +5135,501 @@ def test_embedding_bias_precision_duplicates_and_format_binding(
 
         def _always_oom_upload(self_cache, new_biases, flat_indices, flat_values, *, value_dtype):
             if self_cache is ring_retry_cache:
-                raise torch.OutOfMemoryError("persistent OOM")
+                raise torch.OutOfMemoryError("persistent payload OOM")
             return orig_upload_payloads(
                 self_cache, new_biases, flat_indices, flat_values, value_dtype=value_dtype
             )
 
+        logits_demote = torch.zeros((1, 16), dtype=torch.float32, device="cuda")
         with monkeypatch.context() as mp:
             mp.setattr(EmbeddingBiasCache, "_upload_payloads", _always_oom_upload)
-            with pytest.raises(torch.OutOfMemoryError, match="persistent OOM"):
+            ring_retry_cache.apply_bias(
+                logits_demote,
+                [_mock_req(603, 2, ((5, 9.0),))],
+                rows_1,
+                invalid_requests=batched_arg,
+            )
+        assert float(logits_demote[0, 5]) == 9.0
+        assert len(ring_retry_cache._bias_payloads) == 0
+        assert len(ring_retry_cache._host_payloads) == 1
+        assert ring_retry_cache._stream_scratch is not None
+        ring_retry_cache.release_slot(2, request_id=603)
+        assert len(ring_retry_cache._host_payloads) == 0
+        assert ring_retry_cache._stream_scratch is None
+        assert len(ring_retry_cache._meta_ring) == 0
+
+        # When CUDA is exhausted while a warm cache already holds _min_stream_scratch,
+        # draining inactive GPU payloads and streaming via _min_stream_scratch still succeeds.
+        ring_retry_cache.apply_bias(
+            torch.zeros((1, 16), dtype=torch.float32, device="cuda"),
+            [_mock_req(604, 1, ((4, 6.0),))],
+            rows_1,
+            invalid_requests=batched_arg,
+        )
+        ring_retry_cache.release_slot(1, request_id=604)
+        real_empty_fn = torch.empty
+
+        def _always_oom_cuda_empty(*args, **kwargs):
+            dev = kwargs.get("device")
+            if dev is not None and torch.device(dev).type == "cuda":
+                raise torch.OutOfMemoryError("total CUDA OOM")
+            return real_empty_fn(*args, **kwargs)
+
+        logits_min_stream = torch.zeros((1, 16), dtype=torch.float32, device="cuda")
+        with monkeypatch.context() as mp:
+            mp.setattr(torch, "empty", _always_oom_cuda_empty)
+            ring_retry_cache.apply_bias(
+                logits_min_stream,
+                [_mock_req(605, 2, ((5, 9.0),))],
+                rows_1,
+                invalid_requests=batched_arg,
+            )
+        assert float(logits_min_stream[0, 5]) == 9.0
+        assert len(ring_retry_cache._bias_payloads) == 0
+        assert len(ring_retry_cache._host_payloads) == 1
+        assert ring_retry_cache._min_stream_scratch is not None
+        assert ring_retry_cache._stream_scratch is None
+        ring_retry_cache.release_slot(2, request_id=605)
+        assert len(ring_retry_cache._host_payloads) == 0
+        assert ring_retry_cache._min_stream_scratch is None
+        assert ring_retry_cache._stream_scratch is None
+        assert len(ring_retry_cache._meta_ring) == 0
+
+        # Total CUDA exhaustion on an empty cache (cannot even allocate _meta_ring / min scratch)
+        # re-raises atomically and leaves zero retained buffers.
+        with monkeypatch.context() as mp:
+            mp.setattr(torch, "empty", _always_oom_cuda_empty)
+            with pytest.raises(torch.OutOfMemoryError, match="total CUDA OOM"):
                 ring_retry_cache.apply_bias(
                     torch.zeros((1, 16), dtype=torch.float32, device="cuda"),
-                    [_mock_req(603, 2, ((5, 9.0),))],
+                    [_mock_req(606, 2, ((5, 9.0),))],
                     rows_1,
                     invalid_requests=batched_arg,
                 )
         assert len(ring_retry_cache._bias_payloads) == 0
+        assert len(ring_retry_cache._host_payloads) == 0
+        assert ring_retry_cache._min_stream_scratch is None
+        assert ring_retry_cache._stream_scratch is None
         assert len(ring_retry_cache._meta_ring) == 0
+
+    # Partial second-allocation OOM inside _ensure_stream_scratch: under a strict 256 KiB live
+    # CUDA budget, cap=65536 allocates idx_buf (256 KiB) and OOMs on val_buf (+256 KiB). Releasing
+    # the partial idx_buf before stepping down lets cap=16384 (64 KiB + 64 KiB = 128 KiB) succeed.
+    import weakref
+
+    partial_cache = EmbeddingBiasCache(
+        logit_dtype=torch.float32,
+        vocab_size=16,
+        max_seq_slots=4,
+        device=torch.device("cuda"),
+        max_cached_entries=4,
+        max_cached_biases=2,
+    )
+    # Pre-allocate _meta_ring via a 1-entry GPU bias before applying the 256 KiB scratch budget.
+    partial_cache.apply_bias(
+        torch.zeros((1, 16), dtype=torch.float32, device="cuda"),
+        [_mock_req(609, 0, ((1, 1.0),))],
+        rows_1,
+    )
+    assert len(partial_cache._meta_ring) == EmbeddingBiasCache._META_RING_SLOTS
+
+    real_empty_partial = torch.empty
+    budget_bytes = 256 * 1024
+    live_state = {"bytes": 0, "idx_65k_ok": False, "val_65k_oom": False}
+
+    def _release_tracked(nbytes: int) -> None:
+        live_state["bytes"] -= nbytes
+
+    def _budgeted_cuda_empty(*args, **kwargs):
+        dev = kwargs.get("device")
+        if dev is None or torch.device(dev).type != "cuda":
+            return real_empty_partial(*args, **kwargs)
+        shape = args[0] if len(args) == 1 and isinstance(args[0], (tuple, list)) else args
+        numel = 1
+        for dim in shape:
+            numel *= int(dim)
+        elem_size = torch.tensor([], dtype=kwargs.get("dtype", torch.float32)).element_size()
+        nbytes = numel * elem_size
+        if live_state["bytes"] + nbytes > budget_bytes:
+            if numel == 65536 and live_state["idx_65k_ok"]:
+                live_state["val_65k_oom"] = True
+            raise torch.OutOfMemoryError("simulated 256 KiB budget OOM on second buffer")
+        tensor = real_empty_partial(*args, **kwargs)
+        live_state["bytes"] += nbytes
+        if numel == 65536:
+            live_state["idx_65k_ok"] = True
+        weakref.finalize(tensor, _release_tracked, nbytes)
+        return tensor
+
+    overflow_bias_5 = ((2, 1.5), (3, -2.5), (4, 3.0), (5, 0.5), (6, -1.0))
+    partial_logits = torch.zeros((1, 16), dtype=torch.float32, device="cuda")
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "empty", _budgeted_cuda_empty)
+        partial_cache.apply_bias(partial_logits, [_mock_req(610, 1, overflow_bias_5)], rows_1)
+    assert live_state["idx_65k_ok"] and live_state["val_65k_oom"]
+    assert partial_cache._stream_scratch is not None
+    assert partial_cache._stream_scratch.capacity == 16384
+    for idx, val in overflow_bias_5:
+        assert float(partial_logits[0, idx]) == val
+    partial_cache.release_slot(0, request_id=609)
+    partial_cache.release_slot(1, request_id=610)
+    partial_cache._evict_inactive(force_all=True)
+
+    # Tight-budget overflow (meta_ring + 5 optional GPU uploads == 8,371,200 bytes, and
+    # exact zero-headroom meta_ring + min_scratch + 5 GPU uploads == 8,379,392 bytes):
+    # both simultaneous 6-at-once AND sequential 5-then-1 admission must stay within budget
+    # (using reserved minimum scratch when no extra headroom remains) and produce exact logits
+    # for all 6 distinct 201,088-entry FP32 biases without OOM.
+    mixed_vocab = 201088
+    base_dense_pairs = [(i, 0.25) for i in range(mixed_vocab)]
+    mixed_biases = []
+    for k in range(6):
+        pairs = list(base_dense_pairs)
+        pairs[0] = (0, float(1.0 + k))
+        pairs[-1] = (mixed_vocab - 1, float(-1.0 - k))
+        mixed_biases.append(tuple(pairs))
+
+    # (budget_bytes, sequential, expect_5_gpu_before_6th)
+    tight_cases = [
+        (8_371_200, False, False),  # 6-at-once under meta_ring + 5 uploads
+        (8_371_200, True, False),  # 5-then-1 under meta_ring + 5 uploads
+        (8_379_392, True, True),  # 5-then-1 with 0 B free after 5 GPU uploads (+min_scratch)
+    ]
+    for case_idx, (mixed_budget, sequential, expect_5_gpu) in enumerate(tight_cases):
+        mixed_cache = EmbeddingBiasCache(
+            logit_dtype=torch.float32,
+            vocab_size=mixed_vocab,
+            max_seq_slots=4096,
+            device=torch.device("cuda"),
+        )
+        mixed_live = {"bytes": 0}
+        failed_scratch_caps: list[int] = []
+
+        def _release_mixed(nbytes: int, live_ref=mixed_live) -> None:
+            live_ref["bytes"] -= nbytes
+
+        def _mixed_budget_empty(
+            *args,
+            live_ref=mixed_live,
+            caps_log=failed_scratch_caps,
+            limit_bytes=mixed_budget,
+            release_fn=_release_mixed,
+            **kwargs,
+        ):
+            dev = kwargs.get("device")
+            if dev is None or torch.device(dev).type != "cuda":
+                return real_empty_partial(*args, **kwargs)
+            shape = args[0] if len(args) == 1 and isinstance(args[0], (tuple, list)) else args
+            numel = 1
+            for dim in shape:
+                numel *= int(dim)
+            elem_size = torch.tensor([], dtype=kwargs.get("dtype", torch.float32)).element_size()
+            nbytes = numel * elem_size
+            if live_ref["bytes"] + nbytes > limit_bytes:
+                if numel in (65536, 16384, 4096):
+                    caps_log.append(numel)
+                raise torch.OutOfMemoryError("simulated tight-budget mixed-batch OOM")
+            tensor = real_empty_partial(*args, **kwargs)
+            live_ref["bytes"] += nbytes
+            weakref.finalize(tensor, release_fn, nbytes)
+            return tensor
+
+        req_base = 620 + case_idx * 10
+        mixed_reqs = []
+        for k in range(6):
+            b_k = mixed_biases[k]
+            req_k = _mock_req(req_base + k, k, b_k)
+            req_k._validated_embedding_bias_meta = (b_k, mixed_vocab - 1, float(1.0 + k))
+            mixed_reqs.append(req_k)
+
+        mixed_logits = torch.zeros((6, mixed_vocab), dtype=torch.float32, device="cuda")
+        first5_logits = (
+            torch.zeros((5, mixed_vocab), dtype=torch.float32, device="cuda")
+            if sequential
+            else None
+        )
+        rows_5 = torch.ones(5, dtype=torch.int32)
+        rows_6 = torch.ones(6, dtype=torch.int32)
+        with monkeypatch.context() as mp:
+            mp.setattr(torch, "empty", _mixed_budget_empty)
+            if first5_logits is not None:
+                mixed_cache.apply_bias(first5_logits, mixed_reqs[:5], rows_5)
+                if expect_5_gpu:
+                    assert len(mixed_cache._bias_payloads) == 5
+                    assert len(mixed_cache._host_payloads) == 0
+                    assert mixed_live["bytes"] == mixed_budget
+                for k in range(5):
+                    assert float(first5_logits[k, 0]) == float(1.0 + k)
+                    assert float(first5_logits[k, mixed_vocab - 1]) == float(-1.0 - k)
+                failed_scratch_caps.clear()
+            mixed_cache.apply_bias(mixed_logits, mixed_reqs, rows_6)
+        del first5_logits
+        assert (mixed_cache._stream_scratch or mixed_cache._min_stream_scratch) is not None
+        assert len(mixed_cache._host_payloads) >= 1
+        assert len(mixed_cache._bias_payloads) + len(mixed_cache._host_payloads) == 6
+        if expect_5_gpu:
+            assert len(mixed_cache._bias_payloads) == 5
+            assert len(mixed_cache._host_payloads) == 1
+            # No redundant optional scratch probes within a single update.
+            assert len(failed_scratch_caps) == len(set(failed_scratch_caps))
+        for k in range(6):
+            assert float(mixed_logits[k, 0]) == float(1.0 + k)
+            assert float(mixed_logits[k, 100000]) == 0.25
+            assert float(mixed_logits[k, mixed_vocab - 1]) == float(-1.0 - k)
+        for k in range(6):
+            mixed_cache.release_slot(k, request_id=req_base + k)
+        mixed_cache._evict_inactive(force_all=True)
+        assert len(mixed_cache._bias_payloads) == 0
+        assert len(mixed_cache._host_payloads) == 0
+        assert mixed_cache._min_stream_scratch is None
+        assert mixed_cache._stream_scratch is None
+        assert len(mixed_cache._meta_ring) == 0
+        assert mixed_live["bytes"] == 0
+        del mixed_logits, mixed_cache, mixed_reqs
+
+    # Tight sub-8 KiB budget & failure isolation guarantees:
+    # (1) Under 331,776 B (meta_ring 327,680 B + 4 KiB remaining), _ensure_min_stream_scratch
+    #     steps down below the default 1,024-entry reservation (without probing larger scratch
+    #     sizes in that same update) so both an initial 512-entry bias AND a subsequent
+    #     2,500-entry bias produce exact logits, drain releases tracked bytes to 0 immediately
+    #     without gc.collect(), and immediate readmission succeeds under the same budget.
+    # (1b) On a cold 327,680-byte failure (ring fits, zero bytes left for even 1-entry scratch),
+    #      catching the OOM releases the metadata ring immediately without gc.collect().
+    # (2) Under GPU memory pressure (further CUDA allocations denied) plus a host payload
+    #     allocation failure on a second bias, an existing live GPU bias stays intact and
+    #     decodable with zero extra allocations (no KeyError).
+    # (3) Under GPU memory pressure plus a host allocation failure while reactivating an
+    #     inactive GPU bias alongside a new host bias, zero orphaned host payloads are left,
+    #     so _evict_inactive(force_all=True) drains all ring/scratch buffers back to 0.
+    tight_min_cache = EmbeddingBiasCache(
+        logit_dtype=torch.float32,
+        vocab_size=4096,
+        max_seq_slots=4096,
+        device=torch.device("cuda"),
+    )
+    tight_min_live = {"bytes": 0}
+    tight_failed_caps: list[int] = []
+
+    def _release_tight_min(nbytes: int) -> None:
+        tight_min_live["bytes"] -= nbytes
+
+    def _tight_min_empty(*args, **kwargs):
+        dev = kwargs.get("device")
+        if dev is None or torch.device(dev).type != "cuda":
+            return real_empty_partial(*args, **kwargs)
+        shape = args[0] if len(args) == 1 and isinstance(args[0], (tuple, list)) else args
+        numel = 1
+        for dim in shape:
+            numel *= int(dim)
+        elem_size = torch.tensor([], dtype=kwargs.get("dtype", torch.float32)).element_size()
+        nbytes = numel * elem_size
+        if tight_min_live["bytes"] + nbytes > 331_776:
+            if numel in (65536, 16384, 4096, 1024):
+                tight_failed_caps.append(numel)
+            raise torch.OutOfMemoryError("tight 331,776-byte budget OOM")
+        tensor = real_empty_partial(*args, **kwargs)
+        tight_min_live["bytes"] += nbytes
+        weakref.finalize(tensor, _release_tight_min, nbytes)
+        return tensor
+
+    import gc
+
+    bias_512 = tuple((i, 1.5) for i in range(512))
+    bias_2500 = tuple((i, -2.5) for i in range(2500))
+    req_512 = _mock_req(660, 0, bias_512)
+    req_2500 = _mock_req(661, 1, bias_2500)
+    logits_512 = torch.zeros((1, 4096), dtype=torch.float32, device="cuda")
+    logits_both = torch.zeros((2, 4096), dtype=torch.float32, device="cuda")
+    logits_readmit = torch.zeros((2, 4096), dtype=torch.float32, device="cuda")
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(torch, "empty", _tight_min_empty)
+            tight_min_cache.apply_bias(logits_512, [req_512], rows_1)
+            # After stepping down the initial reservation, do not probe larger scratch sizes
+            # in the same update while no memory was reclaimed.
+            assert not any(c > 1024 for c in tight_failed_caps)
+            assert len(tight_failed_caps) == len(set(tight_failed_caps))
+            tight_min_cache.apply_bias(
+                logits_both, [req_512, req_2500], torch.ones(2, dtype=torch.int32)
+            )
+            assert tight_min_cache._min_stream_scratch is not None
+            assert 0 < tight_min_cache._min_stream_scratch.capacity < 1024
+            assert float(logits_512[0, 0]) == 1.5 and float(logits_512[0, 511]) == 1.5
+            assert float(logits_both[0, 0]) == 1.5 and float(logits_both[0, 511]) == 1.5
+            assert float(logits_both[1, 0]) == -2.5 and float(logits_both[1, 2499]) == -2.5
+            tight_min_cache.release_slot(0, request_id=660)
+            tight_min_cache.release_slot(1, request_id=661)
+            tight_min_cache._evict_inactive(force_all=True)
+            assert len(tight_min_cache._bias_payloads) == 0
+            assert len(tight_min_cache._host_payloads) == 0
+            assert tight_min_cache._min_stream_scratch is None
+            assert tight_min_cache._stream_scratch is None
+            assert len(tight_min_cache._meta_ring) == 0
+            # Tracked bytes must drop to 0 immediately by refcounting (with cyclic GC
+            # disabled), allowing immediate readmission under the same budget.
+            assert tight_min_live["bytes"] == 0
+            req_512_r = _mock_req(662, 0, bias_512)
+            req_2500_r = _mock_req(663, 1, bias_2500)
+            tight_min_cache.apply_bias(
+                logits_readmit, [req_512_r, req_2500_r], torch.ones(2, dtype=torch.int32)
+            )
+            assert float(logits_readmit[0, 0]) == 1.5 and float(logits_readmit[0, 511]) == 1.5
+            assert float(logits_readmit[1, 0]) == -2.5 and float(logits_readmit[1, 2499]) == -2.5
+            tight_min_cache.release_slot(0, request_id=662)
+            tight_min_cache.release_slot(1, request_id=663)
+            tight_min_cache._evict_inactive(force_all=True)
+            assert tight_min_live["bytes"] == 0
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+    del tight_min_cache, logits_512, logits_both, logits_readmit
+
+    # Cold failure at 327,680 B (exact _meta_ring size, 0 B left for scratch): catching the
+    # OOM must release the metadata ring immediately by refcounting (cyclic GC disabled).
+    cold_cache = EmbeddingBiasCache(
+        logit_dtype=torch.float32,
+        vocab_size=4096,
+        max_seq_slots=4096,
+        device=torch.device("cuda"),
+    )
+    cold_live = {"bytes": 0}
+
+    def _release_cold(nbytes: int) -> None:
+        cold_live["bytes"] -= nbytes
+
+    def _cold_327k_empty(*args, **kwargs):
+        dev = kwargs.get("device")
+        if dev is None or torch.device(dev).type != "cuda":
+            return real_empty_partial(*args, **kwargs)
+        shape = args[0] if len(args) == 1 and isinstance(args[0], (tuple, list)) else args
+        numel = 1
+        for dim in shape:
+            numel *= int(dim)
+        elem_size = torch.tensor([], dtype=kwargs.get("dtype", torch.float32)).element_size()
+        nbytes = numel * elem_size
+        if cold_live["bytes"] + nbytes > 327_680:
+            raise torch.OutOfMemoryError("cold 327,680-byte budget OOM")
+        tensor = real_empty_partial(*args, **kwargs)
+        cold_live["bytes"] += nbytes
+        weakref.finalize(tensor, _release_cold, nbytes)
+        return tensor
+
+    logits_cold = torch.zeros((1, 4096), dtype=torch.float32, device="cuda")
+    caught_cold_oom: torch.OutOfMemoryError | None = None
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(torch, "empty", _cold_327k_empty)
+            try:
+                cold_cache.apply_bias(logits_cold, [_mock_req(664, 0, bias_512)], rows_1)
+            except torch.OutOfMemoryError as exc:
+                caught_cold_oom = exc
+        assert caught_cold_oom is not None
+        assert len(cold_cache._meta_ring) == 0
+        assert cold_cache._min_stream_scratch is None
+        assert cold_cache._stream_scratch is None
+        assert cold_live["bytes"] == 0
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+    del caught_cold_oom, cold_cache, logits_cold
+
+    fail_host_cache = EmbeddingBiasCache(
+        logit_dtype=torch.float32,
+        vocab_size=4096,
+        max_seq_slots=4096,
+        device=torch.device("cuda"),
+        max_cached_entries=2048,
+    )
+    bias_live = tuple((i, 2.0) for i in range(512))
+    bias_overflow = tuple((i, -3.0) for i in range(2500))
+    req_live = _mock_req(670, 0, bias_live)
+    req_overflow = _mock_req(671, 1, bias_overflow)
+    logits_live = torch.zeros((1, 4096), dtype=torch.float32, device="cuda")
+    fail_host_cache.apply_bias(logits_live, [req_live], rows_1)
+    assert float(logits_live[0, 0]) == 2.0
+
+    orig_build_host = fail_host_cache._build_host_payload
+
+    def _deny_cuda_while_gpu_populated(*args, cache_ref=fail_host_cache, **kwargs):
+        dev = kwargs.get("device")
+        if (
+            dev is not None
+            and torch.device(dev).type == "cuda"
+            and len(cache_ref._bias_payloads) > 0
+        ):
+            raise torch.OutOfMemoryError("simulated GPU pressure during host failure")
+        return real_empty_partial(*args, **kwargs)
+
+    def _fail_any_host_build(*args, **kwargs):
+        raise MemoryError("simulated host value-buffer failure")
+
+    def _fail_overflow_host_build(bias, *args, **kwargs):
+        if len(bias) == len(bias_overflow):
+            raise MemoryError("simulated host value-buffer failure")
+        return orig_build_host(bias, *args, **kwargs)
+
+    logits_live_fail = torch.zeros((2, 4096), dtype=torch.float32, device="cuda")
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "empty", _deny_cuda_while_gpu_populated)
+        mp.setattr(fail_host_cache, "_build_host_payload", _fail_any_host_build)
+        with pytest.raises(MemoryError, match="simulated host value-buffer failure"):
+            fail_host_cache.apply_bias(
+                logits_live_fail,
+                [req_live, req_overflow],
+                torch.ones(2, dtype=torch.int32),
+            )
+    del logits_live_fail
+    # Existing live GPU request must remain intact and decodable with zero extra allocations
+    # even while GPU memory pressure persists.
+    assert len(fail_host_cache._bias_payloads) == 1
+    assert len(fail_host_cache._host_payloads) == 0
+    assert fail_host_cache._stream_scratch is None
+    logits_retry = torch.zeros((1, 4096), dtype=torch.float32, device="cuda")
+    allocs_before_retry = torch.cuda.memory_stats()["allocation.all.allocated"]
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "empty", _deny_cuda_while_gpu_populated)
+        fail_host_cache.apply_bias(logits_retry, [req_live], rows_1)
+    assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs_before_retry
+    assert float(logits_retry[0, 0]) == 2.0
+    fail_host_cache.release_slot(0, request_id=670)
+    fail_host_cache._evict_inactive(force_all=True)
+
+    # Reactivate a 2,048-entry inactive bias under GPU pressure alongside a failing new host
+    # bias; draining inactive payloads afterwards must release all ring/scratch buffers to 0.
+    bias_2048 = tuple((i, 1.25) for i in range(2048))
+    req_inact_1 = _mock_req(680, 0, bias_2048)
+    fail_host_cache.apply_bias(
+        torch.zeros((1, 4096), dtype=torch.float32, device="cuda"),
+        [req_inact_1],
+        rows_1,
+    )
+    fail_host_cache.release_slot(0, request_id=680)
+    assert len(fail_host_cache._inactive_bias_ids) == 1
+    req_inact_2 = _mock_req(681, 0, bias_2048)
+    logits_inact_fail = torch.zeros((2, 4096), dtype=torch.float32, device="cuda")
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "empty", _deny_cuda_while_gpu_populated)
+        mp.setattr(fail_host_cache, "_build_host_payload", _fail_overflow_host_build)
+        with pytest.raises(MemoryError, match="simulated host value-buffer failure"):
+            fail_host_cache.apply_bias(
+                logits_inact_fail,
+                [req_inact_2, req_overflow],
+                torch.ones(2, dtype=torch.int32),
+            )
+    del logits_inact_fail
+    assert len(fail_host_cache._host_payloads) == 0
+    assert len(fail_host_cache._inactive_bias_ids) == 1
+    fail_host_cache._evict_inactive(force_all=True)
+    assert len(fail_host_cache._bias_payloads) == 0
+    assert len(fail_host_cache._host_payloads) == 0
+    assert fail_host_cache._min_stream_scratch is None
+    assert fail_host_cache._stream_scratch is None
+    assert len(fail_host_cache._meta_ring) == 0
+    del fail_host_cache, logits_live, logits_retry
 
     def _make_fake_v2_kv(freed_req_ids: set[int]):
         class _FakeV2KvManager(KVCacheManagerV2):

@@ -332,7 +332,7 @@ class SampleStateTensorsHostTorch(SampleStateTensors):
     the ring hand-off, and a receiving rank would otherwise pair the compact buffer
     with an outer flag left at its default."""
     invalid_embedding_bias_requests: list[tuple[int, str]] | None = None
-    """Per-request embedding-bias validation or payload-allocation failures isolated on the
+    """Per-request deterministic embedding-bias validation failures isolated on the
     sampling stage; stored here so pipeline-parallel hand-off retires them on every stage."""
 
     def finish_reasons_list(self) -> FinishReasonsList:

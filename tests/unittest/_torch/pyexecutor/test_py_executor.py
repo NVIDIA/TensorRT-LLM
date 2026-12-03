@@ -6407,3 +6407,400 @@ def test_embedding_bias_admission_validation(monkeypatch: pytest.MonkeyPatch) ->
     assert set(unk_err_by_id) == {21, 22}
     assert "Duplicate embedding bias token index: 10" in unk_err_by_id[21]
     assert "must be non-negative" in unk_err_by_id[22]
+
+    # Fast-path validation invariants: exact normalized sorted tuple returns itself,
+    # unsorted valid tuple preserves exact max_idx/max_abs_val, unsorted duplicate raises,
+    # and dense tensor normalization via executor_request_to_llm_request shares immutable
+    # metadata with n>1 child requests so _validate_embedding_bias runs in O(1).
+    sorted_exact = ((1, 0.5), (5, -2.5), (10, 1.0))
+    norm_exact, _, _, exact_max_idx, exact_max_abs = validate_embedding_bias(
+        sorted_exact, vocab_size=32, return_arrays=False
+    )
+    assert norm_exact is sorted_exact
+    assert exact_max_idx == 10 and exact_max_abs == 2.5
+
+    unsorted_valid = ((5, 1.0), (2, 2.0), (7, -3.5), (4, 0.5))
+    norm_unsorted, _, _, uns_max_idx, uns_max_abs = validate_embedding_bias(
+        unsorted_valid, vocab_size=32, return_arrays=False
+    )
+    assert norm_unsorted is unsorted_valid
+    assert uns_max_idx == 7 and uns_max_abs == 3.5
+
+    with pytest.raises(ValueError, match="Duplicate embedding bias token index: 5"):
+        validate_embedding_bias(((5, 1.0), (2, 2.0), (5, 3.0)), vocab_size=32, return_arrays=False)
+
+    from tensorrt_llm._torch.pyexecutor.llm_request import executor_request_to_llm_request
+    from tensorrt_llm.bindings import executor as tllm_executor
+
+    dense_bias = torch.zeros(32, dtype=torch.float32)
+    dense_bias[3] = 1.25
+    dense_bias[29] = -4.5
+    raw_exec_req = tllm_executor.Request(
+        input_token_ids=[1, 2],
+        max_tokens=4,
+        streaming=False,
+        sampling_config=SamplingParams(n=3, temperature=0.8)._get_sampling_config(),
+        output_config=tllm_executor.OutputConfig(),
+        embedding_bias=dense_bias,
+    )
+    parent_req = executor_request_to_llm_request(
+        req_id=30,
+        executor_request=raw_exec_req,
+        child_req_ids=[31, 32],
+        exclude_last_generation_logits=False,
+        vocab_size=32,
+    )
+    assert parent_req.py_embedding_bias == ((3, 1.25), (29, -4.5))
+    assert len(parent_req.child_requests) == 2
+    for child in parent_req.child_requests:
+        assert child.py_embedding_bias is parent_req.py_embedding_bias
+        assert child._validated_embedding_bias_meta is parent_req._validated_embedding_bias_meta
+
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            py_executor_mod,
+            "validate_embedding_bias",
+            Mock(side_effect=AssertionError("should use O(1) pre-validated metadata")),
+        )
+        executor._validate_embedding_bias(parent_req)
+        for child in parent_req.child_requests:
+            executor._validate_embedding_bias(child)
+        # Narrower vocab_size still rejects out-of-range in O(1).
+        narrow_executor = _build_real_cpu_executor(vocab_size=20)
+        with pytest.raises(ValueError, match=r"Embedding bias index must be in \[0, 19\]"):
+            narrow_executor._validate_embedding_bias(parent_req)
+
+    # Non-finite dense tensor still defers ValueError cleanly through validation_error.
+    nan_dense = torch.zeros(32, dtype=torch.float32)
+    nan_dense[4] = float("nan")
+    nan_raw = tllm_executor.Request(
+        input_token_ids=[1, 2],
+        max_tokens=4,
+        streaming=False,
+        sampling_config=SamplingParams()._get_sampling_config(),
+        output_config=tllm_executor.OutputConfig(),
+        embedding_bias=nan_dense,
+    )
+    nan_req = executor_request_to_llm_request(
+        req_id=33,
+        executor_request=nan_raw,
+        child_req_ids=[],
+        exclude_last_generation_logits=False,
+        vocab_size=32,
+    )
+    with pytest.raises(ValueError, match="Embedding bias values must be finite"):
+        nan_req.raise_if_validation_failed()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("enable_attention_dp", [False, True])
+def test_embedding_bias_v2_preemption_and_hot_loop_fast_path(
+    enable_attention_dp: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify V2 deferred preemption + bias rejection retirement (ADP & non-ADP) and hot-loop guard.
+
+    A request parked in KVCacheManagerV2._pending_preemption with an open KV-connector save
+    and subsequently marked with _embedding_bias_rejected_error must stay parked through
+    _handle_responses (no premature page release or ADP _kv_connector_fail), and once the
+    connector reports its save complete with no other traffic, _resume_preempted_request
+    must deliver exactly one error response, drop any held cancellation, never re-admit for
+    re-prefill, and release KV pages only after the save finishes.
+    """
+    import datetime
+    from contextlib import nullcontext
+
+    import tensorrt_llm._torch.pyexecutor.py_executor as executor_module
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm.llmapi.llm_args import KvCacheConnectorConfig
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    fake_stream = Mock()
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "Stream", Mock)
+    monkeypatch.setattr(torch.cuda, "Event", Mock)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_a, **_kw: fake_stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: nullcontext())
+    monkeypatch.setattr(executor_module, "distributed_warmup_guard", lambda *_: nullcontext())
+    req_queue_mock = Mock()
+    req_queue_mock.pending_cancellation_ids.return_value = set()
+    req_queue_mock.active = True
+    monkeypatch.setattr(executor_module, "ExecutorRequestQueue", Mock(return_value=req_queue_mock))
+    monkeypatch.setattr(executor_module, "mpi_disabled", lambda: True)
+    monkeypatch.setattr(PyExecutor, "_set_global_steady_clock_offset", lambda _self: None)
+    monkeypatch.setattr(PyExecutor, "_emit_initial_stats", lambda _self: None)
+    monkeypatch.setattr(PyExecutor, "start_worker", lambda _self: None)
+    monkeypatch.setattr(executor_module, "has_state_layers", lambda _mgr: False)
+    monkeypatch.setattr(
+        executor_module,
+        "build_kv_cache_layout_v2",
+        lambda _mgr: types.SimpleNamespace(groups=[types.SimpleNamespace(window_size=None)]),
+    )
+    monkeypatch.setattr(PyExecutor, "_reject_non_gpu_cache_tiers", staticmethod(lambda _mgr: None))
+    monkeypatch.setenv("TRTLLM_GPU_KEEPALIVE", "0")
+
+    class _PreemptionV2Double(KVCacheManagerV2):
+        def __init__(self, connector_mgr) -> None:
+            self.kv_connector_manager = connector_mgr
+            self.is_draft = False
+            self.is_estimating_kv_cache = False
+            self.event_buffer_max_size = 0
+            self.enable_block_reuse = True
+            self.enable_partial_reuse = False
+            self.inforward_snapshot_rows = 0
+            self.enable_joint_kv_cache_reuse = False
+            self.tokens_per_block = 128
+            self._pending_preemption: dict[int, LlmRequest] = {}
+            self.freed_while_save_open: list[int] = []
+            self.freed_after_save: list[int] = []
+
+        def get_page_indices_by_layer_group(self, _req):
+            return [[1, 2]]
+
+        def get_cache_indices(self, _req):
+            return [1, 2]
+
+        def get_kv_cache_stats(self):
+            return types.SimpleNamespace(max_num_blocks=8)
+
+        def get_max_resource_count(self):
+            return 8
+
+        def get_primary_block_counts(self):
+            return (0, 8)
+
+        def free_resources(self, req):
+            assert self.kv_connector_manager is not None
+            if self.kv_connector_manager.has_outstanding_save(req.request_id):
+                self.freed_while_save_open.append(req.py_request_id)
+            else:
+                self.freed_after_save.append(req.py_request_id)
+
+    class _ConnectorDouble:
+        def __init__(self) -> None:
+            self.capacity_only = False
+            self.enable_attention_dp = enable_attention_dp
+            self.open_saves: dict[int, LlmRequest] = {}
+            self.finished_queue: list[LlmRequest] = []
+            self.worker = types.SimpleNamespace(
+                wait_for_save=Mock(),
+                register_kv_cache_layout=Mock(),
+            )
+            self.configure_prefix_reservations = Mock()
+            self.reject_flat_only_scheduler = Mock()
+            self.warn_flat_scheduler_under_swa = Mock()
+            self.wait_for_initialization = Mock()
+
+        def request_finished(self, req, _block_ids, _by_layer_group=None) -> bool:
+            req.state = LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
+            self.open_saves[req.request_id] = req
+            return True
+
+        def has_outstanding_save(self, req_id: int) -> bool:
+            return req_id in self.open_saves
+
+        def has_pending_transfers(self, req_id: int) -> bool:
+            return req_id in self.open_saves
+
+        def get_pending_transfer_requests(self) -> dict[int, LlmRequest]:
+            return dict(self.open_saves)
+
+        def complete_save(self, req_id: int) -> None:
+            req = self.open_saves.pop(req_id)
+            self.finished_queue.append(req)
+
+        def get_finished(self) -> list[LlmRequest]:
+            out = list(self.finished_queue)
+            self.finished_queue.clear()
+            return out
+
+        def take_finished_load_terminations(self) -> list[LlmRequest]:
+            return []
+
+        def defer_load_termination(self, _req) -> bool:
+            return False
+
+        def release_unstarted_prefix_loads(self, _req) -> None:
+            return None
+
+    connector = _ConnectorDouble()
+    kv_mgr = _PreemptionV2Double(connector)
+    resource_manager = types.SimpleNamespace(
+        resource_managers={
+            ResourceManagerType.KV_CACHE_MANAGER: kv_mgr,
+        },
+        get_resource_manager=lambda t: kv_mgr
+        if t == ResourceManagerType.KV_CACHE_MANAGER
+        else None,
+        get_request_kv_block_budgets=lambda _req: (),
+        free_resources=lambda req: kv_mgr.free_resources(req),
+        shutdown=Mock(),
+    )
+    scheduler = types.SimpleNamespace(can_schedule=lambda _reqs: True)
+    dist = types.SimpleNamespace(
+        rank=0,
+        tp_rank=0,
+        tp_size=1,
+        pp_rank=0,
+        pp_size=1,
+        cp_rank=0,
+        cp_size=1,
+        world_size=1,
+        has_pp=False,
+        is_first_pp_rank=True,
+        is_last_pp_rank=True,
+        is_second_last_pp_rank=False,
+        mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
+        barrier=Mock(),
+        allgather=lambda x, **_kw: [x],
+        tp_allgather=lambda x, **_kw: [x],
+        tp_allgather_int64=lambda x: torch.tensor([x], dtype=torch.int64),
+        tp_gather=lambda x: [x],
+    )
+    engine = types.SimpleNamespace(
+        enable_attention_dp=enable_attention_dp,
+        spec_config=None,
+        is_spec_decode=False,
+        enable_in_graph_sampling=False,
+        enable_overlap_headroom=False,
+        mm_encoder_item_scheduling_enabled=False,
+        spec_decode_fast_paths=False,
+        uses_torch_compile=False,
+        cuda_graph_runner=types.SimpleNamespace(enabled=False, padding_enabled=False),
+        model=torch.nn.Module(),
+        max_num_tokens=32,
+        encoder_max_num_tokens=None,
+        llm_args=types.SimpleNamespace(
+            max_stats_len=1,
+            max_num_tokens=32,
+            print_iter_log=False,
+            enable_iter_perf_stats=False,
+            enable_iter_req_stats=False,
+            iter_perf_stats_interval=1,
+            stream_interval=1,
+            return_perf_metrics=False,
+            attention_dp_config=None,
+            kv_connector_config=KvCacheConnectorConfig(
+                connector_module="dummy",
+                connector_scheduler_class="DummyScheduler",
+                connector_worker_class="DummyWorker",
+            ),
+            batch_wait_timeout_ms=0,
+            batch_wait_timeout_iters=0,
+            batch_wait_max_tokens_ratio=0,
+            enable_client_io_during_gpu_wait=False,
+        ),
+        get_max_num_sequences=lambda: 8,
+        warmup=lambda _resources: None,
+        warmup_scope=nullcontext,
+        register_beam_histories_callable=Mock(),
+        release_request=Mock(),
+    )
+
+    def _sampler_update_requests(sample_state, _rm=None):
+        host = getattr(sample_state, "host", None)
+        invalid = getattr(host, "invalid_embedding_bias_requests", None) or ()
+        by_id = {req.py_request_id: req for req in getattr(sample_state, "requests", ())}
+        for req_id, err_msg in invalid:
+            req = by_id.get(req_id)
+            if req is not None:
+                req._embedding_bias_rejected_error = err_msg
+
+    sampler = types.SimpleNamespace(
+        validate_request=Mock(),
+        release_request=Mock(),
+        update_requests=_sampler_update_requests,
+        is_generation_model=lambda: True,
+    )
+    executor = PyExecutor(
+        resource_manager,
+        scheduler,
+        engine,
+        sampler,
+        dist,
+        max_num_sequences=8,
+        disable_overlap_scheduler=False,
+        kv_connector_manager=connector,
+    )
+    assert executor._is_kv_manager_v2 is True
+    assert executor._kv_connector_moves_kv is True
+
+    # 1. Hot-loop fast path before any bias rejection has been seen.
+    assert executor._embedding_bias_rejection_seen is False
+    sent_args: list[object] = []
+    executor.disagg.send_completed_context = lambda reqs: sent_args.append(reqs)
+    dummy_scheduled: list[LlmRequest] = []
+    executor._send_kv_async(dummy_scheduled)
+    assert sent_args == [dummy_scheduled] and sent_args[0] is dummy_scheduled
+
+    # SpecSampler-like host (no invalid_embedding_bias_requests) and None sample_state keep flag False.
+    executor._update_requests(types.SimpleNamespace(host=types.SimpleNamespace(), requests=[]))
+    with monkeypatch.context() as mp:
+        mp.setattr(executor, "_handle_errors", Mock())
+        executor._update_requests(None)
+    assert executor._embedding_bias_rejection_seen is False
+
+    # 2. Park a request in V2 _pending_preemption with an open connector save, then reject
+    # its embedding bias during _update_requests (matching overlap batch N vs N+1 preemption).
+    victim = LlmRequest(
+        request_id=77,
+        max_new_tokens=4,
+        input_tokens=[1, 2],
+        sampling_config=SamplingConfig(SamplingParams()._get_sampling_config()),
+        seq_slot=0,
+        is_streaming=False,
+        embedding_bias=((0, 1e100),),
+    )
+    victim.state = LlmRequestState.GENERATION_IN_PROGRESS
+    executor.active_requests = [victim]
+    executor.canceled_req_ids = [77]
+    executor.previous_batch = types.SimpleNamespace(
+        scheduled_requests=types.SimpleNamespace(all_requests=lambda: [victim])
+    )
+
+    assert kv_mgr.preempt_request(victim) is False
+    assert kv_mgr.is_preemption_pending(victim)
+    assert connector.has_outstanding_save(77)
+
+    sample_state = types.SimpleNamespace(
+        requests=[victim],
+        host=types.SimpleNamespace(
+            invalid_embedding_bias_requests=[(77, "Embedding bias values must be finite")]
+        ),
+    )
+    executor._update_requests(sample_state)
+    assert executor._embedding_bias_rejection_seen is True
+    assert victim._embedding_bias_rejected_error == "Embedding bias values must be finite"
+
+    # _save_kv_to_connector_async sees the outstanding save and adds no duplicate claim;
+    # _handle_responses must keep the parked victim active with no premature release or ADP crash.
+    executor._save_kv_to_connector_async([victim])
+    assert executor.async_transfer_manager is not None
+    assert 77 not in executor.async_transfer_manager.requests_in_transfer()
+    executor._handle_responses()
+    assert executor.active_requests == [victim]
+    assert kv_mgr.freed_while_save_open == []
+    assert kv_mgr.freed_after_save == []
+    assert executor.await_responses(timeout=datetime.timedelta(seconds=0.05)) == []
+
+    # 3. Complete the connector save with no other traffic: pages release after save completion,
+    # exactly one error response is delivered, cancellation id is cleared, and no re-prefill occurs.
+    connector.complete_save(77)
+    executor._kv_connector_terminate_requests()
+
+    assert kv_mgr.freed_while_save_open == []
+    assert 77 in kv_mgr.freed_after_save
+    assert not kv_mgr.has_pending_preemption()
+    assert executor.active_requests == []
+    assert executor.canceled_req_ids == []
+    assert victim.state == LlmRequestState.GENERATION_COMPLETE
+    assert sampler.release_request.call_count == 1
+    resps = executor.await_responses(timeout=datetime.timedelta(seconds=0.5))
+    err_resps = [r for r in resps if not isinstance(r, list) and r.has_error()]
+    assert len(err_resps) == 1
+    assert err_resps[0].request_id == 77
+    assert "Embedding bias values must be finite" in err_resps[0].error_msg
+    assert executor.await_responses(timeout=datetime.timedelta(seconds=0.05)) == []

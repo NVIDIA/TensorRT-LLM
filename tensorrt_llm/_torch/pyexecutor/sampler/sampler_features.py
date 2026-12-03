@@ -573,6 +573,7 @@ def validate_embedding_bias(
     *,
     vocab_size: int | None = None,
     logit_dtype: torch.dtype | None = None,
+    return_arrays: bool = True,
 ) -> tuple[EmbeddingBias, list[int], list[float], int, float]:
     """Validate and normalize a sparse embedding bias in one shared pass.
 
@@ -585,48 +586,79 @@ def validate_embedding_bias(
     value_dtype = (
         torch.float64 if logit_dtype is None or logit_dtype == torch.float64 else torch.float32
     )
-    norm_pairs: list[tuple[int, float]] = []
+    if type(bias) is not tuple:
+        bias = tuple(bias)
+    _isfinite = math.isfinite
+    has_vocab = vocab_size is not None
+    check_overflow = overflow_threshold != math.inf
+    norm_pairs: list[tuple[int, float]] | None = None
     indices: list[int] = []
     values: list[float] = []
     max_idx = -1
+    prev_idx = -1
+    strictly_increasing = True
     max_abs_val = 0.0
-    for logit_idx, bias_value in bias:
-        if _is_bool_like_index(logit_idx):
-            raise ValueError("Embedding bias token indices must be integers, not bool")
+    for pos, entry in enumerate(bias):
+        logit_idx, bias_value = entry
         if type(logit_idx) is int:
             norm_idx = logit_idx
+            idx_exact = True
         else:
+            idx_exact = False
+            if _is_bool_like_index(logit_idx):
+                raise ValueError("Embedding bias token indices must be integers, not bool")
             try:
                 norm_idx = operator.index(logit_idx)
             except TypeError as e:
                 raise ValueError(
                     f"Embedding bias token indices must be integers, got {logit_idx!r}"
                 ) from e
-        if norm_idx < 0 or (vocab_size is not None and norm_idx >= vocab_size):
+        if norm_idx < 0 or (has_vocab and norm_idx >= vocab_size):
             if vocab_size is not None:
                 raise ValueError(f"Embedding bias index must be in [0, {vocab_size - 1}]")
             raise ValueError("Embedding bias index must be non-negative")
-        norm_val = float(bias_value)
-        abs_val = abs(norm_val)
-        if not math.isfinite(norm_val) or abs_val >= overflow_threshold:
+        if type(bias_value) is float:
+            norm_val = bias_value
+            val_exact = True
+        else:
+            val_exact = False
+            norm_val = float(bias_value)
+        abs_val = -norm_val if norm_val < 0.0 else norm_val
+        if not _isfinite(norm_val) or (check_overflow and abs_val >= overflow_threshold):
             raise ValueError("Embedding bias values must be finite")
-        if norm_idx > max_idx:
-            max_idx = norm_idx
+        if norm_idx > prev_idx:
+            prev_idx = norm_idx
+        else:
+            strictly_increasing = False
+            if prev_idx > max_idx:
+                max_idx = prev_idx
+            if norm_idx > max_idx:
+                max_idx = norm_idx
         if abs_val > max_abs_val:
             max_abs_val = abs_val
-        norm_pairs.append((norm_idx, norm_val))
-        indices.append(norm_idx)
-        values.append(norm_val)
-    if len(set(indices)) != len(indices):
+        if norm_pairs is not None:
+            norm_pairs.append((norm_idx, norm_val))
+        elif not (idx_exact and val_exact and type(entry) is tuple):
+            norm_pairs = list(bias[:pos])
+            norm_pairs.append((norm_idx, norm_val))
+        if return_arrays:
+            indices.append(norm_idx)
+            values.append(norm_val)
+    if strictly_increasing:
+        max_idx = prev_idx
+    elif prev_idx > max_idx:
+        max_idx = prev_idx
+    result_bias = bias if norm_pairs is None else tuple(norm_pairs)
+    if not strictly_increasing:
         seen: set[int] = set()
-        for idx in indices:
+        for idx, _ in result_bias:
             if idx in seen:
                 raise ValueError(f"Duplicate embedding bias token index: {idx}")
             seen.add(idx)
     max_abs_val = validate_embedding_bias_max_abs(
         max_abs_val, overflow_threshold=overflow_threshold, value_dtype=value_dtype
     )
-    return tuple(norm_pairs), indices, values, max_idx, max_abs_val
+    return result_bias, indices, values, max_idx, max_abs_val
 
 
 @dataclass(slots=True)
@@ -642,6 +674,27 @@ class _CachedBiasPayload:
 
 
 @dataclass(slots=True)
+class _HostBiasPayload:
+    indices: torch.Tensor
+    values: torch.Tensor
+    length: int
+
+
+@dataclass(slots=True)
+class _StreamScratch:
+    indices: torch.Tensor
+    values: torch.Tensor
+    idx_ptr: int
+    val_ptr: int
+    capacity: int
+    alloc_stream_id: int
+    alloc_event: torch.cuda.Event
+    done_event: torch.cuda.Event
+    last_stream_id: int | None = None
+    recorded_streams: set[int] = field(default_factory=set)
+
+
+@dataclass(slots=True)
 class _MetaRingSlot:
     buf: torch.Tensor
     done_event: torch.cuda.Event
@@ -652,26 +705,35 @@ class _MetaRingSlot:
 
 
 class EmbeddingBiasCache:
-    """Sparse, deduplicated CUDA cache for per-request embedding biases.
+    """Sparse, deduplicated, memory-bounded CUDA cache for per-request embedding biases.
 
-    Each distinct ``EmbeddingBias`` owns an independent contiguous
-    ``(indices: int32, values: float32 or float64)`` CUDA tensor pair allocated lazily on
-    first use. Per-launch metadata is copied into a lazily pre-allocated stream-event-gated
-    ring of device workspaces (allocated with the first biased payload and freed when the
-    cache empties) so steady-state ``apply_bias`` within ``max_meta_rows`` performs zero
-    device allocations and concurrent slot rebinding on another stream cannot overwrite
-    metadata read by an in-flight kernel. Live requests keep their payloads pinned by
-    reference count; inactive payloads are evicted in LRU order whenever total cached
-    entries or inactive distinct biases exceed their inactive-eviction thresholds, without
-    copying surviving biases or allocating GPU memory during slot release.
+    Each distinct ``EmbeddingBias`` that fits within ``max_cached_entries`` owns an
+    independent contiguous ``(indices: int32, values: float32 or float64)`` CUDA tensor pair
+    allocated lazily on first use. Total GPU-resident payload entries (live + inactive
+    combined) are hard-capped at ``max_cached_entries`` (~8 MiB at ``int32 + float32``,
+    ~12 MiB at ``int32 + float64``): biases that overflow the GPU cache budget (or cannot be
+    uploaded due to GPU memory pressure) stay deduplicated on CPU and stream through a
+    bounded reusable ``<= 512 KiB`` (``<= 768 KiB`` for FP64) scratch buffer in chunks,
+    keeping worst-case GPU memory strictly bounded even under thousands of concurrent
+    distinct dense biases. Per-launch metadata is copied into a lazily pre-allocated
+    stream-event-gated ring of device workspaces (capped under 1 MiB per slot and freed when
+    the cache empties) so steady-state ``apply_bias`` performs zero device allocations and
+    concurrent slot rebinding on another stream cannot overwrite metadata read by an
+    in-flight kernel.
     """
 
-    # Inactive-eviction thresholds on total cached sparse entries (~8 MiB at
-    # int32 + float32) and inactive distinct biases retained for reuse across
-    # consecutive requests. Live payloads remain pinned while referenced.
+    # Hard cap on total GPU-resident sparse entries (live + inactive combined, ~8 MiB at
+    # int32 + float32) and inactive LRU distinct-bias retention cap.
     _MAX_CACHED_ENTRIES = 1 << 20
     _MAX_CACHED_BIASES = 256
     _META_RING_SLOTS = 2
+    # Cap each metadata ring slot to 5 * 16384 * 8 = 640 KiB (< 1 MiB small-pool limit).
+    _MAX_META_RING_ROWS = 16384
+    # Reusable chunked streaming scratch for host-backed overflow biases (65536 * 8 = 512 KiB
+    # at FP32, 768 KiB at FP64, strictly < 1 MiB small-pool limit).
+    _STREAM_CHUNK_ENTRIES = 65536
+    _STREAM_CHUNK_FALLBACKS = (65536, 16384, 4096, 1024)
+    _MIN_STREAM_FALLBACKS = (1024, 512, 256, 64, 1)
 
     def __init__(
         self,
@@ -683,6 +745,7 @@ class EmbeddingBiasCache:
         max_meta_rows: int | None = None,
         max_cached_entries: int = _MAX_CACHED_ENTRIES,
         max_cached_biases: int = _MAX_CACHED_BIASES,
+        stream_chunk_entries: int = _STREAM_CHUNK_ENTRIES,
     ):
         """Initialize an empty lazy embedding-bias cache.
 
@@ -695,11 +758,13 @@ class EmbeddingBiasCache:
             max_seq_slots: Upper bound on request sequence slot indices (``[0, max_seq_slots)``).
             device: Target CUDA device for cached bias payloads.
             max_meta_rows: Row capacity for each pre-allocated per-launch metadata ring slot;
-                defaults to ``max_seq_slots``.
-            max_cached_entries: Inactive-eviction entry threshold across cached sparse entries;
-                must be positive. Live referenced biases are never evicted.
+                defaults to ``max_seq_slots`` (capped to ``_MAX_META_RING_ROWS``).
+            max_cached_entries: Hard cap on total GPU-resident sparse entries across live and
+                inactive cached payloads; overflow biases stream from CPU; must be positive.
             max_cached_biases: Maximum number of unreferenced (inactive) distinct biases retained
                 in LRU order for reuse; must be positive.
+            stream_chunk_entries: Entry capacity of the reusable GPU streaming scratch buffer
+                allocated lazily for host-backed overflow biases; must be positive.
         """
         resolved_device = torch.device(device)
         if resolved_device.type != "cuda":
@@ -715,27 +780,36 @@ class EmbeddingBiasCache:
             raise ValueError(f"max_cached_entries must be positive, got {max_cached_entries}")
         if max_cached_biases <= 0:
             raise ValueError(f"max_cached_biases must be positive, got {max_cached_biases}")
+        if stream_chunk_entries <= 0:
+            raise ValueError(f"stream_chunk_entries must be positive, got {stream_chunk_entries}")
 
         self._device = resolved_device
         self._logit_dtype: torch.dtype | None = None
         self._vocab_size: int | None = None
         self.bind_logits_format(logit_dtype=logit_dtype, vocab_size=vocab_size)
         self._max_seq_slots = max_seq_slots
-        self._max_meta_rows = resolved_meta_rows
+        self._max_meta_rows = min(resolved_meta_rows, self._MAX_META_RING_ROWS)
         self._max_cached_entries = max_cached_entries
         self._max_cached_biases = max_cached_biases
+        self._stream_chunk_entries = stream_chunk_entries
 
         self._next_bias_id = 0
         self._total_entries = 0
+        self._live_entries = 0
 
         # Pre-allocated stream-event-gated ring of [5, max_meta_rows] int64 metadata
         # workspaces; created lazily with the first biased payload so unbiased steps
-        # allocate zero GPU memory and cleared when all cached payloads are evicted.
+        # allocate zero GPU memory and cleared when all payloads are released.
         self._meta_ring: list[_MetaRingSlot] = []
 
         # Content deduplication maps EmbeddingBias -> bias_id only on cache misses so
-        # steady-state steps never hash or compare large bias tuples.
+        # steady-state steps never hash or compare large bias tuples. Each bias_id lives
+        # either in _bias_payloads (GPU-resident, bounded by _max_cached_entries) or in
+        # _host_payloads (CPU-resident overflow, active only, streamed via _stream_scratch).
         self._bias_payloads: dict[int, _CachedBiasPayload] = {}
+        self._host_payloads: dict[int, _HostBiasPayload] = {}
+        self._min_stream_scratch: _StreamScratch | None = None
+        self._stream_scratch: _StreamScratch | None = None
         self._bias_to_id: dict[EmbeddingBias, int] = {}
         self._id_to_bias: dict[int, EmbeddingBias] = {}
 
@@ -743,7 +817,7 @@ class EmbeddingBiasCache:
         # Tracks (request_id, bias_id) per slot without retaining per-slot tuple copies.
         self._slot_to_request: dict[int, tuple[int, int]] = {}
         # Reference count of active bound slots per bias_id (present iff > 0),
-        # and LRU-ordered inactive bias_ids eligible for immediate eviction.
+        # and LRU-ordered inactive GPU bias_ids eligible for immediate eviction.
         self._bias_refcounts: dict[int, int] = {}
         self._inactive_bias_ids: OrderedDict[int, int] = OrderedDict()
 
@@ -789,12 +863,28 @@ class EmbeddingBiasCache:
         self._bias_refcounts[bias_id] = prev + 1
         if prev == 0:
             self._inactive_bias_ids.pop(bias_id, None)
+            payload = self._bias_payloads.get(bias_id)
+            if payload is not None:
+                self._live_entries += payload.length
 
     def _dec_bias_ref(self, bias_id: int) -> None:
         prev = self._bias_refcounts[bias_id]
         if prev == 1:
             del self._bias_refcounts[bias_id]
-            self._inactive_bias_ids[bias_id] = self._bias_payloads[bias_id].length
+            payload = self._bias_payloads.get(bias_id)
+            if payload is not None:
+                self._live_entries -= payload.length
+                self._inactive_bias_ids[bias_id] = payload.length
+            else:
+                self._host_payloads.pop(bias_id, None)
+                evicted_bias = self._id_to_bias.pop(bias_id, None)
+                if evicted_bias is not None:
+                    self._bias_to_id.pop(evicted_bias, None)
+                if not self._host_payloads:
+                    self._stream_scratch = None
+                if not self._bias_payloads and not self._host_payloads:
+                    self._meta_ring.clear()
+                    self._min_stream_scratch = None
         else:
             self._bias_refcounts[bias_id] = prev - 1
 
@@ -803,20 +893,32 @@ class EmbeddingBiasCache:
         *,
         force_all: bool = False,
         preserve_meta_ring: bool = False,
+        target_max_entries: int | None = None,
+        protected_ids: set[int] | None = None,
     ) -> None:
-        """Drop LRU inactive payloads without GPU allocation or copying live biases."""
-        while self._inactive_bias_ids and (
-            force_all
-            or self._total_entries > self._max_cached_entries
-            or len(self._inactive_bias_ids) > self._max_cached_biases
-        ):
-            evicted_id, evicted_len = self._inactive_bias_ids.popitem(last=False)
-            del self._bias_payloads[evicted_id]
-            evicted_bias = self._id_to_bias.pop(evicted_id)
-            del self._bias_to_id[evicted_bias]
-            self._total_entries -= evicted_len
-        if not preserve_meta_ring and not self._bias_payloads and self._meta_ring:
+        """Drop LRU inactive GPU payloads without GPU allocation or copying live biases."""
+        max_entries = self._max_cached_entries if target_max_entries is None else target_max_entries
+        if self._inactive_bias_ids:
+            evict_candidates = [
+                bid
+                for bid in self._inactive_bias_ids
+                if protected_ids is None or bid not in protected_ids
+            ]
+            for evicted_id in evict_candidates:
+                if not force_all and (
+                    self._total_entries <= max_entries
+                    and len(self._inactive_bias_ids) <= self._max_cached_biases
+                ):
+                    break
+                evicted_len = self._inactive_bias_ids.pop(evicted_id)
+                del self._bias_payloads[evicted_id]
+                evicted_bias = self._id_to_bias.pop(evicted_id)
+                del self._bias_to_id[evicted_bias]
+                self._total_entries -= evicted_len
+        if not preserve_meta_ring and not self._bias_payloads and not self._host_payloads:
             self._meta_ring.clear()
+            self._min_stream_scratch = None
+            self._stream_scratch = None
 
     def _allocate_meta_ring(self) -> list[_MetaRingSlot]:
         """Allocate contiguous 1-D metadata ring buffers without mutating ``self._meta_ring``."""
@@ -826,30 +928,175 @@ class EmbeddingBiasCache:
         alloc_stream_id = alloc_stream.cuda_stream
         with torch.inference_mode(False):
             slots: list[_MetaRingSlot] = []
-            for _ in range(self._META_RING_SLOTS):
-                buf = torch.empty(5 * self._max_meta_rows, dtype=torch.int64, device=self._device)
-                alloc_event = torch.cuda.Event()
-                alloc_event.record(alloc_stream)
-                slots.append(
-                    _MetaRingSlot(
-                        buf=buf,
-                        done_event=torch.cuda.Event(),
-                        alloc_stream_id=alloc_stream_id,
-                        alloc_event=alloc_event,
+            buf: torch.Tensor | None = None
+            try:
+                for _ in range(self._META_RING_SLOTS):
+                    buf = torch.empty(
+                        5 * self._max_meta_rows, dtype=torch.int64, device=self._device
                     )
-                )
+                    alloc_event = torch.cuda.Event()
+                    alloc_event.record(alloc_stream)
+                    slots.append(
+                        _MetaRingSlot(
+                            buf=buf,
+                            done_event=torch.cuda.Event(),
+                            alloc_stream_id=alloc_stream_id,
+                            alloc_event=alloc_event,
+                        )
+                    )
+                    buf = None
+            except torch.OutOfMemoryError:
+                buf = None
+                slots.clear()
+                raise
             return slots
 
-    def _bind_slot(self, seq_slot: int, request_id: int, bias_id: int) -> None:
-        old_entry = self._slot_to_request.get(seq_slot)
-        if old_entry is not None:
-            old_bias_id = old_entry[1]
-            if old_bias_id == bias_id:
-                self._slot_to_request[seq_slot] = (request_id, bias_id)
-                return
+    def _alloc_stream_scratch_cap(
+        self,
+        cap: int,
+        *,
+        value_dtype: torch.dtype,
+        alloc_stream: torch.cuda.Stream,
+        alloc_stream_id: int,
+    ) -> _StreamScratch:
+        """Allocate one ``cap``-entry scratch buffer pair, freeing any partial buffer on OOM."""
+        idx_buf: torch.Tensor | None = None
+        val_buf: torch.Tensor | None = None
+        try:
+            with torch.inference_mode(False):
+                idx_buf = torch.empty(cap, dtype=torch.int32, device=self._device)
+                val_buf = torch.empty(cap, dtype=value_dtype, device=self._device)
+                alloc_event = torch.cuda.Event()
+                alloc_event.record(alloc_stream)
+                return _StreamScratch(
+                    indices=idx_buf,
+                    values=val_buf,
+                    idx_ptr=idx_buf.data_ptr(),
+                    val_ptr=val_buf.data_ptr(),
+                    capacity=cap,
+                    alloc_stream_id=alloc_stream_id,
+                    alloc_event=alloc_event,
+                    done_event=torch.cuda.Event(),
+                )
+        except torch.OutOfMemoryError as e:
+            # Release any partial allocation (e.g. idx_buf when val_buf OOMed) and detach
+            # the traceback before draining inactive payloads or trying smaller capacities.
+            idx_buf = None
+            val_buf = None
+            raise e.with_traceback(None) from None
+
+    def _ensure_min_stream_scratch(
+        self,
+        *,
+        value_dtype: torch.dtype,
+        protected_ids: set[int] | None = None,
+    ) -> _StreamScratch:
+        """Reserve a minimum streaming scratch buffer during biased cache use, stepping down on OOM."""
+        if self._min_stream_scratch is not None:
+            return self._min_stream_scratch
+        min_target = min(self._stream_chunk_entries, self._STREAM_CHUNK_FALLBACKS[-1])
+        caps: list[int] = [min_target]
+        for fallback in self._MIN_STREAM_FALLBACKS:
+            if fallback < min_target:
+                caps.append(fallback)
+        alloc_stream = torch.cuda.current_stream(self._device)
+        alloc_stream_id = alloc_stream.cuda_stream
+        for cap_idx, cap in enumerate(caps):
+            is_last_cap = cap_idx == len(caps) - 1
+            for attempt in range(2):
+                try:
+                    return self._alloc_stream_scratch_cap(
+                        cap,
+                        value_dtype=value_dtype,
+                        alloc_stream=alloc_stream,
+                        alloc_stream_id=alloc_stream_id,
+                    )
+                except torch.OutOfMemoryError:
+                    has_evictable = any(
+                        protected_ids is None or bid not in protected_ids
+                        for bid in self._inactive_bias_ids
+                    )
+                    if attempt == 0 and has_evictable:
+                        self._evict_inactive(
+                            force_all=True,
+                            preserve_meta_ring=True,
+                            protected_ids=protected_ids,
+                        )
+                        continue
+                    if is_last_cap:
+                        raise
+                    break
+        raise AssertionError("unreachable")
+
+    def _maybe_alloc_stream_scratch(
+        self,
+        *,
+        value_dtype: torch.dtype,
+        min_capacity: int | None = None,
+        protected_ids: set[int] | None = None,
+    ) -> _StreamScratch | None:
+        """Best-effort allocate a larger streaming scratch buffer, falling back to minimum."""
+        if self._stream_scratch is not None:
+            return self._stream_scratch
+        min_cap = (
+            min_capacity
+            if min_capacity is not None
+            else min(self._stream_chunk_entries, self._STREAM_CHUNK_FALLBACKS[-1])
+        )
+        caps: list[int] = []
+        if self._stream_chunk_entries > min_cap:
+            caps.append(self._stream_chunk_entries)
+        for fallback in self._STREAM_CHUNK_FALLBACKS:
+            if min_cap < fallback < self._stream_chunk_entries:
+                caps.append(fallback)
+        if not caps:
+            return None
+        alloc_stream = torch.cuda.current_stream(self._device)
+        alloc_stream_id = alloc_stream.cuda_stream
+        for cap in caps:
+            for attempt in range(2):
+                try:
+                    return self._alloc_stream_scratch_cap(
+                        cap,
+                        value_dtype=value_dtype,
+                        alloc_stream=alloc_stream,
+                        alloc_stream_id=alloc_stream_id,
+                    )
+                except torch.OutOfMemoryError:
+                    has_evictable = any(
+                        protected_ids is None or bid not in protected_ids
+                        for bid in self._inactive_bias_ids
+                    )
+                    if attempt == 0 and has_evictable:
+                        self._evict_inactive(
+                            force_all=True,
+                            preserve_meta_ring=True,
+                            protected_ids=protected_ids,
+                        )
+                        continue
+                    break
+        return None
+
+    def _bind_slots(self, req_bias_ids: list[tuple[LlmRequest, int, int]]) -> None:
+        """Bind all updated slots with acquire-before-release refcounting.
+
+        Incrementing every incoming reference before decrementing any outgoing one ensures
+        moving or swapping a host-backed (or GPU-backed) bias between slots in one batch
+        never deletes a payload before its destination slot acquires it.
+        """
+        old_bias_ids_to_release: list[int] = []
+        for req, seq_slot, bias_id in req_bias_ids:
+            old_entry = self._slot_to_request.get(seq_slot)
+            if old_entry is not None:
+                old_bias_id = old_entry[1]
+                if old_bias_id == bias_id:
+                    self._slot_to_request[seq_slot] = (req.py_request_id, bias_id)
+                    continue
+                old_bias_ids_to_release.append(old_bias_id)
+            self._slot_to_request[seq_slot] = (req.py_request_id, bias_id)
+            self._inc_bias_ref(bias_id)
+        for old_bias_id in old_bias_ids_to_release:
             self._dec_bias_ref(old_bias_id)
-        self._slot_to_request[seq_slot] = (request_id, bias_id)
-        self._inc_bias_ref(bias_id)
 
     def release_slot(self, seq_slot: int, *, request_id: int | None = None) -> None:
         """Drop any cached bias association for ``seq_slot`` without allocating GPU memory."""
@@ -878,33 +1125,45 @@ class EmbeddingBiasCache:
             return uploaded
 
         with torch.inference_mode(False):
-            indices_host = torch.tensor(flat_indices, pin_memory=prefer_pinned(), dtype=torch.int32)
-            values_host = torch.tensor(flat_values, pin_memory=prefer_pinned(), dtype=value_dtype)
+            indices_host = torch.tensor(
+                flat_indices, pin_memory=prefer_pinned(), dtype=torch.int32, device="cpu"
+            )
+            values_host = torch.tensor(
+                flat_values, pin_memory=prefer_pinned(), dtype=value_dtype, device="cpu"
+            )
             offset = 0
-            for bias, bias_id in new_biases:
-                length = len(bias)
-                idx_buf = torch.empty(length, dtype=torch.int32, device=self._device)
-                val_buf = torch.empty(length, dtype=value_dtype, device=self._device)
-                idx_buf.copy_(indices_host[offset : offset + length], non_blocking=True)
-                val_buf.copy_(values_host[offset : offset + length], non_blocking=True)
-                upload_event = torch.cuda.Event()
-                upload_event.record(alloc_stream)
-                uploaded.append(
-                    (
-                        bias,
-                        bias_id,
-                        _CachedBiasPayload(
-                            indices=idx_buf,
-                            values=val_buf,
-                            idx_ptr=idx_buf.data_ptr(),
-                            val_ptr=val_buf.data_ptr(),
-                            length=length,
-                            alloc_stream_id=alloc_stream_id,
-                            upload_event=upload_event,
-                        ),
+            try:
+                for bias, bias_id in new_biases:
+                    length = len(bias)
+                    idx_buf: torch.Tensor | None = None
+                    val_buf: torch.Tensor | None = None
+                    idx_buf = torch.empty(length, dtype=torch.int32, device=self._device)
+                    val_buf = torch.empty(length, dtype=value_dtype, device=self._device)
+                    idx_buf.copy_(indices_host[offset : offset + length], non_blocking=True)
+                    val_buf.copy_(values_host[offset : offset + length], non_blocking=True)
+                    upload_event = torch.cuda.Event()
+                    upload_event.record(alloc_stream)
+                    uploaded.append(
+                        (
+                            bias,
+                            bias_id,
+                            _CachedBiasPayload(
+                                indices=idx_buf,
+                                values=val_buf,
+                                idx_ptr=idx_buf.data_ptr(),
+                                val_ptr=val_buf.data_ptr(),
+                                length=length,
+                                alloc_stream_id=alloc_stream_id,
+                                upload_event=upload_event,
+                            ),
+                        )
                     )
-                )
-                offset += length
+                    offset += length
+            except torch.OutOfMemoryError:
+                idx_buf = None
+                val_buf = None
+                uploaded.clear()
+                raise
         return uploaded
 
     def _validate_request_bias(
@@ -947,6 +1206,37 @@ class EmbeddingBiasCache:
             self._id_to_bias[bias_id] = bias
             self._total_entries += payload.length
         self._next_bias_id = next_bias_id
+
+    def _commit_host_payloads(
+        self,
+        host_uploaded: list[tuple[EmbeddingBias, int, _HostBiasPayload]],
+        next_bias_id: int,
+    ) -> None:
+        for bias, bias_id, payload in host_uploaded:
+            self._host_payloads[bias_id] = payload
+            self._bias_to_id[bias] = bias_id
+            self._id_to_bias[bias_id] = bias
+        self._next_bias_id = next_bias_id
+
+    @staticmethod
+    def _build_host_payload(
+        bias: EmbeddingBias,
+        indices: list[int] | None,
+        values: list[float] | None,
+        *,
+        value_dtype: torch.dtype,
+    ) -> _HostBiasPayload:
+        if indices is None or values is None:
+            idx_list = [idx for idx, _ in bias]
+            val_list = [val for _, val in bias]
+        else:
+            idx_list = indices
+            val_list = values
+        return _HostBiasPayload(
+            indices=torch.tensor(idx_list, dtype=torch.int32, device="cpu"),
+            values=torch.tensor(val_list, dtype=value_dtype, device="cpu"),
+            length=len(bias),
+        )
 
     def _update(
         self,
@@ -992,59 +1282,173 @@ class EmbeddingBiasCache:
         if not validated_reqs:
             return rejected_slots
 
-        # Plan all misses before allocating or mutating cache state so any OOM
-        # leaves the cache atomic; drain inactive cached payloads and retry once
-        # (preserving the metadata ring across the retry, and releasing it if
-        # the final retry still fails on an empty cache).
-        meta_ring: list[_MetaRingSlot] = self._meta_ring
-        uploaded: list[tuple[EmbeddingBias, int, _CachedBiasPayload]] = []
-        req_bias_ids: list[tuple[LlmRequest, int, int]] = []
+        # Plan all misses before mutating cache state. Total GPU-resident entries
+        # (live + inactive combined) stay strictly <= _max_cached_entries; biases that
+        # do not fit on GPU (or whose GPU upload OOMs after draining inactive payloads)
+        # fall back to deduplicated CPU storage streamed through _stream_scratch.
+        pending_bias_to_id: dict[EmbeddingBias, int] = {}
         next_bias_id = self._next_bias_id
-        for attempt in range(2):
-            pending_bias_to_id: dict[EmbeddingBias, int] = {}
-            next_bias_id = self._next_bias_id
-            new_biases: list[tuple[EmbeddingBias, int]] = []
-            req_bias_ids = []
-            flat_indices: list[int] = []
-            flat_values: list[float] = []
+        req_bias_ids: list[tuple[LlmRequest, int, int]] = []
+        reactivated_ids: set[int] = set()
+        unique_new: list[tuple[EmbeddingBias, int, list[int] | None, list[float] | None]] = []
 
-            for req, seq_slot, norm_bias, indices, values in validated_reqs:
-                existing_id = self._bias_to_id.get(norm_bias)
-                if existing_id is not None:
-                    bias_id = existing_id
-                elif norm_bias in pending_bias_to_id:
-                    bias_id = pending_bias_to_id[norm_bias]
-                else:
+        for req, seq_slot, norm_bias, indices, values in validated_reqs:
+            existing_id = self._bias_to_id.get(norm_bias)
+            if existing_id is not None:
+                bias_id = existing_id
+                if existing_id in self._inactive_bias_ids:
+                    reactivated_ids.add(existing_id)
+            elif norm_bias in pending_bias_to_id:
+                bias_id = pending_bias_to_id[norm_bias]
+            else:
+                bias_id = next_bias_id
+                next_bias_id += 1
+                pending_bias_to_id[norm_bias] = bias_id
+                unique_new.append((norm_bias, bias_id, indices, values))
+            req_bias_ids.append((req, seq_slot, bias_id))
+
+        effective_live_entries = self._live_entries + sum(
+            self._inactive_bias_ids[bid] for bid in reactivated_ids
+        )
+        gpu_new: list[tuple[EmbeddingBias, int, list[int] | None, list[float] | None]] = []
+        host_new: list[tuple[EmbeddingBias, int, list[int] | None, list[float] | None]] = []
+        planned_gpu_entries = 0
+        for item in unique_new:
+            length = len(item[0])
+            if effective_live_entries + planned_gpu_entries + length <= self._max_cached_entries:
+                gpu_new.append(item)
+                planned_gpu_entries += length
+            else:
+                host_new.append(item)
+
+        meta_ring: list[_MetaRingSlot] = self._meta_ring
+        min_stream_scratch = self._min_stream_scratch
+        stream_scratch = self._stream_scratch
+        uploaded: list[tuple[EmbeddingBias, int, _CachedBiasPayload]] = []
+        host_uploaded: list[tuple[EmbeddingBias, int, _HostBiasPayload]] = []
+        try:
+            for attempt in range(2):
+                try:
+                    meta_ring = self._allocate_meta_ring()
+                    break
+                except torch.OutOfMemoryError:
+                    has_evictable = any(
+                        bid not in reactivated_ids for bid in self._inactive_bias_ids
+                    )
+                    if attempt == 0 and has_evictable:
+                        self._evict_inactive(
+                            force_all=True,
+                            preserve_meta_ring=True,
+                            protected_ids=reactivated_ids,
+                        )
+                        continue
+                    raise
+
+            # Reserve minimum streaming scratch alongside _meta_ring during biased use so
+            # later overflow or GPU-upload OOM can always stream without mutating live payloads.
+            min_scratch_existed = self._min_stream_scratch is not None
+            min_stream_scratch = self._ensure_min_stream_scratch(
+                value_dtype=value_dtype, protected_ids=reactivated_ids
+            )
+
+            # When the batch already requires host streaming, attempt the larger fast
+            # scratch buffer before optional GPU uploads (falling back to min_stream_scratch).
+            # If the initial reservation just stepped down below min_target, larger sizes are
+            # already known not to fit in this update unless inactive eviction frees memory.
+            min_target = min(self._stream_chunk_entries, self._STREAM_CHUNK_FALLBACKS[-1])
+            tried_fast_scratch = (
+                not min_scratch_existed and min_stream_scratch.capacity < min_target
+            )
+            if host_new and stream_scratch is None and not tried_fast_scratch:
+                tried_fast_scratch = True
+                stream_scratch = self._maybe_alloc_stream_scratch(
+                    value_dtype=value_dtype,
+                    min_capacity=min_stream_scratch.capacity,
+                    protected_ids=reactivated_ids,
+                )
+
+            if gpu_new:
+                if self._total_entries + planned_gpu_entries > self._max_cached_entries:
+                    evicted_before = self._total_entries
+                    self._evict_inactive(
+                        target_max_entries=self._max_cached_entries - planned_gpu_entries,
+                        preserve_meta_ring=True,
+                        protected_ids=reactivated_ids,
+                    )
+                    if self._total_entries < evicted_before:
+                        tried_fast_scratch = False
+                gpu_pairs = [(bias, bias_id) for bias, bias_id, _, _ in gpu_new]
+                flat_indices: list[int] = []
+                flat_values: list[float] = []
+                for bias, _, indices, values in gpu_new:
                     if indices is None or values is None:
-                        flat_indices.extend(idx for idx, _ in norm_bias)
-                        flat_values.extend(val for _, val in norm_bias)
+                        flat_indices.extend(idx for idx, _ in bias)
+                        flat_values.extend(val for _, val in bias)
                     else:
                         flat_indices.extend(indices)
                         flat_values.extend(values)
-                    bias_id = next_bias_id
-                    next_bias_id += 1
-                    pending_bias_to_id[norm_bias] = bias_id
-                    new_biases.append((norm_bias, bias_id))
-                req_bias_ids.append((req, seq_slot, bias_id))
+                for attempt in range(2):
+                    try:
+                        uploaded = self._upload_payloads(
+                            gpu_pairs, flat_indices, flat_values, value_dtype=value_dtype
+                        )
+                        break
+                    except torch.OutOfMemoryError:
+                        has_evictable = any(
+                            bid not in reactivated_ids for bid in self._inactive_bias_ids
+                        )
+                        if attempt == 0 and has_evictable:
+                            evicted_before = self._total_entries
+                            self._evict_inactive(
+                                force_all=True,
+                                preserve_meta_ring=True,
+                                protected_ids=reactivated_ids,
+                            )
+                            if self._total_entries < evicted_before:
+                                tried_fast_scratch = False
+                            continue
+                        # Demote payloads that could not upload to host-backed chunked
+                        # streaming rather than crashing the executor on OOM.
+                        host_new = gpu_new + host_new
+                        uploaded = []
+                        break
 
-            try:
-                meta_ring = self._allocate_meta_ring()
-                uploaded = self._upload_payloads(
-                    new_biases, flat_indices, flat_values, value_dtype=value_dtype
-                )
-                break
-            except torch.OutOfMemoryError:
-                if attempt == 0 and self._inactive_bias_ids:
-                    self._evict_inactive(force_all=True, preserve_meta_ring=True)
-                    continue
-                if not self._bias_payloads and self._meta_ring:
-                    self._meta_ring.clear()
-                raise
+            if host_new:
+                if stream_scratch is None and not tried_fast_scratch:
+                    stream_scratch = self._maybe_alloc_stream_scratch(
+                        value_dtype=value_dtype,
+                        min_capacity=min_stream_scratch.capacity,
+                        protected_ids=reactivated_ids,
+                    )
+                for bias, bias_id, indices, values in host_new:
+                    host_uploaded.append(
+                        (
+                            bias,
+                            bias_id,
+                            self._build_host_payload(
+                                bias, indices, values, value_dtype=value_dtype
+                            ),
+                        )
+                    )
+        except Exception:
+            if not self._bias_payloads and not self._host_payloads:
+                self._meta_ring.clear()
+                self._min_stream_scratch = None
+                self._stream_scratch = None
+            meta_ring = []
+            min_stream_scratch = None
+            stream_scratch = None
+            uploaded.clear()
+            host_uploaded.clear()
+            raise
 
         self._meta_ring = meta_ring
+        self._min_stream_scratch = min_stream_scratch
+        if host_new:
+            self._stream_scratch = stream_scratch
         self._commit_payloads(uploaded, next_bias_id)
-        for req, seq_slot, bias_id in req_bias_ids:
-            self._bind_slot(seq_slot, req.py_request_id, bias_id)
+        self._commit_host_payloads(host_uploaded, next_bias_id)
+        self._bind_slots(req_bias_ids)
         self._evict_inactive()
         return rejected_slots
 
@@ -1074,6 +1478,154 @@ class EmbeddingBiasCache:
         slot = eligible[0]
         current_stream.wait_event(slot.done_event)
         return slot
+
+    def _dispatch_sparse_kernel(
+        self,
+        *,
+        logits: torch.Tensor,
+        row_indices: list[int],
+        row_lengths: list[int],
+        row_idx_ptrs: list[int],
+        row_val_ptrs: list[int],
+        value_dtype: torch.dtype,
+        current_stream: torch.cuda.Stream,
+        current_stream_id: int,
+    ) -> None:
+        """Dispatch ``apply_sparse_embedding_bias`` in chunks that fit ``_meta_ring``."""
+        total_rows = len(row_indices)
+        chunk_rows = self._max_meta_rows
+        for start in range(0, total_rows, chunk_rows):
+            end = min(start + chunk_rows, total_rows)
+            chunk_row_indices = row_indices[start:end]
+            chunk_row_lengths = row_lengths[start:end]
+            chunk_idx_ptrs = row_idx_ptrs[start:end]
+            chunk_val_ptrs = row_val_ptrs[start:end]
+            tile_prefix_sums: list[int] = []
+            running_tiles = 0
+            for length in chunk_row_lengths:
+                running_tiles += (length + _SPARSE_BIAS_BLOCK - 1) // _SPARSE_BIAS_BLOCK
+                tile_prefix_sums.append(running_tiles)
+            num_chunk_rows = end - start
+            meta_host = torch.tensor(
+                [
+                    chunk_row_indices,
+                    chunk_row_lengths,
+                    chunk_idx_ptrs,
+                    chunk_val_ptrs,
+                    tile_prefix_sums,
+                ],
+                pin_memory=prefer_pinned(),
+                dtype=torch.int64,
+                device="cpu",
+            )
+            ring_slot = self._select_meta_slot(
+                num_biased_rows=num_chunk_rows,
+                current_stream=current_stream,
+                current_stream_id=current_stream_id,
+            )
+            if ring_slot is not None:
+                meta_cuda = ring_slot.buf[: 5 * num_chunk_rows].view(5, num_chunk_rows)
+                meta_cuda.copy_(meta_host, non_blocking=True)
+                if (
+                    current_stream_id != ring_slot.alloc_stream_id
+                    and current_stream_id not in ring_slot.recorded_streams
+                ):
+                    ring_slot.buf.record_stream(current_stream)
+                    ring_slot.recorded_streams.add(current_stream_id)
+            else:
+                meta_cuda = meta_host.to(logits.device, non_blocking=True)
+
+            apply_sparse_embedding_bias(
+                logits=logits,
+                row_indices=meta_cuda[0],
+                row_lengths=meta_cuda[1],
+                row_bias_idx_ptrs=meta_cuda[2],
+                row_bias_val_ptrs=meta_cuda[3],
+                tile_prefix_sums=meta_cuda[4],
+                total_tiles=running_tiles,
+                bias_dtype=value_dtype,
+            )
+            if ring_slot is not None:
+                ring_slot.last_stream_id = current_stream_id
+                ring_slot.done_event.record(current_stream)
+
+    def _apply_host_biases(
+        self,
+        *,
+        logits: torch.Tensor,
+        host_groups: dict[int, list[int]],
+        value_dtype: torch.dtype,
+        current_stream: torch.cuda.Stream,
+        current_stream_id: int,
+    ) -> None:
+        """Stream host-backed overflow biases through the active streaming scratch buffer."""
+        scratch = (
+            self._stream_scratch if self._stream_scratch is not None else self._min_stream_scratch
+        )
+        assert scratch is not None
+        val_elem_bytes = 8 if value_dtype == torch.float64 else 4
+        packed_idx: list[torch.Tensor] = []
+        packed_val: list[torch.Tensor] = []
+        flush_rows: list[int] = []
+        flush_lengths: list[int] = []
+        flush_offsets: list[int] = []
+        used = 0
+
+        def _flush() -> None:
+            nonlocal used
+            if used == 0:
+                return
+            idx_host = packed_idx[0] if len(packed_idx) == 1 else torch.cat(packed_idx)
+            val_host = packed_val[0] if len(packed_val) == 1 else torch.cat(packed_val)
+            if (
+                current_stream_id != scratch.alloc_stream_id
+                and current_stream_id not in scratch.recorded_streams
+            ):
+                current_stream.wait_event(scratch.alloc_event)
+                scratch.indices.record_stream(current_stream)
+                scratch.values.record_stream(current_stream)
+                scratch.recorded_streams.add(current_stream_id)
+            if scratch.last_stream_id is not None and scratch.last_stream_id != current_stream_id:
+                current_stream.wait_event(scratch.done_event)
+            scratch.indices[:used].copy_(idx_host)
+            scratch.values[:used].copy_(val_host)
+            idx_ptrs = [scratch.idx_ptr + off * 4 for off in flush_offsets]
+            val_ptrs = [scratch.val_ptr + off * val_elem_bytes for off in flush_offsets]
+            self._dispatch_sparse_kernel(
+                logits=logits,
+                row_indices=flush_rows,
+                row_lengths=flush_lengths,
+                row_idx_ptrs=idx_ptrs,
+                row_val_ptrs=val_ptrs,
+                value_dtype=value_dtype,
+                current_stream=current_stream,
+                current_stream_id=current_stream_id,
+            )
+            scratch.last_stream_id = current_stream_id
+            scratch.done_event.record(current_stream)
+            packed_idx.clear()
+            packed_val.clear()
+            flush_rows.clear()
+            flush_lengths.clear()
+            flush_offsets.clear()
+            used = 0
+
+        for bias_id, target_rows in host_groups.items():
+            payload = self._host_payloads[bias_id]
+            pos = 0
+            while pos < payload.length:
+                if used == scratch.capacity:
+                    _flush()
+                take = min(payload.length - pos, scratch.capacity - used)
+                packed_idx.append(payload.indices[pos : pos + take])
+                packed_val.append(payload.values[pos : pos + take])
+                for r_idx in target_rows:
+                    flush_rows.append(r_idx)
+                    flush_lengths.append(take)
+                    flush_offsets.append(used)
+                used += take
+                pos += take
+        _flush()
 
     def apply_bias(
         self,
@@ -1164,73 +1716,60 @@ class EmbeddingBiasCache:
             if not row_indices:
                 return
 
-        # Build immutable per-launch metadata copied into a contiguous prefix of a
-        # pre-allocated ring slot so batched sampling performs zero CUDA allocations.
-        row_lengths: list[int] = []
-        row_idx_ptrs: list[int] = []
-        row_val_ptrs: list[int] = []
-        tile_prefix_sums: list[int] = []
-        running_tiles = 0
+        gpu_rows: list[int] = []
+        gpu_lengths: list[int] = []
+        gpu_idx_ptrs: list[int] = []
+        gpu_val_ptrs: list[int] = []
+        host_groups: dict[int, list[int]] = {}
         current_stream = torch.cuda.current_stream(self._device)
         current_stream_id = current_stream.cuda_stream
-        for seq_slot in row_slots:
+        for r_idx, seq_slot in zip(row_indices, row_slots, strict=True):
             bias_id = self._slot_to_request[seq_slot][1]
-            payload = self._bias_payloads[bias_id]
-            row_lengths.append(payload.length)
-            row_idx_ptrs.append(payload.idx_ptr)
-            row_val_ptrs.append(payload.val_ptr)
-            running_tiles += (payload.length + _SPARSE_BIAS_BLOCK - 1) // _SPARSE_BIAS_BLOCK
-            tile_prefix_sums.append(running_tiles)
-            # On a foreign reader stream's first use of this payload, wait for the
-            # non-blocking upload event (ordering the kernel read after H2D copies)
-            # and call record_stream once per (payload, stream) so deallocation waits
-            # for all reads on that stream, while same-stream reads need no additional
-            # wait or record_stream.
-            if (
-                current_stream_id != payload.alloc_stream_id
-                and current_stream_id not in payload.recorded_streams
-            ):
-                current_stream.wait_event(payload.upload_event)
-                payload.indices.record_stream(current_stream)
-                payload.values.record_stream(current_stream)
-                payload.recorded_streams.add(current_stream_id)
+            payload = self._bias_payloads.get(bias_id)
+            if payload is not None:
+                gpu_rows.append(r_idx)
+                gpu_lengths.append(payload.length)
+                gpu_idx_ptrs.append(payload.idx_ptr)
+                gpu_val_ptrs.append(payload.val_ptr)
+                # On a foreign reader stream's first use of this payload, wait for the
+                # non-blocking upload event (ordering the kernel read after H2D copies)
+                # and call record_stream once per (payload, stream) so deallocation waits
+                # for all reads on that stream, while same-stream reads need no additional
+                # wait or record_stream.
+                if (
+                    current_stream_id != payload.alloc_stream_id
+                    and current_stream_id not in payload.recorded_streams
+                ):
+                    current_stream.wait_event(payload.upload_event)
+                    payload.indices.record_stream(current_stream)
+                    payload.values.record_stream(current_stream)
+                    payload.recorded_streams.add(current_stream_id)
+            else:
+                group = host_groups.get(bias_id)
+                if group is None:
+                    host_groups[bias_id] = [r_idx]
+                else:
+                    group.append(r_idx)
 
-        num_biased_rows = len(row_indices)
-        meta_host = torch.tensor(
-            [row_indices, row_lengths, row_idx_ptrs, row_val_ptrs, tile_prefix_sums],
-            pin_memory=prefer_pinned(),
-            dtype=torch.int64,
-        )
-        ring_slot = self._select_meta_slot(
-            num_biased_rows=num_biased_rows,
-            current_stream=current_stream,
-            current_stream_id=current_stream_id,
-        )
-        if ring_slot is not None:
-            meta_cuda = ring_slot.buf[: 5 * num_biased_rows].view(5, num_biased_rows)
-            meta_cuda.copy_(meta_host, non_blocking=True)
-            if (
-                current_stream_id != ring_slot.alloc_stream_id
-                and current_stream_id not in ring_slot.recorded_streams
-            ):
-                ring_slot.buf.record_stream(current_stream)
-                ring_slot.recorded_streams.add(current_stream_id)
-        else:
-            meta_cuda = meta_host.to(logits.device, non_blocking=True)
-
-        apply_sparse_embedding_bias(
-            logits=logits,
-            row_indices=meta_cuda[0],
-            row_lengths=meta_cuda[1],
-            row_bias_idx_ptrs=meta_cuda[2],
-            row_bias_val_ptrs=meta_cuda[3],
-            tile_prefix_sums=meta_cuda[4],
-            total_tiles=running_tiles,
-            bias_dtype=value_dtype,
-        )
-        if ring_slot is not None:
-            ring_slot.last_stream_id = current_stream_id
-            ring_slot.done_event.record(current_stream)
+        if gpu_rows:
+            self._dispatch_sparse_kernel(
+                logits=logits,
+                row_indices=gpu_rows,
+                row_lengths=gpu_lengths,
+                row_idx_ptrs=gpu_idx_ptrs,
+                row_val_ptrs=gpu_val_ptrs,
+                value_dtype=value_dtype,
+                current_stream=current_stream,
+                current_stream_id=current_stream_id,
+            )
+        if host_groups:
+            self._apply_host_biases(
+                logits=logits,
+                host_groups=host_groups,
+                value_dtype=value_dtype,
+                current_stream=current_stream,
+                current_stream_id=current_stream_id,
+            )
 
 
 # --------------------------------------------------------------------------

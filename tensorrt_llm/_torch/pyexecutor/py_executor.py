@@ -853,6 +853,7 @@ class PyExecutor:
     _fetch_may_block = False
     # Holds context final windows across passes when that empties decoder passes (set by __init__).
     ctx_decoder_batcher: Optional[CtxDecoderBatcher] = None
+    _embedding_bias_rejection_seen: bool = False
 
     def __init__(
         self,
@@ -1384,6 +1385,7 @@ class PyExecutor:
             self.max_num_active_requests = derived_cap
         self._enable_remote_tail_adp = False
         self._remote_tail_phase = RemoteTailPhase.NONE
+        self._embedding_bias_rejection_seen = False
         self.active_requests: List[LlmRequest] = []
         self.expected_num_active_requests = 0
         # Buffer for responses staged by rank-divergent paths (disagg transfer
@@ -7114,6 +7116,37 @@ class PyExecutor:
             return False
         if not self.kv_cache_manager.try_complete_preemption(request):
             return False
+        bias_err = (getattr(
+            request, "_embedding_bias_rejected_error", None) if getattr(
+                self, "_embedding_bias_rejection_seen", False) else None)
+        if isinstance(bias_err, str):
+            request.state = LlmRequestState.GENERATION_COMPLETE
+            response = LlmResponse(request_id=request.py_request_id,
+                                   error_msg=bias_err,
+                                   client_id=request.py_client_id)
+            defer_termination = False
+            if self.enable_attention_dp:
+                self._pending_transfer_responses.append(
+                    (request.py_request_id, response))
+                self._pending_response_terminations.append(request)
+                defer_termination = True
+            else:
+                self._enqueue_responses([(request.py_request_id, response)])
+            self.active_requests[:] = [
+                req for req in self.active_requests if req is not request
+            ]
+            cancel_id = (request.parent_request_id
+                         if request.is_child else request.py_request_id)
+            if not any(
+                (req.parent_request_id if req.is_child else req.py_request_id
+                 ) == cancel_id for req in self.active_requests):
+                self.canceled_req_ids[:] = [
+                    req_id for req_id in self.canceled_req_ids
+                    if req_id != cancel_id
+                ]
+            if not defer_termination:
+                self._terminate_request(request)
+            return True
         # The same teardown an immediate recompute pause does. Pausing alone
         # would clear py_seq_slot while SeqSlotManager still owned the slot,
         # and the next schedule would trip its assertion.
@@ -9395,8 +9428,18 @@ class PyExecutor:
             # Targets without lm_head can expose their unpadded output vocabulary.
             model = getattr(getattr(self, "model_engine", None), "model", None)
             vocab_size = getattr(model, "embedding_bias_vocab_size", None)
+        validated_meta = getattr(request, "_validated_embedding_bias_meta",
+                                 None)
+        if validated_meta is not None and validated_meta[0] is embedding_bias:
+            _, max_idx, max_abs_val = validated_meta
+            if vocab_size is not None and max_idx >= vocab_size:
+                raise ValueError(
+                    f"Embedding bias index must be in [0, {vocab_size - 1}]")
+            if not math.isfinite(max_abs_val):
+                raise ValueError("Embedding bias values must be finite")
+            return
         norm_bias, _, _, max_idx, max_abs_val = validate_embedding_bias(
-            embedding_bias, vocab_size=vocab_size)
+            embedding_bias, vocab_size=vocab_size, return_arrays=False)
         request.py_embedding_bias = norm_bias
         request._validated_embedding_bias_meta = (norm_bias, max_idx,
                                                   max_abs_val)
@@ -12858,49 +12901,55 @@ class PyExecutor:
     def _send_kv_async(self, scheduled_requests: List[LlmRequest]):
         # Order matters: reaping before the connector registers its transfer
         # can release a request the connector still needs.
-        ctx_send_requests: List[LlmRequest] = []
-        for req in scheduled_requests:
-            if (getattr(req, "is_context_only_request", False) is True
-                    and isinstance(
-                        getattr(req, "_embedding_bias_rejected_error", None),
-                        str)):
-                # A rejected context-only request has no valid first generated
-                # token: notify waiting generation peers of failure and abort
-                # any live disagg send instead of packing the last prompt token.
-                if not getattr(req, "_embedding_bias_peer_notified", False):
-                    req._embedding_bias_peer_notified = True
-                    sender = getattr(
-                        getattr(self.kv_cache_transceiver, "_transfer_worker",
-                                None), "_sender", None)
-                    if sender is not None and hasattr(
-                            sender, "send_cancel_to_receivers"):
-                        rid = get_unique_rid(req)
-                        if rid is not None:
-                            sender.send_cancel_to_receivers(rid, failure=True)
-                if self.kv_cache_transceiver is not None:
-                    self.disagg.detach_context_response(req)
-                    if self._is_request_in_transmission(req):
-                        if not self.disagg.request_cancellation(req):
-                            # A live unpinned send (e.g. an earlier pipelined
-                            # prefill chunk) still owns req's KV blocks: pin its
-                            # claim in async_transfer_manager so termination
-                            # waits for both this send (reaped by
-                            # reap_context_sends) and any connector save.
-                            transfers = getattr(self, "async_transfer_manager",
-                                                None)
-                            if (transfers is not None and req.py_request_id
-                                    not in transfers.requests_in_transfer()):
-                                transfers.start_transfer(req)
-                    else:
-                        # No live send submitted (e.g. pre-session wait or C++
-                        # non-layerwise context-first with nothing queued);
-                        # clear any wait-queue entry without deferring cleanup.
-                        self.disagg.request_cancellation(req)
-                    if req.state == LlmRequestState.DISAGG_TRANS_ERROR:
-                        req.state = LlmRequestState.GENERATION_COMPLETE
-                continue
-            ctx_send_requests.append(req)
-        self.disagg.send_completed_context(ctx_send_requests)
+        if not getattr(self, "_embedding_bias_rejection_seen", False):
+            self.disagg.send_completed_context(scheduled_requests)
+        else:
+            ctx_send_requests: List[LlmRequest] = []
+            for req in scheduled_requests:
+                if (getattr(req, "is_context_only_request", False) is True
+                        and isinstance(
+                            getattr(req, "_embedding_bias_rejected_error",
+                                    None), str)):
+                    # A rejected context-only request has no valid first generated
+                    # token: notify waiting generation peers of failure and abort
+                    # any live disagg send instead of packing the last prompt token.
+                    if not getattr(req, "_embedding_bias_peer_notified", False):
+                        req._embedding_bias_peer_notified = True
+                        sender = getattr(
+                            getattr(self.kv_cache_transceiver,
+                                    "_transfer_worker", None), "_sender", None)
+                        if sender is not None and hasattr(
+                                sender, "send_cancel_to_receivers"):
+                            rid = get_unique_rid(req)
+                            if rid is not None:
+                                sender.send_cancel_to_receivers(rid,
+                                                                failure=True)
+                    if self.kv_cache_transceiver is not None:
+                        self.disagg.detach_context_response(req)
+                        if self._is_request_in_transmission(req):
+                            if not self.disagg.request_cancellation(req):
+                                # A live unpinned send (e.g. an earlier pipelined
+                                # prefill chunk) still owns req's KV blocks: pin its
+                                # claim in async_transfer_manager so termination
+                                # waits for both this send (reaped by
+                                # reap_context_sends) and any connector save.
+                                transfers = getattr(self,
+                                                    "async_transfer_manager",
+                                                    None)
+                                if (transfers is not None and req.py_request_id
+                                        not in transfers.requests_in_transfer()
+                                    ):
+                                    transfers.start_transfer(req)
+                        else:
+                            # No live send submitted (e.g. pre-session wait or C++
+                            # non-layerwise context-first with nothing queued);
+                            # clear any wait-queue entry without deferring cleanup.
+                            self.disagg.request_cancellation(req)
+                        if req.state == LlmRequestState.DISAGG_TRANS_ERROR:
+                            req.state = LlmRequestState.GENERATION_COMPLETE
+                    continue
+                ctx_send_requests.append(req)
+            self.disagg.send_completed_context(ctx_send_requests)
         self._save_kv_to_connector_async(scheduled_requests)
         self.disagg.reap_context_sends(0)
 
@@ -12957,9 +13006,11 @@ class PyExecutor:
             ) if self.previous_batch is not None else []
         else:
             requests = scheduled_requests
+        check_bias_rejections = getattr(self, "_embedding_bias_rejection_seen",
+                                        False)
         for req in requests:
-            if isinstance(getattr(req, "_embedding_bias_rejected_error", None),
-                          str):
+            if check_bias_rejections and isinstance(
+                    getattr(req, "_embedding_bias_rejected_error", None), str):
                 if not getattr(req, "_embedding_bias_connector_offered", False):
                     req._embedding_bias_connector_offered = True
                     self._start_connector_async_save(req)
@@ -13350,6 +13401,10 @@ class PyExecutor:
     def _update_requests(self,
                          sample_state: SampleState,
                          resource_manager: Optional[ResourceManager] = None):
+        invalid_biases = getattr(getattr(sample_state, "host", None),
+                                 "invalid_embedding_bias_requests", None)
+        if isinstance(invalid_biases, (list, tuple)) and invalid_biases:
+            self._embedding_bias_rejection_seen = True
         try:
             self.sampler.update_requests(sample_state, resource_manager)
             self._accumulate_spec_dec_stats(sample_state)
@@ -14578,6 +14633,8 @@ class PyExecutor:
         batch_token_time = self.perf_manager.get_timestamp()
         gpu_times_cache = {}
         check_preemption = self._has_pending_preemption()
+        check_bias_rejections = getattr(self, "_embedding_bias_rejection_seen",
+                                        False)
         perf_metrics_enabled = self.perf_manager.enabled
 
         for request in self.active_requests:
@@ -14587,30 +14644,6 @@ class PyExecutor:
                 requests_to_terminate.append(request)
                 continue
 
-            # Requests whose embedding bias failed deterministic sampling-time
-            # validation have no sampled token; deliver their error and retire
-            # them through the normal response/termination path so transfer
-            # claims (disagg send and/or KV connector saves) keep page ownership
-            # until the last owner releases them.
-            bias_err = getattr(request, "_embedding_bias_rejected_error", None)
-            if isinstance(bias_err, str):
-                in_transmission = request.is_disagg_context_transmission_state
-                transfers = getattr(self, "async_transfer_manager", None)
-                has_transfer_claim = (transfers is not None and req_id
-                                      in transfers.requests_in_transfer())
-                request.state = LlmRequestState.GENERATION_COMPLETE
-                new_responses.append((
-                    req_id,
-                    LlmResponse(request_id=req_id,
-                                error_msg=bias_err,
-                                client_id=request.py_client_id),
-                ))
-                if (getattr(self, "force_terminate_ctx_for_partial_reuse",
-                            False)
-                        or not (in_transmission and has_transfer_claim)):
-                    requests_to_terminate.append(request)
-                continue
-
             # A victim parked mid-preemption reads as finished here.
             # Responding would hand the client a final response for a request
             # about to re-prefill, and dropping it from active_requests would
@@ -14618,6 +14651,32 @@ class PyExecutor:
             if check_preemption and self._is_preemption_pending(request):
                 new_active_requests.append(request)
                 continue
+
+            # Requests whose embedding bias failed deterministic sampling-time
+            # validation have no sampled token; deliver their error and retire
+            # them through the normal response/termination path so transfer
+            # claims (disagg send and/or KV connector saves) keep page ownership
+            # until the last owner releases them.
+            if check_bias_rejections:
+                bias_err = getattr(request, "_embedding_bias_rejected_error",
+                                   None)
+                if isinstance(bias_err, str):
+                    in_transmission = request.is_disagg_context_transmission_state
+                    transfers = getattr(self, "async_transfer_manager", None)
+                    has_transfer_claim = (transfers is not None and req_id
+                                          in transfers.requests_in_transfer())
+                    request.state = LlmRequestState.GENERATION_COMPLETE
+                    new_responses.append((
+                        req_id,
+                        LlmResponse(request_id=req_id,
+                                    error_msg=bias_err,
+                                    client_id=request.py_client_id),
+                    ))
+                    if (getattr(self, "force_terminate_ctx_for_partial_reuse",
+                                False)
+                            or not (in_transmission and has_transfer_claim)):
+                        requests_to_terminate.append(request)
+                    continue
 
             # Check if a generation request needs cleanup due to KV cache transfer timeout.
             if request.py_kv_transfer_timed_out:
