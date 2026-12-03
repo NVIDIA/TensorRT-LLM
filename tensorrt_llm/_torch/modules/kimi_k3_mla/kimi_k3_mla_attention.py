@@ -26,11 +26,13 @@ from ...distributed import AllReduceParams
 from ...distributed.ops import push_bf16_projection
 from ...flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
 from ...model_config import ModelConfig
+from ...pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from ...utils import AuxStreamType
 from ..linear import Linear, TensorParallelMode
 from ..low_m_gemm import planned_low_m_linear
 from ..low_m_gemm_plans import KIMI_K31_DECODE_PLAN
 from ..rms_norm import RMSNorm
+from .helix_fused_value import get_helix_fused_value, helix_fused_value_rows
 from .output_gate import sigmoid_gate_mul
 from .vup_gate import VUP_GATE_MAX_ROWS, vup_gate
 
@@ -306,6 +308,18 @@ class KimiK3MLAAttention(MLA):
         # activation after) releases that GEMM at launch (q_norm_pdl, the same bits), so its weight stages fill while
         # the norm runs.
         self._k31_q_norm_release = sparse_config is not None and role != "context"
+        # Generation server under Helix (every head on every rank, the MNNVL exchange, no attention DP): a
+        # generation step of at most this many query rows exchanges its latent partials, combines them, applies the
+        # V up-projection and the packed output gate as one kernel (_helix_fused_value_override) instead of the V
+        # BMM, the all-to-all, the combine and the gate kernel. 0 (TRTLLM_K31_HELIX_FUSED_VALUE_MAX_M unset) keeps
+        # the generic path.
+        self._k31_helix_fused_rows = (
+            helix_fused_value_rows(self.mapping) if role == "generation" else 0
+        )
+        # The CP group's workspace, which the ranks create together in their first such step outside CUDA graph
+        # capture, and the V weight of this rank's heads.
+        self._helix_fused_value = None
+        self._helix_fused_v_weight = None
 
     def cache_derived_state(self) -> None:
         super().cache_derived_state()
@@ -388,6 +402,92 @@ class KimiK3MLAAttention(MLA):
             self._helix_combined_armed = False
             self._helix_combined_pending = None
 
+    def _helix_fused_value_override(
+        self,
+        partial_o: torch.Tensor,
+        softmax_stats: torch.Tensor,
+        zero_kv_mask: Optional[torch.Tensor],
+        attn_metadata: AttentionMetadata,
+    ) -> Optional[torch.Tensor]:
+        """Up to ``_k31_helix_fused_rows`` rows: the exchange of a generation step's latent partials, their
+        combine, the V up-projection and (when this layer has one) the packed output gate as one kernel
+        (``kernels/blackwell/k31_helix_value``); ``_apply_output_gate`` then passes the gated output through.
+
+        A rank whose peers run the exchange must run it too (their kernels wait for its partials), so every
+        rank of the CP group decides alike: from the switch, from the step's row count and the types and
+        shapes of its tensors, and from the group's workspace, which the ranks create together in their first
+        such step outside CUDA graph capture and which hands out the slots. What only this rank knows (where
+        its tensors lie in memory, its gate) never changes the decision: such a tensor is copied.
+
+        Not inside a breakable CUDA graph: there the attention op runs eagerly between captured ops, and a
+        replay would not hand it the packed gate of the captured projection, nor tell the captured gate that
+        this kernel applied it."""
+        rows = partial_o.shape[0]
+        heads = self.num_heads_tp
+        if (
+            not 0 < rows <= self._k31_helix_fused_rows
+            or is_in_breakable_cuda_graph()
+            or partial_o.dtype != torch.bfloat16
+            or tuple(partial_o.shape) != (rows, heads * self.kv_lora_rank)
+            or softmax_stats.dtype != torch.float32
+            or tuple(softmax_stats.shape) != (rows, heads, 2)
+            or (zero_kv_mask is not None and zero_kv_mask.numel() < rows)
+        ):
+            return None
+        workspace = self._helix_fused_value
+        if workspace is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            workspace = get_helix_fused_value(
+                self.mapping,
+                self._k31_helix_fused_rows,
+                heads,
+                self.kv_lora_rank,
+                self.v_head_dim,
+            )
+            if workspace is None:
+                # The setup failed on a rank; every rank keeps the generic path from here on.
+                self._k31_helix_fused_rows = 0
+                return None
+            self._helix_fused_value = workspace
+            start = self.mapping.cp_rank * self.num_heads_tp_cp
+            v_weight = self.helix_v_b_proj_full[start : start + self.num_heads_tp_cp]
+            if not v_weight.is_contiguous() or v_weight.data_ptr() % 16:
+                v_weight = v_weight.clone(memory_format=torch.contiguous_format)
+            self._helix_fused_v_weight = v_weight
+        # Two consecutive exchanges of the group must differ in their slot: a step that holds one such layer
+        # keeps the generic path after its first exchange. The last check, since it records the exchange.
+        slot = workspace.next_slot(self.layer_idx) if rows <= workspace.rows_served else None
+        if slot is None:
+            return None
+        # This rank's own layouts, as the kernel reads them.
+        if partial_o.stride(1) != 1 or partial_o.stride(0) % 8 or partial_o.data_ptr() % 16:
+            partial_o = partial_o.clone(memory_format=torch.contiguous_format)
+        if not softmax_stats.is_contiguous() or softmax_stats.data_ptr() % 8:
+            softmax_stats = softmax_stats.clone(memory_format=torch.contiguous_format)
+        zero_rows = None
+        if zero_kv_mask is not None:
+            zero_rows = zero_kv_mask.reshape(-1)[:rows].to(torch.bool).contiguous()
+        gate = None
+        packed = getattr(self, "dsa_packed_gate_out", None)
+        if (
+            self.use_output_gate
+            and packed is not None
+            and packed[0].shape[0] == rows
+            and tuple(packed[1].shape) == (rows, self.num_heads_tp_cp * self.v_head_dim)
+            and packed[1].dtype == torch.bfloat16
+            and packed[1].stride(1) == 1
+            and packed[1].stride(0) % 2 == 0
+            and packed[1].data_ptr() % 4 == 0
+        ):
+            # The kernel applies the gate; without it the generic gate follows (_apply_output_gate).
+            gate = packed[1]
+            self.dsa_packed_gate_out = None
+            self._output_gate_fused = True
+        return workspace.run(
+            partial_o, softmax_stats, zero_rows, gate, self._helix_fused_v_weight, slot
+        )
+
     def _helix_combined_output_override(self, combined: torch.Tensor, output: torch.Tensor) -> bool:
         """Keep the Helix combine's result for ``_apply_output_gate`` instead of copying it into ``output``.
 
@@ -409,7 +509,7 @@ class KimiK3MLAAttention(MLA):
         # projection.
         attn_output = _take_helix_combined(self, attn_output)
         if getattr(self, "_output_gate_fused", False):
-            # The gate ran with the V up-projection (_absorption_v_up_override).
+            # The gate ran with the V up-projection (_absorption_v_up_override, _helix_fused_value_override).
             self._output_gate_fused = False
             return attn_output
         if self.use_output_gate:

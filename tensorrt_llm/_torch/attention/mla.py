@@ -978,6 +978,12 @@ class MLA(nn.Module):
                         zero_kv_mask = empty if zero_kv_mask is None else zero_kv_mask | empty
             value_dim = kv_lora_rank
             if helix_v_up:
+                if kwargs.get("attention_input_type") == AttentionInputType.generation_only:
+                    combined = self._helix_fused_value_override(
+                        partial_o, softmax_stats, zero_kv_mask, attn_metadata
+                    )
+                    if combined is not None:
+                        return combined
                 partial_o = self._helix_project_v_partials(partial_o)
                 value_dim = self.v_head_dim
             return _helix_post_process(
@@ -2372,6 +2378,23 @@ class MLA(nn.Module):
         (``output`` is then left unwritten) returns ``True``; the base returns ``False`` and the caller copies.
         """
         return False
+
+    def _helix_fused_value_override(
+        self,
+        partial_o: torch.Tensor,
+        softmax_stats: torch.Tensor,
+        zero_kv_mask: Optional[torch.Tensor],
+        attn_metadata: AttentionMetadata,
+    ) -> Optional[torch.Tensor]:
+        """Hook for a generation step's Helix exchange when the V up-projection runs before it.
+
+        ``partial_o`` (``[num_tokens, num_heads_tp * kv_lora_rank]``) and ``softmax_stats``
+        (``[num_tokens, num_heads_tp, 2]``) are this rank's attention outputs and ``zero_kv_mask`` the rows it
+        contributes nothing to (or ``None``). An override that exchanges, combines and up-projects them itself
+        returns the combined ``[num_tokens, num_heads_tp_cp * v_head_dim]`` output; every rank of the CP group
+        must then decide alike for a step. The base returns ``None`` and the generic path runs.
+        """
+        return None
 
     def _absorption_v_up_override(
         self, attn_out_latent: torch.Tensor, output: torch.Tensor
