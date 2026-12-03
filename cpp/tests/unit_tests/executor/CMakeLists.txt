@@ -160,8 +160,7 @@ endif()
 
 if(NIXL_ROOT OR (MOONCAKE_ROOT AND NOT IS_ROCKY8))
   add_tllm_gtest(
-    NO_PRETTY_VALUES
-    agentCommTest
+    agentCommTest NO_PRETTY_VALUES
     OWNER
     executor
     SOURCES
