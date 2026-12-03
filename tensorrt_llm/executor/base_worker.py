@@ -1878,6 +1878,18 @@ class AwaitResponseHelper:
                                        exc: Exception) -> None:
             if not failed_cids:
                 return
+            if (worker.frontend_result_queues is None
+                    and worker.result_queue is None):
+                # Postprocess-only topology has no separate direct result queue;
+                # surface the failure via _error_queue and keep _results intact
+                # so background error handling can notify waiting clients.
+                err_q = getattr(worker, "_error_queue", None)
+                if err_q is not None:
+                    try:
+                        err_q.put_nowait(exc)
+                    except Exception:
+                        pass
+                return
             err_msg = str(exc)
             errs = []
             for fcid in failed_cids:
@@ -1986,7 +1998,11 @@ class AwaitResponseHelper:
                             # Preserve strict per-wid FIFO order if an earlier fallback
                             # bucket buffered standard items in postproc_batches[wid].
                             if postproc_batches[response.wid]:
-                                _flush_shm_no_fp()
+                                try:
+                                    _flush_shm_no_fp()
+                                except Exception as exc:
+                                    _emit_relay_failure_errors(fin_cids, exc)
+                                    raise
                                 assert pp_qs is not None
                                 pp_qs[response.wid].put(
                                     postproc_batches[response.wid])
@@ -1996,8 +2012,8 @@ class AwaitResponseHelper:
                                     (response.wid, response.raw_rsps))
                                 shm_no_fp_fins.append(fin_cids)
                             else:
-                                _flush_shm_no_fp()
                                 try:
+                                    _flush_shm_no_fp()
                                     shm_relay.send_packed(
                                         response.wid, response.raw_rsps, fp_out)
                                 except Exception as exc:

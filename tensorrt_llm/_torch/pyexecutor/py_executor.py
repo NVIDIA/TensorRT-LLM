@@ -828,7 +828,7 @@ class _DirectPostprocSender:
             on_error: Optional[Callable[[Exception], None]] = None) -> None:
         import zmq
 
-        from tensorrt_llm.executor.ipc import IpcQueue
+        from tensorrt_llm.executor.ipc import CLOSE_LINGER_MS, IpcQueue
         from tensorrt_llm.executor.postproc_worker import PackedPostprocDelivery
         from tensorrt_llm.executor.utils import ErrorResponse
 
@@ -873,21 +873,29 @@ class _DirectPostprocSender:
                     pass
 
         def _sender_loop():
-            socks = [
-                IpcQueue(
-                    addr,
-                    is_server=False,
-                    socket_type=zmq.PUSH,
-                    name=f"adp_r{rank}_ppw_{i}",
-                ) for i, addr in enumerate(addrs)
-            ]
+            socks = []
             try:
-                for sock in socks:
-                    sock.setup_lazily()
-                    if sock.socket is not None:
-                        sock.socket.setsockopt(zmq.LINGER, 0)
-                        sock.socket.setsockopt(zmq.SNDHWM, sndhwm)
-                        sock.socket.setsockopt(zmq.SNDTIMEO, send_timeout_ms)
+                try:
+                    socks = [
+                        IpcQueue(
+                            addr,
+                            is_server=False,
+                            socket_type=zmq.PUSH,
+                            name=f"adp_r{rank}_ppw_{i}",
+                        ) for i, addr in enumerate(addrs)
+                    ]
+                    for sock in socks:
+                        sock.setup_lazily()
+                        if sock.socket is not None:
+                            sock.socket.setsockopt(zmq.LINGER, CLOSE_LINGER_MS)
+                            sock.socket.setsockopt(zmq.SNDHWM, sndhwm)
+                            sock.socket.setsockopt(zmq.SNDTIMEO,
+                                                   send_timeout_ms)
+                except Exception as exc:
+                    _record_error(
+                        RuntimeError(
+                            f"DirectPostprocSender setup failed: {exc}"))
+                    return
                 while True:
                     with self._cv:
                         while not self._queue and not self._stop:

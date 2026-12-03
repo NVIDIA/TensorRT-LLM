@@ -1316,6 +1316,13 @@ class GenerationExecutorProxy(GenerationExecutor):
             try:
                 with open(direct_file, "r", encoding="utf-8") as handle:
                     payload = json.load(handle)
+                expected_hmac = (self._multi_frontend_hmac.hex()
+                                 if self._multi_frontend_hmac is not None else
+                                 None)
+                if (expected_hmac is not None
+                        and payload.get("attach_hmac") is not None
+                        and payload.get("attach_hmac") != expected_hmac):
+                    return None
                 addrs = [(a, bytes.fromhex(h))
                          for a, h in payload["ppw_direct_addrs"]]
             except (OSError, ValueError, KeyError):

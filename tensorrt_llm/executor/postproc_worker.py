@@ -445,7 +445,8 @@ class PostprocWorker:
             import torch
 
             from .logprobs import (LogProbsResult, compute_prompt_logprobs,
-                                   prompt_logprobs_from_reduced)
+                                   prompt_logprobs_from_reduced,
+                                   reduce_prompt_logprobs)
             from .utils import ResponseWrapper
 
             cpp_res = result.get_result()
@@ -461,13 +462,28 @@ class PostprocWorker:
                 tail = getattr(result, "context_prompt_last_logprobs", None)
                 if rows.shape[0] + 1 == len(
                         shifted_prompt) and tail is not None:
+                    reduced_tail = reduce_prompt_logprobs(
+                        tail,
+                        first_gen_tok,
+                        sp.prompt_logprobs,
+                        normalized=True,
+                    )
                     rows = torch.cat([
                         rows,
-                        tail.to(device=rows.device,
-                                dtype=rows.dtype).unsqueeze(0),
+                        reduced_tail.to(device=rows.device, dtype=rows.dtype),
                     ])
                     lp = LogProbsResult(prompt=prompt_logprobs_from_reduced(
                         rows, shifted_prompt, sp.prompt_logprobs, simple_fmt))
+                    py_res = getattr(result, "_py_result", None)
+                    if py_res is not None:
+                        if hasattr(py_res, "_context_prompt_logprob_rows"):
+                            py_res._context_prompt_logprob_rows = None
+                        elif hasattr(py_res, "context_prompt_logprob_rows"):
+                            py_res.context_prompt_logprob_rows = None
+                        if hasattr(py_res, "_context_prompt_last_logprobs"):
+                            py_res._context_prompt_last_logprobs = None
+                        elif hasattr(py_res, "context_prompt_last_logprobs"):
+                            py_res.context_prompt_last_logprobs = None
                     return ResponseWrapper(rsp, lp)
                 return rsp
             lp = compute_prompt_logprobs(
@@ -476,6 +492,12 @@ class PostprocWorker:
                 shifted_prompt,
                 simple_prompt_logprobs=simple_fmt,
             )
+            if hasattr(rsp, "clear_context_logits"):
+                rsp.clear_context_logits()
+            py_res = getattr(result, "_py_result", None)
+            if py_res is not None and not hasattr(py_res, "_context_logits"):
+                if hasattr(py_res, "context_logits"):
+                    py_res.context_logits = None
             return ResponseWrapper(rsp, lp)
 
         async def _handle_direct_rsp(rsp, batch):

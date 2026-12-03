@@ -116,12 +116,9 @@ def _send_with_optional_hmac(
     hmac_key: bytes | None,
     *,
     wid: int,
-    dead_wids: set[int],
     alive_fd: int | None,
-    reader: object | None,
+    graceful_drain: bool = False,
 ) -> bool:
-    if wid in dead_wids:
-        return False
     payload = (
         wire + hmac.new(hmac_key, wire, hashlib.sha256).digest() if hmac_key is not None else wire
     )
@@ -133,26 +130,19 @@ def _send_with_optional_hmac(
 
     deadline = time.monotonic() + _PEER_SEND_DEADLINE_S
     while time.monotonic() < deadline:
-        if _parent_pipe_closed(alive_fd):
-            return False
-        if reader is not None and getattr(reader, "is_closed_and_empty", lambda: False)():
+        # During normal graceful drain (e.g. flushing an already-dequeued quit sentinel
+        # after Rank 0 closed the ring), keep retrying up to the bounded deadline instead
+        # of aborting immediately on ring-closed / parent-pipe EOF.
+        if not graceful_drain and _parent_pipe_closed(alive_fd):
             return False
         try:
             sock.send(payload)
             return True
         except zmq.Again:
             continue
-        except zmq.ZMQError:
-            dead_wids.add(wid)
-            return False
-    dead_wids.add(wid)
-    print(
-        f"[shm_postproc_relay_child] PostprocWorker lane {wid} stalled for "
-        f">{_PEER_SEND_DEADLINE_S:.1f}s; marking lane dead to protect peer workers.",
-        file=sys.stderr,
-        flush=True,
-    )
-    return False
+        except zmq.ZMQError as exc:
+            raise RuntimeError(f"PostprocWorker lane {wid} ZMQ send error: {exc}") from exc
+    raise RuntimeError(f"PostprocWorker lane {wid} stalled for >{_PEER_SEND_DEADLINE_S:.1f}s")
 
 
 def main() -> None:
@@ -176,7 +166,6 @@ def main() -> None:
     ipc_dir: tempfile.TemporaryDirectory[str] | None = None
     zctx: zmq.Context | None = None
     socks: list[zmq.Socket] = []
-    dead_wids: set[int] = set()
     reader = None
 
     try:
@@ -219,7 +208,8 @@ def main() -> None:
 
             # Preserve strict per-wid FIFO ordering while coalescing consecutive KIND_PACKED_NO_FP.
             pending_no_fp: dict[int, list[bytes]] = {}
-            stop_all = False
+            stop_all = any(kind == KIND_SHUTDOWN_ALL for _, kind, _, _ in recs)
+            draining = stop_all or reader.is_closed_and_empty()
 
             def flush_wid(w: int) -> None:
                 chunks = pending_no_fp.pop(w, None)
@@ -229,9 +219,8 @@ def main() -> None:
                         encode_packed_no_fp_list(chunks),
                         hmac_keys[w],
                         wid=w,
-                        dead_wids=dead_wids,
                         alive_fd=parent_alive_fd,
-                        reader=reader,
+                        graceful_drain=draining,
                     )
 
             for wid, kind, b1, _b2 in recs:
@@ -244,9 +233,8 @@ def main() -> None:
                         b1,
                         hmac_keys[wid],
                         wid=wid,
-                        dead_wids=dead_wids,
                         alive_fd=parent_alive_fd,
-                        reader=reader,
+                        graceful_drain=draining,
                     )
                 elif kind == KIND_QUIT_WID:
                     flush_wid(wid)
@@ -255,9 +243,8 @@ def main() -> None:
                         _P5_QUIT_WIRE,
                         hmac_keys[wid],
                         wid=wid,
-                        dead_wids=dead_wids,
                         alive_fd=parent_alive_fd,
-                        reader=reader,
+                        graceful_drain=True,
                     )
                 elif kind == KIND_SHUTDOWN_ALL:
                     stop_all = True

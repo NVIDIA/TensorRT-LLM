@@ -110,11 +110,29 @@ def test_shm_ring_wrap_and_abnormal_gc_unlink():
     finally:
         stop_drain.set()
         t.join(timeout=2.0)
+        assert not t.is_alive(), "Drain thread failed to exit before closing SHM reader"
         reader.close()
         assert writer.is_reader_closed() is True
         # Subsequent push must fail promptly rather than hang when reader is closed.
         assert writer.push_frame(0, 0, b"x", None, 200) is False
         writer.close(True)
+
+    # Expired positive timeout during a wrapping push must return False promptly,
+    # never converting left <= 0 into an unlimited wait (R-7).
+    exp_name = f"/trtllm_test_exp_{os.getpid()}_{int(time.time() * 1000)}"
+    exp_writer = ext.ShmRingWriter(exp_name, cap)
+    exp_reader = ext.ShmRingReader(exp_name)
+    exp_writer.unlink_shm()
+    try:
+        # Advance writePos past 60% of ring so next >50% frame must wrap and wait for space.
+        assert exp_writer.push_frame(0, 0, b"a" * (700 * 1024), None, 200) is True
+        t0 = time.monotonic()
+        # Reader is alive and not draining; positive timeout must expire promptly.
+        assert exp_writer.push_frame(0, 0, b"b" * (600 * 1024), None, 60) is False
+        assert time.monotonic() - t0 < 2.0
+    finally:
+        exp_reader.close()
+        exp_writer.close(True)
 
     # Abnormal drop (without calling close()) must unlink /dev/shm on GC.
     gc_name = f"/trtllm_test_gc_{os.getpid()}_{int(time.time() * 1000)}"
@@ -397,9 +415,85 @@ def test_request_meta_table_and_packed_bucket_passthrough():
     assert events_in_order[1][0] == "packed_no_fp"
     assert events_in_order[1][2] == b2.raw_rsps
 
-    # Failed batch push must emit ErrorResponse for uncommitted final cids.
-    ord_meta.register_cid(30, True, True)
-    w_ord._results[30] = SimpleNamespace(
+    # Partial short batch write (1 of 2 committed): first final is retired cleanly without
+    # error, and only the uncommitted second final receives an ErrorResponse (R-20).
+    from tensorrt_llm.executor.shm_postproc_relay import PartialBatchPushError
+
+    for cid, rid in ((30, 130), (31, 131)):
+        ord_meta.register_cid(cid, True, True)
+        w_ord._results[cid] = SimpleNamespace(
+            sampling_params=SamplingParams(),
+            postproc_params=None,
+            disaggregated_params=None,
+            _streaming=True,
+            _params_transmitted=True,
+            _logprob_params=None,
+        )
+        w_ord._client_id_to_request_id[cid] = rid
+
+    def _partial_commit(items):
+        events_in_order.append(("packed_batch", [w for w, _ in items[:1]]))
+        raise PartialBatchPushError(1, len(items))
+
+    stub_relay.send_packed_batch = _partial_commit
+    b30 = PackedPostprocBucket(
+        0,
+        [(30, True)],
+        pickle.dumps([_plain_response(30, is_final=True)], protocol=pickle.HIGHEST_PROTOCOL),
+    )
+    b31 = PackedPostprocBucket(
+        0,
+        [(31, True)],
+        pickle.dumps([_plain_response(31, is_final=True)], protocol=pickle.HIGHEST_PROTOCOL),
+    )
+    with pytest.raises(PartialBatchPushError, match="short batch write 1/2"):
+        AwaitResponseHelper(w_ord).handle_for_ipc_batched([b30, b31])
+    assert 30 not in w_ord._results and 31 not in w_ord._results
+    assert [e.client_id for e in err_out if isinstance(e, ErrorResponse)] == [31]
+
+    # Preceding no-fp bucket flush failure before a following final with first_params must
+    # also emit ErrorResponse for the following bucket's final cid (R-11).
+    err_out.clear()
+    for cid, rid, sent in ((32, 132, True), (33, 133, False)):
+        ord_meta.register_cid(cid, True, sent)
+        w_ord._results[cid] = SimpleNamespace(
+            sampling_params=SamplingParams(),
+            postproc_params=None,
+            disaggregated_params=None,
+            _streaming=True,
+            _params_transmitted=sent,
+            _logprob_params=None,
+        )
+        w_ord._client_id_to_request_id[cid] = rid
+
+    def _fail_all(items):
+        raise PartialBatchPushError(0, len(items))
+
+    stub_relay.send_packed_batch = _fail_all
+    b32 = PackedPostprocBucket(
+        0,
+        [(32, True)],
+        pickle.dumps([_plain_response(32, is_final=True)], protocol=pickle.HIGHEST_PROTOCOL),
+    )
+    b33 = PackedPostprocBucket(
+        0,
+        [(33, True)],
+        pickle.dumps([_plain_response(33, is_final=True)], protocol=pickle.HIGHEST_PROTOCOL),
+    )
+    with pytest.raises(PartialBatchPushError, match="short batch write 0/1"):
+        AwaitResponseHelper(w_ord).handle_for_ipc_batched([b32, b33])
+    assert sorted(e.client_id for e in err_out if isinstance(e, ErrorResponse)) == [32, 33]
+
+    # Postprocess-only topology (no direct result_queue or frontend_result_queues):
+    # short write surfaces the error via _error_queue and keeps _results intact (R-5).
+    import queue as _queue
+
+    err_q: _queue.Queue[Exception] = _queue.Queue()
+    w_ord.result_queue = None
+    w_ord.frontend_result_queues = None
+    w_ord._error_queue = err_q
+    ord_meta.register_cid(34, True, True)
+    w_ord._results[34] = SimpleNamespace(
         sampling_params=SamplingParams(),
         postproc_params=None,
         disaggregated_params=None,
@@ -407,20 +501,27 @@ def test_request_meta_table_and_packed_bucket_passthrough():
         _params_transmitted=True,
         _logprob_params=None,
     )
-    w_ord._client_id_to_request_id[30] = 130
-    stub_relay.fail_batch = True
-    b30 = PackedPostprocBucket(
+    w_ord._client_id_to_request_id[34] = 134
+    b34 = PackedPostprocBucket(
         0,
-        [(30, True)],
-        pickle.dumps([_plain_response(30, is_final=True)], protocol=pickle.HIGHEST_PROTOCOL),
+        [(34, True)],
+        pickle.dumps([_plain_response(34, is_final=True)], protocol=pickle.HIGHEST_PROTOCOL),
     )
-    with pytest.raises(RuntimeError, match="short batch write"):
-        AwaitResponseHelper(w_ord).handle_for_ipc_batched([b30])
-    assert any(isinstance(e, ErrorResponse) and e.client_id == 30 for e in err_out)
+    with pytest.raises(PartialBatchPushError, match="short batch write 0/1"):
+        AwaitResponseHelper(w_ord).handle_for_ipc_batched([b34])
+    assert isinstance(err_q.get_nowait(), PartialBatchPushError)
+    assert 34 in w_ord._results
 
 
-def test_direct_per_adp_postproc_push_and_reg_fp_ordering(tmp_path: Path):
+def test_direct_per_adp_postproc_push_and_reg_fp_ordering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     """Verify REG_FP pre-registration, out-of-order buffering, proxy stripping, and PyExecutor direct push."""
+    monkeypatch.setattr(
+        LlmResult,
+        "get_result",
+        lambda _self: SimpleNamespace(output_token_ids=[[1]]),
+    )
 
     class _AsyncPipe:
         def __init__(self, items: list[object]) -> None:
@@ -452,10 +553,19 @@ def test_direct_per_adp_postproc_push_and_reg_fp_ordering(tmp_path: Path):
             self.metrics_dict = None
             self._disaggregated_params = inp.disaggregated_params
 
-        def _handle_response(self, _rsp: object) -> None:
-            pass
+        def _handle_response(self, rsp: object) -> None:
+            self.last_rsp = rsp
 
-    async def _run_direct_loop() -> tuple[list[object], _Hook]:
+    async def _run_direct_loop() -> tuple[list[object], _Hook, dict[int, _Record]]:
+        import torch
+
+        from tensorrt_llm.executor.logprobs import (
+            LogProbsResult,
+            compute_prompt_logprobs,
+            prompt_logprobs_from_reduced,
+            reduce_prompt_logprobs,
+        )
+
         hook = _Hook()
         worker = object.__new__(PostprocWorker)
         worker._records = {}
@@ -467,14 +577,58 @@ def test_direct_per_adp_postproc_push_and_reg_fp_ordering(tmp_path: Path):
         worker._pre_reg_fp = {}
         worker._pending_direct = {}
         worker._fp_sp_table = {}
+        seen_records: dict[int, _Record] = {}
+        rec8_ready = asyncio.Event()
+        err7_ready = asyncio.Event()
+
+        def _make_rec(inp: PostprocWorker.Input, tok: object) -> _Record:
+            rec = _Record(inp, tok)
+            seen_records[rec.id] = rec
+            if rec.id == 8:
+                rec8_ready.set()
+            return rec
+
+        worker._record_creator = _make_rec
+
+        orig_end = worker._end_record
+
+        def _watched_end(cid: int, reason: str) -> None:
+            orig_end(cid, reason)
+            if cid == 7 and reason == "error":
+                err7_ready.set()
+
+        worker._end_record = _watched_end  # type: ignore[method-assign]
 
         # Synchronize on actual buffering into _pending_direct (no sleep-based races),
         # verify HMAC rejection on direct_pipe does not kill the worker loop (Major #9),
-        # and verify locally finished client_id is discarded rather than buffered (Minor #16).
+        # verify locally finished client_id is discarded rather than buffered (Minor #16),
+        # and verify 7-field REG_FP prompt_logprobs for both dense (rsp-first) and compact
+        # + full-vocab tail (REG_FP-first) paths (R-3, R-6, R-9, R-30).
         from tensorrt_llm.executor.ipc import HmacVerificationError
 
+        # Dense context_logits response (arrives BEFORE 7-field REG_FP).
+        from tensorrt_llm.executor.utils import ResponseWrapper
+
+        dense_logits = torch.tensor([[0.2, 1.5, -0.3, 0.7], [-0.4, 0.1, 2.0, 0.3]])
         rsp7 = _plain_response(7, is_final=False)
+        assert rsp7.result is not None
+        rsp7.result._py_result.context_logits = dense_logits
         blob7 = pickle.dumps([rsp7], protocol=pickle.HIGHEST_PROTOCOL)
+
+        # Compact rows + full-vocab normalized tail (arrives AFTER 7-field REG_FP).
+        full_vocab_tail = torch.log_softmax(torch.tensor([[0.1, 0.4, 1.2, -0.5, 0.8]]), dim=-1)
+        first_row_reduced = reduce_prompt_logprobs(
+            torch.log_softmax(torch.tensor([[0.5, -0.2, 0.3, 1.1, -0.4]]), dim=-1),
+            [2],
+            0,
+            normalized=True,
+        )
+        rsp8 = _plain_response(8, is_final=False)
+        assert rsp8.result is not None
+        rsp8.result._py_result.context_prompt_logprob_rows = [first_row_reduced]
+        rsp8.result._py_result.context_prompt_last_logprobs = full_vocab_tail
+        blob8 = pickle.dumps([rsp8], protocol=pickle.HIGHEST_PROTOCOL)
+
         worker._locally_finished_client_ids[99] = None
         rsp99 = _plain_response(99, is_final=True)
         blob99 = pickle.dumps([rsp99], protocol=pickle.HIGHEST_PROTOCOL)
@@ -507,26 +661,78 @@ def test_direct_per_adp_postproc_push_and_reg_fp_ordering(tmp_path: Path):
         async def _feed() -> None:
             direct_pipe.put_nowait("__BAD_HMAC__")
             direct_pipe.put_nowait([PackedPostprocDelivery(blob99, None)])
+            # cid 7: response arrives before 7-field REG_FP (dense prompt_logprobs).
             direct_pipe.put_nowait([PackedPostprocDelivery(blob7, None)])
             await asyncio.wait_for(buffered_event.wait(), timeout=5.0)
             assert 99 not in worker._pending_direct
             assert 7 in worker._pending_direct
-            meta_pipe.put_nowait(("REG_FP", 7, SamplingParams(), None, ("GD", [42], 1, 2), True))
+            meta_pipe.put_nowait(
+                (
+                    "REG_FP",
+                    7,
+                    SamplingParams(prompt_logprobs=1),
+                    None,
+                    ("GD", [42], 1, 2),
+                    True,
+                    [0, 2],
+                )
+            )
+            # cid 8: 7-field REG_FP arrives before response (compact + wide tail).
+            meta_pipe.put_nowait(
+                ("REG_FP", 8, SamplingParams(prompt_logprobs=0), None, None, True, [0, 2])
+            )
+            direct_pipe.put_nowait([PackedPostprocDelivery(blob8, None)])
+            await asyncio.wait_for(rec8_ready.wait(), timeout=5.0)
             direct_pipe.put_nowait([ErrorResponse(7, "boom", 107)])
+            await asyncio.wait_for(err7_ready.wait(), timeout=5.0)
             pull_pipe.put_nowait([None])
 
-        feeder = asyncio.create_task(_feed())
         outputs: list[object] = []
-        async for batch in worker._mainloop():
-            if batch is not None:
-                outputs.extend(batch)
-        await feeder
-        return outputs, hook
 
-    outputs, hook = asyncio.run(_run_direct_loop())
-    assert len(outputs) == 2
+        async def _consume() -> None:
+            async for batch in worker._mainloop():
+                if batch is not None:
+                    outputs.extend(batch)
+
+        feeder = asyncio.create_task(_feed())
+        consumer = asyncio.create_task(_consume())
+        done, pending = await asyncio.wait(
+            (feeder, consumer), timeout=10.0, return_when=asyncio.FIRST_EXCEPTION
+        )
+        if pending and any(not t.cancelled() and t.exception() is not None for t in done):
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        else:
+            await asyncio.wait_for(asyncio.gather(feeder, consumer), timeout=10.0)
+        for t in (feeder, consumer):
+            if not t.cancelled():
+                t.result()
+
+        # Verify dense prompt_logprobs is NOT double-wrapped and matches Rank 0 computation.
+        expected_dense = compute_prompt_logprobs(1, dense_logits, [2, 1])
+        rec7_rsp = seen_records[7].last_rsp
+        assert isinstance(rec7_rsp, ResponseWrapper)
+        assert isinstance(rec7_rsp.logprobs, LogProbsResult)
+        assert isinstance(rec7_rsp.logprobs.prompt, list)
+        assert rec7_rsp.logprobs.prompt == expected_dense.prompt
+
+        # Verify compact rows + reduced full-vocab tail matches Rank 0 reduction exactly.
+        expected_compact_rows = torch.cat(
+            [first_row_reduced, reduce_prompt_logprobs(full_vocab_tail, [1], 0, normalized=True)]
+        )
+        expected_compact = prompt_logprobs_from_reduced(expected_compact_rows, [2, 1], 0, False)
+        rec8_rsp = seen_records[8].last_rsp
+        assert isinstance(rec8_rsp, ResponseWrapper)
+        assert isinstance(rec8_rsp.logprobs, LogProbsResult)
+        assert rec8_rsp.logprobs.prompt == expected_compact
+        return outputs, hook, seen_records
+
+    outputs, hook, _seen = asyncio.run(_run_direct_loop())
+    assert len(outputs) == 3
     assert isinstance(outputs[0], PostprocWorker.Output) and outputs[0].client_id == 7
-    assert isinstance(outputs[1], ErrorResponse) and outputs[1].client_id == 7
+    assert isinstance(outputs[1], PostprocWorker.Output) and outputs[1].client_id == 8
+    assert isinstance(outputs[2], ErrorResponse) and outputs[2].client_id == 7
     assert hook.ended == [(7, "error")]
 
     # Verify GenerationExecutorProxy._send_request sends REG_FP and strips/restores postproc_params.
@@ -553,7 +759,7 @@ def test_direct_per_adp_postproc_push_and_reg_fp_ordering(tmp_path: Path):
     )
     req = GenerationRequest(
         prompt_token_ids=[1, 2],
-        sampling_params=SamplingParams(),
+        sampling_params=SamplingParams(prompt_logprobs=1),
         postproc_params=pp,
         disaggregated_params=dp,
         streaming=True,
@@ -565,7 +771,14 @@ def test_direct_per_adp_postproc_push_and_reg_fp_ordering(tmp_path: Path):
     wid = req.id % 2
     assert len(meta_sent[wid]) == 1
     reg = meta_sent[wid][0]
-    assert reg[0] == "REG_FP" and reg[1] == req.id and reg[3] is pp and reg[4] == ("GD", [99], 5, 6)
+    assert len(reg) == 7
+    assert (
+        reg[0] == "REG_FP"
+        and reg[1] == req.id
+        and reg[3] is pp
+        and reg[4] == ("GD", [99], 5, 6)
+        and reg[6] == [1, 2]
+    )
 
     # Verify PyExecutor direct push over real TCP ZMQ PUSH/PULL bypasses tp_gather.
     hmac_key = os.urandom(32)
@@ -702,37 +915,133 @@ def test_review_fixes_regressions(tmp_path: Path, monkeypatch):
 
     assert list(_incoming_requests(_FakeReqQueue(), ignore_hmac_errors=True)) == ["good_req"]
 
-    # 3. Major #3/#4: _DirectPostprocSender propagates timeout/send failures instead of hanging.
+    # 3. Major #3/#4 & R-1/R-2/R-19: deterministic _DirectPostprocSender error propagation
+    # for both send zmq.Again failures and setup failures (independent of host network state).
+    from tensorrt_llm.executor import ipc as _ipc_mod
+
     ep_file = tmp_path / ".offnode_ppw_direct.json"
     ep_file.write_text(
         json.dumps(
-            {"ppw_direct_addrs": [["tcp://127.0.0.1:1", os.urandom(32).hex()]], "num_ppw": 1}
+            {"ppw_direct_addrs": [["tcp://127.0.0.1:19999", os.urandom(32).hex()]], "num_ppw": 1}
         ),
         encoding="utf-8",
     )
+    linger_seen: list[int] = []
+
+    class _FakeAgainQueue:
+        def __init__(self, *_a, **_kw) -> None:
+            self.socket = SimpleNamespace(
+                setsockopt=lambda opt, val: linger_seen.append(val) if opt == zmq.LINGER else None
+            )
+
+        def setup_lazily(self) -> None:
+            pass
+
+        def put(self, _item) -> None:
+            raise zmq.Again()
+
+        def close(self) -> None:
+            pass
+
+    err_evt = threading.Event()
     errs_seen: list[Exception] = []
-    sender = _DirectPostprocSender(
-        endpoints_file=str(ep_file),
-        rank=0,
-        world_size=2,
-        send_timeout_ms=50,
-        sndhwm=1,
-        on_error=errs_seen.append,
-    )
-    try:
-        # Enqueue until SNDHWM + SNDTIMEO triggers zmq.Again on the unconnected endpoint.
-        deadline = time.monotonic() + 3.0
-        raised = False
-        while time.monotonic() < deadline:
-            try:
-                sender.send_responses([(1, _plain_response(1, is_final=False))])
-            except RuntimeError:
-                raised = True
-                break
-            time.sleep(0.02)
-        assert raised or errs_seen, "DirectPostprocSender must surface send timeout/failure"
-    finally:
-        sender.close()
+
+    def _on_err(exc: Exception) -> None:
+        errs_seen.append(exc)
+        err_evt.set()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_ipc_mod, "IpcQueue", _FakeAgainQueue)
+        sender = _DirectPostprocSender(
+            endpoints_file=str(ep_file),
+            rank=0,
+            world_size=2,
+            send_timeout_ms=50,
+            sndhwm=1,
+            on_error=_on_err,
+        )
+        try:
+            sender.send_responses([(1, _plain_response(1, is_final=False))])
+            assert err_evt.wait(timeout=5.0), "DirectPostprocSender must invoke on_error on Again"
+            assert linger_seen == [_ipc_mod.CLOSE_LINGER_MS]
+            assert "PostprocWorker 0" in str(errs_seen[0])
+            with pytest.raises(RuntimeError, match="PostprocWorker 0"):
+                sender.send_responses([(2, _plain_response(2, is_final=False))])
+        finally:
+            sender.close()
+
+    # Setup failure in sender thread must also be recorded and raised on next send_responses (R-1).
+    class _FailSetupQueue(_FakeAgainQueue):
+        def setup_lazily(self) -> None:
+            raise OSError("bind/connect failed")
+
+    setup_err_evt = threading.Event()
+    setup_errs: list[Exception] = []
+
+    def _on_setup_err(exc: Exception) -> None:
+        setup_errs.append(exc)
+        setup_err_evt.set()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_ipc_mod, "IpcQueue", _FailSetupQueue)
+        sender2 = _DirectPostprocSender(
+            endpoints_file=str(ep_file),
+            rank=0,
+            world_size=2,
+            on_error=_on_setup_err,
+        )
+        try:
+            assert setup_err_evt.wait(timeout=5.0)
+            assert "setup failed" in str(setup_errs[0])
+            with pytest.raises(RuntimeError, match="setup failed"):
+                sender2.send_responses([(3, _plain_response(3, is_final=False))])
+        finally:
+            sender2.close()
+
+    # 3b. R-4/R-10: relay child _send_with_optional_hmac raises on stalled lane (propagating
+    # failure back to Rank 0) and keeps draining on graceful_drain=True.
+    from tensorrt_llm.executor import shm_postproc_relay_child as _child_mod
+
+    class _AlwaysAgainSock:
+        def send(self, _payload, flags: int = 0) -> None:
+            raise zmq.Again()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_child_mod, "_PEER_SEND_DEADLINE_S", 0.05)
+        with pytest.raises(RuntimeError, match="lane 0 stalled"):
+            _child_mod._send_with_optional_hmac(
+                _AlwaysAgainSock(),  # type: ignore[arg-type]
+                b"payload",
+                None,
+                wid=0,
+                alive_fd=None,
+                graceful_drain=False,
+            )
+
+    class _RetryOnceSock:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def send(self, _payload, flags: int = 0) -> None:
+            self.calls += 1
+            if self.calls == 1:
+                raise zmq.Again()
+
+    retry_sock = _RetryOnceSock()
+    with monkeypatch.context() as mp:
+        mp.setattr(_child_mod, "_parent_pipe_closed", lambda _fd: True)
+        assert (
+            _child_mod._send_with_optional_hmac(
+                retry_sock,  # type: ignore[arg-type]
+                b"quit",
+                None,
+                wid=0,
+                alive_fd=1,
+                graceful_drain=True,
+            )
+            is True
+        )
+        assert retry_sock.calls == 2
 
     # 4. Major #18 & #24: _write_private_json creates 0600 files; _resolve_offload_ip handles loopback.
     sec_file = tmp_path / "secret.json"
@@ -787,8 +1096,10 @@ def test_review_fixes_regressions(tmp_path: Path, monkeypatch):
             offload_frontend_dir=str(tmp_path),
         )
 
-    # 7. Minor #23: LLM forwards _offload_frontend_dir (explicit and omitted -> None) to executor.create.
-    from tensorrt_llm.llmapi.llm import _TorchLLM
+    # 7. Minor #23 & R-18: production _TorchLLM._build_model forwards _offload_frontend_dir
+    # (explicit and omitted -> None) to _executor_cls.create.
+    from tensorrt_llm.llmapi import llm as _llm_mod
+    from tensorrt_llm.llmapi.llm import BaseLLM, _TorchLLM
 
     captured_dirs: list[object] = []
 
@@ -798,27 +1109,91 @@ def test_review_fixes_regressions(tmp_path: Path, monkeypatch):
             captured_dirs.append(kwargs.get("offload_frontend_dir"))
             return MagicMock()
 
-    for explicit in (str(tmp_path), None):
-        llm_stub = object.__new__(_TorchLLM)
-        llm_stub._executor_cls = _MockExecCls
-        llm_stub.mpi_session = None
-        llm_stub._hf_model_dir = tmp_path
-        llm_stub.tokenizer = None
-        if explicit is not None:
-            llm_stub._offload_frontend_dir = explicit
-        llm_stub.args = SimpleNamespace(
-            gather_generation_logits=False,
-            parallel_config=SimpleNamespace(world_size=1),
-            num_postprocess_workers=0,
-            postprocess_tokenizer_dir=None,
-            post_processor_hook=None,
-            encode_only=False,
+    with monkeypatch.context() as mp:
+        mp.setattr(BaseLLM, "_build_model", lambda _self: None)
+        mp.setattr(_llm_mod, "external_mpi_comm_available", lambda _ws: False)
+        mp.setattr(_llm_mod, "check_quantization_compute_capability", lambda _a: None)
+        mp.setattr(_llm_mod, "check_architecture_registered", lambda _a, _c: None)
+        mp.setattr(
+            _llm_mod,
+            "create_input_processor",
+            lambda *_a, **_kw: SimpleNamespace(tokenizer=None),
         )
-        llm_stub._validate_args_for_torch_backend(
-            {"_offload_frontend_dir": explicit} if explicit is not None else {}
-        )
-        # Call only the executor creation tail via mocked model config check.
-        llm_stub._executor = llm_stub._executor_cls.create(
-            offload_frontend_dir=getattr(llm_stub, "_offload_frontend_dir", None)
-        )
+        for explicit in (str(tmp_path), None):
+            llm_stub = object.__new__(_TorchLLM)
+            llm_stub._executor_cls = _MockExecCls
+            llm_stub.mpi_session = None
+            llm_stub._hf_model_dir = tmp_path
+            llm_stub._hf_model_config = None
+            llm_stub._tokenizer = None
+            llm_stub._is_attached_frontend = False
+            llm_stub._try_load_tokenizer = lambda: None
+            llm_stub._try_load_hf_model_config = lambda: None
+            llm_stub._capture_usage_startup = lambda **_kw: None
+            llm_stub._reject_token_encoder_config_without_buckets = lambda: None
+            llm_stub._try_load_generation_config = lambda: None
+            llm_stub._try_load_generation_config_explicit_values = lambda: set()
+            if explicit is not None:
+                llm_stub._offload_frontend_dir = explicit
+            llm_stub.args = SimpleNamespace(
+                gather_generation_logits=False,
+                parallel_config=SimpleNamespace(world_size=1),
+                num_postprocess_workers=0,
+                postprocess_tokenizer_dir=None,
+                post_processor_hook=None,
+                encode_only=False,
+                mm_encoder_only=False,
+                trust_remote_code=False,
+                enable_tokenization_cache=False,
+                prompt_token_cache_config=None,
+                multimodal_config=SimpleNamespace(
+                    video_pruning_rate=None, vision_gpu_normalize=False
+                ),
+            )
+            llm_stub._validate_args_for_torch_backend(
+                {"_offload_frontend_dir": explicit} if explicit is not None else {}
+            )
+            llm_stub._build_model()
     assert captured_dirs == [str(tmp_path), None]
+
+    # 8. R-27/28/29: GenerationExecutor.create routes to GenerationExecutorProxy whenever
+    # offload_frontend_dir is set, even with TLLM_WORKER_USE_SINGLE_PROCESS=1 or return_logits=True.
+    import platform as _platform
+
+    from tensorrt_llm.executor import executor as _exec_mod
+    from tensorrt_llm.executor import worker as _worker_mod
+    from tensorrt_llm.executor.executor import GenerationExecutor
+    from tensorrt_llm.llmapi.engine_client import proxy as _proxy_mod
+
+    calls: list[tuple[str, object]] = []
+
+    class _StubWorker:
+        def __init__(self, *args, **kwargs):
+            calls.append(("worker", kwargs.get("offload_frontend_dir")))
+
+    class _StubProxy:
+        def __init__(self, *args, **kwargs):
+            calls.append(("proxy", kwargs.get("offload_frontend_dir")))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_worker_mod, "GenerationExecutorWorker", _StubWorker)
+        mp.setattr(_proxy_mod, "GenerationExecutorProxy", _StubProxy)
+        mp.setattr(_exec_mod, "need_spawn_mpi_workers", lambda _ws: False)
+        mp.setattr(_exec_mod, "external_mpi_comm_available", lambda _ws: False)
+        mp.setattr(_exec_mod, "mpi_world_size", lambda: 1)
+        mp.setattr(_platform, "system", lambda: "Linux")
+
+        mp.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+        GenerationExecutor.create(model_world_size=1, offload_frontend_dir=None)
+        GenerationExecutor.create(model_world_size=1, offload_frontend_dir=str(tmp_path))
+
+        mp.delenv("TLLM_WORKER_USE_SINGLE_PROCESS", raising=False)
+        GenerationExecutor.create(
+            model_world_size=1, return_logits=True, offload_frontend_dir=str(tmp_path)
+        )
+
+    assert calls == [
+        ("worker", None),
+        ("proxy", str(tmp_path)),
+        ("proxy", str(tmp_path)),
+    ]

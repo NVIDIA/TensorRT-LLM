@@ -698,7 +698,29 @@ def worker_main(
         error_msg = (e, traceback.format_exc(), info)
         if not worker_init_status_queue.notify_with_retry(error_msg):
             logger.error("Failed to deliver error message to proxy")
-        if shm_relay is not None:
+        # Stop any local PostprocWorkers and SHM relay started before executor init failed.
+        if postproc_worker_pool is not None:
+            if result_queues is not None:
+                for wid, q in enumerate(result_queues):
+                    try:
+                        if shm_relay is not None:
+                            shm_relay.send_quit(wid)
+                        else:
+                            q.put(None)
+                    except Exception:
+                        pass
+            if shm_relay is not None:
+                shm_relay.close()
+                shm_relay = None
+            procs = getattr(postproc_worker_pool, "_processes", None)
+            if procs:
+                for proc in list(procs.values()):
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+            postproc_worker_pool.shutdown(wait=False, cancel_futures=True)
+        elif shm_relay is not None:
             shm_relay.close()
         return
 

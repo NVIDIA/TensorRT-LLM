@@ -731,9 +731,11 @@ def _run_offload_attached_frontend() -> None:
     server_cfg = disagg_config.server_configs[instance_idx]
     os.environ[DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = _DISAGG_SERVER_ROLES.get(
         server_cfg.type, "")
-    llm_args = _build_llm_args_from_disagg_server_cfg(server_cfg.other_args)
+    other_args = dict(server_cfg.other_args or {})
+    other_args.setdefault("model", spec["model"])
+    other_args["gpus_per_node"] = int(spec["gpus_per_node"])
+    llm_args = _build_llm_args_from_disagg_server_cfg(other_args)
     llm_args = {k: v for k, v in llm_args.items() if k != "router"}
-    llm_args["gpus_per_node"] = int(spec["gpus_per_node"])
     launch_kwargs: dict[str, Any] = {
         "allow_request_chat_template":
         disagg_config.allow_request_chat_template,
@@ -819,6 +821,9 @@ class _OffloadGenFrontendManager:
         self._procs: list[subprocess.Popen] = []
         self._ipc_dir: Optional[str] = None
         self._published_direct_file = False
+        self._deployment_id: Optional[str] = os.environ.get(
+            DisaggLauncherEnvs.TLLM_DISAGG_DEPLOYMENT_ID)
+        self.startup_error: Optional[Exception] = None
         self._thread = _threading.Thread(
             target=self._run,
             name="offload_gen_fe_mgr",
@@ -908,7 +913,13 @@ class _OffloadGenFrontendManager:
                 try:
                     with open(self._attach_file, "r",
                               encoding="utf-8") as handle:
-                        manifest = json.load(handle)
+                        candidate = json.load(handle)
+                    cand_dep = candidate.get("deployment_id")
+                    if (self._deployment_id and cand_dep
+                            and cand_dep != self._deployment_id):
+                        self._stop_event.wait(0.5)
+                        continue
+                    manifest = candidate
                     break
                 except (OSError, ValueError):
                     pass
@@ -1045,6 +1056,8 @@ class _OffloadGenFrontendManager:
                         {
                             "ppw_direct_addrs": direct_addrs,
                             "num_ppw": len(direct_addrs),
+                            "attach_hmac": attach["hmac_key"],
+                            "deployment_id": manifest.get("deployment_id"),
                         },
                     )
                     self._published_direct_file = True
@@ -1125,8 +1138,9 @@ class _OffloadGenFrontendManager:
                 f"Offloaded GEN frontends ready on 127.0.0.1:{self._local_port}: "
                 f"{len(fe_procs)} frontends + {len(ppw_procs)} PostprocWorkers "
                 f"running on {socket.gethostname()}")
-        except Exception:
+        except Exception as exc:
             import traceback as _tb
+            self.startup_error = exc
             logger.error(
                 f"Failed to start offloaded GEN frontends/PostprocWorkers:\n{_tb.format_exc()}"
             )
@@ -1300,6 +1314,17 @@ def launch_server(
             if backend == 'pytorch':
                 llm_args.pop("build_config", None)
                 if offload_frontend_dir is not None and multi_frontend.is_launcher:
+                    os.makedirs(offload_frontend_dir, mode=0o700, exist_ok=True)
+                    # Clear stale rendezvous manifests left by any abruptly killed
+                    # previous launch before starting the new engine/executor.
+                    for stale_name in (_OFFLOAD_ATTACH_FILENAME,
+                                       _OFFLOAD_DIRECT_PPW_FILENAME):
+                        stale_path = os.path.join(offload_frontend_dir,
+                                                  stale_name)
+                        try:
+                            os.unlink(stale_path)
+                        except OSError:
+                            pass
                     llm_args["_offload_frontend_dir"] = offload_frontend_dir
                 llm = PyTorchLLM(**llm_args)
             else:
@@ -1345,6 +1370,9 @@ def launch_server(
                         list(sys.argv),
                         "disagg_launch":
                         offload_disagg_launch,
+                        "deployment_id":
+                        os.environ.get(
+                            DisaggLauncherEnvs.TLLM_DISAGG_DEPLOYMENT_ID),
                         "gen_host":
                         socket.gethostname(),
                         "gen_port":
@@ -3246,9 +3274,36 @@ def disaggregated(
 
         set_lifecycle_phase("serving")
         offload_mgrs = _start_offload_gen_managers(disagg_cfg, config_file)
+
+        async def _serve_disagg_with_offload() -> None:
+            server_task = asyncio.create_task(
+                server(disagg_cfg.hostname, disagg_cfg.port, sockets=[s]))
+
+            async def _watch_offload() -> None:
+                while True:
+                    for idx, mgr in enumerate(offload_mgrs):
+                        if mgr.startup_error is not None:
+                            raise RuntimeError(
+                                f"Offloaded GEN frontend supervisor {idx} failed to "
+                                f"start: {mgr.startup_error}"
+                            ) from mgr.startup_error
+                    await asyncio.sleep(0.5)
+
+            watch_task = asyncio.create_task(_watch_offload())
+            done, pending = await asyncio.wait(
+                (server_task, watch_task), return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                task.result()
+
         try:
-            uvloop.run(server(disagg_cfg.hostname, disagg_cfg.port,
-                              sockets=[s]))
+            if offload_mgrs:
+                uvloop.run(_serve_disagg_with_offload())
+            else:
+                uvloop.run(
+                    server(disagg_cfg.hostname, disagg_cfg.port, sockets=[s]))
         finally:
             for mgr in offload_mgrs:
                 mgr.stop()
@@ -3494,6 +3549,12 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
 
             async def _monitor_fleet():
                 while True:
+                    for idx, mgr in enumerate(offload_mgrs):
+                        if mgr.startup_error is not None:
+                            raise RuntimeError(
+                                f"Offloaded GEN frontend supervisor {idx} failed to "
+                                f"start: {mgr.startup_error}"
+                            ) from mgr.startup_error
                     for i, process in enumerate(fleet):
                         return_code = process.poll()
                         if return_code is not None:

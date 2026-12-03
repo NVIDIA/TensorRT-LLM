@@ -64,25 +64,40 @@ _LIVE_ALIVE_WFD_LOCK = threading.Lock()
 _LIVE_ALIVE_WFD_BOXES: list[list[int | None]] = []
 
 
+def _before_fork_alive_wfds() -> None:
+    _LIVE_ALIVE_WFD_LOCK.acquire()
+
+
+def _after_fork_parent_alive_wfds() -> None:
+    _LIVE_ALIVE_WFD_LOCK.release()
+
+
 def _close_alive_wfds_after_fork() -> None:
     """Close inherited relay parent-liveness write FDs in forked children.
 
     Without this hook, forked PostprocWorkers inherit ``alive_wfd`` and hold the
     pipe open even if Rank 0 dies with SIGKILL, preventing EOF in the relay child.
     """
-    for box in list(_LIVE_ALIVE_WFD_BOXES):
-        fd = box[0]
-        if fd is not None:
-            box[0] = None
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-    _LIVE_ALIVE_WFD_BOXES.clear()
+    try:
+        for box in list(_LIVE_ALIVE_WFD_BOXES):
+            fd = box[0]
+            if fd is not None:
+                box[0] = None
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        _LIVE_ALIVE_WFD_BOXES.clear()
+    finally:
+        _LIVE_ALIVE_WFD_LOCK.release()
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_close_alive_wfds_after_fork)
+    os.register_at_fork(
+        before=_before_fork_alive_wfds,
+        after_in_parent=_after_fork_parent_alive_wfds,
+        after_in_child=_close_alive_wfds_after_fork,
+    )
 
 
 class PartialBatchPushError(RuntimeError):
@@ -176,18 +191,18 @@ def _finalize_relay(
             writer.close(unlink_shm=False)
     except Exception:
         pass
-    wfd = alive_wfd_box[0]
-    alive_wfd_box[0] = None
-    if wfd is not None:
-        with _LIVE_ALIVE_WFD_LOCK:
+    with _LIVE_ALIVE_WFD_LOCK:
+        wfd = alive_wfd_box[0]
+        alive_wfd_box[0] = None
+        if wfd is not None:
+            try:
+                os.close(wfd)
+            except OSError:
+                pass
             try:
                 _LIVE_ALIVE_WFD_BOXES.remove(alive_wfd_box)
             except ValueError:
                 pass
-        try:
-            os.close(wfd)
-        except OSError:
-            pass
     _reap_child(proc)
     try:
         if writer is not None:

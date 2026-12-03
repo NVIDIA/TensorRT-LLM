@@ -88,20 +88,29 @@ def _resolve_offload_ip(*, allow_loopback: bool = True) -> str:
 def _write_private_json(path: str, payload: Any) -> None:
     """Atomically write ``payload`` as owner-only (0600) JSON to ``path``."""
     import json
+    import secrets
 
-    tmp_path = f"{path}.{os.getpid()}.tmp"
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp_path = f"{path}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd_owned = True
     try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        fd_owned = False
+        with handle:
+            os.fchmod(handle.fileno(), 0o600)
             json.dump(payload, handle)
+        os.replace(tmp_path, path)
     except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
         raise
-    os.replace(tmp_path, path)
 
 
 def _scrub_process_env_value(key_name: str, value: str) -> None:

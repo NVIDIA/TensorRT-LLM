@@ -490,16 +490,18 @@ public:
     }
 
 private:
-    bool waitForSpace(uint64_t wp, size_t need, int timeoutMs) noexcept
+    bool waitForSpace(
+        uint64_t wp, size_t need, bool hasDeadline, std::chrono::steady_clock::time_point deadline) noexcept
     {
         uint64_t rp = mHdr->readPos.load(std::memory_order_acquire);
         if (mCap - (wp - rp) >= need)
         {
             return true;
         }
-
-        auto const deadline = timeoutMs > 0 ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs)
-                                            : std::chrono::steady_clock::time_point::max();
+        if (hasDeadline && std::chrono::steady_clock::now() >= deadline)
+        {
+            return false;
+        }
 
         for (int spins = 0; spins < kSpinIterations; ++spins)
         {
@@ -533,7 +535,7 @@ private:
                 return true;
             }
             int waitMs = kFutexWaitSliceMs;
-            if (timeoutMs > 0)
+            if (hasDeadline)
             {
                 auto const now = std::chrono::steady_clock::now();
                 if (now >= deadline)
@@ -562,13 +564,13 @@ private:
         size_t const tailRem = mCap - off;
 
         // Two-step wrap guarantees the ring never needs more than max(tailRem, recBytes) <= mCap free bytes.
-        // Share a single timeout budget across both waits so wrapping never doubles timeoutMs.
-        auto const startTime
-            = (timeoutMs > 0) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        int remTimeoutMs = timeoutMs;
+        // Share a single absolute deadline across both waits so an expired budget never becomes unlimited.
+        bool const hasDeadline = timeoutMs > 0;
+        auto const deadline = hasDeadline ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs)
+                                          : std::chrono::steady_clock::time_point::max();
         if (tailRem < recBytes + sizeof(RecordHdr))
         {
-            if (!waitForSpace(wp, tailRem, remTimeoutMs))
+            if (!waitForSpace(wp, tailRem, hasDeadline, deadline))
             {
                 return false;
             }
@@ -579,17 +581,9 @@ private:
             mHdr->writePos.store(wp, std::memory_order_release);
             mHdr->notifySeq.fetch_add(1U, std::memory_order_release);
             futexWakeOne(&mHdr->notifySeq);
-            if (timeoutMs > 0)
-            {
-                auto const elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - startTime)
-                                           .count();
-                int64_t const left = static_cast<int64_t>(timeoutMs) - elapsedMs;
-                remTimeoutMs = left > 0 ? static_cast<int>(left) : 0;
-            }
         }
 
-        if (!waitForSpace(wp, recBytes, remTimeoutMs))
+        if (!waitForSpace(wp, recBytes, hasDeadline, deadline))
         {
             return false;
         }

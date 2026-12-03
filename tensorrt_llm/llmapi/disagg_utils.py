@@ -564,6 +564,11 @@ def extract_disagg_cfg(
         offload_generation_frontend, "offload_generation_frontend")
     if config.offload_generation_frontend:
         gen_cfgs = [sc for sc in config.server_configs if sc.type != "ctx"]
+        if not gen_cfgs:
+            raise ValueError(
+                "offload_generation_frontend requires static generation "
+                "server_configs (dynamic disagg_cluster discovery is not "
+                "supported with offload_generation_frontend).")
         for idx, sc in enumerate(gen_cfgs):
             other = sc.other_args or {}
             num_fe = other.get("num_serve_frontends", 1)
