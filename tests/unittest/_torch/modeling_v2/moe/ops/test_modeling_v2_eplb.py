@@ -11,7 +11,9 @@ moving experts need a GPU.
 
 from __future__ import annotations
 
+import gc
 import os
+import weakref
 import zlib
 from collections.abc import Iterator
 from unittest.mock import MagicMock, patch
@@ -449,6 +451,21 @@ def test_nested_scopes_end_the_forward_once(no_route):
             _route(layer, _ids([0, 1]), last=True)
         assert layers.in_scope and (0, "set") not in log
     assert log[-2:] == [(0, "set"), (0, "done")]
+
+
+@pytest.mark.cpu_only
+def test_layers_go_with_their_registry_without_a_cycle_collection():
+    """A layer refers to its registry weakly: once the model drops the registry, the layers
+    and their balancer handles go at once, not at some later cycle collection that would
+    tear a dead balancer's layers down in the middle of another one's work."""
+    gc.disable()
+    try:
+        layers, _ = _layers(True, True)
+        gone = [weakref.ref(layer) for layer in layers]
+        del layers
+        assert all(ref() is None for ref in gone)
+    finally:
+        gc.enable()
 
 
 @pytest.mark.cpu_only

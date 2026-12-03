@@ -50,6 +50,7 @@ declines EPLB deployments in any other mode (see the Modeling V2 README).
 from __future__ import annotations
 
 import contextlib
+import weakref
 from dataclasses import dataclass
 from typing import Callable, Iterator, Mapping, Optional, Sequence
 
@@ -340,7 +341,10 @@ class EplbLayers:
         """Append `layer`, already registered with the balancer, as the next layer a forward
         runs. `register` does both; this alone serves a layer registered another way."""
         assert layer._order is None, "the layer belongs to another EplbLayers already"
-        layer._order = (self, len(self._layers))
+        # A weak reference: the registry holds its layers, and a layer that held the
+        # registry back would keep both, and the balancer handles, alive past the
+        # model until a cycle collection frees them at an arbitrary later point.
+        layer._order = (weakref.ref(self), len(self._layers))
         self._layers.append(layer)
         self._online = self._online or layer.online
         return layer
@@ -433,7 +437,7 @@ class EplbLayer:
         self.slots = slots
         self.online = balancer_layer.is_dynamic_routing()
         # The registry and this layer's place in it, set by `EplbLayers.register`.
-        self._order: Optional[tuple[EplbLayers, int]] = None
+        self._order: Optional[tuple[weakref.ReferenceType[EplbLayers], int]] = None
         self._bound: Optional[dict[str, int]] = None
         self._reset()
 
@@ -489,9 +493,12 @@ class EplbLayer:
     def _in_scope(self) -> Optional[tuple["EplbLayers", int]]:
         """The registry and this layer's place in it, while one of its forward scopes is
         open."""
-        if self._order is not None and self._order[0].in_scope:
-            return self._order
-        return None
+        if self._order is None:
+            return None
+        layers = self._order[0]()
+        if layers is None or not layers.in_scope:
+            return None
+        return layers, self._order[1]
 
     def prepare(self) -> None:
         """Start waiting, once per forward under online EPLB, until the balancer hands
