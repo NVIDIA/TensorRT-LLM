@@ -78,6 +78,8 @@ CONFIGS = {
     "glm_5_3": (32, 2048, 1),
     "dsv4_flash": (64, 512, 4),
     "dsv4_pro": (64, 1024, 4),
+    # GLM-5.3-Flash: vendored H32/K512 path, exercised directly below.
+    "glm_5_3_flash": (32, 512, 4),
     # Qwen3.8-Flash-Next: FP8, fixed weights 128 ** -0.5 and unit key scales (kernel contract)
     "qwen": (4, 512, 4),
 }
@@ -431,6 +433,29 @@ def test_matches_reference_qwen():
 
 
 @skip_not_sm100
+def test_matches_reference_glm_flash_fp8_mid_context_recovery():
+    """H32/K512 FP8 at 16K keys selects the GLM queue-recovery GEMM."""
+    runner = ThrowawayPrefillTopK(
+        n_heads=32,
+        index_topk=512,
+        compress_ratio=4,
+        max_context_length=65536,
+        device=torch.device("cuda"),
+        qkv_dtype="fp8",
+    )
+    assert runner.num_keys == 16384
+    _check(
+        "glm_5_3_flash",
+        32,
+        64000,
+        qkv="fp8",
+        seed=16,
+        max_context_length=65536,
+        runner=runner,
+    )
+
+
+@skip_not_sm100
 def test_qwen_top_k_boundary():
     for num_q, prefix in _boundary_cases("qwen"):
         _check("qwen", num_q, prefix, seed=15, max_context_length=32768)
@@ -694,6 +719,22 @@ def test_warmup_builds_the_kernels_before_the_first_chunk(monkeypatch, config, q
 
     monkeypatch.setattr(runner._wrapper, "prepare_pool", prepare_pool)
     _check(config, 256, 12288, qkv=qkv, seed=41, runner=runner)
+
+
+@skip_not_sm100
+def test_warmup_compiles_fp8_safe_filter_for_unique_capacity():
+    """A fresh H64 FP8 capacity compiles the relu-fast filter and selects exact Top-K."""
+    runner = ThrowawayPrefillTopK(
+        n_heads=64,
+        index_topk=2048,
+        compress_ratio=1,
+        max_context_length=16640,
+        device=torch.device("cuda"),
+        qkv_dtype="fp8",
+    )
+    assert runner._wrapper.math_mode == "relu_fast"
+    assert runner.warmup()
+    _check("ds_v32", 256, 12288, qkv="fp8", seed=42, runner=runner)
 
 
 # ---------------------------------------------------------------------------------------------
