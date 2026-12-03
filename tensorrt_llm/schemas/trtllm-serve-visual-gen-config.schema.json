@@ -388,7 +388,99 @@
     },
     "DeCoQuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores; V is smoothed over blocks of keys and quantized to fp8,\nor to nvfp4 on SM120. The recipe sets every scaling granularity itself, so the config\nnames only the element formats.",
+      "anyOf": [
+        {
+          "properties": {
+            "k_channels": {
+              "maximum": 128
+            },
+            "q_channels": {
+              "maximum": 0
+            }
+          }
+        },
+        {
+          "properties": {
+            "k_channels": {
+              "maximum": 112
+            },
+            "q_channels": {
+              "maximum": 16
+            }
+          }
+        },
+        {
+          "properties": {
+            "k_channels": {
+              "maximum": 96
+            },
+            "q_channels": {
+              "maximum": 32
+            }
+          }
+        },
+        {
+          "properties": {
+            "k_channels": {
+              "maximum": 80
+            },
+            "q_channels": {
+              "maximum": 48
+            }
+          }
+        },
+        {
+          "properties": {
+            "k_channels": {
+              "maximum": 64
+            },
+            "q_channels": {
+              "maximum": 64
+            }
+          }
+        },
+        {
+          "properties": {
+            "k_channels": {
+              "maximum": 48
+            },
+            "q_channels": {
+              "maximum": 80
+            }
+          }
+        },
+        {
+          "properties": {
+            "k_channels": {
+              "maximum": 32
+            },
+            "q_channels": {
+              "maximum": 96
+            }
+          }
+        },
+        {
+          "properties": {
+            "k_channels": {
+              "maximum": 16
+            },
+            "q_channels": {
+              "maximum": 112
+            }
+          }
+        },
+        {
+          "properties": {
+            "k_channels": {
+              "maximum": 0
+            },
+            "q_channels": {
+              "maximum": 128
+            }
+          }
+        }
+      ],
+      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nNVFP4 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores. The compensation terms use shared or separate bases\nestimated from sampled Q/K rows. In tagged sequences, each Gram matrix uses up to its\nsample budget of valid visual rows and all valid text and audio rows. It averages row\nouter products within each group, then weights the visual average by 0.7 and the combined\ntext/audio average by 0.3. If only one group has valid rows, it carries the full weight.\nV is smoothed over blocks of keys. Its default format is NVFP4 on SM120 and FP8 on the\nother supported GPUs.",
       "properties": {
         "algorithm": {
           "const": "deco_attention",
@@ -396,6 +488,17 @@
           "description": "Quantized attention algorithm discriminator.",
           "status": "prototype",
           "title": "Algorithm",
+          "type": "string"
+        },
+        "basis": {
+          "default": "separate",
+          "description": "Bases of the two compensation terms. shared takes both from the leading eigenvectors of the sum of the trace-normalized Q and K Gram matrices. separate takes the basis of the Q-residual term from the leading eigenvectors of the K Gram matrix and that of the K-residual term from the Q Gram matrix.",
+          "enum": [
+            "shared",
+            "separate"
+          ],
+          "status": "prototype",
+          "title": "Basis",
           "type": "string"
         },
         "ignore": {
@@ -417,6 +520,71 @@
           "title": "Ignore Steps",
           "type": "array"
         },
+        "k_channels": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "multipleOf": 16,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Compensation channels of the K-residual term, a multiple of 16; 0 drops the term. None is half of the compensation channels the kernels of the GPU offer: 32 of 64, or 64 of 128.",
+          "status": "prototype",
+          "title": "K Channels"
+        },
+        "k_sample_rate": {
+          "default": 0.015625,
+          "description": "Fraction of the full sequence length, including padding, used to set the K Gram sample budget. In tagged sequences the budget applies to visual rows.",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0,
+          "status": "prototype",
+          "title": "K Sample Rate",
+          "type": "number"
+        },
+        "min_sample_rows": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": 1024,
+          "description": "Minimum sample budget per Gram matrix. Tagged sequences use at most the available valid visual rows. Untagged draws may repeat rows from a short valid prefix. Set to null to use twice the channels of the larger compensation term, at least 64.",
+          "status": "prototype",
+          "title": "Min Sample Rows"
+        },
+        "q_channels": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "multipleOf": 16,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Compensation channels of the Q-residual term, a multiple of 16; 0 drops the term. None is half of the compensation channels the kernels of the GPU offer: 32 of 64, or 64 of 128.",
+          "status": "prototype",
+          "title": "Q Channels"
+        },
+        "q_sample_rate": {
+          "default": 0.015625,
+          "description": "Fraction of the full sequence length, including padding, used to set the Q Gram sample budget. In tagged sequences the budget applies to visual rows.",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0,
+          "status": "prototype",
+          "title": "Q Sample Rate",
+          "type": "number"
+        },
         "qk_dtype": {
           "const": "nvfp4",
           "default": "nvfp4",
@@ -426,15 +594,22 @@
           "type": "string"
         },
         "v_dtype": {
-          "default": "fp8",
-          "description": "V quantization format. fp8 is the 8-bit floating-point element format; nvfp4 is a block-scaled format, on SM120.",
-          "enum": [
-            "fp8",
-            "nvfp4"
+          "anyOf": [
+            {
+              "enum": [
+                "fp8",
+                "nvfp4"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
           ],
+          "default": null,
+          "description": "V quantization format. If unset, the backend selects nvfp4 on SM120 and fp8 on SM100, SM103 and SM107. Explicit nvfp4 requires SM120.",
           "status": "prototype",
-          "title": "V Dtype",
-          "type": "string"
+          "title": "V Dtype"
         }
       },
       "title": "DeCoQuantAttentionConfig",
