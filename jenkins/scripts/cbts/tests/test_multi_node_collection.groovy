@@ -16,7 +16,7 @@
 
 // Run from the repository root with GroovyMain; no Jenkins service is needed.
 def source = new File('jenkins/L0_Test.groovy').text
-def policy = source.substring(source.indexOf('def functionalMultiNodeCoverageTopology('),
+def policy = source.substring(source.indexOf('def isDisaggFunctionalOnlyStage('),
                               source.indexOf('def freezeCbtsCoverage('))
 def transfer = source.substring(source.indexOf('def pullCbtsCoverageArchive('),
                                 source.indexOf('// Print the last `lines`'))
@@ -49,7 +49,7 @@ assert pipeline.isCbtsStage('GB200-8_GPUs-2_Nodes-PyTorch-1')
 assert pipeline.isCbtsStage('DGX_B200-4_GPUs-PyTorch-1')
 assert pipeline.isCbtsStage('A10-PyTorch-1')
 assert !pipeline.isCbtsStage('GB300-8_GPUs-2_Nodes-PyTorch-PerfSanity-1')
-assert !pipeline.isCbtsStage('GB200-8_GPUs-2_Nodes-PyTorch-3')
+assert pipeline.isCbtsStage('GB200-8_GPUs-2_Nodes-PyTorch-3')
 pipeline.testFilter.coverage = false
 assert !pipeline.isCbtsStage('GB200-8_GPUs-2_Nodes-PyTorch-1')
 
