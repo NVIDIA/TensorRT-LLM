@@ -321,7 +321,12 @@ class TagSnapshot:
         return label
 
 
-def freeze_tag_map(snapshot: dict | None = None) -> TagSnapshot:
+def freeze_tag_map(
+    snapshot: dict | None = None,
+    *,
+    device_index: int | None = None,
+    warn_on_wrap: bool = True,
+) -> TagSnapshot:
     """Capture address-to-tag ownership from the current trace.
 
     Use the supplied allocator ``snapshot`` at a fault or take one at window
@@ -329,6 +334,11 @@ def freeze_tag_map(snapshot: dict | None = None) -> TagSnapshot:
     reused carries its most recent tag rather than the first one. Open tag
     intervals are closed at the current timestamp so worker-thread allocations
     made inside an in-flight tag are attributed when freezing at a fault.
+
+    When ``device_index`` is given (or resolved from ``torch.cuda.current_device()``
+    when CUDA is available), ``device_traces`` and ``segments`` are filtered to
+    that device so blocks on another GPU in a multi-GPU process cannot collide
+    on address or overwrite ``stack_keys``.
     """
     if not tagging_supported():
         return TagSnapshot(supported=False)
@@ -340,6 +350,12 @@ def freeze_tag_map(snapshot: dict | None = None) -> TagSnapshot:
             logger.debug(f"memory monitor: snapshot failed while freezing tags ({exc})")
             return TagSnapshot(supported=False)
 
+    if device_index is None and torch.cuda.is_available():
+        try:
+            device_index = torch.cuda.current_device()
+        except RuntimeError:
+            device_index = None
+
     owners: dict[int, str] = {}
     sizes: dict[int, int] = {}
     now_us = time.time() * 1e6
@@ -347,8 +363,13 @@ def freeze_tag_map(snapshot: dict | None = None) -> TagSnapshot:
     for start_us, label in list(_open_windows):
         windows.append((start_us, max(now_us, start_us + 1.0), label))
     window_label = _window_lookup(windows)
-    for device_trace in snapshot.get("device_traces") or []:
-        if len(device_trace) >= _max_entries:
+    device_traces = snapshot.get("device_traces") or []
+    if device_index is not None and 0 <= device_index < len(device_traces):
+        selected_traces = [device_traces[device_index]]
+    else:
+        selected_traces = list(device_traces)
+    for device_trace in selected_traces:
+        if warn_on_wrap and len(device_trace) >= _max_entries:
             # The ring buffer kept only the latest events; blocks allocated
             # before them carry no tag and are reported as unattributed.
             logger.warning(
@@ -376,13 +397,17 @@ def freeze_tag_map(snapshot: dict | None = None) -> TagSnapshot:
                 owners.pop(address, None)
                 sizes.pop(address, None)
 
+    segments = snapshot.get("segments") or ()
+    if device_index is not None:
+        segments = [s for s in segments if s.get("device", device_index) == device_index]
+
     return TagSnapshot(
         supported=True,
         owners=owners,
         sizes={address: size for address, size in sizes.items() if size is not None},
         stack_keys={
             block["address"]: _stack_key(block["frames"])
-            for segment in snapshot.get("segments") or ()
+            for segment in segments
             for block in segment.get("blocks") or ()
             if block.get("state") == "active_allocated"
             and block.get("address") in owners

@@ -405,6 +405,60 @@ def test_startup_window(monkeypatch):
                 }
             )
         assert frozen.owner_of(0x1000, 64) == "model"
+        # Multi-GPU snapshots filter device_traces and segments to device_index so
+        # blocks on another GPU cannot overwrite stack_keys or leak into owners.
+        frame_gpu0 = [{"filename": "/repo/tensorrt_llm/_torch/gpu0.py", "line": 10, "name": "f0"}]
+        frame_gpu1 = [{"filename": "/repo/tensorrt_llm/_torch/gpu1.py", "line": 20, "name": "f1"}]
+        multi_gpu = tagging.freeze_tag_map(
+            {
+                "device_traces": [
+                    [{"action": "alloc", "addr": 0x1000, "size": 64, "user_metadata": "model"}],
+                    [{"action": "alloc", "addr": 0x1000, "size": 64, "user_metadata": "sampler"}],
+                ],
+                "segments": [
+                    {
+                        "device": 0,
+                        "blocks": [
+                            {
+                                "address": 0x1000,
+                                "state": "active_allocated",
+                                "size": 64,
+                                "frames": frame_gpu0,
+                            }
+                        ],
+                    },
+                    {
+                        "device": 1,
+                        "blocks": [
+                            {
+                                "address": 0x1000,
+                                "state": "active_allocated",
+                                "size": 64,
+                                "frames": frame_gpu1,
+                            }
+                        ],
+                    },
+                ],
+            },
+            device_index=0,
+        )
+        assert multi_gpu.owner_of(0x1000, 64, frame_gpu0) == "model"
+        assert multi_gpu.owner_of(0x1000, 64, frame_gpu1) is None
+        # warn_on_wrap=False suppresses repeated ring-wrap warnings during startup probes.
+        wrap_warns = []
+        m.setattr(tagging, "_max_entries", 1)
+        m.setattr(tagging.logger, "warning", wrap_warns.append)
+        tagging.freeze_tag_map(
+            {
+                "device_traces": [
+                    [{"action": "alloc", "addr": 0x1000, "size": 64, "user_metadata": "model"}]
+                ],
+                "segments": [],
+            },
+            device_index=0,
+            warn_on_wrap=False,
+        )
+        assert wrap_warns == []
         tagging.stop_tagging_window()
 
     # Recording stops before the report is built.

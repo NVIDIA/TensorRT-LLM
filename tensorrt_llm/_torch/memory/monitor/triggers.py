@@ -271,6 +271,7 @@ class _FailedAllocation:
     has_capture: bool = False
     site: str = ""
     snapshot_age_s: float | None = None
+    snapshot_at: float | None = None
 
     def describe(self) -> str:
         held = ""
@@ -493,7 +494,9 @@ def report_now(
             )
     except Exception as exc:  # a report must not add a failure
         logger.warning(f"memory monitor: capture for {tag!r} failed ({type(exc).__name__}: {exc})")
-        return None
+        if tag != "out_of_memory":
+            return None
+        snapshot = None
 
     if snapshot is None:
         if tag == "out_of_memory" and (force or oom_reports_enabled(rank)):
@@ -700,6 +703,9 @@ class _StartupCapture:
     #: Timestamps of recent synchronous fault-time startup captures, pruned to
     #: :data:`_FAILED_ALLOCATION_WINDOW_S` and capped at :data:`_MAX_RECENT_FAILURES`.
     captures: collections.deque[float] = field(default_factory=collections.deque)
+    #: Until this timestamp, matching is paused because a competing entry was
+    #: evicted from ``recent`` before expiring.
+    overflow_until: float = 0.0
     #: Failures observed on other threads while this startup window is open:
     #: ``(at, device, requested_bytes)``.
     foreign: list[tuple[float, int, int]] = field(default_factory=list)
@@ -732,6 +738,7 @@ class _StartupCapture:
                     snapshot_summary=cached_summary,
                     has_capture=True,
                     snapshot_age_s=age_s,
+                    snapshot_at=taken_at,
                 )
                 return
         want_snapshot = len(self.captures) < _MAX_RECENT_FAILURES
@@ -742,13 +749,16 @@ class _StartupCapture:
         )
         if key not in self.recent and len(self.recent) >= _MAX_RECENT_FAILURES:
             oldest = min(self.recent, key=lambda k: self.recent[k][1])
-            del self.recent[oldest]
+            _, dropped_at, _ = self.recent.pop(oldest)
+            self.overflow_until = max(self.overflow_until, dropped_at + _FAILED_ALLOCATION_WINDOW_S)
         self.recent[key] = (
             allocation.snapshot_summary if allocation.has_capture else "",
             allocation.at,
             allocation.has_capture,
         )
-        self.failed = allocation
+        self.failed = (
+            replace(allocation, snapshot_at=allocation.at) if allocation.has_capture else allocation
+        )
 
     def record_foreign(self, device: int, size: int) -> None:
         now = time.monotonic()
@@ -763,9 +773,13 @@ class _StartupCapture:
         if failed is None:
             return None
         now = time.monotonic()
+        if now <= self.overflow_until:
+            return None
+        fresh_since = failed.snapshot_at if failed.snapshot_at is not None else failed.at
         messages = tuple(_allocation_messages(error))
         if (
             now - failed.at > _FAILED_ALLOCATION_WINDOW_S
+            or now - fresh_since > _FAILED_ALLOCATION_WINDOW_S
             or not is_device_oom(error)
             or not any(failed.is_reported_by(msg) for msg in messages)
         ):
@@ -894,33 +908,41 @@ def report_startup_oom(error: Exception) -> bool:
                         *steps,
                     ]
                 )
-        text = report_now(
-            tag="out_of_memory",
-            rank=window.rank,
-            headline=headline,
-            force=True,
-            device_index=failed.device,
-            incident=incident,
-        )
-        logger.error(
-            f"memory monitor:\n{text}" if text is not None else f"memory monitor: {headline}"
-        )
+        _reporting.active = True
+        try:
+            text = report_now(
+                tag="out_of_memory",
+                rank=window.rank,
+                headline=headline,
+                force=True,
+                device_index=failed.device,
+                incident=incident,
+            )
+            logger.error(
+                f"memory monitor:\n{text}" if text is not None else f"memory monitor: {headline}"
+            )
+        finally:
+            _reporting.active = False
         return True
     except Exception as exc:  # Diagnostic failures must preserve the startup error.
         if failed is not None:
-            logger.warning(
-                f"memory monitor: could not publish matched startup OOM report "
-                f"({type(exc).__name__}: {exc})"
-            )
+            _reporting.active = True
             try:
-                logger.error(f"memory monitor: {_startup_oom_headline(failed, error)}")
-            except Exception:
-                pass
-            if failed.snapshot_summary:
+                logger.warning(
+                    f"memory monitor: could not publish matched startup OOM report "
+                    f"({type(exc).__name__}: {exc})"
+                )
                 try:
-                    logger.error(f"memory monitor:\n{failed.snapshot_summary}")
+                    logger.error(f"memory monitor: {_startup_oom_headline(failed, error)}")
                 except Exception:
                     pass
+                if failed.snapshot_summary:
+                    try:
+                        logger.error(f"memory monitor:\n{failed.snapshot_summary}")
+                    except Exception:
+                        pass
+            finally:
+                _reporting.active = False
         else:
             logger.debug(f"memory monitor: could not report startup allocation ({exc})")
         return False
@@ -981,7 +1003,7 @@ def _capture_allocation(
                     headline=summary,
                     force=True,
                     segments=segments,
-                    tag_map=freeze_tag_map(snapshot)
+                    tag_map=freeze_tag_map(snapshot, device_index=device, warn_on_wrap=False)
                     if startup and tagging_window_active()
                     else None,
                 )
@@ -1027,7 +1049,6 @@ def _on_out_of_memory(
     active_startup = _active_startup
     if active_startup is not None and not getattr(_reporting, "active", False):
         active_startup.record_foreign(device, requested_bytes)
-        return
     armed = _armed
     if (
         armed is None
