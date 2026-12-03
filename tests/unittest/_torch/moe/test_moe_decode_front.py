@@ -101,10 +101,19 @@ def _check_tables(got, ref, tile, tag, token_order=False):
         assert torch.equal(got_p2e[lo:hi].sort().values, ref_p2e[lo:hi].sort().values), (tag, t)
         t = t1 + 1
     assert torch.equal(p2t[e2p[valid].long()], (valid // K).to(torch.int32)), (tag, "p2t")
+    p2t_cpu, ctl_cpu = p2t.cpu(), ctl.cpu()
+    for c in range(nt):
+        lim = int(ctl_cpu[c].item())
+        pad = p2t_cpu[lim : (c + 1) * tile]
+        assert pad.numel() == 0 or torch.all(pad == -1), (
+            tag,
+            "p2t padding not -1",
+            c,
+            pad.tolist(),
+        )
     if token_order:
-        p2t, ctl = p2t.cpu(), ctl.cpu()
         for c in range(nt):
-            rows = p2t[c * tile : int(ctl[c].item())].tolist()
+            rows = p2t_cpu[c * tile : int(ctl_cpu[c].item())].tolist()
             assert rows == sorted(rows), (tag, "block rows not in token order", c)
 
 
@@ -876,7 +885,15 @@ def test_decode_front_hidden_size(
             return torch.zeros((x.shape[0], E), dtype=torch.bfloat16)
 
     class RouteFront:
-        def compiled(self, x: torch.Tensor, n: int, tile: int, num_local: int, top_k: int) -> str:
+        def compiled(
+            self,
+            x: torch.Tensor,
+            n: int,
+            tile: int,
+            num_local: int,
+            top_k: int,
+            fill_padding: bool = True,
+        ) -> str:
             return "compiled"
 
         def __call__(
@@ -990,14 +1007,14 @@ def test_engine_routes_top_k_and_lists(top_k: int, num_experts: int, routes: boo
 
 
 @pytest.mark.parametrize(
-    "engine_route,finalize,backend_kw,path",
+    "engine_route,finalize,backend_kw,path,expected_fill",
     [
-        (True, False, {}, ["engine_router", "moe"]),
-        (True, True, {}, _TODAY),
-        (False, False, {}, _TODAY),
-        (True, False, dict(engine_state=False), _TODAY),
-        (True, False, dict(decode_tuning=False), _TODAY),
-        (True, False, dict(num_local=256), _TODAY),
+        (True, False, {}, ["engine_router", "moe"], None),
+        (True, True, {}, _TODAY, True),
+        (False, False, {}, _TODAY, False),
+        (True, False, dict(engine_state=False), _TODAY, True),
+        (True, False, dict(decode_tuning=False), _TODAY, True),
+        (True, False, dict(num_local=256), _TODAY, True),
     ],
     ids=["engine", "finalized", "not_declared", "no_engine_state", "no_decode_tuning", "256_local"],
 )
@@ -1007,6 +1024,7 @@ def test_decode_front_engine_route_gate(
     finalize: bool,
     backend_kw: dict,
     path: list[str],
+    expected_fill: bool | None,
 ) -> None:
     """A step of 35 rows routes in the MoE engine (the epilogue router GEMM, then the MoE with the candidates and no
     route launch) only where the front declares ``engine_route`` and the call is un-finalized and runs the engine;
@@ -1028,8 +1046,11 @@ def test_decode_front_engine_route_gate(
             calls.append("gate")
             return logits
 
+    fill_flags: list[bool] = []
+
     class RouteFront:
-        def compiled(self, x, n, tile, num_local, top_k):
+        def compiled(self, x, n, tile, num_local, top_k, fill_padding=True):
+            fill_flags.append(fill_padding)
             return "compiled"
 
         def __call__(self, fn, lg, x, gs, flat, tile, local_start, num_local, top_k):
@@ -1065,6 +1086,120 @@ def test_decode_front_engine_route_gate(
     # The engine's hand-off is an EngineRouting carrying the candidates; otherwise a plain PreroutedRouting.
     assert isinstance(seen[0], EngineRouting) == engine
     assert not engine or seen[0].candidates is cand
+    assert fill_flags == ([] if expected_fill is None else [expected_fill])
+
+
+def test_route_front_supports_fill_padding() -> None:
+    """``MoeRouteFrontKernel.supports`` accepts the ``fill_padding`` flag accepted by ``__init__``."""
+    from tensorrt_llm._torch.kernels.blackwell.moe_route_front import MoeRouteFrontKernel
+
+    for fill_padding in (False, True):
+        assert MoeRouteFrontKernel.supports(
+            num_rows=64,
+            k_extent=H,
+            num_experts=E,
+            top_k=K,
+            num_local=64,
+            tile=16,
+            a_stride=H,
+            use_pdl=False,
+            fill_padding=fill_padding,
+        )
+
+
+def test_front_runner_cache_separates_fill_padding_policies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``FrontRunner`` keys the AutoTuner cache on a single canonical ``fill_padding`` boolean."""
+    from tensorrt_llm._torch.autotuner import (
+        AutoTuner,
+        AutoTunerProfilingCache,
+        AutoTunerStatistics,
+        autotune,
+    )
+
+    tuner = AutoTuner.get()
+    monkeypatch.setattr(tuner, "profiling_cache", AutoTunerProfilingCache())
+    monkeypatch.setattr(tuner, "_keys_profiled_in_process", set())
+    monkeypatch.setattr(tuner, "_primed_cached_tactics", set())
+    if hasattr(tuner, "_pool_build_keys"):
+        monkeypatch.setattr(tuner, "_pool_build_keys", set())
+    monkeypatch.setattr(tuner, "stats", AutoTunerStatistics())
+    monkeypatch.setattr(tuner, "nvmmh_config", None)
+
+    gate = SimpleNamespace(weight=torch.zeros((E, H), dtype=torch.bfloat16, device="cuda"))
+    front = df.DecodeFront(frozenset())
+    r_default = df.FrontRunner(front, gate, 64, 0, K, lambda m: 8, do_finalize=False)
+    r_fill = df.FrontRunner(
+        front, gate, 64, 0, K, lambda m: 8, do_finalize=False, fill_padding=True
+    )
+    r_nofill = df.FrontRunner(
+        front, gate, 64, 0, K, lambda m: 8, do_finalize=False, fill_padding=False
+    )
+    assert r_default.unique_id() == r_fill.unique_id()
+    assert r_fill.unique_id() != r_nofill.unique_id()
+
+    profiled: list[bool] = []
+
+    def fake_profile(self, runner, inputs, tactic, tuning_config, **kwargs):
+        fp = runner.fill_padding
+        profiled.append(fp)
+        return (1.0 if tactic == 0 else 2.0) if fp else (2.0 if tactic == 0 else 1.0)
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", fake_profile)
+    monkeypatch.setattr(
+        df.FrontRunner, "get_valid_tactics", lambda self, inputs, profile, **kw: [0, 8]
+    )
+    monkeypatch.setattr(df.FrontRunner, "forward", lambda self, inputs, **kw: None)
+
+    x = torch.zeros((8, H), dtype=torch.bfloat16, device="cuda")
+    gs = torch.ones((1,), dtype=torch.float32, device="cuda")
+    with autotune():
+        _, tac_fill = tuner.choose_one(
+            df.FrontRunner.OP, [r_fill], df.FrontRunner.TUNING_CONFIG, [x, gs]
+        )
+        _, tac_nofill = tuner.choose_one(
+            df.FrontRunner.OP, [r_nofill], df.FrontRunner.TUNING_CONFIG, [x, gs]
+        )
+    assert tac_fill == 0 and tac_nofill == 8
+    assert True in profiled and False in profiled
+    _, replay_default = tuner.choose_one(
+        df.FrontRunner.OP, [r_default], df.FrontRunner.TUNING_CONFIG, [x, gs]
+    )
+    _, replay_nofill = tuner.choose_one(
+        df.FrontRunner.OP, [r_nofill], df.FrontRunner.TUNING_CONFIG, [x, gs]
+    )
+    assert replay_default == 0 and replay_nofill == 8
+
+
+def test_decode_fronts_skip_padding_fill_when_disabled() -> None:
+    """``fill_padding=False`` (used when ``DecodeKernel.ENGINE`` consumes the tables) leaves padding slots untouched."""
+    m, nl, ls, tile = 8, 64, 0, 8
+    x, w, gs = _inputs(m, seed=901)
+    logits = _cublas(x, w)
+    flat_rt = _flat(m, nl, tile)
+    df.RouteTables()(
+        logits, K, ls, nl, tile, flat=flat_rt, x=x, global_scale=gs, fill_padding=False
+    )
+    _, p2t, _, ctl, nct, _ = _tables(flat_rt, m, nl, tile)
+    nt = int(nct.item())
+    p2t_cpu, ctl_cpu = p2t.cpu(), ctl.cpu()
+    had_pad = False
+    for c in range(nt):
+        pad = p2t_cpu[int(ctl_cpu[c].item()) : (c + 1) * tile]
+        if pad.numel() > 0:
+            had_pad = True
+            assert torch.all(pad == -7)
+    assert had_pad
+
+    flat_ff = _flat(m, nl, tile)
+    out = df.FusedFront()(x, w, gs, flat_ff, tile, ls, nl, K, _K_WARPS, fill_padding=False)
+    assert out is not None
+    _, p2t_f, _, ctl_f, nct_f, _ = _tables(flat_ff, m, nl, tile)
+    p2t_f_cpu, ctl_f_cpu = p2t_f.cpu(), ctl_f.cpu()
+    for c in range(int(nct_f.item())):
+        pad = p2t_f_cpu[int(ctl_f_cpu[c].item()) : (c + 1) * tile]
+        assert pad.numel() == 0 or torch.all(pad == -7)
 
 
 def test_engine_route_decision_is_kept_per_token_count(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -58,8 +58,8 @@ struct DataBase
     int32_t* mPtrPermutedIdxToExpandedIdx{nullptr};
     // optional: if `nullptr`, it is not filled
     // dim: [mTileTokensDim * mTopK + (mNumExperts × mTileTokensDim) - mNumExperts]
-    // Note: this array (mPtrPermutedIdxToTokenIdx) is uninitialized
-    // Any out-of-bounds values are undefined.
+    // Note: valid routed slots hold tokenIdx; padding slots within each active tile
+    // [0, permutedIdxSize) are initialized to -1 (out-of-bounds token index).
     int32_t* mPtrPermutedIdxToTokenIdx{nullptr};
 
     // optional: if `nullptr`, it is not filled
@@ -401,6 +401,20 @@ void launchSmallTokenBlockKernel(Data const& data, uint32_t numThreadsHist, void
 
 template <typename DataType>
 void runPostTopKPipeline(DataType const& data, uint32_t numThreadsHist, void* stream);
+
+#if defined(__CUDACC__)
+__forceinline__ __device__ void fillPermutedIdxPadding(
+    int32_t* ptrPermutedIdxToTokenIdx, int32_t mnLimit2, int32_t mnLimit1)
+{
+    if (ptrPermutedIdxToTokenIdx != nullptr)
+    {
+        for (int32_t idx = mnLimit2; idx < mnLimit1; ++idx)
+        {
+            ptrPermutedIdxToTokenIdx[idx] = int32_t{-1};
+        }
+    }
+}
+#endif
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 } // namespace routing

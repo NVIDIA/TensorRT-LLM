@@ -444,6 +444,7 @@ __device__ void routingPermutation(KernelParams params, PackedScoreIdx<BaseType>
                     mnLimit2 = mulTileN<int32_t>(ctaOffset[e], params.mTileTokensDim) + count[e];
                 }
                 params.mPtrCtaIdxXyToMnLimit[ctaOffset[e] + cta] = min(mnLimit1, mnLimit2);
+                fillPermutedIdxPadding(params.mPtrPermutedIdxToTokenIdx, mnLimit2, mnLimit1);
             }
 
             int32_t offset;
@@ -798,6 +799,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
                     mnLimit2 = mulTileN<int32_t>(ctaOffset[e], params.mTileTokensDim) + count[e];
                 }
                 params.mPtrCtaIdxXyToMnLimit[ctaOffset[e] + cta] = min(mnLimit1, mnLimit2);
+                fillPermutedIdxPadding(params.mPtrPermutedIdxToTokenIdx, mnLimit2, mnLimit1);
             }
         }
     }
@@ -1191,6 +1193,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts) routingIndicesCoo
             mnLimit2 = mulTileN<int32_t>(ctaOffset, params.mTileTokensDim) + count;
         }
         params.mPtrCtaIdxXyToMnLimit[ctaOffset + cta] = min(mnLimit1, mnLimit2);
+        fillPermutedIdxPadding(params.mPtrPermutedIdxToTokenIdx, mnLimit2, mnLimit1);
     }
 
     int32_t offset;

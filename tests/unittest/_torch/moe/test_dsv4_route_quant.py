@@ -127,6 +127,9 @@ def _assert_trtllm_gen_layout(ids: torch.Tensor, tables: torch.Tensor):
         for expert, block in rows.items():
             assert {p for p, e in zip(permuted, flat) if e == expert} == block
         assert [p2t[t, p].item() for p in permuted] == [i // TOP_K for i in range(len(flat))]
+        for c in range(num_ctas):
+            pad = p2t[t, limits[c] : (c + 1) * tile]
+            assert pad.numel() == 0 or torch.all(pad == -1)
 
 
 def _clustered_inputs(num_tokens, seed=3):
@@ -227,6 +230,11 @@ def _assert_same_tables(got, want, ids, top_k, local_start, routing_tiles):
             assert e2p.unique().numel() == e2p.numel()
             assert torch.equal(tables[t, 2, e2p // tile].long(), flat[here] - local_start)
             assert torch.equal(tables[t, 1, e2p].long(), tokens)
+            limits = tables[t, 3, :num_ctas].cpu().tolist()
+            p2t_cpu = tables[t, 1].cpu()
+            for c in range(num_ctas):
+                pad = p2t_cpu[limits[c] : (c + 1) * tile]
+                assert pad.numel() == 0 or torch.all(pad == -1)
 
 
 @pytest.mark.parametrize("scope,num_tokens", [("ep_rank1", 6)])

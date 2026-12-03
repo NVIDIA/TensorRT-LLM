@@ -280,6 +280,7 @@ __global__ void __launch_bounds__(kNumThreads) moeFrontKernel(Data params, int32
                 int32_t const mnLimit1 = (ctaOffset[e] + cta + 1) * tileN;
                 int32_t const mnLimit2 = ctaOffset[e] * tileN + count[e];
                 params.ptrCtaIdxXyToMnLimit[ctaOffset[e] + cta] = min(mnLimit1, mnLimit2);
+                routing::fillPermutedIdxPadding(params.ptrPermutedIdxToTokenIdx, mnLimit2, mnLimit1);
             }
         }
     }

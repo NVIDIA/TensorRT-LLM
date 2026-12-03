@@ -223,6 +223,17 @@ def build_haloq_planner_tests(request: pytest.FixtureRequest,
 
 
 @pytest.fixture(scope="session")
+def build_modeling_v2_moe_routing_padding_tests(request: pytest.FixtureRequest,
+                                                build_type: str) -> None:
+    """Build only the modeling_v2 MoE routing padding gtest."""
+    if _cpp.prepare_test_bundle(build_type):
+        return
+
+    _build_standalone_gtest(f"{request.param}", build_type,
+                            "modelingV2MoeRoutingPaddingTest")
+
+
+@pytest.fixture(scope="session")
 def build_fmha_head104_tests(request: pytest.FixtureRequest,
                              build_type: str) -> None:
     """Build the packed-QKV numerical regression and its native library."""

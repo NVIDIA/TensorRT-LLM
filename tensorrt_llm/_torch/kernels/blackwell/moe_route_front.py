@@ -298,9 +298,10 @@ class MoeRouteFrontKernel:
 
     @staticmethod
     def supports(**kw: Union[int, bool]) -> bool:
-        """Whether the constructor takes these keyword arguments (``use_pdl`` aside): ``__init__``'s integer shape
-        arguments and its ``lean`` / ``use_pdl`` flags."""
+        """Whether the constructor takes these keyword arguments (``use_pdl`` / ``fill_padding`` aside):
+        ``__init__``'s integer shape arguments and its ``lean`` / ``use_pdl`` / ``fill_padding`` flags."""
         kw.pop("use_pdl", None)
+        kw.pop("fill_padding", None)
         return _shape_error(**kw) is None
 
     def __init__(
@@ -318,6 +319,7 @@ class MoeRouteFrontKernel:
         threads: int = ROUTE_THREADS,
         cluster: int = ROUTE_CLUSTER,
         lean: bool = False,
+        fill_padding: bool = True,
     ) -> None:
         err = _shape_error(
             num_rows=num_rows,
@@ -342,6 +344,7 @@ class MoeRouteFrontKernel:
         self.tile = tile
         self.a_stride = a_stride
         self.use_pdl = use_pdl
+        self.fill_padding = fill_padding
         self.threads = threads
         self.cluster = cluster
         self.tpc = -(-num_rows // cluster)
@@ -608,6 +611,10 @@ class MoeRouteFrontKernel:
                             tab_ptr + Int64(self.off_ctl + cta_i) * Int64(4),
                             cutlass.min((cta_i + 1) * Int32(tile), offs * Int32(tile) + tot),
                         )
+            if const_expr(self.fill_padding):
+                if nct > Int32(0) and (e % Int32(self.cluster) == c):
+                    for p in cutlass.range(offs * Int32(tile) + tot, (offs + nct) * Int32(tile)):
+                        _st_b32(tab_ptr + Int64(self.off_p2t + p) * Int64(4), Int32(-1))
         if c == 0:
             if tidx == 0:
                 _st_b32(tab_ptr + Int64(self.off_nct) * Int64(4), total)
@@ -758,6 +765,10 @@ class MoeRouteFrontKernel:
                             tab_ptr + Int64(self.off_ctl + cta_i) * Int64(4),
                             cutlass.min((cta_i + 1) * Int32(tile), offs * Int32(tile) + tot),
                         )
+            if const_expr(self.fill_padding):
+                if nct > Int32(0) and (e % Int32(self.cluster) == c):
+                    for p in cutlass.range(offs * Int32(tile) + tot, (offs + nct) * Int32(tile)):
+                        _st_b32(tab_ptr + Int64(self.off_p2t + p) * Int64(4), Int32(-1))
         if c == 0:
             if tidx == 0:
                 _st_b32(tab_ptr + Int64(self.off_nct) * Int64(4), total)
