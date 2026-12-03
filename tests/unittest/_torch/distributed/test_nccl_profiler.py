@@ -89,6 +89,7 @@ def _profile(
     torch.cuda.synchronize()
     with tempfile.TemporaryDirectory(prefix="nccl-profiler-") as directory:
         path = Path(directory) / "execution.json"
+        captured = None
         with execution_trace_observer(path) as observer:
             with torch.profiler.profile(
                 activities=[torch.profiler.ProfilerActivity.CPU],
@@ -103,7 +104,7 @@ def _profile(
                     if before_run is not None:
                         before_run()
                     outputs = operation()
-            if graph:
+            if captured is not None:
                 if before_run is not None:
                     before_run()
                 captured.replay()
@@ -118,7 +119,7 @@ def _profile(
             assert attributes["scope"] == 0
             assert attributes["op_schema"]
             assert fields == []
-        if graph:
+        if captured is not None:
             # Replay-only profiling must not invent per-replay host metadata.
             replay_path = Path(directory) / "replay.json"
             with execution_trace_observer(replay_path) as replay_observer:
