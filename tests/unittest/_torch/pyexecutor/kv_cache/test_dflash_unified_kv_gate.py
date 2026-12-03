@@ -351,6 +351,37 @@ def test_dflash_private_kv_warning_follows_allocated_layout(
         assert warn_once.call_args.kwargs["key"] == "dflash_disagg_private_draft_kv"
 
 
+def test_embedded_csa2_dspark_returns_manager_without_private_dflash_warning(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor import _util
+    from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+
+    layout = _model_config(kv_heads=8, head_dim=128)
+    layout.is_generation = True
+    creator = _creator(is_disagg=True, target=layout, draft=layout)
+    _configure_manager_creation(creator, monkeypatch)
+    creator._sparse_attention_config = SimpleNamespace(algorithm="csa2")
+    creator._is_kv_cache_manager_v2 = True
+    creator._speculative_config.spec_dec_mode = SpeculativeDecodingMode.DSPARK
+    creator._speculative_config.draft_is_embedded_in_target = True
+    creator._speculative_config._use_shared_kv_cache = False
+    managed_specs = Mock(return_value=(object(),))
+    creator._model_engine.model.draft_model = SimpleNamespace(
+        managed_context_layer_specs=managed_specs
+    )
+    allocate = Mock(return_value=SimpleNamespace(max_seq_len=4096))
+    warn_once = Mock()
+    monkeypatch.setattr(_util, "_create_kv_cache_manager", allocate)
+    monkeypatch.setattr(_util.logger, "warning_once", warn_once)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+
+    assert creator._create_kv_cache_manager() is allocate.return_value
+    managed_specs.assert_called_once_with(
+        layout.pretrained_config.num_hidden_layers, creator._tokens_per_block
+    )
+    assert allocate.call_args.kwargs["layer_specs"] is managed_specs.return_value
+    warn_once.assert_not_called()
+
+
 @pytest.mark.parametrize("is_disagg", [False, True])
 @pytest.mark.parametrize("shift_label, expected_width", [(True, 7), (False, 8)])
 def test_dspark_checkpoint_width_reaches_shared_cache_cost_and_construction(
