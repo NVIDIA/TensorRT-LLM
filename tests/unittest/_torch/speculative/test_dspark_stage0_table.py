@@ -191,3 +191,13 @@ def test_stage0_table_gather_matches_production_stage0(monkeypatch, block):
             assert torch.equal(
                 got.reshape(-1).view(torch.int32), want.reshape(-1).view(torch.int32)
             )
+
+    if block == BLOCK:
+        assert table.coeff is not None
+        table.coeff[0, 0] += 1.0
+        assert check_stage0_table(table, w, freqs_cis, noise, block)
+        assert not table.coeff_ready
+        assert gather()[3] is None
+
+        table.q_nope[0, 0, 0] += 1.0
+        assert not check_stage0_table(table, w, freqs_cis, noise, block)

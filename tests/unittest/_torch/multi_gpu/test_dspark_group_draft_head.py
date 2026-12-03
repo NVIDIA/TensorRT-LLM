@@ -24,6 +24,7 @@ import torch
 from mpi4py import MPI
 from mpi4py.futures import MPIPoolExecutor
 
+from tensorrt_llm._torch.custom_ops.torch_custom_ops import IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE
 from tensorrt_llm._torch.models.modeling_dspark import CompactTPArgmax
 from tensorrt_llm._torch.models.modeling_speculative import VanillaMarkov
 from tensorrt_llm._torch.modules.embedding import LMHead
@@ -35,7 +36,6 @@ from tensorrt_llm.mapping import Mapping
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
 MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
 
-_WORLD = 4
 VOCAB, HIDDEN, MARKOV_RANK, BLOCK = 129280, 1024, 256, 5
 
 
@@ -44,14 +44,14 @@ def _init_worker(paths: list[str]) -> None:
 
 
 @torch.inference_mode()
-def _run() -> list[str]:
+def _run(world_size: int) -> list[str]:
     rank = mpi_rank()
     torch.cuda.set_device(rank % torch.cuda.device_count())
     mapping = Mapping(
-        world_size=_WORLD,
+        world_size=world_size,
         rank=rank,
-        gpus_per_node=_WORLD,
-        tp_size=_WORLD,
+        gpus_per_node=world_size,
+        tp_size=world_size,
         enable_attention_dp=True,
         enable_lm_head_tp_in_adp=True,
     )
@@ -81,6 +81,16 @@ def _run() -> list[str]:
     markov.markov_w2.weight.data[tied] = markov.markov_w2.weight.data[7]
     replicated, split = CompactTPArgmax(), CompactTPArgmax()
     split.group = GroupShardedDraftHead.create(mapping, VOCAB, HIDDEN, 25 * BLOCK)
+    hit = 0
+    if split.group is not None:
+        original = split.group.propose
+
+        def record_propose(*args, **kwargs):
+            nonlocal hit
+            hit += 1
+            return original(*args, **kwargs)
+
+        split.group.propose = record_propose
     problems = [] if split.group is not None else ["no group head"]
 
     def inputs(requests, seed):
@@ -93,7 +103,9 @@ def _run() -> list[str]:
         bonus = torch.randint(-1, VOCAB + 2, (requests,), generator=g, device="cuda")
         return x, bonus
 
-    def propose(model, x, bonus):
+    def propose(model, x, bonus, *, counts=None, logits=False):
+        if counts is None:
+            counts = [x.shape[0] * BLOCK] * world_size
         return model.try_propose(
             head,
             markov,
@@ -101,9 +113,23 @@ def _run() -> list[str]:
             bonus,
             block_size=BLOCK,
             temperature=0.0,
-            return_logits=False,
-            all_rank_num_tokens=[x.shape[0] * BLOCK] * _WORLD,
+            return_logits=logits,
+            all_rank_num_tokens=counts,
         )
+
+    # An unequal-count group must stay out of the exchange, even if only one
+    # rank needs logits. It can return to the split path on a later step.
+    counts = [BLOCK, 2 * BLOCK] + [BLOCK] * (world_size - 2)
+    x, bonus = inputs(counts[rank] // BLOCK, 992)
+    want = propose(replicated, x, bonus, logits=rank == 0)
+    got = propose(split, x, bonus, counts=counts, logits=rank == 0)
+    matches = (
+        got is None
+        if rank == 0
+        else got is not None and want is not None and torch.equal(got, want)
+    )
+    if hit or not matches:
+        problems.append("unequal-count step did not fall back")
 
     # Every member runs every call with the same rows before any assertion.
     for step in range(30):
@@ -111,6 +137,8 @@ def _run() -> list[str]:
         want, got = propose(replicated, x, bonus), propose(split, x, bonus)
         if got is None or not torch.equal(got, want):
             problems.append(f"eager step {step} differs")
+    if hit != 30:
+        problems.append(f"expected 30 eager split-head calls, got {hit}")
 
     graphs = {}
     for requests in (1, 25):
@@ -133,17 +161,19 @@ def _run() -> list[str]:
 
 
 @pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize("world_size", [2, 4, 8])
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.device_count() < _WORLD,
-    reason=f"Requires {_WORLD} GPUs",
+    not IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE, reason="Requires FlashInfer MXFP8 CuTe DSL"
 )
 @pytest.mark.skipif(get_sm_version() not in (100, 103), reason="MXFP8 draft head on SM100/SM103")
-def test_group_split_draft_head_matches_replicated() -> None:
+def test_group_split_draft_head_matches_replicated(world_size: int) -> None:
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"Requires {world_size} GPUs")
     if mpi_world_size() > 1:
         pytest.skip("Spawns its own worker processes")
     with MPIPoolExecutor(
-        max_workers=_WORLD, initializer=_init_worker, initargs=(sys.path,)
+        max_workers=world_size, initializer=_init_worker, initargs=(sys.path,)
     ) as pool:
-        results = [f.result() for f in [pool.submit(_run) for _ in range(_WORLD)]]
+        results = [f.result() for f in [pool.submit(_run, world_size) for _ in range(world_size)]]
     problems = [p for per_rank in results[0] for p in per_rank]
     assert not problems, problems

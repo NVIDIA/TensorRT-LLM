@@ -254,13 +254,16 @@ def _fill_coefficients(table: Stage0Table, w: Stage0Weights, block: int) -> None
     """Every token id's entry coefficients, a draft block per launch as in a decode step."""
     hc = table.hc_mult
     total = table.vocab + 1
-    device = table.coeff.device
+    coeff = table.coeff
+    coefficients = w.coefficients
+    assert coeff is not None and coefficients is not None
+    device = coeff.device
     ids = torch.arange(block, dtype=torch.int64, device=device)
     tokens = ids.clone()
     out = torch.empty((block, (2 + hc) * hc), dtype=torch.float32, device=device)
 
     def run() -> torch.dtype:
-        pre, post, comb = w.coefficients(_residual(w, tokens))
+        pre, post, comb = coefficients(_residual(w, tokens))
         out[:, :hc].copy_(pre.reshape(block, hc))
         out[:, hc : 2 * hc].copy_(post.reshape(block, hc))
         out[:, 2 * hc :].copy_(comb.reshape(block, hc * hc))
@@ -276,7 +279,7 @@ def _fill_coefficients(table: Stage0Table, w: Stage0Weights, block: int) -> None
         n = min(block, total - start)
         torch.add(ids, start, out=tokens)
         graph.replay()
-        table.coeff[start : start + n].copy_(out[:n])
+        coeff[start : start + n].copy_(out[:n])
 
 
 @triton.jit

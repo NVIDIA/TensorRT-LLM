@@ -69,7 +69,11 @@ from .engine.multimodal import (
     use_mrope,
 )
 from .engine.runners import resolve_runner_type
-from .engine.runners.common import make_scheduled_inputs, resolve_mrope_position_deltas_cache
+from .engine.runners.common import (
+    get_speculative_model,
+    make_scheduled_inputs,
+    resolve_mrope_position_deltas_cache,
+)
 from .engine.runners.decoder import DecoderRunner, DecoderRunnerConfig
 from .engine.runners.encoder import EncoderConfig
 from .engine.runners.encoder_decoder import EncoderDecoderRunner, EncoderDecoderRunnerConfig
@@ -1179,8 +1183,15 @@ class ModelEngine:
         The piecewise captures are deliberately NOT cleared. Refit moves no
         tensor (0 of 1405 parameters, buffers and tensor attributes change
         address), so the captures stay valid; clearing them only forces PWCG
-        cold and replay-less until something recaptures.
+        cold and replay-less until something recaptures. DSpark's stage-0
+        token table is derived from the embedding, so its decoder graphs are
+        released before refit and later decode uses the live calculations.
         """
+        draft = getattr(get_speculative_model(self.model), "draft_model", None)
+        dspark = getattr(draft, "dspark_model", None)
+        disable_table = getattr(dspark, "disable_stage0_table_for_refit", None)
+        if disable_table is not None and disable_table() and self._runner is not None:
+            self._runner.release_graphs(release_nccl_window_owners=False)
         if self._torch_compile_backend is None:
             return
         # Barrier before refit overwrites weights, so prior GPU work cannot still

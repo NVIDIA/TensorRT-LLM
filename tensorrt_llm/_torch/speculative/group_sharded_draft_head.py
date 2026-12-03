@@ -68,15 +68,20 @@ def _push_rows_kernel(
     if pid == 0:
         released = (bases + consumed_offset).to(tl.pointer_type(tl.int64)) + rank
         tl.atomic_max(released, tl.zeros([NRANKS], tl.int64) + done, sem="relaxed", scope="sys")
+    others = member != rank
     got = tl.atomic_add(
-        consumed_ptr + member, tl.zeros([NRANKS], tl.int64), sem="acquire", scope="sys"
+        consumed_ptr + member, tl.zeros([NRANKS], tl.int64), mask=others, sem="acquire", scope="sys"
     )
-    pending = tl.sum((got < done).to(tl.int32))
+    pending = tl.sum((others & (got < done)).to(tl.int32))
     while pending > 0:
         got = tl.atomic_add(
-            consumed_ptr + member, tl.zeros([NRANKS], tl.int64), sem="acquire", scope="sys"
+            consumed_ptr + member,
+            tl.zeros([NRANKS], tl.int64),
+            mask=others,
+            sem="acquire",
+            scope="sys",
         )
-        pending = tl.sum((got < done).to(tl.int32))
+        pending = tl.sum((others & (got < done)).to(tl.int32))
     words = pid * BLOCK + tl.arange(0, BLOCK)
     live = words < total_words
     data = tl.load(rows_ptr + words, mask=live)

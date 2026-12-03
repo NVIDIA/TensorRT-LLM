@@ -278,16 +278,16 @@ std::vector<torch::Tensor> run_mxe2m1_block_scale_moe(torch::optional<torch::Ten
                 ". Expected Bfloat16/Fp16/Fp32.");
         }
     }();
-    at::Tensor expert_weights = at::detail::empty_cuda(
-        {args.num_tokens, args.top_k}, expert_weights_scalar_type, routing_device, std::nullopt);
+    at::Tensor expert_weights = topk_weights.has_value() ? topk_weights.value()
+                                                         : at::detail::empty_cuda({args.num_tokens, args.top_k},
+                                                             expert_weights_scalar_type, routing_device, std::nullopt);
     at::Tensor expert_indexes
         = at::detail::empty_cuda({args.num_tokens, args.top_k}, at::ScalarType::Int, routing_device, std::nullopt);
 
     int64_t const size_of_expert_count_histogram = std::max(num_experts * 2, int64_t(256 * 2));
     at::Tensor expert_count_histogram
         = at::detail::empty_cuda({size_of_expert_count_histogram}, at::ScalarType::Int, routing_device, std::nullopt);
-    // Set the optional pointer to the expert weights and expert ids
-    void* expert_weights_ptr = args.topk_weights ? args.topk_weights : expert_weights.data_ptr();
+    void* expert_weights_ptr = expert_weights.data_ptr();
 
     int32_t const sf_block_size = 32;
     TORCH_CHECK(args.valid_hidden_size.value_or(args.hidden_size) % sf_block_size == 0,
