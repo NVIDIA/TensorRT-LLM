@@ -471,6 +471,10 @@ def test_video_selection_uses_source_clock() -> None:
     ]
     # GLM samples by FPS within the media I/O cap, even with a processor num_frames option.
     assert select(component, {"num_frames": 2}, 120, 10.0, 2) == [0, 119]
+    # A target above the source frame rate keeps the whole clip, as the native sampler does.
+    assert select(component, {"fps": 6}, 14, 5.0, 14) == list(range(14))
+    # max_frames caps the target before that comparison.
+    assert select(component, {"fps": 40, "max_frames": 48}, 57, 30.0, 57) == list(range(40))
     # Without an explicit duration, HF infers a whole-second span from the last timestamp.
     clip = VideoData([torch.zeros(3, 1, 1)] * 44, {"fps": 10.0})
     _, options = prepare_video_inputs([clip], {"do_sample_frames": True}, component, select)
