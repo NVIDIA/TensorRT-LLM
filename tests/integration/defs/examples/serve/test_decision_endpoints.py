@@ -157,6 +157,7 @@ def check_openai_sdk(server):
 
 
 def check_typesafe_sdk(server):
+    import typesafe_sdk
     from typesafe_sdk import (
         Choice,
         ChoiceAnswer,
@@ -168,8 +169,12 @@ def check_typesafe_sdk(server):
     )
 
     state = {"team": "billing", "severity": "high", "notes": "Account record. " * 80}
+    retry_policy = getattr(typesafe_sdk, "RetryPolicy", None)
+    client_kwargs = {"retry": retry_policy(max_retries=0)} if retry_policy is not None else {}
     # With zstd available, SDK 0.7.5 and later compress this body by default.
-    with TypeSafeClient(base_url=server.url, api_key="local", timeout=120) as client:
+    with TypeSafeClient(
+        base_url=server.url, api_key="local", timeout=120, **client_kwargs
+    ) as client:
         result = client.system_one(
             state,
             {

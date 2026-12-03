@@ -212,8 +212,6 @@ configs:
     - POST /start_profile _MsgspecRoute
     - POST /stop_profile _MsgspecRoute
     - GET /server_info _MsgspecRoute
-    - POST /v1/systemone _MsgspecRoute
-    - POST /v1/decisions _MsgspecRoute
   llm_governor:
     kind: openai_server
     routes:

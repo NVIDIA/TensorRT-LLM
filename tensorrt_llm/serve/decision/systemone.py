@@ -12,9 +12,22 @@ import math
 import re
 import sys
 import zlib
+from collections.abc import Mapping, Sequence
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SkipValidation,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+from pydantic_core import PydanticCustomError
 
 from .scoring import ReadQuestion, ReadResult
 
@@ -26,25 +39,99 @@ try:
 except ImportError:  # A Python built without zstd, or an environment without the backport.
     zstd = None
 
-Text = str | dict[str, JsonValue] | list[JsonValue]
+
+def _json_text(value: Any) -> Any:
+    if isinstance(value, (str, dict, list)):
+        return value
+    raise PydanticCustomError("json_text_type", "Input should be a valid string, object, or array")
+
+
+Text = Annotated[
+    str | dict[str, JsonValue] | list[JsonValue],
+    SkipValidation,
+    AfterValidator(_json_text),
+]
 
 # The limit applies to both the wire body and the decompressed body.
 MAX_BODY_BYTES = 32 << 20
 _ZSTD_WINDOW_LOG_MAX = 23  # 8 MiB
 _MAX_DEPTH = 64
+_MAX_VALIDATION_ERRORS = 20
+_MAX_ERROR_LOC_LEN = 200
+_MAX_ERROR_MSG_LEN = 300
 _SURROGATE_ESCAPE = re.compile(rb"\\u[dD][89a-fA-F]")
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
+_LARGE_INT = re.compile(rb"\d{309}")
+
+_UNSUPPORTED_SYSTEMONE_FIELDS = frozenset(
+    {
+        "assets",
+        "images",
+        "audio",
+        "videos",
+        "instructions",
+        "chat_template_kwargs",
+        "joint",
+        "cache_salt",
+        "priority",
+        "request_id",
+        "temperature",
+        "prompt_format_version",
+        "return_prompt_token_ids",
+    }
+)
 
 
 class SystemOneBodyError(ValueError):
     """A request body that breaks a System One request rule, with its HTTP status."""
 
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
         self.status = status
 
 
-def _decoder(encoding: str):
+class SystemOneValidationError(ValueError):
+    """Bounded, truncated Pydantic validation errors for a System One request."""
+
+    def __init__(self, errors: list[dict[str, Any]]) -> None:
+        super().__init__("System One request validation failed.")
+        self.errors = errors
+
+
+def _truncate_str(value: str, limit: int) -> str:
+    if len(value) <= limit:
+        return value
+    return value[: limit - 1] + "…"
+
+
+def _truncate_loc(loc: Sequence[Any]) -> list[Any]:
+    return [
+        _truncate_str(part, _MAX_ERROR_LOC_LEN) if isinstance(part, str) else part for part in loc
+    ]
+
+
+def truncate_validation_errors(
+    errors: Sequence[Mapping[str, Any]],
+    *,
+    prefix: tuple[Any, ...] = (),
+    limit: int = _MAX_VALIDATION_ERRORS,
+) -> list[dict[str, Any]]:
+    """Return at most ``limit`` validation error entries with bounded ``loc`` and ``msg`` strings."""
+    out: list[dict[str, Any]] = []
+    for err in errors:
+        if len(out) >= limit:
+            break
+        out.append(
+            {
+                "loc": _truncate_loc((*prefix, *err["loc"])),
+                "msg": _truncate_str(str(err["msg"]), _MAX_ERROR_MSG_LEN),
+                "type": err["type"],
+            }
+        )
+    return out
+
+
+def _decoder(encoding: str) -> Any:
     if encoding == "zstd":
         assert zstd is not None
         return zstd.ZstdDecompressor(
@@ -105,7 +192,7 @@ def _number(text: str) -> int | float:
     return float(text) if any(c in text for c in ".eE") else int(text)
 
 
-def _reject_constant(name: str):
+def _reject_constant(name: str) -> Any:
     raise ValueError(f"JSON does not allow {name}")
 
 
@@ -141,18 +228,26 @@ def decode_body(data: bytes, encodings: list[str]) -> tuple[bytes, Any]:
     encoding = validate_encodings(encodings)
     raw = data if encoding is None else _decompress(data, encoding)
     try:
+        text = raw.decode("utf-8")
+        if text.startswith("\ufeff"):
+            raise ValueError("JSON must not start with a UTF-8 byte order mark")
+        parse_int = _number if _LARGE_INT.search(raw) else None
         body = json.loads(
-            raw.decode("utf-8"),
-            parse_int=_number,
+            text,
+            parse_int=parse_int,
             parse_float=_number,
             parse_constant=_reject_constant,
         )
         if _SURROGATE_ESCAPE.search(raw):
             _check_unicode(body)
-    except (ValueError, RecursionError) as exc:
+    except UnicodeDecodeError as exc:
+        raise SystemOneBodyError(400, f"Request body must be valid UTF-8: {exc.reason}.") from exc
+    except RecursionError as exc:
         raise SystemOneBodyError(
-            400, "Send UTF-8 JSON without a byte order mark, using only finite numbers."
+            400, "state, instructions and criteria support at most 64 nested levels."
         ) from exc
+    except ValueError as exc:
+        raise SystemOneBodyError(400, f"Invalid JSON request body: {exc}") from exc
     if isinstance(body, dict):
         _check_depth(body.get("state"))
         questions = body.get("questions")
@@ -190,6 +285,17 @@ class SystemChoiceQuestion(_SystemQuestion):
     type: Literal["choice"]
     criteria: dict[str, Text | None] = Field(min_length=1, max_length=255)
 
+    @field_validator("criteria", mode="before")
+    @classmethod
+    def _bound_criteria(cls, value: Any) -> Any:
+        if isinstance(value, dict) and len(value) > 255:
+            raise PydanticCustomError(
+                "too_long",
+                "Dictionary should have at most 255 items after validation, not {actual_length}",
+                {"actual_length": len(value)},
+            )
+        return value
+
 
 class SystemScoreQuestion(_SystemQuestion):
     type: Literal["score"]
@@ -200,6 +306,29 @@ SystemQuestion = Annotated[
     NoulQuestion | SystemChoiceQuestion | SystemScoreQuestion, Field(discriminator="type")
 ]
 
+_QUESTION_ADAPTER: TypeAdapter[SystemQuestion] = TypeAdapter(SystemQuestion)
+
+
+def _check_unsupported_fields(data: Any) -> Any:
+    # TypeSafe permits client metadata. Fields that change the evidence or
+    # execution must not be silently treated as metadata.
+    if isinstance(data, dict):
+        unsupported = data.keys() & _UNSUPPORTED_SYSTEMONE_FIELDS
+        if unsupported:
+            raise ValueError(f"Unsupported System One fields: {sorted(unsupported)}")
+    return data
+
+
+class _SystemOneEnvelope(_RequestModel):
+    model: str
+    state: Text
+    questions: dict[str, Any] = Field(min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_unsupported_fields(cls, data: Any) -> Any:
+        return _check_unsupported_fields(data)
+
 
 class SystemOneRequest(_RequestModel):
     model: str
@@ -208,28 +337,60 @@ class SystemOneRequest(_RequestModel):
 
     @model_validator(mode="before")
     @classmethod
-    def reject_unsupported_fields(cls, data):
-        # TypeSafe permits client metadata. Fields that change the evidence or
-        # execution must not be silently treated as metadata.
-        if isinstance(data, dict):
-            unsupported = data.keys() & {
-                "assets",
-                "images",
-                "audio",
-                "videos",
-                "instructions",
-                "chat_template_kwargs",
-                "joint",
-                "cache_salt",
-                "priority",
-                "request_id",
-                "temperature",
-                "prompt_format_version",
-                "return_prompt_token_ids",
-            }
-            if unsupported:
-                raise ValueError(f"Unsupported System One fields: {sorted(unsupported)}")
-        return data
+    def reject_unsupported_fields(cls, data: Any) -> Any:
+        return _check_unsupported_fields(data)
+
+
+def validate_systemone_body(body: Any) -> SystemOneRequest:
+    """Validate a decoded System One JSON object with bounded error collection.
+
+    Args:
+        body: Decoded JSON value from :func:`decode_body`.
+
+    Returns:
+        A constructed :class:`SystemOneRequest` with all questions validated.
+
+    Raises:
+        SystemOneValidationError: With at most 20 truncated validation errors.
+    """
+    try:
+        envelope = _SystemOneEnvelope.model_validate(body, from_attributes=True)
+    except ValidationError as exc:
+        raise SystemOneValidationError(
+            truncate_validation_errors(exc.errors(), prefix=("body",))
+        ) from exc
+
+    validated_questions: dict[str, SystemQuestion] = {}
+    collected: list[dict[str, Any]] = []
+    for key, raw_question in envelope.questions.items():
+        try:
+            validated_questions[key] = _QUESTION_ADAPTER.validate_python(
+                raw_question, from_attributes=True
+            )
+        except ValidationError as exc:
+            remaining = _MAX_VALIDATION_ERRORS - len(collected)
+            collected.extend(
+                truncate_validation_errors(
+                    exc.errors(),
+                    prefix=("body", "questions", key),
+                    limit=remaining,
+                )
+            )
+            if len(collected) >= _MAX_VALIDATION_ERRORS:
+                break
+    if collected:
+        raise SystemOneValidationError(collected)
+    return SystemOneRequest.model_construct(
+        model=envelope.model,
+        state=envelope.state,
+        questions=validated_questions,
+    )
+
+
+def decode_and_validate_body(data: bytes, encodings: list[str]) -> tuple[bytes, SystemOneRequest]:
+    """Decode, rule-check, and validate a System One request body off the event loop."""
+    raw, body = decode_body(data, encodings)
+    return raw, validate_systemone_body(body)
 
 
 class NoulAnswer(_Model):
@@ -265,6 +426,14 @@ class SystemOneResponse(_Model):
 
 
 def read_question(question: SystemQuestion) -> ReadQuestion:
+    """Convert a System One question into the internal scoring representation.
+
+    Args:
+        question: Validated noul, choice, or score question from the request.
+
+    Returns:
+        A :class:`ReadQuestion` with normalized instructions, candidate names, and descriptions.
+    """
     if isinstance(question, NoulQuestion):
         criteria = question.criteria
         descriptions = [criteria.true, criteria.false] if criteria else [None, None]
@@ -292,12 +461,21 @@ def _system_confidence(kind: str, p: list[float], winner: int) -> float:
     return min(1.0, max(0.0, (size * p[winner] - 1) / (size - 1)))
 
 
-def answer(q: ReadQuestion, result: ReadResult) -> dict:
+def answer(q: ReadQuestion, result: ReadResult) -> dict[str, Any]:
+    """Format a scored :class:`ReadResult` into a System One answer payload.
+
+    Args:
+        q: Normalized question produced by :func:`read_question`.
+        result: Candidate probability distribution from the scorer.
+
+    Returns:
+        JSON-serializable answer dictionary matching the System One response schema.
+    """
     p = result.probabilities
     if q.kind == "noul":
         return {"type": q.kind, "noul": p[0]}
     winner = p.index(max(p))
-    values = {
+    values: dict[str, Any] = {
         "type": q.kind,
         "probabilities": dict(zip(q.names, p, strict=True)),
         "confidence": _system_confidence(q.kind, p, winner),

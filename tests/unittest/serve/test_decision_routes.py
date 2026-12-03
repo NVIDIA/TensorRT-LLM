@@ -163,9 +163,17 @@ def test_evidence_is_the_shared_text():
     [
         (AggConfig(), True),
         (AggConfig(model_type="gpt_oss"), False),
+        (AggConfig(model_type="gpt_oss", env=(("DISABLE_HARMONY_ADAPTER", "1"),)), False),
+        (AggConfig(num_postprocess_workers=2), False),
         (AggConfig(role=ServerRole.EMBEDDING), False),
     ],
-    ids=["generation", "harmony", "embedding-without-decision-head"],
+    ids=[
+        "generation",
+        "harmony",
+        "gpt-oss-harmony-disabled",
+        "postprocess-workers",
+        "embedding-without-decision-head",
+    ],
 )
 def test_endpoints_follow_the_model_readout(serve_env, config, mounted):
     server = serve_env.build_openai_server(config)
@@ -179,6 +187,35 @@ def test_endpoints_follow_the_model_readout(serve_env, config, mounted):
         }
         & paths
     )
+
+
+def test_embedding_server_with_decision_head_mounts_endpoints(serve_env, monkeypatch):
+    model_dir = serve_env.tmp_dir / "model-llama"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    config = {
+        "attention_mode": "noncausal_full_attention",
+        "pooling": "last",
+        "codes": [f"C{i}" for i in range(255)],
+        "token_ids": list(range(255)),
+        "temperature": 1.0,
+    }
+    (model_dir / "decision_config.json").write_text(json.dumps(config))
+    (model_dir / "readout.safetensors").write_bytes(b"")
+
+    from types import SimpleNamespace
+
+    from test_common.serve.fakes import FakeEncoderExecutor
+
+    orig_init = FakeEncoderExecutor.__init__
+
+    def init_with_pplx_arch(self):
+        orig_init(self)
+        self.pretrained_config = SimpleNamespace(architectures=["PplxDeciderForDecision"])
+
+    monkeypatch.setattr(FakeEncoderExecutor, "__init__", init_with_pplx_arch)
+    server = serve_env.build_openai_server(AggConfig(role=ServerRole.EMBEDDING))
+    paths = {path for path, _ in effective_routes(server.app)}
+    assert {"/v1/systemone", "/v1/decisions"} <= paths
 
 
 def test_openai_returns_all_400_answers_in_order(serve_env, scoring):
@@ -525,3 +562,168 @@ async def test_disconnect_aborts_only_pending_generation(serve_env, monkeypatch)
     completed, pending = generator.generate_calls
     completed.result.abort.assert_not_called()
     pending.result.abort.assert_called_once_with()
+
+
+def test_systemone_validation_errors_are_bounded_and_truncated(serve_env, scoring):
+    server = serve_env.build_openai_server(AggConfig())
+    client = serve_env.client(server.app)
+
+    # 64 KiB question key + 255 non-text criteria -> exactly 20 truncated items.
+    long_key = "k" * 65536
+    bad_criteria = {f"c{i}": 123 for i in range(255)}
+    res = client.post(
+        "/v1/systemone",
+        json={
+            "model": server.model,
+            "state": "x",
+            "questions": {long_key: {"type": "choice", "criteria": bad_criteria}},
+        },
+    )
+    assert res.status_code == 422
+    detail = res.json()["detail"]
+    assert isinstance(detail, list) and len(detail) == 20
+    for item in detail:
+        assert all(not isinstance(part, str) or len(part) <= 200 for part in item["loc"])
+        assert item["loc"][2].endswith("…")
+        assert len(item["msg"]) <= 300
+
+    # 1,000,000 criteria -> single too_long error from before-validator (no per-entry blowup).
+    huge_criteria = {str(i): None for i in range(1_000_000)}
+    res = client.post(
+        "/v1/systemone",
+        content=json.dumps(
+            {
+                "model": server.model,
+                "state": "x",
+                "questions": {"q": {"type": "choice", "criteria": huge_criteria}},
+            }
+        ).encode(),
+        headers={"content-type": "application/json"},
+    )
+    assert res.status_code == 422
+    detail = res.json()["detail"]
+    assert len(detail) == 1
+    assert detail[0]["type"] == "too_long"
+
+    # 100,000 unknown-type questions -> stopped at 20 errors.
+    many_bad = {f"q{i}": {"type": "unknown"} for i in range(100_000)}
+    res = client.post(
+        "/v1/systemone",
+        content=json.dumps({"model": server.model, "state": "x", "questions": many_bad}).encode(),
+        headers={"content-type": "application/json"},
+    )
+    assert res.status_code == 422
+    assert len(res.json()["detail"]) == 20
+    scoring.assert_not_awaited()
+
+
+def test_systemone_prevalidated_request_reaches_handler_unchanged(serve_env, monkeypatch, scoring):
+    from tensorrt_llm.serve.decision import systemone
+
+    server = serve_env.build_openai_server(AggConfig())
+    scoring.return_value = [ReadResult([0.8, 0.2], 2)]
+    built = []
+    orig_decode_validate = systemone.decode_and_validate_body
+
+    def spy_decode_validate(data, encodings):
+        raw, req = orig_decode_validate(data, encodings)
+        built.append(req)
+        return raw, req
+
+    monkeypatch.setattr(systemone, "decode_and_validate_body", spy_decode_validate)
+    seen_questions = []
+    orig_read_question = systemone.read_question
+
+    def spy_read_question(q):
+        seen_questions.append(q)
+        return orig_read_question(q)
+
+    monkeypatch.setattr(systemone, "read_question", spy_read_question)
+    res = serve_env.client(server.app).post(
+        "/v1/systemone",
+        json={"model": server.model, "state": [1, 2, 3], "questions": {"q": {"type": "noul"}}},
+    )
+    assert res.status_code == 200, res.text
+    assert len(built) == 1
+    assert seen_questions[0] is built[0].questions["q"]
+
+
+def test_systemone_large_int_and_json_error_messages(serve_env, scoring):
+    server = serve_env.build_openai_server(AggConfig())
+    client = serve_env.client(server.app)
+
+    # Overflowing integer (>= 309 digits) is still rejected as non-finite.
+    huge_int_body = (
+        f'{{"model": "{server.model}", "state": [{10**400}], "questions": {{"q": {{"type": "noul"}}}}}}'
+    ).encode()
+    res = client.post(
+        "/v1/systemone", content=huge_int_body, headers={"content-type": "application/json"}
+    )
+    assert res.status_code == 400 and "finite" in res.json()["detail"]
+
+    # Truncated JSON reports the decoder's syntax reason rather than a generic BOM/UTF-8 message.
+    res = client.post(
+        "/v1/systemone", content=b'{"questions":', headers={"content-type": "application/json"}
+    )
+    assert res.status_code == 400 and "byte order mark" not in res.json()["detail"]
+    scoring.assert_not_awaited()
+
+
+def test_openai_validation_error_picks_specific_union_branch(serve_env, scoring):
+    server = serve_env.build_openai_server(AggConfig())
+    client = serve_env.client(server.app)
+    res = client.post(
+        "/v1/decisions",
+        json={
+            "model": server.model,
+            "input": [{"role": "system", "content": "Test"}],
+            "questions": [{"type": "predicate", "instructions": "True?"}],
+        },
+    )
+    assert res.status_code == 400
+    err = res.json()["error"]
+    assert "user" in err["message"]
+    assert err["param"] == "input.0.role"
+    scoring.assert_not_awaited()
+
+
+def test_decision_route_records_metrics_and_errors(serve_env, monkeypatch):
+    server = serve_env.build_openai_server(AggConfig())
+    tokenizer = server.tokenizer.tokenizer
+    tokenizer.add_tokens(["yes", "no", "Yes", "No"])
+    metrics_mock = Mock()
+    server.metrics_collector = metrics_mock
+    server.app.state._decision_metrics_collector = metrics_mock
+    extract_mock = AsyncMock()
+    monkeypatch.setattr(server, "_extract_metrics", extract_mock)
+
+    logits = torch.full((1, len(tokenizer)), -10.0)
+    logits[0, tokenizer.convert_tokens_to_ids("Yes")] = 5.0
+    logits[0, tokenizer.convert_tokens_to_ids("No")] = 1.0
+    server.generator.script(ScriptedOutput())
+    orig_generate = server.generator.generate_async
+
+    def scripted_generate(*args):
+        req = orig_generate(*args)
+        req.outputs[0].generation_logits = logits
+        return req
+
+    monkeypatch.setattr(server.generator, "generate_async", scripted_generate)
+    client = serve_env.client(server.app)
+
+    ok = client.post(
+        "/v1/decisions",
+        json={
+            "model": server.model,
+            "input": "x",
+            "questions": [{"type": "predicate", "instructions": "True?"}],
+        },
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["answers"][0]["probability"] > 0.9
+    extract_mock.assert_awaited_once()
+    metrics_mock.log_request_error.assert_not_called()
+
+    bad = client.post("/v1/decisions", json={"model": server.model, "input": "x", "questions": []})
+    assert bad.status_code == 400
+    metrics_mock.log_request_error.assert_called_once_with(http_code=400)

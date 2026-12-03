@@ -147,27 +147,46 @@ class OpenAIDecisionResponse(_Model):
 
 
 def read_question(question: OpenAIQuestion) -> ReadQuestion:
+    """Convert an OpenAI Decisions question into the internal scoring representation.
+
+    Args:
+        question: Validated predicate, choice, or score question from the request.
+
+    Returns:
+        A :class:`ReadQuestion` with normalized instructions, candidate names, and descriptions.
+    """
     instructions = _text(question.instructions)
     if isinstance(question, PredicateQuestion):
         return ReadQuestion("noul", instructions, ["yes", "no"], [None, None])
     if isinstance(question, OpenAIChoiceQuestion):
         names = [json.dumps(c.value, ensure_ascii=False) for c in question.choices]
-        descriptions = [c.description for c in question.choices]
+        descriptions = [c.description or None for c in question.choices]
     else:
         names = [level.label for level in question.levels]
-        descriptions = [level.description for level in question.levels]
+        descriptions = [level.description or None for level in question.levels]
     return ReadQuestion("choice", instructions, names, descriptions)
 
 
-def answer(q: OpenAIQuestion, result: ReadResult) -> dict:
+def answer(q: OpenAIQuestion, result: ReadResult) -> dict[str, object]:
+    """Format a scored :class:`ReadResult` into an OpenAI Decisions answer payload.
+
+    Args:
+        q: Original validated OpenAI question.
+        result: Candidate probability distribution and label mass from the scorer.
+
+    Returns:
+        JSON-serializable answer dictionary matching the OpenAI Decisions response schema.
+    """
     p = result.probabilities
-    answer = dict(type=q.type, name=q.name)
+    payload: dict[str, object] = dict(type=q.type, name=q.name)
     if isinstance(q, PredicateQuestion):
-        return {**answer, "probability": p[0]}
+        return {**payload, "probability": p[0]}
     winner = p.index(max(p))
-    answer["confidence"] = p[winner] * (result.label_mass if result.label_mass is not None else 1.0)
+    payload["confidence"] = p[winner] * (
+        result.label_mass if result.label_mass is not None else 1.0
+    )
     if isinstance(q, OpenAIChoiceQuestion):
-        answer.update(
+        payload.update(
             choice=q.choices[winner].value,
             probabilities=[
                 {"value": option.value, "probability": prob}
@@ -175,11 +194,11 @@ def answer(q: OpenAIQuestion, result: ReadResult) -> dict:
             ],
         )
     else:
-        answer.update(
+        payload.update(
             score=sum(i * prob for i, prob in enumerate(p)),
             probabilities=[
                 {"value": i, "label": level.label, "probability": prob}
                 for i, (level, prob) in enumerate(zip(q.levels, p, strict=True))
             ],
         )
-    return answer
+    return payload
