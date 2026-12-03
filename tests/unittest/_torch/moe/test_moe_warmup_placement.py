@@ -277,8 +277,12 @@ def _run_placement(gens: int, draft_len: int) -> None:
             decay=0.5,
             max_moved_fraction=0.1,
             min_gain=0.0,
+            step_ema=0.0 if gens == 25 else 0.5,
+            drift_alpha=0.0 if gens == 25 else 0.4,
         )
-        drift_cfg = None if gens == 25 else mwp.OnlineDriftConfig(step_ema=0.5, drift_alpha=0.4)
+        drift_cfg = mwp.OnlineDriftConfig(
+            step_ema=settings.step_ema, drift_alpha=settings.drift_alpha
+        )
         layers, balancer, controller = _build(
             weights,
             bias,
@@ -392,7 +396,10 @@ def _check_controller_lifecycle_contracts(moe: MoE) -> None:
     device = torch.device("cuda", rank)
 
     def make_ctrl(
-        settings: MoeWarmupPlacementConfig, drift_cfg: mwp.OnlineDriftConfig
+        settings: MoeWarmupPlacementConfig,
+        drift_cfg: mwp.OnlineDriftConfig,
+        *,
+        movable: bool = False,
     ) -> mwp.WarmupPlacementController:
         ctrl = mwp.WarmupPlacementController(
             settings, ep_rank=rank, ep_size=world, drift_config=drift_cfg
@@ -412,24 +419,32 @@ def _check_controller_lifecycle_contracts(moe: MoE) -> None:
                 moe=weakref.ref(moe),
                 balancer=moe.layer_load_balancer,
                 assign=list(range(num_experts)),
-                movable=False,
+                movable=movable,
             )
         ]
         return ctrl
 
     # 1. Production _decay_counters keeps exact retained fresh-row baseline and EMA increment sync
-    #    even when every rank's local counter floors to 0 (both EMA enabled and disabled), without
-    #    compounding step_ema with decay.
-    for step_ema in (0.0, 0.5):
+    #    even when every rank's local counter floors to 0 (both EMA/drift disabled and enabled),
+    #    without compounding step_ema with decay; movable=True with min_gain=1e9 exercises _round's
+    #    rank-0 layer_load + predict_drifted_load path without mutating weights.
+    for step_ema, drift_alpha in ((0.0, 0.0), (0.5, 0.4)):
         s_dec = MoeWarmupPlacementConfig(
             start_step=0,
             interval_steps=1,
             max_migrations=4,
             min_rows=1,
             decay=0.5,
+            min_gain=1e9,
             min_round_gain=1e9,
+            step_ema=step_ema,
+            drift_alpha=drift_alpha,
         )
-        ctrl = make_ctrl(s_dec, mwp.OnlineDriftConfig(step_ema=step_ema, drift_alpha=0.0))
+        ctrl = make_ctrl(
+            s_dec,
+            mwp.OnlineDriftConfig(step_ema=step_ema, drift_alpha=drift_alpha),
+            movable=True,
+        )
         ctrl.on_step(0)
         ctrl._hist[0, 0] = 1  # 1 pick per rank -> 4 global; each rank floors to 0 at decay=0.5
         ctrl.on_step(1)  # skipped by min_round_gain=1e9, runs _decay_counters
@@ -438,9 +453,10 @@ def _check_controller_lifecycle_contracts(moe: MoE) -> None:
             if ctrl._rows_at_last_round == 0
             else f"ema={step_ema}: rows_at_last_round={ctrl._rows_at_last_round} != 0"
         )
-        # One fresh row on rank 0 must register as fresh=1 and deliver the full +1 delta to EMA.
+        # One fresh row on rank 0 (expert 1) must register as fresh=1, deliver the full +1 delta
+        # to EMA, and produce a non-trivial prev_prob update for drift extrapolation.
         if rank == 0:
-            ctrl._hist[0, 0] = 1
+            ctrl._hist[0, 1] = 1
         ctrl.settings = s_dec.model_copy(update={"min_round_gain": 0.0})
         ctrl.on_step(2)
         _assert_on_all_ranks(
@@ -450,14 +466,27 @@ def _check_controller_lifecycle_contracts(moe: MoE) -> None:
         )
         ema_problem = None
         if step_ema > 0.0 and rank == 0:
-            # Round 1 observed 4 -> committed EMA=4.0, post-decay baseline=0;
-            # round 2 observes +1 -> 0.5 * 4.0 + 1.0 = 3.0 (no decay compounding).
-            expected_ema = 0.5 * float(world) + 1.0
+            # Round 1 observed [4, 0, ...] -> committed EMA=[4.0, 0.0, ...], post-decay baseline=0;
+            # round 2 observes [0, 1, ...] -> EMA=[2.0, 1.0, ...] (no decay compounding) and
+            # prev_prob=[2/3, 1/3, ...].
+            expected_e0 = 0.5 * float(world)
+            expected_e1 = 1.0
+            expected_p1 = expected_e1 / (expected_e0 + expected_e1)
             ema = ctrl._tracker._ema
+            prev_p = ctrl._tracker._prev_prob.get(0)
             if ema is None:
                 ema_problem = "tracker has no EMA after two rounds"
-            elif not math.isclose(float(ema[0, 0]), expected_ema, rel_tol=0.0, abs_tol=1e-9):
-                ema_problem = f"ema={float(ema[0, 0])} != {expected_ema}"
+            elif not math.isclose(
+                float(ema[0, 0]), expected_e0, rel_tol=0.0, abs_tol=1e-9
+            ) or not math.isclose(float(ema[0, 1]), expected_e1, rel_tol=0.0, abs_tol=1e-9):
+                ema_problem = f"ema=({float(ema[0, 0])}, {float(ema[0, 1])}) != ({expected_e0}, {expected_e1})"
+            elif drift_alpha > 0.0 and (
+                prev_p is None
+                or not math.isclose(float(prev_p[1]), expected_p1, rel_tol=0.0, abs_tol=1e-9)
+            ):
+                ema_problem = (
+                    f"prev_prob[1]={None if prev_p is None else float(prev_p[1])} != {expected_p1}"
+                )
         _assert_on_all_ranks(ema_problem)
 
     # 2. Alternating workload under count_every_steps=2 must not trigger false readaptation;
@@ -700,7 +729,7 @@ def test_online_drift_rebalance_bijection_and_determinism() -> None:
         return assign, rep_assign, loads_seen
 
     default_cfg = mwp.OnlineDriftConfig()
-    assert not default_cfg.uses_ema and default_cfg.uses_drift
+    assert not default_cfg.uses_ema and not default_cfg.uses_drift
 
     # Exact formula check for predict_drifted_load.
     p_prev = np.array([0.8, 0.2], dtype=np.float64)
@@ -709,11 +738,34 @@ def test_online_drift_rebalance_bijection_and_determinism() -> None:
     np.testing.assert_allclose(pred, np.array([20.0, 80.0]))
 
     # Drift extrapolation alone (step_ema=0) improves out-of-sample tail excess over static counts.
-    drift_a, rep_a, loads_a = run_sequence(default_cfg, decay=0.5)
-    static_a, _, _ = run_sequence(mwp.OnlineDriftConfig(step_ema=0.0, drift_alpha=0.0), decay=0.5)
+    drift_a, rep_a, loads_a = run_sequence(
+        mwp.OnlineDriftConfig(step_ema=0.0, drift_alpha=0.4), decay=0.5
+    )
+    static_a, _, _ = run_sequence(default_cfg, decay=0.5)
     assert mwp._excess(next_target, drift_a, spr) < mwp._excess(next_target, static_a, spr)
     assert mwp.is_replicated_cover(rep_a, num_experts, spr_rep, ep_size)
     assert len(loads_a) == len(phases)
+
+    # _create_warmup_placement forwards step_ema and drift_alpha from MoeWarmupPlacementConfig.
+    from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import _create_warmup_placement
+
+    wp_cfg = MoeWarmupPlacementConfig(start_step=0, interval_steps=1, step_ema=0.5, drift_alpha=0.4)
+    lb_cfg = MoeLoadBalancerConfig(num_slots=num_experts, warmup_placement=wp_cfg)
+    mock_mc = SimpleNamespace(
+        moe_load_balancer=lb_cfg,
+        pretrained_config=SimpleNamespace(num_hidden_layers=4),
+    )
+    wired = _create_warmup_placement(mock_mc, ep_rank=0, ep_size=ep_size)
+    assert wired is not None
+    assert wired.drift_config.step_ema == 0.5
+    assert wired.drift_config.drift_alpha == 0.4
+    for bad_wp in (
+        {"step_ema": float("nan")},
+        {"drift_alpha": float("inf")},
+        {"drift_alpha": float("nan")},
+    ):
+        with pytest.raises(ValueError):
+            MoeWarmupPlacementConfig(start_step=0, interval_steps=1, **bad_wp)
 
     # Regression (B1): lpt replicated planning must not mutate tracker._ema through a view.
     ema_tracker = mwp._OnlineLoadTracker(mwp.OnlineDriftConfig(step_ema=0.5, drift_alpha=0.4))
