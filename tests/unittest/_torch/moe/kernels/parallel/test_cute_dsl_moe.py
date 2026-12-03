@@ -7235,8 +7235,14 @@ def test_mxfp8_fused_fc12_locality_domain_op_matches_full_gpu(
         )
     torch.cuda.synchronize()
 
-    # Both are held to the oracle bounds, so a tile both launches lose fails.
-    for out, label in ((full, "full GPU"), (split, "locality domain split")):
+    # All three are held to the oracle bounds, so a tile every launch loses
+    # fails, and so does a raw-input row the parent reset quantizes or clears
+    # wrongly (the pairwise comparisons below only need agreement within 2e-2).
+    for out, label in (
+        (full, "full GPU"),
+        (split, "locality domain split"),
+        (split_raw, "locality domain split, raw input"),
+    ):
         _check_mxfp8_fused_fc12_accuracy(out, out_ref, f"{label} (tile_size={tile_size})")
     torch.testing.assert_close(split.float(), full.float(), rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(split_raw.float(), split.float(), rtol=2e-2, atol=2e-2)
