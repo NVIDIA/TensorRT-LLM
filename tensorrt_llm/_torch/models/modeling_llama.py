@@ -1538,6 +1538,8 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
     ))
 class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
                                                                  Llama4Config]):
+    # Fuses attached embeddings when it skips its vision encoder.
+    support_mm_disagg = True
 
     # The vision encoder uses the Hugging Face implementation.
     supported_encoder_attention_backends = {"vision": frozenset()}

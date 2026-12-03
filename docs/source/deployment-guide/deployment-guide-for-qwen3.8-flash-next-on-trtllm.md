@@ -4,7 +4,7 @@
 
 This guide describes how to serve Qwen3.8-Flash-Next with the TensorRT LLM PyTorch backend. It covers the BF16, block-scaled FP8, and NVFP4 checkpoints, aggregated and disaggregated serving, MTP speculative decoding, and image-language input.
 
-The Hugging Face checkpoint is a composite vision-language model registered as `Qwen4ExpForConditionalGeneration`. Language-only serving flattens it to the `qwen4_exp_text` decoder, which TensorRT LLM registers as `Qwen4ExpForCausalLM`. The same decoder serves both modes; the vision tower is loaded only when the server accepts image input.
+The Hugging Face checkpoint is a composite vision-language model registered as `Qwen4ExpForConditionalGeneration`. A language-only checkpoint uses the `qwen4_exp_text` decoder, registered as `Qwen4ExpForCausalLM`. With a composite checkpoint, the FP8 and NVFP4 Modeling V2 targets load the vision tower even when `disable_mm_encoder: true` is set.
 
 The decoder is a hybrid model rather than a plain MoE transformer. It interleaves Gated DeltaNet (GDN) linear-attention layers with QSA sparse full-attention layers, routes tokens through 512 experts with top-10 routing plus a shared expert, mixes several residual streams with Hyper-Connections, and adds a PLE n-gram side path. One recurrent MTP module ships with the checkpoint.
 
@@ -191,7 +191,7 @@ Clients then send OpenAI-compatible requests to the orchestrator on port `8000`.
 
 ### Image-Language Serving
 
-The same configurations serve image input; the vision tower is loaded unless `disable_mm_encoder: true` is set. For image workloads, size the encoder separately from the decoder:
+The same configurations serve image input unless `disable_mm_encoder: true` is set, which rejects image requests on that worker. For image workloads, size the encoder separately from the decoder:
 
 ```yaml
 encoder_max_batch_size: 8

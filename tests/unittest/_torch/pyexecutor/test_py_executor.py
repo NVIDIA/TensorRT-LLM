@@ -26,6 +26,7 @@ import pytest
 import torch
 from _torch.disaggregation.fake_dist import FakeDistGroup
 from _torch.pyexecutor.executor_test_utils import make_partial_executor
+from _torch.pyexecutor.llm_request_factory import make_llm_request
 from engine_test_utils import DummyModel
 from test_common.host_cache_manager import make_host_cache_manager
 from test_common.interface_checks import mock_target, verify_instance
@@ -1060,6 +1061,84 @@ def test_inline_encoder_admission_rejects_only_incomplete_distributed_requests(r
     else:
         assert admitted == requests
         executor._handle_errors.assert_not_called()
+
+
+def _mm_worker(model_cls, *, disable_mm_encoder=True):
+    """A `model_cls` instance holding only the worker's config, which admission reads."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+
+    model = object.__new__(model_cls)
+    torch.nn.Module.__init__(model)
+    model.model_config = ModelConfig(disable_mm_encoder=disable_mm_encoder)
+    return model
+
+
+def _mm_request(data, request_id=0, kind=RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION):
+    request = make_llm_request(request_id, kind, max_tokens=1)
+    request.py_multimodal_data = data
+    return request
+
+
+_NO_ENCODER = "runs no multimodal encoder"
+
+
+def test_raw_image_admission_follows_disable_mm_encoder():
+    from tensorrt_llm._torch.models.modeling_hyperclovax import HCXVisionForCausalLM
+    from tensorrt_llm._torch.models.modeling_whisper import WhisperForConditionalGeneration
+
+    image = _mm_request({"image": {"pixel_values": torch.ones(1)}})
+    text = _mm_request(None, request_id=1)
+    local = _mm_worker(HCXVisionForCausalLM, disable_mm_encoder=False)
+    _make_admission_executor(local, [])._validate_request(image)
+    # The setting decides, not the model class: a default Whisper worker admits its audio.
+    audio = _mm_request(
+        {"audio": {"encoder_input_features": torch.ones(1), "encoder_output_len": torch.ones(1)}}
+    )
+    whisper = _mm_worker(WhisperForConditionalGeneration, disable_mm_encoder=False)
+    _make_admission_executor(whisper, [])._validate_request(audio)
+
+    executor = _make_admission_executor(_mm_worker(HCXVisionForCausalLM), [image, text])
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [text]
+    executor._handle_errors.assert_called_once_with(
+        "HCXVisionForCausalLM: this worker runs no multimodal encoder "
+        "(disable_mm_encoder=True). Send raw media to a worker that encodes it.",
+        requests=[image],
+        charge_budget=False,
+    )
+
+
+def test_raw_audio_prefill_is_rejected_without_an_encoder():
+    from tensorrt_llm._torch.models.modeling_nemotron_h_multimodal import NemotronHMultimodalModel
+
+    audio = _mm_request({"audio": {"input_audio_features": torch.ones(1, 1, 1)}})
+    with pytest.raises(ValueError, match=_NO_ENCODER):
+        _make_admission_executor(_mm_worker(NemotronHMultimodalModel), [])._validate_request(audio)
+
+
+def test_attached_embeddings_need_model_support_without_an_encoder():
+    from tensorrt_llm._torch.models.modeling_exaone4_5 import Exaone4_5_ForConditionalGeneration
+    from tensorrt_llm._torch.models.modeling_llama import Llama4ForConditionalGeneration
+    from tensorrt_llm._torch.models.modeling_nemotron_h_multimodal import NemotronHMultimodalModel
+
+    request = _mm_request(
+        {"multimodal_embedding": torch.ones(1, 2)}, kind=RequestType.REQUEST_TYPE_CONTEXT_ONLY
+    )
+    # Llama 4 fuses attached embeddings in its forward without declaring a prefill hook.
+    for supported in (NemotronHMultimodalModel, Llama4ForConditionalGeneration):
+        _make_admission_executor(_mm_worker(supported), [])._validate_request(request)
+    unsupported = _mm_worker(Exaone4_5_ForConditionalGeneration)
+    with pytest.raises(ValueError, match="does not accept attached multimodal embeddings"):
+        _make_admission_executor(unsupported, [])._validate_request(request)
+
+
+def test_generation_only_request_skips_encoder_admission():
+    from tensorrt_llm._torch.models.modeling_hyperclovax import HCXVisionForCausalLM
+
+    executor = _make_admission_executor(_mm_worker(HCXVisionForCausalLM), [])
+    image = {"image": {"pixel_values": torch.ones(1)}}
+    executor._validate_request(_mm_request(image, kind=RequestType.REQUEST_TYPE_GENERATION_ONLY))
+    with pytest.raises(ValueError, match=_NO_ENCODER):
+        executor._validate_request(_mm_request(image, kind=RequestType.REQUEST_TYPE_CONTEXT_ONLY))
 
 
 def test_encoder_input_above_max_num_tokens_fails_only_that_request() -> None:
