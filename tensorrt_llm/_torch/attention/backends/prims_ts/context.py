@@ -642,22 +642,33 @@ def _default_exp2_fma_pairs(device_index: int, cfg) -> int:
 def _default_exp2_packed_f16x2(device_index: int, cfg) -> bool:
     """Softmax exp2 as one packed f16x2 MUFU op per score pair, on for the SM107
     paths with 8-bit V. SM100 and SM103 split the packed op into two MUFU ops and
-    keep the scalar form. The 192/128 MLA context keeps scalar FP32 exp2, which
-    is faster there and keeps its FP32 probability and row-sum arithmetic."""
+    keep the scalar form. The SM107 E4M3 192/128 MLA context with P in SMEM keeps
+    scalar FP32 exp2, which is faster there and keeps its FP32 probability and
+    row-sum arithmetic."""
     return (
         torch.cuda.get_device_capability(device_index) == (10, 7)
         and cfg.v_dtype.width == 8
-        and cfg.logical_head_dim_qk != 192
+        and not cfg.d192_p_in_smem
     )
 
 
 def _is_sm107_fp8_mla_context(
-    device_index: int, qk_bits: int, head_dim: int | None
+    device_index: int,
+    qk_bits: int,
+    head_dim: int | None,
+    *,
+    head_dim_vo: int | None = None,
+    pv_bits: int | None = None,
 ) -> bool:
-    """The SM107 E4M3 MLA context kernel: QK head dimension 192 (128 NoPE + 64 RoPE)."""
+    """The SM107 E4M3 MLA context kernel: QK head dimension 192 (128 NoPE + 64
+    RoPE) with 8-bit Q/K, and a 128-wide 8-bit V. Symmetric 192/192 plans keep
+    their own defaults. The 8-bit Q/K forms other than E4M3 are D128-only: the
+    MXFP8 and Sage validators reject D192."""
     return (
         head_dim == 192
+        and head_dim_vo == 128
         and qk_bits == 8
+        and pv_bits == 8
         and torch.cuda.get_device_capability(device_index) == (10, 7)
     )
 
@@ -668,6 +679,7 @@ def _default_kv_ring_stages(
     pv_bits: int,
     *,
     head_dim: int | None = None,
+    head_dim_vo: int | None = None,
     causal: bool = False,
 ) -> int:
     """K/V ring depth of the SM107 dense paths with 8-bit V, 0 elsewhere for the
@@ -676,30 +688,54 @@ def _default_kv_ring_stages(
     stages the larger SM107 shared memory fits. Causal fp8 MLA, whose D192 K tile
     takes two ring stages, keeps one more K/V tile in flight with 8 stages."""
     if torch.cuda.get_device_capability(device_index) == (10, 7) and pv_bits == 8:
-        if causal and _is_sm107_fp8_mla_context(device_index, qk_bits, head_dim):
+        if causal and _is_sm107_fp8_mla_context(
+            device_index, qk_bits, head_dim, head_dim_vo=head_dim_vo, pv_bits=pv_bits
+        ):
             return 8
         return 6 if qk_bits == 8 else 4
     return 0
 
 
 def _default_umma_fp8_k64(
-    device_index: int, qk_bits: int, *, head_dim: int | None = None
+    device_index: int,
+    qk_bits: int,
+    *,
+    head_dim: int | None = None,
+    head_dim_vo: int | None = None,
+    pv_bits: int | None = None,
 ) -> bool:
     """K=64 fp8 UMMA instructions for the PV of the SM107 bf16-QK paths and of
     fp8 MLA. The other fp8-QK paths are shared-memory-port bound on operand
     fetch and keep K=32."""
     return torch.cuda.get_device_capability(device_index) == (10, 7) and (
-        qk_bits == 16 or _is_sm107_fp8_mla_context(device_index, qk_bits, head_dim)
+        qk_bits == 16
+        or _is_sm107_fp8_mla_context(
+            device_index, qk_bits, head_dim, head_dim_vo=head_dim_vo, pv_bits=pv_bits
+        )
     )
 
 
-def _default_umma_fp8_k64_qk(device_index: int, qk_bits: int, head_dim: int) -> bool:
+def _default_umma_fp8_k64_qk(
+    device_index: int,
+    qk_bits: int,
+    head_dim: int,
+    *,
+    head_dim_vo: int | None = None,
+    pv_bits: int | None = None,
+) -> bool:
     """K=64 E4M3 UMMA instructions for the QK of SM107 fp8 MLA."""
-    return _is_sm107_fp8_mla_context(device_index, qk_bits, head_dim)
+    return _is_sm107_fp8_mla_context(
+        device_index, qk_bits, head_dim, head_dim_vo=head_dim_vo, pv_bits=pv_bits
+    )
 
 
 def _default_fp8_psmem_early_token(
-    device_index: int, qk_bits: int = 0, head_dim: int | None = None
+    device_index: int,
+    qk_bits: int = 0,
+    head_dim: int | None = None,
+    *,
+    head_dim_vo: int | None = None,
+    pv_bits: int | None = None,
 ) -> bool:
     """Release the S0/S1 token early on the fp8 SMEM-P path, on for SM103 and
     for SM107 fp8 MLA, whose peer softmax groups otherwise run their exp2 in
@@ -707,29 +743,56 @@ def _default_fp8_psmem_early_token(
     return torch.cuda.get_device_capability(device_index) == (
         10,
         3,
-    ) or _is_sm107_fp8_mla_context(device_index, qk_bits, head_dim)
+    ) or _is_sm107_fp8_mla_context(
+        device_index, qk_bits, head_dim, head_dim_vo=head_dim_vo, pv_bits=pv_bits
+    )
 
 
 def _default_ldtm_stat_scalar_chunks(
-    device_index: int, qk_bits: int, head_dim: int
+    device_index: int,
+    qk_bits: int,
+    head_dim: int,
+    *,
+    head_dim_vo: int | None = None,
+    pv_bits: int | None = None,
 ) -> bool:
     """Keep SM107 fp8 MLA LDTM.STAT scores as scalars until their packed FMA.
     Packing each loaded chunk into register pairs at the load made ptxas reuse
     the first load's registers for the last load and copy the scores out."""
-    return _is_sm107_fp8_mla_context(device_index, qk_bits, head_dim)
+    return _is_sm107_fp8_mla_context(
+        device_index, qk_bits, head_dim, head_dim_vo=head_dim_vo, pv_bits=pv_bits
+    )
 
 
-def _default_p_smem_fp8_cadence(device_index: int, qk_bits: int, head_dim: int) -> bool:
+def _default_p_smem_fp8_cadence(
+    device_index: int,
+    qk_bits: int,
+    head_dim: int,
+    *,
+    head_dim_vo: int | None = None,
+    pv_bits: int | None = None,
+) -> bool:
     """Retire SM107 fp8 MLA SMEM-P softmax through the interleaved D256 cadence,
     which keeps FMA, exp2, FP8 conversion and row sums eight values apart."""
-    return _is_sm107_fp8_mla_context(device_index, qk_bits, head_dim)
+    return _is_sm107_fp8_mla_context(
+        device_index, qk_bits, head_dim, head_dim_vo=head_dim_vo, pv_bits=pv_bits
+    )
 
 
-def _default_d192_p_in_smem(device_index: int, qk_bits: int, head_dim: int) -> bool:
+def _default_d192_p_in_smem(
+    device_index: int,
+    qk_bits: int,
+    head_dim: int,
+    *,
+    head_dim_vo: int | None = None,
+    pv_bits: int | None = None,
+) -> bool:
     """Stage SM107 fp8 MLA P in SMEM. Softmax then releases each S tile once
     loaded, so the next QK overlaps exp2 instead of waiting for PV to read P
     from TMEM. The SM107 SMEM holds the two P tiles beside 128-wide O staging."""
-    return _is_sm107_fp8_mla_context(device_index, qk_bits, head_dim)
+    return _is_sm107_fp8_mla_context(
+        device_index, qk_bits, head_dim, head_dim_vo=head_dim_vo, pv_bits=pv_bits
+    )
 
 
 def _default_two_cta_umma(device_index: int, qk_bits: int) -> bool:
@@ -1896,7 +1959,11 @@ def _resolve_context_scheduler(geometry: _ContextPlanGeometry) -> _ContextSchedu
     if not is_persistent:
         return "nonpersistent"
     if _is_sm107_fp8_mla_context(
-        geometry.device_index, geometry.qk_dtype.itemsize * 8, geometry.head_dim
+        geometry.device_index,
+        geometry.qk_dtype.itemsize * 8,
+        geometry.head_dim,
+        head_dim_vo=geometry.head_dim_vo,
+        pv_bits=geometry.pv_dtype.itemsize * 8,
     ):
         # Dense and causal fp8 MLA context are faster with the static raster than
         # with CLC work stealing on SM107.
@@ -2191,20 +2258,33 @@ def _get_compiled_context(
             device_index, input_qk_dtype.width, input_pv_dtype.width
         ),
         fp8_psmem_early_token=_default_fp8_psmem_early_token(
-            device_index, input_qk_dtype.width, head_dim
+            device_index,
+            input_qk_dtype.width,
+            head_dim,
+            head_dim_vo=head_dim_vo,
+            pv_bits=input_pv_dtype.width,
         ),
         d192_p_in_smem=_default_d192_p_in_smem(
-            device_index, input_qk_dtype.width, head_dim
+            device_index,
+            input_qk_dtype.width,
+            head_dim,
+            head_dim_vo=head_dim_vo,
+            pv_bits=input_pv_dtype.width,
         ),
         kv_ring_stages=_default_kv_ring_stages(
             device_index,
             input_qk_dtype.width,
             input_pv_dtype.width,
             head_dim=head_dim,
+            head_dim_vo=head_dim_vo,
             causal=mask_type == "causal",
         ),
         umma_fp8_k64=_default_umma_fp8_k64(
-            device_index, input_qk_dtype.width, head_dim=head_dim
+            device_index,
+            input_qk_dtype.width,
+            head_dim=head_dim,
+            head_dim_vo=head_dim_vo,
+            pv_bits=input_pv_dtype.width,
         ),
         vc_attention=("means" if compile_spec.vc.demean else "outliers")
         if vc_attention
@@ -2234,13 +2314,25 @@ def _get_compiled_context(
     fmha.cfg.exp2_fma_pairs = _default_exp2_fma_pairs(device_index, fmha.cfg)
     fmha.cfg.exp2_packed_f16x2 = _default_exp2_packed_f16x2(device_index, fmha.cfg)
     fmha.cfg.umma_fp8_k64_qk = _default_umma_fp8_k64_qk(
-        device_index, input_qk_dtype.width, head_dim
+        device_index,
+        input_qk_dtype.width,
+        head_dim,
+        head_dim_vo=head_dim_vo,
+        pv_bits=input_pv_dtype.width,
     )
     fmha.cfg.ldtm_stat_scalar_chunks = _default_ldtm_stat_scalar_chunks(
-        device_index, input_qk_dtype.width, head_dim
+        device_index,
+        input_qk_dtype.width,
+        head_dim,
+        head_dim_vo=head_dim_vo,
+        pv_bits=input_pv_dtype.width,
     )
     fmha.cfg.p_smem_fp8_cadence = _default_p_smem_fp8_cadence(
-        device_index, input_qk_dtype.width, head_dim
+        device_index,
+        input_qk_dtype.width,
+        head_dim,
+        head_dim_vo=head_dim_vo,
+        pv_bits=input_pv_dtype.width,
     )
     if fmha.cfg.kv_tile_n != _CONTEXT_KV_TILE_N:
         raise RuntimeError(
