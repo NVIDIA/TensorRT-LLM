@@ -611,6 +611,7 @@ def test_module_generation_mxfp8_output(monkeypatch, dspark_cache):
         flashinfer_mxfp8_autotune,
         flashinfer_mxfp8_decode_graph_capture,
     )
+    from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
 
     from .test_module import _native_model
 
@@ -650,9 +651,9 @@ def test_module_generation_mxfp8_output(monkeypatch, dspark_cache):
         metadata.reset_routing()
         return [model(hidden, metadata.csa2_positions, metadata) for model in layers]
 
-    # Decode steps project as the executor's decode graphs do, which is when the Q-B GEMM
-    # writes the E4M3 Q.
-    with flashinfer_mxfp8_decode_graph_capture():
+    # Decode steps project as the executor's decode graph warmups do (multi-stream, so the O-A/O-B
+    # weights are also prefetched), which is when the Q-B GEMM writes the E4M3 Q.
+    with flashinfer_mxfp8_decode_graph_capture(), with_multi_stream(True):
         with flashinfer_mxfp8_autotune():
             step()
         monkeypatch.setattr(torch.ops.trtllm, "csa2_sparse_decode", recorder)

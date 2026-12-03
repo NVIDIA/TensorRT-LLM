@@ -1000,12 +1000,10 @@ def _load_checkpoint_into_model(
         with timing_metric(preparation_metric.value, metrics):
             weights = checkpoint_loader.load_weights(checkpoint_dir,
                                                      **load_weights_kwargs)
-        # When using MX, it may have already loaded the weights in
-        # ``load_weights()``. So it can skip the weight copy below.
-        # MX indicate weights to be preloaded successfully by returning
-        # `weights` as empty. It does not yet support draft model.
-        if (weights or is_draft_model
-                or not mx_loading.is_mx_weights_preloaded(checkpoint_loader)):
+        # A target loader can populate the model directly and return no tensors.
+        # Separate draft checkpoints still go through the model's draft loader.
+        if weights or is_draft_model or not checkpoint_loader.is_weights_preloaded(
+        ):
             _copy_weights_into_model(
                 model_load_weights,
                 model_hooks.select_draft_weights(weights, key_prefixes),

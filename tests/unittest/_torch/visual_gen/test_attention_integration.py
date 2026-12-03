@@ -36,7 +36,9 @@ from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
+    BaseQuantAttentionConfig,
     QuantAttentionConfig,
+    SageQuantAttentionConfig,
     VideoSparseAttentionConfig,
 )
 
@@ -130,7 +132,7 @@ def create_model_config(
     head_dim: int,
     eps: float = 1e-6,
     attn_backend: str = "VANILLA",
-    quant_attention_config: "QuantAttentionConfig | None" = None,
+    quant_attention_config: "BaseQuantAttentionConfig | None" = None,
     sparse_attention_config=None,
     vsa_sparsity: "float | None" = None,
     *,
@@ -167,7 +169,7 @@ def create_model_config(
 
 def _require_attention_backend(
     attn_backend: str,
-    quant_attention_config: "QuantAttentionConfig | None" = None,
+    quant_attention_config: "BaseQuantAttentionConfig | None" = None,
 ) -> None:
     if attn_backend == "FA4" and not _flash_attn4_available:
         pytest.fail("FlashAttention 4 backend is required for FA4 attention test")
@@ -327,7 +329,7 @@ class TestSeparateQkvSequenceParallelGuard:
     ],
 )
 def test_self_attention_equivalence(
-    head_dim: int, attn_backend: str, quant_attention_config: "QuantAttentionConfig | None"
+    head_dim: int, attn_backend: str, quant_attention_config: "BaseQuantAttentionConfig | None"
 ):
     """Test that integrated self-attention produces same output as naive."""
     _require_attention_backend(attn_backend, quant_attention_config)
@@ -445,11 +447,10 @@ def test_sage_attention_self_attention(qk_dtype: str, batch_size: int, seq_len: 
     print(f"Config: B={batch_size}, S={seq_len}, H={hidden_size}, heads={num_heads}, D={head_dim}")
     print(f"Device: {device}, dtype: {dtype}")
 
-    quant_cfg = QuantAttentionConfig(
+    quant_cfg = SageQuantAttentionConfig(
         qk_dtype=qk_dtype,
         q_block_size=1,
         k_block_size=16 if qk_dtype == "int8" else 1,
-        v_block_size=1,
     )
 
     # Create models
@@ -527,7 +528,7 @@ def test_sage_attention_self_attention(qk_dtype: str, batch_size: int, seq_len: 
     ],
 )
 def test_cross_attention_equivalence(
-    head_dim: int, attn_backend: str, quant_attention_config: "QuantAttentionConfig | None"
+    head_dim: int, attn_backend: str, quant_attention_config: "BaseQuantAttentionConfig | None"
 ):
     """Test that integrated cross-attention produces same output as naive."""
     _require_attention_backend(attn_backend, quant_attention_config)
@@ -630,7 +631,7 @@ def test_fast_cross_attention_wan_shapes(
     num_heads: int,
     head_dim: int,
     attn_backend: str,
-    quant_attention_config: "QuantAttentionConfig | None",
+    quant_attention_config: "BaseQuantAttentionConfig | None",
 ):
     """Test fast cross-attention correctness at Wan-realistic shapes."""
     _require_attention_backend(attn_backend, quant_attention_config)
