@@ -36,6 +36,7 @@ from typing import (
     Iterable,
     Iterator,
     List,
+    Literal,
     Optional,
     Set,
     Union,
@@ -1943,7 +1944,14 @@ class Sender(SenderBase):
             raise SystemExit("NIXL agent retirement timed out")
         return completed, detail
 
-    def _fail_agent_recovery(self, generation: int, request_id: int, started_at: float) -> None:
+    def _fail_agent_recovery(
+        self,
+        generation: int,
+        request_id: int,
+        started_at: float,
+        *,
+        direction: Literal["send", "receive"] = "send",
+    ) -> None:
         """Retain native roots and report fatal expiry through the captured executor handler."""
         callback = self._recovery_fatal_callback
         assert callback is not None
@@ -1951,7 +1959,7 @@ class Sender(SenderBase):
         callback(
             QuiescenceFatalEvent(
                 request_id=request_id,
-                direction="send",
+                direction=direction,
                 reason=f"NIXL agent {agent.name}, generation={generation}: recovery timed out",
                 started_at=started_at,
                 deadline=started_at + self._retirement_timeout_s,
@@ -2103,7 +2111,7 @@ class Sender(SenderBase):
         if on_submitted is not None:
             with disagg_diagnostics.suppress_diagnostic_errors():
                 on_submitted()
-        if disagg_diagnostics.SUBMISSION_OBSERVER_ENABLED:
+        if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
             with disagg_diagnostics.suppress_diagnostic_errors():
                 disagg_diagnostics.observe_backend_submitted(
                     task._unique_rid,
