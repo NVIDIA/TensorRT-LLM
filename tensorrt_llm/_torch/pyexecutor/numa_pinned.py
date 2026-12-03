@@ -42,9 +42,18 @@ _MPOL_LOCAL = 4
 _MPOL_MODE_MASK = 0xFF
 _MPOL_F_NODE = 1 << 0
 _MPOL_F_ADDR = 1 << 1
-# Linux {get,set}_mempolicy decrement maxnode by 1 before computing the nodemask bit
-# limit, so maxnode=65 covers nodes 0..63 in a single 64-bit unsigned long.
-_MEMPOLICY_MAXNODE = 65
+# Use a multi-word nodemask buffer covering up to 1024 NUMA nodes (16 x 64-bit unsigned longs):
+# - get_mempolicy passes maxnode == _MEMPOLICY_MAX_NODES (1024) so copy_nodes_to_user copies all
+#   128 bytes for nr_node_ids <= 1024 and returns -EINVAL (never silently truncating) for
+#   nr_node_ids > 1024.
+# - set_mempolicy passes maxnode == _MEMPOLICY_MAX_NODES + 1 (1025) because get_nodes decrements
+#   maxnode by 1 before computing the bit limit, keeping all 1024 bits (0..1023) intact.
+_ULONG_BITS = ctypes.sizeof(ctypes.c_ulong) * 8
+_MEMPOLICY_MASK_WORDS = 16
+_MEMPOLICY_MAX_NODES = _MEMPOLICY_MASK_WORDS * _ULONG_BITS
+_MEMPOLICY_GET_MAXNODE = _MEMPOLICY_MAX_NODES
+_MEMPOLICY_SET_MAXNODE = _MEMPOLICY_MAX_NODES + 1
+_MempolicyMaskArray = ctypes.c_ulong * _MEMPOLICY_MASK_WORDS
 
 _SYS_SET_MEMPOLICY_BY_ARCH: dict[str, int] = {
     "aarch64": 237,
@@ -146,8 +155,8 @@ def numa_node_cpus(numa_node: int) -> Optional[set[int]]:
     return cpus or None
 
 
-def _get_mempolicy() -> Optional[tuple[int, int]]:
-    """Return the current thread's ``(mode, nodemask)`` mempolicy, or None when unavailable."""
+def _get_mempolicy() -> Optional[tuple[int, tuple[int, ...]]]:
+    """Return the current thread's ``(mode, nodemask_words)`` mempolicy, or None."""
     sysno = _SYS_GET_MEMPOLICY_BY_ARCH.get(platform.machine().lower())
     if sysno is None:
         return None
@@ -156,24 +165,24 @@ def _get_mempolicy() -> Optional[tuple[int, int]]:
         return None
     try:
         mode = ctypes.c_int(-1)
-        mask = ctypes.c_ulong(0)
+        mask = _MempolicyMaskArray()
         rc = libc.syscall(
             ctypes.c_long(sysno),
             ctypes.byref(mode),
-            ctypes.byref(mask),
-            ctypes.c_ulong(_MEMPOLICY_MAXNODE),
+            mask,
+            ctypes.c_ulong(_MEMPOLICY_GET_MAXNODE),
             ctypes.c_void_p(0),
             ctypes.c_ulong(0),
         )
         if int(rc) == 0 and int(mode.value) >= 0:
-            return int(mode.value), int(mask.value)
+            return int(mode.value), tuple(int(w) for w in mask)
     except (OSError, ValueError):
         return None
     return None
 
 
-def _restore_mempolicy(policy: Optional[tuple[int, int]]) -> bool:
-    """Restore a saved ``(mode, nodemask)`` mempolicy, falling back to ``MPOL_DEFAULT``."""
+def _restore_mempolicy(policy: Optional[tuple[int, tuple[int, ...]]]) -> bool:
+    """Restore a saved ``(mode, nodemask_words)`` mempolicy, falling back to ``MPOL_DEFAULT``."""
     if policy is None:
         return _set_mempolicy_node(None)
     sysno = _SYS_SET_MEMPOLICY_BY_ARCH.get(platform.machine().lower())
@@ -182,11 +191,11 @@ def _restore_mempolicy(policy: Optional[tuple[int, int]]) -> bool:
     libc = _get_libc()
     if libc is None:
         return False
-    mode, mask_val = policy
+    mode, mask_words = policy
     base_mode = mode & _MPOL_MODE_MASK
     try:
         if base_mode in (_MPOL_DEFAULT, _MPOL_LOCAL) or (
-            base_mode == _MPOL_PREFERRED and mask_val == 0
+            base_mode == _MPOL_PREFERRED and not any(mask_words)
         ):
             rc = libc.syscall(
                 ctypes.c_long(sysno),
@@ -195,12 +204,12 @@ def _restore_mempolicy(policy: Optional[tuple[int, int]]) -> bool:
                 ctypes.c_ulong(0),
             )
         else:
-            mask = ctypes.c_ulong(mask_val)
+            mask = _MempolicyMaskArray(*mask_words)
             rc = libc.syscall(
                 ctypes.c_long(sysno),
                 ctypes.c_int(mode),
-                ctypes.byref(mask),
-                ctypes.c_ulong(_MEMPOLICY_MAXNODE),
+                mask,
+                ctypes.c_ulong(_MEMPOLICY_SET_MAXNODE),
             )
         return int(rc) == 0
     except (OSError, ValueError):
@@ -224,15 +233,17 @@ def _set_mempolicy_node(numa_node: Optional[int]) -> bool:
                 ctypes.c_ulong(0),
             )
             return int(rc) == 0
-        if numa_node < 0 or numa_node >= 64:
+        if numa_node < 0 or numa_node >= _MEMPOLICY_MAX_NODES:
             return False
-        mask = ctypes.c_ulong(1 << int(numa_node))
-        maxnode = ctypes.c_ulong(_MEMPOLICY_MAXNODE)
+        mask = _MempolicyMaskArray()
+        word_idx, bit_idx = divmod(int(numa_node), _ULONG_BITS)
+        mask[word_idx] = 1 << bit_idx
+        maxnode = ctypes.c_ulong(_MEMPOLICY_SET_MAXNODE)
         for mode in (_MPOL_BIND, _MPOL_PREFERRED):
             rc = libc.syscall(
                 ctypes.c_long(sysno),
                 ctypes.c_int(mode),
-                ctypes.byref(mask),
+                mask,
                 maxnode,
             )
             if int(rc) == 0:
@@ -277,7 +288,7 @@ def numa_local_pin_context(device: Optional[int | torch.device] = None) -> Itera
         yield None
         return
     prev_affinity: Optional[set[int]] = None
-    prev_mempolicy: Optional[tuple[int, int]] = None
+    prev_mempolicy: Optional[tuple[int, tuple[int, ...]]] = None
     mempolicy_set = False
     try:
         node_cpus = numa_node_cpus(node)

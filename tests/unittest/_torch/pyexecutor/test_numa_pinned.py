@@ -65,16 +65,13 @@ def test_numa_node_cpus_parses_sysfs_and_handles_missing(monkeypatch):
 def test_numa_local_pin_context_binds_and_restores_affinity_and_mempolicy(monkeypatch):
     affinity_calls: list[set[int]] = []
     mempolicy_events: list[tuple[str, object]] = []
+    default_policy = (numa_pinned._MPOL_DEFAULT, (0,) * numa_pinned._MEMPOLICY_MASK_WORDS)
 
     monkeypatch.setattr(numa_pinned, "gpu_numa_node", lambda device=None: 1)
     monkeypatch.setattr(numa_pinned, "numa_node_cpus", lambda node: {4, 5, 6, 7})
     monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1, 4, 5})
     monkeypatch.setattr(os, "sched_setaffinity", lambda pid, cpus: affinity_calls.append(set(cpus)))
-    monkeypatch.setattr(
-        numa_pinned,
-        "_get_mempolicy",
-        lambda: (numa_pinned._MPOL_DEFAULT, 0),
-    )
+    monkeypatch.setattr(numa_pinned, "_get_mempolicy", lambda: default_policy)
     monkeypatch.setattr(
         numa_pinned,
         "_set_mempolicy_node",
@@ -92,22 +89,22 @@ def test_numa_local_pin_context_binds_and_restores_affinity_and_mempolicy(monkey
         assert mempolicy_events == [("set", 1)]
 
     assert affinity_calls == [{4, 5}, {0, 1, 4, 5}]
-    assert mempolicy_events == [("set", 1), ("restore", (numa_pinned._MPOL_DEFAULT, 0))]
+    assert mempolicy_events == [("set", 1), ("restore", default_policy)]
 
 
 def test_numa_local_pin_context_restores_on_exception(monkeypatch):
     affinity_calls: list[set[int]] = []
     mempolicy_events: list[tuple[str, object]] = []
+    interleave_policy = (
+        numa_pinned._MPOL_INTERLEAVE,
+        (0x3,) + (0,) * (numa_pinned._MEMPOLICY_MASK_WORDS - 1),
+    )
 
     monkeypatch.setattr(numa_pinned, "gpu_numa_node", lambda device=None: 0)
     monkeypatch.setattr(numa_pinned, "numa_node_cpus", lambda node: {0, 1})
     monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1, 2, 3})
     monkeypatch.setattr(os, "sched_setaffinity", lambda pid, cpus: affinity_calls.append(set(cpus)))
-    monkeypatch.setattr(
-        numa_pinned,
-        "_get_mempolicy",
-        lambda: (numa_pinned._MPOL_INTERLEAVE, 0x3),
-    )
+    monkeypatch.setattr(numa_pinned, "_get_mempolicy", lambda: interleave_policy)
     monkeypatch.setattr(
         numa_pinned,
         "_set_mempolicy_node",
@@ -124,40 +121,62 @@ def test_numa_local_pin_context_restores_on_exception(monkeypatch):
             raise RuntimeError("boom")
 
     assert affinity_calls == [{0, 1}, {0, 1, 2, 3}]
-    assert mempolicy_events == [("set", 0), ("restore", (numa_pinned._MPOL_INTERLEAVE, 0x3))]
+    assert mempolicy_events == [("set", 0), ("restore", interleave_policy)]
+
+
+def _mask_array_to_nodes(mask_arg, maxnode_val: int) -> set[int]:
+    """Simulate Linux get_nodes(), which decrements maxnode before masking bits."""
+    bit_limit = max(0, maxnode_val - 1)
+    bits = 0
+    for idx, word in enumerate(mask_arg):
+        bits |= int(word) << (idx * numa_pinned._ULONG_BITS)
+    bits &= (1 << bit_limit) - 1
+    return {bit for bit in range(bit_limit) if (bits >> bit) & 1}
 
 
 @pytest.mark.parametrize("raise_inside", [False, True])
 def test_numa_local_pin_context_preserves_caller_non_default_mempolicy_syscalls(
     monkeypatch, raise_inside: bool
 ):
-    """Caller's non-default policy (including node 63) is saved via get_mempolicy and restored."""
-    set_calls: list[tuple[int, int, int | None, int]] = []
+    """Caller's non-default policy (including nodes 63 and 64 at nr_node_ids=65) is preserved."""
+    set_calls: list[tuple[int, int, set[int] | None, int]] = []
+    nr_node_ids = 65
     current_mode = numa_pinned._MPOL_INTERLEAVE
-    current_mask = (1 << 0) | (1 << 63)
+    current_nodes = {0, 63, 64}
 
     class FakeLibc:
         def syscall(self, sysno, *args):
             sno = int(sysno.value)
             if sno == numa_pinned._SYS_GET_MEMPOLICY_BY_ARCH["x86_64"]:
-                mode_ptr, mask_ptr, maxnode, addr, flags = args
-                assert int(maxnode.value) == 65
+                mode_ptr, mask_arr, maxnode, addr, flags = args
+                maxnode_val = int(maxnode.value)
                 assert addr.value in (0, None)
                 assert int(flags.value) == 0
+                # Simulate Linux copy_nodes_to_user(mask, maxnode, nodes).
+                copy_words = ((maxnode_val - 1) + numa_pinned._ULONG_BITS - 1) // (
+                    numa_pinned._ULONG_BITS
+                )
+                nwords = (nr_node_ids + numa_pinned._ULONG_BITS - 1) // numa_pinned._ULONG_BITS
+                if copy_words <= nwords and maxnode_val < nr_node_ids:
+                    return -1
+                written_words = min(copy_words, nwords)
                 mode_ptr._obj.value = current_mode
-                mask_ptr._obj.value = current_mask
+                for i in range(copy_words):
+                    mask_arr[i] = 0
+                for node_id in current_nodes:
+                    w_idx, b_idx = divmod(node_id, numa_pinned._ULONG_BITS)
+                    if w_idx < written_words:
+                        mask_arr[w_idx] |= 1 << b_idx
                 return 0
             if sno == numa_pinned._SYS_SET_MEMPOLICY_BY_ARCH["x86_64"]:
                 mode, mask_arg, maxnode = args
                 maxnode_val = int(maxnode.value)
-                # Mirror Linux get_nodes(), which decrements maxnode before masking bits.
-                bit_limit = max(0, maxnode_val - 1)
-                effective_mask = (
-                    int(mask_arg._obj.value) & ((1 << bit_limit) - 1)
-                    if hasattr(mask_arg, "_obj")
+                effective_nodes = (
+                    _mask_array_to_nodes(mask_arg, maxnode_val)
+                    if isinstance(mask_arg, numa_pinned._MempolicyMaskArray)
                     else None
                 )
-                set_calls.append((sno, int(mode.value), effective_mask, maxnode_val))
+                set_calls.append((sno, int(mode.value), effective_nodes, maxnode_val))
                 return 0
             raise AssertionError(f"Unexpected syscall {sno}")
 
@@ -176,20 +195,29 @@ def test_numa_local_pin_context_preserves_caller_non_default_mempolicy_syscalls(
 
     set_sysno = numa_pinned._SYS_SET_MEMPOLICY_BY_ARCH["x86_64"]
     assert set_calls == [
-        (set_sysno, numa_pinned._MPOL_BIND, 1 << 63, 65),
-        (set_sysno, numa_pinned._MPOL_INTERLEAVE, (1 << 0) | (1 << 63), 65),
+        (set_sysno, numa_pinned._MPOL_BIND, {63}, numa_pinned._MEMPOLICY_SET_MAXNODE),
+        (
+            set_sysno,
+            numa_pinned._MPOL_INTERLEAVE,
+            {0, 63, 64},
+            numa_pinned._MEMPOLICY_SET_MAXNODE,
+        ),
     ]
 
 
-def test_numa_local_pin_context_skips_mempolicy_when_capture_fails(monkeypatch):
-    """If get_mempolicy fails, do not modify or clobber the caller's mempolicy."""
+def test_numa_local_pin_context_skips_mempolicy_when_nr_node_ids_exceeds_buffer(monkeypatch):
+    """When nr_node_ids exceeds _MEMPOLICY_GET_MAXNODE, get_mempolicy fails and policy stays untouched."""
     set_calls: list[tuple[int, int]] = []
+    nr_node_ids = numa_pinned._MEMPOLICY_MAX_NODES + 1
 
     class FakeLibc:
         def syscall(self, sysno, *args):
             sno = int(sysno.value)
             if sno == numa_pinned._SYS_GET_MEMPOLICY_BY_ARCH["x86_64"]:
-                return -1
+                _, _, maxnode, _, _ = args
+                if int(maxnode.value) < nr_node_ids:
+                    return -1
+                return 0
             if sno == numa_pinned._SYS_SET_MEMPOLICY_BY_ARCH["x86_64"]:
                 set_calls.append((sno, int(args[0].value)))
                 return 0
@@ -208,6 +236,7 @@ def test_numa_local_pin_context_skips_mempolicy_when_capture_fails(monkeypatch):
 
 def test_restore_mempolicy_default_and_local_pass_null_nodemask(monkeypatch):
     calls: list[tuple[int, int, object, int]] = []
+    empty_words = (0,) * numa_pinned._MEMPOLICY_MASK_WORDS
 
     class FakeLibc:
         def syscall(self, sysno, mode, mask_arg, maxnode):
@@ -217,9 +246,9 @@ def test_restore_mempolicy_default_and_local_pass_null_nodemask(monkeypatch):
     monkeypatch.setattr(numa_pinned.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(numa_pinned, "_get_libc", lambda: FakeLibc())
 
-    assert numa_pinned._restore_mempolicy((numa_pinned._MPOL_DEFAULT, 0)) is True
-    assert numa_pinned._restore_mempolicy((numa_pinned._MPOL_LOCAL, 0)) is True
-    assert numa_pinned._restore_mempolicy((numa_pinned._MPOL_PREFERRED, 0)) is True
+    assert numa_pinned._restore_mempolicy((numa_pinned._MPOL_DEFAULT, empty_words)) is True
+    assert numa_pinned._restore_mempolicy((numa_pinned._MPOL_LOCAL, empty_words)) is True
+    assert numa_pinned._restore_mempolicy((numa_pinned._MPOL_PREFERRED, empty_words)) is True
     set_sysno = numa_pinned._SYS_SET_MEMPOLICY_BY_ARCH["x86_64"]
     assert calls == [
         (set_sysno, numa_pinned._MPOL_DEFAULT, None, 0),
@@ -306,22 +335,27 @@ def test_numa_pinned_allocators_pinned_path_enters_context_and_zero_touches(
 
 
 @pytest.mark.parametrize(("arch", "expected_sysno"), [("x86_64", 238), ("aarch64", 237)])
+@pytest.mark.parametrize("target_node", [63, 64])
 @pytest.mark.parametrize(
     ("preferred_rc", "expected_result"),
     [(0, True), (-1, False)],
     ids=["preferred_fallback_succeeds", "both_fail"],
 )
 def test_set_mempolicy_node_falls_back_from_bind_to_preferred(
-    monkeypatch, arch: str, expected_sysno: int, preferred_rc: int, expected_result: bool
+    monkeypatch,
+    arch: str,
+    expected_sysno: int,
+    target_node: int,
+    preferred_rc: int,
+    expected_result: bool,
 ):
-    calls: list[tuple[int, int, int, int]] = []
+    calls: list[tuple[int, int, set[int], int]] = []
 
     class FakeLibc:
         def syscall(self, sysno, mode, mask_arg, maxnode):
             maxnode_val = int(maxnode.value)
-            bit_limit = max(0, maxnode_val - 1)
-            effective_mask = int(mask_arg._obj.value) & ((1 << bit_limit) - 1)
-            calls.append((int(sysno.value), int(mode.value), effective_mask, maxnode_val))
+            effective_nodes = _mask_array_to_nodes(mask_arg, maxnode_val)
+            calls.append((int(sysno.value), int(mode.value), effective_nodes, maxnode_val))
             if int(mode.value) == numa_pinned._MPOL_BIND:
                 return -1
             if int(mode.value) == numa_pinned._MPOL_PREFERRED:
@@ -331,10 +365,15 @@ def test_set_mempolicy_node_falls_back_from_bind_to_preferred(
     monkeypatch.setattr(numa_pinned.platform, "machine", lambda: arch)
     monkeypatch.setattr(numa_pinned, "_get_libc", lambda: FakeLibc())
 
-    assert numa_pinned._set_mempolicy_node(63) is expected_result
+    assert numa_pinned._set_mempolicy_node(target_node) is expected_result
     assert calls == [
-        (expected_sysno, numa_pinned._MPOL_BIND, 1 << 63, 65),
-        (expected_sysno, numa_pinned._MPOL_PREFERRED, 1 << 63, 65),
+        (expected_sysno, numa_pinned._MPOL_BIND, {target_node}, numa_pinned._MEMPOLICY_SET_MAXNODE),
+        (
+            expected_sysno,
+            numa_pinned._MPOL_PREFERRED,
+            {target_node},
+            numa_pinned._MEMPOLICY_SET_MAXNODE,
+        ),
     ]
 
 
