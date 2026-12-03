@@ -20681,6 +20681,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 # weights come from HBM as in serving, where a layer's experts
                 # leave L2 before the layer runs again.
                 cold_l2_flush_bytes = 256 << 20
+                supported_sm_versions = MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS
                 fc1_k_alignment = MXFP8_FUSED_FC12_K_ALIGNMENT
                 # Int32 slots per 128-byte line: the work-ID counters each
                 # take a line of their own in the per-launch workspace.
@@ -20719,11 +20720,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     self.swiglu_limit = swiglu_limit if swiglu_limit >= 0 else float(
                         "inf")
 
-                    if (sm_version := get_sm_version()
-                        ) not in MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS:
+                    if (sm_version :=
+                            get_sm_version()) not in self.supported_sm_versions:
                         raise ValueError(
                             f"{self.__class__.kernel_class.__name__} supports SM "
-                            f"{MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS} (Rubin) only, "
+                            f"{self.supported_sm_versions} (Rubin) only, "
                             f"but got SM {sm_version}")
                     # tile_M == inst_M: 128 (1-CTA MMA) or 256 (2-CTA MMA).
                     if self.tile_size not in (128, 256):

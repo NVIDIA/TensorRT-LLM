@@ -6580,11 +6580,19 @@ def _run_mxfp8_fused_fc12_moe_case(
         #     graph, on one output, replayed back to back with no host sync.
         #     The second reset clears the output while the first GEMM may
         #     still scatter-add into it unless its PDL wait orders them.
+        #     Capture with the unpoisoned scratch: the poison fills are
+        #     non-PDL kernels between the first GEMM and the second reset,
+        #     which would serialize them and hide a missing PDL wait.
         graph_output = torch.full_like(output, float("nan"))
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.stream(stream), torch.inference_mode():
+        with (
+            monkeypatch.context() as m,
+            torch.cuda.stream(stream),
+            torch.inference_mode(),
+        ):
+            m.setattr(runner_cls, "new_fc1_scratch", new_fc1_scratch)
             fused_op(output=graph_output, zero_output=True, **raw_kwargs)
             with torch.cuda.graph(graph, stream=stream):
                 for _ in range(2):
