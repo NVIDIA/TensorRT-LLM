@@ -637,12 +637,25 @@ class BaseWorker(GenerationExecutor):
                             )
                         delta = int(deltas.item())
                         first = prompt_len + delta
+                        # Count the positions the executor reserves past the
+                        # budget: with the overlap scheduler a finished
+                        # request can forward one more verify window, and a
+                        # one-model drafter writes past the window.
+                        drafts = engine.max_total_draft_tokens
+                        spec_config = getattr(engine, "spec_config", None)
+                        if spec_config is not None:
+                            from .._torch.speculative.utils import \
+                                get_num_extra_kv_tokens
+                            if not getattr(self.engine,
+                                           "disable_overlap_scheduler", False):
+                                drafts += spec_config.tokens_per_gen_step - 1
+                            drafts += get_num_extra_kv_tokens(spec_config)
                         # The first step can receive a wider draft from context.
                         last = max(
                             first + len(handoff.draft_tokens or []),
                             last_mrope_decode_position(
                                 prompt_len, executor_request.max_tokens, delta,
-                                engine.max_total_draft_tokens))
+                                drafts))
                         if first < 0 or last >= limit:
                             raise ValueError(
                                 "mRoPE decode positions exceed model bounds")
