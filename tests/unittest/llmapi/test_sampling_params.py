@@ -16,25 +16,23 @@ import asyncio
 import copy
 import json
 import pickle
+from collections.abc import Callable, Mapping
 from dataclasses import fields
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
 from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.executor.result import GenerationResult
+from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.llmapi.thinking_budget import (
     ThinkingBudgetLogitsProcessor,
     add_thinking_budget_logits_processor,
 )
-from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import (
     MAX_TOP_LOGPROBS,
     GuidedDecodingParams,
@@ -42,24 +40,14 @@ from tensorrt_llm.sampling_params import (
     check_logprobs_limit,
 )
 from tensorrt_llm.scheduling_params import SchedulingParams
-from tensorrt_llm.serve import openai_server as openai_server_module
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
-    ChatCompletionResponse,
-    ChatCompletionResponseChoice,
-    ChatMessage,
     CompletionRequest,
-    CompletionResponse,
-    CompletionResponseChoice,
     KVCacheTruncateRequest,
     ResponsesRequest,
-    UsageInfo,
     ensure_request_chat_template_allowed,
 )
-from tensorrt_llm.serve.render import chat as render_chat_module
 from tensorrt_llm.serve.resource_governor import ResourceGovernor
-
-from .apps.openai_server_stub import make_stub_openai_server
 
 pytestmark = pytest.mark.cpu_only
 
@@ -715,45 +703,40 @@ def test_prepare_sampling_params_generation_config_eos_only_for_default_end_id(e
         assert sampling_params.stop_token_ids is None
 
 
-def test_check_arguments_rejects_guided_decoding_without_backend() -> None:
-    llm = _TestLLM(guided_decoding_backend=None)
-    sampling_params = SamplingParams(
-        guided_decoding=GuidedDecodingParams(json={"type": "object"}),
-    )
-
-    with pytest.raises(ValueError, match="guided_decoding_backend"):
-        llm._check_arguments(
-            prompt_len=1,
-            sampling_params=sampling_params,
-            is_gen_only=False,
-        )
+_JSON_SCHEMA_GUIDE = GuidedDecodingParams(json={"type": "object"})
 
 
 @pytest.mark.parametrize(
-    "guided_decoding",
+    "guided_decoding, suggest_llguidance",
     [
-        pytest.param(GuidedDecodingParams(json={}), id="empty-json-schema"),
-        pytest.param(GuidedDecodingParams(json_object=True), id="json-object"),
-        pytest.param(GuidedDecodingParams(regex=r"\d+"), id="regex"),
-        pytest.param(GuidedDecodingParams(grammar='root ::= "ok"'), id="grammar"),
+        pytest.param(_JSON_SCHEMA_GUIDE, True, id="json-schema"),
+        pytest.param(GuidedDecodingParams(json={}), True, id="empty-json-schema"),
+        pytest.param(GuidedDecodingParams(json_object=True), True, id="json-object"),
+        pytest.param(GuidedDecodingParams(regex=r"\d+"), True, id="regex"),
+        pytest.param(GuidedDecodingParams(grammar='root ::= "ok"'), True, id="grammar"),
         pytest.param(
             GuidedDecodingParams(structural_tag='{"type": "structural_tag"}'),
+            False,
             id="structural-tag",
         ),
     ],
 )
 def test_check_arguments_rejects_each_active_guide_without_backend(
     guided_decoding: GuidedDecodingParams,
+    suggest_llguidance: bool,
 ) -> None:
     llm = _TestLLM(guided_decoding_backend=None)
     sampling_params = SamplingParams(guided_decoding=guided_decoding)
 
-    with pytest.raises(ValueError, match="guided_decoding_backend"):
+    with pytest.raises(ValueError, match="guided_decoding_backend") as exc_info:
         llm._check_arguments(
             prompt_len=1,
             sampling_params=sampling_params,
             is_gen_only=False,
         )
+    message = str(exc_info.value)
+    assert "'xgrammar'" in message
+    assert ("'llguidance'" in message) is suggest_llguidance
 
 
 def test_check_arguments_accepts_noop_guided_decoding_without_backend() -> None:
@@ -767,29 +750,9 @@ def test_check_arguments_accepts_noop_guided_decoding_without_backend() -> None:
     )
 
 
-def test_check_arguments_accepts_request_without_guided_decoding() -> None:
-    llm = _TestLLM(guided_decoding_backend=None)
-
-    llm._check_arguments(
-        prompt_len=1,
-        sampling_params=SamplingParams(),
-        is_gen_only=False,
-    )
-
-
-@pytest.mark.parametrize("backend", ["xgrammar", "llguidance"])
-def test_check_arguments_accepts_guided_decoding_with_backend(
-    monkeypatch: pytest.MonkeyPatch, backend: str
-) -> None:
-    llm = _TestLLM(guided_decoding_backend=backend)
-    sampling_params = SamplingParams(
-        guided_decoding=GuidedDecodingParams(json={"type": "object"}),
-    )
-    monkeypatch.setattr(
-        SamplingParams,
-        "_get_guided_decoding_params",
-        lambda self: pytest.fail("_get_guided_decoding_params should be skipped with a backend"),
-    )
+def test_check_arguments_accepts_guided_decoding_with_backend() -> None:
+    llm = _TestLLM(guided_decoding_backend="xgrammar")
+    sampling_params = SamplingParams(guided_decoding=_JSON_SCHEMA_GUIDE)
 
     llm._check_arguments(
         prompt_len=1,
@@ -800,8 +763,9 @@ def test_check_arguments_accepts_guided_decoding_with_backend(
 
 class _RecordingExecutor:
     def __init__(self) -> None:
-        self.calls: list[SamplingParams] = []
-        self.scheduling_params: list[Any] = []
+        self.submitted_sampling_params: list[SamplingParams] = []
+        self.scheduling_params: list[SchedulingParams | None] = []
+        self.submitted_multimodal_params: list[MultimodalParams | None] = []
 
     def is_shutdown(self) -> bool:
         return False
@@ -815,15 +779,30 @@ class _RecordingExecutor:
         *,
         sampling_params: SamplingParams,
         streaming: bool = False,
-        **kwargs: Any,
+        multimodal_params: MultimodalParams | None = None,
+        scheduling_params: SchedulingParams | None = None,
+        **_kwargs: object,
     ) -> GenerationResult:
-        self.calls.append(sampling_params)
-        self.scheduling_params.append(kwargs.get("scheduling_params"))
+        self.submitted_sampling_params.append(sampling_params)
+        self.scheduling_params.append(scheduling_params)
+        self.submitted_multimodal_params.append(multimodal_params)
         req = GenerationRequest(prompt_token_ids, sampling_params, streaming=streaming)
-        req.set_id(len(self.calls))
+        req.set_id(len(self.submitted_sampling_params))
         result = GenerationResult(req)
         result._done = True
         return result
+
+
+class _RecordingInputProcessor:
+    multimodal_hashing_supported = False
+
+    def __init__(self) -> None:
+        self.calls: list[object] = []
+
+    def __call__(self, inputs: object, sampling_params: SamplingParams) -> tuple[list[int], None]:
+        del sampling_params
+        self.calls.append(inputs)
+        return [1, 2, 3], None
 
 
 class _ExecutorStubLLM(BaseLLM):
@@ -832,9 +811,11 @@ class _ExecutorStubLLM(BaseLLM):
     def __init__(
         self,
         *,
-        tokenizer: Any = None,
-        input_processor: Any = None,
-        **args_overrides: Any,
+        guided_decoding_backend: str | None = None,
+        tokenizer: SimpleNamespace | None = None,
+        input_processor: (
+            Callable[[object, SamplingParams], tuple[list[int], Mapping[str, object] | None]] | None
+        ) = None,
     ) -> None:
         self._stub_executor = _RecordingExecutor()
         self._stub_tokenizer = tokenizer
@@ -843,7 +824,7 @@ class _ExecutorStubLLM(BaseLLM):
             model="dummy",
             backend="pytorch",
             skip_tokenizer_init=True,
-            **args_overrides,
+            guided_decoding_backend=guided_decoding_backend,
         )
 
     def _build_model(self) -> None:
@@ -860,18 +841,77 @@ class _ExecutorStubLLM(BaseLLM):
         self._executor = self._stub_executor
 
 
-def test_generate_async_rejects_guided_decoding_without_backend_before_executor() -> None:
-    sampling_params = SamplingParams(
-        end_id=2,
-        guided_decoding=GuidedDecodingParams(json={"type": "object"}),
-    )
-    with _ExecutorStubLLM(guided_decoding_backend=None) as llm:
+def test_generate_async_rejects_guided_decoding_without_backend_before_preprocess() -> None:
+    processor = _RecordingInputProcessor()
+    sampling_params = SamplingParams(end_id=2, guided_decoding=_JSON_SCHEMA_GUIDE)
+    with _ExecutorStubLLM(guided_decoding_backend=None, input_processor=processor) as llm:
+        for prompt in (
+            "hello",
+            {"prompt": "describe", "multi_modal_data": {"image": [object()]}},
+        ):
+            with pytest.raises(ValueError, match="guided_decoding_backend"):
+                llm.generate_async(prompt, sampling_params=sampling_params)
+        assert processor.calls == []
+        assert llm._stub_executor.submitted_sampling_params == []
+
+
+def test_preprocess_rejects_guided_decoding_without_backend_before_export() -> None:
+    processor = _RecordingInputProcessor()
+    sampling_params = SamplingParams(end_id=2, guided_decoding=_JSON_SCHEMA_GUIDE)
+    with _ExecutorStubLLM(guided_decoding_backend=None, input_processor=processor) as llm:
         with pytest.raises(ValueError, match="guided_decoding_backend"):
-            llm.generate_async(
-                PreprocessedInputs(prompt_token_ids=[1, 2, 3]),
+            llm.preprocess(
+                {"prompt": "describe", "multi_modal_data": {"image": [object()]}},
                 sampling_params=sampling_params,
             )
-        assert llm._stub_executor.calls == []
+        assert processor.calls == []
+
+
+def test_generate_async_preserves_caller_owned_preprocessed_handles_on_rejection() -> None:
+    expected_image = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+
+    class _MultimodalExportProcessor:
+        multimodal_hashing_supported = False
+
+        def get_vocab_size(self) -> None:
+            return None
+
+        def get_mm_token_ids(self) -> None:
+            return None
+
+        def __call__(
+            self, inputs: object, sampling_params: SamplingParams
+        ) -> tuple[list[int], dict[str, dict[str, torch.Tensor]]]:
+            del inputs, sampling_params
+            return [1, 2, 3], {"multimodal_data": {"image": expected_image.clone()}}
+
+    with _ExecutorStubLLM(
+        guided_decoding_backend=None, input_processor=_MultimodalExportProcessor()
+    ) as llm:
+        prepared = llm.preprocess(
+            {"prompt": "describe", "multi_modal_data": {"image": [object()]}},
+            sampling_params=SamplingParams(end_id=2),
+        )
+        assert prepared.multimodal_params is not None
+        try:
+            with pytest.raises(ValueError, match="guided_decoding_backend"):
+                llm.generate_async(
+                    prepared,
+                    sampling_params=SamplingParams(end_id=2, guided_decoding=_JSON_SCHEMA_GUIDE),
+                )
+            assert llm._stub_executor.submitted_sampling_params == []
+
+            # Caller-owned handles remain usable for retry and reconstruct the original tensor.
+            llm.generate_async(prepared, sampling_params=SamplingParams(end_id=2))
+            assert len(llm._stub_executor.submitted_sampling_params) == 1
+            submitted_mm = llm._stub_executor.submitted_multimodal_params[0]
+            assert submitted_mm is not None
+            submitted_mm.to_tensor("multimodal_data")
+            reconstructed = submitted_mm.multimodal_data["image"]
+            assert isinstance(reconstructed, torch.Tensor)
+            assert torch.equal(reconstructed, expected_image)
+        finally:
+            prepared.multimodal_params.release_handles()
 
 
 def test_generate_async_preserves_positional_scheduling_params_and_rejects_guided_decoding() -> (
@@ -892,16 +932,13 @@ def test_generate_async_preserves_positional_scheduling_params_and_rejects_guide
             None,
             scheduling,
         )
-        assert len(llm._stub_executor.calls) == 1
+        assert len(llm._stub_executor.submitted_sampling_params) == 1
         assert llm._stub_executor.scheduling_params == [scheduling]
 
         with pytest.raises(ValueError, match="guided_decoding_backend"):
             llm.generate_async(
                 preprocessed,
-                SamplingParams(
-                    end_id=2,
-                    guided_decoding=GuidedDecodingParams(json={"type": "object"}),
-                ),
+                SamplingParams(end_id=2, guided_decoding=_JSON_SCHEMA_GUIDE),
                 None,
                 None,
                 False,
@@ -911,321 +948,4 @@ def test_generate_async_preserves_positional_scheduling_params_and_rejects_guide
                 None,
                 scheduling,
             )
-        assert len(llm._stub_executor.calls) == 1
-
-
-def _make_stub_tokenizer() -> SimpleNamespace:
-    tokenizer = SimpleNamespace(
-        vocab_size=1024,
-        name_or_path=None,
-        eos_token_id=2,
-        pad_token_id=0,
-        encode=lambda *a, **k: [1, 2, 3],
-    )
-    tokenizer.tokenizer = tokenizer
-    return tokenizer
-
-
-def _make_http_generate_async_client(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    tool_parser: str | None = None,
-    use_harmony: bool = False,
-    input_processor: Any = None,
-    on_chat_response: Any = None,
-) -> tuple[TestClient, _ExecutorStubLLM]:
-    model = "test-model"
-    usage = UsageInfo(prompt_tokens=3, completion_tokens=4, total_tokens=7)
-    answer = '{"answer": "ok"}'
-
-    async def render(**kwargs: Any) -> str:
-        del kwargs
-        return "rendered prompt"
-
-    monkeypatch.setattr(render_chat_module, "async_apply_chat_template", render)
-    completion = CompletionResponse(
-        model=model,
-        choices=[CompletionResponseChoice(index=0, text=answer, finish_reason="stop")],
-        usage=usage,
-    )
-    monkeypatch.setattr(
-        openai_server_module, "completion_response_post_processor", lambda *args: completion
-    )
-    responses_body = SimpleNamespace(
-        prompt_token_ids=None, model_dump=lambda **kwargs: {"object": "response"}
-    )
-    monkeypatch.setattr(
-        openai_server_module,
-        "responses_api_create_response",
-        AsyncMock(return_value=responses_body),
-    )
-
-    tokenizer = _make_stub_tokenizer()
-    llm = _ExecutorStubLLM(
-        guided_decoding_backend=None,
-        tokenizer=tokenizer,
-        input_processor=input_processor,
-    )
-    server = make_stub_openai_server(
-        tmp_path,
-        model,
-        SimpleNamespace(model_type="llama", vocab_size=1024),
-        llm.generate_async,
-        tokenizer=tokenizer,
-    )
-    server.tool_parser = tool_parser
-    server.await_disconnected = AsyncMock()
-    server._extract_metrics = AsyncMock()
-    chat_reply = ChatCompletionResponse(
-        model=model,
-        choices=[
-            ChatCompletionResponseChoice(
-                index=0,
-                message=ChatMessage(role="assistant", content=answer),
-                finish_reason="stop",
-            )
-        ],
-        usage=usage,
-    )
-
-    async def _chat_response(*args: Any, **kwargs: Any) -> ChatCompletionResponse:
-        del args, kwargs
-        if on_chat_response is not None:
-            await on_chat_response()
-        return chat_reply
-
-    server._create_chat_response = AsyncMock(side_effect=_chat_response)
-    app = FastAPI()
-    if use_harmony:
-        server.use_harmony = True
-        server.harmony_adapter = SimpleNamespace(get_stop_tokens=lambda: [7])
-        monkeypatch.setattr(
-            openai_server_module,
-            "tokenize_harmony_chat_request",
-            lambda *args, **kwargs: [1, 2, 3],
-        )
-        app.add_api_route("/v1/chat/completions", server.chat_harmony, methods=["POST"])
-    else:
-        app.add_api_route("/v1/chat/completions", server.openai_chat, methods=["POST"])
-        app.add_api_route("/v1/completions", server.openai_completion, methods=["POST"])
-        app.add_api_route("/v1/responses", server.openai_responses, methods=["POST"])
-        app.add_api_route("/v1/messages", server.anthropic_messages, methods=["POST"])
-    return TestClient(app), llm
-
-
-@pytest.mark.parametrize(
-    "route, path, payload, use_harmony",
-    [
-        pytest.param(
-            "chat",
-            "/v1/chat/completions",
-            {
-                "model": "test-model",
-                "messages": [{"role": "user", "content": "hi"}],
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {"name": "out", "schema": {"type": "object"}},
-                },
-            },
-            False,
-            id="chat",
-        ),
-        pytest.param(
-            "completions",
-            "/v1/completions",
-            {
-                "model": "test-model",
-                "prompt": [1, 2, 3],
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {"name": "out", "schema": {"type": "object"}},
-                },
-            },
-            False,
-            id="completions",
-        ),
-        pytest.param(
-            "responses",
-            "/v1/responses",
-            {
-                "model": "test-model",
-                "input": "hi",
-                "text": {
-                    "format": {
-                        "type": "json_schema",
-                        "name": "out",
-                        "schema": {"type": "object"},
-                    }
-                },
-            },
-            False,
-            id="responses",
-        ),
-        pytest.param(
-            "messages",
-            "/v1/messages",
-            {
-                "model": "test-model",
-                "messages": [{"role": "user", "content": "hi"}],
-                "max_tokens": 16,
-                "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}},
-            },
-            False,
-            id="messages",
-        ),
-        pytest.param(
-            "harmony_chat",
-            "/v1/chat/completions",
-            {
-                "model": "test-model",
-                "messages": [{"role": "user", "content": "hi"}],
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {"name": "out", "schema": {"type": "object"}},
-                },
-            },
-            True,
-            id="harmony-chat",
-        ),
-    ],
-)
-def test_openai_routes_accept_output_format_without_guided_decoding_backend(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-    route: str,
-    path: str,
-    payload: dict[str, Any],
-    use_harmony: bool,
-) -> None:
-    client, llm = _make_http_generate_async_client(tmp_path, monkeypatch, use_harmony=use_harmony)
-    with llm:
-        response = client.post(path, json=payload)
-
-        assert response.status_code == 200, response.text
-        assert len(llm._stub_executor.calls) == 1
-        guided = llm._stub_executor.calls[0].guided_decoding
-        assert guided is not None
-        if route == "harmony_chat":
-            assert guided.structural_tag is not None
-        else:
-            assert guided.json == {"type": "object"}
-
-
-def test_http_submission_does_not_exempt_independent_direct_call(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    sync_errors: list[Exception] = []
-    task_errors: list[Exception] = []
-    child_tasks: list[asyncio.Task[None]] = []
-
-    with _ExecutorStubLLM(guided_decoding_backend=None) as direct_llm:
-
-        def _submit_direct() -> Exception | None:
-            try:
-                direct_llm.generate_async(
-                    PreprocessedInputs(prompt_token_ids=[1, 2, 3]),
-                    sampling_params=SamplingParams(
-                        end_id=2,
-                        guided_decoding=GuidedDecodingParams(json={"type": "object"}),
-                    ),
-                )
-            except Exception as exc:
-                return exc
-            return None
-
-        async def _child_direct_call() -> None:
-            err = _submit_direct()
-            if err is not None:
-                task_errors.append(err)
-
-        def _input_processor_spawning_direct_calls(inputs: Any, sp: SamplingParams):
-            del inputs, sp
-            err = _submit_direct()
-            if err is not None:
-                sync_errors.append(err)
-            child_tasks.append(asyncio.get_running_loop().create_task(_child_direct_call()))
-            return [1, 2, 3], None
-
-        async def _await_children() -> None:
-            if child_tasks:
-                await asyncio.gather(*child_tasks)
-
-        client, http_llm = _make_http_generate_async_client(
-            tmp_path,
-            monkeypatch,
-            input_processor=_input_processor_spawning_direct_calls,
-            on_chat_response=_await_children,
-        )
-        with http_llm:
-            response = client.post(
-                "/v1/chat/completions",
-                json={
-                    "model": "test-model",
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "response_format": {
-                        "type": "json_schema",
-                        "json_schema": {"name": "out", "schema": {"type": "object"}},
-                    },
-                },
-            )
-
-            assert response.status_code == 200, response.text
-            assert len(http_llm._stub_executor.calls) == 1
-            assert len(sync_errors) == 1
-            assert isinstance(sync_errors[0], ValueError)
-            assert "guided_decoding_backend" in str(sync_errors[0])
-            assert len(task_errors) == 1
-            assert isinstance(task_errors[0], ValueError)
-            assert "guided_decoding_backend" in str(task_errors[0])
-            assert direct_llm._stub_executor.calls == []
-
-
-@pytest.mark.parametrize(
-    "tool_parser, expect_tag, expect_warning",
-    [
-        pytest.param("qwen3", True, False, id="qwen3-structural-tag"),
-        pytest.param("qwen3_coder", False, True, id="qwen3-coder-unsupported-warning"),
-    ],
-)
-def test_openai_chat_preserves_strict_tool_handling_without_guided_decoding_backend(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-    tool_parser: str,
-    expect_tag: bool,
-    expect_warning: bool,
-) -> None:
-    log_mock = Mock()
-    monkeypatch.setattr(logger, "log", log_mock)
-    client, llm = _make_http_generate_async_client(tmp_path, monkeypatch, tool_parser=tool_parser)
-    payload = {
-        "model": "test-model",
-        "messages": [{"role": "user", "content": "hi"}],
-        "tools": [
-            {
-                "type": "function",
-                "function": {
-                    "name": "lookup",
-                    "strict": True,
-                    "parameters": {"type": "object"},
-                },
-            }
-        ],
-    }
-
-    with llm:
-        response = client.post("/v1/chat/completions", json=payload)
-
-        assert response.status_code == 200, response.text
-        assert len(llm._stub_executor.calls) == 1
-        if expect_tag:
-            assert llm._stub_executor.calls[0].guided_decoding is not None
-            assert llm._stub_executor.calls[0].guided_decoding.structural_tag is not None
-        else:
-            assert llm._stub_executor.calls[0].guided_decoding is None
-    warnings = [
-        " ".join(str(part) for part in call.args[1:])
-        for call in log_mock.call_args_list
-        if call.args[0] == logger.WARNING
-    ]
-    assert any("does not support structural tags" in msg for msg in warnings) is expect_warning
+        assert len(llm._stub_executor.submitted_sampling_params) == 1

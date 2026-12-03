@@ -108,6 +108,9 @@ class GrpcRequestManager:
                 streaming=streaming,
                 kv_cache_retention_config=kv_cache_retention_config,
                 disaggregated_params=disaggregated_params,
+                # Match OpenAIServer HTTP serving behavior so existing trtllm-serve
+                # --grpc clients are not broken when no guided decoding backend is set.
+                _allow_unenforced_guided_decoding=True,
             )
 
             # Track the result for potential abort

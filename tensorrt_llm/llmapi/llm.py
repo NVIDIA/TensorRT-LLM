@@ -64,9 +64,9 @@ from ..scheduling_params import SchedulingParams
 from ._load_balance_env import LAUNCH_QUEUES_ENV, configure_moe_launch_queues
 from .llm_args import (ENCODER_RUNNER_MANAGED_INPUTS,
                        TORCH_LLMARGS_EXPLICIT_DOCSTRING,
-                       TORCH_LLMARGS_REMOVED_ARGS, ExecutorMemoryType,
-                       MoeConfig, RuntimeMemoryStatus, TorchLlmArgs,
-                       validate_token_encoder_bucket_config)
+                       TORCH_LLMARGS_REMOVED_ARGS, BaseLlmArgs,
+                       ExecutorMemoryType, MoeConfig, RuntimeMemoryStatus,
+                       TorchLlmArgs, validate_token_encoder_bucket_config)
 from .llm_utils import CachedModelLoader, KvCacheRetentionConfig, ModelLoader
 from .mpi_session import MpiPoolSession, external_mpi_comm_available
 from .startup_checks import (check_architecture_registered,
@@ -152,6 +152,29 @@ class EncoderOutput:
     logits: torch.Tensor
     prompt_token_ids: List[int]
     prompt: Optional[str] = None
+
+
+def _validate_guided_decoding_backend(
+    args: BaseLlmArgs,
+    sampling_params: SamplingParams,
+    *,
+    allow_unenforced_guided_decoding: bool = False,
+) -> None:
+    if (sampling_params.guided_decoding is None
+            or allow_unenforced_guided_decoding
+            or args.guided_decoding_backend is not None):
+        return
+    guided_params = sampling_params._get_guided_decoding_params()
+    if guided_params is None:
+        return
+    if guided_params.guide_type == type(guided_params).GuideType.STRUCTURAL_TAG:
+        raise ValueError("Guided decoding with structural tags requires "
+                         "`guided_decoding_backend` to be configured (set "
+                         "`guided_decoding_backend` to 'xgrammar').")
+    raise ValueError(
+        "Guided decoding requires `guided_decoding_backend` to be "
+        "configured (set `guided_decoding_backend` to 'xgrammar' or "
+        "'llguidance').")
 
 
 class _WhisperSuppressTokensLogitsProcessor(LogitsProcessor):
@@ -782,6 +805,9 @@ class BaseLLM:
 
         Returns:
             Union[tensorrt_llm.llmapi.llm.RequestOutput, List[tensorrt_llm.llmapi.llm.RequestOutput]]: The output data of the completion request to the LLM.
+
+        Raises:
+            ValueError: If ``sampling_params`` includes an active ``guided_decoding`` constraint while ``guided_decoding_backend`` is ``None``.
         """
         unbatched = self._is_unbatched_optional_inputs(inputs)
         if inputs is not None and not unbatched:
@@ -886,6 +912,9 @@ class BaseLLM:
 
         Returns:
             tensorrt_llm.llmapi.llm.RequestOutput: The output data of the completion request to the LLM.
+
+        Raises:
+            ValueError: If ``sampling_params`` includes an active ``guided_decoding`` constraint while ``guided_decoding_backend`` is ``None``. When ``inputs`` is a caller-owned :class:`PreprocessedInputs`, its multimodal handles are not released on rejection so the caller can retry or call ``multimodal_params.release_handles()``.
         """
         if self._encode_only:
             raise RuntimeError(
@@ -897,6 +926,11 @@ class BaseLLM:
             raise RuntimeError("LLM is shutting down")
 
         sampling_params = self._prepare_sampling_params(sampling_params)
+        _validate_guided_decoding_backend(
+            self.args,
+            sampling_params,
+            allow_unenforced_guided_decoding=_allow_unenforced_guided_decoding,
+        )
 
         # With pytorch backend, py_executor has logic to handle max_tokens of 1,
         # so set to 1 to avoid allocating unnecessary KV cache blocks for single request
@@ -1226,6 +1260,8 @@ class BaseLLM:
         inputs: PromptInputs,
         sampling_params: Optional[SamplingParams] = None,
         disaggregated_params: Optional[DisaggregatedParams] = None,
+        *,
+        _allow_unenforced_guided_decoding: bool = False,
     ) -> PreprocessedInputs:
         """Preprocess raw prompts into token IDs and multimodal params.
 
@@ -1238,8 +1274,16 @@ class BaseLLM:
         Returns:
             tensorrt_llm.llmapi.llm.PreprocessedInputs: A preprocessed-inputs object that can be
                 passed directly to :meth:`generate_async` as `inputs`.
+
+        Raises:
+            ValueError: If ``sampling_params`` includes an active ``guided_decoding`` constraint while ``guided_decoding_backend`` is ``None``.
         """
         sampling_params = self._prepare_sampling_params(sampling_params)
+        _validate_guided_decoding_backend(
+            self.args,
+            sampling_params,
+            allow_unenforced_guided_decoding=_allow_unenforced_guided_decoding,
+        )
         (prompt_token_ids, _prompt, multimodal_params,
          encoder_input_token_ids) = self._preprocess(
              inputs,
@@ -1707,14 +1751,11 @@ class BaseLLM:
             *,
             allow_unenforced_guided_decoding: bool = False) -> None:
 
-        if (sampling_params.guided_decoding is not None
-                and not allow_unenforced_guided_decoding
-                and getattr(self.args, "guided_decoding_backend", None) is None
-                and sampling_params._get_guided_decoding_params() is not None):
-            raise ValueError(
-                "Guided decoding requires `guided_decoding_backend` to be "
-                "configured (set `guided_decoding_backend` to 'xgrammar' or "
-                "'llguidance').")
+        _validate_guided_decoding_backend(
+            self.args,
+            sampling_params,
+            allow_unenforced_guided_decoding=allow_unenforced_guided_decoding,
+        )
 
         # Check prompt length against max_num_tokens to filter illegal requests.
         # Skip check for gen-only requests.

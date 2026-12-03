@@ -9,7 +9,7 @@ TensorRT LLM supports two grammar backends:
 
 ## Online API: `trtllm-serve`
 
-If you are using `trtllm-serve`, enable guided decoding by specifying `guided_decoding_backend` with `xgrammar` or `llguidance` in the YAML configuration file, and pass it to `--config`. For example,
+If you are using `trtllm-serve`, enable guided decoding by specifying `guided_decoding_backend` with `xgrammar` or `llguidance` in the YAML configuration file, and pass it to `--config`. When `guided_decoding_backend` is not set, `trtllm-serve` HTTP accepts otherwise valid best-effort output-format requests (`response_format`, `text.format`, `output_config.format`) and strict-tool requests without enforcing them (mandatory named tool choices that require a grammar are still rejected), SMG gRPC accepts guided-decoding requests without enforcing them, and OpenEngine gRPC rejects them. For example,
 
 ```{eval-rst}
 .. include:: ../_includes/note_sections.rst
@@ -318,7 +318,7 @@ The output would look like:
 
 ## Offline API: LLM API
 
-If you are using LLM API, enable guided decoding by specifying `guided_decoding_backend` with `xgrammar` or `llguidance` when creating the LLM instance. For example,
+If you are using LLM API, enable guided decoding by specifying `guided_decoding_backend` with `xgrammar` or `llguidance` when creating the LLM instance. Without `guided_decoding_backend`, passing an active `GuidedDecodingParams` constraint to `LLM.generate` or `LLM.generate_async` raises `ValueError`. For example,
 
 ```python
 from tensorrt_llm import LLM
