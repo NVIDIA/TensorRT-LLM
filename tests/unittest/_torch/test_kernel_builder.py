@@ -313,6 +313,47 @@ def test_a_rehearsal_that_fails_ends_its_builds_and_forgets_them(builder, tmp_pa
     assert builder._pending == [] and builder.stats("op").built == 0
 
 
+def test_rehearsal_join_refuses_builds_when_free_memory_stays_below_margin(
+    builder, monkeypatch, tmp_path
+):
+    from tensorrt_llm._torch.pyexecutor.rehearsal import Rehearsal
+
+    # Free memory stays below _MIN_FREE_GPU_BYTES (8 GiB) after the checkpoint load:
+    # Rehearsal.join() must end overlapped patience before waiting so builds that still do
+    # not fit are refused instead of hanging startup, while zero-byte thread builds still run.
+    monkeypatch.setattr(build_pool, "_gpu_has_room", lambda reserved=0: True)
+    monkeypatch.setattr(build_pool, "_free_gpu_bytes", lambda device: 4 << 30)
+    thread_done = threading.Event()
+    safe = BuildConfig(_CONFIG.dynamic_specs, use_build_pool_in_rehearsal=True, thread_safe=True)
+    with Rehearsal() as rehearsal:
+        pool = BuildPool.get()
+        with builder.rehearsal():
+            builder.build("op", [("k", *_record(tmp_path / "worker", 1))])
+            builder.build("triton", [("t", *_record(tmp_path / "thread", 2, safe))])
+            pool.threads.submit(thread_done.set, "triton", need_bytes=0)
+            nonzero = pool.threads.submit(lambda: None, "gpu_thread", need_bytes=1 << 30)
+        # Zero-byte thread builds finish even while overlapped with free memory below margin.
+        assert thread_done.wait(timeout=10.0)
+        assert pool.overlapping()
+        error = []
+
+        def run_join():
+            try:
+                rehearsal.join()
+            except BaseException as exc:  # noqa: BLE001
+                error.append(exc)
+
+        joiner = threading.Thread(target=run_join, daemon=True)
+        joiner.start()
+        joiner.join(timeout=30.0)
+        assert not joiner.is_alive(), "Rehearsal.join() hung with free GPU memory below margin"
+        assert not error, error[0]
+    assert not pool.overlapping() and not pool.accepting()
+    assert builder.stats("op").inline == 1 and not (tmp_path / "worker").exists()
+    assert builder.stats("triton").threads == 1 and (tmp_path / "thread").exists()
+    assert nonzero.status == "refused"
+
+
 def test_with_the_rehearsal_off_a_rehearsal_lists_and_builds_nothing(monkeypatch, tmp_path):
     monkeypatch.setenv(kernel_builder.REHEARSAL_ENV, "0")
     kb = KernelBuilder(enabled=True)

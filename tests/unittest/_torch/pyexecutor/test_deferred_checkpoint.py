@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_loader import HfCheckpointLoader
 from tensorrt_llm._torch.models.modeling_llama import LlamaForCausalLM
@@ -56,6 +57,28 @@ def _state(model):
     return {name: tensor.detach().clone() for name, tensor in model.state_dict().items()}
 
 
+def _forward_logits(model, input_ids):
+    num_tokens = input_ids.numel()
+    metadata = TrtllmAttentionMetadata(
+        max_num_requests=1,
+        max_num_tokens=num_tokens,
+        mapping=model.model_config.mapping,
+        num_contexts=1,
+        seq_lens=torch.tensor([num_tokens], dtype=torch.int32),
+        request_ids=[0],
+    )
+    metadata.max_seq_len = num_tokens
+    metadata.prepare()
+    position_ids = torch.arange(num_tokens, dtype=torch.int64, device=input_ids.device).unsqueeze(0)
+    with torch.inference_mode():
+        return model.forward(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            attn_metadata=metadata,
+            return_context_logits=True,
+        ).clone()
+
+
 def _kernel_builder(monkeypatch, rehearse, declared=True):
     monkeypatch.setattr(KernelBuilder, "_instance", KernelBuilder(enabled=True, rehearse=rehearse))
     monkeypatch.setattr(LlamaForCausalLM, "rehearses_on_dummy_weights", declared)
@@ -64,8 +87,10 @@ def _kernel_builder(monkeypatch, rehearse, declared=True):
 @cuda
 def test_a_deferred_load_matches_a_direct_one(checkpoint, monkeypatch):
     _kernel_builder(monkeypatch, rehearse=True)
+    input_ids = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device="cuda")
     _, direct = _load(checkpoint, defer_checkpoint=False)
     expected = _state(direct)
+    expected_logits = _forward_logits(direct, input_ids)
     del direct
 
     loader, model = _load(checkpoint, defer_checkpoint=True)
@@ -73,12 +98,18 @@ def test_a_deferred_load_matches_a_direct_one(checkpoint, monkeypatch):
     rehearsal = _state(model)
     # The model holds dummy weights until the checkpoint loads.
     assert any(not torch.equal(rehearsal[name], expected[name]) for name in expected)
+    # Run a forward on the dummy weights as the rehearsal does, before loading the checkpoint,
+    # so forward-populated caches or buffers on reused parameter storage are exercised too.
+    rehearsal_logits = _forward_logits(model, input_ids)
+    assert not torch.allclose(rehearsal_logits, expected_logits)
     loader.load_deferred_checkpoint(model)
     assert not loader.has_deferred_checkpoint
     loaded = _state(model)
     assert loaded.keys() == expected.keys()
     for name, tensor in expected.items():
         assert torch.equal(loaded[name], tensor), name
+    loaded_logits = _forward_logits(model, input_ids)
+    torch.testing.assert_close(loaded_logits, expected_logits)
 
 
 @cuda

@@ -481,6 +481,11 @@ class _Admission:
         with self._memory:
             return sum(nbytes for _, nbytes in self._running.values())
 
+    def wake(self) -> None:
+        """Wake builds waiting for memory (e.g. when an overlapped pass ends its patience)."""
+        with self._memory:
+            self._memory.notify_all()
+
     def stop(self) -> None:
         """Refuse the builds waiting for memory, and every build asked for later."""
         with self._memory:
@@ -549,6 +554,22 @@ class BuildPool:
     # Passes.
 
     @contextlib.contextmanager
+    def overlap_scope(self) -> Iterator[None]:
+        """While open, builds that do not fit wait for GPU memory rather than being refused
+        (e.g. beside a checkpoint load); leaving the outermost scope wakes waiting builds so
+        those that still do not fit are refused."""
+        with self._lock:
+            self._overlapped += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._overlapped -= 1
+                admission = self._admission if self._overlapped == 0 else None
+            if admission is not None:
+                admission.wake()
+
+    @contextlib.contextmanager
     def pass_scope(self, overlapped: bool = False) -> Iterator[None]:
         """A build pass: workers take the builds asked for inside it, and stop when the
         outermost pass ends. Once a worker takes a build, the rank's shared kernel caches
@@ -559,13 +580,12 @@ class BuildPool:
 
         with self._lock:
             self._depth += 1
-            self._overlapped += int(overlapped)
         try:
-            yield
+            with self.overlap_scope() if overlapped else contextlib.nullcontext():
+                yield
         finally:
             with self._lock:
                 self._depth -= 1
-                self._overlapped -= int(overlapped)
                 last = self._depth == 0
             if last:
                 self.stop()
@@ -1190,10 +1210,11 @@ class _ThreadLane:
     run outside the GIL (nvcc, ninja, Triton) and that do not repay a worker process. A thread
     starts with the builds, up to ``max_threads``; each runs its builds on a CUDA stream of its own
     and synchronizes that stream alone, so that they go on beside the rank's other work. A build
-    starts only while the GPU has room for the ``need_bytes`` it says it allocates (the pass's
-    :class:`_Admission`); the threads never empty the allocator's cache, which synchronizes the
-    device: the pass's end does. A build that raises fails alone, and its caller builds it. A build
-    with a :class:`Claim` is made only when no other rank claimed it first, as on a worker."""
+    with positive ``need_bytes`` starts only while the GPU has room for it (the pass's
+    :class:`_Admission`); zero-byte builds skip GPU admission. The threads never empty the
+    allocator's cache, which synchronizes the device: the pass's end does. A build that raises
+    fails alone, and its caller builds it. A build with a :class:`Claim` is made only when no
+    other rank claimed it first, as on a worker."""
 
     def __init__(self, owner: BuildPool, admission: _Admission, max_threads: int):
         self._owner = owner
@@ -1290,16 +1311,25 @@ class _ThreadLane:
                 return
             key = id(item)
             seconds = 0.0
-            # A build another rank claimed or made takes no thread: it ends so here.
-            status = self._admission.admit(
-                key, item.family, item.need_bytes, in_process=True, claim=item.claim
-            )
+            # Zero-byte builds allocate no GPU memory and skip GPU admission so they neither
+            # wait on the free-memory margin nor queue behind worker reservations.
+            admitted = item.need_bytes > 0
+            if admitted:
+                # A build another rank claimed or made takes no thread: it ends so here.
+                status = self._admission.admit(
+                    key, item.family, item.need_bytes, in_process=True, claim=item.claim
+                )
+            else:
+                with self._cond:
+                    stopping = self._stopping
+                status = REFUSED if stopping else _built_or_claimed(item.claim)
             if status is None:
                 t0 = time.perf_counter()
                 try:
                     status = self._make(item, stream)
                 finally:
-                    self._admission.release(key)
+                    if admitted:
+                        self._admission.release(key)
                 seconds = time.perf_counter() - t0
             item.status = status
             with self._cond:

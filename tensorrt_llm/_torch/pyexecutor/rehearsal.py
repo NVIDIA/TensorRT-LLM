@@ -43,12 +43,16 @@ class Rehearsal:
 
     def __init__(self):
         self._scope = contextlib.ExitStack()
+        self._overlap = contextlib.ExitStack()
 
     def __enter__(self) -> "Rehearsal":
-        self._scope.enter_context(BuildPool.get().pass_scope(overlapped=True))
+        pool = BuildPool.get()
+        self._scope.enter_context(pool.pass_scope())
+        self._overlap.enter_context(pool.overlap_scope())
         return self
 
     def __exit__(self, exc_type, *_) -> None:
+        self._overlap.close()
         self._scope.close()
         if exc_type is not None:
             # The pass's end refused the builds still queued: forget them.
@@ -87,13 +91,17 @@ class Rehearsal:
         """Wait for the rehearsal's builds, stop the workers and threads, and free the GPU memory
         they held, with its peak forgotten."""
         t0 = time.perf_counter()
+        # The checkpoint load has ended: end overlapped patience so builds that still do not fit
+        # are refused rather than waiting for memory that will not appear.
+        self._overlap.close()
         KernelBuilder.get().join()
         AutoTuner.get().join_builds()
         BuildPool.get().join_threads()
         self._scope.close()
         gc.collect()
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
+        if torch.cuda.is_initialized():
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()
         waited = time.perf_counter() - t0
         if waited >= 0.1:
             logger.info(f"[KernelBuilder] waited {waited:.1f}s for the rehearsal's builds")

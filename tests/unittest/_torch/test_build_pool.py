@@ -320,6 +320,47 @@ def test_in_an_overlapped_pass_a_build_waits_for_memory_until_the_pass_ends(pool
     assert not (tmp_path / "huge").exists()
 
 
+def test_overlap_scope_exit_refuses_builds_that_still_do_not_fit(pool, gpu, tmp_path):
+    gpu["free"] = 4 << 30
+    with pool.pass_scope():
+        with pool.overlap_scope():
+            waiting = pool.submit([Build(_SPAN, (str(tmp_path / "worker"), 0.0), "worker")])
+            thread_waiting = pool.threads.submit(
+                functools.partial(targets.span, str(tmp_path / "thread"), 0.0),
+                "thread",
+                1 << 30,
+            )
+            assert waiting.wait(timeout=1.5) is None
+        # Leaving overlap_scope ends admission patience while the pass is still open.
+        assert [result.status for result in waiting.wait(timeout=30)] == ["refused"]
+        assert pool.join_threads() == {"refused": 1}
+        assert thread_waiting.status == "refused"
+    assert not (tmp_path / "worker").exists() and not (tmp_path / "thread").exists()
+
+
+def test_zero_byte_thread_builds_skip_gpu_admission(pool, gpu, tmp_path):
+    # Free memory stays below _MIN_FREE_GPU_BYTES (8 GiB), yet need_bytes=0 thread builds
+    # allocate no GPU memory and must run without waiting on admission.
+    gpu["free"] = 1 << 30
+
+    def claim(name):
+        base = str(tmp_path / name)
+        return Claim(base + ".claim", base + ".done", base + ".failed")
+
+    made, theirs = claim("made"), claim("theirs")
+    open(made.done, "w").close()
+    open(theirs.claim, "w").close()
+    ran = []
+    with pool.pass_scope(overlapped=True):
+        lane = pool.threads
+        b_run = lane.submit(functools.partial(ran.append, "ran"), "triton", need_bytes=0)
+        b_made = lane.submit(functools.partial(ran.append, "made"), "triton", 0, claim=made)
+        b_theirs = lane.submit(functools.partial(ran.append, "theirs"), "triton", 0, claim=theirs)
+        assert lane.join() == {"built": 1, "present": 1, "claimed": 1}
+    assert ran == ["ran"]
+    assert [b.status for b in (b_run, b_made, b_theirs)] == ["built", "present", "claimed"]
+
+
 def test_the_threads_take_builds_beside_the_caller_and_join_waits_for_them(pool):
     ran = []
     with pool.pass_scope():
