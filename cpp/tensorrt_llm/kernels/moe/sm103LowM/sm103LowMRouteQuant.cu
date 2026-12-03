@@ -197,10 +197,10 @@ __device__ __forceinline__ void dsv4QuantGroup16(nv_bfloat16 const* __restrict__
         __fmul_rn(el[13], outScale), __fmul_rn(el[14], outScale), __fmul_rn(el[15], outScale));
     detail::stGlobalV2B32(xFp4Row + 2 * group, w0, w1);
 
-    unsigned const activeMask = __activemask();
-    uint32_t const c1 = __shfl_down_sync(activeMask, code, 1);
-    uint32_t const c2 = __shfl_down_sync(activeMask, code, 2);
-    uint32_t const c3 = __shfl_down_sync(activeMask, code, 3);
+    unsigned const quadMask = 0xFU << (lane & ~3);
+    uint32_t const c1 = __shfl_down_sync(quadMask, code, 1, 4);
+    uint32_t const c2 = __shfl_down_sync(quadMask, code, 2, 4);
+    uint32_t const c3 = __shfl_down_sync(quadMask, code, 3, 4);
     if ((lane & 3) == 0)
     {
         uint32_t const p4 = code | (c1 << 8) | (c2 << 16) | (c3 << 24);

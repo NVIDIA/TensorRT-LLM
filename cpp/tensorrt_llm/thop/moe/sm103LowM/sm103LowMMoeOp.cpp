@@ -18,6 +18,7 @@
 #include "tensorrt_llm/kernels/moe/sm103LowM/sm103LowMMoe.h"
 
 #include <ATen/cuda/CUDAContext.h>
+#include <algorithm>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cstdint>
@@ -34,6 +35,12 @@ namespace
 
 namespace sm103_moe = kernels::sm103LowMMoe;
 
+void checkSameDevice(at::Device const& expected, at::Tensor const& tensor, char const* opName, char const* argName)
+{
+    TORCH_CHECK(tensor.is_cuda() && tensor.device() == expected, opName, ": ", argName, " must be on launch device ",
+        expected, " (got ", tensor.device(), ")");
+}
+
 bool sm103LowMMoeSupported()
 {
     return sm103_moe::isSupported();
@@ -44,15 +51,31 @@ void sm103BuildTile8Tables(at::Tensor const& topkIds, int64_t localOffset, int64
 {
     TORCH_CHECK(topkIds.is_cuda() && topkIds.scalar_type() == at::kInt && topkIds.dim() == 2 && topkIds.is_contiguous(),
         "sm103_build_tile8_tables: topk_ids must be contiguous CUDA int32 [M, top_k]");
-    TORCH_CHECK(e2p.is_cuda() && e2p.scalar_type() == at::kInt && e2p.is_contiguous() && e2p.numel() >= topkIds.numel(),
+    at::Device const dev = topkIds.device();
+    checkSameDevice(dev, e2p, "sm103_build_tile8_tables", "e2p");
+    checkSameDevice(dev, p2t, "sm103_build_tile8_tables", "p2t");
+    checkSameDevice(dev, ctaBatch, "sm103_build_tile8_tables", "cta_batch");
+    checkSameDevice(dev, ctaLimit, "sm103_build_tile8_tables", "cta_limit");
+    checkSameDevice(dev, numCtas, "sm103_build_tile8_tables", "num_ctas");
+
+    TORCH_CHECK(localNum > 0 && localNum <= sm103_moe::kMaxTile8Experts,
+        "sm103_build_tile8_tables: local_num must be in (0, ", sm103_moe::kMaxTile8Experts, "]");
+    int64_t const nRoutes = topkIds.numel();
+    int64_t const fill = std::min<int64_t>(localNum, nRoutes);
+    int64_t const reqCtas = (nRoutes == 0) ? 0 : (fill + (nRoutes - fill) / sm103_moe::kTileN);
+
+    TORCH_CHECK(e2p.scalar_type() == at::kInt && e2p.is_contiguous() && e2p.numel() >= nRoutes,
         "sm103_build_tile8_tables: e2p must be contiguous CUDA int32 with >= M*top_k elements");
-    TORCH_CHECK(p2t.is_cuda() && p2t.scalar_type() == at::kInt && p2t.is_contiguous() && ctaBatch.is_cuda()
-            && ctaBatch.scalar_type() == at::kInt && ctaBatch.is_contiguous() && ctaLimit.is_cuda()
-            && ctaLimit.scalar_type() == at::kInt && ctaLimit.is_contiguous() && numCtas.is_cuda()
+    TORCH_CHECK(p2t.scalar_type() == at::kInt && p2t.is_contiguous() && ctaBatch.scalar_type() == at::kInt
+            && ctaBatch.is_contiguous() && ctaLimit.scalar_type() == at::kInt && ctaLimit.is_contiguous()
             && numCtas.scalar_type() == at::kInt && numCtas.is_contiguous() && numCtas.numel() >= 1,
         "sm103_build_tile8_tables: output tables must be contiguous CUDA int32 tensors");
+    TORCH_CHECK(
+        ctaBatch.numel() >= reqCtas && ctaLimit.numel() >= reqCtas && p2t.numel() >= reqCtas * sm103_moe::kTileN,
+        "sm103_build_tile8_tables: routing table buffers are too small for required tile-8 capacity (", reqCtas,
+        " CTAs)");
 
-    c10::cuda::CUDAGuard const deviceGuard(topkIds.device());
+    c10::cuda::CUDAGuard const deviceGuard(dev);
     sm103_moe::BuildTile8TablesParams params{};
     params.topkIds = topkIds.data_ptr<int32_t>();
     params.numTokens = static_cast<int32_t>(topkIds.size(0));
@@ -66,7 +89,7 @@ void sm103BuildTile8Tables(at::Tensor const& topkIds, int64_t localOffset, int64
     params.numCtasPtr = numCtas.data_ptr<int32_t>();
     params.enablePdl = enablePdl;
 
-    sm103_moe::runBuildTile8Tables(params, at::cuda::getCurrentCUDAStream(topkIds.get_device()));
+    sm103_moe::runBuildTile8Tables(params, at::cuda::getCurrentCUDAStream(dev.index()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -76,40 +99,67 @@ void sm103LowMMoeFc1(at::Tensor const& xq, at::Tensor const& xsf, at::Tensor con
     std::optional<at::Tensor> const& clampLim, at::Tensor& hWs, at::Tensor& hsf8x4Ws, bool compactM2, int64_t gridCtas,
     bool evictFirst, int64_t l2Promo, bool enablePdl, int64_t pdlMode, int64_t pdlKt)
 {
-    TORCH_CHECK(xq.is_cuda() && xq.dim() == 2 && xq.scalar_type() == at::kByte && xq.is_contiguous(),
-        "sm103_lowm_moe_fc1: xq must be contiguous CUDA uint8 [M, H/2]");
-    TORCH_CHECK(xsf.is_cuda() && xsf.scalar_type() == at::kByte && xsf.is_contiguous(),
-        "sm103_lowm_moe_fc1: xsf must be contiguous CUDA uint8");
     TORCH_CHECK(w31.is_cuda() && w31.dim() == 3 && w31.scalar_type() == at::kByte && w31.is_contiguous(),
         "sm103_lowm_moe_fc1: w31 must be contiguous CUDA uint8 [E, 2*I, H/2]");
-    TORCH_CHECK(w31Sf.is_cuda() && w31Sf.scalar_type() == at::kByte && w31Sf.is_contiguous(),
+    at::Device const dev = w31.device();
+    checkSameDevice(dev, xq, "sm103_lowm_moe_fc1", "xq");
+    checkSameDevice(dev, xsf, "sm103_lowm_moe_fc1", "xsf");
+    checkSameDevice(dev, p2t, "sm103_lowm_moe_fc1", "p2t");
+    checkSameDevice(dev, ctaBatch, "sm103_lowm_moe_fc1", "cta_batch");
+    checkSameDevice(dev, ctaLimit, "sm103_lowm_moe_fc1", "cta_limit");
+    checkSameDevice(dev, numCtas, "sm103_lowm_moe_fc1", "num_ctas");
+    checkSameDevice(dev, w31Sf, "sm103_lowm_moe_fc1", "w31_sf");
+    checkSameDevice(dev, scaleC, "sm103_lowm_moe_fc1", "scale_c");
+    checkSameDevice(dev, alpha1, "sm103_lowm_moe_fc1", "alpha1");
+    checkSameDevice(dev, hWs, "sm103_lowm_moe_fc1", "h_ws");
+    checkSameDevice(dev, hsf8x4Ws, "sm103_lowm_moe_fc1", "hsf_8x4_ws");
+
+    TORCH_CHECK(xq.dim() == 2 && xq.scalar_type() == at::kByte && xq.is_contiguous(),
+        "sm103_lowm_moe_fc1: xq must be contiguous CUDA uint8 [M, H/2]");
+    TORCH_CHECK(
+        xsf.scalar_type() == at::kByte && xsf.is_contiguous(), "sm103_lowm_moe_fc1: xsf must be contiguous CUDA uint8");
+    TORCH_CHECK(w31Sf.scalar_type() == at::kByte && w31Sf.is_contiguous(),
         "sm103_lowm_moe_fc1: w31_sf must be contiguous CUDA uint8");
-    TORCH_CHECK(p2t.is_cuda() && p2t.scalar_type() == at::kInt && p2t.is_contiguous() && ctaBatch.is_cuda()
-            && ctaBatch.scalar_type() == at::kInt && ctaBatch.is_contiguous() && ctaLimit.is_cuda()
-            && ctaLimit.scalar_type() == at::kInt && ctaLimit.is_contiguous() && numCtas.is_cuda()
-            && numCtas.scalar_type() == at::kInt && numCtas.is_contiguous(),
+    TORCH_CHECK(p2t.scalar_type() == at::kInt && p2t.is_contiguous() && ctaBatch.scalar_type() == at::kInt
+            && ctaBatch.is_contiguous() && ctaLimit.scalar_type() == at::kInt && ctaLimit.is_contiguous()
+            && numCtas.scalar_type() == at::kInt && numCtas.is_contiguous() && numCtas.numel() >= 1,
         "sm103_lowm_moe_fc1: routing tables must be contiguous CUDA int32 tensors");
-    TORCH_CHECK(scaleC.is_cuda() && scaleC.scalar_type() == at::kFloat && scaleC.is_contiguous() && alpha1.is_cuda()
-            && alpha1.scalar_type() == at::kFloat && alpha1.is_contiguous(),
+    TORCH_CHECK(scaleC.scalar_type() == at::kFloat && scaleC.is_contiguous() && alpha1.scalar_type() == at::kFloat
+            && alpha1.is_contiguous(),
         "sm103_lowm_moe_fc1: scale_c and alpha1 must be contiguous CUDA float32 tensors");
-    TORCH_CHECK(hWs.is_cuda() && hWs.scalar_type() == at::kByte && hWs.is_contiguous() && hsf8x4Ws.is_cuda()
-            && hsf8x4Ws.scalar_type() == at::kByte && hsf8x4Ws.is_contiguous(),
+    TORCH_CHECK(hWs.scalar_type() == at::kByte && hWs.is_contiguous() && hsf8x4Ws.scalar_type() == at::kByte
+            && hsf8x4Ws.is_contiguous(),
         "sm103_lowm_moe_fc1: h_ws and hsf_8x4_ws must be contiguous CUDA uint8 tensors");
+
+    int64_t const numLocalExperts = w31.size(0);
+    int64_t const hiddenSize = w31.size(2) * 2;
+    int64_t const interSize = w31.size(1) / 2;
+    TORCH_CHECK(maxCtas > 0 && numLocalExperts > 0 && hiddenSize > 0 && (hiddenSize % 512) == 0 && interSize > 0
+            && (interSize % 64) == 0 && xq.size(1) * 2 == hiddenSize && w31.size(1) == interSize * 2,
+        "sm103_lowm_moe_fc1: invalid max_ctas or hidden/intermediate dimensions");
+    TORCH_CHECK(
+        p2t.numel() >= maxCtas * sm103_moe::kTileN && ctaBatch.numel() >= maxCtas && ctaLimit.numel() >= maxCtas,
+        "sm103_lowm_moe_fc1: routing table buffers are smaller than max_ctas");
+    TORCH_CHECK(scaleC.numel() >= numLocalExperts && alpha1.numel() >= numLocalExperts,
+        "sm103_lowm_moe_fc1: scale_c/alpha1 buffers are smaller than local experts");
+    TORCH_CHECK(static_cast<int64_t>(xsf.nbytes()) >= xq.size(0) * (hiddenSize / 16)
+            && static_cast<int64_t>(w31Sf.nbytes()) >= numLocalExperts * 2 * interSize * (hiddenSize / 16),
+        "sm103_lowm_moe_fc1: xsf/w31_sf buffers are too small");
+    TORCH_CHECK(static_cast<int64_t>(hWs.nbytes()) >= maxCtas * sm103_moe::kTileN * (interSize / 2)
+            && static_cast<int64_t>(hsf8x4Ws.nbytes()) >= maxCtas * (interSize / 64) * 32,
+        "sm103_lowm_moe_fc1: h_ws/hsf_8x4_ws workspace buffers are too small for max_ctas");
 
     float const* clampPtr = nullptr;
     if (clampLim.has_value() && clampLim->defined())
     {
-        TORCH_CHECK(clampLim->is_cuda() && clampLim->scalar_type() == at::kFloat && clampLim->is_contiguous(),
-            "sm103_lowm_moe_fc1: clamp_lim must be contiguous CUDA float32");
+        checkSameDevice(dev, *clampLim, "sm103_lowm_moe_fc1", "clamp_lim");
+        TORCH_CHECK(
+            clampLim->scalar_type() == at::kFloat && clampLim->is_contiguous() && clampLim->numel() >= numLocalExperts,
+            "sm103_lowm_moe_fc1: clamp_lim must be contiguous CUDA float32 with >= local experts");
         clampPtr = clampLim->data_ptr<float>();
     }
 
-    int64_t const hiddenSize = w31.size(2) * 2;
-    int64_t const interSize = w31.size(1) / 2;
-    TORCH_CHECK(xq.size(1) * 2 == hiddenSize && w31.size(1) == interSize * 2,
-        "sm103_lowm_moe_fc1: hidden/intermediate dimension mismatch");
-
-    c10::cuda::CUDAGuard const deviceGuard(w31.device());
+    c10::cuda::CUDAGuard const deviceGuard(dev);
     sm103_moe::LowMFc1Params params{};
     params.xq = xq.data_ptr<uint8_t>();
     params.xsf = xsf.data_ptr<uint8_t>();
@@ -118,7 +168,7 @@ void sm103LowMMoeFc1(at::Tensor const& xq, at::Tensor const& xsf, at::Tensor con
     params.ctaLimit = ctaLimit.data_ptr<int32_t>();
     params.numCtasPtr = numCtas.data_ptr<int32_t>();
     params.maxCtas = static_cast<int32_t>(maxCtas);
-    params.numLocalExperts = static_cast<int32_t>(w31.size(0));
+    params.numLocalExperts = static_cast<int32_t>(numLocalExperts);
     params.hiddenSize = static_cast<int32_t>(hiddenSize);
     params.intermediateSize = static_cast<int32_t>(interSize);
     params.w31 = w31.data_ptr<uint8_t>();
@@ -136,7 +186,7 @@ void sm103LowMMoeFc1(at::Tensor const& xq, at::Tensor const& xsf, at::Tensor con
     params.pdlMode = static_cast<int32_t>(pdlMode);
     params.pdlKt = static_cast<int32_t>(pdlKt);
 
-    sm103_moe::runLowMFc1(params, at::cuda::getCurrentCUDAStream(w31.get_device()));
+    sm103_moe::runLowMFc1(params, at::cuda::getCurrentCUDAStream(dev.index()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -145,27 +195,48 @@ void sm103LowMMoeFc2(at::Tensor const& act, at::Tensor const& actSf, at::Tensor 
     int64_t maxCtas, at::Tensor& out, int64_t variant, int64_t gridCtas, bool evictFirst, bool enablePdl,
     bool releaseAfterWait, int64_t l2Promo, bool zeroTail)
 {
-    TORCH_CHECK(act.is_cuda() && act.scalar_type() == at::kByte && act.is_contiguous() && actSf.is_cuda()
-            && actSf.scalar_type() == at::kByte && actSf.is_contiguous(),
+    TORCH_CHECK(w2.is_cuda() && w2.dim() == 3 && w2.scalar_type() == at::kByte && w2.is_contiguous(),
+        "sm103_lowm_moe_fc2: w2 must be contiguous CUDA uint8 [E, H, I/2]");
+    at::Device const dev = w2.device();
+    checkSameDevice(dev, act, "sm103_lowm_moe_fc2", "act");
+    checkSameDevice(dev, actSf, "sm103_lowm_moe_fc2", "act_sf");
+    checkSameDevice(dev, w2Sf, "sm103_lowm_moe_fc2", "w2_sf");
+    checkSameDevice(dev, scale, "sm103_lowm_moe_fc2", "scale");
+    checkSameDevice(dev, ctaBatch, "sm103_lowm_moe_fc2", "cta_batch");
+    checkSameDevice(dev, ctaLimit, "sm103_lowm_moe_fc2", "cta_limit");
+    checkSameDevice(dev, numCtas, "sm103_lowm_moe_fc2", "num_ctas");
+    checkSameDevice(dev, out, "sm103_lowm_moe_fc2", "out");
+
+    TORCH_CHECK(act.scalar_type() == at::kByte && act.is_contiguous() && actSf.scalar_type() == at::kByte
+            && actSf.is_contiguous(),
         "sm103_lowm_moe_fc2: act and act_sf must be contiguous CUDA uint8 tensors");
-    TORCH_CHECK(w2.is_cuda() && w2.dim() == 3 && w2.scalar_type() == at::kByte && w2.is_contiguous() && w2Sf.is_cuda()
-            && w2Sf.scalar_type() == at::kByte && w2Sf.is_contiguous(),
-        "sm103_lowm_moe_fc2: w2 and w2_sf must be contiguous CUDA uint8 tensors");
-    TORCH_CHECK(scale.is_cuda() && scale.scalar_type() == at::kFloat && scale.is_contiguous(),
+    TORCH_CHECK(w2Sf.scalar_type() == at::kByte && w2Sf.is_contiguous(),
+        "sm103_lowm_moe_fc2: w2_sf must be contiguous CUDA uint8");
+    TORCH_CHECK(scale.scalar_type() == at::kFloat && scale.is_contiguous(),
         "sm103_lowm_moe_fc2: scale must be contiguous CUDA float32");
-    TORCH_CHECK(ctaBatch.is_cuda() && ctaBatch.scalar_type() == at::kInt && ctaBatch.is_contiguous()
-            && ctaLimit.is_cuda() && ctaLimit.scalar_type() == at::kInt && ctaLimit.is_contiguous() && numCtas.is_cuda()
-            && numCtas.scalar_type() == at::kInt && numCtas.is_contiguous(),
+    TORCH_CHECK(ctaBatch.scalar_type() == at::kInt && ctaBatch.is_contiguous() && ctaLimit.scalar_type() == at::kInt
+            && ctaLimit.is_contiguous() && numCtas.scalar_type() == at::kInt && numCtas.is_contiguous()
+            && numCtas.numel() >= 1,
         "sm103_lowm_moe_fc2: routing tables must be contiguous CUDA int32 tensors");
-    TORCH_CHECK(out.is_cuda() && out.dim() == 2 && out.scalar_type() == at::kBFloat16 && out.is_contiguous(),
+    TORCH_CHECK(out.dim() == 2 && out.scalar_type() == at::kBFloat16 && out.is_contiguous(),
         "sm103_lowm_moe_fc2: out must be contiguous CUDA bfloat16 [rows, hidden]");
     TORCH_CHECK(variant == 0 || variant == 1, "sm103_lowm_moe_fc2: variant must be 0 (3cta) or 1 (2cta)");
 
+    int64_t const numLocalExperts = w2.size(0);
     int64_t const hiddenSize = w2.size(1);
     int64_t const interSize = w2.size(2) * 2;
-    TORCH_CHECK(out.size(1) == hiddenSize, "sm103_lowm_moe_fc2: out hidden dimension mismatch");
+    TORCH_CHECK(maxCtas > 0 && numLocalExperts > 0 && hiddenSize > 0 && interSize >= 256,
+        "sm103_lowm_moe_fc2: invalid max_ctas or weight dimensions");
+    TORCH_CHECK(out.size(0) >= maxCtas * sm103_moe::kTileN && out.size(1) == hiddenSize,
+        "sm103_lowm_moe_fc2: out must hold at least [max_ctas * 8, hidden]");
+    TORCH_CHECK(ctaBatch.numel() >= maxCtas && ctaLimit.numel() >= maxCtas && scale.numel() >= numLocalExperts,
+        "sm103_lowm_moe_fc2: routing tables or scale buffer too small");
+    TORCH_CHECK(static_cast<int64_t>(act.nbytes()) >= maxCtas * sm103_moe::kTileN * (interSize / 2)
+            && static_cast<int64_t>(actSf.nbytes()) >= maxCtas * (interSize / 64) * 32
+            && static_cast<int64_t>(w2Sf.nbytes()) >= numLocalExperts * hiddenSize * (interSize / 16),
+        "sm103_lowm_moe_fc2: act/act_sf/w2_sf buffers are too small");
 
-    c10::cuda::CUDAGuard const deviceGuard(w2.device());
+    c10::cuda::CUDAGuard const deviceGuard(dev);
     sm103_moe::LowMFc2Params params{};
     params.act = act.data_ptr<uint8_t>();
     params.actSf = actSf.data_ptr<uint8_t>();
@@ -176,7 +247,7 @@ void sm103LowMMoeFc2(at::Tensor const& act, at::Tensor const& actSf, at::Tensor 
     params.ctaLimit = ctaLimit.data_ptr<int32_t>();
     params.numCtasPtr = numCtas.data_ptr<int32_t>();
     params.maxCtas = static_cast<int32_t>(maxCtas);
-    params.numLocalExperts = static_cast<int32_t>(w2.size(0));
+    params.numLocalExperts = static_cast<int32_t>(numLocalExperts);
     params.hiddenSize = static_cast<int32_t>(hiddenSize);
     params.intermediateSize = static_cast<int32_t>(interSize);
     params.outBf16 = out.data_ptr();
@@ -188,7 +259,7 @@ void sm103LowMMoeFc2(at::Tensor const& act, at::Tensor const& actSf, at::Tensor 
     params.l2Promo = static_cast<int32_t>(l2Promo);
     params.zeroTail = zeroTail;
 
-    sm103_moe::runLowMFc2(params, at::cuda::getCurrentCUDAStream(w2.get_device()));
+    sm103_moe::runLowMFc2(params, at::cuda::getCurrentCUDAStream(dev.index()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -200,23 +271,29 @@ void sm103LowMRouteQuant(at::Tensor const& parts, at::Tensor const& bias, at::Te
     std::optional<at::Tensor> const& sharedNvfp4Sf, std::optional<at::Tensor> const& unrouted,
     double routedScalingFactor, bool replicas, bool enablePdl)
 {
-    TORCH_CHECK(parts.is_cuda() && parts.scalar_type() == at::kFloat && (parts.dim() == 2 || parts.dim() == 3)
-            && parts.stride(-1) == 1,
-        "sm103_lowm_route_quant: parts must be CUDA float32 [M, E] or [S, M, E] with unit expert stride");
-    TORCH_CHECK(bias.is_cuda() && bias.scalar_type() == at::kFloat && bias.dim() == 1 && bias.is_contiguous(),
-        "sm103_lowm_route_quant: bias must be contiguous CUDA float32 [E]");
     TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 2 && x.is_contiguous(),
         "sm103_lowm_route_quant: x must be contiguous CUDA bfloat16 [M, H]");
-    TORCH_CHECK(globalScale.is_cuda() && globalScale.scalar_type() == at::kFloat && globalScale.numel() >= 1
-            && globalScale.is_contiguous(),
+    at::Device const dev = x.device();
+    checkSameDevice(dev, parts, "sm103_lowm_route_quant", "parts");
+    checkSameDevice(dev, bias, "sm103_lowm_route_quant", "bias");
+    checkSameDevice(dev, globalScale, "sm103_lowm_route_quant", "global_scale");
+    checkSameDevice(dev, ids, "sm103_lowm_route_quant", "ids");
+    checkSameDevice(dev, weights, "sm103_lowm_route_quant", "weights");
+    checkSameDevice(dev, xFp4, "sm103_lowm_route_quant", "x_fp4");
+    checkSameDevice(dev, xSf, "sm103_lowm_route_quant", "x_sf");
+
+    TORCH_CHECK(parts.scalar_type() == at::kFloat && (parts.dim() == 2 || parts.dim() == 3) && parts.stride(-1) == 1,
+        "sm103_lowm_route_quant: parts must be CUDA float32 [M, E] or [S, M, E] with unit expert stride");
+    TORCH_CHECK(bias.scalar_type() == at::kFloat && bias.dim() == 1 && bias.is_contiguous(),
+        "sm103_lowm_route_quant: bias must be contiguous CUDA float32 [E]");
+    TORCH_CHECK(globalScale.scalar_type() == at::kFloat && globalScale.numel() >= 1 && globalScale.is_contiguous(),
         "sm103_lowm_route_quant: global_scale must be contiguous CUDA float32");
-    TORCH_CHECK(ids.is_cuda() && ids.scalar_type() == at::kInt && ids.dim() == 2 && ids.is_contiguous(),
+    TORCH_CHECK(ids.scalar_type() == at::kInt && ids.dim() == 2 && ids.is_contiguous(),
         "sm103_lowm_route_quant: ids must be contiguous CUDA int32 [M, K]");
-    TORCH_CHECK(weights.is_cuda() && (weights.scalar_type() == at::kFloat || weights.scalar_type() == at::kBFloat16)
-            && weights.dim() == 2 && weights.is_contiguous(),
+    TORCH_CHECK((weights.scalar_type() == at::kFloat || weights.scalar_type() == at::kBFloat16) && weights.dim() == 2
+            && weights.is_contiguous(),
         "sm103_lowm_route_quant: weights must be contiguous CUDA float32 or bfloat16 [bucket_rows, K]");
-    TORCH_CHECK(xFp4.is_cuda() && xFp4.is_contiguous() && xSf.is_cuda() && xSf.scalar_type() == at::kByte
-            && xSf.is_contiguous(),
+    TORCH_CHECK(xFp4.is_contiguous() && xSf.scalar_type() == at::kByte && xSf.is_contiguous(),
         "sm103_lowm_route_quant: x_fp4 and x_sf must be contiguous CUDA tensors");
     TORCH_CHECK(reinterpret_cast<uintptr_t>(x.data_ptr()) % 32 == 0,
         "sm103_lowm_route_quant: x data_ptr must be 32-byte aligned for 256-bit vector loads");
@@ -235,22 +312,68 @@ void sm103LowMRouteQuant(at::Tensor const& parts, at::Tensor const& bias, at::Te
     int64_t const rowStride = (parts.dim() == 3) ? parts.stride(1) : parts.stride(0);
     TORCH_CHECK((splitStride % 2) == 0 && (rowStride % 2) == 0,
         "sm103_lowm_route_quant: parts split/row strides must be even for float2 loads");
-    TORCH_CHECK(
-        parts.size(-2) == numRows && bias.size(0) == numExperts && ids.size(0) == numRows && weights.size(1) == topK,
-        "sm103_lowm_route_quant: input/output shape mismatch");
     int64_t const expectedBucketRows = (stagedIds.has_value() && stagedIds->defined()) ? stagedIds->size(0) : numRows;
+    TORCH_CHECK(parts.size(-2) == numRows && bias.size(0) == numExperts && ids.size(0) == numRows
+            && weights.size(0) >= expectedBucketRows && weights.size(1) == topK,
+        "sm103_lowm_route_quant: input/output shape mismatch");
     TORCH_CHECK(static_cast<int64_t>(xFp4.nbytes()) >= expectedBucketRows * (hiddenSize / 2)
             && static_cast<int64_t>(xSf.nbytes()) >= expectedBucketRows * (hiddenSize / 16),
         "sm103_lowm_route_quant: x_fp4/x_sf buffers are too small for bucket_rows");
 
-    c10::cuda::CUDAGuard const deviceGuard(x.device());
+    if (stagedIds.has_value() && stagedIds->defined())
+    {
+        checkSameDevice(dev, *stagedIds, "sm103_lowm_route_quant", "staged_ids");
+        TORCH_CHECK(stagedIds->dim() == 2 && stagedIds->is_contiguous()
+                && (stagedIds->scalar_type() == at::kInt || stagedIds->scalar_type() == at::kLong)
+                && stagedIds->size(1) == topK && stagedIds->size(0) >= numRows,
+            "sm103_lowm_route_quant: staged_ids must be contiguous CUDA int32/int64 [>=M, K]");
+    }
+    if (slotOfExpert.has_value() && slotOfExpert->defined())
+    {
+        checkSameDevice(dev, *slotOfExpert, "sm103_lowm_route_quant", "slot_of_expert");
+        TORCH_CHECK(slotOfExpert->scalar_type() == at::kInt && slotOfExpert->is_contiguous()
+                && slotOfExpert->numel() >= numExperts,
+            "sm103_lowm_route_quant: slot_of_expert must be contiguous CUDA int32 with >= num_experts elements");
+    }
+    if (countHist.has_value() && countHist->defined())
+    {
+        checkSameDevice(dev, *countHist, "sm103_lowm_route_quant", "count_hist");
+        TORCH_CHECK(countFlag.has_value() && countFlag->defined() && countBound.has_value() && countBound->defined(),
+            "sm103_lowm_route_quant: count_flag and count_bound are required with count_hist");
+        checkSameDevice(dev, *countFlag, "sm103_lowm_route_quant", "count_flag");
+        checkSameDevice(dev, *countBound, "sm103_lowm_route_quant", "count_bound");
+        TORCH_CHECK(countHist->scalar_type() == at::kInt && countHist->is_contiguous()
+                && countHist->numel() >= numExperts && countFlag->scalar_type() == at::kInt && countFlag->numel() >= 1
+                && countBound->scalar_type() == at::kInt && countBound->numel() >= 1,
+            "sm103_lowm_route_quant: count_hist/count_flag/count_bound must be valid CUDA int32 tensors");
+        if (countRows.has_value() && countRows->defined())
+        {
+            checkSameDevice(dev, *countRows, "sm103_lowm_route_quant", "count_rows");
+            TORCH_CHECK(countRows->scalar_type() == at::kChar && countRows->is_contiguous(),
+                "sm103_lowm_route_quant: count_rows must be contiguous CUDA int8");
+        }
+    }
+    if (sharedNvfp4Sf.has_value() && sharedNvfp4Sf->defined())
+    {
+        checkSameDevice(dev, *sharedNvfp4Sf, "sm103_lowm_route_quant", "shared_nvfp4_sf");
+        TORCH_CHECK(sharedNvfp4Sf->scalar_type() == at::kByte && sharedNvfp4Sf->is_contiguous(),
+            "sm103_lowm_route_quant: shared_nvfp4_sf must be contiguous CUDA uint8");
+    }
+    if (unrouted.has_value() && unrouted->defined())
+    {
+        checkSameDevice(dev, *unrouted, "sm103_lowm_route_quant", "unrouted");
+        TORCH_CHECK(unrouted->scalar_type() == at::kByte && unrouted->is_contiguous() && unrouted->numel() >= numRows,
+            "sm103_lowm_route_quant: unrouted must be contiguous CUDA uint8 [>=M]");
+    }
+
+    c10::cuda::CUDAGuard const deviceGuard(dev);
     sm103_moe::LowMRouteQuantParams params{};
     params.parts = parts.data_ptr<float>();
     params.splitStride = splitStride;
     params.rowStride = rowStride;
     params.splits = static_cast<int32_t>(splits);
     params.numRows = static_cast<int32_t>(numRows);
-    params.bucketRows = static_cast<int32_t>(numRows);
+    params.bucketRows = static_cast<int32_t>(expectedBucketRows);
     params.numExperts = static_cast<int32_t>(numExperts);
     params.topK = static_cast<int32_t>(topK);
     params.hiddenSize = static_cast<int32_t>(hiddenSize);
@@ -268,55 +391,35 @@ void sm103LowMRouteQuant(at::Tensor const& parts, at::Tensor const& bias, at::Te
 
     if (stagedIds.has_value() && stagedIds->defined())
     {
-        TORCH_CHECK(stagedIds->is_cuda() && stagedIds->dim() == 2 && stagedIds->is_contiguous()
-                && (stagedIds->scalar_type() == at::kInt || stagedIds->scalar_type() == at::kLong)
-                && stagedIds->size(1) == topK && stagedIds->size(0) >= numRows && weights.size(0) >= stagedIds->size(0),
-            "sm103_lowm_route_quant: staged_ids must be contiguous CUDA int32/int64 [>=M, K]");
         params.stagedIds = stagedIds->data_ptr();
         params.stagedI32 = (stagedIds->scalar_type() == at::kInt);
-        params.bucketRows = static_cast<int32_t>(stagedIds->size(0));
     }
     if (slotOfExpert.has_value() && slotOfExpert->defined())
     {
-        TORCH_CHECK(slotOfExpert->is_cuda() && slotOfExpert->scalar_type() == at::kInt && slotOfExpert->is_contiguous(),
-            "sm103_lowm_route_quant: slot_of_expert must be contiguous CUDA int32");
         params.slotOfExpert = slotOfExpert->data_ptr<int32_t>();
     }
     if (countHist.has_value() && countHist->defined())
     {
-        TORCH_CHECK(countHist->is_cuda() && countHist->scalar_type() == at::kInt && countHist->is_contiguous()
-                && countFlag.has_value() && countFlag->defined() && countFlag->is_cuda()
-                && countFlag->scalar_type() == at::kInt && countBound.has_value() && countBound->defined()
-                && countBound->is_cuda() && countBound->scalar_type() == at::kInt,
-            "sm103_lowm_route_quant: count_hist/count_flag/count_bound must be CUDA int32 tensors");
         params.countHist = countHist->data_ptr<int32_t>();
         params.countFlag = countFlag->data_ptr<int32_t>();
         params.countBound = countBound->data_ptr<int32_t>();
         params.countRowOffset = static_cast<int32_t>(countRowOffset);
         if (countRows.has_value() && countRows->defined())
         {
-            TORCH_CHECK(countRows->is_cuda() && countRows->scalar_type() == at::kChar && countRows->is_contiguous(),
-                "sm103_lowm_route_quant: count_rows must be contiguous CUDA int8");
             params.countRows = countRows->data_ptr<int8_t>();
             params.countRowsLen = countRows->numel();
         }
     }
     if (sharedNvfp4Sf.has_value() && sharedNvfp4Sf->defined())
     {
-        TORCH_CHECK(
-            sharedNvfp4Sf->is_cuda() && sharedNvfp4Sf->scalar_type() == at::kByte && sharedNvfp4Sf->is_contiguous(),
-            "sm103_lowm_route_quant: shared_nvfp4_sf must be contiguous CUDA uint8");
         params.sharedNvfp4Sf = sharedNvfp4Sf->data_ptr<uint8_t>();
     }
     if (unrouted.has_value() && unrouted->defined())
     {
-        TORCH_CHECK(unrouted->is_cuda() && unrouted->scalar_type() == at::kByte && unrouted->is_contiguous()
-                && unrouted->numel() >= numRows,
-            "sm103_lowm_route_quant: unrouted must be contiguous CUDA uint8 [>=M]");
         params.unrouted = unrouted->data_ptr<uint8_t>();
     }
 
-    sm103_moe::runLowMRouteQuant(params, at::cuda::getCurrentCUDAStream(x.get_device()));
+    sm103_moe::runLowMRouteQuant(params, at::cuda::getCurrentCUDAStream(dev.index()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -326,21 +429,26 @@ void sm103FastSharedFc1Swiglu(at::Tensor const& x, at::Tensor const& w13, at::Te
     TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.scalar_type() == at::kBFloat16 && x.is_contiguous()
             && x.size(1) == sm103_moe::kFastSharedFc1Hidden,
         "sm103_fast_shared_fc1_swiglu: x must be contiguous CUDA bfloat16 [M, 5120]");
-    TORCH_CHECK(w13.is_cuda() && w13.dim() == 2 && w13.scalar_type() == at::kByte && w13.is_contiguous()
+    at::Device const dev = x.device();
+    checkSameDevice(dev, w13, "sm103_fast_shared_fc1_swiglu", "w13");
+    checkSameDevice(dev, s13, "sm103_fast_shared_fc1_swiglu", "s13");
+    checkSameDevice(dev, out, "sm103_fast_shared_fc1_swiglu", "out");
+
+    TORCH_CHECK(w13.dim() == 2 && w13.scalar_type() == at::kByte && w13.is_contiguous()
             && w13.size(1) == sm103_moe::kFastSharedFc1Hidden && (w13.size(0) % 16) == 0,
         "sm103_fast_shared_fc1_swiglu: w13 must be contiguous CUDA uint8 [2*half_n, 5120] with half_n % 8 == 0");
-    TORCH_CHECK(s13.is_cuda() && s13.dim() == 2 && s13.scalar_type() == at::kByte && s13.is_contiguous()
-            && s13.size(0) == w13.size(0) && s13.size(1) == sm103_moe::kFastSharedFc1Hidden / 32,
+    TORCH_CHECK(s13.dim() == 2 && s13.scalar_type() == at::kByte && s13.is_contiguous() && s13.size(0) == w13.size(0)
+            && s13.size(1) == sm103_moe::kFastSharedFc1Hidden / 32,
         "sm103_fast_shared_fc1_swiglu: s13 must be contiguous CUDA uint8 [2*half_n, 160]");
     int64_t const halfN = w13.size(0) / 2;
-    TORCH_CHECK(out.is_cuda() && out.dim() == 2 && out.scalar_type() == at::kBFloat16 && out.is_contiguous()
-            && out.size(0) == x.size(0) && out.size(1) == halfN,
+    TORCH_CHECK(out.dim() == 2 && out.scalar_type() == at::kBFloat16 && out.is_contiguous() && out.size(0) == x.size(0)
+            && out.size(1) == halfN,
         "sm103_fast_shared_fc1_swiglu: out must be contiguous CUDA bfloat16 [M, half_n]");
     TORCH_CHECK(
         reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0 && reinterpret_cast<uintptr_t>(w13.data_ptr()) % 16 == 0,
         "sm103_fast_shared_fc1_swiglu: x and w13 data_ptr must be 16-byte aligned");
 
-    c10::cuda::CUDAGuard const deviceGuard(x.device());
+    c10::cuda::CUDAGuard const deviceGuard(dev);
     sm103_moe::FastSharedFc1Params params{};
     params.numTokens = static_cast<int32_t>(x.size(0));
     params.halfN = static_cast<int32_t>(halfN);
@@ -352,7 +460,7 @@ void sm103FastSharedFc1Swiglu(at::Tensor const& x, at::Tensor const& w13, at::Te
     params.enablePdl = enablePdl;
     params.releaseAfterWait = releaseAfterWait;
 
-    sm103_moe::runFastSharedFc1(params, at::cuda::getCurrentCUDAStream(x.get_device()));
+    sm103_moe::runFastSharedFc1(params, at::cuda::getCurrentCUDAStream(dev.index()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

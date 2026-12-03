@@ -81,6 +81,7 @@ __device__ __forceinline__ void mbarInit(uint64_t* bar, uint32_t count)
 __device__ __forceinline__ void mbarInitFence()
 {
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 }
 
 __device__ __forceinline__ void mbarArrive(uint64_t* bar)

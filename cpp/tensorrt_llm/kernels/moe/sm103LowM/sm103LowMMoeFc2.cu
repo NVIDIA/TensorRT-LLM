@@ -554,7 +554,7 @@ struct TmapPair
     CUtensorMap m32;
 };
 
-TmapPair const& getCachedW2Tmaps(void const* base, int64_t rows, int64_t colsBytes, int l2Promo)
+TmapPair getCachedW2Tmaps(void const* base, int64_t rows, int64_t colsBytes, int l2Promo)
 {
     static std::mutex sMutex;
     static std::map<std::tuple<int, void const*, int64_t, int64_t, int>, TmapPair> sCache;
@@ -692,7 +692,7 @@ void runLowMFc2(LowMFc2Params const& params, cudaStream_t stream)
 
     int64_t const rows = static_cast<int64_t>(params.numLocalExperts) * params.hiddenSize;
     int64_t const colsBytes = params.intermediateSize / 2;
-    TmapPair const& tp = getCachedW2Tmaps(params.w2, rows, colsBytes, params.l2Promo);
+    TmapPair const tp = getCachedW2Tmaps(params.w2, rows, colsBytes, params.l2Promo);
 
     switch (params.variant)
     {
