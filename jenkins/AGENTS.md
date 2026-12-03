@@ -31,13 +31,10 @@ is outside this setting's scope; a shared pod CPU limit is not a per-rank budget
 
 ## Coverage artifacts
 
-- Publish the compact coverage DB before rendering HTML. Report generation must open that
-  DB read-only, and report failure must not invalidate an already uploaded DB.
+- Publish a tarball containing the compact coverage DB before rendering HTML. Report generation
+  must open that DB read-only; report failure must not invalidate the published tarball.
 - Run synchronous AI failure analysis after result-artifact tasks complete so its request
   cannot consume their Jenkins timeout windows.
-- `CBTS_COVERAGE_MERGE_WORKERS` controls the experimental hierarchical reducer (default `1`).
-  Compare `1` and `2` on identical inputs in the two-CPU collection pod. Preserve every
-  input and process identity, and compare taints and outcomes as well as touch rows.
 
 ## Stage maintenance
 

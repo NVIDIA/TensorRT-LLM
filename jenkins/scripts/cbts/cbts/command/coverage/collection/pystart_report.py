@@ -23,10 +23,7 @@ import os
 import re
 import sqlite3
 import tempfile
-import time
 from collections import defaultdict
-from collections.abc import Iterator
-from contextlib import contextmanager
 from fnmatch import fnmatchcase
 from html import escape
 from pathlib import Path
@@ -36,8 +33,7 @@ import click
 from cbts.coverage.collection.compact_db import (
     SCHEMA_VERSION,
     canonicalize_path,
-    create_query_indexes,
-    merge_databases_parallel,
+    merge_databases,
     read_only_uri,
     validate_database,
 )
@@ -49,34 +45,12 @@ def canon(path: str, repository_root: str | None = None) -> str:
     return canonicalize_path(path, repository_root)
 
 
-@contextmanager
-def _timed_phase(phase: str) -> Iterator[None]:
-    started = time.monotonic()
-    try:
-        yield
-    finally:
-        click.echo(
-            f"CBTS coverage timing: phase={phase} seconds={time.monotonic() - started:.3f}",
-            err=True,
-        )
-
-
-def merge_to_sqlite(
-    pattern: str, out_path: str, *, workers: int = 1
-) -> tuple[sqlite3.Connection, int]:
+def merge_to_sqlite(pattern: str, out_path: str) -> tuple[sqlite3.Connection, int]:
     """Union every matching compact DB. Returns ``(connection, input_count)``."""
     # A broad caller glob may observe an atomic writer's in-progress `.sqlite.tmp` file.
     # Only published SQLite paths are valid reducer inputs.
     files = sorted(path for path in glob.glob(pattern) if path.endswith(".sqlite"))
-    with _timed_phase("merge"):
-        connection = merge_databases_parallel(files, out_path, workers=workers, query_indexes=False)
-    try:
-        with _timed_phase("indexes"):
-            create_query_indexes(connection)
-        return connection, len(files)
-    except sqlite3.Error:
-        connection.close()
-        raise
+    return merge_databases(files, out_path), len(files)
 
 
 def _collect_defs(node: ast.AST, prefix: str, rel: str, funcs: set[tuple[str, str]]) -> None:
@@ -262,13 +236,6 @@ def write_json(con: sqlite3.Connection, out_path: str) -> None:
     help="render an existing compact DB read-only, without merging or rewriting it",
 )
 @click.option(
-    "--merge-workers",
-    type=click.IntRange(min=1),
-    default=1,
-    show_default=True,
-    help="experimental parallel merge shards; 1 keeps the serial reducer",
-)
-@click.option(
     "--out-dir",
     default=None,
     help="directory for the split HTML report (index + per-file pages)",
@@ -283,14 +250,13 @@ def main(
     glob_pattern: str,
     out_sqlite: str | None,
     input_sqlite: str | None,
-    merge_workers: int,
     out_dir: str | None,
     out_json: str | None,
     source_root: str | None,
 ) -> None:
     """Merge compact CBTS coverage databases into a compact touch DB and reports."""
     if input_sqlite:
-        if out_sqlite or glob_pattern != ".cbtscov.*.sqlite" or merge_workers != 1:
+        if out_sqlite or glob_pattern != ".cbtscov.*.sqlite":
             raise click.UsageError("--input-sqlite cannot be combined with merge options")
         if not out_dir and not out_json:
             raise click.UsageError("--input-sqlite requires --out-dir or --out-json")
@@ -315,7 +281,7 @@ def main(
         fd, db_path = tempfile.mkstemp(prefix="cbts_merge_", suffix=".sqlite")
         os.close(fd)
     try:
-        con, n_data_files = merge_to_sqlite(glob_pattern, db_path, workers=merge_workers)
+        con, n_data_files = merge_to_sqlite(glob_pattern, db_path)
         try:
             _write_outputs(con, n_data_files, out_sqlite, out_dir, out_json, source_root)
         finally:
@@ -371,8 +337,7 @@ def _write_outputs(
     stored_meta = dict(con.execute("SELECT key, value FROM meta"))
     rate_line = stored_meta.get("coverage_rate", "")
     if source_root:
-        with _timed_phase("source-definitions"):
-            coverable_files, all_funcs = enumerate_defs(source_root)
+        coverable_files, all_funcs = enumerate_defs(source_root)
         touched_files = {
             r[0] for r in con.execute("SELECT DISTINCT file FROM touch_rows WHERE test != ''")
         } & coverable_files
@@ -403,12 +368,10 @@ def _write_outputs(
     if out_sqlite:
         print(f"wrote {out_sqlite}")
     if out_json:
-        with _timed_phase("json"):
-            write_json(con, out_json)
+        write_json(con, out_json)
         print(f"wrote {out_json}")
     if out_dir:
-        with _timed_phase("html"):
-            write_html_tree(out_dir, con, rate_line, n_tests, n_data_files)
+        write_html_tree(out_dir, con, rate_line, n_tests, n_data_files)
         print(f"wrote {out_dir}/index.html")
 
 

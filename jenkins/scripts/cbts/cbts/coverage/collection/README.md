@@ -27,10 +27,6 @@ same DB and `cbts_report/`. Each coverage stage has its own ten-minute timeout. 
 does not remove or rewrite the already published DB. The x86/SBSA early artifacts and selector
 lookup remain unchanged. Coverage archives stream through `gzip -1`.
 
-Both Python and Groovy log `CBTS coverage timing: phase=... seconds=...`, separating merge,
-indexes, source definitions, HTML, packing, and uploads. Compare the same retained inputs, source
-revision, CPU allocation, and compression level when evaluating a change.
-
 To render a DB without repeating the merge:
 
 ```bash
@@ -39,15 +35,10 @@ python3 -m cbts.command coverage collection pystart-report \
   --input-sqlite=cbts_touchmap.sqlite --out-dir=cbts_report
 ```
 
-For a hierarchical-merge experiment, pass `--merge-workers=2` when creating a DB, or set
-`CBTS_COVERAGE_MERGE_WORKERS=2` in the Jenkins build environment. The default is `1` (serial).
-The collection pod has two CPUs; compare one and two workers before enabling parallel reduction.
-Workers reduce balanced input shards without query indexes, then the parent unions the intermediate
-compact DBs and creates indexes once. Temporary intermediates are deleted on success or failure;
-any failed shard prevents publication. Compare logical touches, process identities, outcomes,
-taints, and diagnostics, since integer IDs and SQLite bytes can differ between merge orders.
-Use every original input, including later-stage data: the early architecture pair alone does not
-replace the final input set.
+Coverage collection is enabled only for jobs whose name matches `.*PostMerge.*`.
+A normal PR pipeline, including a PR's `--post-merge` test selection, does not enable that gate.
+PR CI can run the CPU regression tests for read-only rendering; exercising DB/report publication
+and the analysis ordering requires a dedicated Jenkins replay or a post-merge job using this code.
 
 ## Files
 
