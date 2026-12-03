@@ -31,8 +31,17 @@ from test_modeling_v2_deepseek_default_shards import (
 )
 from torch import nn
 
-from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayer, EplbLayers, EplbSlots
+from tensorrt_llm._torch.modeling_v2.catalog.moe import eplb as eplb_module
+from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import (
+    EplbLayer,
+    EplbLayers,
+    EplbSlots,
+    TokenView,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3 import routing
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default import (  # noqa: E501
+    modeling as M,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default import (  # noqa: E501
     weights as D,
 )
@@ -405,3 +414,103 @@ def test_dp_rows_pad_to_the_largest_rank_and_name_the_token_rows(counts, rows, w
     every gathered row is a token. A wrong range would skew the online EPLB statistic. Every
     rank's count stays with them, for the alltoall's rounds."""
     assert _DpRows.of(counts, rows) == want
+
+
+class _AlltoallHandle:
+    """A balancer layer handle under online EPLB that records what an alltoall layer asks of
+    it, in order."""
+
+    def __init__(self, histogram: torch.Tensor):
+        self.histogram = histogram
+        self.calls: list = []
+
+    def is_dynamic_routing(self):
+        return True
+
+    def start_wait_gpu_stage(self):
+        self.calls.append("wait")
+
+    def done_wait_gpu_stage(self):
+        self.calls.append("waited")
+
+    def update_local_statistic(self, ids, is_first_stage, is_last_stage):
+        self.calls.append(("count_own", ids.shape[0], is_first_stage, is_last_stage))
+
+    def get_local_statistic_tensor(self):
+        self.calls.append("histogram")
+        return self.histogram
+
+    def update_statistic_with_gathered_statistic(self, statistic):
+        self.calls.append(("gathered", statistic.tolist()))
+
+    def start_set_cpu_stage(self):
+        self.calls.append("set")
+
+
+@pytest.mark.parametrize("rank", [0, 1], ids=["with_tokens", "without_tokens"])
+def test_the_alltoall_trunk_hands_its_histogram_to_the_last_rounds_dispatch(rank, monkeypatch):
+    """`_experts_alltoall` under online EPLB, over two alltoall rounds in which only rank 0
+    holds tokens (5 at a capacity of 4): every round counts this rank's own tokens -- none on
+    rank 1 -- the last round's dispatch alone carries the rank's histogram, the balancer gets
+    what that dispatch gathered, once, and the layer goes back after the last round."""
+    experts, top_k, hidden, cap, counts = 8, 2, 32, 4, (5, 0)
+    histogram = torch.arange(experts, dtype=torch.int32)
+    gathered = torch.arange(2 * experts, dtype=torch.int32).reshape(2, experts)
+    dispatched: list = []
+
+    def route(chunk, *args):
+        n = chunk.shape[0]
+        ids = torch.arange(n * top_k, dtype=torch.int32).reshape(n, top_k) % experts
+        return torch.ones(n, top_k), ids
+
+    def dispatch(a2a, xq, xsf, slot_ids, topk_w, sizes, statistic):
+        dispatched.append((list(sizes), statistic))
+        return xq, xsf, slot_ids, topk_w
+
+    def quantize(chunk, *args):
+        n = chunk.shape[0]
+        return (
+            torch.zeros(n, hidden // 2, dtype=torch.uint8),
+            torch.zeros(n * hidden // 16, dtype=torch.uint8),
+        )
+
+    monkeypatch.setattr(eplb_module, "eplb_route", lambda ids, layer, offset: ids)
+    monkeypatch.setattr(M, "cublas_mm", lambda chunk, router: chunk)
+    monkeypatch.setattr(M, "noaux_tc_op", route)
+    monkeypatch.setattr(M, "fp4_quantize", quantize)
+    monkeypatch.setattr(M, "moe_alltoall_dispatch", dispatch)
+    monkeypatch.setattr(M, "moe_alltoall_gathered_statistic", lambda a2a: gathered)
+    monkeypatch.setattr(M, "moe_alltoall_combine_rows", lambda a2a, n, h: torch.zeros(n, h))
+    monkeypatch.setattr(M, "_received_in_runner_calls", lambda run, cap, rows, *received: rows)
+    monkeypatch.setattr(
+        M, "moe_alltoall_combine", lambda a2a, rows: torch.zeros(dispatched[-1][0][rank], hidden)
+    )
+
+    handle = _AlltoallHandle(histogram)
+    layer = EplbLayer(
+        handle, EplbSlots.without_eplb(experts, 2, rank), top_k=top_k, view=TokenView.ALLTOALL
+    )
+    pretrained = SimpleNamespace(
+        n_group=1, topk_group=1, num_experts_per_tok=top_k, routed_scaling_factor=1.0
+    )
+    core = SimpleNamespace(
+        model_config=SimpleNamespace(pretrained_config=pretrained),
+        alltoall=SimpleNamespace(trunk=SimpleNamespace(max_num_tokens_per_rank=cap)),
+        rank=rank,
+    )
+    weights = SimpleNamespace(eplb=layer, router=None, router_bias=None, moe_gscale=None)
+    out = M._experts_alltoall(core, weights, torch.zeros(counts[rank], hidden), counts)
+
+    assert out.shape == (counts[rank], hidden)
+    assert [sizes for sizes, _ in dispatched] == [[4, 0], [1, 0]]
+    assert dispatched[0][1] is None and dispatched[1][1] is histogram
+    own = (4, 1) if rank == 0 else (0, 0)
+    assert handle.calls == [
+        "wait",
+        "waited",
+        ("count_own", own[0], True, False),
+        ("count_own", own[1], False, True),
+        "histogram",
+        ("gathered", gathered.tolist()),
+        "set",
+    ]

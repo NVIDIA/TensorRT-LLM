@@ -576,7 +576,12 @@ an EPLB deployment only if its class lists the mode in `EPLB_MODES`.
     counts its own tokens, the forward's last dispatch carries
     `local_statistic()`, and `gathered()` hands the balancer every rank's
     histogram. Its expert calls pass `offset_by_ep_rank=True`, which spreads
-    the ranks' tokens over an expert's replicas.
+    the ranks' tokens over an expert's replicas. A layer registered with
+    `repeat_count` (a draft layer) passes `last=True` on the last round of
+    each pass, not only of the forward's last pass: the dispatch of the pass
+    that completes `repeat_count` carries the histogram, and a forward that
+    stops early carries none, so `release` completes an empty one on every
+    rank.
 
 **Grep.** `EPLB_MODES`, `moe_eplb_mode`, `eplb_slots`, `EplbLayer`,
 `EplbLayers`, `forward_scope`, `eplb_call`, `TokenView`, `eplb_route`,

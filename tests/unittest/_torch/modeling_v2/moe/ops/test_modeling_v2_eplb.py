@@ -1184,11 +1184,15 @@ def test_an_alltoall_layer_places_by_every_ranks_histogram() -> None:
         for updates in (True, False):
             balancer.set_iter_info(enable_statistic=True, enable_update_weights=updates)
             with MoeLoadBalancerIterContext(balancer):
-                routed = _route(eplb, own, last=True, offset_by_ep_rank=True)
-                mine = eplb.local_statistic()
-                assert mine is not None
-                eplb.gathered(torch.stack([mine, theirs]))
-                eplb.close()
+                # Hand the layer back even when a step fails, or shutting the balancer down
+                # waits for it forever.
+                try:
+                    routed = _route(eplb, own, last=True, offset_by_ep_rank=True)
+                    mine = eplb.local_statistic()
+                    assert mine is not None
+                    eplb.gathered(torch.stack([mine, theirs]))
+                finally:
+                    eplb.close()
         torch.cuda.synchronize()
 
         placement = eplb.balancer_layer.get_old_rank_expert_ids()
@@ -1202,12 +1206,14 @@ def test_an_alltoall_layer_places_by_every_ranks_histogram() -> None:
 
         balancer.set_iter_info(enable_statistic=True, enable_update_weights=False)
         with MoeLoadBalancerIterContext(balancer):
-            no_tokens = torch.empty((0, top_k), dtype=torch.int32, device="cuda")
-            _route(eplb, no_tokens, last=True, offset_by_ep_rank=True)
-            mine = eplb.local_statistic()
-            assert mine is not None and not torch.count_nonzero(mine), mine
-            eplb.gathered(torch.stack([mine, theirs]))
-            eplb.close()
+            try:
+                no_tokens = torch.empty((0, top_k), dtype=torch.int32, device="cuda")
+                _route(eplb, no_tokens, last=True, offset_by_ep_rank=True)
+                mine = eplb.local_statistic()
+                assert mine is not None and not torch.count_nonzero(mine), mine
+                eplb.gathered(torch.stack([mine, theirs]))
+            finally:
+                eplb.close()
         torch.cuda.synchronize()
     finally:
         balancer.shutdown()

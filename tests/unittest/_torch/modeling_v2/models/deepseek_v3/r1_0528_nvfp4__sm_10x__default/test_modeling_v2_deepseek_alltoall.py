@@ -31,8 +31,12 @@ pytestmark = pytest.mark.threadleak(enabled=False)
 
 WORLD = 4
 EXPERTS, HIDDEN, INTER, TOP_K = 256, 7168, 2048, 8
-#: tests/unittest/_torch/modeling_v2, where the FP4 MoE test helpers live.
-_HELPERS = str(Path(__file__).resolve().parents[3])
+#: tests/unittest/_torch/modeling_v2 and its `moe` directory: the FP4 MoE test helpers and
+#: the modules they import, which a fresh MPI worker does not find on its own.
+_HELPERS = (
+    str(Path(__file__).resolve().parents[3] / "moe"),
+    str(Path(__file__).resolve().parents[3]),
+)
 
 
 def _worker(case: dict) -> dict:
@@ -42,7 +46,7 @@ def _worker(case: dict) -> dict:
 
     import torch
 
-    sys.path.insert(0, case["helpers"])
+    sys.path[:0] = case["helpers"]
     from _fp4_moe_test_utils import _build, _calibrate_g2, _rand_activation, _scalars
 
     from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory

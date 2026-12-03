@@ -2085,13 +2085,16 @@ WIDE_TOKENS = 32 * 8192
 
 def _alltoall_rows(num_tokens, num_experts, off, num_local, gen):
     """Pre-routed rows as an alltoall delivers them to one rank: 40% hold a token with at
-    least one slot in the window, the rest are padding with every slot `-1`. A gathered
-    batch is the same with fewer padding rows; the kernel sees ids either way."""
-    ids = torch.rand(num_tokens, num_experts, device=DEV, generator=gen).topk(8, dim=1).indices
-    ids = ids.to(torch.int32)
+    least one slot in the window, first, and seven other distinct slots, the rest are
+    padding with every slot `-1`. A gathered batch is the same with fewer padding rows; the
+    kernel sees ids either way."""
+    scores = torch.rand(num_tokens, num_experts, device=DEV, generator=gen)
     valid = torch.rand(num_tokens, device=DEV, generator=gen) < 0.4
-    own = torch.randint(0, num_local, (int(valid.sum()),), device=DEV, generator=gen)
-    ids[valid, 0] = (off + own).to(torch.int32)
+    own = torch.randint(0, num_local, (num_tokens,), device=DEV, generator=gen)
+    rows = valid.nonzero().squeeze(1)
+    # Above every random score, so the top-8 takes the window's slot first and seven others.
+    scores[rows, off + own[rows]] = 2.0
+    ids = scores.topk(8, dim=1).indices.to(torch.int32)
     ids[~valid] = -1
     wts = torch.rand(num_tokens, 8, device=DEV, generator=gen).to(torch.bfloat16)
     return ids, wts
