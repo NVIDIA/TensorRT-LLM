@@ -2180,7 +2180,8 @@ def indivisible_mm_chunks(request: LlmRequest,
     """Aligned intervals that must be processed in a single prefill chunk.
 
     Runs without a unit boundary between them need the same chunk. The
-    prompt end is always a legal boundary even when it is unaligned.
+    prompt end is always a legal boundary even when it is unaligned, and so
+    is a branch snapshot point outside every run.
     """
     chunks: list[tuple[int, int]] = []
     for start, end in bidirectional_runs(request):

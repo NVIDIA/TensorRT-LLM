@@ -4976,8 +4976,8 @@ class TestMultimodalAwareChunkingV2:
         }
         return req
 
-    def _make_sched(self, *, chunk_unit_size=4, max_num_tokens=128):
-        mgr = make_kv_cache_manager(tokens_per_block=chunk_unit_size)
+    def _make_sched(self, *, chunk_unit_size=4, max_num_tokens=128, tokens_per_block=None):
+        mgr = make_kv_cache_manager(tokens_per_block=tokens_per_block or chunk_unit_size)
         return make_scheduler(
             mgr,
             max_num_tokens=max_num_tokens,
@@ -5052,6 +5052,16 @@ class TestMultimodalAwareChunkingV2:
         req.expect_snapshot_points = [192, 384]
         assert ids(sched.schedule_request([req], set()).context_requests) == [0]
         assert req.context_chunk_size == 384
+
+    def test_forced_snapshot_outside_images_ends_an_unaligned_chunk(self) -> None:
+        # A sliding-window chunk unit can be larger than the block a fork is aligned to.
+        sched = self._make_sched(chunk_unit_size=256, max_num_tokens=512, tokens_per_block=32)
+        sched.chunking_policy = ContextChunkingPolicy.FORCE_CHUNK
+        req = self._make_mm_req(0, 1024, [(66, 322), (600, 700)])
+        req.expect_snapshot_points = [192, 352]
+        assert ids(sched.schedule_request([req], set()).context_requests) == [0]
+        assert req.expect_snapshot_points == [352]
+        assert req.context_chunk_size == 352
 
 
 class TestPrefixAwareSkip:

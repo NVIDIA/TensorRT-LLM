@@ -1952,13 +1952,13 @@ class KVCacheV2Scheduler(RequestScheduler):
             # Snapshot boundaries can be shorter than chunk_unit_size.
             assert isinstance(req.expect_snapshot_points, list)
             if req.expect_snapshot_points and mm_runs:
-                # A branch snapshot is an optional reuse opportunity. Only a legal
-                # chunk end can publish it, even on an otherwise empty pass.
+                # A branch snapshot is an optional reuse opportunity. A point inside
+                # a bidirectional run cannot end a chunk, even on an otherwise empty pass.
                 lo = req.context_current_position
                 req.expect_snapshot_points = [
                     p
                     for p in req.expect_snapshot_points
-                    if p > lo and legal_chunk_end(req, lo, p, self.chunk_unit_size) == p
+                    if p > lo and clip_to_bidirectional_runs(mm_runs, p) == p
                 ]
             # With no remaining state to snapshot, avoid artificial boundaries.
             chunk_size = _get_forced_context_chunk_size(req)
@@ -1999,7 +1999,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             if chunk_size < pregrown:
                 return ScheduleAction.SKIP, 0, False
             chunk_size = pregrown
-        elif mm_runs:
+        elif mm_runs and not (force_chunk and _is_forced_context_chunk_boundary(req, chunk_size)):
+            # A kept snapshot point lies outside every run, so it may end the chunk unaligned.
             lo = req.context_current_position
             end = legal_chunk_end(req, lo, lo + chunk_size, self.chunk_unit_size)
             chunk_size = max(0, end - lo)

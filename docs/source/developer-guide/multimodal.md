@@ -69,11 +69,12 @@ prefill chunk. Gemma 4 E2B and E4B use causal attention for media. Chunked
 prefill of a request with declared spans requires the V2 KV scheduler.
 If V1 is active, disable chunked prefill to admit the request.
 
-V2 ends chunks outside the spans at a scheduler-aligned position or the prompt
-end. For example, when Gemma 3 uses a 256-token sliding-window chunk unit, two
-images with no aligned cut between them must fit together in one chunk. The
-largest such interval must fit in `max_num_tokens` at admission. During
-scheduling it must also fit in the budget left after decode.
+V2 ends chunks outside the spans at a scheduler-aligned position, a branch
+snapshot point, or the prompt end. For example, when Gemma 3 uses a 256-token
+sliding-window chunk unit, two images with no aligned cut between them must fit
+together in one chunk. The largest such interval must fit in `max_num_tokens`
+at admission. During scheduling it must also fit in the budget left after
+decode.
 
 V2 shortens a local or connector prefix hit that ends inside a declared span.
 For every request with declared spans, a connector offer received after the
