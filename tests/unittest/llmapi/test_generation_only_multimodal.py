@@ -535,17 +535,17 @@ def image_handoff(starts=(1, 2), sizes=(1, 1)):
 
 
 @pytest.mark.parametrize(
-    "raw,starts,sizes",
+    "raw,starts,sizes,match",
     [
-        (True, (1, 1), (1, 1)),
-        (False, (2, 1), (1, 1)),
-        (False, (1, 3), (1, 1)),
-        (True, (1, 2), (1,)),
-        (True, (1, 2), (2, 1)),
+        (True, (1, 1), (1, 1), "ordered and non-overlapping"),
+        (False, (2, 1), (1, 1), "ordered and non-overlapping"),
+        (False, (1, 3), (1, 1), "runs do not match the multimodal prompt"),
+        (True, (1, 2), (1,), "handle count 1 does not match item count 2"),
+        (True, (1, 2), (2, 1), "lengths do not match their prompt runs"),
     ],
     ids=["duplicate", "swapped", "text-gap", "missing-handle", "embedding-length"],
 )
-def test_rejected_encoder_handoff_retires_exports(llm, raw, starts, sizes):
+def test_rejected_encoder_handoff_retires_exports(llm, raw, starts, sizes, match):
     import base64
     from pathlib import Path
 
@@ -558,10 +558,10 @@ def test_rejected_encoder_handoff_retires_exports(llm, raw, starts, sizes):
     assert all(p.exists() for p in paths)
     ids = [0, 91, 91, 0]
     if raw:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=match):
             llm.preprocess(ids, SamplingParams(), disagg)
     else:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=match):
             submit(llm, PreprocessedInputs(ids), disagg)
     assert not any(p.exists() for p in paths)
     assert not llm._executor.requests
@@ -600,14 +600,19 @@ def test_prepared_prefill_conflict_is_request_local(llm, conflict):
     llm.input_processor = EncoderHandoffProcessor()
     ids = [0, 91, 91, 0]
     disagg = image_handoff()
+    if conflict == "rotary":
+        rotary = params(len(ids))
+        disagg.mrope_position_ids_handle = rotary.mrope_position_ids_handle
+        disagg.mrope_position_deltas_handle = rotary.mrope_position_deltas_handle
     prepared = llm.preprocess(ids, SamplingParams(), disagg)
     mm = prepared.multimodal_params
     if conflict == "digest":
         mm.multimodal_input.multimodal_hashes[0][0] = 3
+    elif conflict == "rotary":
+        mm.multimodal_data["mrope_config"]["mrope_position_deltas"] = None
     else:
         field, value = {
             "media": ("image", {}),
-            "rotary": ("mrope_config", {"x": 3}),
             "embeddings": ("multimodal_embedding", []),
         }[conflict]
         mm.multimodal_data[field] = value
@@ -640,7 +645,7 @@ def test_encoder_media_requires_portable_rotary_and_embeddings(llm):
         submit(llm, [0, 91, 91, 0], image_handoff())
     disagg = image_handoff(sizes=())
     disagg.multimodal_embedding_handles = None
-    with pytest.raises(ValueError, match="one embedding handle per item"):
+    with pytest.raises(ValueError, match="requires multimodal_embedding_handles"):
         submit(llm, PreprocessedInputs([0, 91, 91, 0]), disagg)
 
 
@@ -822,7 +827,14 @@ def test_prepared_evs_uses_final_video_layout(llm, case):
     if case in ("final", "hashless"):
         assert submit(llm, inputs, disagg) is mm
     else:
-        with pytest.raises(ValueError):
+        match = {
+            "swapped-runs": "position must match its first run",
+            "swapped-refs": "must match the video exports in order",
+            "wrong-length": "must match the video exports in order",
+            "wrong-frame": "shorter than its retained counts",
+            "uuid": "identity conflicts with the encoder",
+        }[case]
+        with pytest.raises(ValueError, match=match):
             submit(llm, inputs, disagg)
         assert not llm._executor.requests
 

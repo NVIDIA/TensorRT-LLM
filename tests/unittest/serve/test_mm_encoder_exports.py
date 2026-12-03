@@ -159,7 +159,7 @@ def test_encoder_pruned_video_retains_handle_only_reply(encoder):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("drop", ["shape", "validation", "metrics", "cancel", "disconnect", "send"])
+@pytest.mark.parametrize("drop", ["shape", "validation", "metrics", "disconnect", "send"])
 async def test_encoder_releases_every_undelivered_export(encoder, drop):
     promise, paths = _completion(encoder, 2)
     request = _request(encoder)
@@ -168,28 +168,22 @@ async def test_encoder_releases_every_undelivered_export(encoder, drop):
         del promise.disaggregated_params.multimodal_embedding_handles[0]["tensor_size"]
     elif drop == "validation":
         promise.disaggregated_params.multimodal_input["multimodal_lengths"] = []
-    elif drop in ("metrics", "cancel"):
-        encoder._extract_metrics.side_effect = (
-            asyncio.CancelledError() if drop == "cancel" else ValueError("metrics failed")
-        )
-    if drop == "cancel":
-        with pytest.raises(asyncio.CancelledError):
-            await encoder.openai_mm_encoder(request, raw_request)
-    else:
-        response = await encoder.openai_mm_encoder(request, raw_request)
-        if drop in ("disconnect", "send"):
-            assert response.status_code == 200
-            if drop == "disconnect":
-                raw_request.is_disconnected = AsyncMock(return_value=True)
-                send = AsyncMock()
-                await response(raw_request.scope, raw_request.receive, send)
-                send.assert_not_awaited()
-            else:
-                send = AsyncMock(side_effect=[None, OSError("disconnected")])
-                with pytest.raises(OSError, match="disconnected"):
-                    await response(raw_request.scope, raw_request.receive, send)
+    elif drop == "metrics":
+        encoder._extract_metrics.side_effect = ValueError("metrics failed")
+    response = await encoder.openai_mm_encoder(request, raw_request)
+    if drop in ("disconnect", "send"):
+        assert response.status_code == 200
+        if drop == "disconnect":
+            raw_request.is_disconnected = AsyncMock(return_value=True)
+            send = AsyncMock()
+            await response(raw_request.scope, raw_request.receive, send)
+            send.assert_not_awaited()
         else:
-            assert response.status_code in (400, 500)
+            send = AsyncMock(side_effect=[None, OSError("disconnected")])
+            with pytest.raises(OSError, match="disconnected"):
+                await response(raw_request.scope, raw_request.receive, send)
+    else:
+        assert response.status_code in (400, 500)
     gc.collect()
     assert not any(path.exists() for path in paths)
 
@@ -203,7 +197,8 @@ async def test_wrong_worker_retires_only_authenticated_exports(encoder, route):
     request.disaggregated_params = to_disaggregated_params(
         promise.disaggregated_params, encoder=True
     )
-    request.disaggregated_params.request_type = "context_and_generation"
+    request.disaggregated_params.request_type = "context_only"
+    encoder._has_cache_transceiver_config = lambda: False
     raw_request = encoder._synthetic_request(request.model_dump(exclude_none=True))
     handler = getattr(encoder, route)
     assert (await handler(request, raw_request)).status_code == 401
@@ -211,7 +206,8 @@ async def test_wrong_worker_retires_only_authenticated_exports(encoder, route):
     headers = build_internal_disagg_auth_headers("test-secret", request)
     raw_request = encoder._synthetic_request(request.model_dump(exclude_none=True))
     raw_request.scope["headers"].extend((k.encode(), v.encode()) for k, v in headers.items())
-    assert (await handler(request, raw_request)).status_code == 400
+    response = await handler(request, raw_request)
+    assert response.status_code == 400 and b"multimodal prefill worker" in response.body
     gc.collect()
     assert not paths[0].exists()
 

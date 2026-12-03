@@ -104,7 +104,9 @@ def _resolve_video_context_token_id(config: transformers.PretrainedConfig) -> in
     return -1 if token_id is None else token_id
 
 
-def _validate_retained_token_counts(counts, size, num_tubelets=None) -> None:
+def _validate_retained_token_counts(
+    counts: Any, size: int, num_tubelets: Optional[int] = None
+) -> None:
     if (
         not isinstance(counts, list)
         or (num_tubelets is not None and len(counts) != num_tubelets)
@@ -117,7 +119,12 @@ def _validate_retained_token_counts(counts, size, num_tubelets=None) -> None:
         )
 
 
-def _validate_prepared_evs_handoff(processor, ids, params, handles) -> None:
+def _validate_prepared_evs_handoff(
+    processor: "NemotronHMultimodalInputProcessor",
+    ids: List[int],
+    params: MultimodalParams,
+    handles: List[Dict[str, Any]],
+) -> None:
     """Check the finalized pruned prompt against the per-tubelet encoder outputs."""
     from tensorrt_llm.inputs.registry import _validate_embedding_handles, _validate_embedding_runs
 

@@ -36,6 +36,7 @@ from fastapi.responses import (FileResponse, JSONResponse, Response,
                                StreamingResponse)
 from pydantic import ValidationError
 from starlette.routing import Mount
+from starlette.types import Receive, Scope, Send
 from transformers import AutoProcessor
 
 from tensorrt_llm._startup import _StartupTimer
@@ -217,12 +218,14 @@ _msgpack_decoder = msgspec.msgpack.Decoder()
 class _EncoderResponse(JSONResponse):
     """Own the encoder exports until the HTTP response body has been sent."""
 
-    def __init__(self, content: dict, request: Request, exports: ExitStack):
+    def __init__(self, content: dict, request: Request,
+                 exports: ExitStack) -> None:
         super().__init__(content)
         self._request = request
         self._exports = exports.pop_all()
 
-    async def __call__(self, scope, receive, send):
+    async def __call__(self, scope: Scope, receive: Receive,
+                       send: Send) -> None:
         with self._exports:
             if self._request is not None and await self._request.is_disconnected(
             ):
@@ -1165,6 +1168,10 @@ class OpenAIServer(_VideoRoutesMixin):
                 return
             SharedTensorContainer.release_many(
                 params.multimodal_embedding_handles)
+            raise ValueError(
+                "A worker without cache_transceiver_config accepts encoder "
+                "embeddings only in a context_and_generation request without "
+                f"KV transfer fields, got {params.request_type}")
         elif (not request_requires_internal_disagg_auth(request)
               or self._has_cache_transceiver_config()):
             validate_internal_disagg_request(key, request, headers)
@@ -1176,7 +1183,10 @@ class OpenAIServer(_VideoRoutesMixin):
                                 raw_request: Request) -> None:
         params = request.disaggregated_params
         if params is not None and params.multimodal_embedding_handles is not None:
-            self._validate_internal_disagg_request(request, raw_request)
+            # Only the authenticated sender can transfer ownership of an export.
+            validate_internal_disagg_request(
+                getattr(self, "_internal_disagg_auth_key", None), request,
+                None if raw_request is None else raw_request.headers)
             SharedTensorContainer.release_many(
                 params.multimodal_embedding_handles)
             raise ValueError(

@@ -353,7 +353,10 @@ def _multimodal_params_have_encoder_features(
                       dict) and "encoder_input_features" in audio_data
 
 
-def _is_pruned_video_handoff(processor, handles, inputs) -> bool:
+def _is_pruned_video_handoff(
+        processor: BaseMultimodalInputProcessor,
+        handles: Optional[List[Dict[str, Any]]],
+        inputs: Union["PreprocessedInputs", Dict[str, Any]]) -> bool:
     if not _has_retained_token_counts(handles):
         return False
     from tensorrt_llm._torch.models.modeling_nemotron_h_multimodal import (
@@ -377,7 +380,10 @@ def _is_pruned_video_handoff(processor, handles, inputs) -> bool:
     return True
 
 
-def _validate_prepared_embedding_layout(processor, ids, params, disagg):
+def _validate_prepared_embedding_layout(processor: BaseMultimodalInputProcessor,
+                                        ids: List[int],
+                                        params: Optional[MultimodalParams],
+                                        disagg: DisaggregatedParams) -> None:
     """Check any spans declared by a Python descriptor-only handoff."""
     sizes = _validate_embedding_handles(processor,
                                         disagg.multimodal_embedding_handles)
@@ -398,7 +404,7 @@ def _validate_prepared_embedding_layout(processor, ids, params, disagg):
         identity = replace(identity)
         identity.validate_for_prompt(len(ids))
         if identity.multimodal_run_positions is None:
-            # Early Python snapshots described one contiguous span per item.
+            # A layout without run offsets has one contiguous span per item.
             identity = MultimodalInputLayout(ids, identity.multimodal_lengths,
                                              identity.multimodal_positions,
                                              sizes)
@@ -408,7 +414,8 @@ def _validate_prepared_embedding_layout(processor, ids, params, disagg):
         if record is not None:
             if len(record.multimodal_lengths) != len(sizes):
                 raise ValueError(
-                    "Encoder handoff requires one embedding handle per item")
+                    f"Encoder handoff embedding handle count {len(sizes)} does "
+                    f"not match item count {len(record.multimodal_lengths)}")
             embed, special_offsets = _validate_embedding_runs(
                 processor, ids, record, sizes)
     if embed is None:
@@ -467,8 +474,10 @@ def _encoder_item_digests(
             [uuids[m][i] for m, i in item_refs] if uuids is not None else None)
 
 
-def _encoder_input_from_item_lengths(inputs, prompt_token_ids, mm_params,
-                                     processor):
+def _encoder_input_from_item_lengths(
+        inputs: Dict[str, Any], prompt_token_ids: List[int],
+        mm_params: MultimodalParams,
+        processor: BaseMultimodalInputProcessor) -> MultimodalInput:
     """Use finalized encoder item sizes when the processor did not publish a KV record."""
     refs, sizes = mm_params.get_item_layout()
     if not sizes or any(size <= 0 for size in sizes):
@@ -1148,7 +1157,7 @@ class BaseLLM:
                     if disaggregated_params.multimodal_input is not None and not pruned_video:
                         if handles is None:
                             raise ValueError(
-                                "Encoder handoff requires one embedding handle per item"
+                                "Encoder handoff record requires multimodal_embedding_handles"
                             )
                         multimodal_params = self._restore_encoder_handoff(
                             prompt_token_ids, disaggregated_params,
@@ -1295,7 +1304,8 @@ class BaseLLM:
 
         if len(sizes) != len(record.multimodal_lengths):
             raise ValueError(
-                "Encoder handoff requires one embedding handle per item")
+                f"Encoder handoff embedding handle count {len(sizes)} does "
+                f"not match item count {len(record.multimodal_lengths)}")
         embed, special_offsets = _validate_embedding_runs(
             processor, ids, record, sizes)
         data = {
@@ -1502,7 +1512,7 @@ class BaseLLM:
                 and disaggregated_params.multimodal_input is not None
                 and not is_mm_disagg):
             raise ValueError(
-                "Encoder handoff requires one embedding handle per item")
+                "Encoder handoff record requires multimodal_embedding_handles")
         pruned_video = is_mm_disagg and _is_pruned_video_handoff(
             self.input_processor,
             disaggregated_params.multimodal_embedding_handles, inputs)
@@ -1515,7 +1525,8 @@ class BaseLLM:
             if inputs.get("multi_modal_data") is not None:
                 if layout is None:
                     raise ValueError(
-                        "Local media conflicts with encoder handoff")
+                        "Local media with an encoder handoff requires the "
+                        "encoder's multimodal_input_layout")
                 # A Python caller may pass its original media with the encoder result.
                 digests, uuids = _encoder_item_digests(
                     inputs, item_types=layout.item_types)

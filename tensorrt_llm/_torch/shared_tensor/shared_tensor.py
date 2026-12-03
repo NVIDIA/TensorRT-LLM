@@ -328,7 +328,9 @@ class SharedTensorContainer:
             raise ValueError(f"A {dtype} tensor cannot require gradients")
 
     @staticmethod
-    def _rebuild_cpu_storage(tensor_info: Dict[str, Any]):
+    def _rebuild_cpu_storage(
+        tensor_info: Dict[str, Any]
+    ) -> torch.storage.TypedStorage | torch.UntypedStorage:
         return reductions.rebuild_storage_filename(
             torch.storage.TypedStorage,
             base64.b64decode(tensor_info["manager_handle"]),

@@ -457,9 +457,29 @@ def test_legacy_image_handoff_still_works(video_handoff):
     ]
     includes_start = processor.get_mm_special_token_ids() is not None
     assert mm.multimodal_input.multimodal_lengths == [2 + int(includes_start)]
+    assert mm.multimodal_input.multimodal_run_positions == [2 - int(includes_start)]
+    assert ("special_token_offsets" in mm.multimodal_data) == includes_start
     handoff.mrope_position_deltas_handle = None
     with pytest.raises(ValueError, match="position IDs require position deltas"):
         llm._preprocess({"prompt": "video prompt"}, SamplingParams(max_tokens=1), handoff)
+
+
+@pytest.mark.parametrize("num_handles", [1, 2, 3])
+def test_unexpanded_mixed_prompt_keeps_item_order(video_handoff, num_handles):
+    """Expand an image and a video in prompt order, one handle per placeholder."""
+    processor, _, _ = video_handoff
+    start, end = _VISION_START_TOKEN_ID, _VISION_END_TOKEN_ID
+    ids = [start, _IMAGE_TOKEN_ID, end, 42, start, _VIDEO_TOKEN_ID, end]
+    handles = [{"tensor_size": [size, 16]} for size in (2, 3, 4)[:num_handles]]
+    if num_handles != 2:
+        with pytest.raises(ValueError, match=f"2 multimodal placeholders for {num_handles} "):
+            processor.build_disagg_prefill_multimodal_inputs({"prompt_token_ids": ids}, handles)
+        return
+    expanded, params = processor.build_disagg_prefill_multimodal_inputs(
+        {"prompt_token_ids": ids}, handles, mm_hashes=[[1] * 8, [2] * 8]
+    )
+    assert expanded == [start, *[_IMAGE_TOKEN_ID] * 2, end, 42, start, *[_VIDEO_TOKEN_ID] * 3, end]
+    assert params.item_metadata.item_refs == (("image", 0), ("video", 0))
 
 
 @pytest.mark.parametrize("invalid_layout", [[], "layout", {"prompt_token_ids": [1, 2]}])

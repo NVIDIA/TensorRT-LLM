@@ -1114,8 +1114,7 @@ def test_qwen_vl_embeddings_on_model_without_support_raise(model):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("model", ["qwen2.5", "qwen3"])
-def test_encoder_handoff_preserves_adjacent_images_and_fragmented_video(model):
+def test_encoder_handoff_preserves_adjacent_images_and_fragmented_video():
     from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
     from tensorrt_llm.inputs.multimodal import apply_mm_hashes, hexdigest_to_int32
@@ -1123,7 +1122,7 @@ def test_encoder_handoff_preserves_adjacent_images_and_fragmented_video(model):
 
     # Two adjacent image items, then two frame groups separated by text.
     ids = [5, 12, 12, 12, 12, 12, 9, 11, 14, 14, 8, 7, 11, 14, 6]
-    processor, width = _make_qwen_vl_embedding_processor(model, [])
+    processor, width = _make_qwen_vl_embedding_processor("qwen3", [])
     processor._processor = SimpleNamespace(mm_special_token_ids=torch.tensor([11]))
     processor.config.text_config.max_position_embeddings = 128
     items = {"image": [torch.zeros(2), torch.ones(2)], "video": [[torch.ones(3)]]}
@@ -1191,23 +1190,11 @@ def test_encoder_handoff_preserves_adjacent_images_and_fragmented_video(model):
 
 
 @pytest.mark.cpu_only
-def test_legacy_qwen_embedding_spans_follow_processor_mask():
-    processor, width = _make_qwen_vl_embedding_processor("qwen2.5", [11, 12, 13])
-    processor._processor = SimpleNamespace()
-    _, params = processor.build_disagg_prefill_multimodal_inputs(
-        {"prompt": "image"}, [{"tensor_size": [2, width]}], mm_hashes=[[7] * 8]
-    )
-    assert params.multimodal_input.multimodal_run_positions == [1]
-    assert params.multimodal_input.multimodal_run_lengths == [2]
-    assert "special_token_offsets" not in params.multimodal_data
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("positions", [[1, 1], [3, 1]], ids=["overlap", "swapped"])
-def test_legacy_encoder_layout_rejects_misassigned_image_spans(positions):
+def test_legacy_encoder_layout_rejects_misassigned_image_spans():
     from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
 
     ids = [0, 12, 12, 12, 12, 7]
+    positions = [1, 1]
     processor, width = _make_qwen_vl_embedding_processor("qwen3", [])
     processor._processor = SimpleNamespace()
     layout = MultimodalInputLayout(

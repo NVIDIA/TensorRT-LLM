@@ -1247,7 +1247,7 @@ class GenerationResult(GenerationResultBase):
         global_tracer().log_instant("result_step.get")
         self._consume_response(response)
 
-    def _consume_response(self, response):
+    def _consume_response(self, response: Any) -> None:
         # Keep worker death sticky across repeated result()/aresult() calls.
         if isinstance(response, EngineDeadError):
             self._terminal_error = response

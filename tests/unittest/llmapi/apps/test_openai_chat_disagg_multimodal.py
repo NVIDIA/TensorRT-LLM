@@ -298,6 +298,32 @@ def test_prepared_context_with_missing_handles_is_rejected(route_client, monkeyp
     assert "inputs" not in captured
 
 
+def test_context_only_handoff_without_transceiver_names_the_request_type(route_client):
+    client, captured = route_client
+    handle = SharedTensorContainer.from_tensor(torch.ones(2, 4)).dump_to_dict()
+    storage = Path("/dev/shm") / base64.b64decode(handle["storage_handle"]).decode().lstrip("/")
+    body = _chat_body(
+        "image_url",
+        {
+            "request_type": "context_only",
+            "multimodal_embedding_handles": [handle],
+            "multimodal_input": {
+                "multimodal_hashes": [[1] * 8],
+                "multimodal_positions": [1],
+                "multimodal_lengths": [2],
+            },
+        },
+    )
+    headers = build_internal_disagg_auth_headers(
+        "test-secret", ChatCompletionRequest.model_validate(body)
+    )
+    response = client.post("/v1/chat/completions", json=body, headers=headers)
+    assert response.status_code == 400 and "got context_only" in response.text
+    assert "inputs" not in captured
+    gc.collect()
+    assert not storage.exists()
+
+
 def test_pruned_video_export_is_retired_only_after_authentication(route_client, monkeypatch):
     client, _ = route_client
     released = []

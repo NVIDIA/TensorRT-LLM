@@ -121,10 +121,12 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
     ) -> Tuple[List[int], Optional[Dict[str, Dict[str, Any]]]]:
         """Replace each image placeholder with its number of visual tokens."""
         image_token_id = self.config.image_token_index
-        if prompt_token_ids.count(image_token_id) != len(
-                num_mm_tokens_per_placeholder):
+        num_placeholders = prompt_token_ids.count(image_token_id)
+        if num_placeholders != len(num_mm_tokens_per_placeholder):
             raise ValueError(
-                "Expected one image placeholder per multimodal item")
+                "Expected one image placeholder per multimodal item; got "
+                f"{num_placeholders} placeholders for "
+                f"{len(num_mm_tokens_per_placeholder)} items")
         lengths = iter(num_mm_tokens_per_placeholder)
         expanded = []
         for token in prompt_token_ids:

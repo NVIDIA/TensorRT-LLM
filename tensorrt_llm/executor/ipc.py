@@ -21,7 +21,7 @@ import threading
 import time
 import traceback
 from queue import Queue
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 import zmq
 import zmq.asyncio
@@ -262,7 +262,10 @@ class ZeroMqQueue:
                 else:
                     logger.error(f"Failed to send object: {obj}")
 
-    def _prepare_async_put(self, obj: Any, routing_id: Optional[bytes] = None):
+    def _prepare_async_put(
+            self,
+            obj: Any,
+            routing_id: Optional[bytes] = None) -> Awaitable[None]:
         """Prepare a queue message without starting the asynchronous send."""
         self.setup_lazily()
         self._check_thread_safety()

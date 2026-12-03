@@ -130,7 +130,7 @@ def _validate_embedding_runs(
     if isinstance(record, multimodal.MultimodalInputLayout):
         multimodal._validate_relayed_spans(record, len(ids))
         if offsets is None:
-            # Early Python layout snapshots described one contiguous span per item.
+            # A layout without run offsets has one contiguous span per item.
             starts, lengths = record.multimodal_positions, record.multimodal_lengths
             offsets = list(range(len(starts) + 1))
     if offsets is None or starts is None or lengths is None:
@@ -383,6 +383,11 @@ class BaseMultimodalInputProcessor(ABC):
                     "Encoder handles require an expanded prompt and multimodal runs"
                 )
             placeholder_ids = set(mm_token_ids.tolist())
+            num_placeholders = sum(token in placeholder_ids for token in ids)
+            if num_placeholders != len(lengths):
+                raise ValueError(
+                    f"Prompt has {num_placeholders} multimodal placeholders "
+                    f"for {len(lengths)} embedding handles")
             video_id = getattr(self.config, "video_token_id", None)
             frame_id = getattr(self.config, "vision_start_token_id", None)
             if frame_id is not None:
@@ -397,9 +402,6 @@ class BaseMultimodalInputProcessor(ABC):
                 if token not in placeholder_ids:
                     expanded.append(token)
                     continue
-                if len(types) == len(lengths):
-                    raise ValueError(
-                        "More multimodal placeholders than embedding handles")
                 size = lengths[len(types)]
                 framed = bool(expanded and expanded[-1] == frame_id)
                 positions.append(len(expanded) - int(framed))
@@ -409,9 +411,6 @@ class BaseMultimodalInputProcessor(ABC):
                     special_offsets.append(flat_offset)
                 flat_offset += counts[-1]
                 expanded.extend([token] * size)
-            if len(types) != len(lengths):
-                raise ValueError(
-                    "Fewer multimodal placeholders than embedding handles")
             layout = multimodal.MultimodalInputLayout(
                 prompt_token_ids=expanded,
                 multimodal_lengths=counts,
