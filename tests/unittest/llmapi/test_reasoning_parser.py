@@ -1652,6 +1652,10 @@ INK_IT = "<|content_invoke_tool_json|>"
         (f'{INK_MM}f{INK_IT}{{"name":"f","args":{{"s":"x{INK_EM}y"}}}}{INK_EM}{INK_END}',
          f'{INK_MM}f{INK_IT}{{"name":"f","args":{{"s":"x{INK_EM}y"}}}}{INK_EM}',
          ""),
+        # A call that is not complete JSON, or that the output cuts off, is dropped, not replayed.
+        (f'{INK_MM}f{INK_IT}{{"name":"f","args":{{{INK_EM}{INK_MM}{INK_CT}hi{INK_EM}{INK_END}',
+         "hi", ""),
+        (f'{INK_MM}f{INK_IT}{{"name":"f","args":{{"x":"ab', "", ""),
     ],
     ids=[
         "thought_then_answer",
@@ -1672,6 +1676,8 @@ INK_IT = "<|content_invoke_tool_json|>"
         "token_split_across_blocks",
         "inkling_v1_token_is_text",
         "end_token_in_a_tool_call_argument",
+        "dropped_tool_call",
+        "cut_off_tool_call",
     ])
 def test_inkling_reasoning_parser(text: str, content: str, reasoning: str):
     parser = ReasoningParserFactory.create_reasoning_parser("inkling")
@@ -1836,6 +1842,16 @@ def test_inkling_reasoning_parser_drops_many_tokens_in_linear_time():
     result = parser.parse(text)
     assert time.perf_counter() - began < 2.0
     assert result.content == "x" * 100 + " " * 100_000
+
+
+def test_inkling_reasoning_parser_reparses_malformed_calls_in_linear_time():
+    """A call that quotes many invocations makes the text after it be read again only once."""
+    text = (f'{INK_MM}f{INK_IT}{{"a":"x{INK_EM}' + f"{INK_IT}{INK_EM}" * 64000 +
+            f'"{INK_EM}')
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    began = time.perf_counter()
+    parser.parse(text)
+    assert time.perf_counter() - began < 3.0
 
 
 def test_inkling_reasoning_parser_streams_a_long_header_in_linear_time():

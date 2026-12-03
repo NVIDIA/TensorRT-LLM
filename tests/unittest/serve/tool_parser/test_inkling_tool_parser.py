@@ -385,8 +385,16 @@ def test_structure_info_round_trip():
         _call("f", {"text": " " * 64_000}).replace('{"name"', " " * 64_000 + '{"name"'),
         _call("f", {}) + IT * 8000,
         IT + "\n" * 4000,
+        f'{MM}f{IT}"{EM}"' * 4000 + f"{MM}{CT}The answer{EM}{EOS}",
+        f'{MM}f{IT}{{"a":"x{EM}' + f"{IT}{EM}" * 8000 + f'"{EM}',
     ],
-    ids=["whitespace_in_a_payload", "markers_after_the_last_end_token", "unfinished_whitespace"],
+    ids=[
+        "whitespace_in_a_payload",
+        "markers_after_the_last_end_token",
+        "unfinished_whitespace",
+        "calls_quoting_end_tokens",
+        "one_call_quoting_many_invocations",
+    ],
 )
 def test_one_shot_parse_is_linear(text):
     """No backtracking over whitespace, and no rescan from each marker after the last end token."""
@@ -486,9 +494,10 @@ def test_an_end_token_inside_an_argument_stays_in_it(content):
 
 
 def test_an_unbalanced_quote_does_not_swallow_what_follows():
-    """A payload that never becomes valid JSON ends at its first end token, as the format reads it.
+    """A payload an unbalanced quote leaves open ends at its first end token once sampling ends.
 
-    The answer and the call after it are then parsed as output, so they survive.
+    That is how the format reads it. The answer and the call after it are then parsed as output, so
+    they survive.
     """
     tools = _tools("f", "g")
     raw = (
@@ -540,7 +549,7 @@ def test_a_cut_off_call_is_dropped_whole():
 
 
 def test_a_call_missing_a_brace_does_not_hold_the_answer():
-    """An `<|end_message|>` outside a string ends a payload that is not complete JSON at once."""
+    """A payload that misses its closing brace ends at its own `<|end_message|>` at once."""
     tools = _tools("f")
     raw = f'{MM}f{IT}{{"name":"f","args":{{"x":1}}{EM}{MM}{CT}The answer{EM}{EOS}'
     reasoning = ReasoningParserFactory.create_reasoning_parser("inkling")
@@ -569,12 +578,13 @@ def test_both_parsers_end_a_call_at_the_same_token():
     "raw",
     [
         f'{MM}f{IT}{{"name":"f","args":{{"x":1}}{EM}' * 2000 + f"{MM}{CT}done{EM}",
-        f'{MM}f{IT}{{"x":"a{EM}"' * 4000,
+        f'{MM}f{IT}{{"x":"a{EM}"' * 4000 + EOS,
+        f'{MM}f{IT}"{EM}"' * 4000 + f"{MM}{CT}The answer{EM}{EOS}",
     ],
-    ids=["calls_missing_a_brace", "calls_ending_inside_a_string"],
+    ids=["calls_missing_a_brace", "calls_ending_inside_a_string", "calls_quoting_end_tokens"],
 )
 def test_malformed_calls_parse_in_linear_time(raw):
-    """No malformed call makes the text after it be parsed again for every later call."""
+    """Malformed calls cannot make the parsers read the rest of the output again once per call."""
     tools = _tools("f")
     began = time.perf_counter()
     one_shot = _through_both_parsers_one_shot(raw, tools)

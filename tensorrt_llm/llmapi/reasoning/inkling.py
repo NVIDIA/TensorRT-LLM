@@ -140,6 +140,10 @@ _STEP_CHARS = 4096
 # How much of a model-written payload a log line quotes.
 _LOGGED_CHARS = 200
 
+#: How much text one response may parse again, in characters, after malformed payloads that a
+#: later `<|end_message|>` shows to end at their first one.
+INKLING_MAX_REPARSE_CHARS = 1 << 20
+
 # A JSON string's escape, or a character that opens or closes a string, an object or an array.
 _JSON_LEX_RE = re.compile(r'\\.|[\\"{}\[\]]', re.DOTALL)
 _END_MESSAGE_RE = re.compile(re.escape(INKLING_END_MESSAGE))
@@ -153,7 +157,9 @@ class InklingInvocation:
     payload. One outside a string where the payload is not complete JSON, such as after an object
     that misses its closing brace, shows that the payload can never become valid JSON. Such a
     payload ends at its first `<|end_message|>`, as the checkpoint's `response_template` ends every
-    invocation, and the text after that token is output again.
+    invocation, and the text after that token is output again. When a later `<|end_message|>` shows
+    it, that text is parsed again: `reparse_budget` bounds how much of it the response may still
+    parse again. Past it, such a payload reads on to the end of the output, as if inside a string.
 
     When the output ends with the invocation open, its payload is complete if it is JSON, before a
     final `<|content_model_end_sampling|>` or without one. Otherwise every `<|end_message|>` it
@@ -169,10 +175,12 @@ class InklingInvocation:
     answer text after a call the model ended inside a string can complete that call.
 
     Only the characters that open or close strings, objects and arrays are read until an
-    `<|end_message|>` could end the payload, so a payload is parsed as JSON at most once.
+    `<|end_message|>` could end the payload, so a payload is parsed as JSON at most twice: at that
+    `<|end_message|>`, and when the output ends with it open.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, reparse_budget: int = INKLING_MAX_REPARSE_CHARS) -> None:
+        self._reparse_budget = reparse_budget
         self._parts: list[str] = []
         self._length = 0
         # The end of the fed text, held back while it may grow into an `<|end_message|>`.
@@ -190,6 +198,8 @@ class InklingInvocation:
         self.end_marker = ""
         #: The payload up to `end` is complete JSON.
         self.complete = False
+        #: How much of the text after `end` was read already and is parsed again.
+        self.reparsed = 0
 
     @property
     def text(self) -> str:
@@ -260,6 +270,10 @@ class InklingInvocation:
                 return True
             self._doomed = True
         if self._doomed:
+            if offset > self._first_end and self._reparse_budget <= 0:
+                # Past the response's budget: read on, as if inside a string; `finish` decides.
+                return False
+            self.reparsed = offset - self._first_end
             self._end(self._first_end, INKLING_END_MESSAGE, complete=False)
             return True
         return False
@@ -311,11 +325,11 @@ class InklingReasoningParser(BaseReasoningParser):
     invocation goes to content whole, with its header, marker and end token, because trtllm-serve
     runs the tool parser on this parser's content and the tool parser matches on that framing. It
     ends where `InklingInvocation` says, so an `<|end_message|>` inside a JSON string of its
-    arguments stays in its payload; a payload that ends without being complete JSON is dropped here
-    and replayed empty, so that both parsers drop the call at the same token. Image and XML blocks
-    are dropped. Message headers and text between blocks are framing and are dropped too. Text
-    before the first control token is content, so output without Inkling's markers passes through
-    unchanged.
+    arguments stays in its payload. A call whose payload ends without being complete JSON, or that
+    the output leaves unfinished, is dropped here and logged, so the tool parser never sees it.
+    Image and XML blocks are dropped. Message headers and text between blocks are framing and are
+    dropped too. Text before the first control token is content, so output without Inkling's
+    markers passes through unchanged.
 
     A reasoning, content or dropped block closes only at an end token, `<|end_message|>` or
     `<|content_model_end_sampling|>`. With `skip_special_tokens` off, a control token's text that the
@@ -323,7 +337,9 @@ class InklingReasoningParser(BaseReasoningParser):
     tokenizers is an example. Inside an open block such a token is therefore not structure, and a
     space stands for it, so that the text on either side cannot join into another token. For the
     same reason, a block's text starts with a space when its channel's text so far ends in the start
-    of a control token. Content never carries control-token text, except a tool invocation's.
+    of a control token. Content never carries control-token text, except a complete tool
+    invocation's: without a tool parser, as for a Chat Completions request without tools, the
+    client gets that invocation, framing included.
 
     Limits of the format: `ThinkingBudgetLogitsProcessor` cannot budget the thought, so a thinking
     budget is rejected on every route; Anthropic clients send thinking "adaptive" or set the effort
@@ -369,9 +385,11 @@ class InklingReasoningParser(BaseReasoningParser):
         self._header_parts: list[str] = []
         # Text held back while a later delta may still turn it into a control token.
         self._buffer = ""
-        # The open JSON tool invocation and the framing it is replayed with.
+        # The open JSON tool invocation, the framing it is replayed with, and how much text the
+        # response may still parse again after malformed payloads (`InklingInvocation`).
         self._invocation: Optional[InklingInvocation] = None
         self._invocation_head = ""
+        self._reparse_budget = INKLING_MAX_REPARSE_CHARS
         # The last characters of each channel's text, tool framing aside, and whether a block
         # opened since: its first text is kept apart from the start of a control token there.
         self._tails = {"content": "", "reasoning": ""}
@@ -396,8 +414,8 @@ class InklingReasoningParser(BaseReasoningParser):
         """Route what the stream left; the next stream starts afresh.
 
         An invocation the output leaves open ends as `InklingInvocation.finish` decides. Only one
-        payload per response falls back to its first `<|end_message|>`, so the text after it is
-        parsed again only once.
+        such payload per response falls back to its first `<|end_message|>`, so the text after it
+        is parsed again only once.
         """
         content: list[str] = []
         reasoning: list[str] = []
@@ -418,21 +436,41 @@ class InklingReasoningParser(BaseReasoningParser):
         return ReasoningParserResult(content="".join(content), reasoning_content="".join(reasoning))
 
     def _feed(self, text: str, content: list[str], reasoning: list[str]) -> None:
-        """Route `text` in bounded steps, holding back its end while a later delta may change it."""
-        for begin in range(0, len(text), _STEP_CHARS):
-            step, self._buffer = self._buffer + text[begin : begin + _STEP_CHARS], ""
-            self._consume(step, content, reasoning, final=False)
+        """Route `text` in bounded steps, holding back its end while a later delta may change it.
 
-    def _consume(self, text: str, content: list[str], reasoning: list[str], *, final: bool) -> None:
-        """Route `text`, holding back its end unless `final` while a later delta may change it."""
+        Longer text that a tool invocation leaves to parse again is routed in steps as well, before
+        what follows it.
+        """
+        pending = [(text, 0)]
+        while pending:
+            source, begin = pending.pop()
+            if begin >= len(source):
+                continue
+            pending.append((source, begin + _STEP_CHARS))
+            step, self._buffer = self._buffer + source[begin : begin + _STEP_CHARS], ""
+            rest = self._consume(step, content, reasoning, final=False)
+            if rest is not None:
+                pending.append((rest, 0))
+
+    def _consume(
+        self, text: str, content: list[str], reasoning: list[str], *, final: bool
+    ) -> Optional[str]:
+        """Route `text`, holding back its end unless `final` while a later delta may change it.
+
+        Returns, unrouted, the text after a tool invocation that ended in `text` when it is longer
+        than a step and `final` is not set; the caller routes it in steps.
+        """
         pos = 0
         while True:
             invocation = self._invocation
             if invocation is not None:
                 invocation.feed(text[pos:])
                 if invocation.end is None:
-                    return
-                text, pos = self._close_invocation(invocation, content) or "", 0
+                    return None
+                rest = self._close_invocation(invocation, content) or ""
+                if len(rest) > _STEP_CHARS and not final:
+                    return rest
+                text, pos = rest, 0
                 continue
             match = INKLING_CONTROL_RE.search(text, pos)
             if match is None:
@@ -448,24 +486,24 @@ class InklingReasoningParser(BaseReasoningParser):
         held_from = len(text) - (0 if final else inkling_partial_control_length(text[pos:]))
         self._route(text[pos:held_from], content, reasoning)
         self._buffer = text[held_from:]
+        return None
 
     def _close_invocation(self, invocation: InklingInvocation, content: list[str]) -> Optional[str]:
-        """Replay a JSON tool invocation for the tool parser; returns the text after its end.
+        """Replay a complete JSON tool invocation for the tool parser; returns the text after it.
 
-        A complete payload is replayed with the text that ends it. A payload that ended without
-        being complete JSON is dropped here and replayed empty, so that the tool parser drops the
-        call at the same `<|end_message|>` instead of reading on in this parser's content. An
-        unfinished invocation is replayed without a final `<|content_model_end_sampling|>`, so that
-        the tool parser leaves it unfinished too, and nothing follows it.
+        The invocation is replayed with the text that ends it. A call whose payload ended without
+        being complete JSON, or that the output leaves unfinished, is dropped here and logged, so
+        the tool parser never sees it; nothing follows an unfinished one.
         """
         self._invocation = None
         head, self._invocation_head = self._invocation_head, ""
         self._kind = "between"
+        self._reparse_budget -= invocation.reparsed
         if invocation.end is None:
-            payload = invocation.payload
-            if payload.endswith(INKLING_CONTENT_MODEL_END_SAMPLING):
-                payload = payload[: -len(INKLING_CONTENT_MODEL_END_SAMPLING)]
-            content.append(head + payload)
+            logger.warning(
+                "Dropping an Inkling tool call that the output leaves unfinished: "
+                f"{(head + invocation.payload)[:_LOGGED_CHARS]!r}"
+            )
             return None
         if invocation.complete:
             content.append(head + invocation.payload + invocation.end_marker)
@@ -474,7 +512,6 @@ class InklingReasoningParser(BaseReasoningParser):
                 "Dropping an Inkling tool call whose payload is not complete JSON: "
                 f"{invocation.payload[:_LOGGED_CHARS]!r}"
             )
-            content.append(head + invocation.end_marker)
         return invocation.rest
 
     def _route(self, segment: str, content: list[str], reasoning: list[str]) -> None:
@@ -511,7 +548,7 @@ class InklingReasoningParser(BaseReasoningParser):
                 self._kind, self._header_parts = "between", []
             return
         if kind == "tool":
-            self._invocation = InklingInvocation()
+            self._invocation = InklingInvocation(self._reparse_budget)
             self._invocation_head = "".join(self._header_parts) + token
         self._kind, self._header_parts = kind, []
         self._opened = kind in ("content", "reasoning")

@@ -21,6 +21,7 @@ from tensorrt_llm.llmapi.reasoning.inkling import (
     INKLING_CONTENT_MODEL_END_SAMPLING,
     INKLING_CONTROL_RE,
     INKLING_END_MESSAGE,
+    INKLING_MAX_REPARSE_CHARS,
     INKLING_MESSAGE_HEADER_RE,
     INKLING_MESSAGE_MODEL,
     INKLING_TOOL_CALL_MARKER,
@@ -62,10 +63,12 @@ class InklingToolParser(BaseToolParser):
     An invocation ends where `InklingInvocation` says: at the first `<|end_message|>` after which
     its payload is complete JSON, so one inside a string of the arguments stays in the arguments. A
     payload that can no longer become valid JSON ends at its first `<|end_message|>`, and the text
-    after that token is output again. A complete payload at the end of the output is a call even
-    without an end token. An invocation the output leaves unfinished is dropped, with what follows
-    its marker; after generation ended with `<|content_model_end_sampling|>`, one payload per
-    response ends at its first `<|end_message|>` instead.
+    after that token is output again; once a response has parsed `INKLING_MAX_REPARSE_CHARS`
+    characters again this way, such a payload reads on to the end of the output. A complete payload
+    at the end of the output is a call even without an end token. An invocation the output leaves
+    unfinished is dropped, with what follows its marker; after generation ended with
+    `<|content_model_end_sampling|>`, one such payload per response ends at its first
+    `<|end_message|>` instead.
 
     Text before, between and after the invocations is content. Message headers and control tokens
     are framing and are removed from it, from each text segment on its own and in one pass. The
@@ -87,8 +90,10 @@ class InklingToolParser(BaseToolParser):
         # searched with for a token split across the two; None while no header waits.
         self._header_parts: Optional[list[str]] = None
         self._header_tail = ""
-        # The open invocation, if any.
+        # The open invocation, if any, and how much text the response may still parse again after
+        # malformed payloads (`InklingInvocation`).
         self._invocation: Optional[InklingInvocation] = None
+        self._reparse_budget = INKLING_MAX_REPARSE_CHARS
 
     def has_tool_call(self, text: str) -> bool:
         return self.bot_token in text
@@ -117,14 +122,23 @@ class InklingToolParser(BaseToolParser):
         normal: list[str] = []
         calls: list[ToolCallItem] = []
         # Bounded steps: the text after a call that ends in the middle of a step is copied once
-        # per call, so this keeps that copying linear in the output.
-        for begin in range(0, len(new_text), _STEP_CHARS):
-            text: Optional[str] = new_text[begin : begin + _STEP_CHARS]
+        # per call, so this keeps that copying linear in the output. Longer text that a call
+        # leaves to parse again is parsed in steps as well, before what follows it.
+        pending = [(new_text, 0)]
+        while pending:
+            source, begin = pending.pop()
+            if begin >= len(source):
+                continue
+            pending.append((source, begin + _STEP_CHARS))
+            text: Optional[str] = source[begin : begin + _STEP_CHARS]
             while text is not None:
                 invocation, header_parts = self._invocation, self._header_parts
                 if invocation is not None:
                     invocation.feed(text)
                     text = None if invocation.end is None else self._close(invocation, tools, calls)
+                    if text is not None and len(text) > _STEP_CHARS:
+                        pending.append((text, 0))
+                        text = None
                 elif header_parts is not None:
                     text = self._feed_header(header_parts, text, normal)
                 else:
@@ -135,7 +149,7 @@ class InklingToolParser(BaseToolParser):
         """Report what the stream left when generation ended.
 
         An open invocation ends as `InklingInvocation.finish` decides, and the text after it is
-        parsed as more output; only one payload per response falls back to its first
+        parsed as more output; only one such payload per response falls back to its first
         `<|end_message|>`, so that text is parsed again only once. A held partial control token is
         text. A pending tool header and an unfinished invocation are dropped.
         """
@@ -154,6 +168,7 @@ class InklingToolParser(BaseToolParser):
         if self._header_parts is None:
             normal.append(self._clean_normal_text(self._buffer))
         self._buffer = self._header_tail = ""
+        self._reparse_budget = INKLING_MAX_REPARSE_CHARS
         self._header_parts = None
         self._current_header_name = None
         return StreamingParseResult(normal_text="".join(normal), calls=calls)
@@ -198,7 +213,7 @@ class InklingToolParser(BaseToolParser):
 
     def _open(self, header_name: Optional[str]) -> None:
         self._current_header_name = header_name
-        self._invocation = InklingInvocation()
+        self._invocation = InklingInvocation(self._reparse_budget)
 
     def _close(
         self, invocation: InklingInvocation, tools: list[Tool], calls: list[ToolCallItem]
@@ -206,11 +221,10 @@ class InklingToolParser(BaseToolParser):
         """Report an invocation's call; returns the text after its end, None if it is unfinished."""
         self._invocation = None
         header_name, self._current_header_name = self._current_header_name, None
+        self._reparse_budget -= invocation.reparsed
         if invocation.end is None:
             return None
-        # An empty payload is one the reasoning parser already dropped and logged.
-        if invocation.payload.strip():
-            calls.extend(self._report_call(invocation.payload, tools, header_name))
+        calls.extend(self._report_call(invocation.payload, tools, header_name))
         return invocation.rest
 
     def _report_call(
