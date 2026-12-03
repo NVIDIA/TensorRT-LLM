@@ -589,6 +589,7 @@ def test_mxfp8_compile_skips_context_dispatch(
         "_FLASHINFER_MXFP8_AUTOTUNE_ACTIVE",
         "_FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE",
         "_MXFP8_NATIVE_DISPATCH_ACTIVE",
+        "_MXFP8_CUTE_DSL_DISPATCH_ACTIVE",
     ):
         monkeypatch.setattr(
             linear_module, name, SimpleNamespace(get=Mock(side_effect=AssertionError))

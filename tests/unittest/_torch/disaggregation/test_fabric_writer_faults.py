@@ -173,7 +173,7 @@ def test_event_record_failure(fw, drain_fails):
     cuda = _Cuda(fail_record=True, fail_stream_sync=drain_fails)
     w, agent, peer, job = _writer(fw, cuda)
     status = w.submit(job)
-    job.done.wait(30)
+    assert job.done.wait(30), "fabric dispatcher did not complete the job"
     polled_before_wait = status.is_completed()
     ok = status.wait()
     stops = _install_stop_hook(fw)

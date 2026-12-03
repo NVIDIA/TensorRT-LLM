@@ -83,6 +83,7 @@ def _executor(*, build=True, genprep=True, in_loop=True, rank=0):
     ex._mm_encoder_item_scheduling_enabled = False
     ex._validate_request = Mock()
     ex._handle_errors = Mock()
+    ex._fatal_error = None
     ex._disagg_coordinator = Mock()
     ex.kv_cache_transceiver = None
     ex.model_engine = Mock()
@@ -152,6 +153,7 @@ def test_postlaunch_builds_then_waits_then_prepares_without_collectives(monkeypa
 
     assert order == ["build", "wait", "prep"]
     assert [r.py_request_id for r in ex.active_requests] == [1, 2]
+    assert ex._validate_request.call_count == 2
     ex.disagg.receive_gen_init.assert_called_once_with(gen_init)
     assert ex._postlaunch_items == [] and ex._postlaunch_gen_init == []
     assert ex.dist.calls == []

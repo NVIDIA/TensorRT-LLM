@@ -731,12 +731,15 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
         self, bufs, topk_weights: torch.Tensor, launch_max_t: int, num_tokens: int
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         self._last_staged_T[launch_max_t] = num_tokens
-        return (
+        staged = (
             bufs.topk_idx_local[:num_tokens],
             topk_weights[:num_tokens],
             bufs.activation[:num_tokens],
             bufs.activation_sf[:num_tokens],
         )
+        # The stock run_moe launches these very views from the bucket without staging them again.
+        self._prestaged = (bufs.topk_idx_local, *staged)
+        return staged
 
     def _route_quant_port_quantizer(self, x: torch.Tensor, bufs, num_tokens: int):
         """FlashInfer's NVFP4 quantizer when the seat runs as the routing launch plus that quantizer, else None.
@@ -823,7 +826,9 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
         num_tokens,
         top_k,
         stage_activation,
+        stage_weights=True,
         replica_plan=None,
+        live_row_word=None,
     ) -> None:
         """Skips what ``try_fused_route_quant`` already wrote into these buffers."""
         staged = (
@@ -842,7 +847,9 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
                 num_tokens=num_tokens,
                 top_k=top_k,
                 stage_activation=stage_activation,
+                stage_weights=stage_weights,
                 replica_plan=replica_plan,
+                live_row_word=live_row_word,
             )
             pad_mask = self._take_pad_mask(num_tokens)
             if pad_mask is not None:
@@ -850,7 +857,7 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
                 bufs.topk_idx_local[:num_tokens, :top_k].masked_fill_(pad, -1)
                 bufs.topk_weights[:num_tokens, :top_k].masked_fill_(pad, 0.0)
             return
-        if topk_weights.data_ptr() != bufs.topk_weights.data_ptr():
+        if stage_weights and topk_weights.data_ptr() != bufs.topk_weights.data_ptr():
             bufs.topk_weights[:num_tokens, :top_k].copy_(topk_weights, non_blocking=True)
         self._last_staged_T[bufs.topk_idx_local.shape[0]] = num_tokens
 

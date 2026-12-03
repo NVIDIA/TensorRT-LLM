@@ -54,7 +54,11 @@ def test_the_scatter_is_ordered_only_with_an_active_agent_bounce(
 
 def test_the_executor_arms_the_execution_stream_only_after_warmup():
     class _Transceiver:
+        def __init__(self):
+            self.calls = []
+
         def set_execution_stream(self, stream):
+            self.calls.append(stream)
             return True
 
     ex = py_executor.PyExecutor.__new__(py_executor.PyExecutor)
@@ -62,5 +66,7 @@ def test_the_executor_arms_the_execution_stream_only_after_warmup():
     ex.execution_stream = SimpleNamespace(cuda_stream=0x5150)
     ex._is_warmup = True
     assert ex._arm_kv_transfer_order_stream() is False
+    assert ex.kv_cache_transceiver.calls == []
     ex._is_warmup = False
     assert ex._arm_kv_transfer_order_stream() is True
+    assert ex.kv_cache_transceiver.calls == [ex.execution_stream]

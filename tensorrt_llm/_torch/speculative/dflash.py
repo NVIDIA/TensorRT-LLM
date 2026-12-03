@@ -633,13 +633,11 @@ _DISAGG_DRAFT_CTX_MAP_CAP = 8192
 # after the transfer (an unpaired draft pool publishes nothing to its radix tree). The store skips those rows: no
 # fc + hidden_norm projection, no K / V GEMM, no paged write. The slot's context length still advances over them, so
 # positions, the shipped (ctx_len, ctx_base) and every row that can be read are unchanged.
-# ``_WINDOWED_CTX_STORE_MARGIN`` extra rows (default 1024, a multiple of every page and attention tile size in use)
+# ``_WINDOWED_CTX_STORE_MARGIN`` extra rows (1024, a multiple of every page and attention tile size in use)
 # stay stored below the reach, so no attention tile that starts below the window lands on a page this store skipped.
 # Kill switch: TRTLLM_DFLASH_DISABLE_WINDOWED_CTX_STORE=1 (every prompt row stored).
 _WINDOWED_CTX_STORE_OFF = env_switch("TRTLLM_DFLASH_DISABLE_WINDOWED_CTX_STORE") is True
-_WINDOWED_CTX_STORE_MARGIN = max(
-    0, int(os.environ.get("TRTLLM_DFLASH_WINDOWED_CTX_STORE_MARGIN", "1024"))
-)
+_WINDOWED_CTX_STORE_MARGIN = 1024
 
 
 def windowed_ctx_store_skip_rows(
@@ -2906,6 +2904,7 @@ class DFlashWorker(SpecWorkerBase):
                     else self._ctx_page_table,
                     self._ctx_kv_buf,
                 ):
+                    self._after_context_chunk(req_id, slot, end)
                     offset += slen
                     continue
                 # Precompute post-norm/post-RoPE K,V for this prefill chunk

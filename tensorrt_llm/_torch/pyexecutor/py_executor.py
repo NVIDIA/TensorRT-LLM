@@ -102,11 +102,9 @@ from ..moe.fused_moe.moe_warmup_placement import \
 from ..moe.fused_moe.moe_warmup_placement import \
     on_executor_step as moe_warmup_placement_step
 from ..speculative.drafter import Drafter
-from ..speculative.interface import OneModelSamplingParams
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
-from ..speculative.utils import (disagg_gen_first_draft_tokens,
-                                 get_static_draft_len, update_draft_len)
+from ..speculative.utils import get_static_draft_len, update_draft_len
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
@@ -2736,6 +2734,10 @@ class PyExecutor:
         request outlives the iteration that produced it.
         """
         if not (self._postlaunch_items or self._postlaunch_gen_init):
+            return
+        if self._fatal_error is not None:
+            # The fatal drain in _handle_errors failed the staged items.
+            self._postlaunch_items, self._postlaunch_gen_init = [], []
             return
         built = self._build_staged_requests()
         if self.enable_iter_perf_stats:
@@ -13295,20 +13297,29 @@ class PyExecutor:
             req.decoding_iter = 1
             req.py_decoding_iter = 1
             first_gen_tokens = req.context_phase_params.first_gen_tokens
-            # Context drafts padded to this server's draft width; see
-            # disagg_gen_first_draft_tokens for the rejection-sampling rules.
-            spec_config = getattr(self.model_engine, "spec_config", None)
-            use_rejection_sampling = (self.enable_spec_decode and getattr(
-                spec_config, "use_rejection_sampling", False))
-            req.py_draft_tokens, needs_onehot = disagg_gen_first_draft_tokens(
-                req.context_phase_params.draft_tokens,
-                spec_config,
-                self.enable_spec_decode,
-                self.model_engine.max_total_draft_tokens
-                if self.enable_spec_decode else 0,
-                is_greedy=(use_rejection_sampling and
-                           OneModelSamplingParams.of_request(req).is_greedy))
-            if needs_onehot:
+            ctx_draft_tokens = req.context_phase_params.draft_tokens
+            if not ctx_draft_tokens and self.enable_spec_decode:
+                # CTX has no speculative decoding — fill dummy draft tokens
+                # so model_engine builds the correct input shape (1 + draft_len
+                # tokens per gen request). Dummies will be rejected on verify,
+                # and the draft model will produce real tokens for next step.
+                ctx_draft_tokens = [0
+                                    ] * self.model_engine.max_total_draft_tokens
+            elif (self.enable_spec_decode and len(ctx_draft_tokens)
+                  < self.model_engine.max_total_draft_tokens):
+                # A CTX with a smaller max_draft_len than this GEN: pad to the
+                # GEN's draft width; like the dummies above, the padding is
+                # rejected on verify.
+                ctx_draft_tokens = list(ctx_draft_tokens) + [0] * (
+                    self.model_engine.max_total_draft_tokens -
+                    len(ctx_draft_tokens))
+            req.py_draft_tokens = [] if ctx_draft_tokens is None else ctx_draft_tokens
+            # This server wrote no draft distribution for the drafts received
+            # from the context server; rejection sampling verifies them against
+            # the one-hot row, which is exact for any fixed draft token.
+            if (self.enable_spec_decode
+                    and self.model_engine.spec_config is not None
+                    and self.model_engine.spec_config.use_rejection_sampling):
                 req.py_needs_onehot_draft_probs = True
             beam_width = req.py_beam_width
             if not self._update_sampler_state_for_disagg_gen_request(
@@ -14088,6 +14099,18 @@ class PyExecutor:
                                            self.executor_request_queue):
                 if (self.gather_all_responses
                         or self.dist.rank == 0) and item.request is not None:
+                    waiting_responses.append(
+                        (item.id,
+                         LlmResponse(request_id=item.id,
+                                     error_msg=error_msg,
+                                     client_id=getattr(item.request,
+                                                       'client_id', None))))
+            # Items staged for post-launch admission left the queue but are
+            # not active yet; fail them here too. Staged items are this rank's
+            # own, so every rank answers for its items (the gather collects).
+            staged, self._postlaunch_items = self._postlaunch_items or [], []
+            for item in staged:
+                if item.request is not None:
                     waiting_responses.append(
                         (item.id,
                          LlmResponse(request_id=item.id,

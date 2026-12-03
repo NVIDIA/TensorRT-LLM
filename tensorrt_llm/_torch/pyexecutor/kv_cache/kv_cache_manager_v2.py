@@ -3237,7 +3237,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # content or any reported count.
         self._guard_page_fill, self._guard_page_value = _read_guard_page_setting()
         if (
-            not self._guard_page_fill
+            self._guard_page_value is None
             and self.is_draft
             and draft_kv_reserve_guard
             and spec_config is not None

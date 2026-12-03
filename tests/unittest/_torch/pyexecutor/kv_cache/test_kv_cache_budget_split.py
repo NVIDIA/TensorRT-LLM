@@ -2777,9 +2777,12 @@ def test_standalone_draft_mirror_window_counts_the_slot_trail(monkeypatch):
     windows = [4096, 2048]
     creator._get_draft_max_attention_window = lambda max_seq_len, config: list(windows)
     monkeypatch.setattr(util_mod, "draft_prompt_lookahead", lambda config: 7)
-    monkeypatch.setattr(
-        kvcm, "_draft_slot_trail_tokens", lambda config, *, is_draft, tokens_per_block: 64
-    )
+
+    def _trail(config, *, is_draft, tokens_per_block):
+        assert is_draft is True and tokens_per_block == 64
+        return 64
+
+    monkeypatch.setattr(kvcm, "_draft_slot_trail_tokens", _trail)
     config = SimpleNamespace(enable_block_reuse=True)
     expected = max(
         kvcm._extend_swa_windows_for_reuse(

@@ -4,7 +4,6 @@
 
 * ``write_padding_onehot_draft_probs`` / ``write_context_onehot_draft_probs`` equal an advanced-index write and, with
   the ``context_onehot_index_fill`` opt-in, issue no host sync.
-* A disaggregated generation request verifies dummy tokens against the one-hot row under rejection sampling.
 """
 
 import types
@@ -13,7 +12,6 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpecWorkerBase
-from tensorrt_llm._torch.speculative.utils import disagg_gen_first_draft_tokens
 
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
@@ -53,23 +51,3 @@ def test_onehot_writes_match_an_indexed_write_without_sync():
     finally:
         torch.cuda.set_sync_debug_mode(previous)
     assert torch.equal(metadata.draft_probs, expected)
-
-
-K = 3
-
-
-REJ = types.SimpleNamespace(use_rejection_sampling=True)
-STRICT = types.SimpleNamespace(use_rejection_sampling=False)
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "ctx_drafts, policy, spec, expected",
-    [
-        ([5, 6, 7], REJ, True, ([0] * K, True)),
-        ([5], STRICT, True, ([5, 0, 0], False)),
-        (None, REJ, False, ([], False)),
-    ],
-)
-def test_disagg_gen_first_draft_tokens(ctx_drafts, policy, spec, expected):
-    assert disagg_gen_first_draft_tokens(ctx_drafts, policy, spec, K) == expected

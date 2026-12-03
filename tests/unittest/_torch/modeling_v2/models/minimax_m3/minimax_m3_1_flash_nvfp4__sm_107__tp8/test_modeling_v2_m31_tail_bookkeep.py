@@ -99,6 +99,7 @@ def test_rng_rows_in_a_cuda_graph_match_the_in_tree_rows():
         graph.replay()
         want = _rows(interface.SpecWorkerBase._rng_state_per_request, worker, off)
         torch.cuda.synchronize()
-        for got, ref in zip(captured, want):
+        assert captured and len(captured) == len(want), params
+        for got, ref in zip(captured, want, strict=True):
             assert got.dtype == ref.dtype == torch.int64 and got.is_contiguous(), params
             assert torch.equal(got, ref), f"{params}: {got.tolist()} vs {ref.tolist()}"

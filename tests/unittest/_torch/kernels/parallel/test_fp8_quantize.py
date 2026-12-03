@@ -368,8 +368,10 @@ def _mxfp8_edge_inputs():
 
 @pytest.mark.skipif(getSMVersion() != 107,
                     reason="the tile and 16-element paths run on SM107 only")
-@pytest.mark.skipif(os.environ.get("TRTLLM_DISABLE_MXFP8_QUANT_16ELT") == "1",
-                    reason="the 16-element path is disabled in this process")
+@pytest.mark.skipif(
+    os.environ.get("TRTLLM_DISABLE_MXFP8_QUANT_16ELT") == "1"
+    or os.environ.get("TRTLLM_DISABLE_MXFP8_QUANT_TILE128X4") == "1",
+    reason="the tile or 16-element path is disabled in this process")
 def test_mxfp8_quantize_16elt_matches_8elt(tmp_path):
     """The tile and 16-element MXFP8 paths write the 8-element path's bytes."""
     subprocess.run(

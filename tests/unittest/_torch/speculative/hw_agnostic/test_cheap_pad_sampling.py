@@ -64,6 +64,9 @@ def test_cheap_pad_matches_zeroed_logits_probs():
 
     off = torch.softmax(_zeroed_padding(logits, meta, 3) / temperatures[:, None], -1)
     masked = SpecWorkerBase._zero_padding_rows(logits, meta, 0, 3, 3)
+    assert torch.equal(masked[:6], logits[:6])
+    assert (masked[6:, 0] == interface._PADDING_ONEHOT_LOGIT).all()
+    assert (masked[6:, 1:] == 0).all()
     probs = torch.softmax(masked / temperatures[:, None], -1)
     on = SpecWorkerBase._uniform_padding_probs(probs, meta, 0, 3, 3)
     assert torch.equal(on[:6], off[:6])

@@ -1015,7 +1015,7 @@ void BounceReceiver::scatterWorkerLoop()
                 syncErr = waitScatter(ctx, launchStream, eventRecorded);
             }
             destinationDrained
-                = syncErr == cudaSuccess && (launchErr == cudaSuccess || cudaStreamQuery(ctx->stream) == cudaSuccess);
+                = syncErr == cudaSuccess && (launchErr == cudaSuccess || cudaStreamQuery(launchStream) == cudaSuccess);
             bool const ok = srcInBounds && launchErr == cudaSuccess && syncErr == cudaSuccess;
             if (!ok)
             {

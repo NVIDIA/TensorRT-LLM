@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU test for the MiniMax-M3.1 MegaMoE local runner: FASTLAUNCH never replays a launch recorded against
-workspaces that died, were recycled or were fenced again."""
+"""CPU tests for the MiniMax-M3.1 MegaMoE local backend: FASTLAUNCH never replays a launch recorded against
+workspaces that died, were recycled or were fenced again, and the stock run_moe takes the backend's staging."""
 
 import weakref
 
@@ -13,6 +13,8 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.moe.megamoe_local imp
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.moe.megamoe_local import local_runner
 from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe_op
+from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
+from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl as mm
 
 pytestmark = pytest.mark.cpu_only
 
@@ -98,3 +100,90 @@ def test_fastlaunch_never_replays_a_stale_launch(monkeypatch, invalidate):
     assert launch() == "op"
     # The op path fenced the pairing and recorded the launch again.
     assert launch() == "replayed"
+
+
+ROWS = 3
+
+
+def _staging_backend(monkeypatch):
+    """The backend on CPU buckets of 8 rows; returns it, its buffers, the launches and the route-staging calls."""
+    impl = local_mod.TrtllmCutedslMegaMoeLocalNvfp4Impl
+    backend = impl.__new__(impl)
+    torch.nn.Module.__init__(backend)
+    for name, value in dict(
+        _active_launch_max_tokens=None,
+        _active_launch_output_dtype=None,
+        _quantized_into=None,
+        _prestaged=None,
+        _handed_out_route_staging=None,
+        _shared_expert=None,
+        _slot_of_expert=None,
+        _padding_drop_buckets=set(),
+        _genphase_direct_input_buckets=set(),
+        _maxt_buckets=(8,),
+        max_num_tokens=8,
+        ep_size=1,
+        ep_rank=0,
+        tactic_autotune=False,
+        _topk_idx_dtype=torch.int32,
+        _weights_created=True,
+        quant_method=object(),
+        layer_load_balancer=None,
+        hidden_size=64,
+        _launch_buffers={},
+        _last_staged_T={},
+        _pad_mask=None,
+    ).items():
+        setattr(backend, name, value)
+    bufs = mm._MegaMoeBuffers(
+        activation=torch.zeros(8, 32, dtype=torch.uint8),
+        activation_sf=torch.zeros(8, 4, dtype=torch.uint8),
+        topk_weights=torch.zeros(8, 2),
+        combine_output=torch.zeros(8, 2, 64, dtype=torch.bfloat16),
+        shared_workspace=torch.zeros(1, dtype=torch.uint8),
+        peer_offsets=(0,),
+        topk_idx_local=torch.zeros(8, 2, dtype=torch.int32),
+    )
+    launches, stage_calls = [], []
+    backend._build_buffers = lambda **kw: bufs
+    backend._build_weight_view = lambda: None
+    backend._launch_megamoe_kernel = lambda **kw: launches.append(kw)
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "megamoe_stage_routes",
+        lambda *args, **kw: stage_calls.append(args),
+        raising=False,
+    )
+    return backend, bufs, launches, stage_calls
+
+
+def _run(backend, ids, weights, x, x_sf):
+    backend.set_adaptive_launch_tokens(8, output_dtype=torch.bfloat16)
+    backend.run_moe(
+        MoERunContext(
+            token_selected_experts=ids,
+            token_final_scales=weights,
+            x=x,
+            x_sf=x_sf,
+            output_dtype=torch.bfloat16,
+        )
+    )
+
+
+def test_run_moe_launches_the_route_quant_seat_without_staging_it(monkeypatch):
+    backend, bufs, launches, stage_calls = _staging_backend(monkeypatch)
+    _run(backend, *backend._staged_route_quant(bufs, bufs.topk_weights[:, :2], 8, ROWS))
+    assert not stage_calls
+    (launch,) = launches
+    assert launch["staged_inputs"] and launch["num_tokens"] == ROWS
+    assert launch["topk_idx"] is bufs.topk_idx_local and launch["activation"] is bufs.activation
+
+
+def test_run_moe_stages_inputs_the_seat_did_not_write(monkeypatch):
+    backend, bufs, launches, stage_calls = _staging_backend(monkeypatch)
+    x = torch.full((ROWS, 32), 7, dtype=torch.uint8)
+    x_sf = torch.full((ROWS, 4), 5, dtype=torch.uint8)
+    ids = torch.ones(ROWS, 2, dtype=torch.int32)
+    _run(backend, ids, torch.ones(ROWS, 2), x, x_sf)
+    assert len(stage_calls) == 1 and len(launches) == 1
+    assert torch.equal(bufs.activation[:ROWS], x) and torch.equal(bufs.activation_sf[:ROWS], x_sf)

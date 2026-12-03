@@ -1049,11 +1049,12 @@ class DisaggTransferCoordinator:
             return
         manager = self._draft_kv_cache_manager
         for req in requests:
+            if not defer_unready:
+                # The manager keeps the event until its wait completes.
+                manager.wait_disagg_receive_ready([req])
+                continue
             draft_ready = manager.take_disagg_receive_ready(req)
             if draft_ready is None:
-                continue
-            if not defer_unready:
-                draft_ready.synchronize()
                 continue
             target_ready = fences.get(req.py_request_id)
             fences[req.py_request_id] = (

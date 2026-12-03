@@ -576,6 +576,7 @@ def test_nonblocking_pass_leaves_a_request_whose_draft_pool_is_not_ready() -> No
         disagg_draft_kv_receive_engaged=True,
         disagg_receive_ready_done=lambda req: ready[req.py_request_id],
         take_disagg_receive_ready=lambda req: None,
+        wait_disagg_receive_ready=lambda reqs: None,
     )
     h = CoordinatorHarness(is_kv_manager_v2=True, draft_kv_cache_manager=draft)
     h.kv_cache_manager.disagg_receive_ready_done = lambda req: True

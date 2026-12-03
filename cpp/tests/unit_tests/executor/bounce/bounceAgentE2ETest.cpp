@@ -462,16 +462,20 @@ TEST(BounceAgentE2E, OrderStreamCallsRaceShutdown)
                 }
             });
     }
-    while (calls.load() < 1000)
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (calls.load() < 1000 && std::chrono::steady_clock::now() < deadline)
     {
         std::this_thread::yield();
     }
+    EXPECT_GE(calls.load(), 1000u);
     a->shutdown();
     auto const atShutdown = calls.load();
-    while (calls.load() < atShutdown + 1000)
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (calls.load() < atShutdown + 1000 && std::chrono::steady_clock::now() < deadline)
     {
         std::this_thread::yield();
     }
+    EXPECT_GE(calls.load(), atShutdown + 1000);
     stop.store(true);
     for (auto& t : callers)
     {

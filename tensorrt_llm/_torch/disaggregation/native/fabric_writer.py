@@ -468,6 +468,8 @@ class FabricJob:
         # Submits that request through the sender's own path (its admission, agent generation and recovery
         # fencing) and returns (completed, detail); None submits it on the writer's agent.
         self.resubmit: Optional[Callable[[Any], Tuple[bool, Optional[str]]]] = None
+        # Set once the transfer-agent retry may have reached the backend.
+        self.fallback_started = False
         self.next = 0
         self.outstanding = 0
         self.batches = 0
@@ -503,7 +505,9 @@ class FabricStatus:
                 self._result = False
                 return False
             if self._job.resubmit is not None:
-                ok, detail = self._job.resubmit(self._job.fallback())
+                request = self._job.fallback()
+                self._job.fallback_started = True
+                ok, detail = self._job.resubmit(request)
                 if not ok:
                     self._detail = (
                         f"fabric write failed ({self._job.error}); NIXL fallback failed: {detail}"
@@ -512,6 +516,7 @@ class FabricStatus:
                 return self._result
             if self._fallback_status is None:
                 request = self._job.fallback()
+                self._job.fallback_started = True
                 self._fallback_status = self._writer._agent.submit_transfer_requests(request)
             ok = self._fallback_status.wait()
             if not ok:
@@ -684,12 +689,12 @@ class FabricWriter:
         self._release_retired()
 
     def _unmap_locked(self, p: _PeerMap, reason: str) -> None:
-        """Retire ``p`` and keep its export dormant (caller holds the lock and then releases the
-        retired peers)."""
+        """Retire ``p`` and keep its export dormant unless it is disabled (caller holds the lock
+        and then releases the retired peers)."""
         del self._peers[p.name]
         p.retired = True
         self._retired.append(p)
-        if p.blob is not None:
+        if p.blob is not None and p.disabled is None:
             self._dormant[p.name] = (p.digest, p.blob)
         logger.info(
             f"KV fabric write: peer {p.name} {reason}, unmapped {p.nbytes} bytes "
@@ -789,7 +794,11 @@ class FabricWriter:
 
     def _release_retired(self) -> None:
         with self._lock:
-            done = [p for p in self._retired if p.inflight == 0 and (p.ready or p.disabled)]
+            done = [
+                p
+                for p in self._retired
+                if p.inflight == 0 and (p.ready or p.disabled or p.released)
+            ]
             self._retired = [p for p in self._retired if p not in done]
             for p in done:
                 p.ready = False  # never pinned again; prepare() also checks retired

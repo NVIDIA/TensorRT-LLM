@@ -1539,6 +1539,8 @@ class MiniMaxM3MoE(nn.Module):
             stage.result,
             lambda: _NORMQ_DROPPED.materialize(x),
         )
+        # The stock run_moe launches the seat's views from the bucket without staging them again.
+        backend._prestaged = (stage.ids, *stage.result)
         backend._last_staged_T[stage.launch_max_t] = stage.rows
         if "stage_seated" not in _NORMQ_STATE:
             _NORMQ_STATE["stage_seated"] = True

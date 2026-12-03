@@ -3838,15 +3838,19 @@ class KvCacheCreator:
         ``_standalone_draft_pool_cost`` multiplies by. The same layers costed
         without windows give the bytes one token of drafter K/V occupies, on
         the same manager class and dtype path the pool is allocated with.
+        The allocator's one-request quota floor rides along for the
+        full-context pool, which is funded with this cost as is.
         """
-        return self._per_manager_cache_cost(
+        cost = self._per_manager_cache_cost(
             manager_cls,
             model_config,
             draft_kv_cache_config.model_copy(
                 update={"max_attention_window": None}),
             mapping=mapping,
             tokens_per_block=tokens_per_block,
-            is_draft=True)
+            is_draft=True,
+            include_request_cost=True)
+        return dataclasses.replace(cost, bytes_per_request=None)
 
     def _standalone_draft_pool_cost(self, per_token_cost: CacheCost,
                                     kv_cache_config: KvCacheConfig,

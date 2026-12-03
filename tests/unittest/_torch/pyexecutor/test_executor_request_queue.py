@@ -465,11 +465,14 @@ def test_skip_batch_wait_when_on_a_non_blocking_fetch(executor_queue, skip):
     and batch-waits for more otherwise."""
     executor_queue.batch_wait_timeout_ms = 60_000.0
     calls = []
-    executor_queue.skip_batch_wait_when = lambda: calls.append(1) or skip
+    reached = threading.Event()
+    executor_queue.skip_batch_wait_when = lambda: calls.append(
+        1) or reached.set() or skip
     executor_queue.request_queue.put(RequestQueueItem(1, Mock()))
 
     thread, items = _fetch_in_thread(executor_queue, datetime.timedelta(0))
     if not skip:
+        assert reached.wait(timeout=30)
         _fill_to_max_batch(executor_queue, 2)
     thread.join(timeout=30)
 

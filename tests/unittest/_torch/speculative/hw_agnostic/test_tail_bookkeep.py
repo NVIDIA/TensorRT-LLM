@@ -89,6 +89,7 @@ class _Sampler:
 
     def __init__(self):
         self.seen = []
+        self.rejections = []  # the inputs _fake_rejection gets
 
     def __call__(
         self, mode, logits, temperatures, top_ks, top_ps, min_ps, *, seed=None, offset=None
@@ -116,7 +117,16 @@ def _patch_samplers(monkeypatch) -> _Sampler:
         "_compute_probs_from_logits",
         staticmethod(lambda mode, logits, t, k, p, m: torch.softmax(logits / t.unsqueeze(-1), -1)),
     )
-    monkeypatch.setattr(interface, "rejection_sampling_one_model", _fake_rejection)
+
+    def rejection(draft_probs, draft_token_ids, target_probs, seed, offset, deterministic=False):
+        sampler.rejections.append(
+            tuple(t.clone() for t in (draft_probs, target_probs, seed, offset))
+        )
+        return _fake_rejection(
+            draft_probs, draft_token_ids, target_probs, seed, offset, deterministic
+        )
+
+    monkeypatch.setattr(interface, "rejection_sampling_one_model", rejection)
     return sampler
 
 
@@ -174,6 +184,6 @@ def test_on_matches_off(monkeypatch):
         accepted = _worker(force_num_accepted_tokens=2.0)._sample_and_accept_draft_tokens_rejection(
             v_logits, draft_tokens, draft_probs, 0, 1, meta
         )
-        outs[on] = (tokens, seen, accepted)
+        outs[on] = (tokens, seen, accepted, sampler.rejections[-1])
     _assert_same(outs[False], outs[True])
     assert outs[True][0].dtype == torch.int32
