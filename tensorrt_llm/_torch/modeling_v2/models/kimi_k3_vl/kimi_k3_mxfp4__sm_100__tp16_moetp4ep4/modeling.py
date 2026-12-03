@@ -1053,6 +1053,8 @@ class ModelingV2KimiK3Mxfp4Sm100Tp16Moetp4ep4(
         model_config._frozen = False
         model_config.pretrained_config = self.config
         model_config._frozen = True
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def load_weights(self, weights, *args, **kwargs):
         _weights.load(self, weights)

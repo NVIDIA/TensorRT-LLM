@@ -837,7 +837,6 @@ def route(
     loads the drafter checkpoint's config.json through the family's
     ``drafter_config``.
     """
-    model_config.has_local_mm_encoder = False
     if compute_capability == _SM107:
         target = _check_sm107(model_config, llm_args)
         if target == "kimi_k3_nvfp4__sm_107__tp1":

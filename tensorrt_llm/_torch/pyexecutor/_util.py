@@ -5436,7 +5436,7 @@ def _create_kv_cache_manager(
         # (e.g. separate one-model draft caches), preserve config resolution:
         # a text sub-config alone cannot identify a multimodal deployment.
         needs_multimodal_keys = model_engine is None or is_multimodal(
-            model_engine.model, model_engine.input_processor)
+            type(model_engine.model), type(model_engine.input_processor))
         manager_extra_kwargs["vocab_size"] = (resolve_vocab_size(config) if
                                               needs_multimodal_keys else None)
         if (needs_multimodal_keys and manager_extra_kwargs["vocab_size"] is None

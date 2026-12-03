@@ -16,6 +16,7 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
+from _torch.helpers import MultimodalInputProcessorStub
 from _torch.pyexecutor.engine_test_utils import (
     DummyModel,
     DummyModelEngine,
@@ -851,12 +852,12 @@ class ModelEngineTestCase(unittest.TestCase):
     def test_breakable_allows_text_decoder_with_multimodal_processor(self) -> None:
         engine = object.__new__(ModelEngine)
         engine.model = Mock(spec=DecoderModelForCausalLM)
-        engine.input_processor = Mock(spec=BaseMultimodalInputProcessor)
+        engine.input_processor = MultimodalInputProcessorStub()
         engine.llm_args = SimpleNamespace(
             prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE, disable_mm_encoder=False
         )
 
-        self.assertTrue(is_multimodal(engine.model, engine.input_processor))
+        self.assertTrue(is_multimodal(type(engine.model), type(engine.input_processor)))
         engine._validate_breakable_cuda_graph_compatibility()
 
     def test_breakable_allows_multimodal_wrapper_in_text_only_mode(self) -> None:
@@ -864,12 +865,12 @@ class ModelEngineTestCase(unittest.TestCase):
         engine.model = DummyLegacyMultimodalIndexModel()
         engine.model.llm = Mock(spec=DecoderModelForCausalLM)
         engine.model.mm_encoder = None
-        engine.input_processor = Mock(spec=BaseMultimodalInputProcessor)
+        engine.input_processor = MultimodalInputProcessorStub()
         engine.llm_args = SimpleNamespace(
             prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE, disable_mm_encoder=True
         )
 
-        self.assertTrue(is_multimodal(engine.model, engine.input_processor))
+        self.assertTrue(is_multimodal(type(engine.model), type(engine.input_processor)))
         engine._validate_breakable_cuda_graph_compatibility()
 
     def test_breakable_with_local_image_encoder_requires_wrapper_opt_in(self) -> None:

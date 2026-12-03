@@ -629,7 +629,7 @@ class ModelEngine:
                 and self.llm_args.torch_compile_config.compile_only_piecewise_graphs
             ),
             use_mrope=use_mrope(self.model),
-            is_multimodal=is_multimodal(self.model, self.input_processor),
+            is_multimodal=is_multimodal(type(self.model), type(self.input_processor)),
             mm_encoder_cache_enabled=mm_encoder_cache_enabled(self.model),
             enable_autotuner=self.llm_args.enable_autotuner,
             cuda_graph_specialize_lora=(

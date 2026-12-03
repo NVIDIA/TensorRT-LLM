@@ -1800,3 +1800,44 @@ def test_hf_remote_code_lock_and_worker_init_tolerate_cache_permission_denial(
         for name in list(sys.modules):
             if name == "eacces_cached_pkg" or name.startswith("eacces_cached_pkg."):
                 sys.modules.pop(name, None)
+
+
+@pytest.mark.parametrize(
+    ("worker", "architecture", "encoder_config", "expected"),
+    [
+        ("normal", "Qwen3VLForConditionalGeneration", {}, True),
+        ("encoder", "Qwen3VLForConditionalGeneration", {}, True),
+        ("prefill", "Qwen3VLForConditionalGeneration", {}, False),
+        ("text_only", "Qwen3VLForConditionalGeneration", {}, False),
+        ("normal", "LlamaForCausalLM", {}, False),
+        # A MiniMax-M3 checkpoint saved under its vision-language architecture, text only.
+        ("normal", "MiniMaxM3SparseForConditionalGeneration", None, ValueError),
+    ],
+    ids=["normal", "encoder", "prefill", "disabled", "text_model", "no_encoder_config"],
+)
+def test_has_local_mm_encoder_follows_the_model_class_and_the_worker(
+    monkeypatch, worker, architecture, encoder_config, expected
+):
+    """The model class decides that a model is multimodal; the two settings and the variable
+    decide whether this worker runs its encoder."""
+    from transformers import PretrainedConfig
+
+    disaggregated = worker in ("encoder", "prefill")
+    monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1" if disaggregated else "0")
+    checkpoint = PretrainedConfig(architectures=[architecture])
+    if encoder_config is not None:
+        checkpoint.vision_config = encoder_config
+    config = ModelConfig(
+        pretrained_config=checkpoint,
+        mm_encoder_only=worker == "encoder",
+        disable_mm_encoder=worker == "text_only",
+    )
+    if expected is ValueError:
+        with pytest.raises(ValueError, match="Set disable_mm_encoder=True"):
+            config.has_local_mm_encoder
+        assert not config.copy_with(disable_mm_encoder=True).has_local_mm_encoder
+        return
+    assert config.has_local_mm_encoder is expected
+    # Multimodal models later point pretrained_config at their text config.
+    config.pretrained_config = PretrainedConfig()
+    assert config.has_local_mm_encoder is expected

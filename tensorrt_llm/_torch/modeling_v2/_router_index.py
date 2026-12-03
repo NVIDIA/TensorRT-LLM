@@ -460,7 +460,7 @@ def _check_encoder_features(config: "ModelConfig", target: type) -> None:
         and not target.supports_mm_encoder_data_parallel
     ):
         raise NoTarget(f"{target.__name__} does not support encoder_data_parallel_size")
-    if config.disable_mm_encoder:
+    if not config.has_local_mm_encoder:
         return
     if mm_config.encoder_cuda_graph:
         unsupported = mm_config.encoder_cuda_graph.keys() - {
