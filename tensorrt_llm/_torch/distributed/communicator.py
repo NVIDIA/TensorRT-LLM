@@ -17,6 +17,7 @@ import math
 import os
 import pickle  # nosec B403
 import threading
+import time
 from abc import ABC, abstractmethod
 from enum import IntEnum
 from functools import lru_cache, wraps
@@ -389,6 +390,29 @@ class Distributed(ABC):
                           dtype=np.int64)
 
 
+_active_safe_broadcast: Optional[tuple[int, int, int, str, int, int, int, int,
+                                       float]] = None
+
+
+def get_safe_broadcast_status_dump() -> str:
+    """Return a status line when a rank is currently blocked inside safe_broadcast."""
+    snapshot = _active_safe_broadcast
+    if snapshot is None:
+        return ""
+    (rank, root, world_size, phase, total_bytes, num_chunks, chunk_idx,
+     chunk_bytes, started_at) = snapshot
+    elapsed = max(0.0, time.monotonic() - started_at)
+    summary = (f"safe_broadcast | rank={rank}, root={root}, "
+               f"world_size={world_size}, phase={phase}, "
+               f"total_bytes={total_bytes}, elapsed={elapsed:.1f}s")
+    if phase == "chunk_bcast" and num_chunks > 0:
+        summary += (f", chunk={chunk_idx + 1}/{num_chunks}, "
+                    f"chunk_bytes={chunk_bytes}")
+    elif num_chunks > 0:
+        summary += f", num_chunks={num_chunks}"
+    return summary
+
+
 def safe_broadcast(comm, obj, root=0, chunk_size: int = 4 * 1024 * 1024):
     """
     Safely broadcasts potentially large objects by splitting into fixed-size chunks,
@@ -403,6 +427,7 @@ def safe_broadcast(comm, obj, root=0, chunk_size: int = 4 * 1024 * 1024):
     Returns:
         The broadcasted object on all ranks
     """
+    global _active_safe_broadcast
     if not ENABLE_MULTI_DEVICE:
         return obj
     if ENABLE_MULTI_DEVICE and MPI is None:
@@ -411,78 +436,99 @@ def safe_broadcast(comm, obj, root=0, chunk_size: int = 4 * 1024 * 1024):
     if chunk_size <= 0:
         raise ValueError("chunk_size must be > 0")
     rank = comm.Get_rank()
+    world_size = comm.Get_size()
+    started_at = time.monotonic()
+    prev_state = _active_safe_broadcast
 
-    # ---- Serialization phase (root only) ----
-    # Header layout: [ok_flag, total_size, num_chunks] as int64
-    header = np.zeros(3, dtype=np.int64)
-    if rank == root:
-        try:
-            serialized = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
-            total_size = len(serialized)
-            num_chunks = math.ceil(total_size /
-                                   chunk_size) if total_size > 0 else 0
-            header[:] = (1, total_size, num_chunks)
-        except Exception as e:
-            # Signal failure to all ranks, then raise
-            header[:] = (0, 0, 0)
-            comm.Bcast([header, MPI.INT64_T], root=root)
-            raise RuntimeError(f"Serialization failed: {str(e)}") from e
-    else:
-        serialized = None  # not used on non-root before Bcast
-
-    # ---- Metadata broadcast (Bcast the fixed-size header) ----
-    comm.Bcast([header, MPI.INT64_T], root=root)
-    ok_flag, total_size, num_chunks = int(header[0]), int(header[1]), int(
-        header[2])
-    if not ok_flag:
-        raise RuntimeError("Root rank failed during serialization")
-
-    # ---- Allocate receive buffer (non-root) or build a view (root) ----
-    # We broadcast raw bytes chunk by chunk.
-    if rank == root:
-        src_view = memoryview(serialized)
-        dst_buf = None
-        dst_view = None
-    else:
-        # Pre-allocate a contiguous byte buffer to receive the payload
-        dst_buf = bytearray(total_size)
-        dst_view = memoryview(dst_buf)
-        src_view = None  # not used on non-root
-
-    # ---- Chunked raw-byte broadcast with MPI.Bcast ----
-    # Each round sends exactly `cur` bytes of the global payload.
-    offset = 0
-    for i in range(num_chunks):
-        cur = min(chunk_size, total_size - offset)
-        if cur <= 0:
-            break  # safety guard for zero-size payloads
-
+    try:
+        # ---- Serialization phase (root only) ----
+        # Header layout: [ok_flag, total_size, num_chunks] as int64
+        header = np.zeros(3, dtype=np.int64)
         if rank == root:
-            # Root sends a slice of the source view
-            part = src_view[offset:offset + cur]
-            comm.Bcast([part, MPI.BYTE], root=root)
+            _active_safe_broadcast = (rank, root, world_size, "serialize", -1,
+                                      0, 0, 0, started_at)
+            try:
+                serialized = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+                total_size = len(serialized)
+                num_chunks = math.ceil(total_size /
+                                       chunk_size) if total_size > 0 else 0
+                header[:] = (1, total_size, num_chunks)
+            except Exception as e:
+                # Signal failure to all ranks, then raise
+                header[:] = (0, 0, 0)
+                _active_safe_broadcast = (rank, root, world_size,
+                                          "header_bcast_error", 0, 0, 0, 0,
+                                          started_at)
+                comm.Bcast([header, MPI.INT64_T], root=root)
+                raise RuntimeError(f"Serialization failed: {str(e)}") from e
         else:
-            # Non-root receives directly into the destination view
-            part = dst_view[offset:offset + cur]
-            comm.Bcast([part, MPI.BYTE], root=root)
+            serialized = None  # not used on non-root before Bcast
 
-        offset += cur
+        # ---- Metadata broadcast (Bcast the fixed-size header) ----
+        _active_safe_broadcast = (rank, root, world_size, "header_bcast",
+                                  int(header[1]) if rank == root else -1,
+                                  int(header[2]) if rank == root else 0, 0, 0,
+                                  started_at)
+        comm.Bcast([header, MPI.INT64_T], root=root)
+        ok_flag, total_size, num_chunks = int(header[0]), int(header[1]), int(
+            header[2])
+        if not ok_flag:
+            raise RuntimeError("Root rank failed during serialization")
 
-    # ---- Reconstruction and deserialization ----
-    if rank == root:
-        # Root already holds `obj`; rebuilding it from its own serialized bytes
-        # would be a needless deep copy.
-        return obj
-    else:
-        # Validate the received byte count and unpickle.
-        if len(dst_buf) != total_size:
-            raise RuntimeError(
-                f"Data size mismatch at rank {rank}: expected {total_size}, got {len(dst_buf)}"
-            )
-        try:
-            return pickle.loads(dst_buf)  # nosec B301
-        except Exception as e:
-            raise RuntimeError(f"Deserialization failed: {str(e)}") from e
+        # ---- Allocate receive buffer (non-root) or build a view (root) ----
+        # We broadcast raw bytes chunk by chunk.
+        if rank == root:
+            src_view = memoryview(serialized)
+            dst_buf = None
+            dst_view = None
+        else:
+            # Pre-allocate a contiguous byte buffer to receive the payload
+            dst_buf = bytearray(total_size)
+            dst_view = memoryview(dst_buf)
+            src_view = None  # not used on non-root
+
+        # ---- Chunked raw-byte broadcast with MPI.Bcast ----
+        # Each round sends exactly `cur` bytes of the global payload.
+        offset = 0
+        for i in range(num_chunks):
+            cur = min(chunk_size, total_size - offset)
+            if cur <= 0:
+                break  # safety guard for zero-size payloads
+
+            _active_safe_broadcast = (rank, root, world_size, "chunk_bcast",
+                                      total_size, num_chunks, i, cur,
+                                      started_at)
+            if rank == root:
+                # Root sends a slice of the source view
+                part = src_view[offset:offset + cur]
+                comm.Bcast([part, MPI.BYTE], root=root)
+            else:
+                # Non-root receives directly into the destination view
+                part = dst_view[offset:offset + cur]
+                comm.Bcast([part, MPI.BYTE], root=root)
+
+            offset += cur
+
+        # ---- Reconstruction and deserialization ----
+        if rank == root:
+            # Root already holds `obj`; rebuilding it from its own serialized bytes
+            # would be a needless deep copy.
+            return obj
+        else:
+            # Validate the received byte count and unpickle.
+            if len(dst_buf) != total_size:
+                raise RuntimeError(
+                    f"Data size mismatch at rank {rank}: expected {total_size}, got {len(dst_buf)}"
+                )
+            _active_safe_broadcast = (rank, root, world_size, "deserialize",
+                                      total_size, num_chunks,
+                                      max(0, num_chunks - 1), 0, started_at)
+            try:
+                return pickle.loads(dst_buf)  # nosec B301
+            except Exception as e:
+                raise RuntimeError(f"Deserialization failed: {str(e)}") from e
+    finally:
+        _active_safe_broadcast = prev_state
 
 
 def _serialize_and_exchange_lengths(

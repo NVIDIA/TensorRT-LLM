@@ -223,3 +223,59 @@ def test_hang_diagnostics_retains_event_until_explicitly_cleared() -> None:
         forward_completion_event=None,
     )
     assert "forward_cuda_completion=not-recorded" in diagnostics.get_status_dump()
+
+
+def test_safe_broadcast_status_dump_reports_chunk_progress_and_clears(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.distributed import communicator
+
+    observed: list[str] = []
+
+    class _MockComm:
+        def Get_rank(self) -> int:
+            return 0
+
+        def Get_size(self) -> int:
+            return 8
+
+        def Bcast(self, buf, root: int = 0) -> None:
+            observed.append(communicator.get_safe_broadcast_status_dump())
+
+    monkeypatch.setattr(communicator, "ENABLE_MULTI_DEVICE", True)
+    assert communicator.get_safe_broadcast_status_dump() == ""
+
+    payload = b"x" * 2048
+    result = communicator.safe_broadcast(_MockComm(), payload, root=0, chunk_size=1024)
+
+    assert result == payload
+    assert communicator.get_safe_broadcast_status_dump() == ""
+    assert len(observed) >= 3
+    assert "phase=header_bcast" in observed[0]
+    assert "rank=0, root=0, world_size=8" in observed[0]
+    assert "phase=chunk_bcast" in observed[1]
+    assert "chunk=1/" in observed[1]
+    assert "chunk_bytes=1024" in observed[1]
+    assert "chunk=2/" in observed[2]
+
+
+def test_safe_broadcast_status_dump_clears_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.distributed import communicator
+
+    class _FailingComm:
+        def Get_rank(self) -> int:
+            return 0
+
+        def Get_size(self) -> int:
+            return 8
+
+        def Bcast(self, buf, root: int = 0) -> None:
+            raise RuntimeError("transport failed")
+
+    monkeypatch.setattr(communicator, "ENABLE_MULTI_DEVICE", True)
+    with pytest.raises(RuntimeError, match="transport failed"):
+        communicator.safe_broadcast(_FailingComm(), {"k": "v"}, root=0, chunk_size=64)
+
+    assert communicator.get_safe_broadcast_status_dump() == ""

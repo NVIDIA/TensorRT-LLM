@@ -2539,3 +2539,47 @@ def test_suppressed_response_preserves_pending_logprobs() -> None:
     response = prepare_response(request)
     assert response.result.log_probs == [pending]
     assert response.result.cum_log_probs == [-0.75]
+
+
+@pytest.mark.parametrize("known_nonempty", [False, True])
+def test_broadcast_requests_keeps_hang_detector_armed_on_non_root(known_nonempty: bool) -> None:
+    paused = False
+    pause_entries = 0
+    payload_paused: list[bool] = []
+
+    class _TrackingHangDetector:
+        def pause(self):
+            class _Ctx:
+                def __enter__(self):
+                    nonlocal paused, pause_entries
+                    paused = True
+                    pause_entries += 1
+
+                def __exit__(self, exc_type, exc, tb):
+                    nonlocal paused
+                    paused = False
+                    return False
+
+            return _Ctx()
+
+    items = [_make_broadcast_item(7)]
+    dist = Mock()
+    dist.rank = 1
+    dist.world_size = 4
+    dist.has_pp = False
+    dist.supports_single_round_broadcast = False
+    dist.broadcast_int64 = Mock(side_effect=lambda values, root=0, prefer_cpu=False: [1])
+
+    def _capture_broadcast(payload, root=0):
+        payload_paused.append(paused)
+        return items
+
+    dist.broadcast = Mock(side_effect=_capture_broadcast)
+
+    broadcaster = RequestBroadcaster(dist, _TrackingHangDetector())
+    received = broadcaster.broadcast([], known_nonempty=known_nonempty)
+
+    assert received == items
+    assert payload_paused == [False]
+    assert pause_entries == (0 if known_nonempty else 1)
+    assert not paused
