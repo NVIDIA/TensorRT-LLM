@@ -961,22 +961,29 @@ def _make_hybrid_rank(
     distributed = Mock()
     distributed.allreduce.side_effect = lambda value, op: value
     distributed.local_world_size = 1
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
+    mamba_mask = [True] * NUM_KDA_LAYERS + [False] * num_attention_layers
+    attn_mask = [False] * NUM_KDA_LAYERS + [True] * num_attention_layers
     with patch.object(Distributed, "get", return_value=distributed):
         manager = MambaHybridCacheManagerV2(
-            mamba_d_state=128,
-            mamba_d_conv=4,
-            mamba_num_heads=6,
-            mamba_n_groups=6,
-            mamba_head_dim=128,
-            mamba_num_layers=NUM_KDA_LAYERS,
-            mamba_layer_mask=[True] * NUM_KDA_LAYERS + [False] * num_attention_layers,
-            mamba_cache_dtype=torch.bfloat16,
-            mamba_ssm_cache_dtype=torch.float32,
+            mamba_params=MambaKVCacheParams(
+                state_size=128,
+                conv_kernel=4,
+                num_heads=6,
+                n_groups=6,
+                head_dim=128,
+                mamba_layer_mask=mamba_mask,
+                target_full_attention_layer_mask=attn_mask,
+                num_mamba_layers=NUM_KDA_LAYERS,
+                num_draft_layers=0,
+                dtype=torch.bfloat16,
+                mamba_ssm_cache_dtype=torch.float32,
+            ),
             kv_cache_config=KvCacheConfig(
                 max_tokens=768, host_cache_size=host_cache_size, enable_block_reuse=False
             ),
             kv_cache_type=layout["kv_cache_type"],
-            num_layers=num_attention_layers,
             num_kv_heads=layout["num_kv_heads"],
             head_dim=layout["head_dim"],
             tokens_per_block=TOKENS_PER_BLOCK,
@@ -989,7 +996,7 @@ def _make_hybrid_rank(
                 cp_config={"cp_type": CpType.HELIX},
             ),
             dtype=DataType.HALF,
-            layer_mask=[False] * NUM_KDA_LAYERS + [True] * num_attention_layers,
+            layer_mask=attn_mask,
             vocab_size=1024,
             conv_state_layout="q_k_v",
             is_disagg=False,

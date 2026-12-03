@@ -36,8 +36,20 @@ import weakref
 from pathlib import Path
 from typing import Any
 
-from tensorrt_llm.llmapi.mpi_session import split_mpi_env
 from tensorrt_llm.logger import logger
+
+_MPI_ENV_PREFIXES = (
+    "OMPI_",
+    "PMIX_",
+    "PMI_",
+    "MPI_",
+    "I_MPI_",
+    "HYDRA_",
+    "SLURM_",
+    "UCX_",
+    "PRTE_",
+    "TLLM_SPAWN_PROXY_PROCESS",
+)
 
 KIND_PACKED_NO_FP = 0
 KIND_RAW_ZMQ_WIRE = 1
@@ -184,8 +196,7 @@ class ShmPostprocRelay:
         os.set_inheritable(ready_wfd, True)
         os.set_inheritable(alive_rfd, True)
 
-        clean_env, _ = split_mpi_env()
-        clean_env = {k: v for k, v in clean_env.items() if not k.startswith("UCX_")}
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith(_MPI_ENV_PREFIXES)}
         clean_env["CUDA_VISIBLE_DEVICES"] = ""
         clean_env["TLLM_DISABLE_MPI"] = "1"
         clean_env["TRT_LLM_NO_LIB_INIT"] = "1"

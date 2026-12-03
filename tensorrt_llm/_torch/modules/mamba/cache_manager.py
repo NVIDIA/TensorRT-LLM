@@ -10,7 +10,7 @@ import os
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
@@ -41,6 +41,9 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
 
 from .replay_metadata import ReplayMamba2Metadata
 from .replay_region import REPLAY_STATE_REGION, Mamba2ReplayRegion, ReplayLayout
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.model_config import ModelConfig
 
 MIN_REPLAY_HISTORY_SIZE = 16
 # Per-layer replay history roles, in ReplayHistory attribute order.
@@ -608,14 +611,41 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
     _context_only = False
 
     @override
-    def __init__(self, *args, use_replay_state_update: bool | None = None, **kwargs) -> None:
-        self._mamba_ssm_stochastic_rounding = kwargs.pop("mamba_ssm_stochastic_rounding", False)
+    def __init__(
+        self,
+        *,
+        use_replay_state_update: bool | None = None,
+        mamba_ssm_stochastic_rounding: bool | None = None,
+        model_config: ModelConfig | None = None,
+        model: torch.nn.Module | None = None,
+        sparse_attention_config: object = None,
+        **pool_args,
+    ) -> None:
+        if mamba_ssm_stochastic_rounding is None:
+            if model_config is not None:
+                mamba_params = pool_args.get("mamba_params")
+                ssm_cache_dtype = (
+                    mamba_params.mamba_ssm_cache_dtype if mamba_params is not None else None
+                )
+                # The manager keeps the rounding seeds whenever rounding can fire on the fp16 SSM
+                # cache, which is the condition the mixer applies (`_stochastic_rounding_for_flashinfer`
+                # and `_stochastic_rounding_for_replay` of `Mamba2Mixer`).
+                mamba_ssm_stochastic_rounding = (
+                    getattr(model_config.quant_config, "mamba_ssm_stochastic_rounding", False)
+                    and ssm_cache_dtype == torch.float16
+                )
+            else:
+                mamba_ssm_stochastic_rounding = False
+        if model_config is not None:
+            # The manager tells its draft layers apart by the model's layer count.
+            pool_args.setdefault("pretrained_config", model_config.pretrained_config)
+        self._mamba_ssm_stochastic_rounding = mamba_ssm_stochastic_rounding
         self._requested_replay = use_replay_state_update
         # A disaggregated context server never decodes and keeps no replay history.
-        self._context_only = _is_disagg_context_server(kwargs.get("is_disagg", False))
+        self._context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
         self._replay_region = None
-        kwargs.setdefault("conv_state_layout", "x_b_c")
-        super().__init__(*args, **kwargs)
+        pool_args.setdefault("conv_state_layout", "x_b_c")
+        super().__init__(**pool_args)
 
     @override
     def _initialize_spec_state(self) -> Mamba2State | ReplayHistory:

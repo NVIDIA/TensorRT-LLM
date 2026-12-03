@@ -43,14 +43,14 @@ from ..llmapi.utils import ManagedThread, logger_debug, print_traceback_on_error
 from .base_worker import (BaseWorker, _init_hf_modules, pack_final_responses,
                           pack_postproc_buckets)
 from .ipc import FusedIpcQueue, IpcQueue
-from .postproc_worker import (PostprocWorker, PostprocWorkerConfig,
-                              postproc_worker_main)
+from .postproc_worker import PostprocWorker, postproc_worker_main
 from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
 from .shm_postproc_relay import ShmPostprocRelay
-from .utils import (ErrorResponse, IntraProcessQueue, RequestError,
-                    WorkerCommIpcAddrs)
+from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
+                    RequestError, WorkerCommIpcAddrs,
+                    _check_collective_rpc_guard, _resolve_offload_ip)
 from .worker_process_monitor import capture_worker_process_identity
 
 __all__ = [
@@ -123,8 +123,6 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         methods coordinate multi-rank execution internally; other methods require
         a single-rank deployment, as with the MPI proxy dispatchers.
         """
-        from .proxy import _check_collective_rpc_guard
-
         _check_collective_rpc_guard(self.llm_args.parallel_config.world_size,
                                     unique_reply_rank,
                                     target_ranks,
@@ -721,7 +719,6 @@ def worker_main(
                     worker.proxy_holds_results = True
 
                 if offload_ep_path is not None:
-                    from .proxy import _resolve_offload_ip
                     node_ip = _resolve_offload_ip()
                     req_port = request_queue.address[0].rsplit(":", 1)[1]
                     assert worker.rpc_server is not None

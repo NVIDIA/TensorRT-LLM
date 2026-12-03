@@ -40,15 +40,14 @@ from tensorrt_llm.executor.ipc import ZeroMqQueue
 from tensorrt_llm.executor.postproc_worker import (
     PackedPostprocBucket,
     PackedPostprocDelivery,
-    PostprocArgs,
-    PostprocParams,
     PostprocWorker,
 )
-from tensorrt_llm.executor.proxy import GenerationExecutorProxy
+from tensorrt_llm.executor.request import PostprocArgs, PostprocParams
 from tensorrt_llm.executor.result import CompletionOutput
 from tensorrt_llm.executor.shm_postproc_relay import ShmPostprocRelay, load_r0_nogil
 from tensorrt_llm.executor.shm_postproc_relay_child import encode_packed_no_fp_list
 from tensorrt_llm.executor.utils import ErrorResponse, namespace_client_id
+from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
