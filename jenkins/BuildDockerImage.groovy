@@ -784,8 +784,8 @@ def launchBuildJobs(pipeline, globalVars, imageKeyToTag) {
         internalReleaseSBSA: "Build Internal release (SBSA trtllm)",
         ciImageX86:          "Build CI Image (x86_64 tritondevel)",
         ciImageSBSA:         "Build CI Image (SBSA tritondevel)",
-        ciImageRockyPy310:   "Build CI Image (RockyLinux8 Python310)",
         ciImageRockyPy312:   "Build CI Image (RockyLinux8 Python312)",
+        ciImageRockyPy314:   "Build CI Image (RockyLinux8 Python314)",
         ciImageSBSAUbuntu:   "Build CI Image (SBSA Ubuntu24.04 Python312)",
         ngcReleaseX86:       "Build NGC devel And release (x86_64)",
         ngcReleaseSBSA:      "Build NGC devel And release (SBSA)",
@@ -810,15 +810,15 @@ def launchBuildJobs(pipeline, globalVars, imageKeyToTag) {
         (stageNames.ciImageSBSA): [
             arch: "arm64",
         ],
-        // (stageNames.ciImageRockyPy310): [
-        //     target: "rockylinux8",
-        //     args: "PYTHON_VERSION=3.10.12",
-        //     postTag: "-py310",
-        // ],
         (stageNames.ciImageRockyPy312): [
             target: "rockylinux8",
             args: "PYTHON_VERSION=3.12.3",
             postTag: "-py312",
+        ],
+        (stageNames.ciImageRockyPy314): [
+            target: "rockylinux8",
+            args: "PYTHON_VERSION=3.14.10",
+            postTag: "-py314",
         ],
         (stageNames.ciImageSBSAUbuntu): [
             arch: "arm64",
@@ -880,8 +880,7 @@ def launchBuildJobs(pipeline, globalVars, imageKeyToTag) {
     if (buildCiImage) {
         enabledStages += [
             stageNames.ciImageX86, stageNames.ciImageSBSA, stageNames.ciImageSBSAUbuntu,
-            // stageNames.ciImageRockyPy310,
-            stageNames.ciImageRockyPy312,
+            stageNames.ciImageRockyPy312, stageNames.ciImageRockyPy314,
         ]
     }
     if (buildNgcRelease) {
