@@ -402,3 +402,24 @@ def test_weight_buffer_mid_layer_failure_rolls_back_earlier_weights_and_partial_
     assert sorted(unmapped) == sorted(mapped)
     assert created_handles == [900, 901, 902]
     assert sorted(released_handles) == created_handles
+
+    # A secondary failure (including KeyboardInterrupt) in buffer.release() during rollback must
+    # not mask the original setup error.
+    for release_error in (RuntimeError("release failed"), KeyboardInterrupt()):
+        pool_map_calls[0] = 0
+        monkeypatch.setattr(
+            WeightBuffer,
+            "release",
+            MagicMock(side_effect=release_error),
+        )
+        with pytest.raises(type(injected)) as masked_info:
+            WeightBuffer.create(
+                layer_weight_specs=specs,
+                handles=handles,
+                local_start=0,
+                local_end=4,
+                dwdp_size=4,
+                device_id=0,
+                num_slots=2,
+            )
+        assert masked_info.value is injected

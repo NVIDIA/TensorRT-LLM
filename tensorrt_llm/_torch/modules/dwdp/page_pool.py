@@ -349,7 +349,12 @@ class PagePool:
                 map_handle(va, self._page_size, handle, offset=0)
                 mappings.append((va, self._page_size))
         except BaseException:
-            self.unmap_pages(mappings)
+            try:
+                self.unmap_pages(mappings)
+            except BaseException as unmap_error:  # noqa: BLE001 - cleanup must never mask the original
+                logger.warning(
+                    f"[PagePool] Failed to unmap partial pages during rollback: {unmap_error}"
+                )
             raise
 
         # NOTE: set_access is intentionally NOT called here.
