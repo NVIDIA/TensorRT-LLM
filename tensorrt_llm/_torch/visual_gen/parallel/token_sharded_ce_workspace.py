@@ -17,7 +17,7 @@
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from datetime import timedelta
-from typing import NamedTuple, TypeVar, cast
+from typing import NamedTuple, NoReturn, TypeVar, cast
 
 import torch
 import torch.distributed as dist
@@ -35,7 +35,15 @@ def _is_capturing() -> bool:
 
 
 class CeUnavailableError(RuntimeError):
-    """Collective transport recovery refused further use of the CE path."""
+    """CE is unavailable before a boundary opens; recovery failures require worker exit."""
+
+
+class CeRestartRequiredError(SystemExit):
+    """Fatal CE failure: exit the worker instead of accepting another request on this group.
+
+    This must bypass request handlers catching Exception: pending CUDA work may make even
+    NCCL fallback unsafe. The worker supervisor must restart the entire process group.
+    """
 
 
 class _WorkspaceState(NamedTuple):
@@ -80,6 +88,7 @@ class CeWorkspace:
         self._needs_recovery = False
         self._interrupted_capture = False
         self._closed = False
+        self._restart_reason: str | None = None
         self._boundary: AbstractContextManager[None] | None = None
         self._owns_control_group = dist.get_backend(self.pool.group) != "gloo"
         self._control_group = self.pool.group
@@ -232,15 +241,30 @@ class CeWorkspace:
         )
 
     def _agree_state(self, phase: str) -> list[_WorkspaceState]:
+        self.require_usable()
         local = self._local_state(phase)
         states = [local] * self.world_size
-        dist.all_gather_object(states, local, group=self._control_group)
+        try:
+            dist.all_gather_object(states, local, group=self._control_group)
+        except Exception as exc:
+            self._fail_group(f"CE workspace control agreement failed: {exc}")
+        except BaseException:
+            self._restart_reason = "CE workspace control agreement was interrupted"
+            raise
         if any(state.phase != phase for state in states):
-            raise RuntimeError(
-                "CE workspace ranks entered different lifecycle operations; "
-                "restart the process group."
-            )
+            self._fail_group("CE workspace ranks entered different lifecycle operations")
         return states
+
+    def _fail_group(self, reason: str) -> NoReturn:
+        self._restart_reason = reason
+        raise CeRestartRequiredError(f"{reason}; restart the process group.")
+
+    def require_usable(self) -> None:
+        """Refuse further work after fatal recovery, even if a caller caught SystemExit."""
+        if self._restart_reason is not None:
+            self._fail_group(self._restart_reason)
+        if self._closed:
+            raise RuntimeError("CE workspace is closed.")
 
     @torch.inference_mode(False)
     def drain(self) -> None:
@@ -250,6 +274,7 @@ class CeWorkspace:
         completion and interrupted captures are refused before entering transport recovery.
         A lost peer still requires restarting the group at its control-group deadline.
         """
+        self.require_usable()
         if _is_capturing():
             if any(self._in_flight):
                 raise RuntimeError("CE workspace has a boundary in flight; call done() first.")
@@ -264,12 +289,16 @@ class CeWorkspace:
             if len(interrupted) != self.world_size or any(
                 state.interrupted_capture for state in interrupted
             ):
-                raise RuntimeError(
-                    "CE workspace has inconsistent or captured interrupted boundaries; "
-                    "restart the process group."
-                )
-            if not self.ce.ready(control_group=self._control_group):
-                raise CeUnavailableError("shared CE transport could not recover the boundary")
+                self._fail_group("CE workspace has inconsistent or captured interrupted boundaries")
+            try:
+                recovered = self.ce.ready(control_group=self._control_group)
+            except Exception as exc:
+                self._fail_group(f"Shared CE transport recovery failed: {exc}")
+            except BaseException:
+                self._restart_reason = "Shared CE transport recovery was interrupted"
+                raise
+            if not recovered:
+                self._fail_group("Shared CE transport could not recover the boundary")
             self._needs_recovery = False
             self._interrupted_capture = False
 
@@ -299,9 +328,8 @@ class CeWorkspace:
                 if len(interrupted) != self.world_size or any(
                     state.interrupted_capture for state in interrupted
                 ):
-                    raise CeUnavailableError(
-                        "CE workspace shutdown has inconsistent interrupted boundaries; "
-                        "restart the process group."
+                    self._fail_group(
+                        "CE workspace shutdown has inconsistent interrupted boundaries"
                     )
                 self.drain()
         self._drop_views()
@@ -456,7 +484,8 @@ class CeState:
     def disable(self, reason: str) -> None:
         """Take the group off the protocol for the rest of the state's lifetime (``effective``
         False, ``reason`` set, the one warning if none was given yet); the pools stay allocated
-        until :meth:`close`. The op body calls it when collective recovery refuses reuse."""
+        until :meth:`close`. Only safe before CE work is enqueued; failed recovery instead
+        requires worker exit and process-group restart."""
         self.effective = False
         self.reason = reason
         self._warn(

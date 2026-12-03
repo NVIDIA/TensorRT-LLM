@@ -1105,16 +1105,36 @@ class TokenShardedTP:
         model's sharder). Idempotent; a no-op in the NCCL modes. Each state is shared by every
         TokenShardedTP of the group: the first close releases it for all of them.
         """
-        state, self._ce_state = self._ce_state, None
+        state = self._ce_state
         if state is not None:
             mod = _ce_gather_module()
             if _registered_ce_state(mod, self.group_name) is state:
                 mod.release_state(self.group_name)  # closes the state and unregisters it
-        rs_state, self._rs_state = self._rs_state, None
+            self._ce_state = None
+        rs_state = self._rs_state
         if rs_state is not None:
             mod = _ce_rs_module()
             if _registered_rs_state(mod, self.group_name) is rs_state:
                 mod.release_rs_state(self.group_name)  # closes the state and unregisters it
+            self._rs_state = None
+
+    def before_forward(self, _module: nn.Module, _args: tuple) -> None:
+        """Agree on CE recovery before model execution, including cached CUDA graph replay.
+
+        Registered as a model pre-hook outside its graph-wrapped forward. The shared states
+        are resolved on every call so another transformer using the group cannot bypass an
+        interrupted boundary. Unavailable initial probes still keep their NCCL fallback.
+        """
+        if self.gather_mode == "copy_engine":
+            state = self._ensure_ce_state()
+            state.require_open()
+            if state.transport is not None:
+                state.transport.drain()
+        if self.reduce_scatter_mode == "copy_engine":
+            rs_state = self._ensure_rs_state()
+            rs_state.require_open()
+            if rs_state.transport is not None:
+                rs_state.transport.drain()
 
     def _ensure_ce_state(self) -> "CeGatherState":
         if self._ce_state is None:
