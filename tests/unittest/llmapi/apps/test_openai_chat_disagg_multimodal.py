@@ -227,6 +227,17 @@ def test_generation_only_never_loads_relayed_media(route_client):
     assert "multi_modal_data" not in captured["inputs"]
 
 
+def test_generation_first_resolves_media_with_token_ids(route_client):
+    """No context reply exists yet, so the media is this worker's to process."""
+    from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+
+    disagg = {
+        "request_type": "generation_only",
+        "schedule_style": DisaggScheduleStyle.GENERATION_FIRST,
+    }
+    assert _post(route_client, "image_url", disagg)["multi_modal_data"]
+
+
 @pytest.mark.parametrize("media_kind", sorted(MEDIA_PARTS))
 def test_context_only_keeps_media(route_client, media_kind):
     """The context worker is the one that expands, so it keeps its media."""

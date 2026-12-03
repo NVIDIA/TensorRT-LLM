@@ -51,7 +51,7 @@ from .._startup_errors import (classify_startup_error, log_startup_error,
 from .._utils import nvtx_range_debug
 from ..bindings import steady_clock_now
 from ..conversation_params import ConversationParams
-from ..disaggregated_params import DisaggregatedParams
+from ..disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 from ..executor import (DetokenizedGenerationResultBase, GenerationExecutor,
                         GenerationResult, IterationResult, LoRARequest,
                         PostprocWorkerConfig, PromptAdapterRequest)
@@ -1170,7 +1170,11 @@ class BaseLLM:
                          or disaggregated_params.multimodal_input is not None
                          or disaggregated_params.multimodal_positions)
         if not has_media:
-            if raw_text or disaggregated_params.multimodal_positions == []:
+            # Under generation_first this worker gets no context state and
+            # processes the request's own media, so none here means text.
+            if (raw_text or disaggregated_params.multimodal_positions == []
+                    or disaggregated_params.schedule_style
+                    == DisaggScheduleStyle.GENERATION_FIRST):
                 return
             # Older context workers and token-only callers can omit the spans.
             get_mm_token_ids = getattr(self.input_processor, "get_mm_token_ids",

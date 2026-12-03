@@ -43,6 +43,7 @@ from tensorrt_llm._torch.async_llm import AsyncLLM
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import EnergyMonitor
 from tensorrt_llm.checkpoint_format import CheckpointFormat
+from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 # yapf: disable
 from tensorrt_llm.executor import CppExecutorError
 from tensorrt_llm.executor.request import (DEFAULT_REQUEST_PRIORITY,
@@ -2773,10 +2774,14 @@ class OpenAIServer(_VideoRoutesMixin):
             # a node-local path, or a single-use or expired URL.
             #
             # prompt_token_ids_b64 counts too; it is decoded into
-            # prompt_token_ids further below.
+            # prompt_token_ids further below. Under generation_first there is
+            # no context reply yet: the ids come from the router or the
+            # caller, so this worker resolves the media like the context one.
             resolve_media = not (disaggregated_params is not None
                                  and disaggregated_params.request_type
-                                 == "generation_only" and
+                                 == "generation_only"
+                                 and disaggregated_params.schedule_style
+                                 != DisaggScheduleStyle.GENERATION_FIRST and
                                  (request.prompt_token_ids is not None
                                   or request.prompt_token_ids_b64))
 
