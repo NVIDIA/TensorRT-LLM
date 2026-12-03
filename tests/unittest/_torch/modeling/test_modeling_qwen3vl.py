@@ -1756,8 +1756,15 @@ def test_qwen2_5_forged_fps_respects_rotary_table_at_admission() -> None:
     assert highest > len(ids)
     config = PretrainedConfig(max_position_embeddings=highest)
     model = SimpleNamespace(model_config=SimpleNamespace(pretrained_config=config))
-    executor = MagicMock(max_beam_width=1, _decode_only=False, _kv_connector_moves_kv=False)
-    executor.model_engine = SimpleNamespace(model=model, original_max_total_draft_tokens=0)
+    executor = MagicMock(
+        max_beam_width=1,
+        _decode_only=False,
+        _kv_connector_moves_kv=False,
+        disable_overlap_scheduler=True,
+    )
+    executor.model_engine = SimpleNamespace(
+        model=model, original_max_total_draft_tokens=0, spec_config=None
+    )
     executor.kv_cache_transceiver = None
     executor.kv_connector_manager = None
 
@@ -1765,7 +1772,7 @@ def test_qwen2_5_forged_fps_respects_rotary_table_at_admission() -> None:
         max_tokens: int,
         rank_prompt_len: int | None = None,
         request_type: LlmRequestType = LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION,
-    ) -> None:
+    ) -> int:
         request = LlmRequest(
             request_id=1,
             max_new_tokens=max_tokens,
@@ -1778,15 +1785,16 @@ def test_qwen2_5_forged_fps_respects_rotary_table_at_admission() -> None:
         if rank_prompt_len is not None:
             request.total_input_len_cp = len(ids)
         PyExecutor._validate_request(executor, request)
+        assert request.py_max_new_tokens == request.max_new_tokens
+        return request.max_new_tokens
 
-    with pytest.raises(ValueError, match="M-RoPE positions"):
+    with pytest.raises(ValueError, match="M-RoPE positions .* of the prompt"):
         admit(1)
-    config.max_position_embeddings += 1
-    with pytest.raises(ValueError, match="M-RoPE positions"):
-        admit(2)
-    with pytest.raises(ValueError, match="M-RoPE positions"):
-        admit(2, rank_prompt_len=len(ids) // 2)
-    admit(1)
+    # The default max_tokens fills max_seq_len. Decoding stops at the end of the table.
+    config.max_position_embeddings = highest + 10
+    assert admit(config.max_position_embeddings - len(ids)) == 10
+    config.max_position_embeddings = highest + 1
+    assert admit(2) == admit(2, rank_prompt_len=len(ids) // 2) == admit(1) == 1
     executor.kv_cache_transceiver = SimpleNamespace(pipeline_transfer_enabled=False)
     generation_only = LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
     admit(1, request_type=generation_only)
@@ -1796,10 +1804,13 @@ def test_qwen2_5_forged_fps_respects_rotary_table_at_admission() -> None:
     executor.max_beam_width = 1
     config.max_position_embeddings += 3
     executor.model_engine.original_max_total_draft_tokens = 3
+    assert admit(2) == 1
+    # The overlap scheduler forwards one more step of draft tokens.
+    executor.disable_overlap_scheduler = False
     with pytest.raises(ValueError, match="M-RoPE positions"):
         admit(2)
     config.max_position_embeddings = None
-    admit(2)
+    assert admit(2) == 2
     config.max_position_embeddings = highest + 1
     data["mrope_config"]["mrope_position_ids"] = torch.empty((3, 1, 0), dtype=torch.int32)
     admit(1)
