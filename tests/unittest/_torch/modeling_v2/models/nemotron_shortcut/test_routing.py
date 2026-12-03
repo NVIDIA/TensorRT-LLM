@@ -21,6 +21,8 @@ from tensorrt_llm.llmapi.llm_args import (
     LoraConfig,
     MoeLoadBalancerConfig,
     MTPDecodingConfig,
+    PrefillCudaGraphBackend,
+    TorchCompileConfig,
     TorchLlmArgs,
 )
 from tensorrt_llm.mapping import Mapping
@@ -47,6 +49,9 @@ def _route(
     spec=None,
     settings=None,
     disable_mm_encoder=False,
+    attn_backend: str = "TRTLLM",
+    torch_compile_config: TorchCompileConfig | None = None,
+    prefill_cuda_graph_backend: PrefillCudaGraphBackend = PrefillCudaGraphBackend.DISABLED,
     mutate=None,
     **recipe,
 ):
@@ -104,6 +109,9 @@ def _route(
         model="/tmp/dummy_model",
         modeling_v2="require",
         disable_mm_encoder=disable_mm_encoder,
+        attn_backend=attn_backend,
+        torch_compile_config=torch_compile_config,
+        prefill_cuda_graph_backend=prefill_cuda_graph_backend,
         allreduce_strategy=allreduce_strategy,
         kv_cache_config=KvCacheConfig(
             mamba_ssm_cache_dtype=state,
@@ -141,6 +149,37 @@ def _route(
 def test_qualified_mapping_uses_default(quant, kv, state, world, capability, target):
     cls = _route(quant, world, 2, state=state, kv_cache_quant_algo=kv, capability=capability)
     assert cls.__module__.split(".")[-2] == target
+
+
+@pytest.mark.parametrize("backend", ["VANILLA", "FLASHINFER"])
+def test_rejects_unsupported_attention_backend(backend: str) -> None:
+    with pytest.raises(NoTarget, match="attn_backend='TRTLLM'"):
+        _route(None, 4, 2, attn_backend=backend)
+
+
+@pytest.mark.parametrize(
+    "compile_config,prefill_backend",
+    [
+        (TorchCompileConfig(), PrefillCudaGraphBackend.DISABLED),
+        (None, PrefillCudaGraphBackend.PIECEWISE),
+    ],
+)
+def test_rejects_torch_compile_and_piecewise_prefill(
+    compile_config: TorchCompileConfig | None, prefill_backend: PrefillCudaGraphBackend
+) -> None:
+    with pytest.raises(NoTarget, match="torch_compile_config=None"):
+        _route(
+            None,
+            4,
+            2,
+            torch_compile_config=compile_config,
+            prefill_cuda_graph_backend=prefill_backend,
+        )
+
+
+def test_accepts_breakable_prefill() -> None:
+    cls = _route(None, 4, 2, prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE)
+    assert cls.__module__.split(".")[-2] == "bf16__sm_103__default"
 
 
 @pytest.mark.parametrize(

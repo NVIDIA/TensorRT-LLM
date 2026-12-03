@@ -62,7 +62,7 @@ from test_common.grouped_test_utils import reset_worker_torch_compile_state, sub
 # The only places in the library that construct MpiPoolSession for a bare
 # LLM(...); tests passing their own _mpi_session never reach these lines.
 _PATCH_TARGETS = (
-    "tensorrt_llm.executor.proxy",
+    "tensorrt_llm.llmapi.engine_client.proxy",
     "tensorrt_llm.llmapi.llm",
 )
 # RPC executors that construct their own pool use a drain-then-build factory.

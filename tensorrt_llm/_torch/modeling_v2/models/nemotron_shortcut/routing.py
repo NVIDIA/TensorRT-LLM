@@ -18,6 +18,7 @@ from ..._router_index import (
     engine_kv_cache_quant_algo,
     input_processor_for,
     moe_eplb_mode,
+    recurrent_kv_cache_managers,
     recurrent_state_specs,
     routes,
 )
@@ -50,6 +51,13 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
     mapping = model_config.mapping
     if compute_capability not in ((10, 0), (10, 3)):
         raise NoTarget("The text decoder requires SM100 or SM103.")
+    if llm_args.attn_backend != "TRTLLM":
+        raise NoTarget("Nemotron Shortcut requires attn_backend='TRTLLM'.")
+    if llm_args.torch_compile_config is not None:
+        raise NoTarget(
+            "Nemotron Shortcut requires torch_compile_config=None; torch.compile and "
+            "piecewise prefill CUDA graphs are not supported."
+        )
     if model_config.lora_config is not None:
         if mapping.enable_attention_dp:
             raise NoTarget("The decoder's LoRA projections use tensor-parallel weight shards.")
@@ -283,3 +291,12 @@ def recurrent_state_spec(config: Any, *, quant_config: Any = None) -> Any:
     return recurrent_state_spec_from_mamba_params(
         params, conv_sections=tuple(config.gdp_conv_section_widths)
     )
+
+
+@recurrent_kv_cache_managers(NemotronShortcutTextConfig.causal_lm_architecture)
+def recurrent_kv_cache_manager(config: Any) -> type:
+    from tensorrt_llm._torch.modules.nemotron_shortcut.cache_manager import (
+        NemotronShortcutCacheManager,
+    )
+
+    return NemotronShortcutCacheManager

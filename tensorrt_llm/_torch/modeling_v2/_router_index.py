@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import enum
 import os
-from typing import TYPE_CHECKING, Callable, Dict, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Set, Tuple
 
 from tensorrt_llm.logger import logger
 
@@ -145,6 +145,39 @@ def modeling_v2_recurrent_state_spec(pretrained_config, *, quant_config=None):
     if declare is None:
         return None
     return declare(pretrained_config, quant_config=quant_config)
+
+
+_RECURRENT_KV_CACHE_MANAGERS: Dict[str, Callable[..., type]] = {}
+
+
+def recurrent_kv_cache_managers(
+    *architectures: str,
+) -> Callable[[Callable[[Any], type]], Callable[[Any], type]]:
+    """Declare a V2 recurrent cache manager without selecting a device-specific target.
+
+    A family without a built-in model provides ``fn(config) -> type`` beside
+    its recurrent-state declaration in ``routing.py``.
+    """
+
+    def register(fn: Callable[[Any], type]) -> Callable[[Any], type]:
+        for arch in architectures:
+            assert arch not in _RECURRENT_KV_CACHE_MANAGERS, (
+                f"{arch} already declares a recurrent KV cache manager"
+            )
+            _RECURRENT_KV_CACHE_MANAGERS[arch] = fn
+        return fn
+
+    return register
+
+
+def modeling_v2_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> Optional[type]:
+    """Return the family-declared manager, or ``None`` if no family declares one."""
+    architectures = getattr(pretrained_config, "architectures", None) or []
+    if not architectures:
+        return None
+    registered_routes()
+    declare = _RECURRENT_KV_CACHE_MANAGERS.get(architectures[0])
+    return declare(pretrained_config) if declare is not None else None
 
 
 #: Turns the step contract check on. Off by default, so a served engine runs
@@ -454,9 +487,17 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
             raise NoTarget(
                 f"{arch!r} has no built-in fallback, and no modeling_v2 target matches this deployment: {why}"
             ) from None
-        logger.info(
-            f"modeling_v2: no target fits {arch!r} ({why}); using the built-in implementation"
-        )
+        from ..models.modeling_auto import AutoModelForCausalLM
+
+        if AutoModelForCausalLM._resolve_class(config) is None:
+            logger.warning(
+                f"modeling_v2: no target fits {arch!r} ({why}); "
+                "no built-in implementation is available as a fallback"
+            )
+        else:
+            logger.info(
+                f"modeling_v2: no target fits {arch!r} ({why}); using the built-in implementation"
+            )
         return None
     if target in _V2_DISABLED_BY_DEFAULT and not _modeling_v2_set_explicitly(llm_args):
         logger.info(

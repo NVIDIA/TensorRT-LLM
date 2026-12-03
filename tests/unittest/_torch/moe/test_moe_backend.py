@@ -3417,14 +3417,27 @@ def test_megamoe_cutedsl_init_raises_bootstrap_failure(monkeypatch):
 
 @pytest.mark.cpu_only
 def test_megamoe_cutedsl_cache_derived_state_reuses_rebalance_binding(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb import (
         PerLayerDynamicMoeLoadBalancer,
-        planner,
     )
     from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb import arena as arena_module
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.registry import (
+        PER_LAYER_DYNAMIC_PLANNERS,
+    )
 
+    # The manager reads HALO-Q's group builder from the registry when it is built.
+    builder = MagicMock(
+        return_value=SimpleNamespace(
+            home_experts=4, helper_slots=2, forget_helper_residency=MagicMock()
+        )
+    )
+    monkeypatch.setitem(
+        PER_LAYER_DYNAMIC_PLANNERS,
+        "halo_q",
+        dataclasses.replace(PER_LAYER_DYNAMIC_PLANNERS["halo_q"], build_group=builder),
+    )
     config = SimpleNamespace(
         num_slots=24,
         auxiliary_sms=8,
@@ -3489,12 +3502,6 @@ def test_megamoe_cutedsl_cache_derived_state_reuses_rebalance_binding(
         "assert_live_weight_aliases",
         (assert_aliases),
     )
-    builder = MagicMock(return_value=SimpleNamespace(home_experts=4, helper_slots=2))
-    monkeypatch.setattr(
-        planner,
-        "build_rebalance_slot_scheduler_group",
-        (builder),
-    )
 
     moe.cache_derived_state()
     moe.cache_derived_state()
@@ -3513,6 +3520,8 @@ def test_megamoe_cutedsl_cache_derived_state_reuses_rebalance_binding(
         max_tokens_per_rank=128,
         layer_idx=5,
     )
+    # The second call rebinds the built producer, which resets its helper residency.
+    builder.return_value.forget_helper_residency.assert_called_once_with()
 
 
 @pytest.mark.cpu_only
@@ -6111,8 +6120,16 @@ def should_skip_locality_domain_param(
     """Return a static skip reason for locality domain MoE backend params."""
     if backend_type != MoeBackendType.CUTEDSL:
         return "locality domain MoE backend test only supports CuteDSL"
-    if quant_algo not in (QuantAlgo.NVFP4, None):
-        return "locality domain MoE backend test only supports NVFP4 or BF16"
+    if quant_algo not in (QuantAlgo.NVFP4, QuantAlgo.MXFP8, None):
+        return "locality domain MoE backend test only supports NVFP4, MXFP8 or BF16"
+    if (
+        quant_algo == QuantAlgo.MXFP8
+        and model_config is not None
+        and model_config.intermediate_size % 256 != 0
+    ):
+        return (
+            "MXFP8 locality domain MoE splits the intermediate size into two 128-channel multiples"
+        )
     # plan_moe only enables the unquantized path for bfloat16 activations.
     if quant_algo is None and dtype != torch.bfloat16:
         return "unquantized locality domain MoE requires bfloat16"
@@ -6228,7 +6245,7 @@ def generate_test_params() -> List:
         )
         params.append(create_test_param(param_values, test_id))
 
-        if quant_algo in (QuantAlgo.NVFP4, None):
+        if quant_algo in (QuantAlgo.NVFP4, QuantAlgo.MXFP8, None):
             swiglu_gptoss_style = (
                 swiglu_alpha != 1 or swiglu_beta != 0 or swiglu_limit != float("inf")
             )
@@ -6504,6 +6521,9 @@ def test_moe_backend(
     locality_domain_runtime_skip = should_skip_locality_domain_runtime(enable_locality_domains)
     if locality_domain_runtime_skip:
         pytest.skip(locality_domain_runtime_skip)
+    if enable_locality_domains and quant_algo == QuantAlgo.MXFP8:
+        # The MXFP8 split is opt-in; the default policy keeps the full-GPU op.
+        monkeypatch.setenv("TRTLLM_LOCALITY_DOMAIN_MXFP8_MOE", "1")
     locality_domain_policy = LocalityDomainPolicy(enabled=enable_locality_domains)
 
     ci_skip = should_skip_to_accelerate_ci(
@@ -6673,15 +6693,25 @@ def test_moe_backend(
         with torch.inference_mode(), autotune(cache_path=cache_path):
             _ = run_moe()
         if enable_locality_domains:
-            quant_name = "nvfp4" if quant_algo == QuantAlgo.NVFP4 else "bf16"
-            expected_tuning_ops = (
-                f"CuteDslFusedMoE::run_moe_{quant_name}::locality_domain_end_to_end",
-                f"trtllm::cute_dsl_{quant_name}_gather_grouped_gemm_"
-                f"{'act_fusion' if quant_algo == QuantAlgo.NVFP4 else 'swiglu'}"
-                "_rubin::locality_domain_concurrent",
-                f"trtllm::cute_dsl_{quant_name}_grouped_gemm_finalize_"
-                "inplace_rubin::locality_domain_concurrent",
-            )
+            if quant_algo == QuantAlgo.MXFP8:
+                # A split layer always runs the locality-domain op, so only its
+                # outer key and the concurrent shard tuning are profiled, under
+                # one key each whatever the input dtype.
+                expected_tuning_ops = (
+                    "CuteDslFusedMoE::run_moe_mxfp8::locality_domain",
+                    "trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_rubin"
+                    "::locality_domain::locality_domain_concurrent",
+                )
+            else:
+                quant_name = "nvfp4" if quant_algo == QuantAlgo.NVFP4 else "bf16"
+                expected_tuning_ops = (
+                    f"CuteDslFusedMoE::run_moe_{quant_name}::locality_domain_end_to_end",
+                    f"trtllm::cute_dsl_{quant_name}_gather_grouped_gemm_"
+                    f"{'act_fusion' if quant_algo == QuantAlgo.NVFP4 else 'swiglu'}"
+                    "_rubin::locality_domain_concurrent",
+                    f"trtllm::cute_dsl_{quant_name}_grouped_gemm_finalize_"
+                    "inplace_rubin::locality_domain_concurrent",
+                )
             for op_name in expected_tuning_ops:
                 assert autotuner.stats.tuned_op_profiled_configs.get(op_name, 0) > 0
                 assert not autotuner.stats.failed_profiling_count.get(op_name, set())
@@ -7380,8 +7410,7 @@ def test_trtllm_bf16_dsv3_routing_kimi_k3_shape(seq_len):
 
 
 # =====================================================================
-# TRTLLM-Gen shared-expert fusion (migrated from deprecated
-# tests/unittest/_torch/moe/kernels/serial/test_moe.py::TestMoeFP8 fusion coverage)
+# TRTLLM-Gen shared-expert fusion
 # =====================================================================
 # TRTLLMGenFusedMoE can fold n_shared_experts into the routed grouped GEMM as
 # always-selected experts (opt-in via TLLM_MOE_ENABLE_SHARED_EXPERT_FUSION=1;
@@ -7389,8 +7418,7 @@ def test_trtllm_bf16_dsv3_routing_kimi_k3_shape(seq_len):
 # experts occupy trailing weight slots [num_experts, num_experts+n_fused) and
 # receive routing weight 1.0, applied after routed_scaling_factor.
 
-# (num_experts, n_group, topk_group, top_k, n_fused) — shapes taken from the
-# deprecated thop test's expert_info parametrization (n_fused > 0 variants).
+# (num_experts, n_group, topk_group, top_k, n_fused)
 FUSED_SHARED_EXPERT_INFOS = [
     (32, 8, 4, 8, 1),
     (256, 8, 4, 8, 2),

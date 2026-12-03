@@ -54,13 +54,21 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
 
     _supports_mixed_precision_kv = False
 
-    def __init__(self, *args: Any, pretrained_config: Any, dtype: DataType, **kwargs: Any) -> None:
-        config = getattr(pretrained_config, "text_config", None) or pretrained_config
+    def __init__(
+        self,
+        *,
+        model_config: Any,
+        dtype: DataType,
+        model: torch.nn.Module | None = None,
+        sparse_attention_config: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        config = model_config.pretrained_config
+        config = getattr(config, "text_config", None) or config
         if dtype not in (DataType.BF16, DataType.NVFP4):
             raise ValueError("Nemotron Shortcut supports BF16 and NVFP4 attention KV caches")
         self.index_key_dim = config.index_head_dim if config.index_topk is not None else 0
         super().__init__(
-            *args,
             pretrained_config=config,
             dtype=dtype,
             conv_section_widths=config.gdp_conv_section_widths,
