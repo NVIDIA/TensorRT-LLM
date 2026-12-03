@@ -4,6 +4,7 @@
 import gc
 import os
 import re
+import weakref
 from typing import Any, Callable, Iterator
 
 import pytest
@@ -64,18 +65,21 @@ class PiecewiseReplayProbeExtension(WorkerExtension):
     def install_piecewise_replay_probe(self) -> None:
         assert self._original_replay is None, "the replay probe is already installed"
         backend = self.engine.model_engine._torch_compile_backend
-        counts = {
-            id(entry.cuda_graph): 0
-            for runner in backend._piecewise_runners
-            for entry in runner.entries.values()
-            if entry.cuda_graph is not None
-        }
+        # Weak keys: a graph a refit drops must not lend its identity to a new one.
+        counts: weakref.WeakKeyDictionary[torch.cuda.CUDAGraph, int] = weakref.WeakKeyDictionary(
+            {
+                entry.cuda_graph: 0
+                for runner in backend._piecewise_runners
+                for entry in runner.entries.values()
+                if entry.cuda_graph is not None
+            }
+        )
         assert counts, "no piecewise graph has been captured"
         replay = torch.cuda.CUDAGraph.replay
 
         def counting_replay(graph: torch.cuda.CUDAGraph, *args: Any, **kwargs: Any) -> None:
-            if id(graph) in counts:
-                counts[id(graph)] += 1
+            if graph in counts:
+                counts[graph] += 1
             return replay(graph, *args, **kwargs)
 
         torch.cuda.CUDAGraph.replay = counting_replay
@@ -83,7 +87,7 @@ class PiecewiseReplayProbeExtension(WorkerExtension):
         self._replay_counts = counts
 
     def reset_piecewise_replays(self) -> None:
-        for graph in self._replay_counts:
+        for graph in list(self._replay_counts):
             self._replay_counts[graph] = 0
 
     def piecewise_replays(self) -> int:

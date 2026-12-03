@@ -45,7 +45,7 @@ MXFP8.
 import re
 import zlib
 from types import SimpleNamespace
-from typing import Any, Callable, cast
+from typing import Any, Callable, NamedTuple, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -109,18 +109,37 @@ def bits(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.detach().flatten().contiguous().view(torch.uint8)
 
 
-def model_state(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+class TensorState(NamedTuple):
+    """A tensor as the comparison sees it: its layout and its bytes. The bytes alone would call a
+    packed weight reshaped from ``[2, 3, 4]`` to ``[2, 4, 3]`` unchanged."""
+
+    shape: torch.Size
+    dtype: torch.dtype
+    bits: torch.Tensor
+
+
+def tensor_state(tensor: torch.Tensor) -> TensorState:
+    return TensorState(tensor.shape, tensor.dtype, bits(tensor))
+
+
+def model_state(model: torch.nn.Module) -> dict[str, TensorState]:
     """Every parameter and buffer, the non-persistent derived buffers included."""
     return {
-        **{name: bits(p) for name, p in model.named_parameters()},
-        **{name: bits(b) for name, b in model.named_buffers()},
+        **{name: tensor_state(p) for name, p in model.named_parameters()},
+        **{name: tensor_state(b) for name, b in model.named_buffers()},
     }
 
 
-def assert_same_state(model: nn.Module, expected: Weights, label: str) -> None:
+def assert_same_state(model: nn.Module, expected: dict[str, TensorState], label: str) -> None:
     actual = model_state(model)
     assert actual.keys() == expected.keys(), label
-    differing = [name for name in expected if not torch.equal(actual[name], expected[name])]
+    differing = [
+        name
+        for name in expected
+        if actual[name].shape != expected[name].shape
+        or actual[name].dtype != expected[name].dtype
+        or not torch.equal(actual[name].bits, expected[name].bits)
+    ]
     assert not differing, f"{label}: differs from the single-shot load in {differing}"
 
 
@@ -137,6 +156,13 @@ class _Session:
         for name in ("begin_update_weights", "finalize_update_weights", "abort_update_weights"):
             setattr(self.loader, name, MagicMock(wraps=getattr(self.loader, name)))
         self.engine = MagicMock()
+        # The order in which a session invalidates the encoder cache, loads and finalizes.
+        order = MagicMock()
+        order.attach_mock(self.engine.invalidate_multimodal_encoder_cache, "invalidate")
+        order.attach_mock(MagicMock(wraps=self.loader.reload), "reload")
+        order.attach_mock(self.loader.finalize_update_weights, "finalize")
+        self.loader.reload = order.reload
+        self._order = order
         self.engine.model_engine = SimpleNamespace(
             model=self.model,
             model_loader=self.loader,
@@ -165,6 +191,10 @@ class _Session:
             for bucket in buckets:
                 self.extension.update_weights(self.handles(bucket))
             self.extension.update_weights(None)
+
+    @property
+    def call_order(self) -> list[str]:
+        return [call[0] for call in self._order.mock_calls]
 
     @property
     def in_session(self) -> bool:
@@ -419,7 +449,7 @@ def check_bucketed_refit(
     reference, reference_mapper = make_model()
     refit(reference, reference_mapper, [dict(checkpoint)])
     expected = model_state(reference)
-    assert any(torch.count_nonzero(t) for t in expected.values())
+    assert any(torch.count_nonzero(t.bits) for t in expected.values())
     del reference
 
     model, mapper = make_model()
@@ -1258,7 +1288,7 @@ def _qwen3_session(moe: bool, precision: str) -> _Session:
     return _Session(*_make_model(_qwen3_config(moe), precision))
 
 
-def _reference_state(moe: bool, precision: str, checkpoint: Weights) -> Weights:
+def _reference_state(moe: bool, precision: str, checkpoint: Weights) -> dict[str, TensorState]:
     session = _qwen3_session(moe, precision)
     session.update([checkpoint])
     return model_state(session.model)
@@ -1271,7 +1301,7 @@ def test_bucketed_session_matches_single_shot_and_resets_the_cache_once(
 ) -> None:
     checkpoint = _qwen3_checkpoint(_qwen3_config(moe), precision)
     expected = _reference_state(moe, precision, checkpoint)
-    assert any(torch.count_nonzero(t) for t in expected.values())
+    assert any(torch.count_nonzero(t.bits) for t in expected.values())
 
     session = _qwen3_session(moe, precision)
     buckets = buckets_by_kind(checkpoint)
@@ -1285,6 +1315,8 @@ def test_bucketed_session_matches_single_shot_and_resets_the_cache_once(
     session.extension.update_weights(None)
 
     assert not session.in_session
+    # Requests resume after finalization, so cached vision outputs must be invalidated then.
+    assert session.call_order[-2:] == ["finalize", "invalidate"]
     session.loader.begin_update_weights.assert_called_once_with()
     session.loader.finalize_update_weights.assert_called_once_with()
     session.loader.abort_update_weights.assert_not_called()
@@ -1302,7 +1334,9 @@ def test_each_session_begins_and_finishes_on_its_own(moe: bool, precision: str) 
     expected_first = _reference_state(moe, precision, first)
     expected_second = _reference_state(moe, precision, second)
     # A second session that loaded nothing, or the first checkpoint again, must not pass.
-    assert any(not torch.equal(t, expected_first[name]) for name, t in expected_second.items())
+    assert any(
+        not torch.equal(t.bits, expected_first[name].bits) for name, t in expected_second.items()
+    )
 
     session = _qwen3_session(moe, precision)
     session.update(buckets_by_kind(first))
