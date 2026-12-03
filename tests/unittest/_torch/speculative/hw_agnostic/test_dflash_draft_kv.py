@@ -484,13 +484,22 @@ def test_dflash_unreachable_reused_prefix_raises_under_helix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A paired draft pool whose prefixes the drafter cannot read loses only
-    acceptance length: helix context parallelism refuses it, others warn."""
+    acceptance length: helix context parallelism refuses it, others warn. The
+    worker sees the mapping repurpose_helix_cp_to_tp() returns, whose cp_size is 1."""
     from tensorrt_llm._torch.speculative import dflash
     from tensorrt_llm._torch.speculative.dspark import DSparkWorker
+    from tensorrt_llm.mapping import CpType, Mapping
 
     worker = object.__new__(DSparkWorker)
     worker._ctx_reuse_addressable = addressable
-    worker.mapping = SimpleNamespace(has_cp_helix=lambda: helix)
+    worker._dflash_attention_backend = "TRTLLM"
+    worker.mapping = (
+        Mapping(
+            world_size=8, rank=0, tp_size=4, cp_size=2, cp_config={"cp_type": CpType.HELIX}
+        ).repurpose_helix_cp_to_tp()
+        if helix
+        else Mapping()
+    )
     warnings = []
     monkeypatch.setattr(dflash.logger, "warning", warnings.append)
     if raises:

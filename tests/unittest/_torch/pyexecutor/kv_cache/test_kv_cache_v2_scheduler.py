@@ -1339,6 +1339,48 @@ class TestKVCacheFailuresGen:
         assert recompute_pause_state.victim_indices == set()
         mgr.free_resources.assert_not_called()
 
+    def test_recompute_pause_asks_the_draft_pool_when_it_refused(self):
+        """When the draft pool refuses, a suspended request whose target pages
+        sit below GPU still holds draft pages on GPU, so it is torn down."""
+        current = make_gen_request(0)
+        suspended_tail = make_gen_request(1)
+        mgr = make_kv_cache_manager(enable_joint_kv_cache_reuse=True, gpu_evictable=False)
+        mgr.kv_cache_map[suspended_tail.py_request_id].is_active = False
+        draft_calls = []
+
+        def draft_alloc(req):
+            draft_calls.append(req.py_request_id)
+            return len(draft_calls) > 1
+
+        draft_mgr = make_kv_cache_manager(try_allocate_generation_fn=draft_alloc)
+        sched = make_scheduler(mgr, max_num_tokens=100, draft_kv_cache_manager=draft_mgr)
+
+        out = sched.schedule_request([current, suspended_tail], set())
+
+        assert ids(out.generation_requests) == [0]
+        assert ids(out.recompute_paused_requests) == [1]
+        draft_mgr.free_resources.assert_called_once_with(suspended_tail)
+
+    def test_recompute_pause_skips_suspended_victims_when_the_target_refused(self):
+        """When the target refuses with nothing evictable on GPU, evictable
+        draft pages do not justify a teardown."""
+        current = make_gen_request(0)
+        suspended_tail = make_gen_request(1)
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: False,
+            enable_joint_kv_cache_reuse=True,
+            gpu_evictable=False,
+        )
+        mgr.kv_cache_map[suspended_tail.py_request_id].is_active = False
+        draft_mgr = make_kv_cache_manager(gpu_evictable=True)
+        sched = make_scheduler(mgr, max_num_tokens=100, draft_kv_cache_manager=draft_mgr)
+
+        out = sched.schedule_request([current, suspended_tail], set())
+
+        assert ids(out.recompute_paused_requests) == []
+        mgr.free_resources.assert_not_called()
+        draft_mgr.free_resources.assert_not_called()
+
     def test_recompute_pause_does_not_shrink_scheduling_range(self):
         """Only the recompute victim is skipped; later work stays eligible."""
         freed_request_ids = set()
@@ -2673,6 +2715,42 @@ class TestContextPreemption:
         mgr.preempt_request.assert_not_called()
         for attribute, request_ids in expected.items():
             assert ids(getattr(out, attribute)) == request_ids
+
+    def test_helix_context_fallback_asks_the_draft_pool_when_it_refused(self):
+        """Under Helix, a context chunk the draft pool refuses may take a
+        suspended request whose target pages sit below GPU: its draft pages
+        are still on GPU."""
+        mgr = make_kv_cache_manager(enable_joint_kv_cache_reuse=True, gpu_evictable=False)
+        mgr._has_cp_helix = True
+        draft_mgr = make_kv_cache_manager(gpu_evictable=True)
+        draft_mgr.try_allocate_draft_context.side_effect = lambda req, n: False
+        sched = make_scheduler(mgr, max_num_tokens=1000, draft_kv_cache_manager=draft_mgr)
+        blocked = make_ctx_request(0, 100, is_first_context_chunk=False)
+        victim = make_ctx_request(99, 100, is_first_context_chunk=False)
+        mgr.kv_cache_map[victim.py_request_id].is_active = False
+
+        out = sched.schedule_request([blocked, victim], set())
+
+        assert ids(out.recompute_paused_requests) == [99]
+
+    def test_helix_context_fallback_skips_a_decode_suspended_earlier_in_the_pass(self):
+        """Under Helix with a host tier, a decode that could not grow suspends
+        itself; the context request behind it in this pass must not take it again."""
+        mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: False,
+            resize_context_fn=lambda req, n: False,
+            can_evict=True,
+            gpu_evictable=True,
+        )
+        mgr._has_cp_helix = True
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        blocked = make_ctx_request(0, 100, is_first_context_chunk=False)
+        decode = make_gen_request(1)
+
+        out = sched.schedule_request([blocked, decode], set())
+
+        assert ids(out.paused_requests) == [1]
+        assert ids(out.recompute_paused_requests) == []
 
     def test_freed_pages_are_reserved_for_the_request_that_preempted(self):
         """No later context request may spend them first."""

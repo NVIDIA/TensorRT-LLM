@@ -25,6 +25,7 @@ sampler advances ``py_decoding_iter``.
 import math
 import types
 from collections import deque
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Optional
 
@@ -662,6 +663,7 @@ def _host_tier_preempt_scheduler(
             has_evictable_gpu_pages=lambda: gpu_evictable,
         ),
     )
+    sched._short_manager = sched.kv_cache_manager
     sched._is_recompute_pause_candidate = lambda req, inflight_request_ids: True
     sched._preempt_or_defer = lambda victim, recompute_paused: preempted.append(victim) or True
     return sched
@@ -823,10 +825,12 @@ def _check_schedules(rank_batches: list, draft_depths: Optional[list] = None) ->
     """
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
-    def executor(cp_allgather, rank: int) -> SimpleNamespace:
-        stub = SimpleNamespace(dist=SimpleNamespace(cp_allgather=cp_allgather))
+    def executor(cp_allgather: Callable[[object], list], rank: int) -> SimpleNamespace:
+        stub = SimpleNamespace(
+            dist=SimpleNamespace(cp_allgather=cp_allgather),
+            enable_joint_kv_cache_reuse=draft_depths is not None,
+        )
         if draft_depths is not None:
-            stub.enable_joint_kv_cache_reuse = True
             stub.draft_kv_cache_manager = SimpleNamespace(
                 kv_cache_map={1: SimpleNamespace(num_committed_tokens=draft_depths[rank])}
             )

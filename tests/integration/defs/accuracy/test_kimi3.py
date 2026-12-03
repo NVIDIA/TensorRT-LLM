@@ -122,6 +122,7 @@ def _assert_drafter_reads_reused_prefix(
     )
     assert reused == [0, expected], f"reused blocks (cold, warm) {reused}, expected [0, {expected}]"
     assert cold_al > 1.0, f"cold AL {cold_al:.3f}: the drafter accepted nothing"
+    assert warm_al > 1.0, f"warm AL {warm_al:.3f}: the drafter accepted nothing"
     assert warm_al >= cold_al - 0.2, (
         f"warm AL {warm_al:.3f} < cold AL {cold_al:.3f} - 0.2: the drafter does not "
         "read the reused prefix's K/V"
@@ -784,8 +785,9 @@ class TestKimiK3DSpark(LlmapiAccuracyTestHarness):
                 )
 
     @pytest.mark.skip_less_mpi_world_size(8)
-    @pytest.mark.parametrize("tp_size,cp_size", [(4, 2), (1, 8)], ids=["tp4cp2", "tp1cp8"])
-    def test_gsm8k_nvfp4_helix_fp8kv(self, tp_size: int, cp_size: int):
+    # TP4 x CP2 without reuse runs in test_gsm8k_nvfp4_helix_fp8kv_kv_pressure.
+    @pytest.mark.parametrize("tp_size,cp_size", [(1, 8)], ids=["tp1cp8"])
+    def test_gsm8k_nvfp4_helix_fp8kv(self, tp_size: int, cp_size: int) -> None:
         """GSM8K plus an acceptance-length gate on aggregated Helix with DSpark.
 
         Block reuse is off: this isolates DSpark x aggregated Helix (context
@@ -835,7 +837,7 @@ class TestKimiK3DSpark(LlmapiAccuracyTestHarness):
 
     @pytest.mark.skip_less_mpi_world_size(8)
     @pytest.mark.parametrize("tp_size,cp_size", [(4, 2), (1, 8)], ids=["tp4cp2", "tp1cp8"])
-    def test_gsm8k_nvfp4_helix_fp8kv_block_reuse(self, tp_size: int, cp_size: int):
+    def test_gsm8k_nvfp4_helix_fp8kv_block_reuse(self, tp_size: int, cp_size: int) -> None:
         """test_gsm8k_nvfp4_helix_fp8kv with block reuse on.
 
         The target pool reuses whole ledger blocks (64 x cp_size tokens) ending
@@ -897,7 +899,7 @@ class TestKimiK3DSpark(LlmapiAccuracyTestHarness):
             task.evaluate(llm)
 
     @pytest.mark.skip_less_mpi_world_size(8)
-    def test_gsm8k_nvfp4_helix_fp8kv_kv_pressure(self):
+    def test_gsm8k_nvfp4_helix_fp8kv_kv_pressure(self) -> None:
         """test_gsm8k_nvfp4_helix_fp8kv with a KV pool too small for the batch.
 
         A burst of long prompts forces suspension to the host tier; GSM8K
@@ -947,6 +949,7 @@ class TestKimiK3DSpark(LlmapiAccuracyTestHarness):
             assert all(len(o.outputs[0].token_ids) == 256 for o in outputs)
             burst_stats = llm.get_stats(timeout=2)
             burst_suspended = sum(s.get("iterSuspendedRequests", 0) for s in burst_stats)
+            burst_resumed = sum(s.get("iterResumedRequests", 0) for s in burst_stats)
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
             # A separate drain, so the AL gate scores GSM8K only.
@@ -955,12 +958,13 @@ class TestKimiK3DSpark(LlmapiAccuracyTestHarness):
             resumed = sum(s.get("iterResumedRequests", 0) for s in stats)
             acceptance_length = acceptance_length_from_iteration_stats(stats)
             print(
-                f"[kv_pressure] burst suspended = {burst_suspended}, GSM8K "
+                f"[kv_pressure] burst suspended = {burst_suspended}, resumed = {burst_resumed}, "
+                "GSM8K "
                 f"suspended = {suspended}, resumed = {resumed}, "
                 f"acceptance_length = {acceptance_length:.6f}"
             )
-            assert burst_suspended > 0
+            assert burst_suspended > 0 and burst_resumed > 0
             assert_acceptance_length(
-                "TestKimiK3DSpark::test_gsm8k_nvfp4_helix_fp8kv[tp4cp2]",
+                "TestKimiK3DSpark::test_gsm8k_nvfp4_helix_fp8kv_kv_pressure",
                 acceptance_length,
             )

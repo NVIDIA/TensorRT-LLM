@@ -14331,8 +14331,8 @@ class PyExecutor:
         TLLM_HELIX_AGG_CHECK_SCHEDULE on every rank, since a rank without it
         skips the gather and the others wait on it.
         """
-        draft_caches = (self.draft_kv_cache_manager.kv_cache_map if getattr(
-            self, "enable_joint_kv_cache_reuse", False) else {})
+        draft_caches = (self.draft_kv_cache_manager.kv_cache_map
+                        if self.enable_joint_kv_cache_reuse else {})
 
         def draft_committed_tokens(request: LlmRequest) -> Optional[int]:
             kv_cache = draft_caches.get(request.py_request_id)

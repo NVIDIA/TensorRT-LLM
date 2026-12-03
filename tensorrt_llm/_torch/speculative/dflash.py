@@ -1730,9 +1730,10 @@ class DFlashWorker(SpecWorkerBase):
             self._ctx_v_buf = (
                 torch.zeros(kv_shape, dtype=dtype, device="cuda") if kv_factor == 2 else None
             )
-        self._ctx_buf_inited = True
-
+        # Marked inited only once the check passes, so a forward that survives
+        # the error repeats it rather than serving unreadable prefixes.
         self._check_ctx_reuse_addressable(joins_reuse)
+        self._ctx_buf_inited = True
         joint_fallback = not self._ctx_reuse_addressable and joins_reuse
         self._report_prefix_reuse(cache_manager, joint_fallback)
 
@@ -1817,11 +1818,17 @@ class DFlashWorker(SpecWorkerBase):
             "the drafter fell back to a private ctx arena, so a reused prefix's "
             "drafter K/V stays unreachable and acceptance length drops as if unpaired."
         )
-        if self.mapping is not None and self.mapping.has_cp_helix():
+        # The worker gets the mapping repurpose_helix_cp_to_tp() returns, which
+        # drops cp_size to 1 and keeps the Helix CP size in helix_repurposed_cp_size.
+        if self.mapping is not None and (
+            self.mapping.has_cp_helix() or self.mapping.helix_repurposed_cp_size > 1
+        ):
             raise ValueError(
                 f"{message} Helix context parallelism with block reuse needs the drafter "
-                "to read the draft KV cache manager's pool; see the fallback reason "
-                "logged above, or set kv_cache_config.enable_block_reuse=False."
+                "to read the draft KV cache manager's pool, but it fell back to a private "
+                f"context arena (attention backend {self._dflash_attention_backend}; any "
+                "fallback reason is logged above). Set kv_cache_config.enable_block_reuse=False "
+                "to run without reuse."
             )
         logger.warning(message)
 

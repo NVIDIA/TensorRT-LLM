@@ -7791,9 +7791,10 @@ class KVCacheManagerV2(BaseResourceManager):
         """True when some GPU page can still be evicted to make room.
 
         Counts, across all pool groups, suspended pages still on GPU when a
-        tier below exists, and reusable cached blocks. False therefore means
-        no suspended request has pages left on GPU; True does not say whose
-        pages they are.
+        tier below exists, and reusable cached blocks. With a live tier below
+        GPU, False therefore means no suspended request has pages left on GPU;
+        without one, held pages stay on GPU and are not counted. True does not
+        say whose pages they are.
         """
         return any(stats.evictable > 0 for stats in self._get_storage_statistics(GPU_LEVEL))
 
