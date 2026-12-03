@@ -974,18 +974,18 @@ def test_chunk_loop_does_not_wait_on_the_device(model):
     rollout_chunk = pipe._rollout_chunk
 
     def guarded(*args, **kwargs):
+        caller_mode = torch.cuda.get_sync_debug_mode()
         torch.cuda.set_sync_debug_mode("error")
         try:
             return rollout_chunk(*args, **kwargs)
         finally:
-            torch.cuda.set_sync_debug_mode("default")
+            torch.cuda.set_sync_debug_mode(caller_mode)
 
     try:
         run_request(pipe, 9, seed=71)  # captures every graph the next request replays
         pipe._rollout_chunk = guarded
         run_request(pipe, 9, seed=72, conditioned_first_frame=True)
     finally:
-        torch.cuda.set_sync_debug_mode("default")
         release_pool(pipe)
 
 

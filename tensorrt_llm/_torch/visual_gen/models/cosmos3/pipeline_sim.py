@@ -55,7 +55,7 @@ from .defaults import VIDEO_RES_SIZE_INFO, resolve_raw_action_dim
 from .parameter_resolver import Cosmos3RolloutSettings
 from .pipeline_cosmos3 import Cosmos3OmniMoTPipeline
 from .sampling import FixedStochasticSchedule
-from .transformer_cosmos3 import Cosmos3VFMTransformer
+from .transformer_cosmos3 import Cosmos3VFMTransformer, uses_static_fp8
 
 # Tokens per K/V cache page. The cache takes any power of two; the attention kernels
 # decide: trtllm-gen ships its paged context kernels for 32-token pages, cuDNN's paged
@@ -478,6 +478,12 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
 
     def load_standard_components(self, checkpoint_dir, device, skip_components=None):
         super().load_standard_components(checkpoint_dir, device, skip_components)
+        if uses_static_fp8(self.pipeline_config.model_configs["transformer"]):
+            raise ValueError(
+                "Cosmos3 Sim does not support static FP8 checkpoints: the chunk forward reads "
+                "one fused QKV projection and static FP8 keeps Q, K and V separate. Use the "
+                "BF16 checkpoint."
+            )
         self.sim = self.resolver.config().require_rollout().with_window(*self._window)
         if self.sim.history_frames is None:
             logger.info("Cosmos3 Sim: full history, the K/V cache is sized from free memory.")
@@ -800,17 +806,25 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             or int(self._tf.action_dim)
         )
         rows = num_frames - 1
-        with torch.no_grad():
-            self.forward(
-                prompt=" ".join(["warmup"] * sim.text_cache_max_len),
-                image=PIL.Image.new("RGB", (width, height)),
-                max_sequence_length=sim.text_cache_max_len,
-                use_guardrails=False,
-                action_mode=ACTION_MODE_FORWARD_DYNAMICS,
-                domain_name=embodiment,
-                action=torch.zeros(rows, row_width),
-                action_chunk_size=rows,
-            )
+        error = None
+        try:
+            with torch.no_grad():
+                self.forward(
+                    prompt=" ".join(["warmup"] * sim.text_cache_max_len),
+                    image=PIL.Image.new("RGB", (width, height)),
+                    max_sequence_length=sim.text_cache_max_len,
+                    use_guardrails=False,
+                    action_mode=ACTION_MODE_FORWARD_DYNAMICS,
+                    domain_name=embodiment,
+                    action=torch.zeros(rows, row_width),
+                    action_chunk_size=rows,
+                )
+        except Exception as raised:
+            error = raised
+        # A failure that only the decoding rank holds until its rollout ends (a chunk
+        # decode) must stop every rank here, before the next shape or the barriers
+        # that follow the warmup requests.
+        synchronize_media_prepare_status(error)
 
     def _run_warmup_pass(self, shapes, steps) -> None:
         """One pass over the warmup shapes on the pool that serves. Until that pool

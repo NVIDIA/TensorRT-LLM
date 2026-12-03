@@ -306,6 +306,39 @@ class TestActionJson:
         )
         assert extra_params == {"action_mode": "forward_dynamics", "action": self.ROWS, **expected}
 
+    @staticmethod
+    def _policy_args(action_json, **selectors):
+        import argparse
+
+        fields = dict(
+            action_mode="policy",
+            action_json=action_json,
+            image_path=None,
+            video_path=None,
+            raw_action_dim=None,
+            domain_name=None,
+            domain_id=None,
+        )
+        return argparse.Namespace(**{**fields, **selectors})
+
+    @pytest.mark.parametrize("in_file", [{"domain_name": "abc_yam"}, {"domain_id": 16}])
+    @pytest.mark.parametrize("mode", ["policy", "inverse_dynamics"])
+    def test_file_embodiment_satisfies_the_embodiment_requirement(self, tmp_path, mode, in_file):
+        """A state file that names the embodiment needs no embodiment flag."""
+        path = tmp_path / "state.json"
+        path.write_text(json.dumps({"action": self.ROWS, **in_file}), encoding="utf-8")
+        args = self._policy_args(str(path), action_mode=mode, video_path="clip.mp4")
+        cosmos3._validate_action_args(args, resolved_image_path="first_frame.png")
+
+    @pytest.mark.parametrize("state", [ROWS, {"action": ROWS}])
+    def test_policy_without_any_embodiment_is_rejected(self, tmp_path, state):
+        path = tmp_path / "state.json"
+        path.write_text(json.dumps(state), encoding="utf-8")
+        with pytest.raises(SystemExit, match="names the embodiment"):
+            cosmos3._validate_action_args(
+                self._policy_args(str(path)), resolved_image_path="first_frame.png"
+            )
+
     def test_file_without_embodiment_keeps_the_command_lines(self, tmp_path):
         path = tmp_path / "action.json"
         path.write_text(json.dumps(self.ROWS), encoding="utf-8")

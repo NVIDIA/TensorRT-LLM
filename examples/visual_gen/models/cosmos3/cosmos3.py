@@ -257,6 +257,20 @@ def resolve_prompt_and_options(
     return resolved_prompt, resolved_image, resolved_enable_audio, resolved_output_type
 
 
+def _names_embodiment(args: argparse.Namespace) -> bool:
+    """Whether the command line or the ``--action_json`` file selects an embodiment."""
+    if (
+        args.raw_action_dim is not None
+        or args.domain_name is not None
+        or args.domain_id is not None
+    ):
+        return True
+    if args.action_json is None:
+        return False
+    from_file = _action_extra_params(args.action_json)
+    return "domain_name" in from_file or "domain_id" in from_file
+
+
 def _validate_action_args(
     args: argparse.Namespace, resolved_image_path: Optional[str] = None
 ) -> None:
@@ -291,13 +305,19 @@ def _validate_action_args(
                 f"{mode} requires --image_path, a prompt-file vision_path, or --video_path "
                 "for the first frame."
             )
-        if args.raw_action_dim is None and args.domain_name is None and args.domain_id is None:
-            raise SystemExit(f"{mode} requires --raw_action_dim, --domain_name, or --domain_id.")
+        if not _names_embodiment(args):
+            raise SystemExit(
+                f"{mode} requires --raw_action_dim, --domain_name, --domain_id, or an "
+                "--action_json that names the embodiment."
+            )
     elif mode == "inverse_dynamics":
         if args.video_path is None:
             raise SystemExit(f"{mode} requires --video_path (an .mp4 or .avi file).")
-        if args.raw_action_dim is None and args.domain_name is None and args.domain_id is None:
-            raise SystemExit(f"{mode} requires --raw_action_dim, --domain_name, or --domain_id.")
+        if not _names_embodiment(args):
+            raise SystemExit(
+                f"{mode} requires --raw_action_dim, --domain_name, --domain_id, or an "
+                "--action_json that names the embodiment."
+            )
 
 
 def _resolved_output_path(path: str, action_requested: bool) -> str:

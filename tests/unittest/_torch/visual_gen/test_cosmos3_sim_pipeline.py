@@ -311,11 +311,17 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
         lambda self, checkpoint_dir, device: SimpleNamespace(device=device),
     )
 
+    transformer_config = SimpleNamespace(
+        quant_config=None, force_dynamic_quantization=False, dynamic_weight_quant=False
+    )
+
     def load(skip_components=None, **pipeline_config):
         args = VisualGenArgs(model=checkpoint_dir, pipeline_config=pipeline_config)
         settings = PipelineLoader(args, device="cpu")._resolve_pipeline_config(checkpoint_dir)
         config = SimpleNamespace(
-            extra_attrs=settings, parallel=SimpleNamespace(parallel_vae_size=1)
+            extra_attrs=settings,
+            parallel=SimpleNamespace(parallel_vae_size=1),
+            model_configs={"transformer": transformer_config},
         )
         pipe = Cosmos3SimPipeline(config)
         pipe.load_standard_components(checkpoint_dir, torch.device("cuda:0"), skip_components)
@@ -352,6 +358,16 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
         load(vae_decode_device="cuda:0")
     with pytest.raises(ValueError, match="Unknown pipeline_config keys"):
         load(kv_cache_fraction=0.5)
+
+    # A statically quantized FP8 checkpoint keeps Q, K and V as separate projections,
+    # which the chunk forward does not read.
+    transformer_config.quant_config = SimpleNamespace(
+        layer_quant_mode=SimpleNamespace(has_fp8_qdq=lambda: True)
+    )
+    with pytest.raises(ValueError, match="does not support static FP8"):
+        load()
+    transformer_config.force_dynamic_quantization = True
+    assert load().sim is not None
 
 
 def test_example_config_sets_the_reference_window(tmp_path):
@@ -1108,9 +1124,17 @@ def test_request_without_actions_takes_an_embodiment(monkeypatch):
     # Action rows without forward dynamics would not be used: refused, not dropped.
     with pytest.raises(ValueError, match="action rows without an action mode"):
         pipe._prepare_request_latents(request, action=[[0.0] * 59] * 4)
-    # A request with an action stream keeps the id the generic preparation resolved.
-    prepared.action_domain_id = 2
-    assert pipe._prepare_request_latents(request).action_domain_id == 2
+    # A forward-dynamics request keeps the id the generic preparation resolved for its
+    # action stream, and the rows are projected with it.
+    prepared = SimpleNamespace(
+        action_domain_id=2,
+        action_latents=torch.empty(1, 4, 8),
+        video_latents=torch.empty(1, 16, 3, 4, 4),
+    )
+    forward_dynamics = SimpleNamespace(
+        do_action=True, action_row_domain_ids=None, domain_name="abc_yam", domain_id=16
+    )
+    assert pipe._prepare_request_latents(forward_dynamics).action_hidden == (2, 3)
 
 
 def test_requests_the_rollout_does_not_run_are_refused(monkeypatch):
