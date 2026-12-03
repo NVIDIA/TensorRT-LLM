@@ -317,9 +317,10 @@ class KimiK3MLAAttention(MLA):
             helix_fused_value_rows(self.mapping) if role == "generation" else 0
         )
         # The CP group's workspace, which the ranks create together in their first such step outside CUDA graph
-        # capture, and the V weight of this rank's heads.
+        # capture, and the V weight of this rank's heads with the full weight it was taken from.
         self._helix_fused_value = None
         self._helix_fused_v_weight = None
+        self._helix_fused_v_source = None
 
     def cache_derived_state(self) -> None:
         super().cache_derived_state()
@@ -417,7 +418,8 @@ class KimiK3MLAAttention(MLA):
         rank of the CP group decides alike: from the switch, from the step's row count and the types and
         shapes of its tensors, and from the group's workspace, which the ranks create together in their first
         such step outside CUDA graph capture and which hands out the slots. What only this rank knows (where
-        its tensors lie in memory, its gate) never changes the decision: such a tensor is copied.
+        its tensors lie in memory, its gate, its zero mask) never changes the decision: a tensor the kernel
+        cannot read where it lies is copied, and a zero mask that does not cover the step's rows is an error.
 
         Not inside a breakable CUDA graph: there the attention op runs eagerly between captured ops, and a
         replay would not hand it the packed gate of the captured projection, nor tell the captured gate that
@@ -431,9 +433,14 @@ class KimiK3MLAAttention(MLA):
             or tuple(partial_o.shape) != (rows, heads * self.kv_lora_rank)
             or softmax_stats.dtype != torch.float32
             or tuple(softmax_stats.shape) != (rows, heads, 2)
-            or (zero_kv_mask is not None and zero_kv_mask.numel() < rows)
         ):
             return None
+        if zero_kv_mask is not None and zero_kv_mask.numel() < rows:
+            # Only this rank sees its mask: turning the step down here would leave its peers' kernels waiting
+            # for this rank's partials.
+            raise ValueError(
+                f"Helix generation step of {rows} rows with a zero-KV mask of {zero_kv_mask.numel()} rows"
+            )
         workspace = self._helix_fused_value
         if workspace is None:
             if torch.cuda.is_current_stream_capturing():
@@ -450,17 +457,21 @@ class KimiK3MLAAttention(MLA):
                 self._k31_helix_fused_rows = 0
                 return None
             self._helix_fused_value = workspace
-            start = self.mapping.cp_rank * self.num_heads_tp_cp
-            v_weight = self.helix_v_b_proj_full[start : start + self.num_heads_tp_cp]
-            if not v_weight.is_contiguous() or v_weight.data_ptr() % 16:
-                v_weight = v_weight.clone(memory_format=torch.contiguous_format)
-            self._helix_fused_v_weight = v_weight
         # Two consecutive exchanges of the group must differ in their slot: a step that holds one such layer
         # keeps the generic path after its first exchange. The last check, since it records the exchange.
         slot = workspace.next_slot(self.layer_idx) if rows <= workspace.rows_served else None
         if slot is None:
             return None
         # This rank's own layouts, as the kernel reads them.
+        v_full = self.helix_v_b_proj_full
+        if self._helix_fused_v_source is not v_full:
+            # The V weight of this rank's heads, taken again whenever the module holds another full weight
+            # (_bind_helix_v_up_weight), which is the one the generic path reads.
+            start = self.mapping.cp_rank * self.num_heads_tp_cp
+            v_weight = v_full[start : start + self.num_heads_tp_cp]
+            if not v_weight.is_contiguous() or v_weight.data_ptr() % 16:
+                v_weight = v_weight.clone(memory_format=torch.contiguous_format)
+            self._helix_fused_v_weight, self._helix_fused_v_source = v_weight, v_full
         if partial_o.stride(1) != 1 or partial_o.stride(0) % 8 or partial_o.data_ptr() % 16:
             partial_o = partial_o.clone(memory_format=torch.contiguous_format)
         if not softmax_stats.is_contiguous() or softmax_stats.data_ptr() % 8:
@@ -480,13 +491,16 @@ class KimiK3MLAAttention(MLA):
             and packed[1].stride(0) % 2 == 0
             and packed[1].data_ptr() % 4 == 0
         ):
-            # The kernel applies the gate; without it the generic gate follows (_apply_output_gate).
             gate = packed[1]
-            self.dsa_packed_gate_out = None
-            self._output_gate_fused = True
-        return workspace.run(
+        combined = workspace.run(
             partial_o, softmax_stats, zero_rows, gate, self._helix_fused_v_weight, slot
         )
+        if gate is not None:
+            # The kernel applied the gate, so _apply_output_gate passes its output through; without it the
+            # generic gate follows. Set once the launch is issued: a launch that failed gated nothing.
+            self.dsa_packed_gate_out = None
+            self._output_gate_fused = True
+        return combined
 
     def _helix_combined_output_override(self, combined: torch.Tensor, output: torch.Tensor) -> bool:
         """Keep the Helix combine's result for ``_apply_output_gate`` instead of copying it into ``output``.

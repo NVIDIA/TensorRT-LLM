@@ -295,8 +295,8 @@ def test_next_slot_follows_the_steps_of_its_callers():
     slots, state = taken([5, 5, 5])
     assert slots == [2, None, None]
     assert (state.last_slot, state.last_position) == (2, 5)
-    # Two stacks that share the buffers, the second one twice a step: no two consecutive exchanges share
-    # a slot.
+    # Eager exchanges at any positions: no two consecutive ones share a slot. (Under CUDA graphs a
+    # workspace serves one stack of layers, see next_slot.)
     slots, _ = taken(([10, 20, 30] + [0, 1] * 2) * 3 + [10, 20, 30] + [0] * 3)
     used = [s for s in slots if s is not None]
     assert all(a != b for a, b in zip(used, used[1:]))
@@ -363,6 +363,7 @@ def _attention(group, rows, v_full, *, gate=True, layer_idx=7):
         _k31_helix_fused_rows=16,
         _helix_fused_value=group[0],
         _helix_fused_v_weight=v_full[:owned],
+        _helix_fused_v_source=v_full,
         helix_v_b_proj_full=v_full,
         mapping=SimpleNamespace(cp_rank=0),
         layer_idx=layer_idx,
@@ -456,7 +457,6 @@ def test_k31_route_copies_what_only_this_rank_lays_out_differently():
         "fp32_partial",
         "other_latent_width",
         "fp64_statistics",
-        "short_mask",
         "breakable_cuda_graph",
     ],
 )
@@ -468,7 +468,7 @@ def test_k31_route_declines(case, monkeypatch):
     group = _group(world, heads, rows_max=4 if case == "more_rows_than_a_launch_serves" else 48)
     partials, stats, zeros, v_full, _ = _inputs(rows, world, heads, 5, False)
     attn, _ = _attention(group, rows, v_full)
-    partial, stat, mask = partials[0], stats[0], None
+    partial, stat = partials[0], stats[0]
     if case == "off":
         attn._k31_helix_fused_rows = 0
     elif case == "one_exchange_per_step":
@@ -480,13 +480,11 @@ def test_k31_route_declines(case, monkeypatch):
         partial = partial[:, : heads * LATENT // 2]
     elif case == "fp64_statistics":
         stat = stat.double()
-    elif case == "short_mask":
-        mask = torch.zeros(rows - 1, dtype=torch.bool, device="cuda")
     elif case == "breakable_cuda_graph":
         monkeypatch.setattr(module, "is_in_breakable_cuda_graph", lambda: True)
     packed = attn.dsa_packed_gate_out
     recorded = (group[0].last_slot, group[0].last_position)
-    assert KimiK3MLAAttention._helix_fused_value_override(attn, partial, stat, mask, None) is None
+    assert KimiK3MLAAttention._helix_fused_value_override(attn, partial, stat, None, None) is None
     # Nothing was launched, taken or recorded: the generic path runs with the packed gate still pending.
     assert attn.dsa_packed_gate_out is packed
     assert not getattr(attn, "_output_gate_fused", False)
@@ -503,7 +501,7 @@ def test_k31_route_sets_up_the_group_workspace_in_its_first_step(monkeypatch):
     group = _group(world, heads)
     partials, stats, zeros, v_full, _ = _inputs(rows, world, heads, 11, False)
     attn, _ = _attention(group, rows, v_full, gate=False)
-    attn._helix_fused_value = attn._helix_fused_v_weight = None
+    attn._helix_fused_value = attn._helix_fused_v_weight = attn._helix_fused_v_source = None
     asked = []
 
     def getter(*args):
@@ -538,7 +536,7 @@ def test_k31_route_keeps_the_generic_path_after_a_failed_setup(monkeypatch):
     group = _group(world, heads)
     partials, stats, _, v_full, _ = _inputs(rows, world, heads, 12, False)
     attn, _ = _attention(group, rows, v_full)
-    attn._helix_fused_value = attn._helix_fused_v_weight = None
+    attn._helix_fused_value = attn._helix_fused_v_weight = attn._helix_fused_v_source = None
     asked = []
     monkeypatch.setattr(module, "get_helix_fused_value", lambda *args: asked.append(args))
     packed = attn.dsa_packed_gate_out
@@ -550,3 +548,114 @@ def test_k31_route_keeps_the_generic_path_after_a_failed_setup(monkeypatch):
     # Asked once; the layer is off from then on, on every rank.
     assert len(asked) == 1 and attn._k31_helix_fused_rows == 0
     assert attn.dsa_packed_gate_out is packed
+
+
+@needs_kernel
+def test_k31_route_fails_on_a_zero_mask_that_misses_rows():
+    """Only this rank sees its zero mask. One that does not cover the step's rows is an error, not a quiet no
+    that would leave the peers' kernels waiting for this rank's partials."""
+    world, heads, rows = 8, 96, 6
+    group = _group(world, heads)
+    partials, stats, _, v_full, _ = _inputs(rows, world, heads, 5, False)
+    attn, _ = _attention(group, rows, v_full)
+    packed = attn.dsa_packed_gate_out
+    mask = torch.zeros(rows - 1, dtype=torch.bool, device="cuda")
+    with pytest.raises(ValueError, match="zero-KV mask"):
+        KimiK3MLAAttention._helix_fused_value_override(attn, partials[0], stats[0], mask, None)
+    # Nothing was launched, taken or recorded.
+    assert attn.dsa_packed_gate_out is packed
+    assert not getattr(attn, "_output_gate_fused", False)
+    assert (group[0].last_slot, group[0].last_position) == (None, None)
+    torch.cuda.synchronize()
+    assert group[0].armed()
+    # A step every rank turns down (here: the switch is off) leaves the mask to the generic path.
+    attn._k31_helix_fused_rows = 0
+    assert (
+        KimiK3MLAAttention._helix_fused_value_override(attn, partials[0], stats[0], mask, None)
+        is None
+    )
+
+
+@needs_kernel
+def test_k31_route_keeps_the_gate_pending_when_the_launch_fails():
+    world, heads, rows = 8, 96, 6
+    group = _group(world, heads)
+    partials, stats, _, v_full, _ = _inputs(rows, world, heads, 6, False)
+    attn, _ = _attention(group, rows, v_full)
+    packed = attn.dsa_packed_gate_out
+
+    def no_launch(*args, **kwargs):
+        raise RuntimeError("no launch")
+
+    group[0].run = no_launch
+    with pytest.raises(RuntimeError, match="no launch"):
+        KimiK3MLAAttention._helix_fused_value_override(attn, partials[0], stats[0], None, None)
+    # The gate was not applied: it stays with the generic gate.
+    assert attn.dsa_packed_gate_out is packed
+    assert not getattr(attn, "_output_gate_fused", False)
+
+
+@needs_kernel
+def test_k31_route_follows_the_v_weight_the_module_holds():
+    """The kernel reads this rank's heads of the full V weight the module holds now, like the generic path."""
+    world, heads, rows = 8, 96, 6
+    group = _group(world, heads)
+    owned = group[0].owned
+    partials, stats, zeros, v_full, _ = _inputs(rows, world, heads, 17, False)
+    attn, _ = _attention(group, rows, v_full, gate=False)
+    attn._helix_fused_v_weight = attn._helix_fused_v_source = None
+
+    _push_peers(group, partials, stats, zeros, v_full, 2)
+    first = KimiK3MLAAttention._helix_fused_value_override(attn, partials[0], stats[0], None, None)
+    taken = attn._helix_fused_v_weight
+    assert attn._helix_fused_v_source is v_full and taken.data_ptr() == v_full.data_ptr()
+
+    # The same full weight: the weight taken from it is used again.
+    attn.layer_idx += 1
+    _push_peers(group, partials, stats, zeros, v_full, 1)
+    again = KimiK3MLAAttention._helix_fused_value_override(attn, partials[0], stats[0], None, None)
+    assert attn._helix_fused_v_weight is taken
+    torch.testing.assert_close(again, first, rtol=0, atol=0)
+
+    # Another full weight is bound (_bind_helix_v_up_weight): the next exchange reads that one.
+    other = (torch.randn_like(v_full, dtype=torch.float32) / LATENT**0.5).to(BF)
+    attn.helix_v_b_proj_full = other
+    attn.layer_idx += 1
+    _push_peers(group, partials, stats, zeros, other, 0)
+    out = KimiK3MLAAttention._helix_fused_value_override(attn, partials[0], stats[0], None, None)
+    assert attn._helix_fused_v_source is other
+    _push_peers(group, partials, stats, zeros, other, 1)
+    expect = group[0].run(partials[0], stats[0], None, None, other[:owned], 1)
+    torch.testing.assert_close(out, expect, rtol=0, atol=0)
+    assert not torch.equal(out, first)
+
+
+def test_a_model_keeps_its_own_group_workspaces():
+    """A group workspace serves the layers of one model: of the mapping object they share, not of its values."""
+    import gc
+
+    from tensorrt_llm._torch.modules.kimi_k3_mla import helix_fused_value as module
+
+    class Held:  # equal by value, like Mapping
+        def __eq__(self, other):
+            return isinstance(other, Held)
+
+        def __hash__(self):
+            return 0
+
+    model, other = Held(), Held()
+    assert model == other
+    workspaces = module._workspaces_of(model)
+    assert module._workspaces_of(model) is workspaces
+    assert module._workspaces_of(other) is not workspaces
+    # What the model's first layer set up is what its other layers get. Nothing of it reaches the other model.
+    workspace = object()
+    workspaces[(96, LATENT, VALUE)] = workspace
+    assert module.get_helix_fused_value(model, 16, 96, LATENT, VALUE) is workspace
+    assert not module._workspaces_of(other)
+    # It goes with its model.
+    held = len(module._WORKSPACES)
+    del model, workspaces
+    gc.collect()
+    module._workspaces_of(other)
+    assert len(module._WORKSPACES) == held - 1

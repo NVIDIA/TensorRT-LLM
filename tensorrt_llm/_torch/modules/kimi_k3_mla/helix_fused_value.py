@@ -12,6 +12,7 @@ setting of the group.
 """
 
 import os
+import weakref
 
 import torch
 
@@ -19,8 +20,22 @@ from tensorrt_llm.logger import logger
 
 _SWITCH = "TRTLLM_K31_HELIX_FUSED_VALUE_MAX_M"
 
-# The workspace of a CP group by (group, head shapes); ``None`` where the group's setup failed.
-_WORKSPACES: dict = {}
+# The workspaces of this process's models: (weak reference to a model's Helix mapping, its
+# workspaces by head shapes; ``None`` where the group's setup failed).
+_WORKSPACES: list = []
+
+
+def _workspaces_of(mapping) -> dict:
+    """The workspaces of the model that holds ``mapping``, by head shapes. A model is the mapping
+    object its layers share, not the mapping's values: a second model with an equal mapping has
+    its own workspaces, and a model's workspaces go with it."""
+    _WORKSPACES[:] = [entry for entry in _WORKSPACES if entry[0]() is not None]
+    for held, workspaces in _WORKSPACES:
+        if held() is mapping:
+            return workspaces
+    workspaces: dict = {}
+    _WORKSPACES.append((weakref.ref(mapping), workspaces))
+    return workspaces
 
 
 def _switch_rows() -> int:
@@ -61,17 +76,21 @@ def helix_fused_value_rows(mapping) -> int:
 
 
 def get_helix_fused_value(mapping, rows: int, heads: int, latent: int, value: int):
-    """The CP group's workspace (``K31HelixValue``) for steps of up to ``rows`` rows; collective on
-    first use, so every rank calls it in the same step, outside CUDA graph capture. Every rank
-    returns with its kernels compiled and its buffer armed, or every rank returns ``None`` and
-    the group keeps the generic path: a rank that cannot serve the group says so before any
-    buffer is created, and one whose setup fails says so before any peer pushes.
+    """The CP group's workspace (``K31HelixValue``) of a model, for steps of up to ``rows`` rows;
+    collective on first use, so every rank calls it in the same step, outside CUDA graph capture.
+    Every rank returns with its kernels compiled and its buffer armed, or every rank returns
+    ``None`` and the group keeps the generic path: a rank that cannot serve the group says so
+    before any buffer is created, and one whose setup fails says so before any peer pushes.
 
-    ``mapping``: the model's Helix mapping (TP 1); the workspace spans its CP group. Its layout
-    depends on the head shapes only, so the ranks cannot disagree on it."""
-    key = (mapping.cp_size, mapping.cp_rank, mapping.pp_rank, heads, latent, value)
-    if key in _WORKSPACES:
-        return _WORKSPACES[key]
+    ``mapping``: the model's Helix mapping (TP 1), the object every layer of the model holds; the
+    workspace spans its CP group. Its layout depends on the head shapes only, so the ranks cannot
+    disagree on it. A workspace serves the layers of one model: the layers of another model in
+    the process come with another mapping object and get a workspace of their own, so the slots
+    of two models' exchanges never mix (``K31HelixValue.next_slot``)."""
+    workspaces = _workspaces_of(mapping)
+    key = (heads, latent, value)
+    if key in workspaces:
+        return workspaces[key]
     from tensorrt_llm._torch.distributed.ops import (
         _get_mnnvl_workspace_comm,
         _make_mnnvl_mcast_buffer,
@@ -120,15 +139,17 @@ def get_helix_fused_value(mapping, rows: int, heads: int, latent: int, value: in
         if not _mnnvl_workspace_all_succeeded(comm, workspace is not None):
             workspace = None
     if workspace is None:
-        where = f"this rank: {problem}" if problem is not None else "another rank"
+        where = f"this rank ({problem})" if problem is not None else "another rank"
         logger.warning(
-            f"Helix fused value exchange off, the generic path serves the steps: setup failed on {where}."
+            f"Helix fused value exchange off: cp {world}, rank {group.tp_rank}, {heads} heads: "
+            f"the setup failed on {where}. {_SWITCH} is ignored from here on and the generic "
+            f"path serves every step."
         )
     else:
-        logger.info_once(
+        # Once per model and rank.
+        logger.info(
             f"Helix fused value exchange on: cp {world}, rank {group.tp_rank}, {heads} heads, "
-            f"<= {rows} rows.",
-            key="helix_fused_value_on",
+            f"<= {rows} rows."
         )
-    _WORKSPACES[key] = workspace
+    workspaces[key] = workspace
     return workspace

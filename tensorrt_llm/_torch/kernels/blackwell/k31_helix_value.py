@@ -913,9 +913,13 @@ class K31HelixValue:
         step. ``None``, with nothing recorded, where that would repeat the last exchange's slot
         (a step that holds one exchange).
 
-        Only the two integers of the last exchange are kept, so the sequence of a step does not
-        depend on which model's layers used the buffers before, and CUDA graph replays, which do
-        not come through here, leave it valid: a replayed step ends where a recorded one does."""
+        For one stack of layers (one model) whose layers all take part in a step or none does.
+        A CUDA graph keeps the slots that were handed out while it was captured, and its replays
+        do not come through here: with one stack every captured step holds the step's whole
+        sequence, so a replayed step ends where a recorded one does and the two integers kept
+        here stay valid. Two stacks on one workspace would break that (a graph of one could hold
+        a sequence that starts where the other one stopped), so the caller keeps a workspace per
+        model."""
         first = self.last_position is None or position <= self.last_position
         slot = 2 if first else (0 if self.last_slot == 1 else 1)
         if slot == self.last_slot:

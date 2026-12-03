@@ -5,11 +5,16 @@ up-projected and gated value of its own heads, for a decode step's exchanges lau
 
 On one GPU the ranks' kernels run in turn and every cell is complete when a merge first reads it. Only on real
 peers does a merge poll while another rank's stores are still arriving, and does a rank push the next exchange
-while a peer still merges the current one, which is where the cells' sentinels and the slots have to hold."""
+while a peer still merges the current one, which is where the cells' sentinels and the slots have to hold.
+
+The second test runs the Kimi K3.1 route itself on the ranks (``KimiK3MLAAttention._helix_fused_value_override``:
+a model's workspace of the group, the slots, the gate): eager steps, a step captured in a CUDA graph and
+replayed, and eager steps and replays in turn."""
 
 import pickle
 import sys
 import traceback
+from types import SimpleNamespace
 
 import cloudpickle
 import pytest
@@ -28,6 +33,9 @@ pytestmark = pytest.mark.threadleak(enabled=False)
 HEADS, LATENT, VALUE = 32, 512, 128
 LAYERS = 5  # an odd count: the step boundary repeats no slot either
 STEPS = 4
+ROUTE_LAYERS = (3, 7, 11)  # the layer indices of a model's layers that exchange
+ROUTE_ROWS = 6
+ROUTE_LIMIT = 24  # the switch: rows up to which a step takes the fused exchange
 
 
 def _inputs(rows, world, seed):
@@ -138,16 +146,134 @@ def _group_exchange(world: int, row_counts):
     return True
 
 
-@pytest.mark.skipif(
+@torch.inference_mode()
+def _group_route(world: int):
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank % torch.cuda.device_count())
+    try:
+        from tensorrt_llm._torch.modules.kimi_k3_mla.kimi_k3_mla_attention import KimiK3MLAAttention
+
+        route = KimiK3MLAAttention._helix_fused_value_override
+        rows, owned = ROUTE_ROWS, HEADS // world
+        # A model's layers share its Helix mapping, and with it the group's workspace.
+        mapping = Mapping(
+            world_size=world,
+            rank=rank,
+            cp_size=world,
+            tp_size=1,
+            cp_config={"cp_type": "HELIX", "use_nccl_for_alltoall": False},
+        )
+        # Every layer's inputs lie where a CUDA graph finds them again: a step refills them in place.
+        held = [_inputs(rows, world, 7000 + i) for i in range(len(ROUTE_LAYERS))]
+        hidden = torch.zeros(rows, 64, dtype=torch.bfloat16, device="cuda")
+        layers = [
+            SimpleNamespace(
+                _k31_helix_fused_rows=ROUTE_LIMIT,
+                _helix_fused_value=None,
+                _helix_fused_v_weight=None,
+                _helix_fused_v_source=None,
+                helix_v_b_proj_full=held[i][3],
+                mapping=mapping,
+                layer_idx=layer_idx,
+                use_output_gate=True,
+                dsa_packed_gate_out=None,
+                num_heads_tp=HEADS,
+                num_heads_tp_cp=owned,
+                kv_lora_rank=LATENT,
+                v_head_dim=VALUE,
+            )
+            for i, layer_idx in enumerate(ROUTE_LAYERS)
+        ]
+
+        def refill(step):
+            for i, (partials, stats, zeros, _, gate) in enumerate(held):
+                fresh = _inputs(rows, world, 7000 + 10 * step + i)
+                for dst, src in zip(partials + stats + zeros, fresh[0] + fresh[1] + fresh[2]):
+                    dst.copy_(src)
+                gate.copy_(fresh[4])
+
+        def step():
+            outs = []
+            for layer, (partials, stats, zeros, _, gate) in zip(layers, held):
+                # The layer's packed projection produced the gate logits of this step.
+                layer.dsa_packed_gate_out = (hidden, gate)
+                out = route(layer, partials[rank], stats[rank], zeros[rank], None)
+                assert out is not None, (
+                    f"rank {rank}: layer {layer.layer_idx} kept the generic path"
+                )
+                # The kernel took the gate; _apply_output_gate then passes its output through.
+                assert layer.dsa_packed_gate_out is None and layer._output_gate_fused
+                layer._output_gate_fused = False
+                outs.append(out)
+            return outs
+
+        def check(outs, what):
+            torch.cuda.synchronize()
+            for layer, out, (partials, stats, zeros, v_full, gate) in zip(layers, outs, held):
+                where = f"rank {rank} {what} layer {layer.layer_idx}"
+                expect = _generic(partials, stats, zeros, v_full, rank) * torch.sigmoid(
+                    gate.double()
+                )
+                got = out.double()
+                assert torch.isfinite(got).all(), where
+                assert (got - expect).norm() <= 0.02 * expect.norm() + 1e-6, where
+
+        # The first step sets the group's workspace up (collective, outside graph capture): one for the model.
+        check(step(), "first step")
+        workspace = layers[0]._helix_fused_value
+        assert workspace is not None
+        assert all(layer._helix_fused_value is workspace for layer in layers)
+        # A step's slots: 2, then 1 and 0 in turn.
+        assert (workspace.last_slot, workspace.last_position) == (0, ROUTE_LAYERS[-1])
+        refill(1)
+        check(step(), "eager step")
+
+        # A captured step keeps its slots; its replays do not come through the route.
+        refill(2)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = step()
+        for it in range(3):
+            refill(3 + it)
+            graph.replay()
+            check(captured, f"replay {it}")
+        # Eager steps and replays in turn: every step starts with the slot no step ends with.
+        for it in range(2):
+            refill(6 + 2 * it)
+            check(step(), f"eager step after replay {it}")
+            refill(7 + 2 * it)
+            graph.replay()
+            check(captured, f"replay after eager step {it}")
+        assert (workspace.last_slot, workspace.last_position) == (0, ROUTE_LAYERS[-1])
+        # Every cell this rank received is back to "not received".
+        assert workspace.armed(), f"rank {rank}"
+    except Exception:
+        traceback.print_exc()
+        raise
+    return True
+
+
+needs_group = pytest.mark.skipif(
     torch.cuda.device_count() < 4
     or not MnnvlMemory.supports_mnnvl()
     or torch.cuda.get_device_capability(0) not in ((10, 0), (10, 3), (10, 7)),
     reason="needs 4 SM100 / SM103 / SM107 GPUs with an MNNVL workspace",
 )
+
+
+@needs_group
 @pytest.mark.parametrize("mpi_pool_executor", [4], indirect=True)
 def test_fused_value_exchange_on_real_peers(mpi_pool_executor):
     world = mpi_pool_executor.num_workers
     # A decode step's rows at one request, one 16-row tile exactly, and a second tile.
     row_counts = (6, 16, 17)
     results = mpi_pool_executor.map(_group_exchange, *zip(*[(world, row_counts)] * world))
+    assert all(results)
+
+
+@needs_group
+@pytest.mark.parametrize("mpi_pool_executor", [4], indirect=True)
+def test_k31_route_on_real_peers(mpi_pool_executor):
+    world = mpi_pool_executor.num_workers
+    results = mpi_pool_executor.map(_group_route, [world] * world)
     assert all(results)
