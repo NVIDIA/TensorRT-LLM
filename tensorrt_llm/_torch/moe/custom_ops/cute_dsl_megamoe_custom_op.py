@@ -2478,6 +2478,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             # in lockstep. Safe at construction because the backend
             # resolves the EP PG before the first run_moe.
             self._handle = torch_symm_mem.rendezvous(self._buf, self.group_name)
+            _register_megamoe_symm_buffer(self._buf)
             local_base = int(self._buf.data_ptr())
             self.peer_offsets: List[int] = []
             for r in range(self.world_size):
@@ -2554,6 +2555,24 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 world_size=self.world_size,
             )
 
+    def _register_megamoe_symm_buffer(buf: torch.Tensor) -> None:
+        from tensorrt_llm._torch.memory.monitor import providers
+
+        device_idx = (
+            buf.device.index
+            if buf.device.index is not None
+            else (torch.cuda.current_device() if buf.device.type == "cuda" else 0)
+        )
+        providers.register_component(providers.SymmMemProvider, buf, device_idx)
+
+    def reregister_megamoe_symm_caches() -> None:
+        """Re-register live process-cached MegaMoE symmetric buffers on the active executor."""
+        for cache in (_MEGAMOE_SYMM_PROVIDER_CACHE, _MEGAMOE_PROFILING_SCRATCH_CACHE):
+            for entry in list(cache.values()):
+                buf = getattr(entry, "_buf", None)
+                if isinstance(buf, torch.Tensor):
+                    _register_megamoe_symm_buffer(buf)
+
     def get_megamoe_symm_provider(
         *,
         process_group,
@@ -2595,6 +2614,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             cache_key += (ugpu_weight_layout,)
         cached = _MEGAMOE_SYMM_PROVIDER_CACHE.get(cache_key)
         if cached is not None:
+            _register_megamoe_symm_buffer(cached._buf)
             return cached
         provider = MegaMoeSymmMemProvider(
             process_group=process_group,
@@ -2656,6 +2676,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         )
         cached = _MEGAMOE_PROFILING_SCRATCH_CACHE.get(cache_key)
         if cached is not None:
+            _register_megamoe_symm_buffer(cached._buf)
             return cached
         provider = MegaMoeSymmMemProvider(
             process_group=process_group,

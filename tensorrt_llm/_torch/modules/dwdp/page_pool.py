@@ -87,6 +87,7 @@ class PagePool:
     """
 
     __slots__ = (
+        "__weakref__",
         "_device_id",
         "_granularity",
         "_page_size",
@@ -185,6 +186,10 @@ class PagePool:
                 f"for slot {slot_idx} ({self._slot_sizes[slot_idx]} bytes)"
             )
 
+        from tensorrt_llm._torch.memory.monitor import providers
+
+        providers.register_component(providers.DwdpPagePoolProvider, self, device_id)
+
     @classmethod
     def create(
         cls,
@@ -261,6 +266,15 @@ class PagePool:
         if slot < 0 or slot >= len(self._page_handles):
             raise IndexError(f"Invalid slot {slot}, must be in [0, {len(self._page_handles)})")
         return len(self._page_handles[slot])
+
+    def held_bytes(self) -> int:
+        """Total bytes of page handles currently held across all slots.
+
+        Reads a single snapshot of ``_page_handles`` so a concurrent
+        :meth:`release` sees a consistent all-or-nothing total.
+        """
+        page_handles = self._page_handles
+        return sum(len(handles) for handles in page_handles) * self._page_size
 
     def slot_size(self, slot: int) -> int:
         """Get the size of a slot in bytes.
