@@ -1048,7 +1048,7 @@ def test_csa2_metadata_native_page_wiring() -> None:
     # 3 (COMP_SCORE 0)->host 5, 4 (SWA 1)->host 0, 5 (GLOBAL 1)->host 1.
     compact_to_host = np.array([2, 3, 4, 5, 0, 1], dtype=np.int64)
 
-    class _StubManager:
+    class _StubManager(CSA2CacheManager):
         def __init__(self) -> None:
             self.tokens_per_block = block
             self.host_kv_cache_block_offsets = host
@@ -1065,7 +1065,7 @@ def test_csa2_metadata_native_page_wiring() -> None:
 
         def batch_pages_allocated(self, specs, rows, columns, width: int) -> np.ndarray:
             self.fallback_calls += 1
-            return CSA2CacheManager.batch_pages_allocated(self, specs, rows, columns, width)
+            return super().batch_pages_allocated(specs, rows, columns, width)
 
     manager = _StubManager()
     meta = object.__new__(CSA2TrtllmMetadata)
@@ -1081,49 +1081,57 @@ def test_csa2_metadata_native_page_wiring() -> None:
     # All mapped -> native intervals_mapped & page_check bypass Python fallback completely.
     meta._check_swa_write_pages(starts, lengths, floors, allocated, page_count)
     meta._check_owner_pages(owners, starts, starts + lengths, allocated, page_count)
-    assert meta._try_native_page_check(
-        manager, starts, lengths, floors, allocated, starts, starts + lengths, owners, page_count
+    assert manager.batch_step_pages_mapped(
+        meta._csa2_swa_specs,
+        owners,
+        starts,
+        lengths,
+        floors,
+        allocated,
+        starts,
+        starts + lengths,
+        page_count,
     )
     assert manager.fallback_calls == 0
 
     # Non-leading row selection (rows=[1], batch row 0 stays mapped): unmapping and restoring
     # row 1's host row (host_row=0) must flip rejection and success.
     row1 = np.array([1], dtype=np.int64)
-    assert meta._try_native_page_check(
-        manager,
+    assert manager.batch_step_pages_mapped(
+        meta._csa2_swa_specs,
+        owners,
         starts[1:2],
         lengths[1:2],
         floors[1:2],
         allocated[1:2],
         starts[1:2],
         (starts + lengths)[1:2],
-        owners,
         page_count,
         rows=row1,
     )
     host[2, 0, 0, 1] = BAD_PAGE_INDEX
-    assert not meta._try_native_page_check(
-        manager,
+    assert not manager.batch_step_pages_mapped(
+        meta._csa2_swa_specs,
+        owners,
         starts[1:2],
         lengths[1:2],
         floors[1:2],
         allocated[1:2],
         starts[1:2],
         (starts + lengths)[1:2],
-        owners,
         page_count,
         rows=row1,
     )
     host[2, 0, 0, 1] = 0
-    assert meta._try_native_page_check(
-        manager,
+    assert manager.batch_step_pages_mapped(
+        meta._csa2_swa_specs,
+        owners,
         starts[1:2],
         lengths[1:2],
         floors[1:2],
         allocated[1:2],
         starts[1:2],
         (starts + lengths)[1:2],
-        owners,
         page_count,
         rows=row1,
     )
@@ -1141,15 +1149,15 @@ def test_csa2_metadata_native_page_wiring() -> None:
     for h_pool, h_row, h_col, kind, match in group_holes:
         saved = int(host[h_pool, h_row, 0, h_col])
         host[h_pool, h_row, 0, h_col] = BAD_PAGE_INDEX
-        assert not meta._try_native_page_check(
-            manager,
+        assert not manager.batch_step_pages_mapped(
+            meta._csa2_swa_specs,
+            owners,
             starts,
             lengths,
             floors,
             allocated,
             starts,
             starts + lengths,
-            owners,
             page_count,
         )
         prev_calls = manager.fallback_calls
@@ -1183,22 +1191,38 @@ def test_csa2_metadata_native_page_wiring() -> None:
     # Swapping _csa2_swa_specs must rebuild the cached page-check plan (SWA 1 -> host pool 0).
     meta._csa2_swa_specs = [(1, CSA2CacheRole.SWA)]
     host[0, 2, 0, 0] = BAD_PAGE_INDEX
-    assert not meta._try_native_page_check(
-        manager, starts, lengths, floors, allocated, starts, starts + lengths, owners, page_count
+    assert not manager.batch_step_pages_mapped(
+        meta._csa2_swa_specs,
+        owners,
+        starts,
+        lengths,
+        floors,
+        allocated,
+        starts,
+        starts + lengths,
+        page_count,
     )
     host[0, 2, 0, 0] = 0
-    assert meta._try_native_page_check(
-        manager, starts, lengths, floors, allocated, starts, starts + lengths, owners, page_count
+    assert manager.batch_step_pages_mapped(
+        meta._csa2_swa_specs,
+        owners,
+        starts,
+        lengths,
+        floors,
+        allocated,
+        starts,
+        starts + lengths,
+        page_count,
     )
 
-    # Bounded replay cached GLOBAL prefix check via _pages_mapped.
+    # Bounded replay cached GLOBAL prefix check via batch_intervals_mapped.
     global_spec = (0, CSA2CacheRole.GLOBAL)
     prefix_pages = np.array([1, 2], dtype=np.int64)
-    assert meta._pages_mapped(
-        manager, [global_spec], np.zeros_like(prefix_pages), prefix_pages, page_count
+    assert manager.batch_intervals_mapped(
+        [global_spec], np.zeros_like(prefix_pages), prefix_pages, page_count
     )
     host[3, 0, 0, 1] = BAD_PAGE_INDEX
-    assert not meta._pages_mapped(
-        manager, [global_spec], np.zeros_like(prefix_pages), prefix_pages, page_count
+    assert not manager.batch_intervals_mapped(
+        [global_spec], np.zeros_like(prefix_pages), prefix_pages, page_count
     )
     host[3, 0, 0, 1] = 0

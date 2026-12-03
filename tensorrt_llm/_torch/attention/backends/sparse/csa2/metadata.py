@@ -7,11 +7,10 @@ from __future__ import annotations
 import functools
 import itertools
 import math
-import weakref
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from itertools import accumulate, chain
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import numpy as np
 import torch
@@ -27,7 +26,6 @@ from tensorrt_llm._utils import (
 )
 from tensorrt_llm.math_utils import ceil_div
 
-from . import host_prep
 from .block_select import PUBLISH_BLOCK, block_select_supported
 from .page_table_bounds import PageTableBounds
 from .params import (
@@ -40,11 +38,11 @@ from .params import (
 
 if TYPE_CHECKING:
     from .....pyexecutor.llm_request import LlmRequest
+    from .cache_manager import CSA2CacheManager
     from .decoder_replay import DecoderReplayPlan
 
 _SWA_TILE = 128
 _HEAD_DIM = 512
-_CSA2_BAD_PAGE_INDEX: int | None = None
 _TMA_MIN_BACKING_BYTES = 128 << 10
 # Decode tokens per request that DeepGEMM paged MQA logits score per request.
 _BATCHED_DECODE_NEXT_N = range(2, 9)
@@ -1726,185 +1724,6 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             )
         return begin, np.where(active, end - begin, 0)
 
-    def _native_host_table(self, manager):
-        """Return ``(base_np, batch_rows, compact_to_host, batch_pools_fn, bad_page)`` or ``None``."""
-        global _CSA2_BAD_PAGE_INDEX
-        host_offsets = getattr(manager, "host_kv_cache_block_offsets", None)
-        batch_rows = getattr(manager, "_batch_rows", None)
-        compact_to_host = getattr(manager, "_scratch_pools", None)
-        batch_pools_fn = getattr(manager, "_batch_pools", None)
-        if (
-            not isinstance(host_offsets, torch.Tensor)
-            or not isinstance(batch_rows, np.ndarray)
-            or not isinstance(compact_to_host, np.ndarray)
-            or batch_pools_fn is None
-        ):
-            return None
-        cached = getattr(self, "_csa2_native_host_view", None)
-        if cached is not None and cached[0] is host_offsets:
-            base = cached[1]
-        else:
-            if host_offsets.device.type != "cpu":
-                return None
-            base = host_offsets.numpy()
-            self._csa2_native_host_view = (host_offsets, base)
-        bad_page = _CSA2_BAD_PAGE_INDEX
-        if bad_page is None:
-            from .cache_manager import BAD_PAGE_INDEX
-
-            _CSA2_BAD_PAGE_INDEX = BAD_PAGE_INDEX
-            bad_page = BAD_PAGE_INDEX
-        return base, batch_rows, compact_to_host, batch_pools_fn, bad_page
-
-    def _native_pool_map(
-        self, manager, specs, compact_to_host: np.ndarray, batch_pools_fn
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Cache ``(host_pools, compact_pools)`` per ``(manager, specs)`` key."""
-        cache = getattr(self, "_csa2_native_pool_cache", None)
-        if cache is None or cache[0]() is not manager or cache[1] is not compact_to_host:
-            cache = (weakref.ref(manager), compact_to_host, {})
-            self._csa2_native_pool_cache = cache
-        spec_key = tuple(specs)
-        cached = cache[2].get(spec_key)
-        if cached is None:
-            compact_pools, _ = batch_pools_fn(specs)
-            host_pools = np.ascontiguousarray(compact_to_host[compact_pools], dtype=np.int64)
-            compact_arr = np.ascontiguousarray(compact_pools, dtype=np.int64)
-            cached = cache[2][spec_key] = (host_pools, compact_arr)
-        return cached
-
-    def _pages_mapped(
-        self,
-        manager,
-        specs,
-        begin: np.ndarray,
-        counts: np.ndarray,
-        page_count: int,
-        rows: np.ndarray | None = None,
-    ) -> bool:
-        """Return whether every interval page across ``specs`` is mapped (native with fallback)."""
-        if host_prep.available():
-            native_table = self._native_host_table(manager)
-            if native_table is not None:
-                base, batch_rows, compact_to_host, batch_pools_fn, bad_page = native_table
-                host_pools, compact_pools = self._native_pool_map(
-                    manager, specs, compact_to_host, batch_pools_fn
-                )
-                row_ids = np.arange(counts.size, dtype=np.int64) if rows is None else rows
-                if host_prep.intervals_mapped(
-                    host=base,
-                    host_pools=host_pools,
-                    scratch_pools=compact_pools,
-                    batch_rows=batch_rows,
-                    row_ids=row_ids,
-                    begin=begin,
-                    counts=counts,
-                    limit=min(page_count, base.shape[-1]),
-                    bad=bad_page,
-                    scratch=getattr(manager, "_batch_scratch", None),
-                ):
-                    return True
-        flat_rows, flat_cols = self._flat_page_ranges(begin, counts)
-        if rows is not None:
-            flat_rows = rows[flat_rows]
-        return bool(np.all(manager.batch_pages_allocated(specs, flat_rows, flat_cols, page_count)))
-
-    def _try_native_page_check(
-        self,
-        manager,
-        starts: np.ndarray,
-        lengths: np.ndarray,
-        floors: np.ndarray,
-        allocated_until: np.ndarray,
-        owner_starts: np.ndarray,
-        owner_ends: np.ndarray,
-        owners,
-        page_count: int,
-        rows: np.ndarray | None = None,
-    ) -> bool:
-        """Check SWA write pages and owner pages together in one native call when no scratch applies."""
-        if not host_prep.available() or getattr(manager, "_batch_scratch", None) is not None:
-            return False
-        native_table = self._native_host_table(manager)
-        if native_table is None:
-            return False
-
-        base, batch_rows, compact_to_host, batch_pools_fn, bad_page = native_table
-        swa_specs = tuple(self._csa2_swa_specs)
-        owners_key = tuple(owners)
-        plan_key = (swa_specs, owners_key)
-        cached_plan = getattr(self, "_csa2_page_check_plan", None)
-        if (
-            cached_plan is None
-            or cached_plan[0]() is not manager
-            or cached_plan[1] is not compact_to_host
-            or cached_plan[2] != plan_key
-        ):
-            from .cache_manager import CSA2CacheRole
-
-            by_ratio: dict[int, list[int]] = {}
-            for owner in owners_key:
-                by_ratio.setdefault(manager.layout.compress_ratios[owner], []).append(owner)
-            ratios = np.array(list(by_ratio.keys()), dtype=np.int64)
-            swa_host_pools, _ = self._native_pool_map(
-                manager, swa_specs, compact_to_host, batch_pools_fn
-            )
-            pool_parts = [swa_host_pools]
-            group_parts = [np.zeros(swa_host_pools.size, dtype=np.int64)]
-            for g, ratio_owners in enumerate(by_ratio.values()):
-                g_specs = [(owner, CSA2CacheRole.GLOBAL) for owner in ratio_owners]
-                g_host_pools, _ = self._native_pool_map(
-                    manager, g_specs, compact_to_host, batch_pools_fn
-                )
-                pool_parts.append(g_host_pools)
-                group_parts.append(np.full(g_host_pools.size, 1 + g, dtype=np.int64))
-            if 2 in by_ratio:
-                s_specs = [
-                    (owner, role)
-                    for owner in by_ratio[2]
-                    for role in (CSA2CacheRole.COMPRESSOR_KV, CSA2CacheRole.COMPRESSOR_SCORE)
-                ]
-                s_host_pools, _ = self._native_pool_map(
-                    manager, s_specs, compact_to_host, batch_pools_fn
-                )
-                pool_parts.append(s_host_pools)
-                group_parts.append(np.full(s_host_pools.size, 1 + ratios.size, dtype=np.int64))
-            group_pools = np.ascontiguousarray(np.concatenate(pool_parts), dtype=np.int64)
-            group_of = np.ascontiguousarray(np.concatenate(group_parts), dtype=np.int64)
-            cached_plan = (
-                weakref.ref(manager),
-                compact_to_host,
-                plan_key,
-                ratios,
-                group_pools,
-                group_of,
-            )
-            self._csa2_page_check_plan = cached_plan
-
-        _, _, _, ratios, group_pools, group_of = cached_plan
-        selected_rows = (
-            batch_rows if rows is None else np.ascontiguousarray(batch_rows[rows], dtype=np.int64)
-        )
-        return (
-            host_prep.page_check(
-                starts,
-                lengths,
-                floors,
-                allocated_until,
-                owner_starts,
-                owner_ends,
-                ratios,
-                group_pools,
-                group_of,
-                selected_rows,
-                base,
-                page_count,
-                manager.tokens_per_block,
-                bad_page,
-            )
-            == 1
-        )
-
     def _check_swa_write_pages(
         self, starts, lengths, floors, allocated_until, page_count, rows=None
     ):
@@ -1913,7 +1732,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         ``rows`` (int array) names the batch request of each interval when they
         are not the whole batch in order.
         """
-        manager = self.kv_cache_manager
+        manager = cast("CSA2CacheManager", self.kv_cache_manager)
         begin, counts = self._swa_write_intervals(
             starts,
             lengths,
@@ -1922,7 +1741,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             manager.tokens_per_block,
             (len(lengths), page_count),
         )
-        if not self._pages_mapped(manager, self._csa2_swa_specs, begin, counts, page_count, rows):
+        if not manager.batch_intervals_mapped(
+            self._csa2_swa_specs, begin, counts, page_count, rows
+        ):
             self._check_written_pages(False)
 
     def _check_owner_pages(
@@ -1933,7 +1754,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         source rows. ``rows`` is as in ``_check_swa_write_pages``."""
         from .cache_manager import CSA2CacheRole
 
-        manager = self.kv_cache_manager
+        manager = cast("CSA2CacheManager", self.kv_cache_manager)
         block = manager.tokens_per_block
         starts = np.asarray(owner_starts, dtype=np.int64)
         ends = np.asarray(owner_ends, dtype=np.int64)
@@ -1951,7 +1772,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 group_ends > group_starts, (group_ends - 1) // page_size + 1 - group_first, 0
             )
             specs = [(owner, CSA2CacheRole.GLOBAL) for owner in ratio_owners]
-            if not self._pages_mapped(manager, specs, group_first, group_counts, page_count, rows):
+            if not manager.batch_intervals_mapped(
+                specs, group_first, group_counts, page_count, rows
+            ):
                 raise ValueError("CSA2 source output has no allocated GLOBAL page")
             if ratio != 2:
                 continue
@@ -1965,7 +1788,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 for owner in ratio_owners
                 for role in (CSA2CacheRole.COMPRESSOR_KV, CSA2CacheRole.COMPRESSOR_SCORE)
             ]
-            if not self._pages_mapped(manager, specs, state_first, state_counts, page_count, rows):
+            if not manager.batch_intervals_mapped(
+                specs, state_first, state_counts, page_count, rows
+            ):
                 raise ValueError("CSA2 source rows have no allocated compressor state pages")
 
     @staticmethod
@@ -2638,7 +2463,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         from .cache_manager import CSA2CacheRole
         from .compressor import CSA2CompressionBatch
 
-        manager = self.kv_cache_manager
+        manager = cast("CSA2CacheManager", self.kv_cache_manager)
         block = manager.tokens_per_block
         page_count = (manager.max_seq_len + block - 1) // block
         query_ranges = self.csa2_request_query_ranges
@@ -2716,8 +2541,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 if (
                     prefix_pages.size
                     and prefix_pages.sum()
-                    and not self._pages_mapped(
-                        manager,
+                    and not manager.batch_intervals_mapped(
                         [global_spec],
                         np.zeros_like(prefix_pages),
                         prefix_pages,
@@ -2904,15 +2728,15 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             starts, lengths, floors, allocated_until = (
                 values[rows] for values in (starts, lengths, floors, allocated_until)
             )
-            if not self._try_native_page_check(
-                manager,
+            if not manager.batch_step_pages_mapped(
+                self._csa2_swa_specs,
+                manager.layout.kv_source_layer_ids,
                 starts,
                 lengths,
                 floors,
                 allocated_until,
                 starts,
                 starts + lengths,
-                manager.layout.kv_source_layer_ids,
                 page_count,
                 rows,
             ):
