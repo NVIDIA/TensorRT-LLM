@@ -520,9 +520,14 @@ def _sm_count(device_index: int) -> int:
     return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
 
 
+def _device_sm_version(device_index: int) -> int:
+    major, minor = torch.cuda.get_device_capability(device_index)
+    return major * 10 + minor
+
+
 @functools.lru_cache(maxsize=None)
 def _sm103_lowm_moe_supported_for_device(device_index: int) -> bool:
-    if not torch.cuda.is_available() or get_sm_version() != 103:
+    if not torch.cuda.is_available() or _device_sm_version(device_index) != 103:
         return False
     op = getattr(torch.ops.trtllm, "sm103_lowm_moe_supported", None)
     if op is None:
@@ -532,14 +537,15 @@ def _sm103_lowm_moe_supported_for_device(device_index: int) -> bool:
 
 
 def sm103_lowm_moe_supported(device: Optional[torch.device] = None) -> bool:
-    """Whether the current SM103 device and binary support the native SM103 Low-M MoE kernels."""
-    if not torch.cuda.is_available() or get_sm_version() != 103:
+    """Whether the requested CUDA device (or current device) and binary support the native SM103 Low-M MoE kernels."""
+    if not torch.cuda.is_available():
         return False
-    idx = (
-        device.index
-        if device is not None and device.type == "cuda" and device.index is not None
-        else torch.cuda.current_device()
-    )
+    if device is not None:
+        if device.type != "cuda":
+            return False
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+    else:
+        idx = torch.cuda.current_device()
     return _sm103_lowm_moe_supported_for_device(idx)
 
 
@@ -679,7 +685,14 @@ def run_sm103_lowm_fc2(
     cta_batch_c = cta_batch.contiguous()
     cta_limit_c = cta_limit.contiguous()
     num_ctas_c = num_ctas.view(-1).contiguous()
-    max_ctas = max(1, min(int(cta_batch_c.numel()), int(act_u8.shape[0]) // TILE_N))
+    max_ctas = max(
+        1,
+        min(
+            int(cta_batch_c.numel()),
+            int(act_u8.shape[0]) // TILE_N,
+            int(out.shape[0]) // TILE_N,
+        ),
+    )
     inter = int(w2_u8.shape[2]) * 2
     zero_tail = cubin_tile_k is not None and inter % cubin_tile_k != 0
     enable_pdl = bool(get_env_enable_pdl())

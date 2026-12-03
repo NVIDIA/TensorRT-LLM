@@ -686,7 +686,7 @@ __global__ void __launch_bounds__(kThreads, 1) fc1Sm103Kernel(CUtensorMap const 
 #endif // defined(__CUDA_ARCH__)
 }
 
-CUtensorMap const& getCachedTmapW31(void const* base, int64_t rows, int64_t colsBytes, int l2Mode)
+CUtensorMap getCachedTmapW31(void const* base, int64_t rows, int64_t colsBytes, int l2Mode)
 {
     static std::mutex sMutex;
     static std::map<std::tuple<int, void const*, int64_t, int64_t, int>, CUtensorMap> sCache;
@@ -867,7 +867,7 @@ void runLowMFc1(LowMFc1Params const& params, cudaStream_t stream)
 
     int64_t const rows = static_cast<int64_t>(params.numLocalExperts) * 2 * params.intermediateSize;
     int64_t const colsBytes = params.hiddenSize / 2;
-    CUtensorMap const& tmapW31 = getCachedTmapW31(params.w31, rows, colsBytes, params.l2Promo);
+    CUtensorMap const tmapW31 = getCachedTmapW31(params.w31, rows, colsBytes, params.l2Promo);
 
     if (params.compactM2)
     {
