@@ -673,12 +673,12 @@ class PerfMetricsJsonlWriter(JsonlRecordWriter):
     """
 
     # ``_jsonl_record`` raises KeyError for a record without the phases the schema needs.
-    malformed_record_errors = (KeyError, TypeError, ValueError)
+    malformed_record_errors = (KeyError, *JsonlRecordWriter.malformed_record_errors)
 
     def __init__(self, output_dir: Optional[str], server_kind: str):
         super().__init__(
             output_dir,
-            file_stem=f"perf_metrics-{server_kind}",
+            file_prefix=f"perf_metrics-{server_kind}",
             subject="performance metrics",
             queue_size=_WRITER_QUEUE_SIZE,
             batch_size=_WRITER_BATCH_SIZE,

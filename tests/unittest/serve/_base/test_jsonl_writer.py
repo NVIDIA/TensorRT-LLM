@@ -16,15 +16,14 @@
 
 import asyncio
 import json
-import logging
 import os
 import re
 import socket
 import threading
 
 import pytest
+from test_common.serve.logging_utils import capture_trtllm_logs, wait_until
 
-from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._base.jsonl_writer import JsonlRecordWriter
 
 pytestmark = pytest.mark.cpu_only
@@ -33,7 +32,7 @@ pytestmark = pytest.mark.cpu_only
 def make_writer(output_dir, *, queue_size=16, batch_size=4, shutdown_timeout=5):
     return JsonlRecordWriter(
         None if output_dir is None else str(output_dir),
-        file_stem="records-test",
+        file_prefix="records-test",
         subject="test",
         queue_size=queue_size,
         batch_size=batch_size,
@@ -50,36 +49,10 @@ def written_values(output_dir):
     return [json.loads(line)["n"] for line in written_lines(output_dir)]
 
 
-async def wait_until(predicate, timeout=5.0):
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while not predicate():
-        assert loop.time() < deadline, "condition never became true"
-        await asyncio.sleep(0.01)
-
-
 @pytest.fixture()
-def logged():
-    """Capture the warnings and errors the TRT-LLM logger emits, as (level, message) pairs."""
-    messages = []
-
-    class Capture(logging.Handler):
-        def emit(self, record):
-            messages.append((record.levelname, record.getMessage()))
-
-    handler = Capture(level=logging.WARNING)
-    stdlib_logger = logger._logger
-    previous_level = stdlib_logger.level
-    previous_min_severity = logger._min_severity
-    stdlib_logger.addHandler(handler)
-    stdlib_logger.setLevel(logging.WARNING)
-    logger._min_severity = "warning"
-    try:
+def logged(monkeypatch):
+    with capture_trtllm_logs(monkeypatch) as messages:
         yield messages
-    finally:
-        logger._min_severity = previous_min_severity
-        stdlib_logger.setLevel(previous_level)
-        stdlib_logger.removeHandler(handler)
 
 
 def warnings_in(logged):
@@ -106,7 +79,7 @@ async def test_records_become_one_compact_json_line_each_in_submission_order(tmp
 
 
 @pytest.mark.asyncio
-async def test_the_file_is_named_after_the_stem_host_pid_and_start_time(tmp_path):
+async def test_the_file_is_named_after_the_prefix_host_pid_and_start_time(tmp_path):
     writer = make_writer(tmp_path)
     await writer.start()
     writer.submit({"n": 1})
@@ -186,10 +159,30 @@ async def test_a_record_json_cannot_represent_is_dropped_alone(tmp_path, logged)
     assert "Dropped malformed test record: " in warnings_in(logged)[0]
 
 
+@pytest.mark.asyncio
+async def test_drop_warning_rate_limits_are_independent_per_drop_kind(tmp_path, logged):
+    """A malformed drop must not suppress the first queue-full warning (or vice versa)."""
+    writer = make_writer(tmp_path, queue_size=2, batch_size=2)
+    await writer.start()
+    writer.submit({"n": float("nan")})  # malformed drop #1
+    await wait_until(lambda: writer.dropped_records == 1)
+
+    # Overflow the queue without yielding so queue_full drop #1 occurs after malformed drop #1.
+    for index in range(3):
+        writer.submit({"n": index})
+    await writer.close()
+
+    assert writer.dropped_records == 2
+    warnings = warnings_in(logged)
+    assert len(warnings) == 2
+    assert "Dropped malformed test record: " in warnings[0]
+    assert "Dropped 2 test records" in warnings[1]
+
+
 class _IdOnlyWriter(JsonlRecordWriter):
     """A configuration: writes ``{"n": ...}`` only, refuses records without ``n`` (KeyError)."""
 
-    malformed_record_errors = (KeyError, TypeError, ValueError)
+    malformed_record_errors = (KeyError, *JsonlRecordWriter.malformed_record_errors)
 
     def _serialize(self, record):
         if record.get("break"):
@@ -201,7 +194,7 @@ class _IdOnlyWriter(JsonlRecordWriter):
 async def test_a_configuration_decides_the_line_and_which_errors_are_malformed(tmp_path, logged):
     writer = _IdOnlyWriter(
         str(tmp_path),
-        file_stem="records-test",
+        file_prefix="records-test",
         subject="test",
         queue_size=16,
         batch_size=4,
@@ -256,23 +249,28 @@ async def test_an_unexpected_write_failure_costs_one_batch_not_the_writer(
 
 
 @pytest.mark.asyncio
-async def test_an_append_the_filesystem_refuses_drops_the_batch_and_warns_once(tmp_path, logged):
-    writer = make_writer(tmp_path)
+async def test_an_append_the_filesystem_refuses_drops_the_whole_batch_and_warns_rate_limited(
+    tmp_path, logged
+):
+    writer = make_writer(tmp_path, batch_size=4)
     await writer.start()
     writer._path.mkdir()  # appending to a directory fails with an OSError
+    # Submit two records before the first await so they fail together as one batch.
     writer.submit({"n": 1})
-    await wait_until(lambda: writer.dropped_records == 1)
     writer.submit({"n": 2})
-    await wait_until(lambda: writer.dropped_records == 2)
+    await wait_until(lambda: writer._drop_counts.get("write_error", 0) == 1)
+    assert writer.dropped_records == 2, "every record in the failed batch counts as dropped"
+    writer.submit({"n": 3})
+    await wait_until(lambda: writer._drop_counts.get("write_error", 0) == 2)
     assert not writer._task.done()
     await writer.close()
 
-    assert writer.dropped_records == 2
-    assert len(warnings_in(logged)) == 1, "only the first write error is logged"
+    assert writer.dropped_records == 3
+    assert len(warnings_in(logged)) == 1, "second write error is rate-limited until the 1000th"
     assert "Failed to write test JSONL: " in warnings_in(logged)[0]
 
 
-def test_unexpected_errors_are_logged_first_then_every_thousandth_per_stage(logged):
+def test_drop_rate_limiting_logs_first_then_every_thousandth_per_kind(logged):
     writer = make_writer(None)
     logged_at = []
     for count in range(1, 2001):
@@ -286,6 +284,11 @@ def test_unexpected_errors_are_logged_first_then_every_thousandth_per_stage(logg
         (stage, count) for count in (1, 1000, 2000) for stage in ("serialize", "write")
     ]
     assert writer.dropped_records == 4000
+
+    # _record_drop also rate-limits write_error on 1, 1000, 2000 even for multi-record batches.
+    write_err_logged = [count for count in range(1, 2001) if writer._record_drop("write_error", 64)]
+    assert write_err_logged == [1, 1000, 2000]
+    assert writer.dropped_records == 4000 + 2000 * 64
 
 
 @pytest.mark.asyncio
@@ -305,6 +308,45 @@ async def test_close_writes_every_queued_record_before_returning(tmp_path, logge
     assert written_values(tmp_path) == list(range(7))
     assert writer.dropped_records == 0
     assert logged == []
+
+
+@pytest.mark.asyncio
+async def test_submit_and_start_during_close_do_not_strand_records_or_spawn_second_consumer(
+    tmp_path, monkeypatch
+):
+    """While close() is draining, submit() ignores new records and start() cannot restart early."""
+    writer = make_writer(tmp_path, queue_size=4, batch_size=1)
+    await writer.start()
+    original_task = writer._task
+    entered = threading.Event()
+    release = threading.Event()
+    real_write = writer._write
+
+    def blocking_first_write(data):
+        if not entered.is_set():
+            entered.set()
+            release.wait(timeout=5)
+        real_write(data)
+
+    monkeypatch.setattr(writer, "_write", blocking_first_write)
+    writer.submit({"n": 1})
+    await wait_until(entered.is_set)
+
+    close_task = asyncio.create_task(writer.close())
+    try:
+        await wait_until(lambda: writer._closing and writer._queue.qsize() == 1)
+        writer.submit({"n": 2})  # must be ignored, not queued behind None
+        assert writer._queue.qsize() == 1  # only the stop marker is queued
+        await writer.start()  # must not spawn a second consumer while closing
+        assert writer._task is original_task
+    finally:
+        release.set()
+    await close_task
+
+    assert writer._task is None
+    assert writer._closing is False
+    assert written_values(tmp_path) == [1]
+    assert writer.dropped_records == 0
 
 
 @pytest.mark.asyncio
@@ -333,6 +375,104 @@ async def test_close_cancels_a_write_that_outlives_the_shutdown_timeout(
     assert task.cancelled(), "close() must be able to cancel a drain task stuck in a write"
     assert writer._task is None
     assert any("Timed out flushing test JSONL" in message for message in warnings_in(logged))
+
+
+@pytest.mark.asyncio
+async def test_close_cancels_a_stuck_write_when_queue_is_full(tmp_path, monkeypatch, logged):
+    """When put(None) itself times out on a full queue, close() explicitly cancels the task."""
+    writer = make_writer(tmp_path, queue_size=1, batch_size=1, shutdown_timeout=0.1)
+    await writer.start()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def stuck_write(data):
+        entered.set()
+        release.wait(timeout=5)
+
+    monkeypatch.setattr(writer, "_write", stuck_write)
+    writer.submit({"n": 1})
+    await wait_until(entered.is_set)
+    writer.submit({"n": 2})  # fills the queue so close()'s put(None) times out
+    task = writer._task
+    try:
+        await writer.close()
+    finally:
+        release.set()
+
+    assert task.cancelled(), "close() must cancel the task when put(None) times out on a full queue"
+    assert writer._task is None
+    assert any("Timed out flushing test JSONL" in message for message in warnings_in(logged))
+
+
+@pytest.mark.asyncio
+async def test_restart_after_close_timeout_writes_new_records(tmp_path, monkeypatch, logged):
+    """After a timeout leaves a stop marker in the old queue, a restarted writer starts fresh."""
+    writer = make_writer(tmp_path, queue_size=4, batch_size=1, shutdown_timeout=0.1)
+    await writer.start()
+    entered = threading.Event()
+    release = threading.Event()
+    real_write = writer._write
+    block_next = [True]
+
+    def write_blocking_once(data):
+        if block_next[0]:
+            block_next[0] = False
+            entered.set()
+            release.wait(timeout=5)
+            return
+        real_write(data)
+
+    monkeypatch.setattr(writer, "_write", write_blocking_once)
+    writer.submit({"n": 1})
+    await wait_until(entered.is_set)
+    try:
+        await writer.close()
+    finally:
+        release.set()
+
+    await writer.start()
+    writer.submit({"n": 2})
+    await writer.close()
+
+    assert written_values(tmp_path) == [2]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_close_blocks_restart_until_old_consumer_exits(tmp_path, monkeypatch):
+    """Cancelling close() on a full queue cancels the old task and forbids a second consumer."""
+    writer = make_writer(tmp_path, queue_size=1, batch_size=1, shutdown_timeout=5.0)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocked_batch(records):
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+            raise
+
+    monkeypatch.setattr(writer, "_write_batch", blocked_batch)
+    await writer.start()
+    original_task = writer._task
+    writer.submit({"n": 1})
+    await entered.wait()
+    writer.submit({"n": 2})  # fills the queue so close() blocks in put(None)
+
+    close_task = asyncio.create_task(writer.close())
+    try:
+        await wait_until(lambda: writer._closing)
+        close_task.cancel()
+        await asyncio.gather(close_task, return_exceptions=True)
+
+        assert not original_task.done()
+        await writer.start()
+        assert writer._task is original_task, "cannot start a second consumer while old one lives"
+    finally:
+        release.set()
+    await asyncio.gather(original_task, return_exceptions=True)
+    assert writer._task is None
+    assert writer._closing is False
 
 
 @pytest.mark.asyncio
