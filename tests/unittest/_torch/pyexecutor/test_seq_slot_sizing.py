@@ -74,7 +74,10 @@ from tensorrt_llm._torch.pyexecutor._util import (
     should_enable_scheduler_aware_adp_dummy,
     validate_seq_slot_pool_covers_admission,
 )
-from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDA_GRAPH_DUMMY_REQUEST_ID
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
+    CUDA_GRAPH_DUMMY_REQUEST_ID,
+    CUDAGraphRunner,
+)
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import use_mrope
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
@@ -956,6 +959,31 @@ def test_seq_slot_manager_seats_the_request_once_its_transfer_completes():
     assert request.seq_slot is not None
     assert request.py_seq_slot == request.seq_slot
     assert manager.slot_manager.get_slot(7) == request.seq_slot
+
+
+def test_reseated_request_reseeds_its_mrope_delta():
+    """A recompute pause frees the slot; the request may get the same index back.
+
+    Another request can write that slot's delta in between, so a re-seated
+    request must not count its old index as already seeded.
+    """
+    manager = SeqSlotManager(max_num_sequences=1)
+    paused = _fake_req(7)
+    paused.is_dummy = False
+    paused.py_mrope_position_delta = torch.tensor([-3], dtype=torch.int32)
+    manager.prepare_resources(_batch(paused))
+    paused.py_mrope_delta_cache_slot = paused.py_seq_slot
+    assert not CUDAGraphRunner._needs_mrope_delta_cache_update(paused)
+
+    manager.free_resources(paused)
+    paused.seq_slot = None  # LlmRequest.pause() resets it.
+    other = _fake_req(8)
+    manager.prepare_resources(_batch(other))
+    manager.free_resources(other)
+    manager.prepare_resources(_batch(paused))
+
+    assert paused.py_seq_slot == other.py_seq_slot
+    assert CUDAGraphRunner._needs_mrope_delta_cache_update(paused)
 
 
 def test_seq_slot_turnover_reuses_slots_and_stays_in_range():
