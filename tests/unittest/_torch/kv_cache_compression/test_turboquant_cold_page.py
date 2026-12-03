@@ -514,9 +514,9 @@ def test_fractional_split_votes_with_the_first_1024_rows_however_encodes_are_bat
             values = {}
             for key, value in codec.hot.items():
                 value = _vectors("gaussian", value.shape, generator)
-                value[..., 70] *= torch.where(late, 0.1, 25.0)  # the outlier of rows 1016..1023
-                value[..., 100] *= torch.where(late, 8.0, 0.0)  # the outlier of every later row
-                values[key] = torch.where((row < 1016)[..., None], 0.0, value)
+                value[..., 70] = torch.where(late, value[..., 70] * 0.1, 25.0)
+                value[..., 100] = torch.where(late, 25.0, 0.0)
+                values[key] = torch.where((row < 1023)[..., None], 0.0, value)
         for key, value in values.items():
             codec.hot[key].copy_(value)
         for call in calls:
@@ -525,6 +525,19 @@ def test_fractional_split_votes_with_the_first_1024_rows_however_encodes_are_bat
         assert _high(split, 70).all() and not _high(split, 100).any()
         splits.append(split.clone())
     assert all(torch.equal(split, splits[0]) for split in splits[1:])
+    # Control: when only row 1024 (the first row past the 1024-row budget) holds values, no head
+    # chooses a split.
+    control = _kv_codec(_provider(3.5), layers=1, tokens=tokens, slots=pages)
+    _, _, control_chosen = _fractional_launch(control)
+    p_in, t_in = divmod(1023, tokens)
+    p_out, t_out = divmod(1024, tokens)
+    for key, value in values.items():
+        shifted = torch.zeros_like(value)
+        shifted[p_out, :, t_out] = value[p_in, :, t_in]
+        control.hot[key].copy_(shifted)
+    for call in batchings[1]:
+        control.encode(list(call), list(call))
+    assert not control_chosen.any()
 
 
 @requires_cuda
