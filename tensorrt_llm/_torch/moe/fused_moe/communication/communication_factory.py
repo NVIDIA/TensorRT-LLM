@@ -161,7 +161,9 @@ class CommunicationFactory:
             (num_experts, num_slots, top_k, expert_size_per_partition) need to be provided separately.
 
         Raises:
-            ValueError: If the MoE communication timeout environment variables are invalid.
+            ValueError: If the MoE communication timeout environment variables are invalid, or if
+                enable_wide_ep_fault_tolerance is set and auto-selection cannot construct
+                NVLinkOneSided, the only strategy that fault tolerance runs on.
         """
         # Backend constructors apply these budgets, and auto-selection below treats a constructor
         # error as "backend unavailable", so an invalid variable must fail here instead.
