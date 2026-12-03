@@ -54,7 +54,7 @@ Meets the rules:
 
 - A switch is read once, at import or in the constructor, and per-step code uses
   the value that was read.
-- The first step sizes a buffer by the row count it sees, stores it, and no
+- The first step sizes a buffer by the token count it sees, stores it, and no
   later step checks it again. This is an allowed exception.
 
 Does not meet the rules:
@@ -97,7 +97,7 @@ else:
 if inputs_embeds is None:                  # the step's input
     x = embed(input_ids, core.embed_w)
 
-if rows <= core.fused_norm_max_rows:       # one fused op, or the ops it replaces
+if num_tokens <= core.fused_max_tokens:    # one fused op, or the ops it replaces
     x, residual = fused_allreduce_norm(x, residual, layer.norm_w)
 else:
     x = allreduce(x)
@@ -112,7 +112,7 @@ Does not meet the rules:
 
 - `forward` picks between two ops that compute the same thing: they have the
   same inputs, outputs and reference, and differ in the kernel, such as a GEMM
-  for few rows and a GEMM for many rows. That is one op. The choice is made
+  for few tokens and a GEMM for many tokens. That is one op. The choice is made
   inside it, at a boundary passed in from load.
 - `forward` tests on every step whether a kernel or its handle exists.
 - A mode flag is rewritten on every step and read by a dozen methods, so a

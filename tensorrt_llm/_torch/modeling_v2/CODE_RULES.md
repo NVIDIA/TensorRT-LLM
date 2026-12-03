@@ -44,7 +44,7 @@ and the README's [Code layout](README.md#code-layout) shows the directories.
 | Family | The directory `models/<family>/`. It usually matches one model architecture, which is `architectures[0]` in the checkpoint's `config.json`. |
 | ModelCore | The directory `models/<family>/<model_core>/`: one complete model implementation. Its name is usually `<checkpoint>__<GPU architecture>__<parallel layout>`, by convention, not as a requirement. A ModelCore can serve several deployments: `sm_10x` in its name means several GPU architectures, and `default` means every parallel layout that routing hands it. |
 | Step | One call of the model's forward by the engine. A step that processes the prompt is prefill. A step that generates tokens is decode. |
-| Row | One token computed in a step. Prompt tokens are context rows. Generated tokens are generation rows. Tokens that speculative decoding predicted and has not verified yet are draft rows. |
+| Token count | The number of tokens a step computes, over all its requests: prompt tokens of context requests, generated tokens and draft tokens. It is not the length of a sequence. |
 | Target | A class in a ModelCore that runs the forward pass of one kind of step. Some older identifiers, such as `NoTarget`, `_WAIVED_ACCURACY_TARGETS` and "target" in test names, mean the ModelCore. |
 | Op | A subclass of `OpWrapper` that wraps a kernel call. The README calls it an operation. |
 | Kernel | GPU code that is not a plain PyTorch operation: CuTe DSL or Triton code, usually in `kernels/`; C++/CUDA code in `csrc/`; shared TensorRT-LLM kernels, such as those reached through `torch.ops.trtllm.*`, wherever they are in TensorRT-LLM; and kernels of a library such as FlashInfer. |
@@ -127,9 +127,9 @@ Each choice between a deployment and a kernel has one place and one time:
 | When | Where | What is decided | By what |
 |---|---|---|---|
 | Before any weight is loaded | Routing | Which ModelCore serves the deployment, or that none does | The deployment |
-| At load, including the engine's warmup | ModelCore | Which kernels are used, what each switch is set to, tuned tactics, buffer sizes, and the boundaries applied in the rows below | Configuration, hardware and environment variables |
-| On each step, before the Target's `forward` | ModelCore | Which Target runs the step | The kind of step and its row count, against a boundary fixed at load |
-| On each step, in `forward` and the functions it calls | Target | What the step computes, and which of several op sequences computes a part of the model | Model structure and the step's input; for an op sequence, the row count against a boundary fixed at load |
+| At load, including the engine's warmup | ModelCore | Which kernels are used, what each switch is set to, tuned tactics, buffer sizes, and the boundaries the steps apply | Configuration, hardware and environment variables |
+| On each step, before the Target's `forward` | ModelCore | Which Target runs the step | The kind of step and its token count, against a boundary fixed at load |
+| On each step, in `forward` and the functions it calls | Target | What the step computes, and which of several op sequences computes a part of the model | Model structure and the step's input; for an op sequence, the token count against a boundary fixed at load |
 | On each op call | Op | Which of several kernels runs | The input shape, against a boundary fixed at load |
 
 After load, a step only applies what load fixed.
@@ -145,11 +145,14 @@ user does not meet the problem halfway through loading or while serving.
 
 **Rules**
 
-- Every requirement that a ModelCore puts on the deployment is checked at
-  routing, including what its constructor and `post_load_weights` require of
-  the configuration. A deployment that does not meet one is declined at routing,
-  and the refusal names the requirement. It does not fail later, when weights
-  are read or at run time. The README's Routing section asks for the same.
+- Routing declines, before any weight is loaded, a deployment that the
+  ModelCore cannot serve, and the refusal names the requirement. That covers
+  what the ModelCore's kernels are written for, such as the GPU architecture,
+  the parallel layout, the engine options fixed at load and the checkpoint
+  values the kernels assume, and every condition that its constructor or
+  `post_load_weights` would otherwise assert. Whether the checkpoint is
+  consistent in itself is not checked at routing. The README's Routing section
+  asks for the same.
 - A deployment that a ModelCore could serve only through a slow path is declined
   too.
 
@@ -182,13 +185,14 @@ known in advance, and a performance test takes the same path as serving.
 
 **Rules**
 
-- What load decides is fixed once and does not change afterwards: which kernels
-  are used, what each switch is set to, and the boundaries that the steps apply.
-  A boundary, such as the row count up to which a kernel is used, is a constant,
-  or the ModelCore fixes it at load and passes it on as an argument. A choice
-  made during the engine's warmup, by the engine or by the ModelCore, such as an
-  autotuned tactic or a buffer sized at the warmup's first step, counts as made
-  at load.
+- What load decides does not change afterwards: which kernels the ModelCore
+  uses, what each switch is set to, and the boundaries by which a step picks
+  among kernels or op sequences, such as the number of tokens up to which one
+  kernel is used. Which kernel a call runs is then picked at that call, by its
+  input against such a boundary. A boundary is a constant, or the ModelCore
+  fixes it at load and passes it on as an argument. A choice made during the
+  engine's warmup, by the engine or by the ModelCore, such as an autotuned
+  tactic or a buffer sized at the warmup's first step, counts as made at load.
 - The code that runs on every step, which is the per-step functions of the
   ModelCore and the Targets with the functions they call, does not read
   environment variables, does not test whether a kernel exists, and has no mode
@@ -225,7 +229,7 @@ known in advance, and a performance test takes the same path as serving.
 **Allowed exceptions**
 
 - A value that is known only at a first use that can come after the warmup,
-  such as a buffer sized by the first row count seen, can be fixed and stored at
+  such as a buffer sized by the first token count seen, can be fixed and stored at
   first use and stay unchanged after that.
 
 **Not an exception**
@@ -245,7 +249,7 @@ Optimizing one kind of step does not affect another.
 **Rules**
 
 - One Target per kind of step. Prefill and decode are the usual two. A ModelCore
-  can divide further, for example a second decode Target for larger row counts.
+  can divide further, for example a second decode Target for larger token counts.
 - `forward` calls the step's ops from top to bottom in execution order. It can
   call them through functions that group the ops of one part of the model, such
   as attention or MoE. Such a function calls its ops in execution order too.
@@ -253,15 +257,15 @@ Optimizing one kind of step does not affect another.
   `mtp_forward` used with MTP.
 - An `if` in `forward`, or in a function it calls, decides what the step
   computes: by model structure, such as the layer index or whether MTP is
-  present, or by the step's input, such as the attention metadata or the row
+  present, or by the step's input, such as the attention metadata or the token
   count. It can also decide which of several op sequences computes a part of the
-  model: by the row count, at a boundary fixed at load, with each sequence
+  model: by the token count, at a boundary fixed at load, with each sequence
   written out in execution order. It does not decide which kernel performs one
   computation: that is picked in the op or was fixed at load.
 - A CUDA graph replays `forward` without running its Python, so an `if` in
   `forward` is evaluated once, at capture, and holds for every step replayed
   from that capture. Values of the step that are known only on the host, such as
-  how many rows it has, are read before `forward`.
+  its token count, are read before `forward`.
 - A branch on how the engine runs the step, such as whether it is being captured
   into a CUDA graph or compiled, is fixed for each capture. It can change how
   the step's kernels are launched or keep one-time work out of the capture.
@@ -277,12 +281,12 @@ Optimizing one kind of step does not affect another.
 
 **Allowed exceptions**
 
-- Kinds of step whose `forward` is the same except at a few places can share
-  one Target class: build one instance per kind, each with a constant fixed at
-  load, and branch in `forward` on that constant.
+- Two Targets whose `forward` would differ at only a few places can be one
+  class: build one instance for each, each with a constant fixed at load, and
+  branch in `forward` on that constant.
 
   ```python
-  # MV2-EXCEPTION(target): the two kinds of step differ in this one op; the branch uses a
+  # MV2-EXCEPTION(target): the two Targets differ in this one op; the branch uses a
   # constant fixed at load, and the kernel order still reads top to bottom
   ```
 
@@ -324,8 +328,8 @@ numerical check is made at this layer.
   PyTorch that runs; `CELLS`, the input configurations it is verified on, each
   with the reason it is there; and a test that runs the op on its `CELLS` and
   compares the result with `reference`.
-- An op handles one weight quantization format, such as FP8 or NVFP4. This is
-  about the format of the weights, not the dtype of a tensor.
+- An op that takes quantized weights handles one weight quantization format,
+  such as FP8 or NVFP4.
 - When one of several kernels is picked by the input shape, the choice is
   written in the op.
 - When a kernel accepts some inputs and computes a wrong result for them, the op
