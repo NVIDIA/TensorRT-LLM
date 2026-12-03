@@ -84,12 +84,13 @@ class TestKimiK3(LlmapiAccuracyTestHarness):
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_mpi_world_size(16)
-    # On 2-node 180-190 GiB parts (B200/GB200), the KV-budget assumptions do not
-    # hold, so gate on 200,000 MiB (~195.3 GiB) device memory. On 2-node 16-GPU
-    # B300 (non-NVL72 topology), [baseline] is verified with NCCL graph mixing
-    # enabled by default; [reuse], [sa], and [dspark] are not qualified on B300
-    # yet. Routine L0 CI (l0_gb300_multi_nodes_node4_gpu16.yml) targets GB300
-    # only, while B300 coverage is controlled by QA platform selection.
+    # On 2-node 180-190 GiB parts (B200/GB200, InfiniBand between nodes) the
+    # EP16 MoE-comm bring-up hangs and the KV-budget assumptions do not hold,
+    # so gate on 200,000 MiB (~195.3 GiB) device memory. On 2-node 16-GPU B300
+    # (non-NVL72 topology), [baseline] is qualified while [reuse], [sa], and
+    # [dspark] are not qualified on B300 yet. Routine L0 CI
+    # (l0_gb300_multi_nodes_node4_gpu16.yml) targets GB300 only; B300 coverage
+    # is controlled by QA platform selection.
     @pytest.mark.skip_less_device_memory(200000)
     @pytest.mark.parametrize("mode", ["baseline", "reuse", "sa", "dspark"])
     def test_w4a16_mxfp4(self, mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
