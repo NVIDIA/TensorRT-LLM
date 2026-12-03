@@ -166,7 +166,7 @@ class PagePool:
                 try:
                     handle = create_local_handle(self._page_size, device_id)
                     handles.append(handle)
-                except Exception as e:
+                except BaseException as e:
                     # Release every page made so far exactly once, here, as release() does: a
                     # page that fails to release is logged, so the others are still released and
                     # this allocation error stays the one raised; release() also marks the pool
@@ -174,9 +174,11 @@ class PagePool:
                     # may have reused their values.
                     self._page_handles.append(handles)
                     self.release()
-                    raise RuntimeError(
-                        f"Failed to allocate page {page_idx} in slot {slot_idx}: {e}"
-                    ) from e
+                    if isinstance(e, Exception):
+                        raise RuntimeError(
+                            f"Failed to allocate page {page_idx} in slot {slot_idx}: {e}"
+                        ) from e
+                    raise
             self._page_handles.append(handles)
             logger.debug(
                 f"[PagePool] Allocated {num_pages} pages ({self._page_size} B each) "
@@ -340,11 +342,20 @@ class PagePool:
             )
 
         mappings = []
-        for i in range(num_pages_needed):
-            va = va_start + i * self._page_size
-            handle = self._page_handles[slot][page_offset + i]
-            map_handle(va, self._page_size, handle, offset=0)
-            mappings.append((va, self._page_size))
+        try:
+            for i in range(num_pages_needed):
+                va = va_start + i * self._page_size
+                handle = self._page_handles[slot][page_offset + i]
+                map_handle(va, self._page_size, handle, offset=0)
+                mappings.append((va, self._page_size))
+        except BaseException:
+            try:
+                self.unmap_pages(mappings)
+            except BaseException as unmap_error:  # noqa: BLE001 - cleanup must never mask the original
+                logger.warning(
+                    f"[PagePool] Failed to unmap partial pages during rollback: {unmap_error}"
+                )
+            raise
 
         # NOTE: set_access is intentionally NOT called here.
         # The caller (WeightBuffer._setup_layer) issues a single

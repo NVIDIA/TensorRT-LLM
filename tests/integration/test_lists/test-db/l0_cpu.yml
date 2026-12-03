@@ -314,6 +314,11 @@ l0_cpu:
   - unittest/_torch/visual_gen/test_executor_lifecycle.py
   - unittest/_torch/visual_gen/test_fastwan_dmd_math.py
   - unittest/_torch/visual_gen/test_flux2_load_weights.py
+  - unittest/_torch/visual_gen/test_flux3_bfl_keys.py
+  - unittest/_torch/visual_gen/test_flux3_load_weights.py
+  - unittest/_torch/visual_gen/test_flux3_packed.py
+  - unittest/_torch/visual_gen/test_flux3_pipeline.py
+  - unittest/_torch/visual_gen/test_flux3_quantization.py
   - unittest/_torch/visual_gen/test_flux_infer.py
   - unittest/_torch/visual_gen/test_cosmos3_guardrails.py
   - unittest/_torch/visual_gen/test_cosmos3_example_prompts.py
@@ -405,6 +410,7 @@ l0_cpu:
   - unittest/executor/test_stop_word_side_output_trim.py
   - unittest/executor/test_stop_word_streaming_text.py
   - unittest/executor/test_ray_stub.py
+  - unittest/executor/test_layering.py
   - unittest/executor/test_generation_request_array_prompt.py
   - unittest/executor/test_postproc_worker_request_end.py
   - unittest/executor/test_llm_result_unpickle.py
@@ -416,6 +422,9 @@ l0_cpu:
   - unittest/grpc/openengine/test_image_routing.py
   - unittest/grpc/openengine/test_multimodal.py
   - unittest/grpc/openengine/test_preparation.py
+  - unittest/grpc/openengine/test_encoder.py
+  - unittest/grpc/openengine/test_encoder_nixl.py
+  - unittest/grpc/openengine/test_encoder_serving.py
   - unittest/grpc/openengine/test_node.py
   - unittest/grpc/openengine/test_openengine.py
   - unittest/grpc/openengine/test_metrics.py

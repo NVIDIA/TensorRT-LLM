@@ -31,6 +31,43 @@ except ModuleNotFoundError:
 
 NAME_PATTERN = re.compile(r"`([^`]+)`|\"([^\"]+)\"")
 SYMBOL_PATTERN = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\.\*)?")
+MISSING_ATTRIBUTE_PATTERN = re.compile(
+    r"^(?:Object of (?:class|type)|Class) `([^`]+)` has no (?:class )?attribute `([^`]+)`$"
+)
+UNEXPECTED_KEYWORD_PATTERN = re.compile(
+    r"^Unexpected keyword argument `([^`]+)` in function `([^`]+)`$"
+)
+UNINFORMATIVE_MISSING_ATTRIBUTE_TYPES = frozenset(
+    {
+        "NoneType",
+        "types.NoneType",
+        "object",
+        "builtins.object",
+        "Tensor",
+        "torch.Tensor",
+        "torch._tensor.Tensor",
+        "Module",
+        "torch.nn.Module",
+        "torch.nn.modules.module.Module",
+        "FunctionType",
+        "types.FunctionType",
+        "ModuleType",
+        "types.ModuleType",
+    }
+)
+TRITON_LAUNCH_KWARGS = frozenset(
+    {
+        "num_warps",
+        "num_stages",
+        "num_ctas",
+        "maxnreg",
+        "enable_warp_specialization",
+        "enable_fp_fusion",
+        "launch_cooperative_grid",
+        "extern_libs",
+        "warmup",
+    }
+)
 
 
 def uninstalled_dependencies(project_root: Path) -> set[str]:
@@ -313,6 +350,78 @@ def is_excluded_symbol(
     return False
 
 
+def load_triton_launch_kwargs(source_path: Path) -> set[tuple[int, str]]:
+    """Collect (line, kwarg) pairs for Triton launch kwargs in subscript kernel calls."""
+    try:
+        tree = ast.parse(source_path.read_text())
+    except (OSError, SyntaxError, UnicodeError):
+        return set()
+    return {
+        (kw.lineno, kw.arg)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript)
+        for kw in node.keywords
+        if kw.arg in TRITON_LAUNCH_KWARGS
+    }
+
+
+def exclude_uninformative_missing_attribute(
+    error: dict[str, Any], symbols: tuple[str, ...]
+) -> bool:
+    """Suppress missing-attribute when every concrete receiver type is low-signal or excluded."""
+    if error.get("name") != "missing-attribute":
+        return False
+    description = str(error.get("concise_description") or error.get("description", ""))
+    match = MISSING_ATTRIBUTE_PATTERN.fullmatch(description)
+    if match is None:
+        return False
+    members = [
+        "NoneType" if part == "None" else part
+        for raw in match.group(1).split("|")
+        if (part := raw.strip())
+    ]
+    matched_concrete = False
+    for member in members:
+        if member == "Unknown":
+            continue
+        if member in UNINFORMATIVE_MISSING_ATTRIBUTE_TYPES or matches_symbol_reference(
+            member, symbols
+        ):
+            matched_concrete = True
+            continue
+        return False
+    return matched_concrete
+
+
+def exclude_triton_launch_kwargs(
+    error: dict[str, Any],
+    project_root: Path,
+    sites_by_path: dict[str, set[tuple[int, str]]],
+) -> bool:
+    """Suppress unexpected-keyword for Triton launch kwargs in subscript kernel calls."""
+    if error.get("name") != "unexpected-keyword":
+        return False
+    description = str(error.get("concise_description") or error.get("description", ""))
+    match = UNEXPECTED_KEYWORD_PATTERN.fullmatch(description)
+    line = error.get("line")
+    path = str(error.get("path", ""))
+    if (
+        match is None
+        or match.group(1) not in TRITON_LAUNCH_KWARGS
+        or not isinstance(line, int)
+        or not path
+    ):
+        return False
+    if path not in sites_by_path:
+        source_path = relative_source_path(path, project_root)
+        sites_by_path[path] = (
+            load_triton_launch_kwargs(project_root / source_path)
+            if source_path is not None
+            else set()
+        )
+    return (line, match.group(1)) in sites_by_path[path]
+
+
 def filter_report(
     input_path: Path,
     output_path: Path,
@@ -332,6 +441,7 @@ def filter_report(
         symbols = load_exclusions(config_path)
         excluded_paths = load_excluded_paths(config_path)
         scopes_by_path: dict[str, ImportScope | None] = {}
+        triton_sites_by_path: dict[str, set[tuple[int, str]]] = {}
         missing_dependencies = (
             uninstalled_dependencies(project_root) if ignore_uninstalled_dependencies else set()
         )
@@ -345,6 +455,8 @@ def filter_report(
             )
             if (
                 excluded_path
+                or exclude_uninformative_missing_attribute(error, symbols)
+                or exclude_triton_launch_kwargs(error, project_root, triton_sites_by_path)
                 or is_excluded_symbol(error, symbols, project_root, scopes_by_path)
                 or is_uninstalled_dependency(error, missing_dependencies, project_root)
             ):
