@@ -1594,6 +1594,18 @@ def test_gemma4_reasoning_parser_finish_flushes_buffer():
     assert result.reasoning_content == ""
 
 
+def test_gemma4_reasoning_parser_finish_flushes_held_label_prefix():
+    """A stream that ends while a possible label prefix is held keeps it as
+    reasoning."""
+    parser = ReasoningParserFactory.create_reasoning_parser("gemma4")
+    stream = parser.parse_delta(f"{G4_OPEN}tho")
+    assert stream.content == ""
+    assert stream.reasoning_content == ""
+    result = parser.finish()
+    assert result.content == ""
+    assert result.reasoning_content == "tho"
+
+
 def test_gemma4_reasoning_parser_finish_unterminated_reasoning():
     """Verify finish() flushes a held-back partial close tag as reasoning.
 
