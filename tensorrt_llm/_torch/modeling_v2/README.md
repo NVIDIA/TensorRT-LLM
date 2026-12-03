@@ -174,8 +174,8 @@ it uses only runtime interfaces, for example:
 * Types, sampling and logits processing.
 * The multimodal base and utilities in `_torch/models/`: `MultimodalModelMixin`
   and `modeling_multimodal_utils`.
-* Kernels, wherever they are in TensorRT-LLM. A kernel that `forward` runs on
-  every step is called through an operation.
+* Kernels, wherever they are in TensorRT-LLM. A kernel that `forward` runs is
+  called through an operation.
 
 A ModelCore does not import, subclass or call Modeling V1 model code: the model
 classes in `_torch/models/`, the layers in `_torch/modules/`, MLA and the
@@ -498,8 +498,8 @@ A ModelCore that implements EPLB adds:
 
 ## Writing operations
 
-Wrap each kernel call in a thin, stateless operation class that makes its
-contract explicit. Put the operation in the narrowest
+Wrap each kernel call that `forward` runs in a thin, stateless operation class
+that makes its contract explicit. Put the operation in the narrowest
 [scope](#code-layout) that uses it: the ModelCore's `ops/`, the family's `ops/`,
 or `catalog/` when more than one family uses it. The
 [`OpWrapper` base class](catalog/_op.py) defines:

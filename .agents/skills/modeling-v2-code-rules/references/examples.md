@@ -82,9 +82,9 @@ class DecodeTarget:
         return lm_head(x, self.core.head_w)
 ```
 
-A `forward` can also call modules, which are methods of the Target or functions
-of the ModelCore that group the ops of one block, as long as the modules call
-their ops in execution order.
+A `forward` can also call methods of the Target or functions of the ModelCore
+that group the ops of one part of the model, as long as they call their ops in
+execution order.
 
 Does not meet the rules:
 
@@ -185,5 +185,3 @@ Meets the rules:
 Does not meet the rules:
 
 - Two test functions that use the same deployment and each load the model.
-- A deployment started for one feature that an existing deployment could verify
-  as well.
