@@ -1190,8 +1190,15 @@ class ModelEngine:
         draft = getattr(get_speculative_model(self.model), "draft_model", None)
         dspark = getattr(draft, "dspark_model", None)
         disable_table = getattr(dspark, "disable_stage0_table_for_refit", None)
-        if disable_table is not None and disable_table() and self._runner is not None:
-            self._runner.release_graphs(release_nccl_window_owners=False)
+        if disable_table is not None:
+            retire_graphs = (
+                None
+                if self._runner is None
+                else functools.partial(
+                    self._runner.release_graphs, release_nccl_window_owners=False
+                )
+            )
+            disable_table(retire_graphs)
         if self._torch_compile_backend is None:
             return
         # Barrier before refit overwrites weights, so prior GPU work cannot still

@@ -38,6 +38,62 @@ HEADS, HEAD_DIM, ROPE_DIM, Q_RANK, GROUPS, O_RANK, WINDOW = 64, 512, 64, 1280, 8
 BLOCK = 32
 
 
+def test_ring_backfill_includes_the_bonus_frame():
+    from tensorrt_llm._torch.custom_ops.dspark_rmsnorm_rope_custom_op import (
+        cute_dsl_dspark_backfill,
+    )
+    from tensorrt_llm._torch.models.modeling_dspark import precompute_dspark_freqs_cis
+    from tensorrt_llm._torch.speculative.dspark_backfill_inputs import ring_main_kv_backfill_inputs
+
+    device = "cuda"
+    gen = torch.Generator(device=device).manual_seed(37)
+    k, width = 5, 6
+    counts = torch.tensor([1, k + 1], dtype=torch.int32, device=device)
+    start = torch.tensor([7, WINDOW + 2], dtype=torch.int64, device=device)
+    slots = torch.tensor([2, 0], dtype=torch.int64, device=device)
+    bonus_rows = torch.tensor([0, 2 * width - 1], dtype=torch.int64, device=device)
+    # More than one gather block, with a partial last block.
+    main_x = torch.randn(2 * width, 1088, dtype=torch.bfloat16, device=device, generator=gen)
+    positions, valid, bonus = ring_main_kv_backfill_inputs(start, counts, bonus_rows, main_x, width)
+    offsets = torch.arange(width, device=device)
+    want_pos = start[:, None] - counts[:, None] + 1 + offsets
+    want_valid = offsets < counts[:, None]
+    assert torch.equal(positions, want_pos)
+    assert torch.equal(valid, want_valid)
+    assert torch.equal(bonus, main_x.index_select(0, bonus_rows))
+
+    freqs = torch.view_as_real(precompute_dspark_freqs_cis(ROPE_DIM, 2 * WINDOW, device=device))
+    norm = torch.ones((1, HEAD_DIM), dtype=torch.bfloat16, device=device)
+    kv = torch.randn(2, width, HEAD_DIM, dtype=torch.bfloat16, device=device, generator=gen)
+    window = torch.randn(3, 1, WINDOW, HEAD_DIM, dtype=torch.bfloat16, device=device, generator=gen)
+    reference = window.clone()
+    cute_dsl_dspark_backfill(kv, norm, freqs, valid, positions, slots, window, 1e-6)
+    # The ordinary draft path writes verified interim rows and the bonus separately.
+    interim_valid = (offsets[:k] < counts[:, None] - 1).contiguous()
+    cute_dsl_dspark_backfill(
+        kv[:, :k].contiguous(),
+        norm,
+        freqs,
+        interim_valid,
+        want_pos[:, :k].contiguous(),
+        slots,
+        reference,
+        1e-6,
+    )
+    bonus_kv = kv.flatten(0, 1).index_select(0, bonus_rows).unsqueeze(1)
+    cute_dsl_dspark_backfill(
+        bonus_kv,
+        norm,
+        freqs,
+        torch.ones_like(interim_valid[:, :1]).contiguous(),
+        start[:, None],
+        slots,
+        reference,
+        1e-6,
+    )
+    assert torch.equal(window, reference)
+
+
 def _checkpoint_fp8(gen, rows, cols):
     """An E4M3 weight with square ``BLOCK`` UE8M0 scales, as the checkpoint stores it."""
     weight = (torch.randn(rows, cols, device="cuda", generator=gen) * 64).to(torch.float8_e4m3fn)

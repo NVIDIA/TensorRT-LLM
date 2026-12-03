@@ -381,14 +381,16 @@ def test_warmup_step_without_speculation_restores_the_window_state():
     assert torch.equal(worker._valid_len, saved[1])
 
 
-@pytest.mark.parametrize("use_rejection_sampling", [False, True])
-def test_step_without_speculation_keeps_the_draft_moe_in_lockstep(use_rejection_sampling):
+@pytest.mark.parametrize("peer_gens, use_rejection_sampling", [(2, False), (2, True), (3, False)])
+def test_step_without_speculation_keeps_the_draft_moe_in_lockstep(
+    peer_gens, use_rejection_sampling
+):
     """Ranks sharing the draft MoE barrier make the same calls as a drafting peer."""
     worker = _worker()
     model = _draft_model()
     metadata = _metadata(
         torch.zeros(2, 2),
-        all_rank_num_gens=[2, 2],
+        all_rank_num_gens=[2, peer_gens],
         all_rank_draft_lens=[0, BLOCK],
         use_rejection_sampling=use_rejection_sampling,
     )
@@ -396,7 +398,10 @@ def test_step_without_speculation_keeps_the_draft_moe_in_lockstep(use_rejection_
     outputs = _forward(worker, model, metadata, 2, torch.tensor([[10, 20]]))
 
     model.forward_batched.assert_called_once()
-    assert model.forward_batched.call_args.kwargs["all_rank_num_tokens"] == [2 * BLOCK] * 2
+    assert model.forward_batched.call_args.kwargs["all_rank_num_tokens"] == [
+        2 * BLOCK,
+        peer_gens * BLOCK,
+    ]
     assert model.forward_batched.call_args.kwargs["return_logits"] is use_rejection_sampling
     # The block ran for the barrier only; its proposal is dropped.
     assert outputs["next_draft_tokens"].shape == (2, 0)
