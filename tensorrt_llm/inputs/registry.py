@@ -1665,39 +1665,31 @@ def create_input_processor_with_hash(
             "get_mm_item_metadata() returning MultimodalItemMetadata instead.")
 
     def multimodal_hashing_process(
-        inputs: TextPrompt, sampling_params: SamplingParams
-    ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
+        inputs: TextPrompt, hashed: multimodal.MMHashResult,
+        prompt_token_ids: List[int],
+        extra_processed_inputs: Optional[ExtraProcessedInputs]
+    ) -> ExtraProcessedInputs:
         """
-        Process multimodal hashing for media tokens if possible.
+        Add the cache identity of the media items to the processor's output.
 
-        Delegates the raw `(token_ids, extra_processed_inputs)` production to
-        the input processor's `__call__` (which itself dispatches between the
-        text-prompt and tokenized+MM fast paths), then computes hashes,
-        positions, and masks on top.
+        Computes positions and masks for the content hashes taken before
+        processing. Returns copies of the output dicts, so a failure leaves
+        the processor's output without a partial identity.
 
         Supports optional user-provided UUIDs via 'multi_modal_uuids' in inputs.
         When a UUID is provided for a multimodal item, it contributes to the
         derived cache digest and is preserved as the external identity in KV
         cache events.
         """
-        assert 'multi_modal_data' in inputs, "multi_modal_data must be provided for hashing support."
         mm_data = inputs['multi_modal_data']
-
-        # Extract optional UUIDs (can be None, or dict with same structure as mm_data)
-        mm_uuids = inputs.get('multi_modal_uuids', None)
-
-        mm_hashes, mm_uuids_by_key = apply_mm_hashes(mm_data, mm_uuids,
-                                                     hash_lib)
-
-        prompt_token_ids, extra_processed_inputs = input_processor(
-            inputs, sampling_params)
-        if extra_processed_inputs is None:
-            extra_processed_inputs = {}
-        multimodal_data = extra_processed_inputs.setdefault(
-            "multimodal_data", {})
+        mm_hashes, mm_uuids_by_key = hashed
+        extra_processed_inputs = dict(extra_processed_inputs or {})
+        multimodal_data = extra_processed_inputs.get("multimodal_data", {})
         if not isinstance(multimodal_data, dict):
             raise TypeError(
                 "extra_processed_inputs['multimodal_data'] must be a dict")
+        multimodal_data = dict(multimodal_data)
+        extra_processed_inputs["multimodal_data"] = multimodal_data
         if encoder_cache_enabled:
             multimodal_data[
                 "mm_processor_kwargs_hash"] = _hash_mm_processor_kwargs(
@@ -1709,8 +1701,7 @@ def create_input_processor_with_hash(
             multimodal_data=(extra_processed_inputs
                              or {}).get("multimodal_data"),
         )
-        # Raise (rather than returning ([], None)) so process_prompt_maybe_hash
-        # treats this as a failed hashing attempt and tries basic preparation.
+        # Raise so process_prompt_maybe_hash keeps the output without identity.
         if not num_mm_tokens_by_key:
             raise ValueError(
                 "multimodal hashing could not determine multimodal token "
@@ -1805,7 +1796,7 @@ def create_input_processor_with_hash(
             "multimodal_input"] = MultimodalInput.from_components(
                 mm_hashes_int32, start_positions, num_mm_tokens, mm_uuid_list,
                 item_run_cu_offsets, run_positions, run_lengths)
-        return prompt_token_ids, extra_processed_inputs
+        return extra_processed_inputs
 
     def can_count_tokens(modality: str) -> bool:
         name = f"get_num_tokens_per_{modality}"
@@ -1824,6 +1815,16 @@ def create_input_processor_with_hash(
                 is not BaseMultimodalInputProcessor.get_num_multimodal_tokens
                 or (modality == "video" and can_count_tokens("image")))
 
+    def keep_without_identity(error: Exception) -> None:
+        # A single prompt cannot establish a processor-wide opt-out. The
+        # request gets no identity, so LLM gives it a private cache salt.
+        name = type(input_processor).__name__
+        logger.warning_once(
+            f"{name}: multimodal hashing failed; requests without a cache "
+            "identity run without KV cache reuse.",
+            key=(name, "mm_hashing_fallback"))
+        logger.debug(f"Multimodal hashing failed: {error}")
+
     def process_prompt_maybe_hash(
         inputs: TextPrompt, sampling_params: SamplingParams
     ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
@@ -1838,23 +1839,34 @@ def create_input_processor_with_hash(
         modalities = [m for m, d in mm_data.items() if d is not None]
         supported = getattr(input_processor, "multimodal_hashing_supported",
                             None)
+        hashed = None
         if (supported is not False and modalities
                 and all(m in MEDIA_MODALITIES and can_count_tokens(m)
                         for m in modalities)):
             try:
-                result = multimodal_hashing_process(inputs, sampling_params)
+                hashed = apply_mm_hashes(mm_data,
+                                         inputs.get("multi_modal_uuids"),
+                                         hash_lib)
             except Exception as error:
                 if supported:
                     raise
-                # A single prompt cannot establish a processor-wide opt-out.
-                logger.warning(
-                    f"Multimodal hashing failed: {error}. Falling back to basic input processor."
-                )
-            else:
-                if supported is None:
-                    input_processor.multimodal_hashing_supported = True
-                return result
-        return input_processor(inputs, sampling_params)
+                keep_without_identity(error)
+        # Processor errors fail the request, and it runs once either way.
+        prompt_token_ids, extra_processed_inputs = input_processor(
+            inputs, sampling_params)
+        if hashed is None:
+            return prompt_token_ids, extra_processed_inputs
+        try:
+            extra_processed_inputs = multimodal_hashing_process(
+                inputs, hashed, prompt_token_ids, extra_processed_inputs)
+        except Exception as error:
+            if supported:
+                raise
+            keep_without_identity(error)
+        else:
+            if supported is None:
+                input_processor.multimodal_hashing_supported = True
+        return prompt_token_ids, extra_processed_inputs
 
     def input_processor_wrapper(
         inputs: TextPrompt, sampling_params: SamplingParams

@@ -254,6 +254,33 @@ def test_text_only_does_not_require_mrope(llm):
     assert submit(llm, ctx_input, replace(ctx_reply, request_type="generation_only")) is None
 
 
+def test_media_without_cache_identity_gets_private_salt(llm):
+    from tensorrt_llm.inputs.multimodal import (
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+        MultimodalInput,
+        MultimodalItemMetadata,
+        MultimodalParams,
+    )
+
+    def submitted_salt(identity):
+        data = {"image": {"pixel_values": torch.zeros(1)}}
+        if identity is not None:
+            data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata([("image", 0)])
+        inputs = PreprocessedInputs(
+            prompt_token_ids=[1, 91, 2],
+            multimodal_params=MultimodalParams(multimodal_input=identity, multimodal_data=data),
+        )
+        vars(llm.args).update(mm_encoder_only=False, return_perf_metrics=False)
+        with pytest.raises(Submitted):
+            llm.generate_async(inputs, SamplingParams(max_tokens=4), cache_salt="tenant")
+        return llm._executor.requests[-1]["cache_salt"]
+
+    first, second = submitted_salt(None), submitted_salt(None)
+    assert "tenant" != first != second
+    identity = MultimodalInput.from_components([[1] * 8], [1], [1])
+    assert submitted_salt(identity) == "tenant"
+
+
 def test_text_only_native_mistral_reaches_generation_executor(llm):
     from tensorrt_llm._torch.models.modeling_mistral import MistralNativeInputProcessor
 
