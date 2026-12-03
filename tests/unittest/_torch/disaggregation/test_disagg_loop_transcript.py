@@ -639,6 +639,78 @@ def test_pp_ranks_issue_the_same_collective_sensitive_calls(monkeypatch) -> None
     assert _collective_calls(first)  # the comparison is not vacuous
 
 
+def test_pp_loop_retires_a_cancelled_parked_context_request_while_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled generation-first request that waits for its peer is retired
+    before prepare_context_schedulable, with no batch to run, on a non-first PP
+    rank too (each PP rank parks its own copy; no rank-specific code runs before
+    the step). Apart from that cancellation the iteration matches an idle one,
+    so the buffered response reaches the idle iteration's flush."""
+    rank = 1
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
+    from tensorrt_llm.bindings import LlmRequestState
+    from tensorrt_llm.bindings.executor import FinishReason
+    from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
+
+    idle = []
+    PyExecutor._executor_loop_pp(_pp_executor(monkeypatch, idle, rank=rank))
+
+    calls = []
+    executor = _pp_executor(monkeypatch, calls, rank=rank)
+    fetch_new_requests = executor._fetch_and_activate_new_requests
+    allowed_fetches = iter(range(2))
+
+    def bounded_fetch() -> list:
+        # One idle pass and one shutdown pass; a request left active keeps the loop going.
+        if next(allowed_fetches, None) is None:
+            raise AssertionError("the PP loop kept running after shutdown")
+        return fetch_new_requests()
+
+    executor._fetch_and_activate_new_requests = bounded_fetch
+    request = LlmRequest(
+        request_id=11,
+        max_new_tokens=8,
+        input_tokens=list(range(8)),
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+        draft_tokens=None,
+        client_id=101,
+        llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+    )
+    request.py_disaggregated_params = DisaggregatedParams(
+        disagg_request_id=11, schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+    )
+    request.state = LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
+    executor.active_requests = [request]
+    executor.canceled_req_ids = [request.py_request_id]
+    executor._pending_transfer_responses = []
+    executor._pending_response_terminations = []
+
+    def request_cancellation(cancelled: LlmRequest) -> bool:
+        calls.append(("request_cancellation", cancelled.py_request_id))
+        return True
+
+    executor._disagg_coordinator.request_cancellation = request_cancellation
+
+    PyExecutor._executor_loop_pp(executor)
+
+    expected = list(idle)
+    expected.insert(
+        expected.index(("prepare_context_schedulable", [])), ("request_cancellation", 11)
+    )
+    # Leave out the queries _try_cancel_request makes on the way to its decision.
+    queries = {"cancel_gen_logically", "supports_logical_context_cancellation"}
+    assert [entry for entry in calls if entry[0] not in queries] == expected
+    assert request.is_finished_due_to_cancellation
+    assert not executor.active_requests and not executor.canceled_req_ids
+    assert executor._pending_response_terminations == [request]
+    ((request_id, response),) = executor._pending_transfer_responses
+    assert request_id == request.py_request_id
+    assert response.result.get_result().finish_reasons == [FinishReason.CANCELLED]
+
+
 # -- timeout-consensus collective under attention DP -------------------------
 
 

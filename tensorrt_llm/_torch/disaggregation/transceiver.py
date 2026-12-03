@@ -3057,6 +3057,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         if session is None:
             # No publication exists, or the previous session already retired.
             # Do not let a later executor pass create another send for this ID.
+            self._wait_reqs.pop(rid, None)
             req.py_kv_send_session_retired = True
             return True
         if not getattr(session, "_enforce_physical_ownership", False):

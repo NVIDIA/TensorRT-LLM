@@ -88,6 +88,8 @@ class ZMQMessenger(MessengerInterface):
             raise ValueError(
                 f"Invalid mode '{mode}'. Allowed modes are {list(self.SOCKET_MODES.keys())}"
             )
+        if endpoint is None and mode in ["DEALER", "REQ"]:
+            raise ValueError("endpoint is required for DEALER/REQ modes")
         self._context = zmq.Context()
         self._mode = mode
         self._socket = self._context.socket(self.SOCKET_MODES[mode])
@@ -99,16 +101,19 @@ class ZMQMessenger(MessengerInterface):
         self._initialize_control_sockets()
 
         if endpoint is None:
-            if mode in ["DEALER", "REQ"]:
-                raise ValueError("endpoint is required for DEALER/REQ modes")
             endpoint = f"tcp://{get_local_ip()}:*"
 
-        if mode in ["ROUTER", "REP"]:
-            self._socket.bind(endpoint)
-            self._endpoint = self._socket.getsockopt_string(zmq.LAST_ENDPOINT)
-        elif mode in ["DEALER", "REQ"]:
-            self._socket.connect(endpoint)
-            self._endpoint = endpoint
+        try:
+            if mode in ["ROUTER", "REP"]:
+                self._socket.bind(endpoint)
+                self._endpoint = self._socket.getsockopt_string(zmq.LAST_ENDPOINT)
+            elif mode in ["DEALER", "REQ"]:
+                self._socket.connect(endpoint)
+                self._endpoint = endpoint
+        except zmq.ZMQError:
+            # A rejected address leaves nothing usable; release the context and sockets.
+            self.stop()
+            raise
 
         logger.info(f"Initialized ZMQMessenger(mode={mode}, endpoint={self._endpoint})")
 

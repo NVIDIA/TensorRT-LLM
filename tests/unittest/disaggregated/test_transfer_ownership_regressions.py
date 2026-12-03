@@ -4012,6 +4012,37 @@ def test_send_session_records_when_every_peer_rank_asked(monkeypatch) -> None:
     assert (session.receiver_ready, session.peer_ready_time) == (True, 53.0)
 
 
+@pytest.mark.cpu_only
+def test_request_data_from_an_unregistered_peer_is_not_kept() -> None:
+    """The executor's readiness poll looks every asking peer up."""
+    rid = 115
+    sender = object.__new__(transfer_mod.Sender)
+    sender._peer_requests_lock = threading.Lock()
+    sender._peer_requests, sender._peer_requests_timestamps = {}, {}
+    sender._sessions = {}
+    registered = {}
+    sender._registrar = SimpleNamespace(
+        get_peer_rank_info=lambda name, rank: registered[(name, rank)],
+        get_peer_overlap=Mock(return_value=SimpleNamespace(ranks=[0])),
+    )
+    info = transfer_mod.RecvReqInfo(
+        sender_req_id=rid,
+        instance_name="gen",
+        instance_rank=0,
+        block_ids_per_layer_groups=[],
+        unique_rid=rid,
+    )
+
+    with pytest.raises(ValueError, match="not registered"):
+        sender._save_peer_req_info(info)
+    assert sender._get_req_info(rid) is None
+    assert not sender.has_all_peer_req_infos(rid)
+
+    registered[("gen", 0)] = SimpleNamespace(dp_rank=0)
+    sender._save_peer_req_info(info)
+    assert sender.has_all_peer_req_infos(rid)
+
+
 class _ReadinessOrderSession(SimpleNamespace):
     """Send session stub that fails if it is marked ready before it has a ready time."""
 
@@ -5412,11 +5443,13 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
         return SimpleNamespace(send=send)
 
     receiver._get_or_connect_dealer = dealer
+    receiver._validate_sender_topology = Mock()
     messenger = Mock()
     messenger.receive.return_value = [b"rank-info"]
     monkeypatch.setattr(transfer_mod, "ZMQMessenger", Mock(return_value=messenger))
     monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", Mock(return_value=sender_info))
     monkeypatch.setattr(transfer_mod, "validate_protocol_version", Mock())
+    monkeypatch.setattr(transfer_mod, "validate_rank_info_layout", Mock())
     monkeypatch.setattr(transfer_mod.MambaPolicy, "validate_peer_compatible", Mock())
     monkeypatch.setattr(transfer_mod.AttentionPolicy, "validate_peer_compatible", Mock())
     params = DisaggregatedParams(ctx_info_endpoint="ctx-info")
