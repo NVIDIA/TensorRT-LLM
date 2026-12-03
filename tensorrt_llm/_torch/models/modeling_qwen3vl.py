@@ -76,6 +76,7 @@ from .modeling_qwen2vl import (
     _as_positive_float,
     _attached_length,
     _AttachedItem,
+    _check_prompt_mrope_positions_fit_table,
     _pad_qwen_vl_mrope_deltas,
     _prepare_qwen_vl_mrope_config,
     _qwen_processor_for_media,
@@ -100,6 +101,7 @@ from .multimodal_encoder_graph import (
 
 if TYPE_CHECKING:
     from ...llmapi.llm_args import MultimodalEncoderCudaGraphConfig
+    from ..pyexecutor.llm_request import LlmRequest
 
 
 def _expand_prompt_token_ids_for_mm_handoff(
@@ -1671,6 +1673,12 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
         manages expert implementations independently, so skip the check.
         """
         return None
+
+    def validate_request(self, request: "LlmRequest") -> None:
+        """Bound prompt mRoPE positions by the engine's rotary table."""
+        _check_prompt_mrope_positions_fit_table(
+            request, getattr(self.config, "text_config", self.config)
+        )
 
     def validate_multimodal_request_data(self, mm_data: dict) -> None:
         """Reject attached embeddings a model without encoder handoff cannot splice.

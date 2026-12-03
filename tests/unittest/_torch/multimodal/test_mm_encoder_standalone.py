@@ -21,6 +21,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Generator, Optional
 
 import numpy as np
@@ -30,8 +31,9 @@ from test_common.moe_tactics import fp8_block_scales_moe_config
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm import MultimodalEncoder
-from tensorrt_llm._torch.models.modeling_qwen3vl import \
-    Qwen3VLInputProcessorBase
+from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2_5_VLModel
+from tensorrt_llm._torch.models.modeling_qwen3vl import (
+    Qwen3VLInputProcessorBase, Qwen3VLModelBase)
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.inputs import TextPrompt, default_multimodal_input_loader
 from tensorrt_llm.inputs.multimodal import apply_mm_hashes
@@ -334,6 +336,33 @@ def test_attached_embedding_digest_does_not_depend_on_device(
     on_cpu = apply_mm_hashes({"image": [embedding]}).hashes
 
     assert on_cuda == on_cpu
+
+
+@pytest.mark.parametrize("model_cls", [Qwen2_5_VLModel, Qwen3VLModelBase])
+def test_device_prompt_positions_are_bounded_at_admission(
+        model_cls: type) -> None:
+    """Positions handed over on the device are checked like host positions."""
+    model = object.__new__(model_cls)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(text_config=SimpleNamespace(
+        max_position_embeddings=1000))
+    positions = torch.zeros(3, 1, 4, dtype=torch.long, device="cuda")
+
+    def request(highest: int, generation_only: bool = False) -> SimpleNamespace:
+        """A request whose prompt positions reach ``highest``."""
+        positions[:, :, -1] = highest
+        return SimpleNamespace(is_generation_only_request=generation_only,
+                               py_multimodal_data={
+                                   "mrope_config": {
+                                       "mrope_position_ids": positions
+                                   }
+                               })
+
+    model.validate_request(request(999))
+    with pytest.raises(ValueError, match="outside the model's rotary table"):
+        model.validate_request(request(1000))
+    # Its prefill worker checked a generation-only request.
+    model.validate_request(request(1000, generation_only=True))
 
 
 @pytest.fixture(

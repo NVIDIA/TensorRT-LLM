@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.models.modeling_qwen2vl import (
+    Qwen2_5_VLModel,
     Qwen2_5VLInputProcessorBase,
     _qwen_vision_groups,
 )
@@ -409,6 +410,41 @@ def test_rows_past_the_processor_rotary_table_pass_preprocessing() -> None:
         processor, "<|vision_start|><|image_pad|><|vision_end|>" * 2, {"image": [image] * 2}
     )
     assert token_ids.count(_IMAGE_PAD) == 8
+
+
+@pytest.mark.parametrize("fits", [True, False])
+@pytest.mark.parametrize(
+    "processor_cls, model_cls, video",
+    [
+        # Two temporal patches 100,000 s apart: the prompt's last position is
+        # 200,002, far inside int32 and past the processor's 128,000 table.
+        (Qwen2_5VLInputProcessorBase, Qwen2_5_VLModel, _video(2, 2, 2, second_per_grid_ts=1e5)),
+        (Qwen3VLInputProcessorBase, Qwen3VLModelBase, _video(2, 2, 2, video_timestamps=[0, 1])),
+    ],
+)
+def test_prompt_positions_past_the_engine_rotary_table_are_rejected_at_admission(
+    processor_cls: type, model_cls: type, video: dict, fits: bool
+) -> None:
+    processor = _make_processor(processor_cls, tokens_per_second=2)
+    _, params = _attach(processor, _FRAMED_VIDEO, {"video": [video]})
+    mm_data = params.multimodal_data
+    highest = int(mm_data["mrope_config"]["mrope_position_ids"].max())
+    # The engine's table (sized by model_kwargs) bounds the positions, not the
+    # processor's checkpoint config.
+    model = object.__new__(model_cls)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(
+        text_config=SimpleNamespace(max_position_embeddings=highest + 1 if fits else highest)
+    )
+    request = SimpleNamespace(is_generation_only_request=False, py_multimodal_data=mm_data)
+    if fits:
+        model.validate_request(request)
+        return
+    with pytest.raises(ValueError, match=f"\\[0, {highest}\\] of the prompt are outside"):
+        model.validate_request(request)
+    # Its prefill worker checked a generation-only request.
+    request.is_generation_only_request = True
+    model.validate_request(request)
 
 
 def test_embeddings_without_a_local_encoder_or_handoff_are_rejected_at_admission() -> None:

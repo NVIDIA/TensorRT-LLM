@@ -7,8 +7,8 @@ import math
 import re
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import (Any, Callable, ClassVar, Dict, FrozenSet, List, Mapping,
-                    Optional, Tuple, Union)
+from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, FrozenSet,
+                    List, Mapping, Optional, Tuple, Union)
 
 import numpy as np
 import torch
@@ -90,6 +90,9 @@ from .modeling_utils import (ModelConfig, QuantConfig, _load_weights_impl,
                              register_vision_encoder)
 
 PAD_INDEX = -100  # NOTE: refer to https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen2_5_vl/modular_qwen2_5_vl.py#L269
+
+if TYPE_CHECKING:
+    from ..pyexecutor.llm_request import LlmRequest
 
 
 def _qwen_processor_for_media(processor, kwargs, images, videos):
@@ -2701,6 +2704,33 @@ def _check_mrope_positions_fit_int32(position_ids: torch.Tensor) -> None:
             "Qwen mRoPE positions do not fit int32; check the video time scale")
 
 
+def _check_prompt_mrope_positions_fit_table(request: "LlmRequest",
+                                            text_config: Any) -> None:
+    """Reject a request whose prompt mRoPE positions are outside the rotary table.
+
+    A video time scale moves positions independently of the token count, so
+    max_seq_len does not bound them, and the rotary lookup would index past
+    the table. ``text_config`` is the engine's config, which includes
+    model_kwargs and sizes the table. A generation-only request was checked
+    by its prefill worker.
+    """
+    if request.is_generation_only_request:
+        return
+    mrope_config = (request.py_multimodal_data or {}).get("mrope_config") or {}
+    positions = mrope_config.get("mrope_position_ids")
+    if not isinstance(positions, torch.Tensor) or not positions.numel():
+        return
+    table_size = getattr(text_config, "max_position_embeddings", None)
+    if not isinstance(table_size, int):
+        return
+    lowest, highest = (int(value) for value in torch.aminmax(positions))
+    if lowest < 0 or highest >= table_size:
+        raise ValueError(
+            f"mRoPE positions [{lowest}, {highest}] of the prompt are outside "
+            f"the model's rotary table [0, {table_size}); check the video time "
+            "scale (second_per_grid_ts) or shorten the prompt")
+
+
 class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
     supported_encoder_attention_backends = {
         "vision": frozenset({"VANILLA", "TRTLLM", "FLASHINFER"})
@@ -2853,6 +2883,11 @@ class Qwen2VLModelBase(PreTrainedModel, MultimodalModelMixin):
 
     def infer_max_seq_len(self) -> int:
         return self.llm.infer_max_seq_len()
+
+    def validate_request(self, request: "LlmRequest") -> None:
+        """Bound prompt mRoPE positions by the engine's rotary table."""
+        _check_prompt_mrope_positions_fit_table(
+            request, getattr(self.config, "text_config", self.config))
 
     def prepare_breakable_cuda_graph_inputs(
             self, inputs: Dict[str, Any]) -> Dict[str, Any]:
