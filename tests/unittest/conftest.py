@@ -425,9 +425,13 @@ def cuda_error_early_quit(capfd):
                                                     None):
         try:
             yield
-            # Re-check device_count() while test-scoped torch.cuda monkeypatches are active.
-            if torch.cuda.is_available() and torch.cuda.device_count() > 0:
-                torch.cuda.synchronize()
+            # The test's torch.cuda monkeypatches are still active here: a
+            # mocked synchronize(), current_device() or device_count() must not
+            # decide whether this worker quits. Synchronize the device CUDA
+            # really uses through the C binding, and only if this process has
+            # initialized CUDA.
+            if torch.cuda.is_initialized():
+                torch._C._cuda_synchronize()
         except RuntimeError as e:
             msg = str(e)
             if 'CUDA error:' in msg:
