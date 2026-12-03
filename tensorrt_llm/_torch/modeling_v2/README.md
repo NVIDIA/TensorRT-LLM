@@ -270,9 +270,9 @@ class MyTargetForConditionalGenerationV2(MultimodalModelForCausalLM):
     }
 ```
 
-On a worker with `ModelConfig.has_local_mm_encoder`, each spec constructs a tower
-with its checkpoint subconfig (for example, `vision_config`) and the decoder
-activation dtype. A tower without a named subconfig receives the composite config.
+Each spec constructs a tower with its checkpoint subconfig (for example,
+`vision_config`) and the decoder activation dtype. A tower without a named
+subconfig receives the composite config.
 A named subconfig set to `None` disables that tower.
 `weight_prefix` accepts one prefix or a tuple of disjoint prefixes for a tower
 and its projector. With `disable_mm_encoder`, the base skips tower construction
@@ -325,12 +325,11 @@ A V2 worker, with or without a local encoder, accepts attached embeddings only
 if its model declares `support_mm_disagg`.
 The Qwen composites encode their own media and reject attached embeddings during
 prefill. M-RoPE positions alone require no encoder. Generation-only requests
-skip encoder checks. Admission reads `ModelConfig.has_local_mm_encoder` for the worker.
-Nothing sets it: a multimodal model class has a local encoder unless the worker sets
-`disable_mm_encoder`, and `TLLM_MULTIMODAL_DISAGGREGATED=1` means the same on every
-worker but the encoder worker. A text-only target sets `disable_mm_encoder` on its
-own `model_config`, which admission reads, as the last step of its construction, so
-a target that refuses there leaves the user's setting to the built-in fallback.
+skip encoder checks. Admission reads `disable_mm_encoder` from the model's
+`ModelConfig`. The LLM arguments set it on every worker but the encoder worker
+when `TLLM_MULTIMODAL_DISAGGREGATED=1`. A text-only target sets it on its own
+`model_config` as the last step of its construction, so a target that refuses
+there leaves the user's setting to the built-in fallback.
 
 | Media architecture | Composite | Existing encoder | Text-only targets |
 | --- | --- | --- | --- |
@@ -346,9 +345,9 @@ a target that refuses there leaves the user's setting to the built-in fallback.
 The Qwen processor supplies M-RoPE positions, item partitions and merged output lengths.
 Both Qwen towers support encoder caching and GPU vision normalization and encode
 inline or with side-stream prefetch. They support neither
-item scheduling nor encoder CUDA graphs. A composite on a worker without a
-local encoder, such as a prefill worker with `TLLM_MULTIMODAL_DISAGGREGATED=1`,
-builds no tower and serves text only. Admission refuses media and attached
+item scheduling nor encoder CUDA graphs. A composite with `disable_mm_encoder`,
+such as a prefill worker with `TLLM_MULTIMODAL_DISAGGREGATED=1`, builds no
+tower and serves text only. Admission refuses media and attached
 embeddings one request at a time.
 
 Name a new composite `<Target>ForConditionalGenerationV2`. Its decoder

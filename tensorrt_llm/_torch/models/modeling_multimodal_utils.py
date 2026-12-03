@@ -18,6 +18,7 @@
 
 import functools
 import math
+import os
 from typing import (Any, Callable, Dict, List, NamedTuple, Optional, Tuple,
                     TypedDict, Union, cast)
 
@@ -31,7 +32,6 @@ from PIL import Image
 from torchvision.transforms import Normalize, Resize, ToTensor
 from transformers.image_processing_backends import TorchvisionBackend
 
-from tensorrt_llm._torch.model_config import _is_mm_disagg  # noqa: F401
 from tensorrt_llm._torch.modules.embedding import Embedding
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.inputs.multimodal_data import (MEDIA_MODALITIES,
@@ -209,6 +209,12 @@ def _qwen3vl_build_batched_input(
 
 
 _MULTIMODAL_ENV_NAME = "TLLM_MULTIMODAL_DISAGGREGATED"
+
+
+# Make this a runtime lookup rather than a module-wide constant for easier unit testing.
+# MM E/P split flag. Not generic disaggregated serving.
+def _is_mm_disagg() -> bool:
+    return os.getenv(_MULTIMODAL_ENV_NAME, "0") == "1"
 
 
 def has_raw_multimodal_payload(param: MultimodalParams) -> bool:

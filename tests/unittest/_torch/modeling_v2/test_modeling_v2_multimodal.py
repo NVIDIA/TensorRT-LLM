@@ -78,8 +78,6 @@ class _TinyModel(MultimodalModelForCausalLM):
 
 def _model(cls=_TinyModel, disable=False, text_dtype=torch.float32, **tower_configs):
     config = PretrainedConfig(
-        # A registered vision-language architecture, so the worker has a local encoder.
-        architectures=["Qwen4ExpForConditionalGeneration"],
         text_config=PretrainedConfig(hidden_size=1, torch_dtype=text_dtype),
         vision_config=PretrainedConfig(),
         **tower_configs,
@@ -206,8 +204,8 @@ def test_composite_refuses_a_modality_without_a_local_tower() -> None:
         model.validate_request(request)
 
 
-@pytest.mark.parametrize("vision_config", [None, {}], ids=["text", "vision"])
-def test_minimax_dep_admits_images_with_a_configured_encoder(vision_config):
+@pytest.mark.parametrize("disable", [False, True], ids=["encoder", "disabled"])
+def test_minimax_dep_admits_images_unless_the_encoder_is_disabled(disable):
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep.modeling import (
         ModelingV2MiniMaxM31FlashNvfp4Sm107Dep,
     )
@@ -217,15 +215,13 @@ def test_minimax_dep_admits_images_with_a_configured_encoder(vision_config):
     nn.Module.__init__(model)
     model.model_config = ModelConfig(
         modeling_v2_target=cls,
-        pretrained_config=PretrainedConfig(
-            architectures=["MiniMaxM3SparseForConditionalGeneration"], vision_config=vision_config
-        ),
+        pretrained_config=PretrainedConfig(vision_config={}),
+        disable_mm_encoder=disable,
     )
-    # A vision-language checkpoint without a vision config must be served text only.
     with (
-        nullcontext()
-        if vision_config is not None
-        else pytest.raises(ValueError, match="Set disable_mm_encoder=True")
+        pytest.raises(ValueError, match="no local multimodal encoder for image")
+        if disable
+        else nullcontext()
     ):
         _validate_multimodal_input(model, {"image": {}})
 

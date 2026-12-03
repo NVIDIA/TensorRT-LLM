@@ -1308,7 +1308,7 @@ def test_a_refusal_at_construction_falls_back_unless_required(monkeypatch, mode)
     assert isinstance(model, _BuiltIn)
     assert model.config.modeling_v2_target is None
     # The built-in model gets the user's settings and runs its encoder.
-    assert model.config.has_local_mm_encoder
+    assert not model.config.disable_mm_encoder
     # The loader's settings reach the built-in model.
     assert model.config.extra_attrs["nvfp4_gemm_allowed_backends"] == ["cutlass"]
 
@@ -1700,7 +1700,7 @@ def test_minimax_m3_pr_runtime_resolves_to_the_target(monkeypatch, mode, tp):
     target = modeling_v2_resolve(config, _m3_llm_args(mode, "nvfp4"))
     assert target.__name__ == f"ModelingV2MiniMaxM3Nvfp4Sm103Tp{tp}"
     # The text-only target, not its route, turns the encoder off once built.
-    assert config.has_local_mm_encoder
+    assert not config.disable_mm_encoder
 
 
 @pytest.mark.usefixtures("_minimax_m3_sm")

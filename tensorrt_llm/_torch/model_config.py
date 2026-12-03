@@ -22,7 +22,6 @@ import os
 import struct
 import tempfile
 from dataclasses import dataclass, field
-from functools import cached_property
 from pathlib import Path
 from typing import (TYPE_CHECKING, Any, Callable, Dict, Generic, Iterator, List,
                     Optional, Sequence, Set, Tuple, TypeVar, get_args)
@@ -484,26 +483,6 @@ class MoESelection:
                                                quant_config=quant_config)
 
 
-def _is_mm_disagg() -> bool:
-    """Whether the deployment uses separate multimodal encoder and prefill workers."""
-    return os.getenv("TLLM_MULTIMODAL_DISAGGREGATED") == "1"
-
-
-def mm_encoder_disabled(disable_mm_encoder: bool,
-                        mm_encoder_only: bool) -> bool:
-    """Whether a worker with these settings runs no local multimodal encoder.
-
-    ``TLLM_MULTIMODAL_DISAGGREGATED=1`` means ``disable_mm_encoder`` on every
-    worker but the encoder worker (``mm_encoder_only``).
-    """
-    return disable_mm_encoder or (_is_mm_disagg() and not mm_encoder_only)
-
-
-# Checkpoint config keys that name a multimodal encoder.
-_MM_ENCODER_CONFIG_KEYS = ("vision_config", "vision_tower_cfg", "audio_config",
-                           "sound_config", "embd_layer", "num_mel_bins")
-
-
 @dataclass(kw_only=True)
 class ModelConfig(Generic[TConfig]):
     pretrained_config: Optional[TConfig] = None
@@ -626,13 +605,11 @@ class ModelConfig(Generic[TConfig]):
     # If true, ONLY the vision encoder part of the full model is loaded/executed.
     mm_encoder_only: bool = False
 
-    # Mark this worker as having no local encoder. Models with text-only construction skip the tower.
+    # If true, this worker runs no local multimodal encoder: prefill requests
+    # with raw media are rejected, and models that honor the flag do not
+    # build their encoder. TLLM_MULTIMODAL_DISAGGREGATED=1 sets it on every
+    # worker but the encoder worker (TorchLlmArgs.validate_encoder_modes).
     disable_mm_encoder: bool = False
-    # The checkpoint config that has_local_mm_encoder reads. A multimodal model
-    # later points pretrained_config at its text config.
-    _checkpoint_config: Optional[TConfig] = field(default=None,
-                                                  repr=False,
-                                                  compare=False)
 
     # Video pruning rate for VLM models (None = EVS disabled)
     video_pruning_rate: Optional[float] = None
@@ -697,52 +674,6 @@ class ModelConfig(Generic[TConfig]):
         # from ``from_pretrained``. ``object.__setattr__`` changes only the copy.
         object.__setattr__(config, "attn_backend", backend)
         return config
-
-    @property
-    def has_local_mm_encoder(self) -> bool:
-        """Whether this worker runs a local multimodal encoder.
-
-        Nothing sets it. It holds for a multimodal model class
-        (``is_multimodal``) unless ``mm_encoder_disabled`` holds for this
-        worker's settings. Encoder item scheduling, the encoder cache, encoder
-        profiling, Modeling V2 admission and the models that build or skip
-        their encoder read it.
-
-        Raises:
-            ValueError: The worker would run the encoder of a multimodal model
-                class, but the checkpoint config names no encoder.
-        """
-        no_tower = mm_encoder_disabled(self.disable_mm_encoder,
-                                       self.mm_encoder_only)
-        if self._checkpoint_config is None:
-            return not no_tower
-        multimodal, configured = self._mm_checkpoint
-        if not multimodal or no_tower:
-            return False
-        if not configured:
-            raise ValueError("The checkpoint has no multimodal encoder. Set "
-                             "disable_mm_encoder=True to serve it text only.")
-        return True
-
-    @cached_property
-    def _mm_checkpoint(self) -> Tuple[bool, bool]:
-        """Whether the model class is multimodal and the checkpoint config names an encoder."""
-        from tensorrt_llm._torch.models.modeling_utils import \
-            resolve_model_class
-        from tensorrt_llm._torch.pyexecutor.engine.multimodal import \
-            is_multimodal
-        from tensorrt_llm.inputs.registry import resolve_input_processor_cls
-
-        config = self._checkpoint_config
-        multimodal = False
-        # A config that names no architecture has no registered class.
-        if getattr(config, "architectures", None):
-            multimodal = is_multimodal(resolve_model_class(config),
-                                       resolve_input_processor_cls(config))
-        configured = any(
-            getattr(config, key, None) is not None
-            for key in _MM_ENCODER_CONFIG_KEYS)
-        return multimodal, configured
 
     @property
     def kv_cache_layer_specs(self) -> Optional[Tuple[KVCacheLayerSpec, ...]]:
@@ -818,9 +749,6 @@ class ModelConfig(Generic[TConfig]):
         return config
 
     def __post_init__(self):
-        if self._checkpoint_config is None:
-            self._checkpoint_config = self.pretrained_config
-
         # Fused expert reduction can change accumulation order between runs.
         if (os.getenv("FORCE_DETERMINISTIC", "0") == "1"
                 or os.getenv("FORCE_MOE_KERNEL_DETERMINISTIC", "0") == "1"):

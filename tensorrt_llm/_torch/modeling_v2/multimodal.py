@@ -172,7 +172,7 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
         self.config = self.llm.config
         self.mm_encoders = nn.ModuleDict()
         groups = []
-        if model_config.has_local_mm_encoder:
+        if not model_config.disable_mm_encoder:
             for name, spec in self.mm_encoder_specs.items():
                 tower_config = getattr(composite, f"{name}_config", composite)
                 if tower_config is None:
@@ -266,7 +266,7 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
                 raise ValueError("Token ID out of range")
         elif not request.check_token_id_range(num_embeddings):
             raise ValueError("Token ID out of range")
-        if request.is_generation_only_request or not self.model_config.has_local_mm_encoder:
+        if request.is_generation_only_request or self.model_config.disable_mm_encoder:
             return
         if request.py_multimodal_data:
             media = {m for m in MEDIA_MODALITIES if request.py_multimodal_data.get(m) is not None}

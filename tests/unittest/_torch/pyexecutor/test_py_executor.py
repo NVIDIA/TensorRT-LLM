@@ -1493,21 +1493,21 @@ def test_encoder_input_above_max_num_tokens_fails_only_that_request() -> None:
 
 
 @pytest.mark.parametrize("declares_handoff", [False, True], ids=["undeclared", "declared"])
-def test_worker_without_encoder_fails_only_the_unsupported_requests(declares_handoff, monkeypatch):
+def test_worker_without_encoder_fails_only_the_unsupported_requests(declares_handoff):
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep.modeling import (
         ModelingV2MiniMaxM31FlashNvfp4Sm107Dep,
     )
     from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata, MultimodalParams
     from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 
-    monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
     cls = ModelingV2MiniMaxM31FlashNvfp4Sm107Dep
     model = cls.__new__(cls)
     torch.nn.Module.__init__(model)
     model.model_config = ModelConfig(
-        modeling_v2_target=cls, pretrained_config=PretrainedConfig(vision_config={})
+        modeling_v2_target=cls,
+        pretrained_config=PretrainedConfig(vision_config={}),
+        disable_mm_encoder=True,
     )
-    assert not model.model_config.has_local_mm_encoder
     if declares_handoff:
         model.support_mm_disagg = True
     raw, embedded, generation, text = requests = [_make_admission_request(i) for i in range(4)]
@@ -1591,11 +1591,13 @@ def test_encoder_prefill_worker_serves_text_on_the_qwen_composite(monkeypatch):
         "tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default"
         ".modeling:Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2"
     )
-    monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
+    # The LLM arguments set disable_mm_encoder on a prefill worker under
+    # TLLM_MULTIMODAL_DISAGGREGATED=1.
     config = ModelConfig(
         pretrained_config=PretrainedConfig(
             architectures=["Qwen4ExpForConditionalGeneration"], vision_config={}
         ),
+        disable_mm_encoder=True,
         modeling_v2_target=cls,
     )
     decoder = Mock(model_config=config, config=config.pretrained_config)
