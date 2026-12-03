@@ -253,7 +253,6 @@ class AdaptiveEplbBackend(Protocol):
         """Locally allocate the phase inputs and return its collective timing callable."""
 
 
-
 def _plan_layer(layer: int, backend: AdaptiveEplbBackend) -> LayerBlockLayout:
     backend.check_weights_movable()
     planes = []
