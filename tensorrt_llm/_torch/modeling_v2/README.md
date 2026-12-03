@@ -172,12 +172,16 @@ it uses only runtime interfaces, for example:
 * `DecoderModel`, `DecoderModelForCausalLM`, `ModelConfig` and `Mapping`.
 * Attention and speculative metadata, and the KV cache managers.
 * Types, sampling and logits processing.
+* The multimodal base and utilities in `_torch/models/`: `MultimodalModelMixin`
+  and `modeling_multimodal_utils`.
 * Kernels, wherever they are in TensorRT-LLM. A kernel that `forward` runs on
   every step is called through an operation.
 
 A ModelCore does not import, subclass or call Modeling V1 model code: the model
 classes in `_torch/models/`, the layers in `_torch/modules/`, MLA and the
-attention backends in `_torch/attention/`, and fused MoE in `_torch/moe/`.
+attention backends in `_torch/attention/`, and the fused MoE modules in
+`_torch/moe/fused_moe/`: `ConfigurableMoE`, `create_moe`, `MoEScheduler` and the
+`MoEImplBase` subclasses.
 This applies to every part of the ModelCore: each of its Targets, the shapes a
 fast path does not cover, and weight loading. The
 [DeepSeek R1 ModelCore](models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/) is an

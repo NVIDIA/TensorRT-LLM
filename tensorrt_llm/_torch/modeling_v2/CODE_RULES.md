@@ -46,7 +46,7 @@ below names where its code is, and the README's
 | Row | One token computed in a step. Prompt tokens are context rows. Generated tokens are generation rows. Tokens that speculative decoding predicted and has not verified yet are draft rows. |
 | Target | A class in a ModelCore that runs the forward pass of one kind of step. Some older identifiers, such as `NoTarget`, `_WAIVED_ACCURACY_TARGETS` and "target" in test names, mean the ModelCore. |
 | Module | In this document, code that groups the op calls of one block of the model, such as attention or MoE: for example a method of a Target or a function of a ModelCore. A module is not an op. |
-| Op | A class that wraps one kernel call: a subclass of `OpWrapper`. The README calls it an operation. |
+| Op | A subclass of `OpWrapper` that wraps a kernel call. The README calls it an operation. |
 | Kernel | GPU code written for the purpose: CuTe DSL or Triton code, usually in `kernels/`, C++/CUDA code in `csrc/`, and shared TensorRT-LLM kernels, such as those reached through `torch.ops.trtllm.*`, wherever they are in TensorRT-LLM. |
 | `modeling_v2` | An LLM API option. `off`: use Modeling V1. `auto` (the default): use Modeling V2 when a ModelCore fits, otherwise Modeling V1. `require`: use Modeling V2, and fail when no ModelCore fits. |
 | Speculative decoding | Each step predicts several tokens, the model verifies them, and the correct ones are accepted. MTP, Eagle3 and DFlash2 are some of its modes. |
@@ -194,9 +194,12 @@ known in advance, and a performance test takes the same path as serving.
   logits processing, can be used. What counts is what the code does, not where
   it is: a base class or an interface through which the engine runs the model
   is a runtime interface and can be subclassed, and code that computes part of
-  the model, such as a layer, an attention backend or fused MoE, is Modeling V1
-  model code. This holds in every part of the ModelCore, including the paths
-  for shapes a fast path does not cover and weight loading. A kernel is a kernel
+  the model, such as a layer, an attention backend or a fused MoE module like
+  `ConfigurableMoE`, is Modeling V1 model code. Code that Modeling V1 and V2
+  both use and that holds no model of its own, such as kernel launchers,
+  weight-packing helpers and the multimodal base, is not. This holds in every
+  part of the ModelCore, including the paths for shapes a fast path does not
+  cover and weight loading. A kernel is a kernel
   wherever its code is: when `forward` runs it on every step, it is called
   through an op (see Op). Every such kernel then has an op with a reference, and
   a change to Modeling V1 does not change what the ModelCore computes.
@@ -315,12 +318,6 @@ numerical check is made at this layer.
   PyTorch that runs; `CELLS`, the input configurations it is verified on, each
   with the reason it is there; and a test that runs the op on its `CELLS` and
   compares the result with `reference`.
-- An op wraps one kernel call. A fused kernel, which computes in one launch what
-  several kernels would, is still one kernel, so it is one op. Code that calls
-  several kernels one after another is not an op: each of those kernels has its
-  own op, and the sequence is written in the Target's `forward` or in a module.
-  Every kernel then has its own reference and test, and `forward` shows every
-  kernel the step runs.
 - An op handles one weight quantization format, such as FP8 or NVFP4. This is
   about the format of the weights, not the dtype of a tensor. When one of several
   kernels is picked by the input shape, the choice is written in the op, not in a
@@ -331,17 +328,18 @@ numerical check is made at this layer.
 
 **Suggestions**
 
+- Keep an op to one kernel call. A fused kernel, which computes in one launch
+  what several kernels would, is one kernel, so it is one op. When each kernel
+  has its own op, each has its own reference and test, and `forward` shows
+  every kernel the step runs. Kernels that always run together as one unit of
+  the model, such as those of one MoE layer, can share one op. That is the model
+  owner's decision.
 - Keep an op file thin: it holds the `OpWrapper` subclass, and the kernel it
   calls is written elsewhere: CuTe DSL and Triton kernels in `kernels/`,
   C++/CUDA kernels in `csrc/`.
 
 **Allowed exceptions**
 
-- An op whose main path is a fused kernel and which also has a fallback path that
-  calls several kernels in sequence. Which path runs is fixed at load, or picked
-  by a shape boundary.
-- An op that calls a helper kernel which must run together with the main kernel,
-  such as quantization or metadata handling.
 - When `reference` needs data the op cannot get, the reference can live in the
   test, and the op says where it is:
 
@@ -459,8 +457,9 @@ is replaced. Op tests occupy a GPU, so they test this one thing.
   was used.
 - Test an input check only when leaving it out would let the op compute a wrong
   result silently or make the kernel fault.
-- A ModelCore has at most one CUDA graph test: capture one forward step as a
-  CUDA graph, replay it on new inputs, and compare with the result without the
+- A ModelCore has at most one CUDA graph test for each part that is captured on
+  its own, such as the decoder step or an encoder tower: capture it as a CUDA
+  graph, replay it on new inputs, and compare with the result without the
   graph. Do not write one per op.
 - CPU tests that are not op tests, such as routing tests, need nothing beyond the
   directory and the test list.
@@ -477,6 +476,8 @@ is replaced. Op tests occupy a GPU, so they test this one thing.
 
 - A test of behavior that does not belong to one op, such as communication
   between ranks.
+- A test that work is skipped or done only once, when that is the feature under
+  test, such as an encoder that is not called on a text-only step.
 - A test that needs hardware no CI stage provides, such as the reference test of
   an op that runs on several ranks. The test is still written and calls the op.
   Register it in `_NO_CI_STAGE` with the hardware it waits for.
