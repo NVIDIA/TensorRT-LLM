@@ -1559,10 +1559,14 @@ def test_model_dispatch_bounds_ordinary_events_and_preserves_qualification_repea
 ) -> None:
     gen = _disagg_request(52, 5052)
     gen.is_context_only_request = False
+    gen.is_generation_only_request = True
     ctx = _disagg_request(53, 5053)
     ctx.is_context_only_request = True
     ordinary = SimpleNamespace(py_disaggregated_params=None)
-    batch = SimpleNamespace(all_requests=lambda: (gen, ordinary, ctx))
+    aggregate = _disagg_request(54, 5054)
+    aggregate.is_context_only_request = False
+    aggregate.is_generation_only_request = False
+    batch = SimpleNamespace(all_requests=lambda: (gen, ordinary, aggregate, ctx))
     executor = object.__new__(PyExecutor)
     executor.global_rank = 2
     executor.dist = SimpleNamespace(rank=2, tp_rank=1, cp_rank=0, pp_rank=0)
@@ -1637,6 +1641,7 @@ def test_resource_release_event_follows_successful_manager_cleanup(
 
     request = SimpleNamespace(
         is_context_only_request=False,
+        is_generation_only_request=True,
         py_request_id=51,
         request_id=51,
         py_disaggregated_params=SimpleNamespace(disagg_request_id=5051),
