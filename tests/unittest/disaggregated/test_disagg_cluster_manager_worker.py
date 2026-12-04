@@ -389,7 +389,8 @@ async def test_cluster_worker_heartbeat(cluster_manager, storage_client,
 
         # resume heartbeat, both workers should detect expiry and re-register
         keep_heartbeat = True
-        new_worker_ids, dead_workers_ids = await wait_for_worker_events(2, 0)
+        new_worker_ids, dead_workers_ids = await asyncio.wait_for(
+            wait_for_worker_events(2, 0), timeout=2 * INACTIVE_TIMEOUT)
         assert set(new_worker_ids) == worker_ids
         assert len(dead_workers_ids) == 0
         assert await cluster_manager.is_ready() is True
