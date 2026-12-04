@@ -27,6 +27,10 @@ DSA hidden projection ``[q_a | kv_a | wk | weights_proj | g_proj]`` 2272 + 12288
 gate); MLA ``g_proj`` and the shared-expert ``gate_up`` 12288 / tp x 7168; the shared-expert ``down`` 7168 x
 6144 / tp; MLA ``q_b`` 18432 / tp x 1536; the indexer ``wq_b`` 4096 x 1536; the MoE latent down 3584 x 7168 and
 up 7168 x 3584 (replicated at every layout); the KDA gate pair ``[f_a | b]`` 128 + 96 / tp (padded to 8) x 7168.
+
+The exported tables retain the measured split-K choices. The plan factories prepare the strict latent-down
+projection for the linked cuBLASLt runtime before forward or CUDA-graph capture; at 17-32 rows, a runtime with a
+whole-K reduction uses the existing native path rather than an unqualified custom tactic.
 """
 
 from __future__ import annotations
@@ -74,10 +78,6 @@ _LATENT_DOWN = (
     (8, _s(64, 8, 2, 12)),
     (16, _s(64, 16, 2, 11)),
     (32, _s(64, 32, 2, 9)),
-)
-_LATENT_DOWN_17_32 = (
-    32,
-    _s(64, 32, 2, 9) if latent_down_k_bounds(32) else _t(64, 16, 12, True),
 )
 _D_CONVPROJ = (
     (1, _d(128, 1)),
@@ -223,7 +223,7 @@ K31_LOW_M_PLAN_TEP16: LowMPlan = {
     # indexer wq_b
     (4096, 1536): ((8, _t(64, 16, 12, True)), (16, _DEFAULT), (32, _t(64, 32, 11, True))),
     # MoE latent down / up
-    (3584, 7168): ((8, _s(64, 8, 2, 12)), _LATENT_DOWN[2], _LATENT_DOWN_17_32),
+    (3584, 7168): ((8, _s(64, 8, 2, 12)), _LATENT_DOWN[2], _LATENT_DOWN[3]),
     (7168, 3584): (
         (1, _t(64, 16, 12, True)),
         (8, _s(64, 8, 1, 12)),
@@ -306,7 +306,7 @@ K31_LOW_M_PLAN_TEP8: LowMPlan = {
     # packed DSA hidden projection with the output gate (2272 + 12288 / 8)
     (3808, 7168): ((8, _s(64, 8, 2, 10)), (16, _s(64, 16, 2, 9)), (32, _s(64, 32, 2, 9))),
     # MoE latent down
-    (3584, 7168): ((8, _s(64, 8, 2, 10)), (16, _s(64, 16, 2, 9)), _LATENT_DOWN_17_32),
+    (3584, 7168): ((8, _s(64, 8, 2, 10)), (16, _s(64, 16, 2, 9)), _LATENT_DOWN[3]),
     # MLA q_b (12 heads x 192 per rank)
     (2304, 1536): (
         (1, _DEFAULT),
@@ -431,7 +431,7 @@ K31_LOW_M_PLAN_DEP16: LowMPlan = {
         (64, _t(64, 32, 11, True)),
     ),
     # MoE latent down / up
-    (3584, 7168): ((8, _s(64, 8, 2, 12)), _LATENT_DOWN[2], _LATENT_DOWN_17_32),
+    (3584, 7168): ((8, _s(64, 8, 2, 12)), _LATENT_DOWN[2], _LATENT_DOWN[3]),
     (7168, 3584): (
         (1, _s(64, 8, 1, 12)),
         (8, _DEFAULT),
@@ -471,17 +471,31 @@ K31_LOW_M_PLANS: dict[str, LowMPlan] = {
 }
 
 
+def _prepare_latent_down(plan: LowMPlan) -> LowMPlan:
+    if latent_down_k_bounds(32):
+        return plan
+    return {
+        **plan,
+        (3584, 7168): tuple(
+            (bound, _DEFAULT if bound == 32 else choice) for bound, choice in plan[(3584, 7168)]
+        ),
+    }
+
+
 def k31_low_m_plan(tp_size: int, enable_attention_dp: bool) -> Optional[LowMPlan]:
-    """The plan of a generation layout: attention DP (any size), attention TP 32, 16 or 8; None otherwise."""
+    """Prepare a generation layout's plan for the linked runtime before forward; None for unsupported TP sizes."""
     if enable_attention_dp:
-        return K31_LOW_M_PLAN_DEP16
-    return {32: K31_LOW_M_PLAN_TEP32, 16: K31_LOW_M_PLAN_TEP16, 8: K31_LOW_M_PLAN_TEP8}.get(tp_size)
+        return _prepare_latent_down(K31_LOW_M_PLAN_DEP16)
+    if tp_size == 32:
+        return K31_LOW_M_PLAN_TEP32
+    plan = {16: K31_LOW_M_PLAN_TEP16, 8: K31_LOW_M_PLAN_TEP8}.get(tp_size)
+    return _prepare_latent_down(plan) if plan is not None else None
 
 
 def k31_low_m_shared_expert_plan(tp_size: int, enable_attention_dp: bool) -> Optional[LowMPlan]:
     """The shared expert's plan: its own at attention TP 16, elsewhere the layout's plan."""
     if not enable_attention_dp and tp_size == 16:
-        return K31_LOW_M_PLAN_TEP16_SHARED
+        return _prepare_latent_down(K31_LOW_M_PLAN_TEP16_SHARED)
     return k31_low_m_plan(tp_size, enable_attention_dp)
 
 

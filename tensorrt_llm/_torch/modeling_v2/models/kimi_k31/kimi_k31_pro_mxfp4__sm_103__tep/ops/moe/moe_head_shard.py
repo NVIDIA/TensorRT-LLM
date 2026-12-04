@@ -4,6 +4,7 @@
 latent of every row from 1 / TP of the head weight per rank, bit for bit the replicated head's; or, with the MoE
 prologue folded into the all-gather, the routing and the quantized latent."""
 
+from functools import cache
 from typing import Optional, Tuple
 
 import torch
@@ -23,18 +24,21 @@ MIN_ROWS = 33
 MAX_ROWS = 176
 
 
-#: The replicated head's K split per row range (K tiles of 128; 56 per row): the router GEMM (``dsv3_router_gemm_op``,
-#: cuBLAS split-K with FP32 output) sums three K chunks of 19 / 19 / 18 tiles in order up to 64 rows and two halves
-#: above; the latent down projection (``k31_fused_a_gemm``, cuBLAS) uses the runtime's map at 33-48 rows, two halves
-#: at 65-96 and the whole K at 49-64 and 97-176 (GB300; every bound checked bit for bit against both GEMMs and,
-#: at 65-176 rows, against the one-launch head ``moe_head_gemm``, which sums the same chunks).
-#: ``(max rows, (latent K-tile bounds, router K-tile bounds))``.
-SPLITS: Tuple[Tuple[int, Tuple[Tuple[int, ...], Tuple[int, ...]]], ...] = (
-    (48, (latent_down_k_bounds(48), (19, 38))),
-    (64, ((), (19, 38))),
-    (96, ((28,), (28,))),
-    (176, ((), (28,))),
-)
+@cache
+def _shard_splits() -> Tuple[Tuple[int, Tuple[Tuple[int, ...], Tuple[int, ...]]], ...]:
+    """Prepare the replicated head's K-tile bounds once, at the first configuration request before capture.
+
+    The router sums three chunks of 19 / 19 / 18 tiles up to 64 rows and two halves above. The latent down
+    projection follows the linked runtime at 33-48 rows, two halves at 65-96, and the whole K elsewhere.
+    """
+    return (
+        (48, (latent_down_k_bounds(48), (19, 38))),
+        (64, ((), (19, 38))),
+        (96, ((28,), (28,))),
+        (176, ((), (28,))),
+    )
+
+
 #: Token tile and A/B stages of the sharded GEMM per row range (GB300, cold weights, one rank's slice, us per layer:
 #: 65-96 rows 5.0 at TP16 and 5.2 at TP8 against 14.3 for the replicated one-launch head; 97-176 rows 7.4-7.7 and
 #: 7.8-7.9 against 14.3-15.3).
@@ -49,7 +53,7 @@ def shard_config(rows: int) -> Optional[Tuple[int, int, Tuple[int, ...], Tuple[i
     """``(cta_n, stages, latent bounds, router bounds)`` of the sharded GEMM at ``rows``, or None outside the rows."""
     if not MIN_ROWS <= rows <= MAX_ROWS:
         return None
-    latent_bounds, router_bounds = next(s for bound, s in SPLITS if rows <= bound)
+    latent_bounds, router_bounds = next(s for bound, s in _shard_splits() if rows <= bound)
     tile = next(t for bound, t in TILES if rows <= bound)
     return tile + (latent_bounds, router_bounds)
 
@@ -129,7 +133,7 @@ class K31MoeHeadShard(OpWrapper):
 
     Rank ``r`` of ``W`` multiplies ``hidden_states`` (the same on every rank) by its router rows ``[r * 896 / W, ...)``
     and latent rows ``[r * 3584 / W, ...)`` (``kimi_k31_pro_mxfp4__sm_103__tep/kernels/moe/moe_head_shard``, K
-    summed in the replicated head's chunks, ``SPLITS``) and the ranks all-gather the slices over the group's MNNVL
+    summed in the replicated head's chunks, ``shard_config``) and the ranks all-gather the slices over the group's MNNVL
     Lamport workspace. At ``MIN_ROWS``-``MAX_ROWS`` rows these are the bits of the router (``dsv3_router_gemm_op``,
     cuBLAS with FP32 output) and of the latent down projection (``k31_fused_a_gemm``, cuBLAS) that the head runs
     replicated, except that a ``-0.0`` logit, or a latent pair word ``0x80000000``, arrives as ``+0.0`` (the Lamport

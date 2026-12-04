@@ -61,34 +61,27 @@ def _latent(x, w):
     return k31_fused_a_gemm(x, w.t())
 
 
-_LATENT_CONFIG = shard_config(48)
-assert _LATENT_CONFIG is not None
-
 CERTIFIED = (
-    ("router", 896, 7168, 64, (19, 38), "float32", 16, 12, _router),
-    (
-        "latent",
-        3584,
-        7168,
-        48,
-        _LATENT_CONFIG[2],
-        "bfloat16",
-        _LATENT_CONFIG[0],
-        _LATENT_CONFIG[1],
-        _latent,
-    ),
+    ("router", 896, 7168, 64, "float32", _router),
+    ("latent", 3584, 7168, 48, "bfloat16", _latent),
 )
 BATTERY = 20
 
 
 @pytest.mark.parametrize(
-    "name,n,k,m,bounds,dtype,cta_n,stages,ref_fn",
+    "name,n,k,m,dtype,ref_fn",
     CERTIFIED,
     ids=["router-m64-3chunks", "latent-m48-2chunks"],
 )
-def test_certified_maps_are_bitwise(name, n, k, m, bounds, dtype, cta_n, stages, ref_fn) -> None:
+def test_certified_maps_are_bitwise(name, n, k, m, dtype, ref_fn) -> None:
     """The map's output equals the replaced GEMM's bit for bit on the whole battery, for the full weight and for
     TEP16 rank slices of it (the sharded MoE head's views)."""
+    if name == "latent":
+        config = shard_config(m)
+        assert config is not None
+        cta_n, stages, bounds, _ = config
+    else:
+        cta_n, stages, bounds = 16, 12, (19, 38)
     dt = DTYPES[dtype]
     bits = torch.int32 if dt == torch.float32 else torch.int16
     for i, (x, w) in enumerate(bit_battery(m, n, k, seed=m * 131 + n, count=BATTERY)):

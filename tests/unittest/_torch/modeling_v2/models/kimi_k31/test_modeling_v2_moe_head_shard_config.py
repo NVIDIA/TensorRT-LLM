@@ -20,6 +20,10 @@ def _isolated_module(original: ModuleType) -> ModuleType:
     return isolated
 
 
+def _native_unavailable() -> int:
+    raise RuntimeError("native version requested before plan preparation")
+
+
 @pytest.mark.parametrize(
     "version,expected_bounds",
     [(130800, (28,)), (131000, ())],
@@ -45,26 +49,57 @@ def test_latent_split_tracks_the_cublas_runtime(
         head_shard.k31_moe_head_shard_routed,
     )
     with monkeypatch.context() as native_patch:
-        native_patch.setattr(torch.ops.trtllm, "cublaslt_get_version", lambda: version)
+        native_patch.setattr(
+            torch.ops.trtllm, "cublaslt_get_version", _native_unavailable, raising=False
+        )
         isolated_head = _isolated_module(head_shard)
         isolated_plans = _isolated_module(plans)
+        assert isolated_plans.k31_low_m_plan(32, False) is not None
+        assert isolated_plans.k31_low_m_plan(1, False) is None
+        assert isolated_plans.k31_low_m_draft_plan(8, False) is not None
+        assert isolated_head.shard_config(32) is None
+        assert isolated_head.shard_config(177) is None
+        with pytest.raises(RuntimeError, match="before plan preparation"):
+            isolated_plans.k31_low_m_plan(8, False)
+        with pytest.raises(RuntimeError, match="before plan preparation"):
+            isolated_head.shard_config(48)
+
+        native_patch.setattr(torch.ops.trtllm, "cublaslt_get_version", lambda: version)
         for rows in (33, 48):
             config = isolated_head.shard_config(rows)
             assert config is not None
             assert config[2] == expected_bounds
             assert config[3] == (19, 38)
-        for rows, unchanged_bounds in ((49, ()), (96, (28,)), (97, ())):
+        native_patch.setattr(torch.ops.trtllm, "cublaslt_get_version", _native_unavailable)
+        for rows, unchanged_bounds in (
+            (49, ()),
+            (64, ()),
+            (65, (28,)),
+            (96, (28,)),
+            (97, ()),
+            (176, ()),
+        ):
             config = isolated_head.shard_config(rows)
             assert config is not None
             assert config[2] == unchanged_bounds
-        assert isolated_head.shard_config(32) is None
-        expected_choice = ("splitk", 64, 32, 2, 9) if expected_bounds else ("tgv", 64, 16, 12, True)
-        for tp_size, attention_dp in ((8, False), (16, False), (16, True)):
-            plan = isolated_plans.k31_low_m_plan(tp_size, attention_dp)
+        assert isolated_head.shard_config(48)[2] == expected_bounds
+
+        native_patch.setattr(torch.ops.trtllm, "cublaslt_get_version", lambda: version)
+        prepared_plans = [
+            isolated_plans.k31_low_m_plan(tp_size, attention_dp)
+            for tp_size, attention_dp in ((8, False), (16, False), (16, True))
+        ] + [isolated_plans.k31_low_m_shared_expert_plan(16, False)]
+        native_patch.setattr(torch.ops.trtllm, "cublaslt_get_version", _native_unavailable)
+        for plan in prepared_plans:
             assert plan is not None
             for rows in (17, 32):
-                assert plan_choice(plan, rows, 3584, 7168) == expected_choice
-            assert plan_choice(plan, 16, 3584, 7168)[0] == "splitk"
+                choice = plan_choice(plan, rows, 3584, 7168)
+                if expected_bounds:
+                    assert choice is not None and choice[0] == "splitk" and choice[3] == 2
+                else:
+                    assert choice is None
+            control = plan_choice(plan, 16, 3584, 7168)
+            assert control is not None and control[0] == "splitk" and control[3] == 2
             assert plan_choice(plan, 33, 3584, 7168) is None
     for current, original in zip(
         (
