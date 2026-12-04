@@ -1426,13 +1426,10 @@ class TestLogIterationStatsKvCacheIteration:
         ) == pytest.approx(1.0)
         assert _get_counter_value(collector, "kv_cache_disk_failed_pages_total", dp_rank=0) == 2
         assert (
-            _get_counter_value(collector, "kv_cache_host_reserve_written_pages_total", dp_rank=0)
+            _get_counter_value(collector, "kv_cache_host_reserve_moved_pages_total", dp_rank=0)
             == 10
         )
-        assert (
-            _get_counter_value(collector, "kv_cache_host_reserve_deferred_pages_total", dp_rank=0)
-            == 12
-        )
+        assert _get_gauge_value(collector, "kv_cache_host_reserve_deferred_pages", dp_rank=0) == 6
         assert (
             _get_counter_value(collector, "kv_cache_disk_onboarded_requests_total", dp_rank=0) == 4
         )
@@ -1464,13 +1461,9 @@ class TestLogIterationStatsKvCacheIteration:
         ) == pytest.approx(0.25)
         assert _get_counter_value(collector, "kv_cache_disk_failed_pages_total", dp_rank=1) == 0
         assert (
-            _get_counter_value(collector, "kv_cache_host_reserve_written_pages_total", dp_rank=1)
-            == 1
+            _get_counter_value(collector, "kv_cache_host_reserve_moved_pages_total", dp_rank=1) == 1
         )
-        assert (
-            _get_counter_value(collector, "kv_cache_host_reserve_deferred_pages_total", dp_rank=1)
-            == 2
-        )
+        assert _get_gauge_value(collector, "kv_cache_host_reserve_deferred_pages", dp_rank=1) == 2
         assert (
             _get_counter_value(collector, "kv_cache_disk_onboarded_requests_total", dp_rank=1) == 3
         )

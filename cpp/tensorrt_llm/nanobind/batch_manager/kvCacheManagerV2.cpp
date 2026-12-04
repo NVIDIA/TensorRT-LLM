@@ -935,6 +935,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     static nb::object sCuError = nb::exception<kv::CuError>(m, "CuError");
     static nb::object sCorruptedError = nb::exception<kv::CorruptedError>(m, "CorruptedError");
     static nb::object sRemoteMemError = nb::exception<kv::RemoteMemError>(m, "RemoteMemError");
+    static nb::object sDiskIoError = nb::exception<kv::DiskIoError>(m, "DiskIoError");
     // Default attribute so the class mirrors the pure-Python CuError surface.
     sCuError.attr("error_code") = nb::none();
 
@@ -1819,10 +1820,12 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("validate", &kv::HostMemBackingConfig::validate) DEF_COPY(kv::HostMemBackingConfig);
 
     nb::class_<kv::DiskCacheTierConfig>(m, "DiskCacheTierConfig")
-        .def(nb::init<size_t, std::string, int, bool, bool, float, bool, float, size_t>(), nb::arg("quota"),
+        .def(nb::init<size_t, std::string, int, bool, bool, float, bool, float, size_t, bool>(), nb::arg("quota"),
             nb::arg("path"), nb::arg("num_io_threads") = 0, nb::arg("keep_copy_after_restore") = false,
-            nb::arg("write_through") = false, nb::arg("protected_copy_fraction") = 1.0F, nb::arg("direct_io") = true,
-            nb::arg("host_reserve_fraction") = 0.0F, nb::arg("max_pending_write_bytes") = size_t{8} << 30)
+            nb::arg("write_through") = false, nb::arg("protected_copy_fraction") = 1.0F, nb::arg("direct_io") = false,
+            nb::arg("host_reserve_fraction") = 0.0F,
+            nb::arg("max_pending_write_bytes") = kv::DiskCacheTierConfig{}.maxPendingWriteBytes,
+            nb::arg("lock_step_disk_io") = false)
         .def_rw("quota", &kv::DiskCacheTierConfig::quota)
         .def_rw("path", &kv::DiskCacheTierConfig::path)
         .def_rw("num_io_threads", &kv::DiskCacheTierConfig::numIoThreads)
@@ -1832,6 +1835,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_rw("direct_io", &kv::DiskCacheTierConfig::directIo)
         .def_rw("host_reserve_fraction", &kv::DiskCacheTierConfig::hostReserveFraction)
         .def_rw("max_pending_write_bytes", &kv::DiskCacheTierConfig::maxPendingWriteBytes)
+        .def_rw("lock_step_disk_io", &kv::DiskCacheTierConfig::lockStepDiskIo)
         .def_prop_ro("tier", &kv::DiskCacheTierConfig::tier)
         .def("validate", &kv::DiskCacheTierConfig::validate) DEF_COPY(kv::DiskCacheTierConfig);
 
@@ -3727,6 +3731,20 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     });
             },
             nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("target"))
+        .def(
+            "start_prefetch_reuse",
+            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens, int target)
+            {
+                auto reuseScope = castReuseScope(std::move(reuseScopeObj));
+                return withTokens(inputTokens,
+                    [&](kv::TokenSpan view, bool knownNoDigest)
+                    {
+                        nb::gil_scoped_release release;
+                        return self->startPrefetchReuse(
+                            std::move(reuseScope), view, kv::CacheLevel{target}, knownNoDigest);
+                    });
+            },
+            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("target"))
         .def("release_gpu_memory", &kv::KvCacheManager::releaseGpuMemory, nb::arg("discard") = false,
             nb::call_guard<nb::gil_scoped_release>())
         .def("validate_memory_release", &kv::KvCacheManager::validateMemoryRelease, nb::arg("discard") = false,
@@ -3932,7 +3950,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def(
             "maintain_host_reserve", &kv::KvCacheManager::maintainHostReserve, nb::call_guard<nb::gil_scoped_release>())
         .def("get_and_reset_disk_io_stats", &kv::KvCacheManager::getAndResetDiskIoStats,
-            nb::call_guard<nb::gil_scoped_release>())
+            nb::arg("include_pool_stats") = true, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "get_life_cycle_pool_group_indices",
             [](kv::KvCacheManager const& self, int cacheLevel)
@@ -4042,6 +4060,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_prop_ro("any_remote_level_failed",
             // A lock-step scheduler stops once any remote level failed on this rank. Lock-free (atomic flags).
             [](kv::KvCacheManager& self) { return self.storage().anyRemoteLevelFailed(); })
+        .def_prop_ro("disk_failure_count",
+            // Monotonic count of disk I/O failures observed by this manager; lock-free atomic read.
+            &kv::KvCacheManager::diskFailureCount)
+        .def_prop_ro("has_held_failed_disk_page", &kv::KvCacheManager::hasHeldFailedDiskPage,
+            nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("all_buffer_ids", &kv::KvCacheManager::allBufferIds)
         .def_prop_ro("pool_group_descs",
             [](kv::KvCacheManager const& self)

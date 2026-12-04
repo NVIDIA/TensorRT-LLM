@@ -150,7 +150,7 @@ public:
 [[nodiscard]] std::unique_ptr<IKvCacheColdPageCodec> createDefaultKvCacheColdPageCodec();
 
 //! Creates the lossless default codec with each cold page rounded up to a multiple of coldPageAlignment bytes so
-//! cold pages can be transferred with O_DIRECT. Padding bytes are never read or written.
+//! cold pages can be transferred with O_DIRECT. Padding bytes are transferred with the slot blob but hold no KV data.
 [[nodiscard]] std::unique_ptr<IKvCacheColdPageCodec> createAlignedDefaultKvCacheColdPageCodec(size_t coldPageAlignment);
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

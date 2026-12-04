@@ -155,10 +155,6 @@ def drop_decoder_context_requests_waiting_for_encoder_output(
     return filtered_requests
 
 
-class DiskReadError(RuntimeError):
-    """Raised when a resumed KV cache page fails its disk read."""
-
-
 def is_context_request_waiting_for_kv_onboard(req: LlmRequest) -> bool:
     """Return whether context scheduling is blocked on KV cache disk onboarding."""
     # Compared with `is True` so a stand-in object answering every attribute name stays

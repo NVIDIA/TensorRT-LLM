@@ -69,17 +69,26 @@ Page::~Page()
                 s.setSlotId(slotId());
                 s.readyEvent = std::move(readyEvent);
                 resetSlot();
-                auto holdTicket = std::move(diskIoTicket);
-                if (pendingWriteOutTicket && pendingWriteOutTicket->query() == DiskReadStatus::kPending)
+                if (manager->lockStepDiskIo())
                 {
-                    if (holdTicket && holdTicket->query() == DiskReadStatus::kPending
-                        && holdTicket != pendingWriteOutTicket)
-                    {
-                        static_cast<void>(holdTicket->wait());
-                    }
-                    holdTicket = std::move(pendingWriteOutTicket);
+                    diskIoTicket.reset();
+                    pendingWriteOutTicket.reset();
+                    manager->releaseSlot(lifeCycle, cacheLevel, std::move(s));
                 }
-                manager->releaseSlot(lifeCycle, cacheLevel, std::move(s), std::move(holdTicket));
+                else
+                {
+                    auto holdTicket = std::move(diskIoTicket);
+                    if (pendingWriteOutTicket && pendingWriteOutTicket->query() == DiskReadStatus::kPending)
+                    {
+                        if (holdTicket && holdTicket->query() == DiskReadStatus::kPending
+                            && holdTicket != pendingWriteOutTicket)
+                        {
+                            static_cast<void>(holdTicket->wait());
+                        }
+                        holdTicket = std::move(pendingWriteOutTicket);
+                    }
+                    manager->releaseSlot(lifeCycle, cacheLevel, std::move(s), std::move(holdTicket));
+                }
             }
         });
 }
@@ -272,9 +281,17 @@ SharedPtr<CommittedPage> UncommittedPage::convertToCommitted(
     {
         committed->inheritRetention(retentionSource != nullptr ? *retentionSource : *this);
     }
-    // Move slot id to the committed page; invalidate our slot.
+    // Move slot id, ready event, and disk I/O tracking to the committed page; invalidate our slot.
     committed->setSlotId(slotId()); // asserts valid
     committed->readyEvent = std::move(readyEvent);
+    committed->ioFailed = ioFailed;
+    bool const hadDiskTickets = diskIoTicket != nullptr || pendingWriteOutTicket != nullptr;
+    committed->diskIoTicket = std::move(diskIoTicket);
+    committed->pendingWriteOutTicket = std::move(pendingWriteOutTicket);
+    if (hadDiskTickets)
+    {
+        manager->rebindPageInDiskBatches(this, committed);
+    }
     resetSlot();
     readyEvent = CachedCudaEvent::makeNull();
 
@@ -578,8 +595,10 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
         storeMgr->waitForPageIo(pages);
         for (auto const& page : pages)
         {
-            TLLM_CHECK_WITH_INFO(
-                !page->ioFailed, "Disk read failed for KV cache page; refusing to resume with corrupted KV data");
+            if (page->ioFailed)
+            {
+                throw DiskIoError("Disk read failed for KV cache page; refusing to resume with corrupted KV data");
+            }
         }
         TypedVec<PoolGroupIndex, SlotCount> requirements(storeMgr->numPoolGroups(kHotLevel), 0);
         for (auto const& page : pages)
@@ -595,8 +614,10 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
             storeMgr->waitForPageIo(pages);
             for (auto const& page : pages)
             {
-                TLLM_CHECK_WITH_INFO(
-                    !page->ioFailed, "Disk read failed for KV cache page; refusing to resume with corrupted KV data");
+                if (page->ioFailed)
+                {
+                    throw DiskIoError("Disk read failed for KV cache page; refusing to resume with corrupted KV data");
+                }
             }
         }
     }

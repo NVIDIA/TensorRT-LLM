@@ -40,6 +40,84 @@
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
+namespace
+{
+
+constexpr auto kDeadContextWaitSlice = std::chrono::milliseconds(50);
+constexpr auto kDeadContextProbeInterval = std::chrono::milliseconds(250);
+
+std::atomic<bool> gCudaContextDead{false};
+std::atomic<CUcontext> gLastDiskLaunchCtx{nullptr};
+
+void recordDiskLaunchContext() noexcept
+{
+    CUcontext ctx = nullptr;
+    if (cuCtxGetCurrent(&ctx) == CUDA_SUCCESS && ctx != nullptr)
+    {
+        gLastDiskLaunchCtx.store(ctx, std::memory_order_release);
+    }
+}
+
+bool isFatalCudaQueryResult(CUresult res) noexcept
+{
+    return res != CUDA_SUCCESS && res != CUDA_ERROR_NOT_READY && res != CUDA_ERROR_NOT_INITIALIZED
+        && res != CUDA_ERROR_DEINITIALIZED;
+}
+
+bool checkAndLatchDeadCudaContext() noexcept
+{
+    if (gCudaContextDead.load(std::memory_order_acquire))
+    {
+        return true;
+    }
+    CUcontext ctx = nullptr;
+    CUresult const curRes = cuCtxGetCurrent(&ctx);
+    CUresult probeRes = CUDA_SUCCESS;
+    if (curRes != CUDA_SUCCESS)
+    {
+        probeRes = curRes;
+    }
+    else if (ctx != nullptr)
+    {
+        probeRes = cuStreamQuery(nullptr);
+    }
+    else if (CUcontext const saved = gLastDiskLaunchCtx.load(std::memory_order_acquire); saved != nullptr)
+    {
+        CUresult const pushRes = cuCtxPushCurrent(saved);
+        if (pushRes == CUDA_SUCCESS)
+        {
+            probeRes = cuStreamQuery(nullptr);
+            CUcontext popped = nullptr;
+            static_cast<void>(cuCtxPopCurrent(&popped));
+        }
+        else if (pushRes == CUDA_ERROR_CONTEXT_IS_DESTROYED || pushRes == CUDA_ERROR_INVALID_CONTEXT
+            || isFatalCudaQueryResult(pushRes))
+        {
+            probeRes = pushRes;
+        }
+    }
+    if (isFatalCudaQueryResult(probeRes))
+    {
+        bool expected = false;
+        if (gCudaContextDead.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+        {
+            TLLM_LOG_ERROR(
+                "[kvCacheManagerV2Utils] sticky CUDA context error (%d) detected while waiting on disk I/O; "
+                "abandoning pending CUDA host-callback waits.",
+                static_cast<int>(probeRes));
+        }
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+bool isDiskIoContextDead() noexcept
+{
+    return gCudaContextDead.load(std::memory_order_acquire);
+}
+
 // ---------------------------------------------------------------------------
 // DiskIoTicket
 // ---------------------------------------------------------------------------
@@ -51,8 +129,28 @@ DiskReadStatus DiskIoTicket::wait() const noexcept
     {
         return current;
     }
+    if (isDiskIoContextDead())
+    {
+        return DiskReadStatus::kFailed;
+    }
     std::unique_lock<std::mutex> lock(mMutex);
-    mCv.wait(lock, [this]() { return query() != DiskReadStatus::kPending; });
+    auto lastProbe = std::chrono::steady_clock::now();
+    while (query() == DiskReadStatus::kPending)
+    {
+        if (mCv.wait_for(lock, kDeadContextWaitSlice, [this]() { return query() != DiskReadStatus::kPending; }))
+        {
+            break;
+        }
+        auto const now = std::chrono::steady_clock::now();
+        if (now - lastProbe >= kDeadContextProbeInterval)
+        {
+            lastProbe = now;
+            if (checkAndLatchDeadCudaContext())
+            {
+                return DiskReadStatus::kFailed;
+            }
+        }
+    }
     return query();
 }
 
@@ -338,11 +436,38 @@ void endSyncCallback() noexcept
     }
 }
 
-void waitSyncCallbacksIdle() noexcept
+bool waitSyncCallbacksIdle() noexcept
 {
     auto& state = diskIoGlobalState();
     std::unique_lock<std::mutex> lock(state.syncMutex);
-    state.syncIdleCv.wait(lock, [&state]() { return state.pendingSyncCallbacks == 0; });
+    auto lastProgress = std::chrono::steady_clock::now();
+    size_t lastCount = state.pendingSyncCallbacks;
+    while (state.pendingSyncCallbacks != 0)
+    {
+        if (isDiskIoContextDead())
+        {
+            return false;
+        }
+        if (state.syncIdleCv.wait_for(
+                lock, kDeadContextWaitSlice, [&state]() { return state.pendingSyncCallbacks == 0; }))
+        {
+            return true;
+        }
+        if (state.pendingSyncCallbacks != lastCount)
+        {
+            lastCount = state.pendingSyncCallbacks;
+            lastProgress = std::chrono::steady_clock::now();
+        }
+        else if (std::chrono::steady_clock::now() - lastProgress >= kDeadContextProbeInterval)
+        {
+            lastProgress = std::chrono::steady_clock::now();
+            if (checkAndLatchDeadCudaContext())
+            {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 CUDA_CB void hostFnHostToHostCopy(void* userData) noexcept
@@ -796,10 +921,39 @@ public:
         return static_cast<uint64_t>(mReads.size() + mWrites.size() + mBackground.size());
     }
 
-    void waitIdle()
+    bool waitIdle() noexcept
     {
         std::unique_lock<std::mutex> lock(mMutex);
-        mIdleCv.wait(lock, [this] { return mInFlight == 0 && mPendingActivations == 0; });
+        auto lastProgress = std::chrono::steady_clock::now();
+        size_t lastInFlight = mInFlight;
+        size_t lastPending = mPendingActivations;
+        while (mInFlight != 0 || mPendingActivations != 0)
+        {
+            if (isDiskIoContextDead())
+            {
+                return false;
+            }
+            if (mIdleCv.wait_for(
+                    lock, kDeadContextWaitSlice, [this] { return mInFlight == 0 && mPendingActivations == 0; }))
+            {
+                return true;
+            }
+            if (mInFlight != lastInFlight || mPendingActivations != lastPending)
+            {
+                lastInFlight = mInFlight;
+                lastPending = mPendingActivations;
+                lastProgress = std::chrono::steady_clock::now();
+            }
+            else if (!mPaused && std::chrono::steady_clock::now() - lastProgress >= kDeadContextProbeInterval)
+            {
+                lastProgress = std::chrono::steady_clock::now();
+                if (checkAndLatchDeadCudaContext())
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     // Called from a stream callback or directly on the host: must not call CUDA APIs or block on I/O.
@@ -1088,6 +1242,7 @@ bool asyncDiskIo() noexcept
 
 CUresult launchDiskTransferFenced(std::shared_ptr<DiskTransfer> transfer, CUstream stream) noexcept
 {
+    recordDiskLaunchContext();
     if (!asyncDiskIo())
     {
         std::unique_ptr<DiskLaunch> launch(new (std::nothrow) DiskLaunch{transfer});
@@ -1191,6 +1346,10 @@ CUresult launchDiskTransferFenced(std::shared_ptr<DiskTransfer> transfer, CUstre
 
 CUresult launchDiskTransferUnfenced(std::shared_ptr<DiskTransfer> transfer, CUstream stream) noexcept
 {
+    if (stream != nullptr)
+    {
+        recordDiskLaunchContext();
+    }
     if (asyncDiskIo())
     {
         if (stream == nullptr)
@@ -1418,13 +1577,14 @@ uint64_t pendingDiskWriteBytes() noexcept
     return diskIoGlobalState().pendingWriteBytes.load(std::memory_order_relaxed);
 }
 
-void waitForDiskIo() noexcept
+bool waitForDiskIo() noexcept
 {
-    waitSyncCallbacksIdle();
+    bool ok = waitSyncCallbacksIdle();
     if (asyncDiskIo())
     {
-        diskIoPool().waitIdle();
+        ok = diskIoPool().waitIdle() && ok;
     }
+    return ok;
 }
 
 void configureAsyncDiskIo(size_t numThreads) noexcept

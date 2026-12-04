@@ -30,6 +30,7 @@
 #include "kv_cache_manager_v2/utils/copyUtils.h"
 #include "tensorrt_llm/common/assert.h"
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -332,21 +333,47 @@ public:
         return mHasDiskLevel;
     }
 
+    //! Whether disk transfers stay fenced and slots return immediately (lock-step TP/PP/CP ranks).
+    [[nodiscard]] bool lockStepDiskIo() const noexcept
+    {
+        return mLockStepDiskIo;
+    }
+
+    //! Monotonic count of disk I/O failures observed by this manager (not reset by getAndResetDiskIoStats).
+    [[nodiscard]] uint64_t diskFailureCount() const noexcept
+    {
+        return mDiskFailureCount.load(std::memory_order_acquire);
+    }
+
+    //! Record a failed disk transfer observed outside reapDiskIo/waitForPageIo (e.g., disk snapshot copy).
+    void recordDiskFailure() noexcept
+    {
+        mDiskFailureCount.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    //! Whether any live page currently HELD/LOCKED by a cache carries ioFailed (shrink cannot evict it).
+    [[nodiscard]] bool hasHeldFailedDiskPage() const noexcept;
+
+    //! Update in-flight disk batch records when an UncommittedPage converts into a CommittedPage.
+    void rebindPageInDiskBatches(Page const* oldPage, SharedPtr<Page> const& newPage) noexcept;
+
     //! Settle completed disk transfers: return deferred slots whose I/O landed, and mark/detach failed pages.
     void reapDiskIo();
 
     //! Proactively move coldest host pages to disk to keep hostReserveFraction free slots; returns moved page count.
     size_t maintainHostReserve();
 
-    //! Returns and resets disk I/O counters since the last drain.
-    [[nodiscard]] DiskIoStats getAndResetDiskIoStats();
+    //! Returns and resets disk I/O counters since the last drain. Pass includePoolStats=false on secondary managers
+    //! (draft/cross) so only the target manager drains process-wide DiskIoPool counters.
+    [[nodiscard]] DiskIoStats getAndResetDiskIoStats(bool includePoolStats = true);
 
     //! Wait until any pending disk transfer for the given page(s) completes (settling failures immediately).
     void waitForPageIo(Page& page);
     void waitForPageIo(std::vector<SharedPtr<Page>> const& pages);
 
     //! Wait for every in-flight disk transfer owned by this manager and settle all deferred releases.
-    void flushDiskIo();
+    //! Returns false if waiting was abandoned after a sticky CUDA context error.
+    bool flushDiskIo();
 
     //! Release the staging leases of remote transfers that have quiesced since their deadline; returns how many
     //! remain out of use.
@@ -645,7 +672,10 @@ private:
         bool backgroundDiskWrite = false);
 
     void recordDiskBatch(std::vector<SharedPtr<Page>> const& pages,
-        std::vector<std::shared_ptr<DiskIoTicket>> const& pageTickets, bool isRead);
+        std::vector<std::shared_ptr<DiskIoTicket>> const& pageTickets, bool isRead,
+        std::shared_ptr<BackgroundDiskWrites const> backgroundWrite = nullptr);
+    void promoteBackgroundWriteForTicket(std::shared_ptr<DiskIoTicket> const& ticket) const noexcept;
+    void flushDeferredReleases(CacheLevel lvlId, PoolGroupIndex pgIdx);
     void detachFailedPage(SharedPtr<Page> const& page);
     size_t evictForHostReserve(CacheLevel level, TypedVec<PoolGroupIndex, SlotCount> const& numPages);
 
@@ -832,6 +862,7 @@ private:
         std::vector<std::shared_ptr<DiskIoTicket>> uniqueTickets;
         std::vector<std::shared_ptr<DiskIoTicket>> pageTickets;
         std::vector<WeakPtr<Page>> pages;
+        std::shared_ptr<BackgroundDiskWrites const> backgroundWrite;
     };
 
     struct DeferredRelease
@@ -840,18 +871,22 @@ private:
         PoolGroupIndex poolGroup;
         Slot slot;
         std::shared_ptr<DiskIoTicket> ticket;
+        std::shared_ptr<BackgroundDiskWrites const> backgroundWrite;
     };
 
     bool mHasDiskLevel{false};
+    bool mLockStepDiskIo{false};
+    std::atomic<uint64_t> mDiskFailureCount{0};
     std::vector<DiskBatchRecord> mInflightDiskBatches;
     std::vector<DeferredRelease> mDeferredReleases;
+    mutable std::vector<WeakPtr<Page>> mFailedHeldPages;
     bool mUnfencedDiskReads{false};
     bool mUnfencedDiskWrites{false};
     bool mBackgroundDiskWrites{false};
     TypedVec<CacheLevel, float> mHostReserveFractionAt;
     TypedVec<CacheLevel, size_t> mMaxPendingWriteBytesAt;
     uint64_t mReserveEvictedPages{0};
-    uint64_t mReserveDeferredPages{0};
+    uint64_t mReserveDeferredShortfall{0};
     uint64_t mFailedPages{0};
 
     TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;   // per level: keepCopyAfterRestore of that disk tier

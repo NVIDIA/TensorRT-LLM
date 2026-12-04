@@ -259,9 +259,21 @@ def serialize_kv_cache_iteration_stats(stats, keys: tuple[str, ...] | None = Non
     return {key: fields[key] for key in keys}
 
 
+DISK_IO_GAUGE_FIELDS: frozenset[str] = frozenset(
+    {
+        "queue_depth",
+        "pending_write_bytes",
+        "reserve_deferred_pages",
+        "retained_copies",
+        "onboards_in_flight",
+    }
+)
+
+
 def serialize_disk_io_iteration_stats(
     stats: DiskIoIterationStats,
 ) -> dict[str, int | float]:
+    """Serialize a DiskIoIterationStats sample into the camelCase iterDiskIo JSON payload."""
     return {
         "readBytes": stats.read_bytes,
         "writeBytes": stats.write_bytes,

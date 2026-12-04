@@ -3969,6 +3969,22 @@
           "description": "Size of the disk cache in bytes. Only used by KV cache manager v2 in the PyTorch backend.",
           "title": "Disk Cache Size"
         },
+        "disk_direct_io": {
+          "default": false,
+          "description": "Open disk KV cache backing files with O_DIRECT (bypassing the OS page cache) when cold pages are 4 KiB-aligned and the filesystem passes a 4 KiB direct I/O probe; falls back to buffered I/O otherwise. Opt-in (default False). Only used by KV cache manager v2 with a disk cache.",
+          "status": "prototype",
+          "title": "Disk Direct Io",
+          "type": "boolean"
+        },
+        "disk_host_reserve_fraction": {
+          "default": 0.0,
+          "description": "Fraction of host KV cache slots in [0, 1) to keep free by proactively writing the coldest host pages to disk in the background ahead of demand. Requires `disk_io_threads` > 0 and is disabled automatically on lock-step ranks (TP without attention DP, PP, or CP). Opt-in (default 0.0). Only used by KV cache manager v2 with a disk cache.",
+          "exclusiveMaximum": 1.0,
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Disk Host Reserve Fraction",
+          "type": "number"
+        },
         "disk_io_threads": {
           "default": 0,
           "description": "Worker threads for asynchronous disk KV cache I/O. The pool is process-wide: the first KV cache manager that sets a nonzero value starts it for the life of the process, and later values, including 0, do not change it. Without a pool, each disk transfer is a blocking read/write loop in a CUDA host callback, and CUDA may run host callbacks one at a time, so disk transfers can serialize. Only used by KV cache manager v2 with a disk cache.",
@@ -3987,7 +4003,7 @@
         },
         "disk_prefetch_num_reqs": {
           "default": 0,
-          "description": "Number of queued context requests to prefetch disk-tier KV cache blocks to host for. Set to 0 to disable prefetch. Only effective with KV cache manager v2 and block reuse enabled.",
+          "description": "Maximum number of queued context requests concurrently prefetching disk-tier KV cache blocks to host. When attention TP is 1 with no PP or CP and a disk tier is configured, context requests with disk-resident prefix blocks wait out of scheduling until their async disk reads land in host memory rather than stalling admission on disk I/O. Set to 0 to disable. Only effective with KV cache manager v2 and block reuse enabled.",
           "minimum": 0,
           "title": "Disk Prefetch Num Reqs",
           "type": "integer"

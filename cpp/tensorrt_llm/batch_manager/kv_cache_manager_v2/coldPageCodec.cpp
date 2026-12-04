@@ -17,6 +17,7 @@
 
 #include "kv_cache_manager_v2/coldPageCodec.h"
 #include "kv_cache_manager_v2/batchedPageCopy.h"
+#include "kv_cache_manager_v2/utils/math.h"
 
 #include "tensorrt_llm/common/logger.h"
 
@@ -184,10 +185,9 @@ private:
                 batchingLayerGroupId = std::min(batchingLayerGroupId, variant.lifeCycleId);
             }
 
-            // The tail between the concatenated pools and the aligned page end is never read or written.
+            // Padding bytes are transferred with the slot blob for O_DIRECT alignment and ignored during decode.
             TLLM_CHECK(coldOffset <= std::numeric_limits<size_t>::max() - (mColdPageAlignment - 1));
-            size_t const coldPageBytes
-                = (coldOffset + mColdPageAlignment - 1) / mColdPageAlignment * mColdPageAlignment;
+            size_t const coldPageBytes = roundUp(coldOffset, mColdPageAlignment);
             groups.at(poolGroupIndex)
                 = std::make_unique<GroupConfig>(GroupConfig{coldPageBytes, batchingLayerGroupId, std::move(copyPlans)});
         }

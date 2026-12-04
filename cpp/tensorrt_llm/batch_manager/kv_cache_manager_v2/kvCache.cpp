@@ -1065,10 +1065,14 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     return true;
 }
 
-bool KvCache::prefetch(CacheLevel target)
+bool KvCache::prefetch(CacheLevel target, int64_t* blocksMigrated)
 {
     KVCM2_API_GUARD();
     auto const apiLock = mManager->lockExclusive();
+    if (blocksMigrated != nullptr)
+    {
+        *blocksMigrated = 0;
+    }
     if (mStatus == Status::UNMATERIALIZED)
     {
         throw LogicError("Cannot prefetch while cache memory is released");
@@ -1095,6 +1099,7 @@ bool KvCache::prefetch(CacheLevel target)
         pagesByDestination.at(target).push_back(std::move(page));
     }
 
+    int64_t totalDiskBlocksMigrated = 0;
     try
     {
         for (CacheLevel destination = target; destination < numTiers; ++destination)
@@ -1109,13 +1114,22 @@ bool KvCache::prefetch(CacheLevel target)
                 allPages.at(page->lifeCycle).at(page->cacheLevel).push_back(page);
 
             int64_t const diskBlocksMigrated = storageMgr.prefetch(destination, allPages, localityDomainId());
+            totalDiskBlocksMigrated += diskBlocksMigrated;
             if (diskBlocksMigrated > 0 && _shouldRecordManagerStats())
                 mManager->recordDiskPrefetchBlocks(diskBlocksMigrated);
         }
     }
     catch (OutOfPagesError const&)
     {
+        if (blocksMigrated != nullptr)
+        {
+            *blocksMigrated = totalDiskBlocksMigrated;
+        }
         return false;
+    }
+    if (blocksMigrated != nullptr)
+    {
+        *blocksMigrated = totalDiskBlocksMigrated;
     }
     return true;
 }
@@ -1740,6 +1754,7 @@ CommittedPage* KvCache::_copyPageToTreeBlock(
         }
         if (copyTicket && copyTicket->wait() != DiskReadStatus::kOk)
         {
+            storageMgr.recordDiskFailure();
             releaseNewSlot();
             continue;
         }
@@ -2187,6 +2202,7 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
             TypedVec<LifeCycleId, SlotCount> allocCounts(numLc);
             for (LifeCycleId lc{0}; lc < numLc; ++lc)
                 allocCounts[lc] = std::max(SlotCount{0}, netAllocCounts[lc]);
+            std::exception_ptr rollbackDiskError;
             try
             {
                 MigrationRecorder const migrationRecorder
@@ -2202,15 +2218,36 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
             catch (OutOfPagesError const&)
             {
                 _recoverExcessScratchSlots(excessScratchSlots);
-                _lockHeldBlocks(backupHolders);
-                return false;
+                try
+                {
+                    _lockHeldBlocks(backupHolders);
+                }
+                catch (DiskIoError const&)
+                {
+                    rollbackDiskError = std::current_exception();
+                }
+                if (!rollbackDiskError)
+                {
+                    return false;
+                }
             }
             catch (...)
             {
                 // E.g. a RemoteMemError evicting to a remote level: the same rollback, then the error.
                 _recoverExcessScratchSlots(excessScratchSlots);
-                _lockHeldBlocks(backupHolders);
+                try
+                {
+                    _lockHeldBlocks(backupHolders);
+                }
+                catch (DiskIoError const&)
+                {
+                    // Preserve the original failure from newGpuSlots after rollback completes.
+                }
                 throw;
+            }
+            if (rollbackDiskError)
+            {
+                std::rethrow_exception(rollbackDiskError);
             }
         }
         else
@@ -2792,6 +2829,40 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
     RootBlock& root = mManager->radixTree().addOrGetExisting(mReuseScope);
     LifeCycleId numLc = mManager->storage().numLifeCycles();
 
+    // Never publish an uncommitted page whose disk write failed into the radix tree.
+    auto& storageMgr = mManager->storage();
+    if (storageMgr.hasDiskLevel())
+    {
+        for (LifeCycleId lc{0}; lc < numLc; ++lc)
+        {
+            if (mManager->lifeCycles().isSsm(lc) || isPrivateLifeCycle(mManager->lifeCycles()[lc]))
+            {
+                continue;
+            }
+            auto& bp = sb.pages[kDefaultBeamIndex][lc];
+            SharedPtr<Page> page = blockPageIsNull(bp) ? SharedPtr<Page>{} : blockPageGetPage(bp);
+            if (!page || page->isCommitted())
+            {
+                continue;
+            }
+            if (page->diskIoTicket && page->diskIoTicket->query() == DiskReadStatus::kFailed)
+            {
+                storageMgr.waitForPageIo(*page);
+            }
+            if (page->ioFailed)
+            {
+                if (isLast)
+                {
+                    mCommitState = CommitState::USER_STOP;
+                    _onStopCommitting();
+                    return;
+                }
+                // Drop only the failed held windowed page so committing earlier blocks can continue.
+                bp = std::monostate{};
+            }
+        }
+    }
+
     NodeBase* prevNode = &root;
     if (ord > 0)
     {
@@ -2863,12 +2934,13 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
                 existingPage = nullptr;
             }
             bool isLocked = std::holds_alternative<SharedPageLock>(bp);
-            if (existingPage != nullptr && existingPage->cacheLevel != kHotLevel
-                && mManager->storage().hasRemoteLevel())
+            if (existingPage != nullptr
+                && ((existingPage->cacheLevel != kHotLevel
+                        && (mManager->storage().hasRemoteLevel() || mManager->storage().hasDiskLevel()))
+                    || existingPage->diskIoTicket != nullptr))
             {
-                // The tree's copy is cold and ours, with the same tokens, is on the GPU: ours supersedes it. Moving the
-                // copy back would read it and take a GPU slot whose eviction can reach the remote level, synchronous
-                // transfers either way. A request still holding the cold copy keeps it until it lets go.
+                // The tree's copy is cold (or still carries a disk I/O ticket) and ours, with the same tokens, is on
+                // the GPU: ours supersedes it so commit() never blocks on or throws from a cold disk/remote read.
                 if (auto* lock = std::get_if<SharedPageLock>(&bp))
                 {
                     auto up = dynamicPointerCast<UncommittedPage>(lock->page());
@@ -2880,7 +2952,8 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
                         // Kept until ours took over its retention, as reusing it would have kept it.
                         SharedPtr<Page> const supersededPage
                             = superseded != nullptr ? superseded->sharedFromThis() : SharedPtr<Page>{};
-                        if (superseded != nullptr && superseded->scheduledForEviction())
+                        if (superseded != nullptr && superseded->status() == PageStatus::DROPPABLE
+                            && superseded->scheduledForEviction())
                         {
                             superseded->manager->excludeFromEviction(*superseded);
                         }

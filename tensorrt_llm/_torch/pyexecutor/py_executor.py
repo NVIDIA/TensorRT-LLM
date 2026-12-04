@@ -61,7 +61,9 @@ from tensorrt_llm.llmapi.utils import \
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import CpType
 from tensorrt_llm.metrics.perf import PerfMetricsCollector
-from tensorrt_llm.runtime.kv_cache_manager_v2 import OutOfPagesError
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (DiskIoError,
+                                                      OutOfPagesError,
+                                                      RemoteMemError)
 from tensorrt_llm.tools.profiler.host_profile_tools.host_profiler import \
     host_profiler_context
 
@@ -4119,6 +4121,22 @@ class PyExecutor:
                     and self._last_kv_iter_stats_fetch_iter != stats.iter):
                 self._latest_kv_iter_stats = kv_cache_manager.get_iteration_stats(
                 )
+                if (self._latest_kv_iter_stats is not None and
+                        self._latest_kv_iter_stats.disk_io_stats is not None):
+                    target_disk = self._latest_kv_iter_stats.disk_io_stats
+                    for secondary in (self.draft_kv_cache_manager,
+                                      self.cross_kv_cache_manager):
+                        if not isinstance(secondary, KVCacheManagerV2):
+                            continue
+                        sec_stats = secondary.drain_secondary_disk_page_stats()
+                        if sec_stats is None:
+                            continue
+                        target_disk.reserve_evicted_pages += (
+                            sec_stats.reserve_evicted_pages)
+                        target_disk.reserve_deferred_pages += (
+                            sec_stats.reserve_deferred_pages)
+                        target_disk.failed_pages += sec_stats.failed_pages
+                        target_disk.retained_copies += sec_stats.retained_copies
                 self._last_kv_iter_stats_fetch_iter = stats.iter
             else:
                 self._latest_kv_iter_stats = None
@@ -4144,6 +4162,13 @@ class PyExecutor:
         }
         append_kv_cache_iteration_stats(rank_metrics,
                                         self._latest_kv_iter_stats)
+        if (not consume_deltas and "iterDiskIo" not in rank_metrics
+                and self._is_kv_manager_v2):
+            gauge_snapshot = cast(
+                KVCacheManagerV2,
+                kv_cache_manager).get_disk_io_gauge_snapshot()
+            if gauge_snapshot is not None:
+                rank_metrics["iterDiskIo"] = gauge_snapshot
 
         paused_requests = (scheduled_batch.paused_requests +
                            scheduled_batch.recompute_paused_requests)
@@ -5304,6 +5329,7 @@ class PyExecutor:
                     # its record.
                     self._process_close_out_iter_stats(iter_stats,
                                                        iter_start_time)
+                    self._maintain_kv_disk_tier()
                     self._maybe_emit_quiescent_stats(engine_idle=False)
                     self.disagg.pace_idle()
 
@@ -6525,14 +6551,19 @@ class PyExecutor:
             return
         if kv_cache_manager.disk_prefetch_num_reqs <= 0:
             return
-        if getattr(kv_cache_manager, "_disk_tier_enabled", True) is False:
+        disk_enabled = getattr(kv_cache_manager, "_disk_tier_enabled",
+                               False) is True
+        gate = disk_enabled and kv_cache_manager.can_gate_context_onboards
+        if not gate:
+            # Without a disk tier, or on lock-step ranks (TP without ADP, PP, CP),
+            # use the existing deterministic prefetch selection so rank timing cannot
+            # diverge and remote cold tiers keep prefetching gen-init requests.
             max_prefetch = kv_cache_manager.disk_prefetch_num_reqs
             candidates = []
             for req in self.active_requests:
                 if len(candidates) >= max_prefetch:
                     break
-                if (req.is_first_context_chunk and not req.is_dummy
-                        and not req.is_disagg_generation_init_state and
+                if (req.is_first_context_chunk and not req.is_dummy and
                         req.py_request_id not in kv_cache_manager.kv_cache_map
                         and req.py_request_id
                         not in self._prefetched_request_ids):
@@ -6545,32 +6576,45 @@ class PyExecutor:
         for request in kv_cache_manager.poll_context_onboards():
             request.py_kv_onboard_pending = False
 
-        gate = kv_cache_manager.can_gate_context_onboards
         budget = (kv_cache_manager.disk_prefetch_num_reqs -
                   kv_cache_manager.num_context_onboards)
         for req in self.active_requests:
             if (not req.is_first_context_chunk or req.is_dummy
-                    or req.is_disagg_generation_init_state
                     or req.py_request_id in kv_cache_manager.kv_cache_map
                     or req.py_request_id in self._prefetched_request_ids):
+                continue
+            if req.is_disagg_generation_init_state:
+                # Never hold gen-init requests out of scheduling (their receive would not
+                # be posted); stage them unheld while onboarding budget remains.
+                if budget > 0:
+                    self._prefetched_request_ids.add(req.py_request_id)
+                    if (kv_cache_manager.has_disk_resident_prefix(req)
+                            and kv_cache_manager.start_context_onboard(req)):
+                        budget -= 1
+                    req.py_kv_onboard_pending = False
+                continue
+            if req.py_kv_onboard_pending:
+                if budget > 0:
+                    self._prefetched_request_ids.add(req.py_request_id)
+                    if kv_cache_manager.start_context_onboard(req):
+                        budget -= 1
+                        req.py_kv_onboard_pending = True
+                    else:
+                        req.py_kv_onboard_pending = False
+                continue
+            if not kv_cache_manager.has_disk_resident_prefix(req):
+                self._prefetched_request_ids.add(req.py_request_id)
+                req.py_kv_onboard_pending = False
                 continue
             if budget > 0:
                 self._prefetched_request_ids.add(req.py_request_id)
                 if kv_cache_manager.start_context_onboard(req):
                     budget -= 1
-                    req.py_kv_onboard_pending = gate
-                else:
-                    req.py_kv_onboard_pending = False
-            elif gate:
-                if req.py_kv_onboard_pending:
-                    continue
-                if kv_cache_manager.has_disk_resident_prefix(req):
                     req.py_kv_onboard_pending = True
                 else:
-                    self._prefetched_request_ids.add(req.py_request_id)
                     req.py_kv_onboard_pending = False
             else:
-                break
+                req.py_kv_onboard_pending = True
 
     def _maintain_kv_disk_tier(self) -> None:
         """Settle finished disk transfers and emit periodic disk I/O logs."""
@@ -8287,6 +8331,11 @@ class PyExecutor:
 
                 if not can_queue:
                     self.disagg.pace_idle()
+                    if (self._is_kv_manager_v2
+                            and self.kv_cache_transceiver is None
+                            and getattr(self.kv_cache_manager,
+                                        "num_context_onboards", 0) > 0):
+                        time.sleep(0.001)
 
                 self.iter_counter += 1
 
@@ -8838,6 +8887,13 @@ class PyExecutor:
         if self._defer_generation_only_release:
             # adjust() moves pages; a deferred close must not hold any.
             mgr.flush_deferred_closes()
+        if getattr(mgr, "_disk_tier_enabled", False) is True:
+            # Cancel in-flight onboards before adjust() shrinks pools so onboarding caches
+            # do not hold disk/host pages across rebalance.
+            mgr.cancel_all_context_onboards()
+            for req in self.active_requests:
+                if getattr(req, "py_kv_onboard_pending", False) is True:
+                    req.py_kv_onboard_pending = False
 
         paused: List[LlmRequest] = []
         for req in self.active_requests:
@@ -8846,10 +8902,19 @@ class PyExecutor:
                 paused.append(req)
         paused_dummies = self._suspend_padding_dummies_for_rebalance(mgr)
 
-        try:
-            mgr.impl.adjust()
-        except OutOfPagesError as e:
-            logger.warning(f"KV pool adjust() failed: {e!r}")
+        if getattr(mgr.impl, "has_held_failed_disk_page", False) is True:
+            if not getattr(self.scheduler, "recover_lost_kv_per_rank", True):
+                raise DiskIoError(
+                    "KV pool rebalance encountered a held failed disk page on a "
+                    "lock-step rank; stopping the executor")
+            logger.warning(
+                "Skipping KV pool adjust() while a held page carries a disk I/O failure"
+            )
+        else:
+            try:
+                mgr.impl.adjust()
+            except OutOfPagesError as e:
+                logger.warning(f"KV pool adjust() failed: {e!r}")
 
         remote_tail_adp = getattr(self, "_enable_remote_tail_adp", False)
         if remote_tail_adp:
@@ -8865,7 +8930,13 @@ class PyExecutor:
                     "KV pool rebalance could not preserve the reserved "
                     "conditional attention-DP execution row on every rank")
         for req in paused:
-            mgr.resume_request(req)
+            try:
+                mgr.resume_request(req)
+            except (RemoteMemError, DiskIoError) as error:
+                logger.warning(
+                    f"Request {req.py_request_id} failed to resume after KV pool "
+                    f"rebalance ({error}); leaving it suspended for scheduler recovery"
+                )
         if not remote_tail_adp:
             self._resume_padding_dummies_after_rebalance(mgr, paused_dummies)
 
@@ -9007,7 +9078,14 @@ class PyExecutor:
             return
         failed_draft_lens = set()
         for draft_len, variant, dummy in suspended:
-            if mgr.resume_request(dummy):
+            try:
+                resumed = mgr.resume_request(dummy)
+            except (RemoteMemError, DiskIoError) as error:
+                logger.warning(
+                    f"Padding dummy (draft_len={draft_len}, variant={variant}) "
+                    f"hit lost KV after rebalance ({error}); releasing it")
+                resumed = False
+            if resumed:
                 continue
             if getattr(self, "_enable_remote_tail_adp",
                        False) and draft_len == 0:

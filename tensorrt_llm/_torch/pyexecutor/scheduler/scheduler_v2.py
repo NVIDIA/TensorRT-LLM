@@ -24,7 +24,7 @@ from tensorrt_llm.llmapi.llm_args import (
     ContextSchedulingPolicy,
 )
 from tensorrt_llm.logger import logger
-from tensorrt_llm.runtime.kv_cache_manager_v2 import RemoteMemError
+from tensorrt_llm.runtime.kv_cache_manager_v2 import DiskIoError, RemoteMemError
 
 from ...disaggregation import diagnostics as disagg_diagnostics
 from ..llm_request import (
@@ -36,7 +36,6 @@ from ..llm_request import (
 from . import ctx_decoder_batch
 from .prefix_wait_planner import PrefixWaitPlanner
 from .scheduler import (
-    DiskReadError,
     RemoteTailPhase,
     RequestList,
     RequestScheduler,
@@ -46,7 +45,6 @@ from .scheduler import (
     _is_forced_context_chunk_boundary,
     drop_context_requests_waiting_for_kv_onboard,
     drop_decoder_context_requests_waiting_for_encoder_output,
-    is_context_request_waiting_for_kv_onboard,
 )
 
 
@@ -196,6 +194,8 @@ class KVCacheV2Scheduler(RequestScheduler):
     _lost_kv_requests: tuple = ()
     # Managers whose remote cache level failing stops this rank (recover_lost_kv_per_rank=False); empty otherwise.
     _lockstep_remote_managers: tuple = ()
+    # (manager, baseline_failure_count) for disk-enabled managers on lock-step ranks.
+    _lockstep_disk_managers: tuple = ()
 
     _ctx_decoder_held = False
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
@@ -260,6 +260,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                 manager
                 for manager in (kv_cache_manager, draft_kv_cache_manager, cross_kv_cache_manager)
                 if manager is not None and manager.has_remote_cache_level
+            )
+            self._lockstep_disk_managers = tuple(
+                (manager, int(manager.impl.disk_failure_count))
+                for manager in (kv_cache_manager, draft_kv_cache_manager, cross_kv_cache_manager)
+                if manager is not None and getattr(manager, "_disk_tier_enabled", False) is True
             )
         # Disaggregated generation-init requests admitted per pass (None: all that fit).
         self.max_gen_init_admissions_per_pass = max_gen_init_admissions_per_pass
@@ -916,9 +921,6 @@ class KVCacheV2Scheduler(RequestScheduler):
                 req_state_value == self._encoder_init_state_value
                 or req_state_value == self._context_init_state_value
             ):
-                if is_context_request_waiting_for_kv_onboard(req):
-                    req_it += 1
-                    continue
                 # Defer to phase 2 so gen PEFT budget is settled first.
                 pending_ctx.append(req)
                 pending_ctx_index[req.py_request_id] = req_it
@@ -1171,7 +1173,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                         action, tokens, chunking_flag = self._try_schedule_context(
                             req, budget, preempt_for_pages, token_cap
                         )
-                    except (RemoteMemError, DiskReadError) as error:
+                    except (RemoteMemError, DiskIoError) as error:
                         # Raised by its cache's resume, before anything was taken for it.
                         self._lost_kv_error = error
                         action = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
@@ -1639,7 +1641,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # gets no transfer and no paired-reuse path here.
         try:
             prepared = self.kv_cache_manager.prepare_disagg_gen_init(req)
-        except (RemoteMemError, DiskReadError) as error:
+        except (RemoteMemError, DiskIoError) as error:
             # Its prefix match resumed pages a failed remote/disk cache level took with it: drop the match, and the
             # next pass matches again without them.
             self._lost_kv_error = error
@@ -2576,10 +2578,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         """Atomically admit one generation step in target and draft pools.
 
         The draft pool mirrors the target pool's requests and token counts (a
-        standalone drafter's pool may use its own ``tokens_per_block``), so a
-        draft-side failure just means this request does not fit. Roll the target growth back and report
-        a plain allocation failure, letting the caller run the same evict /
-        recompute-pause / self-suspend ladder it uses for target-pool pressure.
+        standalone drafter's pool may use its own ``tokens_per_block``). A
+        capacity shortage on the draft side rolls the target growth back and
+        reports a plain allocation failure; a ``RemoteMemError`` or
+        ``DiskIoError`` on either target or draft rolls the target growth back
+        and records ``self._lost_kv_error`` so the caller routes the request to
+        ``_on_lost_kv_cache``.
 
         An unpaired draft pool sizes itself in ``prepare_resources`` rather than
         here, but its mirror still has to be admitted under this rollback: see
@@ -2588,16 +2592,22 @@ class KVCacheV2Scheduler(RequestScheduler):
         try:
             if not self.kv_cache_manager.try_allocate_generation(req):
                 return False
-        except (RemoteMemError, DiskReadError) as error:
+        except (RemoteMemError, DiskIoError) as error:
             # Its resume read pages a failed remote/disk cache level took with it: no room brings them back.
             self._lost_kv_error = error
             return False
 
         draft_manager = self._joint_draft_manager
-        if draft_manager is None:
-            if self._admit_unpaired_draft(req):
-                return True
-        elif draft_manager.try_allocate_generation(req):
+        try:
+            ok = (
+                self._admit_unpaired_draft(req)
+                if draft_manager is None
+                else draft_manager.try_allocate_generation(req)
+            )
+        except (RemoteMemError, DiskIoError) as error:
+            self._lost_kv_error = error
+            ok = False
+        if ok:
             return True
 
         self.kv_cache_manager.revert_allocate_generation(req)
@@ -2607,7 +2617,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self, req: LlmRequest, inflight_request_ids: set[int], recompute_paused: RequestList
     ) -> ScheduleAction:
         """Handle *req* after its cache's resume raised ``_lost_kv_error``: pages it needs were on a remote cache
-        level that failed, which the manager retires and unlinks from the reuse tree.
+        level or disk tier that failed, which the manager unlinks from the reuse tree.
 
         A request that computed nothing yet matches its prompt again next pass. A started one re-prefills through
         recompute pause where this executor can, and is failed (``take_lost_kv_requests``) where it cannot.
@@ -2615,10 +2625,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         Without ``recover_lost_kv_per_rank`` the error is re-raised: lock-step peers did not see it.
         """
         error, self._lost_kv_error = self._lost_kv_error, None
+        is_disk = isinstance(error, DiskIoError)
+        tier_label = "disk tier" if is_disk else "remote cache level"
+        summary = str(error).splitlines()[0] if error is not None else tier_label
         if not self.recover_lost_kv_per_rank:
-            if isinstance(error, DiskReadError):
-                raise DiskReadError(
-                    f"Request {req.py_request_id} lost KV pages to a failed disk read on this rank, whose "
+            if is_disk:
+                raise DiskIoError(
+                    f"Request {req.py_request_id} lost KV pages to a failed disk tier on this rank, whose "
                     f"TP/CP/PP peers schedule in lock step and did not see the failure; stopping the executor"
                 ) from error
             raise RemoteMemError(
@@ -2627,39 +2640,45 @@ class KVCacheV2Scheduler(RequestScheduler):
             ) from error
         if not self._is_started_request(req):
             logger.warning(
-                f"[V2Scheduler] Request {req.py_request_id} matched KV pages on a failed remote cache level; "
-                f"matching it again: {error}"
+                f"[V2Scheduler] Request {req.py_request_id} matched KV pages on a failed {tier_label}; "
+                f"matching it again: {summary}"
             )
             self.release_context_admission(req)
         elif self.enable_recompute_pause and self._is_recompute_pause_candidate(
             req, inflight_request_ids
         ):
             logger.warning(
-                f"[V2Scheduler] Request {req.py_request_id} lost KV pages to a failed remote cache level; "
-                f"recomputing it: {error}"
+                f"[V2Scheduler] Request {req.py_request_id} lost KV pages to a failed {tier_label}; "
+                f"recomputing it: {summary}"
             )
             self._preempt_or_defer(req, recompute_paused)
         else:
             logger.error(
-                f"[V2Scheduler] Request {req.py_request_id} lost KV pages to a failed remote cache level and "
-                f"cannot recompute them here; failing it: {error}"
+                f"[V2Scheduler] Request {req.py_request_id} lost KV pages to a failed {tier_label} and "
+                f"cannot recompute them here; failing it: {summary}"
             )
             self._clear_request_runtime_state(req)
             if all(lost is not req for lost, _ in self._lost_kv_requests):
-                message = f"KV cache pages lost with a failed remote cache level: {error}"
+                message = f"KV cache pages lost on a failed {tier_label}: {summary}"
                 self._lost_kv_requests = (*self._lost_kv_requests, (req, message))
         return ScheduleAction.SKIP
 
     def _raise_if_lockstep_remote_level_failed(self) -> None:
-        """Stop a lock-step rank once any of its remote cache levels failed.
+        """Stop a lock-step rank once any of its remote cache levels or disk tiers failed.
 
-        The failure is rank-local (a donor this rank's chunks sat on, or this rank's transfer timeout), and the level's
-        pages leave only this rank's reuse tree, so the group's matches, admissions and collectives would diverge.
+        The failure is rank-local, and the failed pages leave only this rank's reuse tree, so the group's
+        matches, admissions and collectives would diverge.
         """
         for manager in self._lockstep_remote_managers:
             if manager.any_remote_level_failed:
                 raise RemoteMemError(
                     "A remote KV cache level failed on this rank. Its TP/CP/PP peers schedule in lock step and cannot "
+                    "drop the same pages or requests, so the executor stops instead of diverging from them."
+                )
+        for manager, baseline in self._lockstep_disk_managers:
+            if int(manager.impl.disk_failure_count) > baseline:
+                raise DiskIoError(
+                    "A disk KV cache transfer failed on this rank. Its TP/CP/PP peers schedule in lock step and cannot "
                     "drop the same pages or requests, so the executor stops instead of diverging from them."
                 )
 

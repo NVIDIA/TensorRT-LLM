@@ -238,14 +238,14 @@ TEST_F(DiskIoPoolTest, UnfencedReadWriteCopyRoundTripAndStats)
     EXPECT_EQ(stats.backgroundWriteBytes, kNumPages * kPageBytes);
     EXPECT_EQ(stats.readOps, 2 * kNumPages);
     EXPECT_EQ(stats.writeOps, 2 * kNumPages);
-    EXPECT_EQ(stats.readErrors, 0u);
-    EXPECT_EQ(stats.writeErrors, 0u);
-    EXPECT_EQ(stats.queueDepth, 0u);
-    EXPECT_EQ(stats.pendingWriteBytes, 0u);
+    EXPECT_EQ(stats.readErrors, 0U);
+    EXPECT_EQ(stats.writeErrors, 0U);
+    EXPECT_EQ(stats.queueDepth, 0U);
+    EXPECT_EQ(stats.pendingWriteBytes, 0U);
 
     auto const emptyStats = kv::getAndResetDiskIoPoolStats();
-    EXPECT_EQ(emptyStats.readBytes, 0u);
-    EXPECT_EQ(emptyStats.writeBytes, 0u);
+    EXPECT_EQ(emptyStats.readBytes, 0U);
+    EXPECT_EQ(emptyStats.writeBytes, 0U);
 }
 
 TEST_F(DiskIoPoolTest, UnfencedTicketCallbacksKeepDeferredResourceAliveUntilDone)
@@ -282,7 +282,7 @@ TEST_F(DiskIoPoolTest, UnfencedTicketCallbacksKeepDeferredResourceAliveUntilDone
     EXPECT_EQ(cbCalls.load(), 1);
     EXPECT_EQ(cbStatus.load(), static_cast<int>(kv::DiskReadStatus::kOk));
     EXPECT_TRUE(weakToken.expired());
-    EXPECT_EQ(kv::pendingDiskWriteBytes(), 0u);
+    EXPECT_EQ(kv::pendingDiskWriteBytes(), 0U);
 
     // Registering a callback after completion invokes it immediately.
     int lateCalls = 0;
@@ -334,8 +334,8 @@ TEST_F(DiskIoPoolTest, InjectedReadAndWriteFailuresReportErrorsAndRecover)
     EXPECT_EQ(std::memcmp(writeBuf.get(), readBuf.get(), kPageBytes), 0);
 
     auto const stats = kv::getAndResetDiskIoPoolStats();
-    EXPECT_EQ(stats.readErrors, 1u);
-    EXPECT_EQ(stats.writeErrors, 1u);
+    EXPECT_EQ(stats.readErrors, 1U);
+    EXPECT_EQ(stats.writeErrors, 1U);
     EXPECT_EQ(stats.readBytes, kPageBytes);
     EXPECT_EQ(stats.writeBytes, kPageBytes);
 
@@ -348,10 +348,10 @@ TEST_F(DiskIoPoolTest, InjectedReadAndWriteFailuresReportErrorsAndRecover)
     EXPECT_EQ(failCopyTicket->error(), EIO);
     EXPECT_TRUE(kv::consumeFailedDiskWrite(file.fd(), static_cast<ssize_t>(kPageBytes)));
     auto const copyStats = kv::getAndResetDiskIoPoolStats();
-    EXPECT_EQ(copyStats.readOps, 1u);
-    EXPECT_EQ(copyStats.readErrors, 1u);
-    EXPECT_EQ(copyStats.writeOps, 0u);
-    EXPECT_EQ(copyStats.writeErrors, 0u);
+    EXPECT_EQ(copyStats.readOps, 1U);
+    EXPECT_EQ(copyStats.readErrors, 1U);
+    EXPECT_EQ(copyStats.writeOps, 0U);
+    EXPECT_EQ(copyStats.writeErrors, 0U);
 }
 
 TEST_F(DiskIoPoolTest, BackgroundWriteScopePromotionBypassesDelayAndCountsRequired)
@@ -384,7 +384,7 @@ TEST_F(DiskIoPoolTest, BackgroundWriteScopePromotionBypassesDelayAndCountsRequir
     auto const stats = kv::getAndResetDiskIoPoolStats();
     EXPECT_EQ(stats.writeBytes, kPageBytes);
     EXPECT_EQ(stats.requiredWriteBytes, kPageBytes);
-    EXPECT_EQ(stats.backgroundWriteBytes, 0u);
+    EXPECT_EQ(stats.backgroundWriteBytes, 0U);
 }
 
 } // namespace

@@ -172,10 +172,15 @@ void promoteBackgroundDiskWrites(BackgroundDiskWrites const& writes) noexcept;
 //! a process-wide cap on background bytes issued and not yet written.
 [[nodiscard]] size_t backgroundDiskWriteBudget() noexcept;
 
-//! Call before closing a disk pool file: waits until the async I/O pool has no queued, pending-activation, or running
-//! pieces, since a piece for the file may still use its descriptor (and a closed descriptor number can be reused for
-//! another file). The pool is process-wide, so this also waits for other managers' pieces.
-void waitForDiskIo() noexcept;
+//! Returns true once a sticky CUDA context error has been observed while waiting on disk host callbacks.
+[[nodiscard]] bool isDiskIoContextDead() noexcept;
+
+//! Call before closing a disk pool file: waits until the async I/O pool and sync callbacks have no queued,
+//! pending-activation, or running pieces, since a piece for the file may still use its descriptor (and a closed
+//! descriptor number can be reused for another file). The pool is process-wide, so this also waits for other
+//! managers' pieces. Returns true if all in-flight I/O drained cleanly, or false if waiting was abandoned because
+//! the CUDA context hit a sticky error (callers must then leak descriptors rather than close them).
+bool waitForDiskIo() noexcept;
 
 //! Fenced disk transfers (stream waits on completion via cuStreamWaitValue64 or host callback).
 CUresult copyDiskToDisk(std::vector<Task<DiskAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream) noexcept;
@@ -189,10 +194,11 @@ CUresult copyDiskToHost(std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_
 CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_t numBytes, CUstream stream,
     std::shared_ptr<DiskIoTicket>* outTicket) noexcept;
 
-//! Unfenced disk transfers: when \p stream is non-null, a lightweight cuLaunchHostFunc activates the transfer once
-//! prior work on \p stream completes, without ever calling cuStreamWaitValue64 to stall the stream. When \p stream is
-//! nullptr, the transfer is enqueued (or executed synchronously when the async pool is inactive) directly without any
-//! CUDA calls.
+//! Unfenced disk transfers: with the async I/O pool (disk_io_threads > 0) and a non-null \p stream, a lightweight
+//! cuLaunchHostFunc activates the transfer once prior work on \p stream completes, without calling cuStreamWaitValue64
+//! to stall the stream. With disk_io_threads == 0 and a non-null \p stream, the transfer runs synchronously inside a
+//! CUDA host function on \p stream. When \p stream is nullptr, the transfer is enqueued (or executed synchronously when
+//! the async pool is inactive) directly without any CUDA calls.
 [[nodiscard]] std::shared_ptr<DiskIoTicket> copyDiskToHostUnfenced(
     std::vector<Task<MemAddress, DiskAddress>> tasks, ssize_t numBytes, CUstream stream = nullptr);
 [[nodiscard]] std::shared_ptr<DiskIoTicket> copyHostToDiskUnfenced(std::vector<Task<DiskAddress, MemAddress>> tasks,

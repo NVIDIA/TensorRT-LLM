@@ -483,16 +483,29 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
   `disk_copy_counters` keeps `retained == created - reused - reclaimed - dropped`
   with one disk tier; tests assert it.
 - A write-through copy reads the host page while its write is in flight, and its
-  completion event lives only on the retained disk slot. Anything that releases
-  that host slot must merge `pendingDiskWrite()` into the slot's ready event.
-  Write-through takes free disk slots only, never evicts or reclaims, and a
-  failure skips the copy instead of failing the eviction that triggered it.
+  completion ticket lives on the retained disk copy (`RetainedCopy::ioTicket`)
+  and `Page::pendingWriteOutTicket`. Anything that releases that host slot
+  passes the pending ticket to `releaseSlot(..., ticket)`, which defers slot
+  return in `mDeferredReleases` until `reapDiskIo()` sees the ticket settle
+  (unless `lockStepDiskIo` is enabled, which keeps all transfers fenced and
+  returns slots immediately with their `readyEvent`). Write-through takes free
+  disk slots only, never evicts or reclaims, and a failure skips the copy
+  instead of failing the eviction that triggered it.
 - Async disk I/O (`utils/copyUtils.cpp`, `disk_io_threads`) is a process-wide
   pool that starts at the first nonzero value and lives for the process. A
-  transfer is split into 4 MiB pieces; the stream waits on a completion flag in
-  device-mapped host memory with `cuStreamWaitValue64`, or in a host function
-  when that is unavailable or fails. Pieces are served reads first, then
-  required writes, then background writes, with aging so no queue starves.
+  transfer is split into 4 MiB pieces and tracked by a `DiskIoTicket`: fenced
+  transfers stall the stream on a completion flag (`cuStreamWaitValue64` or a
+  host-function fallback), whereas unfenced transfers (prefetch reads into host
+  and proactive `maintainHostReserve()` writes when `!lockStepDiskIo`) activate
+  via `cuLaunchHostFunc` without stalling the GPU stream. Pieces are served
+  reads first, then required writes, then background writes (write-through and
+  promotable `BackgroundDiskWriteScope` reserve writes), with aging so no queue
+  starves. Call `flushDiskIo()` before shrink, sleep (`releaseMemory`),
+  `adjustCacheLevel`, and `destroy()`; waits probe the CUDA context in slices
+  and abandon on sticky CUDA errors so teardown never deadlocks. Failed disk
+  tickets bump the monotonic `diskFailureCount()`, mark `Page::ioFailed`,
+  unlink committed pages from the radix tree, and raise `DiskIoError` if a
+  request tries to lock or resume an affected page.
 
 ### Remote cache levels
 

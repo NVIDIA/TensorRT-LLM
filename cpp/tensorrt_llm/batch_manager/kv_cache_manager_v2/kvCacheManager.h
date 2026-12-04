@@ -222,6 +222,11 @@ public:
     // Move reuse-matched pages without claiming or extending their request retention policy.
     bool prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest);
 
+    // Start an asynchronous prefetch on a transient isPrefetch=true cache (no locality_domain_id required, no
+    // retention claimed) and return {cache, diskBlocksMigrated}. Returns {nullptr, 0} on OutOfPagesError.
+    [[nodiscard]] std::pair<std::shared_ptr<KvCache>, int64_t> startPrefetchReuse(
+        ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest = false);
+
     // knownNoDigest: from external text_only knowledge, never a scan (see Hasher::update).
     // Defaults false (safe: the scanning path is taken).
     BlockRadixTree::ReuseMatch matchReuse(
@@ -419,7 +424,13 @@ public:
     // to disk (0 when disabled or no disk tier is configured).
     size_t maintainHostReserve();
     // Return and reset disk I/O counters since the last drain (all zeros without a disk tier).
-    DiskIoStats getAndResetDiskIoStats();
+    // When includePoolStats is false, only this manager's page counters are returned without draining process-wide
+    // DiskIoPool byte/op/error counters.
+    DiskIoStats getAndResetDiskIoStats(bool includePoolStats = true);
+    // Monotonic count of disk I/O failures observed by this manager (lock-free, not reset by stats drains).
+    [[nodiscard]] uint64_t diskFailureCount() const noexcept;
+    // Whether any live HELD/LOCKED page carries ioFailed (shrinkPoolGroup cannot evict it).
+    [[nodiscard]] bool hasHeldFailedDiskPage() const;
     // Accumulate a request's initial current-residency cached-token attribution, indexed by cache
     // level, into the current iteration window. Committed alongside the scalar iteration stats so
     // both views cover exactly the same requests.

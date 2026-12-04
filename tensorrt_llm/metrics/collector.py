@@ -404,7 +404,7 @@ class PrometheusExposure:
             name=self.metric_prefix +
             "kv_cache_disk_background_write_bytes_total",
             documentation=("Total bytes written to the disk tier by background "
-                           "write-through transfers"),
+                           "write-through and host-reserve transfers"),
             labelnames=iteration_labelnames)
         self.kv_cache_disk_read_ops_total = Counter(
             name=self.metric_prefix + "kv_cache_disk_read_ops_total",
@@ -433,25 +433,24 @@ class PrometheusExposure:
                 "Total KV cache pages whose disk read or write failed and "
                 "that left prefix reuse"),
             labelnames=iteration_labelnames)
-        self.kv_cache_host_reserve_written_pages_total = Counter(
-            name=self.metric_prefix +
-            "kv_cache_host_reserve_written_pages_total",
+        self.kv_cache_host_reserve_moved_pages_total = Counter(
+            name=self.metric_prefix + "kv_cache_host_reserve_moved_pages_total",
             documentation=(
-                "Total host pages written to disk ahead of demand to keep "
-                "the host tier's reserve of free slots"),
+                "Total host pages moved to disk ahead of demand to keep "
+                "the host tier's reserve of free slots (including zero-write "
+                "takebacks of retained disk copies)"),
             labelnames=iteration_labelnames)
-        self.kv_cache_host_reserve_deferred_pages_total = Counter(
-            name=self.metric_prefix +
-            "kv_cache_host_reserve_deferred_pages_total",
+        self.kv_cache_host_reserve_deferred_pages = Gauge(
+            name=self.metric_prefix + "kv_cache_host_reserve_deferred_pages",
             documentation=(
-                "Host pages short of the reserve that were left for a later "
-                "step because queued disk writes were at their cap, summed "
-                "over steps"),
+                "Current host pages short of the reserve left for a later "
+                "step because queued disk writes were at their cap"),
             labelnames=iteration_labelnames)
         self.kv_cache_disk_onboarded_requests_total = Counter(
             name=self.metric_prefix + "kv_cache_disk_onboarded_requests_total",
             documentation=(
-                "Total context requests that completed async disk onboarding"),
+                "Total context requests that successfully completed async disk "
+                "onboarding"),
             labelnames=iteration_labelnames)
         self.kv_cache_disk_onboard_failures_total = Counter(
             name=self.metric_prefix + "kv_cache_disk_onboard_failures_total",
@@ -469,8 +468,8 @@ class PrometheusExposure:
         self.kv_cache_disk_retained_copies = Gauge(
             name=self.metric_prefix + "kv_cache_disk_retained_copies",
             documentation=(
-                "Current disk copies retained after restore for pages also "
-                "living in a hotter tier"),
+                "Current disk copies retained for pages also living in a "
+                "hotter tier (kept after restore or written through)"),
             labelnames=iteration_labelnames)
         self.kv_cache_disk_onboards_in_flight = Gauge(
             name=self.metric_prefix + "kv_cache_disk_onboards_in_flight",
@@ -490,15 +489,14 @@ class PrometheusExposure:
             ("writeErrors", self.kv_cache_disk_write_errors_total),
             ("failedPages", self.kv_cache_disk_failed_pages_total),
             ("reserveEvictedPages",
-             self.kv_cache_host_reserve_written_pages_total),
-            ("reserveDeferredPages",
-             self.kv_cache_host_reserve_deferred_pages_total),
+             self.kv_cache_host_reserve_moved_pages_total),
             ("onboardedRequests", self.kv_cache_disk_onboarded_requests_total),
             ("onboardFailures", self.kv_cache_disk_onboard_failures_total),
         )
         self._disk_io_gauges = (
             ("pendingWriteBytes", self.kv_cache_disk_pending_write_bytes),
             ("queueDepth", self.kv_cache_disk_queue_depth),
+            ("reserveDeferredPages", self.kv_cache_host_reserve_deferred_pages),
             ("retainedCopies", self.kv_cache_disk_retained_copies),
             ("onboardsInFlight", self.kv_cache_disk_onboards_in_flight),
         )

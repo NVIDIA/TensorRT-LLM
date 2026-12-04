@@ -758,6 +758,16 @@
       "path": "kv_cache_config.disk_cache_size"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "kv_cache_config.disk_direct_io"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "kv_cache_config.disk_host_reserve_fraction"
+    },
+    {
       "capture_policy": "int",
       "kind": "value",
       "path": "kv_cache_config.disk_io_threads"

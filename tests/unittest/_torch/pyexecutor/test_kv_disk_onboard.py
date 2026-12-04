@@ -47,6 +47,7 @@ from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     CACHE_LEVEL1,
     CacheTier,
+    DiskIoError,
     DiskReadStatus,
     RemoteMemError,
 )
@@ -57,7 +58,14 @@ pytestmark = pytest.mark.cpu_only
 class _FakeKvCache:
     """Answers poll_disk_reads() from a script; the last status repeats."""
 
-    def __init__(self, statuses, prefetch_result=True, prefetch_error=None, is_active=True):
+    def __init__(
+        self,
+        statuses,
+        prefetch_result=True,
+        prefetch_error=None,
+        is_active=True,
+        blocks_migrated=2,
+    ):
         self.statuses = list(statuses)
         self.prefetch_result = prefetch_result
         self.prefetch_error = prefetch_error
@@ -66,6 +74,7 @@ class _FakeKvCache:
         self.closed = False
         self.is_active = is_active
         self.resume_result = True
+        self.blocks_migrated = blocks_migrated
 
     def resume(self, stream):
         return self.resume_result
@@ -133,10 +142,27 @@ def _manager(
     manager._get_storage_statistics = lambda _level: [
         SimpleNamespace(retained_copies=retained_copies)
     ]
+    cache_iter = iter(kv_caches)
+
+    def _start_prefetch_reuse(_scope, _tokens, target):
+        kv_cache = next(cache_iter)
+        try:
+            ok = kv_cache.prefetch(target)
+        except Exception:
+            kv_cache.close()
+            raise
+        if not ok:
+            kv_cache.close()
+            return (None, 0)
+        return (kv_cache, kv_cache.blocks_migrated)
+
     manager.impl = SimpleNamespace(
         cache_tier_list=list(cache_tier_list),
         any_remote_level_failed=False,
+        disk_failure_count=0,
+        has_held_failed_disk_page=False,
         create_kv_cache=Mock(side_effect=list(kv_caches)),
+        start_prefetch_reuse=Mock(side_effect=_start_prefetch_reuse),
         prefetch_reuse=Mock(return_value=True),
         has_disk_resident_prefix=Mock(return_value=False),
         maintain_host_reserve=Mock(return_value=0),
@@ -168,25 +194,27 @@ def test_start_keeps_the_cache_open_while_reads_are_pending():
     assert manager.num_context_onboards == 1
     # A second start for the same request does not match again.
     assert not manager.start_context_onboard(_request(7))
-    assert manager.impl.create_kv_cache.call_count == 1
+    assert manager.impl.start_prefetch_reuse.call_count == 1
 
 
 @pytest.mark.parametrize(
-    ("statuses", "prefetch_result", "expected_failures"),
+    ("statuses", "prefetch_result", "blocks_migrated", "expected_ok", "expected_failures"),
     [
-        ([DiskReadStatus.OK], True, 0),  # Nothing matched on disk.
-        ([DiskReadStatus.PENDING], False, 0),  # The host tier could not take the blocks.
-        ([DiskReadStatus.FAILED], True, 1),  # Immediate disk read failure.
+        ([DiskReadStatus.OK], True, 0, 0, 0),  # Nothing matched on disk.
+        ([DiskReadStatus.OK], True, 2, 1, 0),  # Disk reads completed before first poll.
+        ([DiskReadStatus.PENDING], False, 0, 0, 0),  # The host tier could not take the blocks.
+        ([DiskReadStatus.FAILED], True, 2, 0, 1),  # Immediate disk read failure.
     ],
 )
 def test_start_closes_the_cache_when_there_is_nothing_to_wait_for(
-    statuses, prefetch_result, expected_failures
+    statuses, prefetch_result, blocks_migrated, expected_ok, expected_failures
 ):
-    kv_cache = _FakeKvCache(statuses, prefetch_result)
+    kv_cache = _FakeKvCache(statuses, prefetch_result, blocks_migrated=blocks_migrated)
     manager = _manager(kv_cache)
     assert not manager.start_context_onboard(_request(7))
     assert kv_cache.closed
     assert manager.num_context_onboards == 0
+    assert manager._iter_onboarded_requests == expected_ok
     assert manager._iter_onboard_failures == expected_failures
 
 
@@ -205,7 +233,7 @@ def test_start_is_a_no_op_when_preconditions_are_not_met(block_reuse, disk_tier_
         can_evict=can_evict,
     )
     assert not manager.start_context_onboard(_request(7))
-    manager.impl.create_kv_cache.assert_not_called()
+    manager.impl.start_prefetch_reuse.assert_not_called()
 
 
 def test_start_handles_remote_mem_error_and_closes_transient_cache():
@@ -240,35 +268,30 @@ def test_poll_reports_each_request_once_and_closes_its_cache(final_status):
     assert kv_cache.closed
     assert manager.num_context_onboards == 0
     assert manager.poll_context_onboards() == []
-    assert manager._iter_onboarded_requests == 1
+    assert manager._iter_onboarded_requests == (1 if final_status == DiskReadStatus.OK else 0)
     assert manager._iter_onboard_failures == (1 if final_status == DiskReadStatus.FAILED else 0)
 
 
-def test_check_resumed_disk_reads_waits_on_pending_and_raises_on_failure():
+def test_check_resumed_disk_reads_waits_on_pending():
     ok_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK])
     KVCacheManagerV2._check_resumed_disk_reads(1, ok_cache)
     assert ok_cache.poll_wait_args == [False, True]
 
-    failed_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.FAILED])
-    with pytest.raises(RuntimeError, match="disk read failed for request 2"):
-        KVCacheManagerV2._check_resumed_disk_reads(2, failed_cache)
-    assert failed_cache.poll_wait_args == [False, True]
-
 
 def test_try_allocate_generation_rejects_failed_resumed_disk_read():
-    """Resuming a suspended generation cache routes disk read failures through lost-KV handling."""
+    """Resuming a suspended generation cache routes DiskIoError through lost-KV handling."""
     failed_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.FAILED], is_active=False)
     manager = _manager()
     manager._stream = SimpleNamespace(cuda_stream=0)
     manager._restore_page_index_bufs = Mock()
     manager.kv_cache_map[5] = failed_cache
 
-    with pytest.raises(RuntimeError, match="disk read failed for request 5"):
+    with pytest.raises(DiskIoError, match="disk read failed for request 5"):
         manager.try_allocate_generation(_request(5))
     assert failed_cache.poll_wait_args == [False, True]
     manager._restore_page_index_bufs.assert_not_called()
 
-    # KVCacheV2Scheduler._try_allocate_generation must catch DiskReadError into _lost_kv_error
+    # KVCacheV2Scheduler._try_allocate_generation must catch DiskIoError into _lost_kv_error
     # instead of letting it escape the scheduling loop.
     failed_cache_2 = _FakeKvCache([DiskReadStatus.FAILED], is_active=False)
     manager.kv_cache_map[6] = failed_cache_2
@@ -277,8 +300,24 @@ def test_try_allocate_generation_rejects_failed_resumed_disk_read():
     scheduler._joint_draft_manager = None
     scheduler._lost_kv_error = None
     assert scheduler._try_allocate_generation(_request(6)) is False
-    assert isinstance(scheduler._lost_kv_error, RuntimeError)
+    assert isinstance(scheduler._lost_kv_error, DiskIoError)
     assert "disk read failed for request 6" in str(scheduler._lost_kv_error)
+
+
+def test_scheduler_draft_disk_io_error_reverts_target_and_records_lost_kv():
+    """A DiskIoError in a separate draft pool must revert target growth and set _lost_kv_error."""
+    target_mgr = Mock()
+    target_mgr.try_allocate_generation.return_value = True
+    draft_mgr = Mock()
+    draft_mgr.try_allocate_generation.side_effect = DiskIoError("draft disk read failed")
+    scheduler = KVCacheV2Scheduler.__new__(KVCacheV2Scheduler)
+    scheduler.kv_cache_manager = target_mgr
+    scheduler._joint_draft_manager = draft_mgr
+    scheduler._lost_kv_error = None
+    req = _request(9)
+    assert scheduler._try_allocate_generation(req) is False
+    assert isinstance(scheduler._lost_kv_error, DiskIoError)
+    target_mgr.revert_allocate_generation.assert_called_once_with(req)
 
 
 def test_cancel_free_and_shutdown_close_pending_onboard_caches():
@@ -404,7 +443,8 @@ def test_disk_io_counters_reach_both_iteration_stats_and_periodic_log(monkeypatc
     assert "last 61 s" in line
     assert "wrote 4.00 GiB" in line
     assert "required 2.00 GiB" in line
-    assert "deferred 7" in line
+    assert "host reserve moved 3 pages" in line
+    assert "current deferred shortfall 0" in line
     assert "pending writes 1.00 GiB, peak 5.00 GiB" in line
     assert "failed 1 pages" in line
     assert "retained copies 9" in line
@@ -435,7 +475,14 @@ def test_gating_needs_each_rank_to_schedule_its_own_requests(
 ):
     manager = object.__new__(KVCacheManagerV2)
     manager.mapping = SimpleNamespace(
-        enable_attention_dp=enable_attention_dp, tp_size=tp_size, pp_size=pp_size, cp_size=cp_size
+        enable_attention_dp=enable_attention_dp,
+        tp_size=tp_size,
+        pp_size=pp_size,
+        cp_size=cp_size,
+        has_pp=lambda: pp_size > 1,
+        has_cp=lambda: cp_size > 1,
+        has_tp=lambda: tp_size > 1,
+        tp_group_shares_requests=not enable_attention_dp,
     )
     assert manager.can_gate_context_onboards is expected
 
@@ -511,7 +558,7 @@ def test_executor_gates_disk_hits_when_budget_full_and_releases_non_disk():
 
     PyExecutor._prefetch_for_context_requests(executor)
     assert kv_manager.probed == [1]
-    assert kv_manager.disk_checked == [2, 3]
+    assert kv_manager.disk_checked == [1, 2, 3]
     # Request 2 has no disk prefix so it can be scheduled immediately; request 3 has disk blocks
     # so it stays gated for an onboarding slot rather than falling into a sync Disk->GPU resume.
     assert [r.py_kv_onboard_pending for r in requests] == [True, False, True]
@@ -519,7 +566,7 @@ def test_executor_gates_disk_hits_when_budget_full_and_releases_non_disk():
     # Still reading: nothing new starts, nobody is released, and held request 3 is not re-probed.
     PyExecutor._prefetch_for_context_requests(executor)
     assert kv_manager.probed == [1]
-    assert kv_manager.disk_checked == [2, 3]
+    assert kv_manager.disk_checked == [1, 2, 3]
     assert [r.py_kv_onboard_pending for r in requests] == [True, False, True]
 
     kv_manager.finish(1)
@@ -548,17 +595,23 @@ def test_executor_releases_held_request_when_shared_prefix_already_onboarded():
     assert [r.py_kv_onboard_pending for r in requests] == [False, False]
 
 
-def test_executor_onboards_without_gating_where_it_cannot_gate():
+def test_executor_uses_deterministic_prefetch_on_lockstep_ranks():
+    """Lock-step ranks (can_gate=False) use deterministic prefetch_for_context_tokens without gating."""
     kv_manager = _OnboardingKvManager(on_disk={1}, can_gate=False)
     request = _context_request(1)
     PyExecutor._prefetch_for_context_requests(_executor(kv_manager, [request]))
-    assert kv_manager.probed == [1]
+    assert kv_manager.prefetch_calls == [[1]]
+    assert kv_manager.probed == []
     assert not request.py_kv_onboard_pending
 
 
 def test_executor_falls_back_to_remote_prefetch_without_disk_tier():
     kv_manager = _OnboardingKvManager(on_disk={1, 2, 3}, limit=2, disk_tier_enabled=False)
-    requests = [_context_request(1), _context_request(2), _context_request(3)]
+    requests = [
+        _context_request(1, is_disagg_generation_init_state=True),
+        _context_request(2),
+        _context_request(3),
+    ]
     PyExecutor._prefetch_for_context_requests(_executor(kv_manager, requests))
     assert kv_manager.prefetch_calls == [[1, 2]]
     assert kv_manager.probed == []
@@ -576,8 +629,9 @@ def test_executor_skips_requests_that_cannot_onboard():
         _context_request(5),
     ]
     PyExecutor._prefetch_for_context_requests(_executor(kv_manager, requests))
-    assert kv_manager.probed == [5]
-    assert [r.py_kv_onboard_pending for r in requests] == [False] * 4 + [True]
+    # Request 3 (gen-init) is staged unheld while budget remains; request 5 is gated.
+    assert kv_manager.probed == [3, 5]
+    assert [r.py_kv_onboard_pending for r in requests] == [False, False, False, False, True]
 
 
 def test_executor_onboarding_is_off_with_a_zero_limit():
@@ -678,32 +732,9 @@ def test_scheduler_base_leaves_onboarding_requests_out():
     )
 
 
-@pytest.mark.parametrize("waiting_for_peer", [False, True])
-@pytest.mark.parametrize("onboarding", [False, True])
-def test_gen_first_context_waits_for_both_peer_and_reads(waiting_for_peer, onboarding):
-    """A gen-first context request may onboard while waiting for its peer; either holds it."""
-    scheduler = SimpleNamespace(
-        scheduling_state_range=(
-            LlmRequestState.CONTEXT_INIT,
-            LlmRequestState.GENERATION_TO_COMPLETE,
-        )
-    )
-    state = (
-        LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
-        if waiting_for_peer
-        else LlmRequestState.CONTEXT_INIT
-    )
-    request = SimpleNamespace(
-        state=state,
-        state_value=state.value,
-        is_context_init_state=state == LlmRequestState.CONTEXT_INIT,
-        py_kv_onboard_pending=onboarding,
-    )
-    expected = not waiting_for_peer and not onboarding
-    assert RequestScheduler.is_request_in_schedulable_state(scheduler, request) is expected
-
-
-def _make_v2_scheduler_and_mgr():
+def _make_v2_scheduler_and_mgr(
+    *, recover_lost_kv_per_rank: bool = True, disk_tier_enabled: bool = False
+):
     mgr = Mock()
     mgr.kv_connector_manager = None
     mgr.tokens_per_block = 64
@@ -729,6 +760,9 @@ def _make_v2_scheduler_and_mgr():
     mgr.has_pending_preemption.return_value = False
     mgr.flush_deferred_closes.return_value = False
     mgr.any_remote_level_failed = False
+    mgr.has_remote_cache_level = False
+    mgr._disk_tier_enabled = disk_tier_enabled
+    mgr.impl = SimpleNamespace(disk_failure_count=0)
 
     with patch(
         "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.KVCacheManagerV2",
@@ -739,6 +773,7 @@ def _make_v2_scheduler_and_mgr():
             max_num_tokens=1024,
             kv_cache_manager=mgr,
             scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+            recover_lost_kv_per_rank=recover_lost_kv_per_rank,
         )
     return sched, mgr
 
@@ -806,32 +841,71 @@ def test_v2_scheduler_all_onboarding_does_not_trip_deadlock_detector():
     assert sched._stalled_schedules == 0
 
 
-def test_v2_scheduler_schedule_loop_also_skips_onboarding_context():
-    """Direct _schedule_loop calls also skip requests still onboarding from disk."""
-    sched, mgr = _make_v2_scheduler_and_mgr()
-    onboarding_req = _make_v2_ctx_request(1, onboard_pending=True)
-    ready_req = _make_v2_ctx_request(2, onboard_pending=False)
+def test_lockstep_scheduler_raises_disk_io_error_when_disk_failure_count_advances():
+    """On lock-step ranks, a rank-local disk failure settled between passes stops the scheduler."""
+    sched, mgr = _make_v2_scheduler_and_mgr(recover_lost_kv_per_rank=False, disk_tier_enabled=True)
+    out = sched.schedule_request([], set())
+    assert out.context_requests == []
+    mgr.impl.disk_failure_count = 1
+    with pytest.raises(DiskIoError, match="disk KV cache transfer failed"):
+        sched.schedule_request([], set())
 
-    _, scheduled_ctx, _, _, _, _, _ = sched._schedule_loop([onboarding_req, ready_req], set())
-    assert [r.py_request_id for r in scheduled_ctx] == [2]
-    mgr.prepare_context.assert_called_once_with(ready_req)
+
+def test_rebalance_cancels_onboards_skips_held_failed_page_and_catches_disk_io_error():
+    """Pool rebalance must cancel onboards, skip adjust() on held failed pages, and catch DiskIoError."""
+    req_paused = _request(1)
+    req_pending = _request(2)
+    req_pending.py_kv_onboard_pending = True
+
+    mgr = Mock()
+    mgr._disk_tier_enabled = True
+    mgr.is_request_active.side_effect = lambda rid: rid == 1
+    mgr.resume_request.side_effect = DiskIoError("rebalance disk read failed")
+    mgr.impl = SimpleNamespace(has_held_failed_disk_page=True, adjust=Mock())
+
+    executor = SimpleNamespace(
+        kv_cache_manager=mgr,
+        _defer_generation_only_release=False,
+        active_requests=[req_paused, req_pending],
+        scheduler=SimpleNamespace(recover_lost_kv_per_rank=True),
+        _suspend_padding_dummies_for_rebalance=Mock(return_value=[]),
+        _resume_padding_dummies_after_rebalance=Mock(),
+        _read_kv_cache_capacity=Mock(return_value=16),
+        _kv_cache_capacity=0,
+    )
+    PyExecutor._rebalance_kv_pools_now(executor)
+    mgr.cancel_all_context_onboards.assert_called_once_with()
+    assert req_pending.py_kv_onboard_pending is False
+    mgr.impl.adjust.assert_not_called()
+    mgr.resume_request.assert_called_once_with(req_paused)
 
 
 def test_disk_host_reserve_fraction_policy():
-    """Enable 10% host reserve only when async disk I/O is active without write-through."""
+    """Enable host reserve only when explicitly opted in with async disk I/O and non-lock-step ranks."""
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
-        _DEFAULT_DISK_HOST_RESERVE_FRACTION,
         _disk_host_reserve_fraction,
     )
 
-    cfg = SimpleNamespace(disk_io_threads=8, disk_write_through=False)
-    assert _disk_host_reserve_fraction(cfg, 1 << 30) == _DEFAULT_DISK_HOST_RESERVE_FRACTION
-    assert _disk_host_reserve_fraction(cfg, 0) == 0.0
+    cfg_default = SimpleNamespace(
+        disk_io_threads=8, disk_write_through=False, disk_host_reserve_fraction=0.0
+    )
+    assert _disk_host_reserve_fraction(cfg_default, 1 << 30) == 0.0
 
-    cfg_wt = SimpleNamespace(disk_io_threads=8, disk_write_through=True)
+    cfg_opt_in = SimpleNamespace(
+        disk_io_threads=8, disk_write_through=False, disk_host_reserve_fraction=0.1
+    )
+    assert _disk_host_reserve_fraction(cfg_opt_in, 1 << 30) == 0.1
+    assert _disk_host_reserve_fraction(cfg_opt_in, 0) == 0.0
+    assert _disk_host_reserve_fraction(cfg_opt_in, 1 << 30, lock_step_disk_io=True) == 0.0
+
+    cfg_wt = SimpleNamespace(
+        disk_io_threads=8, disk_write_through=True, disk_host_reserve_fraction=0.1
+    )
     assert _disk_host_reserve_fraction(cfg_wt, 1 << 30) == 0.0
 
-    cfg_sync = SimpleNamespace(disk_io_threads=0, disk_write_through=False)
+    cfg_sync = SimpleNamespace(
+        disk_io_threads=0, disk_write_through=False, disk_host_reserve_fraction=0.1
+    )
     assert _disk_host_reserve_fraction(cfg_sync, 1 << 30) == 0.0
 
 

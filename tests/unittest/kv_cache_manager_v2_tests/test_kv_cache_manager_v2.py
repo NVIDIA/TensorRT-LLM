@@ -13361,13 +13361,21 @@ class TestDiskTierUnfencedAndErrors(TestKVCacheManagerV2):
         self.assertFalse(config.keep_copy_after_restore)
         self.assertFalse(config.write_through)
         self.assertAlmostEqual(config.protected_copy_fraction, 1.0)
-        self.assertTrue(config.direct_io)
+        self.assertFalse(config.direct_io)
         self.assertAlmostEqual(config.host_reserve_fraction, 0.0)
         self.assertEqual(config.max_pending_write_bytes, 8 << 30)
+        self.assertFalse(config.lock_step_disk_io)
         config.validate()
 
         config.host_reserve_fraction = 0.1
+        with self.assertRaises(ValueError):
+            config.validate()
+        config.num_io_threads = 4
         config.validate()
+        config.lock_step_disk_io = True
+        with self.assertRaises(ValueError):
+            config.validate()
+        config.lock_step_disk_io = False
         for bad in (-0.1, 1.0, 1.5, float("nan")):
             config.host_reserve_fraction = bad
             with self.assertRaises(ValueError):

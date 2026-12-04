@@ -335,8 +335,9 @@ public:
     void recordConnectorReuse(int tokenBegin, int tokenEnd);
 
     // Best-effort prefetch active pages to the target cache level. Disk reads into host memory complete
-    // asynchronously without fencing a GPU stream; pollDiskReads() reports their status.
-    bool prefetch(CacheLevel target);
+    // asynchronously without fencing a GPU stream (except in lock-step mode); pollDiskReads() reports their status.
+    // When blocksMigrated is non-null, writes the number of disk blocks migrated by this call.
+    bool prefetch(CacheLevel target, int64_t* blocksMigrated = nullptr);
 
     // Status of pending disk reads for pages held by this cache: kFailed if any page failed disk I/O (returning
     // immediately without waiting for other in-flight reads, even when wait=true; not a full drain), kPending while a

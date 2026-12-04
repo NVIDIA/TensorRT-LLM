@@ -222,7 +222,9 @@ add_tllm_gtest(
   tllm::kv_cache
   $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
   LABELS
-  "unit;batch-manager;host")
+  "unit;batch-manager;host"
+  TIMEOUT
+  120)
 
 add_tllm_gtest(
   coldPageCodecTest

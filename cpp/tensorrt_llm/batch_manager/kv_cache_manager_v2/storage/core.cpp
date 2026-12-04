@@ -26,6 +26,7 @@
 #include <cerrno>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
@@ -553,17 +554,13 @@ Address HostSlotPool::slotAddress(SlotId slot) const
 
 DiskSlotPool::DiskSlotPool(std::string const& directory, size_t slotSize, SlotCount numSlots, bool directIo)
     : SlotPoolBase(slotSize)
+    , mDirectory(directory)
+    , mWantDirectIo(directIo && slotSize > 0 && slotSize % kDirectIoAlignment == 0)
 {
-    bool const wantDirect = directIo && slotSize > 0 && slotSize % kDirectIoAlignment == 0;
-    // Try O_TMPFILE first, fall back to mkstemp.
+    // Always open buffered first so initial posix_fallocate/ftruncate works on filesystems without native fallocate
+    // (where glibc's byte-write fallback fails with EINVAL under O_DIRECT).
     int const baseFlags = O_TMPFILE | O_RDWR | O_EXCL;
-    mFd = ::open(directory.c_str(), baseFlags | (wantDirect ? O_DIRECT : 0), 0664);
-    mDirectIo = wantDirect && mFd >= 0;
-    if (mFd < 0 && wantDirect && errno == EINVAL)
-    {
-        // The filesystem refuses O_DIRECT (e.g., tmpfs); buffered I/O still works.
-        mFd = ::open(directory.c_str(), baseFlags, 0664);
-    }
+    mFd = ::open(directory.c_str(), baseFlags, 0664);
     if (mFd < 0)
     {
         if (errno == EOPNOTSUPP)
@@ -576,23 +573,69 @@ DiskSlotPool::DiskSlotPool(std::string const& directory, size_t slotSize, SlotCo
                 throw DiskOOMError("DiskSlotPool: mkstemp failed: " + std::string(std::strerror(errno)));
             }
             ::unlink(tmpl);
-            if (wantDirect)
-            {
-                int const flags = ::fcntl(mFd, F_GETFL);
-                mDirectIo = flags >= 0 && ::fcntl(mFd, F_SETFL, flags | O_DIRECT) == 0;
-            }
         }
         else
         {
             throw DiskOOMError("DiskSlotPool: open O_TMPFILE failed: " + std::string(std::strerror(errno)));
         }
     }
-    if (wantDirect && !mDirectIo)
+    if (directIo && !mWantDirectIo)
     {
         TLLM_LOG_INFO(
-            "KVCacheManagerV2: %s does not accept O_DIRECT; the disk tier uses buffered I/O.", directory.c_str());
+            "KVCacheManagerV2: disk tier at %s requested O_DIRECT, but slot size %zu is not a multiple of %zu; "
+            "using buffered I/O.",
+            directory.c_str(), slotSize, kDirectIoAlignment);
     }
     resize(numSlots);
+}
+
+void DiskSlotPool::probeAndEnableDirectIo()
+{
+    mDirectIoProbed = true;
+    int const origFlags = ::fcntl(mFd, F_GETFL);
+    if (origFlags < 0 || ::fcntl(mFd, F_SETFL, origFlags | O_DIRECT) != 0)
+    {
+        TLLM_LOG_INFO("KVCacheManagerV2: %s rejected O_DIRECT (%s); the disk tier uses buffered I/O.",
+            mDirectory.c_str(), std::strerror(errno));
+        mDirectIo = false;
+        return;
+    }
+    // Probe one 4 KiB-aligned pwrite + pread at offset 0: some filesystems accept fcntl(O_DIRECT) but reject
+    // 4 KiB-aligned I/O at transfer time.
+    void* rawProbe = nullptr;
+    bool probeOk = ::posix_memalign(&rawProbe, kDirectIoAlignment, kDirectIoAlignment) == 0 && rawProbe != nullptr;
+    int probeErr = probeOk ? 0 : ENOMEM;
+    if (probeOk)
+    {
+        std::memset(rawProbe, 0, kDirectIoAlignment);
+        ssize_t const written = ::pwrite(mFd, rawProbe, kDirectIoAlignment, 0);
+        if (written != static_cast<ssize_t>(kDirectIoAlignment))
+        {
+            probeOk = false;
+            probeErr = errno != 0 ? errno : EIO;
+        }
+        else
+        {
+            ssize_t const readBytes = ::pread(mFd, rawProbe, kDirectIoAlignment, 0);
+            if (readBytes != static_cast<ssize_t>(kDirectIoAlignment))
+            {
+                probeOk = false;
+                probeErr = errno != 0 ? errno : EIO;
+            }
+        }
+        std::free(rawProbe);
+    }
+    if (!probeOk)
+    {
+        static_cast<void>(::fcntl(mFd, F_SETFL, origFlags));
+        mDirectIo = false;
+        TLLM_LOG_INFO(
+            "KVCacheManagerV2: %s failed 4 KiB O_DIRECT probe (%s); the disk tier falls back to buffered I/O.",
+            mDirectory.c_str(), std::strerror(probeErr));
+        return;
+    }
+    mDirectIo = true;
+    TLLM_LOG_INFO("KVCacheManagerV2: disk tier at %s enabled O_DIRECT (slot_size=%zu).", mDirectory.c_str(), mSlotSize);
 }
 
 DiskSlotPool::~DiskSlotPool()
@@ -611,9 +654,17 @@ void DiskSlotPool::destroy()
     {
         // This file's transfers are normally done by now: the pool group synchronizes its slots' ready events, which
         // are recorded after each transfer's completion wait, before destroying them. The wait guards the descriptor
-        // against any piece still in flight. It is process-wide, so it also waits for other managers' disk I/O.
-        waitForDiskIo();
-        ::close(mFd);
+        // against any piece still in flight. If waiting was abandoned after a sticky CUDA context error, intentionally
+        // leak the descriptor so an already-started host callback cannot access a closed or reused fd.
+        if (waitForDiskIo())
+        {
+            ::close(mFd);
+        }
+        else
+        {
+            TLLM_LOG_WARNING(
+                "KVCacheManagerV2: leaking disk pool fd %d during teardown after sticky CUDA context error.", mFd);
+        }
         mFd = kBadFileDescriptor;
     }
     mNumSlots = SlotCount{0};
@@ -621,9 +672,36 @@ void DiskSlotPool::destroy()
 
 void DiskSlotPool::resize(SlotCount newNumSlots)
 {
+    // Clear O_DIRECT around posix_fallocate/ftruncate so glibc's byte-write fallback on filesystems without native
+    // fallocate cannot fail with EINVAL, and restore O_DIRECT on exit.
+    int savedFlags = -1;
+    bool clearedDirect = false;
+    if (mDirectIo)
+    {
+        savedFlags = ::fcntl(mFd, F_GETFL);
+        if (savedFlags >= 0 && (savedFlags & O_DIRECT) != 0)
+        {
+            clearedDirect = ::fcntl(mFd, F_SETFL, savedFlags & ~O_DIRECT) == 0;
+        }
+    }
+    auto restoreDirect = FuncGuard(
+        [this, savedFlags, clearedDirect]()
+        {
+            if (clearedDirect && ::fcntl(mFd, F_SETFL, savedFlags) != 0)
+            {
+                mDirectIo = false;
+                TLLM_LOG_WARNING("KVCacheManagerV2: failed to restore O_DIRECT after resize on %s; using buffered I/O.",
+                    mDirectory.c_str());
+            }
+        });
     // Recorded only once the file really changed size: resizeFile throws without resizing.
     resizeFile(mFd, slotCountToSizeT(newNumSlots) * mSlotSize);
     mNumSlots = newNumSlots;
+    restoreDirect.run();
+    if (mWantDirectIo && !mDirectIoProbed && newNumSlots > 0)
+    {
+        probeAndEnableDirectIo();
+    }
 }
 
 Address DiskSlotPool::slotAddress(SlotId slot) const
