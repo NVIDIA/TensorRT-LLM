@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Declarative GMEM workspace shared by host layout and device access."""
 
 import copy
@@ -132,7 +134,9 @@ class DeviceWorkspace:
         # other copy, which call n - 1 used and every peer finished writing before call n - 1's metadata wait passed,
         # so no publish barrier and no shared reset are needed after the drain.
         self._tail_parity = False
+        self._local_tail_parity = False
         self._parity_offset = None
+        self._local_parity_offset = None
         self._epoch_value = None
 
     def __extract_mlir_values__(self) -> list:
@@ -147,11 +151,17 @@ class DeviceWorkspace:
 
     tail_epoch_region = "workspace.tail_parity_epoch"
 
-    def enable_tail_parity(self) -> None:
-        """Keep two copies of the shared tail-reset block, selected per call by the epoch parity."""
+    @property
+    def local_tail_parity(self) -> bool:
+        """True when local tail-reset counters are also double-buffered by call epoch parity."""
+        return self._local_tail_parity
+
+    def enable_tail_parity(self, *, local_tail_parity: bool = False) -> None:
+        """Keep two copies of the shared (and optionally local) tail-reset block, selected by epoch parity."""
         if self._finalized:
             raise RuntimeError("enable_tail_parity() must precede finalize().")
         self._tail_parity = True
+        self._local_tail_parity = bool(local_tail_parity)
 
     @property
     def separate_tmp(self) -> bool:
@@ -291,17 +301,28 @@ class DeviceWorkspace:
                     self._tail_leading[buffer_space] = cursor
             self._total[buffer_space] = round_up(cursor, 16)
         if self._tail_parity:
-            # Second copy of the shared tail-reset block right after the first one; everything else moves up, by a
-            # multiple of the largest alignment it declares.
-            block = self._tail_leading["shared"]
-            if block > 0:
-                moved = [region for region in self._registered["shared"] if region.reset != "tail_reset"]
-                shift = round_up(block, max((region.byte_alignment for region in moved), default=16))
-                for region in moved:
-                    self._offset[region.name] += shift
-                self._zero_leading["shared"] += shift
-                self._total["shared"] += shift
+            # Second copy of the shared (and optionally local) tail-reset block right after the first one;
+            # everything else in that space moves up by a multiple of the largest alignment it declares.
+            for space, enabled in (("shared", True), ("local", self._local_tail_parity)):
+                if not enabled:
+                    continue
+                block = self._tail_leading[space]
+                if block > 0:
+                    moved = [region for region in self._registered[space] if region.reset != "tail_reset"]
+                    shift = round_up(block, max((region.byte_alignment for region in moved), default=16))
+                    for region in moved:
+                        self._offset[region.name] += shift
+                    self._zero_leading[space] += shift
+                    self._total[space] += shift
         for alias, target in self._aliases:
+            target_region = self._region_by_name[target]
+            if target_region.reset == "tail_reset" and (
+                (self._tail_parity and target_region.buffer_space == "shared")
+                or (self._local_tail_parity and target_region.buffer_space == "local")
+            ):
+                raise ValueError(
+                    f"Alias {alias.name!r} cannot target parity-double-buffered tail_reset region {target!r}."
+                )
             stride = alias.stride
             nbytes = (_footprint_from_shape_stride(alias.shape, stride) * int(alias.dtype.width) + 7) // 8
             if nbytes > self._nbytes[target]:
@@ -407,10 +428,13 @@ class DeviceWorkspace:
             epoch = cute.arch.load(self._epoch_ptr(), Int32, sem="relaxed", scope="gpu")
             self._epoch_value = epoch
             self._parity_offset = Int64(epoch & Int32(1)) * Int64(self._tail_leading["shared"])
+            if cutlass.const_expr(self._local_tail_parity):
+                self._local_parity_offset = Int64(epoch & Int32(1)) * Int64(self._tail_leading["local"])
 
     def remove_device_members(self) -> None:
         self._base = {"local": None, "shared": None, "tmp": None}
         self._parity_offset = None
+        self._local_parity_offset = None
         self._epoch_value = None
 
     @cute.jit
@@ -429,22 +453,17 @@ class DeviceWorkspace:
         cute.arch.store(self._epoch_ptr(), value, sem="relaxed", scope="gpu")
 
     @cute.jit
-    def reset_next_tail_shared(self, tid: Int32, total_threads: int) -> None:
-        """Zero the shared tail-reset copy the NEXT call uses (the one the previous call used)."""
-        block = self._tail_leading["shared"]
-        num_vectors = block // 16
+    def _zero_tail_span(self, base_address: Int64, num_vectors: int, tid: Int32, total_threads: int) -> None:
+        """Zero ``num_vectors`` contiguous 16-byte vectors starting at ``base_address``."""
         if cutlass.const_expr(num_vectors > 0):
-            next_base = self._base["shared"].toint() + (Int64(block) - self._parity_offset)
             vectors = cute.make_tensor(
-                cute.make_ptr(Int32, next_base, AddressSpace.gmem, assumed_align=16),
+                cute.make_ptr(Int32, base_address, AddressSpace.gmem, assumed_align=16),
                 cute.make_layout((num_vectors, 4), stride=(4, 1)),
             )
             zero = cute.make_rmem_tensor((4,), Int32)
             for element in cutlass.range_constexpr(4):
                 zero[element] = Int32(0)
-            store_atom = cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(), Int32, num_bits_per_copy=128
-            )
+            store_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), Int32, num_bits_per_copy=128)
             reset_round_count = ceil_div(num_vectors, total_threads)
             for reset_round in cutlass.range_constexpr(reset_round_count):
                 vector_index = Int32(reset_round * total_threads) + tid
@@ -452,12 +471,38 @@ class DeviceWorkspace:
                     cute.copy(store_atom, zero, vectors[vector_index, None])
 
     @cute.jit
+    def reset_next_tail_shared(self, tid: Int32, total_threads: int) -> None:
+        """Zero the shared tail-reset copy the NEXT call uses (the one the previous call used)."""
+        block = self._tail_leading["shared"]
+        num_vectors = block // 16
+        if cutlass.const_expr(num_vectors > 0):
+            next_base = self._base["shared"].toint() + (Int64(block) - self._parity_offset)
+            self._zero_tail_span(next_base, num_vectors, tid, total_threads)
+
+    @cute.jit
+    def reset_next_tail_local(self, tid: Int32, total_threads: int) -> None:
+        """Zero the local tail-reset copy the NEXT call uses (double-buffered via local tail parity)."""
+        block = self._tail_leading["local"]
+        num_vectors = block // 16
+        if cutlass.const_expr(self._local_tail_parity and num_vectors > 0):
+            next_base = self._base["local"].toint() + (Int64(block) - self._local_parity_offset)
+            self._zero_tail_span(next_base, num_vectors, tid, total_threads)
+
+    @cute.jit
     def ptr(self, name: str) -> cute.Pointer:
         region = self._region_by_name[name]
         base = self._base[region.buffer_space]
         address = base.toint() + Int64(self._offset[name])
         if cutlass.const_expr(self._tail_parity and region.buffer_space == "shared" and region.reset == "tail_reset"):
+            if cutlass.const_expr(self._parity_offset is None):
+                raise RuntimeError(f"Region {name!r} requires read_epoch=True under shared tail parity.")
             address = address + self._parity_offset
+        elif cutlass.const_expr(
+            self._local_tail_parity and region.buffer_space == "local" and region.reset == "tail_reset"
+        ):
+            if cutlass.const_expr(self._local_parity_offset is None):
+                raise RuntimeError(f"Region {name!r} requires read_epoch=True under local tail parity.")
+            address = address + self._local_parity_offset
         return cute.make_ptr(region.dtype, address, AddressSpace.gmem, assumed_align=self._byte_alignment[name])
 
     @cute.jit
@@ -479,6 +524,16 @@ class DeviceWorkspace:
         element_bytes = region.dtype.width // 8
         byte_index = Int64(index) * Int64(element_bytes) + Int64(self._offset[name])
         address = self._base[region.buffer_space].toint() + byte_index
+        if cutlass.const_expr(self._tail_parity and region.buffer_space == "shared" and region.reset == "tail_reset"):
+            if cutlass.const_expr(self._parity_offset is None):
+                raise RuntimeError(f"Region {name!r} requires read_epoch=True under shared tail parity.")
+            address = address + self._parity_offset
+        elif cutlass.const_expr(
+            self._local_tail_parity and region.buffer_space == "local" and region.reset == "tail_reset"
+        ):
+            if cutlass.const_expr(self._local_parity_offset is None):
+                raise RuntimeError(f"Region {name!r} requires read_epoch=True under local tail parity.")
+            address = address + self._local_parity_offset
         return cute.make_ptr(region.dtype, address, AddressSpace.gmem, assumed_align=element_bytes)
 
     @cute.jit
@@ -490,19 +545,7 @@ class DeviceWorkspace:
     def reset_tail_space(self, buffer_space: BufferSpace, tid: Int32, total_threads: int) -> None:
         num_vectors = self._tail_leading[buffer_space] // 16
         if cutlass.const_expr(num_vectors > 0):
-            vectors = cute.make_tensor(
-                cute.make_ptr(Int32, self._base[buffer_space].toint(), AddressSpace.gmem, assumed_align=16),
-                cute.make_layout((num_vectors, 4), stride=(4, 1)),
-            )
-            zero = cute.make_rmem_tensor((4,), Int32)
-            for element in cutlass.range_constexpr(4):
-                zero[element] = Int32(0)
-            store_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), Int32, num_bits_per_copy=128)
-            reset_round_count = ceil_div(num_vectors, total_threads)
-            for reset_round in cutlass.range_constexpr(reset_round_count):
-                vector_index = Int32(reset_round * total_threads) + tid
-                if vector_index < Int32(num_vectors):
-                    cute.copy(store_atom, zero, vectors[vector_index, None])
+            self._zero_tail_span(self._base[buffer_space].toint(), num_vectors, tid, total_threads)
 
     def _require_finalized(self) -> None:
         if not self._finalized:

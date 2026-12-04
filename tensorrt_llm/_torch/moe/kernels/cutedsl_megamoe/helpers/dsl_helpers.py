@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """General-purpose CuTe DSL helpers."""
 
 from typing import Callable, Literal, Optional, Union
@@ -109,9 +111,12 @@ def spin_wait(
 
     if wait_required:
         value = cute.arch.load(pointer, pointer.dtype, sem="acquire", scope=scope)
-        while not condition(value):
-            nanosleep(sleep_cycles)
-            value = cute.arch.load(pointer, pointer.dtype, sem="acquire", scope=scope)
+        if not condition(value):
+            while not condition(value):
+                if cutlass.const_expr(sleep_cycles > 0):
+                    nanosleep(sleep_cycles)
+                value = cute.arch.load(pointer, pointer.dtype, sem="relaxed", scope=scope)
+            _ = cute.arch.load(pointer, pointer.dtype, sem="acquire", scope=scope)
 
 
 class ReadyFlag:

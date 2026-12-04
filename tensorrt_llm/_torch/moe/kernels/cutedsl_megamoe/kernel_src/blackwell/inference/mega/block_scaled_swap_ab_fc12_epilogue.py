@@ -1139,6 +1139,7 @@ class SwapABGatedActEpilogue(KernelComponent):
         self.fc2_output_is_local = not self.communication_enabled or self.token_back_push_data
         self.fc2_use_tma = self.fc2_use_bulk and self.fc2_output_is_local
         self.fc2_use_ublk = self.fc2_use_bulk and not self.fc2_output_is_local
+        self.fc2_wait_read = (not self.publish_fc2_done) and self.fc2_use_bulk
         if self.fc2_output_ring_blocks > 0 and not (self.token_back_push_data and self.fc2_use_tma):
             # Only there is a row of the FC2 output a row of a ring slot: every other store addresses the pool
             # row of its token, for the caller's output or for the metadata of the token it pushes.
@@ -1703,7 +1704,16 @@ class SwapABGatedActEpilogue(KernelComponent):
                 work_tile_info = sched_consumer.consume_work()
 
             # Every asynchronous store commits at issue; drain before completion or scratch reuse.
-            cute.arch.cp_async_bulk_wait_group(0)
+            if cutlass.const_expr(self.fc2_wait_read):
+                needs_global_wait = cur_was_linear1 or (
+                    cur_was_shared and prev_work_tile_info.phase == cutlass.Int32(BlockPhase.SharedLinear1)
+                )
+                if needs_global_wait:
+                    cute.arch.cp_async_bulk_wait_group(0)
+                else:
+                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+            else:
+                cute.arch.cp_async_bulk_wait_group(0)
             # _fence_rel_gpu()
             wait_only_named_barrier.arrive_and_wait()
 
@@ -1724,6 +1734,9 @@ class SwapABGatedActEpilogue(KernelComponent):
                 flag_tracker = fc2_epi.signal_fc2_done(prev_work_tile_info, work_tile_info, flag_tracker)
         # Tail flush
         flag_tracker.fire()
+        if cutlass.const_expr(self.fc2_wait_read):
+            cute.arch.cp_async_bulk_wait_group(0)
+            wait_only_named_barrier.arrive_and_wait()
 
 
 class _ImmutableAfterInit:
