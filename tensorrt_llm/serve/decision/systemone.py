@@ -54,6 +54,7 @@ Text = Annotated[
 
 # The limit applies to both the wire body and the decompressed body.
 MAX_BODY_BYTES = 32 << 20
+MAX_QUESTIONS = 400
 _ZSTD_WINDOW_LOG_MAX = 23  # 8 MiB
 _MAX_DEPTH = 64
 _MAX_VALIDATION_ERRORS = 20
@@ -249,8 +250,21 @@ def decode_body(data: bytes, encodings: list[str]) -> tuple[bytes, Any]:
     except ValueError as exc:
         raise SystemOneBodyError(400, f"Invalid JSON request body: {exc}") from exc
     if isinstance(body, dict):
-        _check_depth(body.get("state"))
         questions = body.get("questions")
+        if isinstance(questions, dict) and len(questions) > MAX_QUESTIONS:
+            raise SystemOneValidationError(
+                [
+                    {
+                        "loc": ["body", "questions"],
+                        "msg": (
+                            f"Dictionary should have at most {MAX_QUESTIONS} items "
+                            f"after validation, not {len(questions)}"
+                        ),
+                        "type": "too_long",
+                    }
+                ]
+            )
+        _check_depth(body.get("state"))
         if isinstance(questions, dict):
             for question in questions.values():
                 if isinstance(question, dict):
@@ -322,7 +336,7 @@ def _check_unsupported_fields(data: Any) -> Any:
 class _SystemOneEnvelope(_RequestModel):
     model: str
     state: Text
-    questions: dict[str, Any] = Field(min_length=1)
+    questions: dict[str, Any] = Field(min_length=1, max_length=MAX_QUESTIONS)
 
     @model_validator(mode="before")
     @classmethod
@@ -333,7 +347,19 @@ class _SystemOneEnvelope(_RequestModel):
 class SystemOneRequest(_RequestModel):
     model: str
     state: Text
-    questions: dict[str, SystemQuestion] = Field(min_length=1)
+    questions: dict[str, SystemQuestion] = Field(min_length=1, max_length=MAX_QUESTIONS)
+
+    @field_validator("questions", mode="before")
+    @classmethod
+    def _bound_questions(cls, value: Any) -> Any:
+        if isinstance(value, dict) and len(value) > MAX_QUESTIONS:
+            raise PydanticCustomError(
+                "too_long",
+                f"Dictionary should have at most {MAX_QUESTIONS} items after validation, "
+                "not {actual_length}",
+                {"actual_length": len(value)},
+            )
+        return value
 
     @model_validator(mode="before")
     @classmethod

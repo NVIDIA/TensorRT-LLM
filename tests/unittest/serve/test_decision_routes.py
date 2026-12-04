@@ -605,16 +605,44 @@ def test_systemone_validation_errors_are_bounded_and_truncated(serve_env, scorin
     assert len(detail) == 1
     assert detail[0]["type"] == "too_long"
 
-    # 100,000 unknown-type questions -> stopped at 20 errors.
-    many_bad = {f"q{i}": {"type": "unknown"} for i in range(100_000)}
+    # 50 unknown-type questions (within 400 cap) -> stopped at 20 errors.
+    many_bad = {f"q{i}": {"type": "unknown"} for i in range(50)}
     res = client.post(
         "/v1/systemone",
-        content=json.dumps({"model": server.model, "state": "x", "questions": many_bad}).encode(),
-        headers={"content-type": "application/json"},
+        json={"model": server.model, "state": "x", "questions": many_bad},
     )
     assert res.status_code == 422
     assert len(res.json()["detail"]) == 20
+
+    # Over 400 questions (401 and 100,000) -> single too_long error before per-question traversal.
+    for count in (401, 100_000):
+        too_many = {f"q{i}": {"type": "noul"} for i in range(count)}
+        res = client.post(
+            "/v1/systemone",
+            content=json.dumps(
+                {"model": server.model, "state": "x", "questions": too_many}
+            ).encode(),
+            headers={"content-type": "application/json"},
+        )
+        assert res.status_code == 422
+        assert res.json()["detail"] == [
+            {
+                "loc": ["body", "questions"],
+                "msg": f"Dictionary should have at most 400 items after validation, not {count}",
+                "type": "too_long",
+            }
+        ]
     scoring.assert_not_awaited()
+
+    # Exactly 400 questions are accepted.
+    scoring.return_value = [ReadResult([0.75, 0.25], 1)] * 400
+    ok_400 = {f"q{i}": {"type": "noul"} for i in range(400)}
+    res = client.post(
+        "/v1/systemone",
+        json={"model": server.model, "state": "x", "questions": ok_400},
+    )
+    assert res.status_code == 200, res.text
+    assert len(res.json()["answers"]) == 400
 
 
 def test_systemone_prevalidated_request_reaches_handler_unchanged(serve_env, monkeypatch, scoring):
