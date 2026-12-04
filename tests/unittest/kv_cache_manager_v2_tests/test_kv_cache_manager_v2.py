@@ -7296,14 +7296,7 @@ class TestNoBatching(TestKVCacheManagerV2):
                     kv_cache.close()
         s.take_finish_event()
 
-    @parameterized.expand(
-        [
-            (False, False, False),
-            (False, True, True),
-            (True, False, True),
-            (True, True, False),
-        ]
-    )
+    @parameterized.expand(list(itertools.product([False, True], repeat=3)))
     # @assert_no_ref_cycle
     def test_naive(
         self,
@@ -9388,14 +9381,29 @@ class TestClampMaxSeqLenForMem(unittest.TestCase):
         )
         stats = split.get_storage_statistics()
         self.assertEqual(len(stats), 2)
-        self.assertGreater(
-            split.clamp_max_seq_len_for_mem(batch_size=1, token_num_upper_bound=256), 0
-        )
-        # With batch_size > min pool group total, no sequence length fits.
+        mapping = split.get_life_cycle_pool_group_indices()
+        swa_slots = stats[mapping[split.get_layer_group_id(LayerId(0))]].total
+        full_slots = stats[mapping[split.get_layer_group_id(LayerId(1))]].total
+        self.assertGreaterEqual(swa_slots, 2)
+        self.assertGreaterEqual(full_slots, 2)
         self.assertEqual(
-            split.clamp_max_seq_len_for_mem(
-                batch_size=min(s.total for s in stats) + 1, token_num_upper_bound=256
-            ),
+            split.clamp_max_seq_len_for_mem(batch_size=1, token_num_upper_bound=256),
+            min(256, full_slots * self.TOKENS_PER_BLOCK),
+        )
+        self.assertEqual(
+            split.clamp_max_seq_len_for_mem(batch_size=2, token_num_upper_bound=256),
+            min(256, (full_slots - 1) * self.TOKENS_PER_BLOCK),
+        )
+        # SWA with window == TOKENS_PER_BLOCK needs 1 slot for any length, so min_slots
+        # sequences leave 1 SWA slot and (full_slots - min_slots + 1) full-attention slots;
+        # min_slots + 1 exhausts the tighter pool group and clamps to 0.
+        min_slots = min(swa_slots, full_slots)
+        self.assertEqual(
+            split.clamp_max_seq_len_for_mem(batch_size=min_slots, token_num_upper_bound=256),
+            min(256, (full_slots - (min_slots - 1)) * self.TOKENS_PER_BLOCK),
+        )
+        self.assertEqual(
+            split.clamp_max_seq_len_for_mem(batch_size=min_slots + 1, token_num_upper_bound=256),
             0,
         )
 
