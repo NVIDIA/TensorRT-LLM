@@ -489,65 +489,54 @@ def dense_staging_low_formats(kv_dtype: object) -> tuple[str, ...]:
     return ()
 
 
-def dense_staging_unsupported_reasons(
-    *,
-    kv_dtype: object = None,
-    attn_backend: Optional[str] = None,
-    sm_major: Optional[int] = None,
-    cp_size: int = 1,
-    max_beam_width: int = 1,
-    separate_draft_manager: bool = False,
-    num_kv_shared_layers: int = 0,
-    head_dims: Sequence[int] = (),
-    kv_factors: Sequence[int] = (),
-    sparse_algorithm: Optional[str] = None,
-    fmha_libraries: Sequence[str] = (),
-    layer_dtypes: Sequence[object] = (),
-    dynamic_tree: bool = False,
-) -> list[str]:
-    """Why a deployment cannot read a low-precision GPU level through the staging (empty = it can)."""
+def dense_staging_unsupported_reasons(facts: object) -> list[str]:
+    """Why a deployment (``CacheLevelsFacts``) cannot read a low-precision GPU level through main's staging copy
+    (empty = it can)."""
     reasons = []
+    kv_dtype = getattr(facts, "kv_dtype", None)
     if kv_dtype is not None and not dense_staging_low_formats(kv_dtype):
         reasons.append(
             f"the KV cache dtype {kv_dtype} has no lower-precision page format (level 0 must be FP8, BF16 or FP16)"
         )
-    if len(set(layer_dtypes)) > 1:
-        reasons.append("the layer specs have several KV dtypes")
-    if attn_backend is not None and str(attn_backend).upper() not in ("TRTLLM", "FLASHINFER"):
+    # The class the built model resolved (TrtllmAttention, FlashInferAttention), else the argument.
+    backend = str(
+        getattr(facts, "attn_backend_cls", None) or getattr(facts, "attn_backend", None) or ""
+    )
+    if backend and "trtllm" not in backend.lower() and "flashinfer" not in backend.lower():
         reasons.append(
-            f"the {attn_backend} attention backend does not run on the staging copy (TRTLLM and FLASHINFER do)"
+            f"the {backend} attention backend does not run on the staging copy (TRTLLM and FLASHINFER do)"
         )
-    if sm_major is not None and sm_major not in (10, 12):
+    sm_version = getattr(facts, "sm_version", None)
+    if sm_version is not None and int(sm_version) // 10 not in (10, 12):
         reasons.append("the staging conversion kernel needs a Blackwell GPU")
-    if cp_size > 1:
-        reasons.append("context parallelism: the Helix generation path does not enter the staging")
-    if max_beam_width > 1:
+    if getattr(facts, "cp_helix", False):
+        reasons.append(
+            "HELIX context parallelism: the Helix generation path does not enter the staging"
+        )
+    if int(getattr(facts, "max_beam_width", 1) or 1) > 1:
         reasons.append("beam search is not validated on the staging copy")
-    if dynamic_tree:
+    if getattr(getattr(facts, "spec_config", None), "use_dynamic_tree", False):
         # Main refuses the same for the mixed precision and the cold-page window that use this staging.
         reasons.append(
             "dynamic-tree speculative decoding moves accepted KV rows inside the cache pools, which the "
             "staging copy does not follow"
         )
-    if separate_draft_manager:
+    if getattr(facts, "separate_draft_kv", False):
         reasons.append(
             "a separate draft KV cache manager has no staging of its own in this version"
         )
-    if num_kv_shared_layers:
+    if int(getattr(facts, "num_kv_shared_layers", 0) or 0):
         reasons.append(
             "layers that read another layer's KV stay on the native path in main's staging"
         )
-    if any(int(head_dim) % 16 for head_dim in head_dims):
-        reasons.append("a head dimension that is not a multiple of 16")
-    if len(set(int(kv_factor) for kv_factor in kv_factors)) > 1:
-        reasons.append("K / V layers and key-only layers in one manager")
-    if sparse_algorithm:
+    sparse = getattr(getattr(facts, "sparse_attention_config", None), "algorithm", None)
+    if sparse:
         reasons.append(
-            f"the {sparse_algorithm} sparse attention keeps a second table derived from the level-0 block table"
+            f"the {sparse} sparse attention keeps a second table derived from the level-0 block table"
         )
     blocked = [
         name
-        for name in fmha_libraries
+        for name in enabled_opt_in_fmha_libraries()
         if name in ("flash_attn4_generation", "sampling_shared_prefix", "beam_shared_prefix")
     ]
     if blocked:
@@ -610,34 +599,4 @@ def dense_staging_reasons(manager_cls: type, facts: object) -> list:
             f"context ({', '.join(outside)}): they would read a block of the low GPU level as a level-0 block. "
             "Only modules that are main's Attention or MLA enter it"
         ]
-    backend = getattr(facts, "attn_backend_cls", None) or getattr(facts, "attn_backend", None)
-    if backend is not None:
-        # The class the built model resolved (TrtllmAttention, FlashInferAttention) or the argument.
-        lowered = str(backend).lower()
-        backend = (
-            "TRTLLM"
-            if "trtllm" in lowered
-            else "FLASHINFER"
-            if "flashinfer" in lowered
-            else backend
-        )
-    sparse = getattr(facts, "sparse_attention_config", None)
-    sm_version = getattr(facts, "sm_version", None)
-    reasons = dense_staging_unsupported_reasons(
-        kv_dtype=getattr(facts, "kv_dtype", None),
-        attn_backend=backend,
-        sm_major=None if sm_version is None else int(sm_version) // 10,
-        max_beam_width=int(getattr(facts, "max_beam_width", 1) or 1),
-        separate_draft_manager=bool(getattr(facts, "separate_draft_kv", False)),
-        num_kv_shared_layers=int(getattr(facts, "num_kv_shared_layers", 0) or 0),
-        head_dims=getattr(facts, "head_dims", ()) or (),
-        sparse_algorithm=getattr(sparse, "algorithm", None),
-        fmha_libraries=enabled_opt_in_fmha_libraries(),
-        layer_dtypes=("several", "dtypes") if getattr(facts, "mixed_layer_dtypes", False) else (),
-        dynamic_tree=bool(getattr(getattr(facts, "spec_config", None), "use_dynamic_tree", False)),
-    )
-    if getattr(facts, "cp_helix", False):
-        reasons.append(
-            "HELIX context parallelism: the Helix generation path does not enter the staging"
-        )
-    return reasons
+    return dense_staging_unsupported_reasons(facts)

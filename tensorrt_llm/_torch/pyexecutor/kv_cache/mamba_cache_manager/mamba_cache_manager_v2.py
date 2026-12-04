@@ -212,27 +212,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         if not cls._cache_levels_staging_declared():
             reasons = [f"{cls.__name__} has not declared cache_levels_attention_enters_staging"]
         else:
-            backend = str(facts.attn_backend_cls or facts.attn_backend or "").lower()
-            backend = (
-                "TRTLLM"
-                if "trtllm" in backend
-                else "FLASHINFER"
-                if "flashinfer" in backend
-                else None
-            )
-            sparse = getattr(facts, "sparse_attention_config", None)
-            reasons = dense_staging_unsupported_reasons(
-                kv_dtype=facts.kv_dtype,
-                attn_backend=backend,
-                sm_major=None if facts.sm_version is None else int(facts.sm_version) // 10,
-                max_beam_width=facts.max_beam_width,
-                separate_draft_manager=bool(facts.separate_draft_kv),
-                sparse_algorithm=getattr(sparse, "algorithm", None),
-            )
-            if facts.cp_helix:
-                reasons.append(
-                    "HELIX context parallelism: the Helix generation path does not enter the staging"
-                )
+            reasons = dense_staging_unsupported_reasons(facts)
             if facts.spec_config is not None:
                 reasons.append(
                     "speculative decoding on a hybrid manager was not validated with gpu.lo"
