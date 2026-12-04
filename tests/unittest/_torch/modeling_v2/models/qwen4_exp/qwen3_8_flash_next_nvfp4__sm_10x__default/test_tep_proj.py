@@ -78,7 +78,7 @@ def test_shared_expert(monkeypatch, tep_proj, decode, rows, expected):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "value, tep_proj, expected, warns",
-    [(None, True, False, False), ("1", True, True, False), ("1", False, False, True)],
+    [(None, True, True, False), ("0", True, False, False), ("1", True, True, False), ("1", False, False, True)],
 )
 def test_rows32_switch(monkeypatch, value, tep_proj, expected, warns):
     warned = []

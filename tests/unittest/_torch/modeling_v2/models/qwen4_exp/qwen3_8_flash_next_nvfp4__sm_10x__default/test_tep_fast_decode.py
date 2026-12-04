@@ -695,7 +695,7 @@ def test_hc_moe_site_grouped_forms(monkeypatch, mode, rows, expected, fp4):
 @pytest.mark.parametrize(
     "value, e4m3, expected, warns",
     [
-        (None, True, False, False),  # off by default
+        (None, True, True, False),  # on by default
         ("0", True, False, False),
         ("1", True, True, False),
         ("1", False, False, True),  # needs the e4m3 entry: ignored with a warning
@@ -734,7 +734,7 @@ def test_gqa_rows32_serves(on, rows, heads, kv_heads, dtype, expected):
 @pytest.mark.parametrize(
     "value, tep_fast, one_rank, expected, warns",
     [
-        (None, True, False, False, False),  # off by default
+        (None, True, False, True, False),  # on by default
         ("1", True, False, True, False),
         ("0", True, False, False, False),
         ("1", False, False, False, True),  # fast forms off: ignored with a warning
@@ -780,7 +780,7 @@ def test_decode_front_rows32_cap(on, expected):
 @pytest.mark.parametrize(
     "value, tep_fast, expected, warns",
     [
-        (None, True, False, False),  # off by default
+        (None, True, True, False),  # on by default
         ("0", True, False, False),
         ("1", True, True, False),
         ("1", False, False, True),  # fast forms off: ignored with a warning

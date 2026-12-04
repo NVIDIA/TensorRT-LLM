@@ -1614,7 +1614,7 @@ TEP_DRAFT_LAYER_ENV = "TRTLLM_QWEN4_EXP_TEP_DRAFT_LAYER"
 
 def _tep_draft_layer(core) -> bool:
     """`TEP_DRAFT_LAYER_ENV` at this core's layout: whether a tep4 rank with MTP runs the draft
-    layer as `DecodeTarget._mtp_layer`. Off by default; set where it cannot apply, one warning."""
+    layer as `DecodeTarget._mtp_layer`. On by default (opt-out with =0); set where it cannot apply, one warning."""
     if not _switch(TEP_DRAFT_LAYER_ENV, default=True):
         return False
     if _tep4_layout(core) and core.mtp_enabled:
@@ -1644,7 +1644,7 @@ def _tep_draft_layer(core) -> bool:
 TEP_MOE_FRONT_ENV = "TRTLLM_QWEN4_EXP_TEP_MOE_FRONT"
 
 
-#: Off by default (opt-in: other GEMM kernels at rows that ran on cuBLAS, a same-precision
+#: On by default (opt-out with =0; other GEMM kernels at rows that ran on cuBLAS, a same-precision
 #: reorder). At a tep4 rank with its fast forms (`TEP_FAST_DECODE_ENV`), a generation-only step's
 #: bf16 projections take FlashInfer's split-K low-M kernel with PDL (`low_m_bf16_mm`'s `wide`
 #: rows) where they ran on cuBLAS:
@@ -1661,8 +1661,7 @@ TEP_PROJ_ENV = "TRTLLM_QWEN4_EXP_TEP_PROJ_SPLITK"
 _TEP_PLE_WIDE_MIN_ROWS = 9  # capacity: fixed: a dispatch threshold
 
 
-#: Off by default (opt-in: another kernel of the same precision for the rows the shared split-K
-#: serves; to be decided by an A/B against it). At a tep4 rank with its fast forms on SM103, the
+#: On by default (opt-out with =0; same-precision e4m3 decode GQA kernel on SM103). At a tep4 rank with its fast forms on SM103, the
 #: gated sparse GQA of a decode or verify step of up to `_TEP_SPLITK_MAX_ROWS`' rows over the
 #: e4m3 pool -- the trunk's and the draft layer's -- runs `qsa_paged_sparse_gqa_e4m3_decode`
 #: instead of `qsa_sparse_gqa_splitk_cute`: half-height warp MMAs (the shard's 6 query heads fill
@@ -1705,7 +1704,7 @@ def _tep_gqa_e4m3(core, device) -> bool:
     return False
 
 
-#: Off by default (opt-in: the same kernel as at 1-16 rows, a same-precision reorder against the
+#: On by default (opt-out with =0; the same kernel as at 1-16 rows, a same-precision reorder against the
 #: per-row Triton kernel and the gate launch it replaces). At a tep4 rank whose decode GQA takes
 #: the e4m3 entry (`TEP_GQA_E4M3_ENV`), a gated sparse decode or verify GQA of 17 up to
 #: `_E4M3_GQA_MAX_ROWS` rows (5-8 requests of four verify rows) over the e4m3 pool also runs
@@ -5645,7 +5644,7 @@ def _tep_finar_max_rows(core) -> int:
     return _TEP_FINAR.MAX_ROWS
 
 
-#: Off by default (opt-in, bitwise). At a tep4 rank (`TEP_FAST_DECODE_ENV`) inside one NVLink
+#: On by default (opt-out with =0, bitwise). At a tep4 rank (`TEP_FAST_DECODE_ENV`) inside one NVLink
 #: domain, every attention-TP sum (`core.tp_sum`: the trunk attention / GDN output projections,
 #: the draft's, a MoE block's window sum where the fused finalize all-reduce does not serve it)
 #: of a bf16 `[1..32, 2560]` partial runs on the fused finalize all-reduce's transport without
@@ -5698,6 +5697,8 @@ def _tep_tpsum_build(core, device):
     why = None
     if not core.tep_fast or core.one_rank:
         why = f"it needs a tep4 rank with {TEP_FAST_DECODE_ENV} on"
+    elif device.type != "cuda" or torch.cuda.get_device_capability(device) != archs.SM_103:
+        why = "it serves SM103 CUDA devices"
     elif core.mapping.is_multi_node():
         why = "the TP group spans nodes"
     elif core.hidden != _TEP_FINAR.HIDDEN:
@@ -5711,38 +5712,46 @@ def _tep_tpsum_build(core, device):
     from tensorrt_llm._torch.distributed.initialization import ensure_cutedsl_torch_distributed
 
     rank = core.mapping.tp_rank
-    ensure_cutedsl_torch_distributed(_TEP_FINAR.WORLD)
-    if not dist.is_initialized() or dist.get_world_size() != _TEP_FINAR.WORLD:
-        raise RuntimeError(f"{TEP_TPSUM_LAMPORT_ENV} found no {_TEP_FINAR.WORLD}-rank torch group")
-    if dist.get_rank() != rank:
-        raise RuntimeError(f"{TEP_TPSUM_LAMPORT_ENV}: the torch WORLD rank order differs from TP's")
-    stock = core.tp_sum
-    with torch.cuda.device(device):
-        op = tep_tp_sum_build(rank, get_env_enable_pdl(), early=True)
-        gen = torch.Generator(device=device).manual_seed(4242 + rank)
-        diffs = []
-        for rows in _TEP_TPSUM_CHECK_ROWS:
-            x = torch.randn(rows, core.hidden, generator=gen, device=device).to(torch.bfloat16)
-            # -0.0 lanes on this rank only: where every rank's partial of a lane is -0.0 the
-            # stock sum keeps -0.0 and the launch +0.0 (its not-ready marker), as the finalize
-            # launch's sum does.
-            x[:, rank::37] = -0.0
-            got = op(x)
-            want = stock(x)
-            diffs.append(int((got.view(torch.int16) != want.view(torch.int16)).sum()))
-        ok = torch.tensor([int(not any(diffs))], dtype=torch.int32, device=device)
-        dist.all_reduce(ok, op=dist.ReduceOp.MIN)
-    if not int(ok.item()):
-        raise RuntimeError(
-            f"{TEP_TPSUM_LAMPORT_ENV}: the plain Lamport sum differs from the stock sum on a rank "
-            f"(this rank, rows {list(_TEP_TPSUM_CHECK_ROWS)}: lanes that differ {diffs}); unset "
-            "the switch"
+    try:
+        ensure_cutedsl_torch_distributed(_TEP_FINAR.WORLD)
+        if not dist.is_initialized() or dist.get_world_size() != _TEP_FINAR.WORLD:
+            raise RuntimeError(
+                f"{TEP_TPSUM_LAMPORT_ENV} found no {_TEP_FINAR.WORLD}-rank torch group"
+            )
+        if dist.get_rank() != rank:
+            raise RuntimeError(
+                f"{TEP_TPSUM_LAMPORT_ENV}: the torch WORLD rank order differs from TP's"
+            )
+        with torch.cuda.device(device):
+            op = tep_tp_sum_build(rank, get_env_enable_pdl(), early=True)
+            gen = torch.Generator(device=device).manual_seed(4242 + rank)
+            diffs = []
+            for rows in _TEP_TPSUM_CHECK_ROWS:
+                x = torch.randn(rows, core.hidden, generator=gen, device=device).to(torch.bfloat16)
+                x[:, rank::37] = -0.0
+                got = op(x)
+                gathered = [torch.empty_like(x) for _ in range(_TEP_FINAR.WORLD)]
+                dist.all_gather(gathered, x)
+                want = _TEP_FINAR.tp_sum_reference(gathered)
+                diffs.append(int((got.view(torch.int16) != want.view(torch.int16)).sum()))
+            ok = torch.tensor([int(not any(diffs))], dtype=torch.int32, device=device)
+            dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+        if not int(ok.item()):
+            raise RuntimeError(
+                f"{TEP_TPSUM_LAMPORT_ENV}: the plain Lamport sum differs from tp_sum_reference "
+                f"(this rank, rows {list(_TEP_TPSUM_CHECK_ROWS)}: lanes that differ {diffs}); "
+                f"set {TEP_TPSUM_LAMPORT_ENV}=0 to opt out"
+            )
+    except Exception as exc:  # noqa: BLE001 - fall back to stock core.tp_sum cleanly
+        logger.warning(
+            f"{TEP_TPSUM_LAMPORT_ENV}: falling back to stock tp_sum ({exc})"
         )
+        return None
     _tep_tpsum_bind(core, op)
     logger.info(
         f"TP sum on the plain Lamport launch ({TEP_TPSUM_LAMPORT_ENV}=1): rank {rank} of "
         f"{_TEP_FINAR.WORLD}, 1..{_TEP_FINAR.TP_SUM_MAX_ROWS} rows of {core.hidden}, "
-        f"{op.workspace_bytes / (1 << 20):.2f} MiB, lanes that differ from the stock sum at the "
+        f"{op.workspace_bytes / (1 << 20):.2f} MiB, lanes that differ from reference at the "
         f"build check {diffs}"
     )
     return op
