@@ -723,7 +723,9 @@ class CuteDslMlaFmha(PhasedFmha):
         # dynamic dim as a float32 ``torch.rand`` tensor while profiling, i.e.
         # 4x the int8 byte count, which may cause OOM.
         required_workspace_numel = math.ceil(
-            self._required_workspace_size(num_heads, seq_len_q, d_latent, meta.max_num_requests)
+            self._required_workspace_size(
+                num_heads, seq_len_q, d_latent, meta.max_num_requests, kernel_dtype
+            )
             / params.workspace.element_size()
         )
         workspace = params.workspace[:required_workspace_numel]
@@ -919,6 +921,7 @@ class CuteDslMlaFmha(PhasedFmha):
         seq_len_q: int,
         kv_lora_rank: int,
         max_num_requests: int,
+        kernel_dtype: Optional[torch.dtype],
     ) -> int:
         """Bytes this kernel owns at the FRONT of the shared attention workspace."""
         import cutlass
@@ -927,12 +930,19 @@ class CuteDslMlaFmha(PhasedFmha):
             CuteDSLNVMlaDecodeBlackwellRunner,
         )
 
-        return CuteDSLNVMlaDecodeBlackwellRunner.get_max_padded_workspace_size(
+        runner = CuteDSLNVMlaDecodeBlackwellRunner
+        max_split_kv = (
+            runner._MULTI_ROW_MAX_SPLIT_KV
+            if kernel_dtype in (torch.float16, torch.bfloat16)
+            else runner._MAX_SPLIT_KV
+        )
+        return runner.get_max_padded_workspace_size(
             num_heads,
             seq_len_q,
             kv_lora_rank,
             max_num_requests,
             cutlass.Float32,
+            max_split_kv=max_split_kv,
         )
 
     def prepare_workspace(
@@ -949,6 +959,7 @@ class CuteDslMlaFmha(PhasedFmha):
             q.shape[0] // metadata.num_generations,
             self.attn.kv_lora_rank,
             metadata.max_num_requests,
+            self._get_kernel_dtype(self.attn, q),
         )
         current_workspace_size = workspace.numel() * workspace.element_size()
         if current_workspace_size < required_workspace_size:

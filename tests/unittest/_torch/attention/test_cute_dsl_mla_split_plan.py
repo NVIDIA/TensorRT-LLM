@@ -122,6 +122,69 @@ def test_split_kv_plan_is_launched_once_per_step(monkeypatch) -> None:
     assert plan_step(meta, cache_seqs, 2000, 8, 96, kernel_dtype=fp8) is None
 
 
+@pytest.mark.parametrize("input_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "max_batch_size, requested_split",
+    [(1, 32), (4, 64)],
+    ids=["legacy-workspace", "oversized-tactic"],
+)
+def test_half_mla_workspace_and_explicit_split_cap(
+    monkeypatch, input_dtype: torch.dtype, max_batch_size: int, requested_split: int
+) -> None:
+    import cutlass
+
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import CuteDSLNVMlaDecodeBlackwellRunner
+
+    runner_cls = CuteDSLNVMlaDecodeBlackwellRunner
+    monkeypatch.setattr(runner_cls, "_get_max_active_blocks", classmethod(lambda cls: 296))
+    monkeypatch.setattr(runner_cls, "kernel_cache", {})
+    device = torch.device("cuda")
+    num_heads, latent_dim, rope_dim, page_size, num_pages = 128, 512, 64, 64, 128
+    kernel_dtype = cutlass.Float16 if input_dtype == torch.float16 else cutlass.BFloat16
+    runner = runner_cls(kernel_dtype, num_heads, 1, page_size, max_batch_size)
+    query = torch.zeros(1, 1, num_heads, latent_dim + rope_dim, dtype=input_dtype, device=device)
+    cache = torch.ones(
+        num_pages, page_size, latent_dim + rope_dim, dtype=input_dtype, device=device
+    )
+    # One LSE value plus 32 split partials (LSE and latent vector) per reserved query row.
+    legacy_bytes = max_batch_size * num_heads * 4 * (1 + 32 * (latent_dim + 1))
+    workspace = torch.empty(legacy_bytes, dtype=torch.uint8, device=device)
+    output = torch.empty(1, 1, num_heads, latent_dim, dtype=input_dtype, device=device)
+    inputs = [
+        query[..., :latent_dim].permute(2, 3, 1, 0),
+        query[..., latent_dim:].permute(2, 3, 1, 0),
+        cache[..., :latent_dim].permute(1, 2, 0),
+        cache[..., latent_dim:].permute(1, 2, 0),
+        torch.arange(num_pages, dtype=torch.int32, device=device).view(-1, 1),
+        torch.tensor([num_pages * page_size], dtype=torch.int32, device=device),
+        output.permute(2, 3, 1, 0),
+        workspace,
+        None,
+    ]
+    runner.build(inputs, tactic=((128, 128), (128, 256), 32, False))
+    ((key, kernel),) = runner_cls.kernel_cache.items()
+    launches = []
+
+    def launch_checked(*runtime_args):
+        # With softmax stats disabled, the split count follows the workspace at index 7.
+        split = runtime_args[8]
+        assert split == 32
+        launches.append(split)
+        return kernel(*runtime_args)
+
+    runner_cls.kernel_cache[key] = launch_checked
+    runner.forward(inputs, tactic=((128, 128), (128, 256), requested_split, False))
+    torch.testing.assert_close(output, torch.ones_like(output), rtol=0, atol=0)
+    assert launches == [32]
+
+    backend_cls = _plan_mod().CuteDslMlaFmha
+    backend = backend_cls.__new__(backend_cls)
+    assert (
+        backend._required_workspace_size(num_heads, 1, latent_dim, max_batch_size, input_dtype)
+        == legacy_bytes
+    )
+
+
 @pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("empty_request", [False, True])
 def test_runner_variable_split_matches_uniform_split(
