@@ -1594,15 +1594,13 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """Scan sessions and return (completed_rids, failed_rids)."""
         completed, failed = [], []
         for rid, session in sessions.items():
-            if isinstance(session, RxSession):
-                session.progress_cancel_notification()
             if session.is_completed():
                 completed.append(rid)
             elif session.has_failed():
                 if self._ownership_blocks_retirement(session):
                     if isinstance(session, RxSession):
                         try:
-                            session.notify_cancel()
+                            session.notify_cancel(nonblocking=True)
                         except RuntimeError as error:
                             # Notification failure is not retirement evidence.
                             # Keep the owner under its original grace deadline.
@@ -1611,6 +1609,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                                 f"retaining resources and retrying: {error}\n{traceback.format_exc()}"
                             )
                     continue
+                if isinstance(session, RxSession):
+                    session.progress_cancel_notification()
                 if self._retirement_blocked(session):
                     continue
                 failed.append(rid)
@@ -2563,7 +2563,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             if rid in start_failures:
                 session = self._recv_sessions.get(rid)
                 if session is not None and self._retirement_blocked(session):
-                    session.notify_cancel()
+                    session.notify_cancel(nonblocking=True)
                     continue
                 failed.append(rid)
                 continue

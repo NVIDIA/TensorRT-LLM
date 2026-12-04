@@ -606,11 +606,12 @@ def test_nonblocking_gen_progress_notifies_unsettled_senders_once(terminal: str)
     transceiver._mapping = SimpleNamespace(enable_attention_dp=False, world_size=1, pp_size=1)
     transceiver._recv_sessions, transceiver._recv_reqs = {401: session}, {401: object()}
     transceiver._gen_allgather = Mock()
+    dealer = session._receiver._get_or_connect_dealer.return_value
+    dealer.try_send.return_value = True
     for _ in range(2):
         assert transceiver.check_gen_transfer_status(0) == ([], [], [])
-    session._receiver._get_or_connect_dealer.return_value.send.assert_called_once_with(
-        _cancel(routing=True)
-    )
+    dealer.try_send.assert_called_once_with(_cancel(routing=True))
+    dealer.send.assert_not_called()
     assert transceiver._recv_sessions == {401: session}
     assert not session.resources_drained()
     for rank in (0, 1, 2, 3):
