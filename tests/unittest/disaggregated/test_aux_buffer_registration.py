@@ -85,6 +85,7 @@ def _build_aux_write_meta(
         unique_rid=7,
         block_ids_per_layer_groups=[],
         wants_no_submission_result=True,
+        kv_result_report_token=bytes(range(16)),
     )
     return Sender._build_aux_write_meta(sender, task, req_info), registrar
 
@@ -151,6 +152,7 @@ def test_real_empty_draft_buffer_is_skipped_during_transfer() -> None:
     write_meta, registrar = _build_aux_write_meta(src_buffer, dst_buffer, src_slot=1, dst_slot=2)
 
     assert write_meta.requires_destination_drain
+    assert write_meta.kv_result_report_token == bytes(range(16))
     expected_indices = np.array([0, 2, 3])
     np.testing.assert_array_equal(
         write_meta.src_ptrs,

@@ -76,7 +76,7 @@ from tensorrt_llm._torch.disaggregation.native.context_first_profile import (
     validate_context_first_peer,
 )
 from tensorrt_llm._torch.disaggregation.native.extent import Chunk
-from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger, decode_message
+from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import (
     AttentionPolicy,
     RingMapper,
@@ -268,7 +268,7 @@ class RecvReqInfo:
     context_first: bool = False
     wants_no_submission_result: bool = False
     # Single-use token the receiver minted for this writer; echoed in every
-    # KV result. Carried as a separate REQUEST_DATA frame, not in to_bytes().
+    # KV and AUX result. Carried as a separate REQUEST_DATA frame, not in to_bytes().
     kv_result_report_token: bytes = field(default=b"", repr=False, compare=False)
 
     def to_bytes(self) -> bytes:
@@ -379,7 +379,7 @@ class WriteMeta:
     meta_type: WriteMetaType = WriteMetaType.KV
     agent_generation: Optional[int] = None
     transfer_groups: tuple[_TransferGroup, ...] = ()
-    kv_result_report_token: bytes = b""
+    kv_result_report_token: bytes = field(default=b"", repr=False)
     requires_destination_drain: bool = False
     # Snapshot for this descriptor; a task's per-peer timer may be reused by a later dispatch.
     transfer_bytes: Optional[int] = None
@@ -599,6 +599,15 @@ def _check_kv_result_report_token(token: bytes) -> bytes:
     return token
 
 
+def _matches_writer_token(tokens: dict[int, bytes], rank: int, token: bytes) -> bool:
+    expected = tokens.get(rank)
+    return (
+        len(token) == _KV_RESULT_REPORT_TOKEN_BYTES
+        and expected is not None
+        and secrets.compare_digest(expected, token)
+    )
+
+
 def _make_kv_result_msg(
     instance_rank,
     unique_rid,
@@ -627,12 +636,15 @@ def _make_kv_result_msg(
     ]
 
 
-def _make_aux_result_msg(instance_rank: int, unique_rid: int, result: AgentResult) -> list[bytes]:
+def _make_aux_result_msg(
+    instance_rank: int, unique_rid: int, result: AgentResult, report_token: bytes
+) -> list[bytes]:
     return [
         MessageType.AUX_AGENT_RESULT,
         str(instance_rank).encode("ascii"),
         str(unique_rid).encode("ascii"),
         result.value.encode("ascii"),
+        report_token,
     ]
 
 
@@ -828,6 +840,7 @@ class _SessionQuiescence:
     unique_rid: int
     peer_rank: int
     endpoint: Optional[str]
+    report_token: bytes = field(default=b"", repr=False)
 
 
 class Sender(SenderBase):
@@ -869,7 +882,7 @@ class Sender(SenderBase):
         # Ownership mode also fences existing sessions: keep one entry per
         # cancelled immutable ID until Sender teardown, not merely metadata TTL.
         self._pre_cancelled_rids: dict[int, bool] = {}
-        self._pending_session_quiescence: dict[tuple[int, int], _SessionQuiescence] = {}
+        self._pending_session_quiescence: dict[tuple[int, int, bytes], _SessionQuiescence] = {}
         self._routed_cancels: dict[int, float] = {}
         self._expired_bounce_requests: dict[tuple[int, int], tuple[float, int, bytes]] = {}
         # unique_rid -> fence time, for fences installed only because a bounce
@@ -1027,7 +1040,7 @@ class Sender(SenderBase):
                 candidate_fences, now, self._RETIRED_SESSION_TTL_S
             )
             pending_rids = (
-                {rid for rid, _ in getattr(self, "_pending_session_quiescence", ())}
+                {key[0] for key in getattr(self, "_pending_session_quiescence", ())}
                 if expired or expired_routed or expired_candidates
                 else set()
             )
@@ -1137,7 +1150,12 @@ class Sender(SenderBase):
             else AgentResult.FAILED
         )
         self._get_result_dealer(write_meta.peer_endpoint).send(
-            _make_aux_result_msg(self._instance_rank, write_meta.unique_rid, result)
+            _make_aux_result_msg(
+                self._instance_rank,
+                write_meta.unique_rid,
+                result,
+                write_meta.kv_result_report_token,
+            )
         )
 
     def _send_kv_no_submission(self, write_meta: WriteMeta) -> None:
@@ -1856,6 +1874,7 @@ class Sender(SenderBase):
                         AgentResult.FAILED
                         if pending.bounce_status is not None and not meta.requires_destination_drain
                         else AgentResult.FAILED_QUIESCED,
+                        meta.kv_result_report_token,
                     )
                 else:
                     message = _make_kv_result_msg(
@@ -2312,7 +2331,12 @@ class Sender(SenderBase):
             if agent_result == AgentResult.IN_DOUBT:
                 self._retain_in_doubt_transfer(
                     write_meta,
-                    _make_aux_result_msg(self._instance_rank, write_meta.unique_rid, agent_result),
+                    _make_aux_result_msg(
+                        self._instance_rank,
+                        write_meta.unique_rid,
+                        agent_result,
+                        write_meta.kv_result_report_token,
+                    ),
                 )
                 return
             if pending_bounce_status is not None:
@@ -2326,6 +2350,7 @@ class Sender(SenderBase):
                     self._instance_rank,
                     write_meta.unique_rid,
                     agent_result,
+                    write_meta.kv_result_report_token,
                 )
             )
             if not owned:
@@ -2636,6 +2661,7 @@ class Sender(SenderBase):
             peer_endpoint=peer_ri.self_endpoint,
             unique_rid=task._unique_rid,
             meta_type=WriteMetaType.AUX,
+            kv_result_report_token=req_info.kv_result_report_token,
             requires_destination_drain=req_info.wants_no_submission_result,
         )
 
@@ -2776,12 +2802,13 @@ class Sender(SenderBase):
 
     def _handle_cancel_session(self, message: list[bytes]):
         unique_rid = int(message[1])
-        routed = len(message) == 4
+        routed = len(message) in (4, 5)
         marker = None
         if routed:
             rank = int(message[3])
             peer = self._registrar.get_peer_rank_info(message[2].decode(), rank)
-            marker = _SessionQuiescence(unique_rid, rank, peer.self_endpoint)
+            token = _check_kv_result_report_token(message[4]) if len(message) == 5 else b""
+            marker = _SessionQuiescence(unique_rid, rank, peer.self_endpoint, token)
         unsubmitted = []
         expired_proof = None
         with self._sessions_lock:
@@ -2852,7 +2879,7 @@ class Sender(SenderBase):
     def _reserve_session_quiescence_locked(
         self, marker: _SessionQuiescence
     ) -> Optional[_SessionQuiescence]:
-        key = (marker.unique_rid, marker.peer_rank)
+        key = (marker.unique_rid, marker.peer_rank, marker.report_token)
         if getattr(self, "_quiescence_closed", False) or key in self._pending_session_quiescence:
             return None
         self._pending_session_quiescence[key] = marker
@@ -2891,13 +2918,14 @@ class Sender(SenderBase):
                     MessageType.SESSION_QUIESCED,
                     str(self._instance_rank).encode("ascii"),
                     str(marker.unique_rid).encode("ascii"),
+                    *([marker.report_token] if marker.report_token else []),
                 ]
             )
         except Exception as error:
             logger.warning(f"Failed to acknowledge fenced session {marker.unique_rid}: {error}")
             return False
         with self._sessions_lock:
-            self._pending_session_quiescence.pop(key, None)
+            self._pending_session_quiescence.pop((*key, marker.report_token), None)
         return True
 
     @nvtx_range("_respond_with_kv")
@@ -3074,6 +3102,7 @@ class Sender(SenderBase):
                         self._instance_rank,
                         info.unique_rid,
                         AgentResult.FAILED,
+                        info.kv_result_report_token,
                     )
                 )
             self._route_result_messages_to_receiver(
@@ -3100,6 +3129,7 @@ class Sender(SenderBase):
                 self._instance_rank,
                 info.unique_rid,
                 result,
+                info.kv_result_report_token,
             )
             self._route_result_messages_to_receiver(
                 info,
@@ -3153,7 +3183,9 @@ class Sender(SenderBase):
                     if session is not None and info.wants_no_submission_result
                     else AgentResult.FAILED
                 )
-                message = _make_aux_result_msg(self._instance_rank, info.unique_rid, result)
+                message = _make_aux_result_msg(
+                    self._instance_rank, info.unique_rid, result, info.kv_result_report_token
+                )
             self._route_result_messages_to_receiver(
                 info,
                 endpoint,
@@ -4208,7 +4240,7 @@ class KVRecvTask(_LogicalTask):
 class _QuarantinedAuxSlot:
     buffer: AuxBuffer
     slot: int
-    pending_writers: set[int]
+    writer_tokens: dict[int, bytes] = field(repr=False)
 
 
 class Receiver(ReceiverBase):
@@ -4219,20 +4251,20 @@ class Receiver(ReceiverBase):
 
     def _retire_with_aux_slot(self, rid: int, record: _QuarantinedAuxSlot) -> None:
         with self._sessions_lock:
-            if record.pending_writers:
+            if record.writer_tokens:
                 self._quarantined_aux_slots[rid] = record
             else:
                 record.buffer.free_slot(record.slot)
             self._sessions.pop(rid, None)
 
-    def _confirm_quarantined_aux(self, rid: int, rank: int) -> None:
+    def _confirm_quarantined_aux(self, rid: int, rank: int, token: bytes) -> None:
         with self._sessions_lock:
             record = self._quarantined_aux_slots.get(rid)
             if record is None:
                 return
-            if rank in record.pending_writers:
-                record.pending_writers.remove(rank)
-                if not record.pending_writers:
+            if _matches_writer_token(record.writer_tokens, rank, token):
+                del record.writer_tokens[rank]
+                if not record.writer_tokens:
                     record.buffer.free_slot(record.slot)
                     del self._quarantined_aux_slots[rid]
 
@@ -4531,6 +4563,11 @@ class Receiver(ReceiverBase):
         task._kv_result_report_tokens = {
             rank: secrets.token_bytes(_KV_RESULT_REPORT_TOKEN_BYTES) for rank in peer_overlap.ranks
         }
+        if session._need_aux and session.aux_slot is not None and task.slice_id == 0:
+            session._aux_cancel_tokens = {
+                peer_infos.sender_endpoints[rank]: token
+                for rank, token in task._kv_result_report_tokens.items()
+            }
         if not session._enforce_physical_ownership:
             with session._publication_lock:
                 if not session.mark_transferring(task.slice_id, sender_endpoints=sender_endpoints):
@@ -4802,13 +4839,15 @@ class Receiver(ReceiverBase):
             )
         sent = set()
         for endpoint in sender_endpoints:
+            token = session._aux_cancel_tokens.get(endpoint) if session is not None else None
+            peer_message = [*message, token] if token else message
             try:
                 dealer = self._get_or_connect_dealer(endpoint)
                 if nonblocking:
-                    if not dealer.try_send(message):
+                    if not dealer.try_send(peer_message):
                         continue
                 else:
-                    dealer.send(message)
+                    dealer.send(peer_message)
                 sent.add(endpoint)
             except Exception as e:
                 logger.warning(f"send_cancel_to_senders: failed for rid={unique_rid}: {e}")
@@ -4867,12 +4906,15 @@ class Receiver(ReceiverBase):
 
     def _process_session_quiesced(self, message: list[bytes]) -> None:
         """Route writer proof to the request or its retained auxiliary slot."""
+        if len(message) not in (3, 4):
+            raise ValueError("invalid SESSION_QUIESCED frame")
         peer_rank, unique_rid = int(message[1]), int(message[2])
+        token = message[3] if len(message) == 4 else b""
         session = self._get_session(unique_rid)
         if session is not None:
-            session.process_session_quiesced(peer_rank)
+            session.process_session_quiesced(peer_rank, token)
         else:
-            self._confirm_quarantined_aux(unique_rid, peer_rank)
+            self._confirm_quarantined_aux(unique_rid, peer_rank, token)
 
     def _handle_cancel_session(self, message: list[bytes]):
         unique_rid = int(message[1])
@@ -4947,19 +4989,21 @@ class Receiver(ReceiverBase):
         )
 
     def _process_aux_agent_result(self, _send_id: bytes, message: list[bytes]):
-        _msg_type, peer_rank, unique_rid, status = decode_message(message)
-        peer_rank = int(peer_rank)
-        unique_rid = int(unique_rid)
+        if len(message) != 5:
+            raise ValueError("AUX_AGENT_RESULT must carry a writer publication token")
+        peer_rank, unique_rid = int(message[1]), int(message[2])
+        status = AgentResult(message[3].decode("ascii"))
+        token = message[4]
         session = self._get_session(unique_rid)
         if session is None:
-            if AgentResult(status) == AgentResult.SUCCESS:
-                self._confirm_quarantined_aux(unique_rid, peer_rank)
+            if status == AgentResult.SUCCESS:
+                self._confirm_quarantined_aux(unique_rid, peer_rank, token)
                 return
             logger.warning(
                 f"_process_aux_agent_result: session {unique_rid} not found (already closed?), dropping status"
             )
             return
-        session.process_aux_agent_result(peer_rank, AgentResult(status))
+        session.process_aux_agent_result(peer_rank, status, token)
 
     def _request_sender_data(
         self, endpoint: str, receiver_info_bytes: bytes, kv_result_report_token: bytes
@@ -5056,6 +5100,7 @@ class RxSession(RxSessionBase):
             self._aux_physical_owner = _ReceiveOperationOwner(self._retirement)
             self._aux_physical_owner.begin_publication()
         self._sender_endpoints: set[str] = set()
+        self._aux_cancel_tokens: dict[str, bytes] = {}
         self._cancelled_sender_endpoints: set[str] = set()
         self._cancel_notification_started = False
         # Serialize REQUEST_DATA publication with cancellation notification
@@ -5427,9 +5472,8 @@ class RxSession(RxSessionBase):
             task = self._kv_tasks[receiver_slice_id]
             # Trust the result only if it echoes the token this receiver gave
             # that writer; an unknown writer or a wrong token is dropped.
-            expected_token = task._kv_result_report_tokens.get(peer_rank)
-            if expected_token is None or not secrets.compare_digest(
-                expected_token, kv_result_report_token
+            if not _matches_writer_token(
+                task._kv_result_report_tokens, peer_rank, kv_result_report_token
             ):
                 raise ValueError(
                     f"KV result for request {self.request_id} slice={receiver_slice_id} "
@@ -5571,14 +5615,16 @@ class RxSession(RxSessionBase):
                 if self._terminal_status is None:  # Don't overwrite CANCELLED with ERROR
                     self._terminal_status = SessionStatus.ERROR
 
-    def process_aux_agent_result(self, peer_rank: int, status: AgentResult):
+    def process_aux_agent_result(self, peer_rank: int, status: AgentResult, report_token: bytes):
         # Aux is session-level (not per-slice); expected_transfers is identical
         # across all kv_tasks, so any task provides the right count.
         with self._ownership_evidence_guard(), self.lock:
             if self._closed and (self._retirement is not None or self._aux_slot_quarantined):
                 # The listener may have looked up the live session just before close.
                 if self._aux_slot_quarantined and status == AgentResult.SUCCESS:
-                    self._receiver._confirm_quarantined_aux(self.disagg_request_id, peer_rank)
+                    self._receiver._confirm_quarantined_aux(
+                        self.disagg_request_id, peer_rank, report_token
+                    )
                 return
             if not self._kv_tasks:
                 logger.warning(
@@ -5586,6 +5632,8 @@ class RxSession(RxSessionBase):
                 )
                 return
             task = self._kv_tasks[0]
+            if not _matches_writer_token(task._kv_result_report_tokens, peer_rank, report_token):
+                return
             all_succeeded = False
             if status == AgentResult.IN_DOUBT:
                 if self._aux_physical_owner is None:
@@ -5611,8 +5659,6 @@ class RxSession(RxSessionBase):
                 AgentResult.FAILED_QUIESCED,
                 AgentResult.NOT_SUBMITTED,
             ):
-                if peer_rank not in task._kv_result_report_tokens:
-                    return
                 # A plain FAILED may have arrived first. Record the proof even if
                 # the logical result below is a duplicate.
                 self._aux_settled_writers.add(peer_rank)
@@ -5639,8 +5685,6 @@ class RxSession(RxSessionBase):
                     return
             elif status in (AgentResult.SUCCESS, AgentResult.FAILED):
                 if peer_rank in self._aux_writer_reports:
-                    return
-                if task._kv_result_report_tokens and peer_rank not in task._kv_result_report_tokens:
                     return
                 self._aux_writer_reports.add(peer_rank)
             if status == AgentResult.SUCCESS:
@@ -5919,14 +5963,21 @@ class RxSession(RxSessionBase):
         finally:
             self._publication_lock.release()
 
-    def process_session_quiesced(self, peer_rank: int) -> None:
+    def process_session_quiesced(self, peer_rank: int, report_token: bytes = b"") -> None:
         """Settle missing pieces only after every published candidate fences writes."""
         with self._ownership_evidence_guard(), self.lock:
             if self._closed and self._aux_slot_quarantined:
-                self._receiver._confirm_quarantined_aux(self.disagg_request_id, peer_rank)
+                self._receiver._confirm_quarantined_aux(
+                    self.disagg_request_id, peer_rank, report_token
+                )
                 return
             if self._closed or not self._cancel_notification_started or not self.has_failed():
                 return
+            if self._need_aux and self.aux_slot is not None:
+                if not self._kv_tasks or not _matches_writer_token(
+                    self._kv_tasks[0]._kv_result_report_tokens, peer_rank, report_token
+                ):
+                    return
             if not self._enforce_physical_ownership:
                 # A bounce failure can resolve the sender before a receiver scatter finishes.
                 # Keep the legacy writer wait for this transport.
@@ -6162,10 +6213,13 @@ class RxSession(RxSessionBase):
                     record = _QuarantinedAuxSlot(
                         self._aux_buffer,
                         self.aux_slot,
-                        task._kv_result_report_tokens.keys()
-                        - self._aux_successful_writers
-                        - self._legacy_quiesced_writers
-                        - task._unsubmitted_writers,
+                        {
+                            rank: token
+                            for rank, token in task._kv_result_report_tokens.items()
+                            if rank not in self._aux_successful_writers
+                            and rank not in self._legacy_quiesced_writers
+                            and rank not in task._unsubmitted_writers
+                        },
                     )
                     self._receiver._retire_with_aux_slot(self.disagg_request_id, record)
                     self.aux_slot = None
