@@ -110,6 +110,7 @@ def latent_projection_callers(monkeypatch):
     "rows", (16, 17, 32), ids=["split-control", "first-runtime-map", "last-plan-row"]
 )
 def test_latent_plans_are_bitwise_to_native(rows: int, latent_projection_callers, mocker) -> None:
+    expected_native = rows > 16 and torch.ops.trtllm.cublaslt_get_version() >= 131000
     native = mocker.spy(torch.ops.trtllm, "dsv3_fused_a_gemm_op")
     for battery_index, (inputs, weight) in enumerate(
         bit_battery(rows, 3584, 7168, seed=rows * 131 + 3584, count=20)
@@ -121,8 +122,7 @@ def test_latent_plans_are_bitwise_to_native(rows: int, latent_projection_callers
                 projection.weight.copy_(weight)
             native.reset_mock()
             output = caller._routed_projection(inputs, projection)
-            use_native = low_m_choice(caller._k31_low_m_plan, inputs, projection.weight) is None
-            assert bool(native.call_count) == use_native, (layout, rows)
+            assert bool(native.call_count) == expected_native, (layout, rows)
             assert torch.equal(output.view(torch.int16), reference.view(torch.int16)), (
                 layout,
                 rows,

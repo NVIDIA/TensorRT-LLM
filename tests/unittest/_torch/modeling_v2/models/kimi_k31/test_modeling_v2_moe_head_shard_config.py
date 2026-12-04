@@ -59,6 +59,25 @@ def test_latent_split_tracks_the_cublas_runtime(
         assert isolated_plans.k31_low_m_draft_plan(8, False) is not None
         assert isolated_head.shard_config(32) is None
         assert isolated_head.shard_config(177) is None
+        for rows, unchanged_bounds in (
+            (49, ()),
+            (64, ()),
+            (65, (28,)),
+            (96, (28,)),
+            (97, ()),
+            (176, ()),
+        ):
+            config = isolated_head.shard_config(rows)
+            assert config is not None
+            assert config[2] == unchanged_bounds
+        for rows, world, expected in (
+            (64, 1, False),
+            (33, 4, True),
+            (32, 4, False),
+            (177, 4, False),
+            (64, 3, False),
+        ):
+            assert isolated_head.shard_serves(rows, world) is expected
         with pytest.raises(RuntimeError, match="before plan preparation"):
             isolated_plans.k31_low_m_plan(8, False)
         with pytest.raises(RuntimeError, match="before plan preparation"):
@@ -71,17 +90,7 @@ def test_latent_split_tracks_the_cublas_runtime(
             assert config[2] == expected_bounds
             assert config[3] == (19, 38)
         native_patch.setattr(torch.ops.trtllm, "cublaslt_get_version", _native_unavailable)
-        for rows, unchanged_bounds in (
-            (49, ()),
-            (64, ()),
-            (65, (28,)),
-            (96, (28,)),
-            (97, ()),
-            (176, ()),
-        ):
-            config = isolated_head.shard_config(rows)
-            assert config is not None
-            assert config[2] == unchanged_bounds
+        assert isolated_head.shard_config(33)[2] == expected_bounds
         assert isolated_head.shard_config(48)[2] == expected_bounds
 
         native_patch.setattr(torch.ops.trtllm, "cublaslt_get_version", lambda: version)

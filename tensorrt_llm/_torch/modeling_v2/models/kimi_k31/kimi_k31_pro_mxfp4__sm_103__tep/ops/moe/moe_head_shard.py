@@ -25,18 +25,9 @@ MAX_ROWS = 176
 
 
 @cache
-def _shard_splits() -> Tuple[Tuple[int, Tuple[Tuple[int, ...], Tuple[int, ...]]], ...]:
-    """Prepare the replicated head's K-tile bounds once, at the first configuration request before capture.
-
-    The router sums three chunks of 19 / 19 / 18 tiles up to 64 rows and two halves above. The latent down
-    projection follows the linked runtime at 33-48 rows, two halves at 65-96, and the whole K elsewhere.
-    """
-    return (
-        (48, (latent_down_k_bounds(48), (19, 38))),
-        (64, ((), (19, 38))),
-        (96, ((28,), (28,))),
-        (176, ((), (28,))),
-    )
+def _runtime_latent_bounds() -> Tuple[int, ...]:
+    """The SDK-dependent latent bounds at 33-48 rows, prepared once before capture."""
+    return latent_down_k_bounds(48)
 
 
 #: Token tile and A/B stages of the sharded GEMM per row range (GB300, cold weights, one rank's slice, us per layer:
@@ -53,7 +44,8 @@ def shard_config(rows: int) -> Optional[Tuple[int, int, Tuple[int, ...], Tuple[i
     """``(cta_n, stages, latent bounds, router bounds)`` of the sharded GEMM at ``rows``, or None outside the rows."""
     if not MIN_ROWS <= rows <= MAX_ROWS:
         return None
-    latent_bounds, router_bounds = next(s for bound, s in _shard_splits() if rows <= bound)
+    latent_bounds = _runtime_latent_bounds() if rows <= 48 else latent_down_k_bounds(rows)
+    router_bounds = (19, 38) if rows <= 64 else (28,)
     tile = next(t for bound, t in TILES if rows <= bound)
     return tile + (latent_bounds, router_bounds)
 
@@ -61,7 +53,7 @@ def shard_config(rows: int) -> Optional[Tuple[int, int, Tuple[int, ...], Tuple[i
 def shard_serves(rows: int, world: int) -> bool:
     """Whether the sharded head serves ``rows`` rows on an attention-TP group of ``world`` ranks."""
     return (
-        shard_config(rows) is not None
+        MIN_ROWS <= rows <= MAX_ROWS
         and world > 1
         and ROUTER_ROWS % (4 * world) == 0
         and LATENT_ROWS % (8 * world) == 0
