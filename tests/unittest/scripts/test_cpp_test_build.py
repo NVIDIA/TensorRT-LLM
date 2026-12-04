@@ -151,7 +151,9 @@ def test_retry_preserves_successes_and_replaces_failed_case(cpp_common, monkeypa
     assert unrelated.read_text() == "another group"
 
 
-def _run_padding_unit_test(tmp_path: Path, *, packaged: bool):
+def _run_padding_unit_test(
+    tmp_path: Path, *, packaged: bool
+) -> tuple[subprocess.CompletedProcess[str], Path, Path, Path]:
     shims = tmp_path / "shims"
     (shims / "tensorrt_llm/libs").mkdir(parents=True)
     dist_info = shims / "tensorrt_llm-0.0.0.dist-info"
@@ -208,15 +210,20 @@ def _run_padding_unit_test(tmp_path: Path, *, packaged: bool):
     return result, bundle, run_marker, build_marker
 
 
-def test_modeling_v2_moe_routing_padding_runs_packaged_binary(tmp_path):
+def test_modeling_v2_moe_routing_padding_runs_packaged_binary(tmp_path: Path) -> None:
     result, bundle, run_marker, build_marker = _run_padding_unit_test(tmp_path, packaged=True)
     assert result.returncode == 0, result.stdout + result.stderr
     assert (bundle / "CTestTestfile.cmake").is_file()
     assert run_marker.is_file()
+    assert run_marker.read_text().strip() == (
+        f"--gtest_output=xml:{bundle}/results-unit-tests-modeling_v2_moe_routing_padding.xml"
+    )
     assert not build_marker.exists()
 
 
-def test_modeling_v2_moe_routing_padding_fails_without_building_on_bundle_miss(tmp_path):
+def test_modeling_v2_moe_routing_padding_fails_without_building_on_bundle_miss(
+    tmp_path: Path,
+) -> None:
     result, _, run_marker, build_marker = _run_padding_unit_test(tmp_path, packaged=False)
     assert result.returncode != 0
     assert not build_marker.exists(), result.stdout + result.stderr

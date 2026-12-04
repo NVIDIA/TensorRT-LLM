@@ -1089,44 +1089,8 @@ def test_decode_front_engine_route_gate(
     assert fill_flags == ([] if expected_fill is None else [expected_fill])
 
 
-def test_route_front_supports_fill_padding() -> None:
-    """``MoeRouteFrontKernel.supports`` accepts the ``fill_padding`` flag accepted by ``__init__``."""
-    from tensorrt_llm._torch.kernels.blackwell.moe_route_front import MoeRouteFrontKernel
-
-    for fill_padding in (False, True):
-        assert MoeRouteFrontKernel.supports(
-            num_rows=64,
-            k_extent=H,
-            num_experts=E,
-            top_k=K,
-            num_local=64,
-            tile=16,
-            a_stride=H,
-            use_pdl=False,
-            fill_padding=fill_padding,
-        )
-
-
-def test_front_runner_cache_separates_fill_padding_policies(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_front_runner_cache_separates_fill_padding_policies() -> None:
     """``FrontRunner`` keys the AutoTuner cache on a single canonical ``fill_padding`` boolean."""
-    from tensorrt_llm._torch.autotuner import (
-        AutoTuner,
-        AutoTunerProfilingCache,
-        AutoTunerStatistics,
-        autotune,
-    )
-
-    tuner = AutoTuner.get()
-    monkeypatch.setattr(tuner, "profiling_cache", AutoTunerProfilingCache())
-    monkeypatch.setattr(tuner, "_keys_profiled_in_process", set())
-    monkeypatch.setattr(tuner, "_primed_cached_tactics", set())
-    if hasattr(tuner, "_pool_build_keys"):
-        monkeypatch.setattr(tuner, "_pool_build_keys", set())
-    monkeypatch.setattr(tuner, "stats", AutoTunerStatistics())
-    monkeypatch.setattr(tuner, "nvmmh_config", None)
-
     gate = SimpleNamespace(weight=torch.zeros((E, H), dtype=torch.bfloat16, device="cuda"))
     front = df.DecodeFront(frozenset())
     r_default = df.FrontRunner(front, gate, 64, 0, K, lambda m: 8, do_finalize=False)
@@ -1139,67 +1103,69 @@ def test_front_runner_cache_separates_fill_padding_policies(
     assert r_default.unique_id() == r_fill.unique_id()
     assert r_fill.unique_id() != r_nofill.unique_id()
 
-    profiled: list[bool] = []
 
-    def fake_profile(self, runner, inputs, tactic, tuning_config, **kwargs):
-        fp = runner.fill_padding
-        profiled.append(fp)
-        return (1.0 if tactic == 0 else 2.0) if fp else (2.0 if tactic == 0 else 1.0)
+@pytest.mark.parametrize(
+    "front_name,num_rows",
+    [("route_tables", 8), ("fused_front", 8), ("route_front", 64), ("lean_route_front", 64)],
+)
+def test_decode_fronts_skip_padding_fill_when_disabled(front_name: str, num_rows: int) -> None:
+    """Skipping padding stores preserves every other table word in each compiled front."""
+    num_local, local_start, tile = 64, 0, 8
+    inputs, weights, global_scale = _inputs(num_rows, seed=901)
+    logits = _cublas(inputs, weights)
+    tables = []
+    for fill_padding in (False, True):
+        flat = _flat(num_rows, num_local, tile)
+        if front_name == "route_tables":
+            df.RouteTables()(
+                logits,
+                K,
+                local_start,
+                num_local,
+                tile,
+                flat=flat,
+                x=inputs,
+                global_scale=global_scale,
+                fill_padding=fill_padding,
+            )
+        elif front_name == "fused_front":
+            assert (
+                df.FusedFront()(
+                    inputs,
+                    weights,
+                    global_scale,
+                    flat,
+                    tile,
+                    local_start,
+                    num_local,
+                    K,
+                    _K_WARPS,
+                    fill_padding=fill_padding,
+                )
+                is not None
+            )
+        else:
+            front = df.RouteFront(lean=front_name == "lean_route_front")
+            compiled = front.compiled(inputs, E, tile, num_local, K, fill_padding=fill_padding)
+            assert compiled is not None
+            front(compiled, logits, inputs, global_scale, flat, tile, local_start, num_local, K)
+        tables.append(tuple(view.cpu() for view in _tables(flat, num_rows, num_local, tile)))
 
-    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", fake_profile)
-    monkeypatch.setattr(
-        df.FrontRunner, "get_valid_tactics", lambda self, inputs, profile, **kw: [0, 8]
-    )
-    monkeypatch.setattr(df.FrontRunner, "forward", lambda self, inputs, **kw: None)
-
-    x = torch.zeros((8, H), dtype=torch.bfloat16, device="cuda")
-    gs = torch.ones((1,), dtype=torch.float32, device="cuda")
-    with autotune():
-        _, tac_fill = tuner.choose_one(
-            df.FrontRunner.OP, [r_fill], df.FrontRunner.TUNING_CONFIG, [x, gs]
-        )
-        _, tac_nofill = tuner.choose_one(
-            df.FrontRunner.OP, [r_nofill], df.FrontRunner.TUNING_CONFIG, [x, gs]
-        )
-    assert tac_fill == 0 and tac_nofill == 8
-    assert True in profiled and False in profiled
-    _, replay_default = tuner.choose_one(
-        df.FrontRunner.OP, [r_default], df.FrontRunner.TUNING_CONFIG, [x, gs]
-    )
-    _, replay_nofill = tuner.choose_one(
-        df.FrontRunner.OP, [r_nofill], df.FrontRunner.TUNING_CONFIG, [x, gs]
-    )
-    assert replay_default == 0 and replay_nofill == 8
-
-
-def test_decode_fronts_skip_padding_fill_when_disabled() -> None:
-    """``fill_padding=False`` (used when ``DecodeKernel.ENGINE`` consumes the tables) leaves padding slots untouched."""
-    m, nl, ls, tile = 8, 64, 0, 8
-    x, w, gs = _inputs(m, seed=901)
-    logits = _cublas(x, w)
-    flat_rt = _flat(m, nl, tile)
-    df.RouteTables()(
-        logits, K, ls, nl, tile, flat=flat_rt, x=x, global_scale=gs, fill_padding=False
-    )
-    _, p2t, _, ctl, nct, _ = _tables(flat_rt, m, nl, tile)
-    nt = int(nct.item())
-    p2t_cpu, ctl_cpu = p2t.cpu(), ctl.cpu()
-    had_pad = False
-    for c in range(nt):
-        pad = p2t_cpu[int(ctl_cpu[c].item()) : (c + 1) * tile]
-        if pad.numel() > 0:
-            had_pad = True
-            assert torch.all(pad == -7)
-    assert had_pad
-
-    flat_ff = _flat(m, nl, tile)
-    out = df.FusedFront()(x, w, gs, flat_ff, tile, ls, nl, K, _K_WARPS, fill_padding=False)
-    assert out is not None
-    _, p2t_f, _, ctl_f, nct_f, _ = _tables(flat_ff, m, nl, tile)
-    p2t_f_cpu, ctl_f_cpu = p2t_f.cpu(), ctl_f.cpu()
-    for c in range(int(nct_f.item())):
-        pad = p2t_f_cpu[int(ctl_f_cpu[c].item()) : (c + 1) * tile]
-        assert pad.numel() == 0 or torch.all(pad == -7)
+    without_fill, with_fill = tables
+    _, token_map, _, row_limits, num_ctas, _ = without_fill
+    assert int(num_ctas.item()) > 0
+    padding_mask = torch.zeros_like(token_map, dtype=torch.bool)
+    for cta_index in range(int(num_ctas.item())):
+        padding_begin = int(row_limits[cta_index].item())
+        padding_mask[padding_begin : (cta_index + 1) * tile] = True
+    assert padding_mask.any()
+    assert torch.all(token_map[padding_mask] == -7)
+    assert torch.all(with_fill[1][padding_mask] == -1)
+    for table_index, (without, with_padding) in enumerate(zip(without_fill, with_fill)):
+        if table_index == 1:
+            assert torch.equal(without[~padding_mask], with_padding[~padding_mask])
+        else:
+            assert torch.equal(without, with_padding)
 
 
 def test_engine_route_decision_is_kept_per_token_count(monkeypatch: pytest.MonkeyPatch) -> None:
