@@ -99,14 +99,19 @@ struct Sm120BlockScaledLowerHalfM : Base
     using typename Base::PipelineState;
     using typename Base::TensorStorage;
     using typename Base::Params;
+    using typename Base::TileShape;
 
-    template <class FrgTensorC>
+    // blk_coord only selects the scale-factor slice of tiles narrower than 128 columns
+    // in Base::mma(); this copy keeps the >= 128 path, so it does not read it.
+    template <class FrgTensorC, class BlockCoord>
     CUTLASS_DEVICE void mma(MainloopPipeline pipeline, PipelineState smem_pipe_read, FrgTensorC& accum,
-        int k_tile_count, int thread_idx, TensorStorage& shared_tensors, [[maybe_unused]] Params const& params)
+        int k_tile_count, int thread_idx, TensorStorage& shared_tensors, [[maybe_unused]] Params const& params,
+        [[maybe_unused]] BlockCoord const& blk_coord)
     {
         using namespace cute;
 
         static_assert(is_rmem<FrgTensorC>::value, "C tensor must be rmem resident.");
+        static_assert(size<1>(TileShape{}) >= 128, "lower-half mainloop copies Base::mma()'s N >= 128 SFB path");
         static_assert(decltype(size<1>(accum))::value == 2, "lower-half mainloop needs MMA_M == 2 (128-row tile)");
 
         clear(accum);

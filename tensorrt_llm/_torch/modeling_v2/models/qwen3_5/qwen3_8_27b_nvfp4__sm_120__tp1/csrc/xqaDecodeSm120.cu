@@ -40,6 +40,9 @@
 #define INPUT_FP16 0
 #define DTYPE __nv_bfloat16
 
+// xqa/barriers.cuh calls assert() before any XQA header includes <cassert>.
+#include <cassert>
+
 #include "xqa/mha.cu"
 
 #include "qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/csrc/xqaDecodeSm120.h"
