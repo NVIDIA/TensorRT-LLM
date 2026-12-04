@@ -135,14 +135,15 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
         # An entry loaded from a tactic bundle is checked against its name on the op's first tuner lookup;
         # until then its index is unchecked, so report it as not tuned yet.
         cache = AutoTuner.get().profiling_cache
-        if tactic is not None and cache.bundled_names:
+        bundled_names = getattr(cache, "bundled_names", None)
+        if tactic is not None and bundled_names:
             shapes = tuple(
                 t.size() if isinstance(t, torch.Tensor) else torch.Size((0,)) for t in inputs
             )
             key = cache.get_cache_key(
                 "trtllm::fp4_block_scale_moe_runner", runner, shapes, runner.tuning_config
             )
-            if key in cache.bundled_names:
+            if key in bundled_names:
                 return None
         return tactic
 
