@@ -160,9 +160,6 @@ class DraftHeadMx8:
 
         major, minor = _gb.get_compute_capability(weight.device)
         self._runner = _gb._cute_dsl_gemm_mxfp8_runner(major, minor, True, torch.bfloat16)
-        self._workspace = _gb._get_cache_buf(
-            "mm_mxfp8_workspace", _gb.DEFAULT_WORKSPACE_SIZE, weight.device
-        )
         self.quantizer = quantizer
         self._quantize = _quantizer(quantizer)
         # Compile (quantizer, GEMM) and run once per served row count, outside capture.
@@ -189,7 +186,7 @@ class DraftHeadMx8:
                 self.sf,
                 torch.bfloat16,
                 out,
-                self._workspace,
+                None,
             ],
             tactic=TACTIC,
         )

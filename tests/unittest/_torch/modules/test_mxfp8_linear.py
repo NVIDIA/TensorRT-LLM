@@ -272,6 +272,38 @@ def test_mxfp8_missing_registered_flashinfer_op(
         assert method._flashinfer_mxfp8 is None
 
 
+@pytest.mark.parametrize("backend", ["flashinfer_cutlass", "flashinfer_cute_dsl"])
+def test_flashinfer_mxfp8_workspace_lookup(monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
+    from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE
+
+    inner = Mock()
+    inner.get_valid_tactics.return_value = [0]
+    buffers = [torch.empty(1), torch.empty(1)]
+    lookup = Mock(side_effect=buffers)
+    monkeypatch.setattr("flashinfer.utils._get_stream_cache_buf", lookup)
+    monkeypatch.setattr(mxfp8_gemm_module, "_flashinfer_runner", lambda *args: inner)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 0))
+    runner = FlashInferMXFP8GemmRunner(torch.bfloat16, backend)
+    monkeypatch.setattr(runner, "_supports", lambda inputs: True)
+    inputs = [torch.empty(2, 2) for _ in range(4)]
+
+    assert runner.get_valid_tactics(inputs, None) == [0]
+    lookup.assert_not_called()
+    assert inner.get_valid_tactics.call_args.args[0][-1] is None
+
+    for _ in range(2):
+        runner.forward(inputs, tactic=0)
+    workspaces = [call.args[0][-1] for call in inner.forward.call_args_list]
+    if backend == "flashinfer_cutlass":
+        assert lookup.call_count == 2
+        lookup.assert_called_with("mm_mxfp8_workspace", DEFAULT_WORKSPACE_SIZE, inputs[0].device)
+        assert workspaces[0] is buffers[0]
+        assert workspaces[1] is buffers[1]
+    else:
+        lookup.assert_not_called()
+        assert workspaces == [None, None]
+
+
 def test_mxfp8_flashinfer_call_contract(monkeypatch):
     """The forced backend passes native-layout tensors to the opaque op."""
     monkeypatch.setenv("TRTLLM_MXFP8_GEMM_BACKEND", "flashinfer")
