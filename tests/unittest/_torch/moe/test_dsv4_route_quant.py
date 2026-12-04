@@ -379,22 +379,22 @@ def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
         staged=(staged_ids_sm103, staged_w_sm103, staged_fp4_sm103, staged_sf_sm103),
         slot_of_expert=slot,
         counters=(hist_sm103, flag, bound, None, 0),
+        native_sm103=True,
     )
     assert native_calls == 1
-    with monkeypatch.context() as mp:
-        mp.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: False)
-        want = dsv4_route_nvfp4_quant(
-            partials,
-            bias,
-            x,
-            global_scale,
-            top_k,
-            SCALING,
-            weights_dtype,
-            staged=(staged_ids_ref, staged_w_ref, staged_fp4_ref, staged_sf_ref),
-            slot_of_expert=slot,
-            counters=(hist_ref, flag, bound, None, 0),
-        )
+    # Default native_sm103=False stays strictly on the stock CuTe DSL kernel.
+    want = dsv4_route_nvfp4_quant(
+        partials,
+        bias,
+        x,
+        global_scale,
+        top_k,
+        SCALING,
+        weights_dtype,
+        staged=(staged_ids_ref, staged_w_ref, staged_fp4_ref, staged_sf_ref),
+        slot_of_expert=slot,
+        counters=(hist_ref, flag, bound, None, 0),
+    )
     assert native_calls == 1
     _assert_equal(got[:4], want[:4])
     _assert_equal(
@@ -411,17 +411,22 @@ def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             cg_got = dsv4_route_nvfp4_quant(
-                rlp.RouterLogitPartials(parts), bias, x, global_scale, top_k, SCALING, weights_dtype
+                rlp.RouterLogitPartials(parts),
+                bias,
+                x,
+                global_scale,
+                top_k,
+                SCALING,
+                weights_dtype,
+                native_sm103=True,
             )
         assert native_calls == prev_calls + 1
         parts.copy_(torch.randn_like(parts) * 1.5)
         x.copy_((torch.randn_like(x.float()) * 3).bfloat16())
         graph.replay()
-        with monkeypatch.context() as mp:
-            mp.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: False)
-            cg_want = dsv4_route_nvfp4_quant(
-                rlp.RouterLogitPartials(parts), bias, x, global_scale, top_k, SCALING, weights_dtype
-            )
+        cg_want = dsv4_route_nvfp4_quant(
+            rlp.RouterLogitPartials(parts), bias, x, global_scale, top_k, SCALING, weights_dtype
+        )
         assert native_calls == prev_calls + 1
         _assert_equal(cg_got[:4], cg_want[:4])
 
@@ -464,23 +469,22 @@ def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
                 slot_of_expert=replica_table,
                 replicas=True,
                 counters=(h_got, use_flag, use_bound, count_rows, row_offset),
+                native_sm103=True,
             )
             assert native_calls == prev_calls + 1
-            with monkeypatch.context() as mp:
-                mp.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: False)
-                rep_want = dsv4_route_nvfp4_quant(
-                    partials,
-                    bias,
-                    x,
-                    global_scale,
-                    top_k,
-                    SCALING,
-                    weights_dtype,
-                    staged=(s_ids_64_ref, s_w_ref, s_fp4_ref, s_sf_ref),
-                    slot_of_expert=replica_table,
-                    replicas=True,
-                    counters=(h_ref, use_flag, use_bound, count_rows, row_offset),
-                )
+            rep_want = dsv4_route_nvfp4_quant(
+                partials,
+                bias,
+                x,
+                global_scale,
+                top_k,
+                SCALING,
+                weights_dtype,
+                staged=(s_ids_64_ref, s_w_ref, s_fp4_ref, s_sf_ref),
+                slot_of_expert=replica_table,
+                replicas=True,
+                counters=(h_ref, use_flag, use_bound, count_rows, row_offset),
+            )
             assert native_calls == prev_calls + 1
             _assert_equal(rep_got[:4], rep_want[:4])
             _assert_equal(
@@ -512,6 +516,7 @@ def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
                 slot_of_expert=slot,
                 counters=(lw_hist_got, flag, bound, None, 0),
                 live_row_word=lw_word,
+                native_sm103=True,
             )
         assert native_calls == prev_calls + 1
         for real_reqs, total_reqs, expected_live in ((8, 8, 24), (5, 8, 15), (0, 8, 0)):
@@ -525,21 +530,19 @@ def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
             lw_fp4_ref = torch.empty_like(lw_fp4_got)
             lw_sf_ref = torch.empty_like(lw_sf_got)
             lw_hist_ref = torch.zeros_like(lw_hist_got)
-            with monkeypatch.context() as mp:
-                mp.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: False)
-                lw_ret_ref = dsv4_route_nvfp4_quant(
-                    partials,
-                    bias,
-                    x,
-                    global_scale,
-                    top_k,
-                    SCALING,
-                    weights_dtype,
-                    staged=(lw_ids_ref, lw_w_ref, lw_fp4_ref, lw_sf_ref),
-                    slot_of_expert=slot,
-                    counters=(lw_hist_ref, flag, bound, None, 0),
-                    live_row_word=lw_word,
-                )
+            lw_ret_ref = dsv4_route_nvfp4_quant(
+                partials,
+                bias,
+                x,
+                global_scale,
+                top_k,
+                SCALING,
+                weights_dtype,
+                staged=(lw_ids_ref, lw_w_ref, lw_fp4_ref, lw_sf_ref),
+                slot_of_expert=slot,
+                counters=(lw_hist_ref, flag, bound, None, 0),
+                live_row_word=lw_word,
+            )
             _assert_equal(lw_ret_got[:4], lw_ret_ref[:4])
             _assert_equal(
                 (
@@ -570,12 +573,17 @@ def test_sm103_splitk_route_quant_is_bitwise_and_cuda_graph_safe(
             assert real_partials.parts.shape[0] == rlp.num_splits(m_real, num_experts)
             prev_calls = native_calls
             e2e_got = dsv4_route_nvfp4_quant(
-                real_partials, bias, x_real, global_scale, top_k, SCALING, weights_dtype
+                real_partials,
+                bias,
+                x_real,
+                global_scale,
+                top_k,
+                SCALING,
+                weights_dtype,
+                native_sm103=True,
             )
             assert native_calls == prev_calls + 1
-            with monkeypatch.context() as mp:
-                mp.setattr(decode_moe, "sm103_lowm_moe_supported", lambda *_a, **_kw: False)
-                e2e_want = dsv4_route_nvfp4_quant(
-                    real_partials, bias, x_real, global_scale, top_k, SCALING, weights_dtype
-                )
+            e2e_want = dsv4_route_nvfp4_quant(
+                real_partials, bias, x_real, global_scale, top_k, SCALING, weights_dtype
+            )
             _assert_equal(e2e_got[:4], e2e_want[:4])
