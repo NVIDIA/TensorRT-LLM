@@ -1740,21 +1740,21 @@ def _topk_cowrite_build(core, device) -> bool:
     False. A value outside `_TOPK_NARROW_ON` and `0` raises."""
     dp = core.dp_size > 1
     env = DP_TOPK_NARROW_ENV if dp else TEP_TOPK_NARROW_ENV
-    on = False
+    on = True
     for name in (DP_TOPK_NARROW_ENV, TEP_TOPK_NARROW_ENV):
         raw = os.environ.get(name, "").strip()
         value = raw.lower()
         if value and value not in _TOPK_NARROW_ON and value not in ("0", "false", "off", "no"):
             raise ValueError(f"{name}={raw!r}: expected 1 (or 16w / w) or 0")
-        if value in _TOPK_NARROW_ON:
-            if name == env:
-                on = True
-            else:
-                logger.warning(
-                    f"{name} is set but ignored: it serves "
-                    + ("a tep4 rank" if dp else "a dep4 / dep8 rank")
-                    + f"; this rank has attention DP {core.dp_size}"
-                )
+        if name == env:
+            if value in ("0", "false", "off", "no"):
+                on = False
+        elif value in _TOPK_NARROW_ON:
+            logger.warning(
+                f"{name} is set but ignored: it serves "
+                + ("a tep4 rank" if dp else "a dep4 / dep8 rank")
+                + f"; this rank has attention DP {core.dp_size}"
+            )
     if not on:
         return False
     serves = (
@@ -2987,7 +2987,10 @@ def _gdn_ikc_bind(core, cm, state) -> None:
     p = core._gdn_xsave_all.shape[2]
     hi = min(hi, core._gdn_xsave_all.shape[1])
     if not hasattr(state, "commit_all_layers") or hi < lo:
-        logger.warning(f"{DP_GDN_COMMIT_IN_REPLAY_ENV} set but not engaged at rank {core.dp_rank}")
+        if os.environ.get(DP_GDN_COMMIT_IN_REPLAY_ENV, "").strip():
+            logger.warning(
+                f"{DP_GDN_COMMIT_IN_REPLAY_ENV} set but not engaged at rank {core.dp_rank}"
+            )
         return
     try:
         for norm in (False, True):

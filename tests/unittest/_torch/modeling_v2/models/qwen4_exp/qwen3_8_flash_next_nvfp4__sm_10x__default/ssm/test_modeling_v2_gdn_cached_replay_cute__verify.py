@@ -901,7 +901,7 @@ def _ikc_mapping(monkeypatch) -> dict:
     monkeypatch.setenv(M.DP_GDN_COMMIT_IN_REPLAY_ENV, "1")
     monkeypatch.delenv(M.DP_GDN_COMMIT_IN_REPLAY_MAP_ENV, raising=False)
     lo, hi, cfg = M._gdn_ikc_parse()
-    assert (lo, hi) == (CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE, 48)
+    assert (lo, hi) == (CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE, 96)
     assert cfg == dict(tpc=8, warps=4, pf=0, minb=4, early_acc=True)
     return cfg
 

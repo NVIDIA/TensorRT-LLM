@@ -513,11 +513,11 @@ def _qsa_index_scores_fp8_ctx_tile(
 _FLAT_PROGRAMS_PER_SM = 4
 _FLAT_HEADS = 4
 _FLAT_MAX_GROUP_ROWS = 4
-_WIDE384_FLAT = os.environ.get("TRTLLM_QWEN4_EXP_DP_WIDE384", "").strip().lower() in (
-    "1",
-    "true",
-    "yes",
-    "on",
+_WIDE384_FLAT = os.environ.get("TRTLLM_QWEN4_EXP_DP_WIDE384", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
 )
 _FLAT_MAX_ROWS = 512 if _WIDE384_FLAT else 256
 _FLAT_MAX_RUNS = 128 if _WIDE384_FLAT else 64
