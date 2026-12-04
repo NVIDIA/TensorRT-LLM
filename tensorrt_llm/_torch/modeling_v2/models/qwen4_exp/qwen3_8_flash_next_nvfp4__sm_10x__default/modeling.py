@@ -5324,7 +5324,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         # The cold index codec's group marks (`CTX_COLDIDX_ENV`): only over e4m3 anchors.
         self.cold_index_marks = self.index_key_fp8 and _switch(CTX_COLDIDX_ENV)
         # 1-sweep hybrid CuTe DSL context index scorer + top-512 select/expand (opt-in).
-        self.ctx_index_hybrid_cute = self.index_key_fp8 and _switch(CTX_INDEX_HYBRID_CUTE_ENV)
+        self.ctx_index_hybrid_cute = self.index_key_fp8 and _switch(CTX_INDEX_HYBRID_CUTE_ENV, default=True)
         # The most generation rows the cluster top-k serves (`DP_TOPK_CLUSTER_ROWS_ENV`).
         self.dp_topk_cluster_rows = _dp_topk_cluster_rows(self)
         # The trunk verify's early index scores (`DP_SCORES_EARLY_ENV`, opt-in), settled after load.
