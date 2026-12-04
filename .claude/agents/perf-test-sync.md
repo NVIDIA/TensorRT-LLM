@@ -181,9 +181,10 @@ Before running Phase 1–5:
 
 1. Build `DEV_KEYS = { disagg_identity_key(f) for f in tests/scripts/perf-sanity/disaggregated/*.yaml }`, excluding DeepSeek R1 1k1k/8k1k cases per the exclusion rule.
 2. Build `QA_DISAGG_KEYS = { disagg_identity_key(f) for f in tests/scripts/perf/disaggregated/*.yaml }`.
-3. Build `QA_AGG_KEYS = { agg_identity_key(f) for f in tests/scripts/perf/aggregated/*.yaml }` and `QA_AGG_FROM_DISAGG_KEYS = { agg_identity_key(ctx_of(f)) for f in tests/scripts/perf/disaggregated/*.yaml }`.
+3. Build `QA_AGG_KEYS = { agg_identity_key(f) for f in tests/scripts/perf/aggregated/*.yaml }`.
 4. Evaluate:
    - `disagg_delta = DEV_KEYS - QA_DISAGG_KEYS` — dev-only keys to sync
+   - `QA_AGG_FROM_DISAGG_KEYS = { agg_identity_key(ctx_of(f)) for f in tests/scripts/perf/disaggregated/*.yaml } ∪ { agg_identity_key(ctx_of(c)) for c in the planned disagg configs of disagg_delta }` — the existing QA disagg configs plus the ones Phase 3A will create (each with its target SKU), so a newly synced SKU's disagg config also gets its agg config in this run
    - `agg_delta = QA_AGG_FROM_DISAGG_KEYS - QA_AGG_KEYS` — ctx configs not yet covered in agg
 5. **If `disagg_delta` is empty AND `agg_delta` is empty:** report **"No changes required — dev and QA are in sync (disagg: N cases matched, agg: M ctx configs covered)"**, skip Phases 3 / 4 / 5 entirely, and DO NOT touch any file (not the test list, not the YAMLs, not the GPU-hours HTML). Exit successfully.
 6. Otherwise, proceed to Phase 1 and only act on `disagg_delta` ∪ `agg_delta`. Every item in Phase 3A's copy list MUST be a member of `disagg_delta`; every item in Phase 3B's generate list MUST be a member of `agg_delta`. If you are about to write a file whose identity key is already in `QA_DISAGG_KEYS` or `QA_AGG_KEYS`, **stop and re-check the key computation** — that is the bug this section exists to prevent.
@@ -252,7 +253,7 @@ The set of NEW cases emitted by Phase 2A MUST equal `disagg_delta` computed in P
 Use the **Agg canonical identity key (STRICT — `sku` + 10 fields)** defined in the "Strict Canonical Identity Keys" section. The previous 13-field key included `max_batch_size`, `max_num_tokens`, `max_seq_len`, `kv_cache_config.dtype`, and `kv_cache_config.enable_block_reuse` — those are **tuning knobs, not coverage**, and caused spurious regeneration when they drifted between disagg cases or between a disagg ctx and an already-generated agg YAML. They are now **REMOVED** from the key.
 
 Procedure:
-1. Extract the ctx side of every QA disagg YAML and compute the agg identity key for each. Group by key — one group = one unique ctx config.
+1. Extract the ctx side of every QA disagg YAML **and of every disagg config planned in Phase 2A** (the same set Phase 0 used) and compute the agg identity key for each. Group by key — one group = one unique ctx config.
 2. Compute the agg identity key for every existing YAML in `tests/scripts/perf/aggregated/` (read `server_configs[0]` + `client_configs[0].input_length/output_length`, apply the same normalization).
 3. For each unique ctx key:
    - Key already present in existing agg YAMLs → **EXISTING**, skip. Do NOT regenerate even if `max_batch_size` / `kv_cache_config` / `max_num_tokens` differ — those are QA's tuning and must be preserved.
@@ -271,10 +272,12 @@ The set of NEW agg YAMLs emitted by Phase 2B MUST equal `agg_delta` computed in 
 For each unique ctx config identified in Phase 2B:
 
 a. **Filename**: derive a concise agg YAML name from the ctx characteristics. The YAML basename (without `.yaml`) becomes `<cfg>` in the test list entry `aggr-ctx_only-<cfg>`. Recommended pattern:
-   `<model>_<isl>_<osl>_ctx_<tp>x<pp>[x<cp>]_<quant>[_attndp][_<extra>].yaml`
+   `<sku>_<model>_<isl>_<osl>_ctx_<tp>x<pp>[x<cp>]_<quant>[_attndp][_<extra>].yaml`
+   `<sku>` is the lowercased SKU of the agg key (`gb200` / `gb300`, as in the disagg config names) and is mandatory: the GB200 and GB300 configs of one workload must get different filenames and test IDs, so neither overwrites the other.
    Examples:
-   - `deepseek-r1-fp4_1k1k_ctx_tp4x1_fp4_attndp.yaml` (ctx=TP4 attn_dp)
-   - `deepseek-r1-fp4_8k1k_ctx_pp8x1_fp4.yaml` (ctx=PP8)
+   - `gb200_deepseek-r1-fp4_1k1k_ctx_tp4x1_fp4_attndp.yaml` (GB200, ctx=TP4 attn_dp)
+   - `gb300_deepseek-r1-fp4_1k1k_ctx_tp4x1_fp4_attndp.yaml` (the same workload on GB300)
+   - `gb200_deepseek-r1-fp4_8k1k_ctx_pp8x1_fp4.yaml` (GB200, ctx=PP8)
 
 b. **YAML body**: model after dev's `perf-sanity/aggregated/` schema. Minimum required structure:
 
