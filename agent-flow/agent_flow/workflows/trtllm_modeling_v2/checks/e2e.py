@@ -54,6 +54,7 @@ from ..spec.verification import (
     DATASET_GENERATE,
     DEFAULT_BENCHMARK,
     Test,
+    e2e_control_env,
     extra_check_function,
 )
 from . import acceptance as acceptance_checks
@@ -185,6 +186,13 @@ def _judge_sources(
         except (OSError, UnicodeError):
             return None
 
+    @lru_cache(maxsize=None)
+    def module(rel: str) -> ast.Module | None:
+        try:
+            return ast.parse(read(rel) or "")
+        except (SyntaxError, ValueError):
+            return None
+
     candidates = extra_check_files(family, target)
     manifest = read(generated_paths(family, target)[1])
     paths: set[str] = set()
@@ -208,8 +216,10 @@ def _judge_sources(
     # Source definitions also identify judges before the manifest is generated.
     if missing := set(names) - bound:
         for rel in candidates:
-            source = read(rel) or ""
-            if any(re.search(rf"^def {re.escape(name)}\s*\(", source, re.M) for name in missing):
+            tree = module(rel)
+            if tree and any(
+                isinstance(fn, ast.FunctionDef) and fn.name in missing for fn in tree.body
+            ):
                 paths.add(rel)
 
     digests: dict[str, str] = {}
@@ -221,13 +231,10 @@ def _judge_sources(
         digests[rel] = (
             hashlib.sha256(source.encode()).hexdigest() if source is not None else "missing"
         )
-        if not source:
+        tree = module(rel)
+        if tree is None:
             continue
-        try:
-            module = ast.parse(source)
-        except (SyntaxError, ValueError):
-            continue
-        for candidate in _import_paths(module, Path(rel)):
+        for candidate in _import_paths(tree, Path(rel)):
             if candidate not in digests and read(candidate) is not None:
                 paths.add(candidate)
     return hashlib.sha256(json.dumps([names, digests], sort_keys=True).encode()).hexdigest()[:16]
@@ -439,22 +446,18 @@ def build_case(
     """
     feature = test.feature
     config = check_config.check_configuration(
-        spec, environment, unit=feature, features=features, max_tokens=32, member=member
+        spec,
+        environment,
+        unit=feature,
+        features=features,
+        max_tokens=32,
+        member=member,
+        use_accuracy_limits=True,
     )
-    accuracy = spec.get("accuracy") or {}
-    llm = dict(config["llm"])
+    # The generated engine and its probes share the same per-member configuration.
+    llm = config["llm"] = check_config.merge_options(config["llm"], test.config or {})
     llm.pop("model", None)
     llm["modeling_v2"] = MODE_REQUIRE
-    for key in ("max_seq_len", "max_batch_size"):
-        if accuracy.get(key) is not None:
-            llm[key] = accuracy[key]
-    if accuracy.get("max_batch_size") is not None:
-        # A benchmark's batch is a global total too: each attention-DP rank serves its share.
-        check_config.share_batch(llm, member, llm.get("tensor_parallel_size"))
-    if test.config:
-        # The test's own options are the engine's last word, and its probes' limits.
-        llm = check_config.merge_options(llm, test.config)
-        config = {**config, "llm": check_config.merge_options(config["llm"], test.config)}
     sampling = {k: v for k, v in config["sampling"].items() if k != "max_tokens"}
     root = models_root(spec)
     datasets: list[dict[str, Any]] = []
@@ -481,7 +484,7 @@ def build_case(
     case_env = {
         str(key): str(value)
         for key, value in {**variant_env, **(test.env or {})}.items()
-        if key not in (DATASETS_ENV, RESULTS_ENV, REFERENCES_ENV, MODELS_ROOT_ENV)
+        if key != MODELS_ROOT_ENV and not e2e_control_env(key)
     }
     if case_env:
         case["env"] = portable(case_env, root)
@@ -650,14 +653,15 @@ def run_e2e(
         **(test.env or {}),
         **(env or {}),
         RESULTS_ENV: str(results),
+        REFERENCES_ENV: json.dumps({k: float(v) for k, v in references.items()}, sort_keys=True)
+        if references
+        else "",
+        "INTEGRATION_TEST": "0",
+        "TRTLLM_ACCURACY_NO_REFERENCE": "0",
         DATASETS_ENV: ",".join(datasets),
         "HF_DATASETS_OFFLINE": "1",
         "HF_HUB_OFFLINE": "1",
     }
-    if references:
-        variables[REFERENCES_ENV] = json.dumps(
-            {k: float(v) for k, v in references.items()}, sort_keys=True
-        )
     result = pytest_node.run_node(
         environment,
         name=test.name,

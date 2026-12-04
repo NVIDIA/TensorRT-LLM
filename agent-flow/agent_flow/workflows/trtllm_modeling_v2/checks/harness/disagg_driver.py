@@ -28,7 +28,7 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 SESSION_MARKER = "MV2FLOW_SESSION"
 # Runs standalone under the measured tree's interpreter (cannot import flow); mirrors
@@ -53,7 +53,7 @@ def proxy_config(stated: dict[str, Any], model: str, ctx: list[str], gen: list[s
     return config
 
 
-def request_body(model: str, prompt: str, sampling: Any) -> dict[str, Any]:
+def request_body(model: str, prompt: str | list[int], sampling: Any) -> dict[str, Any]:
     """One completion request, sampled as the engine samples the same parameters."""
     body: dict[str, Any] = {"model": model, "prompt": prompt, "stream": False}
     if sampling is not None:
@@ -73,51 +73,72 @@ def request_body(model: str, prompt: str, sampling: Any) -> dict[str, Any]:
     return body
 
 
+class EndpointChoice(NamedTuple):
+    index: int
+    text: str
+    token_ids: list[int]
+
+
+class EndpointOutput(NamedTuple):
+    prompt: str | None
+    prompt_token_ids: list[int] | None
+    outputs: list[EndpointChoice]
+
+
 class EndpointLLM:
     """What an evaluator needs of an ``LLM``, answered by the endpoint at ``url``."""
 
-    def __init__(self, url: str, model: str, tokenizer: Any) -> None:
+    def __init__(self, url: str, model: str, tokenizer: Any, *, token_ids: bool = False) -> None:
         self.url, self.model, self.tokenizer, self.args = url, model, tokenizer, None
+        self.token_ids = token_ids
         self._pool = ThreadPoolExecutor(max_workers=16)
 
-    def _complete(self, prompt: str, sampling: Any) -> Any:
-        from tensorrt_llm.llmapi import CompletionOutput, RequestOutput
-        from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
-
-        class Result(GenerationResultBase):
-            """A finished generation built from an endpoint's answer."""
-
-            def __init__(self, outputs: list) -> None:
-                super().__init__(0, sampling)
-                self._outputs = outputs
-                self._streaming = False
-
-            @property
-            def outputs(self) -> list:
-                return self._outputs
-
-            def result(self):
-                return self
-
+    def _complete(self, prompt: str | list[int], sampling: Any) -> EndpointOutput:
+        # LongBenchV2 records prompt and generation lengths. Send the exact prompt IDs
+        # and request output IDs so the scored text and both lengths describe one response.
+        tokens = (
+            self.tokenizer.encode(prompt) if self.token_ids and isinstance(prompt, str) else prompt
+        )
+        body = request_body(self.model, tokens, sampling)
+        if self.token_ids:
+            body["detokenize"] = False
         request = urllib.request.Request(
             f"{self.url}/v1/completions",
-            data=json.dumps(request_body(self.model, prompt, sampling)).encode("utf-8"),
+            data=json.dumps(body).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
         with serve_driver._DIRECT.open(request, timeout=3600) as reply:
             payload = json.loads(reply.read().decode("utf-8"))
-        result = Result(
-            [
-                CompletionOutput(text=choice["text"], index=index)
-                for index, choice in enumerate(payload["choices"])
-            ]
+        choices = []
+        for choice in payload["choices"]:
+            ids = choice["token_ids"] if self.token_ids else choice.get("token_ids") or []
+            text = (
+                self.tokenizer.decode(
+                    ids, skip_special_tokens=getattr(sampling, "skip_special_tokens", True)
+                )
+                if self.token_ids
+                else choice["text"]
+            )
+            choices.append(EndpointChoice(choice["index"], text, ids))
+        return EndpointOutput(
+            prompt if isinstance(prompt, str) else None,
+            tokens if isinstance(tokens, list) else None,
+            choices,
         )
-        output = RequestOutput._from_generation_result(result, prompt=prompt)
-        output.result = result.result
-        return output
 
-    def generate_async(self, prompt: str, sampling_params: Any = None, streaming: bool = False):
+    def generate_async(
+        self, prompt: str | list[int], sampling_params: Any = None, streaming: bool = False
+    ):
         return self._pool.submit(self._complete, prompt, sampling_params)
+
+    def generate(
+        self, prompts: str | list[str], sampling_params: Any = None
+    ) -> EndpointOutput | list[EndpointOutput]:
+        """Complete a text prompt or a batch, preserving the evaluator's input order."""
+        if isinstance(prompts, str):
+            return self._complete(prompts, sampling_params)
+        requests = [self.generate_async(prompt, sampling_params) for prompt in prompts]
+        return [request.result() for request in requests]
 
     def shutdown(self) -> None:
         self._pool.shutdown(wait=True)
@@ -137,8 +158,11 @@ def score(url: str, model: str, name: str, arguments: list[str]) -> tuple[float,
     command = trtllm_eval.commands.get(name)
     if command is None:
         raise ValueError(f"trtllm-eval has no command for {name!r}")
-    llm = EndpointLLM(url, model, load_hf_tokenizer(model))
-    returned = command.main(args=arguments, prog_name=name, obj=llm, standalone_mode=False)
+    llm = EndpointLLM(url, model, load_hf_tokenizer(model), token_ids=name == "longbench_v2")
+    try:
+        returned = command.main(args=arguments, prog_name=name, obj=llm, standalone_mode=False)
+    finally:
+        llm.shutdown()
     if not isinstance(returned, tuple) or len(returned) != 2:
         raise ValueError(f"{name} returned no structured score and sample count")
     measured, samples = returned

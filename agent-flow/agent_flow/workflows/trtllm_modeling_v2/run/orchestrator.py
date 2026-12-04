@@ -511,7 +511,7 @@ class GraphOrchestrator:
         with self._check_locks_guard:
             return self._check_locks.setdefault(key, threading.RLock())
 
-    def _run_check(self, check: contract_mod.Check) -> bool:
+    def _run_check(self, check: contract_mod.Check, answer_run: Future | None = None) -> bool:
         """One check, in a pool thread, recorded under the target as it was when it started.
 
         A check that already passed on this very target does not run again;
@@ -528,6 +528,9 @@ class GraphOrchestrator:
         without one.
         """
         try:
+            if answer_run is not None:
+                # An unsuccessful or inconclusive answer still lets this check run.
+                wait([answer_run])
             first = self._check_by_key(check.after) if check.after else None
             if first is not None:
                 with self._check_lock(first.key):
@@ -538,10 +541,7 @@ class GraphOrchestrator:
                         self._run_check(first)
             answer = self._check_by_key(check.answered_by) if check.answered_by else None
             with self._check_lock(check.key):
-                if answer is None:
-                    return self._run_check_once(check)
-                with self._check_lock(answer.key):
-                    return self._run_check_once(check, answer)
+                return self._run_check_once(check, answer)
         except Exception:
             # No verdict (its session was lost): whoever asked, the check is owed
             # still, whatever an earlier pass of it says.
@@ -576,8 +576,11 @@ class GraphOrchestrator:
                 self._owed.discard(check.key)
         if here:
             return True
-        if answer is not None and self._answered(check, answer, marker, claims):
-            return True
+        if answer is not None:
+            with self._check_lock(answer.key):
+                marker = self.s.marker()
+                if self._answered(check, answer, marker, claims):
+                    return True
         result = self.s.check(check)
         reads = self.s.narrow(result) if self.s.narrow is not None else ("", "")
         commit = getattr(result, "requested_commit", "") or None
@@ -643,12 +646,13 @@ class GraphOrchestrator:
     def _submit_checks(
         self, pool: ThreadPoolExecutor, keys: Iterable[str]
     ) -> list[tuple[str, Future]]:
-        submitted = []
-        for key in keys:
-            check = self._check_by_key(key)
-            if check is not None:
-                submitted.append((key, pool.submit(self._run_check, check)))
-        return submitted
+        checks = [check for key in keys if (check := self._check_by_key(key)) is not None]
+        futures: dict[str, Future] = {}
+        # An answering check has no answer of its own. Queue it before its dependents,
+        # so even a single-worker pool can finish it before they wait on its future.
+        for check in sorted(checks, key=lambda check: bool(check.answered_by)):
+            futures[check.key] = pool.submit(self._run_check, check, futures.get(check.answered_by))
+        return [(check.key, futures[check.key]) for check in checks]
 
     def _run_checks(self, keys: Iterable[str]) -> list[str]:
         """Run the named checks at once, record their verdicts, and return the keys that failed.

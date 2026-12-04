@@ -736,7 +736,11 @@ class TrtllmModelingV2Workflow:
 
     def _gate_inputs(self, repo: str | Path) -> frozenset[str]:
         world = self.environment.world_size if self.environment else 1
-        return gate_inputs(self.task_data, repo, world_size=world)
+        preflight = self._preflight
+        target = (
+            (preflight.family, preflight.target_rel) if preflight and preflight.target_rel else None
+        )
+        return gate_inputs(self.task_data, repo, world_size=world, target=target)
 
     def _uncommitted_gate_inputs(self, repo: str) -> list[str] | None:
         """The files a gate reads that the checkout holds uncommitted; ``None`` when git cannot say.
@@ -1096,7 +1100,11 @@ def gate_relevant(path: str, *, keep: Collection[str] = (), denied: Sequence[str
 
 
 def gate_inputs(
-    task_data: Mapping[str, Any], repo: str | Path, *, world_size: int = 1
+    task_data: Mapping[str, Any],
+    repo: str | Path,
+    *,
+    world_size: int = 1,
+    target: tuple[str, str] | None = None,
 ) -> frozenset[str]:
     """The files a check reads whole under the ungated paths, relative to the checkout.
 
@@ -1105,8 +1113,8 @@ def gate_inputs(
     (:data:`GATE_INPUT_BLOCKS`): an options file, a prompts file, an image, a
     script in a command, and the accuracy anchor tables; the file of each pytest
     test ``verification`` names; and what a test of datasets runs: the tree's
-    runner, ``accuracy_core``, the benchmarks' references and the targets'
-    generated e2e tests (``checks/e2e.py``).
+    runner, ``accuracy_core``, the benchmarks' references and the current target's
+    generated e2e test, cases and extra checks (``checks/e2e.py``).
     """
     root = Path(repo)
     keep = {
@@ -1150,10 +1158,8 @@ def gate_inputs(
                 path = _in_checkout(str(word), root, must_exist=False)
                 if path is not None:
                     keep.add(path)
-    for name in (e2e.TEST_FILENAME, e2e.CASES_FILENAME, e2e.TARGET_EXTRA_CHECKS):
-        keep |= {
-            p.relative_to(root).as_posix() for p in root.glob(f"{e2e.ACCURACY_ROOT}/*/*/{name}")
-        }
+    if target:
+        keep.update(e2e.generated_paths(*target), e2e.extra_check_files(*target))
     return frozenset(keep)
 
 

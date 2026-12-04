@@ -66,7 +66,7 @@ def test_explicit_evaluator_num_samples_stays_per_subject_and_scales_total(monke
         def __init__(self, **kwargs):
             built.update(kwargs)
             self.num_samples = kwargs["num_samples"]
-            self.evaluated_samples = 60
+            self.evaluated_samples = None
 
         def evaluate(self, llm, sampling_params, streaming, **kwargs):
             return 100.0
@@ -74,9 +74,21 @@ def test_explicit_evaluator_num_samples_stays_per_subject_and_scales_total(monke
     monkeypatch.setattr(task, "EVALUATOR_CLS", Evaluator)
     quant = SimpleNamespace(quant_algo="MIXED_PRECISION", kv_cache_quant_algo="FP8")
     args = SimpleNamespace(speculative_config=None, dtype="auto", quant_config=quant)
+    params = task.get_hypothesis_testing_params(
+        dtype=args.dtype,
+        quant_algo=quant.quant_algo,
+        kv_cache_quant_algo=quant.kv_cache_quant_algo,
+        spec_dec_algo=None,
+        extra_acc_spec="native-mm-quick",
+    )
+    monkeypatch.setattr(task, "get_hypothesis_testing_params", lambda **kwargs: params)
     task.evaluate(
         SimpleNamespace(args=args),
         extra_acc_spec="native-mm-quick",
         extra_evaluator_kwargs={"num_samples": 2},
     )
     assert built["num_samples"] == 2
+    assert params.num_samples == 60
+    assert params.threshold == pytest.approx(
+        accuracy_core.compute_threshold(60, params.ref_accuracy, params.sigma, params.alpha)
+    )

@@ -56,7 +56,7 @@ LEASE_TTL_S = 24 * 3600.0
 #: How many times a void check is measured again on the same snapshot.
 VOID_RERUNS = 1
 #: The spec's blocks whose words may name a file of the checkout by its absolute path.
-SPEC_BLOCKS: tuple[str, ...] = ("accuracy", "runtime", "variants", "environment", "verification")
+SPEC_BLOCKS: tuple[str, ...] = ("accuracy", "runtime", "variants", "verification")
 
 _LEASES, _LOCKS = ".leases", ".locks"
 _COMMIT = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
@@ -267,8 +267,9 @@ class CheckTree:
 
         ``trtllm_repo_path`` names the snapshot, so whatever a gate resolves
         under it (the quickstart, a prompt's image, a relative anchor table) is
-        the commit's. Absolute paths inside the checkout point into the snapshot even
-        when the file is absent at this commit.
+        the commit's. Repository inputs under the checkout point into the snapshot
+        even when absent at this commit. The checkpoint and launch environment
+        belong to the host, including a virtualenv installed inside the checkout.
         """
         repo = str(task_data.get("trtllm_repo_path") or "").rstrip("/")
         moved = {**task_data, "trtllm_repo_path": str(self.tree)}
@@ -291,7 +292,7 @@ class CheckTree:
                 return prefix.sub(lambda _: str(self.tree), value)
             return value
 
-        for block in (*SPEC_BLOCKS, "checkpoint_path"):
+        for block in SPEC_BLOCKS:
             if block in task_data:
                 moved[block] = move(task_data[block])
         return moved

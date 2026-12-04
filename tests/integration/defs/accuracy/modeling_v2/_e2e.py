@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -525,7 +526,11 @@ def _parse_case(where: str, data: Any, model_name: str | None, model_dir: str) -
             or not isinstance(value, str)
         ):
             raise CasesError(f"{where}.env: expected environment variable names and string values")
-        if key in (RESULTS_ENV, REFERENCES_ENV, DATASETS_ENV, "LLM_MODELS_ROOT"):
+        if key.startswith("MV2FLOW_E2E_") or key in (
+            "LLM_MODELS_ROOT",
+            "INTEGRATION_TEST",
+            "TRTLLM_ACCURACY_NO_REFERENCE",
+        ):
             raise CasesError(f"{where}.env: {key} is controlled by the test launcher")
     case_model_name = _optional_text(f"{where}.model_name", data.get("model_name")) or model_name
     if case_model_name is None and any(d["kind"] == "benchmark" for d in datasets):
@@ -809,6 +814,9 @@ def run_extra_checks(
     for check in checks:
         try:
             said = load(check["check"])(result)
+            if inspect.iscoroutine(said):
+                said.close()
+                raise TypeError("extra check returned a coroutine; it must run synchronously")
         except AssertionError as exc:
             outcome = DatasetOutcome(passed=False, detail=str(exc) or "the assertion failed")
         # Whatever else a check raises fails that check only: the case reports it with
@@ -1650,9 +1658,16 @@ def _make_input(llm: Any, request: Mapping[str, Any], model_dir: str) -> Any:
             "prompt": prompt,
             "multi_modal_data": {"image": [Image.open(p).convert("RGB") for p in images]},
         }
+    config_path = Path(model_dir) / "config.json"
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"render: loader requires {config_path}; use render: raw for this checkpoint"
+        ) from exc
+
     from tensorrt_llm.inputs import default_multimodal_input_loader
 
-    config = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
     return default_multimodal_input_loader(
         tokenizer=llm.tokenizer,
         model_dir=model_dir,

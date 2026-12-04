@@ -181,6 +181,8 @@ def share_batch(options: dict[str, Any], member: str | None, ranks: int | None =
         limit = min(limit or options["max_batch_size"], options["max_batch_size"])
     if limit is None:
         return
+    # A variant may supply this mapping directly from the spec.
+    graphs = options["cuda_graph_config"] = dict(graphs)
     if graphs.get("max_batch_size"):
         graphs["max_batch_size"] = limit
     if isinstance(graphs.get("batch_sizes"), list):
@@ -635,6 +637,7 @@ def check_configuration(
     features: Any | None,
     max_tokens: int,
     member: str | None,
+    use_accuracy_limits: bool = False,
 ) -> dict[str, Any]:
     """One public API configuration for request and eval checks.
 
@@ -683,6 +686,11 @@ def check_configuration(
         moe_expert_parallel_size=size if kind in ("tep", "dep") else 1,
         enable_attention_dp=kind == "dep",
     )
+    if use_accuracy_limits:
+        accuracy = task_data.get("accuracy") or {}
+        for key in ("max_seq_len", "max_batch_size"):
+            if accuracy.get(key) is not None:
+                options[key] = accuracy[key]
     share_batch(options, member or str(task_data["parallel"]), size)
     if features is None:
         actual_unit = base_unit(task_data, unit) if is_variant(task_data, unit) else unit
