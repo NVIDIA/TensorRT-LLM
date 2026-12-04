@@ -583,7 +583,8 @@ def _worker(args: argparse.Namespace) -> None:
     assert transceiver._fp4_mla_bridge_enabled == (not context_first)
     assert isinstance(worker._agent, BindingsNixlTransferAgent)
     assert not worker._agent.bounce_enabled
-    assert {registration.type for registration in worker._registered_mem} == {"VRAM", "DRAM"}
+    # Only GPU KV storage is exposed to NIXL. AUX travels in the result message.
+    assert {registration.type for registration in worker._registered_mem} == {"VRAM"}
     worker._agent.deregister_memory = Mock(wraps=worker._agent.deregister_memory)
     manager.free_resources = Mock(wraps=manager.free_resources)
     worker._aux_buffer.free_slot = Mock(wraps=worker._aux_buffer.free_slot)
