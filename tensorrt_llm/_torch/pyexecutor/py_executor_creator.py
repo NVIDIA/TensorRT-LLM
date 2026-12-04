@@ -1881,8 +1881,10 @@ def _create_py_executor(
             py_executor.shutdown()
             raise
 
-    py_executor._torch_mem_fraction = _adjust_torch_mem_fraction(
+    torch_mem_fraction = _adjust_torch_mem_fraction(
         runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
+    if torch_mem_fraction is not None and isinstance(py_executor, PyExecutor):
+        py_executor.register_torch_mem_fraction(torch_mem_fraction)
 
     if mapping.rank == 0:
         logger.info(f"LLM Args:\n{llm_args}")
