@@ -67,6 +67,10 @@ methods:
         annotation: bool
         default: False
         status: prototype
+      guided_decoding_rank_split:
+        annotation: bool
+        default: False
+        status: prototype
       num_postprocess_workers:
         annotation: int
         default: 0

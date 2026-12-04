@@ -611,6 +611,11 @@
       "path": "guided_decoding_backend"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "guided_decoding_rank_split"
+    },
+    {
       "capture_policy": "int",
       "kind": "value",
       "path": "iter_perf_stats_interval"

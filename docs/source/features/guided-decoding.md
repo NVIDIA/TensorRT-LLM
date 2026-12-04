@@ -587,3 +587,45 @@ The output would look like:
 <function=get_current_date>{"timezone": "America/New_York"}</function>
 <function=get_current_weather>{"city": "New York", "state": "NY", "unit": "fahrenheit"}</function>
 ```
+
+
+## Guided decoding with DSpark
+
+Guided decoding works together with DSpark speculative decoding. Every accepted token follows the grammar, so the output is as valid as without speculation. Both `xgrammar` and `llguidance` are supported.
+
+```python
+from tensorrt_llm import LLM
+from tensorrt_llm.llmapi import DSparkDecodingConfig
+
+llm = LLM(
+    "Qwen/Qwen3-8B",
+    guided_decoding_backend="xgrammar",   # or "llguidance"
+    speculative_config=DSparkDecodingConfig(
+        max_draft_len=7,
+        speculative_model="/path/to/dspark_drafter",
+        use_rejection_sampling=True,      # optional
+    ),
+)
+```
+
+Requests then use `GuidedDecodingParams` exactly as described above.
+
+### How it works
+
+- The draft block is sampled without the grammar. The grammar is applied when the target model verifies the draft, so drafted tokens that the grammar forbids are rejected.
+- After verification the grammar state is rolled back to the accepted prefix.
+- `use_rejection_sampling: true` is allowed together with guided decoding. Masking the target keeps rejection sampling lossless for any draft distribution. The other rejection-sampling methods (PARD, DFlash) do not support guided decoding yet.
+
+### Splitting the build across tensor-parallel ranks (optional)
+
+With tensor parallelism every rank normally builds all grammar masks itself. Set `guided_decoding_rank_split: true` to let each rank build a share and exchange the results through shared host memory.
+
+**Use it when** guided requests with complex grammars run together in large batches, so that building the masks takes longer than the target forward step. With simple grammars or a fast model it makes no difference.
+
+| Requirement | Rejected at start-up otherwise |
+|---|---|
+| DSpark with a guided decoding backend | yes |
+| `tensor_parallel_size` greater than 1, all ranks on one node | yes |
+| No attention data parallelism, pipeline parallelism or context parallelism | yes |
+
+The flag is off by default and marked prototype.

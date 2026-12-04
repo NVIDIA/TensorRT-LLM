@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
 from abc import ABC, abstractmethod
-from typing import Callable, Optional
+from typing import Callable, Dict, List, Optional, cast
 
 import llguidance
 import llguidance.torch
@@ -12,6 +12,7 @@ import xgrammar
 from tensorrt_llm.llmapi.llm_args import GuidedDecodingConfig
 
 from ...bindings.executor import GuidedDecodingParams
+from ...logger import logger
 
 
 class GrammarMatcher(ABC):
@@ -33,13 +34,27 @@ class GrammarMatcher(ABC):
     def is_terminated(self) -> bool:
         pass
 
+    def fork(self) -> "GrammarMatcher":
+        """An independent copy of this matcher in its current state (needed for the native batch fill)."""
+        raise NotImplementedError
+
 
 class GrammarMatcherFactory(ABC):
+    # Seconds one more thread adds to a call of the backend's native batch fill; None if it has none.
+    batch_thread_cost_s: Optional[float] = None
 
     @abstractmethod
     def create(self,
                guided_decoding_params: GuidedDecodingParams) -> GrammarMatcher:
         pass
+
+    def fill_next_token_bitmask_batch(self, matchers: List[GrammarMatcher],
+                                      next_token_bitmask: torch.Tensor,
+                                      indices: List[int],
+                                      num_threads: int) -> None:
+        """Fill row ``indices[i]`` of the bitmask for ``matchers[i]`` with the backend's own multi-threaded fill,
+        which runs without the GIL. Raises if any matcher fails, without saying which."""
+        raise NotImplementedError
 
 
 class XGrammarMatcher(GrammarMatcher):
@@ -61,8 +76,13 @@ class XGrammarMatcher(GrammarMatcher):
     def is_terminated(self) -> bool:
         return self._matcher.is_terminated()
 
+    def fork(self) -> "XGrammarMatcher":
+        return XGrammarMatcher(self._matcher.fork())
+
 
 class XGrammarMatcherFactory(GrammarMatcherFactory):
+    # xgrammar starts its threads again on every batch call (measured: ~35 us per thread on aarch64).
+    batch_thread_cost_s = 35e-6
 
     def __init__(self,
                  guided_decoding_config: GuidedDecodingConfig,
@@ -96,6 +116,19 @@ class XGrammarMatcherFactory(GrammarMatcherFactory):
             cache_limit_bytes=cache_limit_bytes,
         )
         self.max_num_draft_tokens = max_num_draft_tokens
+        self._batch_matchers: Dict[int, xgrammar.BatchGrammarMatcher] = {}
+
+    def fill_next_token_bitmask_batch(self, matchers: List[GrammarMatcher],
+                                      next_token_bitmask: torch.Tensor,
+                                      indices: List[int],
+                                      num_threads: int) -> None:
+        batch = self._batch_matchers.get(num_threads)
+        if batch is None:
+            batch = self._batch_matchers[
+                num_threads] = xgrammar.BatchGrammarMatcher(num_threads)
+        native = cast(List[XGrammarMatcher], matchers)
+        batch.batch_fill_next_token_bitmask([m._matcher for m in native],
+                                            next_token_bitmask, indices)
 
     def create(self,
                guided_decoding_params: GuidedDecodingParams) -> XGrammarMatcher:
@@ -126,13 +159,43 @@ class XGrammarMatcherFactory(GrammarMatcherFactory):
 
 class LLGuidanceMatcher(GrammarMatcher):
 
-    def __init__(self, matcher: llguidance.LLMatcher, eos_token: int):
+    def __init__(self, matcher: llguidance.LLMatcher, eos_token: int,
+                 vocab_size: int):
         super().__init__()
         self._matcher = matcher
         self._eos_token = eos_token
+        self._vocab_size = vocab_size
         self._is_terminated = False
+        # Set by a rollback, cleared by the next mask computation; see accept_token.
+        self._stale_after_rollback = False
+        self._scratch_mask: Optional[torch.Tensor] = None
 
     def accept_token(self, token_id: int) -> bool:
+        # llguidance puts the matcher into a permanent error state on an id
+        # outside the vocabulary; reject it like xgrammar does.
+        if not 0 <= token_id < self._vocab_size:
+            logger.warning(
+                f"The token id {token_id} is out of range [0, {self._vocab_size}). Rejecting the token."
+            )
+            return False
+        if self._stale_after_rollback:
+            # llguidance 1.5 and later (up to 1.9.1) leave the matcher in a
+            # wrong state when a token is consumed straight after a rollback:
+            # its next masks allow tokens the grammar does not, so the sampled
+            # token is later refused. Computing the mask once before consuming
+            # restores the state (checked against a fresh matcher fed the same
+            # tokens). The speculative decoding loop rolls back after every
+            # verification, so this costs one mask computation per rolled-back
+            # request and step.
+            if self._scratch_mask is None:
+                self._scratch_mask = torch.zeros(
+                    (1, (self._vocab_size + 31) // 32), dtype=torch.int32)
+            llguidance.torch.fill_next_token_bitmask(self._matcher,
+                                                     self._scratch_mask, 0)
+            self._stale_after_rollback = False
+            # llguidance records a failed mask computation (e.g. a resource limit) without raising, and an error state
+            # also reports is_stopped(): without this check, accepting EOS below would return True and hide the error.
+            self._check_err()
         if self._matcher.is_stopped():
             # Accept EOS token only if the matcher is stopped.
             if token_id == self._eos_token:
@@ -152,16 +215,30 @@ class LLGuidanceMatcher(GrammarMatcher):
             self._is_terminated = False
             num_tokens -= 1
         self._matcher.rollback(num_tokens)
+        if num_tokens > 0:
+            self._stale_after_rollback = True
         self._check_err()
 
     def fill_next_token_bitmask(self, next_token_bitmask: torch.Tensor,
                                 index: int) -> None:
         llguidance.torch.fill_next_token_bitmask(self._matcher,
                                                  next_token_bitmask, index)
+        self.mask_filled()
+
+    def mask_filled(self) -> None:
+        """The mask was just computed (also by a batch fill): the matcher is in a sound state, or in error."""
+        self._stale_after_rollback = False
         self._check_err()
 
     def is_terminated(self) -> bool:
         return self._is_terminated
+
+    def fork(self) -> "LLGuidanceMatcher":
+        copy = LLGuidanceMatcher(self._matcher.deep_copy(), self._eos_token,
+                                 self._vocab_size)
+        copy._is_terminated = self._is_terminated
+        copy._stale_after_rollback = self._stale_after_rollback
+        return copy
 
     def _check_err(self) -> None:
         if self._matcher.is_error():
@@ -170,6 +247,8 @@ class LLGuidanceMatcher(GrammarMatcher):
 
 
 class LLGuidanceMatcherFactory(GrammarMatcherFactory):
+    # Measured: about 2 us per thread and call on aarch64; llguidance keeps its threads between calls.
+    batch_thread_cost_s = 3e-6
 
     def __init__(self,
                  guided_decoding_config: GuidedDecodingConfig,
@@ -192,6 +271,8 @@ class LLGuidanceMatcherFactory(GrammarMatcherFactory):
         """
         super().__init__()
         self._json_schema_lark = json_schema_lark
+        self._vocab_size = vocab_size_padded
+        self._executors: Dict[int, llguidance.LLExecutor] = {}
         if tokenizer is not None:
             self._tokenizer = tokenizer
             return
@@ -210,6 +291,21 @@ class LLGuidanceMatcherFactory(GrammarMatcherFactory):
         self._tokenizer = llguidance.LLTokenizer(tokenizer_str,
                                                  n_vocab=vocab_size_padded,
                                                  eos_token=eos_token)
+
+    def fill_next_token_bitmask_batch(self, matchers: List[GrammarMatcher],
+                                      next_token_bitmask: torch.Tensor,
+                                      indices: List[int],
+                                      num_threads: int) -> None:
+        executor = self._executors.get(num_threads)
+        if executor is None:
+            executor = self._executors[num_threads] = llguidance.LLExecutor(
+                num_threads)
+        native = cast(List[LLGuidanceMatcher], matchers)
+        llguidance.torch.fill_next_token_bitmask_par(
+            executor, [(m._matcher, i) for m, i in zip(native, indices)],
+            next_token_bitmask)
+        for m in native:
+            m.mask_filled()  # raises the error of a matcher whose mask failed
 
     def create(
             self,
@@ -237,7 +333,8 @@ class LLGuidanceMatcherFactory(GrammarMatcherFactory):
         if matcher.is_error():
             raise ValueError(f"LLGuidance matcher error: {matcher.get_error()}")
 
-        return LLGuidanceMatcher(matcher, self._tokenizer.eos_token)
+        return LLGuidanceMatcher(matcher, self._tokenizer.eos_token,
+                                 self._vocab_size)
 
     def _json_grammar(self, json_schema: str) -> str:
         if self._json_schema_lark is None:
