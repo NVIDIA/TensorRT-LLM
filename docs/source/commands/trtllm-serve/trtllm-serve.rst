@@ -52,8 +52,8 @@ chat template. Models from different families can share a parser when they emit
 the same format.
 
 The ``qwen3_coder`` parser handles the following function/parameter format, shared
-by Qwen3-Coder, Nemotron 3 Nano, Nemotron 3 Super, Nemotron 3 Ultra, and
-Nemotron 3.5 Super VL:
+by Qwen3-Coder, Qwen3.5, Qwen3.6, Qwen3.8, Nemotron 3 Nano, Nemotron 3 Super,
+Nemotron 3 Ultra, and Nemotron 3.5 Super VL:
 
 .. code-block:: text
 
@@ -69,12 +69,17 @@ The official chat templates specify this syntax and use it to serialize previous
 assistant tool calls:
 
 * `Qwen3-Coder <https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct/blob/main/chat_template.jinja>`__
+* `Qwen3.5 <https://huggingface.co/Qwen/Qwen3.5-27B/blob/main/chat_template.jinja>`__
+* `Qwen3.6 <https://huggingface.co/Qwen/Qwen3.6-27B/blob/main/chat_template.jinja>`__
+* `Qwen3.8 <https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/chat_template.jinja>`__
 * `Nemotron 3 Nano <https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16/blob/main/chat_template.jinja>`__
 * `Nemotron 3 Super <https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4/blob/main/chat_template.jinja>`__
 * `Nemotron 3 Ultra <https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4/blob/main/chat_template.jinja>`__
 * `Nemotron 3.5 Super VL <https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16/blob/main/chat_template.jinja>`__
 
-Among these Nemotron models, ``--tool_parser auto`` selects ``qwen3_coder`` only
+``--tool_parser auto`` selects ``qwen3_coder`` for Qwen3.5, Qwen3.6 and Qwen3.8
+(``qwen3_5``, ``qwen3_5_moe`` and their ``_text`` variants). Among the Nemotron
+models, it selects it only
 for Nemotron 3.5 Super VL (``nemotron_h_omni``). For Nemotron 3 Nano, Super, and
 Ultra (``nemotron_h``), specify ``--tool_parser qwen3_coder`` explicitly.
 

@@ -5080,6 +5080,94 @@ class TestNemotron35SuperVLToolParserFactory:
 
 
 # ============================================================================
+# Qwen3.5 / Qwen3.6 / Qwen3.8 Parser Selection Tests
+# ============================================================================
+
+
+class TestQwen35ToolParserFactory:
+    """`--tool_parser auto` for the `qwen3_5` and `qwen3_5_moe` model types.
+
+    The Qwen3.5, Qwen3.6 and Qwen3.8 chat templates (model types `qwen3_5`
+    and `qwen3_5_moe`, plus the `_text` variants that text-only checkpoints
+    such as Qwen3.8-2.4T-A95B-FP8 report) instruct the model to emit the
+    Qwen3-Coder `<function=...><parameter=...>` XML shape, and serialize earlier
+    assistant tool calls the same way. The `qwen3` parser only reads the JSON
+    shape, so auto-selecting it returned no tool calls with no error (#18084).
+    """
+
+    # Exactly what the Qwen3.5 template renders for an assistant tool call.
+    TEMPLATE_TOOL_CALL = ("Let me check the weather.\n\n"
+                          "<tool_call>\n"
+                          "<function=get_weather>\n"
+                          "<parameter=location>\n"
+                          "Paris\n"
+                          "</parameter>\n"
+                          "<parameter=unit>\n"
+                          "celsius\n"
+                          "</parameter>\n"
+                          "</function>\n"
+                          "</tool_call>")
+
+    @pytest.mark.parametrize(
+        "model_type",
+        ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"])
+    def test_auto_detect_qwen3_5(self, tmp_path, model_type):
+        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+            resolve_auto_tool_parser
+        model_dir = tmp_path / model_type
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(
+            json.dumps({"model_type": model_type}))
+
+        assert resolve_auto_tool_parser(str(model_dir)) == "qwen3_coder"
+
+    @pytest.mark.parametrize(
+        "model_type",
+        ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"])
+    def test_auto_selected_parser_parses_template_tool_call(
+            self, sample_tools, model_type):
+        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+            MODEL_TYPE_TO_TOOL_PARSER
+        parser = ToolParserFactory.create_tool_parser(
+            MODEL_TYPE_TO_TOOL_PARSER[model_type])
+
+        result = parser.detect_and_parse(self.TEMPLATE_TOOL_CALL, sample_tools)
+
+        assert result.normal_text.strip() == "Let me check the weather."
+        assert len(result.calls) == 1
+        assert result.calls[0].name == "get_weather"
+        assert json.loads(result.calls[0].parameters) == {
+            "location": "Paris",
+            "unit": "celsius",
+        }
+
+    @pytest.mark.parametrize("model_type",
+                             ["qwen2", "qwen3", "qwen3_moe", "qwen3_next"])
+    def test_json_format_model_types_parse_template_tool_call(
+            self, sample_tools, model_type):
+        """Qwen2.5, Qwen3 and Qwen3-Next templates still use the JSON shape."""
+        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+            MODEL_TYPE_TO_TOOL_PARSER
+        parser = ToolParserFactory.create_tool_parser(
+            MODEL_TYPE_TO_TOOL_PARSER[model_type])
+        text = ("Let me check the weather.\n"
+                "<tool_call>\n"
+                '{"name": "get_weather", '
+                '"arguments": {"location": "Paris", "unit": "celsius"}}\n'
+                "</tool_call>")
+
+        result = parser.detect_and_parse(text, sample_tools)
+
+        assert result.normal_text.strip() == "Let me check the weather."
+        assert len(result.calls) == 1
+        assert result.calls[0].name == "get_weather"
+        assert json.loads(result.calls[0].parameters) == {
+            "location": "Paris",
+            "unit": "celsius",
+        }
+
+
+# ============================================================================
 # Integration Tests
 # ============================================================================
 
