@@ -2225,6 +2225,53 @@ def test_promote_mamba_state_fuses_replay_bookkeeping(
 
 
 @skip_no_cuda
+def test_promote_conv_and_advance_replay_compiles_once_across_steps():
+    """The served steps' generation counts (1, odd, a multiple of 16) and index planes sliced at any
+    offset reuse one compiled variant of the fused promotion, and each step promotes the same
+    states as the unsliced call."""
+    from tensorrt_llm._torch.modules.fla import replay_promotion
+
+    kernel = replay_promotion._promote_conv_and_advance_replay_kernel
+    layers, slots, steps, width = 2, 40, 4, 48
+    intermediate = torch.randn(layers, slots, steps, width, device="cuda")
+    pool = torch.arange(64, dtype=torch.int32, device="cuda")
+    dev = torch.cuda.current_device()
+
+    def variants():
+        caches = kernel.device_caches.get(dev)
+        return 0 if caches is None else len(caches[0])
+
+    seen = []
+    for num_gens, offset in ((1, 0), (3, 1), (16, 2), (5, 3), (32, 0)):
+        dst = torch.zeros(layers, slots + 1, width, device="cuda")
+        ref = torch.zeros_like(dst)
+        src = pool[offset : offset + num_gens]
+        accepted = (pool[offset : offset + num_gens] % steps).contiguous()
+        blk = (pool[offset : offset + num_gens] + 1).contiguous()
+        for target, idx in (
+            (dst, (src, accepted, blk)),
+            (ref, tuple(t.clone() for t in (src, accepted, blk))),
+        ):
+            replay_promotion.promote_conv_and_advance_replay_triton(
+                target,
+                intermediate,
+                idx[0],
+                idx[1],
+                idx[2],
+                num_accepted_tokens=torch.ones(num_gens, dtype=torch.int32, device="cuda"),
+                position_source_is_token_count=False,
+                replay_pnat=torch.zeros(slots + 1, dtype=torch.int32, device="cuda"),
+                replay_cache_buf_idx=torch.zeros(slots + 1, dtype=torch.int32, device="cuda"),
+                dummy_request_mask=torch.zeros(num_gens, dtype=torch.bool, device="cuda"),
+                replay_step_width=1,
+                replay_history_size=MIN_REPLAY_HISTORY_SIZE,
+            )
+        assert torch.equal(dst, ref)
+        seen.append(variants())
+    assert len(set(seen)) == 1, f"compiled variants per step: {seen}"
+
+
+@skip_no_cuda
 def test_promote_mamba_state_advances_replay_rows_at_replay_slots():
     """With replay slots, the fused bookkeeping advances PNAT and the active buffer in those rows of strided 16-byte
     metadata rows, as it advances the destination state slots' rows of contiguous bookkeeping, and promotes the same

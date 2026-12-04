@@ -7,7 +7,23 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+# The generation count changes from step to step and the per-request index planes are slices at
+# any offset: specializing on them (value 1, divisibility by 16, 16-byte alignment) compiled new
+# variants inside served steps. They feed only scalar loads; the state strides and `count`, which
+# set the copy's vector width, stay specialized.
+@triton.jit(
+    do_not_specialize=["num_gens", "replay_pnat_stride", "replay_cache_buf_idx_stride"],
+    do_not_specialize_on_alignment=[
+        "src_idx_ptr",
+        "accepted_position_source_ptr",
+        "num_accepted_tokens_ptr",
+        "blk_ptr",
+        "replay_idx_ptr",
+        "replay_pnat_ptr",
+        "replay_cache_buf_idx_ptr",
+        "dummy_request_mask_ptr",
+    ],
+)
 def _promote_conv_and_advance_replay_kernel(
     src_ptr,
     dst_ptr,
