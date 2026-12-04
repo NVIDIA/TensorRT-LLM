@@ -182,6 +182,7 @@ l0_b200:
   - unittest/_torch/modeling/test_kimi_k3_config_routing.py
   - unittest/_torch/modeling/test_kimi_linear_checkpoint.py
   - unittest/_torch/modeling/test_kimi_k31_load_quantization.py
+  - unittest/_torch/modeling/test_kimi_k31_seq_parallel_moe.py
   # CPU self-test of the Kimi K3 disagg parity harness comparison logic.
   - test_kimi_k3_specdec.py::test_kimi_k3_disagg_parity_selftest
   # ------------- modules (non-MoE) ---------------
