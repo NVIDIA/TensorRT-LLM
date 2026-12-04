@@ -3,8 +3,7 @@
 """The low-precision GPU level (gpu.lo) in the KV transfer of disaggregated serving, on plain data.
 
 The messages, the pairing level by level, the comparison at first contact, the level list and the start-up
-refusals, without a GPU or a manager. The hand-over between real managers is tested in
-``_torch/pyexecutor/kv_cache/test_cache_levels_disagg_e2e.py``.
+refusals, without a GPU or a manager.
 """
 
 import base64
