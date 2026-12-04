@@ -9610,7 +9610,8 @@ def _dp_a2a_routed(
         if _sh_before:
             shared_expert()
         _inline_p1 = (
-            os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "1") != "0"
+            os.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0"
+            and os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "1") != "0"
             and padded == 384
             and core.dp_size == 16
             and core.local_experts in (32, 34, 36, 38)
