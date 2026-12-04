@@ -360,16 +360,19 @@ def test_slot_from_zero_cannot_store_a_chunk_past_the_trail_on_a_windowed_pool(
 
 
 @pytest.mark.parametrize(
-    ("capped_unified", "first_pos", "slen"),
+    ("capped_unified", "generic_handoff", "first_pos", "slen"),
     [
-        pytest.param(False, 8192, 4, id="unaddressable-window"),
-        pytest.param(True, 0, 8192, id="oversized-prompt"),
-        pytest.param(True, 2047, 1, id="unverified-reused-prefix"),
+        pytest.param(False, False, 8192, 4, id="unaddressable-window"),
+        pytest.param(True, False, 0, 8192, id="oversized-prompt"),
+        pytest.param(True, False, 2047, 1, id="unverified-reused-prefix"),
+        pytest.param(False, True, 96, 16, id="generic-prefix-batch-gap"),
+        pytest.param(False, True, 0, 128, id="generic-capacity-batch-gap"),
     ],
 )
 def test_skipped_prefill_does_not_publish_draft_history(
     monkeypatch: pytest.MonkeyPatch,
     capped_unified: bool,
+    generic_handoff: bool,
     first_pos: int,
     slen: int,
 ) -> None:
@@ -377,15 +380,19 @@ def test_skipped_prefill_does_not_publish_draft_history(
 
     import torch
 
+    from tensorrt_llm._device_copy import DeviceCopyBuffer
     from tensorrt_llm._torch.speculative import dflash
     from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 
     worker = object.__new__(DFlashWorker)
     worker._ctx_block_tables = object()
-    worker._ctx_block_counts = torch.tensor([300])
+    worker._ctx_block_counts = torch.tensor([1 if generic_handoff else 300])
     worker._ctx_page_size = 64
     worker._max_ctx = 4096 if capped_unified else 1 << 17
-    worker._ctx_unified_cache = capped_unified
+    worker._ctx_unified_cache = capped_unified or generic_handoff
+    worker.generic_disagg_handoff_enabled = generic_handoff
+    worker._untrusted_disagg_contexts = set()
+    worker._pending_disagg_imports = {}
     worker._ctx_has_position_cap = capped_unified
     worker._ctx_buf_inited = True
     worker._private_tail_requests = set()
@@ -424,6 +431,48 @@ def test_skipped_prefill_does_not_publish_draft_history(
 
     assert worker._ctx_len_host[2] == 0 and worker._ctx_len.tolist()[2] == 0
     assert worker.export_disagg_context(7) is None
+    if generic_handoff:
+        # An unrelated context batch evicts request 7's slot and transient flag.
+        worker._graph_dummy_id_floor = 1 << 40
+        worker._dummy_slot = 0
+        worker._batch_to_slot_buffer = DeviceCopyBuffer(torch.zeros(1, dtype=torch.long))
+        batch = SimpleNamespace(
+            _dflash_worker=worker,
+            _batch_indices_buffer=DeviceCopyBuffer(torch.zeros(1, dtype=torch.int)),
+            request_ids=[8],
+            num_generations=0,
+            seq_lens=[1],
+            host_position_ids=[first_pos + slen],
+            is_cuda_graph=False,
+        )
+        dflash.DFlashSpecMetadata.prepare(batch)
+        assert 7 not in worker._req_to_slot and 7 not in worker._private_tail_requests
+
+        batch.request_ids, batch.num_generations = [7], 1
+        dflash.DFlashSpecMetadata.prepare(batch)
+        slot = worker._req_to_slot[7]
+        assert worker._ctx_len[slot].item() == 0
+        assert 7 in worker._private_tail_requests
+
+        # A verified transfer for a new request can still reuse the same slot.
+        worker.release_request_state(7)
+        prompt_len = 64
+        worker.prepare_generic_disagg_generation(
+            SimpleNamespace(
+                py_request_id=9,
+                prompt_len=prompt_len,
+                py_disagg_handoff={
+                    "draft": {"draft_ctx_len": prompt_len, "next_position": prompt_len}
+                },
+            )
+        )
+        batch.request_ids, batch.host_position_ids = [9], [prompt_len]
+        dflash.DFlashSpecMetadata.prepare(batch)
+        assert worker._req_to_slot[9] == slot
+        assert worker._ctx_len[slot].item() == worker._req_ctx_pos[9] == prompt_len
+        assert 9 not in worker._private_tail_requests
+        return
+
     if capped_unified:
         assert worker._private_tail_requests == {7}
         assert worker._req_ctx_pos[7] == first_pos + slen
