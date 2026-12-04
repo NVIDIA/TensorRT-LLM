@@ -120,7 +120,7 @@ def _build_core(monkeypatch, tep_fast=True, others_serve=(4, 8, 16), checks=None
 
 @pytest.mark.cpu_only
 def test_build_off_by_default(monkeypatch):
-    monkeypatch.delenv(M.TEP_MOE_FRONT_ENV, raising=False)
+    monkeypatch.setenv(M.TEP_MOE_FRONT_ENV, "0")
     core, warned, sums = _build_core(monkeypatch)
     st = _st()
     M._tep_decode_front_build(core, st, ["L0"], torch.device("cuda"))

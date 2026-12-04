@@ -153,7 +153,7 @@ def test_the_switch_places_trunk_rows_only_inside_its_range(monkeypatch):
         m._topk_c4_rows.cache_clear()
         return m._topk_placement(_S(rows), draft) if rows <= 76 else m._topk_c4_rows()
 
-    assert place(None, 48) == dict(solo_blocks=8192, pairs=0)
+    assert place(None, 48) == dict(cluster=4)
     assert place("0", 64) == dict(solo_blocks=8192, pairs=0)
     assert place("1", 38) == dict(cluster=4)
     assert place("1", 52) == dict(cluster=4)

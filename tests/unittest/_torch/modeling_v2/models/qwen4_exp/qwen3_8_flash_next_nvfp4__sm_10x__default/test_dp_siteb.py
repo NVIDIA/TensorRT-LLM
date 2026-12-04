@@ -25,7 +25,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "value, want",
-    [(None, None), ("0", None), ("1", (17, 80)), ("all", (1, 144)), ("5:7", (20, 28))],
+    [(None, (17, 80)), ("0", None), ("1", (17, 80)), ("all", (1, 144)), ("5:7", (20, 28))],
 )
 def test_wanted(monkeypatch, value, want):
     if value is None:
@@ -119,7 +119,7 @@ def _build(monkeypatch, value, core, plan32=False, check=None, fail_rows=()):
     if plan32:
         monkeypatch.setenv(M.DP_SITEB_PLAN32_ENV, "1")
     else:
-        monkeypatch.delenv(M.DP_SITEB_PLAN32_ENV, raising=False)
+        monkeypatch.setenv(M.DP_SITEB_PLAN32_ENV, "0")
     compiled = []
 
     def inject(x, w, plan, hc, inj, norm, pdl=True, mpad=None, compile_only=False):
@@ -195,11 +195,11 @@ def test_build_declines(monkeypatch):
     assert len(warned) == 4 and all(M.DP_OUT_PROJ_INJECT_ENV in w for w in warned)
     assert "residual differs" in warned[-1]
     warned.clear()
-    monkeypatch.delenv(M.DP_OUT_PROJ_INJECT_ENV)
+    monkeypatch.setenv(M.DP_OUT_PROJ_INJECT_ENV, "0")
     monkeypatch.setenv(M.DP_SITEB_PLAN32_ENV, "1")
     assert M._siteb_build(_core(), torch.device("cpu")) is None
     assert len(warned) == 1 and M.DP_SITEB_PLAN32_ENV in warned[0]
-    monkeypatch.delenv(M.DP_SITEB_PLAN32_ENV)
+    monkeypatch.setenv(M.DP_SITEB_PLAN32_ENV, "0")
     warned.clear()
     assert M._siteb_build(_core(), torch.device("cpu")) is None and not warned
 

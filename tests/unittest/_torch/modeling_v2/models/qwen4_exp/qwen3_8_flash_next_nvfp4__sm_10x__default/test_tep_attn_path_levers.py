@@ -123,7 +123,7 @@ def test_index_split_is_bitwise(requests, pps):
 
 @pytest.mark.cpu_only
 def test_draft_prologue_is_off_unless_set(monkeypatch):
-    monkeypatch.delenv(M.TEP_DRAFT_PROLOGUE_ENV, raising=False)
+    monkeypatch.setenv(M.TEP_DRAFT_PROLOGUE_ENV, "0")
     core = SimpleNamespace(tep_fast=True, tep_draft_layer=True)
     assert M._tep_draft_prologue_build(core, "cuda") is False
 
