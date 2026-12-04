@@ -31,13 +31,17 @@ from ..compilation.backend import Backend
 from ..distributed import Distributed
 from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 from ..models.modeling_multimodal_mixin import MultimodalModelMixin
-from ..models.modeling_utils import DecoderModelForCausalLM, timing_metric
+from ..models.modeling_utils import (
+    DecoderModelForCausalLM,
+    _is_builtin_model_class,
+    declares_recurrent_state,
+    timing_metric,
+)
 from ..moe.fused_moe.moe_comm_timeout_guard import set_moe_comm_warmup
 from ..moe.fused_moe.moe_load_balancer import BaseMoeLoadBalancer
 from ..route_capture import ROUTE_CAPTURE_ATTR, RouteCapture
 from ..speculative import SpecMetadata, update_spec_config_from_loaded_model
 from ..tensor_lru_cache import TensorLRUCache
-from .config_utils import is_hybrid_linear
 from .cuda_graph_runner import CUDAGraphRunner
 from .engine.cuda_graph import plan_cuda_graphs
 from .engine.lora import resolve_lora_owner
@@ -55,7 +59,9 @@ from .engine.model_setup import (
 )
 from .engine.multimodal import (
     MultimodalItemScheduler,
+    check_layer_registries_in_language_model,
     is_multimodal,
+    keeps_text_prefill_body,
     mm_encoder_cache_enabled,
     setup_mm_encoder_attn_metadata,
     setup_mm_encoder_cuda_graphs,
@@ -331,9 +337,8 @@ class ModelEngine:
             kv_cache_manager_is_v2=resolved_kv_cache_manager_is_v2(
                 self.llm_args.kv_cache_config,
                 self.max_beam_width,
-                enable_sleep=self.llm_args.sleep_config is not None,
             ),
-            is_hybrid=is_hybrid_linear(pretrained_config),
+            is_hybrid=declares_recurrent_state(pretrained_config),
             has_mrope_delta_cache=resolve_mrope_position_deltas_cache(self.model) is not None,
         )
         from .scheduler.gen_preemption import headroom_for_args
@@ -372,6 +377,10 @@ class ModelEngine:
         self._mm_item_scheduler = mm_item_scheduler
         # Read by py_executor.py and _util.py.
         self.mm_encoder_item_scheduling_enabled = mm_item_scheduler is not None
+        # Read by py_executor.py: ranks with no MM items still enter the encoder step.
+        self.mm_encoder_collective_required = getattr(mm_item_scheduler, "collective", False)
+        if self.mm_encoder_collective_required:
+            mm_item_scheduler.encoder_batch_size = self.encoder_batch_size
         self.mm_encoder_output_budget_bytes: int | None = None
         self.bytes_per_mm_encoder_embedding: int | None = None
         if mm_item_scheduler is not None:
@@ -397,6 +406,7 @@ class ModelEngine:
             mm_item_scheduler.attention_metadata_capacity
             if mm_item_scheduler is not None
             else None,
+            encoder_batch_size=self.encoder_batch_size,
         )
         self.enable_attention_dp = self.model.model_config.mapping.enable_attention_dp
         self._init_model_capacity()
@@ -670,6 +680,10 @@ class ModelEngine:
         return isinstance(self._runner, DecoderRunner) and self._runner.steady_mtp_reads_output_rows
 
     @property
+    def _dspark_context_worker(self) -> bool:
+        return isinstance(self._runner, DecoderRunner) and self._runner._dspark_context_worker
+
+    @property
     def _dspark_confidence_enabled(self) -> bool:
         return isinstance(self._runner, DecoderRunner) and self._runner._dspark_confidence_enabled
 
@@ -914,18 +928,48 @@ class ModelEngine:
         if self.llm_args.prefill_cuda_graph_backend != PrefillCudaGraphBackend.BREAKABLE:
             return
 
-        if isinstance(self.model, DecoderModelForCausalLM):
+        if keeps_text_prefill_body(self.model, self.llm_args.disable_mm_encoder):
             return
         decoder_model = getattr(self.model, "llm", None)
         if (
-            self.llm_args.disable_mm_encoder
-            and isinstance(decoder_model, DecoderModelForCausalLM)
-            and getattr(self.model, "mm_encoder", None) is None
+            isinstance(decoder_model, DecoderModelForCausalLM)
+            and getattr(self.model, "supports_prefill_cuda_graph", False) is True
         ):
             return
-        if isinstance(self.model, MultimodalModelMixin) or isinstance(
-            self.input_processor, BaseMultimodalInputProcessor
-        ):
+        if isinstance(self.model, MultimodalModelMixin):
+            try:
+                language_model = self.model.language_model
+            except NotImplementedError:
+                language_model = None
+            if not isinstance(language_model, DecoderModelForCausalLM):
+                raise ValueError(
+                    "breakable prefill CUDA graph supports multimodal models only with a "
+                    "DecoderModelForCausalLM language_model"
+                )
+            if self.mapping.pp_size > 1:
+                raise ValueError(
+                    "breakable prefill CUDA graph supports multimodal models only with a "
+                    "single pipeline stage"
+                )
+            if not self.model.supports_multimodal_breakable_cuda_graph:
+                raise ValueError(
+                    f"breakable prefill CUDA graph does not support {type(self.model).__name__}. "
+                    "Use eager prefill"
+                )
+            decoder_cls = type(language_model)
+            if not _is_builtin_model_class(decoder_cls):
+                wrapper_cls = type(self.model)
+                if _is_builtin_model_class(wrapper_cls) or (
+                    "supports_multimodal_breakable_cuda_graph" not in vars(wrapper_cls)
+                ):
+                    raise ValueError(
+                        f"{decoder_cls.__name__} comes from a custom module. Set "
+                        "supports_multimodal_breakable_cuda_graph = True on your own wrapper "
+                        "class to use breakable prefill CUDA graph, or use eager prefill"
+                    )
+            check_layer_registries_in_language_model(self.model, language_model)
+            return
+        if isinstance(self.input_processor, BaseMultimodalInputProcessor):
             raise ValueError("breakable prefill CUDA graph does not support multimodal models")
 
     def forward_multimodal_encoder_items(
@@ -934,7 +978,7 @@ class ModelEngine:
         scheduled_items: dict[int, list[int]],
     ) -> None:
         """Forward selected MM encoder items into the unified output cache."""
-        if not scheduled_items:
+        if not scheduled_items and not self.mm_encoder_collective_required:
             return
         if self._mm_item_scheduler is None:
             raise TypeError("Item-level MM scheduling requires MultimodalModelMixin")
