@@ -696,15 +696,25 @@ def launchReleaseCheck(pipeline, globalVars)
                     "*/tensorrt_llm_internal_cutlass_kernels_static.tar.xz",
                     "*/triton_kernels/*.py"
                 ]
-                sh """#!/bin/bash
-                    set -eo pipefail
-                    cd ${LLM_ROOT}
-                    # Batch files below ARG_MAX; pipefail propagates scan failures to prevent false greens.
-                    find . -type f \\
-                        ${ignoreList.collect { "-not -path \"${it}\"" }.join(' ')} \\
-                        -not -path "./scan.log" \\
-                        -exec confidentiality-scan {} + 2>&1 | tee scan.log
-                """.stripIndent()
+                // confidentiality-scan reads AWS_ARTIFACTORY_USER and AWS_ARTIFACTORY_PASS to
+                // authenticate when it downloads its scanning tools from artifactory.nvidia.com.
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'aws-artifactory-credentials',
+                        usernameVariable: 'AWS_ARTIFACTORY_USER',
+                        passwordVariable: 'AWS_ARTIFACTORY_PASS'
+                    )
+                ]) {
+                    sh """#!/bin/bash
+                        set -eo pipefail
+                        cd ${LLM_ROOT}
+                        # Batch files below ARG_MAX; pipefail propagates scan failures to prevent false greens.
+                        find . -type f \\
+                            ${ignoreList.collect { "-not -path \"${it}\"" }.join(' ')} \\
+                            -not -path "./scan.log" \\
+                            -exec confidentiality-scan {} + 2>&1 | tee scan.log
+                    """.stripIndent()
+                }
             } catch (InterruptedException e) {
                 throw e
             } catch (Exception e) {
