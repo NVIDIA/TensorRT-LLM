@@ -166,8 +166,11 @@ def _attn_decode_prologue_kernel(
     table_width,
     num_pages,
     index_cache,
+    index_cache8,
     s_ic_page,
     s_ic_slot,
+    s_ic8_page,
+    s_ic8_slot,
     position_cache,
     s_pc_page,
     s_pc_slot,
@@ -190,6 +193,7 @@ def _attn_decode_prologue_kernel(
     CR: tl.constexpr,
     ROTARY_PAIRS: tl.constexpr,
     IN_LAUNCH_GROUPS: tl.constexpr,
+    ANCHOR_FP8: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
@@ -349,7 +353,15 @@ def _attn_decode_prologue_kernel(
                     ),
                     (ID,),
                 )
-            tl.store(index_cache + page * s_ic_page + slot * s_ic_slot + dims, stored_k)
+                if ANCHOR_FP8:
+                    tl.store(
+                        index_cache8 + page * s_ic8_page + slot * s_ic8_slot + dims,
+                        stored_k.to(tl.float8e4nv),
+                    )
+                else:
+                    tl.store(index_cache + page * s_ic_page + slot * s_ic_slot + dims, stored_k)
+            else:
+                tl.store(index_cache + page * s_ic_page + slot * s_ic_slot + dims, stored_k)
 
 
 def _launch(num_tokens: int) -> Tuple[int, int]:
@@ -535,6 +547,7 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
         mrope_section1: int,
         mrope_section2: int,
         rows_per_request: int = 1,
+        anchor_fp8: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         num_tokens = proj.shape[0]
         if num_tokens == 0:
@@ -576,8 +589,11 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
             block_table.shape[1],
             k_cache.shape[0],
             index_cache,
+            index_cache.view(torch.float8_e4m3fn),
             index_cache.stride(0),
             index_cache.stride(1),
+            index_cache.view(torch.float8_e4m3fn).stride(0),
+            index_cache.view(torch.float8_e4m3fn).stride(1),
             position_cache,
             position_cache.stride(0),
             position_cache.stride(1),
@@ -600,6 +616,7 @@ class Qwen4ExpAttnDecodePrologue(OpWrapper):
             CR=compress_ratio,
             ROTARY_PAIRS=cos_sin.shape[1] // 2,
             IN_LAUNCH_GROUPS=rows_per_request > 1,
+            ANCHOR_FP8=bool(anchor_fp8),
             USE_PDL=pdl,
             num_warps=warps,
             launch_pdl=pdl,
