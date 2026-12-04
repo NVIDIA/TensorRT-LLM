@@ -125,6 +125,25 @@ add_tllm_gtest(
   tllm::common_logging
   LABELS
   "unit;common;host")
+add_library(packageLocationProbeLib SHARED EXCLUDE_FROM_ALL
+            packageLocationProbeLib.cpp)
+target_link_libraries(packageLocationProbeLib PRIVATE tllm::common_error)
+target_compile_features(packageLocationProbeLib PRIVATE cxx_std_20)
+if(NOT WIN32)
+  target_link_options(packageLocationProbeLib PRIVATE "LINKER:-Bsymbolic")
+endif()
+add_tllm_gtest(
+  packageLocationTest
+  OWNER
+  common
+  SOURCES
+  packageLocationTest.cpp
+  LINK_LIBRARIES
+  tllm::common_error
+  ${CMAKE_DL_LIBS}
+  LABELS
+  "unit;common;host")
+add_dependencies(packageLocationTest packageLocationProbeLib)
 add_tllm_gtest(
   cudaDriverWrapperTest
   OWNER

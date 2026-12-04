@@ -27,7 +27,6 @@
 #include <iostream>
 #include <memory>
 #include <random>
-#include <regex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -36,6 +35,7 @@
 #include "nvrtc.h"
 #include "runtime.cuh"
 #include "scheduler.cuh"
+#include "tensorrt_llm/common/packageLocation.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -148,79 +148,35 @@ std::string getNvccCompiler()
     return compiler;
 }
 
-std::vector<std::filesystem::path> getJitIncludeDirs()
+inline std::vector<std::filesystem::path> const& getRequiredJitIncludeDirs()
 {
-    static std::vector<std::filesystem::path> includeDirs;
-    if (includeDirs.empty())
+    static std::vector<std::filesystem::path> const sIncludeDirs = []()
     {
-        // Command to execute
-        char const* cmd = "pip show tensorrt_llm 2>/dev/null";
-
-        // Buffer to store the output
-        std::array<char, 128> buffer;
-        std::string result;
-
-// Open pipe to command
-#ifdef _MSC_VER
-        FILE* pipe = _popen(cmd, "r");
-#else
-        FILE* pipe = popen(cmd, "r");
-#endif
-
-        if (pipe)
+        auto const result = tensorrt_llm::common::resolveDeepGemmIncludeDirs(
+            tensorrt_llm::common::resolveTensorrtLlmPackageLocation(), kJitUseNvcc);
+        if (!result.found())
         {
-            // Read the output
-            while (fgets(buffer.data(), buffer.size(), pipe) != nullptr)
-            {
-                result += buffer.data();
-            }
-
-// Close the pipe
-#ifdef _MSC_VER
-            _pclose(pipe);
-#else
-            pclose(pipe);
-#endif
-
-            // Parse the location using regex
-            // `pip show tensorrt_llm` will output something like:
-            // Location: /usr/local/lib/python3.12/dist-packages
-            // Editable project location: /code
-            std::regex locationRegex("(Location|Editable project location): (.+)");
-
-            // Find all matches
-            auto match_begin = std::sregex_iterator(result.begin(), result.end(), locationRegex);
-            auto match_end = std::sregex_iterator();
-
-            // Get the number of matches
-            auto match_count = std::distance(match_begin, match_end);
-
-            if (match_count > 0)
-            {
-                // Get the last match
-                auto last_match_iter = match_begin;
-                std::advance(last_match_iter, match_count - 1);
-
-                // Get the path from the second capture group
-                std::string location = last_match_iter->str(2);
-                location.erase(location.find_last_not_of(" \n\r\t") + 1);
-
-                // Set the include directory based on the package location
-                includeDirs.push_back(std::filesystem::path(location) / "tensorrt_llm" / "include");
-
-                if (!kJitUseNvcc)
-                {
-                    includeDirs.push_back(
-                        std::filesystem::path(location) / "tensorrt_llm" / "include" / "cuda" / "include");
-                }
-            }
+            std::string const prefix = kJitUseNvcc ? "NVCC compilation failed: " : "NVRTC compilation failed: ";
+            std::string const message = prefix
+                + (result.errorDetail.empty() ? "DeepGEMM JIT include directories could not be resolved"
+                                              : result.errorDetail);
+            TLLM_LOG_ERROR("%s", message.c_str());
+            throw std::runtime_error(message);
         }
-        else
-        {
-            TLLM_LOG_WARNING("Failed to find TensorRT LLM installation, DeepGEMM will be disabled.");
-        }
+        return result.includeDirs;
+    }();
+    return sIncludeDirs;
+}
+
+inline std::vector<std::filesystem::path> getJitIncludeDirs()
+{
+    auto const result = tensorrt_llm::common::resolveDeepGemmIncludeDirs(
+        tensorrt_llm::common::resolveTensorrtLlmPackageLocation(), kJitUseNvcc);
+    if (!result.found())
+    {
+        TLLM_LOG_WARNING("%s", result.errorDetail.c_str());
     }
-    return includeDirs;
+    return result.includeDirs;
 }
 
 std::string generateKernel(uint32_t const shape_n, uint32_t const shape_k, uint32_t const block_m,
@@ -316,7 +272,7 @@ public:
 
     [[nodiscard]] bool isValid() const
     {
-        return !includeDirs_.empty();
+        return !getJitIncludeDirs().empty();
     }
 
     // Build function
@@ -352,6 +308,8 @@ public:
             }
             return cachedRuntime;
         }
+
+        auto const& includeDirs = getRequiredJitIncludeDirs();
 
         // Compiler flags
         std::vector<std::string> flags
@@ -394,7 +352,7 @@ public:
             std::filesystem::create_directories(path);
         }
 
-        for (auto const& dir : includeDirs_)
+        for (auto const& dir : includeDirs)
         {
             flags.push_back("-I" + dir.string());
         }
@@ -492,25 +450,44 @@ public:
             auto start = std::chrono::high_resolution_clock::now();
             nvrtcResult compileResult = nvrtcCompileProgram(prog, options.size(), options.data());
 
+            std::string compileLog;
+            if (kJitDebugging || compileResult != NVRTC_SUCCESS)
+            {
+                size_t logSize = 0;
+                if (nvrtcGetProgramLogSize(prog, &logSize) == NVRTC_SUCCESS && logSize > 1)
+                {
+                    std::vector<char> logBuffer(logSize, '\0');
+                    if (nvrtcGetProgramLog(prog, logBuffer.data()) == NVRTC_SUCCESS)
+                    {
+                        compileLog.assign(logBuffer.data());
+                        while (!compileLog.empty()
+                            && (compileLog.back() == '\n' || compileLog.back() == '\r' || compileLog.back() == ' '))
+                        {
+                            compileLog.pop_back();
+                        }
+                    }
+                }
+            }
+
             if (kJitDebugging)
             {
                 auto end = std::chrono::high_resolution_clock::now();
                 auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
                 TLLM_LOG_INFO("NVRTC compilation took %d ms", duration.count());
-
-                size_t logSize;
-                CHECK_NVRTC(nvrtcGetProgramLogSize(prog, &logSize));
-                std::vector<char> log(logSize);
-                CHECK_NVRTC(nvrtcGetProgramLog(prog, log.data()));
-                TLLM_LOG_INFO("Compilation log:\n%s", log.data());
+                TLLM_LOG_INFO("Compilation log:\n%s", compileLog.c_str());
             }
 
             // Check if compilation succeeded
             if (compileResult != NVRTC_SUCCESS)
             {
-                TLLM_LOG_ERROR("NVRTC compilation failed");
+                std::string message = "NVRTC compilation failed";
+                if (!compileLog.empty())
+                {
+                    message += ": " + compileLog;
+                }
+                TLLM_LOG_ERROR("%s", message.c_str());
                 CHECK_NVRTC(nvrtcDestroyProgram(&prog));
-                throw std::runtime_error("NVRTC compilation failed");
+                throw std::runtime_error(message);
             }
 
             // Save CUBIN to a file
@@ -571,11 +548,8 @@ public:
     }
 
 private:
-    std::vector<std::filesystem::path> includeDirs_;
-
     // Private constructor for singleton pattern
     Compiler()
-        : includeDirs_(getJitIncludeDirs())
     {
         // Create necessary directories
         if (kJitUseNvcc || kJitDumpCubin)

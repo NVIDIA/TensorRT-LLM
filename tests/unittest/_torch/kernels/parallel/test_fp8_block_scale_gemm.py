@@ -23,7 +23,8 @@ import torch
 from _torch.helpers import (assert_autotuned, assert_autotuner_cache_hit,
                             calc_diff, isolate_autotuner_cache,
                             per_block_cast_to_fp8, per_block_cast_to_fp8_e8m0)
-from utils.util import getSMVersion, isSM100Family, isSM120Family
+from utils.util import (getSMVersion, isSM100Family, isSM120Family,
+                        stage_headerless_trtllm_package)
 
 import tensorrt_llm.quantization.utils.fp8_utils as fp8_utils
 from tensorrt_llm._torch.autotuner import AutoTuner, NvMMHConfig, autotune
@@ -1557,3 +1558,110 @@ def test_deep_gemm_in_subprocess(env):
 
     exit_code = run_test_in_subprocess(env, test_file)
     assert exit_code == 0, f"Test for env {env} failed with exit code {exit_code}"
+
+
+@pytest.mark.skipif(
+    getSMVersion() != 90,
+    reason="The test is for Hopper only. Current SM is %d." % getSMVersion(),
+)
+def test_deep_gemm_jit_without_pip(tmp_path):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_pip = fake_bin / "pip"
+    fake_pip.write_text("#!/bin/sh\nexit 1\n")
+    fake_pip.chmod(0o755)
+
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    test_target = os.path.join(
+        current_dir,
+        "deep_gemm_tests.py::test_fp8_block_scale_gemm[7-7168-2112]",
+    )
+    env = {
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        "TRTLLM_DG_CACHE_DIR": str(tmp_path / "dg_cache"),
+        "TRTLLM_DG_JIT_USE_NVCC": "0",
+    }
+    exit_code = run_test_in_subprocess(env, test_target)
+    assert exit_code == 0, (
+        "DeepGEMM NVRTC JIT failed when pip on PATH cannot locate tensorrt_llm")
+
+
+@pytest.mark.skipif(
+    getSMVersion() != 90,
+    reason="The test is for Hopper only. Current SM is %d." % getSMVersion(),
+)
+def test_deep_gemm_seeded_cache_hit_without_headers(tmp_path):
+    cache_dir = tmp_path / "dg_cache"
+    seed_code = (
+        "import torch, tensorrt_llm\n"
+        "torch.manual_seed(0)\n"
+        "a = torch.randn((16, 256), device='cuda', dtype=torch.bfloat16) / 256\n"
+        "b = torch.randn((256, 256), device='cuda', dtype=torch.bfloat16) / 256\n"
+        "aq, asf = torch.ops.trtllm.fp8_quantize_1x128(a)\n"
+        "bq = b.to(torch.float8_e4m3fn)\n"
+        "bsf = torch.ones((2, 2), device='cuda', dtype=torch.float32)\n"
+        "out = torch.ops.trtllm.fp8_block_scaling_gemm(aq, bq, asf, bsf)\n"
+        "torch.cuda.synchronize()\n"
+        "assert tuple(out.shape) == (16, 256)\n")
+    seed_env = os.environ.copy()
+    seed_env["TRTLLM_DG_JIT_DUMP_CUBIN"] = "1"
+    seed_env["TRTLLM_DG_JIT_USE_NVCC"] = "0"
+    seed_env["TRTLLM_DG_CACHE_DIR"] = str(cache_dir)
+    seed_res = subprocess.run(
+        [sys.executable, "-c", seed_code],
+        capture_output=True,
+        text=True,
+        env=seed_env,
+        timeout=600,
+    )
+    assert seed_res.returncode == 0, seed_res.stdout + seed_res.stderr
+
+    # Build a shadow package tree omitting include/ without mutating the install.
+    shadow_site, shadow_pkg, fake_bin = stage_headerless_trtllm_package(
+        tmp_path)
+
+    expected_missing = str(shadow_pkg / "include" / "deep_gemm")
+    check_code = (
+        "import pathlib, sys, torch, tensorrt_llm\n"
+        "shadow_pkg = pathlib.Path(sys.argv[1]).resolve()\n"
+        "expected_missing = sys.argv[2]\n"
+        "assert pathlib.Path(tensorrt_llm.__file__).parent.resolve() == shadow_pkg\n"
+        "torch.manual_seed(0)\n"
+        "a1 = torch.randn((16, 256), device='cuda', dtype=torch.bfloat16) / 256\n"
+        "b1 = torch.randn((256, 256), device='cuda', dtype=torch.bfloat16) / 256\n"
+        "aq1, asf1 = torch.ops.trtllm.fp8_quantize_1x128(a1)\n"
+        "bq1 = b1.to(torch.float8_e4m3fn)\n"
+        "bsf1 = torch.ones((2, 2), device='cuda', dtype=torch.float32)\n"
+        "out1 = torch.ops.trtllm.fp8_block_scaling_gemm(aq1, bq1, asf1, bsf1)\n"
+        "torch.cuda.synchronize()\n"
+        "assert tuple(out1.shape) == (16, 256)\n"
+        "a2 = torch.randn((32, 512), device='cuda', dtype=torch.bfloat16) / 512\n"
+        "b2 = torch.randn((512, 512), device='cuda', dtype=torch.bfloat16) / 512\n"
+        "aq2, asf2 = torch.ops.trtllm.fp8_quantize_1x128(a2)\n"
+        "bq2 = b2.to(torch.float8_e4m3fn)\n"
+        "bsf2 = torch.ones((4, 4), device='cuda', dtype=torch.float32)\n"
+        "try:\n"
+        "    torch.ops.trtllm.fp8_block_scaling_gemm(aq2, bq2, asf2, bsf2)\n"
+        "except RuntimeError as exc:\n"
+        "    msg = str(exc)\n"
+        "    assert 'NVRTC compilation failed' in msg, msg\n"
+        "    assert expected_missing in msg, msg\n"
+        "else:\n"
+        "    raise AssertionError('Expected RuntimeError on cold miss without headers')\n"
+    )
+    check_env = os.environ.copy()
+    check_env["PATH"] = f"{fake_bin}{os.pathsep}{check_env.get('PATH', '')}"
+    check_env[
+        "PYTHONPATH"] = f"{shadow_site}{os.pathsep}{check_env.get('PYTHONPATH', '')}"
+    check_env["TRTLLM_DG_JIT_USE_NVCC"] = "0"
+    check_env["TRTLLM_DG_CACHE_DIR"] = str(cache_dir)
+    check_res = subprocess.run(
+        [sys.executable, "-c", check_code,
+         str(shadow_pkg), expected_missing],
+        capture_output=True,
+        text=True,
+        cwd=str(shadow_site),
+        env=check_env,
+        timeout=600,
+    )
+    assert check_res.returncode == 0, check_res.stdout + check_res.stderr
