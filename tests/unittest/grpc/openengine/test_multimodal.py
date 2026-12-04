@@ -11,7 +11,7 @@ import sys
 import threading
 from collections.abc import AsyncIterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from io import BytesIO
 from pathlib import Path
@@ -20,20 +20,25 @@ from typing import Any
 
 import numpy as np
 import pytest
+import torch
 
 grpc = pytest.importorskip(
     "grpc", reason='gRPC runtime not installed (pip install "grpcio>=1.67.1,<2")'
 )
-from conftest import AbortError, FakeServicerContext  # noqa: E402
+from servicer_context import AbortError, FakeServicerContext  # noqa: E402
 
 import tensorrt_llm.grpc.openengine.request_mapping as request_mapping  # noqa: E402
+from tensorrt_llm._torch.shared_tensor import SharedTensorContainer  # noqa: E402
+from tensorrt_llm.disaggregated_params import DisaggregatedParams  # noqa: E402
 from tensorrt_llm.grpc.openengine.bindings import (  # noqa: E402
     generation_pb2,
     model_pb2,
+    openengine_pb2_grpc,
     server_pb2,
 )
 from tensorrt_llm.grpc.openengine.capabilities import MediaCapabilities  # noqa: E402
 from tensorrt_llm.grpc.openengine.control import OpenEngineControlServicer  # noqa: E402
+from tensorrt_llm.grpc.openengine.encoding import OpenEngineEncoderServicer  # noqa: E402
 from tensorrt_llm.grpc.openengine.errors import UnsupportedFeatureError  # noqa: E402
 from tensorrt_llm.grpc.openengine.servicer import OpenEngineInferenceServicer  # noqa: E402
 from tensorrt_llm.inputs import media_io  # noqa: E402
@@ -2570,3 +2575,423 @@ async def test_raw_audio_mime_type_is_validated(image_video_audio_llm):
 
     with pytest.raises(ValueError, match="must start with audio/"):
         await request_mapping._input_from_request(request, image_video_audio_llm)
+
+
+@pytest.mark.asyncio
+@pytest.mark.threadleak(enabled=False)  # grpc.aio owns a process-lifetime polling thread.
+@pytest.mark.parametrize("request_type", ["", "context_and_generation", "context_only"])
+async def test_image_e_pd_over_grpc_uses_encoder_cache_without_downstream_fetch(
+    image_llm, monkeypatch, tmp_path, request_type
+):
+    separate_prefill_decode = request_type == "context_only"
+    capability_llm, _ = image_llm
+    processor = capability_llm.input_processor
+    monkeypatch.setattr(type(processor.config), "model_type", "qwen3_vl")
+    processor.support_mm_disagg = True
+    processor.config.to_dict = lambda: {"model_type": processor.config.model_type}
+    encoder = _ImageLlm(processor, processor.config)
+    consumer = _ImageLlm(processor, processor.config)
+    decoder = _ImageLlm(processor, processor.config)
+    encoder.args.mm_encoder_only = True
+    consumer.args.disable_mm_encoder = True
+    decoder.args.disable_mm_encoder = True
+    if separate_prefill_decode:
+        consumer.result_handle._result.outputs[0].disaggregated_params = DisaggregatedParams(
+            request_type="context_only", ctx_request_id=123, opaque_state=b"kv-state"
+        )
+    expected = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    encoder.result_handle._result.disaggregated_params = DisaggregatedParams(
+        multimodal_embedding_handles=[SharedTensorContainer.from_tensor(expected).dump_to_dict()],
+        multimodal_hashes=[[1] * 8],
+    )
+    monkeypatch.setenv("TRTLLM_OPENENGINE_ENCODER_CACHE_DIR", str(tmp_path))
+    calls = []
+
+    class ImageIo:
+        @classmethod
+        def create(cls, defaults, runtime):
+            return cls()
+
+        async def async_load_bytes(self, data):
+            calls.append(data)
+            return np.zeros((1, 1, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", ImageIo)
+    received = []
+    prepared_state = {}
+    restored_state = []
+
+    @contextmanager
+    def capture_decode_state():
+        yield prepared_state
+
+    def restore_decode_state(state, prompt_length, **kwargs):
+        restored_state.append((state, prompt_length))
+        return {}
+
+    monkeypatch.setattr(
+        processor, "capture_decode_state", capture_decode_state if separate_prefill_decode else None
+    )
+    monkeypatch.setattr(processor, "restore_decode_state", restore_decode_state)
+
+    def consume(inputs, sampling, params):
+        assert "multi_modal_data" not in inputs
+        assert params.request_type == (
+            "context_only" if separate_prefill_decode else "context_and_generation"
+        )
+        prepared_state.update(prompt_token_ids=[1, 2, 3, 4, 5, 6], state={"position": 5})
+        received.append(
+            SharedTensorContainer.from_dict(params.multimodal_embedding_handles[0])
+            .get_local_view()
+            .clone()
+        )
+        return inputs
+
+    consumer.preprocess = consume
+    decoder.preprocess = lambda *_: pytest.fail("decode must reuse prefill preparation")
+    servers = []
+    channels = []
+    try:
+        for llm in (encoder, consumer, decoder):
+            server = grpc.aio.server()
+            inference = OpenEngineInferenceServicer(llm, "image-model")
+            openengine_pb2_grpc.add_InferenceServicer_to_server(inference, server)
+            if llm is encoder:
+                openengine_pb2_grpc.add_EncoderServicer_to_server(
+                    OpenEngineEncoderServicer(inference), server
+                )
+            port = server.add_insecure_port("127.0.0.1:0")
+            await server.start()
+            servers.append(server)
+            channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+            channels.append(channel)
+        encoder_client = openengine_pb2_grpc.EncoderStub(channels[0])
+        clients = [openengine_pb2_grpc.InferenceStub(channel) for channel in channels[1:]]
+        request = generation_pb2.GenerateRequest(
+            request_id="e",
+            model="image-model",
+            prompt="<image_1> describe",
+            media=[
+                generation_pb2.MediaItem(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"image")
+            ],
+        )
+        from tensorrt_llm.grpc.openengine.bindings import encoding_pb2
+
+        encoded = await encoder_client.Encode(
+            encoding_pb2.EncodeRequest(
+                request_id=request.request_id,
+                model=request.model,
+                prompt=request.prompt,
+                media=request.media,
+            ),
+            timeout=10,
+        )
+        request.request_id = "pd"
+        request.encoded_media.CopyFrom(encoded.encoded_media)
+        if request_type:
+            request.extra.update({"request_type": request_type})
+        responses = [value async for value in clients[0].Generate(request, timeout=10)]
+        if separate_prefill_decode:
+            assert responses[-1].WhichOneof("event") == "prefill_ready"
+            session = responses[-1].prefill_ready.kv_session
+            assert "trtllm_decode_preparation" in session.attributes_struct.fields
+            request.request_id = "d"
+            request.ClearField("encoded_media")
+            request.ClearField("extra")
+            request.kv.session.CopyFrom(session)
+            responses = [value async for value in clients[1].Generate(request, timeout=10)]
+            assert restored_state == [({"position": 5}, 6)]
+            assert isinstance(decoder.generate_kwargs["inputs"], PreprocessedInputs)
+        assert responses[-1].WhichOneof("event") == "finished"
+        assert responses[-1].usage.completion_tokens > 0
+        assert len(calls) == 1
+        assert len(received) == 1 and torch.equal(received[0], expected)
+        assert not list((tmp_path / ".trtllm-encoder-cache-v1").glob("*.safetensors"))
+    finally:
+        for channel in channels:
+            await channel.close()
+        for server in servers:
+            await server.stop(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["missing_hook", "missing_state", "oversized_state"])
+async def test_encoder_prefill_rejects_unusable_decode_state_and_reclaims_inputs(
+    image_llm, monkeypatch, tmp_path, failure
+):
+    capability_llm, _ = image_llm
+    processor = capability_llm.input_processor
+    monkeypatch.setattr(type(processor.config), "model_type", "qwen3_vl")
+    processor.support_mm_disagg = True
+    processor.config.to_dict = lambda: {"model_type": processor.config.model_type}
+    consumer = _ImageLlm(processor, processor.config)
+    consumer.args.disable_mm_encoder = True
+    monkeypatch.setenv("TRTLLM_OPENENGINE_ENCODER_CACHE_DIR", str(tmp_path))
+    inference = OpenEngineInferenceServicer(consumer, "image-model")
+    released = []
+    claimed = []
+    inputs = PreprocessedInputs(
+        prompt_token_ids=[1, 2, 3, 4, 5, 6],
+        multimodal_params=SimpleNamespace(
+            multimodal_input=None, release_handles=lambda: released.append(True)
+        ),
+    )
+
+    def prepare(*args):
+        claimed.append(True)
+        return inputs, args[-1]
+
+    @contextmanager
+    def capture_decode_state():
+        yield (
+            {
+                "prompt_token_ids": inputs.prompt_token_ids,
+                "state": {"padding": "x" * (2 * 1024 * 1024)},
+            }
+            if failure == "oversized_state"
+            else {}
+        )
+
+    monkeypatch.setattr(inference._encoder_cache, "prepare", prepare)
+    monkeypatch.setattr(
+        processor,
+        "capture_decode_state",
+        None if failure == "missing_hook" else capture_decode_state,
+    )
+    request = generation_pb2.GenerateRequest(
+        request_id="prefill-without-decode-state",
+        model="image-model",
+        prompt="<image_1> describe",
+        media=[
+            generation_pb2.MediaItem(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"image")
+        ],
+        encoded_media={"opaque_state": b"cache"},
+        extra={"request_type": "context_only"},
+    )
+    context = FakeServicerContext()
+    with pytest.raises(AbortError, match="requires portable decode preparation"):
+        _ = [response async for response in inference.Generate(request, context)]
+    assert context.abort_code == grpc.StatusCode.UNIMPLEMENTED
+    assert consumer.generate_kwargs is None
+    assert claimed == released == ([] if failure == "missing_hook" else [True])
+
+
+def _make_kimi_openengine_llm(
+    monkeypatch, alt_sequences: tuple[tuple[int, ...], ...] = ((163605,),)
+):
+    import torch
+
+    native_ids = [27, 91, 74, 30223, 11947, 114136, 91, 29]
+    added = {
+        "<|sep|>": 163588,
+        "<|media_begin|>": 163602,
+        "<|media_content|>": 163603,
+        "<|media_end|>": 163604,
+        "<|media_pad|>": 163605,
+    }
+    id_to_tok = {v: k for k, v in added.items()}
+
+    def encode(text: str, add_special_tokens: bool = True) -> list[int]:
+        ids, idx = [], 0
+        while idx < len(text):
+            if text.startswith("<|kimi_image_placeholder|>", idx):
+                ids.extend(native_ids)
+                idx += len("<|kimi_image_placeholder|>")
+            elif (m := next((t for t in added if text.startswith(t, idx)), None)) is not None:
+                ids.append(added[m])
+                idx += len(m)
+            else:
+                ids.append(1000 + ord(text[idx]))
+                idx += 1
+        return ids
+
+    def decode(token_ids: list[int], skip_special_tokens: bool = False) -> str:
+        out, i = [], 0
+        while i < len(token_ids):
+            if token_ids[i : i + len(native_ids)] == native_ids:
+                out.append("<|kimi_image_placeholder|>")
+                i += len(native_ids)
+            elif (t := id_to_tok.get(token_ids[i])) is not None:
+                out.append(t)
+                i += 1
+            else:
+                out.append(chr(token_ids[i] - 1000))
+                i += 1
+        return "".join(out)
+
+    class _KimiLikeProcessor(_ImageInputProcessor):
+        supports_token_id_mm_expansion = True
+        supported_modalities = frozenset({"image"})
+
+        def get_mm_token_ids(self):
+            return torch.tensor([163605], dtype=torch.int32)
+
+        def get_alternative_placeholder_token_ids(self, modality: str):
+            return alt_sequences if modality == "image" else ()
+
+    config = SimpleNamespace(
+        model_type="kimi_k31",
+        media_placeholder_token_id=163605,
+        image_placeholder="<|kimi_image_placeholder|>",
+        vision_config=SimpleNamespace(patch_size=14, merge_kernel_size=(2, 2)),
+    )
+    monkeypatch.setattr(
+        MULTIMODAL_PLACEHOLDER_REGISTRY,
+        "is_valid",
+        lambda mt, mod: mt == "kimi_k31" and mod == "image",
+    )
+    monkeypatch.setattr(
+        MULTIMODAL_PLACEHOLDER_REGISTRY, "get_placeholder", lambda *_: "<|kimi_image_placeholder|>"
+    )
+    monkeypatch.setattr(
+        MULTIMODAL_PLACEHOLDER_REGISTRY,
+        "get_registered_modalities",
+        lambda mt: frozenset({"image"}) if mt == "kimi_k31" else frozenset(),
+    )
+    monkeypatch.setattr(MULTIMODAL_PLACEHOLDER_REGISTRY, "get_content_format", lambda *_: None)
+    tok = SimpleNamespace(
+        all_special_tokens=list(added),
+        get_added_vocab=lambda: dict(added),
+        encode=encode,
+        decode=decode,
+    )
+    llm = _ImageLlm(_KimiLikeProcessor(config), config)
+    llm.tokenizer = tok
+    return llm, config, tok, native_ids
+
+
+def test_validate_media_placeholders_accepts_alternative_tokenized_placeholder(monkeypatch):
+    pad_id, alt_id = 163605, 163606
+    llm, _, _, native_ids = _make_kimi_openengine_llm(monkeypatch)
+
+    def validate(
+        target_llm, *, prompt: str | None = None, token_ids: list[int] | None = None, count: int = 1
+    ):
+        req = generation_pb2.GenerateRequest(
+            media=[
+                generation_pb2.MediaItem(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"img")
+            ]
+            * count
+        )
+        if prompt is not None:
+            req.prompt = prompt
+        else:
+            req.token_ids.ids.extend(token_ids or [])
+        return request_mapping._validate_media_placeholders(
+            request_mapping._prepare_input_from_request(req, target_llm), target_llm
+        )
+
+    for tokens, count in [
+        ([10, pad_id, pad_id, 20], 2),
+        ([10, pad_id, 20, *native_ids], 1),
+        ([10, *native_ids, 20], 1),
+    ]:
+        assert validate(llm, token_ids=tokens, count=count) == tokens
+    assert validate(llm, prompt="<|kimi_image_placeholder|>describe") is not None
+    with pytest.raises(ValueError, match="placeholder count"):
+        validate(llm, prompt="<|media_pad|>describe")
+    for bad_tokens, count in [([10, pad_id, 20], 2), ([10, pad_id, *native_ids], 2)]:
+        with pytest.raises(ValueError, match="placeholder count"):
+            validate(llm, token_ids=bad_tokens, count=count)
+
+    # Two distinct registered alternative sequences: each alone passes, mixing both raises.
+    multi_llm, _, _, _ = _make_kimi_openengine_llm(monkeypatch, ((pad_id,), (alt_id,)))
+    assert validate(multi_llm, token_ids=[10, pad_id, 20], count=1) == [10, pad_id, 20]
+    assert validate(multi_llm, token_ids=[10, alt_id, 20], count=1) == [10, alt_id, 20]
+    with pytest.raises(ValueError, match="mixed image placeholder token sequences"):
+        validate(multi_llm, token_ids=[10, pad_id, alt_id, 20], count=2)
+
+
+@pytest.mark.asyncio
+async def test_openengine_generate_accepts_kimi_media_pad_token_ids(monkeypatch):
+    import torch
+    from PIL import Image
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.input_processor import K31InputProcessor
+
+    _, config, tok, _ = _make_kimi_openengine_llm(monkeypatch)
+    processor = K31InputProcessor.__new__(K31InputProcessor)
+    (
+        processor._config,
+        processor._tokenizer,
+        processor._dtype,
+        processor._media_placeholder_token_id,
+    ) = (
+        config,
+        tok,
+        torch.bfloat16,
+        163605,
+    )
+    processor._processor = lambda *, medias, text, return_tensors="pt": {
+        "input_ids": torch.tensor(
+            [
+                tok.encode(
+                    text.replace(
+                        "<|kimi_image_placeholder|>",
+                        "<|media_begin|><|media_content|><|media_pad|><|media_end|>",
+                    ),
+                    False,
+                )
+            ],
+            dtype=torch.long,
+        ),
+        "pixel_values": torch.zeros((8, 3, 14, 14), dtype=torch.float32),
+        "grid_thws": torch.tensor([(1, 2, 4)], dtype=torch.int64),
+    }
+
+    async def load_img(_self, _data):
+        return Image.new("RGB", (56, 28))
+
+    monkeypatch.setattr(
+        request_mapping,
+        "ImageMediaIO",
+        SimpleNamespace(
+            create=lambda *_a: SimpleNamespace(async_load_bytes=lambda d: load_img(None, d))
+        ),
+    )
+    llm = _ImageLlm(processor, config)
+    llm.tokenizer = tok
+    llm.preprocess = lambda inputs, sampling_params, disaggregated_params=None: processor(
+        inputs, sampling_params
+    )
+
+    req = generation_pb2.GenerateRequest(
+        request_id="kimi-media-pad-e2e",
+        model="kimi-k31",
+        media=[generation_pb2.MediaItem(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"img")],
+    )
+    req.token_ids.ids.extend([10, 163605, 20])
+    responses = [
+        item
+        async for item in OpenEngineInferenceServicer(llm, "kimi-k31").Generate(
+            req, FakeServicerContext()
+        )
+    ]
+    assert responses[-1].HasField("finished")
+    expanded_ids, extra = llm.generate_kwargs["inputs"]
+    assert expanded_ids[0] == 10 and expanded_ids[-1] == 20
+    assert expanded_ids.count(163605) == 2 and "image" in extra["multimodal_data"]
+
+    # Raw-text OpenEngine Kimi image prompt delegates back to call_with_text_prompt with original text.
+    seen_texts: list[str] = []
+    orig_text_call = processor.call_with_text_prompt
+
+    def spy_text_call(inputs, sampling_params):
+        seen_texts.append(inputs["prompt"])
+        return orig_text_call(inputs, sampling_params)
+
+    monkeypatch.setattr(processor, "call_with_text_prompt", spy_text_call)
+    raw_req = generation_pb2.GenerateRequest(
+        request_id="kimi-raw-text-e2e",
+        model="kimi-k31",
+        prompt="<|kimi_image_placeholder|>describe",
+        media=[generation_pb2.MediaItem(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"img")],
+    )
+    raw_responses = [
+        item
+        async for item in OpenEngineInferenceServicer(llm, "kimi-k31").Generate(
+            raw_req, FakeServicerContext()
+        )
+    ]
+    assert raw_responses[-1].HasField("finished")
+    assert seen_texts == ["<|kimi_image_placeholder|>describe"]

@@ -222,21 +222,20 @@ class K31HybridCacheManager(UnifiedDraftCacheMixin, _EngineKimiK3HybridCacheMana
     @override
     def __init__(
         self,
-        *args,
+        *,
         kda_replay_num_spec: int | None = None,
         use_replay_state_update: bool = False,
-        **kwargs,
+        **pool_args,
     ) -> None:
         # Stochastic rounding applies to an fp16 recurrent state only; the K3.1
         # KDA state is fp32 (routing.py).
-        kwargs.pop("mamba_ssm_stochastic_rounding", None)
-        _set_draft_window(kwargs)
+        pool_args.pop("mamba_ssm_stochastic_rounding", None)
+        _set_draft_window(pool_args)
         super().__init__(
-            *args,
             kda_replay_num_spec=kda_replay_num_spec,
             kda_draft_records=False,
             use_replay_state_update=use_replay_state_update,
-            **kwargs,
+            **pool_args,
         )
         self._gates_gen_init_admission = not self._has_cp_helix
 
