@@ -3503,13 +3503,16 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
     #     host quota, keeps estimation mode enabled, and does not publish final max_seq_len.
     fail_mgr = _make_v2_stub(with_host_tier=True)
     orig_host_quota = fail_mgr.impl.get_quota(CACHE_LEVEL1)
+    base_resize = fail_mgr.impl.resize.side_effect
     host_resize_calls: list[tuple[int, int]] = []
 
     def _fail_host_grow(level: int, quota: int) -> bool:
         if level == CACHE_LEVEL1:
             host_resize_calls.append((level, int(quota)))
-            return int(quota) == orig_host_quota
-        return True
+            if int(quota) == orig_host_quota:
+                return base_resize(level, quota)
+            return False
+        return base_resize(level, quota)
 
     fail_mgr.impl.resize = Mock(side_effect=_fail_host_grow)
     with (
@@ -3524,6 +3527,8 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         pytest.raises(RuntimeError, match="failed to resize host KV cache tier"),
     ):
         fail_mgr.expand_from_estimation(base_cfg, max_seq_len=2048)
+    assert fail_mgr.impl.get_quota(GPU_LEVEL) == 512 << 20
+    assert fail_mgr.impl.get_quota(CACHE_LEVEL1) == orig_host_quota
     assert host_resize_calls == [(CACHE_LEVEL1, 512 << 20), (CACHE_LEVEL1, orig_host_quota)]
     assert fail_mgr.is_estimating_kv_cache is True
     assert fail_mgr.max_seq_len == 256

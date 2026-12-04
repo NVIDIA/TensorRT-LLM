@@ -5478,16 +5478,25 @@ class KVCacheManagerV2(BaseResourceManager):
                 target_host_quota = _sync_host_tier_quota(target_host_quota, self.mapping)
             # On integrated GPUs a 0 target means no headroom remains beyond the
             # GPU quota; keep the existing minimal estimation host tier since
-            # resize() cannot remove an already-created tier.
-            if target_host_quota > 0 and target_host_quota != current_host_quota:
-                local_host_resized = bool(self.impl.resize(CACHE_LEVEL1, target_host_quota))
+            # resize() cannot remove an already-created tier. Note: every rank
+            # with a host tier participates in the status allreduce even when
+            # its local current_host_quota already equals target_host_quota
+            # (native quotas can differ slightly across PP ranks).
+            if target_host_quota > 0:
+                needs_host_resize = target_host_quota != current_host_quota
+                local_host_resized = (
+                    bool(self.impl.resize(CACHE_LEVEL1, target_host_quota))
+                    if needs_host_resize
+                    else True
+                )
                 host_resized = local_host_resized
                 if self.mapping.world_size > 1:
                     host_resized = bool(
                         Distributed.get(self.mapping).allreduce(int(host_resized), op=ReduceOp.MIN)
                     )
                 if not host_resized:
-                    self.impl.resize(CACHE_LEVEL1, current_host_quota)
+                    if needs_host_resize:
+                        self.impl.resize(CACHE_LEVEL1, current_host_quota)
                     if not local_host_resized:
                         raise RuntimeError(
                             "KVCacheManagerV2: failed to resize host KV cache tier on this rank "
@@ -5498,11 +5507,12 @@ class KVCacheManagerV2(BaseResourceManager):
                         f"{target_host_quota / (1 << 30):.2f}GiB failed on another rank; "
                         "see the other ranks' logs."
                     )
-                logger.info(
-                    "KV cache manager v2 host cache quota set to "
-                    f"{self.impl.get_quota(CACHE_LEVEL1) / (1 << 30):.2f}GiB "
-                    "(expanded in place from estimation)"
-                )
+                if needs_host_resize:
+                    logger.info(
+                        "KV cache manager v2 host cache quota set to "
+                        f"{self.impl.get_quota(CACHE_LEVEL1) / (1 << 30):.2f}GiB "
+                        "(expanded in place from estimation)"
+                    )
             tiers[1] = HostCacheTierConfig(quota=int(self.impl.get_quota(CACHE_LEVEL1)))
 
         self.pool_generation += 1
