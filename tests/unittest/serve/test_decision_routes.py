@@ -755,3 +755,80 @@ def test_decision_route_records_metrics_and_errors(serve_env, monkeypatch):
     bad = client.post("/v1/decisions", json={"model": server.model, "input": "x", "questions": []})
     assert bad.status_code == 400
     metrics_mock.log_request_error.assert_called_once_with(http_code=400)
+
+
+def test_openai_enforces_body_cap_and_validates_off_event_loop(serve_env, monkeypatch, scoring):
+    import threading
+
+    from tensorrt_llm.serve.decision import openai as openai_decision
+
+    server = serve_env.build_openai_server(AggConfig())
+    client = serve_env.client(server.app)
+
+    # Oversized body (> 32 MiB) returns 413 in OpenAI error envelope with x-request-id.
+    oversized = client.post(
+        "/v1/decisions",
+        content=b" " * ((32 << 20) + 1),
+        headers={"content-type": "application/json"},
+    )
+    assert oversized.status_code == 413
+    assert oversized.headers["x-request-id"]
+    err = oversized.json()["error"]
+    assert err["type"] == "invalid_request_error" and "32 MiB" in err["message"]
+
+    # Unsupported encoding with oversized body is rejected with 415 before streaming.
+    bad_encoding = client.post(
+        "/v1/decisions",
+        content=b" " * ((32 << 20) + 1),
+        headers={"content-type": "application/json", "content-encoding": "gzip"},
+    )
+    assert bad_encoding.status_code == 415
+
+    # Huge question list fails fast with 400 at the questions boundary.
+    too_many = client.post(
+        "/v1/decisions",
+        content=json.dumps(
+            {"model": server.model, "input": "x", "questions": [{}] * 100_000}
+        ).encode(),
+        headers={"content-type": "application/json"},
+    )
+    assert too_many.status_code == 400
+    assert too_many.json()["error"]["param"] == "questions"
+    scoring.assert_not_awaited()
+
+    # Valid body decodes and validates off the event loop and reaches the handler unchanged.
+    scoring.return_value = [ReadResult([0.8, 0.2], 2)]
+    built = []
+    decode_threads = []
+    orig_decode_validate = openai_decision.decode_and_validate_body
+
+    def spy_decode_validate(data):
+        decode_threads.append(threading.current_thread())
+        raw, req = orig_decode_validate(data)
+        built.append(req)
+        return raw, req
+
+    monkeypatch.setattr(openai_decision, "decode_and_validate_body", spy_decode_validate)
+    seen_questions = []
+    handler_threads = []
+    orig_read_question = openai_decision.read_question
+
+    def spy_read_question(q):
+        handler_threads.append(threading.current_thread())
+        seen_questions.append(q)
+        return orig_read_question(q)
+
+    monkeypatch.setattr(openai_decision, "read_question", spy_read_question)
+
+    res = client.post(
+        "/v1/decisions",
+        json={
+            "model": server.model,
+            "input": "x",
+            "questions": [{"type": "predicate", "instructions": "True?"}],
+        },
+    )
+    assert res.status_code == 200, res.text
+    assert len(built) == 1
+    assert decode_threads[0] is not handler_threads[0]
+    assert seen_questions[0] is built[0].questions[0]

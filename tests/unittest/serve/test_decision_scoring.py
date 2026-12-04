@@ -159,7 +159,19 @@ def test_decision_reader_matches_the_loaded_model(serve_env, monkeypatch):
     assert scoring.decision_reader(generation) is None
     generation.generator.args.max_beam_width = 1
 
-    # Muse Spark, non-HF tokenizers, and reasoning-only templates are gated off at mount.
+    # Partially constructed servers without a tokenizer attribute are treated as unavailable.
+    assert scoring.decision_reader(SimpleNamespace(use_harmony=False)) is None
+
+    # Encoder-decoder models are excluded even when they have a chat template.
+    generation.model_config = SimpleNamespace(model_type="t5", is_encoder_decoder=True)
+    assert scoring.decision_reader(generation) is None
+    generation.model_config = None
+    generation.generator._hf_model_config = SimpleNamespace(is_encoder_decoder=True)
+    assert scoring.decision_reader(generation) is None
+    generation.generator._hf_model_config = None
+
+    # Muse Spark, non-HF tokenizers, incompatible template kwargs, and reasoning-only templates
+    # are gated off at mount without crashing server startup.
     generation.model_config = SimpleNamespace(model_type="muse_spark")
     assert scoring.decision_reader(generation) is None
     generation.model_config = SimpleNamespace(model_type="llama")
@@ -167,6 +179,16 @@ def test_decision_reader_matches_the_loaded_model(serve_env, monkeypatch):
     generation.tokenizer = SimpleNamespace(tokenizer=SimpleNamespace(vocab_size=100))
     assert scoring.decision_reader(generation) is None
     generation.tokenizer = saved_tok
+    monkeypatch.setattr(
+        render_decisions_mod,
+        "_render_probe_sync",
+        Mock(
+            side_effect=TypeError(
+                "apply_chat_template() got an unexpected keyword argument 'thinking'"
+            )
+        ),
+    )
+    assert scoring.decision_reader(generation) is None
     monkeypatch.setattr(
         render_decisions_mod,
         "_render_probe_sync",
