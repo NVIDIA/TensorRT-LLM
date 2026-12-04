@@ -33,6 +33,7 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
 
+from tensorrt_llm._torch import kimi_k3_cache_policy as _kimi_k3_cache_policy
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -277,6 +278,10 @@ _SM107_SHAPE_FIELDS = (
 # Generation steps of the ULL target: DSpark verifies 1 + 7 tokens per request, at most 4 requests.
 _ULL_DRAFT_LEN = 7
 _ULL_MAX_BATCH = 4
+# MLA layers served with an FP8 KV cache under the NVFP4 KV cache (must match the engine policy).
+_ULL_FP8_KV_LAYERS = frozenset({91, 92})
+_FP8_KV_LAYERS_ENV = _kimi_k3_cache_policy.KIMI_K3_FP8_KV_LAYERS_ENV
+_DEPRECATED_BF16_KV_LAYERS_ENV = "TLLM_KIMI_K3_BF16_KV_LAYERS"
 
 # Target directory -> the layout it serves (for the NoTarget message).
 _SM107_TARGETS = {
@@ -296,8 +301,9 @@ _SM107_TARGETS = {
         "moe_config.backend MEGAMOE_CUTEDSL"
     ),
     "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1": (
-        "ultra-low-latency generation over Helix CP16 (tp 1, no attention DP, NCCL off for the "
-        f"all-to-all), MoE TP16, DSpark {_ULL_DRAFT_LEN}, at most {_ULL_MAX_BATCH} requests"
+        "ultra-low-latency generation over Helix CP16 (tp 1, no attention DP, NCCL off and "
+        f"fifo v2 for the all-to-all), MoE TP16, DSpark {_ULL_DRAFT_LEN}, at most "
+        f"{_ULL_MAX_BATCH} requests"
     ),
 }
 
@@ -336,6 +342,7 @@ def _sm107_target(mapping, llm_args) -> Optional[str]:
         and not mapping.enable_attention_dp
         and moe == (16, 1)
         and mapping.cp_config.get("use_nccl_for_alltoall") is False
+        and mapping.cp_config.get("fifo_version", 2) == 2
     ):
         return "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1"
     if (
@@ -359,7 +366,61 @@ def _worker_env(llm_args: TorchLlmArgs, name: str) -> Optional[str]:
     return os.environ.get(name)
 
 
-def _check_sm107_ull(llm_args: TorchLlmArgs, mapping: Mapping) -> None:
+def _check_ull_fp8_kv_layers(
+    pretrained_config: Any, llm_args: TorchLlmArgs, mapping: Mapping
+) -> None:
+    """Raise ``NoTarget`` unless the worker's FP8 KV layer set matches ``_ULL_FP8_KV_LAYERS``."""
+    raw = _worker_env(llm_args, _FP8_KV_LAYERS_ENV)
+    if raw is None:
+        raw = _worker_env(llm_args, _DEPRECATED_BF16_KV_LAYERS_ENV)
+    text = getattr(pretrained_config, "text_config", None) or pretrained_config
+    linear_attn = getattr(text, "linear_attn_config", None)
+    mla_layers = None
+    if linear_attn is not None:
+        num_layers = int(text.num_hidden_layers)
+        mla_layers = {
+            int(layer_number) - 1
+            for layer_number in linear_attn.get("full_attn_layers", ())
+            if 0 < int(layer_number) <= num_layers
+        }
+    if raw is None:
+        if linear_attn is not None and _kimi_k3_cache_policy.is_kimi_k3(pretrained_config):
+            resolved = _kimi_k3_cache_policy.get_kimi_k3_fp8_kv_layer_ids(
+                pretrained_config, nvfp4_enabled=True, mapping=mapping
+            )
+        else:
+            resolved = _ULL_FP8_KV_LAYERS
+    else:
+        stripped = raw.strip()
+        if not stripped:
+            resolved = frozenset()
+        else:
+            parts = stripped.split(",")
+            if any(not part.strip() for part in parts):
+                raise NoTarget(
+                    f"the sm107 Kimi K3 ULL target requires {_FP8_KV_LAYERS_ENV} to resolve to "
+                    f"{sorted(_ULL_FP8_KV_LAYERS)}, got {raw!r}"
+                )
+            try:
+                resolved = frozenset(int(part.strip()) for part in parts)
+            except ValueError as exc:
+                raise NoTarget(
+                    f"the sm107 Kimi K3 ULL target requires {_FP8_KV_LAYERS_ENV} to resolve to "
+                    f"{sorted(_ULL_FP8_KV_LAYERS)}, got {raw!r}"
+                ) from exc
+            if mla_layers is not None and not resolved <= mla_layers:
+                raise NoTarget(
+                    f"the sm107 Kimi K3 ULL target requires {_FP8_KV_LAYERS_ENV} to select MLA "
+                    f"layers {sorted(_ULL_FP8_KV_LAYERS)}, got {sorted(resolved)}"
+                )
+    if resolved != _ULL_FP8_KV_LAYERS:
+        raise NoTarget(
+            "the sm107 Kimi K3 ULL target serves FP8 KV cache on MLA layers "
+            f"{sorted(_ULL_FP8_KV_LAYERS)} ({_FP8_KV_LAYERS_ENV}), got {sorted(resolved)}"
+        )
+
+
+def _check_sm107_ull(model_config: ModelConfig, llm_args: TorchLlmArgs, mapping: Mapping) -> None:
     """Raise ``NoTarget`` unless the Helix CP16 / MoE TP16 deployment is the ULL generation server.
 
     The ULL target runs every KDA + MoE layer and every MoE of an MLA layer on fixed decode
@@ -377,6 +438,13 @@ def _check_sm107_ull(llm_args: TorchLlmArgs, mapping: Mapping) -> None:
             "the sm107 Kimi K3 ULL target requires a disaggregated generation server "
             f"with a KV cache transceiver, got role {role!r}"
         )
+    shared_draft_kv = _worker_env(llm_args, "TRTLLM_DISAGG_SHARED_DRAFT_KV")
+    if shared_draft_kv not in (None, "1", "auto"):
+        raise NoTarget(
+            "the sm107 Kimi K3 ULL target requires a unified draft KV cache, "
+            f"got TRTLLM_DISAGG_SHARED_DRAFT_KV={shared_draft_kv!r}"
+        )
+    _check_ull_fp8_kv_layers(model_config.pretrained_config, llm_args, mapping)
     if getattr(llm_args, "disable_overlap_scheduler", False):
         raise NoTarget(
             "the sm107 Kimi K3 ULL target requires the overlap scheduler "
@@ -493,6 +561,7 @@ def _check_sm107(model_config: ModelConfig, llm_args: TorchLlmArgs) -> str:
         f"attention_dp={mapping.enable_attention_dp} moe_tp={mapping.moe_tp_size} "
         f"moe_ep={mapping.moe_ep_size} moe_backend={backend} "
         f"cp_nccl_alltoall={mapping.cp_config.get('use_nccl_for_alltoall')} "
+        f"cp_fifo_version={mapping.cp_config.get('fifo_version', 2)} "
         f"dwdp={getattr(llm_args, 'dwdp_config', None) is not None}"
     )
     if target is None:
@@ -501,7 +570,7 @@ def _check_sm107(model_config: ModelConfig, llm_args: TorchLlmArgs) -> str:
             f"{seen}: no sm107 Kimi K3 target serves this layout. The targets: {layouts}"
         )
     if target == "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1":
-        _check_sm107_ull(llm_args, mapping)
+        _check_sm107_ull(model_config, llm_args, mapping)
     logger.info(
         f"modeling_v2 kimi_k3_vl: {target} rank={mapping.rank} {seen} kv={kv_algo} "
         f"spec={spec_config.spec_dec_mode.name}"

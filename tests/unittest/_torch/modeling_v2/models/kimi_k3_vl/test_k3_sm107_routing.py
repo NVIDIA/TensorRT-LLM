@@ -73,8 +73,13 @@ _TARGET_CLASSES = {
 }
 
 
+_MLA_LAYERS = (*range(3, 91, 4), 91, 92)
+
+
 def _text_config():
     return SimpleNamespace(
+        model_type="kimi_k3",
+        linear_attn_config={"full_attn_layers": [i + 1 for i in _MLA_LAYERS]},
         **dict(zip(routing._SM107_SHAPE_FIELDS, routing._SM107_SHAPE)),
     )
 
@@ -90,6 +95,7 @@ def _model_config(mapping: Mapping, *, spec: str = "DSPARK", expert_algo: str = 
     )
     return SimpleNamespace(
         pretrained_config=SimpleNamespace(
+            architectures=["KimiK3ForConditionalGeneration"],
             text_config=_text_config(),
             quantization_config={
                 "quantized_layers": {
@@ -458,6 +464,71 @@ def test_ull_declines_dynamic_draft_length(field, value):
 def test_ull_declines_the_nccl_all_to_all():
     with pytest.raises(NoTarget, match="cp_nccl_alltoall=True"):
         _route_name(_model_config(_helix16_moetp16(use_nccl_for_alltoall=True)), _ull_args())
+
+
+def test_ull_requires_helix_fifo_v2():
+    with pytest.raises(NoTarget, match="cp_fifo_version=1"):
+        _route_name(_model_config(_helix16_moetp16(fifo_version=1)), _ull_args())
+    assert _route_name(_model_config(_helix16_moetp16(fifo_version=2)), _ull_args()).endswith(
+        "__helix16_moetp16ep1"
+    )
+
+
+def test_ull_declines_disabled_shared_draft_kv(monkeypatch):
+    monkeypatch.delenv("TRTLLM_DISAGG_SHARED_DRAFT_KV", raising=False)
+    model_config = _model_config(_helix16_moetp16())
+    assert _route_name(
+        model_config, _ull_args(env_overrides={"TRTLLM_DISAGG_SHARED_DRAFT_KV": "1"})
+    ).endswith("__helix16_moetp16ep1")
+    with pytest.raises(NoTarget, match="TRTLLM_DISAGG_SHARED_DRAFT_KV='0'"):
+        _route_name(model_config, _ull_args(env_overrides={"TRTLLM_DISAGG_SHARED_DRAFT_KV": "0"}))
+    monkeypatch.setenv("TRTLLM_DISAGG_SHARED_DRAFT_KV", "0")
+    with pytest.raises(NoTarget, match="TRTLLM_DISAGG_SHARED_DRAFT_KV='0'"):
+        _route_name(model_config, _ull_args())
+    assert _route_name(
+        model_config, _ull_args(env_overrides={"TRTLLM_DISAGG_SHARED_DRAFT_KV": "1"})
+    ).endswith("__helix16_moetp16ep1")
+
+
+@pytest.mark.parametrize(
+    ("raw", "match"),
+    [
+        ("91", r"got \[91\]"),
+        ("", r"got \[\]"),
+        ("   ", r"got \[\]"),
+        ("invalid", "got 'invalid'"),
+    ],
+)
+def test_ull_declines_mismatched_fp8_kv_layers(monkeypatch, raw, match):
+    monkeypatch.delenv("TLLM_KIMI_K3_FP8_KV_LAYERS", raising=False)
+    monkeypatch.delenv("TLLM_KIMI_K3_BF16_KV_LAYERS", raising=False)
+    model_config = _model_config(_helix16_moetp16())
+    with pytest.raises(NoTarget, match=match):
+        _route_name(model_config, _ull_args(env_overrides={"TLLM_KIMI_K3_FP8_KV_LAYERS": raw}))
+    monkeypatch.setenv("TLLM_KIMI_K3_FP8_KV_LAYERS", raw)
+    with pytest.raises(NoTarget, match=match):
+        _route_name(model_config, _ull_args())
+
+
+def test_ull_accepts_default_and_matching_fp8_kv_layers(monkeypatch):
+    monkeypatch.delenv("TLLM_KIMI_K3_FP8_KV_LAYERS", raising=False)
+    monkeypatch.delenv("TLLM_KIMI_K3_BF16_KV_LAYERS", raising=False)
+    model_config = _model_config(_helix16_moetp16())
+    assert _route_name(model_config, _ull_args()).endswith("__helix16_moetp16ep1")
+    assert _route_name(
+        model_config, _ull_args(env_overrides={"TLLM_KIMI_K3_FP8_KV_LAYERS": "91,92"})
+    ).endswith("__helix16_moetp16ep1")
+    monkeypatch.setenv("TLLM_KIMI_K3_FP8_KV_LAYERS", "91")
+    assert _route_name(
+        model_config, _ull_args(env_overrides={"TLLM_KIMI_K3_FP8_KV_LAYERS": "92, 91"})
+    ).endswith("__helix16_moetp16ep1")
+    monkeypatch.delenv("TLLM_KIMI_K3_FP8_KV_LAYERS", raising=False)
+    monkeypatch.setenv("TLLM_KIMI_K3_BF16_KV_LAYERS", "91")
+    with pytest.raises(NoTarget, match=r"got \[91\]"):
+        _route_name(model_config, _ull_args())
+    assert _route_name(
+        model_config, _ull_args(env_overrides={"TLLM_KIMI_K3_FP8_KV_LAYERS": "91,92"})
+    ).endswith("__helix16_moetp16ep1")
 
 
 def test_route_declines_a_non_ull_helix16_moetp16ep1_before_importing_the_target():
