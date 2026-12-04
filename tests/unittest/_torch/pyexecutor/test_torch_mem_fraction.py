@@ -178,6 +178,44 @@ def test_py_executor_shutdown_tracks_multiple_live_owners_per_device(
     assert py_executor_mod._ACTIVE_TORCH_MEM_FRACTIONS == {}
 
 
+def test_py_executor_shutdown_selects_tightest_remaining_cap_among_three_owners(monkeypatch):
+    """With three live owners on a device, shutdown restores the minimum remaining cap."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+
+    monkeypatch.setattr(py_executor_mod, "_ACTIVE_TORCH_MEM_FRACTIONS", {})
+    device_caps = {2: 1.0}
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        py_executor_mod.torch.cuda,
+        "get_per_process_memory_fraction",
+        lambda device=None: device_caps[device],
+    )
+    monkeypatch.setattr(
+        py_executor_mod.torch.cuda,
+        "set_per_process_memory_fraction",
+        lambda fraction, device=None: device_caps.__setitem__(device, fraction),
+    )
+
+    device_caps[2] = 0.75
+    exec_a = _make_shutdown_executor(py_executor_mod, device_id=2, own_fraction=0.75)
+    device_caps[2] = 0.60
+    exec_b = _make_shutdown_executor(py_executor_mod, device_id=2, own_fraction=0.60)
+    device_caps[2] = 0.70
+    exec_c = _make_shutdown_executor(py_executor_mod, device_id=2, own_fraction=0.70)
+
+    exec_c.shutdown()
+    assert device_caps[2] == pytest.approx(0.60)
+
+    exec_a.shutdown()
+    assert device_caps[2] == pytest.approx(0.60)
+
+    exec_b.shutdown()
+    assert device_caps[2] == pytest.approx(1.0)
+    assert py_executor_mod._ACTIVE_TORCH_MEM_FRACTIONS == {}
+
+
 def test_py_executor_shutdown_continues_if_memory_fraction_query_fails(monkeypatch):
     """A CUDA error while resetting the memory cap must not block shutdown completion."""
     from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod

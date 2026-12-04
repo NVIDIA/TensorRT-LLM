@@ -191,25 +191,16 @@ def run_pytest(
     # it detects a pipe (non-tty), which would otherwise delay or lose
     # collection-error output before the process exits.
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
-    proc = subprocess.Popen(
-        pytest_cmd,
-        shell=True,
-        cwd=working_dir,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        bufsize=1,
-        env=env,
-        start_new_session=True,
-    )
     collection_lock = threading.Lock()
     collection_timed_out = threading.Event()
     collection_done = False
+    deferred_sigterm: list[int] = []
+    proc = None
+    timer = None
 
     def _on_collection_timeout() -> None:
         with collection_lock:
-            if collection_done:
+            if collection_done or proc is None:
                 return
             collection_timed_out.set()
         print(
@@ -218,12 +209,6 @@ def run_pytest(
             flush=True,
         )
         _kill_process_tree(proc)
-
-    timer = None
-    if collection_timeout is not None and collection_timeout > 0:
-        timer = threading.Timer(collection_timeout, _on_collection_timeout)
-        timer.daemon = True
-        timer.start()
 
     prev_sigterm = None
     if threading.current_thread() is threading.main_thread():
@@ -237,6 +222,22 @@ def run_pytest(
 
     completed = False
     try:
+        proc = subprocess.Popen(
+            pytest_cmd,
+            shell=True,
+            cwd=working_dir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            bufsize=1,
+            env=env,
+            start_new_session=True,
+        )
+        if collection_timeout is not None and collection_timeout > 0:
+            timer = threading.Timer(collection_timeout, _on_collection_timeout)
+            timer.daemon = True
+            timer.start()
         for line in proc.stdout:
             if not collection_done and _COLLECTION_DONE_RE.search(line):
                 with collection_lock:
@@ -254,8 +255,12 @@ def run_pytest(
     finally:
         try:
             if prev_sigterm is not None:
-                # Defer re-entrant SIGTERM while tearing down the child group.
-                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                # Record SIGTERM during teardown without aborting cleanup;
+                # propagate it afterward instead of masking cancellation as SetupError.
+                def _record_sigterm(signum: int, _frame: object) -> None:
+                    deferred_sigterm.append(signum)
+
+                signal.signal(signal.SIGTERM, _record_sigterm)
             with collection_lock:
                 collection_done = True
             if timer is not None:
@@ -263,11 +268,14 @@ def run_pytest(
                 # Always join so cancelled timers never outlive run_pytest() and
                 # timed-out timers finish _kill_process_tree() before raising.
                 timer.join(timeout=20)
-            if not completed and not collection_timed_out.is_set():
+            if proc is not None and not completed and not collection_timed_out.is_set():
                 _kill_process_tree(proc)
         finally:
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
+
+    if deferred_sigterm:
+        raise SystemExit(128 + deferred_sigterm[0])
 
     rc = proc.returncode
     elapsed = time.monotonic() - t0
