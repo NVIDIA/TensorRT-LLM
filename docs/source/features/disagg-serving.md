@@ -307,6 +307,8 @@ Use `context_first` for requests that need the context worker's mRoPE state or m
 
 LLM API callers can pass the context output's `disaggregated_params` with the expanded token IDs to generation. Set `request_type="generation_only"`. When calling `LLM.preprocess()` separately, supply the same parameters there. A text-only context can report empty item spans, so a literal placeholder in text keeps its ordinary token interpretation. A token-only request from an older context worker can lack this distinction. Under `generation_first`, the generation worker gets no context state and processes the request's own media, so a request without media is served as text.
 
+With KV reuse on, the generation worker rejects a media request that has no cache identity, for example because its media could not be hashed; under `generation_first` the identity is the one it computes from the media itself. To serve such requests, set `kv_cache_config.enable_block_reuse=False` on the generation worker, which turns off reuse for all of its requests.
+
 #### Responses API
 
 The disaggregated server also serves `/v1/responses`, with both `context_first` and `generation_first` scheduling, and `/v1/models`, which it answers from a context worker. A streamed response carries the generation worker's events unchanged. Unlike a single `trtllm-serve` instance, the disaggregated server keeps no response history:

@@ -256,6 +256,7 @@ def test_text_only_does_not_require_mrope(llm):
 
 def test_generation_first_decides_from_carried_media(llm):
     from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
 
     # No context state is relayed under generation_first, so text with a
     # literal placeholder arrives as token IDs without spans.
@@ -266,17 +267,25 @@ def test_generation_first_decides_from_carried_media(llm):
     # Relayed context_first IDs without spans may hold an older worker's media.
     with pytest.raises(ValueError, match="portable mRoPE"):
         submit(llm, [1, 91, 2], DisaggregatedParams(request_type="generation_only"))
+    # Media this worker processed without an identity names this worker.
+    llm.input_processor = PlainRopeProcessor()
+    data = {"image": {"pixel_values": torch.zeros(1)}}
+    media = PreprocessedInputs([1, 91, 2], MultimodalParams(multimodal_data=data))
+    with pytest.raises(ValueError, match="which this worker could not compute"):
+        submit(llm, media, gen_first)
 
 
 def test_media_without_cache_identity_gets_private_salt(llm):
+    from tensorrt_llm.conversation_params import ConversationParams
     from tensorrt_llm.inputs.multimodal import (
         MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
         MultimodalInput,
         MultimodalItemMetadata,
         MultimodalParams,
     )
+    from tensorrt_llm.scheduling_params import SchedulingParams
 
-    def submitted_salt(identity):
+    def submitted(identity):
         data = {"image": {"pixel_values": torch.zeros(1)}}
         if identity is not None:
             data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata([("image", 0)])
@@ -286,13 +295,25 @@ def test_media_without_cache_identity_gets_private_salt(llm):
         )
         vars(llm.args).update(mm_encoder_only=False, return_perf_metrics=False)
         with pytest.raises(Submitted):
-            llm.generate_async(inputs, SamplingParams(max_tokens=4), cache_salt="tenant")
-        return llm._executor.requests[-1]["cache_salt"]
+            llm.generate_async(
+                inputs,
+                SamplingParams(max_tokens=4),
+                cache_salt="tenant",
+                conversation_params=ConversationParams(conversation_id="c"),
+                scheduling_params=SchedulingParams(subagent_affinity_id="p"),
+            )
+        return llm._executor.requests[-1]
 
-    first, second = submitted_salt(None), submitted_salt(None)
-    assert "tenant" != first != second
+    first, second = submitted(None), submitted(None)
+    assert "tenant" != first["cache_salt"] != second["cache_salt"]
+    # No later turn can match a private salt: keep no conversation state.
+    assert first["conversation_params"] is None
+    assert first["scheduling_params"].subagent_affinity_id is None
     identity = MultimodalInput.from_components([[1] * 8], [1], [1])
-    assert submitted_salt(identity) == "tenant"
+    kept = submitted(identity)
+    assert kept["cache_salt"] == "tenant"
+    assert kept["conversation_params"].conversation_id == "c"
+    assert kept["scheduling_params"].subagent_affinity_id == "p"
 
 
 def test_text_only_native_mistral_reaches_generation_executor(llm):
