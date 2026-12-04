@@ -1219,7 +1219,9 @@ def test_pcg_fx_fallback_policy_is_model_specific(
         model_engine_module, "resolve_mrope_position_deltas_cache", lambda model: None
     )
     monkeypatch.setattr(
-        model_engine_module, "is_hybrid_linear", lambda config: model_kind in ("gdn", "mamba")
+        model_engine_module,
+        "declares_recurrent_state",
+        lambda config: model_kind in ("gdn", "mamba"),
     )
     monkeypatch.setattr(
         model_engine_module.MultimodalItemScheduler, "maybe_create", Mock(return_value=None)
@@ -1586,6 +1588,7 @@ def test_layerwise_nvtx_flag_controls_real_forward_markers(
     engine.enable_in_graph_sampling = False
     engine.max_beam_width = 1
     engine.batch_size = 4
+    engine.encoder_batch_size = engine.batch_size
     engine.is_spec_decode = False
     engine.input_processor = None
     engine.encoder_max_num_tokens = 16
