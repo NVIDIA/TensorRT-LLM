@@ -467,6 +467,16 @@
 /tests/unittest/usage/ @NVIDIA/trt-llm-usage-telemetry-devs
 /tensorrt_llm/usage/llm_args_golden_manifest.json @NVIDIA/trt-llm-usage-telemetry-devs
 
+# ===== TORCH OPERATOR REGISTRATION INVENTORIES =====
+# Component registration inventories follow their operator-family owners.
+/cpp/tests/unit_tests/thop/torchGemmQuantRegistrationTest.cpp @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-kernels-devs
+/cpp/tests/unit_tests/thop/torchSequenceRegistrationTest.cpp @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-kernels-devs
+/cpp/tests/unit_tests/thop/torchDecodingRegistrationTest.cpp @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-kernels-devs
+/cpp/tests/unit_tests/thop/torchDistributedRegistrationTest.cpp @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-kernels-devs
+/cpp/tests/unit_tests/thop/torchMoeRegistrationTest.cpp @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-moe-devs
+/cpp/tests/unit_tests/thop/torchAttentionRegistrationTest.cpp @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-kernels-devs @NVIDIA/trt-llm-torch-attention-devs
+/cpp/tests/unit_tests/thop/torchVisualGenRegistrationTest.cpp @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-visualgen-devs
+
 # ===== MODELING_V2 =====
 # Scoped ownership follows broad runtime, test, and CMake rules.
 

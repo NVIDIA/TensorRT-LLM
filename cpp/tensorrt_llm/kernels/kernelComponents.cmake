@@ -24,51 +24,12 @@ target_include_directories(
             ${PROJECT_SOURCE_DIR}/tensorrt_llm/cutlass_extensions/include)
 target_link_libraries(tllm_kernel_cutlass_headers INTERFACE tllm::common_cuda)
 
-function(add_tllm_kernel_library target)
-  set(multi_value_args SOURCES LINK_LIBRARIES INCLUDE_DIRECTORIES)
-  cmake_parse_arguments(PARSE_ARGV 1 ARG "" "" "${multi_value_args}")
-  if(ARG_UNPARSED_ARGUMENTS
-     OR ARG_KEYWORDS_MISSING_VALUES
-     OR NOT ARG_SOURCES)
-    message(FATAL_ERROR "${target}: explicit kernel sources are required")
-  endif()
-
-  set(sources)
-  foreach(source IN LISTS ARG_SOURCES)
-    list(APPEND sources "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/${source}")
-  endforeach()
-  add_library(${target} STATIC ${sources})
-  string(REGEX REPLACE "^tllm_" "tllm::" alias ${target})
-  add_library(${alias} ALIAS ${target})
-  target_link_libraries(${target} PUBLIC tllm::common_cuda
-                                         ${ARG_LINK_LIBRARIES})
-  target_include_directories(${target} PRIVATE ${ARG_INCLUDE_DIRECTORIES})
-  target_compile_features(${target} PUBLIC cxx_std_20)
-  target_compile_options(
-    ${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-  set_target_properties(
-    ${target}
-    PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 20
-               CUDA_STANDARD_REQUIRED ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
-  add_cuda_architectures(${target} 89)
-
-  foreach(source_list SRC_CPP SRC_CU MOE_KERNELS_SRC)
-    list(REMOVE_ITEM ${source_list} ${sources})
-    set(${source_list}
-        ${${source_list}}
-        PARENT_SCOPE)
-  endforeach()
-  set(TLLM_KERNEL_COMPONENT_TARGETS
-      ${TLLM_KERNEL_COMPONENT_TARGETS} ${target}
-      PARENT_SCOPE)
-endfunction()
+include(kernelLinking.cmake)
 
 if(ENABLE_MULTI_DEVICE)
   add_tllm_kernel_library(
     tllm_kernel_custom_all_reduce SOURCES customAllReduceKernels.cu
     LINK_LIBRARIES tllm::common_environment)
-else()
-  list(REMOVE_ITEM SRC_CU "${CMAKE_CURRENT_LIST_DIR}/customAllReduceKernels.cu")
 endif()
 
 add_tllm_kernel_library(tllm_kernel_rms_norm SOURCES rmsnormKernels.cu)
@@ -150,20 +111,25 @@ add_tllm_kernel_library(
   LINK_LIBRARIES trtllm_gen_fmha_interface tllm::kernel_cutlass_headers)
 
 add_tllm_kernel_library(
-  tllm_kernel_cuda_core_gemm SOURCES cudaCoreGemm/cudaCoreGemm.cu
-  LINK_LIBRARIES tllm::common_environment tllm::kernel_cutlass_headers)
+  tllm_kernel_cuda_core_gemm
+  SOURCES
+  cudaCoreGemm/cudaCoreGemm.cu
+  LINK_LIBRARIES
+  tllm::common_environment
+  PUBLIC_LINK_LIBRARIES
+  tllm::kernel_cutlass_headers)
 
 add_tllm_kernel_library(
   tllm_kernel_gemm_utilities SOURCES cutlass_kernels/cutlass_heuristic.cpp
-  cutlass_kernels/cutlass_preprocessors.cpp LINK_LIBRARIES
+  cutlass_kernels/cutlass_preprocessors.cpp PUBLIC_LINK_LIBRARIES
   tllm::kernel_cutlass_headers)
 
 list(APPEND TLLM_KERNEL_COMPONENT_TARGETS
      trtllm_gen_fp8_block_scale_moe_routing)
 
 add_tllm_kernel_library(
-  tllm_kernel_moe_block_scale SOURCES moe/trtllmGen/DevKernel.cu LINK_LIBRARIES
-  tllm::kernel_cutlass_headers)
+  tllm_kernel_moe_block_scale SOURCES moe/trtllmGen/DevKernel.cu
+  PUBLIC_LINK_LIBRARIES tllm::kernel_cutlass_headers)
 
 set_property(TARGET tllm_kernel_moe_block_scale
              PROPERTY CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
@@ -198,9 +164,10 @@ add_tllm_kernel_library(
   splitkGroupGemm.cu
   lora/lora.cpp
   lora/loraGroupGEMMParamFillRowReorderFusion.cu
-  LINK_LIBRARIES
+  PUBLIC_LINK_LIBRARIES
   tllm::common_cublas
   tllm::kernel_cutlass_headers
+  LINK_LIBRARIES
   tllm::common_environment)
 
 add_tllm_kernel_library(tllm_kernel_quantization SOURCES quantization.cu
@@ -223,3 +190,14 @@ target_link_libraries(
 if(NOT USING_OSS_CUTLASS_MOE_GEMM)
   add_library(tllm::kernel_moe ALIAS tllm_kernel_moe_internal)
 endif()
+
+set(low_latency_provider ${INTERNAL_CUTLASS_KERNELS_TARGET})
+set(fp4_provider ${INTERNAL_CUTLASS_KERNELS_TARGET})
+if(USING_OSS_CUTLASS_LOW_LATENCY_GEMM)
+  set(low_latency_provider low_latency_gemm_src)
+endif()
+if(USING_OSS_CUTLASS_FP4_GEMM)
+  set(fp4_provider fp4_gemm_src)
+endif()
+tllm_add_kernel_provider(tllm::kernel_low_latency_gemm ${low_latency_provider})
+tllm_add_kernel_provider(tllm::kernel_fp4_gemm ${fp4_provider})

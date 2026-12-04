@@ -359,17 +359,18 @@ implementation instead.
 The C++ side mirrors this layout inside each link layer: `kernels/moe/`
 (`libtensorrt_llm.so`), `thop/moe/` (`libth_common.so`) and
 `tests/unit_tests/kernels/moe/`. Backend directories own their CMake targets;
-semantic directories compile into `kernels_src`.
+semantic directories compile into explicit kernel components. `kernels_src`
+packages their selected archive members for aggregate consumers.
 
 | Path | What lives there | Build target |
 |------|------------------|--------------|
 | `cpp/tensorrt_llm/kernels/moe/cutlass/` | CUTLASS fused-MoE runner (`CutlassMoeFCRunner`), grouped-GEMM launchers, LoRA helpers; public headers under `include/` | `moe_gemm_src` (+ per-arch OBJECT libraries, defined in `kernels/cutlass_kernels/CMakeLists.txt`) |
 | `cpp/tensorrt_llm/kernels/moe/trtllmGen/` | TRTLLM-Gen block-scale MoE runner and device kernels; `routing/` holds its routing kernels | `trtllm_gen_fp8_block_scale_moe`, `trtllm_gen_fp8_block_scale_moe_routing` |
 | `cpp/tensorrt_llm/kernels/moe/cuteDsl/` | Host-side utilities for the CuTe DSL MoE backends | `cute_dsl_src` |
-| `cpp/tensorrt_llm/kernels/moe/communication/` | MoE all-to-all, all-reduce fusion, fused-comm and prepare kernels | `kernels_src` |
-| `cpp/tensorrt_llm/kernels/moe/loadBalance/` | EPLB device kernels (host side: `runtime/moeLoadBalancer/`) | `kernels_src` |
-| `cpp/tensorrt_llm/kernels/moe/routing/` | Custom routing kernels | `kernels_src` |
-| `cpp/tensorrt_llm/kernels/moe/utils/` | `moe_align_block_size` and other small helpers | `kernels_src` |
+| `cpp/tensorrt_llm/kernels/moe/communication/` | MoE all-to-all, all-reduce fusion, fused-comm and prepare kernels | `tllm_kernel_moe_prepare`, `tllm_kernel_moe_communication` |
+| `cpp/tensorrt_llm/kernels/moe/loadBalance/` | EPLB device kernels (host side: `runtime/moeLoadBalancer/`) | `tllm_kernel_moe_load_balance`, `moe_dynamic_eplb_src` |
+| `cpp/tensorrt_llm/kernels/moe/routing/` | Custom routing kernels | `tllm_kernel_moe_custom_routing` |
+| `cpp/tensorrt_llm/kernels/moe/utils/` | `moe_align_block_size` and other small helpers | `tllm_kernel_moe_prepare` |
 | `cpp/tensorrt_llm/thop/moe/{cutlass,trtllmGen,cuteDsl,marlin}/` | `torch.ops.trtllm` MoE ops grouped by the backend they serve; `cutlass/moeOp.cpp` holds the primary `TORCH_LIBRARY(trtllm)` block. `marlin/` exists only here: the op is MoE-only, its kernel stays in `kernels/marlin/` | `th_common` |
 | `cpp/tensorrt_llm/thop/moe/{communication,loadBalance,routing,utils}/` | `torch.ops.trtllm` MoE ops grouped by role, same names as the `kernels/moe/` directories they wrap | `th_common` |
 | `cpp/tensorrt_llm/runtime/moeLoadBalancer/`, `nanobind/runtime/moeBindings.*` | EPLB host runtime and its Python binding | `runtime_src`, nanobind module |

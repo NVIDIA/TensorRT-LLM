@@ -55,8 +55,9 @@ SOURCES   Paths or globs relative to the unit's csrc/ directory: the
           Source properties the family's CMakeLists.txt sets with
           set_source_files_properties (e.g. COMPILE_OPTIONS) apply to shared
           and target sources alike.
-DEPS      From a closed list: cublas, cublaslt, cuda_driver, flashmla,
-          internal_cutlass, nccl, trtllm_gen_fmha_interface. On aarch64
+DEPS      Existing tllm::kernel_<name> component targets, or predefined keys:
+          cublas, cublaslt, cuda_driver, flashmla, internal_cutlass,
+          kernel_communication, nccl, trtllm_gen_fmha_interface. On aarch64
           builds with Clang, flashmla makes nvcc use GCC as the host compiler:
           for the family's targets when a target declares it, for every
           family's shared code when shared code does (see
@@ -72,14 +73,6 @@ not empty.
 
 include_guard(GLOBAL)
 
-set(_MODELING_V2_KNOWN_DEPS
-    cublas
-    cublaslt
-    cuda_driver
-    flashmla
-    internal_cutlass
-    nccl
-    trtllm_gen_fmha_interface)
 set(_MODELING_V2_KNOWN_REQUIRES MULTI_DEVICE NVSHMEM)
 
 # --- Naming ------------------------------------------------------------------
@@ -302,8 +295,21 @@ function(_modeling_v2_expand_sources out base)
 endfunction()
 
 function(_modeling_v2_check_deps)
+  set(_MODELING_V2_KNOWN_DEPS
+      cublas
+      cublaslt
+      cuda_driver
+      flashmla
+      internal_cutlass
+      kernel_communication
+      nccl
+      trtllm_gen_fmha_interface)
   foreach(dep IN LISTS ARGN)
-    if(NOT dep IN_LIST _MODELING_V2_KNOWN_DEPS)
+    if(dep MATCHES "^tllm::kernel_[A-Za-z0-9_]+$")
+      if(NOT TARGET ${dep})
+        message(FATAL_ERROR "modeling_v2: unknown kernel component '${dep}'")
+      endif()
+    elseif(NOT dep IN_LIST _MODELING_V2_KNOWN_DEPS)
       message(
         FATAL_ERROR
           "modeling_v2: unknown DEPS '${dep}' (known: ${_MODELING_V2_KNOWN_DEPS})"
@@ -315,7 +321,9 @@ endfunction()
 # Compile-time usage requirements of DEPS on one OBJECT library.
 function(_modeling_v2_apply_compile_deps object_lib)
   foreach(dep IN LISTS ARGN)
-    if(dep STREQUAL "internal_cutlass")
+    if(dep MATCHES "^tllm::kernel_")
+      target_link_libraries(${object_lib} PRIVATE ${dep})
+    elseif(dep STREQUAL "internal_cutlass")
       target_include_directories(
         ${object_lib}
         PRIVATE
@@ -329,6 +337,8 @@ function(_modeling_v2_apply_compile_deps object_lib)
                               "${flashmla_SOURCE_DIR}/csrc/kerutils/include")
     elseif(dep STREQUAL "trtllm_gen_fmha_interface")
       target_link_libraries(${object_lib} PRIVATE trtllm_gen_fmha_interface)
+    elseif(dep STREQUAL "kernel_communication")
+      target_link_libraries(${object_lib} PRIVATE tllm::kernel_communication)
     elseif(dep STREQUAL "nccl" AND ENABLE_MULTI_DEVICE)
       target_include_directories(${object_lib} PRIVATE ${MPI_C_INCLUDE_DIRS})
     endif()
@@ -368,12 +378,16 @@ endfunction()
 function(_modeling_v2_link_libraries out)
   set(libraries "")
   foreach(dep IN LISTS ARGN)
-    if(dep STREQUAL "cublas")
+    if(dep MATCHES "^tllm::kernel_")
+      list(APPEND libraries ${dep})
+    elseif(dep STREQUAL "cublas")
       list(APPEND libraries ${CUBLAS_LIB})
     elseif(dep STREQUAL "cublaslt")
       list(APPEND libraries ${CUBLASLT_LIB})
     elseif(dep STREQUAL "cuda_driver")
       list(APPEND libraries ${CUDA_DRV_LIB})
+    elseif(dep STREQUAL "kernel_communication")
+      list(APPEND libraries tllm::kernel_communication)
     elseif(dep STREQUAL "nccl" AND ENABLE_MULTI_DEVICE)
       list(APPEND libraries ${NCCL_LIB} ${MPI_C_LIBRARIES})
     endif()
