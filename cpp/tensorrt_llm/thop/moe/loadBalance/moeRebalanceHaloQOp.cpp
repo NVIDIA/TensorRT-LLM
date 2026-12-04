@@ -15,6 +15,9 @@
  */
 
 #include "tensorrt_llm/thop/moe/loadBalance/moeRebalanceHaloQOp.h"
+#include "tensorrt_llm/thop/moe/loadBalance/moeRebalanceOpChecks.h"
+
+#include "tensorrt_llm/kernels/moe/loadBalance/dynamicEplb/moeRebalanceTmaGpuPlan.h"
 
 #include <torch/extension.h>
 
@@ -30,21 +33,12 @@ namespace torch_ext
 namespace
 {
 
+using moeRebalanceOp::checkedInt;
+
 void checkCudaTensor(torch::Tensor const& tensor, c10::Device const& device, c10::ScalarType dtype,
     std::int64_t minElements, char const* name)
 {
-    TORCH_CHECK(tensor.is_cuda(), name, " must be a CUDA tensor");
-    TORCH_CHECK(tensor.device() == device, name, " must be on the routes CUDA device");
-    TORCH_CHECK(tensor.scalar_type() == dtype, name, " has an invalid dtype");
-    TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
-    TORCH_CHECK(tensor.numel() >= minElements, name, " is too small: expected at least ", minElements,
-        " elements, got ", tensor.numel());
-}
-
-int checkedInt(std::int64_t value, char const* name)
-{
-    TORCH_CHECK(value >= INT_MIN && value <= INT_MAX, name, " does not fit in int32");
-    return static_cast<int>(value);
+    moeRebalanceOp::checkCudaTensor(tensor, device, dtype, minElements, name, "the routes CUDA device");
 }
 
 } // namespace
@@ -65,8 +59,8 @@ kernels::MoeRebalanceHaloQParams makeMoeRebalanceHaloQParams(torch::Tensor const
     int const threads = checkedInt(threadsValue, "threads");
     int const validRouteCount = checkedInt(validRouteCountValue, "valid_route_count");
     TORCH_CHECK(ep >= 2 && ep <= 32 && ep % 2 == 0, "ep must be even and in [2, 32]");
-    TORCH_CHECK(experts > 0 && experts <= 384 && experts % ep == 0,
-        "experts must be positive, no greater than 384, and divisible by ep");
+    TORCH_CHECK(experts > 0 && experts <= MEGAMOE_TMA_GPU_PLAN_MAX_EXPERTS && experts % ep == 0,
+        "experts must be positive, no greater than ", MEGAMOE_TMA_GPU_PLAN_MAX_EXPERTS, ", and divisible by ep");
     TORCH_CHECK(helpers > 0 && helpers <= INT_MAX / ep - experts / ep, "invalid helpers");
     TORCH_CHECK(localRank >= 0 && localRank < ep, "local_rank must be in [0, ep)");
     TORCH_CHECK(routeCapacity > 0 && routeCapacity <= INT_MAX / ep, "invalid route_capacity");
@@ -93,8 +87,10 @@ kernels::MoeRebalanceHaloQParams makeMoeRebalanceHaloQParams(torch::Tensor const
     }
     checkCudaTensor(routeAux, device, torch::kInt32, routeAuxElements, "route_aux");
     checkCudaTensor(gridSync, device, torch::kInt32, 4, "grid_sync");
-    checkCudaTensor(planWorkspace, device, torch::kInt32, 2 + 6 * 384, "plan_workspace");
-    checkCudaTensor(routePrefix, device, torch::kInt32, static_cast<std::int64_t>(384) * (ep + 1), "route_prefix");
+    checkCudaTensor(
+        planWorkspace, device, torch::kInt32, 2 + 6 * MEGAMOE_TMA_GPU_PLAN_MAX_BROADCASTS, "plan_workspace");
+    checkCudaTensor(routePrefix, device, torch::kInt32,
+        static_cast<std::int64_t>(MEGAMOE_TMA_GPU_PLAN_MAX_BROADCASTS) * (ep + 1), "route_prefix");
 
     return kernels::MoeRebalanceHaloQParams{
         routes.data_ptr<int>(),

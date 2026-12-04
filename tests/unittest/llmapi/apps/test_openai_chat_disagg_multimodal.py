@@ -94,7 +94,7 @@ def _video_embeds_part() -> dict:
         "video_embeds": {
             "data": encoded,
             "video_grid_thw": [1, 4, 4],
-            "timestamps": [0.0],
+            "video_timestamps": [0.0],
         },
     }
 
