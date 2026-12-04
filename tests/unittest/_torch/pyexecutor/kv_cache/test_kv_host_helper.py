@@ -1026,3 +1026,46 @@ def test_a_helper_whose_device_setup_fails_does_not_start(monkeypatch) -> None:
     with pytest.raises(RuntimeError, match="could not start") as raised:
         KvHostHelper(0)
     assert "no such device" in str(raised.value.__cause__)
+
+
+def test_parked_claims_age_and_expire_when_submit_is_false() -> None:
+    manager, helper = _claim_manager(limit=2)
+    kv_cache = Mock()
+    kv_cache.resume.return_value = True
+    manager.impl.create_kv_cache.return_value = kv_cache
+    assert manager.claim_context_ahead([_context_request(5)]) == 1
+    helper.begin_forward(may_capture=False)
+    assert helper.run_one()
+    for _ in range(4):
+        assert manager.claim_context_ahead([_context_request(6)], submit=False) == 0
+    assert 5 in manager._claims and 6 not in manager._claims
+    assert manager.claim_context_ahead([_context_request(6)], submit=False) == 0
+    assert 5 not in manager._claims and 5 in manager._claims_expired
+    kv_cache.close.assert_called_once_with()
+
+
+def test_stopping_the_helper_surfaces_pending_error_without_releases() -> None:
+    manager, helper = _claim_manager(limit=2)
+    manager._helper_releases = False
+    helper.raise_pending_error = Mock(side_effect=RuntimeError("claim worker failed"))
+    with pytest.raises(RuntimeError, match="claim worker failed"):
+        manager.stop_host_helper()
+    assert manager._host_helper is None and helper._stopped
+
+
+def test_committed_prompt_depth_aligns_to_helix_ledger_block() -> None:
+    from types import SimpleNamespace
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
+        MambaHybridCacheManagerV2,
+    )
+
+    mgr = object.__new__(MambaHybridCacheManagerV2)
+    mgr.kv_cache_config = SimpleNamespace(
+        enable_block_reuse=True,
+        mamba_state_config=SimpleNamespace(additional_snapshot_offsets_from_end=[2, 64]),
+    )
+    mgr._has_cp_helix = True
+    mgr._ledger_tokens_per_block = 128
+    mgr._attention_cache_layout_policy = None
+    assert mgr.committed_prompt_depth(258) == 256
+    assert mgr.committed_prompt_depth(129) == 0

@@ -10522,6 +10522,10 @@ class KVCacheManagerV2(BaseResourceManager):
                 helper.stop()
             except Exception as error:  # noqa: BLE001
                 errors.append(error)
+            try:
+                helper.raise_pending_error()
+            except Exception as error:  # noqa: BLE001
+                errors.append(error)
             self._host_helper = None
         # Each close takes its item off the queue before it runs, so one that raises does not
         # stop the rest.
@@ -10573,7 +10577,9 @@ class KVCacheManagerV2(BaseResourceManager):
             custom_priority_callback=self._context_priority_callback(req),
         )
 
-    def claim_context_ahead(self, requests: Sequence[LlmRequest]) -> int:
+    def claim_context_ahead(
+        self, requests: Sequence[LlmRequest], *, submit: bool = True
+    ) -> int:
         """Queue claims for waiting first context chunks on the host helper, in order, while
         fewer than the claim limit are parked. Each claim creates and resumes the request's cache
         (its reused prefix included) on the helper's stream; `_create_kv_cache` adopts it when the
@@ -10598,6 +10604,8 @@ class KVCacheManagerV2(BaseResourceManager):
             # forward window only to find the claim cancelled.
             self._drop_claim(claim.request_id, cancelled)
             self._claims_expired.add(claim.request_id)
+        if not submit:
+            return 0
         if self._claims_paused:
             self._claims_paused -= 1
             return 0
