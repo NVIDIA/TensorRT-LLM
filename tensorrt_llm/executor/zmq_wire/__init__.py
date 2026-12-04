@@ -3,7 +3,7 @@
 """trtllm.engine.v1 (v1.1) over the executor's ZeroMQ queues, without pickle.
 
 Controlled by ``TLLM_ENGINE_PROTO_MODE=off|auto|strict`` (default ``off``). Modules:
-  - transport: binary HMAC framing (magic 0x53), ZmqRawSocketWrapper, InMemoryZmqQueue, mode
+  - transport: binary HMAC framing (magic 0x53), mode resolution, WireStats
   - codec: Request / CancelBatch / columnar Frame codec and ZmqStepResponse
   - disagg_codec: disaggregated-serving phase, DisaggParams and KvHandoff codec
   - worker_bridge: the rank-0 worker's side of the executor integration
@@ -15,12 +15,10 @@ executor does to read the mode) does not import protobuf.
 import importlib
 
 _EXPORTS = {
-    "BlobRecord": "codec",
     "DecodedCancelBatch": "codec",
     "DecodedRequest": "codec",
     "DisaggNotSupportedError": "disagg_codec",
     "ZmqContextPhaseParams": "disagg_codec",
-    "LocalBlobStore": "codec",
     "RawTensor": "codec",
     "ZmqFinishReason": "codec",
     "ZmqLogprob": "codec",
@@ -43,20 +41,17 @@ _EXPORTS = {
     "encode_tensor_ref": "codec",
     "unsupported_request_reason": "disagg_codec",
     "unsupported_result_reason": "disagg_codec",
-    "materialize_embedding_bias": "codec",
     "ChannelTag": "transport",
     "FRAME_MAGIC": "transport",
     "FrameAuthError": "transport",
     "FrameFormatError": "transport",
     "HEADER_SIZE": "transport",
     "HMAC_SIZE": "transport",
-    "InMemoryZmqQueue": "transport",
     "MIN_FRAME_SIZE": "transport",
     "ServeEngineZmqError": "transport",
     "StrictProtoWireError": "transport",
     "UnsupportedCallableError": "transport",
     "WireStats": "transport",
-    "ZmqRawSocketWrapper": "transport",
     "get_zmq_wire_mode": "transport",
     "is_raw_proto_frame": "transport",
     "pack_raw_frame": "transport",
@@ -64,7 +59,6 @@ _EXPORTS = {
 }
 
 __all__ = [
-    "BlobRecord",
     "ChannelTag",
     "DecodedCancelBatch",
     "DecodedRequest",
@@ -74,8 +68,6 @@ __all__ = [
     "FrameFormatError",
     "HEADER_SIZE",
     "HMAC_SIZE",
-    "InMemoryZmqQueue",
-    "LocalBlobStore",
     "MIN_FRAME_SIZE",
     "RawTensor",
     "ServeEngineZmqError",
@@ -84,7 +76,6 @@ __all__ = [
     "WireStats",
     "ZmqFinishReason",
     "ZmqLogprob",
-    "ZmqRawSocketWrapper",
     "ZmqStepResponse",
     "ZmqContextPhaseParams",
     "ZmqStepResult",
@@ -105,7 +96,6 @@ __all__ = [
     "encode_tensor_ref",
     "get_zmq_wire_mode",
     "is_raw_proto_frame",
-    "materialize_embedding_bias",
     "pack_raw_frame",
     "unpack_raw_frame",
     "unsupported_request_reason",

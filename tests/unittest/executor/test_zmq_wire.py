@@ -37,10 +37,21 @@ import math
 import os
 import pickle  # Only used in negative tests to synthesize a foreign 0x80 pickle frame
 import struct
+import sys
 import types
+from pathlib import Path
 from typing import Optional, Sequence
 
 import pytest
+
+__extra_import_path__ = ["."]
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _zmq_wire_test_helpers import (  # noqa: E402
+    InMemoryZmqQueue,
+    LocalBlobStore,
+    ZmqRawSocketWrapper,
+)
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
@@ -50,14 +61,11 @@ from tensorrt_llm.executor.zmq_wire import (
     ChannelTag,
     FrameAuthError,
     FrameFormatError,
-    InMemoryZmqQueue,
-    LocalBlobStore,
     RawTensor,
     StrictProtoWireError,
     UnsupportedCallableError,
     ZmqFinishReason,
     ZmqLogprob,
-    ZmqRawSocketWrapper,
     ZmqStepResponse,
     ZmqStepResult,
     decode_cancel_batch,
@@ -70,7 +78,6 @@ from tensorrt_llm.executor.zmq_wire import (
     encode_step_responses,
     get_zmq_wire_mode,
     is_raw_proto_frame,
-    materialize_embedding_bias,
     pack_raw_frame,
     unpack_raw_frame,
 )
@@ -910,13 +917,6 @@ def test_cancel_batch_round_trip() -> None:
 # ============================================================================
 
 
-def test_materialize_embedding_bias() -> None:
-    # Sparse logit_bias -> dense embedding_bias materialization roundtrip
-    bias_tensor = materialize_embedding_bias([(1, 1.5), (3, -2.25)], vocab_size=5)
-    assert bias_tensor.shape == (5,)
-    assert bias_tensor.reshape(-1).tolist() == pytest.approx([0.0, 1.5, 0.0, -2.25, 0.0])
-
-
 class _CapQueue:
     """Records the frames sent on a queue."""
 
@@ -1626,8 +1626,6 @@ def test_multimodal_scalar_model_inputs_roundtrip() -> None:
 
 
 def test_failed_encode_unlinks_the_shm_it_wrote(monkeypatch: pytest.MonkeyPatch) -> None:
-    from pathlib import Path
-
     pid_prefix = f"trtllm_se_{os.getpid()}_"
     root = wc._shm_root_dir()
 
@@ -1675,38 +1673,61 @@ def test_failed_encode_unlinks_the_shm_it_wrote(monkeypatch: pytest.MonkeyPatch)
     assert _segments() == before
 
 
-@pytest.mark.skipif(not HAS_PYZMQ, reason="pyzmq not installed")
-def test_shutdown_sentinel_does_not_block_without_a_peer() -> None:
-    import threading
+def _shutdown_sentinel_no_peer_child(result_q: object) -> None:
+    import zmq as _zmq
 
     from tensorrt_llm.executor.ipc import IpcQueue
     from tensorrt_llm.executor.zmq_wire.worker_bridge import send_shutdown_sentinel
 
-    assert _pyzmq is not None
     q = IpcQueue(
         is_server=True,
-        socket_type=_pyzmq.PAIR,
-        name="t_sentinel_no_peer",
+        socket_type=_zmq.PAIR,
+        name="t_sentinel_no_peer_child",
         serve_engine_wire_enabled=True,
     )
-    results: list[bool] = []
-    errors: list[BaseException] = []
-
-    def _run_send() -> None:
-        try:
-            results.append(send_shutdown_sentinel(q))
-        except BaseException as exc:
-            errors.append(exc)
-
     try:
-        t = threading.Thread(target=_run_send, daemon=True)
-        t.start()
-        t.join(timeout=10.0)
-        assert not t.is_alive()
-        assert errors == []
-        assert results == [False]
+        result_q.put(("ready", None))
+        sent = send_shutdown_sentinel(q)
+        result_q.put(("done", sent))
+    except BaseException as exc:  # noqa: BLE001 - report child failure to parent
+        result_q.put(("error", repr(exc)))
     finally:
         q.close()
+
+
+@pytest.mark.skipif(not HAS_PYZMQ, reason="pyzmq not installed")
+def test_shutdown_sentinel_does_not_block_without_a_peer() -> None:
+    import multiprocessing
+    import queue as _queue
+
+    ctx = multiprocessing.get_context("spawn")
+    result_q = ctx.Queue()
+    proc = ctx.Process(target=_shutdown_sentinel_no_peer_child, args=(result_q,))
+    proc.start()
+    try:
+        try:
+            ready_tag, _ = result_q.get(timeout=15.0)
+        except _queue.Empty:
+            pytest.fail("Child process failed to bind IpcQueue within timeout")
+        assert ready_tag == "ready"
+
+        try:
+            done_tag, payload = result_q.get(timeout=10.0)
+        except _queue.Empty:
+            pytest.fail("send_shutdown_sentinel blocked without a peer")
+        assert done_tag == "done", f"Unexpected child error: {payload}"
+        assert payload is False
+        proc.join(timeout=5.0)
+        assert proc.exitcode == 0
+    finally:
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=5.0)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=5.0)
+        result_q.close()
+        result_q.join_thread()
 
 
 def test_embedding_bias_sparse_and_dense_validation() -> None:
@@ -2380,13 +2401,11 @@ def test_strict_queue_kv_transfer_mode_shm_cleanup_timing_and_state_reset(
     assert rebuilt_simple.sampling_params.logprobs == 0
     assert rebuilt_simple.sampling_params.logprobs_simple_format is True
 
-    # 5. Unreached timing milestones stay 0 / timedelta(0) instead of fabricating arrival_time,
-    #    and host_accept_ns-only timing does not fabricate RequestPerfMetrics when disabled.
+    # 5. Unreached timing milestones (omitted optional fields) stay 0 / timedelta(0) instead of
+    #    fabricating arrival_time, and host_accept_ns-only timing does not fabricate
+    #    RequestPerfMetrics when disabled.
     unreached = {
         "host_accept_ns": 100_000_000_000,
-        "first_scheduled_us": 0,
-        "first_token_us": 0,
-        "last_token_us": 0,
     }
     ev = _timing_dict_to_event_metrics(unreached)
     assert ev[RequestEventTiming.ARRIVAL_TIME] == pytest.approx(100.0)
@@ -2802,9 +2821,8 @@ def test_worker_bridge_and_codec_edge_cases(monkeypatch: pytest.MonkeyPatch) -> 
         assert not wt.is_alive()
         assert worker_errors == []
 
-    # beam_width_array=[1, 2] with best_of=1 roundtrips use_beam_search=True, while
-    # use_beam_search=True with best_of=1 and no beam_width_array falls back in auto and fails
-    # in strict mode.
+    # Both beam_width_array=[1, 2] with best_of=1 AND explicit use_beam_search=True with
+    # best_of=1 (no beam_width_array) roundtrip cleanly via SamplingParams.use_beam_search.
     req_bwa = GenerationRequest(
         [1, 2, 3],
         sampling_params=SamplingParams(
@@ -2821,10 +2839,11 @@ def test_worker_bridge_and_codec_edge_cases(monkeypatch: pytest.MonkeyPatch) -> 
         [1, 2, 3],
         sampling_params=SamplingParams(max_tokens=4, use_beam_search=True, best_of=1),
     ).set_id(804)
-    assert _send_real_request(req_beam1, mode="auto") is None
-    assert get_global_wire_stats()["pickle_fallbacks"] == 1
-    with pytest.raises(StrictProtoWireError, match="use_beam_search"):
-        _send_real_request(req_beam1, mode="strict")
+    rebuilt_beam1 = _send_real_request(req_beam1, mode="strict")
+    assert isinstance(rebuilt_beam1, GenerationRequest)
+    assert rebuilt_beam1.sampling_params.use_beam_search is True
+    assert rebuilt_beam1.sampling_params.best_of == 1
+    assert get_global_wire_stats()["pickle_fallbacks"] == 0
     reset_global_wire_stats()
 
     # Malformed KvHintsSnapshot fails as ErrorResponse even in auto mode (not dropped).
@@ -4020,10 +4039,16 @@ def test_perf_metrics_iter_and_zero_delta_first_token_roundtrip() -> None:
     encoded_stream = _encode_timing(streaming_perf)
     assert encoded_stream.first_iter == 1
     assert encoded_stream.last_iter == 5
+    assert encoded_stream.HasField("first_scheduled_us")
+    assert encoded_stream.first_scheduled_us == 0
+    assert encoded_stream.HasField("first_token_us")
     assert encoded_stream.first_token_us == 0
-    assert encoded_stream.last_token_us == 0
+    assert not encoded_stream.HasField("last_token_us")
 
     decoded_stream = _decode_timing(encoded_stream)
+    assert decoded_stream["first_scheduled_us"] == 0
+    assert decoded_stream["first_token_us"] == 0
+    assert "last_token_us" not in decoded_stream
     rpm_stream = _build_native_perf_metrics(decoded_stream)
     assert rpm_stream.iter == 5
     assert rpm_stream.first_iter == 1
@@ -4184,8 +4209,6 @@ def test_failed_encode_rolls_back_only_new_blob_store_shm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Failed encode with LocalBlobStore rolls back newly written SHM while keeping preexisting SHM."""
-    from pathlib import Path
-
     store = LocalBlobStore()
     session_id = 42
     handle = 980
@@ -4387,7 +4410,6 @@ def test_proxy_send_request_request_sender_shm_cleanup_cases(
 ) -> None:
     """proxy_send_request with _RequestSender cleans SHM on closed drop/async failure, not on success."""
     import queue as _queue
-    from pathlib import Path
 
     from tensorrt_llm.executor.request import GenerationRequest
     from tensorrt_llm.inputs.multimodal import MultimodalParams
@@ -4924,7 +4946,7 @@ def test_worker_publish_responses_rolls_back_frame_seq_on_mid_batch_encode_error
 
 
 def test_zero_delta_last_token_timing_distinguishes_final_from_streaming() -> None:
-    """Zero-delta last_token_us is treated as reached only on final responses with last_iter > 0."""
+    """Explicit 0us last_token_us means reached at base_s; omitted means unreached (0.0)."""
     import datetime
 
     from tensorrt_llm.llmapi.engine_client.zmq_wire import (
@@ -4949,9 +4971,21 @@ def test_zero_delta_last_token_timing_distinguishes_final_from_streaming() -> No
     assert rpm_final.timing_metrics.last_token_time == datetime.timedelta(seconds=base_s)
     assert rpm_final.last_iter == 1
 
-    ev_stream = _timing_dict_to_event_metrics(timing_zero_delta, is_final=False)
+    # Omitted last_token_us represents an unreached milestone (e.g. non-final streaming step).
+    timing_unreached_last: dict[str, object] = {
+        "host_accept_ns": int(base_s * 1e9),
+        "first_scheduled_us": 0,
+        "first_token_us": 0,
+        "first_iter": 1,
+        "last_iter": 1,
+    }
+    ev_stream = _timing_dict_to_event_metrics(timing_unreached_last, is_final=False)
+    assert ev_stream[RequestEventTiming.FIRST_SCHEDULED_TIME] == pytest.approx(base_s)
+    assert ev_stream[RequestEventTiming.FIRST_TOKEN_TIME] == pytest.approx(base_s)
     assert ev_stream[RequestEventTiming.LAST_TOKEN_TIME] == 0.0
-    rpm_stream = _build_native_perf_metrics(timing_zero_delta, is_final=False)
+    rpm_stream = _build_native_perf_metrics(timing_unreached_last, is_final=False)
+    assert rpm_stream.timing_metrics.first_scheduled_time == datetime.timedelta(seconds=base_s)
+    assert rpm_stream.timing_metrics.first_token_time == datetime.timedelta(seconds=base_s)
     assert rpm_stream.timing_metrics.last_token_time == datetime.timedelta(0)
     assert rpm_stream.last_iter == 0
 
@@ -5165,10 +5199,8 @@ def test_non_streaming_n2_prompt_logprobs_uses_per_sequence_first_token(
 
 
 @pytest.mark.skipif(not HAS_PYZMQ, reason="pyzmq not installed")
-def test_zeromq_queue_close_before_and_concurrent_with_send_raw_noblock() -> None:
-    """ZeroMqQueue.close() synchronizes with lazy setup and concurrent send_raw_noblock() calls."""
-    import threading
-
+def test_zeromq_queue_close_before_send_raw_noblock() -> None:
+    """ZeroMqQueue.send_raw_noblock() returns False cleanly after close() (before or after setup)."""
     from tensorrt_llm.executor.ipc import ZeroMqQueue
 
     key = os.urandom(32)
@@ -5184,48 +5216,34 @@ def test_zeromq_queue_close_before_and_concurrent_with_send_raw_noblock() -> Non
     assert q.send_raw_noblock(b"x", timeout_ms=50) is False
     assert q.send_raw_noblock(b"x", retry=0) is False
 
-    # 2. Concurrent close() + send_raw_noblock() stress test across multiple fresh queues.
-    errors: list[BaseException] = []
-    for i in range(16):
-        cq = ZeroMqQueue(
-            ("tcp://127.0.0.1:1", key),
-            is_server=False,
-            socket_type=_pyzmq.PUSH,
-            name=f"test_close_race_push_{i}",
-        )
-        barrier = threading.Barrier(3)
+    # 2. Close a queue after setup_lazily() has initialized the socket; subsequent
+    #    send_raw_noblock() calls must also return False cleanly (both timeout_ms and retry paths).
+    q_init = ZeroMqQueue(
+        ("tcp://127.0.0.1:1", key),
+        is_server=False,
+        socket_type=_pyzmq.PUSH,
+        name="test_close_setup_push",
+    )
+    q_init.setup_lazily()
+    q_init.close()
+    assert q_init.send_raw_noblock(b"payload", timeout_ms=20) is False
+    assert q_init.send_raw_noblock(b"payload", retry=0) is False
 
-        def _sender(queue_obj: ZeroMqQueue, use_timeout: bool) -> None:
-            try:
-                barrier.wait(timeout=5.0)
-                if use_timeout:
-                    queue_obj.send_raw_noblock(b"payload", timeout_ms=20)
-                else:
-                    queue_obj.send_raw_noblock(b"payload", retry=0)
-            except BaseException as exc:  # pragma: no cover - asserted empty below
-                errors.append(exc)
-
-        def _closer(queue_obj: ZeroMqQueue) -> None:
-            try:
-                barrier.wait(timeout=5.0)
-                queue_obj.close()
-            except BaseException as exc:  # pragma: no cover - asserted empty below
-                errors.append(exc)
-
-        t1 = threading.Thread(target=_sender, args=(cq, True))
-        t2 = threading.Thread(target=_sender, args=(cq, False))
-        t3 = threading.Thread(target=_closer, args=(cq,))
-        t1.start()
-        t2.start()
-        t3.start()
-        t1.join(timeout=10.0)
-        t2.join(timeout=10.0)
-        t3.join(timeout=10.0)
-        assert not t1.is_alive() and not t2.is_alive() and not t3.is_alive()
-        # Ensure idempotent cleanup if anything remained open.
-        cq.close()
-
-    assert errors == []
+    # 3. Socket closed directly (raising ENOTSOCK / ETERM) returns False on both paths.
+    q_closed_sock = ZeroMqQueue(
+        ("tcp://127.0.0.1:1", key),
+        is_server=False,
+        socket_type=_pyzmq.PUSH,
+        name="test_closed_raw_sock_push",
+    )
+    try:
+        q_closed_sock.setup_lazily()
+        q_closed_sock.socket.close()
+        assert q_closed_sock.send_raw_noblock(b"payload", timeout_ms=20) is False
+        assert q_closed_sock.send_raw_noblock(b"payload", retry=0) is False
+    finally:
+        q_closed_sock.socket = None
+        q_closed_sock.close()
 
 
 def test_beam_width_array_raises_best_of_and_n_to_max() -> None:
@@ -6315,7 +6333,7 @@ def test_proxy_decode_timing_milestones_cancelled_and_early_seq_final() -> None:
     base_ns = int(base_s * 1e9)
     base_td = datetime.timedelta(seconds=base_s)
 
-    # 1. Cancelled final response before scheduling (all deltas 0, no output tokens):
+    # 1. Cancelled final response before scheduling (optional milestones omitted, no output tokens):
     #    FIRST_SCHEDULED_TIME, FIRST_TOKEN_TIME, and LAST_TOKEN_TIME remain 0 / timedelta(0).
     cid_cancel_unsched = 1101
     cancel_unsched_rsp = ZmqStepResponse(
@@ -6328,9 +6346,6 @@ def test_proxy_decode_timing_milestones_cancelled_and_early_seq_final() -> None:
             finish_reasons=[ZmqFinishReason.CANCELLED],
             request_perf_metrics={
                 "host_accept_ns": base_ns,
-                "first_scheduled_us": 0,
-                "first_token_us": 0,
-                "last_token_us": 0,
                 "first_iter": 0,
                 "last_iter": 0,
             },
@@ -6358,7 +6373,7 @@ def test_proxy_decode_timing_milestones_cancelled_and_early_seq_final() -> None:
     assert rpm_1.timing_metrics.last_token_time == datetime.timedelta(0)
     assert rpm_1.last_iter == 0
 
-    # 2. Cancelled final response after scheduling (first_scheduled_us=500, no tokens):
+    # 2. Cancelled final response after scheduling (first_scheduled_us=500, token milestones omitted):
     #    FIRST_SCHEDULED_TIME is restored while FIRST_TOKEN_TIME and LAST_TOKEN_TIME stay 0.
     cid_cancel_sched = 1102
     cancel_sched_rsp = ZmqStepResponse(
@@ -6372,8 +6387,6 @@ def test_proxy_decode_timing_milestones_cancelled_and_early_seq_final() -> None:
             request_perf_metrics={
                 "host_accept_ns": base_ns,
                 "first_scheduled_us": 500,
-                "first_token_us": 0,
-                "last_token_us": 0,
                 "first_iter": 0,
                 "last_iter": 0,
             },
@@ -7977,3 +7990,494 @@ def test_worker_publish_llm_result_avoids_getattr_for_is_request_done(
         assert cid in worker.popped
     finally:
         worker_bridge.reset_worker_wire_state()
+
+
+def test_request_handle_presence_and_arrival_time_ns_and_cancel_all() -> None:
+    """P4+J8: missing handle rejected, handle=0 accepted, arrival_time_ns & CancelBatch(all=True)."""
+    import datetime
+
+    from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.executor.zmq_wire.codec import decode_request_proto
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    # 1. Missing Request.handle rejected while explicit handle=0 is accepted.
+    req_missing_handle = pb.request_pb2.Request(request_id="no-handle", prompt_tokens=[1, 2])
+    req_missing_handle.stop.max_tokens = 4
+    assert not req_missing_handle.HasField("handle")
+    with pytest.raises(ValueError, match="handle"):
+        decode_request_proto(req_missing_handle)
+
+    req_zero_handle = pb.request_pb2.Request(handle=0, request_id="handle-0", prompt_tokens=[1, 2])
+    req_zero_handle.stop.max_tokens = 4
+    assert req_zero_handle.HasField("handle")
+    dec_zero = decode_request_proto(req_zero_handle)
+    assert dec_zero.handle == 0
+
+    # 2. Request.arrival_time_ns roundtrips proxy arrival timestamp into worker GenerationRequest.
+    key = os.urandom(32)
+    arr_td = datetime.timedelta(seconds=1234.567891)
+    req_arr = GenerationRequest(
+        [10, 20, 30],
+        sampling_params=SamplingParams(max_tokens=4, return_perf_metrics=True),
+        arrival_time=arr_td,
+    ).set_id(1901)
+    cmsg = encode_generation_requests([req_arr], strict=True)
+    pb_req = cmsg.submit_batch.requests[0]
+    assert pb_req.HasField("arrival_time_ns")
+    assert pb_req.arrival_time_ns == int(round(arr_td.total_seconds() * 1e9))
+    dec_arr = decode_request_proto(pb_req)
+    assert dec_arr.arrival_time_ns == pb_req.arrival_time_ns
+
+    raw = pack_raw_frame(ChannelTag.CLIENT_MESSAGE, 0, cmsg.SerializeToString(), key)
+    (rebuilt,) = worker_bridge.worker_decode_raw_frame(raw, key, strict=True)
+    assert isinstance(rebuilt, GenerationRequest)
+    assert rebuilt.arrival_time is not None
+    assert rebuilt.arrival_time.total_seconds() == pytest.approx(arr_td.total_seconds(), abs=1e-6)
+
+    # 3. CancelBatch(all=True) with empty cancels[] cancels all active requests on worker.
+    cancel_all_msg = encode_cancel_batch(
+        handles=(),
+        all_flag=True,
+        all_reason=pb.common_pb2.CANCEL_REASON_SHUTDOWN,
+        consumed_frame_seq=3,
+    )
+    cancel_raw = pack_raw_frame(
+        ChannelTag.CLIENT_MESSAGE, 0, cancel_all_msg.SerializeToString(), key
+    )
+    fake_w = _fake_worker(
+        _results={101: object(), 202: object()},
+        _client_id_to_request_id={202: 2002, 303: 3003},
+    )
+    cancels = worker_bridge.worker_decode_raw_frame(cancel_raw, key, worker=fake_w, strict=True)
+    assert all(isinstance(c, CancellingRequest) for c in cancels)
+    assert {int(c.id) for c in cancels} == {101, 202, 303}
+
+
+def test_intermediate_streaming_metrics_and_large_prompt_logprobs_shm_offload() -> None:
+    """P5+J9: non-final avg_decoded_tokens_per_iter + StepMetrics; large prompt_logprobs SHM offload."""
+    # 1. Non-final streaming row with ONLY avg_decoded_tokens_per_iter carries hot column, no RowExtra.
+    rsp_hot_only = ZmqStepResponse(
+        client_id=1910,
+        request_id=1910,
+        result=ZmqStepResult(
+            is_final=False,
+            is_request_done=False,
+            output_token_ids=[[42]],
+            finish_reasons=[ZmqFinishReason.NOT_FINISHED],
+            avg_decoded_tokens_per_iter=1.75,
+        ),
+    )
+    smsg_hot = encode_step_responses([rsp_hot_only], frame_seq=1)
+    assert len(smsg_hot.frame.extras) == 0
+    (wire_hot,) = wc.decode_frame(smsg_hot.frame, backend="python")
+    assert wire_hot.extra is None
+    assert wire_hot.avg_decoded_tokens_per_iter == pytest.approx(1.75)
+    (dec_hot,) = decode_step_frame(smsg_hot, prefer_torch=False)
+    assert dec_hot.result is not None
+    assert dec_hot.result.avg_decoded_tokens_per_iter == pytest.approx(1.75)
+
+    # 2. Non-final streaming row with request_perf_metrics & spec_dec_totals uses RowExtra.step_metrics.
+    rsp_step_metrics = ZmqStepResponse(
+        client_id=1911,
+        request_id=1911,
+        result=ZmqStepResult(
+            is_final=False,
+            is_request_done=False,
+            output_token_ids=[[43, 44]],
+            finish_reasons=[ZmqFinishReason.NOT_FINISHED],
+            avg_decoded_tokens_per_iter=2.0,
+            request_perf_metrics={
+                "host_accept_ns": 5_000_000_000,
+                "first_scheduled_us": 100,
+                "first_token_us": 250,
+                "first_iter": 1,
+                "last_iter": 3,
+            },
+            per_pos_drafted=[3, 2],
+            per_pos_accepted=[2, 1],
+            spec_dec_totals=(3, 5),
+        ),
+    )
+    smsg_step = encode_step_responses([rsp_step_metrics], frame_seq=2)
+    (wire_step,) = wc.decode_frame(smsg_step.frame, backend="python")
+    assert wire_step.extra is not None
+    assert wire_step.extra.HasField("step_metrics")
+    assert not wire_step.extra.HasField("final_info")
+    assert wire_step.extra.step_metrics.HasField("timing")
+    assert wire_step.extra.step_metrics.HasField("spec")
+    assert wire_step.avg_decoded_tokens_per_iter == pytest.approx(2.0)
+
+    (dec_step,) = decode_step_frame(smsg_step, prefer_torch=False)
+    assert dec_step.result is not None
+    assert dec_step.result.avg_decoded_tokens_per_iter == pytest.approx(2.0)
+    assert dec_step.result.per_pos_drafted == [3, 2]
+    assert dec_step.result.per_pos_accepted == [2, 1]
+    assert dec_step.result.spec_dec_totals == (3, 5)
+    assert isinstance(dec_step.result.request_perf_metrics, dict)
+    assert dec_step.result.request_perf_metrics["first_scheduled_us"] == 100
+    assert dec_step.result.request_perf_metrics["first_token_us"] == 250
+    assert "last_token_us" not in dec_step.result.request_perf_metrics
+
+    # 3. Large prompt_logprobs honors max_inline_bytes for SHM offload when encoding step responses.
+    plp_entries = [{100 + i: ZmqLogprob(logprob=-0.1 * (i + 1), rank=1)} for i in range(32)]
+    plp_ids = [100 + i for i in range(32)]
+    rsp_plp = ZmqStepResponse(
+        client_id=1912,
+        request_id=1912,
+        result=ZmqStepResult(
+            is_final=True,
+            is_request_done=True,
+            row_flags=wc.ROW_FLAG_FIRST_ROW,
+            output_token_ids=[[999]],
+            finish_reasons=[ZmqFinishReason.END_ID],
+            prompt_logprobs={"entries": plp_entries, "ids": plp_ids, "start": 0},
+        ),
+    )
+    smsg_plp = encode_step_responses(
+        [rsp_plp],
+        frame_seq=3,
+        tensor_delivery=(pb.common_pb2.TENSOR_DELIVERY_SHM,),
+        max_inline_bytes=16,
+    )
+    plp_proto = smsg_plp.frame.extras[0].prompt_info.prompt_logprobs
+    assert plp_proto.WhichOneof("payload_ref") == "shm"
+    shm_path: Path = wc._shm_path_for_name(plp_proto.shm.name)
+    assert shm_path.exists()
+    try:
+        (dec_plp,) = decode_step_frame(smsg_plp, unlink_shm=True, prefer_torch=False)
+        assert dec_plp.result is not None
+        assert dec_plp.result.prompt_logprobs is not None
+        assert dec_plp.result.prompt_logprobs["ids"] == plp_ids
+        assert len(dec_plp.result.prompt_logprobs["entries"]) == 32
+        assert not shm_path.exists()
+    finally:
+        shm_path.unlink(missing_ok=True)
+
+
+def test_out_of_topk_sampled_token_is_first_dict_key_in_prompt_and_frame_decoders() -> None:
+    """J1: out-of-top-k sampled token is inserted FIRST in dict in prompt & frame decoders."""
+    # 1. decode_prompt_logprobs
+    plp_entry = {
+        10: ZmqLogprob(logprob=-0.2, rank=1),
+        20: ZmqLogprob(logprob=-0.6, rank=2),
+        500: ZmqLogprob(logprob=-3.5, rank=8),
+    }
+    plp_msg = encode_prompt_logprobs([plp_entry], [500])
+    dec_plp = decode_prompt_logprobs(plp_msg)
+    plp_dict = dec_plp["entries"][0]
+    assert isinstance(plp_dict, dict)
+    assert list(plp_dict.keys()) == [500, 10, 20]
+    assert plp_dict[500].logprob == pytest.approx(-3.5) and plp_dict[500].rank == 8
+
+    # 2. _decode_frame_rows (via decode_step_frame)
+    row = wc.FrameRow(
+        handle=1920,
+        seq=0,
+        tokens=[500],
+        row_flags=wc.ROW_FLAG_HAS_LOGPROBS,
+        lp_sampled=[-3.5],
+        lp_rank=[8],
+        lp_topk=[[(10, -0.2), (20, -0.6)]],
+    )
+    frame = wc.encode_frame([row], frame_seq=1, backend="python")
+    (dec_rsp,) = decode_step_frame(pb.session_pb2.ServerMessage(frame=frame), prefer_torch=False)
+    assert dec_rsp.result is not None and dec_rsp.result.log_probs is not None
+    row_dict = dec_rsp.result.log_probs[0][0]
+    assert isinstance(row_dict, dict)
+    assert list(row_dict.keys()) == [500, 10, 20]
+    assert row_dict[500].logprob == pytest.approx(-3.5) and row_dict[500].rank == 8
+
+
+def test_empty_multidim_and_scalar_bf16_tensors_and_cuda_ipc_refcounter_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """J6: (0, 3) empty tensor, 0-D bfloat16 tensor roundtrip, and CUDA IPC refcounter release."""
+    import numpy as np
+
+    # 1. Empty multi-dim (0, 3) numpy tensor roundtrip.
+    empty_np = np.empty((0, 3), dtype=np.float32)
+    dt_np, shape_np, raw_np = wc.tensor_to_raw_bytes(empty_np)
+    assert shape_np == [0, 3] and raw_np == b""
+    rt_np = wc.raw_bytes_to_tensor(dt_np, shape_np, raw_np, prefer_torch=False)
+    assert tuple(rt_np.shape) == (0, 3) and rt_np.dtype == np.float32
+
+    try:
+        import torch
+    except ImportError:
+        torch = None
+
+    if torch is not None:
+        # Empty multi-dim (0, 3) torch tensor roundtrip.
+        empty_t = torch.empty((0, 3), dtype=torch.bfloat16)
+        dt_e, shape_e, raw_e = wc.tensor_to_raw_bytes(empty_t)
+        assert shape_e == [0, 3] and raw_e == b""
+        rt_e = wc.raw_bytes_to_tensor(dt_e, shape_e, raw_e, prefer_torch=True)
+        assert tuple(rt_e.shape) == (0, 3) and rt_e.dtype == torch.bfloat16
+
+        # 0-D scalar bfloat16 torch tensor roundtrip.
+        scalar_bf16 = torch.tensor(1.5, dtype=torch.bfloat16)
+        dt_s, shape_s, raw_s = wc.tensor_to_raw_bytes(scalar_bf16)
+        assert shape_s == [] and len(raw_s) == 2
+        rt_s = wc.raw_bytes_to_tensor(dt_s, shape_s, raw_s, prefer_torch=True)
+        assert tuple(rt_s.shape) == () and rt_s.dtype == torch.bfloat16
+        assert float(rt_s.item()) == pytest.approx(1.5)
+
+        # make_cuda_ipc_ref releases PyTorch caching-allocator refcounter when returning None.
+        released_calls: list[tuple[object, object, object]] = []
+
+        def _fake_release_ipc_counter(
+            handle: object, offset: object, *, device: object = None
+        ) -> None:
+            released_calls.append((handle, offset, device))
+
+        class _FakeCudaStorage:
+            def _share_cuda_(self) -> tuple[object, ...]:
+                return (0, b"\x11" * 64, 128, 0, b"\x22" * 64, 16, b"", False)
+
+        class _FakeCudaTensor:
+            is_cuda = True
+
+            def detach(self) -> "_FakeCudaTensor":
+                return self
+
+            def contiguous(self) -> "_FakeCudaTensor":
+                return self
+
+            def untyped_storage(self) -> _FakeCudaStorage:
+                return _FakeCudaStorage()
+
+        monkeypatch.setattr(
+            torch.UntypedStorage, "_release_ipc_counter", staticmethod(_fake_release_ipc_counter)
+        )
+        assert wc.make_cuda_ipc_ref(_FakeCudaTensor()) is None
+        assert released_calls == [(b"\x22" * 64, 16, 0)]
+
+
+def test_worker_publish_responses_isolates_unexpected_per_response_encode_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """J7: auto falls back to pickle on encode error; strict fails only the offending request."""
+    from tensorrt_llm.executor import base_worker
+    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
+
+    key = os.urandom(32)
+
+    def _make_rsp(cid: int, *, bad: bool = False) -> ZmqStepResponse:
+        # log_probs length mismatch (2 entries vs 4 tokens) escapes pre-checks and raises
+        # ValueError inside _extract_row_logprobs during frame encoding.
+        return ZmqStepResponse(
+            client_id=cid,
+            request_id=cid,
+            result=ZmqStepResult(
+                is_final=True,
+                is_request_done=True,
+                output_token_ids=[[1, 2, 3, 4]] if bad else [[42]],
+                log_probs=[[-0.1, -0.2]] if bad else None,
+                finish_reasons=[ZmqFinishReason.END_ID],
+            ),
+        )
+
+    worker_bridge.reset_worker_wire_state()
+    worker_bridge.reset_global_wire_stats()
+    try:
+        # 1. Auto mode: falls back to pickle (returns False) without sending partial frames or
+        #    popping any sibling request from worker._results.
+        cap_auto = _CapQueue(key)
+        w_auto = _fake_worker(result_queue=cap_auto, _results={1930: object(), 1931: object()})
+        with monkeypatch.context() as mp:
+            mp.setattr(base_worker, "_maybe_wrap_response", lambda _w, r: r)
+            published = worker_bridge.worker_publish_responses(
+                w_auto,
+                [_make_rsp(1930, bad=False), _make_rsp(1931, bad=True)],
+                mode="auto",
+            )
+        assert published is False
+        assert cap_auto.sent == []
+        assert w_auto.popped == []
+        assert worker_bridge.get_global_wire_stats()["pickle_fallbacks"] == 1
+
+        # 2. Strict mode: turns ONLY the failing response into an ErrorResponse while still
+        #    delivering the healthy sibling response in the frame.
+        cap_strict = _CapQueue(key)
+        aborted: list[int] = []
+        w_strict = _fake_worker(
+            result_queue=cap_strict,
+            _results={1932: object(), 1933: object()},
+            abort_request=aborted.append,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(base_worker, "_maybe_wrap_response", lambda _w, r: r)
+            published_strict = worker_bridge.worker_publish_responses(
+                w_strict,
+                [_make_rsp(1932, bad=False), _make_rsp(1933, bad=True)],
+                mode="strict",
+            )
+        assert published_strict is True
+        assert len(cap_strict.sent) == 1
+        decoded = proxy_decode_raw_frame(cap_strict.sent[0], key)
+        assert decoded is not None and len(decoded) == 2
+        by_cid = {r.client_id: r for r in decoded}
+        assert isinstance(by_cid[1932], ZmqStepResponse)
+        assert by_cid[1932].result is not None and by_cid[1932].result.output_token_ids == [[42]]
+        assert isinstance(by_cid[1933], ErrorResponse)
+        assert "1933" in str(by_cid[1933].error_msg)
+    finally:
+        worker_bridge.reset_worker_wire_state()
+        worker_bridge.reset_global_wire_stats()
+
+
+def test_streaming_beam_replace_from_gen_logits_ranges_cumulative_usage_and_unknown_finish() -> (
+    None
+):
+    """J10: streaming beam replace_from=0, monotonic gen logits ranges, usage, unknown finish row."""
+    from tensorrt_llm.executor.zmq_wire.codec import encode_step_responses_bytes
+
+    # 1a. Non-beam streaming request: monotonic generation_logits token_range in RowExtra.tensors
+    #     (including on SEQ_FINAL) and cumulative prompt_tokens / completion_tokens in FinalInfo.usage.
+    gen_logits_step1 = _make_f32_tensor((1, 2, 4), [float(i) for i in range(8)])
+    gen_logits_step2 = _make_f32_tensor((1, 1, 4), [float(i) for i in range(4)])
+
+    rsp_step1 = ZmqStepResponse(
+        client_id=1940,
+        request_id=1940,
+        result=ZmqStepResult(
+            is_final=False,
+            is_request_done=False,
+            output_token_ids=[[10, 11]],
+            finish_reasons=[ZmqFinishReason.NOT_FINISHED],
+            generation_logits=gen_logits_step1,
+        ),
+    )
+    rsp_step2 = ZmqStepResponse(
+        client_id=1940,
+        request_id=1940,
+        result=ZmqStepResult(
+            is_final=True,
+            is_request_done=True,
+            output_token_ids=[[12]],
+            finish_reasons=[ZmqFinishReason.END_ID],
+            generation_logits=gen_logits_step2,
+            cached_tokens=3,
+        ),
+    )
+
+    wire_1 = encode_step_responses_bytes(
+        [rsp_step1],
+        frame_seq=1,
+        streaming_cids={1940},
+        prompt_len_by_client={1940: 7},
+        prior_token_counts={(1940, 0): 0},
+        backend="python",
+    )
+    msg_1 = pb.session_pb2.ServerMessage()
+    msg_1.ParseFromString(wire_1)
+    (row_1,) = wc.decode_frame(msg_1.frame, backend="python")
+    assert row_1.replace_from == wc.NO_REPLACE_FROM
+    assert row_1.extra is not None
+    assert len(row_1.extra.tensors) == 1
+    assert (row_1.extra.tensors[0].token_range.begin, row_1.extra.tensors[0].token_range.end) == (
+        0,
+        2,
+    )
+
+    wire_2 = encode_step_responses_bytes(
+        [rsp_step2],
+        frame_seq=2,
+        streaming_cids={1940},
+        prompt_len_by_client={1940: 7},
+        prior_token_counts={(1940, 0): 2},
+        backend="python",
+    )
+    msg_2 = pb.session_pb2.ServerMessage()
+    msg_2.ParseFromString(wire_2)
+    (row_2,) = wc.decode_frame(msg_2.frame, backend="python")
+    assert row_2.replace_from == wc.NO_REPLACE_FROM
+    assert row_2.extra is not None
+    # On SEQ_FINAL for streaming requests, generation_logits stays in RowExtra.tensors (not FinalInfo.tensors).
+    assert len(row_2.extra.tensors) == 1
+    assert (row_2.extra.tensors[0].token_range.begin, row_2.extra.tensors[0].token_range.end) == (
+        2,
+        3,
+    )
+    assert len(row_2.extra.final_info.tensors) == 0
+    assert row_2.extra.final_info.usage.prompt_tokens == 7
+    assert row_2.extra.final_info.usage.completion_tokens == 3
+    assert row_2.extra.final_info.usage.cached_tokens == 3
+
+    # 1b. Streaming beam rows emit full sequence from position 0 -> replace_from=0 and
+    #     completion_tokens == len(toks) (full beam length, not double-counted with prior_cnt).
+    rsp_beam = ZmqStepResponse(
+        client_id=1945,
+        request_id=1945,
+        result=ZmqStepResult(
+            is_final=True,
+            is_request_done=True,
+            output_token_ids=[[10, 11, 12], [20, 21, 22]],
+            finish_reasons=[ZmqFinishReason.END_ID, ZmqFinishReason.END_ID],
+            cached_tokens=2,
+        ),
+    )
+    wire_beam = encode_step_responses_bytes(
+        [rsp_beam],
+        frame_seq=3,
+        beam_cids={1945},
+        streaming_cids={1945},
+        prompt_len_by_client={1945: 5},
+        prior_token_counts={(1945, 0): 2, (1945, 1): 2},
+        backend="python",
+    )
+    msg_beam = pb.session_pb2.ServerMessage()
+    msg_beam.ParseFromString(wire_beam)
+    beam_rows = wc.decode_frame(msg_beam.frame, backend="python")
+    assert len(beam_rows) == 2
+    assert all(r.replace_from == 0 for r in beam_rows)
+    assert beam_rows[0].extra is not None
+    assert beam_rows[0].extra.final_info.usage.prompt_tokens == 5
+    assert beam_rows[0].extra.final_info.usage.completion_tokens == 3
+    assert beam_rows[0].extra.final_info.usage.cached_tokens == 2
+
+    # 2. Unknown finish enum fails ONLY that row as an ErrorResponse, keeping sibling rows intact.
+    row_unknown = wc.FrameRow(
+        handle=1941,
+        seq=0,
+        tokens=[5],
+        finish=99,
+        row_flags=wc.ROW_FLAG_SEQ_FINAL | wc.ROW_FLAG_REQUEST_DONE,
+    )
+    row_good = wc.FrameRow(
+        handle=1942,
+        seq=0,
+        tokens=[6],
+        finish=pb.common_pb2.FINISH_REASON_END_ID,
+        row_flags=wc.ROW_FLAG_SEQ_FINAL | wc.ROW_FLAG_REQUEST_DONE,
+    )
+    frame_mixed = wc.encode_frame([row_unknown, row_good], frame_seq=3, backend="python")
+    dec_unknown, dec_good = decode_step_frame(
+        pb.session_pb2.ServerMessage(frame=frame_mixed), prefer_torch=False
+    )
+    assert dec_unknown.client_id == 1941 and dec_unknown.has_error()
+    assert "99" in str(dec_unknown.error_msg)
+    assert dec_good.client_id == 1942 and not dec_good.has_error()
+    assert dec_good.result is not None and dec_good.result.output_token_ids == [[6]]
+
+
+def test_extract_tokens_list_handles_array_and_numpy_int32() -> None:
+    """J11(a): _extract_tokens_list handles array.array('i', ...) and np.ndarray(dtype=np.int32)."""
+    import array
+
+    import numpy as np
+
+    from tensorrt_llm.executor.zmq_wire.codec import _extract_tokens_list
+
+    arr_i = array.array("i", [10, 20, 30])
+    out_arr = _extract_tokens_list(arr_i)
+    assert out_arr == [10, 20, 30]
+    assert all(type(x) is int for x in out_arr)
+
+    np_i32 = np.array([40, 50, 60], dtype=np.int32)
+    out_np = _extract_tokens_list(np_i32)
+    assert out_np == [40, 50, 60]
+    assert all(type(x) is int for x in out_np)

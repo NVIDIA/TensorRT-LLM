@@ -74,6 +74,7 @@ def _row_key(row: wc.FrameRow) -> tuple[object, ...]:
         if row.lp_topk is None
         else [[(cid, _norm_float(lp)) for cid, lp in cands] for cands in row.lp_topk],
         None if row.extra is None else row.extra.SerializeToString(),
+        _norm_float(row.avg_decoded_tokens_per_iter),
     )
 
 
@@ -195,6 +196,9 @@ def _random_rows(rng: random.Random, n: int) -> list[wc.FrameRow]:
                 lp_rank=lp_rank,
                 lp_topk=lp_topk,
                 extra=extra,
+                avg_decoded_tokens_per_iter=rng.choice(
+                    [None, None, 0.0, 1.0, float("nan"), _f32(rng)]
+                ),
             )
         )
     return rows
@@ -889,6 +893,7 @@ def test_step_fast_path_encode_decode_parity(native: ModuleType) -> None:
             finish_reasons=[ZmqFinishReason.NOT_FINISHED],
             decoding_iter=6,
             cached_tokens=8,
+            avg_decoded_tokens_per_iter=1.0,
         ),
     )
     py_equiv = encode_step_responses_bytes(
@@ -1656,19 +1661,14 @@ def test_step_fast_encode_ctx_chunk_stats_and_spec_dec(native: ModuleType) -> No
         is None
     )
 
-    # 5. Non-serialized non-final responses carrying spec-dec counters stay on encode_step_fast
-    #    (codec.py only encodes spec-dec counters inside FinalInfo on final rows) and remain
-    #    byte-identical to Python, while final responses with those counters still bail and
-    #    preserve FinalInfo.spec.
+    # 5. Non-serialized non-final responses carrying non-zero spec-dec counters bail out of
+    #    encode_step_fast so RowExtra.step_metrics.spec is emitted (matching Python byte-for-byte),
+    #    while all-zero spec-dec placeholders stay on encode_step_fast and final responses preserve
+    #    FinalInfo.spec.
     for spec_kwargs in (
         {"per_pos_drafted": [3, 2]},
         {"per_pos_accepted": [2, 1]},
         {"spec_dec_totals": (3, 5)},
-        {
-            "per_pos_drafted": [0] * 16,
-            "per_pos_accepted": [0] * 16,
-            "spec_dec_totals": (0, 0),
-        },
     ):
         spec_rsp = ZmqStepResponse(
             client_id=508,
@@ -1681,20 +1681,52 @@ def test_step_fast_encode_ctx_chunk_stats_and_spec_dec(native: ModuleType) -> No
                 **spec_kwargs,
             ),
         )
-        fast_spec_bytes = native.encode_step_fast(
-            [spec_rsp], frame_seq=57, iter_first=1, iter_last=1, emit_time_ns=100
+        assert (
+            native.encode_step_fast(
+                [spec_rsp], frame_seq=57, iter_first=1, iter_last=1, emit_time_ns=100
+            )
+            is None
         )
-        assert isinstance(fast_spec_bytes, bytes)
         py_spec_bytes = encode_step_responses_bytes(
             [spec_rsp], frame_seq=57, iter_first=1, iter_last=1, emit_time_ns=100, backend="python"
         )
-        assert fast_spec_bytes == py_spec_bytes
-        assert (
-            encode_step_responses_bytes(
-                [spec_rsp], frame_seq=57, iter_first=1, iter_last=1, emit_time_ns=100, backend="cpp"
-            )
-            == py_spec_bytes
+        cpp_spec_bytes = encode_step_responses_bytes(
+            [spec_rsp], frame_seq=57, iter_first=1, iter_last=1, emit_time_ns=100, backend="cpp"
         )
+        assert cpp_spec_bytes == py_spec_bytes
+
+    zero_spec_rsp = ZmqStepResponse(
+        client_id=508,
+        request_id=508,
+        result=ZmqStepResult(
+            is_final=False,
+            is_request_done=False,
+            output_token_ids=[[15]],
+            finish_reasons=[ZmqFinishReason.NOT_FINISHED],
+            per_pos_drafted=[0] * 16,
+            per_pos_accepted=[0] * 16,
+            spec_dec_totals=(0, 0),
+        ),
+    )
+    fast_zero_spec = native.encode_step_fast(
+        [zero_spec_rsp], frame_seq=57, iter_first=1, iter_last=1, emit_time_ns=100
+    )
+    assert isinstance(fast_zero_spec, bytes)
+    py_zero_spec = encode_step_responses_bytes(
+        [zero_spec_rsp], frame_seq=57, iter_first=1, iter_last=1, emit_time_ns=100, backend="python"
+    )
+    assert fast_zero_spec == py_zero_spec
+    assert (
+        encode_step_responses_bytes(
+            [zero_spec_rsp],
+            frame_seq=57,
+            iter_first=1,
+            iter_last=1,
+            emit_time_ns=100,
+            backend="cpp",
+        )
+        == py_zero_spec
+    )
 
     final_spec_rsp = ZmqStepResponse(
         client_id=509,
@@ -1846,6 +1878,7 @@ def test_step_fast_encode_suppress_ctx_chunks_cids(native: ModuleType) -> None:
             finish_reasons=[ZmqFinishReason.NOT_FINISHED],
             decoding_iter=3,
             cached_tokens=4,
+            avg_decoded_tokens_per_iter=1.0,
             ctx_computed_tokens=128,
             ctx_first_begin=0,
             ctx_num_chunks=2,
@@ -1893,6 +1926,7 @@ def test_step_fast_encode_suppress_ctx_chunks_cids(native: ModuleType) -> None:
                 finish_reasons=[ZmqFinishReason.NOT_FINISHED],
                 decoding_iter=3,
                 cached_tokens=4,
+                avg_decoded_tokens_per_iter=1.0,
             ),
         )
         expected_bytes = encode_step_responses_bytes(
@@ -3888,17 +3922,16 @@ def test_step_fast_decode_single_token_disagg_omitted_logprobs_roundtrip(
         msg = pb.session_pb2.ServerMessage()
         msg.ParseFromString(wire_bytes)
 
-        # Low-level frame decode preserves the single sentinel float in row.lp_sampled
-        # across both Python and C++ backends.
+        # Low-level frame decode preserves ROW_FLAG_HAS_LOGPROBS | ROW_FLAG_OMIT_FIRST_LOGPROB
+        # and the single padded NaN in row.lp_sampled across both Python and C++ backends.
         for frame_backend in ("python", "cpp"):
             frame_rows = wc.decode_frame(msg.frame, backend=frame_backend)
             assert len(frame_rows) == 1
+            assert (frame_rows[0].row_flags & wc.ROW_FLAG_HAS_LOGPROBS) != 0
+            assert (frame_rows[0].row_flags & wc.ROW_FLAG_OMIT_FIRST_LOGPROB) != 0
             assert frame_rows[0].lp_sampled is not None
             assert len(frame_rows[0].lp_sampled) == 1
             assert math.isnan(frame_rows[0].lp_sampled[0])
-            assert (
-                struct.unpack("<I", struct.pack("<f", frame_rows[0].lp_sampled[0]))[0] == 0x7FC0D15A
-            )
 
         py_decoded = decode_step_frame(msg)
         assert len(py_decoded) == 1
@@ -4058,15 +4091,17 @@ def test_step_fast_decode_disagg_omitted_first_with_canonical_nan_logprob(
         msg = pb.session_pb2.ServerMessage()
         msg.ParseFromString(wire_bytes)
 
-        # Wire frame holds [disagg-omitted sentinel, canonical NaN] across both frame decoders.
+        # Wire frame sets ROW_FLAG_HAS_LOGPROBS | ROW_FLAG_OMIT_FIRST_LOGPROB and holds two NaNs
+        # ([omitted slot 0 padding, genuine NaN for token 1]) across both frame decoders.
         for frame_backend in ("python", "cpp"):
             frame_rows = wc.decode_frame(msg.frame, backend=frame_backend)
             assert len(frame_rows) == 1
+            assert (frame_rows[0].row_flags & wc.ROW_FLAG_HAS_LOGPROBS) != 0
+            assert (frame_rows[0].row_flags & wc.ROW_FLAG_OMIT_FIRST_LOGPROB) != 0
             assert frame_rows[0].lp_sampled is not None
             assert len(frame_rows[0].lp_sampled) == 2
-            assert wc.is_disagg_omitted_first_lp_nan(frame_rows[0].lp_sampled[0])
+            assert math.isnan(frame_rows[0].lp_sampled[0])
             assert math.isnan(frame_rows[0].lp_sampled[1])
-            assert not wc.is_disagg_omitted_first_lp_nan(frame_rows[0].lp_sampled[1])
 
         py_decoded = decode_step_frame(msg)
         assert len(py_decoded) == 1
@@ -4074,7 +4109,6 @@ def test_step_fast_decode_disagg_omitted_first_with_canonical_nan_logprob(
         py_lps = py_decoded[0].result.log_probs[0]
         assert len(py_lps) == 1
         assert isinstance(py_lps[0], float) and math.isnan(py_lps[0])
-        assert not wc.is_disagg_omitted_first_lp_nan(py_lps[0])
 
         signed_frame = pack_raw_frame(ChannelTag.SERVER_MESSAGE, 0, wire_bytes, hmac_key)
 
@@ -4102,7 +4136,6 @@ def test_step_fast_decode_disagg_omitted_first_with_canonical_nan_logprob(
             cpp_lps = dec_fast[0].result.log_probs[0]
             assert len(cpp_lps) == 1
             assert isinstance(cpp_lps[0], float) and math.isnan(cpp_lps[0])
-            assert not wc.is_disagg_omitted_first_lp_nan(cpp_lps[0])
 
             fseq_dec, dec_cpp, pre_fin = decode_step_server_message_bytes(
                 wire_bytes, results_map=results_map, backend="cpp"
@@ -4111,7 +4144,6 @@ def test_step_fast_decode_disagg_omitted_first_with_canonical_nan_logprob(
             helper_lps = dec_cpp[0].result.log_probs[0]
             assert len(helper_lps) == 1
             assert isinstance(helper_lps[0], float) and math.isnan(helper_lps[0])
-            assert not wc.is_disagg_omitted_first_lp_nan(helper_lps[0])
 
             dec_py_proxy = proxy_decode_raw_frame(
                 signed_frame, hmac_key, results_map=types.MappingProxyType(results_map)
@@ -4120,7 +4152,6 @@ def test_step_fast_decode_disagg_omitted_first_with_canonical_nan_logprob(
             proxy_lps = dec_py_proxy[0].result.log_probs[0]
             assert len(proxy_lps) == 1
             assert isinstance(proxy_lps[0], float) and math.isnan(proxy_lps[0])
-            assert not wc.is_disagg_omitted_first_lp_nan(proxy_lps[0])
 
 
 def test_step_fast_encode_serialized_result_negative_iter_or_seq_bails(
@@ -4408,3 +4439,309 @@ def test_step_fast_encode_checks_has_error_before_error_msg_on_slotted_response(
         )
         is None
     )
+
+
+def test_row_flag_has_logprobs_three_row_roundtrip_parity(native: ModuleType) -> None:
+    """3-row frame (all-NaN ranked + no-logprobs + disagg omit-first) matches in Python & C++."""
+    import types
+
+    from tensorrt_llm.executor.zmq_wire.codec import (
+        ZmqFinishReason,
+        ZmqLogprob,
+        ZmqStepResponse,
+        ZmqStepResult,
+        decode_step_frame,
+        decode_step_server_message_bytes,
+    )
+
+    # Row 0: genuine all-NaN logprob with rank=1 (ROW_FLAG_HAS_LOGPROBS set).
+    row_all_nan = wc.FrameRow(
+        handle=1001,
+        seq=0,
+        tokens=[11],
+        row_flags=wc.ROW_FLAG_HAS_LOGPROBS,
+        lp_sampled=[float("nan")],
+        lp_rank=[1],
+        avg_decoded_tokens_per_iter=1.25,
+    )
+    # Row 1: no logprobs on this row (ROW_FLAG_HAS_LOGPROBS unset).
+    row_no_lp = wc.FrameRow(
+        handle=1002,
+        seq=0,
+        tokens=[22],
+        row_flags=wc.ROW_FLAG_NONE,
+        lp_sampled=None,
+        avg_decoded_tokens_per_iter=None,
+    )
+    # Row 2: disaggregated omitted-first-token row (HAS_LOGPROBS | OMIT_FIRST_LOGPROB).
+    row_disagg_omit = wc.FrameRow(
+        handle=1003,
+        seq=0,
+        tokens=[33, 34],
+        row_flags=wc.ROW_FLAG_HAS_LOGPROBS | wc.ROW_FLAG_OMIT_FIRST_LOGPROB,
+        lp_sampled=[float("nan"), -0.75],
+        lp_rank=[0, 2],
+        avg_decoded_tokens_per_iter=2.5,
+    )
+
+    rows_in = [row_all_nan, row_no_lp, row_disagg_omit]
+    for enc_backend in ("python", "cpp"):
+        wire_bytes = wc.encode_frame_bytes(
+            rows_in,
+            frame_seq=310,
+            iter_first=3,
+            iter_last=3,
+            emit_time_ns=1234,
+            server_message=True,
+            backend=enc_backend,
+        )
+        msg = pb.session_pb2.ServerMessage()
+        msg.ParseFromString(wire_bytes)
+
+        # Low-level decode_frame parity (Python vs C++).
+        for dec_backend in ("python", "cpp"):
+            dec_rows = wc.decode_frame(msg.frame, backend=dec_backend)
+            assert len(dec_rows) == 3
+            assert (dec_rows[0].row_flags & wc.ROW_FLAG_HAS_LOGPROBS) != 0
+            assert dec_rows[0].lp_sampled is not None and len(dec_rows[0].lp_sampled) == 1
+            assert math.isnan(dec_rows[0].lp_sampled[0])
+            assert dec_rows[0].lp_rank == [1]
+            assert dec_rows[0].avg_decoded_tokens_per_iter == pytest.approx(1.25)
+
+            assert (dec_rows[1].row_flags & wc.ROW_FLAG_HAS_LOGPROBS) == 0
+            assert dec_rows[1].lp_sampled is None
+            assert dec_rows[1].avg_decoded_tokens_per_iter is None
+
+            assert (dec_rows[2].row_flags & wc.ROW_FLAG_HAS_LOGPROBS) != 0
+            assert (dec_rows[2].row_flags & wc.ROW_FLAG_OMIT_FIRST_LOGPROB) != 0
+            assert dec_rows[2].lp_sampled is not None and len(dec_rows[2].lp_sampled) == 2
+            assert math.isnan(dec_rows[2].lp_sampled[0])
+            assert dec_rows[2].lp_sampled[1] == pytest.approx(-0.75)
+            assert dec_rows[2].lp_rank == [0, 2]
+            assert dec_rows[2].avg_decoded_tokens_per_iter == pytest.approx(2.5)
+
+        # High-level Python decode vs C++ fast decode parity.
+        py_rsps = decode_step_frame(msg)
+        results_map = {
+            cid: types.SimpleNamespace(
+                sampling_params=types.SimpleNamespace(
+                    use_beam_search=False, logprobs_simple_format=False
+                )
+            )
+            for cid in (1001, 1002, 1003)
+        }
+        fast_out = native.decode_step_server_message_fast(
+            wire_bytes,
+            results_map,
+            response_type=ZmqStepResponse,
+            result_type=ZmqStepResult,
+            finish_reasons=(ZmqFinishReason.NOT_FINISHED,),
+            logprob_type=ZmqLogprob,
+        )
+        assert fast_out is not None
+        fseq_fast, cpp_rsps = fast_out
+        assert fseq_fast == 310
+        assert len(py_rsps) == len(cpp_rsps) == 3
+
+        for rsps in (py_rsps, cpp_rsps):
+            # Row 0: preserved dict {11: Logprob(nan, rank=1)}
+            r0 = rsps[0].result
+            assert r0.log_probs is not None and len(r0.log_probs) == 1
+            assert len(r0.log_probs[0]) == 1
+            d0 = r0.log_probs[0][0]
+            assert isinstance(d0, dict) and list(d0.keys()) == [11]
+            assert math.isnan(d0[11].logprob) and d0[11].rank == 1
+            assert r0.avg_decoded_tokens_per_iter == pytest.approx(1.25)
+
+            # Row 1: log_probs is None
+            r1 = rsps[1].result
+            assert r1.log_probs is None
+            assert r1.avg_decoded_tokens_per_iter is None
+
+            # Row 2: omitted slot 0 stripped -> 1 entry for token 34
+            r2 = rsps[2].result
+            assert r2.log_probs is not None and len(r2.log_probs) == 1
+            assert len(r2.log_probs[0]) == 1
+            d2 = r2.log_probs[0][0]
+            assert isinstance(d2, dict) and list(d2.keys()) == [34]
+            assert d2[34].logprob == pytest.approx(-0.75) and d2[34].rank == 2
+            assert r2.avg_decoded_tokens_per_iter == pytest.approx(2.5)
+
+        fseq_h, dec_h, pre_fin = decode_step_server_message_bytes(
+            wire_bytes, results_map=results_map, backend="cpp"
+        )
+        assert fseq_h == 310 and pre_fin is True and len(dec_h) == 3
+        assert dec_h[1].result.log_probs is None
+
+
+def test_step_fast_decode_out_of_topk_sampled_token_is_first_dict_key(
+    native: ModuleType,
+) -> None:
+    """C++ decode_step_server_message_fast inserts out-of-top-k sampled token first in dict."""
+    import types
+
+    from tensorrt_llm.executor.zmq_wire.codec import (
+        ZmqFinishReason,
+        ZmqLogprob,
+        ZmqStepResponse,
+        ZmqStepResult,
+        decode_step_frame,
+    )
+
+    # Sampled token 500 is NOT in top-2 candidates (10, 20); rank=9.
+    row = wc.FrameRow(
+        handle=1010,
+        seq=0,
+        tokens=[500],
+        row_flags=wc.ROW_FLAG_HAS_LOGPROBS,
+        lp_sampled=[-4.25],
+        lp_rank=[9],
+        lp_topk=[[(10, -0.1), (20, -0.5)]],
+    )
+    wire_bytes = wc.encode_frame_bytes(
+        [row], frame_seq=311, iter_first=1, iter_last=1, server_message=True, backend="python"
+    )
+    msg = pb.session_pb2.ServerMessage()
+    msg.ParseFromString(wire_bytes)
+
+    py_rsps = decode_step_frame(msg)
+    py_dict = py_rsps[0].result.log_probs[0][0]
+    assert list(py_dict.keys()) == [500, 10, 20]
+    assert py_dict[500].logprob == pytest.approx(-4.25) and py_dict[500].rank == 9
+
+    results_map = {
+        1010: types.SimpleNamespace(
+            sampling_params=types.SimpleNamespace(
+                use_beam_search=False, logprobs_simple_format=False
+            )
+        )
+    }
+    fast_out = native.decode_step_server_message_fast(
+        wire_bytes,
+        results_map,
+        response_type=ZmqStepResponse,
+        result_type=ZmqStepResult,
+        finish_reasons=(ZmqFinishReason.NOT_FINISHED,),
+        logprob_type=ZmqLogprob,
+    )
+    assert fast_out is not None
+    _fseq, cpp_rsps = fast_out
+    cpp_dict = cpp_rsps[0].result.log_probs[0][0]
+    assert list(cpp_dict.keys()) == [500, 10, 20]
+    assert cpp_dict[500].logprob == pytest.approx(-4.25) and cpp_dict[500].rank == 9
+    assert cpp_dict[10].rank == 1 and cpp_dict[20].rank == 2
+
+
+def test_step_fast_decode_bails_on_piggybacked_acks_stats_or_lora(
+    native: ModuleType,
+) -> None:
+    """decode_step_server_message_fast returns None when frame has acks, iteration_stats, or lora."""
+    from tensorrt_llm.executor.zmq_wire.codec import (
+        ZmqFinishReason,
+        ZmqLogprob,
+        ZmqStepResponse,
+        ZmqStepResult,
+    )
+
+    sample_row = wc.FrameRow(handle=1020, seq=0, tokens=[7])
+    ack = pb.common_pb2.SubmitAck(batch_seq=1)
+    iter_stat = pb.stats_pb2.IterationStats(iter=1)
+    lora_delta = pb.common_pb2.LoraSetChanged()
+
+    cases: list[tuple[list[wc.FrameRow], dict[str, object]]] = [
+        # Non-empty frame with each piggybacked field.
+        ([sample_row], {"acks": [ack]}),
+        ([sample_row], {"iteration_stats": [iter_stat]}),
+        ([sample_row], {"lora_set_changed": [lora_delta]}),
+        # Empty frame (n_rows=0) carrying piggybacked metadata must also bail out!
+        ([], {"acks": [ack]}),
+        ([], {"iteration_stats": [iter_stat]}),
+        ([], {"lora_set_changed": [lora_delta]}),
+    ]
+    for idx, (rows, extra_kw) in enumerate(cases, start=320):
+        wire_bytes = wc.encode_frame_bytes(
+            rows,
+            frame_seq=idx,
+            iter_first=1,
+            iter_last=1,
+            server_message=True,
+            backend="python",
+            **extra_kw,
+        )
+        fast_out = native.decode_step_server_message_fast(
+            wire_bytes,
+            None,
+            response_type=ZmqStepResponse,
+            result_type=ZmqStepResult,
+            finish_reasons=(ZmqFinishReason.NOT_FINISHED,),
+            logprob_type=ZmqLogprob,
+        )
+        assert fast_out is None, f"Expected None fallback for case {extra_kw} (n_rows={len(rows)})"
+
+
+def test_decode_frame_rejects_duplicate_and_unreferenced_extra_index(
+    native: ModuleType,
+) -> None:
+    """Both Python and C++ frame decoders reject duplicate or unreferenced extra_index entries."""
+    del native  # fixture ensures native module is importable
+
+    # 1. Duplicate extra_index: two rows both point to extras[0] (num_extras == 1).
+    frame_dup = pb.output_pb2.Frame(
+        frame_seq=330,
+        n_rows=2,
+        handle=struct.pack("<2Q", 1, 2),
+        token_offsets=struct.pack("<3I", 0, 1, 2),
+        tokens=struct.pack("<2i", 10, 20),
+        finish=struct.pack("<2B", 0, 0),
+        row_flags=struct.pack("<2H", wc.ROW_FLAG_HAS_EXTRA, wc.ROW_FLAG_HAS_EXTRA),
+        extra_index=struct.pack("<2I", 0, 0),
+        extras=[pb.output_pb2.RowExtra()],
+    )
+    raw_dup = frame_dup.SerializeToString()
+    for backend in ("python", "cpp"):
+        with pytest.raises(ValueError):
+            wc.decode_frame_bytes(raw_dup, backend=backend)
+
+    # 2. Unreferenced extra: 1 row references extras[0], but extras has 2 entries.
+    frame_unref = pb.output_pb2.Frame(
+        frame_seq=331,
+        n_rows=1,
+        handle=struct.pack("<1Q", 1),
+        token_offsets=struct.pack("<2I", 0, 1),
+        tokens=struct.pack("<1i", 10),
+        finish=struct.pack("<1B", 0),
+        row_flags=struct.pack("<1H", wc.ROW_FLAG_HAS_EXTRA),
+        extra_index=struct.pack("<1I", 0),
+        extras=[pb.output_pb2.RowExtra(), pb.output_pb2.RowExtra()],
+    )
+    raw_unref = frame_unref.SerializeToString()
+    for backend in ("python", "cpp"):
+        with pytest.raises(ValueError):
+            wc.decode_frame_bytes(raw_unref, backend=backend)
+
+    # 3. Unreferenced extra with no ROW_FLAG_HAS_EXTRA rows at all.
+    frame_orphan = pb.output_pb2.Frame(
+        frame_seq=332,
+        n_rows=1,
+        handle=struct.pack("<1Q", 1),
+        token_offsets=struct.pack("<2I", 0, 1),
+        tokens=struct.pack("<1i", 10),
+        finish=struct.pack("<1B", 0),
+        row_flags=struct.pack("<1H", 0),
+        extras=[pb.output_pb2.RowExtra()],
+    )
+    raw_orphan = frame_orphan.SerializeToString()
+    for backend in ("python", "cpp"):
+        with pytest.raises(ValueError):
+            wc.decode_frame_bytes(raw_orphan, backend=backend)
+
+    # 4. Unreferenced extra on an empty frame (n_rows == 0).
+    frame_empty_orphan = pb.output_pb2.Frame(
+        frame_seq=333,
+        n_rows=0,
+        extras=[pb.output_pb2.RowExtra()],
+    )
+    raw_empty_orphan = frame_empty_orphan.SerializeToString()
+    for backend in ("python", "cpp"):
+        with pytest.raises(ValueError):
+            wc.decode_frame_bytes(raw_empty_orphan, backend=backend)

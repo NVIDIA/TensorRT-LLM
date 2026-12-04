@@ -127,7 +127,25 @@ def _probe_protoc_version(protoc_path: str | Path) -> tuple[int, int] | None:
     return (int(match.group(1)), int(match.group(2)))
 
 
-def _resolve_protoc_cmd(protoc: str | Path | None, include_grpc: bool) -> list[str]:
+def _max_standalone_protoc_version(runtime_floor: str) -> tuple[int, int] | None:
+    """Return the maximum libprotoc (major, minor) compatible with ``runtime_floor``.
+
+    Under Protobuf unified versioning, Python runtime ``M.X.Y`` (e.g. ``6.33.6``)
+    corresponds to ``libprotoc X.Y`` (``33.6``). Returns ``None`` when ``runtime_floor``
+    has fewer than two numeric components.
+    """
+    parts = _version_tuple(runtime_floor)
+    if len(parts) < 2:
+        return None
+    return (parts[1], parts[2] if len(parts) >= 3 else 0)
+
+
+def _resolve_protoc_cmd(
+    protoc: str | Path | None,
+    include_grpc: bool,
+    *,
+    runtime_protobuf_floor: str | None = None,
+) -> list[str]:
     if protoc is not None:
         if include_grpc:
             raise RuntimeError(
@@ -144,23 +162,44 @@ def _resolve_protoc_cmd(protoc: str | Path | None, include_grpc: bool) -> list[s
                 "(install grpcio-tools or omit --with-grpc)."
             )
         return [sys.executable, "-m", "grpc_tools.protoc"]
-    # Prefer a standalone protoc on PATH only when it is new enough to emit Protobuf 6.x
-    # gencode (e.g. libprotoc >= 30.0, avoiding legacy distro /usr/bin/protoc 3.21.x).
-    # Otherwise prefer grpc_tools.protoc, which ships a modern bundled compiler.
+    # Prefer a standalone protoc on PATH only when its libprotoc version falls within
+    # the compatible window [_MIN_STANDALONE_PROTOC_VERSION, max_ver] for the runtime
+    # floor (avoiding both legacy distro /usr/bin/protoc 3.21.x and newer compilers such
+    # as libprotoc 34.0 emitting 7.x gencode). Otherwise fall back to grpc_tools.protoc.
+    effective_floor = runtime_protobuf_floor or _RUNTIME_PROTOBUF_FLOOR
+    max_ver = _max_standalone_protoc_version(effective_floor)
     found = shutil.which("protoc")
-    if found:
-        ver = _probe_protoc_version(found)
-        if ver is not None and ver >= _MIN_STANDALONE_PROTOC_VERSION:
-            return [found]
+    ver = _probe_protoc_version(found) if found else None
+    if (
+        found
+        and ver is not None
+        and ver >= _MIN_STANDALONE_PROTOC_VERSION
+        and (max_ver is None or ver <= max_ver)
+    ):
+        return [found]
     if _has_grpc_tools():
         return [sys.executable, "-m", "grpc_tools.protoc"]
     if found:
-        ver = _probe_protoc_version(found)
+        if ver is not None and max_ver is not None and ver > max_ver:
+            raise RuntimeError(
+                f"Found protoc at {found} (libprotoc {ver[0]}.{ver[1]}), which exceeds the "
+                f"maximum compatible libprotoc {max_ver[0]}.{max_ver[1]} for Protobuf runtime "
+                f"floor {effective_floor}, and grpc_tools.protoc is not installed. "
+                "Pass --protoc <path> (e.g. CMake-built protobuf::protoc) or install a "
+                "compatible grpcio-tools."
+            )
         raise RuntimeError(
             f"Found protoc at {found} (version {ver}), which is older than the required "
             f"libprotoc >= {_MIN_STANDALONE_PROTOC_VERSION[0]}.{_MIN_STANDALONE_PROTOC_VERSION[1]} "
             "for Protobuf 6.x gencode, and grpc_tools.protoc is not installed. "
             "Pass --protoc <path> (e.g. CMake-built protobuf::protoc) or install grpcio-tools."
+        )
+    if max_ver is not None:
+        raise RuntimeError(
+            "No compatible protoc compiler found. Pass --protoc <path>, put protoc "
+            f">= {_MIN_STANDALONE_PROTOC_VERSION[0]}.{_MIN_STANDALONE_PROTOC_VERSION[1]} "
+            f"(<= {max_ver[0]}.{max_ver[1]} for runtime floor {effective_floor}) on PATH, "
+            "or install grpcio-tools."
         )
     raise RuntimeError(
         "No compatible protoc compiler found. Pass --protoc <path>, put protoc >= 30.0 on PATH, "
@@ -192,6 +231,16 @@ def _validate_gencode_floor(artifacts: dict[str, bytes], runtime_floor: str) -> 
             )
 
 
+def validate_generated_dir_floor(gen_dir: Path, runtime_floor: str) -> None:
+    """Validate all ``*_pb2.py`` files in ``gen_dir`` against ``runtime_floor``."""
+    pb2_artifacts = {
+        p.name: p.read_bytes()
+        for p in sorted(gen_dir.iterdir())
+        if p.is_file() and p.name.endswith("_pb2.py")
+    }
+    _validate_gencode_floor(pb2_artifacts, runtime_floor)
+
+
 def _marker_content(tree_digest: str) -> bytes:
     return f"{_MARKER_HEADER}\ntree_digest={tree_digest}\n".encode("utf-8")
 
@@ -208,16 +257,14 @@ def _expected_artifact_names(include_grpc: bool = False) -> set[str]:
     return names
 
 
-def generate_artifacts(
+def _run_protoc_and_collect(
+    cmd_prefix: list[str],
     proto_root: Path,
-    bindings_pkg: str = _BINDINGS_PACKAGE,
+    bindings_pkg: str,
+    tree_digest: str,
     *,
-    protoc: str | Path | None = None,
-    include_grpc: bool = False,
-    runtime_protobuf_floor: str | None = None,
+    include_grpc: bool,
 ) -> dict[str, bytes]:
-    _, tree_digest = _sha256_tree(proto_root)
-    cmd_prefix = _resolve_protoc_cmd(protoc, include_grpc=include_grpc)
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         proto_files = [str(proto_root / f"{_PROTO_REL_DIR}/{name}.proto") for name in _PROTO_NAMES]
@@ -245,8 +292,45 @@ def generate_artifacts(
                 artifacts[p.name] = p.read_bytes()
         artifacts["__init__.py"] = _INIT_CONTENT.encode("utf-8")
         artifacts[_MARKER_NAME] = _marker_content(tree_digest)
+    return artifacts
+
+
+def generate_artifacts(
+    proto_root: Path,
+    bindings_pkg: str = _BINDINGS_PACKAGE,
+    *,
+    protoc: str | Path | None = None,
+    include_grpc: bool = False,
+    runtime_protobuf_floor: str | None = None,
+) -> dict[str, bytes]:
+    _, tree_digest = _sha256_tree(proto_root)
+    cmd_prefix = _resolve_protoc_cmd(
+        protoc,
+        include_grpc=include_grpc,
+        runtime_protobuf_floor=runtime_protobuf_floor,
+    )
+    artifacts = _run_protoc_and_collect(
+        cmd_prefix,
+        proto_root,
+        bindings_pkg,
+        tree_digest,
+        include_grpc=include_grpc,
+    )
     if runtime_protobuf_floor is not None:
-        _validate_gencode_floor(artifacts, runtime_protobuf_floor)
+        try:
+            _validate_gencode_floor(artifacts, runtime_protobuf_floor)
+        except RuntimeError:
+            grpc_cmd = [sys.executable, "-m", "grpc_tools.protoc"]
+            if protoc is not None or cmd_prefix == grpc_cmd or not _has_grpc_tools():
+                raise
+            artifacts = _run_protoc_and_collect(
+                grpc_cmd,
+                proto_root,
+                bindings_pkg,
+                tree_digest,
+                include_grpc=include_grpc,
+            )
+            _validate_gencode_floor(artifacts, runtime_protobuf_floor)
     return artifacts
 
 
@@ -315,7 +399,7 @@ def generate_to_dir(
 def _read_requirements_protobuf_floor(requirements_path: Path) -> str | None:
     if not requirements_path.is_file():
         return None
-    pattern = re.compile(r"^protobuf>=(?P<floor>[0-9]+(?:\.[0-9]+)*)(?:,|$)")
+    pattern = re.compile(r"^protobuf>=(?P<floor>[0-9]+(?:\.[0-9]+)*)(?:,|;|\s|$)")
     for raw_line in requirements_path.read_text(encoding="utf-8").splitlines():
         match = pattern.match(raw_line.strip())
         if match is not None:
@@ -429,10 +513,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Generated bindings tree_digest drift in {out_dir}", file=sys.stderr)
                 return 1
             if req_pb_floor is not None:
-                actual_pb2 = {
-                    p.name: p.read_bytes() for p in out_dir.iterdir() if p.name.endswith("_pb2.py")
-                }
-                _validate_gencode_floor(actual_pb2, req_pb_floor)
+                validate_generated_dir_floor(out_dir, req_pb_floor)
             if args.protoc is not None:
                 artifacts = generate_artifacts(
                     proto_root,

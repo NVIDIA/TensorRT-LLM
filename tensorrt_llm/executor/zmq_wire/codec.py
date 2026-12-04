@@ -5,21 +5,23 @@
 Covers the feature families of aggregated serving:
   1. prompt_tokens, encoder_input_tokens, multimodal (MEDIA + PREPROCESSED + CAP-20 extensions
      + large tensors via INLINE / SHM / CUDA_IPC / BLOB_FETCH)
-  2. SamplingParams (all 22 optional/repeated/enum fields, sparse logit_bias <-> dense bias)
+  2. SamplingParams (all 23 optional/repeated/enum fields incl. use_beam_search, sparse logit_bias)
   3. StopParams (7 fields: max_tokens, min_tokens, end_id, pad_id, ignore_eos, sequences, bad_sequences)
-  4. OutputOptions (logprobs, logprob_rank, prompt_logprobs, tensors, metrics, return_expanded_prompt)
+  4. OutputOptions (logprobs, logprob_rank, prompt_logprobs, prompt_logprob_rank, tensors, metrics,
+     return_expanded_prompt)
   5. n / best_of / beam search (num_sequences, beam_width, num_return_beams, beam_width_array,
-     length_penalty, early_stopping, beam_search_diversity_rate, replace_from)
+     length_penalty, early_stopping, beam_search_diversity_rate, use_beam_search, replace_from)
   6. GuidedDecoding (all 6 kinds incl. choice), LoRA (LoraRef), named logits_processors
      (strict mode raises UnsupportedCallableError on arbitrary Python callables;
      thinking_token_budget is handled on the client layer without a wire field)
-  7. SchedulingParams (6 fields) + queue_age_us + TraceContext
+  7. SchedulingParams (6 fields) + queue_age_us + arrival_time_ns + TraceContext
   8. KvParams (cache_salt, retention incl. TokenRangeRetention, hints incl. KvHintAction)
   9. Disaggregated serving: Request.phase / Request.disagg, RowExtra.handoff,
      FINISH_REASON_CONTEXT_DONE and PromptInfo / FinalInfo.prefill_usage (see disagg_codec.py)
  10. CancelBatch (handles, reasons, all_flag, consumed_frame_seq)
- 11. Columnar output Frame (12 hot columns + 5 logprobs columns + PromptInfo + FinalInfo +
-     ErrorInfo + SignedHandoff + append-only streaming OutputTensor segments)
+ 11. Columnar output Frame (13 hot columns incl. avg_decoded_tokens_per_iter + 5 logprobs columns
+     + PromptInfo + FinalInfo + StepMetrics + ErrorInfo + SignedHandoff + append-only streaming
+     OutputTensor segments)
  12. GenerationResult._handle_response duck-typed response interface (ZmqStepResponse)
 
 This module avoids top-level imports of torch/numpy/bindings so it runs cleanly in pure-Python
@@ -28,19 +30,18 @@ CPU test environments as well as full GPU runtime environments.
 
 from __future__ import annotations
 
+import array
 import contextlib
 import dataclasses
 import enum
-import hashlib
 import json
 import math
-import secrets
 import struct
 import sys
 import threading
 import time
 from collections.abc import Callable, Collection
-from typing import Iterator, Mapping, Optional, Sequence
+from typing import Iterator, Mapping, Optional, Protocol, Sequence
 
 from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
@@ -53,10 +54,6 @@ from tensorrt_llm.logger import logger
 from .transport import StrictProtoWireError, UnsupportedCallableError
 
 _IS_LITTLE_ENDIAN = sys.byteorder == "little"
-
-_DISAGG_OMITTED_FIRST_LP_NAN_BITS = wc.DISAGG_OMITTED_FIRST_LP_NAN_BITS
-_DISAGG_OMITTED_FIRST_LP_NAN = wc.DISAGG_OMITTED_FIRST_LP_NAN
-_is_disagg_omitted_first_lp_nan = wc.is_disagg_omitted_first_lp_nan
 
 
 # ============================================================================
@@ -114,111 +111,8 @@ class RawTensor:
         return self.shape[0] if self.shape else 0
 
 
-def materialize_embedding_bias(
-    logit_bias: Sequence[tuple[int, float]],
-    vocab_size: int,
-    *,
-    prefer_torch: bool = True,
-) -> object:
-    """Materialize sparse [(token_id, bias), ...] into a dense float32 [vocab_size] tensor."""
-    if vocab_size < 0:
-        raise ValueError(f"vocab_size must be non-negative, got {vocab_size}")
-    vals = [0.0] * vocab_size
-    for tid, bias in logit_bias:
-        idx = int(tid)
-        if not (0 <= idx < vocab_size):
-            raise IndexError(f"logit_bias token_id {idx} out of range [0, {vocab_size})")
-        vals[idx] = float(bias)
-    raw = struct.pack(f"<{vocab_size}f", *vals) if vocab_size else b""
-    return _raw_to_tensor(pb.common_pb2.DTYPE_F32, (vocab_size,), raw, prefer_torch=prefer_torch)
-
-
-@dataclasses.dataclass
-class BlobRecord:
-    """Stored blob entry owned by a session (or anonymous when session_id == 0)."""
-
-    blob_id: int
-    session_id: int
-    data: bytearray
-    digest: bytes
-    handle: Optional[int] = None
-    created_at_s: float = dataclasses.field(default_factory=time.monotonic)
-
-
-class LocalBlobStore:
-    """In-memory BlobStore + SHM/CUDA_IPC tracker used by the codec."""
-
-    def __init__(
-        self,
-        *,
-        session_quota_bytes: int = 1 << 30,
-        host_quota_bytes: int = 4 << 30,
-    ) -> None:
-        self._lock = threading.Lock()
-        self._blobs: dict[int, BlobRecord] = {}
-        self._by_session_handle: dict[tuple[int, int], set[int]] = {}
-        self._session_bytes: dict[int, int] = {}
-        self._total_bytes = 0
-        self._session_quota_bytes = session_quota_bytes
-        self._host_quota_bytes = host_quota_bytes
-        self._shm_by_handle: dict[tuple[int, int], list[ProtoMessage]] = {}
-        self._cuda_keepalive_by_handle: dict[tuple[int, int], list[object]] = {}
-        self._cuda_keepalive_ring: list[object] = []
-        self._cuda_keepalive_max_ring = 256
-
-    def _alloc_blob_id_locked(self) -> int:
-        while True:
-            bid = secrets.randbits(63) | 1
-            if bid not in self._blobs:
-                return bid
-
-    def track_cuda_ipc(
-        self,
-        session_id: int,
-        keepalive_tensor: object,
-        *,
-        handle: Optional[int] = None,
-    ) -> None:
-        """Pin a CUDA tensor for CUDA IPC until the handle/session is released."""
-        with self._lock:
-            if handle is not None:
-                self._cuda_keepalive_by_handle.setdefault(
-                    (int(session_id), int(handle)), []
-                ).append(keepalive_tensor)
-            else:
-                self._cuda_keepalive_ring.append(keepalive_tensor)
-                if len(self._cuda_keepalive_ring) > self._cuda_keepalive_max_ring:
-                    del self._cuda_keepalive_ring[
-                        : len(self._cuda_keepalive_ring) - self._cuda_keepalive_max_ring
-                    ]
-        _record_tracked_cuda_ipc(self, int(session_id), handle, keepalive_tensor)
-
-    def remove_cuda_ipc(
-        self,
-        session_id: int,
-        keepalive_tensor: object,
-        *,
-        handle: Optional[int] = None,
-    ) -> bool:
-        """Unpin one CUDA IPC keepalive tensor without touching other entries on the same key."""
-        with self._lock:
-            if handle is not None:
-                key = (int(session_id), int(handle))
-                bucket = self._cuda_keepalive_by_handle.get(key)
-                if not bucket:
-                    return False
-                for i in range(len(bucket) - 1, -1, -1):
-                    if bucket[i] is keepalive_tensor:
-                        del bucket[i]
-                        if not bucket:
-                            self._cuda_keepalive_by_handle.pop(key, None)
-                        return True
-                return False
-            for i in range(len(self._cuda_keepalive_ring) - 1, -1, -1):
-                if self._cuda_keepalive_ring[i] is keepalive_tensor:
-                    del self._cuda_keepalive_ring[i]
-                    return True
-            return False
+class _BlobStoreProtocol(Protocol):
+    """Minimal structural interface for optional blob/SHM tracking stores."""
 
     def put_blob(
         self,
@@ -227,64 +121,7 @@ class LocalBlobStore:
         session_id: int = 0,
         handle: Optional[int] = None,
         expected_digest: bytes = b"",
-    ) -> ProtoMessage:
-        raw = bytes(data)
-        digest = hashlib.sha256(raw).digest()
-        if expected_digest and expected_digest != digest:
-            raise ValueError("Blob SHA-256 digest mismatch on upload")
-        size = len(raw)
-        with self._lock:
-            if self._total_bytes + size > self._host_quota_bytes:
-                raise MemoryError("Host blob quota exceeded")
-            if session_id != 0:
-                cur_sess = self._session_bytes.get(session_id, 0)
-                if cur_sess + size > self._session_quota_bytes:
-                    raise MemoryError(f"Session {session_id} blob quota exceeded")
-                self._session_bytes[session_id] = cur_sess + size
-            blob_id = self._alloc_blob_id_locked()
-            self._blobs[blob_id] = BlobRecord(
-                blob_id=blob_id,
-                session_id=session_id,
-                data=bytearray(raw),
-                digest=digest,
-                handle=handle,
-            )
-            self._total_bytes += size
-            if handle is not None:
-                self._by_session_handle.setdefault((session_id, handle), set()).add(blob_id)
-        _record_tracked_blob(self, int(session_id), blob_id)
-        return pb.common_pb2.BlobLocation(blob_id=blob_id, size=size, digest=digest)
-
-    def append_blob(
-        self,
-        blob_id: int,
-        chunk: bytes,
-        *,
-        session_id: int = 0,
-    ) -> ProtoMessage:
-        """Append bytes to an existing append-only streaming blob segment."""
-        size = len(chunk)
-        with self._lock:
-            rec = self._blobs.get(blob_id)
-            if rec is None:
-                raise KeyError(f"Unknown blob_id={blob_id}")
-            if rec.session_id != session_id:
-                raise PermissionError(
-                    f"Session {session_id} cannot append to blob {blob_id} owned by {rec.session_id}"
-                )
-            if self._total_bytes + size > self._host_quota_bytes:
-                raise MemoryError("Host blob quota exceeded")
-            if rec.session_id != 0:
-                cur_sess = self._session_bytes.get(rec.session_id, 0)
-                if cur_sess + size > self._session_quota_bytes:
-                    raise MemoryError(f"Session {rec.session_id} blob quota exceeded")
-                self._session_bytes[rec.session_id] = cur_sess + size
-            rec.data.extend(chunk)
-            rec.digest = hashlib.sha256(rec.data).digest()
-            self._total_bytes += size
-            return pb.common_pb2.BlobLocation(
-                blob_id=blob_id, size=len(rec.data), digest=rec.digest
-            )
+    ) -> ProtoMessage: ...
 
     def get_blob(
         self,
@@ -293,124 +130,31 @@ class LocalBlobStore:
         session_id: int = 0,
         offset: int = 0,
         length: int = 0,
-    ) -> tuple[bytes, bytes]:
-        """Return (slice_bytes, full_blob_sha256)."""
-        offset = int(offset)
-        length = int(length)
-        if offset < 0 or length < 0:
-            raise ValueError(
-                f"Blob offset/length must be >= 0, got offset={offset}, length={length}"
-            )
-        with self._lock:
-            rec = self._blobs.get(blob_id)
-            if rec is None:
-                raise KeyError(f"Blob not found: blob_id={blob_id}")
-            if rec.session_id != session_id:
-                raise PermissionError(
-                    f"Session {session_id} cannot read blob {blob_id} owned by {rec.session_id}"
-                )
-            total = len(rec.data)
-            if offset > total:
-                raise ValueError(f"Blob offset {offset} > size {total}")
-            end = total if length == 0 else min(total, offset + length)
-            return bytes(rec.data[offset:end]), rec.digest
+    ) -> tuple[bytes, bytes]: ...
 
-    def track_shm(self, session_id: int, handle: int, loc: ProtoMessage) -> None:
-        with self._lock:
-            self._shm_by_handle.setdefault((int(session_id), int(handle)), []).append(loc)
-        _record_tracked_shm(self, int(session_id), int(handle), loc)
+    def track_shm(self, session_id: int, handle: int, loc: ProtoMessage) -> None: ...
 
     def remove_shm(
         self, session_id: int, handle: int, loc: ProtoMessage, *, unlink: bool = True
-    ) -> bool:
-        """Remove one tracked SHM location without affecting other segments on the same key."""
-        removed = False
-        with self._lock:
-            key = (int(session_id), int(handle))
-            bucket = self._shm_by_handle.get(key)
-            if bucket:
-                for i in range(len(bucket) - 1, -1, -1):
-                    if bucket[i] is loc or bucket[i].name == loc.name:
-                        del bucket[i]
-                        removed = True
-                        break
-                if not bucket:
-                    self._shm_by_handle.pop(key, None)
-        if removed and unlink:
-            try:
-                wc.unlink_shm(loc)
-            except (OSError, ValueError) as exc:
-                logger.warning("Failed to unlink serve_engine SHM segment %s: %s", loc.name, exc)
-        return removed
+    ) -> bool: ...
 
-    def remove_blob(self, blob_id: int, *, session_id: int = 0) -> bool:
-        """Delete a single blob owned by ``session_id`` without disturbing sibling blobs."""
-        return self.release(session_id=session_id, blob_ids=(int(blob_id),)) > 0
+    def remove_blob(self, blob_id: int, *, session_id: int = 0) -> bool: ...
 
-    def release(
+    def track_cuda_ipc(
         self,
+        session_id: int,
+        keepalive_tensor: object,
         *,
-        session_id: int = 0,
-        blob_ids: Sequence[int] = (),
-        handles: Sequence[int] = (),
-    ) -> int:
-        released = 0
-        shm_to_unlink: list[ProtoMessage] = []
-        with self._lock:
-            ids_to_drop: set[int] = set(int(b) for b in blob_ids)
-            for h in handles:
-                key = (session_id, int(h))
-                ids_to_drop.update(self._by_session_handle.pop(key, set()))
-                shm_to_unlink.extend(self._shm_by_handle.pop(key, ()))
-                self._cuda_keepalive_by_handle.pop(key, None)
-            for bid in ids_to_drop:
-                rec = self._blobs.get(bid)
-                if rec is None:
-                    continue
-                if rec.session_id != session_id:
-                    continue
-                self._blobs.pop(bid)
-                size = len(rec.data)
-                self._total_bytes = max(0, self._total_bytes - size)
-                if rec.session_id != 0:
-                    self._session_bytes[rec.session_id] = max(
-                        0, self._session_bytes.get(rec.session_id, 0) - size
-                    )
-                if rec.handle is not None:
-                    key = (rec.session_id, rec.handle)
-                    s = self._by_session_handle.get(key)
-                    if s is not None:
-                        s.discard(bid)
-                        if not s:
-                            self._by_session_handle.pop(key, None)
-                released += 1
-        for loc in shm_to_unlink:
-            try:
-                wc.unlink_shm(loc)
-            except (OSError, ValueError) as exc:
-                logger.warning(
-                    "Failed to unlink SHM %r during LocalBlobStore.release: %s", loc, exc
-                )
-        return released
+        handle: Optional[int] = None,
+    ) -> None: ...
 
-    def release_session(self, session_id: int) -> int:
-        with self._lock:
-            ids = [bid for bid, rec in self._blobs.items() if rec.session_id == session_id]
-            handles = list(
-                {h for (sid, h) in self._shm_by_handle.keys() if sid == session_id}
-                | {h for (sid, h) in self._cuda_keepalive_by_handle.keys() if sid == session_id}
-            )
-        return self.release(session_id=session_id, blob_ids=ids, handles=handles)
-
-    @property
-    def total_bytes(self) -> int:
-        with self._lock:
-            return self._total_bytes
-
-    @property
-    def blob_count(self) -> int:
-        with self._lock:
-            return len(self._blobs)
+    def remove_cuda_ipc(
+        self,
+        session_id: int,
+        keepalive_tensor: object,
+        *,
+        handle: Optional[int] = None,
+    ) -> bool: ...
 
 
 # ============================================================================
@@ -491,7 +235,7 @@ def encode_tensor_ref(
         pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
     ),
     max_inline_bytes: int = 256 * 1024,
-    blob_store: Optional[LocalBlobStore] = None,
+    blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
     handle: Optional[int] = None,
 ) -> ProtoMessage:
@@ -533,11 +277,13 @@ def encode_tensor_ref(
         ref.shm.CopyFrom(loc)
         if blob_store is not None and handle is not None:
             blob_store.track_shm(session_id, handle, loc)
+            _record_tracked_shm(blob_store, int(session_id), int(handle), loc)
         else:
             _record_untracked_shm(loc)
     elif chosen == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH:
         assert blob_store is not None
         loc = blob_store.put_blob(raw_buf, session_id=session_id, handle=handle)
+        _record_tracked_blob(blob_store, int(session_id), int(loc.blob_id))
         ref.blob.CopyFrom(loc)
     return ref
 
@@ -554,22 +300,34 @@ _TRACKED_ENCODE_ROLLBACK = threading.local()
 
 @dataclasses.dataclass(slots=True)
 class _EncodeRollbackJournal:
-    shm: list[tuple[LocalBlobStore, int, int, ProtoMessage]] = dataclasses.field(
+    shm: list[tuple[_BlobStoreProtocol, int, int, ProtoMessage]] = dataclasses.field(
         default_factory=list
     )
-    blobs: list[tuple[LocalBlobStore, int, int]] = dataclasses.field(default_factory=list)
-    cuda_ipc: list[tuple[LocalBlobStore, int, Optional[int], object]] = dataclasses.field(
+    blobs: list[tuple[_BlobStoreProtocol, int, int]] = dataclasses.field(default_factory=list)
+    cuda_ipc: list[tuple[_BlobStoreProtocol, int, Optional[int], object]] = dataclasses.field(
         default_factory=list
     )
     on_rollback: list[Callable[[], None]] = dataclasses.field(default_factory=list)
 
     def rollback(self) -> None:
         for store, sid, h, loc in reversed(self.shm):
-            store.remove_shm(sid, h, loc, unlink=True)
+            if hasattr(store, "remove_shm"):
+                store.remove_shm(sid, h, loc, unlink=True)
+            elif hasattr(store, "untrack_shm"):
+                store.untrack_shm(sid, h, loc)
+                unlink_untracked_shm([loc])
         for store, sid, bid in reversed(self.blobs):
-            store.remove_blob(bid, session_id=sid)
+            if hasattr(store, "remove_blob"):
+                store.remove_blob(bid, session_id=sid)
+            elif hasattr(store, "release_blob"):
+                store.release_blob(bid, session_id=sid)
+            elif hasattr(store, "release"):
+                store.release(session_id=sid, blob_ids=(bid,))
         for store, sid, h, keepalive in reversed(self.cuda_ipc):
-            store.remove_cuda_ipc(sid, keepalive, handle=h)
+            if hasattr(store, "remove_cuda_ipc"):
+                store.remove_cuda_ipc(sid, keepalive, handle=h)
+            elif hasattr(store, "untrack_cuda_ipc"):
+                store.untrack_cuda_ipc(sid, keepalive, handle=h)
         for callback in reversed(self.on_rollback):
             callback()
         self.shm.clear()
@@ -591,28 +349,39 @@ def _record_encode_rollback(callback: Callable[[], None]) -> None:
 
 
 def _record_tracked_shm(
-    store: LocalBlobStore, session_id: int, handle: int, loc: ProtoMessage
+    store: _BlobStoreProtocol, session_id: int, handle: int, loc: ProtoMessage
 ) -> None:
     journal: Optional[_EncodeRollbackJournal] = getattr(_TRACKED_ENCODE_ROLLBACK, "journal", None)
     if journal is not None:
-        journal.shm.append((store, session_id, handle, loc))
+        entry = (store, session_id, handle, loc)
+        if not journal.shm or journal.shm[-1] != entry:
+            journal.shm.append(entry)
 
 
-def _record_tracked_blob(store: LocalBlobStore, session_id: int, blob_id: int) -> None:
+def _record_tracked_blob(store: _BlobStoreProtocol, session_id: int, blob_id: int) -> None:
     journal: Optional[_EncodeRollbackJournal] = getattr(_TRACKED_ENCODE_ROLLBACK, "journal", None)
     if journal is not None:
-        journal.blobs.append((store, session_id, blob_id))
+        entry = (store, session_id, blob_id)
+        if not journal.blobs or journal.blobs[-1] != entry:
+            journal.blobs.append(entry)
 
 
 def _record_tracked_cuda_ipc(
-    store: LocalBlobStore,
+    store: _BlobStoreProtocol,
     session_id: int,
     handle: Optional[int],
     keepalive_tensor: object,
 ) -> None:
     journal: Optional[_EncodeRollbackJournal] = getattr(_TRACKED_ENCODE_ROLLBACK, "journal", None)
     if journal is not None:
-        journal.cuda_ipc.append((store, session_id, handle, keepalive_tensor))
+        entry = (store, session_id, handle, keepalive_tensor)
+        if not journal.cuda_ipc or (
+            journal.cuda_ipc[-1][0] is not store
+            or journal.cuda_ipc[-1][1] != session_id
+            or journal.cuda_ipc[-1][2] != handle
+            or journal.cuda_ipc[-1][3] is not keepalive_tensor
+        ):
+            journal.cuda_ipc.append(entry)
 
 
 def _record_untracked_shm(loc: ProtoMessage) -> None:
@@ -681,7 +450,7 @@ def shm_locations_in(message: ProtoMessage) -> list[ProtoMessage]:
 def decode_tensor_ref(
     ref: ProtoMessage,
     *,
-    blob_store: Optional[LocalBlobStore] = None,
+    blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
     unlink_shm: bool = False,
     prefer_torch: bool = True,
@@ -842,16 +611,45 @@ _PROTO_TO_LOGPROBS_MODE_STR: dict[int, str] = {
 }
 
 
+_INT_ARRAY_TYPECODES = frozenset({"b", "B", "h", "H", "i", "I", "l", "L", "q", "Q"})
+
+
 def _extract_tokens_list(obj: object) -> list[int]:
     if obj is None:
         return []
     if isinstance(obj, list):
+        return obj
+    if isinstance(obj, array.array):
+        if obj.typecode in _INT_ARRAY_TYPECODES:
+            return obj.tolist()
         return [int(x) for x in obj]
     if isinstance(obj, tuple):
         return [int(x) for x in obj]
     if hasattr(obj, "tolist"):
+        dtype = getattr(obj, "dtype", None)
+        kind = getattr(dtype, "kind", None)
+        if kind in ("i", "u"):
+            return obj.tolist()
+        if hasattr(dtype, "is_floating_point"):
+            is_int = (
+                not bool(getattr(dtype, "is_floating_point", False))
+                and not bool(getattr(dtype, "is_complex", False))
+                and str(dtype) != "torch.bool"
+            )
+            if is_int:
+                return obj.tolist()
         return [int(x) for x in obj.tolist()]
     return [int(x) for x in obj]
+
+
+def _extend_sfixed32_tokens(dst: object, tokens: list[int]) -> None:
+    """Extend a protobuf repeated sfixed32 field without per-element Python int() re-boxing."""
+    if not tokens:
+        return
+    try:
+        dst.extend(tokens)
+    except TypeError:
+        dst.extend(int(x) for x in tokens)
 
 
 # ============================================================================
@@ -888,6 +686,8 @@ class DecodedRequest:
     mm: Optional[dict[str, object]]
     # Group 9: Disaggregated serving; DisaggregatedParams fields, None for an aggregated request
     disagg: Optional[dict[str, object]] = None
+    # Same-machine monotonic steady-clock arrival timestamp (ns); None when unset
+    arrival_time_ns: Optional[int] = None
     # Raw protobuf message preserved for zero-loss inspection / digest computation
     raw_proto: Optional[ProtoMessage] = None
 
@@ -966,7 +766,7 @@ def _extract_logit_bias(sp: object) -> list[ProtoMessage]:
 
 
 def _encode_sampling_params(sp: object, msg: Optional[ProtoMessage] = None) -> ProtoMessage:
-    """Encode SamplingParams (all 22 proto fields) into request_pb2.SamplingParams."""
+    """Encode SamplingParams (all 23 proto fields) into request_pb2.SamplingParams."""
     if msg is None:
         msg = pb.request_pb2.SamplingParams()
     use_beam = bool(getattr(sp, "use_beam_search", False))
@@ -975,6 +775,7 @@ def _encode_sampling_params(sp: object, msg: Optional[ProtoMessage] = None) -> P
     best_of_val = int(best_of) if best_of is not None else n
 
     if use_beam:
+        msg.use_beam_search = True
         msg.num_sequences = 1
         msg.beam_width = best_of_val
         if n != best_of_val or getattr(sp, "num_return_beams", None) is not None:
@@ -1108,19 +909,29 @@ def _encode_output_options(sp: object, req: object) -> Optional[ProtoMessage]:
         has_any = True
 
     lp_rank = getattr(sp, "logprob_rank", None)
+    prompt_lp_rank = getattr(sp, "prompt_logprob_rank", None)
     lp_simple = bool(getattr(sp, "logprobs_simple_format", False))
     prompt_lp_simple = bool(getattr(sp, "prompt_logprobs_simple_format", False))
+    gen_rank_inferred_false = False
     if lp_rank is not None:
         msg.logprob_rank = bool(lp_rank)
         has_any = True
-    elif (
-        lp_simple and logprobs == 0 and (prompt_lp is None or (prompt_lp == 0 and prompt_lp_simple))
-    ) or (
-        prompt_lp == 0 and prompt_lp_simple and (logprobs is None or (logprobs == 0 and lp_simple))
-    ):
+    elif lp_simple and logprobs == 0:
         # Flat simple_format with top-k=0 needs only sampled logprob floats, not full-vocab ranks.
-        # Only set shared logprob_rank=False when generation and prompt logprobs do not conflict.
         msg.logprob_rank = False
+        gen_rank_inferred_false = True
+        has_any = True
+
+    if prompt_lp_rank is not None:
+        msg.prompt_logprob_rank = bool(prompt_lp_rank)
+        has_any = True
+    elif prompt_lp_simple and prompt_lp == 0:
+        msg.prompt_logprob_rank = False
+        has_any = True
+    elif gen_rank_inferred_false and prompt_lp is not None:
+        # Prevent prompt_logprob_rank from inheriting generation's inferred logprob_rank=False
+        # when prompt logprobs are requested without prompt_logprobs_simple_format.
+        msg.prompt_logprob_rank = True
         has_any = True
 
     # Tensors
@@ -1498,7 +1309,7 @@ def _encode_multimodal(
     *,
     delivery_pref: Sequence[int],
     max_inline_bytes: int,
-    blob_store: Optional[LocalBlobStore],
+    blob_store: Optional[_BlobStoreProtocol],
     session_id: int,
     handle: int,
 ) -> Optional[ProtoMessage]:
@@ -1556,6 +1367,7 @@ def _encode_multimodal(
                 raw_data = bytes(data)
                 if len(raw_data) > max_inline_bytes and blob_store is not None:
                     loc = blob_store.put_blob(raw_data, session_id=session_id, handle=handle)
+                    _record_tracked_blob(blob_store, int(session_id), int(loc.blob_id))
                     mi.blob.CopyFrom(loc)
                 else:
                     mi.data = raw_data
@@ -1940,8 +1752,7 @@ _UNCARRIED_SAMPLING_DEFAULTS: tuple[tuple[str, object], ...] = (
     ("watermarking", None),
     ("_decoder_output_token_prefix", ()),
 )
-# GenerationRequest fields likewise. ``arrival_time`` is not listed: the worker stamps its own
-# arrival time, which only perf metrics read.
+# GenerationRequest fields likewise. ``arrival_time`` is carried via Request.arrival_time_ns.
 _UNCARRIED_REQUEST_DEFAULTS: tuple[tuple[str, object], ...] = (("prompt_adapter_request", None),)
 
 
@@ -1983,27 +1794,6 @@ def uncarried_field_reason(req: object) -> Optional[str]:
                 "its dense sampling_params.embedding_bias shape/length requires C++ "
                 "tensor validation that sparse LogitBias cannot express"
             )
-        if getattr(sp, "use_beam_search", False):
-            best_of = getattr(sp, "best_of", None)
-            best_of_val = int(best_of) if best_of is not None else int(getattr(sp, "n", 1) or 1)
-            if best_of_val <= 1 and not getattr(sp, "beam_width_array", None):
-                return (
-                    "its sampling_params.use_beam_search=True with best_of<=1 and no "
-                    "beam_width_array cannot be distinguished from non-beam sampling in "
-                    "serve_engine.v1"
-                )
-        if getattr(sp, "logprob_rank", None) is None:
-            lp = getattr(sp, "logprobs", None)
-            plp = getattr(sp, "prompt_logprobs", None)
-            lp_simple = bool(getattr(sp, "logprobs_simple_format", False))
-            plp_simple = bool(getattr(sp, "prompt_logprobs_simple_format", False))
-            if (plp == 0 and plp_simple and lp is not None and not (lp == 0 and lp_simple)) or (
-                lp == 0 and lp_simple and plp is not None and not (plp == 0 and plp_simple)
-            ):
-                return (
-                    "conflicting logprobs_simple_format and prompt_logprobs_simple_format "
-                    "settings cannot be represented by the single OutputOptions.logprob_rank flag"
-                )
     mm_params = getattr(req, "multimodal_params", None)
     if mm_params is not None and not isinstance(mm_params, Mapping):
         if getattr(mm_params, "embeddings", None):
@@ -2029,7 +1819,7 @@ def encode_generation_requests(
     requests: Sequence[object],
     *,
     consumed_frame_seq: int = 0,
-    blob_store: Optional[LocalBlobStore] = None,
+    blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
     delivery_pref: Sequence[int] = (
         pb.common_pb2.TENSOR_DELIVERY_INLINE,
@@ -2090,7 +1880,7 @@ def _encode_requests_into(
     requests: Sequence[object],
     seen_handles: set[int],
     *,
-    blob_store: Optional[LocalBlobStore],
+    blob_store: Optional[_BlobStoreProtocol],
     session_id: int,
     delivery_pref: Sequence[int],
     max_inline_bytes: int,
@@ -2100,6 +1890,8 @@ def _encode_requests_into(
 
     for idx, req in enumerate(requests):
         if isinstance(req, pb.request_pb2.Request):
+            if not req.HasField("handle"):
+                raise ValueError("Request missing required handle")
             handle = int(req.handle)
             if handle in seen_handles:
                 raise ValueError(f"Duplicate handle {handle} within SubmitBatch")
@@ -2138,10 +1930,8 @@ def _encode_requests_into(
         req_id_str = str(getattr(req, "request_id", "") or "")
         if req_id_str:
             pb_req.request_id = req_id_str
-        if prompt_tokens:
-            pb_req.prompt_tokens.extend(prompt_tokens)
-        if enc_tokens:
-            pb_req.encoder_input_tokens.extend(enc_tokens)
+        _extend_sfixed32_tokens(pb_req.prompt_tokens, prompt_tokens)
+        _extend_sfixed32_tokens(pb_req.encoder_input_tokens, enc_tokens)
         pb_req.phase = phase
         pb_req.streaming = bool(getattr(req, "streaming", False))
         if disagg_msg is not None:
@@ -2152,6 +1942,20 @@ def _encode_requests_into(
             q_age = disagg_codec.queue_age_us_from_params(dp)
         if q_age is not None:
             pb_req.queue_age_us = int(q_age)
+
+        arr_time = getattr(req, "arrival_time", None)
+        if arr_time is not None:
+            arr_s = (
+                float(arr_time.total_seconds())
+                if hasattr(arr_time, "total_seconds")
+                else float(arr_time)
+            )
+            if arr_s >= 0.0:
+                pb_req.arrival_time_ns = int(round(arr_s * 1e9))
+        else:
+            arr_ns = getattr(req, "arrival_time_ns", None)
+            if arr_ns is not None:
+                pb_req.arrival_time_ns = int(arr_ns)
 
         # Sampling & Stop populated directly in-place on pb_req (avoids submessage CopyFrom).
         _encode_sampling_params(sp, pb_req.sampling)
@@ -2238,6 +2042,8 @@ def _decode_sampling_params(msg: ProtoMessage) -> dict[str, object]:
     ):
         out[fname] = getattr(msg, fname) if msg.HasField(fname) else None
     out["logit_bias"] = [(int(lb.token_id), float(lb.bias)) for lb in msg.logit_bias]
+    if msg.HasField("use_beam_search"):
+        out["use_beam_search"] = bool(msg.use_beam_search)
     return out
 
 
@@ -2254,9 +2060,15 @@ def _decode_stop_params(msg: ProtoMessage) -> dict[str, object]:
 
 
 def _decode_output_options(msg: ProtoMessage) -> dict[str, object]:
+    logprob_rank_val = bool(msg.logprob_rank) if msg.HasField("logprob_rank") else True
     return {
         "logprobs": int(msg.logprobs) if msg.HasField("logprobs") else None,
-        "logprob_rank": bool(msg.logprob_rank) if msg.HasField("logprob_rank") else True,
+        "logprob_rank": logprob_rank_val,
+        "prompt_logprob_rank": (
+            bool(msg.prompt_logprob_rank)
+            if msg.HasField("prompt_logprob_rank")
+            else logprob_rank_val
+        ),
         "prompt_logprobs": int(msg.prompt_logprobs) if msg.HasField("prompt_logprobs") else None,
         "tensors": {
             "context_logits": bool(msg.tensors.context_logits),
@@ -2287,7 +2099,7 @@ def _decode_guided(msg: ProtoMessage) -> Optional[dict[str, object]]:
 def _decode_multimodal(
     msg: ProtoMessage,
     *,
-    blob_store: Optional[LocalBlobStore],
+    blob_store: Optional[_BlobStoreProtocol],
     session_id: int,
     unlink_shm: bool,
     prefer_torch: bool,
@@ -2417,13 +2229,16 @@ def _decode_multimodal(
 def decode_request_proto(
     req: ProtoMessage,
     *,
-    blob_store: Optional[LocalBlobStore] = None,
+    blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
     unlink_shm: bool = False,
     prefer_torch: bool = True,
 ) -> DecodedRequest:
     """Decode one request_pb2.Request into a DecodedRequest."""
     from . import disagg_codec
+
+    if not req.HasField("handle"):
+        raise ValueError("Request missing required handle")
 
     disagg = disagg_codec.decode_request_disagg(req, prefer_torch=prefer_torch)
     sampling = _decode_sampling_params(req.sampling)
@@ -2556,6 +2371,7 @@ def decode_request_proto(
         kv=kv,
         mm=mm,
         disagg=disagg,
+        arrival_time_ns=int(req.arrival_time_ns) if req.HasField("arrival_time_ns") else None,
         raw_proto=req,
     )
 
@@ -2563,7 +2379,7 @@ def decode_request_proto(
 def decode_submit_batch(
     batch: ProtoMessage,
     *,
-    blob_store: Optional[LocalBlobStore] = None,
+    blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
     unlink_shm: bool = False,
     prefer_torch: bool = True,
@@ -2760,7 +2576,7 @@ def encode_prompt_logprobs(
     has_more: bool = False,
     max_inline_bytes: int = 0,
     delivery_pref: Sequence[int] = (pb.common_pb2.TENSOR_DELIVERY_INLINE,),
-    blob_store: Optional[LocalBlobStore] = None,
+    blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
     handle: Optional[int] = None,
 ) -> ProtoMessage:
@@ -2826,15 +2642,18 @@ def encode_prompt_logprobs(
                 out.shm.CopyFrom(loc)
                 if blob_store is not None and handle is not None:
                     blob_store.track_shm(session_id, handle, loc)
+                    _record_tracked_shm(blob_store, int(session_id), int(handle), loc)
                 else:
                     _record_untracked_shm(loc)
                 return out
             if pref == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH and blob_store is not None:
                 loc = blob_store.put_blob(raw, session_id=session_id, handle=handle)
+                _record_tracked_blob(blob_store, int(session_id), int(loc.blob_id))
                 out.blob.CopyFrom(loc)
                 return out
         if blob_store is not None:
             loc = blob_store.put_blob(raw, session_id=session_id, handle=handle)
+            _record_tracked_blob(blob_store, int(session_id), int(loc.blob_id))
             out.blob.CopyFrom(loc)
             return out
     return inline_msg
@@ -2843,7 +2662,7 @@ def encode_prompt_logprobs(
 def decode_prompt_logprobs(
     msg: ProtoMessage,
     *,
-    blob_store: Optional[LocalBlobStore] = None,
+    blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
     unlink_shm: bool = False,
     _allow_indirection: bool = True,
@@ -2917,15 +2736,18 @@ def decode_prompt_logprobs(
             if c0 == c1 and ranks[i] == 0:
                 entries.append(float(sampled[i]))
                 continue
-            d: dict[int, ZmqLogprob] = {}
+            tid = ids[i]
+            target_lp = sampled[i]
+            for ci in range(c0, c1):
+                if t_ids[ci] == tid:
+                    target_lp = t_lps[ci]
+            # Preserve native sampler invariant: target token is always the first dict key.
+            d: dict[int, ZmqLogprob] = {tid: ZmqLogprob(logprob=target_lp, rank=ranks[i] or None)}
             for r_idx, ci in enumerate(range(c0, c1), 1):
                 cid = t_ids[ci]
-                rk: Optional[int] = (
-                    (ranks[i] if ranks[i] != 0 else None) if cid == ids[i] else r_idx
-                )
-                d[cid] = ZmqLogprob(logprob=t_lps[ci], rank=rk)
-            if ids[i] not in d:
-                d[ids[i]] = ZmqLogprob(logprob=sampled[i], rank=ranks[i] or None)
+                if cid == tid:
+                    continue
+                d[cid] = ZmqLogprob(logprob=t_lps[ci], rank=r_idx)
             entries.append(d)
     else:
         entries = [
@@ -3007,7 +2829,7 @@ class ZmqStepResult:
 class _FastZmqStepResult:
     """Slotted hot-path ZmqStepResult constructed by C++ decode_step_server_message_fast.
 
-    Only the 12 per-step attributes occupy per-instance slots; cold/extra attributes resolve to
+    Only the 13 per-step attributes occupy per-instance slots; cold/extra attributes resolve to
     read-only class defaults matching ``ZmqStepResult``, avoiding 30+ unnecessary slot stores on
     every decoded decode step while remaining fully compatible with ``GenerationResult._handle_response``.
     """
@@ -3025,6 +2847,7 @@ class _FastZmqStepResult:
         "row_flags",
         "cached_tokens",
         "decoding_iter",
+        "avg_decoded_tokens_per_iter",
     )
 
     context_phase_params: object = None
@@ -3037,7 +2860,6 @@ class _FastZmqStepResult:
     additional_generation_outputs: Optional[dict[str, object]] = None
     request_perf_metrics: object = None
     time_breakdown_metrics: Optional[dict[str, object]] = None
-    avg_decoded_tokens_per_iter: Optional[float] = None
     per_pos_drafted: Optional[list[int]] = None
     per_pos_accepted: Optional[list[int]] = None
     spec_dec_totals: Optional[tuple[int, int]] = None
@@ -3116,14 +2938,15 @@ def _encode_timing(timing: object) -> ProtoMessage:
         eff_last_iter = max(raw_last_iter, raw_iter)
         msg = pb.output_pb2.RequestTiming(
             host_accept_ns=int(round(arr_s * 1e9)),
-            first_scheduled_us=max(0, int(round((sched_s - arr_s) * 1e6)))
-            if sched_s >= arr_s
-            else 0,
-            first_token_us=max(0, int(round((ft_s - arr_s) * 1e6))) if ft_s >= arr_s else 0,
-            last_token_us=max(0, int(round((lt_s - arr_s) * 1e6))) if lt_s >= arr_s else 0,
             first_iter=int(getattr(timing, "first_iter", 0) or 0),
             last_iter=eff_last_iter,
         )
+        if sched_s > 0.0:
+            msg.first_scheduled_us = max(0, int(round((sched_s - arr_s) * 1e6)))
+        if ft_s > 0.0:
+            msg.first_token_us = max(0, int(round((ft_s - arr_s) * 1e6)))
+        if lt_s > 0.0:
+            msg.last_token_us = max(0, int(round((lt_s - arr_s) * 1e6)))
         kv_start = getattr(tm, "kv_cache_transfer_start", None)
         kv_end = getattr(tm, "kv_cache_transfer_end", None)
         if (
@@ -3164,12 +2987,13 @@ def _encode_timing(timing: object) -> ProtoMessage:
                 lt_s = float(timing.get(RequestEventTiming.LAST_TOKEN_TIME, 0.0) or 0.0)
                 msg = pb.output_pb2.RequestTiming(
                     host_accept_ns=int(round(arr_s * 1e9)),
-                    first_scheduled_us=max(0, int(round((sched_s - arr_s) * 1e6)))
-                    if sched_s >= arr_s
-                    else 0,
-                    first_token_us=max(0, int(round((ft_s - arr_s) * 1e6))) if ft_s >= arr_s else 0,
-                    last_token_us=max(0, int(round((lt_s - arr_s) * 1e6))) if lt_s >= arr_s else 0,
                 )
+                if sched_s > 0.0:
+                    msg.first_scheduled_us = max(0, int(round((sched_s - arr_s) * 1e6)))
+                if ft_s > 0.0:
+                    msg.first_token_us = max(0, int(round((ft_s - arr_s) * 1e6)))
+                if lt_s > 0.0:
+                    msg.last_token_us = max(0, int(round((lt_s - arr_s) * 1e6)))
                 kv_s = float(timing.get(RequestEventTiming.KV_CACHE_TRANSFER_START, 0.0) or 0.0)
                 kv_e = float(timing.get(RequestEventTiming.KV_CACHE_TRANSFER_END, 0.0) or 0.0)
                 if kv_s > 0:
@@ -3191,14 +3015,18 @@ def _encode_timing(timing: object) -> ProtoMessage:
     eff_last_iter = max(raw_last_iter, raw_iter)
     msg = pb.output_pb2.RequestTiming(
         host_accept_ns=int(get_f("host_accept_ns", 0) or 0),
-        first_scheduled_us=int(get_f("first_scheduled_us", 0) or 0),
-        first_token_us=int(get_f("first_token_us", 0) or 0),
-        last_token_us=int(get_f("last_token_us", 0) or 0),
         kv_cache_hit_rate=float(get_f("kv_cache_hit_rate", 0.0) or 0.0),
         first_iter=int(get_f("first_iter", 0) or 0),
         last_iter=eff_last_iter,
     )
-    for opt_k in ("kv_transfer_start_us", "kv_transfer_end_us", "kv_transfer_bytes"):
+    for opt_k in (
+        "first_scheduled_us",
+        "first_token_us",
+        "last_token_us",
+        "kv_transfer_start_us",
+        "kv_transfer_end_us",
+        "kv_transfer_bytes",
+    ):
         v = get_f(opt_k)
         if v is not None:
             setattr(msg, opt_k, int(v))
@@ -3217,11 +3045,21 @@ def _encode_timing(timing: object) -> ProtoMessage:
     return msg
 
 
-def _encode_time_breakdown(tb: object, *, base_s: float = 0.0) -> ProtoMessage:
+def _encode_time_breakdown(
+    tb: object,
+    *,
+    base_s: float = 0.0,
+    max_inline_bytes: int = 0,
+    delivery_pref: Sequence[int] = (pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+    blob_store: Optional[_BlobStoreProtocol] = None,
+    session_id: int = 0,
+    handle: Optional[int] = None,
+) -> ProtoMessage:
     if isinstance(tb, pb.output_pb2.TimeBreakdown):
         return tb
     msg = pb.output_pb2.TimeBreakdown(
         steps_offset=int(tb.get("steps_offset", 0)),
+        ctx_chunks_offset=int(tb.get("ctx_chunks_offset", 0)),
         has_more=bool(tb.get("has_more", False)),
     )
     ctx_gpu_fwd = tb.get("ctx_gpu_forward_ms")
@@ -3276,28 +3114,63 @@ def _encode_time_breakdown(tb: object, *, base_s: float = 0.0) -> ProtoMessage:
             if gpu_smp is not None:
                 sm.gpu_sample_ms = float(gpu_smp)
             target.append(sm)
+
+    if max_inline_bytes > 0 and msg.ByteSize() > max_inline_bytes:
+        raw = msg.SerializeToString()
+        out = pb.output_pb2.TimeBreakdown()
+        for pref in delivery_pref:
+            if pref == pb.common_pb2.TENSOR_DELIVERY_SHM:
+                loc = wc.write_shm_bytes(raw)
+                out.shm.CopyFrom(loc)
+                if blob_store is not None and handle is not None:
+                    blob_store.track_shm(session_id, handle, loc)
+                    _record_tracked_shm(blob_store, int(session_id), int(handle), loc)
+                else:
+                    _record_untracked_shm(loc)
+                return out
+            if pref == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH and blob_store is not None:
+                loc = blob_store.put_blob(raw, session_id=session_id, handle=handle)
+                _record_tracked_blob(blob_store, int(session_id), int(loc.blob_id))
+                out.blob.CopyFrom(loc)
+                return out
+        if blob_store is not None:
+            loc = blob_store.put_blob(raw, session_id=session_id, handle=handle)
+            _record_tracked_blob(blob_store, int(session_id), int(loc.blob_id))
+            out.blob.CopyFrom(loc)
+            return out
     return msg
 
 
 def _extract_row_logprobs(
     lp_seq: Sequence[object] | None, tokens: Sequence[int]
-) -> tuple[Optional[list[float]], Optional[list[int]], Optional[list[list[tuple[int, float]]]]]:
-    """Convert per-token logprobs (list[float] or list[dict[int, Logprob]]) into columnar lists."""
+) -> tuple[
+    Optional[list[float]],
+    Optional[list[int]],
+    Optional[list[list[tuple[int, float]]]],
+    bool,
+]:
+    """Convert per-token logprobs (list[float] or list[dict[int, Logprob]]) into columnar lists.
+
+    Returns ``(sampled, ranks, topk, omit_first)`` where ``omit_first`` is True when
+    ``len(lp_seq) == len(tokens) - 1`` (disaggregated generation_only omitting token 0).
+    """
     if lp_seq is None or len(tokens) == 0:
-        return None, None, None
+        return None, None, None, False
     sampled: list[float] = []
     ranks: list[int] = []
     topk: list[list[tuple[int, float]]] = []
     has_rank = False
     has_topk = False
+    omit_first = False
     if len(lp_seq) > len(tokens):
         lp_seq = lp_seq[: len(tokens)]
         aligned_tokens = tokens
     elif len(lp_seq) == len(tokens) - 1:
         # Disaggregated generation_only without transferred first-token logprobs omits token 0.
-        # Encode a dedicated quiet-NaN sentinel aligned with token 0 so the wire column stays
-        # token-aligned without colliding with genuine canonical NaN logprobs.
-        sampled.append(_DISAGG_OMITTED_FIRST_LP_NAN)
+        # Pad slot 0 with ordinary NaN so columns stay token-aligned and signal omission via
+        # ROW_FLAG_OMIT_FIRST_LOGPROB.
+        omit_first = True
+        sampled.append(float("nan"))
         ranks.append(0)
         topk.append([])
         aligned_tokens = tokens[1:]
@@ -3321,7 +3194,36 @@ def _extract_row_logprobs(
             topk.append(cands)
         else:
             raise TypeError(f"Unsupported log_probs entry: {type(entry).__name__}")
-    return sampled, (ranks if has_rank else None), (topk if has_topk else None)
+    return sampled, (ranks if has_rank else None), (topk if has_topk else None), omit_first
+
+
+def _has_active_spec_dec_stats(drafted: object, accepted: object, totals: object) -> bool:
+    """Return True when speculative decoding counters contain any non-zero activity.
+
+    PyExecutor's ``prepare_response()`` attaches zero-filled ``per_pos_drafted`` /
+    ``per_pos_accepted`` lists (``[0] * 16``) to every decode step even without
+    speculative decoding. On non-final streaming rows, ignore all-zero placeholders
+    so ordinary decode steps stay on the RowExtra-free C++ fast path.
+    """
+    if drafted is not None:
+        try:
+            if any(int(x) != 0 for x in drafted):
+                return True
+        except (TypeError, ValueError):
+            return True
+    if accepted is not None:
+        try:
+            if any(int(x) != 0 for x in accepted):
+                return True
+        except (TypeError, ValueError):
+            return True
+    if totals is not None:
+        try:
+            if len(totals) >= 2 and (int(totals[0]) != 0 or int(totals[1]) != 0):
+                return True
+        except (TypeError, ValueError):
+            return True
+    return False
 
 
 def _ctx_chunk_stats_triple(res: object) -> tuple[int, int, int] | None:
@@ -3610,16 +3512,21 @@ def _build_frame_rows(
         pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
     ),
     max_inline_bytes: int = 256 * 1024,
-    blob_store: Optional[LocalBlobStore] = None,
+    blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
     prompt_token_ids_by_client: Optional[Mapping[int, Sequence[int]]] = None,
     first_gen_token_by_client: Optional[Mapping[int | tuple[int, int], int]] = None,
     suppress_ctx_chunks_cids: Optional[Collection[int]] = None,
+    beam_cids: Optional[Collection[int]] = None,
+    streaming_cids: Optional[Collection[int]] = None,
+    prompt_len_by_client: Optional[Mapping[int, int]] = None,
+    prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
 ) -> list[wc.FrameRow]:
     from . import disagg_codec
 
     frame_rows: list[wc.FrameRow] = []
     emitted_ctx_chunks_by_handle: dict[int, tuple[int, int, int]] = {}
+    batch_token_counts: dict[tuple[int, int], int] = {}
 
     for rsp in responses:
         if isinstance(rsp, wc.FrameRow):
@@ -3725,6 +3632,17 @@ def _build_frame_rows(
         decoding_iter = int(getattr(res, "decoding_iter", 0) or 0)
         cached_tokens = int(getattr(res, "cached_tokens", 0) or 0)
         explicit_flags = int(getattr(res, "row_flags", 0) or 0)
+        avg_d_raw = getattr(res, "avg_decoded_tokens_per_iter", None)
+        avg_d_val: Optional[float] = float(avg_d_raw) if avg_d_raw is not None else None
+        res_prompt_len_raw = getattr(res, "prompt_len", None)
+        if res_prompt_len_raw:
+            eff_prompt_len = int(res_prompt_len_raw)
+        elif prompt_len_by_client is not None and handle in prompt_len_by_client:
+            eff_prompt_len = int(prompt_len_by_client[handle])
+        else:
+            eff_prompt_len = int(res_prompt_len_raw or 0)
+        is_beam_handle = beam_cids is not None and handle in beam_cids
+        is_streaming_handle = streaming_cids is not None and handle in streaming_cids
 
         num_seqs = len(output_token_ids)
         for s_idx in range(num_seqs):
@@ -3743,16 +3661,30 @@ def _build_frame_rows(
             if is_req_done and s_idx == num_seqs - 1:
                 flags |= wc.ROW_FLAG_REQUEST_DONE
 
+            row_replace_from = replace_from
+            if is_beam_handle and row_replace_from == wc.NO_REPLACE_FROM and not context_done:
+                row_replace_from = 0
+
+            tok_count_key = (handle, seq_num)
+            prior_cnt = batch_token_counts.get(
+                tok_count_key,
+                prior_token_counts.get(tok_count_key, 0) if prior_token_counts is not None else 0,
+            )
+
             clp = None
             if cum_lps is not None and s_idx < len(cum_lps) and cum_lps[s_idx] is not None:
                 clp = float(cum_lps[s_idx])
 
-            lp_s, lp_r, lp_tk = (None, None, None)
+            lp_s, lp_r, lp_tk, omit_first_lp = (None, None, None, False)
             row_lp = None
             if log_probs is not None and s_idx < len(log_probs) and log_probs[s_idx] is not None:
                 row_lp = log_probs[s_idx]
                 if not context_done:
-                    lp_s, lp_r, lp_tk = _extract_row_logprobs(row_lp, toks)
+                    lp_s, lp_r, lp_tk, omit_first_lp = _extract_row_logprobs(row_lp, toks)
+            if lp_s is not None:
+                flags |= wc.ROW_FLAG_HAS_LOGPROBS
+                if omit_first_lp:
+                    flags |= wc.ROW_FLAG_OMIT_FIRST_LOGPROB
 
             # Lazily allocate RowExtra only when at least one cold field is emitted.
             extra: ProtoMessage | None = None
@@ -3794,7 +3726,7 @@ def _build_frame_rows(
             if has_prompt_info:
                 pi = _ensure_extra().prompt_info
                 pi.engine_request_id = int(getattr(rsp, "request_id", handle) or handle)
-                pi.prompt_len = int(getattr(res, "prompt_len", 0) or 0)
+                pi.prompt_len = eff_prompt_len
                 exp_pt = getattr(res, "expanded_prompt_tokens", None)
                 if exp_pt:
                     pi.expanded_prompt_tokens.extend(int(t) for t in exp_pt)
@@ -3853,7 +3785,12 @@ def _build_frame_rows(
                         inferred_ids = [
                             _infer_prompt_logprob_target_id(entry) for entry in plp_entries_list
                         ]
-                    plp = {"entries": plp_entries_list, "ids": inferred_ids, "start": 0}
+                    plp = {
+                        "entries": plp_entries_list,
+                        "ids": inferred_ids,
+                        "start": 0,
+                        "max_inline_bytes": max_inline_bytes,
+                    }
                 if plp is not None:
                     if isinstance(plp, pb.output_pb2.PromptLogprobs):
                         pi.prompt_logprobs.CopyFrom(plp)
@@ -3864,7 +3801,7 @@ def _build_frame_rows(
                                 plp["ids"],
                                 start=int(plp.get("start", 0)),
                                 has_more=bool(plp.get("has_more", False)),
-                                max_inline_bytes=int(plp.get("max_inline_bytes", 0)),
+                                max_inline_bytes=int(plp.get("max_inline_bytes", max_inline_bytes)),
                                 delivery_pref=tensor_delivery,
                                 blob_store=blob_store,
                                 session_id=session_id,
@@ -3878,9 +3815,7 @@ def _build_frame_rows(
                     pi.tensors.append(
                         pb.output_pb2.OutputTensor(
                             kind=pb.output_pb2.OUTPUT_TENSOR_KIND_CONTEXT_LOGITS,
-                            token_range=pb.common_pb2.TokenRange(
-                                begin=0, end=int(getattr(res, "prompt_len", 0) or 0)
-                            ),
+                            token_range=pb.common_pb2.TokenRange(begin=0, end=eff_prompt_len),
                             ref=encode_tensor_ref(
                                 ctx_logits,
                                 delivery_pref=tensor_delivery,
@@ -3946,15 +3881,21 @@ def _build_frame_rows(
                     )
                 _ensure_extra().tensors.append(out_tensor)
 
-            # Non-final streaming responses can carry generation_logits / additional_generation_outputs
-            # directly on LlmResult (without streaming_tensor_ranges); transport them on RowExtra.tensors.
-            if (flags & wc.ROW_FLAG_SEQ_FINAL) == 0 and not stream_segs and s_idx == 0:
+            # Output-aligned tensors for streaming requests (both non-final and SEQ_FINAL rows)
+            # and non-final rows go in RowExtra.tensors[] with token_range=[begin, end).
+            # ROUTED_EXPERTS stays in FinalInfo.tensors[] on SEQ_FINAL rows per output.proto.
+            emit_extra_gen_tensors = (
+                (is_streaming_handle or is_non_final_row) and not stream_segs and s_idx == 0
+            )
+            if emit_extra_gen_tensors:
+                seg_begin = prior_cnt
+                seg_end = seg_begin + len(toks)
                 stream_gen_logits = getattr(res, "generation_logits", None)
                 if stream_gen_logits is not None:
                     _ensure_extra().tensors.append(
                         pb.output_pb2.OutputTensor(
                             kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
-                            token_range=pb.common_pb2.TokenRange(begin=0, end=len(toks)),
+                            token_range=pb.common_pb2.TokenRange(begin=seg_begin, end=seg_end),
                             ref=encode_tensor_ref(
                                 stream_gen_logits,
                                 delivery_pref=tensor_delivery,
@@ -3969,7 +3910,7 @@ def _build_frame_rows(
                 stream_rexp = getattr(res, "routed_experts", None)
                 if stream_rexp is None and isinstance(stream_add_gen, Mapping):
                     stream_rexp = stream_add_gen.get("routed_experts")
-                if stream_rexp is not None:
+                if stream_rexp is not None and is_non_final_row:
                     _ensure_extra().tensors.append(
                         pb.output_pb2.OutputTensor(
                             kind=pb.output_pb2.OUTPUT_TENSOR_KIND_ROUTED_EXPERTS,
@@ -3992,6 +3933,7 @@ def _build_frame_rows(
                             pb.output_pb2.OutputTensor(
                                 kind=pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION,
                                 name=str(name),
+                                token_range=pb.common_pb2.TokenRange(begin=seg_begin, end=seg_end),
                                 ref=encode_tensor_ref(
                                     t,
                                     delivery_pref=tensor_delivery,
@@ -4003,6 +3945,31 @@ def _build_frame_rows(
                             )
                         )
 
+            # Intermediate streaming metrics on non-final rows (RowExtra.step_metrics)
+            if is_non_final_row:
+                step_perf = getattr(res, "request_perf_metrics", None)
+                if step_perf is None and wrapper_perf:
+                    step_perf = wrapper_perf
+                step_drafted = getattr(res, "per_pos_drafted", None)
+                step_accepted = getattr(res, "per_pos_accepted", None)
+                step_totals = getattr(res, "spec_dec_totals", None)
+                has_step_spec = _has_active_spec_dec_stats(step_drafted, step_accepted, step_totals)
+                if step_perf is not None or has_step_spec:
+                    sm = _ensure_extra().step_metrics
+                    if step_perf is not None:
+                        sm.timing.CopyFrom(_encode_timing(step_perf))
+                    if has_step_spec:
+                        spec_msg = pb.output_pb2.SpecDecodingStats()
+                        if step_drafted:
+                            spec_msg.drafted_per_pos.extend(int(x) for x in step_drafted)
+                        if step_accepted:
+                            spec_msg.accepted_per_pos.extend(int(x) for x in step_accepted)
+                        if step_totals is not None:
+                            # Native LlmResult.spec_dec_totals is (accepted, drafted)
+                            spec_msg.total_accepted = int(step_totals[0])
+                            spec_msg.total_drafted = int(step_totals[1])
+                        sm.spec.CopyFrom(spec_msg)
+
             # The context phase's handoff (CONTEXT_DONE)
             if s_idx == 0 and has_handoff:
                 handoff_lps: Sequence[object] | None = row_lp
@@ -4010,6 +3977,7 @@ def _build_frame_rows(
                     context_done
                     and num_seqs > 1
                     and log_probs is not None
+                    and len(log_probs) > 1
                     and getattr(res, "first_gen_log_probs", None) is None
                 ):
                     beam_entries = [
@@ -4040,39 +4008,47 @@ def _build_frame_rows(
                 )
 
             # FinalInfo on SEQ_FINAL
-            if (flags & wc.ROW_FLAG_SEQ_FINAL) != 0:
+            if not is_non_final_row:
                 fi = _ensure_extra().final_info
                 usage_d = getattr(res, "usage", None) or {}
-                fi.usage.prompt_tokens = int(
-                    usage_d.get("prompt_tokens", getattr(res, "prompt_len", 0) or 0)
-                )
-                fi.usage.completion_tokens = int(
-                    usage_d.get(
-                        "completion_tokens",
-                        0 if context_done else len(toks),
+                if "prompt_tokens" in usage_d and usage_d["prompt_tokens"] is not None:
+                    fi.usage.prompt_tokens = int(usage_d["prompt_tokens"])
+                else:
+                    fi.usage.prompt_tokens = eff_prompt_len
+                if "completion_tokens" in usage_d and usage_d["completion_tokens"] is not None:
+                    fi.usage.completion_tokens = int(usage_d["completion_tokens"])
+                elif context_done:
+                    fi.usage.completion_tokens = 0
+                elif is_streaming_handle and prior_token_counts is not None:
+                    fi.usage.completion_tokens = (
+                        len(toks) if is_beam_handle else (prior_cnt + len(toks))
                     )
-                )
+                else:
+                    fi.usage.completion_tokens = len(toks)
                 fi.usage.cached_tokens = int(usage_d.get("cached_tokens", cached_tokens))
                 if ctx_usage is not None:
                     fi.prefill_usage.CopyFrom(disagg_codec.encode_prefill_usage(ctx_usage))
                 _populate_ctx_chunk_stats(fi, res)
 
                 fi.decoding.decoding_iter = decoding_iter
-                avg_d = getattr(res, "avg_decoded_tokens_per_iter", None)
-                fi.decoding.avg_decoded_tokens_per_iter = float(avg_d if avg_d is not None else 0.0)
+                fi.decoding.avg_decoded_tokens_per_iter = float(
+                    avg_d_val if avg_d_val is not None else 0.0
+                )
 
                 drafted = getattr(res, "per_pos_drafted", None)
                 accepted = getattr(res, "per_pos_accepted", None)
                 totals = getattr(res, "spec_dec_totals", None)
                 if drafted is not None or accepted is not None or totals is not None:
+                    spec_msg = pb.output_pb2.SpecDecodingStats()
                     if drafted:
-                        fi.spec.drafted_per_pos.extend(int(x) for x in drafted)
+                        spec_msg.drafted_per_pos.extend(int(x) for x in drafted)
                     if accepted:
-                        fi.spec.accepted_per_pos.extend(int(x) for x in accepted)
+                        spec_msg.accepted_per_pos.extend(int(x) for x in accepted)
                     if totals is not None:
                         # Native LlmResult.spec_dec_totals is (accepted, drafted)
-                        fi.spec.total_accepted = int(totals[0])
-                        fi.spec.total_drafted = int(totals[1])
+                        spec_msg.total_accepted = int(totals[0])
+                        spec_msg.total_drafted = int(totals[1])
+                    fi.spec.CopyFrom(spec_msg)
 
                 perf = getattr(res, "request_perf_metrics", None)
                 if perf is None and wrapper_perf:
@@ -4105,11 +4081,31 @@ def _build_frame_rows(
                         if tb_times:
                             base_s = min(tb_times)
                             fi.timing.host_accept_ns = int(round(base_s * 1e9))
-                    fi.time_breakdown.CopyFrom(_encode_time_breakdown(tb, base_s=base_s))
+                    tb_max_inline = (
+                        int(tb.get("max_inline_bytes", max_inline_bytes))
+                        if isinstance(tb, Mapping)
+                        else 0
+                    )
+                    fi.time_breakdown.CopyFrom(
+                        _encode_time_breakdown(
+                            tb,
+                            base_s=base_s,
+                            max_inline_bytes=tb_max_inline,
+                            delivery_pref=tensor_delivery,
+                            blob_store=blob_store,
+                            session_id=session_id,
+                            handle=handle,
+                        )
+                    )
 
                 # Non-streaming final tensors (or routed_experts once on final)
                 gen_logits = getattr(res, "generation_logits", None)
-                if gen_logits is not None and not stream_segs and s_idx == 0:
+                if (
+                    gen_logits is not None
+                    and not stream_segs
+                    and not is_streaming_handle
+                    and s_idx == 0
+                ):
                     fi.tensors.append(
                         pb.output_pb2.OutputTensor(
                             kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
@@ -4142,7 +4138,7 @@ def _build_frame_rows(
                             ),
                         )
                     )
-                if add_gen and not stream_segs and s_idx == 0:
+                if add_gen and not stream_segs and not is_streaming_handle and s_idx == 0:
                     for name, t in add_gen.items():
                         if rexp is not None and str(name) == "routed_experts":
                             continue
@@ -4164,6 +4160,11 @@ def _build_frame_rows(
                 if cancel_r:
                     fi.cancel_reason = cancel_r
 
+            if is_streaming_handle and not context_done:
+                batch_token_counts[tok_count_key] = (
+                    len(toks) if is_beam_handle else (prior_cnt + len(toks))
+                )
+
             frame_rows.append(
                 wc.FrameRow(
                     handle=handle,
@@ -4172,10 +4173,11 @@ def _build_frame_rows(
                     finish=finish_code,
                     row_flags=flags,
                     stop_index=stop_index,
-                    replace_from=replace_from,
+                    replace_from=row_replace_from,
                     cum_logprob=clp,
                     decoding_iter=decoding_iter,
                     cached_tokens=cached_tokens,
+                    avg_decoded_tokens_per_iter=avg_d_val,
                     lp_sampled=lp_s,
                     lp_rank=lp_r,
                     lp_topk=lp_tk,
@@ -4202,11 +4204,15 @@ def encode_step_responses_bytes(
         pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
     ),
     max_inline_bytes: int = 256 * 1024,
-    blob_store: Optional[LocalBlobStore] = None,
+    blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
     prompt_token_ids_by_client: Optional[Mapping[int, Sequence[int]]] = None,
     first_gen_token_by_client: Optional[Mapping[int | tuple[int, int], int]] = None,
     suppress_ctx_chunks_cids: Optional[Collection[int]] = None,
+    beam_cids: Optional[Collection[int]] = None,
+    streaming_cids: Optional[Collection[int]] = None,
+    prompt_len_by_client: Optional[Mapping[int, int]] = None,
+    prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
     backend: str | None = None,
 ) -> bytes:
     """Encode step responses directly into serialized ServerMessage{frame} bytes.
@@ -4216,7 +4222,7 @@ def encode_step_responses_bytes(
     bytes without a Frame.FromString / ServerMessage.SerializeToString round-trip.
     """
     ts = emit_time_ns or time.monotonic_ns()
-    if not acks and not iteration_stats and not lora_set_changed:
+    if not acks and not iteration_stats and not lora_set_changed and not beam_cids:
         native = _native.resolve(backend)
         if native is not None and hasattr(native, "encode_step_fast"):
             if suppress_ctx_chunks_cids is not None:
@@ -4263,6 +4269,10 @@ def encode_step_responses_bytes(
             prompt_token_ids_by_client=prompt_token_ids_by_client,
             first_gen_token_by_client=first_gen_token_by_client,
             suppress_ctx_chunks_cids=suppress_ctx_chunks_cids,
+            beam_cids=beam_cids,
+            streaming_cids=streaming_cids,
+            prompt_len_by_client=prompt_len_by_client,
+            prior_token_counts=prior_token_counts,
         )
         out = wc.encode_frame_bytes(
             frame_rows,
@@ -4306,11 +4316,15 @@ def encode_step_responses(
         pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
     ),
     max_inline_bytes: int = 256 * 1024,
-    blob_store: Optional[LocalBlobStore] = None,
+    blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
     prompt_token_ids_by_client: Optional[Mapping[int, Sequence[int]]] = None,
     first_gen_token_by_client: Optional[Mapping[int | tuple[int, int], int]] = None,
     suppress_ctx_chunks_cids: Optional[Collection[int]] = None,
+    beam_cids: Optional[Collection[int]] = None,
+    streaming_cids: Optional[Collection[int]] = None,
+    prompt_len_by_client: Optional[Mapping[int, int]] = None,
+    prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
 ) -> ProtoMessage:
     """Encode step responses (LlmResponse / ZmqStepResponse / dict) into ServerMessage(frame=...).
 
@@ -4336,6 +4350,10 @@ def encode_step_responses(
             prompt_token_ids_by_client=prompt_token_ids_by_client,
             first_gen_token_by_client=first_gen_token_by_client,
             suppress_ctx_chunks_cids=suppress_ctx_chunks_cids,
+            beam_cids=beam_cids,
+            streaming_cids=streaming_cids,
+            prompt_len_by_client=prompt_len_by_client,
+            prior_token_counts=prior_token_counts,
         )
         frame = wc.encode_frame(
             frame_rows,
@@ -4370,14 +4388,18 @@ def encode_step_responses(
 def _decode_timing(msg: ProtoMessage) -> dict[str, object]:
     out: dict[str, object] = {
         "host_accept_ns": int(msg.host_accept_ns),
-        "first_scheduled_us": int(msg.first_scheduled_us),
-        "first_token_us": int(msg.first_token_us),
-        "last_token_us": int(msg.last_token_us),
         "kv_cache_hit_rate": float(msg.kv_cache_hit_rate),
         "first_iter": int(msg.first_iter),
         "last_iter": int(msg.last_iter),
     }
-    for opt_k in ("kv_transfer_start_us", "kv_transfer_end_us", "kv_transfer_bytes"):
+    for opt_k in (
+        "first_scheduled_us",
+        "first_token_us",
+        "last_token_us",
+        "kv_transfer_start_us",
+        "kv_transfer_end_us",
+        "kv_transfer_bytes",
+    ):
         if msg.HasField(opt_k):
             out[opt_k] = int(getattr(msg, opt_k))
     if msg.HasField("kv_blocks"):
@@ -4390,7 +4412,50 @@ def _decode_timing(msg: ProtoMessage) -> dict[str, object]:
     return out
 
 
-def _decode_time_breakdown(msg: ProtoMessage) -> dict[str, object]:
+def _decode_time_breakdown(
+    msg: ProtoMessage,
+    *,
+    blob_store: Optional[_BlobStoreProtocol] = None,
+    session_id: int = 0,
+    unlink_shm: bool = False,
+    _allow_indirection: bool = True,
+) -> dict[str, object]:
+    ref_kind = msg.WhichOneof("payload_ref")
+    if ref_kind == "shm":
+        if not _allow_indirection:
+            raise ValueError("Nested TimeBreakdown.shm indirection is not allowed")
+        raw = wc.read_shm_bytes(msg.shm, unlink=unlink_shm)
+        inner = pb.output_pb2.TimeBreakdown()
+        try:
+            inner.ParseFromString(raw)
+        except DecodeError as exc:
+            raise ValueError(f"Malformed indirect TimeBreakdown.shm payload: {exc}") from exc
+        return _decode_time_breakdown(
+            inner,
+            blob_store=blob_store,
+            session_id=session_id,
+            _allow_indirection=False,
+        )
+    if ref_kind == "blob":
+        if not _allow_indirection:
+            raise ValueError("Nested TimeBreakdown.blob indirection is not allowed")
+        if blob_store is None:
+            raise ValueError("Cannot decode TimeBreakdown.blob without blob_store")
+        raw, digest = blob_store.get_blob(msg.blob.blob_id, session_id=session_id)
+        if msg.blob.digest and bytes(msg.blob.digest) != digest:
+            raise ValueError("TimeBreakdown blob SHA-256 verification failed")
+        inner = pb.output_pb2.TimeBreakdown()
+        try:
+            inner.ParseFromString(raw)
+        except DecodeError as exc:
+            raise ValueError(f"Malformed indirect TimeBreakdown.blob payload: {exc}") from exc
+        return _decode_time_breakdown(
+            inner,
+            blob_store=blob_store,
+            session_id=session_id,
+            _allow_indirection=False,
+        )
+
     def _dec_step(st: ProtoMessage) -> dict[str, object]:
         d: dict[str, object] = {
             "forward_start_us": int(st.forward_start_us),
@@ -4411,6 +4476,7 @@ def _decode_time_breakdown(msg: ProtoMessage) -> dict[str, object]:
         "steps": [_dec_step(s) for s in msg.steps],
         "ctx_chunks": [_dec_step(s) for s in msg.ctx_chunks],
         "steps_offset": int(msg.steps_offset),
+        "ctx_chunks_offset": int(msg.ctx_chunks_offset),
         "has_more": bool(msg.has_more),
     }
     if msg.HasField("ctx_gpu_forward_ms"):
@@ -4424,7 +4490,7 @@ def _decode_frame_rows(
     rows: Sequence[wc.FrameRow],
     fseq: int,
     *,
-    blob_store: Optional[LocalBlobStore] = None,
+    blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
     unlink_shm: bool = False,
     prefer_torch: bool = True,
@@ -4438,9 +4504,12 @@ def _decode_frame_rows(
 
     for row in rows:
         extra = row.extra
-        # Error termination row
-        if row.finish == pb.common_pb2.FINISH_REASON_ERROR:
-            err_msg = "Engine error"
+        # Error termination row (or unknown finish enum value treated as ERROR per common.proto)
+        if row.finish == pb.common_pb2.FINISH_REASON_ERROR or row.finish not in fr_map:
+            if row.finish == pb.common_pb2.FINISH_REASON_ERROR:
+                err_msg = "Engine error"
+            else:
+                err_msg = f"Unknown finish reason code {row.finish}"
             err_info: dict[str, object] = {
                 "code": int(pb.common_pb2.ERROR_CODE_INTERNAL),
                 "retry_scope": int(pb.common_pb2.RETRY_SCOPE_NONE),
@@ -4456,6 +4525,8 @@ def _decode_frame_rows(
                     "message": e.message,
                     "engine_fatal": bool(e.engine_fatal),
                 }
+            if unlink_shm and extra is not None:
+                unlink_untracked_shm(shm_locations_in(extra))
             responses.append(
                 ZmqStepResponse(
                     client_id=row.handle,
@@ -4477,32 +4548,28 @@ def _decode_frame_rows(
                 rk = row.lp_rank[ti] if row.lp_rank is not None else 0
                 cands = row.lp_topk[ti] if row.lp_topk is not None else []
                 if cands or rk != 0:
-                    d: dict[int, ZmqLogprob] = {}
+                    target_lp = sampled_lp
+                    for cid, clp in cands:
+                        if cid == tok_id:
+                            target_lp = clp
+                    # Preserve native sampler invariant: sampled token is always the first dict key.
+                    d: dict[int, ZmqLogprob] = {
+                        tok_id: ZmqLogprob(logprob=target_lp, rank=rk or None)
+                    }
                     for r_idx, (cid, clp) in enumerate(cands, 1):
-                        d[cid] = ZmqLogprob(
-                            logprob=clp, rank=(rk if rk != 0 else None) if cid == tok_id else r_idx
-                        )
-                    if tok_id not in d:
-                        d[tok_id] = ZmqLogprob(logprob=sampled_lp, rank=rk or None)
+                        if cid == tok_id:
+                            continue
+                        d[cid] = ZmqLogprob(logprob=clp, rank=r_idx)
                     per_tok.append(d)
                 else:
                     per_tok.append(sampled_lp)
-            # Strip the leading quiet-NaN sentinel inserted by _extract_row_logprobs when
-            # disaggregated generation_only omits logprobs for token 0 (len(lp_seq) == len(tokens) - 1).
-            if (
-                len(per_tok) == len(row.tokens)
-                and len(per_tok) >= 1
-                and isinstance(per_tok[0], float)
-                and _is_disagg_omitted_first_lp_nan(per_tok[0])
-                and (row.lp_rank is None or row.lp_rank[0] == 0)
-                and (row.lp_topk is None or not row.lp_topk[0])
-            ):
+            # Strip slot 0 padding inserted by _extract_row_logprobs when disaggregated
+            # generation_only omits logprobs for token 0 (len(lp_seq) == len(tokens) - 1).
+            if bool(row.row_flags & wc.ROW_FLAG_OMIT_FIRST_LOGPROB) and len(per_tok) >= 1:
                 per_tok = per_tok[1:]
             log_probs_out = [per_tok]
 
-        fr_enum = fr_map.get(row.finish)
-        if fr_enum is None:
-            fr_enum = ZmqFinishReason(row.finish)
+        fr_enum = fr_map[row.finish]
         res = ZmqStepResult(
             is_final=bool(row.row_flags & wc.ROW_FLAG_SEQ_FINAL),
             is_request_done=bool(row.row_flags & wc.ROW_FLAG_REQUEST_DONE),
@@ -4516,6 +4583,7 @@ def _decode_frame_rows(
             row_flags=row.row_flags,
             cached_tokens=row.cached_tokens,
             decoding_iter=row.decoding_iter,
+            avg_decoded_tokens_per_iter=row.avg_decoded_tokens_per_iter,
         )
 
         req_id = row.handle
@@ -4588,6 +4656,18 @@ def _decode_frame_rows(
                             res.additional_generation_outputs = {}
                         res.additional_generation_outputs[name] = decoded_t
 
+            if extra.HasField("step_metrics"):
+                sm = extra.step_metrics
+                if sm.HasField("timing"):
+                    res.request_perf_metrics = _decode_timing(sm.timing)
+                if sm.HasField("spec"):
+                    res.per_pos_drafted = list(sm.spec.drafted_per_pos)
+                    res.per_pos_accepted = list(sm.spec.accepted_per_pos)
+                    res.spec_dec_totals = (
+                        int(sm.spec.total_accepted),
+                        int(sm.spec.total_drafted),
+                    )
+
             if extra.HasField("final_info"):
                 fi = extra.final_info
                 if fi.HasField("usage"):
@@ -4605,7 +4685,13 @@ def _decode_frame_rows(
                 if fi.HasField("decoding"):
                     if fi.decoding.decoding_iter:
                         res.decoding_iter = int(fi.decoding.decoding_iter)
-                    res.avg_decoded_tokens_per_iter = float(fi.decoding.avg_decoded_tokens_per_iter)
+                    if (
+                        fi.decoding.avg_decoded_tokens_per_iter
+                        or res.avg_decoded_tokens_per_iter is None
+                    ):
+                        res.avg_decoded_tokens_per_iter = float(
+                            fi.decoding.avg_decoded_tokens_per_iter
+                        )
                 if fi.HasField("spec"):
                     res.per_pos_drafted = list(fi.spec.drafted_per_pos)
                     res.per_pos_accepted = list(fi.spec.accepted_per_pos)
@@ -4616,7 +4702,12 @@ def _decode_frame_rows(
                 if fi.HasField("timing"):
                     res.request_perf_metrics = _decode_timing(fi.timing)
                 if fi.HasField("time_breakdown"):
-                    res.time_breakdown_metrics = _decode_time_breakdown(fi.time_breakdown)
+                    res.time_breakdown_metrics = _decode_time_breakdown(
+                        fi.time_breakdown,
+                        blob_store=blob_store,
+                        session_id=session_id,
+                        unlink_shm=unlink_shm,
+                    )
                 if fi.cancel_reason:
                     res.cancel_reason = int(fi.cancel_reason)
                 for out_tensor in fi.tensors:
@@ -4704,11 +4795,12 @@ def decode_step_server_message_bytes(
     payload: bytes,
     *,
     results_map: Mapping[int, object] | None = None,
-    blob_store: Optional[LocalBlobStore] = None,
+    blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
     unlink_shm: bool = False,
     prefer_torch: bool = True,
     backend: str | None = None,
+    frame_metadata_out: Optional[dict[str, object]] = None,
 ) -> tuple[Optional[int], list[ZmqStepResponse], bool]:
     """Decode serialized ``ServerMessage`` bytes directly without protobuf round-trips.
 
@@ -4716,6 +4808,8 @@ def decode_step_server_message_bytes(
     ``ServerMessage`` carries a non-frame payload, and ``pre_finalized`` is True when the native
     C++ fast path already applied beam coalescing, ``is_final = is_request_done``, and
     ``logprobs_simple_format`` collapsing (so no RowExtra post-processing is needed).
+    When ``frame_metadata_out`` is supplied, piggybacked ``acks``, ``iteration_stats``, and
+    ``lora_set_changed`` lists from the decoded ``Frame`` are stored in it.
     """
     native = _native.resolve(backend)
     if native is not None and hasattr(native, "decode_step_server_message_fast"):
@@ -4729,11 +4823,19 @@ def decode_step_server_message_bytes(
         )
         if fast is not None:
             fseq, rsps = fast
+            if frame_metadata_out is not None:
+                frame_metadata_out["acks"] = []
+                frame_metadata_out["iteration_stats"] = []
+                frame_metadata_out["lora_set_changed"] = []
             return int(fseq), rsps, True
 
     kind, decoded = wc.parse_server_message(payload, backend=backend)
     if kind != "frame" or not isinstance(decoded, wc.DecodedFrame):
         return None, [], False
+    if frame_metadata_out is not None:
+        frame_metadata_out["acks"] = decoded.acks
+        frame_metadata_out["iteration_stats"] = decoded.iteration_stats
+        frame_metadata_out["lora_set_changed"] = decoded.lora_set_changed
     rsps = _decode_frame_rows(
         decoded.rows,
         int(decoded.frame_seq),
@@ -4748,7 +4850,7 @@ def decode_step_server_message_bytes(
 def decode_step_frame(
     frame: ProtoMessage,
     *,
-    blob_store: Optional[LocalBlobStore] = None,
+    blob_store: Optional[_BlobStoreProtocol] = None,
     session_id: int = 0,
     unlink_shm: bool = False,
     prefer_torch: bool = True,
@@ -4775,10 +4877,8 @@ def decode_step_frame(
 
 
 __all__ = [
-    "BlobRecord",
     "DecodedCancelBatch",
     "DecodedRequest",
-    "LocalBlobStore",
     "RawTensor",
     "ZmqFinishReason",
     "ZmqLogprob",
@@ -4800,5 +4900,4 @@ __all__ = [
     "encode_step_responses",
     "encode_step_responses_bytes",
     "encode_tensor_ref",
-    "materialize_embedding_bias",
 ]

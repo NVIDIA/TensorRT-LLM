@@ -92,9 +92,11 @@ class _RequestSender:
     request queue's socket, which is not thread-safe, and it also sends the
     worker's shutdown sentinel.
 
-    With TLLM_ENGINE_PROTO_MODE=auto|strict, ``send`` also takes a signed
-    serve_engine.v1 frame (RawServeEngineFrame), which the thread sends on its
-    own, in order with the pickled payloads around it.
+    With TLLM_ENGINE_PROTO_MODE=auto|strict, ``send`` also takes signed
+    serve_engine.v1 frames (RawServeEngineFrame). Consecutive CLIENT_MESSAGE
+    SubmitBatch frames sharing the same sub_tag are merged into a single signed
+    SubmitBatch frame; other raw frames are sent individually in order with the
+    pickled payloads around them.
 
     Trade-off: the sender thread must take the GIL before it can send. While
     the submitting thread keeps running Python, for example a busy
@@ -209,12 +211,18 @@ class _RequestSender:
                     self._stopping = True
                     send_sentinel = self._send_sentinel
                     break
-                raw_frame: Optional[RawServeEngineFrame] = None
-                raw_on_drop: Optional[Callable[[], None]] = None
+                raw_frames: List[RawServeEngineFrame] = []
+                raw_on_drops: List[Optional[Callable[[], None]]] = []
                 batch: List[bytes] = []
                 batch_on_drops: List[Callable[[], None]] = []
                 if isinstance(self._pending[0][0], RawServeEngineFrame):
-                    raw_frame, raw_on_drop = self._pending.popleft()
+                    while (self._pending
+                           and len(raw_frames) < self.MAX_BATCH_SIZE
+                           and isinstance(self._pending[0][0],
+                                          RawServeEngineFrame)):
+                        item_frame, item_on_drop = self._pending.popleft()
+                        raw_frames.append(item_frame)
+                        raw_on_drops.append(item_on_drop)
                 else:
                     while (self._pending and len(batch) < self.MAX_BATCH_SIZE
                            and not isinstance(self._pending[0][0],
@@ -223,20 +231,39 @@ class _RequestSender:
                         batch.append(item_payload)
                         if item_on_drop is not None:
                             batch_on_drops.append(item_on_drop)
-            try:
-                if raw_frame is not None:
-                    self._request_queue.send_raw(raw_frame.data)
+            if raw_frames:
+                merged_data: Optional[bytes] = None
+                if len(raw_frames) > 1:
+                    zmq_q = getattr(self._request_queue, "queue",
+                                    self._request_queue)
+                    hmac_key = getattr(zmq_q, "hmac_key", None)
+                    if hmac_key:
+                        from .zmq_wire import merge_raw_submit_frames
+                        merged_data = merge_raw_submit_frames(
+                            raw_frames, hmac_key)
+                if merged_data is not None:
+                    try:
+                        self._request_queue.send_raw(merged_data)
+                    except Exception as e:
+                        for cb in raw_on_drops:
+                            self._invoke_on_drop(cb)
+                        self._error_queue.put_nowait(e)
                 else:
+                    for idx, frame in enumerate(raw_frames):
+                        try:
+                            self._request_queue.send_raw(frame.data)
+                        except Exception as e:
+                            self._invoke_on_drop(raw_on_drops[idx])
+                            self._error_queue.put_nowait(e)
+            else:
+                try:
                     self._request_queue.put(batch)
-            except Exception as e:
-                if raw_frame is not None:
-                    self._invoke_on_drop(raw_on_drop)
-                else:
+                except Exception as e:
                     for cb in batch_on_drops:
                         self._invoke_on_drop(cb)
-                # The payloads are already serialized, so this is a transport
-                # error, which the proxy treats as fatal.
-                self._error_queue.put_nowait(e)
+                    # The payloads are already serialized, so this is a transport
+                    # error, which the proxy treats as fatal.
+                    self._error_queue.put_nowait(e)
         if send_sentinel:
             # A bare None, not a batch: the worker stops at a top-level None.
             try:
@@ -311,6 +338,9 @@ class GenerationExecutorProxy(GenerationExecutor):
     _serve_engine_wire_mode: str = "off"
     # Per-instance wire sequence tracking key (None for bare __new__() test instances).
     _wire_session_key: object = None
+    # Deferred shutdown sentinel delivery failure recorded in pre_shutdown() and
+    # raised at the end of shutdown() after full resource teardown completes.
+    _shutdown_sentinel_error: Optional[BaseException] = None
 
     def __init__(
         self,
@@ -326,6 +356,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         self.workers_started = False
         self._request_sender = None
         self._multi_frontend_ipc_dir: Optional[str] = None
+        self._shutdown_sentinel_error: Optional[BaseException] = None
         proxy_start = time.perf_counter()
         logger.info(f"[startup][pid={os.getpid()}] executor_proxy: start")
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
@@ -610,6 +641,9 @@ class GenerationExecutorProxy(GenerationExecutor):
             except Exception as e:  # noqa: BLE001 - best-effort cleanup
                 logger.debug(
                     f"MPI session exit-join release failed (ignored): {e!r}")
+        # Unlink any outstanding request-side SHM segments whose worker died
+        # before reading the queued frame.
+        self._cleanup_proxy_pending_shm()
 
     def _handle_worker_death(self, error: BaseException) -> None:
         """Event-driven worker-death handler.
@@ -1331,7 +1365,17 @@ class GenerationExecutorProxy(GenerationExecutor):
         # case (a); keep both behaviours explicit.
         send_sentinel = not self.mpi_futures or any(not f.done()
                                                     for f in self.mpi_futures)
-        self._close_request_sender(send_sentinel=send_sentinel)
+        try:
+            self._close_request_sender(send_sentinel=send_sentinel)
+        except Exception as exc:
+            # Record sentinel delivery failure so shutdown() still runs full
+            # resource teardown (sockets, IPC dir, wire state, MPI session)
+            # before surfacing the error.
+            if getattr(self, "_shutdown_sentinel_error", None) is None:
+                self._shutdown_sentinel_error = exc
+            logger.error(
+                f"Failed to deliver shutdown sentinel during pre_shutdown: {exc}"
+            )
 
     def _send_request(self, request: object) -> bool:
         """Send a request to the rank-0 worker.
@@ -1414,6 +1458,16 @@ class GenerationExecutorProxy(GenerationExecutor):
             shutil.rmtree(ipc_dir, ignore_errors=True)
             self._multi_frontend_ipc_dir = None
 
+    def _cleanup_proxy_pending_shm(self) -> None:
+        if self._serve_engine_wire_mode != "off":
+            session_key = getattr(self, "_wire_session_key", None)
+            if session_key is not None:
+                if sys is None or sys.is_finalizing():
+                    return
+                from .zmq_wire import cleanup_proxy_pending_shm
+                cleanup_proxy_pending_shm(getattr(self, "_frontend_id", 0),
+                                          session_key=session_key)
+
     def _reset_proxy_wire_state(self) -> None:
         if self._serve_engine_wire_mode != "off":
             session_key = getattr(self, "_wire_session_key", None)
@@ -1426,9 +1480,15 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def shutdown(self):
         if not getattr(self, "workers_started", False):
-            self._close_request_sender()
+            sentinel_err: Optional[BaseException] = None
+            try:
+                self._close_request_sender()
+            except Exception as exc:
+                sentinel_err = exc
             self._cleanup_multi_frontend_ipc_dir()
             self._reset_proxy_wire_state()
+            if sentinel_err is not None:
+                raise sentinel_err
             return
 
         if not self.doing_shutdown:
@@ -1533,10 +1593,16 @@ class GenerationExecutorProxy(GenerationExecutor):
                 self.mpi_session.shutdown()
 
         # Process the errors in-case error during shutting down the threads
-        self._handle_background_error()
+        try:
+            self._handle_background_error()
+        finally:
+            if enable_llm_debug():
+                print_alive_threads()
 
-        if enable_llm_debug():
-            print_alive_threads()
+        sentinel_err = getattr(self, "_shutdown_sentinel_error", None)
+        if sentinel_err is not None:
+            self._shutdown_sentinel_error = None
+            raise sentinel_err
 
     def submit(self, request: GenerationRequest) -> GenerationResult:
         """Low-level API to the executor.
@@ -1996,13 +2062,19 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
     def shutdown(self):
         self.pre_shutdown()
         # Send the cancels queued by pre_shutdown before the lane goes idle.
-        self._close_request_sender()
+        close_err: Optional[BaseException] = None
+        try:
+            self._close_request_sender()
+        except Exception as exc:
+            close_err = exc
         if self.rpc_client is not None:
             self.rpc_client.close()
             self.rpc_client = None
         if self._worker_process_monitor is not None:
             self._worker_process_monitor.close()
         self._reset_proxy_wire_state()
+        if close_err is not None:
+            raise close_err
         # The dispatch thread blocks on result_queue.get(); it is a daemon
         # ManagedThread that exits with the process or on the worker's
         # per-lane None sentinel at engine teardown. Closing its socket from

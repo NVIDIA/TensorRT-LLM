@@ -15,10 +15,17 @@ import dataclasses
 import enum
 import os
 import struct
+import sys
 import types
+from pathlib import Path
 from typing import Optional
 
 import pytest
+
+__extra_import_path__ = ["."]
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _zmq_wire_test_helpers import LocalBlobStore  # noqa: E402
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
@@ -1237,15 +1244,17 @@ def test_ctx_chunk_stats_and_request_edge_cases() -> None:
     from tensorrt_llm.executor.zmq_wire.codec import uncarried_field_reason
     from tensorrt_llm.sampling_params import SamplingParams
 
-    # use_beam_search=True with best_of<=1 and no beam_width_array is uncarried.
+    # Explicit use_beam_search=True with best_of<=1 and no beam_width_array is now carried
+    # directly via SamplingParams.use_beam_search=True.
     req_beam1 = _MockGenerationRequest(
         prompt_token_ids=[1, 2],
         sampling_params=_MockSamplingParams(use_beam_search=True, n=1, best_of=1),
         id=901,
     )
-    reason = uncarried_field_reason(req_beam1)
-    assert reason is not None and "use_beam_search" in reason
-    # With beam_width_array or best_of > 1 it remains carryable.
+    assert uncarried_field_reason(req_beam1) is None
+    dec_beam1 = _decode_one(req_beam1)
+    assert dec_beam1.sampling.get("use_beam_search") is True
+    # With beam_width_array or best_of > 1 it also remains carryable.
     req_bwa = _MockGenerationRequest(
         prompt_token_ids=[1, 2],
         sampling_params=_MockSamplingParams(
@@ -1889,19 +1898,18 @@ def test_unsupported_result_reason_checks_non_empty_beams_even_when_another_beam
 
 
 def test_encode_output_options_prompt_logprobs_simple_format_logprob_rank() -> None:
-    """prompt_logprobs_simple_format sets logprob_rank=False only when non-conflicting."""
+    """prompt_logprobs_simple_format sets independent prompt_logprob_rank=False without conflict."""
     from tensorrt_llm.executor.zmq_wire.codec import _encode_output_options, uncarried_field_reason
-    from tensorrt_llm.executor.zmq_wire.transport import StrictProtoWireError
 
     sp_prompt_only = _MockSamplingParams(prompt_logprobs=0, prompt_logprobs_simple_format=True)
     pb_req = encode_generation_requests(
         [_MockGenerationRequest([1, 2], sp_prompt_only, id=970)]
     ).submit_batch.requests[0]
-    assert pb_req.output.HasField("logprob_rank")
-    assert pb_req.output.logprob_rank is False
+    assert not pb_req.output.HasField("logprob_rank")
+    assert pb_req.output.HasField("prompt_logprob_rank")
+    assert pb_req.output.prompt_logprob_rank is False
 
-    # Conflicting simple_format + top-k > 0 on the opposite side must NOT set logprob_rank=False
-    # and is reported by uncarried_field_reason so auto mode falls back cleanly.
+    # Independent prompt_logprob_rank allows simple_format on one side and top-k > 0 on the other.
     sp_gen_topk = _MockSamplingParams(
         logprobs=2,
         logprobs_simple_format=False,
@@ -1909,11 +1917,14 @@ def test_encode_output_options_prompt_logprobs_simple_format_logprob_rank() -> N
         prompt_logprobs_simple_format=True,
     )
     req_gen_topk = _MockGenerationRequest([1, 2], sp_gen_topk, id=971)
-    assert uncarried_field_reason(req_gen_topk) is not None
+    assert uncarried_field_reason(req_gen_topk) is None
     out_gen_topk = _encode_output_options(sp_gen_topk, req_gen_topk)
-    assert out_gen_topk is not None and not out_gen_topk.HasField("logprob_rank")
-    with pytest.raises(StrictProtoWireError, match="logprob_rank"):
-        encode_generation_requests([req_gen_topk])
+    assert out_gen_topk is not None
+    assert not out_gen_topk.HasField("logprob_rank")
+    assert out_gen_topk.HasField("prompt_logprob_rank")
+    assert out_gen_topk.prompt_logprob_rank is False
+    pb_gen_topk = encode_generation_requests([req_gen_topk]).submit_batch.requests[0]
+    assert pb_gen_topk.output.prompt_logprob_rank is False
 
     sp_prompt_topk = _MockSamplingParams(
         logprobs=0,
@@ -1922,14 +1933,19 @@ def test_encode_output_options_prompt_logprobs_simple_format_logprob_rank() -> N
         prompt_logprobs_simple_format=False,
     )
     req_prompt_topk = _MockGenerationRequest([1, 2], sp_prompt_topk, id=973)
-    assert uncarried_field_reason(req_prompt_topk) is not None
+    assert uncarried_field_reason(req_prompt_topk) is None
     out_prompt_topk = _encode_output_options(sp_prompt_topk, req_prompt_topk)
-    assert out_prompt_topk is not None and not out_prompt_topk.HasField("logprob_rank")
-    with pytest.raises(StrictProtoWireError, match="logprob_rank"):
-        encode_generation_requests([req_prompt_topk])
+    assert out_prompt_topk is not None
+    assert out_prompt_topk.HasField("logprob_rank") and out_prompt_topk.logprob_rank is False
+    assert (
+        out_prompt_topk.HasField("prompt_logprob_rank")
+        and out_prompt_topk.prompt_logprob_rank is True
+    )
+    pb_prompt_topk = encode_generation_requests([req_prompt_topk]).submit_batch.requests[0]
+    assert pb_prompt_topk.output.logprob_rank is False
+    assert pb_prompt_topk.output.prompt_logprob_rank is True
 
-    # Beam search with non-conflicting prompt_logprobs_simple_format=True is allowed and sets
-    # logprob_rank=False, while beam search with conflicting simple_format is still rejected.
+    # Beam search with prompt_logprobs_simple_format=True works with or without gen top-k logprobs.
     sp_beam_ok = _MockSamplingParams(
         use_beam_search=True,
         best_of=2,
@@ -1940,10 +1956,11 @@ def test_encode_output_options_prompt_logprobs_simple_format_logprob_rank() -> N
     req_beam_ok = _MockGenerationRequest([1, 2], sp_beam_ok, id=974)
     assert uncarried_field_reason(req_beam_ok) is None
     pb_beam_ok = encode_generation_requests([req_beam_ok]).submit_batch.requests[0]
-    assert pb_beam_ok.output.HasField("logprob_rank")
-    assert pb_beam_ok.output.logprob_rank is False
+    assert not pb_beam_ok.output.HasField("logprob_rank")
+    assert pb_beam_ok.output.HasField("prompt_logprob_rank")
+    assert pb_beam_ok.output.prompt_logprob_rank is False
 
-    sp_beam_conflict = _MockSamplingParams(
+    sp_beam_mixed = _MockSamplingParams(
         use_beam_search=True,
         best_of=2,
         logprobs=2,
@@ -1951,11 +1968,13 @@ def test_encode_output_options_prompt_logprobs_simple_format_logprob_rank() -> N
         prompt_logprobs=0,
         prompt_logprobs_simple_format=True,
     )
-    req_beam_conflict = _MockGenerationRequest([1, 2], sp_beam_conflict, id=975)
-    reason_beam = uncarried_field_reason(req_beam_conflict)
-    assert reason_beam is not None and "logprob_rank" in reason_beam
+    req_beam_mixed = _MockGenerationRequest([1, 2], sp_beam_mixed, id=975)
+    assert uncarried_field_reason(req_beam_mixed) is None
+    pb_beam_mixed = encode_generation_requests([req_beam_mixed]).submit_batch.requests[0]
+    assert not pb_beam_mixed.output.HasField("logprob_rank")
+    assert pb_beam_mixed.output.prompt_logprob_rank is False
 
-    # Both simple_format with top-k=0 sets logprob_rank=False.
+    # Both simple_format with top-k=0 sets both logprob_rank=False and prompt_logprob_rank=False.
     sp_both = _MockSamplingParams(
         logprobs=0,
         logprobs_simple_format=True,
@@ -1965,18 +1984,21 @@ def test_encode_output_options_prompt_logprobs_simple_format_logprob_rank() -> N
     pb_both = encode_generation_requests(
         [_MockGenerationRequest([1, 2], sp_both, id=972)]
     ).submit_batch.requests[0]
-    assert pb_both.output.HasField("logprob_rank")
-    assert pb_both.output.logprob_rank is False
+    assert pb_both.output.HasField("logprob_rank") and pb_both.output.logprob_rank is False
+    assert (
+        pb_both.output.HasField("prompt_logprob_rank")
+        and pb_both.output.prompt_logprob_rank is False
+    )
 
 
-def test_mixed_logprobs_simple_format_rejected_and_falls_back() -> None:
-    """Conflicting logprobs_simple_format/prompt_logprobs_simple_format at top-k=0."""
+def test_mixed_logprobs_simple_format_roundtrips_via_independent_prompt_logprob_rank() -> None:
+    """Mixed logprobs_simple_format / prompt_logprobs_simple_format at top-k=0 roundtrip cleanly."""
     from tensorrt_llm.executor.request import GenerationRequest
-    from tensorrt_llm.executor.zmq_wire.codec import _encode_output_options, uncarried_field_reason
-    from tensorrt_llm.executor.zmq_wire.transport import StrictProtoWireError
+    from tensorrt_llm.executor.zmq_wire.codec import uncarried_field_reason
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
         get_global_wire_stats,
         reset_global_wire_stats,
+        worker_decode_raw_frame,
     )
     from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_send_request
     from tensorrt_llm.sampling_params import SamplingParams
@@ -1993,16 +2015,7 @@ def test_mixed_logprobs_simple_format_rejected_and_falls_back() -> None:
             prompt_logprobs_simple_format=prompt_lp_simple,
         )
         mock_req = _MockGenerationRequest([1, 2], mock_sp, id=idx)
-        reason = uncarried_field_reason(mock_req)
-        assert reason is not None
-        assert "logprob_rank" in reason
-
-        out_opts = _encode_output_options(mock_sp, mock_req)
-        assert out_opts is not None
-        assert not out_opts.HasField("logprob_rank")
-
-        with pytest.raises(StrictProtoWireError, match="logprob_rank"):
-            encode_generation_requests([mock_req])
+        assert uncarried_field_reason(mock_req) is None
 
         native_req = GenerationRequest(
             [1, 2, 3],
@@ -2016,15 +2029,19 @@ def test_mixed_logprobs_simple_format_rejected_and_falls_back() -> None:
         )
         native_req.set_id(idx)
         reset_global_wire_stats()
-        q = _CapQueue(os.urandom(32))
-        assert proxy_send_request(q, native_req, mode="auto") is False
-        assert q.sent == [] and get_global_wire_stats()["pickle_fallbacks"] == 1
-        with pytest.raises(StrictProtoWireError, match="logprob_rank"):
-            proxy_send_request(q, native_req, mode="strict")
-        assert q.sent == []
+        key = os.urandom(32)
+        q = _CapQueue(key)
+        assert proxy_send_request(q, native_req, mode="strict") is True
+        assert len(q.sent) == 1 and get_global_wire_stats()["pickle_fallbacks"] == 0
+        (rebuilt,) = worker_decode_raw_frame(q.sent[0], key, strict=True)
+        assert isinstance(rebuilt, GenerationRequest)
+        assert rebuilt.sampling_params.logprobs == 0
+        assert rebuilt.sampling_params.prompt_logprobs == 0
+        assert rebuilt.sampling_params.logprobs_simple_format is lp_simple
+        assert rebuilt.sampling_params.prompt_logprobs_simple_format is prompt_lp_simple
         reset_global_wire_stats()
 
-    # Matching pairs (both True, both False, or single-sided) still pass proto encoding.
+    # Matching pairs (both True, both False, or single-sided) also pass proto encoding.
     valid_specs = (
         _MockSamplingParams(
             logprobs=0,
@@ -2384,8 +2401,6 @@ def test_local_blob_store_release_continues_on_unlink_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """LocalBlobStore.release() unlinks subsequent SHM segments if the first raises OSError."""
-    from tensorrt_llm.executor.zmq_wire.codec import LocalBlobStore
-
     store = LocalBlobStore()
     loc1 = pb.common_pb2.ShmLocation(name="/shm-first", size=64)
     loc2 = pb.common_pb2.ShmLocation(name="/shm-second", size=64)
@@ -2962,7 +2977,7 @@ def test_signed_handoff_mac_or_key_id_rejected_by_unsupported_reason() -> None:
 
 def test_decode_prompt_logprobs_rejects_nested_indirection() -> None:
     """decode_prompt_logprobs raises ValueError on self-referential blob or nested shm payloads."""
-    from tensorrt_llm.executor.zmq_wire.codec import LocalBlobStore, decode_prompt_logprobs
+    from tensorrt_llm.executor.zmq_wire.codec import decode_prompt_logprobs
 
     # Self-referential / nested blob indirection.
     store = LocalBlobStore()
@@ -3006,11 +3021,7 @@ def test_encode_tensor_ref_skips_cuda_ipc_and_falls_back_cleanly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """encode_tensor_ref ignores TENSOR_DELIVERY_CUDA_IPC so decode_tensor_ref roundtrips cleanly."""
-    from tensorrt_llm.executor.zmq_wire.codec import (
-        LocalBlobStore,
-        decode_tensor_ref,
-        encode_tensor_ref,
-    )
+    from tensorrt_llm.executor.zmq_wire.codec import decode_tensor_ref, encode_tensor_ref
 
     def _forbid_cuda_ipc(_tensor: object) -> None:
         raise AssertionError("make_cuda_ipc_ref should not be called by encode_tensor_ref")
@@ -3163,6 +3174,8 @@ def test_encode_kv_params_tolerates_missing_action_keys_and_rejects_non_mapping(
 
 def test_single_token_disagg_generation_only_preserves_empty_logprobs() -> None:
     """Single-token generation_only response with log_probs=[[]] roundtrips as [[]] (not None)."""
+    import math
+
     res = ZmqStepResult(
         is_final=True,
         is_request_done=True,
@@ -3171,19 +3184,21 @@ def test_single_token_disagg_generation_only_preserves_empty_logprobs() -> None:
         finish_reasons=[1],
     )
     smsg = encode_step_responses([ZmqStepResponse(1030, 1030, result=res)], frame_seq=1)
-    # Verify Python wire_codec preserves the sentinel on the single-token row, while canonical NaN
-    # padding on a sibling row with log_probs=None still decodes as lp_sampled=None.
+    # Verify Python wire_codec sets ROW_FLAG_HAS_LOGPROBS | ROW_FLAG_OMIT_FIRST_LOGPROB on the
+    # single-token row while a sibling row with log_probs=None leaves ROW_FLAG_HAS_LOGPROBS unset.
     (wire_row,) = wc.decode_frame(smsg.frame, backend="python")
     assert wire_row.lp_sampled is not None
     assert len(wire_row.lp_sampled) == 1
-    assert wc.is_disagg_omitted_first_lp_nan(wire_row.lp_sampled[0])
+    assert math.isnan(wire_row.lp_sampled[0])
+    assert (wire_row.row_flags & wc.ROW_FLAG_HAS_LOGPROBS) != 0
+    assert (wire_row.row_flags & wc.ROW_FLAG_OMIT_FIRST_LOGPROB) != 0
 
     (dec,) = decode_step_frame(smsg, prefer_torch=False)
     assert dec.result is not None
     assert dec.result.output_token_ids == [[42]]
     assert dec.result.log_probs == [[]]
 
-    # Mixed batch: a sibling row without log_probs (padded with canonical NaN) still decodes None.
+    # Mixed batch: a sibling row without log_probs (padded with NaN, HAS_LOGPROBS unset) decodes None.
     res_no_lp = ZmqStepResult(
         is_final=True,
         is_request_done=True,
@@ -3200,7 +3215,10 @@ def test_single_token_disagg_generation_only_preserves_empty_logprobs() -> None:
     )
     row_sent, row_pad = wc.decode_frame(smsg_mixed.frame, backend="python")
     assert row_sent.lp_sampled is not None
+    assert (row_sent.row_flags & wc.ROW_FLAG_HAS_LOGPROBS) != 0
+    assert (row_sent.row_flags & wc.ROW_FLAG_OMIT_FIRST_LOGPROB) != 0
     assert row_pad.lp_sampled is None
+    assert (row_pad.row_flags & wc.ROW_FLAG_HAS_LOGPROBS) == 0
     dec_sent, dec_pad = decode_step_frame(smsg_mixed, prefer_torch=False)
     assert dec_sent.result is not None and dec_sent.result.log_probs == [[]]
     assert dec_pad.result is not None and dec_pad.result.log_probs is None
@@ -3260,8 +3278,8 @@ def test_multi_beam_context_only_partial_vs_all_empty_logprobs() -> None:
     assert dec_rows[1].result.output_token_ids == [[22]]
 
 
-def test_disagg_omitted_first_lp_sentinel_stripped_when_remaining_logprob_is_nan() -> None:
-    """Disaggregated generation_only with log_probs=[[nan]] strips the leading sentinel to length 1."""
+def test_disagg_omitted_first_lp_flag_stripped_when_remaining_logprob_is_nan() -> None:
+    """Disaggregated generation_only with log_probs=[[nan]] strips slot 0 via ROW_FLAG_OMIT_FIRST_LOGPROB."""
     import math
 
     res = ZmqStepResult(
@@ -3275,9 +3293,10 @@ def test_disagg_omitted_first_lp_sentinel_stripped_when_remaining_logprob_is_nan
     (wire_row,) = wc.decode_frame(smsg.frame, backend="python")
     assert wire_row.lp_sampled is not None
     assert len(wire_row.lp_sampled) == 2
-    assert wc.is_disagg_omitted_first_lp_nan(wire_row.lp_sampled[0])
+    assert (wire_row.row_flags & wc.ROW_FLAG_HAS_LOGPROBS) != 0
+    assert (wire_row.row_flags & wc.ROW_FLAG_OMIT_FIRST_LOGPROB) != 0
+    assert math.isnan(wire_row.lp_sampled[0])
     assert math.isnan(wire_row.lp_sampled[1])
-    assert not wc.is_disagg_omitted_first_lp_nan(wire_row.lp_sampled[1])
 
     (dec,) = decode_step_frame(smsg, prefer_torch=False)
     assert dec.result is not None
@@ -3561,3 +3580,67 @@ def test_encode_kv_params_rejects_invalid_transfer_mode_and_multimodal_length_mi
             session_id=0,
             handle=1065,
         )
+
+
+def test_disagg_handoff_beam_width_3_num_return_beams_2_preserves_both_beam_scores() -> None:
+    """beam_width=3, num_return_beams=2 keeps scores for both returned beams in RowExtra.handoff."""
+    from tensorrt_llm.executor.logprobs import Logprob
+
+    cpp = ZmqContextPhaseParams(
+        first_gen_tokens=[101, 202, 303],
+        req_id=10801,
+        opaque_state=b"nixl-beam3-ret2",
+        ctx_dp_rank=0,
+        disagg_info_endpoint="tcp://10.0.0.1:19000",
+    )
+    lp_b0 = {101: Logprob(-0.15, rank=1), 900: Logprob(-1.2, rank=2)}
+    lp_b1 = {202: Logprob(-0.45, rank=1), 901: Logprob(-1.8, rank=2)}
+
+    # Engine emits 2 returned beam logprob entries on row 0 while context_phase_params holds all 3
+    # beam first_gen_tokens (beam_width=3, num_return_beams=2).
+    res = _context_result(
+        context_phase_params=cpp,
+        output_token_ids=[[101], [202]],
+        finish_reasons=[0, 0],
+        log_probs=[[lp_b0, lp_b1]],
+        first_gen_log_probs=None,
+        replace_from=0,
+    )
+    assert unsupported_result_reason(res) is None
+    smsg = encode_step_responses([ZmqStepResponse(1080, 1080, result=res)], frame_seq=1)
+    dec_rows = decode_step_frame(smsg, prefer_torch=False)
+    assert len(dec_rows) == 2
+    fg_lps = dec_rows[0].result.first_gen_log_probs
+    assert fg_lps is not None
+    assert len(fg_lps) == 2
+    assert 101 in fg_lps[0] and fg_lps[0][101].logprob == pytest.approx(-0.15)
+    assert 900 in fg_lps[0] and fg_lps[0][900].logprob == pytest.approx(-1.2)
+    assert 202 in fg_lps[1] and fg_lps[1][202].logprob == pytest.approx(-0.45)
+    assert 901 in fg_lps[1] and fg_lps[1][901].logprob == pytest.approx(-1.8)
+
+
+def test_decode_first_token_logprobs_out_of_topk_sampled_token_is_first_key() -> None:
+    """decode_first_token_logprobs places an out-of-top-k sampled token as the first dict key."""
+    from tensorrt_llm.executor.logprobs import Logprob
+    from tensorrt_llm.executor.zmq_wire.disagg_codec import (
+        decode_first_token_logprobs,
+        encode_first_token_logprobs,
+    )
+
+    # Sampled token 500 is outside top-2 candidates (10, 20); rank=7.
+    entry = {
+        10: Logprob(-0.2, rank=1),
+        20: Logprob(-0.6, rank=2),
+        500: Logprob(-3.5, rank=7),
+    }
+    encoded = encode_first_token_logprobs([entry], [500])
+    decoded = decode_first_token_logprobs(encoded)
+    assert len(decoded) == 1
+    d = decoded[0]
+    assert isinstance(d, dict)
+    keys = list(d.keys())
+    assert keys[0] == 500
+    assert set(keys) == {500, 10, 20}
+    assert d[500].logprob == pytest.approx(-3.5) and d[500].rank == 7
+    assert d[10].logprob == pytest.approx(-0.2) and d[10].rank == 1
+    assert d[20].logprob == pytest.approx(-0.6) and d[20].rank == 2

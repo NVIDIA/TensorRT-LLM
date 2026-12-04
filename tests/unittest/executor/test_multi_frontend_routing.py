@@ -432,15 +432,19 @@ class TestClassicFrontendProxyEndToEnd:
                     "an attached frontend must never send the engine-shutdown sentinel"
                 )
             finally:
-                if (
-                    proxy.dispatch_result_thread is not None
-                    and proxy.dispatch_result_thread.is_alive()
-                ):
-                    self._stop_dispatch_thread(
-                        proxy, result_addrs, hmac_key, serve_engine_wire_strict=True
-                    )
-                worker_lane.close()
-                worker_ingress.close()
+                try:
+                    if (
+                        proxy.dispatch_result_thread is not None
+                        and proxy.dispatch_result_thread.is_alive()
+                    ):
+                        self._stop_dispatch_thread(
+                            proxy, result_addrs, hmac_key, serve_engine_wire_strict=True
+                        )
+                finally:
+                    try:
+                        worker_lane.close()
+                    finally:
+                        worker_ingress.close()
 
     def test_strict_wire_postproc_init_failure_has_no_unraisable_gc_error(
         self, monkeypatch: pytest.MonkeyPatch

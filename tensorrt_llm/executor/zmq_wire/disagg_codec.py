@@ -383,7 +383,7 @@ def unsupported_result_reason(
                     and log_probs[0]
                 ):
                     row0 = log_probs[0]
-                    if len(first_gen_tokens) > 1 and len(row0) >= len(first_gen_tokens):
+                    if len(first_gen_tokens) > 1 and len(row0) > 1:
                         candidate_entries = list(row0[: len(first_gen_tokens)])
                     else:
                         candidate_entries = [row0[0]]
@@ -564,18 +564,19 @@ def decode_first_token_logprobs(
             else:
                 out.append(float(entry.logprob))
             continue
-        decoded: dict[int, ZmqLogprob] = {}
-        has_tok = False
+        sampled_lp = float(entry.logprob)
+        for cand in entry.topk:
+            if int(cand.token_id) == tok_id:
+                sampled_lp = float(cand.logprob)
+        # Preserve native sampler invariant: sampled token is always the first dict key.
+        decoded: dict[int, ZmqLogprob] = {
+            tok_id: ZmqLogprob(logprob=sampled_lp, rank=rk if rk != 0 else None)
+        }
         for position, cand in enumerate(entry.topk, 1):
             cid = int(cand.token_id)
             if cid == tok_id:
-                has_tok = True
-                cand_rank: Optional[int] = rk if rk != 0 else None
-            else:
-                cand_rank = position
-            decoded[cid] = ZmqLogprob(logprob=float(cand.logprob), rank=cand_rank)
-        if not has_tok:
-            decoded[tok_id] = ZmqLogprob(logprob=float(entry.logprob), rank=rk if rk != 0 else None)
+                continue
+            decoded[cid] = ZmqLogprob(logprob=float(cand.logprob), rank=position)
         out.append(decoded)
     return out
 
@@ -877,7 +878,7 @@ def encode_result_handoff(
     handoff.first_gen_tokens.extend(first_gen_tokens)
     first_gen_log_probs = getattr(res, "first_gen_log_probs", None)
     if first_gen_log_probs is None and row_logprobs:
-        if len(first_gen_tokens) > 1 and len(row_logprobs) >= len(first_gen_tokens):
+        if len(first_gen_tokens) > 1 and len(row_logprobs) > 1:
             first_gen_log_probs = list(row_logprobs[: len(first_gen_tokens)])
         else:
             first_gen_log_probs = [row_logprobs[0]]

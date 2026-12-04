@@ -27,8 +27,9 @@ import "engine/v1/disagg.proto";
 message Request {
   // Request handle within the session (assigned by the frontend, u64). Must remain unique for the
   // lifetime of the session (never reused after REQUEST_DONE or rejection, so delayed blob releases
-  // cannot release blobs belonging to a later request). Routing key. Required (0 is a valid value).
-  uint64 handle = 1;
+  // cannot release blobs belonging to a later request). Routing key. Required (explicit presence so
+  // missing handle is rejected while handle = 0 remains a valid value).
+  optional uint64 handle = 1;
   // Frontend's human-readable id (<= 128 B); only for logs, traces and error echo, never for routing or
   // deduplication. Default empty.
   string request_id = 2;
@@ -50,6 +51,10 @@ message Request {
   // host acceptance time is the arrival time. Not set on the generation leg of generation-first.
   // Capability: Capabilities.sched.queue_age.
   optional uint64 queue_age_us = 7;
+  // Same-machine monotonic steady-clock arrival timestamp (nanoseconds) stamped by a co-located frontend
+  // proxy so host-side RequestPerfMetrics include proxy queue + encode + IPC latency. Unset = the host
+  // stamps arrival_time on acceptance; ignored across machines without a shared monotonic clock.
+  optional uint64 arrival_time_ns = 8;
 
   // Multimodal input; unset = mode NONE.
   MultimodalInput mm = 10;
@@ -292,6 +297,9 @@ message SamplingParams {
   repeated LogitBias logit_bias = 21;
   // Whether logprobs come from raw or processed logits; must be in Capabilities.logprobs.modes.
   LogprobsMode logprobs_mode = 22;
+  // Explicitly select beam search even when beam_width == 1 and beam_width_array is empty.
+  // Unset or false: beam mode is inferred from beam_width > 1 or non-empty beam_width_array.
+  optional bool use_beam_search = 23;
 }
 
 // ============================================================================
@@ -384,6 +392,11 @@ message OutputOptions {
   // Ask the first row to return the prompt tokens as rewritten by the engine
   // (PromptInfo.expanded_prompt_tokens). Requires MEDIA in Capabilities.mm.modes. Default false.
   bool return_expanded_prompt = 6;
+  // Whether to compute the full-vocabulary rank of prompt logprobs; unset = inherits logprob_rank
+  // (which defaults to true); false leaves PromptLogprobs.rank empty (not computed). Independent of
+  // logprob_rank so generation and prompt logprobs can use different formats.
+  // Capability: Capabilities.logprobs.rank.
+  optional bool prompt_logprob_rank = 7;
 }
 
 // ============================================================================

@@ -43,27 +43,12 @@ ROW_FLAG_FIRST_ROW = 1
 ROW_FLAG_SEQ_FINAL = 2
 ROW_FLAG_REQUEST_DONE = 4
 ROW_FLAG_HAS_EXTRA = 8
+ROW_FLAG_HAS_LOGPROBS = 16
+ROW_FLAG_OMIT_FIRST_LOGPROB = 32
 
 NO_STOP_INDEX = -1
 NO_REPLACE_FROM = 0xFFFFFFFF
 NO_EXTRA_INDEX = 0xFFFFFFFF
-
-# Dedicated quiet-NaN bit pattern used to mark the omitted token-0 logprob in
-# disaggregated generation_only responses (len(lp_seq) == len(tokens) - 1) so it
-# is never confused with a genuine canonical NaN logprob (0x7FC00000).
-DISAGG_OMITTED_FIRST_LP_NAN_BITS = 0x7FC0D15A
-DISAGG_OMITTED_FIRST_LP_NAN: float = struct.unpack(
-    "<f", struct.pack("<I", DISAGG_OMITTED_FIRST_LP_NAN_BITS)
-)[0]
-
-
-def is_disagg_omitted_first_lp_nan(val: float) -> bool:
-    """Return True when ``val`` carries the disaggregated omitted-first-logprob NaN payload."""
-    return (
-        math.isnan(val)
-        and struct.unpack("<I", struct.pack("<f", val))[0] == DISAGG_OMITTED_FIRST_LP_NAN_BITS
-    )
-
 
 _IS_LITTLE_ENDIAN = sys.byteorder == "little"
 
@@ -150,6 +135,8 @@ class FrameRow:
     lp_topk: list[list[tuple[int, float]]] | None = None
     # output_pb2.RowExtra, its serialized bytes, or None
     extra: ProtoMessage | bytes | bytearray | memoryview | None = None
+    # Average decoded tokens per iteration so far (optional; NaN when omitted)
+    avg_decoded_tokens_per_iter: float | None = None
 
 
 def encode_frame(
@@ -238,6 +225,7 @@ def _encode_frame_python(
     cum_logprobs: list[float] = []
     decoding_iters: list[int] = []
     cached_tokens: list[int] = []
+    avg_decoded_tokens_per_iters: list[float] = []
     extra_indices: list[int] = []
     extras: list[ProtoMessage | bytes | bytearray | memoryview] = []
 
@@ -247,6 +235,7 @@ def _encode_frame_python(
     need_cum_logprob = False
     need_decoding_iter = False
     need_cached_tokens = False
+    need_avg_decoded_tokens_per_iter = False
     need_lp_sampled = False
     need_lp_rank = False
     need_lp_topk = False
@@ -264,6 +253,8 @@ def _encode_frame_python(
             need_decoding_iter = True
         if r.cached_tokens != 0:
             need_cached_tokens = True
+        if r.avg_decoded_tokens_per_iter is not None:
+            need_avg_decoded_tokens_per_iter = True
         if r.lp_sampled is not None:
             need_lp_sampled = True
         if r.lp_rank is not None:
@@ -291,12 +282,21 @@ def _encode_frame_python(
         else:
             flags &= ~ROW_FLAG_HAS_EXTRA
             extra_indices.append(NO_EXTRA_INDEX)
+        if r.lp_sampled is not None:
+            flags |= ROW_FLAG_HAS_LOGPROBS
+        else:
+            flags &= ~ROW_FLAG_HAS_LOGPROBS
         row_flags.append(flags)
         stop_indices.append(r.stop_index)
         replace_froms.append(r.replace_from)
         cum_logprobs.append(float("nan") if r.cum_logprob is None else float(r.cum_logprob))
         decoding_iters.append(r.decoding_iter)
         cached_tokens.append(r.cached_tokens)
+        avg_decoded_tokens_per_iters.append(
+            math.nan
+            if r.avg_decoded_tokens_per_iter is None
+            else float(r.avg_decoded_tokens_per_iter)
+        )
 
         nt = len(r.tokens)
         if need_lp_sampled:
@@ -347,6 +347,8 @@ def _encode_frame_python(
     if extras:
         frame.extra_index = _pack_array("I", extra_indices)
         frame.extras.extend(_coerce_message(pb.output_pb2.RowExtra, e) for e in extras)
+    if need_avg_decoded_tokens_per_iter:
+        frame.avg_decoded_tokens_per_iter = _pack_array("f", avg_decoded_tokens_per_iters)
 
     total_tokens = len(all_tokens)
     if total_tokens > 0:
@@ -386,6 +388,10 @@ def _parse_row_extras(rows: list[FrameRow]) -> list[FrameRow]:
 def _decode_frame_python(frame: ProtoMessage) -> list[FrameRow]:
     n = int(frame.n_rows)
     if n == 0:
+        if len(frame.extras) > 0:
+            raise ValueError(
+                f"Frame has unreferenced extras: referenced 0 != len(extras) {len(frame.extras)}"
+            )
         return []
 
     handles = _unpack_col(frame.handle, "Q", n, "handle")
@@ -432,6 +438,11 @@ def _decode_frame_python(frame: ProtoMessage) -> list[FrameRow]:
     extra_indices = (
         _unpack_col(frame.extra_index, "I", n, "extra_index") if frame.extra_index else None
     )
+    avg_decoded_tokens_per_iters = (
+        _unpack_col(frame.avg_decoded_tokens_per_iter, "f", n, "avg_decoded_tokens_per_iter")
+        if frame.avg_decoded_tokens_per_iter
+        else None
+    )
     num_extras = len(frame.extras)
 
     lp_sampled_all = (
@@ -461,6 +472,7 @@ def _decode_frame_python(frame: ProtoMessage) -> list[FrameRow]:
         lp_topk_ids = _unpack_col(frame.lp_topk_ids, "i", total_cands, "lp_topk_ids")
         lp_topk_lps = _unpack_col(frame.lp_topk_logprobs, "f", total_cands, "lp_topk_logprobs")
 
+    seen_extra_indices: set[int] = set()
     rows: list[FrameRow] = []
     for i in range(n):
         t0, t1 = token_offsets[i], token_offsets[i + 1]
@@ -473,6 +485,9 @@ def _decode_frame_python(frame: ProtoMessage) -> list[FrameRow]:
             eidx = extra_indices[i]
             if eidx >= num_extras:
                 raise ValueError(f"Row {i} extra_index {eidx} >= len(extras) {num_extras}")
+            if eidx in seen_extra_indices:
+                raise ValueError(f"Row {i} duplicates extra_index {eidx}")
+            seen_extra_indices.add(eidx)
             extra_obj = frame.extras[eidx]
 
         clp = None
@@ -481,32 +496,32 @@ def _decode_frame_python(frame: ProtoMessage) -> list[FrameRow]:
             if not math.isnan(v):
                 clp = v
 
+        avg_dec = None
+        if avg_decoded_tokens_per_iters is not None:
+            v = avg_decoded_tokens_per_iters[i]
+            if not math.isnan(v):
+                avg_dec = v
+
+        has_logprobs = bool(flags & ROW_FLAG_HAS_LOGPROBS)
         row_lp_sampled = None
-        if lp_sampled_all is not None and t1 > t0:
-            sl = lp_sampled_all[t0:t1]
-            if any((not math.isnan(x)) or is_disagg_omitted_first_lp_nan(x) for x in sl):
-                row_lp_sampled = sl
-
         row_lp_rank = None
-        if lp_rank_all is not None and t1 > t0 and row_lp_sampled is not None:
-            row_lp_rank = lp_rank_all[t0:t1]
-
         row_lp_topk = None
-        if (
-            lp_topk_offsets is not None
-            and t1 > t0
-            and lp_topk_ids is not None
-            and lp_topk_lps is not None
-        ):
-            cands_per_tok: list[list[tuple[int, float]]] = []
-            any_cand = False
-            for ti in range(t0, t1):
-                c0, c1 = lp_topk_offsets[ti], lp_topk_offsets[ti + 1]
-                if c1 > c0:
-                    any_cand = True
-                cands_per_tok.append([(lp_topk_ids[ci], lp_topk_lps[ci]) for ci in range(c0, c1)])
-            if any_cand or row_lp_sampled is not None:
-                row_lp_topk = cands_per_tok
+        if has_logprobs and t1 > t0:
+            if lp_sampled_all is None:
+                raise ValueError(
+                    f"Row {i} sets HAS_LOGPROBS with {t1 - t0} tokens but lp_sampled column is absent"
+                )
+            row_lp_sampled = lp_sampled_all[t0:t1]
+            if lp_rank_all is not None:
+                row_lp_rank = lp_rank_all[t0:t1]
+            if lp_topk_offsets is not None and lp_topk_ids is not None and lp_topk_lps is not None:
+                row_lp_topk = [
+                    [
+                        (lp_topk_ids[ci], lp_topk_lps[ci])
+                        for ci in range(lp_topk_offsets[ti], lp_topk_offsets[ti + 1])
+                    ]
+                    for ti in range(t0, t1)
+                ]
 
         rows.append(
             FrameRow(
@@ -524,7 +539,12 @@ def _decode_frame_python(frame: ProtoMessage) -> list[FrameRow]:
                 lp_rank=row_lp_rank,
                 lp_topk=row_lp_topk,
                 extra=extra_obj,
+                avg_decoded_tokens_per_iter=avg_dec,
             )
+        )
+    if len(seen_extra_indices) != num_extras:
+        raise ValueError(
+            f"Frame has unreferenced extras: referenced {len(seen_extra_indices)} != len(extras) {num_extras}"
         )
     return rows
 
@@ -813,6 +833,9 @@ def tensor_to_raw_view(tensor: object) -> tuple[int, list[int], memoryview]:
     if itemsize > 1 and not _IS_LITTLE_ENDIAN:
         raise NotImplementedError("serve_engine.v1 wire codec requires a little-endian host")
     shape = [int(d) for d in tensor.shape]
+    numel = math.prod(shape)
+    if numel == 0:
+        return dt, shape, memoryview(b"")
     if hasattr(tensor, "detach"):  # torch.Tensor
         import torch
 
@@ -820,13 +843,13 @@ def tensor_to_raw_view(tensor: object) -> tuple[int, list[int], memoryview]:
         if t.dtype == torch.bfloat16 or (
             hasattr(torch, "float8_e4m3fn") and t.dtype == torch.float8_e4m3fn
         ):
-            arr = t.view(torch.uint8).numpy()
+            arr = t.reshape(-1).view(torch.uint8).numpy()
         else:
-            arr = t.numpy()
+            arr = t.reshape(-1).numpy()
         return dt, shape, memoryview(arr).cast("B")
     import numpy as np
 
-    arr = np.ascontiguousarray(tensor)
+    arr = np.ascontiguousarray(tensor).reshape(-1).view(np.uint8)
     return dt, shape, memoryview(arr).cast("B")
 
 
@@ -1024,6 +1047,12 @@ def make_cuda_ipc_ref(tensor: object) -> tuple[ProtoMessage, object] | None:
         logger.debug("CUDA IPC _share_cuda_ unavailable: %s", exc)
         return None
     if len(info) > 4 and info[4]:
+        try:
+            import torch
+
+            torch.UntypedStorage._release_ipc_counter(info[4], info[5], device=info[0])
+        except (ImportError, AttributeError, RuntimeError, TypeError) as exc:
+            logger.warning("Failed to release CUDA IPC refcounter before fallback: %s", exc)
         logger.debug(
             "CUDA IPC skipped: storage carries a PyTorch caching-allocator ref_counter_handle, "
             "which CudaIpcLocation cannot transport; falling back to non-IPC delivery"

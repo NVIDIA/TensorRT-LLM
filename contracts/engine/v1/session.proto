@@ -102,7 +102,10 @@ message SessionLimits {
   // Timer fallback for standalone Progress messages (milliseconds): when consumed frames remain
   // unreported and more than this long has passed since the last report, the frontend must send a
   // standalone Progress. 0 = not overridden by the host; the frontend then uses
-  // max(1, session_stall_timeout_ms / 4).
+  // max(1, session_stall_timeout_ms / 4). When non-zero, the host must choose a value strictly less
+  // than session_stall_timeout_ms (recommended <= session_stall_timeout_ms / 2); if a host advertises
+  // progress_interval_ms >= session_stall_timeout_ms while session_stall_timeout_ms > 0, the frontend
+  // clamps it to max(1, session_stall_timeout_ms / 4) so healthy sessions do not stall out.
   uint32 progress_interval_ms = 15;
 }
 

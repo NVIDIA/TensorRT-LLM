@@ -34,21 +34,27 @@
 #include <Python.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <istream>
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
-#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-#error "engineWire packs little-endian columns with memcpy and needs a little-endian target"
+#if !defined(TRTLLM_ENGINE_WIRE_STANDALONE_MODULE)
+#include "tensorrt_llm/executor/serialization.h"
 #endif
+
+static_assert(std::endian::native == std::endian::little,
+    "engineWire packs little-endian columns with memcpy and needs a little-endian target");
 
 namespace nb = ::nanobind;
 namespace pbv1 = ::trtllm::engine::v1;
@@ -63,22 +69,16 @@ constexpr uint32_t kRowFlagFirstRow = 1;
 constexpr uint32_t kRowFlagSeqFinal = 2;
 constexpr uint32_t kRowFlagRequestDone = 4;
 constexpr uint32_t kRowFlagHasExtra = 8;
+constexpr uint32_t kRowFlagHasLogprobs = 16;
+constexpr uint32_t kRowFlagOmitFirstLogprob = 32;
 constexpr int32_t kNoStopIndex = -1;
 constexpr uint32_t kNoReplaceFrom = 0xFFFFFFFFU;
 constexpr uint32_t kNoExtraIndex = 0xFFFFFFFFU;
-
-// Dedicated float32 quiet-NaN bit pattern marking the omitted token-0 logprob
-// in disaggregated generation_only responses (len(lp_seq) == len(tokens) - 1),
-// matching zmq_wire/codec.py so genuine canonical NaN logprobs (0x7FC00000) are
-// preserved.
-constexpr uint32_t kDisaggOmittedFirstLpNanBits = 0x7FC0D15AU;
-
-inline bool isDisaggOmittedFirstLpNan(float v)
-{
-    uint32_t bits = 0;
-    std::memcpy(&bits, &v, sizeof(uint32_t));
-    return bits == kDisaggOmittedFirstLpNanBits;
-}
+// Maximum valid FinishReason enum value defined by common.proto (0..7);
+// FINISH_REASON_ERROR (6) and FINISH_REASON_CONTEXT_DONE (7) require the full Python path.
+constexpr uint8_t kFinishReasonError = 6U;
+constexpr uint8_t kFinishReasonContextDone = 7U;
+constexpr uint8_t kMaxKnownFinishReason = 7U;
 
 // Field numbers of the repeated message fields of Frame that are appended to the
 // serialized columns, and of the payloads of ClientMessage / ServerMessage.
@@ -318,11 +318,25 @@ Ref getAttr(PyObject* obj, PyObject* name)
     return value;
 }
 
-//! A sequence view over any iterable (list and tuple are used in place).
+//! An immutable exact-tuple snapshot of any iterable. Exact tuples are reused
+//! in place; lists and other iterables are copied into a tuple so Python
+//! callbacks (__index__, __float__, SerializeToString, etc.) invoked during
+//! iteration cannot resize the underlying buffer and invalidate item pointers.
 Ref fastSequence(PyObject* obj, char const* what)
 {
-    Ref seq(PySequence_Fast(obj, what));
-    seq.checked();
+    if (PyTuple_CheckExact(obj))
+    {
+        return Ref(Py_NewRef(obj));
+    }
+    Ref seq(PySequence_Tuple(obj));
+    if (seq.get() == nullptr)
+    {
+        if (PyErr_ExceptionMatches(PyExc_TypeError))
+        {
+            PyErr_SetString(PyExc_TypeError, what);
+        }
+        throwPythonError();
+    }
     return seq;
 }
 
@@ -343,6 +357,7 @@ struct Names
     PyObject* lpRank;
     PyObject* lpTopk;
     PyObject* extra;
+    PyObject* avgDecodedTokensPerIter;
     PyObject* descriptor;
     PyObject* fullName;
     PyObject* serializeToString;
@@ -376,6 +391,7 @@ struct Names
             n.lpRank = intern("lp_rank");
             n.lpTopk = intern("lp_topk");
             n.extra = intern("extra");
+            n.avgDecodedTokensPerIter = intern("avg_decoded_tokens_per_iter");
             n.descriptor = intern("DESCRIPTOR");
             n.fullName = intern("full_name");
             n.serializeToString = intern("SerializeToString");
@@ -480,13 +496,12 @@ std::vector<std::string> serializeMessages(
         return out;
     }
     Ref seq = fastSequence(seqObj, "expected a sequence of messages");
-    Py_ssize_t const count = PySequence_Fast_GET_SIZE(seq.get());
-    PyObject** items = PySequence_Fast_ITEMS(seq.get());
+    Py_ssize_t const count = PyTuple_GET_SIZE(seq.get());
     out.reserve(static_cast<size_t>(count));
     for (Py_ssize_t i = 0; i < count; ++i)
     {
         bool isBytes = false;
-        out.push_back(serializeMessage(items[i], fullName, allowBytes, &isBytes));
+        out.push_back(serializeMessage(PyTuple_GET_ITEM(seq.get(), i), fullName, allowBytes, &isBytes));
         if (fromBytes != nullptr)
         {
             fromBytes->push_back(isBytes);
@@ -519,6 +534,7 @@ struct EncodeInput
     std::vector<double> cumLogprob;
     std::vector<uint32_t> decodingIter;
     std::vector<uint32_t> cachedTokens;
+    std::vector<float> avgDecodedTokensPerIter;
     std::vector<uint32_t> extraIndex;
     std::vector<std::string> extras;
     std::vector<uint8_t> extraFromBytes;
@@ -529,6 +545,7 @@ struct EncodeInput
     bool needCumLogprob{false};
     bool needDecodingIter{false};
     bool needCachedTokens{false};
+    bool needAvgDecodedTokensPerIter{false};
     bool needLpSampled{false};
     bool needLpRank{false};
     bool needLpTopk{false};
@@ -575,16 +592,15 @@ void readRow(EncodeInput& in, PyObject* row, Names const& names)
 
     Ref tokensObj = getAttr(row, names.tokens);
     Ref tokens = fastSequence(tokensObj.get(), "FrameRow.tokens must be a sequence");
-    Py_ssize_t const nt = PySequence_Fast_GET_SIZE(tokens.get());
+    Py_ssize_t const nt = PyTuple_GET_SIZE(tokens.get());
     if (in.tokens.size() > std::numeric_limits<uint32_t>::max()
         || static_cast<uint64_t>(nt) > std::numeric_limits<uint32_t>::max() - static_cast<uint64_t>(in.tokens.size()))
     {
         throw std::overflow_error("token_offsets exceeds uint32_t range");
     }
-    PyObject** tokenItems = PySequence_Fast_ITEMS(tokens.get());
     for (Py_ssize_t t = 0; t < nt; ++t)
     {
-        in.tokens.push_back(toInt32(tokenItems[t], "token"));
+        in.tokens.push_back(toInt32(PyTuple_GET_ITEM(tokens.get(), t), "token"));
     }
     in.tokenOffsets.push_back(checkedUint32(in.tokens.size(), "token_offsets"));
 
@@ -610,11 +626,6 @@ void readRow(EncodeInput& in, PyObject* row, Names const& names)
         flags &= ~static_cast<int64_t>(kRowFlagHasExtra);
         in.extraIndex.push_back(kNoExtraIndex);
     }
-    if (flags < 0 || flags > std::numeric_limits<uint16_t>::max())
-    {
-        raise(PyExc_OverflowError, "row_flags is out of range");
-    }
-    in.rowFlags.push_back(static_cast<uint16_t>(flags));
 
     uint32_t const seq = toUint32(getAttr(row, names.seq).get(), "seq");
     in.needSeq |= seq != 0;
@@ -647,6 +658,29 @@ void readRow(EncodeInput& in, PyObject* row, Names const& names)
     in.needCachedTokens |= cachedTokens != 0;
     in.cachedTokens.push_back(cachedTokens);
 
+    Ref avgDecObj(PyObject_GetAttr(row, names.avgDecodedTokensPerIter));
+    if (avgDecObj.get() == nullptr)
+    {
+        if (PyErr_ExceptionMatches(PyExc_AttributeError))
+        {
+            PyErr_Clear();
+            in.avgDecodedTokensPerIter.push_back(std::numeric_limits<float>::quiet_NaN());
+        }
+        else
+        {
+            throwPythonError();
+        }
+    }
+    else if (avgDecObj.get() == Py_None)
+    {
+        in.avgDecodedTokensPerIter.push_back(std::numeric_limits<float>::quiet_NaN());
+    }
+    else
+    {
+        in.needAvgDecodedTokensPerIter = true;
+        in.avgDecodedTokensPerIter.push_back(static_cast<float>(toPyFloat(avgDecObj.get())));
+    }
+
     auto checkLength = [nt](Py_ssize_t got, char const* what)
     {
         if (got != nt)
@@ -657,18 +691,28 @@ void readRow(EncodeInput& in, PyObject* row, Names const& names)
     };
 
     Ref lpSampledObj = getAttr(row, names.lpSampled);
-    in.hasLpSampled.push_back(lpSampledObj.get() != Py_None);
-    if (lpSampledObj.get() != Py_None)
+    bool const rowHasLpSampled = lpSampledObj.get() != Py_None;
+    in.hasLpSampled.push_back(rowHasLpSampled ? 1 : 0);
+    if (rowHasLpSampled)
     {
+        flags |= kRowFlagHasLogprobs;
         in.needLpSampled = true;
         Ref values = fastSequence(lpSampledObj.get(), "FrameRow.lp_sampled must be a sequence");
-        checkLength(PySequence_Fast_GET_SIZE(values.get()), "lp_sampled");
-        PyObject** items = PySequence_Fast_ITEMS(values.get());
+        checkLength(PyTuple_GET_SIZE(values.get()), "lp_sampled");
         for (Py_ssize_t t = 0; t < nt; ++t)
         {
-            in.lpSampledValues.push_back(static_cast<float>(toDouble(items[t])));
+            in.lpSampledValues.push_back(static_cast<float>(toDouble(PyTuple_GET_ITEM(values.get(), t))));
         }
     }
+    else
+    {
+        flags &= ~static_cast<int64_t>(kRowFlagHasLogprobs);
+    }
+    if (flags < 0 || flags > std::numeric_limits<uint16_t>::max())
+    {
+        raise(PyExc_OverflowError, "row_flags is out of range");
+    }
+    in.rowFlags.push_back(static_cast<uint16_t>(flags));
 
     Ref lpRankObj = getAttr(row, names.lpRank);
     in.hasLpRank.push_back(lpRankObj.get() != Py_None);
@@ -676,11 +720,10 @@ void readRow(EncodeInput& in, PyObject* row, Names const& names)
     {
         in.needLpRank = true;
         Ref values = fastSequence(lpRankObj.get(), "FrameRow.lp_rank must be a sequence");
-        checkLength(PySequence_Fast_GET_SIZE(values.get()), "lp_rank");
-        PyObject** items = PySequence_Fast_ITEMS(values.get());
+        checkLength(PyTuple_GET_SIZE(values.get()), "lp_rank");
         for (Py_ssize_t t = 0; t < nt; ++t)
         {
-            in.lpRankValues.push_back(toUint32(items[t], "lp_rank"));
+            in.lpRankValues.push_back(toUint32(PyTuple_GET_ITEM(values.get(), t), "lp_rank"));
         }
     }
 
@@ -690,23 +733,21 @@ void readRow(EncodeInput& in, PyObject* row, Names const& names)
     {
         in.needLpTopk = true;
         Ref perToken = fastSequence(lpTopkObj.get(), "FrameRow.lp_topk must be a sequence");
-        checkLength(PySequence_Fast_GET_SIZE(perToken.get()), "lp_topk");
-        PyObject** tokenLists = PySequence_Fast_ITEMS(perToken.get());
+        checkLength(PyTuple_GET_SIZE(perToken.get()), "lp_topk");
         for (Py_ssize_t t = 0; t < nt; ++t)
         {
-            Ref cands = fastSequence(tokenLists[t], "FrameRow.lp_topk entries must be sequences");
-            Py_ssize_t const nc = PySequence_Fast_GET_SIZE(cands.get());
-            PyObject** candItems = PySequence_Fast_ITEMS(cands.get());
+            Ref cands = fastSequence(PyTuple_GET_ITEM(perToken.get(), t), "FrameRow.lp_topk entries must be sequences");
+            Py_ssize_t const nc = PyTuple_GET_SIZE(cands.get());
             for (Py_ssize_t c = 0; c < nc; ++c)
             {
-                Ref pair = fastSequence(candItems[c], "lp_topk candidates must be (token_id, logprob) pairs");
-                if (PySequence_Fast_GET_SIZE(pair.get()) != 2)
+                Ref pair = fastSequence(
+                    PyTuple_GET_ITEM(cands.get(), c), "lp_topk candidates must be (token_id, logprob) pairs");
+                if (PyTuple_GET_SIZE(pair.get()) != 2)
                 {
                     raise(PyExc_ValueError, "lp_topk candidates must be (token_id, logprob) pairs");
                 }
-                PyObject** pairItems = PySequence_Fast_ITEMS(pair.get());
-                in.lpTopkIds.push_back(toPyIntInt32(pairItems[0], "lp_topk token id"));
-                in.lpTopkLogprobs.push_back(static_cast<float>(toPyFloat(pairItems[1])));
+                in.lpTopkIds.push_back(toPyIntInt32(PyTuple_GET_ITEM(pair.get(), 0), "lp_topk token id"));
+                in.lpTopkLogprobs.push_back(static_cast<float>(toPyFloat(PyTuple_GET_ITEM(pair.get(), 1))));
             }
             in.lpTopkCounts.push_back(checkedUint32(static_cast<uint64_t>(nc), "lp_topk count"));
         }
@@ -762,6 +803,10 @@ std::string packFrame(EncodeInput const& in, bool serverMessage)
         if (!in.extras.empty())
         {
             frame.set_extra_index(packColumn(in.extraIndex));
+        }
+        if (in.needAvgDecodedTokensPerIter)
+        {
+            frame.set_avg_decoded_tokens_per_iter(packColumn(in.avgDecodedTokensPerIter));
         }
 
         size_t const totalTokens = in.tokens.size();
@@ -892,15 +937,14 @@ nb::bytes encodeFrame(nb::handle rows, uint64_t frameSeq, uint64_t iterFirst, ui
         = serializeMessages(loraSetChanged.ptr(), "trtllm.engine.v1.LoraSetChanged", true, &in.loraSetChangedFromBytes);
 
     Ref seq = fastSequence(rows.ptr(), "rows must be a sequence");
-    Py_ssize_t const n = PySequence_Fast_GET_SIZE(seq.get());
-    PyObject** items = PySequence_Fast_ITEMS(seq.get());
+    Py_ssize_t const n = PyTuple_GET_SIZE(seq.get());
     in.nRows = static_cast<size_t>(n);
     static_cast<void>(checkedUint32(in.nRows, "n_rows"));
     in.tokenOffsets.reserve(in.nRows + 1);
     in.tokenOffsets.push_back(0);
     for (Py_ssize_t i = 0; i < n; ++i)
     {
-        readRow(in, items[i], names);
+        readRow(in, PyTuple_GET_ITEM(seq.get(), i), names);
     }
 
     std::string out;
@@ -942,6 +986,8 @@ struct DecodedFrame
     std::vector<uint32_t> cachedTokens;
     bool hasExtraIndex{false};
     std::vector<uint32_t> extraIndex;
+    bool hasAvgDecodedTokensPerIter{false};
+    std::vector<float> avgDecodedTokensPerIter;
     // Serialized RowExtra per row; empty when the row has none.
     std::vector<std::optional<std::string>> rowExtras;
 
@@ -1013,6 +1059,11 @@ void unpackFrame(pbv1::Frame const& frame, DecodedFrame& out)
     uint64_t const n = out.nRows;
     if (n == 0)
     {
+        if (frame.extras_size() > 0)
+        {
+            throw WireError(
+                "Frame has unreferenced extras: referenced 0 != len(extras) " + std::to_string(frame.extras_size()));
+        }
         return;
     }
     unpackColumn(frame.handle(), n, "handle", out.handle);
@@ -1056,6 +1107,12 @@ void unpackFrame(pbv1::Frame const& frame, DecodedFrame& out)
         out.hasExtraIndex = true;
         unpackColumn(frame.extra_index(), n, "extra_index", out.extraIndex);
     }
+    if (!frame.avg_decoded_tokens_per_iter().empty())
+    {
+        out.hasAvgDecodedTokensPerIter = true;
+        unpackColumn(
+            frame.avg_decoded_tokens_per_iter(), n, "avg_decoded_tokens_per_iter", out.avgDecodedTokensPerIter);
+    }
 
     if (!frame.lp_sampled().empty() && totalTokens > 0)
     {
@@ -1088,29 +1145,43 @@ void unpackFrame(pbv1::Frame const& frame, DecodedFrame& out)
     }
 
     auto const numExtras = static_cast<uint64_t>(frame.extras_size());
-    std::vector<std::optional<std::string>> serialized(numExtras);
+    std::vector<uint8_t> seenExtras(numExtras, 0);
+    uint64_t seenExtrasCount = 0;
     out.rowExtras.resize(n);
     for (uint64_t i = 0; i < n; ++i)
     {
-        if ((out.rowFlags[i] & kRowFlagHasExtra) == 0)
+        if ((out.rowFlags[i] & kRowFlagHasExtra) != 0)
         {
-            continue;
+            if (!out.hasExtraIndex)
+            {
+                throw WireError("Row " + std::to_string(i) + " sets HAS_EXTRA but extra_index column is absent");
+            }
+            uint32_t const index = out.extraIndex[i];
+            if (index >= numExtras)
+            {
+                throw WireError("Row " + std::to_string(i) + " extra_index " + std::to_string(index)
+                    + " >= len(extras) " + std::to_string(numExtras));
+            }
+            if (seenExtras[index] != 0)
+            {
+                throw WireError("Row " + std::to_string(i) + " duplicates extra_index " + std::to_string(index));
+            }
+            seenExtras[index] = 1;
+            ++seenExtrasCount;
+            out.rowExtras[i] = frame.extras(static_cast<int>(index)).SerializeAsString();
         }
-        if (!out.hasExtraIndex)
+        uint32_t const t0 = out.tokenOffsets[i];
+        uint32_t const t1 = out.tokenOffsets[i + 1];
+        if ((out.rowFlags[i] & kRowFlagHasLogprobs) != 0 && t1 > t0 && !out.hasLpSampled)
         {
-            throw WireError("Row " + std::to_string(i) + " sets HAS_EXTRA but extra_index column is absent");
+            throw WireError("Row " + std::to_string(i) + " sets HAS_LOGPROBS with " + std::to_string(t1 - t0)
+                + " tokens but lp_sampled column is absent");
         }
-        uint32_t const index = out.extraIndex[i];
-        if (index >= numExtras)
-        {
-            throw WireError("Row " + std::to_string(i) + " extra_index " + std::to_string(index) + " >= len(extras) "
-                + std::to_string(numExtras));
-        }
-        if (!serialized[index])
-        {
-            serialized[index] = frame.extras(static_cast<int>(index)).SerializeAsString();
-        }
-        out.rowExtras[i] = serialized[index];
+    }
+    if (seenExtrasCount != numExtras)
+    {
+        throw WireError("Frame has unreferenced extras: referenced " + std::to_string(seenExtrasCount)
+            + " != len(extras) " + std::to_string(numExtras));
     }
 }
 
@@ -1172,7 +1243,7 @@ PyObject* newBytesList(std::vector<std::string> const& items)
 }
 
 //! The fields of one row, in FrameRow's field order.
-constexpr int kRowFields = 14;
+constexpr int kRowFields = 15;
 
 void buildRowFields(DecodedFrame const& d, size_t i, Ref (&fields)[kRowFields])
 {
@@ -1199,62 +1270,48 @@ void buildRowFields(DecodedFrame const& d, size_t i, Ref (&fields)[kRowFields])
     fields[8] = Ref(newLong(d.decodingIter[i]));
     fields[9] = Ref(newLong(d.cachedTokens[i]));
 
-    bool sampledPresent = false;
-    if (d.hasLpSampled && t1 > t0)
-    {
-        for (uint32_t t = t0; t < t1; ++t)
-        {
-            if (!std::isnan(d.lpSampled[t]) || isDisaggOmittedFirstLpNan(d.lpSampled[t]))
-            {
-                sampledPresent = true;
-                break;
-            }
-        }
-    }
-    fields[10] = sampledPresent ? Ref(newList(d.lpSampled.data() + t0, t1 - t0, asFloat)) : Ref(Py_NewRef(Py_None));
-    fields[11] = (d.hasLpRank && t1 > t0 && sampledPresent) ? Ref(newList(d.lpRank.data() + t0, t1 - t0, asLong))
-                                                            : Ref(Py_NewRef(Py_None));
+    bool const hasLogprobs = (d.rowFlags[i] & kRowFlagHasLogprobs) != 0;
+    bool const emitLogprobs = hasLogprobs && t1 > t0;
+    fields[10] = emitLogprobs ? Ref(newList(d.lpSampled.data() + t0, t1 - t0, asFloat)) : Ref(Py_NewRef(Py_None));
+    fields[11]
+        = (emitLogprobs && d.hasLpRank) ? Ref(newList(d.lpRank.data() + t0, t1 - t0, asLong)) : Ref(Py_NewRef(Py_None));
 
     PyObject* topk = nullptr;
-    if (d.hasLpTopk && t1 > t0)
+    if (emitLogprobs && d.hasLpTopk)
     {
-        bool anyCand = false;
+        Ref perToken(PyList_New(t1 - t0));
+        perToken.checked();
         for (uint32_t t = t0; t < t1; ++t)
         {
-            if (d.lpTopkOffsets[t + 1] > d.lpTopkOffsets[t])
+            uint32_t const c0 = d.lpTopkOffsets[t];
+            uint32_t const c1 = d.lpTopkOffsets[t + 1];
+            Ref cands(PyList_New(c1 - c0));
+            cands.checked();
+            for (uint32_t c = c0; c < c1; ++c)
             {
-                anyCand = true;
-                break;
-            }
-        }
-        if (anyCand || sampledPresent)
-        {
-            Ref perToken(PyList_New(t1 - t0));
-            perToken.checked();
-            for (uint32_t t = t0; t < t1; ++t)
-            {
-                uint32_t const c0 = d.lpTopkOffsets[t];
-                uint32_t const c1 = d.lpTopkOffsets[t + 1];
-                Ref cands(PyList_New(c1 - c0));
-                cands.checked();
-                for (uint32_t c = c0; c < c1; ++c)
+                Ref id(newLong(d.lpTopkIds[c]));
+                Ref lp(newFloat(static_cast<double>(d.lpTopkLogprobs[c])));
+                PyObject* pair = PyTuple_Pack(2, id.get(), lp.get());
+                if (pair == nullptr)
                 {
-                    Ref id(newLong(d.lpTopkIds[c]));
-                    Ref lp(newFloat(static_cast<double>(d.lpTopkLogprobs[c])));
-                    PyObject* pair = PyTuple_Pack(2, id.get(), lp.get());
-                    if (pair == nullptr)
-                    {
-                        throwPythonError();
-                    }
-                    PyList_SET_ITEM(cands.get(), c - c0, pair);
+                    throwPythonError();
                 }
-                PyList_SET_ITEM(perToken.get(), t - t0, cands.release());
+                PyList_SET_ITEM(cands.get(), c - c0, pair);
             }
-            topk = perToken.release();
+            PyList_SET_ITEM(perToken.get(), t - t0, cands.release());
         }
+        topk = perToken.release();
     }
     fields[12] = topk != nullptr ? Ref(topk) : Ref(Py_NewRef(Py_None));
     fields[13] = d.rowExtras[i] ? Ref(newBytes(*d.rowExtras[i])) : Ref(Py_NewRef(Py_None));
+    if (d.hasAvgDecodedTokensPerIter && !std::isnan(d.avgDecodedTokensPerIter[i]))
+    {
+        fields[14] = Ref(newFloat(static_cast<double>(d.avgDecodedTokensPerIter[i])));
+    }
+    else
+    {
+        fields[14] = Ref(Py_NewRef(Py_None));
+    }
 }
 
 //! (header, rows): header is (frame_seq, iter_first, iter_last, emit_time_ns, n_rows,
@@ -1266,7 +1323,7 @@ nb::object buildDecoded(DecodedFrame const& d, nb::handle rowType)
     Names const& names = Names::get();
     PyObject* const fieldNames[kRowFields] = {names.handle, names.tokens, names.finish, names.rowFlags, names.seq,
         names.stopIndex, names.replaceFrom, names.cumLogprob, names.decodingIter, names.cachedTokens, names.lpSampled,
-        names.lpRank, names.lpTopk, names.extra};
+        names.lpRank, names.lpTopk, names.extra, names.avgDecodedTokensPerIter};
 
     PyTypeObject* type = nullptr;
     Ref emptyArgs;
@@ -1550,19 +1607,17 @@ nb::bytes encodeCancelBatch(nb::handle cancels, bool all, int32_t allReason, uin
     pbv1::ClientMessage message;
     auto* batch = message.mutable_cancel_batch();
     Ref seq = fastSequence(cancels.ptr(), "cancels must be a sequence of (handle, reason) pairs");
-    Py_ssize_t const n = PySequence_Fast_GET_SIZE(seq.get());
-    PyObject** items = PySequence_Fast_ITEMS(seq.get());
+    Py_ssize_t const n = PyTuple_GET_SIZE(seq.get());
     for (Py_ssize_t i = 0; i < n; ++i)
     {
-        Ref pair = fastSequence(items[i], "cancels must be a sequence of (handle, reason) pairs");
-        if (PySequence_Fast_GET_SIZE(pair.get()) != 2)
+        Ref pair = fastSequence(PyTuple_GET_ITEM(seq.get(), i), "cancels must be a sequence of (handle, reason) pairs");
+        if (PyTuple_GET_SIZE(pair.get()) != 2)
         {
             raise(PyExc_ValueError, "cancels must be a sequence of (handle, reason) pairs");
         }
-        PyObject** pairItems = PySequence_Fast_ITEMS(pair.get());
         auto* item = batch->add_cancels();
-        item->set_handle(toUint64(pairItems[0], "handle"));
-        item->set_reason(static_cast<pbv1::CancelReason>(toInt32(pairItems[1], "reason")));
+        item->set_handle(toUint64(PyTuple_GET_ITEM(pair.get(), 0), "handle"));
+        item->set_reason(static_cast<pbv1::CancelReason>(toInt32(PyTuple_GET_ITEM(pair.get(), 1), "reason")));
     }
     batch->set_all(all);
     batch->set_all_reason(static_cast<pbv1::CancelReason>(allReason));
@@ -1621,6 +1676,10 @@ struct StepNames
     PyObject* rowFlags;
     PyObject* decodingIter;
     PyObject* cachedTokens;
+    PyObject* avgDecodedTokensPerIter;
+    PyObject* perPosDrafted;
+    PyObject* perPosAccepted;
+    PyObject* specDecTotals;
     PyObject* ctxComputedTokens;
     PyObject* ctxFirstBegin;
     PyObject* ctxNumChunks;
@@ -1703,6 +1762,10 @@ struct StepNames
             n.rowFlags = intern("row_flags");
             n.decodingIter = intern("decoding_iter");
             n.cachedTokens = intern("cached_tokens");
+            n.avgDecodedTokensPerIter = intern("avg_decoded_tokens_per_iter");
+            n.perPosDrafted = intern("per_pos_drafted");
+            n.perPosAccepted = intern("per_pos_accepted");
+            n.specDecTotals = intern("spec_dec_totals");
             n.ctxComputedTokens = intern("ctx_computed_tokens");
             n.ctxFirstBegin = intern("ctx_first_begin");
             n.ctxNumChunks = intern("ctx_num_chunks");
@@ -1808,9 +1871,110 @@ bool pyTruthy(PyObject* obj)
     return r != 0;
 }
 
+struct DecodedCppResultFast
+{
+    bool isFinal{false};
+    std::vector<std::vector<int32_t>> outputTokenIds;
+    std::vector<uint8_t> finishReasons;
+    int32_t decodingIter{0};
+    float avgDecodedTokensPerIter{0.0F};
+    int32_t sequenceIndex{0};
+    bool isSequenceFinal{false};
+};
+
+#if !defined(TRTLLM_ENGINE_WIRE_STANDALONE_MODULE)
+
+//! Zero-copy read-only streambuf over a caller-owned byte buffer.
+class ReadOnlyMemBuf : public std::streambuf
+{
+public:
+    ReadOnlyMemBuf(char const* data, size_t size)
+    {
+        // std::streambuf::setg takes non-const char* pointers even though the
+        // get-area is only ever read through std::istream.
+        auto* begin = const_cast<char*>(data);
+        setg(begin, begin, begin + size);
+    }
+
+    [[nodiscard]] size_t remaining() const noexcept
+    {
+        return static_cast<size_t>(egptr() - gptr());
+    }
+};
+
+//! Deserializes C++ bindings.executor.Result bytes via the canonical
+//! tensorrt_llm::executor::Serialization::deserializeResult() implementation.
+//! Returns false when ContextPhaseParams or RequestPerfMetrics is present or
+//! when the input buffer is malformed/truncated/has trailing bytes.
+bool parseSerializedCppResultFast(char const* data, size_t size, DecodedCppResultFast& out)
+{
+    constexpr size_t kMaxFastBeams = 1024U;
+    constexpr size_t kMaxFastTokens = 1U << 24;
+    constexpr int32_t kMaxFinishReason = 255;
+
+    if (data == nullptr || size == 0)
+    {
+        return false;
+    }
+
+    try
+    {
+        ReadOnlyMemBuf buf(data, size);
+        std::istream is(&buf);
+        is.exceptions(std::ios::failbit | std::ios::badbit | std::ios::eofbit);
+        tensorrt_llm::executor::Result res = tensorrt_llm::executor::Serialization::deserializeResult(is);
+        if (buf.remaining() != 0)
+        {
+            return false;
+        }
+        if (res.contextPhaseParams.has_value() || res.requestPerfMetrics.has_value())
+        {
+            return false;
+        }
+        if (res.outputTokenIds.empty() || res.outputTokenIds.size() > kMaxFastBeams)
+        {
+            return false;
+        }
+        for (auto const& beam : res.outputTokenIds)
+        {
+            if (beam.size() > kMaxFastTokens)
+            {
+                return false;
+            }
+        }
+        if (res.finishReasons.empty() || res.finishReasons.size() > kMaxFastBeams)
+        {
+            return false;
+        }
+
+        out.isFinal = res.isFinal;
+        out.outputTokenIds = std::move(res.outputTokenIds);
+        out.finishReasons.resize(res.finishReasons.size());
+        for (size_t i = 0; i < res.finishReasons.size(); ++i)
+        {
+            auto const fr = static_cast<int32_t>(res.finishReasons[i]);
+            if (fr < 0 || fr > kMaxFinishReason)
+            {
+                return false;
+            }
+            out.finishReasons[i] = static_cast<uint8_t>(fr);
+        }
+        out.decodingIter = res.decodingIter;
+        out.avgDecodedTokensPerIter = res.avgDecodedTokensPerIter;
+        out.sequenceIndex = res.sequenceIndex;
+        out.isSequenceFinal = res.isSequenceFinal;
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+#else
+
+//! Standalone CPU-only test fallback (when libtensorrt_llm.so is not linked).
 //! Minimal cursor over tensorrt_llm::executor::Serialization::serialize(Result) bytes.
-//! Only handles the common non-disagg, no-perf-metrics fast path; any optional
-//! ContextPhaseParams or RequestPerfMetrics returns false so the caller falls back.
 struct RawResultReader
 {
     char const* cur;
@@ -1834,19 +1998,8 @@ struct RawResultReader
     }
 };
 
-struct DecodedCppResultFast
-{
-    bool isFinal{false};
-    std::vector<std::vector<int32_t>> outputTokenIds;
-    std::vector<uint8_t> finishReasons;
-    int32_t decodingIter{0};
-    float avgDecodedTokensPerIter{0.0F};
-    int32_t sequenceIndex{0};
-    bool isSequenceFinal{false};
-};
-
-//! Parses serialized C++ bindings.executor.Result bytes when neither ContextPhaseParams nor
-//! RequestPerfMetrics is present. Returns false if either optional is set or bytes are malformed.
+//! Standalone-only parser for serialized C++ bindings.executor.Result bytes when
+//! neither ContextPhaseParams nor RequestPerfMetrics is present.
 bool parseSerializedCppResultFast(char const* data, size_t size, DecodedCppResultFast& out)
 {
     constexpr size_t kMaxFastBeams = 1024U;
@@ -1910,6 +2063,8 @@ bool parseSerializedCppResultFast(char const* data, size_t size, DecodedCppResul
     }
     return r.cur == r.end;
 }
+
+#endif // !defined(TRTLLM_ENGINE_WIRE_STANDALONE_MODULE)
 
 //! Split one Python {token_id: Logprob} dict into (sampled_lp, sampled_rank, topk_cands),
 //! matching codec._split_logprob_entry(). Returns false on unsupported entry types.
@@ -2096,18 +2251,16 @@ bool extractDictLogprobEntry(PyObject* dictObj, int32_t targetTid, StepNames con
 //! with or without logprobs / cum_log_probs, and with serialized C++ LlmResult._result bytes).
 //! Returns serialized ServerMessage{frame} bytes (or Frame bytes if !serverMessage) when EVERY
 //! response in the batch is eligible for the fast path; returns None if any response requires
-//! RowExtra (error, first-row PromptInfo, SEQ_FINAL FinalInfo, handoff, tensors, perf metrics,
-//! unsuppressed ctx chunk stats, ResponseWrapper, or unsupported types) so the Python encoder
-//! handles it. Non-final rows do not emit spec-dec counters (those belong to FinalInfo on final
-//! rows), and when \p suppressCtxChunksCids is provided, responses whose client_id is contained in
-//! it skip the non-final ctx chunk stats bail check.
+//! RowExtra (error, first-row PromptInfo, SEQ_FINAL FinalInfo, handoff, tensors, perf or
+//! speculative-decoding step_metrics, unsuppressed ctx chunk stats, ResponseWrapper, or
+//! unsupported types) so the Python encoder handles it. When \p suppressCtxChunksCids is provided,
+//! responses whose client_id is contained in it skip the non-final ctx chunk stats bail check.
 nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iterFirst, uint64_t iterLast,
     uint64_t emitTimeNs, bool serverMessage, nb::object suppressCtxChunksCids = nb::none())
 {
     StepNames const& sn = StepNames::get();
     Ref seq = fastSequence(responses.ptr(), "responses must be a sequence");
-    Py_ssize_t const nResp = PySequence_Fast_GET_SIZE(seq.get());
-    PyObject** items = PySequence_Fast_ITEMS(seq.get());
+    Py_ssize_t const nResp = PyTuple_GET_SIZE(seq.get());
     PyObject* const suppressPtr = suppressCtxChunksCids.is_none() ? nullptr : suppressCtxChunksCids.ptr();
     bool const suppressIsSet = suppressPtr != nullptr && PyAnySet_Check(suppressPtr);
 
@@ -2130,6 +2283,7 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
     in.extraIndex.reserve(reserveRows);
     in.decodingIter.reserve(reserveRows);
     in.cachedTokens.reserve(reserveRows);
+    in.avgDecodedTokensPerIter.reserve(reserveRows);
     in.cumLogprob.reserve(reserveRows);
     in.hasLpSampled.reserve(reserveRows);
     in.hasLpRank.reserve(reserveRows);
@@ -2223,6 +2377,124 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
         return intAttrAtLeast(sn.ctxNumChunks, 1) || intAttrAtLeast(sn.ctxComputedTokens, 1)
             || intAttrAtLeast(sn.ctxFirstBegin, 0);
     };
+    auto hasActiveSpecDecStats = [&sn](PyObject* res, PyObject* resDict) -> bool
+    {
+        auto readAttr = [res, resDict](PyObject* attr, Ref& owned) -> PyObject*
+        {
+            if (resDict != nullptr)
+            {
+                return dictGetBorrowed(resDict, attr);
+            }
+            owned = getAttrOpt(res, attr);
+            return owned.get();
+        };
+        auto seqHasNonZero = [](PyObject* obj) -> bool
+        {
+            if (obj == nullptr || obj == Py_None)
+            {
+                return false;
+            }
+            if (PyList_CheckExact(obj))
+            {
+                Py_ssize_t const n = PyList_GET_SIZE(obj);
+                for (Py_ssize_t idx = 0; idx < n; ++idx)
+                {
+                    PyObject* item = PyList_GET_ITEM(obj, idx);
+                    if (PyLong_Check(item))
+                    {
+                        int overflow = 0;
+                        long long const val = PyLong_AsLongLongAndOverflow(item, &overflow);
+                        if (val == -1 && PyErr_Occurred())
+                        {
+                            PyErr_Clear();
+                            return true;
+                        }
+                        if (overflow != 0 || val != 0)
+                        {
+                            return true;
+                        }
+                    }
+                    else
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (PyTuple_CheckExact(obj))
+            {
+                Py_ssize_t const n = PyTuple_GET_SIZE(obj);
+                for (Py_ssize_t idx = 0; idx < n; ++idx)
+                {
+                    PyObject* item = PyTuple_GET_ITEM(obj, idx);
+                    if (PyLong_Check(item))
+                    {
+                        int overflow = 0;
+                        long long const val = PyLong_AsLongLongAndOverflow(item, &overflow);
+                        if (val == -1 && PyErr_Occurred())
+                        {
+                            PyErr_Clear();
+                            return true;
+                        }
+                        if (overflow != 0 || val != 0)
+                        {
+                            return true;
+                        }
+                    }
+                    else
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            return true;
+        };
+        Ref draftedOwned;
+        if (seqHasNonZero(readAttr(sn.perPosDrafted, draftedOwned)))
+        {
+            return true;
+        }
+        Ref acceptedOwned;
+        if (seqHasNonZero(readAttr(sn.perPosAccepted, acceptedOwned)))
+        {
+            return true;
+        }
+        Ref totalsOwned;
+        PyObject* totals = readAttr(sn.specDecTotals, totalsOwned);
+        if (totals != nullptr && totals != Py_None)
+        {
+            if (!PyTuple_CheckExact(totals) && !PyList_CheckExact(totals))
+            {
+                return true;
+            }
+            Py_ssize_t const n = PyTuple_CheckExact(totals) ? PyTuple_GET_SIZE(totals) : PyList_GET_SIZE(totals);
+            if (n >= 2)
+            {
+                for (Py_ssize_t idx = 0; idx < 2; ++idx)
+                {
+                    PyObject* item
+                        = PyTuple_CheckExact(totals) ? PyTuple_GET_ITEM(totals, idx) : PyList_GET_ITEM(totals, idx);
+                    if (!PyLong_Check(item))
+                    {
+                        return true;
+                    }
+                    int overflow = 0;
+                    long long const val = PyLong_AsLongLongAndOverflow(item, &overflow);
+                    if (val == -1 && PyErr_Occurred())
+                    {
+                        PyErr_Clear();
+                        return true;
+                    }
+                    if (overflow != 0 || val != 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
     auto isCtxChunksSuppressed = [suppressPtr, suppressIsSet](PyObject* cidObj, uint64_t handleVal) -> bool
     {
         if (suppressPtr == nullptr)
@@ -2246,7 +2518,7 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
 
     for (Py_ssize_t i = 0; i < nResp; ++i)
     {
-        PyObject* rsp = items[i];
+        PyObject* rsp = PyTuple_GET_ITEM(seq.get(), i);
         // Fast path for standard instance-dict responses (LlmResponse, ZmqStepResponse, etc.):
         // avoids creating bound method objects or raising/clearing AttributeError per row.
         PyObject** rspDictPtr = _PyObject_GetDictPtr(rsp);
@@ -2347,6 +2619,7 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
         uint32_t decodingIter = 0;
         uint32_t baseSeq = 0;
         uint32_t cachedTokens = 0;
+        std::optional<float> avgDecodedTokensPerIter;
         bool useCppTokens = false;
 
         if (isSerializedLlmResult)
@@ -2378,9 +2651,9 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
                     || dictHasNonNone(resDict, sn.logProbs) || dictHasNonNone(resDict, sn.cumLogProbs)
                     || dictHasNonNone(resDict, sn.encoderOutput) || dictHasNonNone(resDict, sn.addCtxOutputs)
                     || dictHasNonNone(resDict, sn.addGenOutputs) || dictHasNonNone(resDict, sn.requestPerfMetrics)
-                    || dictHasTruthy(resDict, sn.streamingTensorRanges) || dictHasTruthy(resDict, sn.mmEmbeddingHandles)
-                    || dictHasTruthy(resDict, sn.mropePosIdsHandle) || dictHasTruthy(resDict, sn.mropePosDeltasHandle)
-                    || dictHasTruthy(resDict, sn.isRequestDone)
+                    || hasActiveSpecDecStats(res, resDict) || dictHasTruthy(resDict, sn.streamingTensorRanges)
+                    || dictHasTruthy(resDict, sn.mmEmbeddingHandles) || dictHasTruthy(resDict, sn.mropePosIdsHandle)
+                    || dictHasTruthy(resDict, sn.mropePosDeltasHandle) || dictHasTruthy(resDict, sn.isRequestDone)
                     || (!isCtxChunksSuppressed(cidPtr, handle) && hasCtxChunkStats(res, resDict)))
                 {
                     return nb::none();
@@ -2410,6 +2683,11 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
                 {
                     cachedTokens = toUint32(cachedPtr, "cached_tokens");
                 }
+                PyObject* avgDecPtr = dictGetBorrowed(resDict, sn.avgDecodedTokensPerIter);
+                if (avgDecPtr != nullptr && avgDecPtr != Py_None)
+                {
+                    avgDecodedTokensPerIter = static_cast<float>(toPyFloat(avgDecPtr));
+                }
             }
             else
             {
@@ -2422,9 +2700,9 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
                     || hasNonNoneAttr(res, sn.mropePosIds) || hasNonNoneAttr(res, sn.mropePosDeltas)
                     || hasNonNoneAttr(res, sn.encoderOutput) || hasNonNoneAttr(res, sn.addCtxOutputs)
                     || hasNonNoneAttr(res, sn.addGenOutputs) || hasNonNoneAttr(res, sn.requestPerfMetrics)
-                    || hasTruthyAttr(res, sn.streamingTensorRanges) || hasTruthyAttr(res, sn.mmEmbeddingHandles)
-                    || hasTruthyAttr(res, sn.mropePosIdsHandle) || hasTruthyAttr(res, sn.mropePosDeltasHandle)
-                    || hasTruthyAttr(res, sn.isRequestDone)
+                    || hasActiveSpecDecStats(res, nullptr) || hasTruthyAttr(res, sn.streamingTensorRanges)
+                    || hasTruthyAttr(res, sn.mmEmbeddingHandles) || hasTruthyAttr(res, sn.mropePosIdsHandle)
+                    || hasTruthyAttr(res, sn.mropePosDeltasHandle) || hasTruthyAttr(res, sn.isRequestDone)
                     || (!isCtxChunksSuppressed(cidPtr, handle) && hasCtxChunkStats(res, nullptr)))
                 {
                     return nb::none();
@@ -2453,6 +2731,11 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
                 if (cachedObj.get() != nullptr && cachedObj.get() != Py_None)
                 {
                     cachedTokens = toUint32(cachedObj.get(), "cached_tokens");
+                }
+                Ref avgDecObj = getAttrOpt(res, sn.avgDecodedTokensPerIter);
+                if (avgDecObj.get() != nullptr && avgDecObj.get() != Py_None)
+                {
+                    avgDecodedTokensPerIter = static_cast<float>(toPyFloat(avgDecObj.get()));
                 }
             }
 
@@ -2549,6 +2832,12 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
             }
             decodingIter = static_cast<uint32_t>(cppRes.decodingIter);
             baseSeq = static_cast<uint32_t>(cppRes.sequenceIndex);
+            if (!avgDecodedTokensPerIter.has_value())
+            {
+                // C++ bindings.executor.Result always has float avg_decoded_tokens_per_iter;
+                // match Python codec._build_frame_rows after res.deserialize().
+                avgDecodedTokensPerIter = cppRes.avgDecodedTokensPerIter;
+            }
             useCppTokens = true;
         }
         else
@@ -2579,7 +2868,7 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
                     return nb::none();
                 }
             }
-            // Bail if any cold/extra/disagg field is populated on a Python result object.
+            // Bail if any cold/extra/disagg/step_metrics field is populated on a Python result object.
             if (hasNonNoneAttr(res, sn.contextPhaseParams) || hasNonNoneAttr(res, sn.signedHandoff)
                 || hasNonNoneAttr(res, sn.promptLogprobs) || hasNonNoneAttr(res, sn.contextLogits)
                 || hasNonNoneAttr(res, sn.generationLogits) || hasNonNoneAttr(res, sn.firstGenLogProbs)
@@ -2589,7 +2878,8 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
                 || hasNonNoneAttr(res, sn.routedExperts) || hasNonNoneAttr(res, sn.addCtxOutputs)
                 || hasNonNoneAttr(res, sn.addGenOutputs) || hasNonNoneAttr(res, sn.expandedPromptTokens)
                 || hasNonNoneAttr(res, sn.requestPerfMetrics) || hasNonNoneAttr(res, sn.timeBreakdownMetrics)
-                || hasNonNoneAttr(res, sn.ctxUsage) || hasNonNoneAttr(res, sn.remoteTailStart)
+                || hasActiveSpecDecStats(res, nullptr) || hasNonNoneAttr(res, sn.ctxUsage)
+                || hasNonNoneAttr(res, sn.remoteTailStart)
                 || (!isCtxChunksSuppressed(cidPtr, handle) && hasCtxChunkStats(res, nullptr))
                 || hasTruthyAttr(res, sn.streamingTensorRanges) || hasTruthyAttr(res, sn.mmEmbeddingHandles)
                 || hasTruthyAttr(res, sn.mropePosIdsHandle) || hasTruthyAttr(res, sn.mropePosDeltasHandle))
@@ -2600,11 +2890,10 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
             if (frSeqObj.get() != nullptr && frSeqObj.get() != Py_None)
             {
                 Ref frFast = fastSequence(frSeqObj.get(), "finish_reasons must be a sequence");
-                Py_ssize_t const nFr = PySequence_Fast_GET_SIZE(frFast.get());
-                PyObject** frItems = PySequence_Fast_ITEMS(frFast.get());
+                Py_ssize_t const nFr = PyTuple_GET_SIZE(frFast.get());
                 for (Py_ssize_t f = 0; f < nFr; ++f)
                 {
-                    PyObject* frItem = frItems[f];
+                    PyObject* frItem = PyTuple_GET_ITEM(frFast.get(), f);
                     if (PyLong_Check(frItem))
                     {
                         if (PyLong_AsLong(frItem) != 0 || PyErr_Occurred())
@@ -2616,8 +2905,17 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
                     else
                     {
                         Ref frName = getAttrOpt(frItem, sn.name);
-                        if (frName.get() == nullptr || !PyUnicode_Check(frName.get())
-                            || std::strcmp(PyUnicode_AsUTF8(frName.get()), "NOT_FINISHED") != 0)
+                        if (frName.get() == nullptr || !PyUnicode_Check(frName.get()))
+                        {
+                            return nb::none();
+                        }
+                        char const* frUtf8 = PyUnicode_AsUTF8(frName.get());
+                        if (frUtf8 == nullptr)
+                        {
+                            PyErr_Clear();
+                            return nb::none();
+                        }
+                        if (std::strcmp(frUtf8, "NOT_FINISHED") != 0)
                         {
                             return nb::none();
                         }
@@ -2649,32 +2947,32 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
             {
                 cachedTokens = toUint32(cachedObj.get(), "cached_tokens");
             }
+            Ref avgDecObj = getAttrOpt(res, sn.avgDecodedTokensPerIter);
+            if (avgDecObj.get() != nullptr && avgDecObj.get() != Py_None)
+            {
+                avgDecodedTokensPerIter = static_cast<float>(toPyFloat(avgDecObj.get()));
+            }
             logProbsSeq = getAttrOpt(res, sn.logProbs);
             cumLogProbsSeq = getAttrOpt(res, sn.cumLogProbs);
         }
 
         Py_ssize_t lpBeams = 0;
-        PyObject** lpBeamItems = nullptr;
         Ref lpFast;
         if (logProbsSeq.get() != nullptr && logProbsSeq.get() != Py_None)
         {
             lpFast = fastSequence(logProbsSeq.get(), "log_probs must be a sequence");
-            lpBeams = PySequence_Fast_GET_SIZE(lpFast.get());
-            lpBeamItems = PySequence_Fast_ITEMS(lpFast.get());
+            lpBeams = PyTuple_GET_SIZE(lpFast.get());
         }
         Py_ssize_t clpBeams = 0;
-        PyObject** clpBeamItems = nullptr;
         Ref clpFast;
         if (cumLogProbsSeq.get() != nullptr && cumLogProbsSeq.get() != Py_None)
         {
             clpFast = fastSequence(cumLogProbsSeq.get(), "cum_log_probs must be a sequence");
-            clpBeams = PySequence_Fast_GET_SIZE(clpFast.get());
-            clpBeamItems = PySequence_Fast_ITEMS(clpFast.get());
+            clpBeams = PyTuple_GET_SIZE(clpFast.get());
         }
 
         // Read output_token_ids for Branch B.
         Ref pyOutToksFast;
-        PyObject** pyOutTokBeamItems = nullptr;
         size_t numSeqs = 0;
         if (useCppTokens)
         {
@@ -2688,13 +2986,12 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
                 return nb::none();
             }
             pyOutToksFast = fastSequence(outToksObj.get(), "output_token_ids must be a sequence");
-            Py_ssize_t const nBeams = PySequence_Fast_GET_SIZE(pyOutToksFast.get());
+            Py_ssize_t const nBeams = PyTuple_GET_SIZE(pyOutToksFast.get());
             if (nBeams <= 0)
             {
                 return nb::none();
             }
             numSeqs = static_cast<size_t>(nBeams);
-            pyOutTokBeamItems = PySequence_Fast_ITEMS(pyOutToksFast.get());
         }
 
         std::vector<int32_t> pyTokBuf;
@@ -2711,13 +3008,13 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
             }
             else
             {
-                Ref beamToks = fastSequence(pyOutTokBeamItems[sIdx], "output_token_ids row must be a sequence");
-                nt = static_cast<size_t>(PySequence_Fast_GET_SIZE(beamToks.get()));
-                PyObject** tokItems = PySequence_Fast_ITEMS(beamToks.get());
+                Ref beamToks = fastSequence(PyTuple_GET_ITEM(pyOutToksFast.get(), static_cast<Py_ssize_t>(sIdx)),
+                    "output_token_ids row must be a sequence");
+                nt = static_cast<size_t>(PyTuple_GET_SIZE(beamToks.get()));
                 pyTokBuf.resize(nt);
                 for (size_t t = 0; t < nt; ++t)
                 {
-                    pyTokBuf[t] = toPyIntInt32(tokItems[t], "token");
+                    pyTokBuf[t] = toPyIntInt32(PyTuple_GET_ITEM(beamToks.get(), static_cast<Py_ssize_t>(t)), "token");
                 }
                 tokPtr = pyTokBuf.data();
             }
@@ -2735,7 +3032,6 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
             in.tokens.insert(in.tokens.end(), tokPtr, tokPtr + nt);
             in.tokenOffsets.push_back(checkedUint32(in.tokens.size(), "token_offsets"));
             in.finish.push_back(0U);
-            in.rowFlags.push_back(explicitFlags);
             in.stopIndex.push_back(stopIdx);
             in.needStopIndex |= stopIdx != kNoStopIndex;
             in.replaceFrom.push_back(replaceFrom);
@@ -2745,93 +3041,130 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
             in.needDecodingIter |= decodingIter != 0;
             in.cachedTokens.push_back(cachedTokens);
             in.needCachedTokens |= cachedTokens != 0;
-
-            if (clpBeamItems != nullptr && static_cast<Py_ssize_t>(sIdx) < clpBeams && clpBeamItems[sIdx] != Py_None)
+            if (avgDecodedTokensPerIter.has_value())
             {
-                in.needCumLogprob = true;
-                in.cumLogprob.push_back(toPyFloat(clpBeamItems[sIdx]));
+                in.needAvgDecodedTokensPerIter = true;
+                in.avgDecodedTokensPerIter.push_back(*avgDecodedTokensPerIter);
+            }
+            else
+            {
+                in.avgDecodedTokensPerIter.push_back(std::numeric_limits<float>::quiet_NaN());
+            }
+
+            if (clpFast.get() != nullptr && static_cast<Py_ssize_t>(sIdx) < clpBeams)
+            {
+                PyObject* clpItem = PyTuple_GET_ITEM(clpFast.get(), static_cast<Py_ssize_t>(sIdx));
+                if (clpItem != Py_None)
+                {
+                    in.needCumLogprob = true;
+                    in.cumLogprob.push_back(toPyFloat(clpItem));
+                }
+                else
+                {
+                    in.cumLogprob.push_back(std::numeric_limits<double>::quiet_NaN());
+                }
             }
             else
             {
                 in.cumLogprob.push_back(std::numeric_limits<double>::quiet_NaN());
             }
 
+            uint16_t rowFlagsVal = static_cast<uint16_t>(explicitFlags & ~static_cast<uint16_t>(kRowFlagHasLogprobs));
             bool rowHasSampled = false;
             bool rowHasRank = false;
             bool rowHasTopk = false;
-            if (lpBeamItems != nullptr && static_cast<Py_ssize_t>(sIdx) < lpBeams && lpBeamItems[sIdx] != Py_None
-                && nt > 0)
+            if (lpFast.get() != nullptr && static_cast<Py_ssize_t>(sIdx) < lpBeams && nt > 0)
             {
-                Ref rowLpFast = fastSequence(lpBeamItems[sIdx], "log_probs row must be a sequence");
-                if (static_cast<size_t>(PySequence_Fast_GET_SIZE(rowLpFast.get())) != nt)
+                PyObject* lpBeamItem = PyTuple_GET_ITEM(lpFast.get(), static_cast<Py_ssize_t>(sIdx));
+                if (lpBeamItem != Py_None)
                 {
-                    return nb::none();
-                }
-                PyObject** entryItems = PySequence_Fast_ITEMS(rowLpFast.get());
-                rowHasSampled = true;
-                in.needLpSampled = true;
-
-                size_t const rankStart = in.lpRankValues.size();
-                size_t const topkCountStart = in.lpTopkCounts.size();
-                size_t const topkIdsStart = in.lpTopkIds.size();
-                for (size_t t = 0; t < nt; ++t)
-                {
-                    PyObject* entry = entryItems[t];
-                    if (PyFloat_Check(entry) || PyLong_Check(entry))
-                    {
-                        in.lpSampledValues.push_back(static_cast<float>(toDouble(entry)));
-                        in.lpRankValues.push_back(0U);
-                        in.lpTopkCounts.push_back(0U);
-                    }
-                    else if (PyDict_Check(entry))
-                    {
-                        float sLp = 0.0F;
-                        uint32_t sRk = 0;
-                        if (!extractDictLogprobEntry(entry, tokPtr[t], sn, sLp, sRk, tmpCands))
-                        {
-                            return nb::none();
-                        }
-                        in.lpSampledValues.push_back(sLp);
-                        in.lpRankValues.push_back(sRk);
-                        if (sRk != 0)
-                        {
-                            rowHasRank = true;
-                        }
-                        in.lpTopkCounts.push_back(checkedUint32(tmpCands.size(), "lp_topk count"));
-                        if (!tmpCands.empty())
-                        {
-                            rowHasTopk = true;
-                            for (auto const& kv : tmpCands)
-                            {
-                                in.lpTopkIds.push_back(kv.first);
-                                in.lpTopkLogprobs.push_back(kv.second);
-                            }
-                        }
-                    }
-                    else
+                    Ref rowLpFast = fastSequence(lpBeamItem, "log_probs row must be a sequence");
+                    size_t const lpLen = static_cast<size_t>(PyTuple_GET_SIZE(rowLpFast.get()));
+                    bool const omitFirst = (lpLen + 1U == nt);
+                    if (lpLen != nt && !omitFirst)
                     {
                         return nb::none();
                     }
-                }
-                if (rowHasRank)
-                {
-                    in.needLpRank = true;
-                }
-                else
-                {
-                    in.lpRankValues.resize(rankStart);
-                }
-                if (rowHasTopk)
-                {
-                    in.needLpTopk = true;
-                }
-                else
-                {
-                    in.lpTopkCounts.resize(topkCountStart);
-                    in.lpTopkIds.resize(topkIdsStart);
-                    in.lpTopkLogprobs.resize(topkIdsStart);
+                    rowHasSampled = true;
+                    in.needLpSampled = true;
+                    rowFlagsVal |= static_cast<uint16_t>(kRowFlagHasLogprobs);
+                    if (omitFirst)
+                    {
+                        rowFlagsVal |= static_cast<uint16_t>(kRowFlagOmitFirstLogprob);
+                    }
+
+                    size_t const rankStart = in.lpRankValues.size();
+                    size_t const topkCountStart = in.lpTopkCounts.size();
+                    size_t const topkIdsStart = in.lpTopkIds.size();
+                    if (omitFirst)
+                    {
+                        // Pad slot 0 with ordinary quiet NaN aligned with token 0;
+                        // ROW_FLAG_OMIT_FIRST_LOGPROB signals omission to the decoder.
+                        in.lpSampledValues.push_back(std::numeric_limits<float>::quiet_NaN());
+                        in.lpRankValues.push_back(0U);
+                        in.lpTopkCounts.push_back(0U);
+                    }
+                    size_t const tokOffset = omitFirst ? 1U : 0U;
+                    for (size_t eIdx = 0; eIdx < lpLen; ++eIdx)
+                    {
+                        PyObject* entry = PyTuple_GET_ITEM(rowLpFast.get(), static_cast<Py_ssize_t>(eIdx));
+                        if (PyFloat_Check(entry) || PyLong_Check(entry))
+                        {
+                            in.lpSampledValues.push_back(static_cast<float>(toDouble(entry)));
+                            in.lpRankValues.push_back(0U);
+                            in.lpTopkCounts.push_back(0U);
+                        }
+                        else if (PyDict_Check(entry))
+                        {
+                            float sLp = 0.0F;
+                            uint32_t sRk = 0;
+                            if (!extractDictLogprobEntry(entry, tokPtr[tokOffset + eIdx], sn, sLp, sRk, tmpCands))
+                            {
+                                return nb::none();
+                            }
+                            in.lpSampledValues.push_back(sLp);
+                            in.lpRankValues.push_back(sRk);
+                            if (sRk != 0)
+                            {
+                                rowHasRank = true;
+                            }
+                            in.lpTopkCounts.push_back(checkedUint32(tmpCands.size(), "lp_topk count"));
+                            if (!tmpCands.empty())
+                            {
+                                rowHasTopk = true;
+                                for (auto const& kv : tmpCands)
+                                {
+                                    in.lpTopkIds.push_back(kv.first);
+                                    in.lpTopkLogprobs.push_back(kv.second);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            return nb::none();
+                        }
+                    }
+                    if (rowHasRank)
+                    {
+                        in.needLpRank = true;
+                    }
+                    else
+                    {
+                        in.lpRankValues.resize(rankStart);
+                    }
+                    if (rowHasTopk)
+                    {
+                        in.needLpTopk = true;
+                    }
+                    else
+                    {
+                        in.lpTopkCounts.resize(topkCountStart);
+                        in.lpTopkIds.resize(topkIdsStart);
+                        in.lpTopkLogprobs.resize(topkIdsStart);
+                    }
                 }
             }
+            in.rowFlags.push_back(rowFlagsVal);
             in.hasLpSampled.push_back(rowHasSampled ? 1 : 0);
             in.hasLpRank.push_back(rowHasRank ? 1 : 0);
             in.hasLpTopk.push_back(rowHasTopk ? 1 : 0);
@@ -2848,12 +3181,14 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
     return toBytes(out);
 }
 
-//! Fast-path proxy decoder for ServerMessage{frame} bytes without RowExtra.
-//! Directly unpacks the protobuf Frame without the GIL and constructs (frame_seq, responses)
-//! where each response is an instance of \p responseType holding a \p resultType (with
-//! __slots__), Logprob instances built via tp_new, and multi-beam rows coalesced in C++.
-//! Returns None if the message is not a "frame" or if ANY row carries a RowExtra or
-//! FINISH_REASON_ERROR / FINISH_REASON_CONTEXT_DONE, letting the full Python path handle it.
+//! Fast-path proxy decoder for ServerMessage{frame} bytes without RowExtra or piggybacked
+//! frame messages (acks, iteration_stats, lora_set_changed). Directly unpacks the protobuf
+//! Frame without the GIL and constructs (frame_seq, responses) where each response is an
+//! instance of \p responseType holding a \p resultType (with __slots__), Logprob instances
+//! built via tp_new, and multi-beam rows coalesced in C++. Returns None if the message is not
+//! a "frame", carries piggybacked acks/iteration_stats/lora_set_changed, or if ANY row carries
+//! a RowExtra or FINISH_REASON_ERROR / FINISH_REASON_CONTEXT_DONE / unknown finish code,
+//! letting the full Python path handle it.
 nb::object decodeStepServerMessageFast(nb::handle data, nb::handle resultsMap, nb::handle responseType,
     nb::handle resultType, nb::tuple finishReasons, nb::handle logprobType)
 {
@@ -2868,13 +3203,16 @@ nb::object decodeStepServerMessageFast(nb::handle data, nb::handle resultsMap, n
         if (message.payload_case() == pbv1::ServerMessage::kFrame)
         {
             auto const& frame = message.frame();
-            if (frame.extras_size() == 0 && frame.extra_index().empty())
+            if (frame.acks_size() == 0 && frame.iteration_stats_size() == 0 && frame.lora_set_changed_size() == 0
+                && frame.extras_size() == 0 && frame.extra_index().empty())
             {
                 unpackFrame(frame, d);
                 eligible = true;
                 for (size_t i = 0; i < d.nRows; ++i)
                 {
-                    if (d.finish[i] >= nFinishReasons || (d.rowFlags[i] & kRowFlagHasExtra) != 0)
+                    if (d.finish[i] > kMaxKnownFinishReason || d.finish[i] == kFinishReasonError
+                        || d.finish[i] == kFinishReasonContextDone || d.finish[i] >= nFinishReasons
+                        || (d.rowFlags[i] & kRowFlagHasExtra) != 0)
                     {
                         eligible = false;
                         break;
@@ -2963,30 +3301,14 @@ nb::object decodeStepServerMessageFast(nb::handle data, nb::handle resultsMap, n
     {
         uint32_t const t0 = d.tokenOffsets[rowIdx];
         uint32_t const t1 = d.tokenOffsets[rowIdx + 1];
-        if (!d.hasLpSampled || t1 <= t0)
+        if ((d.rowFlags[rowIdx] & kRowFlagHasLogprobs) == 0 || !d.hasLpSampled || t1 <= t0)
         {
             return nullptr;
         }
-        bool sampledPresent = false;
-        for (uint32_t t = t0; t < t1; ++t)
-        {
-            if (!std::isnan(d.lpSampled[t]) || isDisaggOmittedFirstLpNan(d.lpSampled[t]))
-            {
-                sampledPresent = true;
-                break;
-            }
-        }
-        if (!sampledPresent)
-        {
-            return nullptr;
-        }
-        // Strip the dedicated quiet-NaN sentinel inserted by _extract_row_logprobs when
-        // disaggregated generation_only omits logprobs for token 0 (len(lp_seq) == len(tokens) - 1),
-        // matching codec.py:_decode_frame_rows without stripping genuine canonical NaN logprobs.
+        // Strip slot 0 padding inserted when disaggregated generation_only omits logprobs
+        // for token 0 (len(lp_seq) == len(tokens) - 1), signaled by ROW_FLAG_OMIT_FIRST_LOGPROB.
         uint32_t startT = t0;
-        uint32_t const firstRk = d.hasLpRank ? d.lpRank[t0] : 0U;
-        bool const firstHasTopk = d.hasLpTopk && d.lpTopkOffsets[t0 + 1] > d.lpTopkOffsets[t0];
-        if (isDisaggOmittedFirstLpNan(d.lpSampled[t0]) && firstRk == 0U && !firstHasTopk)
+        if ((d.rowFlags[rowIdx] & kRowFlagOmitFirstLogprob) != 0)
         {
             startT = t0 + 1;
         }
@@ -3018,34 +3340,36 @@ nb::object decodeStepServerMessageFast(nb::handle data, nb::handle resultsMap, n
             uint32_t const rk = d.hasLpRank ? d.lpRank[t] : 0U;
             if (c1 > c0 || rk != 0)
             {
-                Ref dict(PyDict_New());
-                dict.checked();
-                bool hasTok = false;
+                float targetLp = sampledLp;
                 for (uint32_t c = c0; c < c1; ++c)
                 {
-                    int32_t const cid = d.lpTopkIds[c];
-                    Ref rkObj;
-                    if (cid == tokId)
+                    if (d.lpTopkIds[c] == tokId)
                     {
-                        hasTok = true;
-                        rkObj = Ref(rk != 0 ? newLong(rk) : Py_NewRef(Py_None));
+                        targetLp = d.lpTopkLogprobs[c];
                     }
-                    else
-                    {
-                        rkObj = Ref(newLong(c - c0 + 1));
-                    }
-                    Ref keyObj(newLong(cid));
-                    Ref lpObj(makeLogprob(d.lpTopkLogprobs[c], rkObj.get()));
+                }
+                Ref dict(PyDict_New());
+                dict.checked();
+                // Preserve native sampler invariant: sampled token is always the first dict key.
+                {
+                    Ref keyObj(newLong(tokId));
+                    Ref rkObj(rk != 0 ? newLong(rk) : Py_NewRef(Py_None));
+                    Ref lpObj(makeLogprob(targetLp, rkObj.get()));
                     if (PyDict_SetItem(dict.get(), keyObj.get(), lpObj.get()) < 0)
                     {
                         throwPythonError();
                     }
                 }
-                if (!hasTok)
+                for (uint32_t c = c0; c < c1; ++c)
                 {
-                    Ref keyObj(newLong(tokId));
-                    Ref rkObj(rk != 0 ? newLong(rk) : Py_NewRef(Py_None));
-                    Ref lpObj(makeLogprob(sampledLp, rkObj.get()));
+                    int32_t const cid = d.lpTopkIds[c];
+                    if (cid == tokId)
+                    {
+                        continue;
+                    }
+                    Ref keyObj(newLong(cid));
+                    Ref rkObj(newLong(c - c0 + 1));
+                    Ref lpObj(makeLogprob(d.lpTopkLogprobs[c], rkObj.get()));
                     if (PyDict_SetItem(dict.get(), keyObj.get(), lpObj.get()) < 0)
                     {
                         throwPythonError();
@@ -3085,6 +3409,7 @@ nb::object decodeStepServerMessageFast(nb::handle data, nb::handle resultsMap, n
         bool isBeam{false};
         bool hasClp{false};
         bool hasLp{false};
+        bool hasAvgDecoded{false};
 
         [[nodiscard]] bool hasSeq(uint32_t s) const
         {
@@ -3134,6 +3459,7 @@ nb::object decodeStepServerMessageFast(nb::handle data, nb::handle resultsMap, n
         PyObject* frObj = finishReasons[d.finish[i]].ptr();
         bool const reqDone = (d.rowFlags[i] & kRowFlagRequestDone) != 0;
         bool const hasClp = d.hasCumLogprob && !std::isnan(d.cumLogprob[i]);
+        bool const hasAvgDecoded = d.hasAvgDecodedTokensPerIter && !std::isnan(d.avgDecodedTokensPerIter[i]);
         Ref rowLp(buildRowLogprobs(i, simpleLp));
         bool const hasLp = rowLp.get() != nullptr;
 
@@ -3219,6 +3545,12 @@ nb::object decodeStepServerMessageFast(nb::handle data, nb::handle resultsMap, n
                     Ref replFromObj(newULong(anchor.replaceFrom));
                     setAttr(prevRes, sn.replaceFrom, replFromObj.get());
                 }
+                if (!anchor.hasAvgDecoded && hasAvgDecoded)
+                {
+                    anchor.hasAvgDecoded = true;
+                    Ref avgDecObj(newFloat(static_cast<double>(d.avgDecodedTokensPerIter[i])));
+                    setAttr(prevRes, sn.avgDecodedTokensPerIter, avgDecObj.get());
+                }
                 anchor.addSeq(d.seq[i]);
                 anchor.lastSeq = d.seq[i];
                 anchor.isBeam = true;
@@ -3280,6 +3612,15 @@ nb::object decodeStepServerMessageFast(nb::handle data, nb::handle resultsMap, n
         setAttr(resPtr, sn.cachedTokens, cachedObj.get());
         Ref decIterObj(newULong(d.decodingIter[i]));
         setAttr(resPtr, sn.decodingIter, decIterObj.get());
+        if (hasAvgDecoded)
+        {
+            Ref avgDecObj(newFloat(static_cast<double>(d.avgDecodedTokensPerIter[i])));
+            setAttr(resPtr, sn.avgDecodedTokensPerIter, avgDecObj.get());
+        }
+        else
+        {
+            setAttr(resPtr, sn.avgDecodedTokensPerIter, Py_None);
+        }
 
         Ref rspObj(rspT->tp_new(rspT, emptyArgs.get(), nullptr));
         rspObj.checked();
@@ -3305,6 +3646,7 @@ nb::object decodeStepServerMessageFast(nb::handle data, nb::handle resultsMap, n
             newAnchor.isBeam = true;
             newAnchor.hasClp = hasClp;
             newAnchor.hasLp = hasLp;
+            newAnchor.hasAvgDecoded = hasAvgDecoded;
             handleAnchors.insert_or_assign(handle, std::move(newAnchor));
         }
         else if (anchorIt != handleAnchors.end())

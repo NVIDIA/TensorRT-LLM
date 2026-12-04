@@ -4,9 +4,17 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -139,6 +147,99 @@ def test_v1_1_additions_and_reserved_fields() -> None:
     fi_fields = pb.output_pb2.FinalInfo.DESCRIPTOR.fields_by_name
     assert "ctx_chunks" in fi_fields and fi_fields["ctx_chunks"].number == 10
 
+    # P1: RowFlag adds ROW_FLAG_HAS_LOGPROBS (16) and ROW_FLAG_OMIT_FIRST_LOGPROB (32),
+    # retiring the qNaN sentinel.
+    rf_values = pb.common_pb2.RowFlag.DESCRIPTOR.values_by_name
+    assert rf_values["ROW_FLAG_HAS_LOGPROBS"].number == 16
+    assert rf_values["ROW_FLAG_OMIT_FIRST_LOGPROB"].number == 32
+    assert wc.ROW_FLAG_HAS_LOGPROBS == 16
+    assert wc.ROW_FLAG_OMIT_FIRST_LOGPROB == 32
+    assert not hasattr(wc, "DISAGG_OMITTED_FIRST_LP_NAN_BITS")
+    assert not hasattr(wc, "DISAGG_OMITTED_FIRST_LP_NAN")
+    assert not hasattr(wc, "is_disagg_omitted_first_lp_nan")
+
+    # P2: OutputOptions.prompt_logprob_rank (7) is explicit optional, independent of logprob_rank.
+    oo_fields = pb.request_pb2.OutputOptions.DESCRIPTOR.fields_by_name
+    assert oo_fields["logprob_rank"].number == 2
+    assert oo_fields["logprob_rank"].has_presence
+    assert oo_fields["prompt_logprob_rank"].number == 7
+    assert oo_fields["prompt_logprob_rank"].has_presence
+    oo_msg = pb.request_pb2.OutputOptions(logprob_rank=True, prompt_logprob_rank=False)
+    assert oo_msg.HasField("logprob_rank") and oo_msg.logprob_rank is True
+    assert oo_msg.HasField("prompt_logprob_rank") and oo_msg.prompt_logprob_rank is False
+
+    # P3: RequestTiming first_scheduled_us (3), first_token_us (4), last_token_us (5) are optional.
+    for fname, fnum in (
+        ("first_scheduled_us", 3),
+        ("first_token_us", 4),
+        ("last_token_us", 5),
+    ):
+        assert fname in rt_fields
+        assert rt_fields[fname].number == fnum
+        assert rt_fields[fname].has_presence
+    rt_unset = pb.output_pb2.RequestTiming()
+    assert not rt_unset.HasField("first_scheduled_us")
+    assert not rt_unset.HasField("first_token_us")
+    assert not rt_unset.HasField("last_token_us")
+    rt_zero = pb.output_pb2.RequestTiming(first_scheduled_us=0, first_token_us=0, last_token_us=0)
+    assert rt_zero.HasField("first_scheduled_us") and rt_zero.first_scheduled_us == 0
+    assert rt_zero.HasField("first_token_us") and rt_zero.first_token_us == 0
+    assert rt_zero.HasField("last_token_us") and rt_zero.last_token_us == 0
+
+    # P4: Request.handle (1) has explicit presence and Request.arrival_time_ns (8) is optional.
+    req_fields = req_desc.fields_by_name
+    assert req_fields["handle"].number == 1
+    assert req_fields["handle"].has_presence
+    assert req_fields["arrival_time_ns"].number == 8
+    assert req_fields["arrival_time_ns"].has_presence
+    req_unset = pb.request_pb2.Request()
+    assert not req_unset.HasField("handle")
+    assert not req_unset.HasField("arrival_time_ns")
+    req_zero = pb.request_pb2.Request(handle=0, arrival_time_ns=0)
+    assert req_zero.HasField("handle") and req_zero.handle == 0
+    assert req_zero.HasField("arrival_time_ns") and req_zero.arrival_time_ns == 0
+
+    # P5: Frame.avg_decoded_tokens_per_iter (22, 23..29 reserved) and RowExtra.step_metrics (6).
+    frame_desc = pb.output_pb2.Frame.DESCRIPTOR
+    assert frame_desc.fields_by_name["avg_decoded_tokens_per_iter"].number == 22
+    frame_proto = descriptor_pb2.DescriptorProto()
+    frame_desc.CopyToProto(frame_proto)
+    for reserved_num in range(23, 30):
+        assert reserved_num not in frame_desc.fields_by_number
+        assert any(r.start <= reserved_num < r.end for r in frame_proto.reserved_range)
+    re_fields = pb.output_pb2.RowExtra.DESCRIPTOR.fields_by_name
+    assert re_fields["step_metrics"].number == 6
+    assert re_fields["step_metrics"].message_type is pb.output_pb2.StepMetrics.DESCRIPTOR
+    sm_fields = pb.output_pb2.StepMetrics.DESCRIPTOR.fields_by_name
+    assert sm_fields["timing"].number == 1
+    assert sm_fields["timing"].message_type is pb.output_pb2.RequestTiming.DESCRIPTOR
+    assert sm_fields["spec"].number == 2
+    assert sm_fields["spec"].message_type is pb.output_pb2.SpecDecodingStats.DESCRIPTOR
+
+    # P6: TimeBreakdown adds ctx_chunks_offset (7) and oneof payload_ref { shm = 8; blob = 9; }.
+    tb_fields = pb.output_pb2.TimeBreakdown.DESCRIPTOR.fields_by_name
+    assert tb_fields["ctx_chunks_offset"].number == 7
+    assert tb_fields["shm"].number == 8
+    assert tb_fields["blob"].number == 9
+    assert tb_fields["shm"].containing_oneof is not None
+    assert tb_fields["shm"].containing_oneof.name == "payload_ref"
+    assert tb_fields["blob"].containing_oneof is tb_fields["shm"].containing_oneof
+    assert tb_fields["shm"].message_type is pb.common_pb2.ShmLocation.DESCRIPTOR
+    assert tb_fields["blob"].message_type is pb.common_pb2.BlobLocation.DESCRIPTOR
+
+    # P7: MemoryReportInfo adds blob_session_id (3) and blob_ttl_ms (4).
+    assert mr_fields["blob_session_id"].number == 3
+    assert mr_fields["blob_ttl_ms"].number == 4
+
+    # P9: SamplingParams adds optional bool use_beam_search (23).
+    sp_fields = pb.request_pb2.SamplingParams.DESCRIPTOR.fields_by_name
+    assert sp_fields["use_beam_search"].number == 23
+    assert sp_fields["use_beam_search"].has_presence
+    sp_unset = pb.request_pb2.SamplingParams()
+    assert not sp_unset.HasField("use_beam_search")
+    sp_set = pb.request_pb2.SamplingParams(use_beam_search=True)
+    assert sp_set.HasField("use_beam_search") and sp_set.use_beam_search is True
+
 
 def test_columnar_frame_encode_decode_roundtrip() -> None:
     extra0 = pb.output_pb2.RowExtra(
@@ -196,7 +297,9 @@ def test_columnar_frame_encode_decode_roundtrip() -> None:
     assert r0.seq == 0
     assert r0.tokens == [10, 11]
     assert r0.finish == pb.common_pb2.FINISH_REASON_NOT_FINISHED
-    assert r0.row_flags == (wc.ROW_FLAG_FIRST_ROW | wc.ROW_FLAG_HAS_EXTRA)
+    assert r0.row_flags == (
+        wc.ROW_FLAG_FIRST_ROW | wc.ROW_FLAG_HAS_EXTRA | wc.ROW_FLAG_HAS_LOGPROBS
+    )
     assert math.isclose(r0.cum_logprob, -1.25, rel_tol=1e-6)
     assert r0.decoding_iter == 1
     assert r0.cached_tokens == 8
@@ -209,6 +312,9 @@ def test_columnar_frame_encode_decode_roundtrip() -> None:
     assert r1.seq == 1
     assert r1.tokens == [42]
     assert r1.finish == pb.common_pb2.FINISH_REASON_END_ID
+    assert r1.row_flags == (
+        wc.ROW_FLAG_SEQ_FINAL | wc.ROW_FLAG_REQUEST_DONE | wc.ROW_FLAG_HAS_LOGPROBS
+    )
     assert r1.stop_index == 0
     assert r1.replace_from == 0
     assert r1.cum_logprob is None
@@ -250,7 +356,7 @@ def test_signed_handoff_unsigned_and_hmac_roundtrip() -> None:
     assert unpacked_signed.ctx_endpoint == "127.0.0.1:9000"
 
 
-def _load_contract_generator() -> object:
+def _load_contract_generator() -> types.ModuleType:
     import importlib.util
 
     script = _REPO_ROOT / "scripts" / "generate_contract_protos.py"
@@ -262,8 +368,6 @@ def _load_contract_generator() -> object:
 
 
 def test_generated_bindings_not_checked_in_and_manifest_check(tmp_path: Path) -> None:
-    import subprocess
-
     gen = _load_contract_generator()
 
     # Verify the installed bindings have the expected proto package.
@@ -315,9 +419,6 @@ def test_generated_bindings_not_checked_in_and_manifest_check(tmp_path: Path) ->
 
 
 def test_generator_roundtrip_and_import_isolation(tmp_path: Path) -> None:
-    import subprocess
-    import sys
-
     gen = _load_contract_generator()
     try:
         gen._resolve_protoc_cmd(None, include_grpc=False)
@@ -419,9 +520,6 @@ def test_make_cuda_ipc_ref_skips_caching_allocator_refcounter() -> None:
 
 
 def test_open_cuda_ipc_ref_raises_not_implemented(monkeypatch: pytest.MonkeyPatch) -> None:
-    import sys
-    import types
-
     def _unexpected_new_shared_cuda(*_args: object, **_kwargs: object) -> object:
         raise AssertionError("_new_shared_cuda must not be called without refcounter metadata")
 
@@ -473,7 +571,6 @@ def test_open_cuda_ipc_ref_raises_not_implemented(monkeypatch: pytest.MonkeyPatc
 def test_write_shm_bytes_unlinks_on_write_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     import errno
     import mmap
-    import os
     import uuid
 
     shm_root = wc._shm_root_dir()
@@ -518,3 +615,614 @@ def test_raw_bytes_to_tensor_rejects_negative_dimensions(shape: list[int], raw_l
             bytes(raw_len),
             prefer_torch=False,
         )
+
+
+@pytest.mark.parametrize("backend", ["python", "auto"])
+def test_columnar_frame_row_flag_has_logprobs_and_nan_preservation(backend: str) -> None:
+    rows = [
+        wc.FrameRow(
+            handle=1,
+            tokens=[10, 11],
+            finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+            row_flags=wc.ROW_FLAG_NONE,
+            lp_sampled=[float("nan"), float("nan")],
+            lp_rank=[1, 2],
+            lp_topk=[[(10, float("nan"))], [(11, float("nan"))]],
+        ),
+        wc.FrameRow(
+            handle=2,
+            tokens=[20],
+            finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+            row_flags=wc.ROW_FLAG_NONE,
+            lp_sampled=None,
+            lp_rank=None,
+            lp_topk=None,
+        ),
+        wc.FrameRow(
+            handle=3,
+            tokens=[30],
+            finish=pb.common_pb2.FINISH_REASON_END_ID,
+            row_flags=wc.ROW_FLAG_SEQ_FINAL | wc.ROW_FLAG_REQUEST_DONE,
+            lp_sampled=[-0.25],
+            lp_rank=[1],
+            lp_topk=[[(30, -0.25)]],
+        ),
+    ]
+
+    frame = wc.encode_frame(rows, frame_seq=1, iter_first=1, backend=backend)
+    decoded = wc.decode_frame(frame, backend=backend)
+    assert len(decoded) == 3
+    r0, r1, r2 = decoded
+
+    # Genuine all-NaN logprob row retains ROW_FLAG_HAS_LOGPROBS and all logprob slices.
+    assert r0.row_flags & wc.ROW_FLAG_HAS_LOGPROBS
+    assert r0.lp_sampled is not None
+    assert len(r0.lp_sampled) == 2 and all(math.isnan(v) for v in r0.lp_sampled)
+    assert r0.lp_rank == [1, 2]
+    assert r0.lp_topk is not None
+    assert len(r0.lp_topk) == 2
+    assert r0.lp_topk[0][0][0] == 10 and math.isnan(r0.lp_topk[0][0][1])
+    assert r0.lp_topk[1][0][0] == 11 and math.isnan(r0.lp_topk[1][0][1])
+
+    # Non-logprob row in the same frame stays devoid of logprobs despite wire NaN padding.
+    assert (r1.row_flags & wc.ROW_FLAG_HAS_LOGPROBS) == 0
+    assert r1.lp_sampled is None
+    assert r1.lp_rank is None
+    assert r1.lp_topk is None
+
+    # Normal logprob row decodes intact.
+    assert r2.row_flags & wc.ROW_FLAG_HAS_LOGPROBS
+    assert r2.lp_sampled is not None and math.isclose(r2.lp_sampled[0], -0.25, rel_tol=1e-6)
+    assert r2.lp_rank == [1]
+
+    # ROW_FLAG_HAS_LOGPROBS with non-empty tokens but absent lp_sampled must raise ValueError.
+    missing_lp = pb.output_pb2.Frame()
+    missing_lp.CopyFrom(frame)
+    missing_lp.lp_sampled = b""
+    with pytest.raises(ValueError):
+        wc.decode_frame(missing_lp, backend=backend)
+
+
+@pytest.mark.parametrize("backend", ["python", "auto"])
+def test_columnar_frame_row_flag_omit_first_logprob(backend: str) -> None:
+    rows = [
+        wc.FrameRow(
+            handle=10,
+            tokens=[100, 101],
+            finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+            row_flags=wc.ROW_FLAG_HAS_LOGPROBS | wc.ROW_FLAG_OMIT_FIRST_LOGPROB,
+            lp_sampled=[float("nan"), -0.4],
+            lp_rank=[0, 1],
+            lp_topk=[[], [(101, -0.4), (102, -1.1)]],
+        ),
+        wc.FrameRow(
+            handle=11,
+            tokens=[200],
+            finish=pb.common_pb2.FINISH_REASON_END_ID,
+            row_flags=(
+                wc.ROW_FLAG_SEQ_FINAL
+                | wc.ROW_FLAG_REQUEST_DONE
+                | wc.ROW_FLAG_HAS_LOGPROBS
+                | wc.ROW_FLAG_OMIT_FIRST_LOGPROB
+            ),
+            lp_sampled=[float("nan")],
+            lp_rank=[0],
+            lp_topk=[[]],
+        ),
+    ]
+
+    frame = wc.encode_frame(rows, frame_seq=2, iter_first=5, backend=backend)
+    decoded = wc.decode_frame(frame, backend=backend)
+    assert len(decoded) == 2
+    r0, r1 = decoded
+
+    assert r0.row_flags & wc.ROW_FLAG_HAS_LOGPROBS
+    assert r0.row_flags & wc.ROW_FLAG_OMIT_FIRST_LOGPROB
+    assert r0.lp_sampled is not None
+    assert len(r0.lp_sampled) == 2
+    assert math.isnan(r0.lp_sampled[0])
+    assert math.isclose(r0.lp_sampled[1], -0.4, rel_tol=1e-6)
+    assert r0.lp_rank == [0, 1]
+    assert r0.lp_topk is not None
+    assert r0.lp_topk[0] == []
+    assert r0.lp_topk[1][0][0] == 101
+
+    assert r1.row_flags & wc.ROW_FLAG_HAS_LOGPROBS
+    assert r1.row_flags & wc.ROW_FLAG_OMIT_FIRST_LOGPROB
+    assert r1.lp_sampled is not None
+    assert len(r1.lp_sampled) == 1 and math.isnan(r1.lp_sampled[0])
+
+
+@pytest.mark.parametrize("backend", ["python", "auto"])
+def test_columnar_frame_rejects_non_bijective_extra_index(backend: str) -> None:
+    extra0 = pb.output_pb2.RowExtra(
+        prompt_info=pb.output_pb2.PromptInfo(engine_request_id=1, prompt_len=4, max_tokens=8)
+    )
+    extra1 = pb.output_pb2.RowExtra(
+        prompt_info=pb.output_pb2.PromptInfo(engine_request_id=2, prompt_len=5, max_tokens=8)
+    )
+
+    two_row = wc.encode_frame(
+        [
+            wc.FrameRow(handle=1, tokens=[1], finish=0, row_flags=0, extra=extra0),
+            wc.FrameRow(handle=2, tokens=[2], finish=0, row_flags=0, extra=extra1),
+        ],
+        frame_seq=1,
+        iter_first=1,
+        backend=backend,
+    )
+    # Duplicate extra_index: two rows point to extra 0.
+    dup = pb.output_pb2.Frame()
+    dup.CopyFrom(two_row)
+    dup.extra_index = struct.pack("<II", 0, 0)
+    with pytest.raises(ValueError):
+        wc.decode_frame(dup, backend=backend)
+
+    # Unreferenced extra: one row references extra 0, while extras[] holds two items.
+    one_row = wc.encode_frame(
+        [wc.FrameRow(handle=1, tokens=[1], finish=0, row_flags=0, extra=extra0)],
+        frame_seq=2,
+        iter_first=1,
+        backend=backend,
+    )
+    orphan = pb.output_pb2.Frame()
+    orphan.CopyFrom(one_row)
+    orphan.extras.append(extra1)
+    with pytest.raises(ValueError):
+        wc.decode_frame(orphan, backend=backend)
+
+    # Unreferenced extra when no row sets ROW_FLAG_HAS_EXTRA.
+    no_extra = wc.encode_frame(
+        [wc.FrameRow(handle=1, tokens=[1], finish=0, row_flags=0)],
+        frame_seq=3,
+        iter_first=1,
+        backend=backend,
+    )
+    dangling = pb.output_pb2.Frame()
+    dangling.CopyFrom(no_extra)
+    dangling.extras.append(extra0)
+    with pytest.raises(ValueError):
+        wc.decode_frame(dangling, backend=backend)
+
+
+@pytest.mark.parametrize("backend", ["python", "auto"])
+def test_columnar_frame_avg_decoded_tokens_per_iter_roundtrip(backend: str) -> None:
+    # Column is omitted when every row leaves avg_decoded_tokens_per_iter unset.
+    omitted_frame = wc.encode_frame(
+        [
+            wc.FrameRow(handle=1, tokens=[1], finish=0, row_flags=0),
+            wc.FrameRow(handle=2, tokens=[2], finish=0, row_flags=0),
+        ],
+        frame_seq=1,
+        iter_first=1,
+        backend=backend,
+    )
+    assert omitted_frame.avg_decoded_tokens_per_iter == b""
+    omitted_rows = wc.decode_frame(omitted_frame, backend=backend)
+    assert [r.avg_decoded_tokens_per_iter for r in omitted_rows] == [None, None]
+
+    # Mixed rows preserve floats (including explicit 0.0) and map NaN back to None.
+    mixed_frame = wc.encode_frame(
+        [
+            wc.FrameRow(
+                handle=1, tokens=[1], finish=0, row_flags=0, avg_decoded_tokens_per_iter=2.5
+            ),
+            wc.FrameRow(
+                handle=2, tokens=[2], finish=0, row_flags=0, avg_decoded_tokens_per_iter=None
+            ),
+            wc.FrameRow(
+                handle=3, tokens=[3], finish=0, row_flags=0, avg_decoded_tokens_per_iter=0.0
+            ),
+        ],
+        frame_seq=2,
+        iter_first=2,
+        backend=backend,
+    )
+    assert len(mixed_frame.avg_decoded_tokens_per_iter) == 3 * 4
+    decoded = wc.decode_frame(mixed_frame, backend=backend)
+    assert len(decoded) == 3
+    assert decoded[0].avg_decoded_tokens_per_iter is not None
+    assert math.isclose(decoded[0].avg_decoded_tokens_per_iter, 2.5, rel_tol=1e-6)
+    assert decoded[1].avg_decoded_tokens_per_iter is None
+    assert decoded[2].avg_decoded_tokens_per_iter == 0.0
+
+    # Corrupt byte length is rejected.
+    corrupt = pb.output_pb2.Frame()
+    corrupt.CopyFrom(mixed_frame)
+    corrupt.avg_decoded_tokens_per_iter = b"\x00\x01"
+    with pytest.raises(ValueError):
+        wc.decode_frame(corrupt, backend=backend)
+
+
+def test_tensor_raw_bytes_empty_multidim_and_scalar_bfloat16() -> None:
+    import numpy as np
+
+    empty_np = np.empty((0, 3), dtype=np.float32)
+    dt, shape, raw = wc.tensor_to_raw_bytes(empty_np)
+    assert dt == pb.common_pb2.DTYPE_F32
+    assert shape == [0, 3]
+    assert raw == b""
+    rt_np = wc.raw_bytes_to_tensor(dt, shape, raw, prefer_torch=False)
+    assert isinstance(rt_np, np.ndarray)
+    assert rt_np.shape == (0, 3)
+    assert rt_np.dtype == np.float32
+
+    scalar_np = np.array(3.25, dtype=np.float32)
+    dt_s, shape_s, raw_s = wc.tensor_to_raw_bytes(scalar_np)
+    assert dt_s == pb.common_pb2.DTYPE_F32
+    assert shape_s == []
+    assert len(raw_s) == 4
+    rt_scalar_np = wc.raw_bytes_to_tensor(dt_s, shape_s, raw_s, prefer_torch=False)
+    assert isinstance(rt_scalar_np, np.ndarray)
+    assert rt_scalar_np.shape == ()
+    assert math.isclose(float(rt_scalar_np), 3.25, rel_tol=1e-6)
+
+    torch = pytest.importorskip("torch")
+
+    empty_f32 = torch.empty((0, 3), dtype=torch.float32)
+    dt_t, shape_t, raw_t = wc.tensor_to_raw_bytes(empty_f32)
+    assert dt_t == pb.common_pb2.DTYPE_F32
+    assert shape_t == [0, 3]
+    assert raw_t == b""
+    rt_f32 = wc.raw_bytes_to_tensor(dt_t, shape_t, raw_t, prefer_torch=True)
+    assert tuple(rt_f32.shape) == (0, 3)
+    assert rt_f32.dtype == torch.float32
+
+    empty_bf16 = torch.empty((0, 3), dtype=torch.bfloat16)
+    dt_eb, shape_eb, raw_eb = wc.tensor_to_raw_bytes(empty_bf16)
+    assert dt_eb == pb.common_pb2.DTYPE_BF16
+    assert shape_eb == [0, 3]
+    assert raw_eb == b""
+    rt_eb = wc.raw_bytes_to_tensor(dt_eb, shape_eb, raw_eb, prefer_torch=True)
+    assert tuple(rt_eb.shape) == (0, 3)
+    assert rt_eb.dtype == torch.bfloat16
+
+    scalar_bf16 = torch.tensor(1.5, dtype=torch.bfloat16)
+    dt_sb, shape_sb, raw_sb = wc.tensor_to_raw_bytes(scalar_bf16)
+    assert dt_sb == pb.common_pb2.DTYPE_BF16
+    assert shape_sb == []
+    assert len(raw_sb) == 2
+    rt_sb = wc.raw_bytes_to_tensor(dt_sb, shape_sb, raw_sb, prefer_torch=True)
+    assert tuple(rt_sb.shape) == ()
+    assert rt_sb.dtype == torch.bfloat16
+    assert float(rt_sb.item()) == 1.5
+
+
+def test_resolve_protoc_cmd_upper_bound_fallback_to_grpc_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gen = _load_contract_generator()
+
+    def _make_fake_protoc(name: str, version_text: str) -> Path:
+        p = tmp_path / name
+        p.write_text(f"#!/bin/sh\necho '{version_text}'\n", encoding="utf-8")
+        p.chmod(0o755)
+        return p
+
+    protoc_34_0 = _make_fake_protoc("protoc-34.0", "libprotoc 34.0")
+    protoc_33_7 = _make_fake_protoc("protoc-33.7", "libprotoc 33.7")
+    protoc_33_6 = _make_fake_protoc("protoc-33.6", "libprotoc 33.6")
+
+    # libprotoc 34.0 exceeds floor 6.33.6 -> falls back to grpc_tools.protoc when installed.
+    monkeypatch.setattr(shutil, "which", lambda _cmd: str(protoc_34_0))
+    monkeypatch.setattr(gen, "_has_grpc_tools", lambda: True)
+    assert gen._resolve_protoc_cmd(None, include_grpc=False, runtime_protobuf_floor="6.33.6") == [
+        sys.executable,
+        "-m",
+        "grpc_tools.protoc",
+    ]
+    assert gen._resolve_protoc_cmd(None, include_grpc=False) == [
+        sys.executable,
+        "-m",
+        "grpc_tools.protoc",
+    ]
+
+    # Without grpc_tools.protoc, too-new PATH protoc raises a clear upper-bound RuntimeError.
+    monkeypatch.setattr(gen, "_has_grpc_tools", lambda: False)
+    with pytest.raises(RuntimeError, match=r"34\.0.*33\.6"):
+        gen._resolve_protoc_cmd(None, include_grpc=False, runtime_protobuf_floor="6.33.6")
+
+    # Patch version 33.7 also exceeds 6.33.6 and falls back when grpc_tools is available.
+    monkeypatch.setattr(shutil, "which", lambda _cmd: str(protoc_33_7))
+    monkeypatch.setattr(gen, "_has_grpc_tools", lambda: True)
+    assert gen._resolve_protoc_cmd(None, include_grpc=False, runtime_protobuf_floor="6.33.6") == [
+        sys.executable,
+        "-m",
+        "grpc_tools.protoc",
+    ]
+
+    # Compatible libprotoc 33.6 on PATH is selected directly.
+    monkeypatch.setattr(shutil, "which", lambda _cmd: str(protoc_33_6))
+    assert gen._resolve_protoc_cmd(None, include_grpc=False, runtime_protobuf_floor="6.33.6") == [
+        str(protoc_33_6)
+    ]
+
+
+def test_generate_artifacts_gencode_floor_fallback_vs_explicit_protoc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gen = _load_contract_generator()
+
+    fake_protoc = tmp_path / "protoc"
+    fake_protoc.write_text("#!/bin/sh\necho 'libprotoc 33.6'\n", encoding="utf-8")
+    fake_protoc.chmod(0o755)
+
+    invoked: list[list[str]] = []
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        capture_output: bool = False,
+        text: bool = False,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        if "--version" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="libprotoc 33.6\n", stderr="")
+        is_grpc = cmd[:3] == [sys.executable, "-m", "grpc_tools.protoc"]
+        invoked.append(cmd[:3] if is_grpc else [cmd[0]])
+        out_arg = next(arg for arg in cmd if arg.startswith("--python_out="))
+        out_dir = Path(out_arg.split("=", 1)[1]) / "engine" / "v1"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        gencode_ver = "6.33.6" if is_grpc else "7.34.0"
+        for name in _EXPECTED_PROTOS:
+            (out_dir / f"{name}_pb2.py").write_text(
+                f"# Protobuf Python Version: {gencode_ver}\n",
+                encoding="utf-8",
+            )
+            (out_dir / f"{name}_pb2.pyi").write_text("# stub\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(shutil, "which", lambda _cmd: str(fake_protoc))
+    monkeypatch.setattr(gen, "_has_grpc_tools", lambda: True)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    # Auto-discovery falls back to grpc_tools.protoc when PATH protoc emits 7.34.0 gencode.
+    artifacts = gen.generate_artifacts(
+        _PROTO_ROOT,
+        protoc=None,
+        runtime_protobuf_floor="6.33.6",
+    )
+    assert invoked == [
+        [str(fake_protoc)],
+        [sys.executable, "-m", "grpc_tools.protoc"],
+    ]
+    assert b"# Protobuf Python Version: 6.33.6" in artifacts["common_pb2.py"]
+
+    # Explicit --protoc must NOT silently fall back to grpc_tools.protoc.
+    invoked.clear()
+    with pytest.raises(RuntimeError, match="newer than the declared runtime floor"):
+        gen.generate_artifacts(
+            _PROTO_ROOT,
+            protoc=fake_protoc,
+            runtime_protobuf_floor="6.33.6",
+        )
+    assert invoked == [[str(fake_protoc.resolve())]]
+
+
+def test_validate_generated_dir_floor(tmp_path: Path) -> None:
+    gen = _load_contract_generator()
+
+    gen_dir = tmp_path / "_generated"
+    gen_dir.mkdir()
+    (gen_dir / "common_pb2.py").write_text(
+        "# Protobuf Python Version: 6.33.6\n",
+        encoding="utf-8",
+    )
+    gen.validate_generated_dir_floor(gen_dir, "6.33.6")
+
+    (gen_dir / "common_pb2.py").write_text(
+        "# Protobuf Python Version: 7.34.0\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="newer than the declared runtime floor"):
+        gen.validate_generated_dir_floor(gen_dir, "6.33.6")
+
+    (gen_dir / "common_pb2.py").write_text(
+        "# Protobuf Python Version: 4.25.3\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="major version is incompatible"):
+        gen.validate_generated_dir_floor(gen_dir, "6.33.6")
+
+
+@pytest.mark.parametrize("link", [False, True])
+def test_setup_extract_from_precompiled_stages_symlinked_generated_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    link: bool,
+) -> None:
+    """Local precompiled extraction stages _generated when it is a directory symlink."""
+    setup_py = _REPO_ROOT / "setup.py"
+    wanted_names = (
+        "is_visual_gen_native_artifact",
+        "stage_visual_gen_native_libs",
+        "should_skip_precompiled_package_data",
+        "warn_on_build_skew",
+        "extract_from_precompiled",
+    )
+    tree = ast.parse(setup_py.read_text(encoding="utf-8"))
+    nodes = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted_names
+    ]
+    assert {node.name for node in nodes} == set(wanted_names)
+    namespace: dict[str, object] = {"os": os, "re": re, "Path": Path}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(setup_py), "exec"), namespace)
+    extract_fn = namespace["extract_from_precompiled"]
+    assert callable(extract_fn)
+
+    # CMake-style generated directory targeted by a symlink in the precompiled checkout.
+    cmake_gen = tmp_path / "cmake_build" / "generated_py"
+    cmake_gen.mkdir(parents=True)
+    expected_files = {
+        "__init__.py": "# generated init\n",
+        "common_pb2.py": "# Protobuf Python Version: 6.33.6\n",
+        "common_pb2.pyi": "# stub\n",
+        ".contracts-generated": "tree_digest=sha256-tree-v1:test\n",
+    }
+    for fname, content in expected_files.items():
+        (cmake_gen / fname).write_text(content, encoding="utf-8")
+    (cmake_gen / "stray.txt").write_text("ignored\n", encoding="utf-8")
+    (cmake_gen / "__pycache__").mkdir()
+    (cmake_gen / "__pycache__" / "common_pb2.cpython-311.pyc").write_bytes(b"pyc")
+
+    precompiled_src = tmp_path / "precompiled_checkout"
+    src_gen_parent = precompiled_src / "tensorrt_llm" / "contracts" / "engine" / "v1"
+    src_gen_parent.mkdir(parents=True)
+    (src_gen_parent / "_generated").symlink_to(cmake_gen, target_is_directory=True)
+
+    # Regular native library and an unrelated symlinked directory that must NOT be traversed.
+    src_libs = precompiled_src / "tensorrt_llm" / "libs"
+    src_libs.mkdir(parents=True)
+    src_so = src_libs / "libtensorrt_llm.so"
+    src_so.write_bytes(b"fake-so")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "untracked.so").write_bytes(b"must-not-walk")
+    (src_libs / "linked_subdir").symlink_to(outside_dir, target_is_directory=True)
+
+    src_fmha = precompiled_src / "3rdparty" / "fmha_sm100"
+    src_fmha.mkdir(parents=True)
+    (src_fmha / "__init__.py").write_text("", encoding="utf-8")
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    package_data = [
+        "libs/*.so",
+        "libs/**/*.so",
+        "contracts/engine/v1/_generated/*.py",
+        "contracts/engine/v1/_generated/*.pyi",
+        "contracts/engine/v1/_generated/.contracts-generated",
+    ]
+    monkeypatch.setenv("TRTLLM_PRECOMPILED_LINK", "1" if link else "0")
+    monkeypatch.chdir(checkout)
+    extract_fn(str(precompiled_src), package_data, str(workspace))
+
+    dst_gen = checkout / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated"
+    assert dst_gen.is_dir() and not dst_gen.is_symlink()
+    for fname, content in expected_files.items():
+        dst_file = dst_gen / fname
+        src_file = cmake_gen / fname
+        assert dst_file.is_file() and not dst_file.is_symlink()
+        assert dst_file.read_text(encoding="utf-8") == content
+        assert dst_file.stat().st_ino != src_file.stat().st_ino
+    assert not (dst_gen / "stray.txt").exists()
+    assert not (dst_gen / "__pycache__").exists()
+
+    # Unrelated directory symlinks remain untraversed (followlinks=False preserved).
+    assert not (checkout / "tensorrt_llm" / "libs" / "linked_subdir" / "untracked.so").exists()
+
+    # Native libs still honor copy vs link mode.
+    dst_so = checkout / "tensorrt_llm" / "libs" / "libtensorrt_llm.so"
+    assert dst_so.is_symlink() is link
+
+
+@pytest.mark.parametrize("floor_source", ["requirements", "manifest"])
+def test_setup_maybe_generate_validates_runtime_protobuf_floor(
+    tmp_path: Path,
+    floor_source: str,
+) -> None:
+    """_maybe_generate_engine_v1_contract_bindings validates gencode floor before early return."""
+    setup_py = _REPO_ROOT / "setup.py"
+    tree = ast.parse(setup_py.read_text(encoding="utf-8"))
+    fn_nodes = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_maybe_generate_engine_v1_contract_bindings"
+    ]
+    assert len(fn_nodes) == 1
+
+    staging = tmp_path / "checkout"
+    proto_dir = staging / "contracts" / "engine" / "v1"
+    proto_dir.mkdir(parents=True)
+    h = hashlib.sha256()
+    for proto in sorted(_EXPECTED_PROTOS):
+        proto_path = proto_dir / f"{proto}.proto"
+        proto_path.write_text(
+            f'syntax = "proto3"; package trtllm.engine.v1; // {proto}\n',
+            encoding="utf-8",
+        )
+        digest = hashlib.sha256(proto_path.read_bytes()).hexdigest()
+        h.update(f"engine/v1/{proto}.proto\0{digest}\n".encode("utf-8"))
+    live_digest = f"sha256-tree-v1:{h.hexdigest()}"
+
+    (staging / "scripts").mkdir(parents=True)
+    (staging / "scripts" / "generate_contract_protos.py").write_text("# stub\n", encoding="utf-8")
+    if floor_source == "requirements":
+        (staging / "requirements.txt").write_text("protobuf>=6.33.6,<7\n", encoding="utf-8")
+    else:
+        (staging / "requirements.txt").write_text("numpy>=1.26\n", encoding="utf-8")
+        manifest_dir = staging / "tensorrt_llm" / "contracts" / "engine" / "v1"
+        manifest_dir.mkdir(parents=True, exist_ok=True)
+        (manifest_dir / "manifest.json").write_text(
+            json.dumps({"runtime_floors": {"protobuf": "6.33.6"}}) + "\n",
+            encoding="utf-8",
+        )
+
+    gen_dir = staging / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated"
+
+    def _populate_generated(gencode_version: str) -> None:
+        gen_dir.mkdir(parents=True, exist_ok=True)
+        (gen_dir / "__init__.py").write_text("# init\n", encoding="utf-8")
+        (gen_dir / ".contracts-generated").write_text(
+            f"Owned\ntree_digest={live_digest}\n",
+            encoding="utf-8",
+        )
+        for proto in _EXPECTED_PROTOS:
+            (gen_dir / f"{proto}_pb2.py").write_text(
+                f"# Protobuf Python Version: {gencode_version}\n",
+                encoding="utf-8",
+            )
+            (gen_dir / f"{proto}_pb2.pyi").write_text("# stub\n", encoding="utf-8")
+
+    calls: list[list[str]] = []
+
+    def _fake_check_call(cmd: list[str]) -> int:
+        calls.append(cmd)
+        _populate_generated("6.33.6")
+        return 0
+
+    fake_subprocess = types.SimpleNamespace(check_call=_fake_check_call)
+    namespace: dict[str, object] = {
+        "Path": Path,
+        "re": re,
+        "subprocess": fake_subprocess,
+        "sys": sys,
+        "_ENGINE_V1_PROTO_NAMES": _EXPECTED_PROTOS,
+        "__file__": str(staging / "setup.py"),
+    }
+    exec(compile(ast.Module(body=fn_nodes, type_ignores=[]), str(setup_py), "exec"), namespace)
+    maybe_gen = namespace["_maybe_generate_engine_v1_contract_bindings"]
+    assert callable(maybe_gen)
+
+    # Matching tree_digest + floor-compatible gencode (6.33.6) hits early return without protoc.
+    _populate_generated("6.33.6")
+    maybe_gen()
+    assert calls == []
+
+    # Matching tree_digest + newer gencode (7.34.0) must fall through to regenerate.
+    (gen_dir / "common_pb2.py").write_text(
+        "# Protobuf Python Version: 7.34.0\n",
+        encoding="utf-8",
+    )
+    maybe_gen()
+    assert len(calls) == 1
+    assert "# Protobuf Python Version: 6.33.6" in (gen_dir / "common_pb2.py").read_text(
+        encoding="utf-8"
+    )
+
+    # Subsequent call hits early return again.
+    maybe_gen()
+    assert len(calls) == 1
+
+    # Matching tree_digest + incompatible older major gencode (4.25.3) also regenerates.
+    (gen_dir / "common_pb2.py").write_text(
+        "# Protobuf Python Version: 4.25.3\n",
+        encoding="utf-8",
+    )
+    maybe_gen()
+    assert len(calls) == 2

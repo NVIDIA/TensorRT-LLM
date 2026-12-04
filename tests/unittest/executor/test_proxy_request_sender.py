@@ -9,10 +9,17 @@ each payload.
 
 import pickle
 import queue
+import sys
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+__extra_import_path__ = ["."]
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _zmq_wire_test_helpers import InMemoryZmqQueue, ZmqRawSocketWrapper  # noqa: E402
 
 from tensorrt_llm.executor.worker import _incoming_requests
 from tensorrt_llm.llmapi.engine_client.proxy import (
@@ -233,7 +240,7 @@ def test_transport_error_reaches_error_queue():
 def test_batched_request_is_captured_when_sent():
     proxy = _bare_proxy()
     sent = []
-    proxy._request_sender = SimpleNamespace(send=sent.append)
+    proxy._request_sender = SimpleNamespace(send=sent.append, close=lambda **_: False)
 
     request = {"max_tokens": 1}
     proxy._send_request(request)
@@ -483,7 +490,7 @@ def test_proxy_decode_raw_frame_out_of_order_multi_beam_preserves_order_and_row_
 
 
 def test_zero_delta_iter_zero_final_timing_reconstructs_milestones_without_negative_ttft() -> None:
-    """Same-microsecond iter-0 final completion reconstructs milestones as base_s (not 0.0)."""
+    """Explicit 0us milestones reconstruct as base_s while omitted milestones decode as 0.0."""
     import datetime
 
     from tensorrt_llm.llmapi.engine_client.zmq_wire import (
@@ -502,33 +509,42 @@ def test_zero_delta_iter_zero_final_timing_reconstructs_milestones_without_negat
         "last_iter": 0,
     }
 
-    ev_final = _timing_dict_to_event_metrics(timing_iter0_zero_delta, is_final=True)
-    assert ev_final[RequestEventTiming.ARRIVAL_TIME] == pytest.approx(base_s)
-    assert ev_final[RequestEventTiming.FIRST_SCHEDULED_TIME] == pytest.approx(base_s)
-    assert ev_final[RequestEventTiming.FIRST_TOKEN_TIME] == pytest.approx(base_s)
-    assert ev_final[RequestEventTiming.LAST_TOKEN_TIME] == pytest.approx(base_s)
+    # Explicit 0us means the milestone was reached at arrival (base_s), regardless of is_final.
+    for is_final in (True, False):
+        ev_reached = _timing_dict_to_event_metrics(timing_iter0_zero_delta, is_final=is_final)
+        assert ev_reached[RequestEventTiming.ARRIVAL_TIME] == pytest.approx(base_s)
+        assert ev_reached[RequestEventTiming.FIRST_SCHEDULED_TIME] == pytest.approx(base_s)
+        assert ev_reached[RequestEventTiming.FIRST_TOKEN_TIME] == pytest.approx(base_s)
+        assert ev_reached[RequestEventTiming.LAST_TOKEN_TIME] == pytest.approx(base_s)
 
-    rpm_final = _build_native_perf_metrics(timing_iter0_zero_delta, is_final=True)
+        rpm_reached = _build_native_perf_metrics(timing_iter0_zero_delta, is_final=is_final)
+        expected_td = datetime.timedelta(seconds=base_s)
+        assert rpm_reached.timing_metrics.arrival_time == expected_td
+        assert rpm_reached.timing_metrics.first_scheduled_time == expected_td
+        assert rpm_reached.timing_metrics.first_token_time == expected_td
+        assert rpm_reached.timing_metrics.last_token_time == expected_td
+        assert rpm_reached.first_iter == 0
+        assert rpm_reached.last_iter == 0
+
+    # Omitted (or None) optional milestones stay unreached (0.0 / timedelta(0)).
+    timing_unreached: dict[str, object] = {
+        "host_accept_ns": int(base_s * 1e9),
+        "first_iter": 0,
+        "last_iter": 0,
+    }
+    ev_unreached = _timing_dict_to_event_metrics(timing_unreached, is_final=False)
+    assert ev_unreached[RequestEventTiming.ARRIVAL_TIME] == pytest.approx(base_s)
+    assert ev_unreached[RequestEventTiming.FIRST_SCHEDULED_TIME] == 0.0
+    assert ev_unreached[RequestEventTiming.FIRST_TOKEN_TIME] == 0.0
+    assert ev_unreached[RequestEventTiming.LAST_TOKEN_TIME] == 0.0
+
+    rpm_unreached = _build_native_perf_metrics(timing_unreached, is_final=False)
     expected_td = datetime.timedelta(seconds=base_s)
-    assert rpm_final.timing_metrics.arrival_time == expected_td
-    assert rpm_final.timing_metrics.first_scheduled_time == expected_td
-    assert rpm_final.timing_metrics.first_token_time == expected_td
-    assert rpm_final.timing_metrics.last_token_time == expected_td
-    assert rpm_final.first_iter == 0
-    assert rpm_final.last_iter == 0
-
-    ev_stream = _timing_dict_to_event_metrics(timing_iter0_zero_delta, is_final=False)
-    assert ev_stream[RequestEventTiming.ARRIVAL_TIME] == pytest.approx(base_s)
-    assert ev_stream[RequestEventTiming.FIRST_SCHEDULED_TIME] == 0.0
-    assert ev_stream[RequestEventTiming.FIRST_TOKEN_TIME] == 0.0
-    assert ev_stream[RequestEventTiming.LAST_TOKEN_TIME] == 0.0
-
-    rpm_stream = _build_native_perf_metrics(timing_iter0_zero_delta, is_final=False)
-    assert rpm_stream.timing_metrics.arrival_time == expected_td
-    assert rpm_stream.timing_metrics.first_scheduled_time == datetime.timedelta(0)
-    assert rpm_stream.timing_metrics.first_token_time == datetime.timedelta(0)
-    assert rpm_stream.timing_metrics.last_token_time == datetime.timedelta(0)
-    assert rpm_stream.last_iter == 0
+    assert rpm_unreached.timing_metrics.arrival_time == expected_td
+    assert rpm_unreached.timing_metrics.first_scheduled_time == datetime.timedelta(0)
+    assert rpm_unreached.timing_metrics.first_token_time == datetime.timedelta(0)
+    assert rpm_unreached.timing_metrics.last_token_time == datetime.timedelta(0)
+    assert rpm_unreached.last_iter == 0
 
 
 def test_proxy_decode_suppresses_perf_metrics_when_disabled_but_anchors_time_breakdown() -> None:
@@ -716,8 +732,8 @@ def test_send_raw_noblock_honors_full_timeout_budget(
     def _make_queue(sock: _FakeSocket) -> ipc.ZeroMqQueue:
         q = ipc.ZeroMqQueue.__new__(ipc.ZeroMqQueue)
         q._setup_done = True
-        q._send_lock = threading.Lock()
         q.socket = sock
+        q.context = None
         q.socket_type = zmq.PUSH
         q.name = "test_send_raw_noblock"
         return q
@@ -764,8 +780,6 @@ def test_router_recv_frame_validates_multipart_frame_count() -> None:
     from tensorrt_llm.executor.zmq_wire.transport import (
         ChannelTag,
         FrameFormatError,
-        InMemoryZmqQueue,
-        ZmqRawSocketWrapper,
         pack_raw_frame,
     )
 
@@ -1163,8 +1177,6 @@ def test_raw_socket_wrapper_auto_mode_rejects_malformed_magic_frames() -> None:
         FRAME_MAGIC,
         FrameAuthError,
         FrameFormatError,
-        InMemoryZmqQueue,
-        ZmqRawSocketWrapper,
     )
 
     key = os.urandom(32)
@@ -1252,3 +1264,268 @@ def test_proxy_submit_raises_engine_dead_error_when_sender_rejects_request(
     with pytest.raises(EngineDeadError, match="rejected submission during shutdown"):
         proxy.submit(req)
     assert proxy._results == {}
+
+
+def test_proxy_shutdown_sentinel_failure_completes_teardown_before_raising(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """shutdown() closes queues, removes ipc dir, resets wire state, then raises sentinel error."""
+    import os
+    import tempfile
+
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client import zmq_wire
+
+    monkeypatch.setattr(worker_bridge, "send_shutdown_sentinel", lambda *_a, **_kw: False)
+
+    closed_events: list[str] = []
+
+    class _Closable:
+        def __init__(self, label: str) -> None:
+            self._label = label
+
+        def close(self) -> None:
+            closed_events.append(self._label)
+
+        def shutdown(self) -> None:
+            closed_events.append(self._label)
+
+        def abandon(self) -> None:
+            closed_events.append(f"{self._label}:abandon")
+
+    ipc_dir = tempfile.mkdtemp(prefix="trtllm_test_sentinel_teardown_")
+    session_key = object()
+    try:
+        proxy = _bare_proxy()
+        proxy.workers_started = True
+        proxy.doing_shutdown = False
+        proxy._engine_dead = False
+        proxy._fatal_error = None
+        proxy._serve_engine_wire_mode = "strict"
+        proxy._frontend_id = 0
+        proxy._wire_session_key = session_key
+        proxy._multi_frontend_ipc_dir = ipc_dir
+        proxy._shutdown_event = threading.Event()
+        proxy._worker_process_monitor = _Closable("monitor")
+        proxy._results = {}
+        proxy.mpi_futures = []
+        proxy.dispatch_result_thread = None
+        proxy.rpc_client = _Closable("rpc_client")
+        proxy.request_queue = _Closable("request_queue")
+        proxy.worker_init_status_queue = _Closable("worker_init_status_queue")
+        proxy.result_queue = _Closable("result_queue")
+        proxy._resource_governor_queue = _Closable("resource_governor_queue")
+        proxy.profile_ack_queue = _Closable("profile_ack_queue")
+        proxy._owns_mpi_session = True
+        proxy.mpi_session = _Closable("mpi_session")
+        proxy._error_queue = queue.Queue()
+        proxy._request_sender = None
+        proxy._shutdown_sentinel_error = None
+
+        with zmq_wire._PROXY_SEQ_LOCK:
+            zmq_wire._PROXY_CONSUMED_SEQ[(session_key, 0)] = 99
+
+        with pytest.raises(
+            RuntimeError, match="Failed to deliver serve_engine.v1 shutdown sentinel"
+        ):
+            proxy.shutdown()
+
+        assert "request_queue" in closed_events
+        assert "worker_init_status_queue" in closed_events
+        assert "result_queue" in closed_events
+        assert "profile_ack_queue" in closed_events
+        assert "mpi_session" in closed_events
+        assert not os.path.exists(ipc_dir)
+        assert proxy._multi_frontend_ipc_dir is None
+        assert proxy.workers_started is False
+        assert proxy._shutdown_sentinel_error is None
+        with zmq_wire._PROXY_SEQ_LOCK:
+            assert (session_key, 0) not in zmq_wire._PROXY_CONSUMED_SEQ
+    finally:
+        if os.path.exists(ipc_dir):
+            os.rmdir(ipc_dir)
+        zmq_wire.reset_proxy_wire_state(0, session_key=session_key)
+
+
+def test_proxy_pending_shm_reclaimed_on_reset_and_cleared_on_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sent request SHM is unlinked on reset_proxy_wire_state if unread, and untracked on response."""
+    import os
+    import struct
+
+    from tensorrt_llm.contracts.engine.v1 import bindings as pb
+    from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire.codec import (
+        RawTensor,
+        ZmqFinishReason,
+        ZmqStepResponse,
+        ZmqStepResult,
+        encode_step_responses_bytes,
+    )
+    from tensorrt_llm.executor.zmq_wire.transport import ChannelTag, pack_raw_frame
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+    from tensorrt_llm.llmapi.engine_client import zmq_wire as proxy_wire
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    key = os.urandom(32)
+    session_death = object()
+    session_ok = object()
+
+    class _RecordingRawQueue:
+        def __init__(self, hmac_key: bytes) -> None:
+            self.hmac_key = hmac_key
+            self.sent: list[bytes] = []
+
+        def send_raw(self, raw: bytes) -> None:
+            self.sent.append(raw)
+
+    def _make_shm_request(req_id: int) -> GenerationRequest:
+        # > 256 KiB inline threshold so tensor delivery selects SHM.
+        n_floats = 70_000
+        raw_t = RawTensor(
+            dtype=pb.common_pb2.DTYPE_F32,
+            shape=(n_floats,),
+            data=struct.pack("<f", 1.25) * n_floats,
+        )
+        return GenerationRequest(
+            [1, 2, 3],
+            sampling_params=SamplingParams(max_tokens=4),
+            multimodal_params=MultimodalParams(multimodal_data={"image": {"pixel_values": raw_t}}),
+        ).set_id(req_id)
+
+    orig_encode = proxy_wire.encode_generation_requests
+
+    def _force_shm_encode(*args: object, **kwargs: object) -> object:
+        kwargs["delivery_pref"] = (pb.common_pb2.TENSOR_DELIVERY_SHM,)
+        kwargs["max_inline_bytes"] = 0
+        return orig_encode(*args, **kwargs)
+
+    monkeypatch.setattr(proxy_wire, "encode_generation_requests", _force_shm_encode)
+
+    created_paths: list[object] = []
+    try:
+        # 1. Worker dies / proxy wire state resets before any response arrives -> SHM unlinked.
+        q1 = _RecordingRawQueue(key)
+        req1 = _make_shm_request(6101)
+        assert (
+            proxy_wire.proxy_send_request(
+                q1, req1, mode="strict", frontend_id=0, session_key=session_death
+            )
+            is True
+        )
+        with proxy_wire._PROXY_SEQ_LOCK:
+            tracked_1 = list(proxy_wire._PROXY_PENDING_SHM[(session_death, 0)][6101])
+        assert len(tracked_1) == 1
+        path_1 = wc._shm_path_for_name(tracked_1[0].name)
+        created_paths.append(path_1)
+        assert path_1.exists()
+
+        proxy_wire.reset_proxy_wire_state(0, session_key=session_death)
+        assert not path_1.exists()
+        with proxy_wire._PROXY_SEQ_LOCK:
+            assert (session_death, 0) not in proxy_wire._PROXY_PENDING_SHM
+
+        # 2. Normal response arrives for handle -> removes tracking without prematurely unlinking.
+        q2 = _RecordingRawQueue(key)
+        req2 = _make_shm_request(6102)
+        assert (
+            proxy_wire.proxy_send_request(
+                q2, req2, mode="strict", frontend_id=0, session_key=session_ok
+            )
+            is True
+        )
+        with proxy_wire._PROXY_SEQ_LOCK:
+            tracked_2 = list(proxy_wire._PROXY_PENDING_SHM[(session_ok, 0)][6102])
+        assert len(tracked_2) == 1
+        path_2 = wc._shm_path_for_name(tracked_2[0].name)
+        created_paths.append(path_2)
+        assert path_2.exists()
+
+        step_rsp = ZmqStepResponse(
+            client_id=6102,
+            request_id=6102,
+            result=ZmqStepResult(
+                is_final=False,
+                is_request_done=False,
+                output_token_ids=[[42]],
+                finish_reasons=[ZmqFinishReason.NOT_FINISHED],
+            ),
+        )
+        smsg_bytes = encode_step_responses_bytes([step_rsp], frame_seq=1)
+        raw_rsp = pack_raw_frame(ChannelTag.SERVER_MESSAGE, 0, smsg_bytes, key)
+        decoded = proxy_wire.proxy_decode_raw_frame(
+            raw_rsp, key, frontend_id=0, session_key=session_ok
+        )
+        assert decoded is not None and len(decoded) == 1
+        with proxy_wire._PROXY_SEQ_LOCK:
+            assert (session_ok, 0) not in proxy_wire._PROXY_PENDING_SHM
+        # Tracking was cleared on response arrival without unlinking the simulated unread file.
+        assert path_2.exists()
+    finally:
+        proxy_wire.reset_proxy_wire_state(0, session_key=session_death)
+        proxy_wire.reset_proxy_wire_state(0, session_key=session_ok)
+        for p in created_paths:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def test_request_sender_merges_consecutive_raw_submit_batch_frames() -> None:
+    """_RequestSender merges consecutive SubmitBatch RawServeEngineFrames into one frame."""
+    import os
+
+    from tensorrt_llm.executor.ipc import RawServeEngineFrame
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire.codec import encode_generation_requests
+    from tensorrt_llm.executor.zmq_wire.transport import ChannelTag, pack_raw_frame
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import worker_decode_raw_frame
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    key = os.urandom(32)
+
+    class _BlockingRawQueue:
+        def __init__(self) -> None:
+            self.hmac_key = key
+            self.raw_frames: list[bytes] = []
+            self.first_started = threading.Event()
+            self.release_first = threading.Event()
+
+        def send_raw(self, data: bytes) -> None:
+            if not self.raw_frames:
+                self.first_started.set()
+                self.release_first.wait(timeout=10.0)
+            self.raw_frames.append(data)
+
+    def _make_raw_submit(req_id: int, prompt: list[int], consumed_seq: int) -> RawServeEngineFrame:
+        req = GenerationRequest(prompt, sampling_params=SamplingParams(max_tokens=4)).set_id(req_id)
+        cmsg = encode_generation_requests([req], consumed_frame_seq=consumed_seq, strict=True)
+        raw = pack_raw_frame(ChannelTag.CLIENT_MESSAGE, 0, cmsg.SerializeToString(), key)
+        return RawServeEngineFrame(raw)
+
+    raw_q = _BlockingRawQueue()
+    err_q: queue.Queue[Exception] = queue.Queue()
+    sender = _RequestSender(raw_q, err_q, serve_engine_wire_mode="strict")
+
+    sender.send(_make_raw_submit(7001, [1, 2], consumed_seq=1))
+    assert raw_q.first_started.wait(timeout=10.0)
+
+    # Queue three consecutive SubmitBatch frames while the first send is blocked.
+    sender.send(_make_raw_submit(7002, [3, 4], consumed_seq=2))
+    sender.send(_make_raw_submit(7003, [5, 6], consumed_seq=5))
+    sender.send(_make_raw_submit(7004, [7, 8], consumed_seq=4))
+
+    raw_q.release_first.set()
+    sender.close(timeout=10.0)
+    assert err_q.empty()
+
+    # First frame sent alone; the three queued frames were merged into a single signed frame.
+    assert len(raw_q.raw_frames) == 2
+    decoded_first = worker_decode_raw_frame(raw_q.raw_frames[0], key, strict=True)
+    assert [r.id for r in decoded_first] == [7001]
+
+    decoded_merged = worker_decode_raw_frame(raw_q.raw_frames[1], key, strict=True)
+    assert [r.id for r in decoded_merged] == [7002, 7003, 7004]
+    assert [list(r.prompt_token_ids) for r in decoded_merged] == [[3, 4], [5, 6], [7, 8]]

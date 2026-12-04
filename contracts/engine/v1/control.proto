@@ -377,11 +377,20 @@ message GetMemoryReportCommand {}
 // Payload returned by GetMemoryReport. Either inline per-rank UTF-8 JSON strings or, when the
 // combined payload exceeds single-RPC limits (for example with allocation stacks across many ranks),
 // a BlobLocation holding a UTF-8 JSON array of per-rank report objects (rank 0 first).
+// Because Admin.GetMemoryReport is session-independent, the host assigns an ephemeral owner id
+// (`blob_session_id`) and TTL (`blob_ttl_ms`) whenever `blob` is returned: the caller passes
+// `blob_session_id` to `BlobService.FetchBlob` (and optionally `ReleaseBlobs`), and the host reclaims
+// the blob automatically once `blob_ttl_ms` elapses.
 message MemoryReportInfo {
   // Inline UTF-8 JSON report per rank (rank 0 first). Empty when `blob` is set.
   repeated string reports_json = 1;
   // Optional blob fallback when the combined report exceeds single-RPC size limits.
   BlobLocation blob = 2;
+  // Owner session_id to pass to BlobService.FetchBlob / ReleaseBlobs when `blob` is set (distinct
+  // from active generation session_ids so standalone Admin callers do not need a session).
+  uint64 blob_session_id = 3;
+  // Host retention TTL (milliseconds) for `blob` before automatic reclamation (0 when `blob` is unset).
+  uint32 blob_ttl_ms = 4;
 }
 
 // Admin command request. The chosen branch must be declared true in Capabilities.admin, otherwise the
@@ -420,8 +429,9 @@ message AdminResponse {
 // Fetch an output blob across machines (or a range [offset, offset + length) of a streaming
 // append-only segment).
 message FetchBlobRequest {
-  // Owning session id (ownership check: only the session that created or owns the blob, or an
-  // authorized caller, may read it).
+  // Owning session id (ownership check: only the session that created or owns the blob, or a
+  // standalone Admin caller presenting the ephemeral `blob_session_id` returned in `MemoryReportInfo`,
+  // may read it).
   uint64 session_id = 1;
   // Target blob_id (from OutputTensor.ref.blob.blob_id).
   uint64 blob_id = 2;

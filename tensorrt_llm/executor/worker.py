@@ -597,22 +597,22 @@ def worker_main(
         if notified_proxy_threads:
             return
         notified_proxy_threads = True
-        # Stop the response thread before sending the shutdown sentinel or
-        # resetting wire state so no in-flight publish can race with frame_seq
-        # teardown or trail the sentinel on a result queue.
-        if worker is not None:
-            resp_thread = getattr(worker, "await_response_thread", None)
-            if resp_thread is not None and resp_thread.is_alive():
-                try:
-                    resp_thread.stop()
-                    resp_thread.join()
-                except Exception as stop_err:
-                    logger.warning(
-                        f"Failed to stop await_response_thread cleanly before "
-                        f"notifying proxy threads: {stop_err}")
         # Signal the dispatcher thread in every frontend proxy to quit
         if serve_engine_wire_mode != "off" and (
                 result_queue is not None or frontend_result_queues is not None):
+            # Stop the response thread before sending the shutdown sentinel or
+            # resetting wire state so no in-flight publish can race with frame_seq
+            # teardown or trail the sentinel on a result queue.
+            if worker is not None:
+                resp_thread = getattr(worker, "await_response_thread", None)
+                if resp_thread is not None and resp_thread.is_alive():
+                    try:
+                        resp_thread.stop()
+                        resp_thread.join(timeout=5.0)
+                    except Exception as stop_err:
+                        logger.warning(
+                            f"Failed to stop await_response_thread cleanly "
+                            f"before notifying proxy threads: {stop_err}")
             from .zmq_wire.worker_bridge import (dump_wire_stats_if_configured,
                                                  reset_worker_wire_state,
                                                  send_shutdown_sentinel)

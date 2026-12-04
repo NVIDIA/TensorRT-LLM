@@ -18,10 +18,14 @@ from __future__ import annotations
 import datetime
 import struct
 import threading
-from typing import Mapping, Optional, Sequence
+from collections.abc import Mapping, Sequence
+
+from google.protobuf.message import DecodeError
+from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
+from tensorrt_llm.executor.ipc import RawServeEngineFrame
 from tensorrt_llm.executor.logprobs import LogProbsResult
 from tensorrt_llm.executor.request import (
     CancellingRequest,
@@ -31,7 +35,6 @@ from tensorrt_llm.executor.request import (
 )
 from tensorrt_llm.executor.utils import ErrorResponse, ResponseWrapper
 from tensorrt_llm.executor.zmq_wire.codec import (
-    ZmqFinishReason,
     ZmqStepResponse,
     ZmqStepResult,
     capture_encode_rollback,
@@ -47,7 +50,10 @@ from tensorrt_llm.executor.zmq_wire.disagg_codec import (
 )
 from tensorrt_llm.executor.zmq_wire.transport import (
     ChannelTag,
+    FrameAuthError,
+    FrameFormatError,
     StrictProtoWireError,
+    pack_raw_frame,
     unpack_raw_frame,
 )
 from tensorrt_llm.executor.zmq_wire.worker_bridge import (
@@ -60,10 +66,90 @@ from tensorrt_llm.executor.zmq_wire.worker_bridge import (
 # reported back in every ClientMessage.
 _PROXY_SEQ_LOCK = threading.Lock()
 _PROXY_CONSUMED_SEQ: dict[int | tuple[object, int], int] = {}
+# Outstanding request-side SHM locations keyed by (state_key, handle). Entries are added once a
+# request carrying SHM tensors is sent and removed when any response for that handle arrives
+# (proving the worker read the frame and unlinked its SHM), or unlinked on engine death / reset.
+_PROXY_PENDING_SHM: dict[int | tuple[object, int], dict[int, list[ProtoMessage]]] = {}
 
 
 def _seq_state_key(frontend_id: int, session_key: object = None) -> int | tuple[object, int]:
     return (session_key, frontend_id) if session_key is not None else frontend_id
+
+
+def _pop_pending_shm_locked(
+    frontend_id: int | None = None,
+    *,
+    session_key: object = None,
+) -> list[ProtoMessage]:
+    """Remove and return tracked request SHM locations matching the given scope."""
+    stale_locs: list[ProtoMessage] = []
+    if session_key is not None:
+        if frontend_id is None:
+            stale_keys = [
+                k
+                for k in _PROXY_PENDING_SHM
+                if isinstance(k, tuple) and len(k) == 2 and k[0] is session_key
+            ]
+            for k in stale_keys:
+                by_handle = _PROXY_PENDING_SHM.pop(k, None)
+                if by_handle:
+                    for locs in by_handle.values():
+                        stale_locs.extend(locs)
+        else:
+            by_handle = _PROXY_PENDING_SHM.pop((session_key, frontend_id), None)
+            if by_handle:
+                for locs in by_handle.values():
+                    stale_locs.extend(locs)
+    elif frontend_id is None:
+        for by_handle in _PROXY_PENDING_SHM.values():
+            for locs in by_handle.values():
+                stale_locs.extend(locs)
+        _PROXY_PENDING_SHM.clear()
+    else:
+        by_handle = _PROXY_PENDING_SHM.pop(frontend_id, None)
+        if by_handle:
+            for locs in by_handle.values():
+                stale_locs.extend(locs)
+    return stale_locs
+
+
+def _track_pending_shm(
+    state_key: int | tuple[object, int],
+    handle: int,
+    shm_locs: Sequence[ProtoMessage],
+) -> None:
+    if not shm_locs:
+        return
+    with _PROXY_SEQ_LOCK:
+        _PROXY_PENDING_SHM.setdefault(state_key, {})[handle] = list(shm_locs)
+
+
+def _clear_pending_shm_handle(
+    state_key: int | tuple[object, int],
+    handle: int,
+) -> None:
+    with _PROXY_SEQ_LOCK:
+        by_handle = _PROXY_PENDING_SHM.get(state_key)
+        if by_handle is not None:
+            by_handle.pop(handle, None)
+            if not by_handle:
+                _PROXY_PENDING_SHM.pop(state_key, None)
+
+
+def cleanup_proxy_pending_shm(
+    frontend_id: int | None = None,
+    *,
+    session_key: object = None,
+) -> int:
+    """Unlink any outstanding request-side SHM segments tracked for a dead or closing session.
+
+    Returns the number of SHM locations cleaned up. Already-unlinked segments are ignored safely.
+    """
+    with _PROXY_SEQ_LOCK:
+        stale_locs = _pop_pending_shm_locked(frontend_id, session_key=session_key)
+    if stale_locs:
+        unlink_untracked_shm(stale_locs)
+    return len(stale_locs)
 
 
 def reset_proxy_wire_state(
@@ -71,7 +157,7 @@ def reset_proxy_wire_state(
     *,
     session_key: object = None,
 ) -> None:
-    """Reset per-session proxy consumed frame sequence tracking on proxy init/shutdown."""
+    """Reset per-session proxy frame sequence tracking and unlink any orphaned request SHM."""
     with _PROXY_SEQ_LOCK:
         if session_key is not None:
             if frontend_id is None:
@@ -88,6 +174,64 @@ def reset_proxy_wire_state(
             _PROXY_CONSUMED_SEQ.clear()
         else:
             _PROXY_CONSUMED_SEQ.pop(frontend_id, None)
+        stale_locs = _pop_pending_shm_locked(frontend_id, session_key=session_key)
+    if stale_locs:
+        unlink_untracked_shm(stale_locs)
+
+
+def merge_raw_submit_frames(
+    frames: Sequence[RawServeEngineFrame],
+    hmac_key: bytes | None,
+) -> bytes | None:
+    """Merge consecutive CLIENT_MESSAGE SubmitBatch frames into one signed frame if eligible.
+
+    Returns the merged raw frame bytes when all ``frames`` (len >= 2) are CLIENT_MESSAGE frames
+    sharing the same ``sub_tag`` and carrying non-empty ``submit_batch`` payloads with distinct
+    handles; returns None otherwise so the caller sends the frames individually in order.
+    """
+    if len(frames) < 2 or not hmac_key:
+        return None
+    merged_batch = pb.session_pb2.SubmitBatch()
+    seen_handles: set[int] = set()
+    common_sub_tag: int | None = None
+    max_consumed_seq = 0
+    for frame in frames:
+        try:
+            tag, sub_tag, payload = unpack_raw_frame(frame.data, hmac_key, verify_hmac=False)
+        except (FrameFormatError, FrameAuthError, ValueError):
+            return None
+        if tag != ChannelTag.CLIENT_MESSAGE:
+            return None
+        if common_sub_tag is None:
+            common_sub_tag = sub_tag
+        elif sub_tag != common_sub_tag:
+            return None
+        cmsg = pb.session_pb2.ClientMessage()
+        try:
+            cmsg.ParseFromString(payload)
+        except DecodeError:
+            return None
+        if cmsg.WhichOneof("payload") != "submit_batch":
+            return None
+        sb = cmsg.submit_batch
+        if not sb.requests:
+            return None
+        if sb.consumed_frame_seq > max_consumed_seq:
+            max_consumed_seq = int(sb.consumed_frame_seq)
+        for req in sb.requests:
+            handle = int(req.handle)
+            if handle in seen_handles:
+                return None
+            seen_handles.add(handle)
+            merged_batch.requests.add().CopyFrom(req)
+    merged_batch.consumed_frame_seq = max_consumed_seq
+    merged_cmsg = pb.session_pb2.ClientMessage(submit_batch=merged_batch)
+    return pack_raw_frame(
+        ChannelTag.CLIENT_MESSAGE,
+        common_sub_tag if common_sub_tag is not None else 0,
+        merged_cmsg.SerializeToString(),
+        hmac_key,
+    )
 
 
 def proxy_send_request(
@@ -133,15 +277,31 @@ def proxy_send_request(
             _bump_stat("pickle_fallbacks")
         return False
 
+    state_key = _seq_state_key(frontend_id, session_key)
     with _PROXY_SEQ_LOCK:
-        consumed_seq = _PROXY_CONSUMED_SEQ.get(_seq_state_key(frontend_id, session_key), 0)
+        consumed_seq = _PROXY_CONSUMED_SEQ.get(state_key, 0)
     try:
         if isinstance(request, GenerationRequest):
+            sp = getattr(request, "sampling_params", None)
+            if (
+                getattr(request, "arrival_time", None) is None
+                and sp is not None
+                and getattr(sp, "return_perf_metrics", False)
+            ):
+                try:
+                    from tensorrt_llm.bindings import steady_clock_now
+
+                    request.arrival_time = steady_clock_now()
+                except ImportError:
+                    pass
             with capture_encode_rollback() as rb_journal:
                 cmsg = encode_generation_requests(
                     [request], consumed_frame_seq=consumed_seq, strict=strict
                 )
             shm_locs = shm_locations_in(cmsg)
+            req_handle: int | None = None
+            if shm_locs and cmsg.submit_batch.requests:
+                req_handle = int(cmsg.submit_batch.requests[0].handle)
             has_rollback = bool(
                 shm_locs
                 or rb_journal.on_rollback
@@ -150,18 +310,26 @@ def proxy_send_request(
                 or rb_journal.cuda_ipc
             )
             cleaned = False
+            cleanup_lock = threading.Lock()
 
             def _cleanup_on_unsent() -> None:
                 nonlocal cleaned
-                if cleaned:
-                    return
-                cleaned = True
+                with cleanup_lock:
+                    if cleaned:
+                        return
+                    cleaned = True
+                if req_handle is not None:
+                    _clear_pending_shm_handle(state_key, req_handle)
                 if shm_locs:
                     unlink_untracked_shm(shm_locs)
                 rb_journal.rollback()
 
             sent = 0
             try:
+                if req_handle is not None:
+                    # Register before sending so a fast worker response or concurrent on_drop
+                    # cannot race ahead of tracking and leave a stale entry behind.
+                    _track_pending_shm(state_key, req_handle, shm_locs)
                 sent = send_raw_proto(
                     request_queue,
                     ChannelTag.CLIENT_MESSAGE,
@@ -178,8 +346,8 @@ def proxy_send_request(
                 # sent (synchronously or because a closed request_sender dropped it) leaves them
                 # and any captured encode rollback state (such as popped REBUILD_LOCAL handles)
                 # to us. For queued frames that later fail on the sender thread, on_drop runs
-                # _cleanup_on_unsent once. A frame sent over the socket but never read because the
-                # worker exits first still leaves SHM segments in /dev/shm.
+                # _cleanup_on_unsent once. Successfully sent SHM handles remain tracked until any
+                # response for the handle arrives, or until engine death / session reset.
                 if sent == 0:
                     _cleanup_on_unsent()
             if sent == 0:
@@ -284,8 +452,8 @@ def _coalesce_beam_group(rows: Sequence[ZmqStepResponse]) -> ZmqStepResponse:
     finish_reasons: list[object] = []
     has_any_clp = any(r.result is not None and r.result.cum_log_probs is not None for r in ordered)
     has_any_lp = any(r.result is not None and r.result.log_probs is not None for r in ordered)
-    cum_log_probs: Optional[list[object]] = [] if has_any_clp else None
-    log_probs: Optional[list[object]] = [] if has_any_lp else None
+    cum_log_probs: list[object] | None = [] if has_any_clp else None
+    log_probs: list[object] | None = [] if has_any_lp else None
 
     is_request_done = False
     max_tokens_clamped = False
@@ -299,8 +467,8 @@ def _coalesce_beam_group(rows: Sequence[ZmqStepResponse]) -> ZmqStepResponse:
     replace_from = wc.NO_REPLACE_FROM
     cancel_reason = 0
 
-    merged_ctx_outputs: Optional[dict[str, object]] = None
-    merged_gen_outputs: Optional[dict[str, object]] = None
+    merged_ctx_outputs: dict[str, object] | None = None
+    merged_gen_outputs: dict[str, object] | None = None
     streaming_tensor_ranges: list[tuple[int, str, tuple[int, int], object]] = []
     scalar_values: dict[str, object] = {}
 
@@ -413,7 +581,7 @@ def proxy_decode_raw_frame(
     results_map: Mapping[int, object] | None = None,
     session_key: object = None,
     verify_hmac: bool = True,
-) -> Optional[Sequence[ZmqStepResponse | ErrorResponse | ResponseWrapper]]:
+) -> Sequence[ZmqStepResponse | ErrorResponse | ResponseWrapper] | None:
     """Decode one verified raw serve_engine.v1 ServerMessage ZMQ frame on the proxy.
 
     Returns a sequence of ZmqStepResponse / ErrorResponse / ResponseWrapper, or None on
@@ -434,9 +602,18 @@ def proxy_decode_raw_frame(
     )
     if fseq is None:
         return []
+    state_key = _seq_state_key(frontend_id, session_key)
     with _PROXY_SEQ_LOCK:
-        _PROXY_CONSUMED_SEQ[_seq_state_key(frontend_id, session_key)] = fseq
-    if pre_finalized:
+        _PROXY_CONSUMED_SEQ[state_key] = fseq
+        by_handle = _PROXY_PENDING_SHM.get(state_key)
+        if by_handle:
+            for sr in step_rsps:
+                cid = getattr(sr, "client_id", None)
+                if cid is not None:
+                    by_handle.pop(int(cid), None)
+            if not by_handle:
+                _PROXY_PENDING_SHM.pop(state_key, None)
+    if pre_finalized or not step_rsps:
         return step_rsps
 
     # Coalesce multi-beam rows belonging to the same request into one multi-beam
@@ -510,9 +687,6 @@ def proxy_decode_raw_frame(
             if results_map is not None:
                 gen_res = results_map.get(sr.client_id)
                 sp = getattr(gen_res, "sampling_params", None)
-            # Capture per-sequence finality before overwriting res.is_final with whole-request
-            # completion so early-finishing n > 1 sequences still resolve zero-delta final timing.
-            seq_final = bool((res.row_flags & wc.ROW_FLAG_SEQ_FINAL) != 0 or res.is_final)
             # GenerationResult._handle_response sets self._done = response_result.is_final and
             # proxy.py pops self._results[cid] on res.result.is_final. Always reflect
             # whole-request completion (ROW_FLAG_REQUEST_DONE) in res.is_final so an
@@ -554,29 +728,33 @@ def proxy_decode_raw_frame(
                     # A synthetic timing anchor carrying only host_accept_ns (no timing fields)
                     # may be emitted solely for time_breakdown_metrics; avoid synthesizing a
                     # bogus RequestPerfMetrics when no actual timing fields are present.
-                    has_perf = bool(getattr(sp, "return_perf_metrics", False)) or any(
-                        timing_dict.get(k)
+                    has_explicit_milestone = any(
+                        timing_dict.get(k) is not None
                         for k in (
                             "first_scheduled_us",
                             "first_token_us",
                             "last_token_us",
-                            "kv_cache_hit_rate",
-                            "first_iter",
-                            "last_iter",
-                            "kv_blocks",
                             "kv_transfer_start_us",
                             "kv_transfer_end_us",
                             "kv_transfer_bytes",
                         )
                     )
+                    has_perf = (
+                        bool(getattr(sp, "return_perf_metrics", False))
+                        or has_explicit_milestone
+                        or any(
+                            timing_dict.get(k)
+                            for k in (
+                                "kv_cache_hit_rate",
+                                "first_iter",
+                                "last_iter",
+                                "kv_blocks",
+                            )
+                        )
+                    )
                     if has_perf or res.time_breakdown_metrics is None:
-                        completed_with_output = _completed_with_output(res, seq_final=seq_final)
-                        perf_dict = _timing_dict_to_event_metrics(
-                            timing_dict, is_final=completed_with_output
-                        )
-                        res.request_perf_metrics = _build_native_perf_metrics(
-                            timing_dict, is_final=completed_with_output
-                        )
+                        perf_dict = _timing_dict_to_event_metrics(timing_dict)
+                        res.request_perf_metrics = _build_native_perf_metrics(timing_dict)
                     else:
                         res.request_perf_metrics = None
             if isinstance(res.time_breakdown_metrics, dict):
@@ -652,37 +830,19 @@ def _build_native_time_breakdown(
     return out
 
 
-def _is_cancelled_finish(fr: object) -> bool:
-    """Return True if ``fr`` represents a cancelled finish reason."""
-    if isinstance(fr, int):
-        return fr == int(ZmqFinishReason.CANCELLED)
-    return getattr(fr, "name", None) == "CANCELLED"
-
-
-def _completed_with_output(res: ZmqStepResult, *, seq_final: bool) -> bool:
-    """Return True when a final sequence actually executed rather than cancelling with no output."""
-    if not seq_final:
-        return False
-    all_cancelled = bool(res.finish_reasons) and all(
-        _is_cancelled_finish(fr) for fr in res.finish_reasons
-    )
-    if all_cancelled:
-        return False
-    has_output_tokens = any(bool(seq) for seq in (res.output_token_ids or ()))
-    has_execution_output = (
-        has_output_tokens
-        or int(getattr(res, "decoding_iter", 0) or 0) > 0
-        or getattr(res, "context_phase_params", None) is not None
-        or getattr(res, "signed_handoff", None) is not None
-    )
-    return has_execution_output
-
-
 def _milestone_seconds(base_s: float, delta_us: int, *, reached: bool) -> float:
     """Reconstruct an absolute timestamp in seconds, returning 0.0 when unreached."""
     if not reached:
         return 0.0
     return base_s + float(delta_us) * 1e-6
+
+
+def _extract_milestone(timing: Mapping[str, object], key: str) -> tuple[int, bool]:
+    """Return ``(delta_us, reached)`` using explicit presence (key absent or None = unreached)."""
+    raw = timing.get(key)
+    if raw is None:
+        return 0, False
+    return int(raw), True
 
 
 def _timing_dict_to_event_metrics(
@@ -691,18 +851,11 @@ def _timing_dict_to_event_metrics(
     """Convert decoded RequestTiming dict into native RequestEventTiming -> float seconds dict."""
     from tensorrt_llm.metrics.enums import RequestEventTiming
 
+    del is_final
     base_s = float(timing.get("host_accept_ns", 0)) * 1e-9
-    sched_us = int(timing.get("first_scheduled_us", 0) or 0)
-    ft_us = int(timing.get("first_token_us", 0) or 0)
-    lt_us = int(timing.get("last_token_us", 0) or 0)
-    first_iter = int(timing.get("first_iter", 0) or 0)
-    last_iter = int(timing.get("last_iter", 0) or 0)
-    # proto3 uint64 cannot distinguish delta==0 (immediate scheduling/first/last token) from
-    # unset/unreached. Treat a zero delta as reached when a later milestone, iteration, or final
-    # response confirms execution.
-    lt_reached = lt_us > 0 or is_final
-    ft_reached = ft_us > 0 or lt_reached or first_iter > 0
-    sched_reached = sched_us > 0 or ft_reached or last_iter > 0
+    sched_us, sched_reached = _extract_milestone(timing, "first_scheduled_us")
+    ft_us, ft_reached = _extract_milestone(timing, "first_token_us")
+    lt_us, lt_reached = _extract_milestone(timing, "last_token_us")
     out: dict[object, float] = {
         RequestEventTiming.ARRIVAL_TIME: base_s,
         RequestEventTiming.FIRST_SCHEDULED_TIME: _milestone_seconds(
@@ -711,15 +864,15 @@ def _timing_dict_to_event_metrics(
         RequestEventTiming.FIRST_TOKEN_TIME: _milestone_seconds(base_s, ft_us, reached=ft_reached),
         RequestEventTiming.LAST_TOKEN_TIME: _milestone_seconds(base_s, lt_us, reached=lt_reached),
     }
-    if "kv_transfer_start_us" in timing:
+    if timing.get("kv_transfer_start_us") is not None:
         out[RequestEventTiming.KV_CACHE_TRANSFER_START] = (
             base_s + float(timing["kv_transfer_start_us"]) * 1e-6
         )
-    if "kv_transfer_end_us" in timing:
+    if timing.get("kv_transfer_end_us") is not None:
         out[RequestEventTiming.KV_CACHE_TRANSFER_END] = (
             base_s + float(timing["kv_transfer_end_us"]) * 1e-6
         )
-    if "kv_transfer_bytes" in timing:
+    if timing.get("kv_transfer_bytes") is not None:
         out[RequestEventTiming.KV_CACHE_SIZE] = float(timing["kv_transfer_bytes"])
     return out
 
@@ -728,16 +881,14 @@ def _build_native_perf_metrics(timing: Mapping[str, object], *, is_final: bool =
     """Convert decoded RequestTiming dict into bindings.executor.RequestPerfMetrics if available."""
     from tensorrt_llm.bindings import executor as tllm
 
+    del is_final
     rpm = tllm.RequestPerfMetrics()
     base_s = float(timing.get("host_accept_ns", 0)) * 1e-9
-    sched_us = int(timing.get("first_scheduled_us", 0) or 0)
-    ft_us = int(timing.get("first_token_us", 0) or 0)
-    lt_us = int(timing.get("last_token_us", 0) or 0)
+    sched_us, sched_reached = _extract_milestone(timing, "first_scheduled_us")
+    ft_us, ft_reached = _extract_milestone(timing, "first_token_us")
+    lt_us, lt_reached = _extract_milestone(timing, "last_token_us")
     first_iter = int(timing.get("first_iter", 0) or 0)
     last_iter = int(timing.get("last_iter", 0) or 0)
-    lt_reached = lt_us > 0 or is_final
-    ft_reached = ft_us > 0 or lt_reached or first_iter > 0
-    sched_reached = sched_us > 0 or ft_reached or last_iter > 0
     rpm.timing_metrics.arrival_time = datetime.timedelta(seconds=base_s)
     rpm.timing_metrics.first_scheduled_time = datetime.timedelta(
         seconds=_milestone_seconds(base_s, sched_us, reached=sched_reached)
@@ -748,15 +899,15 @@ def _build_native_perf_metrics(timing: Mapping[str, object], *, is_final: bool =
     rpm.timing_metrics.last_token_time = datetime.timedelta(
         seconds=_milestone_seconds(base_s, lt_us, reached=lt_reached)
     )
-    if "kv_transfer_start_us" in timing:
+    if timing.get("kv_transfer_start_us") is not None:
         rpm.timing_metrics.kv_cache_transfer_start = datetime.timedelta(
             seconds=base_s + float(timing["kv_transfer_start_us"]) * 1e-6
         )
-    if "kv_transfer_end_us" in timing:
+    if timing.get("kv_transfer_end_us") is not None:
         rpm.timing_metrics.kv_cache_transfer_end = datetime.timedelta(
             seconds=base_s + float(timing["kv_transfer_end_us"]) * 1e-6
         )
-    if "kv_transfer_bytes" in timing:
+    if timing.get("kv_transfer_bytes") is not None:
         rpm.timing_metrics.kv_cache_size = int(timing["kv_transfer_bytes"])
     rpm.first_iter = first_iter
     rpm.last_iter = last_iter if lt_reached else 0

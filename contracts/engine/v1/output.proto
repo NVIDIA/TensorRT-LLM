@@ -19,7 +19,7 @@
 //   * Omittable columns: when the whole column is empty (length 0) it takes the value given in its
 //     comment; when present its length must be n_rows (or the stated length).
 //   * A frame with n_rows = 0 is valid (it only piggybacks acks / iteration_stats / lora_set_changed).
-// Field numbers 22-29 and 35-39 are reserved for future hot columns.
+// Field numbers 23-29 and 35-39 are reserved for future hot columns.
 
 syntax = "proto3";
 
@@ -81,13 +81,19 @@ message Frame {
   // Index of the row's extra in extras[] (valid when row_flags has HAS_EXTRA; 0xFFFFFFFF on other
   // rows). u32 x n_rows. Omittable: empty = no extras in this frame.
   bytes extra_index = 21;
+  // Average decoded tokens per iteration so far for the sequence (mirrors native
+  // Result.avg_decoded_tokens_per_iter); NaN = not reported on this row. f32 x n_rows. Omittable:
+  // empty = not reported.
+  bytes avg_decoded_tokens_per_iter = 22;
 
-  // Logprob column group: present as a whole as soon as one row in the frame belongs to a request that
-  // asked for logprobs (OutputOptions.logprobs); lengths follow n_tokens. Token positions of rows that
-  // did not ask have sampled = NaN, rank = 0 and zero candidates. All empty = no logprobs in this frame.
+  // Logprob column group: present as a whole as soon as one row in the frame has ROW_FLAG_HAS_LOGPROBS;
+  // lengths follow n_tokens. Token positions of rows without ROW_FLAG_HAS_LOGPROBS have sampled = NaN,
+  // rank = 0 and zero candidates. All empty = no logprobs in this frame.
   // Logprobs of beam rows align with the row's tokens (everything from replace_from on); non-beam
-  // streaming rows only carry the increment.
-  // Logprob of the sampled token; NaN = none. f32 x n_tokens.
+  // streaming rows only carry the increment. When ROW_FLAG_OMIT_FIRST_LOGPROB is set alongside
+  // ROW_FLAG_HAS_LOGPROBS, slot 0 is padding for an omitted disaggregated first-token logprob.
+  // Logprob of the sampled token; NaN = none or explicit NaN when ROW_FLAG_HAS_LOGPROBS is set.
+  // f32 x n_tokens.
   bytes lp_sampled = 30;
   // Full-vocabulary rank of the sampled token (1-based); 0 = not computed. u32 x n_tokens. Omittable:
   // empty = all 0.
@@ -111,19 +117,28 @@ message Frame {
   // frontend must apply them in sequence).
   repeated LoraSetChanged lora_set_changed = 52;
 
-  // 22-29 and 35-39 are reserved for future hot columns; 41-49 for row-extra extensions.
-  reserved 22 to 29;
+  // 23-29 and 35-39 are reserved for future hot columns; 41-49 for row-extra extensions.
+  reserved 23 to 29;
   reserved 35 to 39;
   reserved 41 to 49;
+}
+
+// Per-step metrics attached to non-final streaming rows when perf or speculative decoding metrics are
+// reported before SEQ_FINAL (on SEQ_FINAL rows these live inside FinalInfo).
+message StepMetrics {
+  // Request-level performance timings and KV block statistics as of this streaming step.
+  RequestTiming timing = 1;
+  // Cumulative speculative decoding counters of this sequence as of this streaming step.
+  SpecDecodingStats spec = 2;
 }
 
 // Row extra. The parts are independent and may appear together (for example, the only row of a
 // non-streaming request is both FIRST_ROW and SEQ_FINAL).
 // When merged rows are folded together: prompt_info keeps the earlier one; final_info / error /
-// handoff keep the later one; tensors' token_range values are merged into one range.
+// handoff / step_metrics keep the later one; tensors' token_range values are merged into one range.
 // If PromptLogprobs or TimeBreakdown exceed the per-frame limit SessionLimits.max_frame_bytes, the host
-// may split them along start / steps boundaries into consecutive rows of the same (handle, seq) (or
-// deliver PromptLogprobs through an out-of-band reference); see PromptLogprobs and TimeBreakdown.
+// may split them along start / steps / ctx_chunks boundaries into consecutive rows of the same
+// (handle, seq) (or deliver them through an out-of-band reference); see PromptLogprobs and TimeBreakdown.
 message RowExtra {
   // On the first row of a request (the FIRST_ROW row with seq = 0), once per request. Only when
   // PromptLogprobs is split because it exceeds max_frame_bytes may continuation rows carry an extra with
@@ -142,6 +157,9 @@ message RowExtra {
   // (including the last step slice on the SEQ_FINAL row) always go here and may omit `ref`, carrying
   // only token_range.
   repeated OutputTensor tensors = 5;
+  // Optional intermediate streaming metrics (timing / speculative decoding counters) carried on
+  // non-final rows when the request requested them before SEQ_FINAL.
+  StepMetrics step_metrics = 6;
 }
 
 // ============================================================================
@@ -288,11 +306,12 @@ message RequestTiming {
   // machines.
   uint64 host_accept_ns = 1;
   // First scheduling (queueing time = first_scheduled - accept), microseconds after t0.
-  uint64 first_scheduled_us = 3;
-  // First output token, microseconds after t0.
-  uint64 first_token_us = 4;
-  // Last output token, microseconds after t0.
-  uint64 last_token_us = 5;
+  // Unset when the request was never scheduled (distinguishes 0us immediate scheduling from unreached).
+  optional uint64 first_scheduled_us = 3;
+  // First output token, microseconds after t0. Unset when no output token was produced.
+  optional uint64 first_token_us = 4;
+  // Last output token, microseconds after t0. Unset when the last token milestone has not been reached.
+  optional uint64 last_token_us = 5;
   // Start / end of the disaggregated KV transfer, microseconds after t0; unset when not disaggregated or
   // no transfer happened.
   optional uint64 kv_transfer_start_us = 6;
@@ -328,13 +347,19 @@ message StepTiming {
   uint64 token_us = 8;
 }
 
-// Per-step timing details (size grows linearly with steps; carried on the terminal row only when
-// metrics.time_breakdown = true).
-// Oversized TimeBreakdown: if steps[] makes the frame exceed SessionLimits.max_frame_bytes, the host may
-// split it into consecutive rows of the same (handle, seq). Earlier pieces set has_more = true and their
-// rows do not carry SEQ_FINAL; steps_offset gives each piece's start index in the full steps list and
-// the frontend concatenates them in order. The last piece sets has_more = false and comes with SEQ_FINAL
-// and the complete FinalInfo.
+// Per-step timing details (size grows linearly with steps / prefill chunks; carried on the terminal row
+// only when metrics.time_breakdown = true).
+// Oversized TimeBreakdown: if steps[] or ctx_chunks[] makes the frame exceed SessionLimits.max_frame_bytes,
+// the host must not write an oversized frame. Depending on the session's delivery capabilities it uses one
+// of:
+//   1. Continuation pieces: split into consecutive rows of the same (handle, seq). Earlier pieces set
+//      has_more = true and their rows do not carry SEQ_FINAL; steps_offset gives each piece's start index
+//      in steps[] and ctx_chunks_offset gives each piece's start index in ctx_chunks[]. The frontend
+//      concatenates steps[] in steps_offset order and ctx_chunks[] in ctx_chunks_offset order. The last
+//      piece sets has_more = false and comes with SEQ_FINAL and the complete FinalInfo.
+//   2. Out-of-band reference: leave inline fields empty and set payload_ref (ShmLocation or BlobLocation
+//      holding the serialized bytes of a regular TimeBreakdown with fields 1-7 only), which the frontend
+//      reads back and parses; counted against session_blob_quota_bytes.
 message TimeBreakdown {
   repeated StepTiming steps = 1;
   repeated StepTiming ctx_chunks = 2;
@@ -346,6 +371,15 @@ message TimeBreakdown {
   // Split flag: true when a following row carries another TimeBreakdown piece (default false = complete
   // or last piece).
   bool has_more = 6;
+  // Start index of this piece's ctx_chunks[] when split (default 0).
+  uint32 ctx_chunks_offset = 7;
+  // Optional out-of-band location when an oversized TimeBreakdown is not inlined: holds the serialized
+  // bytes of a regular TimeBreakdown (fields 1-7 only). When set, fields 1-7 of this message must be
+  // empty, and the session blob ownership and ReleaseBlobs rules apply.
+  oneof payload_ref {
+    ShmLocation shm = 8;
+    BlobLocation blob = 9;
+  }
 }
 
 // Terminal-row extra: attached to the terminal row (SEQ_FINAL) of every sequence, including cancelled
