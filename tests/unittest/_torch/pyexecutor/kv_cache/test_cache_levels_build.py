@@ -343,10 +343,14 @@ def test_a_reused_history_read_in_gpu_lo_is_cut_to_what_gpu_lo_holds():
     assert reuse_cut(manager, cache(10)) is None
 
 
-@pytest.mark.parametrize("feature", ["mixed", "cold_page_v2"])
-def test_dsv4_groups_never_read_in_gpu_lo_keep_mains_level0_slots(feature):
+@pytest.mark.parametrize(
+    "feature, max_tokens", [("mixed", 4096), ("mixed", 65536), ("cold_page_v2", 4096)]
+)
+def test_dsv4_groups_never_read_in_gpu_lo_keep_mains_level0_slots(feature, max_tokens):
     """DeepSeek-V4: the layer groups never read in gpu.lo (windows, compressor state) keep at least the level-0 slots
-    main gives them at the same budget, and gpu.hi and gpu.lo together take no more GPU memory than main."""
+    main gives them at the same budget: with nothing configured, and under the mixed dtype those of main's own mixed
+    dtype too (built where the levels refuse it). gpu.hi and gpu.lo together take no more GPU memory than main, but for
+    the 2 MiB allocation unit the second GPU level rounds up to."""
 
     def slots(manager):
         native, hot = manager.impl, CacheLevel(0)
@@ -354,20 +358,28 @@ def test_dsv4_groups_never_read_in_gpu_lo_keep_mains_level0_slots(feature):
         stats = native.get_storage_statistics(hot)
         return [int(stats[int(pools[group])].total) for group in range(len(pools))]
 
-    sizes = dict(max_tokens=4096)  # small quotas round to allocation units
+    sizes = dict(max_tokens=max_tokens)  # small quotas round to allocation units
     if feature == "mixed":
         kv, compression = _mixed("dsv4", **sizes), None
     else:
         shares = KvCacheLevelsConfig(gpu_low_precision_fraction=0.3)
         kv = kv_config("dsv4", host_cache_size=3 << 30, cache_levels=shares, **sizes)
         compression = ColdPageQuantizationCompressionConfig(cold_page_v2=True)
-    with built("dsv4", kv_config("dsv4", **sizes)) as b:
-        mains, main_bytes = slots(b.manager), int(b.manager.impl.get_quota(CacheLevel(0)))
+    references = [kv_config("dsv4", **sizes)]
+    if feature == "mixed":
+        references.append(_mixed("dsv4", mixed_precision_reuse="strict", **sizes))
+    mains = []
+    for reference in references:
+        with built("dsv4", reference) as b:
+            assert not b.manager.impl.has_virtual_levels  # main's own code
+            mains.append((slots(b.manager), int(b.manager.impl.get_quota(CacheLevel(0)))))
     with built("dsv4", kv, compression) as b:
         native = b.manager.impl
         ours = slots(b.manager)
         unread = [g for g in range(len(ours)) if not native.is_read_in_place_layer_group(g)]
         gpu_bytes = sum(int(native.get_quota(CacheLevel(level))) for level in (0, 1))
         assert levels(b.manager)[:2] == ("gpu.hi", "gpu.lo")
-    assert unread and all(ours[g] >= mains[g] for g in unread), (mains, ours, unread)
-    assert gpu_bytes <= main_bytes, (gpu_bytes, main_bytes)
+    assert unread
+    for main_slots, main_bytes in mains:
+        assert all(ours[g] >= main_slots[g] for g in unread), (main_slots, ours, unread)
+        assert gpu_bytes <= main_bytes + MIB * 2, (gpu_bytes, main_bytes)
