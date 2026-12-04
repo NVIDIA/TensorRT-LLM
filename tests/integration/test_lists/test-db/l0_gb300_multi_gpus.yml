@@ -69,6 +69,11 @@ l0_gb300_multi_gpus:
   # GPU, and on 4 real peers over an MNNVL workspace.
   - unittest/_torch/modules/kimi_k3_mla/test_helix_fused_value.py
   - unittest/_torch/multi_gpu/test_k31_helix_value_group.py
+  # Sharded Kimi K3.1 MoE head for 33 to 96 rows: the slice GEMM, the routing + MXFP8 quantization and the
+  # runner sort against their references on one GPU, and the head on 4 real peers over an MNNVL workspace.
+  - unittest/_torch/moe/test_k31_moe_head_kernels.py
+  - unittest/_torch/moe/test_k31_runner_sort.py
+  - unittest/_torch/multi_gpu/test_k31_moe_head_shard.py
   # KDA runtime state-pool and mixed-batch core coverage.
   - unittest/_torch/modules/kimi_kda/test_kimi_kda_bf16_state_pool.py
   - unittest/_torch/modules/kimi_kda/test_kda_mixed_batch_core_layout.py
