@@ -203,6 +203,11 @@ public:
         TLLM_CHECK_WITH_INFO(k % BlockScaleTraits::ScaleGranularityK == 0,
             "SM90 FP8 block-scaled GEMM requires K to be a multiple of %d", BlockScaleTraits::ScaleGranularityK);
 
+        TLLM_CHECK_WITH_INFO(
+            worldSize != 2 || problem.D_ipc != nullptr, "SM90 FP8 block-scaled GEMM requires D_ipc for two ranks");
+        TLLM_CHECK_WITH_INFO(worldSize <= 2 || problem.D_mc != nullptr,
+            "SM90 FP8 block-scaled GEMM requires D_mc for more than two ranks");
+
         auto* workspace = static_cast<PersistentWorkspace*>(problem.workspace);
         TLLM_CHECK_WITH_INFO(workspace != nullptr, "Persistent workspace must not be null");
 

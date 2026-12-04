@@ -15,9 +15,13 @@
  */
 #include "ipcNvlsMemoryImpl.h"
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/nativeMemory.h"
 #include "tensorrt_llm/runtime/ipcNvlsMemory.h"
 #include "tensorrt_llm/runtime/ipcSocket.h"
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
+#include <functional>
+#include <iterator>
+#include <sstream>
 
 #if ENABLE_NVSHMEM
 #include <nvshmem/nvshmem.h>
@@ -26,11 +30,9 @@
 #if ENABLE_MULTI_DEVICE
 #include "tensorrt_llm/common/nvmlWrapper.h"
 #endif
+#include <mutex>
 #include <unistd.h>
-
-#include <functional>
-#include <iterator>
-#include <sstream>
+#include <unordered_map>
 
 #define CUCHECK(cmd)                                                                                                   \
     do                                                                                                                 \
@@ -68,23 +70,96 @@ using namespace tensorrt_llm::mpi;
 using detail::IpcCommunicator;
 using detail::IpcMemHandle;
 
+//! McastGroupComm over a subset of the MPI session communicator. Used when the caller did not
+//! supply a collective, i.e. the process is part of an MPI job.
+class MpiSubgroupComm : public tensorrt_llm::runtime::McastGroupComm
+{
+public:
+    explicit MpiSubgroupComm(std::vector<int> const& worldRanks)
+        : mWorldRanks(worldRanks)
+    {
+        MPI_Group worldGroup;
+        MPI_Comm_group(COMM_SESSION, &worldGroup);
+        MPI_Group_incl(worldGroup, static_cast<int>(mWorldRanks.size()), mWorldRanks.data(), &mGroup);
+        MPI_Comm_create_group(COMM_SESSION, mGroup, 0, &mComm);
+        MPI_Group_free(&worldGroup);
+    }
+
+    ~MpiSubgroupComm() override
+    {
+        MPI_Comm_free(&mComm);
+        MPI_Group_free(&mGroup);
+    }
+
+    [[nodiscard]] uint32_t getSize() const override
+    {
+        int size{0};
+        MPI_Comm_size(mComm, &size);
+        return static_cast<uint32_t>(size);
+    }
+
+    [[nodiscard]] uint32_t getRank() const override
+    {
+        int rank{0};
+        MPI_Comm_rank(mComm, &rank);
+        return static_cast<uint32_t>(rank);
+    }
+
+    [[nodiscard]] int getWorldRank() const override
+    {
+        return COMM_SESSION.getRank();
+    }
+
+    void allgather(void const* sendBuf, void* recvBuf, size_t bytes) override
+    {
+        MPI_Allgather(sendBuf, bytes, MPI_BYTE, recvBuf, bytes, MPI_BYTE, mComm);
+    }
+
+    void bcast(void* buf, size_t bytes, int root) override
+    {
+        MPI_Bcast(buf, bytes, MPI_BYTE, root, mComm);
+    }
+
+    void barrier() override
+    {
+        MPI_Barrier(mComm);
+    }
+
+    [[nodiscard]] std::vector<int> getWorldRanks() const override
+    {
+        return mWorldRanks;
+    }
+
+    [[nodiscard]] bool isMpi() const override
+    {
+        return true;
+    }
+
+private:
+    std::vector<int> mWorldRanks;
+    MPI_Group mGroup;
+    MPI_Comm mComm;
+};
+
 class IpcSocketCommunicator : public IpcCommunicator
 {
 public:
-    IpcSocketCommunicator(int world_rank, int group_rank, std::vector<int> group_ranks, MPI_Comm group_comm)
-        : mGroupRank(group_rank)
-        , mGroupRanks(group_ranks)
-        , mGroupComm(group_comm)
+    //! \param worldRank Globally unique id of this process; names its own IPC socket.
+    //! \param groupWorldRanks Globally unique ids of every group member, ordered by group rank;
+    //! used to address the peers' sockets.
+    IpcSocketCommunicator(int worldRank, int groupRank, std::vector<int> groupWorldRanks,
+        std::shared_ptr<tensorrt_llm::runtime::McastGroupComm> groupComm, uint64_t uniqueOpId)
+        : mGroupRank(groupRank)
+        , mGroupWorldRanks(std::move(groupWorldRanks))
+        , mGroupComm(std::move(groupComm))
     {
-        timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        unsigned long seed = ts.tv_sec * 1000000000L + ts.tv_nsec;
-        srand(seed);
-        uint64_t unique_op_id = (uint64_t) (rand()) ^ ((uint64_t) (rand()) << 32);
-        MPI_Bcast(&unique_op_id, sizeof(unique_op_id), MPI_BYTE, 0, group_comm);
+        // Every member must derive the same socket namespace, so the root's id wins.
+        mGroupComm->bcast(&uniqueOpId, sizeof(uniqueOpId), 0);
 
-        mSocket = ncclIpcSocketInit(world_rank, unique_op_id, &mAbortFlag);
-        MPI_Barrier(group_comm);
+        // mAbortFlag, not a local: ncclIpcSocketInit only stores the pointer, and the send/recv
+        // retry loops dereference it on every EAGAIN/EINTR for as long as the socket is open.
+        mSocket = ncclIpcSocketInit(worldRank, uniqueOpId, &mAbortFlag);
+        mGroupComm->barrier();
     }
 
     ~IpcSocketCommunicator()
@@ -96,31 +171,31 @@ public:
     {
         if (mGroupRank == root)
         {
-            for (size_t i = 0; i < mGroupRanks.size(); ++i)
+            for (size_t i = 0; i < mGroupWorldRanks.size(); ++i)
             {
-                if (i != root)
+                if (static_cast<int>(i) != root)
                 {
-                    ncclIpcSocketSendFd(mSocket, handle->fd, mGroupRanks[i]);
+                    ncclIpcSocketSendFd(mSocket, handle->fd, mGroupWorldRanks[i]);
                 }
             }
-            MPI_Barrier(mGroupComm);
+            mGroupComm->barrier();
         }
         else
         {
-            MPI_Barrier(mGroupComm);
+            mGroupComm->barrier();
             handle->fd = ncclIpcSocketRecvFd(mSocket);
         }
-        MPI_Barrier(mGroupComm);
+        mGroupComm->barrier();
     }
 
     [[nodiscard]] int getGroupRank() const override
     {
-        return mGroupRank;
+        return static_cast<int>(mGroupComm->getRank());
     }
 
     [[nodiscard]] int getGroupSize() const override
     {
-        return static_cast<int>(mGroupRanks.size());
+        return static_cast<int>(mGroupComm->getSize());
     }
 
     [[nodiscard]] CUmemAllocationHandleType getMemHandleType() const override
@@ -128,10 +203,17 @@ public:
         return CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
     }
 
+    void barrier() const override
+    {
+        mGroupComm->barrier();
+    }
+
 private:
     int mGroupRank;
-    std::vector<int> mGroupRanks;
-    MPI_Comm mGroupComm;
+    std::vector<int> mGroupWorldRanks;
+    std::shared_ptr<tensorrt_llm::runtime::McastGroupComm> mGroupComm;
+    //! Declared before mSocket so it outlives the socket that holds a pointer to it. Never
+    //! raised here; the handle exchange has no abort path, the flag only has to stay readable.
     uint32_t volatile mAbortFlag{0};
     std::shared_ptr<NcclIpcSocket> mSocket;
 };
@@ -139,10 +221,8 @@ private:
 class IpcFabricCommunicator : public IpcCommunicator
 {
 public:
-    IpcFabricCommunicator(MPI_Comm groupComm, int groupRank, int groupSize)
-        : mGroupComm(groupComm)
-        , mGroupRank(groupRank)
-        , mGroupSize(groupSize)
+    explicit IpcFabricCommunicator(std::shared_ptr<tensorrt_llm::runtime::McastGroupComm> groupComm)
+        : mGroupComm(std::move(groupComm))
     {
     }
 
@@ -150,17 +230,17 @@ public:
 
     void bcastMemHandle(IpcMemHandle* handle, int root) override
     {
-        MPI_Bcast(handle, sizeof(CUmemFabricHandle), MPI_BYTE, root, mGroupComm);
+        mGroupComm->bcast(handle, sizeof(CUmemFabricHandle), root);
     }
 
     [[nodiscard]] int getGroupRank() const override
     {
-        return mGroupRank;
+        return static_cast<int>(mGroupComm->getRank());
     }
 
     [[nodiscard]] int getGroupSize() const override
     {
-        return mGroupSize;
+        return static_cast<int>(mGroupComm->getSize());
     }
 
     [[nodiscard]] CUmemAllocationHandleType getMemHandleType() const override
@@ -168,10 +248,13 @@ public:
         return CU_MEM_HANDLE_TYPE_FABRIC;
     }
 
+    void barrier() const override
+    {
+        mGroupComm->barrier();
+    }
+
 private:
-    MPI_Comm mGroupComm;
-    int mGroupRank;
-    int mGroupSize;
+    std::shared_ptr<tensorrt_llm::runtime::McastGroupComm> mGroupComm;
 };
 
 // Returns CU_MEM_HANDLE_TYPE_FABRIC when fabric-handle memory can actually be
@@ -279,6 +362,32 @@ CUmemAllocationHandleType detail::getIpcNvlsMemHandleType()
 class NVLSCudaAllocator
 {
 public:
+    static IpcNvlsHandle* allocate(size_t size, std::vector<int> ranks, std::shared_ptr<McastGroupComm> groupComm)
+    {
+        if (groupComm == nullptr)
+        {
+            groupComm = std::make_shared<MpiSubgroupComm>(ranks);
+        }
+        TLLM_CHECK_WITH_INFO(
+            groupComm->getSize() == ranks.size(), "NVLS group communicator size must match the number of ranks");
+        std::shared_ptr<IpcCommunicator> communicator;
+        if (detail::getIpcNvlsMemHandleType() == CU_MEM_HANDLE_TYPE_FABRIC)
+        {
+            communicator = std::make_shared<IpcFabricCommunicator>(groupComm);
+        }
+        else
+        {
+            timespec ts{};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            uint64_t const uniqueOpId = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + ts.tv_nsec;
+            auto worldRanks = groupComm->getWorldRanks();
+            int const rank = static_cast<int>(groupComm->getRank());
+            communicator
+                = std::make_shared<IpcSocketCommunicator>(worldRanks[rank], rank, worldRanks, groupComm, uniqueOpId);
+        }
+        return allocate(size, communicator);
+    }
+
     static IpcNvlsHandle* allocate(size_t size, std::shared_ptr<IpcCommunicator> const& communicator)
     {
         TLLM_CHECK_WITH_INFO(communicator != nullptr, "IPC communicator must not be null");
@@ -373,27 +482,23 @@ public:
         CUCHECK(cuMemSetAccess(nvlsHandle->mc_va, size, &accessDesc, 1));
         nvlsHandle->mc_ptr = reinterpret_cast<uintptr_t>((void*) nvlsHandle->mc_va);
 
+        communicator->barrier();
         return nvlsHandle;
     }
 
-    static void free(IpcNvlsHandle* nvlsHandle)
+    static void free(IpcNvlsHandle* nvls_handle)
     {
-        CUCHECK(cuMemUnmap(nvlsHandle->mc_va, nvlsHandle->size));
-        CUCHECK(cuMemRelease(nvlsHandle->mc_handle));
-        CUCHECK(cuMemAddressFree(nvlsHandle->mc_va, nvlsHandle->size));
-        for (size_t i = 0; i < nvlsHandle->ipc_uc_vas.size(); ++i)
+        CUCHECK(cuMemUnmap(nvls_handle->mc_va, nvls_handle->size));
+        CUCHECK(cuMemRelease(nvls_handle->mc_handle));
+        CUCHECK(cuMemAddressFree(nvls_handle->mc_va, nvls_handle->size));
+        for (size_t i = 0; i < nvls_handle->ipc_uc_vas.size(); ++i)
         {
-            CUCHECK(cuMemUnmap(nvlsHandle->ipc_uc_vas[i], nvlsHandle->size));
-            CUCHECK(cuMemRelease(nvlsHandle->ipc_uc_handles[i]));
-            CUCHECK(cuMemAddressFree(nvlsHandle->ipc_uc_vas[i], nvlsHandle->size));
+            CUCHECK(cuMemUnmap(nvls_handle->ipc_uc_vas[i], nvls_handle->size));
+            CUCHECK(cuMemRelease(nvls_handle->ipc_uc_handles[i]));
+            CUCHECK(cuMemAddressFree(nvls_handle->ipc_uc_vas[i], nvls_handle->size));
         }
     }
 };
-
-IpcNvlsHandle* detail::ipcNvlsAllocateWithCommunicator(size_t size, std::shared_ptr<IpcCommunicator> communicator)
-{
-    return NVLSCudaAllocator::allocate(size, communicator);
-}
 #endif
 
 /**
@@ -523,7 +628,60 @@ bool ipcNvlsFabricUsable()
 #endif
 }
 
+#if ENABLE_MULTI_DEVICE
+namespace
+{
+//! Native-memory records of NVLS allocations made inside a NativeMemoryLabelScope, by handle.
+struct NvlsNativeMemoryRecords
+{
+    std::mutex mutex;
+    std::unordered_map<IpcNvlsHandle const*, tensorrt_llm::common::NativeMemoryRecord> records;
+};
+
+//! Never destroyed: handles may be freed from static destructors.
+NvlsNativeMemoryRecords& nvlsNativeMemoryRecords()
+{
+    static auto* records = new NvlsNativeMemoryRecords();
+    return *records;
+}
+
+//! Record the local physical allocation behind `handle` (the unicast pages; the multicast object and peer mappings
+//! take none) under the caller's label, if one is in scope.
+void recordNvlsAllocation(IpcNvlsHandle const* handle)
+{
+    auto const* label = tensorrt_llm::common::currentNativeMemoryLabel();
+    int device = -1;
+    if (label == nullptr || handle == nullptr || cudaGetDevice(&device) != cudaSuccess)
+    {
+        return;
+    }
+    tensorrt_llm::common::NativeMemoryRecord const record{label, device, static_cast<std::int64_t>(handle->size)};
+    tensorrt_llm::common::recordNativeAllocation(record.label, record.device, record.bytes);
+    auto& state = nvlsNativeMemoryRecords();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.records[handle] = record;
+}
+
+void releaseNvlsAllocation(IpcNvlsHandle const* handle)
+{
+    auto& state = nvlsNativeMemoryRecords();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    auto const it = state.records.find(handle);
+    if (it != state.records.end())
+    {
+        tensorrt_llm::common::recordNativeRelease(it->second);
+        state.records.erase(it);
+    }
+}
+} // namespace
+#endif // ENABLE_MULTI_DEVICE
+
 IpcNvlsHandle* ipcNvlsAllocate(size_t size, std::set<int> group)
+{
+    return ipcNvlsAllocate(size, std::move(group), nullptr);
+}
+
+IpcNvlsHandle* ipcNvlsAllocate(size_t size, std::set<int> group, std::shared_ptr<McastGroupComm> group_comm)
 {
 #if ENABLE_MULTI_DEVICE
     TLLM_CHECK_WITH_INFO(ipcNvlsSupported(), "Switch multicast is not supported on this system.");
@@ -531,19 +689,20 @@ IpcNvlsHandle* ipcNvlsAllocate(size_t size, std::set<int> group)
     TLLM_CHECK(group.size() >= 2);
 
     std::vector<int> ranks(group.begin(), group.end());
-    int group_size = ranks.size();
 
-    MPI_Comm mpi_comm = COMM_SESSION;
+#if ENABLE_NVSHMEM
+    TLLM_CHECK_WITH_INFO(group_comm == nullptr || group_comm->isMpi(),
+        "[ipcNvlsAllocate] the NVSHMEM build requires an MPI communicator; a ProcessGroup-backed "
+        "collective is not supported.");
 
     // Create a new communicator with only the ranks in the group
     MPI_Group world_group, new_group;
-    MPI_Comm_group(mpi_comm, &world_group);
-    MPI_Group_incl(world_group, group_size, ranks.data(), &new_group);
+    MPI_Comm_group(COMM_SESSION, &world_group);
+    MPI_Group_incl(world_group, static_cast<int>(ranks.size()), ranks.data(), &new_group);
 
     MPI_Comm new_comm;
-    MPI_Comm_create_group(mpi_comm, new_group, 0, &new_comm);
+    MPI_Comm_create_group(COMM_SESSION, new_group, 0, &new_comm);
 
-#if ENABLE_NVSHMEM
     // Initialize NVSHMEM with the new communicator
     nvshmemx_init_attr_t attr = NVSHMEMX_INIT_ATTR_INITIALIZER;
     attr.mpi_comm = &new_comm;
@@ -558,45 +717,42 @@ IpcNvlsHandle* ipcNvlsAllocate(size_t size, std::set<int> group)
     handle->size = size;
     handle->uc_ptr = reinterpret_cast<uintptr_t>(ptr);
     handle->mc_ptr = reinterpret_cast<uintptr_t>(nvshmemx_mc_ptr(NVSHMEM_TEAM_WORLD, ptr));
-    for (int i = 0; i < ranks.size(); i++)
+    for (size_t i = 0; i < ranks.size(); i++)
     {
         handle->ipc_uc_ptrs.push_back(reinterpret_cast<uintptr_t>(nvshmem_ptr(ptr, i)));
     }
-#else // !ENABLE_NVSHMEM
-    int worldRank;
-    int groupRank;
-    MPI_Comm_rank(COMM_SESSION, &worldRank);
-    MPI_Comm_rank(new_comm, &groupRank);
-
-    auto const handleType = detail::getIpcNvlsMemHandleType();
-    std::shared_ptr<IpcCommunicator> communicator;
-    if (handleType == CU_MEM_HANDLE_TYPE_FABRIC)
-    {
-        communicator = std::make_shared<IpcFabricCommunicator>(new_comm, groupRank, group_size);
-    }
-    else
-    {
-        communicator = std::make_shared<IpcSocketCommunicator>(worldRank, groupRank, ranks, new_comm);
-    }
-    auto handle = detail::ipcNvlsAllocateWithCommunicator(size, std::move(communicator));
-#endif
 
     TLLM_LOG_INFO("Rank %d NVLS allocate %zu bytes, uc_ptr:%p mc_ptr:%p", COMM_SESSION.getRank(), size,
         (void*) handle->uc_ptr, (void*) handle->mc_ptr);
 
-    // Cleanup
     MPI_Group_free(&new_group);
     MPI_Group_free(&world_group);
-
     MPI_Barrier(new_comm);
-
     MPI_Comm_free(&new_comm);
+#else  // !ENABLE_NVSHMEM
+    // allocate() builds an MPI subgroup itself when group_comm is null, so the whole path stays
+    // free of MPI when a ProcessGroup-backed collective is supplied.
+    auto handle = NVLSCudaAllocator::allocate(size, ranks, group_comm);
 
+    TLLM_LOG_INFO("NVLS allocate %zu bytes, uc_ptr:%p mc_ptr:%p", size, (void*) handle->uc_ptr, (void*) handle->mc_ptr);
+
+#endif // ENABLE_NVSHMEM
+
+    recordNvlsAllocation(handle);
     return handle;
 #else
     TLLM_THROW("ipcNvlsAllocate needs to be compiled with ENABLE_MULTI_DEVICE");
 #endif
 }
+
+#if ENABLE_MULTI_DEVICE && !ENABLE_NVSHMEM
+IpcNvlsHandle* detail::ipcNvlsAllocateWithCommunicator(size_t size, std::shared_ptr<IpcCommunicator> communicator)
+{
+    auto* handle = NVLSCudaAllocator::allocate(size, communicator);
+    recordNvlsAllocation(handle);
+    return handle;
+}
+#endif
 
 namespace
 {
@@ -679,6 +835,7 @@ void ipcNvlsFree(IpcNvlsHandle* handle)
     {
         return;
     }
+    releaseNvlsAllocation(handle);
 #if ENABLE_NVSHMEM
     nvshmem_free((void*) handle->uc_ptr);
 #else

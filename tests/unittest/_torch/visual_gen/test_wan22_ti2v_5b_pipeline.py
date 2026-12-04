@@ -33,6 +33,7 @@ from diffusers import WanImageToVideoPipeline as HFWanImageToVideoPipeline
 from diffusers import WanPipeline as HFWanPipeline
 from PIL import Image
 from utils.llm_data import get_checkpoint
+from utils.util import skip_pre_blackwell
 
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm.visual_gen.args import (
@@ -194,7 +195,7 @@ def _assert_pipeline_matches_hf(
     assert trtllm_pipe.transformer_2 is None
     assert trtllm_pipe.expand_timesteps is True
 
-    is_sm100 = torch.cuda.get_device_capability() == (10, 0)
+    is_sm100 = torch.cuda.get_device_capability() in ((10, 0), (10, 3))
     plain_call = None
     residual_call = None
     with ExitStack() as stack:
@@ -274,6 +275,7 @@ def _assert_pipeline_matches_hf(
 # ============================================================================
 
 
+@skip_pre_blackwell
 @pytest.mark.integration
 @pytest.mark.wan_t2v
 class TestWan22TI2V5B_T2V_PipelineCorrectness:
@@ -292,6 +294,7 @@ class TestWan22TI2V5B_T2V_PipelineCorrectness:
         )
 
 
+@skip_pre_blackwell
 @pytest.mark.integration
 @pytest.mark.wan_i2v
 class TestWan22TI2V5B_I2V_PipelineCorrectness:
@@ -315,6 +318,7 @@ class TestWan22TI2V5B_I2V_PipelineCorrectness:
 # =============================================================================
 
 
+@skip_pre_blackwell
 class TestWan22TI2V5BBatchGeneration:
     """Batch generation tests for Wan 2.2 TI2V-5B (single-stage, T2V and I2V modes)."""
 
@@ -407,6 +411,7 @@ class TestWan22TI2V5BBatchGeneration:
 # =============================================================================
 
 
+@skip_pre_blackwell
 @pytest.mark.integration
 @pytest.mark.wan_t2v
 @pytest.mark.wan_i2v
@@ -438,7 +443,7 @@ class TestWan22TI2V5BCombinedOptimizations:
             assert t2v_result.video.dim() == 5
             B, _T, H, W, C = t2v_result.video.shape
             assert B == 1 and H == 704 and W == 1280 and C == 3
-            if torch.cuda.get_device_capability() == (10, 0):
+            if torch.cuda.get_device_capability() in ((10, 0), (10, 3)):
                 assert all(block._pertoken_adaln._enabled for block in pipeline.transformer.blocks)
 
             assert pipeline.cache_accelerator is not None

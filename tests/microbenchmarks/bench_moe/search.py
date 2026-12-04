@@ -29,19 +29,25 @@ try:
 except ImportError:
     from cuda import cuda
 
-from tensorrt_llm._mnnvl_utils import MnnvlMemory
+from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+from tensorrt_llm._torch.moe.fused_moe.activation import (
+    SwigluActivation,
+    SwigluBiasActivation,
+    activation_constant_names,
+)
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
     MoEDeployment,
     MoEProblem,
     canonical_activation,
     canonical_quant,
+    normalize_quant,
 )
 from tensorrt_llm._torch.moe.fused_moe.impl_environment import collect_moe_environment
 from tensorrt_llm._torch.utils import ActivationType
 from tensorrt_llm._utils import local_mpi_size
 from tensorrt_llm.models.modeling_utils import QuantAlgo
 
-from .backend import MoeBackendType, get_backend_class
+from .backend import MoeBackendType, find_backend_classes
 from .mapping import (
     _resolve_mapping_layout,
     default_hybrid_parallel_modes,
@@ -103,21 +109,40 @@ def _check_backend_can_implement(
     dtype_activation: torch.dtype,
     swiglu_gptoss_style: bool,
     activation_type: ActivationType,
+    expert_bias: Optional[bool] = None,
+    activation_constants: frozenset[str] = frozenset(),
 ) -> Tuple[bool, Optional[str]]:
     """Resolve backend_str to its MoE class and ask whether it can serve this.
 
     The topology-dependent gates are deliberately not exercised here: this runs
     before ``_resolve_mapping_layout``, and the EP / comm constraints get their
     own explicit checks in :func:`is_candidate_valid` with better messages.
+    ``ConfigurableMoE.validate_backend`` checks unfinalized-output support on
+    the constructed backend and the actual communication strategy.
     """
     try:
-        backend_cls = get_backend_class(MoeBackendType(backend_str.upper()))
-    except (ImportError, KeyError, RuntimeError, ValueError) as exc:
+        backend_type = MoeBackendType(backend_str.upper())
+    except ValueError as exc:
         return False, f"unknown MoE backend {backend_str!r}: {exc}"
+    # ``find_backend_classes``, not ``get_backend_class``: "TRTLLM publishes no
+    # leaf for this format" is a pruning answer, not an unknown backend name.
+    env = collect_moe_environment()
+    # The broad ``except`` stays because the lookup lazy-imports backend
+    # modules, so a missing optional wheel should cost the candidates that
+    # need it rather than kill the sweep before it benchmarks anything.
+    try:
+        candidates = find_backend_classes(backend_type, quant_algo)
+    except (ImportError, KeyError, RuntimeError, ValueError) as exc:
+        return False, f"{backend_str} lookup failed: {type(exc).__name__}: {exc}"
+    if not candidates:
+        quant = normalize_quant(canonical_quant(quant_algo))
+        return False, f"no {backend_str} implementation for quant={quant}"
     problem = MoEProblem(
         quant=canonical_quant(quant_algo),
         dtype_act=dtype_activation,
         swiglu_gptoss_style=swiglu_gptoss_style,
+        bias=expert_bias,
+        activation_constants=activation_constants,
         # Defaults to SwiGLU when unset, which would make every upstream
         # activation gate evaluate the wrong activation.
         activation=canonical_activation(activation_type),
@@ -128,15 +153,20 @@ def _check_backend_can_implement(
         parallel_size=1,
         use_dp=False,
         num_slots=0,
-        env=collect_moe_environment(),
+        env=env,
     )
-    try:
-        verdict = backend_cls.can_implement(problem, deployment)
-    except Exception as exc:
-        return False, (f"{backend_cls.__name__}.can_implement raised {type(exc).__name__}: {exc}")
-    if verdict.eligible:
-        return True, None
-    return False, f"{verdict.reject_reason.value}: {verdict.detail}"
+    reason = None
+    for backend_cls in candidates:
+        try:
+            verdict = backend_cls.can_implement(problem, deployment)
+        except Exception as exc:
+            return False, (
+                f"{backend_cls.__name__}.can_implement raised {type(exc).__name__}: {exc}"
+            )
+        if verdict.eligible:
+            return True, None
+        reason = f"{verdict.reject_reason.value}: {verdict.detail}"
+    return False, reason
 
 
 def _expand_axis(values: Iterable[Any], default: Any) -> Tuple[Any, ...]:
@@ -224,6 +254,20 @@ def is_candidate_valid(
         act_dtype,
         model.swiglu_gptoss_style,
         model.activation_type_enum,
+        expert_bias=model.swiglu_gptoss_style if model.expert_bias is None else model.expert_bias,
+        activation_constants=(
+            activation_constant_names(SwigluActivation(clamp=model.swiglu_clamp))
+            if model.swiglu_clamp is not None
+            else activation_constant_names(
+                SwigluBiasActivation(
+                    gate_sigmoid_scale=model.swiglu_alpha,
+                    linear_offset=model.swiglu_beta,
+                    clamp=model.swiglu_limit,
+                )
+            )
+            if model.swiglu_gptoss_style and model.expert_bias is False
+            else frozenset()
+        ),
     )
     if not ok:
         return False, reason
@@ -233,6 +277,12 @@ def is_candidate_valid(
         moe_ep, moe_tp, enable_dp = _resolve_mapping_layout(config, world_size)
     except ValueError as exc:
         return False, str(exc)
+
+    if model.post_expert_norm_eps is not None:
+        pure_ep = moe_tp == 1 and moe_ep == world_size
+        pure_tp = moe_ep == 1 and moe_tp == world_size and not enable_dp
+        if not (pure_ep or pure_tp):
+            return False, "MuseSparkOpen requires pure MoE EP or pure MoE TP without attention DP"
 
     # DenseGEMM only supports TP; any EP configuration (TEP, DEP, custom ep>1) is unsupported.
     if config.backend.upper() == "DENSEGEMM" and moe_ep > 1:

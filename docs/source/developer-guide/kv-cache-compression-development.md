@@ -54,7 +54,7 @@ paths through class attributes.
 | Integration path | Manager attribute | Execution point | Example |
 |---|---|---|---|
 | Iteration-driven | `uses_iteration_lifecycle = True` | PyExecutor resource-manager callbacks around model iterations | TriAttention periodic token eviction |
-| Storage-bound | `provides_cold_page_codec = True` | KVCM hot/cold migration | NVFP4 cold-page quantization |
+| Storage-bound | `provides_cold_page_codec = True` | KVCM hot/cold migration | NVFP4 and TurboQuant cold-page quantization |
 
 An iteration-driven method runs compression logic at request or model-iteration
 lifecycle boundaries. A storage-bound method runs when KVCM moves Pages across
@@ -291,6 +291,111 @@ framework contract.
 The framework connects storage-bound compression to KVCM V2 through the
 existing interfaces. A new compression format implements its provider APIs and
 algorithm launcher.
+
+#### Which numbers of a K or V vector become NVFP4
+
+The hot KV cache stores, for every token and KV head, one K vector and one V
+vector of `head_dim` numbers; the kernel calls each vector a row and places rows
+`raw_row_stride_elements` numbers apart. For each row the kernel turns one
+contiguous piece into NVFP4 (4-bit values plus one scale per 16 numbers) and
+copies everything before and after that piece unchanged. A compressed buffer
+records the piece as `quantized_range_start` and `quantized_range_elements`.
+
+- `skip_rope_quantization: false` (default): the piece is the whole vector. DeepSeek-V4
+  compressed rows use single NVFP4 for NoPE and, by default, 2FP4 for the trailing 64 RoPE
+  values. Set `nvfp4_residual_dim: 0` for single NVFP4 throughout; the default
+  `64` selects 2FP4 for the 64 RoPE values. Other widths are rejected.
+- `skip_rope_quantization: true`: the piece is the NoPE part of the K vector, so the
+  RoPE numbers are copied unchanged into the cold page, right after that buffer's
+  scales. The codec finds the RoPE part in the model config: the last
+  `qk_rope_head_dim` numbers of the single 576-number vector an MLA layer stores
+  per token (its only buffer is the key), the first
+  `head_dim * partial_rotary_factor` numbers of a GQA head that rotates only its
+  leading numbers (Qwen3.5), or the last 64 of the 512 numbers of a DeepSeek-V4
+  compressed entry. V vectors carry
+  no position and always become NVFP4 in full.
+
+The codec refuses what the kernel cannot express: a K vector that is entirely
+RoPE (nothing left to quantize), RoPE in the middle of the vector (two pieces),
+or a piece whose start or length is not a multiple of 16 numbers (the scale
+group). The switch only takes effect for the model types in
+`_SKIP_ROPE_QUANTIZATION_MODEL_TYPES`, whose RoPE layout the codec knows; other
+models log a warning and quantize whole vectors. To add a model, first verify
+its physical cache layout: a key-only buffer is assumed to be an MLA latent
+with trailing RoPE; separate key and value buffers are assumed to be
+partial-rotary GQA with leading RoPE. Adding a `model_type` alone is not enough
+for interleaved rotated dimensions or an MLA cache that also exposes a value
+buffer; implement an explicit placement rule and test it before adding that
+model to the supported-model list. RoPE widths come from rotary-width fields or partial
+rotary factors, never from theta or `rotary_emb_base`.
+
+Draft-model cold pages ignore both RoPE options and use single NVFP4.
+
+#### TurboQuant cold pages
+
+TurboQuant (`quant: turboquant`) is a second format on the same provider
+contract. `TurboQuantColdPageQuantizationCompression` shares the cold-page base
+class with the NVFP4 provider, including its row geometry, RoPE placement
+rules, buffer and layer layouts, and codec state, and differs in what it stores
+for each quantized piece and in where it receives Page indices.
+
+- Which numbers are quantized: each buffer layout records the piece as
+  `quantized_range_start` and `quantized_range_elements`, as for NVFP4. With
+  `skip_rope_quantization: false` the piece is the whole K or V vector,
+  including widths that are not a power of two, such as the 576-number MLA
+  latent. With `true` the RoPE part is located by the same rules and the same
+  `_SKIP_ROPE_QUANTIZATION_MODEL_TYPES` as for NVFP4 and copied unchanged. The
+  codec refuses a piece that does not start and end on a multiple of 16 numbers,
+  that has 1024 numbers or more, that is wider than 512 numbers with a rest after
+  its 256-number instances that is not a power of two, or that splits into more
+  than four power-of-two pieces.
+- DeepSeek-V4 compressed (CSA) rows follow `skip_rope_quantization` as for
+  NVFP4: the whole 512-number row is quantized, or with `true` the 448 NoPE
+  numbers, and the 64 RoPE numbers are copied unchanged. The indexer cache is
+  always copied unchanged; `nvfp4_residual_dim` has no TurboQuant counterpart
+  and is rejected. An HCA cache co-located with the CSA cache in one
+  lifecycle is stored unchanged by the provider; the other DeepSeek-V4
+  lifecycles keep the lossless fallback.
+- Draft KVCMs ignore `skip_rope_quantization` and quantize whole vectors, as
+  for NVFP4. Every KVCM still gets its own codec state; the seed-determined
+  rotations and codebooks are shared by the KVCMs of one provider.
+- Each vector carries one BF16 scale per TurboQuant instance, computed while
+  encoding from the vector itself: the format needs no calibration artifact or
+  checkpoint metadata.
+- The provider reports `ColdPageIndexLocation.DEVICE`, so KVCM stages each
+  batch's Page-index pairs in device memory and the kernels read them on the
+  supplied stream; the NVFP4 provider uses `HOST`.
+- `validate_kv_cache_compression_compatibility()` requires compute capability
+  8.0 or newer, because the kernels are Triton and use `tl.dot`.
+  `create_kv_cache_compression_manager()` rejects an active NVFP4 KV cache,
+  where the NVFP4 format instead skips cold-page quantization and lets KVCM
+  migrate NVFP4 KV losslessly.
+
+The cold page of a lifecycle is the concatenation, in layer and buffer order, of
+one 16-byte aligned section per hot buffer. A buffer stored unchanged takes its
+raw bytes. A quantized buffer with `R` rows (KV heads times tokens of the Page)
+holds these regions, each padded to 16 bytes:
+
+| Region | Contents |
+|---|---|
+| Code planes | Codes of `b` bits split into 4-, 2- and 1-bit planes (3 bits = 2 + 1). Each plane is chunk-major, `[chunks of C coordinates][R rows][C * w / 8 bytes]`, so every tile of rows writes and reads contiguous bytes. |
+| Scalars | BF16 per row: the least-squares scale of every instance. |
+| Raw elements | The elements of each row outside the quantized range (RoPE), unchanged. |
+
+Rows whose width is not a power of two (448 = 256 + 128 + 64) are loaded as
+power-of-two pieces and rotated by one full `N x N` matrix: one TurboQuant
+instance per vector. Rows wider than 512 (the 576-value MLA latent) hold
+several instances (256 + 256 + 64), because decoding
+accumulates every output value of an instance in tensor memory (512 fp32
+columns, shared with the staged operand); each instance decodes in its own
+launch over its own chunks of the code planes. A single 512-value instance
+accumulates its output columns in two halves of 256 on SM100-family GPUs, so that
+128-row tiles fit tensor memory; its codes are read once, kept in registers as
+32-bit words, and unpacked again for the second half. All buffers of a
+lifecycle with the same geometry and dtype share one kernel launch, driven by
+a device table of hot base addresses, Slot strides and cold offsets; buffers
+stored unchanged share one copy launch. Kernels are compiled in `configure()`
+and launched without the JIT dispatcher, directly on the KVCM stream.
 
 ### 4. Add method-specific kernels
 

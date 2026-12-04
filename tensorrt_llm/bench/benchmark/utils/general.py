@@ -1,12 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from random import choices, shuffle
-from typing import Dict, List, Tuple, Union
+from typing import Dict, List, Union
 
 import yaml
 
+from tensorrt_llm._errors import ConfigInputError
 from tensorrt_llm._torch.pyexecutor.model_loader import \
     validate_and_set_kv_cache_quant
 from tensorrt_llm.bench.dataclasses.general import (DatasetMetadata,
@@ -14,7 +17,9 @@ from tensorrt_llm.bench.dataclasses.general import (DatasetMetadata,
 from tensorrt_llm.bench.tuning.dataclasses import (NemotronHybridConfig,
                                                    Qwen3HybridConfig)
 from tensorrt_llm.bench.tuning.settings import (get_benchmark_engine_settings,
-                                                get_model_config)
+                                                get_model_config,
+                                                load_runtime_model_config)
+from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.version import __version__
@@ -24,47 +29,43 @@ _KV_CACHE_MAP = {
     QuantAlgo.NVFP4.value: "fp8",
 }
 
-ALL_SUPPORTED_BACKENDS = ["pytorch", "_autodeploy"]
+ALL_SUPPORTED_BACKENDS = ["pytorch"]
 
 
-def get_settings_from_engine(
-    engine_path: Path
-) -> Tuple[Dict[str, Union[str, int]], Dict[str, Union[str, int]]]:
-    """Retrieve basic engine information.
+def _tuning_model_configs(model: str, model_path: Union[Path, None],
+                          checkpoint_format: Union[str, None]):
+    """Read the model configurations the tuning heuristic needs.
 
-    Args:
-        engine_path (Path): Path to a TRT-LLM engine directory.
+    A Mistral-native checkpoint is read the way the runtime loads it: params.json
+    and the consolidated safetensors files. When those cannot be read, its
+    config.json is read instead.
 
     Returns:
-        Tuple[Dict[str, Union[str, int]], Dict[str, Union[str, int]]]: Engine
-        properties parsed from the engine at engine_path.
+        The benchmark model configuration and the runtime model configuration.
+
+    Raises:
+        ValueError: When a local Mistral-native checkpoint can be read neither
+            from its native files nor from a config.json.
     """
-    config_path = engine_path / "config.json"
-    runtime_config = {}
-
-    with open(config_path, "r") as config_json:
-        config = json.load(config_json)
-
-    mapping = config["pretrained_config"]["mapping"]
-    engine_build_cfg = config["build_config"]
-
-    executor_settings = {
-        "max_batch_size": engine_build_cfg["max_batch_size"],
-        "max_num_tokens": engine_build_cfg["max_num_tokens"],
-    }
-
-    runtime_config.update({
-        "sw_version": config["version"],
-        "engine_dir": str(engine_path.absolute()),
-        "settings_config": executor_settings,
-        "mapping": mapping,
-    })
-
-    runtime_config["performance_options"] = {}
-    runtime_config["decoding_config"] = {
-        "decoding_mode": engine_build_cfg["speculative_decoding_mode"]
-    }
-    return runtime_config, engine_build_cfg
+    checkpoint = model_path or model
+    if checkpoint_format in (CheckpointFormat.MISTRAL,
+                             CheckpointFormat.MISTRAL_LARGE_3):
+        try:
+            return (get_model_config(model, model_path, checkpoint_format),
+                    load_runtime_model_config(checkpoint, checkpoint_format))
+        except (ValueError, RuntimeError) as e:
+            if (Path(checkpoint).is_dir()
+                    and not (Path(checkpoint) / "config.json").is_file()):
+                raise ValueError(
+                    f"checkpoint_format={checkpoint_format}: the tuning heuristic "
+                    f"cannot read {checkpoint} ({e}), and it has no config.json; "
+                    "pass --max_batch_size and --max_num_tokens") from e
+            logger.warning(
+                f"checkpoint_format={checkpoint_format}: the tuning heuristic "
+                f"cannot read the native files of {checkpoint} ({e}); reading "
+                "its config.json instead")
+    model_config = get_model_config(model, model_path)
+    return model_config, load_runtime_model_config(checkpoint)
 
 
 def get_settings(params: dict, dataset_metadata: DatasetMetadata, model: str,
@@ -81,6 +82,7 @@ def get_settings(params: dict, dataset_metadata: DatasetMetadata, model: str,
     extra_llm_api_options = params.get("extra_llm_api_options")
     enable_chunked_prefill = params.get("enable_chunked_prefill", False)
     enable_attention_dp = False
+    checkpoint_format = None
 
     kv_cache_dtype = "auto"
     mamba_ssm_cache_dtype = params.get("mamba_ssm_cache_dtype", "auto")
@@ -89,7 +91,7 @@ def get_settings(params: dict, dataset_metadata: DatasetMetadata, model: str,
         with open(extra_llm_api_options, 'r') as f:
             llm_args_dict = yaml.safe_load(f)
         if not isinstance(llm_args_dict, dict):
-            raise TypeError(
+            raise ConfigInputError(
                 f"extra_llm_api_options must contain a YAML mapping, "
                 f"got {type(llm_args_dict)}")
         kv_cache_config = llm_args_dict.get("kv_cache_config", {
@@ -102,6 +104,7 @@ def get_settings(params: dict, dataset_metadata: DatasetMetadata, model: str,
         enable_chunked_prefill = llm_args_dict.get("enable_chunked_prefill",
                                                    enable_chunked_prefill)
         enable_attention_dp = llm_args_dict.get("enable_attention_dp", False)
+        checkpoint_format = llm_args_dict.get("checkpoint_format")
 
     mapping = {
         "pp_size": params.get("pp"),
@@ -121,17 +124,13 @@ def get_settings(params: dict, dataset_metadata: DatasetMetadata, model: str,
             f"Initial settings: max_batch_size={max_batch_size} (user-provided), "
             f"max_num_tokens={max_num_tokens} (user-provided).")
     else:
-        model_config = get_model_config(model, model_path)
+        model_config, tllm_model_config = _tuning_model_configs(
+            model, model_path, checkpoint_format)
 
         if isinstance(model_config,
                       (NemotronHybridConfig, Qwen3HybridConfig
                        )) and mamba_ssm_cache_dtype not in (None, "auto"):
             model_config.set_mamba_ssm_cache_dtype(mamba_ssm_cache_dtype)
-
-        from tensorrt_llm._torch.model_config import ModelConfig
-        model = model_path or model
-        tllm_model_config = ModelConfig.from_pretrained(model,
-                                                        trust_remote_code=True)
 
         if (kv_cache_dtype is None
                 and tllm_model_config.quant_config.kv_cache_quant_algo is None):
@@ -204,7 +203,6 @@ def get_settings(params: dict, dataset_metadata: DatasetMetadata, model: str,
         "backend": backend,
         "decoding_config": {},
         "performance_options": {
-            "cuda_graphs": True,
             "pytorch_config": pyt_options,
         }
     }

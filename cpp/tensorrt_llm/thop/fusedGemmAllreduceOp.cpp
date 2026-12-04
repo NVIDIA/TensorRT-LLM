@@ -17,6 +17,7 @@
 #include "cutlass_extensions/gemm_configs.h"
 
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/nativeMemory.h"
 #include "tensorrt_llm/kernels/cutlass_kernels/include/allreduce_gemm_runner.h"
 #include "tensorrt_llm/runtime/ipcNvlsMemory.h"
 #include "tensorrt_llm/runtime/ipcNvlsMemoryTorch.h"
@@ -192,6 +193,10 @@ public:
         if (handle == nullptr)
         {
             TLLM_LOG_DEBUG("Creating allreduce workspace for %s", key.toString().c_str());
+            // Every NVLS allocation below (the output buffer and the workspace's barriers) is recorded, at its
+            // rounded size, under this label until it is freed.
+            tensorrt_llm::common::NativeMemoryLabelScope const nativeMemoryLabel(
+                tensorrt_llm::common::nativeMemoryLabels::kGemmAllreduceNvls);
             handle = std::make_shared<IpcNvlsHandleWrapper>(preferredWorkspaceSize, rendezvous);
             GemmAllReduceImplInterface::ProblemArgs tmpArgs;
             int maxN = 16384;
@@ -389,10 +394,11 @@ public:
     {
         TORCH_CHECK(
             mat1.scalar_type() == at::ScalarType::Float8_e4m3fn && mat2.scalar_type() == at::ScalarType::Float8_e4m3fn,
-            "MXFP8 GEMM+allreduce operands must be float8_e4m3fn");
-        TORCH_CHECK(mat1.dim() == 2 && mat2.dim() == 2, "MXFP8 GEMM+allreduce inputs must be matrices");
-        TORCH_CHECK(mat1.size(1) == mat2.size(1), "MXFP8 GEMM+allreduce K dimensions must match");
-        TORCH_CHECK(mat1.is_contiguous() && mat2.is_contiguous(), "MXFP8 GEMM+allreduce inputs must be contiguous");
+            "FP8 block-scale GEMM+allreduce operands must be float8_e4m3fn");
+        TORCH_CHECK(mat1.dim() == 2 && mat2.dim() == 2, "FP8 block-scale GEMM+allreduce inputs must be matrices");
+        TORCH_CHECK(mat1.size(1) == mat2.size(1), "FP8 block-scale GEMM+allreduce K dimensions must match");
+        TORCH_CHECK(
+            mat1.is_contiguous() && mat2.is_contiguous(), "FP8 block-scale GEMM+allreduce inputs must be contiguous");
         TORCH_CHECK(mat1.is_cuda() && mat2.is_cuda(), "FP8 block-scale GEMM+allreduce inputs must be CUDA tensors");
         TORCH_CHECK(mat1.get_device() == mat2.get_device(),
             "FP8 block-scale GEMM+allreduce operands must be on the same device");

@@ -957,9 +957,67 @@ TYPED_TEST(GemmAllReduceFixture, RunnerTest)
     cudaStreamDestroy(stream);
 }
 
+#if defined(USING_OSS_CUTLASS_ALLREDUCE_GEMM)
+TEST(GemmAllReduceValidation, BlockScaleCommunicationPointers)
+{
+    if (tensorrt_llm::common::getSMVersion() != 90)
+    {
+        GTEST_SKIP() << "FP8 block-scale GEMM+allreduce requires SM90";
+    }
+    using namespace tensorrt_llm::kernels::opened_cutlass_kernels;
+    using Traits = GemmTypes<cutlass::float_e4m3_t, cutlass::float_e4m3_t, cutlass::bfloat16_t, cutlass::bfloat16_t,
+        float, float, cutlass::layout::RowMajor, cutlass::layout::ColumnMajor, cutlass::layout::RowMajor,
+        cutlass::layout::RowMajor>;
+    GemmAllReduceImplRunner<Traits> runner;
+    auto const configs = runner.getSupportedLaunchConfigs();
+    ASSERT_FALSE(configs.empty());
+    cutlass::HostTensor<cutlass::float_e4m3_t, cutlass::layout::RowMajor> a({32, 128}), b({128, 128});
+    cutlass::HostTensor<cutlass::bfloat16_t, cutlass::layout::RowMajor> d({32, 128});
+    cutlass::HostTensor<float, cutlass::layout::RowMajor> scales({1, 32});
+    GemmAllReduceImplInterface::ProblemArgs problem;
+    problem.argProblemShape(32, 128, 128, 1)
+        .argA(a.device_data())
+        .argB(b.device_data())
+        .argD(d.device_data())
+        .argAScale(scales.device_data())
+        .argBScale(scales.device_data())
+        .argAlpha(1.0F)
+        .argBeta(0.0F)
+        .argLaunchConfig(configs.front());
+
+    // These errors must precede workspace access or a kernel launch. The
+    // neighboring control supplies the pointer and reaches the workspace check.
+    auto expectError = [&](char const* message)
+    {
+        try
+        {
+            runner.run(problem, nullptr);
+            FAIL() << "Expected validation failure: " << message;
+        }
+        catch (std::exception const& error)
+        {
+            EXPECT_NE(std::string(error.what()).find(message), std::string::npos) << error.what();
+        }
+    };
+    void* peerOutputs[] = {d.device_data(), d.device_data()};
+    problem.argRanks(0, {0, 1});
+    expectError("requires D_ipc for two ranks");
+    problem.argD(d.device_data(), nullptr, peerOutputs);
+    expectError("Persistent workspace must not be null");
+    problem.argRanks(0, {0, 1, 2, 3}).argD(d.device_data());
+    expectError("requires D_mc for more than two ranks");
+    problem.argD(d.device_data(), d.device_data());
+    expectError("Persistent workspace must not be null");
+}
+#endif
+
 int main(int argc, char** argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
+    if (::testing::GTEST_FLAG(list_tests))
+    {
+        return RUN_ALL_TESTS();
+    }
 
     bool notSupported = false;
     // CUDA 12 minimum required

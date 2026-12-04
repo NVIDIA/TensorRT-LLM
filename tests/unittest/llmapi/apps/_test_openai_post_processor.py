@@ -20,7 +20,7 @@ import os
 import openai
 import pytest
 
-from ..test_llm import get_model_path
+from ..model_paths import get_model_path
 from .openai_server import RemoteOpenAIServer
 
 pytestmark = pytest.mark.threadleak(enabled=False)
@@ -35,7 +35,7 @@ _HOOKS = {
 
 @pytest.fixture(scope="module")
 def model_name():
-    return "llama-models-v2/TinyLlama-1.1B-Chat-v1.0"
+    return "Qwen3/Qwen3-0.6B"
 
 
 @pytest.fixture(scope="module", params=[0, 2], ids=["disable_processpool", "enable_processpool"])

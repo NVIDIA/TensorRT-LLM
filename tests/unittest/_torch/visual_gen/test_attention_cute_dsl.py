@@ -18,13 +18,16 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from tensorrt_llm._torch.visual_gen.attention_backend.cute_dsl.fmha import (
+from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
+from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha import (
     _COMPILE_CACHE,
+    CuTeDSLAttention,
     _quantize_blockscaled_one,
-    _quantize_fp8_v,
+    _quantize_fp8,
     clear_cute_dsl_fmha_cache,
     cute_dsl_fmha_fwd,
 )
+from tensorrt_llm.visual_gen.args import QuantAttentionConfig
 
 
 def _require_supported_gpu_arch() -> str:
@@ -222,12 +225,12 @@ def test_cute_dsl_fmha_context_forward(
         pytest.param(4, 2, id="gqa"),
     ],
 )
-@pytest.mark.parametrize("v_block_size", [0, 1])
+@pytest.mark.parametrize("v_scale_granularity", ["per_tensor", "per_channel"])
 def test_cute_dsl_fmha_blockscaled_forward(
     batch_size: int,
     seq_len_q: int,
     seq_len_kv: int,
-    v_block_size: int,
+    v_scale_granularity: str,
     is_causal: bool,
     qk_sf_vec: int,
     qk_cutlass_dtype_name: str,
@@ -284,10 +287,12 @@ def test_cute_dsl_fmha_blockscaled_forward(
         * 0.5
     )
 
-    # Exercise both V modes: one tensor scale (0) and an (H, D) scale tensor (1).
+    # Exercise both V modes: one tensor scale and an (H, D) scale tensor per channel.
     q_q, q_sf, scale_q = _quantize_blockscaled_one(q_bf16, qk_sf_vec)
     k_q, k_sf, scale_k = _quantize_blockscaled_one(k_bf16, qk_sf_vec)
-    v_q, scale_v, scale_v_channels = _quantize_fp8_v(v_bf16, per_head_channel=v_block_size == 1)
+    v_q, scale_v, scale_v_channels = _quantize_fp8(
+        v_bf16, per_head_channel=v_scale_granularity == "per_channel"
+    )
     qk_cutlass_dtype = getattr(cutlass, qk_cutlass_dtype_name)
 
     out = torch.empty(
@@ -395,7 +400,7 @@ def test_cute_dsl_fmha_blockscaled_forward_skip_softmax(
 
     q_q, q_sf, scale_q = _quantize_blockscaled_one(q_bf16, qk_sf_vec)
     k_q, k_sf, scale_k = _quantize_blockscaled_one(k_bf16, qk_sf_vec)
-    v_q, scale_v, scale_v_channels = _quantize_fp8_v(v_bf16, per_head_channel=False)
+    v_q, scale_v, scale_v_channels = _quantize_fp8(v_bf16, per_head_channel=False)
     qk_cutlass_dtype = getattr(cutlass, qk_cutlass_dtype_name)
 
     def _run(threshold: float) -> torch.Tensor:
@@ -439,3 +444,119 @@ def test_cute_dsl_fmha_blockscaled_forward_skip_softmax(
         out_skip.reshape(-1).float(), out_ref.reshape(-1).float(), dim=0
     ).item()
     assert cos_sim > 0.95, f"Cosine similarity {cos_sim:.6f} below threshold"
+
+
+def test_cute_dsl_static_fp8_qkv_forward() -> None:
+    """Dense E4M3 Q/K/V uses calibrated scales without dynamic reductions."""
+    _require_supported_gpu_arch()
+
+    device = torch.device("cuda:0")
+    batch_size, seq_len, num_heads, head_dim = 1, 256, 4, 128
+    scale_values = {"q": 0.01, "k": 0.0125, "v": 0.02}
+    scale_tensors = {
+        name: torch.tensor(value, dtype=torch.float32, device=device)
+        for name, value in scale_values.items()
+    }
+    backend = CuTeDSLAttention(
+        num_heads=num_heads,
+        head_dim=head_dim,
+        dtype=torch.bfloat16,
+        quant_attention_config=QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"),
+    )
+
+    torch.manual_seed(321)
+    packed_qkv = torch.randn(
+        batch_size,
+        seq_len,
+        num_heads,
+        3 * head_dim,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    q, k, v = packed_qkv.split(head_dim, dim=-1)
+    assert not q.is_contiguous() and not k.is_contiguous() and not v.is_contiguous()
+
+    q_fp8, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(
+        q.contiguous(), scale_tensors["q"]
+    )
+    k_fp8, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(
+        k.contiguous(), scale_tensors["k"]
+    )
+    v_fp8, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(
+        v.contiguous(), scale_tensors["v"]
+    )
+    out_ref = _sdpa_ref(
+        q_fp8.float().mul(scale_values["q"]).to(torch.bfloat16),
+        k_fp8.float().mul(scale_values["k"]).to(torch.bfloat16),
+        v_fp8.float().mul(scale_values["v"]).to(torch.bfloat16),
+        False,
+        head_dim**-0.5,
+    )
+
+    out = backend(
+        q,
+        k,
+        v,
+        attention_mask=PredefinedAttentionMask.FULL,
+        static_q_scale=scale_tensors["q"],
+        static_k_scale=scale_tensors["k"],
+        static_v_scale=scale_tensors["v"],
+    )
+    out_prequantized = backend(
+        q_fp8,
+        k_fp8,
+        v_fp8,
+        attention_mask=PredefinedAttentionMask.FULL,
+        static_q_scale=scale_tensors["q"],
+        static_k_scale=scale_tensors["k"],
+        static_v_scale=scale_tensors["v"],
+    )
+
+    assert torch.isfinite(out).all(), "Static FP8 FMHA produced NaN / Inf"
+    assert out_prequantized.dtype == torch.bfloat16
+    torch.testing.assert_close(out, out_ref, atol=8e-2, rtol=8e-2)
+    torch.testing.assert_close(out_prequantized, out, atol=0, rtol=0)
+
+
+def test_native_attention_lse_uses_natural_log() -> None:
+    """The backend's LSE contract uses ln, as required by distributed softmax merging."""
+    _require_supported_gpu_arch()
+    torch.manual_seed(42)
+    q, k, v = [
+        torch.randn(1, 128, 2, 128, device="cuda", dtype=torch.bfloat16) * 0.2 for _ in range(3)
+    ]
+    backend = CuTeDSLAttention(num_heads=2, head_dim=128, dtype=torch.bfloat16)
+    _, lse = backend.forward_with_lse(q, k, v, batch_size=1, seq_len=128, seq_len_kv=128)
+    scores = q.transpose(1, 2).float() @ k.transpose(1, 2).float().transpose(-2, -1)
+    reference = (scores * 128**-0.5).logsumexp(-1)
+    torch.testing.assert_close(lse, reference, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("qk_dtype", ["mxfp8", "nvfp4"])
+def test_blockscaled_attention_lse_restores_key_mean(qk_dtype: str) -> None:
+    """L1: compare smoothed GQA LSE with an original-input FP32 logsumexp oracle (lossy)."""
+    _require_supported_gpu_arch()
+    torch.manual_seed(42)
+    q = torch.randn(2, 128, 4, 128, device="cuda", dtype=torch.bfloat16) * 0.2 + 0.25
+    k = torch.randn(2, 128, 2, 128, device="cuda", dtype=torch.bfloat16) * 0.2 + 0.5
+    v = torch.randn_like(k) * 0.2
+    backend = CuTeDSLAttention(
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=128,
+        dtype=torch.bfloat16,
+        quant_attention_config=QuantAttentionConfig(qk_dtype=qk_dtype, v_dtype="fp8"),
+    )
+    _, lse = backend.forward_with_lse(q, k, v)
+    scores = q.transpose(1, 2).float() @ k.repeat_interleave(2, dim=2).transpose(
+        1, 2
+    ).float().transpose(-2, -1)
+    reference = (scores * 128**-0.5).logsumexp(-1)
+    difference = lse - reference
+    relative_l2 = (difference.norm() / reference.norm()).item()
+    cosine = F.cosine_similarity(lse.flatten(), reference.flatten(), dim=0).item()
+    max_abs = difference.abs().max().item()
+    print(
+        f"{qk_dtype} LSE: relative_l2={relative_l2:.6g}, cosine={cosine:.6g}, max_abs={max_abs:.6g}"
+    )
+    torch.testing.assert_close(lse, reference, rtol=0.01, atol=0.01)

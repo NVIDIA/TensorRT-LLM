@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
@@ -9,6 +11,7 @@ from tensorrt_llm._torch.configs.kimi_linear import KimiLinearConfig
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_kimi_linear
 from tensorrt_llm._torch.utils import AuxStreamType
+from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -23,6 +26,7 @@ def test_kimi_linear_model_builds_shared_aux_stream_registry(
     class _FakeDecoderLayer(nn.Module):
         def __init__(self, _model_config, _config, _layer_idx, aux_stream_dict) -> None:
             super().__init__()
+            self.token_sliced = False
             layer_aux_stream_dicts.append(aux_stream_dict)
 
     monkeypatch.setattr(torch.cuda, "Stream", lambda: next(stream_iter))
@@ -54,3 +58,67 @@ def test_kimi_linear_model_builds_shared_aux_stream_registry(
     assert aux_stream_dict[AuxStreamType.MoeOutputMemset] is streams[3]
     assert len(layer_aux_stream_dicts) == config.num_hidden_layers
     assert all(stream_dict is aux_stream_dict for stream_dict in layer_aux_stream_dicts)
+
+
+def test_kimi_k3_routed_expert_exclusion_outranks_the_checkpoint_entry() -> None:
+    """An excluded layer drops the checkpoint's per-layer format, and only it.
+
+    Both layers carry the same per-layer NVFP4 entry, so the two resolutions
+    differ only by the exclusion. Without the exclusion winning, layer 3 keeps
+    NVFP4 and loads quantized weights the checkpoint left in bf16 -- wrong
+    numerics rather than a failure. ``kv_cache_quant_algo`` is not part of what
+    an expert exclusion turns off, so it has to survive.
+    """
+    per_layer = QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=16)
+    model_config = ModelConfig(
+        quant_config=QuantConfig(
+            quant_algo=QuantAlgo.NVFP4,
+            kv_cache_quant_algo=QuantAlgo.FP8,
+            exclude_modules=["model.layers.3.mlp.experts"],
+        ),
+        quant_config_dict={
+            "model.layers.3.mlp.experts": per_layer,
+            "model.layers.4.mlp.experts": per_layer,
+        },
+    )
+    resolve = modeling_kimi_linear.KimiK3MoERuntime._resolve_routed_quant_config
+
+    excluded = resolve(model_config, 3)
+    assert excluded.quant_algo is None
+    assert excluded.kv_cache_quant_algo == QuantAlgo.FP8
+
+    assert resolve(model_config, 4) is per_layer
+
+
+def test_kimi_k3_moe_front_prewarm_compiles_sort_routing_for_the_moe_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The decode-kernel prewarm compiles the sorting-routing kernels for the routed-expert
+    count of the first MoE layer's runtime; the model holds no ``num_experts`` of its own.
+
+    Nothing compiles: the routing kernel's compile function is a stand-in, the current device
+    counts as one the kernel serves, and the router-logits prewarm is a stand-in.
+    """
+    from tensorrt_llm._torch.moe.kernels.blackwell import kimi_k3_router_logits, kimi_k3_routing
+
+    compiled_for = []
+
+    def compile_routing(num_experts, num_warps, warps_per_token, local_cap, use_pdl):
+        compiled_for.append(num_experts)
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(kimi_k3_routing, "_is_supported_device", lambda device_index: True)
+    monkeypatch.setattr(kimi_k3_routing, "_compiled_kernel", compile_routing)
+    monkeypatch.setattr(kimi_k3_router_logits, "precompile", lambda: 1)
+    runtime = SimpleNamespace(
+        num_experts=384,
+        gate=SimpleNamespace(logits_kernel=True),
+        routed_experts=SimpleNamespace(sort_routing_applies=True),
+    )
+    model = SimpleNamespace(
+        layers=[SimpleNamespace(block_sparse_moe=None), SimpleNamespace(block_sparse_moe=runtime)]
+    )
+
+    compiled = modeling_kimi_linear.KimiLinearModel._prewarm_k3_moe_front_kernels(model)
+    assert compiled == 1 + len(compiled_for)
+    assert compiled_for and set(compiled_for) == {384}

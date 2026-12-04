@@ -8,13 +8,21 @@ same size, saving the ~50-65s worker spawn+import per reuse. This delivers the
 same reuse the explicit fixtures in this PR provide, but through shared test
 infrastructure only: no test signature changes, no wrapper functions.
 
-Eligibility is automatic:
-- size mismatch            -> new pool (cache keeps the old one for later)
+Pool isolation and reuse rules:
+- size mismatch            -> incompatible cached pools drained before handout
 - env/sys.path mismatch    -> cached pool retired (workers froze that state
                               at spawn; a stale pool would silently miss it)
-- RPC executors            -> keep a private, never-cached pool; their seam
-                              drains the cache first (their engine build
-                              cannot share GPUs with cached idle pools)
+- RPC-owned pools          -> private, never cached; their construction seam
+                              drains the cache first
+- LLM tests using RPC      -> require ``private_mpi_session``: LLM creates its
+                              pool before the RPC executor, bypassing the RPC
+                              construction seam. Reused IPC workers have
+                              thread-local allreduce state incompatible with
+                              RPC's rank-0 engine-setup thread.
+- child processes          -> a test starting one drains the cache first:
+                              the child cannot use cached pools but shares
+                              their GPUs (nvidia-smi is exempt; os.fork and
+                              os.posix_spawn are not intercepted)
 - tests passing their own ``_mpi_session`` (the explicit fixtures) -> never
   reach the patched seam
 - ``@pytest.mark.private_mpi_session`` -> explicit opt-out: the cache is
@@ -54,22 +62,14 @@ from test_common.grouped_test_utils import reset_worker_torch_compile_state, sub
 # The only places in the library that construct MpiPoolSession for a bare
 # LLM(...); tests passing their own _mpi_session never reach these lines.
 _PATCH_TARGETS = (
-    "tensorrt_llm.executor.proxy",
+    "tensorrt_llm.llmapi.engine_client.proxy",
     "tensorrt_llm.llmapi.llm",
 )
-# RPC executors keep a PRIVATE pool (never cached), but their engine build
-# cannot share GPUs with cached idle pools (observed init hang), so their
-# seam gets a drain-then-build factory instead of the cache.
+# RPC executors that construct their own pool use a drain-then-build factory.
+# LLM creates its pool earlier and needs the per-test opt-out described above
+# to avoid carrying IPC thread-local state into RPC engine setup.
 _RPC_PATCH_TARGET = "tensorrt_llm.executor.rpc_proxy"
 _ALL_PATCH_TARGETS = _PATCH_TARGETS + (_RPC_PATCH_TARGET,)
-
-# Worker-side HF weight cache for cache-managed pools only: set (if absent)
-# around the spawn so the workers freeze it, then restored — private/RPC
-# pools keep the production default (cache off).
-_WEIGHT_CACHE_ENV = {
-    "TRTLLM_HF_WEIGHT_CACHE": "1",
-    "TRTLLM_HF_WEIGHT_CACHE_MAX_ENTRIES": "1",
-}
 
 
 _RETIRE_THREADS: list[threading.Thread] = []
@@ -354,6 +354,8 @@ class SessionReuseCache:
             return real_cls(n_workers=n_workers, wait_shutdown=True)
         with self._lock:
             real = self._pools.pop(n_workers, None)
+        # Idle pools of other sizes still hold GPU memory.
+        self.drain()
         if real is not None:
             # Compare against the state FROZEN INTO the workers at spawn time:
             # if the current test expects different env/sys.path, the cached
@@ -407,16 +409,12 @@ class SessionReuseCache:
         the prefetch layer (or on a shadow miss) the synchronous spawn is
         unchanged.
 
-        The worker-side HF weight cache env is frozen into the workers via
-        the library's ``env_overrides`` channel (parent env untouched, so
-        acquire-time snapshot comparisons still match); an explicit user
-        setting of either var is respected and left untouched. Prefetched
-        shadows were armed with the same overlay. wait_shutdown: shutdown of
-        this pool blocks until its workers exited, so a successor cannot
-        race the GPU-memory release.
+        The workers inherit the suite's environment unchanged, so checkpoint
+        loading in a reused pool takes the same path as in production.
+        wait_shutdown: shutdown of this pool blocks until its workers exited,
+        so a successor cannot race the GPU-memory release.
         """
         snapshot = _spawn_snapshot()
-        overrides = {k: v for k, v in _WEIGHT_CACHE_ENV.items() if k not in os.environ}
         real = None
         prefetcher = _prefetcher()
         if prefetcher is not None:
@@ -430,13 +428,13 @@ class SessionReuseCache:
             # collection still fails, unidentified workers may remain alive;
             # an immediate retry would overlap another MPI bootstrap with
             # them, so propagate the fail-closed error.
-            real = real_cls(n_workers=n_workers, wait_shutdown=True, env_overrides=overrides)
+            real = real_cls(n_workers=n_workers, wait_shutdown=True)
         if prefetcher is not None:
             try:
                 # Restock only after the current pool is ready. On a shadow
                 # miss, scheduling before the synchronous spawn would make
                 # two MPI pools bootstrap concurrently on the same GPUs.
-                prefetcher.schedule_shadow(n_workers, env_overlay=overrides)
+                prefetcher.schedule_shadow(n_workers)
             except Exception:
                 pass
         real._reuse_uses = 0
@@ -465,19 +463,21 @@ class SessionReuseCache:
         """Bypass the cache for the current test (private_mpi_session)."""
         self._suspended = suspended
 
-    def drain(self, timeout: float = 60.0) -> None:
+    def drain(self, timeout: float = 60.0, reason: str | None = None) -> None:
         """Shut down all cached pools in parallel (frees GPU/CPU footprint).
 
         Also reaps in-flight retire threads: drain runs at natural rendezvous
         points (failure fence, opt-out, session finish), so waiting here keeps
-        disposals from leaking past the session without ever blocking the
-        per-test hot path. The join is bounded for the same reason as below.
+        disposals from leaking into subsequent handouts. The join is bounded
+        for the same reason as below.
         """
         _reap_retires()
         with self._lock:
             pools, self._pools = list(self._pools.values()), {}
         if not pools:
             return
+        if reason:
+            print(f"[session-reuse] draining before {reason}", flush=True)
 
         threads = [
             # daemon: a wedged pool shutdown must not keep the interpreter

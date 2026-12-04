@@ -19,11 +19,26 @@ import signal
 import sys
 import threading
 import time
+import weakref
+from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
-from tensorrt_llm._utils import ENABLE_MULTI_DEVICE, mpi_comm, mpi_disabled, print_all_stacks
+from tensorrt_llm._utils import (
+    ENABLE_MULTI_DEVICE,
+    global_mpi_size,
+    mpi_comm,
+    mpi_disabled,
+    print_all_stacks,
+)
 from tensorrt_llm.logger import logger
+
+if TYPE_CHECKING:
+    from mpi4py import MPI
+
+    from tensorrt_llm.mapping import Mapping
+
+    from ..distributed import Distributed
 
 # 137 == 128 + SIGKILL(9): the exit code a shell reports for a SIGKILL'd process.
 _HARD_KILL_EXIT_CODE = 137
@@ -32,6 +47,8 @@ _HARD_KILL_EXIT_CODE = 137
 # whole world. Negative disables the kill entirely (escape hatch).
 RANK_CRASH_KILL_GRACE_ENV = "TLLM_RANK_CRASH_HARD_KILL_GRACE"
 _RANK_CRASH_KILL_GRACE_DEFAULT = 10.0
+
+_SYMMETRIC_CRASH_PROBE_POLL_S = 0.05
 
 
 def _best_effort_flush_streams() -> None:
@@ -59,7 +76,12 @@ def _best_effort_log_debug(message: str) -> None:
         pass
 
 
-def propagate_hard_kill(exit_code: int = _HARD_KILL_EXIT_CODE) -> None:
+def propagate_hard_kill(
+    exit_code: int = _HARD_KILL_EXIT_CODE,
+    *,
+    diagnostics: bool = True,
+    communicator: Optional["MPI.Comm"] = None,
+) -> None:
     """Hard-kill this rank and propagate the kill to peer ranks.
 
     Cross-rank propagation is the load-bearing part: a peer blocked in an NCCL
@@ -71,27 +93,43 @@ def propagate_hard_kill(exit_code: int = _HARD_KILL_EXIT_CODE) -> None:
     - Fallback: self-``SIGKILL``. The launcher (``mpirun`` propagates by default;
       ``srun`` needs ``--kill-on-bad-exit``) then tears down peers.
 
-    All flushing and logging is best-effort: a closed/broken stdout, stderr, or
-    logger must never prevent reaching ``MPI_Abort`` or ``os.kill``.
+    Diagnostic exceptions are ignored. Deadline-driven callers also disable
+    diagnostics so a blocked stream or logging lock cannot delay termination.
+
+    Args:
+        exit_code: Error code supplied to MPI when aborting the worker world.
+        diagnostics: Whether to flush streams and log before termination. Disable
+            for deadline-driven containment, which cannot wait for logging locks
+            or a blocked stream. Existing crash handling keeps its diagnostics.
+        communicator: An executor world captured by a caller before starting a
+            background thread. Defaults to the calling thread's MPI communicator.
     """
-    _best_effort_flush_streams()
+    if diagnostics:
+        _best_effort_flush_streams()
     try:
         if ENABLE_MULTI_DEVICE and not mpi_disabled():
             from mpi4py import MPI
 
-            if MPI.Is_initialized() and MPI.Query_thread() == MPI.THREAD_MULTIPLE:
-                _best_effort_log_error(
-                    "HangDetector: propagating hard-kill to all ranks via MPI_Abort."
-                )
-                mpi_comm().Abort(exit_code)
+            if (
+                MPI.Is_initialized()
+                and not MPI.Is_finalized()
+                and MPI.Query_thread() == MPI.THREAD_MULTIPLE
+            ):
+                if diagnostics:
+                    _best_effort_log_error(
+                        "HangDetector: propagating hard-kill to all ranks via MPI_Abort."
+                    )
+                (mpi_comm() if communicator is None else communicator).Abort(exit_code)
                 return  # not reached; Abort does not return
     except Exception as e:  # noqa: BLE001 - last-resort path must not raise
+        if diagnostics:
+            _best_effort_log_error(
+                f"HangDetector: MPI_Abort propagation failed ({e}); falling back to self-SIGKILL."
+            )
+    if diagnostics:
         _best_effort_log_error(
-            f"HangDetector: MPI_Abort propagation failed ({e}); falling back to self-SIGKILL."
+            "HangDetector: self-SIGKILL; relying on the launcher to propagate to peer ranks."
         )
-    _best_effort_log_error(
-        "HangDetector: self-SIGKILL; relying on the launcher to propagate to peer ranks."
-    )
     os.kill(os.getpid(), signal.SIGKILL)
 
 
@@ -160,6 +198,68 @@ def _wait_out_kill_grace(remaining: float, cancelled: Optional[threading.Event])
             time.sleep(remaining)
         return True
     return not cancelled.wait(remaining)
+
+
+def all_ranks_crashed(world_size: int, timeout: Optional[float] = None) -> bool:
+    """Best-effort probe: did EVERY rank crash out of the same phase?
+
+    A crashed rank cannot tell locally whether its peers are stranded in a
+    collective (the case the cross-rank hard kill exists for) or crashed the
+    same way (a symmetric failure -- a bad config, an OOM every rank hits).
+    This probe answers it: every rank that crashed posts a nonblocking
+    barrier, so the barrier completes within ``timeout`` if and only if all
+    ranks reached their crash handler. A stranded peer never posts, the
+    probe times out, and the caller arms the kill exactly as before.
+
+    Returns True only on a proven symmetric crash. Every uncertain state --
+    single rank, MPI unavailable or not thread-safe to call from here, a
+    communicator that does not span ``world_size``, the hard kill disabled, a
+    probe error, a timeout -- returns False, so the failure mode of the probe
+    itself is "kill as before", never "leave stranded peers unkilled".
+
+    On timeout the barrier request is left outstanding: the caller is about
+    to arm the hard kill, and the world it would desynchronize is being torn
+    down.
+
+    ``timeout`` defaults to half the crash-kill grace, so a False verdict
+    still leaves the grace's error-reporting window mostly intact.
+    """
+    try:
+        if world_size <= 1:
+            return False
+        if not ENABLE_MULTI_DEVICE or mpi_disabled():
+            return False
+        from mpi4py import MPI
+
+        if not MPI.Is_initialized() or MPI.Query_thread() != MPI.THREAD_MULTIPLE:
+            return False
+        comm = mpi_comm()
+        if comm.Get_size() != world_size:
+            # Peers outside this communicator (e.g. DWDP ranks counted via
+            # COMM_WORLD) cannot be probed here; stay on the kill path.
+            return False
+        grace = _rank_crash_kill_grace()
+        if grace is None:
+            # The hard kill is disabled, so no kill follows a False verdict to
+            # tear the world down. Posting Ibarrier here would leave it
+            # outstanding in a surviving world (start_rank_crash_kill_watchdog
+            # likewise declines), desynchronizing later collectives -- so skip
+            # the probe entirely and stay on the (disabled) kill path.
+            return False
+        if timeout is None:
+            timeout = grace / 2.0
+        request = comm.Ibarrier()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if request.Test():
+                return True
+            time.sleep(_SYMMETRIC_CRASH_PROBE_POLL_S)
+        return False
+    except Exception as e:  # noqa: BLE001 - probe must fail toward the kill
+        _best_effort_log_error(
+            f"all_ranks_crashed probe failed (treating crash as asymmetric): {e!r}"
+        )
+        return False
 
 
 def hard_kill_on_rank_crash(
@@ -288,6 +388,16 @@ class RankCrashKillWatchdog(threading.Thread):
         )
 
 
+#: Watchdogs armed in this process, so work that would delay the error the
+#: grace period exists to deliver can tell that a kill is pending.
+_armed_watchdogs: "weakref.WeakSet[RankCrashKillWatchdog]" = weakref.WeakSet()
+
+
+def rank_crash_kill_pending() -> bool:
+    """Whether an armed rank-crash watchdog may still kill this process."""
+    return any(w.is_alive() and not w.cancelled for w in list(_armed_watchdogs))
+
+
 def start_rank_crash_kill_watchdog(
     world_size: int,
     error_delivered: Optional[threading.Event] = None,
@@ -319,10 +429,62 @@ def start_rank_crash_kill_watchdog(
             return None
         watchdog = RankCrashKillWatchdog(world_size, grace, error_delivered)
         watchdog.start()
+        _armed_watchdogs.add(watchdog)
         return watchdog
     except Exception as e:  # noqa: BLE001 - must not mask the loop's original error
         _best_effort_log_error(f"failed to arm rank-crash kill watchdog (ignored): {e!r}")
         return None
+
+
+@contextmanager
+def distributed_warmup_guard(dist: "Distributed", mapping: "Mapping") -> Iterator[None]:
+    """Arm the rank-crash watchdog when warmup fails on a subset of ranks.
+
+    Warmup runs from the executor's ``__init__`` (``PyExecutor`` or
+    ``ScheduledEncoderExecutor``), before the executor loop and so before the
+    loop's wrapper arms this watchdog itself. A rank that
+    raises here leaves every peer blocked in a warmup collective it will
+    never join, until that peer's own HangDetector times out.
+
+    The watchdog's grace period is what keeps the failure diagnosable: the
+    worker's setup/RPC error path reports the exception before the abort
+    tears the world down, and ``TLLM_RANK_CRASH_HARD_KILL_GRACE`` tunes it.
+
+    ``SystemExit`` / ``KeyboardInterrupt`` are excluded for the same reason
+    the loop wrappers leave them unarmed: they are teardown signals
+    the launcher is already acting on, and an MPI_Abort on top would turn a
+    clean Ctrl-C into exit 137.
+
+    A SYMMETRIC crash -- every rank raising out of warmup, e.g. an OOM every
+    rank hits at the same allocation -- arms no watchdog at all: the
+    ``all_ranks_crashed`` probe proves nobody is stranded in a collective, so
+    the error can propagate through the worker's setup/RPC path and the serve
+    front end can tear the world down cleanly. This matters because the kill
+    armed here (``error_delivered=None``) cannot be suppressed, and in the
+    launcher-spawned (mgmn) deployment the rank processes host a persistent
+    MPI task loop that legitimately outlives a failed engine.
+
+    Peer count spans the model communicator and ``MPI.COMM_WORLD``: DWDP
+    peers live only in the latter, while a TorchDist launch can have several
+    model ranks in a single-process MPI world. The symmetric-crash probe only
+    trusts a communicator that spans the whole peer count, so a DWDP mismatch
+    falls back to arming the watchdog.
+    """
+    try:
+        yield
+    except Exception:
+        if dist.world_size > 1 or mapping.dwdp_enabled:
+            world = max(dist.world_size, global_mpi_size())
+            if all_ranks_crashed(world):
+                logger.error(
+                    f"Warmup failed on all {world} ranks (symmetric crash): "
+                    "no peer is stranded in a collective, so the cross-rank "
+                    "hard kill is not armed and the error propagates to a "
+                    "clean shutdown."
+                )
+            else:
+                start_rank_crash_kill_watchdog(world, error_delivered=None)
+        raise
 
 
 class HangDetector:
@@ -348,11 +510,15 @@ class HangDetector:
     """
 
     def __init__(
-        self, timeout: Optional[int] = None, on_detected: Optional[Callable[[], None]] = None
-    ):
+        self,
+        timeout: Optional[int] = None,
+        on_detected: Optional[Callable[[], None]] = None,
+        report_context: Optional[str] = None,
+    ) -> None:
         self.timeout = timeout if timeout is not None else 300
         assert self.timeout > 0, "timeout must be greater than 0"
         self.on_detected = on_detected or (lambda: None)
+        self.report_context = report_context
         self.task = None
         self.loop = None
         self.loop_thread = None
@@ -450,7 +616,19 @@ class HangDetector:
 
         # All diagnostics are best-effort: nothing may prevent on_detected()
         # (hard-kill propagation) from firing.
-        _best_effort_log_error(f"Hang detected after {self.timeout} seconds.")
+        if self.report_context is None:
+            report_message = f"Hang detected after {self.timeout} seconds."
+        else:
+            report_message = (
+                f"{self.report_context}: no checkpoint for {self.timeout} seconds; "
+                "dumping all thread stacks."
+            )
+        _best_effort_log_error(report_message)
+        try:
+            print_all_stacks()
+        except Exception:  # noqa: BLE001 - stack dump must not block hard kill
+            pass
+
         for provider in status_providers:
             try:
                 status = provider()
@@ -460,10 +638,6 @@ class HangDetector:
                 _best_effort_log_error(
                     f"HangDetector: status provider failed with {type(error).__name__}: {error}"
                 )
-        try:
-            print_all_stacks()
-        except Exception:  # noqa: BLE001 - stack dump must not block hard kill
-            pass
 
         # Set _detected last so observers (and tests) see it only once
         # diagnostics are done and on_detected is about to fire.
