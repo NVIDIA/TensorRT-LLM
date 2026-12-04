@@ -92,12 +92,6 @@ class CacheLevelsSwitch:
         return self.mode in (MODE_FIRST_LAST_N, MODE_POLICY)
 
     @property
-    def keeps_window(self) -> bool:
-        """Whether the policy is the first-N / last-N one: every committed block outside the two windows goes to the
-        low GPU level when that level has room."""
-        return self.mode == MODE_FIRST_LAST_N
-
-    @property
     def needs_level_below_gpu(self) -> bool:
         """Whether the method IS a level below the GPU level(s): a host or a disk level is required."""
         return self.mode in (MODE_COLD_PAGE, MODE_COLD_PAGE_HOST)
