@@ -44,6 +44,7 @@ from tensorrt_llm._torch.models.modeling_deepseekv4 import (
     full_tp_shared_expert_forward,
 )
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
+from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep_low_latency import DeepEPLowLatency
 from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl import CuteDslFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_cutlass import CutlassFusedMoE
@@ -172,6 +173,10 @@ def _run_shared_moe(
         supported = mpi_comm().allgather(NVLinkOneSided.is_platform_supported())
         if not all(supported):
             pytest.skip(f"Requires NVLink/MNNVL support on every EP rank: {supported}")
+    elif comm_method == "DEEPEPLOWLATENCY":
+        supported = mpi_comm().allgather(DeepEPLowLatency.is_platform_supported())
+        if not all(supported):
+            pytest.skip(f"Requires DeepEP Low Latency support on every EP rank: {supported}")
     mapping = Mapping(
         world_size=world_size,
         rank=rank,
@@ -413,6 +418,8 @@ def _run_shared_moe(
                     )
                     if comm_method == "NVLINK_ONE_SIDED":
                         assert isinstance(moe.experts.comm, NVLinkOneSided)
+                    elif comm_method == "DEEPEPLOWLATENCY":
+                        assert isinstance(moe.experts.comm, DeepEPLowLatency)
                     if moe_backend == "CUTLASS":
                         assert torch.equal(forked, actual), (
                             "the shared-expert fork changed the output"
@@ -450,6 +457,16 @@ def _run_shared_moe(
             1,
             False,
             id="tp4-ep4-dp-sharedtp1-cutedsl-nvfp4",
+        ),
+        pytest.param(
+            4,
+            4,
+            True,
+            "CUTEDSL",
+            "DEEPEPLOWLATENCY",
+            1,
+            False,
+            id="tp4-ep4-dp-sharedtp1-cutedsl-nvfp4-deepep-ll",
         ),
         # The ctx DEP2 target at 32K tokens per rank on the FFN boundary's NVFP4 rows: one-launch routing,
         # pull combine with the shared output added, FC1 zeroing the payload.

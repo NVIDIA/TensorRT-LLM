@@ -67,6 +67,11 @@ ASYNC_INPUT_QUANT = os.environ.get("TLLM_MOE_ASYNC_INPUT_QUANT", "1") == "1"
 # allocator from reusing those blocks and forces synchronizing cudaFree calls.
 ASYNC_INPUT_QUANT_MAX_TOKENS = 1024
 
+# Maximum moe_ep_size / effective_top_k ratio for FC1 whole-buffer zeroing on
+# padded all-to-all outputs; sparser layouts use moe_output_memset_inplace.
+# Measured on GB300 (SM103), DeepSeek-V4, balanced routing: EP 2-32 at top_k 6, EP 4 at top_k 3.
+FC1_ZERO_MAX_EP_PER_TOP_K = 2
+
 _DISABLE_DIRECT_DEEP_EP_METADATA_ENV = "TRTLLM_DISABLE_CUTEDSL_DEEP_EP_DIRECT_METADATA"
 
 
@@ -302,6 +307,10 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
             weight_view: Bundled weight tensors.
             use_deep_ep_direct_metadata: Use adapter-free, count-native DeepEP
                 metadata. The scheduler sets this only for the supported path.
+            compact_dispatch_output: Whether dispatch avoids worst-case
+                all-to-all row padding, allowing FC1 to zero the whole buffer
+                even when
+                ``moe_ep_size >= FC1_ZERO_MAX_EP_PER_TOP_K * effective_top_k``.
             x_ready_event: Set when ``x``/``x_sf`` come from
                 ``quantize_input_async``; joined inside ``run_moe_nvfp4_impl``
                 right before the FC1 gather GEMM (the locality-domain path and
@@ -365,15 +374,14 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
                 moe_output,
             ]
         else:
-            # Retain the existing cache key whenever the executed FC1 kernel is unchanged;
-            # distinguish only the sparse padded dispatches that switch from fc1_zero to
-            # moe_output_memset_inplace so they do not share tactics with compact eager DeepEP.
-            switched_to_sparse_memset = (
+            # Dispatches that satisfy every fc1_zero condition except output density run
+            # plain FC1 plus moe_output_memset_inplace; key them apart so they never
+            # reuse tactics tuned for the zeroing kernel.
+            uses_sparse_output_memset = (
                 isinstance(self.routing_method, DeepSeekV4MoeRoutingMethod)
                 and self.use_fused_finalize
                 and enable_alltoall
-                and self.mapping.moe_ep_size >= 2 * effective_top_k
-                and not compact_dispatch_output
+                and not self._is_fc1_zero_dense_layout(effective_top_k, compact_dispatch_output)
                 and get_sm_version() != 107
                 and not use_direct_expert_metadata
                 and self.activation_type == ActivationType.Swiglu
@@ -384,7 +392,7 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
                 if compact_dispatch_output
                 else self.run_moe_nvfp4_impl
             )
-            workload_identity = ("sparse_memset",) if switched_to_sparse_memset else None
+            workload_identity = ("sparse_memset",) if uses_sparse_output_memset else None
             tuner_key = "CuteDslFusedMoE::run_moe_nvfp4"
             inputs = [
                 x,
@@ -432,6 +440,14 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
             )
         return runner(inputs, tactic=best_tactic)
 
+    def _is_fc1_zero_dense_layout(
+        self, effective_top_k: int, compact_dispatch_output: bool
+    ) -> bool:
+        return (
+            self.mapping.moe_ep_size < FC1_ZERO_MAX_EP_PER_TOP_K * effective_top_k
+            or compact_dispatch_output
+        )
+
     def run_moe_nvfp4_impl(
         self,
         x: torch.Tensor,
@@ -451,6 +467,9 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
         """NVFP4 MoE through the single-tensor CuteDSL ops.
 
         ``sort_tables`` (at ``tile_size``) replace this rank's ``moe_sort``.
+        When ``compact_dispatch_output`` is True, dispatch avoids worst-case
+        all-to-all row padding, keeping FC1 whole-buffer zeroing enabled
+        regardless of ``moe_ep_size / effective_top_k``.
         """
         output_dtype = torch.bfloat16
         sm_version = get_sm_version()
@@ -516,16 +535,13 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
 
         # With the expert all-to-all, FC1's scheduler warp zeroes the FC2 finalize output while FC1
         # runs instead of a memset, which could only start once FC1's persistent CTAs drain. It
-        # zeroes the whole output, so it is kept to layouts that avoid worst-case padding
-        # (compact_dispatch_output, e.g. eager DeepEP) or satisfy the empirical heuristic
-        # moe_ep_size < 2 * effective_top_k on the DeepSeek-V4 MoE it was measured on; sparser
-        # padded layouts (DeepEP low-latency with effective_top_k == 1 and wide-EP all-to-all) keep
-        # moe_output_memset_inplace's active-row kernel.
+        # zeroes the whole output, so it runs only on compact receives or layouts below
+        # FC1_ZERO_MAX_EP_PER_TOP_K; sparser padded layouts use moe_output_memset_inplace.
         fc1_zero = (
             isinstance(self.routing_method, DeepSeekV4MoeRoutingMethod)
             and self.use_fused_finalize
             and enable_alltoall
-            and (self.mapping.moe_ep_size < 2 * effective_top_k or compact_dispatch_output)
+            and self._is_fc1_zero_dense_layout(effective_top_k, compact_dispatch_output)
             and not use_rubin
             and not use_count_native_expert_metadata
             and self.activation_type == ActivationType.Swiglu
