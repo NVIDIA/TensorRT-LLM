@@ -2533,6 +2533,7 @@ class KVCacheManagerV2(BaseResourceManager):
     _cache_levels_handover: Optional[set] = None
     _cache_levels_main_tiers: Optional[list] = None
     _cache_levels_gpu_quota: Optional[int] = None
+    _cache_levels_kv_cache_config: Optional[object] = None
     _first_level_below_gpu: int = 1
     _gpu_hi_ends_chain: bool = False
     # Host history pages the smallest rank's pool has for requests once dummy
@@ -3380,6 +3381,7 @@ class KVCacheManagerV2(BaseResourceManager):
         ):
             # Cache levels: what the default shares divide is this GPU KV budget; the levels are planned below.
             self._cache_levels_gpu_quota = int(quota)
+            self._cache_levels_kv_cache_config = kv_cache_config
         # A remote-tier failure on one rank, raised once every rank has agreed on the init status.
         remote_init_error: Optional[Exception] = None
         # A capacity-only connector registers nothing for migration to

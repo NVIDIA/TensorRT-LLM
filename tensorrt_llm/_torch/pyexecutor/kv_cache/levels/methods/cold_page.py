@@ -108,7 +108,9 @@ class ColdPage(KVCacheCompressionManager):
         quota = getattr(manager, "_cache_levels_gpu_quota", None)
         tokens_for = getattr(manager, "_max_tokens_for_gpu_quota", None)
         if quota and tokens_for is not None:
-            utilisation = float(getattr(manager.kv_cache_config, "max_util_for_resume", 1.0) or 1.0)
+            utilisation = float(
+                getattr(manager._cache_levels_kv_cache_config, "max_util_for_resume", 1.0) or 1.0
+            )
             held = float(tokens_for(int(quota), utilisation))
             if held == held and held != float("inf"):
                 held = max(1, int(held + 0.5))

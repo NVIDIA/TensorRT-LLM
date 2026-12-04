@@ -453,7 +453,9 @@ class CacheLevelsRuntime:
         return {
             "kv_cache_compression_config": dump(getattr(method, "config", None)),
             "level_method_class": None if method is None else type(method).__name__,
-            "cache_levels": dump(getattr(manager.kv_cache_config, "cache_levels", None)),
+            "cache_levels": dump(
+                getattr(manager._cache_levels_kv_cache_config, "cache_levels", None)
+            ),
             "old_configuration": choice.feature,
         }
 

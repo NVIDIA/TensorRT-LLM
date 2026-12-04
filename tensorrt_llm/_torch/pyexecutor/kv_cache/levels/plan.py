@@ -422,7 +422,9 @@ def share_left_by_the_longest_request(manager: object) -> Tuple[Optional[float],
     if not quota or longest <= 0 or quota_for is None:
         return None, 0
     per_block = max(1, int(manager.tokens_per_block))
-    utilisation = float(getattr(manager.kv_cache_config, "max_util_for_resume", 1.0) or 1.0)
+    utilisation = float(
+        getattr(manager._cache_levels_kv_cache_config, "max_util_for_resume", 1.0) or 1.0
+    )
     extra = int(getattr(manager, "_kv_alloc_extra_tokens", 0) or 0) + 2 * per_block
     padded = -(-(longest + int(longest * _LONGEST_REQUEST_MARGIN)) // per_block) * per_block
     needed = int(quota_for(padded + extra, utilisation))
@@ -433,7 +435,7 @@ def _mixed_gpu_share(manager: object, window: Tuple[int, int]) -> float:
     """gpu.lo's default share under the mixed dtype: what the longest request leaves of the GPU KV budget, and with a
     typical request (``kv_cache_config.avg_seq_len``) no more than its low part, in [0.1, 0.9]."""
     first_n, last_n = window
-    kv_cache_config = manager.kv_cache_config
+    kv_cache_config = manager._cache_levels_kv_cache_config
     per_block = max(1, int(manager.tokens_per_block))
     rewind = int(manager.max_draft_len or 0) + int(manager.num_extra_kv_tokens or 0)
     rest, longest = share_left_by_the_longest_request(manager)
@@ -466,7 +468,7 @@ def _shares(
 ) -> Dict[Hardware, Tuple[float, str]]:
     """Per hardware the low-precision share and its source: the user's ``kv_cache_config.cache_levels`` > the method's
     ``level_shares(manager)`` > the feature's default."""
-    written = getattr(manager.kv_cache_config, "cache_levels", None)
+    written = getattr(manager._cache_levels_kv_cache_config, "cache_levels", None)
     given = {
         hardware: float(getattr(written, f"{hardware.value}_lo_fraction"))
         for hardware in HARDWARE_ORDER
