@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved. SPDX-License-Identifier: Apache-2.0
+#
+# Script mode helper for tllm_cubin_archive.cmake. Extracts every
+# `<stem>.cubin.tar.zst` listed in LIST_FILE (one absolute path per line) into
+# DEST, in this single CMake process:
+#
+# cmake -DLIST_FILE=<file> -DDEST=<dir> -P tllm_extract_cubins.cmake
+#
+# Producers pin the archive entry mtimes to 1970-01-01, so TOUCH stamps the
+# extracted files with the current time; otherwise every output would be older
+# than its archive and the build would rerun the extraction forever.
+
+if(NOT LIST_FILE OR NOT DEST)
+  message(FATAL_ERROR "tllm_extract_cubins: LIST_FILE and DEST must be set")
+endif()
+
+# Without ENCODING, file(STRINGS) keeps only printable ASCII and would split a
+# path with non-ASCII characters into pieces.
+file(STRINGS "${LIST_FILE}" _archives ENCODING UTF-8)
+foreach(_archive IN LISTS _archives)
+  file(ARCHIVE_EXTRACT INPUT "${_archive}" DESTINATION "${DEST}" TOUCH)
+  # Each archive holds exactly one `<stem>.cubin`. A missing file would leave
+  # the build edge permanently dirty, so stop here instead.
+  get_filename_component(_name "${_archive}" NAME)
+  string(REGEX REPLACE "\\.tar\\.zst$" "" _cubin "${_name}")
+  if(NOT EXISTS "${DEST}/${_cubin}")
+    message(
+      FATAL_ERROR "tllm_extract_cubins: ${_archive} did not contain ${_cubin}")
+  endif()
+endforeach()
