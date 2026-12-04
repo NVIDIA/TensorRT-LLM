@@ -26,12 +26,14 @@ of that contract:
 No GPU: the KV cache manager is stubbed down to the attributes both paths touch.
 """
 
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
 
+from tensorrt_llm._torch.models.modeling_gemma4mm import Gemma4InputProcessor
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm.inputs.registry import maybe_compute_mm_embed_cumsum
 
 pytestmark = pytest.mark.cpu_only
 
@@ -159,6 +161,59 @@ def probed_tokens_and_scope(mgr, req):
     args, _ = mgr.impl.probe_first_new_block_key.call_args
     scope, tokens = args[0], args[1]
     return list(tokens), scope
+
+
+def test_gemma4_vision_rematches_a_prefix_inside_an_image() -> None:
+    # The 26B/31B processor marks image tokens for bidirectional attention.
+    with patch("transformers.AutoProcessor.from_pretrained"):
+        processor = Gemma4InputProcessor(
+            "gemma4", Mock(text_config=Mock(use_bidirectional_attention="vision")), Mock()
+        )
+    req = make_request(range(32))
+    req.py_multimodal_data = {
+        "multimodal_embed_mask_cumsum": np.cumsum([0] * 4 + [1] * 20 + [0] * 8)
+    }
+    maybe_compute_mm_embed_cumsum(
+        req.get_tokens(), {"multimodal_data": req.py_multimodal_data}, processor
+    )
+    mgr = make_stub_manager()
+    mgr._early_freed_index_requests = set()
+    with patch.object(mgr.impl, "create_kv_cache") as create:
+        create.side_effect = lambda scope, tokens, **kwargs: Mock(
+            num_committed_tokens=min(8, len(tokens)), beam_width=1
+        )
+        assert mgr.prepare_context_cache(req) == 4
+        assert [len(call.args[1]) for call in create.call_args_list] == [31, 4]
+
+
+def test_image_prefix_rematch_preserves_mixed_precision_backoff() -> None:
+    req = make_request(range(1281))
+    req.py_multimodal_data = {
+        "mm_bidirectional_blocks": True,
+        "multimodal_embed_mask_cumsum": np.cumsum([0] * 1024 + [1] * 256 + [0]),
+    }
+    mgr = make_stub_manager(tokens_per_block=128)
+    mgr.mixed_precision_reuse = "recompute"
+    mgr.last_n = 512
+    mgr._mixed_precision_low_prefix_len = {}
+    mgr._early_freed_index_requests = set()
+    mgr._resume_and_restore = Mock(return_value=True)
+    with (
+        patch.object(KVCacheManagerV2, "_mixed_precision_high_groups", [0]),
+        patch.object(mgr.impl, "create_kv_cache") as create,
+    ):
+        # The first hit has its window, but the image-start match does not.
+        create.side_effect = [
+            Mock(
+                num_committed_tokens=depth,
+                beam_width=1,
+                is_active=False,
+                reuse_status=[Mock(group_id=0, complete=complete)],
+            )
+            for depth, complete in [(1152, True), (1024, False), (512, False)]
+        ]
+        assert mgr.prepare_context_cache(req) == 512
+        assert [len(call.args[1]) for call in create.call_args_list] == [1280, 1024, 512]
 
 
 class TestTokenParity:

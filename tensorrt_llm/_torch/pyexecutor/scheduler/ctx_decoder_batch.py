@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Optional, Sequence
 from tensorrt_llm.logger import logger
 
 from ..ced_replay import requires_full_decoder_prefill
+from ..llm_request import LlmRequest, bidirectional_runs, legal_chunk_end
 
 if TYPE_CHECKING:
     from .scheduler_v2 import KVCacheV2Scheduler
@@ -36,11 +37,14 @@ def window_rows(pos: int, chunk: int, prompt_len: int, window: int) -> int:
     return max(0, pos + chunk - max(pos, prompt_len - window))
 
 
-def hold_chunk(pos: int, chunk: int, prompt_len: int, window: int, unit: int) -> int:
+def hold_chunk(req: LlmRequest, pos: int, chunk: int, window: int, unit: int) -> int:
     """The chunk that keeps this pass out of the final window: cut back to the window start in
     chunk units, or 0 (hold the request whole) when less than a unit is left before it."""
+    prompt_len = req.prompt_len
     if window_rows(pos, chunk, prompt_len, window) == 0:
         return chunk
+    if bidirectional_runs(req):
+        return max(0, legal_chunk_end(req, pos, prompt_len - window, unit) - pos)
     room = prompt_len - window - pos
     cut = room // unit * unit if room > 0 else 0
     return min(cut, chunk) if cut >= unit else 0

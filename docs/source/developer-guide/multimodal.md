@@ -61,6 +61,31 @@ as each chunk completes. When KV reuse starts the prefill past items that were
 already bound, context-chunk item selection releases them first; whole-request
 selection keeps them until the request's next chunk completes.
 
+## Bidirectional Attention During Prefill
+
+Gemma 3 and Gemma 4 26B, 31B and Unified processors set
+`mm_bidirectional_blocks` so the decoder can attend to a whole image in one
+prefill chunk. Gemma 4 E2B and E4B use causal attention for media. Chunked
+prefill of a request with declared spans requires the V2 KV scheduler.
+If V1 is active, disable chunked prefill to admit the request.
+
+V2 ends chunks outside the spans at a scheduler-aligned position, a branch
+snapshot point, or the prompt end. For example, when Gemma 3 uses a 256-token
+sliding-window chunk unit, two images with no aligned cut between them must fit
+together in one chunk. The largest such interval must fit in `max_num_tokens`
+at admission. During scheduling it must also fit in the budget left after
+decode.
+
+V2 shortens a local or connector prefix hit that ends inside a declared span.
+For every request with declared spans, a connector offer received after the
+chunk is scheduled can advance its start only. The end stays fixed so encoder
+inputs and the token budget still cover that chunk. A connector that reuses
+image KV must include the image content identity in its cache keys.
+
+Gemma 4 Unified also declares its causal audio spans through this mechanism.
+Consequently, a prefix hit inside audio can require recomputation, and the
+chunk budget must accommodate the entire declared span.
+
 ## Item Metadata and Selection
 
 `item_refs` identifies processed items by modality and modality-local index, in
@@ -149,10 +174,7 @@ per item in `output_embedding_lengths`. The wrapper keys each item by the conten
 of its embeddings, any accompanying metadata (such as Qwen-VL's `image_grid_thw`,
 which sets the item's positions), and its `multi_modal_uuids` entry when one
 is given, so KV-cache reuse matches only identical embeddings. Attached
-requests fail for a processor that returns no record. Llama 4 is an exception
-for reuse because its forward keeps cached embeddings. A request
-that reuses the blocks of an identical attached image fails in
-`fuse_input_embeds` with a token-count mismatch.
+requests fail for a processor that returns no record.
 
 ## Onboarding a Model
 

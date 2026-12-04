@@ -60,7 +60,9 @@ from ..moe.fused_moe import (Llama4RenormalizeMoeRoutingMethod,
                              MoEWeightLoadingMode, create_moe)
 from ..speculative import SpecMetadata
 from ..utils import AuxStreamType, Fp4QuantizedTensor
-from .modeling_multimodal_utils import fuse_input_embeds
+from .modeling_multimodal_utils import (find_input_mm_embeds, fuse_input_embeds,
+                                        get_attached_multimodal_embeddings,
+                                        get_multimodal_embeddings)
 from .modeling_speculative import SpecDecOneEngineForCausalLM
 from .modeling_utils import (DecoderModel, DecoderModelForCausalLM,
                              EagerFusionConfig, moe_experts_quant_config,
@@ -1319,6 +1321,7 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
         self.image_token = self.processor.img_patch_token
         self.image_token_start_index = self.config.boi_token_index
         self.image_token_end_index = self.config.eoi_token_index
+        self.multimodal_hashing_supported = True
 
     @property
     def config(self) -> PretrainedConfig:
@@ -1516,13 +1519,23 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
             add_special_tokens=sampling_params.add_special_tokens,
             **truncate_kwargs)
         if images:
-            token_ids = processed["input_ids"].squeeze()
-            # Keep image_token_index in-vocab; mm positions are located by
-            # the model engine via ``torch.isin(input_ids, mm_token_ids)``.
-
-            multimodal_data = {}
-            multimodal_data["image"] = {
-                "pixel_values": processed["pixel_values"],
+            token_ids = processed["input_ids"].squeeze(0)
+            # Tiled images have several patch runs within one pair of image markers.
+            patches = (token_ids == self.image_token_index).cumsum(0)
+            starts = patches[token_ids == self.image_token_start_index]
+            ends = patches[token_ids == self.image_token_end_index]
+            if len(starts) != len(images) or len(ends) != len(images):
+                raise ValueError(
+                    "Expected one complete image token span per Llama 4 image")
+            multimodal_data = {
+                "image": {
+                    "pixel_values": processed["pixel_values"]
+                },
+                MULTIMODAL_ENCODER_ITEM_METADATA_KEY:
+                MultimodalItemMetadata(
+                    [("image", i) for i in range(len(images))],
+                    output_embedding_lengths=(ends - starts).tolist(),
+                ),
             }
             return token_ids.tolist(), {"multimodal_data": multimodal_data}
         else:
@@ -1607,12 +1620,12 @@ class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
         mm_embeds = []
         if len(multimodal_params) > 0:
             if not DISAGG:
-                mm_embeds = self.mm_encoder.forward(multimodal_params)
+                mm_embeds = get_multimodal_embeddings(self.mm_encoder.forward,
+                                                      multimodal_params)
             else:
-                mm_embeds = [
-                    multimodal_param.multimodal_data["multimodal_embedding"]
-                    for multimodal_param in multimodal_params
-                ]
+                mm_embeds = get_attached_multimodal_embeddings(
+                    multimodal_params)
+            mm_embeds = find_input_mm_embeds(mm_embeds, multimodal_params)
 
         input_ids, inputs_embeds = fuse_input_embeds(
             self.model.embed_tokens,

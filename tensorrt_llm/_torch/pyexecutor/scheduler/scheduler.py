@@ -26,9 +26,11 @@ from ..llm_request import (
     LlmRequest,
     LlmRequestState,
     MultimodalEncoderRequestState,
+    bidirectional_runs,
     get_mm_context_chunk_start,
     get_mm_items_for_chunk,
     get_mm_pending_items,
+    legal_chunk_end,
     make_mm_encoder_transient_cache_key,
     release_consumed_mm_items,
 )
@@ -1130,6 +1132,8 @@ class MultimodalScheduler(RequestScheduler):
             self._get_item_prompt_start(request, item_idx, begin),
             chunk.end,
         )
+        if bidirectional_runs(request):
+            return max(0, legal_chunk_end(request, begin, limit, unit_size) - begin)
         aligned_end = (limit // unit_size) * unit_size
         snapshot_end = max(
             (point for point in request.expect_snapshot_points if begin < point <= limit),
@@ -1278,6 +1282,10 @@ class MultimodalScheduler(RequestScheduler):
                 # A request that cannot run any chunk keeps the items of its
                 # smallest next chunk, so their outputs accumulate when they
                 # do not fit one encoder step together.
+                if not request.context_chunk_size and bidirectional_runs(request):
+                    # No legal cut before this item: every entry acquired through
+                    # it belongs to the same indivisible chunk.
+                    continue
                 kept_end = begin + (request.context_chunk_size or self.context_chunk_unit_size or 0)
                 final_items = set(get_mm_items_for_chunk(request, begin, kept_end))
                 for item_idx in chunk_items:

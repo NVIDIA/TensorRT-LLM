@@ -4,7 +4,9 @@
 import unittest
 from copy import deepcopy
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock, patch
 
 import torch
 from _torch.helpers import create_mock_cuda_graph_runner
@@ -18,7 +20,10 @@ import tensorrt_llm
 from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.models.modeling_llama import LlamaForCausalLM
+from tensorrt_llm._torch.models.modeling_llama import (
+    Llama4ForConditionalGeneration, Llama4InputProcessor, LlamaForCausalLM)
+from tensorrt_llm._torch.models.modeling_speculative import \
+    SpecDecOneEngineForCausalLM
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheManagerV2, _update_kv_cache_draft_token_location)
@@ -28,6 +33,9 @@ from tensorrt_llm._torch.speculative.interface import (SpecMetadata,
                                                        SpeculativeDecodingMode)
 from tensorrt_llm._torch.speculative.spec_tree_manager import SpecTreeManager
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.inputs.multimodal import (MultimodalParams,
+                                            MultimodalRuntimeData)
+from tensorrt_llm.inputs.registry import create_input_processor_with_hash
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -88,6 +96,76 @@ def reduce_llama_config(mem_for_full_model: int,
 
 
 class TestLlama(unittest.TestCase):
+
+    def test_llama4_keys_tiled_images_for_kv_reuse(self) -> None:
+        processor = Llama4InputProcessor.__new__(Llama4InputProcessor)
+        processor._config = SimpleNamespace(vocab_size=16)
+        processor.image_token_index = 7
+        processor.image_token_start_index = 8
+        processor.image_token_end_index = 9
+        # The second image contains three runs separated by tile markers.
+        processor._processor = Mock(
+            spec=(),
+            return_value={
+                "input_ids": torch.tensor([[8, 7, 9, 1, 8, 7, 2, 7, 3, 7, 9]]),
+                "pixel_values": torch.zeros(4, 3, 8, 8),
+            })
+        processor.multimodal_hashing_supported = True
+        process = create_input_processor_with_hash(processor)
+        pixels = [torch.zeros(3, 8, 8), torch.ones(3, 8, 16)]
+        inputs = {"prompt": "", "multi_modal_data": {"image": pixels}}
+        _, first = process(inputs, tensorrt_llm.SamplingParams())
+        pixels[1] = torch.zeros_like(pixels[1])
+        _, changed = process(inputs, tensorrt_llm.SamplingParams())
+        assert first is not None and changed is not None
+        layout = first["multimodal_input"]
+        assert layout.multimodal_lengths == [1, 3]
+        assert layout.multimodal_run_positions == [1, 5, 7, 9]
+        assert layout.multimodal_item_run_cu_offsets == [0, 1, 4]
+        keys = changed["multimodal_input"].multimodal_hashes
+        assert layout.multimodal_hashes[0] == keys[0]
+        assert layout.multimodal_hashes[1] != keys[1]
+
+    @parameterized.expand([("local", True), ("attached", False)])
+    def test_llama4_image_embeddings_in_prefill_chunk(
+            self, _: str, has_local_mm_encoder: bool) -> None:
+        model = Llama4ForConditionalGeneration.__new__(
+            Llama4ForConditionalGeneration)
+        torch.nn.Module.__init__(model)
+        model.model_config = SimpleNamespace(
+            has_local_mm_encoder=has_local_mm_encoder)
+        model._mm_token_ids = torch.tensor([7], dtype=torch.int32)
+        model.model = torch.nn.Module()
+        model.model.embed_tokens = torch.nn.Embedding(8, 2, device="cuda")
+        model.mm_encoder = torch.nn.Module()
+        embeddings = torch.arange(8, dtype=torch.float32,
+                                  device="cuda").reshape(4, 2)
+        data = {
+            "image": {}
+        } if has_local_mm_encoder else {
+            "multimodal_embedding": embeddings
+        }
+        # The prefix ends after the first patch, and the chunk ends before the last.
+        prompt = torch.tensor([7, 7, 2, 7, 7], dtype=torch.int32)
+        runtime = MultimodalRuntimeData(1, 4, (prompt == 7).cumsum(0))
+        input_ids = prompt[1:4].cuda()
+        with patch.object(model.mm_encoder, "forward", return_value=[embeddings]) as encode, \
+             patch.object(SpecDecOneEngineForCausalLM, "forward") as decoder:
+            model.forward(SimpleNamespace(num_contexts=1),
+                          input_ids=input_ids,
+                          multimodal_params=[
+                              MultimodalParams(multimodal_data=data,
+                                               multimodal_runtime=runtime)
+                          ],
+                          mm_token_indices=torch.tensor([0, 2], device="cuda"),
+                          text_token_indices=torch.tensor([1], device="cuda"))
+        assert encode.call_count == int(has_local_mm_encoder)
+        expected = model.model.embed_tokens(input_ids)
+        expected[[0, 2]] = embeddings[1:3]
+        torch.testing.assert_close(decoder.call_args.args[3],
+                                   expected,
+                                   rtol=0,
+                                   atol=0)
 
     @parameterized.expand([None, "FP8"])
     def test_llama_sanity(self, quant_algo):

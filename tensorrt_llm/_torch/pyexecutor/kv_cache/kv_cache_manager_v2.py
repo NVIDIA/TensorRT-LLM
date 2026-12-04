@@ -147,7 +147,10 @@ from ..kv_cache_stats import (
 from ..llm_request import (
     LlmRequest,
     LlmRequestState,
+    bidirectional_runs,
+    clip_to_bidirectional_runs,
     get_draft_token_length,
+    legal_chunk_end,
     rewind_context_after_cache_drop,
 )
 from ..resource_manager import (
@@ -7515,7 +7518,7 @@ class KVCacheManagerV2(BaseResourceManager):
     def prepare_context_cache(self, req: LlmRequest, reuse_limit: int | None = None) -> int | None:
         """Create/resume a context cache without touching request cursors. ``reuse_limit``
         caps the claimed depth while retaining its lookahead evidence; the returned
-        match lets the scheduler check both pools agree.
+        match stops outside bidirectional token runs and lets the scheduler check both pools agree.
         """
         if req.is_first_context_chunk:
             if self.conversation_manager is not None:
@@ -7564,16 +7567,23 @@ class KVCacheManagerV2(BaseResourceManager):
                     and not self.is_draft
                     else 0
                 )
-                while (
-                    window_limit := self._mixed_precision_reuse_limit(req, kv_cache, back_off)
-                ) is not None:
+                runs = bidirectional_runs(req) if kv_cache.num_committed_tokens else []
+                while True:
+                    matched = kv_cache.num_committed_tokens
+                    limit = self._mixed_precision_reuse_limit(req, kv_cache, back_off)
+                    if limit is None:
+                        limit = matched
+                    else:
+                        back_off = 0
+                    limit = clip_to_bidirectional_runs(runs, limit)
+                    if limit == matched:
+                        break
                     self._remove_kv_cache(req.py_request_id)
-                    tokens = self._context_reuse_tokens(req, window_limit)
+                    tokens = self._context_reuse_tokens(req, limit)
                     num_lookup_tokens = len(tokens)
                     kv_cache = create(tokens)
                     if kv_cache is None:
                         return None
-                    back_off = 0
                 if locality_domain_id is not None:
                     # Only localized placement has a domain to honor; the non-localized
                     # path leaves locality_domain_id None and has nothing to check.
@@ -8236,6 +8246,8 @@ class KVCacheManagerV2(BaseResourceManager):
         limit = self.context_reuse_claim_limit(req)
         if limit is not None:
             end = min(end, limit)
+        if bidirectional_runs(req):
+            end = legal_chunk_end(req, local_end, end, self.tokens_per_block)
         if end <= local_end:
             self.kv_connector_manager.release_prefix_reservation(req)
             return
@@ -8325,11 +8337,8 @@ class KVCacheManagerV2(BaseResourceManager):
 
         Returns whether the request's chunk was moved.
 
-        The offer is clamped twice: to ``prompt_len - 1``, because the first
-        generation step consumes the last prompt token's activations, and to
-        what this iteration's pages can cover. Only the honoured amount is
-        committed, so the connector is never told to write into a page that
-        does not exist.
+        Leave the last prompt token for logits and commit only the part the
+        allocated pages and the scheduled multimodal window can serve.
         """
         if not self._connector_may_serve(req) or req.py_connector_allocation_reported:
             return False
@@ -8466,6 +8475,12 @@ class KVCacheManagerV2(BaseResourceManager):
         scheduler_chunk = req.context_chunk_size
         chunk_end = min(local_end + scheduler_chunk, prompt_len)
 
+        if bidirectional_runs(req):
+            # Encoder item selection, context holds and the token budget already apply
+            # to this chunk. A late offer can shorten it only from the left.
+            offered_end = legal_chunk_end(
+                req, local_end, min(offered_end, chunk_end - 1), tokens_per_block
+            )
         candidates = []
         if offered_end < chunk_end:
             candidates.append((offered_end, chunk_end))

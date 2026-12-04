@@ -203,12 +203,9 @@ class BaseMultimodalInputProcessor(ABC):
         return MULTIMODAL_PLACEHOLDER_REGISTRY.get_registered_modalities(
             resolve_top_level_model_type(config))
 
-    # Whether multimodal soft-token runs need bidirectional attention spanning
-    # the full block. When True, the chunked-prefill scheduler must keep each
-    # MM block intact within a single iteration (snap-up or snap-down at chunk
-    # boundaries) so the second half does not attend to a frozen first half.
-    # Default False: most VLMs (Llava, Qwen-VL) use causal attention over MM
-    # tokens and tolerate splitting. Gemma4 sets True.
+    # Bidirectional tokens attend to later tokens in the same run. The V2
+    # scheduler keeps each declared run in one chunk and the KV manager
+    # shortens any prefix match that ends inside it.
     mm_bidirectional_blocks: ClassVar[bool] = False
 
     # Whether the subclass implements the tokenized+MM fast path — i.e. both
@@ -1476,7 +1473,7 @@ def create_input_processor(
 def _mm_data_to_counts(mm_data: Dict[str, Any]) -> Dict[str, int]:
     """Normalize multimodal data to per-key counts (each value as list length)."""
     mm_items = {
-        k: (v if isinstance(v, list) else [v])
+        k: (v if isinstance(v, (list, tuple)) else [v])
         for k, v in mm_data.items()
     }
     return {k: len(v) for k, v in mm_items.items()}
@@ -1647,7 +1644,8 @@ def create_input_processor_with_hash(
             "get_mm_item_metadata() returning MultimodalItemMetadata instead.")
 
     def multimodal_hashing_process(
-        inputs: TextPrompt, sampling_params: SamplingParams
+        inputs: TextPrompt, sampling_params: SamplingParams, mm_data: Dict[str,
+                                                                           Any]
     ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
         """
         Process multimodal hashing for media tokens if possible.
@@ -1662,9 +1660,6 @@ def create_input_processor_with_hash(
         derived cache digest and is preserved as the external identity in KV
         cache events.
         """
-        assert 'multi_modal_data' in inputs, "multi_modal_data must be provided for hashing support."
-        mm_data = inputs['multi_modal_data']
-
         # Extract optional UUIDs (can be None, or dict with same structure as mm_data)
         mm_uuids = inputs.get('multi_modal_uuids', None)
 
@@ -1803,10 +1798,13 @@ def create_input_processor_with_hash(
             if isinstance(items, (list, tuple)) and len(items) > 1:
                 _validate_media_representations(modality, items)
         # Any subset of the supported modalities is eligible for hashing.
-        # ``None`` payloads are skipped so an empty bucket doesn't gate off
-        # hashing for the modalities that are actually present.
-        modalities = [m for m, d in mm_data.items() if d is not None]
-        if modalities and all(m in MEDIA_MODALITIES for m in modalities):
+        # Empty media buckets also occur in text-only requests.
+        mm_data = {
+            m: d
+            for m, d in mm_data.items()
+            if d is not None and not (isinstance(d, (list, tuple)) and not d)
+        }
+        if mm_data and all(m in MEDIA_MODALITIES for m in mm_data):
             if input_processor.multimodal_hashing_supported is not None:
                 use_multimodal_hashing = input_processor.multimodal_hashing_supported
             else:
@@ -1817,7 +1815,7 @@ def create_input_processor_with_hash(
         if try_multimodal_hashing or use_multimodal_hashing:
             try:
                 prompt_token_ids, extra_processed_inputs = multimodal_hashing_process(
-                    inputs, sampling_params)
+                    inputs, sampling_params, mm_data)
                 if try_multimodal_hashing:
                     # if trying for first time, set the flag to True
                     input_processor.multimodal_hashing_supported = True

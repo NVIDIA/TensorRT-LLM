@@ -14,7 +14,8 @@
 # limitations under the License.
 
 import math
-from typing import TYPE_CHECKING, Any, Dict, Literal, Optional, Tuple
+from typing import (TYPE_CHECKING, Any, Dict, Iterable, Literal, Optional,
+                    Tuple, cast)
 
 import torch
 import triton
@@ -94,8 +95,8 @@ def build_gemma_attention_mask(
             runs of the same vision type attend bidirectionally. A strided
             input is supported; trailing generation tokens are ignored.
         context_lengths: Number of new tokens for each context request.
-        prefix_lengths: Cached token counts in the same request order. Chunk
-            boundaries must not split a vision blob, as in the model caller.
+        prefix_lengths: Cached token counts in the same request order. V2
+            schedules complete vision runs in the new context tokens.
         sliding_window: Exclusive lower attention-window bound, or None.
 
     Returns:
@@ -137,11 +138,13 @@ def build_gemma_attention_mask(
 _MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS = 8192
 
 
-def _use_compact_image_mask_for_lengths(context_lengths: list[int]) -> bool:
-    """Select compact masks using sum(length squared) / sum(length)."""
+def _use_compact_image_mask_for_lengths(context_lengths: list[int],
+                                        prefix_lengths: list[int]) -> bool:
+    """Select compact masks using the number of key columns per query."""
     total_tokens = sum(context_lengths)
     return total_tokens > 0 and sum(
-        length * length for length in context_lengths
+        q * (p + q)
+        for q, p in zip(context_lengths, prefix_lengths, strict=True)
     ) >= _MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS * total_tokens
 
 
@@ -514,10 +517,9 @@ class Gemma3ForCausalLM(DecoderModelForCausalLM[Gemma3TextModel,
                                           effective_sliding_window).view(
                                               length, length)
 
-    # Image blobs cannot be split by chunked prefill or partial prefix reuse.
     @staticmethod
     def _get_image_context_lengths(
-            attn_metadata: AttentionMetadata) -> list[int]:
+            attn_metadata: AttentionMetadata) -> tuple[list[int], list[int]]:
         num_contexts = attn_metadata.num_contexts
         assert num_contexts > 0, "There should be at least one context request in the batch for custom mask."
 
@@ -528,11 +530,7 @@ class Gemma3ForCausalLM(DecoderModelForCausalLM[Gemma3TextModel,
             if attn_metadata.kv_cache_params is not None and
             attn_metadata.kv_cache_params.num_cached_tokens_per_seq is not None
             else [0] * num_contexts)
-        assert not any(cached_token_lens), (
-            "cached_token_lens should be 0 for context requests since chunked prefill "
-            "and kv cache reuse must be disabled.")
-
-        return context_lens
+        return context_lens, cached_token_lens
 
     def get_attention_mask(
             self,
@@ -558,8 +556,8 @@ class Gemma3ForCausalLM(DecoderModelForCausalLM[Gemma3TextModel,
             A flattened boolean mask of shape (sum(q_len[i] * k_len[i] for i in range(batch_size)).
         """
 
-        context_lens = self._get_image_context_lengths(attn_metadata)
-        cached_token_lens = [0] * len(context_lens)
+        context_lens, cached_token_lens = self._get_image_context_lengths(
+            attn_metadata)
 
         # Create masks for context requests.
         return build_gemma_attention_mask(image_token_mask, context_lens,
@@ -584,18 +582,24 @@ class Gemma3ForCausalLM(DecoderModelForCausalLM[Gemma3TextModel,
         global_variable_window_token_starts = None
         variable_window_token_ends = None
         if image_token_mask is not None:
-            context_lens = self._get_image_context_lengths(attn_metadata)
+            context_lens, cached_token_lens = self._get_image_context_lengths(
+                attn_metadata)
+            layers = cast(Iterable[Gemma3DecoderLayer], self.model.layers)
             # Both global and sliding layers consume bounds; each backend must
             # support them under its current per-layer quantization settings.
-            if (_use_compact_image_mask_for_lengths(context_lens) and all(
-                    layer.self_attn.attn.supports_variable_window(attn_metadata)
-                    for layer in self.model.layers)):
+            if (_use_compact_image_mask_for_lengths(
+                    context_lens, cached_token_lens) and all(
+                        layer.self_attn.attn.supports_variable_window(
+                            attn_metadata) for layer in layers)):
                 local_starts, ends = [], []
                 offset = 0
-                for length in context_lens:
+                for length, prefix_len in zip(context_lens,
+                                              cached_token_lens,
+                                              strict=True):
                     starts, stop = build_gemma_context_variable_window(
                         image_token_mask[offset:offset + length].to(
-                            torch.int32), self.config.sliding_window)
+                            torch.int32), self.config.sliding_window,
+                        prefix_len)
                     local_starts.append(starts)
                     ends.append(stop)
                     offset += length
