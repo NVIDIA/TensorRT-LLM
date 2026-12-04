@@ -2209,8 +2209,14 @@ class Sender(SenderBase):
                 # This worker cannot prove what a previous session submitted.
                 self._send_aux_failed(write_meta)
             return
-        aux_task = session.aux_task
-        assert aux_task is not None, f"aux_task is None for session {write_meta.unique_rid}"
+        aux_task = write_meta.task
+        if session.aux_task is not aux_task:
+            # A queued result may outlive its session and the wire ID may be reused.
+            # Only settle the original task; the replacement owns its own publication.
+            if owned:
+                aux_task.retire_unsubmitted_physical_operation(write_meta.peer_rank)
+            return
+        assert isinstance(aux_task, AuxSendTask)
         if not owned:
             with session.lock:
                 peer = write_meta.peer_rank
