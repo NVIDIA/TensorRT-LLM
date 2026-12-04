@@ -89,10 +89,20 @@ Skip **all** dev disagg cases that match **DeepSeek R1** (any variant: `deepseek
 
 **Contract:** the sync is **idempotent**. Running it twice with no upstream change MUST produce zero file diffs. If a run produces new files when dev has not changed, the identity key is wrong — fix the key computation, do not commit the spurious files.
 
-### Disagg canonical identity key (STRICT — 19 fields only)
+### SKU is part of every identity key
+
+QA keeps one single-SKU config per platform (see the Platform mapping rule), so a `gb200_...` and a `gb300_...` config of the same workload are two different tests. Both keys below therefore start with field 0, `sku`:
+
+- **QA config:** one key per entry of `metadata.supported_gpus` (a single-SKU config has exactly one key).
+- **Dev config:** one key per QA target SKU from the Platform mapping rule (B200/GB200 source → GB200 and GB300; GB300-only → GB300; DeepSeek 128k8k `pp4` → GB300, `pp8` → GB200). A dev case is NEW for exactly the SKUs whose key is missing on the QA side, and only those configs are created.
+- **Agg key from a disagg ctx:** inherits the SKU of the disagg config, so each SKU gets its own aggregated config.
+- **Duplicate check:** two configs with the same key (same SKU and same workload fields) are duplicates; a GB200/GB300 pair of one workload is not.
+
+### Disagg canonical identity key (STRICT — `sku` + 19 fields only)
 
 Compute this tuple from each disagg YAML. Normalize case and defaults as specified. Two YAMLs producing the same tuple are the **same test** — do not create a second QA case.
 
+0. `sku` — see "SKU is part of every identity key"
 1. `model_name` — normalize: lowercase, unify `-` / `_` for comparison only (`DeepSeek-R1` ≡ `deepseek_r1` ≡ `deepseek-r1`); keep actual filenames untouched
 2. `precision` — lowercased (`fp4`, `fp8`, `bf16`, …)
 3. `benchmark.input_length`
@@ -113,10 +123,11 @@ Compute this tuple from each disagg YAML. Normalize case and defaults as specifi
 18. `gen.moe_config.backend` (empty if absent)
 19. `speculative_config.decoding_type` + `speculative_config.num_nextn_predict_layers` as a `(type, depth)` pair; `("", 0)` if absent (covers MTP depth)
 
-### Agg canonical identity key (STRICT — 10 fields only)
+### Agg canonical identity key (STRICT — `sku` + 10 fields only)
 
 For agg generation from QA's own disagg ctx configs, compute this tuple. De-dup QA disagg ctx sides by it, and compare against existing QA agg YAMLs by it.
 
+0. `sku` — the source disagg config's SKU (for an existing agg YAML: each entry of its `metadata.supported_gpus`)
 1. `model_name` (normalized)
 2. `precision`
 3. `benchmark.input_length`
@@ -229,7 +240,7 @@ If a run without writes is heading past 5 minutes, something is wrong — you ar
 ### Phase 2: Comparison
 
 **2A — Disagg sync comparison (dev → QA):**
-Use the **Disagg canonical identity key (STRICT — 19 fields)** defined in the "Strict Canonical Identity Keys" section. Compute the key for every dev disagg YAML and every QA disagg YAML using the same normalization on both sides. Compare **only** by identity key — never by filename, tuning knobs, KV cache settings, transport backend, or concurrency.
+Use the **Disagg canonical identity key (STRICT — `sku` + 19 fields)** defined in the "Strict Canonical Identity Keys" section. Compute the key for every dev disagg YAML and every QA disagg YAML using the same normalization on both sides. Compare **only** by identity key — never by filename, tuning knobs, KV cache settings, transport backend, or concurrency.
 
 - Same key in QA → **EXISTING**, skip. No copy, no test-list change.
 - No matching key in QA → **NEW**, sync (copy + test-list entry).
@@ -238,7 +249,7 @@ Use the **Disagg canonical identity key (STRICT — 19 fields)** defined in the 
 The set of NEW cases emitted by Phase 2A MUST equal `disagg_delta` computed in Phase 0. If it does not, the key computation is inconsistent between Phase 0 and Phase 2A — fix it before proceeding.
 
 **2B — Agg generation comparison (QA disagg → QA agg):**
-Use the **Agg canonical identity key (STRICT — 10 fields)** defined in the "Strict Canonical Identity Keys" section. The previous 13-field key included `max_batch_size`, `max_num_tokens`, `max_seq_len`, `kv_cache_config.dtype`, and `kv_cache_config.enable_block_reuse` — those are **tuning knobs, not coverage**, and caused spurious regeneration when they drifted between disagg cases or between a disagg ctx and an already-generated agg YAML. They are now **REMOVED** from the key.
+Use the **Agg canonical identity key (STRICT — `sku` + 10 fields)** defined in the "Strict Canonical Identity Keys" section. The previous 13-field key included `max_batch_size`, `max_num_tokens`, `max_seq_len`, `kv_cache_config.dtype`, and `kv_cache_config.enable_block_reuse` — those are **tuning knobs, not coverage**, and caused spurious regeneration when they drifted between disagg cases or between a disagg ctx and an already-generated agg YAML. They are now **REMOVED** from the key.
 
 Procedure:
 1. Extract the ctx side of every QA disagg YAML and compute the agg identity key for each. Group by key — one group = one unique ctx config.
@@ -273,8 +284,7 @@ metadata:
   precision: <from ctx>
   model_dir_name: <from ctx>
   supported_gpus:
-    - GB200
-    - GB300
+    - <sku of the source disagg config: GB200 or GB300 — one SKU only>
   benchmark_type: <isl-osl, e.g. "1k1k">
 slurm:
   partition: <partition>
@@ -446,7 +456,7 @@ Before finalizing:
 2a. Verify every test list entry starts with `aggr-ctx_only-` (no `_upload`) and its `<cfg>` segment matches an existing YAML basename in `tests/scripts/perf/aggregated/`.
 3. Verify every generated agg YAML's ctx parallelism (TP × PP × CP) fits within `hardware.gpus_per_node` or spans an integer number of nodes.
 4. Verify test list entries match the format of existing entries and are placed per the "Test-list placement rule" (single-SKU GB200/GB300 cases in exactly one lane block of their SKU, no new unconditioned block for them).
-5. Verify no duplicate entries were introduced. Use the **strict canonical identity keys** (19-field for disagg, 10-field for agg) from the "Strict Canonical Identity Keys" section — NOT a full-config match and NOT a filename match. After the run, the set of identity keys in `perf/disaggregated/` must have **no duplicates**, and likewise for `perf/aggregated/`. Explicitly check that no two files (either pre-existing or just-written) hash to the same key.
+5. Verify no duplicate entries were introduced. Use the **strict canonical identity keys** (`sku` + 19 fields for disagg, `sku` + 10 fields for agg; a GB200/GB300 pair of one workload has two different keys) from the "Strict Canonical Identity Keys" section — NOT a full-config match and NOT a filename match. After the run, the set of identity keys in `perf/disaggregated/` must have **no duplicates**, and likewise for `perf/aggregated/`. Explicitly check that no two files (either pre-existing or just-written) hash to the same key.
 5a. **Idempotency check:** after Phase 3 completes, recompute `disagg_delta` and `agg_delta` (the Phase 0 sets) against the now-updated QA directories. Both MUST be empty. If either is non-empty, a file was written whose identity key still reads as "not in QA" — which means the identity key computation used during write disagrees with the one used during verification. Fix the inconsistency; do not commit the run.
 5b. **No-op contract check (narrow scope):** if Phase 0 determined `disagg_delta ∪ agg_delta = ∅`, confirm that zero YAMLs were written under `tests/scripts/perf/` and zero test-list lines were added/removed from `llm_perf_multinode.yml`. The two HTML reports at the repo root (`perf_test_sync_report.html`, `llm_multi_node_gpu_hours.html`) are EXPECTED to change on every run (fresh timestamp + totals); their modification is not a no-op violation.
 6. Verify the HTML report accurately reflects all changes made, including dedup groupings. (Do NOT include any `submit.py` / `DISAGG_CONFIG_FOLDER` contract warning in the report — that is obsolete; QA uses `AGG_CONFIG_FOLDER`.)
