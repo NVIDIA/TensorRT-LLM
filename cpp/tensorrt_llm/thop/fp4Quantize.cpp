@@ -23,6 +23,7 @@
 #include "tensorrt_llm/thop/thUtils.h"
 
 #include <ATen/cuda/EmptyTensor.h>
+#include <c10/cuda/CUDAGuard.h>
 
 #include <cuda_fp16.h>
 
@@ -50,6 +51,7 @@ std::tuple<at::Tensor, at::Tensor> fp4_quantize_sm_budget(at::Tensor const& self
 {
     CHECK_TH_CUDA(self);
     CHECK_CONTIGUOUS(self);
+    c10::cuda::CUDAGuard const deviceGuard(self.device());
     if (sfUseUE8M0)
     {
         TORCH_CHECK(sfVecSize == 32, "sfVecSize can only be 32, when sfUseUE8M0 is true");

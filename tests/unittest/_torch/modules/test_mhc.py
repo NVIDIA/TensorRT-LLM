@@ -3732,17 +3732,15 @@ def test_sm103_alt_hidden_and_pcn_guards(monkeypatch):
     torch.testing.assert_close(sq_store_s[::2], sq_st_ref, rtol=1e-5, atol=1e-4)
     torch.testing.assert_close(sq_store_f[::2], sq_st_ref, rtol=1e-5, atol=1e-4)
     assert torch.all(sq_store_s[1::2] == -7.0) and torch.all(sq_store_f[1::2] == -7.0)
-    with pytest.raises(ValueError, match="out_sq_buf"):
-        mhc_post_collapse_norm(
-            x5,
-            res5,
-            post5,
-            comb5,
-            pre5,
-            w5,
-            V41_RMS_NORM_EPS,
-            out_sq_buf=torch.empty((12,), device="cuda", dtype=torch.bfloat16),
-        )
+    for bad_buf in (
+        torch.empty((12,), device="cuda", dtype=torch.bfloat16),
+        torch.empty((12, 1), device="cuda", dtype=torch.float32),
+        torch.empty((11,), device="cuda", dtype=torch.float32),
+    ):
+        with pytest.raises(ValueError, match="out_sq_buf"):
+            mhc_post_collapse_norm(
+                x5, res5, post5, comb5, pre5, w5, V41_RMS_NORM_EPS, out_sq_buf=bad_buf
+            )
 
     # Padded routing scores ([2, 3] for topk=2) and padded indices ([2, 3] for 2-slot FP4 plane)
     # must match between SM103 fast path and fallback without reading padding columns.
@@ -3784,6 +3782,35 @@ def test_sm103_alt_hidden_and_pcn_guards(monkeypatch):
         mp.setattr(mhc_lowm, "_sm103_mhc_supported", lambda: False)
         fb_idx_fin = mcp_idx.finalize()
     torch.testing.assert_close(sm103_idx_fin.float(), fb_idx_fin.float(), rtol=2e-2, atol=5e-2)
+
+    # Strided BF16 combine plane (non-unit inner stride) must finalize without uint8 view error.
+    wide_bf16 = torch.randn(2, 2, V41_REAL_HIDDEN_SIZE * 2, device="cuda", dtype=torch.bfloat16)
+    strided_bf16 = wide_bf16[:, :, ::2]
+    assert strided_bf16.stride(-1) == 2
+    mcp_strided = MoeCombinePlane(shared=x2, combine_quant=strided_bf16, combine_format="bf16")
+    expected_strided = (strided_bf16.float().sum(1) + x2.float()).to(torch.bfloat16)
+    assert torch.equal(mcp_strided.finalize(), expected_strided)
+
+    # Padded FP4 data/scale column widths must match between native SM103 and PyTorch fallback.
+    q_fp4_wide = torch.randint(
+        0, 256, (2, 2, V41_REAL_HIDDEN_SIZE // 2 + 8), device="cuda", dtype=torch.uint8
+    )
+    sf_fp4_wide = (torch.rand(2, 2, V41_REAL_HIDDEN_SIZE // 16 + 1, device="cuda") + 0.1).to(
+        torch.bfloat16
+    )
+    mcp_wide_fp4 = MoeCombinePlane(
+        shared=x2,
+        combine_quant=q_fp4_wide,
+        combine_sf=sf_fp4_wide,
+        topk_indices=idx_pad,
+        combine_format="16e2m1xbf16",
+        num_experts=384,
+    )
+    sm103_wide_fin = mcp_wide_fp4.finalize()
+    with monkeypatch.context() as mp:
+        mp.setattr(mhc_lowm, "_sm103_mhc_supported", lambda: False)
+        fb_wide_fin = mcp_wide_fp4.finalize()
+    torch.testing.assert_close(sm103_wide_fin.float(), fb_wide_fin.float(), rtol=2e-2, atol=5e-2)
 
     # Non-bf16 MoeSharedAdd.routed must fall back cleanly to finalize() instead of misreading bytes.
     routed_fp32 = torch.randn(12, V41_REAL_HIDDEN_SIZE, device="cuda", dtype=torch.float32)
@@ -4061,25 +4088,41 @@ def test_sm103_qnorm_80t_and_v256_quant_exact(monkeypatch):
         written[valid_slots] = True
         assert torch.all(swa_pool[~written] == sentinel)
 
-        # Out-of-range RoPE positions must skip SWA publication without OOB cosSin reads.
-        if m_swa == 1024:
-            untouched = (~written).nonzero().reshape(-1)
-            s0, s1 = int(untouched[0].item()), int(untouched[1].item())
-            oob_pool = torch.full((pool_rows, 528), sentinel, device="cuda", dtype=torch.uint8)
-            oob_pos = positions.clone()
-            oob_pos[0] = m_swa + 5
-            oob_pos[1] = -3
-            oob_slots = swa_slots.clone()
-            oob_slots[0] = s0
-            oob_slots[1] = s1
-            assert (
-                csa2_proj.fused_qnorm_mxfp8_swa_scatter(
-                    comb, w_q, 1e-6, kv_w, 1e-6, oob_pos, cos_sin, oob_pool, oob_slots
-                )
-                is not None
+        # Out-of-range RoPE positions (exact boundaries `m_swa` and `-1`) must skip SWA publication
+        # in both small-batch (1024) and large-batch (2100) specializations, while adjacent valid
+        # position `m_swa - 1` must still match standalone scatter bit-for-bit.
+        untouched = (~written).nonzero().reshape(-1)
+        s0, s1, s2 = (
+            int(untouched[0].item()),
+            int(untouched[1].item()),
+            int(untouched[2].item()),
+        )
+        oob_pool = torch.full((pool_rows, 528), sentinel, device="cuda", dtype=torch.uint8)
+        oob_pos = positions.clone()
+        oob_pos[0] = m_swa
+        oob_pos[1] = -1
+        oob_pos[2] = m_swa - 1
+        oob_slots = swa_slots.clone()
+        oob_slots[0] = s0
+        oob_slots[1] = s1
+        oob_slots[2] = s2
+        assert (
+            csa2_proj.fused_qnorm_mxfp8_swa_scatter(
+                comb, w_q, 1e-6, kv_w, 1e-6, oob_pos, cos_sin, oob_pool, oob_slots
             )
-            assert torch.all(oob_pool[s0] == sentinel)
-            assert torch.all(oob_pool[s1] == sentinel)
+            is not None
+        )
+        assert torch.all(oob_pool[s0] == sentinel)
+        assert torch.all(oob_pool[s1] == sentinel)
+        ref_edge_pool = torch.full((pool_rows, 528), sentinel, device="cuda", dtype=torch.uint8)
+        store_rows(
+            ref_edge_pool,
+            torch.tensor([s2], device="cuda", dtype=torch.int64),
+            comb[2:3, 1280:],
+            "swa",
+            RowTransform(norm=(kv_w, 1e-6), rope=(oob_pos[2:3], cos_sin, 64)),
+        )
+        assert torch.equal(oob_pool[s2], ref_edge_pool[s2])
 
 
 @requires_cuda
@@ -4149,6 +4192,7 @@ def test_sm103_mega_mhc_fused_skip_bf16_and_cuda_graph(monkeypatch):
             mxfp8=True,
             skip_bf16=True,
         )
+        seen_y_bf16.clear()
         with torch.cuda.graph(graph, stream=stream):
             *cg_out, (cg_q8, cg_sf8) = module.fused_hc_lagged(
                 x_prev,
@@ -4161,11 +4205,252 @@ def test_sm103_mega_mhc_fused_skip_bf16_and_cuda_graph(monkeypatch):
                 mxfp8=True,
                 skip_bf16=True,
             )
+    assert seen_y_bf16 and not any(seen_y_bf16)
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(cg_out[0], s_out[0])
     assert torch.equal(cg_q8.view(torch.uint8), s_q8.view(torch.uint8))
     assert torch.equal(cg_sf8.view(torch.uint8), s_sf8.view(torch.uint8))
+
+
+@requires_cuda
+def test_sm103_ops_non_current_cuda_device():
+    """All 6 SM103 wrappers set CUDAGuard when launching device-1 tensors while device 0 is active."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("Requires at least 2 CUDA devices")
+    dev1 = torch.device("cuda:1")
+    orig_dev = torch.cuda.current_device()
+    try:
+        with torch.cuda.device(dev1):
+            _require_sm103_mhc()
+            torch.manual_seed(77)
+            m, hidden = 12, V41_REAL_HIDDEN_SIZE
+            res_flat = torch.randn(m, 4 * hidden, device=dev1, dtype=torch.bfloat16) * 0.25
+            coef_w = torch.randn(24, 4 * hidden, device=dev1, dtype=torch.float32) * 0.02
+            coef_scale = torch.tensor([0.5, 0.5, 0.5], device=dev1, dtype=torch.float32)
+            coef_base = torch.zeros(24, device=dev1, dtype=torch.float32)
+            pre_ref = torch.empty((m, 4), device=dev1, dtype=torch.float32)
+            post_ref = torch.empty((m, 4), device=dev1, dtype=torch.float32)
+            comb_ref = torch.empty((m, 16), device=dev1, dtype=torch.float32)
+            torch.ops.trtllm.mhc_coef_sm103(
+                res_flat,
+                coef_w,
+                coef_scale,
+                coef_base,
+                pre_ref,
+                post_ref,
+                comb_ref,
+                20,
+                1e-6,
+                1e-6,
+                1e-6,
+                2.0,
+                False,
+                False,
+            )
+
+            x = torch.randn(m, hidden, device=dev1, dtype=torch.bfloat16) * 0.25
+            norm_w = (torch.rand(hidden, device=dev1, dtype=torch.float32) + 0.5).to(torch.bfloat16)
+            res_out_ref = torch.empty_like(res_flat)
+            li_ref = torch.empty_like(x)
+            torch.ops.trtllm.mhc_post_collapse_norm_sm103(
+                x,
+                res_flat,
+                post_ref,
+                comb_ref,
+                pre_ref,
+                norm_w,
+                res_out_ref,
+                li_ref,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1e-6,
+                0,
+                0,
+                0,
+                True,
+                False,
+                True,
+                0,
+                False,
+                5,
+                False,
+            )
+
+            q_fp4 = torch.randint(0, 256, (m, 2, hidden // 2), device=dev1, dtype=torch.uint8)
+            sf_fp4 = (torch.rand(m, 2, hidden // 16, device=dev1) + 0.1).to(torch.bfloat16)
+            idx_fp4 = torch.zeros((m, 2), device=dev1, dtype=torch.int32)
+            red_ref = torch.empty((m, hidden), device=dev1, dtype=torch.bfloat16)
+            torch.ops.trtllm.mhc_topk_reduce_fp4_v256(
+                q_fp4, sf_fp4, idx_fp4, x, red_ref, 384, False
+            )
+
+            m_q = 128
+            xq = torch.randn(m_q, 1280, device=dev1, dtype=torch.bfloat16) * 0.25
+            wq = (torch.rand(1280, device=dev1) + 0.5).to(torch.bfloat16)
+            q_out_ref = torch.empty((m_q, 1280), device=dev1, dtype=torch.uint8)
+            sf_out_ref = torch.empty((m_q * 40,), device=dev1, dtype=torch.uint8)
+            torch.ops.trtllm.mhc_rms_norm_mxfp8_1280_sm103(
+                xq, wq, None, q_out_ref, sf_out_ref, 1e-6, False
+            )
+
+            comb_swa = torch.randn(m_q, 1792, device=dev1, dtype=torch.bfloat16) * 0.25
+            kv_w = (torch.rand(512, device=dev1) + 0.5).to(torch.bfloat16)
+            positions = torch.arange(m_q, device=dev1, dtype=torch.int32)
+            cos_sin = torch.randn(m_q, 64, device=dev1, dtype=torch.float32)
+            swa_slots = torch.arange(m_q, device=dev1, dtype=torch.int64)
+            swa_pool_ref = torch.zeros((m_q, 528), device=dev1, dtype=torch.uint8)
+            fq_ref = torch.empty((m_q, 1280), device=dev1, dtype=torch.uint8)
+            fsf_ref = torch.empty((m_q * 40,), device=dev1, dtype=torch.uint8)
+            torch.ops.trtllm.mhc_fused_qnorm_mxfp8_swa_scatter_sm103(
+                comb_swa,
+                wq,
+                fq_ref,
+                fsf_ref,
+                kv_w,
+                positions,
+                cos_sin,
+                swa_pool_ref,
+                swa_slots,
+                1e-6,
+                1e-6,
+                False,
+            )
+
+            mq_ref = torch.empty((m_q, 1280), device=dev1, dtype=torch.uint8)
+            msf_ref = torch.empty((m_q * 40,), device=dev1, dtype=torch.uint8)
+            torch.ops.trtllm.mhc_mxfp8_quantize_v256_sm103(xq, mq_ref, msf_ref, False)
+            torch.cuda.synchronize(dev1)
+
+            pre_got = torch.empty_like(pre_ref)
+            post_got = torch.empty_like(post_ref)
+            comb_got = torch.empty_like(comb_ref)
+            res_out_got = torch.empty_like(res_out_ref)
+            li_got = torch.empty_like(li_ref)
+            red_got = torch.empty_like(red_ref)
+            q_out_got = torch.empty_like(q_out_ref)
+            sf_out_got = torch.empty_like(sf_out_ref)
+            swa_pool_got = torch.zeros_like(swa_pool_ref)
+            fq_got = torch.empty_like(fq_ref)
+            fsf_got = torch.empty_like(fsf_ref)
+            mq_got = torch.empty_like(mq_ref)
+            msf_got = torch.empty_like(msf_ref)
+            stream1 = torch.cuda.Stream(device=dev1)
+
+        # Make stream1 the current stream on device 1, then switch active device back to device 0.
+        with torch.cuda.stream(stream1):
+            torch.cuda.set_device(0)
+            assert torch.cuda.current_device() == 0
+            assert torch.cuda.current_stream(dev1) == stream1
+
+            torch.ops.trtllm.mhc_coef_sm103(
+                res_flat,
+                coef_w,
+                coef_scale,
+                coef_base,
+                pre_got,
+                post_got,
+                comb_got,
+                20,
+                1e-6,
+                1e-6,
+                1e-6,
+                2.0,
+                False,
+                False,
+            )
+            torch.ops.trtllm.mhc_post_collapse_norm_sm103(
+                x,
+                res_flat,
+                post_got,
+                comb_got,
+                pre_got,
+                norm_w,
+                res_out_got,
+                li_got,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1e-6,
+                0,
+                0,
+                0,
+                True,
+                False,
+                True,
+                0,
+                False,
+                5,
+                False,
+            )
+            torch.ops.trtllm.mhc_topk_reduce_fp4_v256(
+                q_fp4, sf_fp4, idx_fp4, x, red_got, 384, False
+            )
+            torch.ops.trtllm.mhc_rms_norm_mxfp8_1280_sm103(
+                xq, wq, None, q_out_got, sf_out_got, 1e-6, False
+            )
+            torch.ops.trtllm.mhc_fused_qnorm_mxfp8_swa_scatter_sm103(
+                comb_swa,
+                wq,
+                fq_got,
+                fsf_got,
+                kv_w,
+                positions,
+                cos_sin,
+                swa_pool_got,
+                swa_slots,
+                1e-6,
+                1e-6,
+                False,
+            )
+            torch.ops.trtllm.mhc_mxfp8_quantize_v256_sm103(xq, mq_got, msf_got, False)
+            assert torch.cuda.current_device() == 0
+
+        stream1.synchronize()
+        assert torch.equal(pre_got, pre_ref)
+        assert torch.equal(post_got, post_ref)
+        assert torch.equal(comb_got, comb_ref)
+        assert torch.equal(res_out_got, res_out_ref)
+        assert torch.equal(li_got, li_ref)
+        assert torch.equal(red_got, red_ref)
+        assert torch.equal(q_out_got, q_out_ref)
+        assert torch.equal(sf_out_got, sf_out_ref)
+        assert torch.equal(fq_got, fq_ref)
+        assert torch.equal(fsf_got, fsf_ref)
+        assert torch.equal(swa_pool_got, swa_pool_ref)
+        assert torch.equal(mq_got, mq_ref)
+        assert torch.equal(msf_got, msf_ref)
+    finally:
+        torch.cuda.set_device(orig_dev)
 
 
 # ---------------------------------------------------------------------------

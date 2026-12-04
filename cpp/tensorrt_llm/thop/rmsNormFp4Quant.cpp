@@ -24,6 +24,7 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/EmptyTensor.h>
+#include <c10/cuda/CUDAGuard.h>
 
 #include <vector>
 
@@ -225,6 +226,7 @@ std::vector<at::Tensor> fused_rmsnorm_fp4_quantize(at::Tensor const& hidden_stat
     params.input_row_stride = input_row_stride;
 
     auto const stream = at::cuda::getCurrentCUDAStream(hidden_states.get_device());
+    c10::cuda::CUDAGuard const deviceGuard(hidden_states.device());
     if (k == 1280 && m >= 256 && hidden_states.scalar_type() == torch::kBFloat16
         && tensorrt_llm::kernels::mhc::sm103::isSupported()
         && (reinterpret_cast<uintptr_t>(hidden_states.data_ptr()) % 32 == 0)

@@ -21,6 +21,7 @@
 #include "tensorrt_llm/thop/thUtils.h"
 
 #include <ATen/cuda/EmptyTensor.h>
+#include <c10/cuda/CUDAGuard.h>
 
 #include <cuda_fp16.h>
 
@@ -43,6 +44,7 @@ std::tuple<at::Tensor, at::Tensor> mxfp8_quantize(
 {
     CHECK_TH_CUDA(self);
     CHECK_CONTIGUOUS(self);
+    c10::cuda::CUDAGuard const deviceGuard(self.device());
 
     // Fixed SF_VEC_SIZE as 32
     static constexpr int SF_VEC_SIZE = 32;

@@ -337,10 +337,17 @@ class MoeCombinePlane:
 
     def finalize(self) -> torch.Tensor:
         m, hidden = self.shared.shape
-        q_u8 = self.combine_quant.view(torch.uint8)
-        sf_u16 = self.combine_sf.view(torch.uint16) if self.combine_sf is not None else None
+        sf = self.combine_sf
+        q_u8: torch.Tensor | None = None
+        sf_u16: torch.Tensor | None = None
+        if self.combine_format == "16e2m1xbf16" and sf is not None:
+            if self.combine_quant.dtype == torch.uint8 or self.combine_quant.stride(-1) == 1:
+                q_u8 = self.combine_quant.view(torch.uint8)
+            if sf.dtype == torch.uint16 or sf.stride(-1) == 1:
+                sf_u16 = sf.view(torch.uint16)
         if (
             self.combine_format == "16e2m1xbf16"
+            and q_u8 is not None
             and sf_u16 is not None
             and self.topk_scores is None
             and _sm103_mhc_supported()
@@ -387,9 +394,11 @@ class MoeCombinePlane:
             if self.two_round:
                 return (self.shared.float() + out.float()).to(torch.bfloat16)
             return out
-        if self.combine_format == "16e2m1xbf16" and self.combine_sf is not None:
-            q_slice = q_u8[:m]
-            sf_bf16 = self.combine_sf.view(torch.bfloat16)[:m].float() * (1.0 / 6.0)
+        if self.combine_format == "16e2m1xbf16" and sf is not None:
+            q_src = q_u8 if q_u8 is not None else self.combine_quant.contiguous().view(torch.uint8)
+            sf_src = sf_u16 if sf_u16 is not None else sf.contiguous().view(torch.uint16)
+            q_slice = q_src[:m, :, : hidden // 2]
+            sf_bf16 = sf_src.view(torch.bfloat16)[:m, :, : hidden // 16].float() * (1.0 / 6.0)
             nibbles = torch.stack([q_slice & 0xF, (q_slice >> 4) & 0xF], dim=-1)
             mag = nibbles & 0x7
             exp = (mag >> 1).to(torch.int32)
@@ -400,7 +409,7 @@ class MoeCombinePlane:
             )
             deq = (vals * sf_bf16.unsqueeze(-1)).reshape(m, q_slice.shape[1], hidden)
         else:
-            deq = self.combine_quant[:m].float()
+            deq = self.combine_quant[:m, :, :hidden].float()
         topk = int(self.combine_quant.shape[1])
         if self.topk_indices is not None and self.num_experts > 0:
             idx = self.topk_indices[:m, :topk]
