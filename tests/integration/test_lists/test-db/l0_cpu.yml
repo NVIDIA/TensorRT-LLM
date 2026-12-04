@@ -82,6 +82,8 @@ l0_cpu:
   # catches a pruned reference before the post-merge canary does.
   - model_express/test_model_express_accuracy.py::test_mx_accuracy_cases_have_references
   - unittest/test_s3_output.py
+  - unittest/test_mmmu_accuracy.py
+  - unittest/test_multimodal_accuracy.py
   - unittest/_torch/visual_gen/multi_gpu/test_worker_pool.py
   # Covers the cpu_only cases of tests/unittest/_torch/attention/. On this CPU-only list,
   # pytest_ignore_collect in tests/unittest/conftest.py drops every file without a
@@ -146,6 +148,8 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused/test_glm53_flash_default_mtp_fused_uncertified_generic_calls.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused/test_glm53_flash_default_mtp_fused_text_only.py
   - unittest/_torch/pyexecutor
+  - unittest/_torch/modules/kimi_kda/test_kimi_kda_bcg_init.py
+  - unittest/_torch/moe/test_moe_graph_padding.py
   - unittest/_torch/executor/test_handle_responses_fast_path.py
   - unittest/_torch/sampler/test_stop_criteria.py
   # Kimi K3.1 family: pytest_ignore_collect keeps only the files marked cpu_only (routing, config, the DFlash
@@ -243,6 +247,11 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/attention/test_modeling_v2_m3_n_valid_contract.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/spec/test_modeling_v2_m3_wide_draft_logits.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/test_modeling_v2_m3_draft_attention_bcg_route.py
+  # mistral_large4 targets' cpu_only tests (weight manifests, engine configs, tiny-config
+  # slicing and loading). Run with -m cpu_only, this entry collects only the marked files; the
+  # rest of unittest/_torch/modeling_v2 needs a GPU. Cases that read the checkpoint skip when it
+  # is not under LLM_MODELS_ROOT.
+  - unittest/_torch/modeling_v2/models/mistral_large4
   - unittest/_torch/models/test_minimax_m3.py
   # MiniMax-M3.1-Flash sm_107 tp8 target: its device-free (cpu_only) tests; the stage's -m cpu_only collects
   # only them. The comm tests run 2 to 8 ranks.
@@ -307,6 +316,11 @@ l0_cpu:
   - unittest/_torch/visual_gen/test_executor_lifecycle.py
   - unittest/_torch/visual_gen/test_fastwan_dmd_math.py
   - unittest/_torch/visual_gen/test_flux2_load_weights.py
+  - unittest/_torch/visual_gen/test_flux3_bfl_keys.py
+  - unittest/_torch/visual_gen/test_flux3_load_weights.py
+  - unittest/_torch/visual_gen/test_flux3_packed.py
+  - unittest/_torch/visual_gen/test_flux3_pipeline.py
+  - unittest/_torch/visual_gen/test_flux3_quantization.py
   - unittest/_torch/visual_gen/test_flux_infer.py
   - unittest/_torch/visual_gen/test_cosmos3_guardrails.py
   - unittest/_torch/visual_gen/test_cosmos3_example_prompts.py
@@ -410,6 +424,9 @@ l0_cpu:
   - unittest/grpc/openengine/test_image_routing.py
   - unittest/grpc/openengine/test_multimodal.py
   - unittest/grpc/openengine/test_preparation.py
+  - unittest/grpc/openengine/test_encoder.py
+  - unittest/grpc/openengine/test_encoder_nixl.py
+  - unittest/grpc/openengine/test_encoder_serving.py
   - unittest/grpc/openengine/test_node.py
   - unittest/grpc/openengine/test_openengine.py
   - unittest/grpc/openengine/test_metrics.py

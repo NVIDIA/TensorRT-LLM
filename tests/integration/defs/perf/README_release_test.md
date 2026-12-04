@@ -104,9 +104,7 @@ if self._config.backend == "pytorch":
 
 1. **llm_perf_core.yml** - Release performance test; the former `llm_perf_full.yml`, `llm_perf_cluster.yml` and `llm_perf_sanity.yml` were merged into it
    - [test_lists/qa/llm_perf_core.yml](../../test_lists/qa/llm_perf_core.yml)
-2. **llm_perf_disagg.yml** - Disaggregated serving performance test
-   - [test_lists/qa/llm_perf_disagg.yml](../../test_lists/qa/llm_perf_disagg.yml)
-3. **llm_perf_multinode.yml** - Multi-node performance test
+2. **llm_perf_multinode.yml** - Disaggregated serving and multi-node performance test
    - [test_lists/qa/llm_perf_multinode.yml](../../test_lists/qa/llm_perf_multinode.yml)
 
 ## 4. Test Configuration Description

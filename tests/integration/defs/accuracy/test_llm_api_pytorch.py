@@ -684,8 +684,6 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
     @parametrize_with_ids("mtp", ["disable", "eagle", "vanilla"])
     def test_fp8_block_scales(self, mtp, fp8kv, attention_dp, cuda_graph,
                               overlap_scheduler, torch_compile):
-        if torch_compile and mtp != "disable":
-            pytest.skip("https://nvbugs/5252313")
         kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.75)
         torch_compile_config = _get_default_torch_compile_config(torch_compile)
         pytorch_config = dict(
@@ -2247,6 +2245,8 @@ class TestDeepSeekV41(LlmapiAccuracyTestHarness):
     MODEL_PATH = f"{llm_models_root()}/DeepSeek-V4.1-Flash"
 
     # Checkpoint suffix: DeepSeek's MXFP4 experts, NVFP4 experts, and NVFP4 experts with MXFP4 Engram tables.
+    # nvfp4-dp8 is the GB200 two-node gate: its GB200/GB300 mark overrides the class-level
+    # GB300-only mark because the closest marker wins.
     @pytest.mark.parametrize("tp_size,attention_dp,checkpoint", [
         pytest.param(4,
                      False,
@@ -2272,7 +2272,11 @@ class TestDeepSeekV41(LlmapiAccuracyTestHarness):
                      True,
                      "-NVFP4",
                      id="nvfp4-dp8",
-                     marks=pytest.mark.skip_less_mpi_world_size(8)),
+                     marks=[
+                         pytest.mark.skip_less_mpi_world_size(8),
+                         pytest.mark.skip_device_not_contain(["GB200", "GB300"
+                                                              ]),
+                     ]),
         pytest.param(4,
                      True,
                      "-1017-NVFP4",

@@ -247,7 +247,18 @@ configured environment variable takes precedence.
 | `DG_JIT_CACHE_DIR` | `$HOME/.deep_gemm` | `deep_gemm` |
 | `TLLM_JIT_SHARE_DIR` | Not set: `/tmp/tllm-jit-<uid>/<launch>` for a launch of several processes per node (see below) | Not set (one directory per launch, see below) |
 | `TRTLLM_DG_CACHE_DIR` | Disabled | `trtllm_deep_gemm` |
+| `TRTLLM_GEN_JIT_CACHE_DIR` | `$HOME/.cache/trtllm-gen` | `trtllm_gen` |
 | `CUDA_CACHE_PATH` | `$HOME/.nv/ComputeCache` | `cuda` |
+
+The TRTLLM-Gen FMHA JIT cache reuses NVRTC-compiled kernels across processes by
+default. Set `TRTLLM_TG_JIT_CACHE_ENABLE=0` before launch to disable it. The key
+includes the Gen build signature, CUDA and CUTLASS version headers, and the NVRTC
+version. In-place edits of headers can leave the key unchanged and cause stale
+cache hits. Entries contain executable GPU code, so only trusted accounts may
+modify them or redirect the cache path through its parent directories or
+symlinks. Cross-account reuse requires granting read access. Cache cleanup is
+manual. Stop processes using the cache, then delete the effective cache
+directory or delete a single signature subdirectory.
 
 **Important note**: while some of the caches controlled by `TRTLLM_CACHE_DIR`
 are enabled and persisted by default (e.g., `FLASHINFER_WORKSPACE_BASE`),
@@ -523,3 +534,27 @@ mpirun -n 1 --oversubscribe --allow-run-as-root python my_llm_task.py
 ```
 
 This command can help avoid related runtime issues.
+
+### Multi-node hanging in OpenMPI TCP broadcast on multi-NIC hosts
+
+When launching multi-node MPI jobs with OpenMPI `--mca pml ob1 --mca btl self,tcp` on hosts that expose multiple IP interfaces (such as secondary RoCE or InfiniBand interfaces shared with RDMA traffic), OpenMPI establishes TCP connections across all active IP interfaces by default and stripes large rendezvous `MPI_Bcast` payloads (above `btl_tcp_eager_limit`, 64 KiB by default, e.g., large multimodal or long-context request broadcasts in `safe_broadcast`) across every interface. An MTU mismatch, asymmetric routing (`rp_filter=1`), or congestion on any secondary interface can stall large broadcasts while small eager messages continue to pass.
+
+Pin both OpenMPI TCP data-plane and out-of-band control traffic (PRRTE in Open MPI 5.x, ORTE in Open MPI 4.x) to the node's management or pod interface (avoid hardcoding an interface name across clusters with different NIC naming):
+
+```bash
+mpirun ... \
+  --mca pml ob1 \
+  --mca btl self,tcp \
+  --mca btl_tcp_if_include <mgmt_interface> \
+  --mca oob_tcp_if_include <mgmt_interface>
+```
+
+Equivalently, export the matching MCA environment variables before `mpirun` starts:
+
+```bash
+export OMPI_MCA_btl_tcp_if_include=<mgmt_interface>
+# Open MPI 5.x (PRRTE):
+export PRTE_MCA_oob_tcp_if_include=<mgmt_interface>
+# Open MPI 4.x (ORTE):
+export OMPI_MCA_oob_tcp_if_include=<mgmt_interface>
+```
