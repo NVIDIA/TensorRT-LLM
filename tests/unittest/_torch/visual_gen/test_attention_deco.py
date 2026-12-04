@@ -323,13 +323,20 @@ def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls
     if "nvfp4" not in deco_backend.supported_v_dtypes():
         with pytest.raises(ValueError, match="no kernel for v_dtype='nvfp4'"):
             DeCoAttention(**{**args, "quant_attention_config": deco_recipe("nvfp4")})
-    # The default rank is fixed by the recipe for this GPU. A single explicit term can
-    # consume the entire budget only when the other term is zero.
     max_channels = deco_attention.max_comp_channels()
     default_rank = 64 if torch.cuda.get_device_capability(device) == (10, 7) else 32
     assert DeCoAttention(**args)._rank == (default_rank, default_rank)
-    with pytest.raises(ValueError, match=f"has {max_channels} compensation channels"):
-        DeCoAttention(**{**args, "quant_attention_config": deco_recipe(q_channels=max_channels)})
+    # An open K term makes 128 Q channels impossible on every target.
+    with pytest.raises(ValueError, match="takes at most 128 compensation channels"):
+        deco_recipe(q_channels=128)
+
+    # This configuration is valid on Rubin. Narrower GPUs reject it during layer construction.
+    wide_args = {**args, "quant_attention_config": deco_recipe(q_channels=64)}
+    if max_channels == 64:
+        with pytest.raises(ValueError, match="has 64 compensation channels"):
+            DeCoAttention(**wide_args)
+    else:
+        assert DeCoAttention(**wide_args)._rank == (64, default_rank)
 
     for geometry in ({"head_dim": 64}, {"num_kv_heads": 2}):
         attn = DeCoAttention(**{**args, **geometry})
