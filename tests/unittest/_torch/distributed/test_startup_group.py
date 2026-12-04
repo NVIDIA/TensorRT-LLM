@@ -863,14 +863,19 @@ class _LlmArgs:
     checkpoint_io_policy = CheckpointIOPolicy.NATIVE
     env_overrides = None
 
-    def __init__(self, update=None):
+    def __init__(self, update=None, speculative_config=None):
         self.update = update
+        self.speculative_config = speculative_config
 
     def model_copy(self, update):
-        return _LlmArgs(update)
+        return _LlmArgs(update, self.speculative_config)
 
     def __eq__(self, other):
-        return isinstance(other, _LlmArgs) and self.update == other.update
+        return (
+            isinstance(other, _LlmArgs)
+            and self.update == other.update
+            and self.speculative_config == other.speculative_config
+        )
 
 
 def _tactics(rank):
@@ -964,26 +969,285 @@ def test_replacement_reports_replayed_collectives_as_progress(store, launched, m
     ]
 
 
-def test_mismatched_replacement_refuses_to_start(store, launched, monkeypatch, tmp_path):
-    (tmp_path / "config.json").write_text('{"num_hidden_layers": 2}')
-    # The configuration comes from rank 0, so only the version and the checkpoint can differ.
-    args = {"hf_model_dir": str(tmp_path), "llm_args": SimpleNamespace(max_batch_size=8)}
-    fingerprint = startup_fingerprint(args)
-    assert startup_fingerprint({**args, "llm_args": None}) == fingerprint
-    startup_module._startup_store().set(
-        AGREED_STARTUP_KEY, pickle.dumps({"fingerprint": fingerprint})
+def _write_checkpoint(model_dir):
+    """Write a checkpoint of two SafeTensors shards, their index and the model's configuration."""
+    (model_dir / "config.json").write_text('{"num_hidden_layers": 2}')
+    (model_dir / "model.safetensors.index.json").write_text(
+        '{"weight_map": {"a": "model-1.safetensors", "b": "model-2.safetensors"}}'
     )
-    (tmp_path / "config.json").write_text('{"num_hidden_layers": 3}')
+    (model_dir / "model-1.safetensors").write_bytes(b"1" * 8)
+    (model_dir / "model-2.safetensors").write_bytes(b"2" * 8)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda model_dir: (model_dir / "config.json").write_text('{"num_hidden_layers": 3}'),
+        lambda model_dir: (model_dir / "hf_quant_config.json").write_text('{"quantization": {}}'),
+        lambda model_dir: (model_dir / "model-2.safetensors").write_bytes(b"2" * 4),
+        lambda model_dir: (model_dir / "model-2.safetensors").rename(
+            model_dir / "model-3.safetensors"
+        ),
+        lambda model_dir: (model_dir / "model-2.safetensors").write_bytes(b"3" * 8),
+    ],
+    ids=["config", "quantization_config", "shard_size", "shard_name", "shard_content"],
+)
+def test_mismatched_replacement_refuses_to_start(store, launched, monkeypatch, tmp_path, change):
+    _write_checkpoint(tmp_path)
+    # The configuration comes from rank 0, so only the version and the checkpoint can differ.
+    args = {"hf_model_dir": str(tmp_path), "llm_args": _LlmArgs({"max_batch_size": 8})}
+    assert startup_fingerprint({**args, "llm_args": None}) == startup_fingerprint(args)
+    _assert_refused(*_start_replacement_after(monkeypatch, args, lambda: change(tmp_path)))
+
+
+def _start_replacement_after(monkeypatch, args, change=lambda: None):
+    """Start a replacement of rank 2 after ``change``, against the startup that ``args`` made.
+
+    Rank 0 fingerprinted ``args`` and published them, with the rest of its startup record and the
+    tuned tactics. Return the worker starts and how the replacement ended.
+    """
+    monkeypatch.setenv("TRTLLM_SKIP_KV_CACHE_ESTIMATION", "0")
+    _publish_tactics(monkeypatch)
+    startup_module._startup_store().set(
+        AGREED_STARTUP_KEY,
+        pickle.dumps({"values": {}, "exchanges": [], "fingerprint": startup_fingerprint(args)}),
+    )
+    change()
     _rank_0_args(**args)
     monkeypatch.setenv(FAULT_TOLERANCE_RANK_ENV, "2,4,4,1")
+    started = []
+    monkeypatch.setattr(startup_module, "worker_main", lambda **args: started.append(args))
     ended = []
     monkeypatch.setattr(
         startup_module, "end_process", lambda rank, status, reason: ended.append((status, reason))
     )
     startup_module.worker_node_main()
+    return started, ended
+
+
+def _assert_refused(started, ended):
+    """Check that a replacement did not start its worker and ended as one that no other can replace."""
     # Another replacement would not match either, so its supervisor starts none.
     assert [status for status, _ in ended] == [REPLACEMENT_CANNOT_START]
     assert "TensorRT-LLM version or checkpoint" in ended[0][1]
+    assert started == []
+
+
+def _assert_started(started, ended):
+    """Check that a replacement started its worker."""
+    assert ended == []
+    assert len(started) == 1
+
+
+@pytest.mark.parametrize("suffix", ["bin", "pth"])
+def test_replacement_with_another_pickled_shard_refuses_to_start(
+    store, launched, monkeypatch, tmp_path, suffix
+):
+    """Check that a checkpoint without SafeTensors files is fingerprinted by its .bin or .pth files.
+
+    The checkpoint loader falls back to them, so a replacement whose shard differs in its first MiB
+    would load other weights.
+    """
+    (tmp_path / "config.json").write_text('{"num_hidden_layers": 2}')
+    shard = tmp_path / f"pytorch_model.{suffix}"
+    shard.write_bytes(bytes(3 << 20))
+    args = {"hf_model_dir": str(tmp_path), "llm_args": _LlmArgs()}
+    _assert_refused(*_start_replacement_after(monkeypatch, args, lambda: _write_byte(shard, 0)))
+
+
+def test_hidden_safetensors_file_does_not_hide_a_changed_pickled_shard(
+    store, launched, monkeypatch, tmp_path
+):
+    """Check that a hidden ``.safetensors`` file leaves the fingerprint to the ``.bin`` files.
+
+    The checkpoint loader does not see hidden files, so it falls back to the ``.bin`` file.
+    """
+    (tmp_path / "config.json").write_text('{"num_hidden_layers": 2}')
+    (tmp_path / ".partial.safetensors").write_bytes(b"1" * 8)
+    shard = tmp_path / "pytorch_model.bin"
+    shard.write_bytes(bytes(3 << 20))
+    args = {"hf_model_dir": str(tmp_path), "llm_args": _LlmArgs()}
+    _assert_refused(*_start_replacement_after(monkeypatch, args, lambda: _write_byte(shard, 0)))
+
+
+def _draft_args(tmp_path):
+    """Write a model and a draft model of its own, and return rank 0's arguments and the draft's path.
+
+    The draft's first shard is 3 MiB, so that its first and last MiB are apart.
+    """
+    model_dir, draft_dir = tmp_path / "model", tmp_path / "draft"
+    for checkpoint_dir in (model_dir, draft_dir):
+        checkpoint_dir.mkdir()
+        _write_checkpoint(checkpoint_dir)
+    (draft_dir / "model-1.safetensors").write_bytes(bytes(3 << 20))
+    speculative_config = SimpleNamespace(speculative_model=str(draft_dir))
+    args = {
+        "hf_model_dir": str(model_dir),
+        "llm_args": _LlmArgs(speculative_config=speculative_config),
+    }
+    return args, draft_dir
+
+
+def _write_byte(path, offset):
+    """Change the byte at ``offset`` of ``path``, counted from its end when negative."""
+    with path.open("r+b") as data:
+        data.seek(offset, os.SEEK_SET if offset >= 0 else os.SEEK_END)
+        data.write(b"\1")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda draft_dir: (draft_dir / "config.json").write_text('{"num_hidden_layers": 3}'),
+        lambda draft_dir: _write_byte(draft_dir / "model-1.safetensors", 0),
+        lambda draft_dir: _write_byte(draft_dir / "model-1.safetensors", -1),
+    ],
+    ids=["draft_config", "draft_shard_first_mib", "draft_shard_last_mib"],
+)
+def test_replacement_with_another_draft_model_refuses_to_start(
+    store, launched, monkeypatch, tmp_path, change
+):
+    """Check that a replacement refuses to start when only its draft model differs from rank 0's."""
+    args, draft_dir = _draft_args(tmp_path)
+    _assert_refused(*_start_replacement_after(monkeypatch, args, lambda: change(draft_dir)))
+
+
+def test_replacement_with_the_same_draft_model_starts(store, launched, monkeypatch, tmp_path):
+    """Check that a replacement whose model and draft model match rank 0's starts its worker."""
+    args, _ = _draft_args(tmp_path)
+    _assert_started(*_start_replacement_after(monkeypatch, args))
+
+
+def test_replacement_with_extra_weight_files_the_loader_ignores_starts(
+    store, launched, monkeypatch, tmp_path
+):
+    """Check that a copy with a ``.bin`` file next to the SafeTensors files still starts.
+
+    The checkpoint loader reads the SafeTensors files and ignores the ``.bin`` file, and a refused
+    replacement would leave the deployment degraded.
+    """
+    _write_checkpoint(tmp_path)
+    args = {"hf_model_dir": str(tmp_path), "llm_args": _LlmArgs()}
+    _assert_started(
+        *_start_replacement_after(
+            monkeypatch, args, lambda: (tmp_path / "pytorch_model.bin").write_bytes(b"3" * 8)
+        )
+    )
+
+
+def test_replacement_with_a_hidden_json_file_starts(store, launched, monkeypatch, tmp_path):
+    """Check that a copy with a hidden JSON file that rank 0's copy lacks still starts.
+
+    The checkpoint loader reads no hidden file, so the copy loads the same model.
+    """
+    _write_checkpoint(tmp_path)
+    args = {"hf_model_dir": str(tmp_path), "llm_args": _LlmArgs()}
+    _assert_started(
+        *_start_replacement_after(
+            monkeypatch, args, lambda: (tmp_path / ".download.json").write_text("{}")
+        )
+    )
+
+
+@pytest.mark.parametrize("on_rank_0", [False, True], ids=["extra", "changed"])
+def test_replacement_with_another_consolidated_file_next_to_shards_starts(
+    store, launched, monkeypatch, tmp_path, on_rank_0
+):
+    """Check that a consolidated SafeTensors file that differs is ignored where shards exist.
+
+    The checkpoint loader, which does not ask for consolidated files, drops them in favor of the
+    shards. So a copy that has one that rank 0's copy lacks, or has one that differs, loads the
+    same weights.
+    """
+    _write_checkpoint(tmp_path)
+    consolidated = tmp_path / "consolidated.safetensors"
+    if on_rank_0:
+        consolidated.write_bytes(b"4" * 8)
+    args = {"hf_model_dir": str(tmp_path), "llm_args": _LlmArgs()}
+    _assert_started(
+        *_start_replacement_after(monkeypatch, args, lambda: consolidated.write_bytes(b"5" * 4))
+    )
+
+
+def test_replacement_with_another_consolidated_only_checkpoint_refuses_to_start(
+    store, launched, monkeypatch, tmp_path
+):
+    """Check that a consolidated SafeTensors file is fingerprinted when it is the only one."""
+    (tmp_path / "config.json").write_text('{"num_hidden_layers": 2}')
+    consolidated = tmp_path / "consolidated.safetensors"
+    consolidated.write_bytes(bytes(3 << 20))
+    args = {"hf_model_dir": str(tmp_path), "llm_args": _LlmArgs()}
+    _assert_refused(
+        *_start_replacement_after(monkeypatch, args, lambda: _write_byte(consolidated, 0))
+    )
+
+
+def test_fingerprint_matches_identical_copies_in_other_directories(tmp_path):
+    """Check that two byte-identical copies of a checkpoint have the same fingerprint."""
+    copies = [tmp_path / "node_0", tmp_path / "node_1"]
+    for age, copy in enumerate(copies):
+        copy.mkdir()
+        _write_checkpoint(copy)
+        os.utime(copy / "model-1.safetensors", ns=(age, age))
+    first, second = ({"hf_model_dir": str(copy)} for copy in copies)
+    assert startup_fingerprint(first) == startup_fingerprint(second)
+
+
+def test_fingerprint_labels_each_checkpoint_with_its_role(tmp_path):
+    """Check that a checkpoint as the draft model differs from the same checkpoint as the model."""
+    _write_checkpoint(tmp_path)
+    as_model = {"hf_model_dir": str(tmp_path)}
+    speculative_config = SimpleNamespace(speculative_model=str(tmp_path))
+    as_draft = {"llm_args": SimpleNamespace(speculative_config=speculative_config)}
+    assert startup_fingerprint(as_draft) != startup_fingerprint(as_model)
+    assert startup_fingerprint({**as_model, **as_draft}) != startup_fingerprint(as_model)
+
+
+@pytest.mark.parametrize(
+    "llm_args",
+    [
+        None,
+        SimpleNamespace(),
+        SimpleNamespace(speculative_config=None),
+        SimpleNamespace(speculative_config=SimpleNamespace(speculative_model=None)),
+        SimpleNamespace(speculative_config=SimpleNamespace()),
+    ],
+    ids=["none", "no_attribute", "no_config", "no_draft_model", "config_without_draft_model"],
+)
+def test_fingerprint_without_a_draft_model(tmp_path, llm_args):
+    """Check that LLM arguments without a draft model leave the fingerprint to the model."""
+    _write_checkpoint(tmp_path)
+    args = {"hf_model_dir": str(tmp_path)}
+    assert startup_fingerprint({**args, "llm_args": llm_args}) == startup_fingerprint(args)
+
+
+def test_fingerprint_matches_copies_of_the_checkpoint(tmp_path):
+    """Check that the fingerprint ignores what copies of a checkpoint on other nodes can differ in.
+
+    Those are modification times and files that the checkpoint loader does not read, but not the
+    sizes of the SafeTensors files.
+    """
+    _write_checkpoint(tmp_path)
+    args = {"hf_model_dir": str(tmp_path)}
+    fingerprint = startup_fingerprint(args)
+    os.utime(tmp_path / "model-1.safetensors", ns=(0, 0))
+    (tmp_path / "README.md").write_text("A copy of the checkpoint")
+    assert startup_fingerprint(args) == fingerprint
+    (tmp_path / "model-1.safetensors").write_bytes(b"1" * 4)
+    assert startup_fingerprint(args) != fingerprint
+
+
+def test_fingerprint_reads_the_end_of_each_shard(tmp_path):
+    """Check that the fingerprint covers the last bytes of a SafeTensors file larger than two MiB."""
+    _write_checkpoint(tmp_path)
+    shard = tmp_path / "model-1.safetensors"
+    shard.write_bytes(bytes(3 << 20))
+    args = {"hf_model_dir": str(tmp_path)}
+    fingerprint = startup_fingerprint(args)
+    with shard.open("r+b") as data:
+        data.seek(-1, os.SEEK_END)
+        data.write(b"\1")
+    assert startup_fingerprint(args) != fingerprint
 
 
 def test_rank0_publishes_args_without_ipc_keys(store, launched, monkeypatch):
