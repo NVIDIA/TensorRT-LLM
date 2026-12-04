@@ -337,23 +337,42 @@ def _runs(entry: str, path: str) -> bool:
     return True
 
 
+def _qa_case(line: str) -> str:
+    """A QA list line without its optional trailing `` | HH:MM:SS`` timeout."""
+    return line.split(" | ", 1)[0].strip()
+
+
 def _qa_entries(repo: Path) -> list[str]:
-    """The QA list entries: the lines of each text list and the cases of each YAML case list."""
+    """The QA list entries: the lines of each text list and the cases of each YAML case list.
+
+    A YAML list holds its cases either as top-level ``tests: [{case: ...}, ...]`` or as
+    blocks ``<list name>: [{condition: ..., tests: [<case>, ...]}, ...]``
+    (``llm_perf_multinode.yml``).
+    """
     entries = [
-        line.strip()
+        _qa_case(line)
         for path in sorted((repo / _QA_LISTS).rglob("*.txt"))
         for line in path.read_text().splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
     for path in sorted((repo / _QA_LISTS).rglob("*.yml")):
         data = yaml.safe_load(path.read_text())
-        tests = data.get("tests") if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            continue
+        tests = data.get("tests")
         if isinstance(tests, list):
             entries.extend(
                 test["case"]
                 for test in tests
                 if isinstance(test, dict) and isinstance(test.get("case"), str)
             )
+        for key, blocks in data.items():
+            if key == "tests" or not isinstance(blocks, list):
+                continue
+            for block in blocks:
+                block_tests = block.get("tests") if isinstance(block, dict) else None
+                if isinstance(block_tests, list):
+                    entries.extend(_qa_case(t) for t in block_tests if isinstance(t, str))
     return entries
 
 

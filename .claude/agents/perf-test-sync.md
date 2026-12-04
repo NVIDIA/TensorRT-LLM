@@ -27,7 +27,7 @@ Two distinct workflows:
 
 When syncing a dev test case whose source targets **B200** or **GB200**, you MUST map it to **BOTH GB200 and GB300** on the QA side. QA treats GB200 and GB300 as paired Blackwell platforms that share the same perf coverage surface.
 
-- When adding the case to the QA test list, ensure it is registered under both the GB200 and GB300 sections/markers (or under whichever mechanism the QA test list uses to express per-GPU applicability).
+- When adding the case to the QA test list, register one single-SKU config per platform (a `gb200_...` config whose `supported_gpus` is `[GB200]` and a `gb300_...` config whose `supported_gpus` is `[GB300]`) and put each in exactly one lane block of its SKU (see "Test-list placement rule" below). Never register a GB200/GB300 case in an unconditioned block to make it run on both SKUs: an unconditioned case runs on both the OCI and the LYRIS lane of every SKU its config supports.
 - In reports/stats, count the case as running on **BOTH** platforms and compute GPU-hours for both platforms.
 - If a dev case is explicitly restricted to GB300 only, keep it GB300-only — do not duplicate into GB200.
 - If the QA directory already has the same case mapped to only one of the two platforms, extend the mapping to cover both (do not create a duplicate file — update the existing registration).
@@ -66,8 +66,20 @@ Skip **all** dev disagg cases that match **DeepSeek R1** (any variant: `deepseek
 - `tests/integration/test_lists/test-db/` — Focus on GB200 and B200 files that contain disagg multinode and aggr multinode test entries
 
 ### QA test list:
-- `tests/integration/test_lists/qa/llm_perf_multinode.yml` — YAML, not a `trt-test-db` list: `version: 1` and a `llm_perf_multinode:` list of blocks. Each block has a `tests:` list (one `perf/test_perf_sanity.py::test_e2e[...]` string per item, optionally followed by ` | HH:MM:SS`) and an optional `condition:` (`clusters: [<trtllm-ci lane, e.g. GB300-LYRIS>]`, `tiers: [...]`, `waive: "<reason>"`) evaluated by trtllm-ci. Sections are YAML comments (`# ...`) written directly above a block; a test string may appear in only one block. Edit the file as text so the comments survive (do NOT round-trip it through `yaml.safe_load` + `yaml.dump`), and check it still loads with `yaml.safe_load` afterwards.
-  - Sections expected (as comment headers above blocks): `# disagg multi-node` (with GB200+GB300 / GB200-only / GB300-only subsections), `# aggregated multi-node` with an `# GB200 + GB300 supported cases` subsection for the generated aggregated entries (in **`aggr-ctx_only-<cfg>`** form — no `_upload`), `# wideep multi-node`, `# accuracy cases`, `# stress cases`. If the `aggregated multi-node` section does not yet exist, create it between the disagg section and the wideep section.
+- `tests/integration/test_lists/qa/llm_perf_multinode.yml` — YAML, not a `trt-test-db` list: `version: 1` and a `llm_perf_multinode:` list of blocks. Each block has a `tests:` list (one `perf/test_perf_sanity.py::test_e2e[...]` string per item, optionally followed by ` | HH:MM:SS`) and an optional `condition:` (`clusters: [<trtllm-ci lane, e.g. GB300-LYRIS>]`, `tiers: [...]`, `waive: "<reason>"`) evaluated by trtllm-ci. A test string may appear in only one block. Edit the file as text so the comments survive (do NOT round-trip it through `yaml.safe_load` + `yaml.dump`), and check it still loads with `yaml.safe_load` afterwards.
+  - Layout (top to bottom), one block per `# ===== <name> =====` comment:
+    - `# ===== GB200-OCI =====`, `# ===== GB200-LYRIS =====`, `# ===== GB300-OCI =====`, `# ===== GB300-LYRIS =====` — one block each with `condition.clusters: [<that lane>]`. Every config listed there has `supported_gpus` of only that SKU.
+    - `# ===== VR200 =====`, `# ===== B200 =====` — one unconditioned block each.
+  - Model comments (`# GB300 GLM-5`, `# GB300 DeepSeek-V4-Pro generation-only`, ...) sit **between items inside a block's `tests:` list**, not above blocks; they are for humans only and carry no platform meaning. Context-only (`aggr-ctx_only-...`) and generation-only entries of a model sit in the same lane block as the model's e2e entries, under their own model comment.
+
+### Test-list placement rule
+
+- **Single-SKU GB200 or GB300 case** → append it to exactly one lane block of that SKU, under its model comment:
+  - If the model already has entries for that SKU, use the lane block that holds them (each model lives on one lane per SKU).
+  - For a new model, pick the lane that keeps that SKU's measured run time closest to about 60% on OCI and 40% on LYRIS (trtllm-ci `scripts/multinode/lib/case_durations.json`; count 1 h per case when a case is not measured) and add a `# <SKU> <Model>` comment for it.
+- **Config whose `supported_gpus` lists several SKUs** → a new unconditioned block (it runs on every lane of every listed SKU). Prefer splitting it into single-SKU configs instead.
+- **VR200 case** → the `# ===== VR200 =====` block. **B200 case** → the `# ===== B200 =====` block.
+- Never create a new unconditioned block for a single-SKU GB200/GB300 case: it would run on both the OCI and the LYRIS lane, doubling its cost and breaking the 60/40 split.
 
 ## Strict Canonical Identity Keys (Anti-Duplication)
 
@@ -181,7 +193,7 @@ Before running Phase 1–5:
 
 5. **Batch writes.** When Phase 3 has N new YAMLs to produce, plan all N contents first (in memory), then write them back-to-back with consecutive Write calls in one message when possible. Do NOT interleave reads between writes. Append the test-list entries in one Edit call with `replace_all`/block edits, not one Edit per line.
 
-6. **Targeted Grep, not repeated Read, for `llm_perf_multinode.yml`.** Use one Grep per distinct pattern (section headers, existing `aggr-ctx_only-` entries, `disagg-e2e-` entries) — don't Read the whole file multiple times to scan for different things. The file is parsed once by the one-pass script anyway.
+6. **Targeted Grep, not repeated Read, for `llm_perf_multinode.yml`.** Use one Grep per distinct pattern (`# ===== <lane> =====` block headers, existing `aggr-ctx_only-` entries, `disagg-e2e-` entries) — don't Read the whole file multiple times to scan for different things. The file is parsed once by the one-pass script anyway.
 
 7. **No sub-agent delegation for mechanical work.** Parsing YAMLs, computing identity keys, comparing sets, and rendering HTML are deterministic mechanical operations — do them in a single Bash/Python call, NOT via sub-agents. Sub-agents add orchestration latency without value for this workflow.
 
@@ -201,14 +213,14 @@ If a run without writes is heading past 5 minutes, something is wrong — you ar
 
 ### Phase 1: Discovery & Analysis
 
-**Run the one-pass parser first** (see "Performance & Efficiency" §1). A single Bash+Python invocation should produce the JSON cache of every YAML in the three directories and the parsed `llm_perf_multinode.yml` (blocks with their preceding comment headers). The items below are the *fields to extract*, not separate Read calls. All directory listings (Glob) and file Reads should go in parallel tool calls in one message.
+**Run the one-pass parser first** (see "Performance & Efficiency" §1). A single Bash+Python invocation should produce the JSON cache of every YAML in the three directories and the parsed `llm_perf_multinode.yml` (each test with the `condition` of its block). The items below are the *fields to extract*, not separate Read calls. All directory listings (Glob) and file Reads should go in parallel tool calls in one message.
 
 1. **List all dev disagg cases** in `perf-sanity/disaggregated/`
 2. **List all QA disagg cases** in `perf/disaggregated/`
 3. **List all QA agg cases** in `perf/aggregated/` (may be empty; create directory if missing)
 4. **Inspect dev agg YAML schema** in `perf-sanity/aggregated/` — read 1-2 files to understand the `server_configs` / `client_configs` structure used as the generation template. Do NOT plan to copy these files.
 5. **Read dev test list files** in `test-db/` — scan GB200/B200 files for disagg multinode and aggr multinode entries (relevant to Phase 2 disagg decisions).
-6. **Read QA test list** `llm_perf_multinode.yml` — note each existing `aggr-ctx_only-<cfg>` entry (in the block under `# aggregated multi-node`) to avoid duplicates.
+6. **Read QA test list** `llm_perf_multinode.yml` — note each existing `aggr-ctx_only-<cfg>` entry (in any lane block) to avoid duplicates, and which lane block holds each model.
 7. **Fields extracted by the one-pass parser** (do NOT do per-file Reads for these — they live in the JSON cache):
    - For **disagg** YAMLs (both dev and QA): capture `worker_config.ctx` (model, TP, PP, CP, EP, quantization, max_batch_size, max_num_tokens, max_seq_len, kv_cache_config, moe_config), `worker_config.gen` (same fields), `hardware.num_ctx_servers`, `hardware.num_gen_servers`, `hardware.gpus_per_node`, and `benchmark.input_length` / `benchmark.output_length`.
    - For **dev agg** YAMLs (schema reference only): capture the shape of `server_configs[]` (each has `name`, `tensor_parallel_size`, `pipeline_parallel_size`, `context_parallel_size`, `max_batch_size`, `max_num_tokens`, `kv_cache_config`, etc.) and `client_configs[]` (each has `name`, `concurrency_list`, `input_length`, `output_length`, `dataset`, benchmark knobs).
@@ -242,7 +254,7 @@ The set of NEW agg YAMLs emitted by Phase 2B MUST equal `agg_delta` computed in 
 
 **3A — Disagg sync:**
 1. Copy each NEW disagg YAML from `perf-sanity/disaggregated/` to `perf/disaggregated/`, preserving file name unless it clashes with QA conventions.
-2. Append corresponding `perf/test_perf_sanity.py::test_e2e[disagg-e2e-<name>]` (or `disagg-gen_only-` for wideep gen-only cases) entries as `- <test>` items to the `tests:` list of the matching block of `llm_perf_multinode.yml` (the block whose comment header names the correct subsection; add a new commented block if none fits). Apply the B200/GB200 → GB200+GB300 platform mapping rule. Do not add a `condition:` unless the case must be pinned to a cluster, tier, or waived.
+2. Append corresponding `perf/test_perf_sanity.py::test_e2e[disagg-e2e-<name>]` (or `disagg-gen_only-` for wideep gen-only cases) entries as `- <test>` items to the `tests:` list of the block chosen by the "Test-list placement rule" (for GB200/GB300: one lane block per SKU, next to the model's existing entries). Apply the B200/GB200 → GB200+GB300 platform mapping rule as one single-SKU config per SKU. Do not add a new block, and do not add a `condition:` other than the existing lane blocks', unless the case must be pinned to a tier or waived.
 
 **3B — Agg generation from QA disagg ctx configs:**
 For each unique ctx config identified in Phase 2B:
@@ -317,9 +329,8 @@ Notes:
 - Use placeholders (`<partition>`, `<container_image>`, etc.) consistent with existing QA YAMLs — do not hardcode real values.
 - If multiple disagg cases share the same canonical ctx key but differ on `benchmark.input_length`/`output_length`, generate one agg YAML per (ctx, isl/osl) pair.
 
-c. **Test list entry**: append to the `tests:` list of the block under the `# aggregated multi-node` → `# GB200 + GB300 supported cases` comment headers of `llm_perf_multinode.yml` using the **ctx_only form (no `_upload`)**:
+c. **Test list entry**: append one item to the `tests:` list of the lane block that holds the source disagg case (under the model's `context-only` comment; add `# <SKU> <Model> context-only` if missing) using the **ctx_only form (no `_upload`)**. It is a list item of the existing block, not a new `- tests:` block:
    ```yaml
-   - tests:
      - perf/test_perf_sanity.py::test_e2e[aggr-ctx_only-<yaml_basename_without_yaml>]
    ```
    Reference shape: `tests/integration/test_lists/test-db/l0_gb200_multi_nodes_perf_sanity_node2_gpu8.yml` has lines like
@@ -343,7 +354,7 @@ Generate `perf_test_sync_report.html` (English only) containing:
 3. **Agg generation table**: Generated YAML name | Derived from which QA disagg YAML(s) | Canonical ctx key | Test list entry written | Reason (unique ctx config not yet covered by existing agg case)
 4. **Dedup groups table**: groups of QA disagg YAMLs that collapsed to the same ctx key — one row per group showing group size and the member YAMLs (lets the user audit the dedup).
 5. **Skipped cases table**: cases that already exist (for disagg sync) or ctx keys already covered (for agg generation) with the matched QA file and the comparison evidence.
-6. **Test list diff**: show exactly what lines were added to `llm_perf_multinode.yml` and under which section (block comment header).
+6. **Test list diff**: show exactly what lines were added to `llm_perf_multinode.yml` and to which block (`# ===== <lane> =====`).
 7. Style with clean CSS (table borders, alternating rows, highlighted summary).
 
 ### Phase 5: GPU-hours HTML Report (ALWAYS RUN)
@@ -378,34 +389,21 @@ Required content:
    **Node assumption:** GB200 and GB300 are **4 GPUs per node**. Node count for a case = `ceil(total_gpus_used / 4)`. Surface per-case node count in the per-case table when useful, but GPU-hours is the primary metric.
 
    **Duration caveat:** `gen_only` tests in reality finish faster than full `e2e`, but this report counts every case at 1 h for simplicity. Real gen_only GPU-hours are therefore over-estimated; note this in the methodology block so readers don't misinterpret the totals.
-8. **Platform mapping — derived from `llm_perf_multinode.yml` blocks and their comment headers, NOT from defaults.** The test list is the source of truth: walk the file text top-to-bottom (comments are not visible to `yaml.safe_load`, so read the comment lines from the text and the blocks from the parsed YAML, matched in order) and assign each test of a block the platform implied by that block, in priority order:
+8. **Platform mapping — derived from `condition.clusters` and the config's `supported_gpus` only, NOT from comments or defaults.** Load `llm_perf_multinode.yml` with `yaml.safe_load` and classify each test from two inputs:
 
-   **(0) `condition.clusters` on the block** (highest priority): the block runs only on the listed trtllm-ci lanes; map each lane to its SKU (`GB200-LYRIS`/`GB200-OCI` → GB200, `GB300-LYRIS`/`GB300-OCI` → GB300). Lanes of both SKUs → **BOTH**. A block with a non-empty `condition.waive` does not run: report it as waived and leave it out of the GPU-hour totals.
+   **(a) `condition.clusters` of its block** (decides every GB200/GB300 lane block): map each lane to its SKU (`GB200-OCI`/`GB200-LYRIS` → GB200, `GB300-OCI`/`GB300-LYRIS` → GB300). Lanes of both SKUs → **BOTH**. A block with a non-empty `condition.waive` does not run: report it as waived and leave it out of the GPU-hour totals.
 
-   **(a) Explicit platform restriction in the header comment above the block** (overrides defaults):
-   - `# ... (GB300 only)` or `# GB300 supported cases` or `# GB300 only` → all cases in this subsection are **GB300-only**
-   - `# ... (GB200 only)` or `# GB200 supported cases` or `# GB200 only` → all cases in this subsection are **GB200-only**
-   - `# GB200 + GB300 supported cases` or `# dev-ported cases - GB200 + GB300 supported cases` → **BOTH**
+   **(b) Block without `condition.clusters`** (the VR200 and B200 blocks, and any multi-SKU block): the platform is the referenced config's `metadata.supported_gpus`. A config listing both GB200 and GB300 → **BOTH**; GB200 and GB300 cases in an unconditioned block are counted on both the OCI and the LYRIS lane of each listed SKU, so flag them in the report as off-lane.
 
-   **(b) 128k8k pp-size exception** (applies after (a); overrides (a) only when (a) says BOTH):
-   - DeepSeek `128k8k` case with ctx `pp4` → **GB300-only**
-   - DeepSeek `128k8k` case with ctx `pp8` → **GB200-only**
+   Comments (the `# ===== <lane> =====` headers and the per-model comments inside `tests:` lists) are for humans and are NOT an input. The DeepSeek 128k8k pp4/pp8 rule needs no special case here: those configs are single-SKU and sit in a lane block of that SKU, so (a) already classifies them.
 
-   **(c) Default for cases outside any explicit-platform subsection** (lowest priority): `BOTH`. This applies, for example, to the generic top-level `# disagg multi-node` / `# wideep multi-node` / `# accuracy cases` / `# stress cases` headers when they don't carry a `(GB200 only)` / `(GB300 only)` / `GB200 + GB300` marker.
+   Reporting: explain in the HTML that `BOTH` cases count toward both GB200 and GB300 columns (dual-platform accounting), while `GB200`-only / `GB300`-only cases count in exactly one column.
 
-   Parser requirements:
-   - Section-header matching is **exact-substring**, case-insensitive. Do NOT use fuzzy matching.
-   - Track the current platform state as you walk the file; reset it every time a new header comment appears. Blank lines do not reset state.
-   - For every test of a block without `condition.clusters`, the reported platform is whatever state was last set by a header; if no header has yet set it, fall back to (c) BOTH.
-   - When a subsection has both a bracketed annotation (`(GB300 only)`) AND a top-level platform header above it (`# disagg multi-node`), the more-specific bracketed annotation wins.
-
-   Reporting: explain in the HTML that `BOTH` cases count toward both GB200 and GB300 columns (dual-platform accounting), while `GB200`-only / `GB300`-only cases count in exactly one column. Include the DeepSeek 128k8k exception explanation so readers understand why those cases do NOT double-count.
-
-   Self-check: after classification, a Qwen3-235B-A22B `(GB300 only)` backend-compare block in `llm_perf_multinode.yml`, if present, MUST come out as GB300-only (not BOTH), a Deepseek-r1 `(GB200 only)` backend-compare block, if present, MUST come out as GB200-only (not BOTH), and a block with `condition.clusters: [GB300-LYRIS]` MUST come out as GB300-only. If either comes out as BOTH, the header parser is broken — fix it before emitting HTML.
+   Self-check: after classification, every test in a block with `condition.clusters: [GB300-LYRIS]` or `[GB300-OCI]` MUST come out as GB300-only, every test in a `[GB200-LYRIS]` or `[GB200-OCI]` block MUST come out as GB200-only, and the four lane blocks together MUST hold no test whose config's `supported_gpus` names a different SKU. If any check fails, the classifier (or the list) is broken — fix it before emitting HTML.
 
 Deletion/addition tracking: if this run deleted YAMLs from `perf/disaggregated/` or `perf/aggregated/`, or added/removed test list lines, call out those deltas in the HTML (either in a dedicated "This run" section or as part of the historical table).
 
-Implementation tip: build the HTML in a single-pass Python script that (a) parses `llm_perf_multinode.yml` block-by-block (blocks from `yaml.safe_load`, comment headers from the file text) via deterministic header matching (NOT fuzzy substring search — use exact section-header strings), (b) loads each referenced YAML and computes GPU-h **from scratch** using the formulas above — do NOT trust any cached/hardcoded GPU-h value, (c) emits HTML via an f-string template. Do not reuse an older HTML file verbatim — always regenerate so the timestamp and numbers are fresh.
+Implementation tip: build the HTML in a single-pass Python script that (a) loads `llm_perf_multinode.yml` with `yaml.safe_load` and classifies each test from its block's `condition.clusters` and its config's `metadata.supported_gpus` (no comment parsing), (b) loads each referenced YAML and computes GPU-h **from scratch** using the formulas above — do NOT trust any cached/hardcoded GPU-h value, (c) emits HTML via an f-string template. Do not reuse an older HTML file verbatim — always regenerate so the timestamp and numbers are fresh.
 
 Self-check inside the script before writing HTML: locate the Qwen3 `..._ctx1_gen4_tep8_bs32_...` entry (if present in the current test list) and assert its computed GPU-h equals 36. If the assertion fails, the YAML parsing (likely of `num_ctx_servers` / `num_gen_servers` or `ctx.TP` / `gen.TP`) is incorrect — fix the parser rather than suppressing the check.
 
@@ -423,14 +421,14 @@ Self-check inside the script before writing HTML: locate the Qwen3 `..._ctx1_gen
 - **B200 / GB200 dev cases map to BOTH GB200 and GB300 on the QA side** (see the Platform mapping rule). GB300-only dev cases stay GB300-only.
 - **DeepSeek 128k8k exception:** `pp4` 128k8k variants are **GB300-only**, `pp8` 128k8k variants are **GB200-only** — do NOT cross-register. This overrides the default BOTH-platforms mapping for 128k8k cases.
 - **Skip all DeepSeek R1 1k1k / 8k1k cases:** do not sync any DeepSeek R1 disagg case with benchmark shape 1k1k (1024/1024) or 8k1k (8192/1024), regardless of other config differences.
-- **Agg test list entries go into the block under `# aggregated multi-node` → `# GB200 + GB300 supported cases`** in `llm_perf_multinode.yml`. Create that commented block if it is missing.
+- **Agg (`aggr-ctx_only-<cfg>`) test list entries go into the same lane block as their source disagg case** in `llm_perf_multinode.yml`, as list items under the model's context-only comment. Never add a new block for them (see "Test-list placement rule").
 - **Test list entry form is fixed: always `aggr-ctx_only-<cfg>`** (no `_upload` — strip that token from the dev test-db pattern `aggr_upload-ctx_only-...`). `<cfg>` is the generated YAML basename without `.yaml`. Do NOT use `aggr-<cfg>-<server_name>` for these generated cases; the ctx_only keyword is required so the runner knows to run only the ctx worker of the config.
 - **QA runtime loading:** QA has its own `AGG_CONFIG_FOLDER` that points to `tests/scripts/perf/aggregated/`, and the QA runner handles `ctx_only` loading from that folder directly. Do NOT add `submit.py` / `DISAGG_CONFIG_FOLDER` contract warnings to reports or commit messages — those are obsolete. The generated agg-schema YAMLs MUST stay in `perf/aggregated/` (never moved to `perf/disaggregated/`), but no special env-var override or runner extension is required on QA.
 - **Both HTML reports are written to the REPO ROOT on every run:**
   - `<repo_root>/perf_test_sync_report.html` (Phase 4)
   - `<repo_root>/llm_multi_node_gpu_hours.html` (Phase 5)
   Both files are overwritten on every invocation (no-op or full-run) — never skipped. The legacy path `tests/integration/test_lists/qa/llm_multi_node_gpu_hours.html` is obsolete; do not write there. If a stale copy still exists at the old location, leave it alone (do not auto-delete) — just make sure the repo-root copy is the fresh one.
-- **Platform mapping for GPU-hours is driven by `llm_perf_multinode.yml` blocks — `condition.clusters` first, then the comment headers above each block — NOT by default.** Parse headers like `# ... (GB300 only)` / `# ... (GB200 only)` / `# GB200 + GB300 supported cases` / `# GB200 supported cases` / `# GB300 supported cases` top-to-bottom and propagate the platform state to the tests of each block that follows until the next header. The DeepSeek 128k8k pp4/pp8 exception overrides a BOTH assignment but does NOT override an explicit single-platform header. Default (no header yet, or a generic header with no platform tag) is BOTH. See Phase 5 §8 for the full parsing contract and the Qwen3/Deepseek self-check.
+- **Platform mapping for GPU-hours is driven by `condition.clusters` of each block and, for blocks without it, the config's `metadata.supported_gpus` — NOT by comments or defaults.** See Phase 5 §8 for the full contract and its self-check.
 - **GPU-hour formula (apply to ALL cases, old and new — always recompute from YAML):**
   - disagg e2e: `num_ctx_servers × (ctx.TP × ctx.PP × ctx.CP) + num_gen_servers × (gen.TP × gen.PP × gen.CP)`
   - disagg gen_only: `num_gen_servers × (gen.TP × gen.PP × gen.CP)`
@@ -447,7 +445,7 @@ Before finalizing:
 2. Verify every generated agg YAML has at least one `server_configs[]` with a `name` field and at least one `client_configs[]` entry. For the ctx_only registration form, `server_configs[].name` is informational (NOT used as `select_pattern`) — but still set it to the YAML basename stem for traceability.
 2a. Verify every test list entry starts with `aggr-ctx_only-` (no `_upload`) and its `<cfg>` segment matches an existing YAML basename in `tests/scripts/perf/aggregated/`.
 3. Verify every generated agg YAML's ctx parallelism (TP × PP × CP) fits within `hardware.gpus_per_node` or spans an integer number of nodes.
-4. Verify test list entries match the format of existing entries and are placed in the correct section.
+4. Verify test list entries match the format of existing entries and are placed per the "Test-list placement rule" (single-SKU GB200/GB300 cases in exactly one lane block of their SKU, no new unconditioned block for them).
 5. Verify no duplicate entries were introduced. Use the **strict canonical identity keys** (19-field for disagg, 10-field for agg) from the "Strict Canonical Identity Keys" section — NOT a full-config match and NOT a filename match. After the run, the set of identity keys in `perf/disaggregated/` must have **no duplicates**, and likewise for `perf/aggregated/`. Explicitly check that no two files (either pre-existing or just-written) hash to the same key.
 5a. **Idempotency check:** after Phase 3 completes, recompute `disagg_delta` and `agg_delta` (the Phase 0 sets) against the now-updated QA directories. Both MUST be empty. If either is non-empty, a file was written whose identity key still reads as "not in QA" — which means the identity key computation used during write disagrees with the one used during verification. Fix the inconsistency; do not commit the run.
 5b. **No-op contract check (narrow scope):** if Phase 0 determined `disagg_delta ∪ agg_delta = ∅`, confirm that zero YAMLs were written under `tests/scripts/perf/` and zero test-list lines were added/removed from `llm_perf_multinode.yml`. The two HTML reports at the repo root (`perf_test_sync_report.html`, `llm_multi_node_gpu_hours.html`) are EXPECTED to change on every run (fresh timestamp + totals); their modification is not a no-op violation.
@@ -455,7 +453,7 @@ Before finalizing:
 7. Double-check that NVIDIA copyright headers are present on every new file with the current year.
 8. Verify **both** HTML reports at the repo root were regenerated in this run: `<repo_root>/perf_test_sync_report.html` AND `<repo_root>/llm_multi_node_gpu_hours.html`. Check each file's top-of-file timestamp matches "now". The GPU-hours HTML must reflect the current state — per-section totals and per-case rows must match the current `llm_perf_multinode.yml` exactly, and every referenced YAML must resolve to a real file on disk. Both reports are regenerated on **every** run including no-op runs.
 9. Verify GPU-hour numbers are **recomputed from YAML** for every case (old and new). Spot-check at least one disagg case by hand using `num_ctx_servers × (ctx.TP × ctx.PP × ctx.CP) + num_gen_servers × (gen.TP × gen.PP × gen.CP)`; the Qwen3 `ctx1_gen4_tep8` case must land at 36 GPU-h. Also sanity-check that GB200/GB300 per-node GPU count is 4 (node count = ceil(total GPUs / 4)) wherever nodes are reported.
-10. Verify **platform classification came from `llm_perf_multinode.yml` blocks (`condition.clusters`, then comment headers), not defaults**. Specifically: the Qwen3-235B-A22B backend-compare cases under `(GB300 only)` must be labeled GB300-only (NOT BOTH); the Deepseek-r1 backend-compare cases under `(GB200 only)` must be labeled GB200-only (NOT BOTH); 128k8k pp4 must be GB300-only; 128k8k pp8 must be GB200-only. If any of these fail, the header parser is broken — fix it and re-emit the HTML.
+10. Verify **platform classification came from `condition.clusters` and `metadata.supported_gpus`, not comments or defaults**. Specifically: every test of a GB300 lane block (`GB300-OCI`, `GB300-LYRIS`) must be labeled GB300-only, every test of a GB200 lane block GB200-only, and no lane block may hold a config whose `supported_gpus` names another SKU. If any of these fail, fix the classifier (or the list) and re-emit the HTML.
 
 **Update your agent memory** as you discover test case patterns, configuration conventions, naming schemes, and directory structures across dev and QA perf test directories. Record notes about:
 - Config YAML schema differences between agg and disagg

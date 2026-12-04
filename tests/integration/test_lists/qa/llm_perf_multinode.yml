@@ -16,13 +16,11 @@
 # marked by comments, about 60% of the measured run time on OCI and 40% on LYRIS.
 # To move a model, move its lines to the other lane's block. A clustered case runs only
 # on that lane: if its config also supports another SKU, put it in an unconditioned block.
+# VR200 and B200 cases sit in one unconditioned block each.
+# aggr-ctx_only / aggr-gen_only_no_context cases reuse the disagg config yamls.
 
 version: 1
 llm_perf_multinode:
-# QA multi-node perf-sanity list, grouped by SKU.
-# A case whose config supports several SKUs is listed under the first entry of its supported_gpus.
-# aggr-ctx_only / aggr-gen_only_no_context cases reuse the disagg config yamls.
-
 # ===== GB200-OCI =====
 - condition:
     clusters: [GB200-OCI]
