@@ -2689,15 +2689,15 @@ class TestDefaultADPRouterKVBalance:
         assert _ids(chosen) == [0] and placement == {}
 
 
-class TestDefaultADPRouterGraphBucketGuard:
-    """Tests for CUDA-graph bucket-crossing guard in DefaultADPRouter."""
+class TestDefaultADPRouterGraphBucket:
+    """Tests for CUDA-graph batch-size bucket ordering in DefaultADPRouter."""
 
-    def test_avoids_avoidable_graph_bucket_crossing_over_token_load(self):
-        """A rank that stays inside bucket 16 wins over a lower-token rank that would cross to 24."""
+    def test_prefers_smaller_next_graph_bucket_over_token_load(self):
+        """A rank whose next request lands in bucket 16 wins over a lower-token rank in bucket 24."""
         dist = _mock_dist(tp_size=3)
         router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[1, 2, 4, 8, 16, 24, 32])
-        # expected_num_active_requests = ceil((16 + 15 + 17 + 1) / 3) = 17, so both rank 0 and
-        # rank 1 are eligible; rank 1 stays in bucket 16 while rank 0 would cross into bucket 24.
+        # expected_num_active_requests = max(ceil((16 + 15 + 17 + 1) / 3), 17) = 17, so rank 0 and
+        # rank 1 are eligible; rank 1's next bucket is 16 while rank 0's next bucket is 24.
         states = [
             RankState(rank=0, num_active_requests=16, num_active_tokens=1000),
             RankState(rank=1, num_active_requests=15, num_active_tokens=50000),
@@ -2709,7 +2709,7 @@ class TestDefaultADPRouterGraphBucketGuard:
         assert [item.id for item in assignment[1]] == [1]
         assert [item.id for item in assignment[2]] == []
 
-    def test_disabled_bucket_guard_keeps_token_first_placement(self):
+    def test_disabled_bucket_key_keeps_token_first_placement(self):
         """Without cuda_graph_batch_sizes, routing preserves token-first placement."""
         dist = _mock_dist(tp_size=3)
         router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=None)
@@ -2728,8 +2728,8 @@ class TestDefaultADPRouterGraphBucketGuard:
         """Ranks whose next request lands in the same bucket still pick the lower-token rank."""
         dist = _mock_dist(tp_size=3)
         router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[8, 16, 32])
-        # expected_num_active_requests = ceil((12 + 10 + 14 + 1) / 3) = 13, so rank 0 and rank 1
-        # are both eligible and both stay inside bucket 16.
+        # expected_num_active_requests = max(ceil((12 + 10 + 14 + 1) / 3), 14) = 14, so rank 0 and
+        # rank 1 are both eligible and both stay inside bucket 16.
         states = [
             RankState(rank=0, num_active_requests=12, num_active_tokens=4000),
             RankState(rank=1, num_active_requests=10, num_active_tokens=9000),
@@ -2756,13 +2756,51 @@ class TestDefaultADPRouterGraphBucketGuard:
         assert [item.id for item in assignment[1]] == [10]
         assert [item.id for item in assignment[0]] == [11]
 
-    def test_graph_bucket_above_largest_captured_returns_exact_count(self):
-        router = DefaultADPRouter(dist=_mock_dist(tp_size=2), cuda_graph_batch_sizes=[8, 16, 8, -1])
+    def test_graph_bucket_helper_rounds_up_and_passes_through_above_max(self):
+        router = DefaultADPRouter(
+            dist=_mock_dist(tp_size=2), cuda_graph_batch_sizes=[8, 16, 8, -1, True]
+        )
         assert router._cuda_graph_batch_sizes == (8, 16)
         assert router._graph_bucket(1) == 8
         assert router._graph_bucket(8) == 8
         assert router._graph_bucket(9) == 16
         assert router._graph_bucket(17) == 17
+        assert router._graph_bucket(20) == 20
+
+    def test_round_above_largest_captured_size_falls_back_to_token_order(self):
+        """Past the largest captured graph size, decode runs eagerly so token-first applies."""
+        dist = _mock_dist(tp_size=3)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[8, 16])
+        states = [
+            RankState(rank=0, num_active_requests=20, num_active_tokens=1000),
+            RankState(rank=1, num_active_requests=18, num_active_tokens=50000),
+            RankState(rank=2, num_active_requests=30, num_active_tokens=0),
+        ]
+        req = _gen_item(1, 500)
+        assignment, _ = router.route_requests(states, [req], max_num_active_requests=32)
+        assert [item.id for item in assignment[0]] == [1]
+        assert [item.id for item in assignment[1]] == []
+        assert [item.id for item in assignment[2]] == []
+
+    def test_context_only_round_falls_back_to_token_order(self):
+        """Disaggregated context-only rounds never join decode graphs, so token-first applies."""
+        dist = _mock_dist(tp_size=3)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[1, 2, 4, 8, 16, 24, 32])
+        states = [
+            RankState(rank=0, num_active_requests=1, num_active_tokens=32000),
+            RankState(rank=1, num_active_requests=2, num_active_tokens=2000),
+            RankState(rank=2, num_active_requests=3, num_active_tokens=3000),
+        ]
+        ctx_req = _MockRequest(
+            input_token_ids=[1] * 32000,
+            py_scheduling_params=None,
+            request_type=RequestType.REQUEST_TYPE_CONTEXT_ONLY,
+        )
+        item = RequestQueueItem(id=5, request=ctx_req)
+        assignment, _ = router.route_requests(states, [item], max_num_active_requests=32)
+        assert [it.id for it in assignment[0]] == []
+        assert [it.id for it in assignment[1]] == [5]
+        assert [it.id for it in assignment[2]] == []
 
     def test_factory_forwards_cuda_graph_batch_sizes_to_default_router(self):
         router = ADPRouter.create(
@@ -2773,129 +2811,83 @@ class TestDefaultADPRouterGraphBucketGuard:
         assert isinstance(router, DefaultADPRouter)
         assert router._cuda_graph_batch_sizes == (8, 16, 32)
 
-    def test_resolve_adp_cuda_graph_batch_sizes_gates_on_active_config(self):
+    def test_resolve_adp_cuda_graph_batch_sizes_gates_on_config_and_padding(self):
         from tensorrt_llm._torch.pyexecutor.py_executor import _resolve_adp_cuda_graph_batch_sizes
 
         active_cfg = object()
-        engine = SimpleNamespace(
-            cuda_graph_config=active_cfg,
-            _cuda_graph_batch_sizes=[16, 4, 8, 4, 0, -2, True],
-        )
-        llm_args = SimpleNamespace(cuda_graph_config=active_cfg)
-        assert _resolve_adp_cuda_graph_batch_sizes(engine, llm_args) == (4, 8, 16)
-        assert (
-            _resolve_adp_cuda_graph_batch_sizes(engine, SimpleNamespace(cuda_graph_config=None))
-            is None
-        )
+        assert _resolve_adp_cuda_graph_batch_sizes(
+            SimpleNamespace(
+                cuda_graph_config=active_cfg,
+                cuda_graph_padding_enabled=True,
+                cuda_graph_batch_sizes=[4, 8, 16],
+            )
+        ) == (4, 8, 16)
         assert (
             _resolve_adp_cuda_graph_batch_sizes(
-                SimpleNamespace(cuda_graph_config=None, _cuda_graph_batch_sizes=[1, 2, 4]),
-                llm_args,
+                SimpleNamespace(
+                    cuda_graph_config=active_cfg,
+                    cuda_graph_padding_enabled=False,
+                    cuda_graph_batch_sizes=[1, 2, 4, 8],
+                )
             )
             is None
         )
         assert (
             _resolve_adp_cuda_graph_batch_sizes(
-                SimpleNamespace(cuda_graph_config=active_cfg, _cuda_graph_batch_sizes=MagicMock()),
-                llm_args,
+                SimpleNamespace(
+                    cuda_graph_config=None,
+                    cuda_graph_padding_enabled=True,
+                    cuda_graph_batch_sizes=[1, 2, 4],
+                )
+            )
+            is None
+        )
+        assert (
+            _resolve_adp_cuda_graph_batch_sizes(
+                SimpleNamespace(
+                    cuda_graph_config=active_cfg,
+                    cuda_graph_padding_enabled=True,
+                    cuda_graph_batch_sizes=[],
+                )
             )
             is None
         )
 
     @pytest.mark.parametrize(
-        ("cuda_graphs_enabled", "expected_sizes"),
-        [(True, (4, 8, 16)), (False, None)],
-        ids=["enabled", "disabled"],
+        ("has_config", "padding_enabled", "expected_sizes"),
+        [
+            (True, True, (4, 8, 16)),
+            (True, False, None),
+            (False, True, None),
+        ],
+        ids=["enabled_padded", "padding_off", "config_none"],
     )
     def test_py_executor_forwards_cuda_graph_batch_sizes_to_adp_router(
-        self, monkeypatch, cuda_graphs_enabled, expected_sizes
+        self, monkeypatch, has_config, padding_enabled, expected_sizes
     ):
         from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
-        from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
-
-        class _StopAtRouterCreate(Exception):
-            pass
 
         captured: list[object] = []
 
         def fake_create(**kwargs):
             captured.append(kwargs.get("cuda_graph_batch_sizes"))
-            raise _StopAtRouterCreate
+            return SimpleNamespace()
 
-        import torch
-
-        stream = SimpleNamespace(wait_stream=Mock())
-        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-        monkeypatch.setattr(torch.cuda, "Stream", lambda: stream)
-        monkeypatch.setattr(torch.cuda, "Event", Mock())
-        monkeypatch.setattr(py_executor_mod, "ExecutorRequestQueue", Mock())
-        monkeypatch.setattr(py_executor_mod, "mpi_disabled", lambda: True)
         monkeypatch.setattr(py_executor_mod.ADPRouter, "create", staticmethod(fake_create))
 
-        active_cfg = object() if cuda_graphs_enabled else None
-        kv_manager = SimpleNamespace(
-            is_estimating_kv_cache=False,
-            event_buffer_max_size=0,
-            enable_block_reuse=False,
-            tokens_per_block=128,
-            get_kv_cache_stats=lambda: SimpleNamespace(max_num_blocks=0),
-            get_max_resource_count=lambda: 0,
-        )
-        resource_manager = SimpleNamespace(
-            resource_managers={ResourceManagerType.KV_CACHE_MANAGER: kv_manager}
-        )
-        scheduler = SimpleNamespace(set_retiring_gen_receives_probe=lambda probe: None)
-        dist = SimpleNamespace(
-            rank=0,
-            tp_rank=0,
-            tp_size=2,
-            world_size=2,
-            pp_size=1,
-            cp_size=1,
-            mapping=object(),
-            barrier=Mock(),
+        executor_stub = SimpleNamespace(
+            dist=_mock_dist(tp_size=2),
+            kv_cache_manager=None,
+            llm_args=SimpleNamespace(attention_dp_config=None),
+            async_transfer_manager=None,
         )
         engine = SimpleNamespace(
-            enable_attention_dp=True,
-            spec_config=None,
-            is_spec_decode=False,
-            enable_in_graph_sampling=False,
             enable_overlap_headroom=False,
-            mm_encoder_item_scheduling_enabled=False,
-            spec_decode_fast_paths=False,
-            uses_torch_compile=False,
-            cuda_graph_config=active_cfg,
-            _cuda_graph_batch_sizes=[16, 4, 8, 4],
-            cuda_graph_runner=SimpleNamespace(enabled=cuda_graphs_enabled),
+            cuda_graph_config=object() if has_config else None,
+            cuda_graph_padding_enabled=padding_enabled,
+            cuda_graph_batch_sizes=[4, 8, 16],
             model=SimpleNamespace(),
-            llm_args=SimpleNamespace(
-                max_stats_len=1,
-                max_num_tokens=32,
-                print_iter_log=False,
-                enable_iter_perf_stats=False,
-                enable_iter_req_stats=False,
-                iter_perf_stats_interval=1,
-                stream_interval=1,
-                return_perf_metrics=False,
-                attention_dp_config=None,
-                kv_connector_config=None,
-                cuda_graph_config=active_cfg,
-                batch_wait_timeout_ms=0,
-                batch_wait_timeout_iters=0,
-                batch_wait_max_tokens_ratio=0,
-                enable_client_io_during_gpu_wait=False,
-            ),
-            get_max_num_sequences=lambda: 8,
         )
 
-        with pytest.raises(_StopAtRouterCreate):
-            py_executor_mod.PyExecutor(
-                resource_manager,
-                scheduler,
-                engine,
-                SimpleNamespace(warmup=lambda model_engine: None),
-                dist,
-                max_num_sequences=8,
-            )
-
+        py_executor_mod.PyExecutor._create_adp_router(executor_stub, engine)
         assert captured == [expected_sizes]

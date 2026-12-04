@@ -38,6 +38,7 @@ def executor(monkeypatch):
     events = []
     engine = _Engine(
         _attn_metadata=object(),
+        cuda_graph_config=None,
         _release_cuda_graphs=lambda: events.append("graphs"),
     )
 
