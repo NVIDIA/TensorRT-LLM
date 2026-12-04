@@ -12,14 +12,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""How the executor consumes the failures of the capturable guided decoder.
+"""How the executor consumes the failures of the guided decoders.
 
 `CapturableGuidedDecoder` (one-model speculative decoding) builds its bitmasks
 in CUDA host functions and reports failures through a queue, tagged with the
 batch they belong to. The executor must consume a batch's failures after it
 has synchronized on that batch's sampler event and before the batch's
-responses are built. The loop tests run the real executor loops on a shell
-with stubbed collaborators and record the order of the calls that matter.
+responses are built. Under rank failure recovery, the overlap loop does not
+guide the step behind a discarded step with `GuidedDecoder`. The loop tests
+run the real executor loops on a shell with stubbed collaborators and record
+the order of the calls that matter.
 """
 
 import threading
@@ -195,8 +197,9 @@ def _loop_executor(monkeypatch, decoder, batches, log):
     current = {"batch_no": None}
 
     def forward_step(scheduled_batch, *args):
-        # The model engine hands every forwarded batch to the decoder.
-        decoder.add_batch()
+        # The model engine hands every forwarded batch to the capturable decoder.
+        if decoder is not None:
+            decoder.add_batch()
         current["batch_no"] = scheduled_batch.batch_no
         log.append(("forward", scheduled_batch.batch_no))
         return {"logits": object()}
@@ -355,3 +358,56 @@ def test_overlap_loop_withholds_the_first_token_of_a_failed_request(monkeypatch)
     assert log.count(first_tokens) == 1, log
     assert log.index(("synchronize", 1)) < log.index(first_tokens), log
     _between(log, ("fail", (7,), False), after=first_tokens, before=("responses", 1))
+
+
+# --- the step behind a discarded step ------------------------------------------
+
+
+class _FakeGuidedDecoder:
+    """Guides batches like `GuidedDecoder`, whose matchers accept each request's last token.
+
+    A request's last token is the one the previous step sampled once that
+    step's tokens are applied (`_update_requests`). A batch guided before the
+    tokens of the batch guided last were applied feeds the matchers the tokens
+    they already accepted; like matchers that reject them, its build fails the
+    batch's requests.
+    """
+
+    def __init__(self, log):
+        self._log = log
+        self._batch = None
+        self._guided_batch_no = None
+
+    def add_batch(self, scheduled_batch):
+        self._batch = scheduled_batch
+
+    def execute(self, logits):
+        previous, self._guided_batch_no = self._guided_batch_no, self._batch.batch_no
+        self._log.append(("guide", self._batch.batch_no))
+        if previous is None or ("synchronize", previous) in self._log:
+            return []
+        return [
+            (request.py_request_id, "Guided decoding error: failed to accept last new token")
+            for request in self._batch.all_requests()
+        ]
+
+
+@pytest.mark.parametrize("discarded", [False, True])
+def test_overlap_loop_guides_no_step_behind_a_discarded_step(monkeypatch, discarded):
+    """The step in flight behind a step that rank failure recovery discards is
+    discarded too, and its requests continue by recompute with new grammar
+    matchers. The loop samples that step without guiding it, so none of its
+    requests fails on a token the matchers already accepted."""
+    log = []
+    executor = _loop_executor(monkeypatch, None, _three_batches()[:2], log)
+    executor.guided_decoder = _FakeGuidedDecoder(log)
+    executor.rank_failure_recovery = Mock(accept_step=Mock(return_value=not discarded))
+
+    PyExecutor._executor_loop_overlap(executor)
+
+    assert executor.rank_failure_recovery.accept_step.call_count == 1
+    assert ("sample", 2) in log
+    assert (("synchronize", 1) in log) != discarded
+    guided = [event for event in log if event[0] == "guide"]
+    assert guided == ([("guide", 1)] if discarded else [("guide", 1), ("guide", 2)])
+    assert [event for event in log if event[0] == "fail"] == []
