@@ -74,7 +74,9 @@ _MAX_EMBEDDING_MAGNITUDE = 1024
 
 def _validate_embedding_items(items: Any) -> Any:
     """Validate each tensor while preserving metadata and packed inputs."""
-    if not isinstance(items, Iterable):
+    # A string, such as an undecoded payload, would be split per character.
+    is_text = isinstance(items, (str, bytes, bytearray))
+    if is_text or not isinstance(items, Iterable):
         raise ValueError(
             "Expected a multimodal embedding tensor or a sequence of items")
     tensors, metadata = split_multimodal_embedding_items(items)
