@@ -215,7 +215,6 @@ std::shared_ptr<ncclComm_t> getComm(std::set<int> const& group, int minCtas)
     auto const freeBefore = tensorrt_llm::common::currentDeviceFreeBytes();
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
     ncclConfig_t config = NCCL_CONFIG_INITIALIZER;
-    config.graphUsageMode = 1;
     if (minCtas > 0)
     {
         config.minCTAs = minCtas;
