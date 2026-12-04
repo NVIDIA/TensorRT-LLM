@@ -220,29 +220,11 @@ def resolve_settings(settings: CacheLevelsSettings) -> ResolvedSettings:
 
 
 @dataclass(frozen=True)
-class Layer:
-    """One layer of a life cycle, as far as low precision is concerned."""
-
-    converts: bool  # the low-precision format converts this layer's pages
-    read_in_gpu_lo: bool = True  # attention can read the converted page in place in gpu.lo
-
-
-@dataclass(frozen=True)
-class LifeCycle:
-    """One layer group of the model. Its pages change level together."""
-
-    name: str
-    layers: Tuple[Layer, ...]
-
-
-@dataclass(frozen=True)
 class LowFormat:
     """One low-precision page format the model's cache manager offers."""
 
     name: str
-    # The connections through which attention on the GPU can read a page of this format: "convert" (the kernels read
-    # rows prepared for them).
-    readers: FrozenSet[str] = frozenset()
+    readable_on_gpu: bool = False  # attention on the GPU reads a page of this format in gpu.lo
     unsupported_reason: Optional[str] = None  # set when the format cannot serve this model
     # Class name of the codec provider that writes this format (the manager class creates it:
     # ``create_cache_levels_codec_provider``). Empty: any provider is taken.
@@ -256,9 +238,6 @@ class LowFormat:
 
 #: Main's NVFP4 cold-page pages: what cold-page compression stores on host and disk.
 COLD_PAGE_BLOB = "cold_page_blob"
-#: The level-0 bytes of a block, pool after pool (the lossless default codec): a low level that loses nothing, for
-#: verification.
-RAW_FORMAT = "raw"
 
 
 @dataclass(frozen=True)
@@ -308,74 +287,18 @@ class ModelDeclaration:
 
     manager_name: str = "KVCacheManagerV2"
     low_formats: Tuple[LowFormat, ...] = ()  # best first
-    life_cycles: Tuple[LifeCycle, ...] = ()
 
 
 def resolve_low_format(
     name: str, model: ModelDeclaration, *, mode: str, low_levels: Sequence[str]
 ) -> LowFormat:
     """Pick the format of the low-precision levels (``low_levels`` is not empty)."""
-    needs_reader = GPU_LO in low_levels
-    if name == "auto":
-        candidates = [
-            candidate
-            for candidate in model.low_formats
-            if not candidate.by_name and (needs_reader or not candidate.auto_needs_gpu_lo)
-        ]
-        if not needs_reader:  # stable: the formats without a GPU reader first, each group in order
-            candidates = sorted(candidates, key=lambda candidate: bool(candidate.readers))
-        for candidate in candidates:
-            if candidate.unsupported_reason is None and (candidate.readers or not needs_reader):
-                return candidate
-    else:
-        declared = {candidate.name: candidate for candidate in model.low_formats}
-        chosen = declared.get(name)
-        if chosen is None:
-            raise ValueError(
-                f"kv_cache_config.cache_levels.low_format={name!r} is not a registered "
-                f"low-precision format; registered: {list(declared)}."
-            )
-        if chosen.unsupported_reason is not None:
-            reason = f" {chosen.unsupported_reason}" if chosen.unsupported_reason else ""
-            raise ValueError(
-                f"kv_cache_config.cache_levels.low_format={name!r} does not support this model "
-                f"({model.manager_name}).{reason}"
-            )
-        if chosen.readers or not needs_reader:
-            return chosen
-    if needs_reader:
+    chosen, why = _choose_low_format(name, model, mode=mode, needs_reader=GPU_LO in low_levels)
+    if chosen is None:
         raise ValueError(
-            f"kv_cache_config.cache_levels.mode={mode!r} builds a gpu.lo level, but "
-            f"{model.manager_name} declares no low-precision KV format that attention can read "
-            "on the GPU. Use mode='cold_page' (low precision on host and disk only) or "
-            "mode='offload'."
+            f"kv_cache_config.cache_levels (mode {mode!r}, low-precision levels {list(low_levels)}): {why}."
         )
-    raise ValueError(
-        f"kv_cache_config.cache_levels.mode={mode!r} builds the low-precision level(s) "
-        f"{list(low_levels)}, but {model.manager_name} declares no low-precision KV format. "
-        "Use mode='offload'."
-    )
-
-
-def converted_life_cycles(
-    model: ModelDeclaration, low_format: str, *, gpu_lo_built: bool
-) -> Tuple[str, ...]:
-    """Names of the life cycles whose pages are converted in the low-precision levels."""
-    converted = []
-    for life_cycle in model.life_cycles:
-        flags = [
-            layer.converts and (layer.read_in_gpu_lo or not gpu_lo_built)
-            for layer in life_cycle.layers
-        ]
-        if any(flags) and not all(flags):
-            raise ValueError(
-                "kv_cache_config.cache_levels: a layer group (life cycle) holds both layers the "
-                f"low-precision format {low_format!r} converts and layers it stores unchanged; "
-                "KV cache manager v2 needs each layer group to be all one or all the other."
-            )
-        if any(flags):
-            converted.append(life_cycle.name)
-    return tuple(converted)
+    return chosen
 
 
 # --------------------------------------------------------------------------------------------
@@ -423,17 +346,19 @@ def _choose_low_format(
 ) -> Tuple[Optional[LowFormat], str]:
     """``resolve_low_format`` without its start-up error: ``(format, "")`` or ``(None, why not)``."""
     declared = {candidate.name: candidate for candidate in model.low_formats}
-    low_levels = [GPU_LO] if needs_reader else [level_name(Hardware.HOST, Precision.LO)]
     if name != "auto":
         if name not in declared:
-            resolve_low_format(name, model, mode=mode, low_levels=low_levels)  # raises
+            raise ValueError(
+                f"kv_cache_config.cache_levels.low_format={name!r} is not a registered "
+                f"low-precision format; registered: {list(declared)}."
+            )
         chosen = declared[name]
         if chosen.unsupported_reason is not None:
             return (
                 None,
                 f"low_format {name!r} cannot serve this deployment: {chosen.unsupported_reason}",
             )
-        if needs_reader and not chosen.readers:
+        if needs_reader and not chosen.readable_on_gpu:
             return None, f"nothing on the GPU reads the low-precision format {name!r}"
         return chosen, ""
     offered = [
@@ -443,9 +368,9 @@ def _choose_low_format(
     ]
     candidates = [candidate for candidate in offered if candidate.unsupported_reason is None]
     if not needs_reader:
-        candidates = sorted(candidates, key=lambda candidate: bool(candidate.readers))
+        candidates = sorted(candidates, key=lambda candidate: bool(candidate.readable_on_gpu))
     for candidate in candidates:
-        if candidate.readers or not needs_reader:
+        if candidate.readable_on_gpu or not needs_reader:
             return candidate, ""
     refused = [
         f"{candidate.name}: {candidate.unsupported_reason}"
@@ -529,7 +454,6 @@ class LevelPlan:
     mode: str
     levels: Tuple[LevelSpec, ...]
     low_format: Optional[str]  # None when no low-precision level is built
-    converted_life_cycles: Tuple[str, ...]
     # The cells of the method (levels.matrix.method_cells): ((from level, to level), kind), in order.
     cells: Tuple[Tuple[Tuple[str, str], str], ...] = ()
     # The native manager's transition matrix (levels.matrix.TransitionMatrix), once it is built.
@@ -601,13 +525,12 @@ def build_level_plan(
             f"({levels[0].quota} bytes) rounds to 0 bytes; raise gpu_lo_fraction."
         )
 
-    low_format, converted = None, ()
+    low_format = None
     low_levels = [spec.name for spec in levels if spec.precision is Precision.LO]
     if low_levels:
         low_format = resolve_low_format(
             settings.low_format, model, mode=settings.mode, low_levels=low_levels
         ).name
-        converted = converted_life_cycles(model, low_format, gpu_lo_built=GPU_LO in index)
 
     from tensorrt_llm._torch.pyexecutor.kv_cache.levels.matrix import level_specs, method_cells
 
@@ -616,14 +539,11 @@ def build_level_plan(
         hot_pressure=resolved.hot_pressure,
         policy=resolved.policy,
         policy_cells=settings.policy_cells,
-        # A layer group whose pages are not converted for the low GPU level is not read there.
-        unread_life_cycles=GPU_LO in index and len(converted) < len(model.life_cycles),
     )
     return LevelPlan(
         mode=settings.mode,
         levels=tuple(levels),
         low_format=low_format,
-        converted_life_cycles=converted,
         cells=tuple(cells),
         shares=tuple(
             (

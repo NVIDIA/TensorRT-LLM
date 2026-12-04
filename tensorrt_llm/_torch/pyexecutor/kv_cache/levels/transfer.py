@@ -396,6 +396,8 @@ class ManagerLevelApi:
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.hooks import level_hooks
 
         locks = level_hooks(self._manager).move_locks
+        # The blocks are judged in a layer group that is moved (the default one only when none is named).
+        group = None if not layer_groups else int(layer_groups[0])
         caches, request_ids, lists = [], [], []
         also_named: Dict[
             int, set
@@ -407,7 +409,7 @@ class ManagerLevelApi:
                 continue
             if self._handed_over(request_id):
                 continue
-            info = self.blocks(request_id)
+            info = self.blocks(request_id, group)
             answers: List[Optional[TransferResult]] = []
             for block in wanted:
                 if block < 0 or block >= len(info) or info.level[block] < 0:
@@ -424,7 +426,7 @@ class ManagerLevelApi:
                 if answer is None and info.num_lockers[block] > 1
             ]
             if shared and kv_cache.is_active:
-                holders = self.shared_with(request_id)
+                holders = self.shared_with(request_id, group)
                 for block in shared:
                     others = holders[block] if block < len(holders) else ()
                     if any(
@@ -456,8 +458,6 @@ class ManagerLevelApi:
                 request_ids.append(other)
                 lists.append(sorted(named))
         mover = self.mover
-        # The pages the transfer displaces from its destination are counted by the cache-levels runtime.
-        counted = mover.watch_destination(int(dst)) if mover is not None and evict else None
         started = time.perf_counter()
         native = self._manager.impl.transfer_blocks(
             caches,
@@ -469,8 +469,6 @@ class ManagerLevelApi:
             evict_destination=bool(evict),
         )
         elapsed = time.perf_counter() - started
-        if counted is not None:
-            counted()
         moved = 0
         for request_id, handed, answered in list(zip(request_ids, lists, native))[:asked_count]:
             by_block = {

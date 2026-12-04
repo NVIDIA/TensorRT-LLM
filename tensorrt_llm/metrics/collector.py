@@ -1099,11 +1099,6 @@ class PrometheusExposure:
                 ("evictedBlocks", "evict"),
                 ("capacityDroppedBlocks", "drop_capacity"),
                 ("priorityDroppedBlocks", "drop_priority"),
-                    # Only present with two precisions on one hardware: slots a
-                    # level method's transfer displaced to make room in the level.
-                ("transferDisplacedBlocks", "displace_transfer"),
-                    # ... and slots freed there because their block left the reuse tree.
-                ("releasedBlocks", "release"),
             ):
                 value = snapshot.get(field)
                 if not isinstance(value, int) or isinstance(value,

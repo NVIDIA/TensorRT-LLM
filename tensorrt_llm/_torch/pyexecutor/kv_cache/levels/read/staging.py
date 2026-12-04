@@ -13,19 +13,18 @@ import torch
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
     KIND_STAGING,
     MANAGER_ATTRIBUTE,
-    READ_CONVERT,
     CacheLevelsReader,
     LayerGroupPages,
     check_step_tables,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.rows import (
     NVFP4_ROWS,
-    RAW,
     ROW_ALIGNMENT,
     row_page_layouts,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mixed_precision_staging import MixedPrecisionKVStaging
 from tensorrt_llm.logger import logger
+from tensorrt_llm.runtime.kv_cache_manager_v2 import NDEBUG
 
 __all__ = [
     "MANAGER_ATTRIBUTE",
@@ -119,7 +118,7 @@ class CacheLevelsStagingLayout:
     """Where the staging finds things in the read-in-place level. Fixed for the life of a manager."""
 
     level: int  # the cache level that is read in place
-    low_format: str  # "raw" or "nvfp4_rows"
+    low_format: str  # "nvfp4_rows"
     tokens_per_block: int
     groups: Mapping[int, LayerGroupPages]  # layer group id -> its gpu.lo pool
     layers: Mapping[int, StagedLayer]  # model layer id -> the staged layer
@@ -182,16 +181,10 @@ class CacheLevelsStagingSource:
 
     @property
     def mixed_precision_low_dtype(self) -> object:
-        """The key of the conversion kernel's low codec: main's NVFP4 rows, or the cache-levels copy codec."""
+        """The key of the conversion kernel's low codec: main's NVFP4 rows."""
         from tensorrt_llm.bindings import DataType
 
-        if self.reader.layout.low_format == NVFP4_ROWS:
-            return DataType.NVFP4
-        from tensorrt_llm._torch.attention.kernels.blackwell.mixed_precision_kv import (
-            CACHE_LEVELS_RAW_ROWS,
-        )
-
-        return CACHE_LEVELS_RAW_ROWS
+        return DataType.NVFP4
 
     def get_buffers(
         self, layer_idx: int, kv_layout: str = "NHD", *, mixed_precision_pool: str = "low"
@@ -235,8 +228,7 @@ class CacheLevelsStagingSource:
     def begin_batch(
         self, cached_lengths: Sequence[int], seq_lens: Optional[Sequence[int]] = None
     ) -> None:
-        """The cached lengths and the new tokens of the batch whose tables are filled next (for the step check and
-        the read counts)."""
+        """The cached lengths and the new tokens of the batch whose tables are filled next (for the debug check)."""
         self._batch_cached_lengths = list(cached_lengths)
         self._batch_seq_lens = None if seq_lens is None else list(seq_lens)
 
@@ -272,29 +264,7 @@ class CacheLevelsStagingSource:
         )
         # The blocks that hold KV of this step: the staging reads the cached ones and the kernel writes the new.
         used = np.minimum(held, -(-(cached_tokens + new_tokens) // tokens_per_block))
-        in_low = check_step_tables(
-            request_ids,
-            level0,
-            level1,
-            used_blocks=used,
-            first_written_block=cached_tokens // tokens_per_block,
-            layer_group_id=group,
-        )
-        # Counted: the blocks that hold cached tokens, which the staging reads at this step.
-        tokens = np.minimum(cached_tokens, held * tokens_per_block)
-        read = -(-tokens // tokens_per_block)
-        columns = np.arange(width)[None, :]
-        is_read = columns < read[:, None]
-        block_tokens = np.clip(tokens[:, None] - columns * tokens_per_block, 0, tokens_per_block)
-        low = is_read & in_low
-        high = is_read & ~in_low
-        layers = self.reader.layers_sharing_tables(int(layer_idx))
-        self.reader.count_reads(
-            int(high.sum()) * layers,
-            int(low.sum()) * layers,
-            int(block_tokens[high].sum()) * layers,
-            int(block_tokens[low].sum()) * layers,
-        )
+        check_step_tables(request_ids, level0, level1, used, group)
 
 
 class CacheLevelsKVStaging(MixedPrecisionKVStaging):
@@ -313,9 +283,10 @@ class CacheLevelsKVStaging(MixedPrecisionKVStaging):
         *,
         capture_graph: bool,
     ) -> None:
-        """Load this batch's two page tables and lengths; counts the blocks read from each level."""
+        """Load this batch's two page tables and lengths."""
         source = self.source
-        source.begin_batch(cached_lengths, seq_lens)
+        if not NDEBUG:
+            source.begin_batch(cached_lengths, seq_lens)
         self.manager = source
         try:
             super().update(request_ids, cached_lengths, seq_lens, capture_graph=capture_graph)
@@ -323,15 +294,12 @@ class CacheLevelsKVStaging(MixedPrecisionKVStaging):
             self.manager = source.manager
             source._batch_cached_lengths = None
             source._batch_seq_lens = None
-        source.reader.count_batch()
-        source.reader.note_read(READ_CONVERT)
 
 
 class CacheLevelsStagingReader(CacheLevelsReader):
     """The reader of a KV cache manager whose dense attention layers are read from two GPU cache levels."""
 
     kind = KIND_STAGING
-    connections = frozenset({READ_CONVERT})
 
     def __init__(
         self, manager: object, layout: CacheLevelsStagingLayout, staged_by: str = "unchecked"
@@ -341,14 +309,6 @@ class CacheLevelsStagingReader(CacheLevelsReader):
         #: (``_staged_by``): "class", "executor" or "unchecked"; empty when it does NOT hold.
         self.staged_by: str = staged_by
         self._source: Optional[CacheLevelsStagingSource] = None
-        self._counts = {
-            "batches": 0,
-            "level0_blocks": 0,
-            "level1_blocks": 0,
-            "level0_rows": 0,
-            "level1_rows": 0,
-        }
-        self._table_sharers: dict[int, int] = {}
 
     @property
     def source(self) -> CacheLevelsStagingSource:
@@ -369,33 +329,6 @@ class CacheLevelsStagingReader(CacheLevelsReader):
     def reads_layer(self, layer_idx: int) -> bool:
         """Whether the staging presents this model layer (it is read from both GPU levels)."""
         return int(layer_idx) in self.layout.layers
-
-    def layers_sharing_tables(self, layer_idx: int) -> int:
-        """Staged layers whose page tables are those of ``layer_idx`` (the staging builds one table for them)."""
-        count = self._table_sharers.get(layer_idx)
-        if count is None:
-            source = self.source
-            key = source.mixed_precision_page_table_key(layer_idx)
-            count = self._table_sharers[layer_idx] = sum(
-                source.mixed_precision_page_table_key(other) == key for other in self.layout.layers
-            )
-        return count
-
-    def count_reads(
-        self, level0_blocks: int, level1_blocks: int, level0_rows: int, level1_rows: int
-    ) -> None:
-        counts = self._counts
-        counts["level0_blocks"] += level0_blocks
-        counts["level1_blocks"] += level1_blocks
-        counts["level0_rows"] += level0_rows
-        counts["level1_rows"] += level1_rows
-
-    def count_batch(self) -> None:
-        self._counts["batches"] += 1
-
-    def read_counts(self) -> dict[str, int]:
-        """What the staging read so far, counted on the host from the two page tables of every prepared batch."""
-        return dict(self._counts)
 
     def release(self) -> None:
         """Drop the views of the gpu.lo pools; call before the manager frees them."""
@@ -553,7 +486,7 @@ def dense_staging_low_formats(kv_dtype: object) -> tuple[str, ...]:
     from tensorrt_llm.bindings import DataType
 
     if kv_dtype in (DataType.FP8, DataType.BF16, DataType.HALF):
-        return (NVFP4_ROWS, RAW)
+        return (NVFP4_ROWS,)
     return ()
 
 
@@ -636,23 +569,15 @@ def dense_staging_formats(manager_cls: type, facts: object, formats: Sequence[ob
         return formats
     from dataclasses import replace
 
-    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import RAW_PROVIDER
-    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import RAW_FORMAT, LowFormat
-
     staged = set(dense_staging_low_formats(getattr(facts, "kv_dtype", None)))
     if not staged:
         return formats
-    readers = frozenset({READ_CONVERT})
     rows = [
-        replace(fmt, readers=readers, by_name=False, auto_needs_gpu_lo=True)
+        replace(fmt, readable_on_gpu=True, by_name=False, auto_needs_gpu_lo=True)
         for fmt in formats
-        if fmt.name in staged and fmt.name != RAW_FORMAT
+        if fmt.name in staged
     ]
-    rest = [fmt for fmt in formats if fmt.name not in staged]
-    raw = [replace(fmt, readers=readers, by_name=True) for fmt in formats if fmt.name == RAW_FORMAT]
-    if RAW_FORMAT in staged and not raw:
-        raw = [LowFormat(RAW_FORMAT, readers=readers, provider=RAW_PROVIDER, by_name=True)]
-    return (*rows, *rest, *raw)
+    return (*rows, *(fmt for fmt in formats if fmt.name not in staged))
 
 
 def enabled_opt_in_fmha_libraries() -> tuple:
@@ -662,9 +587,7 @@ def enabled_opt_in_fmha_libraries() -> tuple:
             FMHA_LIBS,
             get_enabled_fmha_lib_classes,
         )
-    except (
-        Exception
-    ):  # the registry needs its kernels' toolchains; without them nothing opt-in is enabled
+    except (ImportError, RuntimeError, OSError):  # the registry needs its kernels' toolchains
         return ()
     enabled = set(get_enabled_fmha_lib_classes())
     return tuple(name for name, fmha_cls in FMHA_LIBS.items() if fmha_cls in enabled)

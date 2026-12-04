@@ -51,7 +51,6 @@ class _Dsa:
     name = "dsa"
     reader_class = "CacheLevelsRead"
     kind = "gather"
-    connections = {"convert"}
 
     def __init__(self, monkeypatch, seed=1, levels=True, request_id=1, **options):
         import cache_levels_helpers as helpers
@@ -181,9 +180,7 @@ class _Dsa:
             for index in range(blocks):
                 latent = self.pages.written[self.request_id, index][layer][0]
                 if table1[0, index] >= 0:
-                    latent = codec.decode_records(
-                        codec.encode_records(latent, self.pages.tables), self.pages.tables
-                    )
+                    latent = codec.decode_records(codec.encode_records(latent))
                 expected.append(latent)
             expected = torch.cat(expected)[topk.long().clamp(min=0)]
             assert bool((indices[selected] >= 0).all())
@@ -236,7 +233,6 @@ class _Dsv4:
     name = "dsv4"
     reader_class = "Dsv4CacheLevelsRead"
     kind = "gather"
-    connections = {"convert"}
     LENGTH = 700
 
     def __init__(self, monkeypatch, seed=1, levels=True):
@@ -340,7 +336,6 @@ class _Dsv4:
         assert forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr == scratch.data_ptr()
         got = scratch.view(torch.uint8).view(-1, self.row_bytes)
         pool = reader.pool_bytes()
-        tables = codec._Tables(pool.device)
         written = self.written[layer]
         rows = [0, 0]
         for column, position in enumerate(positions.tolist()):
@@ -353,7 +348,7 @@ class _Dsv4:
                     + offset * lm.RECORD_BYTES
                 )
                 expected = decode_dsv4_records(
-                    pool[start : start + lm.RECORD_BYTES].view(1, lm.RECORD_BYTES), tables
+                    pool[start : start + lm.RECORD_BYTES].view(1, lm.RECORD_BYTES)
                 ).view(-1)
                 rows[1] += 1
             else:
@@ -434,46 +429,42 @@ class _BothLevels:
 
 
 @needs_gpu
-def test_a_block_in_both_levels_is_refused(world):
-    """A block is in exactly ONE of gpu.hi / gpu.lo: ``page_tables`` raises for one that is in both."""
-    reader = world.reader
+def test_the_manager_hands_out_both_page_tables_and_the_gpu_lo_pool(world):
+    """What a kernel that reads both GPU levels itself takes of the manager: the two page tables of a batch and the
+    address and layout of the gpu.lo pool (``get_level_page_tables``, ``get_low_level_pool_info``)."""
+    manager, reader = world.manager, world.reader
     group = sorted(reader.layer_group_ids)[0]
-    saved = reader._kv_cache_of
-    reader._kv_cache_of = lambda request_id: _BothLevels()
-    try:
-        with pytest.raises(
-            RuntimeError,
-            match=r"block 1 of request 77 has a page in level 0 \(slot 5\) and in the read-in-place",
-        ):
-            reader.page_tables([77], 3, group)
-    finally:
-        reader._kv_cache_of = saved
-    # Passing control: the real tables of the same reader.
-    reader.page_tables(world.request_ids, world.num_blocks, group)
+    level0, level1 = manager.get_level_page_tables(world.request_ids, world.num_blocks, group)
+    expected0, expected1 = reader.page_tables(world.request_ids, world.num_blocks, group)
+    assert np.array_equal(level0, expected0) and np.array_equal(level1, expected1)
+    assert (level0[0] >= 0).any() and (level1[0] >= 0).any()
+    assert not ((level0 >= 0) & (level1 >= 0)).any()  # a block is in one GPU level
+    pages = reader.layout.groups[group]
+    assert manager.get_low_level_pool_info(group) == {
+        "level": int(reader.layout.level),
+        "layer_group_id": group,
+        "base_address": pages.pool_base,
+        "page_bytes": pages.page_bytes,
+        "num_slots": pages.num_slots,
+        "tokens_per_block": manager.tokens_per_block,
+        "low_format": manager.low_level_format,
+    }
+    assert pages.pool_base == reader.pool_bytes(group).data_ptr()
 
 
 @needs_gpu
-def test_a_used_block_in_no_level_and_a_written_block_in_gpu_lo_are_refused(world):
-    """``check_step_tables``, the one host check of a step: every used block has a page in one of the two
-    levels, and no block the step writes is in gpu.lo. Each with a passing control on the real tables."""
+def test_a_used_block_in_no_level_is_refused_in_debug_mode(world):
+    """``check_step_tables``, the debug check of a step (``TLLM_DEBUG_MODE=1``): every used block has a page in one of
+    the two levels. With a passing control on the real tables."""
     reader = world.reader
     group = sorted(reader.layer_group_ids)[0]
     blocks = world.num_blocks
     level0, level1 = reader.page_tables(world.request_ids, blocks + 2, group)
     low = [index for index in range(blocks) if level1[0, index] >= 0]
     assert low and low[-1] < blocks - 1
-    # Passing control: the tables as they are; the step writes the request's last block (in gpu.hi).
-    in_low = check_step_tables(
-        world.request_ids,
-        level0,
-        level1,
-        used_blocks=[blocks],
-        first_written_block=[blocks - 1],
-        layer_group_id=group,
-    )
-    assert in_low.shape == level0.shape and in_low[0].nonzero()[0].tolist() == low
-    # Blocks past the used ones are not looked at (the two padding columns have no page anywhere).
-    assert not in_low[0, blocks:].any()
+    assert np.array_equal(reader.level1_table(world.request_ids, blocks + 2, group), level1)
+    # Passing control: the tables as they are (the two padding columns have no page anywhere and are not used).
+    check_step_tables(world.request_ids, level0, level1, [blocks], group)
     # A used block in no level.
     for missing in (0, low[0], blocks - 1):
         broken0, broken1 = level0.copy(), level1.copy()
@@ -483,30 +474,10 @@ def test_a_used_block_in_no_level_and_a_written_block_in_gpu_lo_are_refused(worl
             match=rf"Cache levels read: block {missing} of request {world.request_id} \(layer group {group}\) has no "
             "page in gpu.hi and none in gpu.lo",
         ):
-            check_step_tables(
-                world.request_ids, broken0, broken1, used_blocks=[blocks], layer_group_id=group
-            )
+            check_step_tables(world.request_ids, broken0, broken1, [blocks], group)
         # ... is not an error when the step does not use it.
         if missing == blocks - 1:
-            check_step_tables(
-                world.request_ids, broken0, broken1, used_blocks=[blocks - 1], layer_group_id=group
-            )
-    # A block the step writes is in gpu.lo: new tokens are written at gpu.hi only.
-    with pytest.raises(
-        RuntimeError,
-        match=rf"Cache levels write: block {low[0]} of request {world.request_id} \(layer group {group}\) is written "
-        "in this step but is in gpu.lo",
-    ):
-        check_step_tables(
-            world.request_ids,
-            level0,
-            level1,
-            used_blocks=[blocks],
-            first_written_block=[low[0]],
-            layer_group_id=group,
-        )
-    # The write is not checked when the caller does not say what is written.
-    check_step_tables(world.request_ids, level0, level1, used_blocks=[blocks], layer_group_id=group)
+            check_step_tables(world.request_ids, broken0, broken1, [blocks - 1], group)
 
 
 # ---- part 2: state on the manager, not in the process -------------------------------------------------------------
@@ -523,11 +494,10 @@ def test_two_dsa_managers_and_a_draft_manager_read_their_own_rows(monkeypatch):
     a = b = c = d = None
     try:
         a = _Dsa(monkeypatch, seed=1)
-        assert (a.reader.read_mode, a.reader.requested_read_mode) == ("convert", "convert")
         b = _Dsa(monkeypatch, seed=2, levels=False, request_id=2)
         assert b.reader is None and b.manager.impl.read_in_place_level is None
         c = _Dsa(monkeypatch, seed=3, request_id=3)
-        assert c.reader.read_mode == "convert" and c.reader is not a.reader
+        assert c.reader is not a.reader
         # A draft manager beside a target manager (one-model speculative decoding without attention DP): the
         # same switch, the same provider; it keeps one GPU level.
         spec_config = MTPDecodingConfig(max_draft_len=3)
@@ -544,18 +514,14 @@ def test_two_dsa_managers_and_a_draft_manager_read_their_own_rows(monkeypatch):
             and get_cache_levels_reader(d.manager) is None
         )
 
-        # What each reader decided when it was attached is still what it says.
-        assert a.reader.read_mode == "convert" == c.reader.read_mode
         # Metadata created now (the engine creates one per CUDA graph, lazily).
-        for world, mode in ((a, "convert"), (c, "convert")):
+        for world in (a, c):
             metadata = world.metadata()
             state = lm_dsa.cache_levels_of(metadata)
-            assert state is not None and state.mode == mode
+            assert state is not None and state.reader is world.reader
             level0_rows, level1_rows = world.read(metadata)
             assert level0_rows > 0 and level1_rows > 0, world.request_id
             del metadata, state
-        # Both read through the one connection.
-        assert a.reader.read_taken() == "convert" and c.reader.read_taken() == "convert"
         # B: one GPU level, main's read, the bytes written.
         metadata = b.metadata()
         assert getattr(metadata, "cache_levels", None) is None
@@ -572,10 +538,6 @@ def test_two_dsa_managers_and_a_draft_manager_read_their_own_rows(monkeypatch):
         target_metadata.kv_cache_manager = a.manager
         assert lm_dsa.cache_levels_of(target_metadata).reader is a.reader
         del draft_metadata, target_metadata
-        # The rows of A and C are counted on their own readers.
-        assert (
-            a.reader.read_counts()["level1_rows"] > 0 and c.reader.read_counts()["level1_rows"] > 0
-        )
     finally:
         for built in (d, c, b, a):
             if built is not None:

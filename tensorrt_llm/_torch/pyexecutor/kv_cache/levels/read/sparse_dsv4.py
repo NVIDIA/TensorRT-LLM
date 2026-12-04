@@ -14,7 +14,6 @@ import triton.language as tl
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
     KIND_GATHER,
-    READ_CONVERT,
     CacheLevelsReader,
     _OneLayerGroup,
     check_step_tables,
@@ -31,6 +30,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.dsv4_records import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsa import CacheLevelsBatch
 from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm.runtime.kv_cache_manager_v2 import NDEBUG
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
@@ -144,7 +144,6 @@ class Dsv4CacheLevelsRead(CacheLevelsReader):
     """The reader of DeepSeek-V4: 288-byte NVFP4 records of the compressed rows at gpu.lo."""
 
     kind = KIND_GATHER
-    connections = frozenset({READ_CONVERT})
 
     def __init__(
         self, layout: Dsv4CacheLevelsLayout, kv_cache_of: Optional[Callable[[int], object]] = None
@@ -165,11 +164,6 @@ class Dsv4CacheLevelsRead(CacheLevelsReader):
             if int(layer) == int(layer_idx)
         }
         return tuple(sorted(own))
-
-    def num_blocks(self, request_id: int) -> int:
-        """Blocks the request's KV cache holds; 0 for a request the manager does not know."""
-        kv_cache = self.kv_cache_of(request_id)
-        return 0 if kv_cache is None else int(kv_cache.num_blocks)
 
     def buffer_view(self, layer_id: int, role: str, row_bytes: int) -> torch.Tensor:
         """A buffer the codec copies unchanged, seen in place: ``[slots, rows per block, 1, row_bytes]`` uint8."""
@@ -249,7 +243,7 @@ def _find_record_layout(
                     native.get_mem_pool_base_address(layer_id, COMPRESS_ROLE, PageIndexMode.SHARED)
                 ):
                     by_address.append(layout)
-            except Exception:  # a layout of another manager: its layers are not this manager's
+            except (RuntimeError, ValueError, IndexError, KeyError):  # another manager's layers
                 continue
     # A manager may build its native object more than once; the newest codec whose level-0 buffers are this
     # manager's is the one in use.
@@ -307,7 +301,6 @@ def _gather_two_level_rows_kernel(
     position_ptr,
     out_row_ptr,
     out_index_ptr,
-    source_ptr,
     table0_ptr,
     table0_stride,
     table1_ptr,
@@ -325,7 +318,6 @@ def _gather_two_level_rows_kernel(
     scratch_rows,
     num_items,
     items_per_request_row,
-    count_ptr,
     ROWS_PER_BLOCK: tl.constexpr,
     EXPLICIT_OUT_ROW: tl.constexpr,
     ROW_WIDTH: tl.constexpr,
@@ -369,10 +361,6 @@ def _gather_two_level_rows_kernel(
     tl.store(scratch_ptr + dst, value, mask=mask1)
 
     tl.store(out_index_ptr + items, tl.where(in0 | in1, out_row, -1), mask=in_range)
-    tl.store(source_ptr + items, tl.where(in0, 0, tl.where(in1, 1, -1)), mask=in_range)
-    # count[0] / count[1] grow by the scratch rows filled from level 0 / the read-in-place level.
-    counted = in0 | in1
-    tl.atomic_add(count_ptr + tl.where(in0, 0, 1), counted.to(tl.int64), mask=counted)
 
 
 def gather_two_level_rows(
@@ -389,14 +377,13 @@ def gather_two_level_rows(
     table: torch.Tensor,
     scratch: torch.Tensor,
     rows_per_block: int,
-    counts: Optional[torch.Tensor] = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fill scratch rows with compressed rows, each read from the GPU cache level its block is in."""
+) -> torch.Tensor:
+    """Fill scratch rows with compressed rows, each read from the GPU cache level its block is in; returns the
+    scratch row of every item, -1 where its block is in neither level."""
     num_items = positions.numel()
     out_index = torch.empty(num_items, dtype=torch.int32, device=positions.device)
-    source = torch.empty(num_items, dtype=torch.int32, device=positions.device)
     if num_items == 0:
-        return out_index, source
+        return out_index
     assert requests.dtype == positions.dtype == table0.dtype == table1.dtype == torch.int32
     assert (
         positions.is_contiguous() and requests.is_contiguous() and num_items % requests.numel() == 0
@@ -412,7 +399,6 @@ def gather_two_level_rows(
         positions,
         out_rows if out_rows is not None else positions,
         out_index,
-        source,
         table0,
         table0.stride(0),
         table1,
@@ -430,9 +416,6 @@ def gather_two_level_rows(
         scratch_bytes.numel() // ROW_DIM,
         num_items,
         num_items // requests.numel(),
-        counts
-        if counts is not None
-        else torch.zeros(2, dtype=torch.int64, device=positions.device),
         ROWS_PER_BLOCK=rows_per_block,
         EXPLICIT_OUT_ROW=out_rows is not None,
         ROW_WIDTH=ROW_DIM,
@@ -440,7 +423,7 @@ def gather_two_level_rows(
         SCALE_OFFSET=RECORD_SCALE_OFFSET,
         BLOCK_N=_GATHER_BLOCK_ITEMS,
     )
-    return out_index, source
+    return out_index
 
 
 def _alloc_scratch(num_rows: int, device: torch.device) -> torch.Tensor:
@@ -467,12 +450,6 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
         manager = metadata.kv_cache_manager
         #: The KV cache manager whose two levels are read.
         self.manager = manager
-        reasons = dsv4_cache_levels_unsupported_reasons(manager)
-        if reasons:
-            raise NotImplementedError(
-                "The DeepSeek-V4 KV cache manager has a read-in-place level, but the "
-                "cache-levels read path does not handle: " + "; ".join(reasons)
-            )
         capture_graph = metadata.is_cuda_graph
         #: ``[max sequences, max blocks]`` int32: the block's slot in the read-in-place level, -1 if not there.
         self.block_table = metadata.get_empty(
@@ -487,37 +464,28 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
             self.block_table, NO_PAGE, device="cpu", pin_memory=prefer_pinned()
         )
         self._init_read_state(metadata)
-        self._decode_table = self._decode
+        self._decode_table = reader.decode_table(self.block_table.device)
 
     # ---- per batch ----------------------------------------------------------------------------------------------
 
     def prepare(self, metadata: "DeepseekV4TrtllmAttentionMetadata", kv_lens: torch.Tensor) -> None:
         """Read the batch's read-in-place page table from the manager and copy it to the device."""
-        if metadata.beam_width != 1:
-            raise NotImplementedError("Cache levels read supports beam width 1 only")
-        self._begin_step(metadata.num_contexts == 0)
         num_seqs = metadata.num_seqs
         request_ids = list(metadata.request_ids[:num_seqs])
         width = self.host_block_table.shape[1]
-        level0, level1 = self.reader.page_tables(request_ids, width)
-        tokens_per_block = self.reader.layout.tokens_per_block
-        blocks = (kv_lens[:num_seqs].to(torch.int64) + tokens_per_block - 1) // tokens_per_block
-        # Checked: the blocks of the step's KV that the request's cache holds (the KV length may be an upper
-        # bound, and a request id the manager does not know has no table).
-        held = np.array(
-            [self.reader.num_blocks(request_id) for request_id in request_ids], dtype=np.int64
-        )
-        # The one host check of a step, the same call in every reader's step hook: a used block in no level
-        # ("Cache levels read: ..."), a block this step writes that is in the read-in-place level ("Cache levels
-        # write: ...": the step's new rows are written at level 0).
-        check_step_tables(
-            request_ids,
-            level0,
-            level1,
-            used_blocks=np.minimum(blocks.numpy(), held),
-            first_written_block=self._first_written_blocks(metadata, num_seqs, width),
-            layer_group_id=self.reader.layout.layer_group_id,
-        )
+        level1 = self.reader.level1_table(request_ids, width)
+        if not NDEBUG:
+            # The KV length may be an upper bound: the blocks used are those the request's cache holds.
+            tokens_per_block = self.reader.layout.tokens_per_block
+            blocks = (kv_lens[:num_seqs].to(torch.int64) + tokens_per_block - 1) // tokens_per_block
+            level0, _ = self.reader.page_tables(request_ids, width)
+            check_step_tables(
+                request_ids,
+                level0,
+                level1,
+                np.minimum(blocks.numpy(), self._held_blocks(request_ids)),
+                self.reader.layout.layer_group_id,
+            )
         host = self.host_block_table
         host.fill_(NO_PAGE)
         host[:num_seqs] = torch.from_numpy(level1)
@@ -548,7 +516,6 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
             DeepseekV4AttentionType,
         )
 
-        self._python_forward()
         manager = metadata.kv_cache_manager
         layout = self.reader.layout
         layer_idx = attention.layer_idx
@@ -575,31 +542,22 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
             rows_per_block=rows_per_block,
         )
         is_generation = forward_args.attention_input_type == AttentionInputType.generation_only
-        self.reader.note_read(READ_CONVERT)
         # Drop the layer before's scratch first, so the allocator can reuse it (see the NVFP4 path).
         metadata.nvfp4_compress_fp8_scratch = None
         if is_generation:
             request_count = metadata.num_seqs
             # Scratch row of pair (query row, selected position) is the pair's own number.
             scratch = self._generation_scratch(ratio, num_rows * width, local_indices.device)
-            compact, source = gather_two_level_rows(
-                requests,
-                local_indices.view(-1),
-                None,
-                scratch=scratch,
-                counts=self._row_counts[0:2],
-                **sources,
-            )
-            compact = compact.view(num_rows, width)
-            pair_source = source.view(num_rows, width)
+            compact = gather_two_level_rows(
+                requests, local_indices.view(-1), None, scratch=scratch, **sources
+            ).view(num_rows, width)
         else:
             request_count = (
                 metadata.num_contexts
                 if forward_args.attention_input_type == AttentionInputType.context_only
                 else metadata.num_seqs
             )
-            sources["counts"] = self._row_counts[2:4]
-            compact, pair_source, source, scratch = self._gather_context_rows(
+            compact, scratch = self._gather_context_rows(
                 metadata, ratio, local_indices, requests, request_count, sources
             )
         metadata.nvfp4_compress_fp8_scratch = scratch
@@ -629,7 +587,7 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
         requests: torch.Tensor,
         request_count: int,
         sources: dict,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """One scratch row per selected (request, compressed row): query rows that selected the same row share it."""
         device = local_indices.device
         num_rows, width = local_indices.shape
@@ -641,8 +599,7 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
         capacity = max(width, min(total, local_indices.numel()) + _FMHA_SELECTION_PAD_ROWS)
         scratch = _alloc_scratch(capacity, device)
         if total == 0:
-            none = torch.full((num_rows, width), -1, dtype=torch.int32, device=device)
-            return none, none, none.view(-1)[:0], scratch
+            return torch.full((num_rows, width), -1, dtype=torch.int32, device=device), scratch
         lengths = metadata.compressed_kv_lens_cuda[ratio][:request_count].to(torch.int64)
         starts = torch.zeros(request_count + 1, dtype=torch.int64, device=device)
         starts[1:] = torch.cumsum(lengths, 0)
@@ -663,7 +620,7 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
         )
         selected = flags[:total] != 0
         row_position = torch.where(selected, row_ids - starts[row_request], -1).to(torch.int32)
-        row_index, row_source = gather_two_level_rows(
+        row_index = gather_two_level_rows(
             row_request.to(torch.int32),
             row_position,
             offsets[:total].contiguous(),
@@ -672,8 +629,7 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
         )
         # A pair gets its row's scratch row, or -1 when the row was in neither level.
         compact = torch.where(valid, row_index[packed.clamp(max=total - 1)].view_as(valid), -1)
-        pair_source = torch.where(valid, row_source[packed.clamp(max=total - 1)].view_as(valid), -1)
-        return compact, pair_source, row_source, scratch
+        return compact, scratch
 
     # ---- indexer: the keys (hooks of the shared DSA indexer) ----------------------------------------------------
 

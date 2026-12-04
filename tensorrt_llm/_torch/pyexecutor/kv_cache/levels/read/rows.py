@@ -19,20 +19,16 @@ from tensorrt_llm.logger import logger
 __all__ = [
     "KEY_ROLE",
     "NVFP4_ROWS",
-    "RAW",
     "VALUE_ROLE",
-    "CacheLevelsRawCodecProvider",
     "CacheLevelsRowCodecProvider",
     "RowLayerLayout",
     "RowPageLayout",
     "create_row_codec_provider",
     "nvfp4_row_bytes",
-    "raw_page_layouts",
     "row_page_layouts",
 ]
 
-#: Names of the two low formats (``kv_cache_config.cache_levels.low_format``).
-RAW = "raw"
+#: Name of the low format (``kv_cache_config.cache_levels.low_format``).
 NVFP4_ROWS = "nvfp4_rows"
 KEY_ROLE = "key"
 VALUE_ROLE = "value"
@@ -69,7 +65,7 @@ class RowPageLayout:
     """The low-precision page of one life cycle (layer group)."""
 
     life_cycle_id: int
-    low_format: str  # RAW or NVFP4_ROWS
+    low_format: str  # NVFP4_ROWS
     tokens_per_block: int
     cold_page_bytes: int
     layers: tuple[RowLayerLayout, ...]
@@ -81,87 +77,6 @@ class RowPageLayout:
             if layer.layer_id == int(layer_id):
                 return layer
         raise KeyError(f"layer {layer_id} is not in life cycle {self.life_cycle_id}")
-
-
-# ---- raw: the lossless default codec ----------------------------------------------------------------------------
-
-
-class CacheLevelsRawCodecProvider:
-    """Cold-page provider of the ``raw`` low format: every LOW level holds the level-0 bytes."""
-
-    low_format = RAW
-    provides_cold_page_codec = True
-    uses_iteration_lifecycle = False
-    #: No first-N / last-N high-precision layers: the level a page lives in is its precision.
-    mixed_precision_high_window = None
-
-    def create_cold_page_codec(self, cache_config: object, **_: object) -> object:
-        """The lossless default codec, as a LOW codec. Takes the provider protocol's keywords and ignores them."""
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import create_default_kv_cache_cold_page_codec
-
-        return create_default_kv_cache_cold_page_codec()
-
-
-def raw_page_layouts(
-    native_manager: object,
-    tokens_per_block: int,
-    geometry: Mapping[int, tuple[int, int, int, int]],
-) -> dict[int, RowPageLayout]:
-    """The page the lossless default codec writes, per life cycle, with where each attention layer's rows are."""
-    layouts: dict[int, RowPageLayout] = {}
-    for desc in native_manager.pool_group_descs:
-        pool_offsets, page_bytes = [], 0
-        for pool in desc.pools:
-            pool_offsets.append(page_bytes)
-            page_bytes += int(pool.slot_bytes)
-        for variant in desc.slot_desc.variants:
-            buffers: dict[tuple[int, str], tuple[int, int]] = {}
-            for pool_index, coalesced in enumerate(variant.coalesced_buffers):
-                size = int(coalesced.single_buffer_size)
-                for position, buffer_id in enumerate(coalesced.buffer_ids):
-                    buffers[(int(buffer_id.layer_id), str(buffer_id.role))] = (
-                        pool_offsets[pool_index] + position * size,
-                        size,
-                    )
-            layers, staged = [], set()
-            for layer_id in sorted({layer_id for layer_id, _ in buffers}):
-                if layer_id not in geometry or (layer_id, KEY_ROLE) not in buffers:
-                    continue
-                kv_factor, heads, head_dim, element_bytes = geometry[layer_id]
-                rows = tokens_per_block * heads
-                offset, size = buffers[(layer_id, KEY_ROLE)]
-                if size != rows * head_dim * element_bytes:
-                    continue
-                if kv_factor == 2 and buffers.get((layer_id, VALUE_ROLE)) != (offset + size, size):
-                    continue
-                layers.append(
-                    RowLayerLayout(
-                        layer_id=layer_id,
-                        offset=offset,
-                        kv_factor=kv_factor,
-                        rows=rows,
-                        head_dim=head_dim,
-                        element_bytes=element_bytes,
-                        row_bytes=head_dim * element_bytes,
-                    )
-                )
-                staged.add((layer_id, KEY_ROLE))
-                if kv_factor == 2:
-                    staged.add((layer_id, VALUE_ROLE))
-            life_cycle = int(variant.layer_group_id)
-            layouts[life_cycle] = RowPageLayout(
-                life_cycle_id=life_cycle,
-                low_format=RAW,
-                tokens_per_block=tokens_per_block,
-                cold_page_bytes=page_bytes,
-                layers=tuple(layers),
-                other_buffers=tuple(
-                    (layer_id, role, offset, size)
-                    for (layer_id, role), (offset, size) in sorted(buffers.items())
-                    if (layer_id, role) not in staged
-                ),
-            )
-    return layouts
 
 
 # ---- nvfp4_rows: main's row record, written by main's conversion kernel -----------------------------------------
@@ -565,13 +480,10 @@ def row_page_layouts(
     geometry: Mapping[int, tuple[int, int, int, int]],
 ) -> dict[int, RowPageLayout]:
     """Life cycle id -> the low-precision page of this manager, for the provider it was built with."""
-    low_format = getattr(codec_provider, "low_format", None)
-    if low_format == RAW:
-        return raw_page_layouts(native_manager, tokens_per_block, geometry)
-    if low_format != NVFP4_ROWS:
+    if getattr(codec_provider, "low_format", None) != NVFP4_ROWS:
         raise ValueError(
-            f"Cache levels staging: the codec provider {type(codec_provider).__name__} writes neither "
-            f"{RAW!r} nor {NVFP4_ROWS!r} pages"
+            f"Cache levels staging: the codec provider {type(codec_provider).__name__} does not write "
+            f"{NVFP4_ROWS!r} pages"
         )
     # The provider keeps one state per codec it created (the estimation build, a rebuilt manager); this
     # manager's is the newest whose layers are in the life cycles it names.
@@ -583,7 +495,7 @@ def row_page_layouts(
                     int(native_manager.get_layer_group_id(layer.layer_id))
                     for layer in layout.layers
                 }
-            except Exception:  # a layout of another manager
+            except (RuntimeError, ValueError, IndexError, KeyError):  # a layout of another manager
                 groups = set()
             if len(groups) == 1:
                 layouts[groups.pop()] = layout
@@ -595,11 +507,9 @@ def row_page_layouts(
 
 
 def create_row_codec_provider(low_format: str) -> object:
-    """The provider of a low format by name (``raw`` or ``nvfp4_rows``)."""
-    if low_format == RAW:
-        return CacheLevelsRawCodecProvider()
+    """The provider of a low format by name (``nvfp4_rows``)."""
     if low_format == NVFP4_ROWS:
         return CacheLevelsRowCodecProvider()
     raise ValueError(
-        f"Cache levels: unknown dense low format {low_format!r}; expected {RAW!r} or {NVFP4_ROWS!r}"
+        f"Cache levels: unknown dense low format {low_format!r}; expected {NVFP4_ROWS!r}"
     )

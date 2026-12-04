@@ -406,7 +406,6 @@ def method_cells(
     hot_pressure: Union[HotPressure, str],
     policy: Optional[str] = None,
     policy_cells: Optional[Mapping[Union[str, Tuple[str, str]], str]] = None,
-    unread_life_cycles: bool = False,
 ) -> List[Tuple[Tuple[str, str], str]]:
     """The cells a configured method writes on top of the base default."""
     preference = HotPressure(getattr(hot_pressure, "value", hot_pressure))
@@ -426,9 +425,6 @@ def method_cells(
         cells.append(((names[0], names[quantize_into]), TransitionKind.PRESSURE.value))
     if low and in_place is None:
         for level in low:
-            cells.append(((names[level], names[0]), TransitionKind.RETURN.value))
-    elif quantize_into is not None and unread_life_cycles:
-        for level in low_below_gpu:
             cells.append(((names[level], names[0]), TransitionKind.RETURN.value))
     declared = list(BUILT_IN_POLICY_CELLS.get(policy or "", {}).items()) + [
         (_pair(pair), kind) for pair, kind in (policy_cells or {}).items()

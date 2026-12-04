@@ -554,10 +554,7 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
     def cache_levels_low_formats(cls, facts: object) -> tuple:
         """FP8 level 0: the 352-byte ``fp8rope`` records of the cache-levels record codec, which attention reads in
         the low GPU level, and main's cold-page pages by name (host and disk only)."""
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import (
-            RECORD_PROVIDER,
-            RECORD_READERS,
-        )
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import RECORD_PROVIDER
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import LowFormat
 
         if cls._cache_levels_sparse_kv_offload(facts):
@@ -570,7 +567,7 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
             )
 
             return (
-                LowFormat("fp8rope", RECORD_READERS, provider=RECORD_PROVIDER),
+                LowFormat("fp8rope", readable_on_gpu=True, provider=RECORD_PROVIDER),
             ) + mains_page_format()
         if facts.kv_dtype == DataType.BF16:
             return super().cache_levels_low_formats(facts)

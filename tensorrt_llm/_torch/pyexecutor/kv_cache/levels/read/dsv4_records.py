@@ -11,12 +11,12 @@ from typing import Optional, Sequence
 import torch
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
+    E2M1_VALUES,
     CacheLevelsRecordCodecProvider,
     _CodecState,
     _merge_regions,
     _Region,
-    _round_to_e4m3,
-    _Tables,
+    quantize_fp8_rows,
 )
 from tensorrt_llm.logger import logger
 
@@ -32,47 +32,25 @@ COMPRESS_RATIOS = (4, 128)
 assert RECORD_SCALE_OFFSET + SCALE_BLOCKS == RECORD_BYTES and RECORD_BYTES % 16 == 0
 
 
-def encode_dsv4_records(rows: torch.Tensor, tables: _Tables) -> torch.Tensor:
+def encode_dsv4_records(rows: torch.Tensor) -> torch.Tensor:
     """FP8 compressed rows ``[rows, 512]`` uint8 -> NVFP4 records ``[rows, 288]`` uint8."""
-    count = rows.shape[0]
-    value = tables.e4m3.index_select(0, rows.reshape(-1).to(torch.int32))
-    # The two NaN codes of float8_e4m3fn are stored as 0.
-    value = torch.nan_to_num(value, nan=0.0).view(count, SCALE_BLOCKS, 16)
-    scale_code = _round_to_e4m3(value.abs().amax(dim=-1) / 6.0, tables)  # [rows, 32]
-    scale = tables.e4m3_magnitude.index_select(0, scale_code.reshape(-1)).view(
-        count, SCALE_BLOCKS, 1
-    )
-    ratio = (value / scale).abs()
-    # A block whose scale rounds to 0 (all values below 6 * 2^-10) stores zeros.
-    ratio = torch.where(scale > 0, ratio, torch.zeros_like(ratio))
-    # E2M1 magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6 are codes 0..7; ties go to the even code.
-    code = (
-        (ratio > 0.25).to(torch.uint8)
-        + (ratio >= 0.75)
-        + (ratio > 1.25)
-        + (ratio >= 1.75)
-        + (ratio > 2.5)
-        + (ratio >= 3.5)
-        + (ratio > 5.0)
-    )
-    code = (code | ((value < 0).to(torch.uint8) << 3)).view(count, ROW_DIM // 2, 2)
-    record = torch.empty((count, RECORD_BYTES), dtype=torch.uint8, device=rows.device)
-    record[:, :RECORD_SCALE_OFFSET] = code[:, :, 0] | (code[:, :, 1] << 4)
-    record[:, RECORD_SCALE_OFFSET:] = scale_code.to(torch.uint8)
-    return record
+    packed, scales = quantize_fp8_rows(rows)
+    return torch.cat([packed, scales], dim=1)
 
 
-def decode_dsv4_records(record: torch.Tensor, tables: _Tables) -> torch.Tensor:
+def decode_e2m1_rows(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Packed E2M1 ``[rows, k / 2]`` and E4M3 block scales ``[rows, k / 16]`` -> FP8 rows ``[rows, k]`` uint8: each
+    product rounded to the nearest E4M3 value (ties to even), saturating at 448."""
+    rows = packed.shape[0]
+    e2m1 = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=packed.device)
+    nibble = torch.stack((packed & 0xF, packed >> 4), dim=-1).view(rows, scales.shape[1], 16)
+    value = e2m1[nibble.long()] * scales.view(torch.float8_e4m3fn).to(torch.float32).unsqueeze(-1)
+    return value.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8).view(rows, -1)
+
+
+def decode_dsv4_records(record: torch.Tensor) -> torch.Tensor:
     """NVFP4 records ``[rows, 288]`` uint8 -> FP8 compressed rows ``[rows, 512]`` uint8."""
-    count = record.shape[0]
-    packed = record[:, :RECORD_SCALE_OFFSET]
-    nibble = torch.stack((packed & 0xF, packed >> 4), dim=-1).reshape(-1)
-    value = tables.e2m1.index_select(0, nibble.to(torch.int32)).view(count, SCALE_BLOCKS, 16)
-    scale = tables.e4m3.index_select(0, record[:, RECORD_SCALE_OFFSET:].reshape(-1).to(torch.int32))
-    product = value * scale.view(count, SCALE_BLOCKS, 1)
-    code = _round_to_e4m3(product.abs(), tables).to(torch.uint8)
-    code = code | (torch.signbit(product).to(torch.uint8) << 7)
-    return code.view(count, ROW_DIM)
+    return decode_e2m1_rows(record[:, :RECORD_SCALE_OFFSET], record[:, RECORD_SCALE_OFFSET:])
 
 
 @dataclass(frozen=True)
@@ -267,12 +245,12 @@ class CacheLevelsDsv4RecordCodecProvider(CacheLevelsRecordCodecProvider):
         return layout.compress_regions
 
     @staticmethod
-    def _encode(rows: torch.Tensor, tables: _Tables) -> torch.Tensor:
-        return encode_dsv4_records(rows, tables)
+    def _encode(rows: torch.Tensor) -> torch.Tensor:
+        return encode_dsv4_records(rows)
 
     @staticmethod
-    def _decode(records: torch.Tensor, tables: _Tables) -> torch.Tensor:
-        return decode_dsv4_records(records, tables)
+    def _decode(records: torch.Tensor) -> torch.Tensor:
+        return decode_dsv4_records(records)
 
 
 def dsv4_provider_of(

@@ -11,12 +11,12 @@ import torch
 import triton
 import triton.language as tl
 
-import tensorrt_llm
-import tensorrt_llm.bindings
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import READ_CONVERT, check_step_tables
+from tensorrt_llm._torch.attention.backends.mixed_precision_rows import copy_rows
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import check_step_tables
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import RECORD_RESIDUAL_DIM
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
+from tensorrt_llm.runtime.kv_cache_manager_v2 import NDEBUG
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
@@ -62,12 +62,7 @@ def _copy_rows_by_index_kernel(
     in_range = rows < num_rows
     src = tl.load(src_rows_ptr + rows, mask=in_range, other=-1)
     valid = in_range & (src >= 0) & (src < pool_rows)
-    src_base = pool_ptr + src.to(tl.int64)[:, None] * ROW_WIDTH
-    dst_base = out_ptr + rows.to(tl.int64)[:, None] * ROW_WIDTH
-    for start in range(0, ROW_WIDTH, BLOCK_W):
-        cols = start + tl.arange(0, BLOCK_W)
-        mask = valid[:, None] & (cols < ROW_WIDTH)[None, :]
-        tl.store(dst_base + cols[None, :], tl.load(src_base + cols[None, :], mask=mask), mask=mask)
+    copy_rows(pool_ptr, src.to(tl.int64), out_ptr, rows, valid, pool_ptr, False, ROW_WIDTH, BLOCK_W)
 
 
 def copy_level0_rows(src_rows: torch.Tensor, pool: torch.Tensor, out: torch.Tensor) -> None:
@@ -98,19 +93,6 @@ class CacheLevelsBatch:
         manager = metadata.kv_cache_manager
         #: The KV cache manager whose two levels are read.
         self.manager = manager
-        if manager.dtype == tensorrt_llm.bindings.DataType.NVFP4:
-            raise NotImplementedError("Cache levels read: the KV cache of level 0 is already NVFP4")
-        if manager.dtype != tensorrt_llm.bindings.DataType.FP8:
-            raise NotImplementedError(
-                f"Cache levels read needs an FP8 level 0, the KV cache is {manager.dtype}"
-            )
-        if metadata._indexer_compress_ratio > 1 or metadata.use_fp8_ds_mla:
-            raise NotImplementedError(
-                "Cache levels read supports the plain DSA latent cache only (no KV compression ratio, no "
-                "inline-scale layout)"
-            )
-        if metadata.sparse_metadata_params.enable_kv_cache_offload:
-            raise NotImplementedError("Cache levels read does not support DSA KV cache offload")
         capture_graph = metadata.is_cuda_graph
         #: ``[max sequences, max blocks]`` int32: the block's slot in the read-in-place level, -1 if not there.
         self.block_table = metadata.get_empty(
@@ -130,24 +112,7 @@ class CacheLevelsBatch:
         self._init_read_state(metadata)
 
     def _init_read_state(self, metadata: "DSAtrtllmAttentionMetadata") -> None:
-        """What every cache-levels read state has (the DeepSeek-V4 one too); needs ``self.reader``, ``block_table``."""
-        device = self.block_table.device
-        #: The connection the manager's reader reads gpu.lo through (``CacheLevelsReader.read_mode``: ``convert``).
-        self.mode = self.reader.read_mode
-        self._decode = self.reader.decode_table(device)
-        # Rows read so far: generation from level 0, generation from the read-in-place level, context from
-        # level 0, context from the read-in-place level. Summed on the device, read by read_counts().
-        self._row_counts = torch.zeros(4, dtype=torch.int64, device=device)
-        # Every CUDA graph has a metadata, and so a state, of its own: the reader sums them per manager.
-        self.reader.batches.add(self)
-        # Steps prepared on this metadata, and those of them in which the Python of the read path ran (an eager step; on
-        # the metadata of a CUDA graph: its warm-up and capture forwards).
-        self._on_graph_metadata = bool(metadata.is_cuda_graph)
-        self._steps_prepared = 0
-        self._steps_in_python = 0
-        self._steps_in_python_generation_only = 0  # those of them without a context request
-        self._step_open = False
-        self._step_generation_only = False
+        """What every cache-levels read state has (the DeepSeek-V4 one too)."""
         # Whether a context / generation request of the batch has a block in the read-in-place level.
         self.ctx_has_level1 = False
         self.gen_has_level1 = False
@@ -169,37 +134,18 @@ class CacheLevelsBatch:
         num_blocks_per_seq: torch.Tensor,
     ) -> None:
         """Split the batch's page table by level, on the host, before it is copied to the device."""
-        self._check_manager(metadata)
-        if metadata.beam_width != 1:
-            raise NotImplementedError("Cache levels read supports beam width 1 only")
-        self._begin_step(metadata.num_contexts == 0)
         num_seqs, width = host_block_table.shape
         request_ids = list(metadata.request_ids[:num_seqs])
-        level0, level1 = self.reader.page_tables(request_ids, width)
         table0 = host_block_table.numpy()
-        # Checked and split: the blocks of the step's KV that the request's cache holds.
-        blocks = num_blocks_per_seq[:num_seqs].numpy().astype(np.int64)
-        held = self._held_blocks(request_ids)
-        used_blocks = blocks if held is None else np.minimum(blocks, held)
-        # The one host check of a step, the same call in every reader's step hook: a used block in no level
-        # ("Cache levels read: ..."), a block this step writes that is in the read-in-place level ("Cache levels
-        # write: ...": the kernels append the step's new tokens at level 0 through main's level-0 table).
-        in_level1 = check_step_tables(
-            request_ids,
-            level0,
-            level1,
-            used_blocks=used_blocks,
-            first_written_block=self._first_written_blocks(metadata, num_seqs, width),
-            layer_group_id=next(iter(self.reader.layer_group_ids), None),
-        )
-        used = np.arange(width)[None, :] < used_blocks[:, None]
-        differs = used & (level0 >= 0) & (level0 != table0)
-        if differs.any():
-            row, block = _first(differs)
-            raise RuntimeError(
-                f"Cache levels read: block {block} of request {metadata.request_ids[row]} is in level-0 slot "
-                f"{int(level0[row, block])}, the metadata's page table says {int(table0[row, block])}"
+        level1 = self.reader.level1_table(request_ids, width)
+        if not NDEBUG:
+            blocks = num_blocks_per_seq[:num_seqs].numpy().astype(np.int64)
+            level0, _ = self.reader.page_tables(request_ids, width)
+            check_step_tables(
+                request_ids, level0, level1, np.minimum(blocks, self._held_blocks(request_ids))
             )
+        # A block is in one GPU level (the native manager publishes a page at its level only).
+        in_level1 = level1 >= 0
         table0[in_level1] = -1
         host = self.host_block_table[:num_seqs]
         host.fill_(-1)
@@ -213,57 +159,15 @@ class CacheLevelsBatch:
         self.ctx_keys_in_level1 = None
         self._prepare_level1_columns(metadata, num_seqs)
 
-    def _first_written_blocks(
-        self, metadata: "DSAtrtllmAttentionMetadata", num_seqs: int, width: int
-    ) -> Optional[list]:
-        """Per request of the batch, the first block the kernels write in this step: cached tokens // tokens per
-        block (``check_step_tables(first_written_block=...)``)."""
-        params = getattr(metadata, "kv_cache_params", None)
-        cached = getattr(params, "num_cached_tokens_per_seq", None)
-        if cached is None:
-            return None
-        tokens_per_block = int(self.reader.layout.tokens_per_block)
-        first = [int(tokens) // tokens_per_block for tokens in cached[:num_seqs]]
-        return first + [int(width)] * (num_seqs - len(first))
-
-    def _held_blocks(self, request_ids) -> Optional[np.ndarray]:
+    def _held_blocks(self, request_ids) -> np.ndarray:
         """Blocks the KV cache of each request holds (allocated, in whatever level), ``[len(request_ids)]``."""
-        num_blocks = getattr(self.reader, "num_blocks", None)
-        if num_blocks is not None:  # the DeepSeek-V4 reader
-            return np.array([num_blocks(request_id) for request_id in request_ids], dtype=np.int64)
-        kv_caches = getattr(self.manager, "kv_cache_map", None)
-        if kv_caches is None:
-            return None
         return np.array(
-            [int(kv_caches[request_id].num_blocks) for request_id in request_ids], dtype=np.int64
+            [self.reader.num_blocks(request_id) for request_id in request_ids], dtype=np.int64
         )
-
-    def _check_manager(self, metadata: "DSAtrtllmAttentionMetadata") -> None:
-        """Refuse a call for a metadata that is bound to another manager (the hooks never make one: they find this
-        state through ``cache_levels_of``, which returns None then)."""
-        if metadata.kv_cache_manager is not self.manager:
-            raise NotImplementedError(
-                "Cache levels read: this two-level read state belongs to another KV cache manager than the one "
-                "the metadata is bound to (a forward on a separate draft manager reads one GPU level; ask "
-                "cache_levels_of(metadata) for the state)"
-            )
 
     def _reads_level1(self, has_level1: bool) -> bool:
         # A captured graph replays the same kernels for every later batch: always read both levels there.
         return has_level1 or torch.cuda.is_current_stream_capturing()
-
-    def _begin_step(self, generation_only: bool) -> None:
-        """A step was prepared on this metadata (``prepare``: on the host, also before a graph replay)."""
-        self._steps_prepared += 1
-        self._step_open = True
-        self._step_generation_only = generation_only
-
-    def _python_forward(self) -> None:
-        """The Python of the read path runs in the prepared step: it is not a replay of a captured graph."""
-        if self._step_open:
-            self._step_open = False
-            self._steps_in_python += 1
-            self._steps_in_python_generation_only += int(self._step_generation_only)
 
     # ---- attention: the selected rows ---------------------------------------------------------------------------
 
@@ -277,22 +181,6 @@ class CacheLevelsBatch:
     ) -> torch.Tensor:
         """The row index attention reads for every selected token, each from the level its block is in: every
         selected token gets an FP8 scratch row."""
-        self._check_manager(metadata)
-        self._python_forward()
-        self.reader.note_read(READ_CONVERT)
-        return self._gather_rows_convert(
-            attention, metadata, topk_indices, forward_args, is_generation
-        )
-
-    def _gather_rows_convert(
-        self,
-        attention: "TrtllmAttention",
-        metadata: "DSAtrtllmAttentionMetadata",
-        topk_indices: torch.Tensor,
-        forward_args: AttentionForwardArgs,
-        is_generation: bool,
-    ) -> torch.Tensor:
-        """Give every selected token an FP8 scratch row read from the level its block is in."""
         manager = metadata.kv_cache_manager
         layout = self.reader.layout
         metadata._ensure_pool_view_cached()
@@ -344,26 +232,6 @@ class CacheLevelsBatch:
         forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
         return compact
 
-    def read_counts(self) -> dict[str, int]:
-        """Rows attention read so far, by the GPU cache level they were read from."""
-        generation0, generation1, context0, context1 = self._row_counts.tolist()
-        # Steps, by how they ran.
-        without_python = self._steps_prepared - self._steps_in_python
-        on_graph = self._on_graph_metadata
-        return {
-            "level0_rows": generation0 + context0,
-            "level1_rows": generation1 + context1,
-            "generation_level0_rows": generation0,
-            "generation_level1_rows": generation1,
-            "context_level0_rows": context0,
-            "context_level1_rows": context1,
-            "steps_replayed_from_graph": without_python if on_graph else 0,
-            "steps_captured": self._steps_in_python if on_graph else 0,
-            "steps_eager": 0 if on_graph else self._steps_in_python,
-            "steps_eager_generation_only": 0 if on_graph else self._steps_in_python_generation_only,
-            "steps_prepared_not_run": 0 if on_graph else without_python,
-        }
-
     def _decode_level1_rows(self, rows1: torch.Tensor, scratch: torch.Tensor) -> None:
         """Dequantize the records ``rows1`` (``[n, k]``, -1 to skip) into ``scratch`` rows ``[n, k, head_dim]``."""
         pointers, mapping = self.reader.key_pool_pointers()
@@ -405,12 +273,9 @@ class CacheLevelsBatch:
         scratch = scratch[:num_rows]
         compact = compact[:num_rows]
         selected = rows0 >= 0
-        self._row_counts[0] += selected.sum()
         if rows1 is not None:
             self._decode_level1_rows(rows1, scratch)
-            in_level1 = rows1 >= 0
-            self._row_counts[1] += in_level1.sum()
-            selected = selected | in_level1
+            selected = selected | (rows1 >= 0)
         # Rows are copied as bytes.
         copy_level0_rows(rows0.view(-1), pool.view(torch.uint8), scratch.view(torch.uint8))
         compact.copy_(torch.where(selected, self.pair_ids[:num_rows], -1))
@@ -457,9 +322,7 @@ class CacheLevelsBatch:
             src1 = torch.full((capacity + 1,), -1, dtype=torch.int32, device=device)
             src1.scatter_(0, scratch_row, rows1.view(-1))
             self._decode_level1_rows(src1[:capacity].view(capacity, 1), scratch)
-            self._row_counts[3] += (src1[:capacity] >= 0).sum()
         copy_level0_rows(src0[:capacity], pool.view(torch.uint8), scratch.view(torch.uint8))
-        self._row_counts[2] += (src0[:capacity] >= 0).sum()
         metadata.nvfp4_mla_context_fp8_scratch = scratch
         return compact, scratch, valid
 
@@ -510,8 +373,6 @@ class CacheLevelsBatch:
         block_table: torch.Tensor,
     ) -> torch.Tensor:
         """Score the generation rows against the keys of both levels."""
-        self._check_manager(metadata)
-        self._python_forward()
         num_generations = metadata.num_generations
         if not self._reads_level1(self.gen_has_level1):
             return run_logits(k_cache, block_table)
@@ -615,9 +476,3 @@ class CacheLevelsBatch:
         )
         merged = torch.where(in_level1, level1_fp8.view(torch.uint8), k_fp8.view(torch.uint8))
         return merged.view(k_fp8.dtype), torch.where(in_level1, level1_scale, k_scale)
-
-
-def _first(mask) -> tuple[int, int]:
-    """Row and column of the first True of a 2-D numpy mask."""
-    rows, columns = mask.nonzero()
-    return int(rows[0]), int(columns[0])

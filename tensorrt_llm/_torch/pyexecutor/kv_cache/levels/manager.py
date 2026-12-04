@@ -19,14 +19,12 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.switch import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import (
     COLD_PAGE_BLOB,
     GPU_LO,
-    RAW_FORMAT,
     CacheLevelsFacts,
     CacheLevelsSettings,
     Deployment,
     EffectiveCacheLevels,
     Hardware,
     LevelPlan,
-    LowFormat,
     ModelDeclaration,
     Precision,
     build_level_plan,
@@ -41,7 +39,6 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 TRACE_ENV = "TRTLLM_KV_CACHE_LEVELS_TRACE"
-LOG_EVERY_ENV = "TRTLLM_KV_CACHE_LEVELS_LOG_EVERY"
 SHORT_SEQ_MHA_ENV = "TRTLLM_MLA_SHORT_SEQ_MHA_THRESHOLD"
 
 # The kinds of level layout a switch runs (the layout's modes map onto them, ``_switch_from_config``).
@@ -206,13 +203,9 @@ def read_cache_levels_switch(
 
 # ---- the level plan and what the native manager gets of it ---------------------------------------------------------
 
-#: How attention reads the records of the cache-levels record codec on the GPU: after a conversion into a scratch
-#: (``convert``). The readers of the two record formats (``fp8rope``, ``dsv4_records``).
-RECORD_READERS = frozenset({"convert"})
 #: Class names of the codec providers of the formats this module knows (``LowFormat.provider``).
 RECORD_PROVIDER = "CacheLevelsRecordCodecProvider"
 COLD_PAGE_BLOB_PROVIDER = "ColdPageQuantizationCompression"
-RAW_PROVIDER = "CacheLevelsRawCodecProvider"
 #: Main's NVFP4 row record (per token and head: E2M1 data, one E4M3 scale per 16 values), each layer's rows
 #: contiguous in the page: the page format of the dense staging reader (``levels/read/rows.py``), read at gpu.lo
 #: for a class whose attention enters main's staging context; for any other class host and disk levels, by name.
@@ -295,18 +288,10 @@ def create_default_codec_provider(
     compression_config: Optional[object] = None,
 ) -> Optional[object]:
     """The codec provider of the formats every manager class has (``create_cache_levels_codec_provider`` of
-    ``KVCacheManagerV2``): main's NVFP4 cold-page codec for ``cold_page_blob``, the row codec for ``nvfp4_rows``,
-    the lossless default codec for ``raw``; None without a low-precision format."""
+    ``KVCacheManagerV2``): main's NVFP4 cold-page codec for ``cold_page_blob``, the row codec for ``nvfp4_rows``;
+    None without a low-precision format."""
     if low_format is None:
         return None
-    if low_format == RAW_FORMAT:
-        # The lossless default codec of KV cache manager V2 as the codec of the low-precision levels: they then hold the
-        # level-0 bytes of a block, pool after pool.
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.rows import (
-            CacheLevelsRawCodecProvider,
-        )
-
-        return CacheLevelsRawCodecProvider()
     if low_format == NVFP4_ROWS:
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.rows import (
             CacheLevelsRowCodecProvider,
@@ -337,12 +322,10 @@ def create_default_codec_provider(
 def cache_levels_declaration(
     manager_cls: type, facts: CacheLevelsFacts, low_format: str = "auto"
 ) -> ModelDeclaration:
-    """What a manager class declares about low precision for a deployment: its own formats, best first, and the
-    lossless ``raw`` format when the user names it (``auto`` never picks it)."""
-    formats = tuple(manager_cls.cache_levels_low_formats(facts))
-    if low_format == RAW_FORMAT and all(candidate.name != RAW_FORMAT for candidate in formats):
-        formats += (LowFormat(RAW_FORMAT, provider=RAW_PROVIDER, by_name=True),)
-    return ModelDeclaration(manager_cls.__name__, formats)
+    """What a manager class declares about low precision for a deployment: its own formats, best first."""
+    return ModelDeclaration(
+        manager_cls.__name__, tuple(manager_cls.cache_levels_low_formats(facts))
+    )
 
 
 def model_declaration(manager: "KVCacheManagerV2") -> ModelDeclaration:
@@ -761,27 +744,14 @@ def _warn_narrowed(effective: EffectiveCacheLevels, label: str, manager_cls: typ
         logger.warning(message)
 
 
-def executor_read_connection(
-    effective: Optional[EffectiveCacheLevels], manager_cls: type, facts: CacheLevelsFacts
-) -> Optional[str]:
-    """The connection through which the KV cache manager with a low GPU level that an executor is about to build will
-    be read (as ``CacheLevelsReader.read_mode``: ``convert``); None when the mode that runs builds no low GPU
-    level."""
-    if effective is None or not effective.has_gpu_lo:
-        return None
-    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import READ_CONVERT
-
-    return READ_CONVERT
-
-
-def _announce_read(model: Optional[object], connection: Optional[str]) -> None:
-    """Leave the executor's read connection on the attention layers of its model (None: no model given)."""
+def _announce_read(model: Optional[object], has_low_gpu_level: bool) -> None:
+    """Leave on the attention layers of the executor's model whether its manager has a low GPU level."""
     if model is not None:
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
             announce_cache_levels_read,
         )
 
-        announce_cache_levels_read(model, connection)
+        announce_cache_levels_read(model, has_low_gpu_level)
 
 
 def export_effective_cache_levels(
@@ -797,10 +767,10 @@ def export_effective_cache_levels(
     set_deployment_facts(facts)
     switch = read_cache_levels_switch(kv_cache_config, method)
     if switch is None:
-        _announce_read(model, None)
+        _announce_read(model, False)
         return None
     _, effective = effective_switch(switch, manager_cls, facts)
-    _announce_read(model, executor_read_connection(effective, manager_cls, facts))
+    _announce_read(model, effective is not None and effective.has_gpu_lo)
     # A level method (kv_cache_compression_config names it) runs on these levels; it is not a codec.
     is_level_method = getattr(type(facts.compression_config), "is_level_method", False)
     from tensorrt_llm._torch.pyexecutor.kv_cache.levels.methods.cold_page import (
@@ -1774,13 +1744,6 @@ class CacheLevelsMover:
         self.capacity: Optional[CacheLevelsCapacity] = getattr(
             manager, "_cache_levels_capacity", None
         )
-        # (cache level, pool group) -> pages that left the level because a method's transfer needed room in it
-        # (watch_destination). The native storage statistics count what memory pressure evicts, not these.
-        self.pages_displaced_by_transfers: dict = {}
-        # Of them, per level name: what the native counters saw move on (to the level's pressure successor)
-        # and saw dropped; "left" is the measured total.
-        self.displaced_by_transfers: dict = {}
-        self._log_every = max(1, int(os.environ.get(LOG_EVERY_ENV, "64") or "64"))
         self._trace = None
         trace_prefix = os.environ.get(TRACE_ENV, "").strip()
         if trace_prefix:
@@ -1794,7 +1757,6 @@ class CacheLevelsMover:
         )
         # Whether the native manager has a level table (a precision per level and its counters).
         self._has_level_table = bool(getattr(native, "has_level_table", False))
-        self._last_signature: Optional[tuple] = None
         # The policy object: created from the switch's policy configuration, bound to this manager through
         # the level API, driven by after_step().
         self.policy = None
@@ -1822,80 +1784,14 @@ class CacheLevelsMover:
         self, requests: Iterable[object], attn_metadata: Optional[object] = None
     ) -> None:
         """Drive the policy for the step that just committed."""
-        manager = self.manager
-        requests = list(requests)
         moved_before = self.pages_moved
         # The step end of the level policy this manager created itself (the layout's ``policy``); an
         # executor-driven method gets its own from the executor's cycle (levels/hooks.py, LevelHooks.drive_step).
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.hooks import level_hooks
 
-        level_hooks(manager).drive_step(requests, attn_metadata)
-        moved_now = self.pages_moved - moved_before
+        level_hooks(self.manager).drive_step(list(requests), attn_metadata)
         self.steps += 1
-        pressure_moved = False
-        if not self.switch.moves_by_policy and attn_metadata is None and requests:
-            # Only memory pressure moves pages here, and it does so when a prefill chunk allocates or reuses
-            # blocks: look at the levels after every context update (a few native calls), not every token.
-            signature = self._signature()
-            pressure_moved = signature != self._last_signature
-            self._last_signature = signature
-        if moved_now or pressure_moved or self.steps % self._log_every == 0:
-            self.record(moved_now, attn_metadata)
-
-    def watch_destination(self, level: int):
-        """Called right before a method's transfer into cache level ``level``; returns the function to call right
-        after it."""
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
-
-        native = self.manager.impl
-        counters = getattr(native, "get_level_counters", None)
-        if counters is None:
-            return lambda: None
-        cache_level = CacheLevel(int(level))
-
-        def snapshot():
-            used = [
-                int(stat.total) - int(stat.free)
-                for stat in native.get_storage_statistics(cache_level)
-            ]
-            pool_groups = [
-                int(index) for index in native.get_life_cycle_pool_group_indices(cache_level)
-            ]
-            entered, moved_on = [0] * len(used), 0
-            counted = counters()
-            for src, dst, group, _cause, pages in counted["moved"]:
-                if int(dst) == int(level):
-                    entered[pool_groups[int(group)]] += int(pages)
-                if int(src) == int(level):
-                    moved_on += int(pages)
-            dropped = sum(
-                int(pages) for at, _group, pages in counted["dropped"] if int(at) == int(level)
-            )
-            return used, entered, moved_on, dropped
-
-        before = snapshot()
-
-        def finish() -> None:
-            after = snapshot()
-            left_total = 0
-            for pool_group, (used_before, used_after) in enumerate(zip(before[0], after[0])):
-                left = (after[1][pool_group] - before[1][pool_group]) - (used_after - used_before)
-                if left > 0:
-                    key = (int(level), pool_group)
-                    self.pages_displaced_by_transfers[key] = (
-                        self.pages_displaced_by_transfers.get(key, 0) + left
-                    )
-                    left_total += left
-            if left_total:
-                name = self.level_names[int(level)]
-                row = self.displaced_by_transfers.setdefault(
-                    name, {"left": 0, "moved_on": 0, "dropped": 0}
-                )
-                row["left"] += left_total
-                row["moved_on"] += after[2] - before[2]
-                row["dropped"] += after[3] - before[3]
-
-        return finish
+        self.record(self.pages_moved - moved_before)
 
     def set_level_policy(self, policy: object) -> None:
         """The policy the level state and the trace report from now on (``LevelHooks.add_policy``): the one this
@@ -1904,22 +1800,7 @@ class CacheLevelsMover:
 
     # ---- state --------------------------------------------------------------------------------------------------
 
-    def _signature(self) -> tuple:
-        """Pages in use and the movement counters of the converted life cycle in every level."""
-        native = self.manager.impl
-        signature = []
-        for level, pool_group in zip(self._levels, self._pool_groups):
-            stats = native.get_storage_statistics(level)[pool_group]
-            signature.append(
-                (
-                    int(stats.total) - int(stats.free),
-                    int(stats.evicted_blocks),
-                    int(stats.restored_blocks),
-                )
-            )
-        return tuple(signature)
-
-    def state(self, attn_metadata: Optional[object] = None) -> dict:
+    def state(self) -> dict:
         """Pages in use per level and the movement counters, of the converted life cycle and of the others."""
         native = self.manager.impl
         state = {
@@ -1936,12 +1817,6 @@ class CacheLevelsMover:
             # once per request that holds them, as `pages_moved` does).
             "shared_move_calls": self.shared_move_calls,
             "pages_moved_shared": self.pages_moved_shared,
-            # Pages that left a level because a method's transfer needed room in it, per level name:
-            # "left" (measured around every transfer), and of them what the native counters saw move on
-            # to the level's pressure successor ("moved_on") and saw dropped ("dropped").
-            "displaced_by_transfers": {
-                name: dict(row) for name, row in self.displaced_by_transfers.items()
-            },
         }
         other_groups = []
         for level, own_group in zip(self._levels, self._pool_groups):
@@ -2001,29 +1876,15 @@ class CacheLevelsMover:
                     name = self.level_names[int(level)]
                     dropped[name] = dropped.get(name, 0) + int(pages)
                 state["dropped_pages"] = dropped
-        # Every CUDA graph has its own metadata copy, so the per-manager sum (when the reader has one) is the
-        # complete count; the metadata the executor passes in covers only the forwards outside a graph.
-        read_counts = getattr(self.reader, "read_counts", None)
-        if read_counts is None:
-            read_counts = getattr(getattr(attn_metadata, "cache_levels", None), "read_counts", None)
-        if read_counts is not None:
-            state["rows_read"] = read_counts()
         if self.reader is not None:
-            # Which connection read the low GPU level: the reader's piece ("staging" / "gather"), the
-            # connection asked for when the reader was attached, and the one the last step took.
-            state["read_kind"] = getattr(self.reader, "kind", None)
-            state["read_requested"] = getattr(self.reader, "requested_read_mode", None)
-            taken = getattr(self.reader, "read_taken", None)
-            state["read_taken"] = taken() if taken is not None else None
+            state["read_kind"] = self.reader.kind
         return state
 
-    def record(self, moved_now: int = 0, attn_metadata: Optional[object] = None) -> dict:
-        """The state, appended to the trace file when one is set."""
-        state = self.state(attn_metadata)
-        state["moved_now"] = moved_now
+    def record(self, moved_now: int = 0) -> None:
+        """Append the state to the trace file (``TRTLLM_KV_CACHE_LEVELS_TRACE``); nothing without one."""
         if self._trace is not None:
-            self._trace.write(json.dumps({"time": round(time.time(), 3), **state}) + "\n")
-        return state
+            state = {"time": round(time.time(), 3), **self.state(), "moved_now": moved_now}
+            self._trace.write(json.dumps(state) + "\n")
 
     def close(self) -> None:
         """Before the native manager frees its pools: drop the views of the level-1 pool."""

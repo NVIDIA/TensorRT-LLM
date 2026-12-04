@@ -199,48 +199,7 @@ class _PagedMixedPrecisionKV:
                     )
 
 
-class _RawCopyCodec:
-    """Cache levels lossless low format: a low row holds the native bytes of the row."""
-
-    group_size = 16
-
-    def __init__(self, dtype: torch.dtype, head_dim: int) -> None:
-        if head_dim % self.group_size:
-            raise ValueError("Cache levels raw KV rows require head_dim divisible by 16")
-        self.group_bytes = self.group_size * torch.empty(0, dtype=dtype).element_size()
-
-    @cute.jit
-    def encode(
-        self,
-        source: cute.Tensor,
-        destination: cute.Tensor,
-        group: cutlass.Int64,
-    ) -> None:
-        """Copy one 16-element group of ``source`` into the byte row ``destination``."""
-        cute.autovec_copy(
-            cute.recast_tensor(
-                cute.local_tile(source, (self.group_size,), (group,)), cutlass.Uint8
-            ),
-            cute.local_tile(destination, (self.group_bytes,), (group,)),
-        )
-
-    @cute.jit
-    def decode(
-        self,
-        source: cute.Tensor,
-        group: cutlass.Int64,
-        destination: cute.Tensor,
-    ) -> None:
-        """Copy one 16-element group of the byte row ``source`` into ``destination``."""
-        cute.autovec_copy(
-            cute.local_tile(source, (self.group_bytes,), (group,)),
-            cute.recast_tensor(destination, cutlass.Uint8),
-        )
-
-
-# Low "dtype" of a cache-levels cache level that holds the level-0 bytes (the lossless low format).
-CACHE_LEVELS_RAW_ROWS = "cache_levels_raw_rows"
-_LOW_PRECISION_CODECS = {DataType.NVFP4: _NVFP4Codec, CACHE_LEVELS_RAW_ROWS: _RawCopyCodec}
+_LOW_PRECISION_CODECS = {DataType.NVFP4: _NVFP4Codec}
 _compiled_kernels = {}
 
 

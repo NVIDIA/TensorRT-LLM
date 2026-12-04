@@ -109,14 +109,13 @@ def selected_rows(
     if pool is None or base != pool.data_ptr():
         raise RuntimeError(
             f"Cache levels read: layer {layer_idx}: the rows of the "
-            f"{'generation' if is_generation else 'context'} selection were not gathered into the scratch of "
-            f"the default connection (the reader's connection is {getattr(state, 'mode', None)!r}); a "
+            f"{'generation' if is_generation else 'context'} selection were not gathered into the scratch; a "
             "Modeling V2 target's sparse MLA kernel takes one pool tensor and reads nothing else"
         )
     _say_once(
         f"Cache levels read: Modeling V2 target on {type(md.kv_cache_manager).__name__}: the sparse MLA kernels "
         "of the target read the rows the 'gather' reader prepares after top-k (the scratch as their KV pool, "
-        f"global row indices); connection {state.mode!r}"
+        "global row indices)"
     )
     return pool, rows
 

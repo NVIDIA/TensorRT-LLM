@@ -44,6 +44,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read import (
     base as cache_levels_read,  # noqa: E402
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read import records as codec  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read import sparse_dsa as lm_dsa  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import CacheLevelsFacts  # noqa: E402
 from tensorrt_llm._utils import is_sm_100f  # noqa: E402
 from tensorrt_llm.bindings import DataType  # noqa: E402
@@ -180,7 +181,7 @@ def _expected_latent(pages, request_id, table1, layer, blocks):
     for block in range(blocks):
         latent = pages.written[request_id, block][layer][0]
         if table1[0, block] >= 0:
-            latent = codec.decode_records(codec.encode_records(latent, pages.tables), pages.tables)
+            latent = codec.decode_records(codec.encode_records(latent))
         rows.append(latent)
     return torch.cat(rows)
 
@@ -290,9 +291,6 @@ def test_the_manager_is_built_with_a_low_gpu_level_and_the_gather_reader(world):
         type(reader) is cache_levels_read.CacheLevelsRead and reader is manager.cache_levels_reader
     )
     assert reader.kind == "gather" == TargetManager.cache_levels_modeling_v2_reader
-    # The target's kernels take one pool tensor: the rows the default connection gathers.
-    assert reader.connections == frozenset({"convert"})
-    assert (reader.requested_read_mode, reader.read_mode) == ("convert", "convert")
     # The method moved the blocks outside the first N / last N of the prompt.
     _, table1 = world.pages.check([1], world.PROMPT_BLOCKS)
     in_low = [block for block in range(world.PROMPT_BLOCKS) if table1[0, block] >= 0]
@@ -308,7 +306,7 @@ def test_generation_rows_are_read_from_the_level_of_their_block(world):
     cached = world.first.max_beam_num_tokens - 1
     metadata = _metadata(manager, world.first, 1, cached, 0)
     state = glm_cache_levels.cache_levels_state(metadata)
-    assert state is not None and state.reader is world.reader and state.mode == "convert"
+    assert state is not None and state.reader is world.reader
     blocks = int(manager.kv_cache_map[1].num_blocks)
     _, table1 = pages.check([1], blocks)
     total = [0, 0]
@@ -324,13 +322,7 @@ def test_generation_rows_are_read_from_the_level_of_their_block(world):
         total[1] += int(in_low.sum())
         total[0] += count - int(in_low.sum())
     assert min(total) > 0
-    counts = world.reader.read_counts()
-    assert (counts["level0_rows"], counts["level1_rows"]) == tuple(total)
-    assert world.reader.read_taken() == "convert"
-    mover = manager._cache_levels_mover.state()
-    assert (mover["read_kind"], mover["read_requested"], mover["read_taken"]) == (
-        "gather", "convert", "convert",
-    )  # fmt: skip
+    assert manager._cache_levels_mover.state()["read_kind"] == "gather"
     # Nothing was pulled back to level 0 in order to be read.
     _, after = pages.check([1], blocks)
     assert np.array_equal(after, table1)
@@ -428,7 +420,6 @@ def test_a_prefill_over_a_reused_prefix_reads_both_levels(world):
             assert torch.equal(keys[span].reshape(-1), page[: BLOCK * KEY_BYTES]), (layer, block)
             assert torch.equal(scales[span].reshape(-1), page[BLOCK * KEY_BYTES :]), (layer, block)
     assert low_rows > 0
-    assert world.reader.read_counts()["context_level1_rows"] > 0
     manager.free_resources(second)
 
 
@@ -436,17 +427,20 @@ def test_a_prefill_over_a_reused_prefix_reads_both_levels(world):
 def test_a_block_in_no_level_is_refused_before_anything_is_read(world, monkeypatch):
     manager = world.manager
     cached = world.first.max_beam_num_tokens - 1
-    real = world.reader.page_tables
+    real = world.reader.level1_table
+    lost = FIRST_N // BLOCK  # the request's first block in gpu.lo
 
     def with_a_hole(request_ids, num_blocks, layer_group_id=None):
-        level0, level1 = real(request_ids, num_blocks, layer_group_id)
-        level0[0, 0] = -1  # block 0 is in level 0 (the kept head): now it is in no level
-        return level0, level1
+        level1 = real(request_ids, num_blocks, layer_group_id)
+        level1[0, lost] = -1  # now it is in no level
+        return level1
 
-    monkeypatch.setattr(world.reader, "page_tables", with_a_hole)
-    with pytest.raises(RuntimeError, match="Cache levels read: block 0 of request 1"):
+    # The check of a step runs in debug mode (TLLM_DEBUG_MODE=1).
+    monkeypatch.setattr(lm_dsa, "NDEBUG", False)
+    monkeypatch.setattr(world.reader, "level1_table", with_a_hole)
+    with pytest.raises(RuntimeError, match=f"Cache levels read: block {lost} of request 1"):
         _metadata(manager, world.first, 1, cached, 0)
-    monkeypatch.setattr(world.reader, "page_tables", real)
+    monkeypatch.setattr(world.reader, "level1_table", real)
     assert (
         glm_cache_levels.cache_levels_state(_metadata(manager, world.first, 1, cached, 0))
         is not None

@@ -477,7 +477,6 @@ def test_cold_page_pages_come_back_to_the_low_gpu_level_and_are_read_there(monke
         ]
         group = reader.layout.layer_group_id
         level0 = _DsaLevel0(manager)
-        tables = codec._Tables(torch.device("cuda"))
         generator = torch.Generator().manual_seed(20261202)
         start = mover.state()
         capacity = (
@@ -489,7 +488,7 @@ def test_cold_page_pages_come_back_to_the_low_gpu_level_and_are_read_there(monke
         assert capacity[0] >= 40 and capacity[1] >= 40 and capacity[2] >= capacity[0] + capacity[1]
 
         def round_trip(latent):
-            return codec.decode_records(codec.encode_records(latent, tables), tables)
+            return codec.decode_records(codec.encode_records(latent))
 
         # ---- request 1: 12 full blocks and 8 tokens, committed, then ended -----------------------------------
         prompt = list(range(1000, 1000 + 12 * BLOCK + 8))

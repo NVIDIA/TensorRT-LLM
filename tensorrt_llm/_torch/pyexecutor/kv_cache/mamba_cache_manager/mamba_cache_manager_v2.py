@@ -48,7 +48,6 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     PagePriorityCallback,
     Role,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.hooks import level_hooks_active
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import Precision
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import ByHead, PageTableSpec, Sectioned
 from tensorrt_llm._torch.pyexecutor.kv_cache_stats import KVCacheV2IterationStatsReport
@@ -1954,10 +1953,10 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 if self.conversation_manager is not None:
                     self.conversation_manager.save_drop_plan(request, kv_cache)
                 kv_cache.enable_swa_scratch_reuse = False
-        if level_hooks_active() and self._cache_levels_mover is not None:
+        if self._cache_levels_mover is not None:
             # Cache levels: drive the level policy after every prefill chunk, as the base manager does.
             self._cache_levels_mover.after_step(scheduled_batch.context_requests)
-        elif level_hooks_active() and self._level_hooks is not None:
+        elif self._level_hooks is not None:
             # A level policy bound to a hybrid manager without the cache-levels runtime (the traditional levels).
             self._level_hooks.drive_step(scheduled_batch.context_requests)
 

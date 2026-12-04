@@ -9860,15 +9860,10 @@ class PyExecutor:
                     f"pipeline_parallel_size={self.dist.pp_size} on context workers."
                 )
         if disagg_params is not None and self.kv_cache_transceiver is not None:
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.hooks import \
-                level_hooks_active
-
-            if level_hooks_active():
-                # Disaggregated serving with cache levels serves the default order only (context first).
-                refusal = self.kv_cache_transceiver.level_method_refusal(
-                    request)
-                if refusal is not None:
-                    raise ValueError(refusal)
+            # Disaggregated serving with cache levels serves the default order only (context first).
+            refusal = self.kv_cache_transceiver.level_method_refusal(request)
+            if refusal is not None:
+                raise ValueError(refusal)
 
         # Validate beam width
         sampling_config = request.sampling_config

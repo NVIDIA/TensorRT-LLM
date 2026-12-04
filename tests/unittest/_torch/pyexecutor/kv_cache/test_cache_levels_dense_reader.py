@@ -36,8 +36,7 @@ needs_blackwell = pytest.mark.skipif(
 
 
 @needs_blackwell
-@pytest.mark.parametrize("low_dtype", ["nvfp4", "raw"])
-def test_read_guard(low_dtype):
+def test_read_guard():
     """Kernel level, read direction: a block that is in no level (both table entries -1) is not read: its rows
     of the staging copy keep what they held (not the page in front of the low pool); the block in level 0 next
     to it is staged."""
@@ -47,8 +46,8 @@ def test_read_guard(low_dtype):
     from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read import rows as row_codec
 
     dtype, width, heads, tokens = torch.bfloat16, 64, 2, 32
-    key = DataType.NVFP4 if low_dtype == "nvfp4" else kernels.CACHE_LEVELS_RAW_ROWS
-    row_bytes = row_codec.nvfp4_row_bytes(width) if low_dtype == "nvfp4" else width * 2
+    key = DataType.NVFP4
+    row_bytes = row_codec.nvfp4_row_bytes(width)
     generator = torch.Generator(device="cuda").manual_seed(9)
     # The staging copy of one request (two pages), holding a marker where nothing was staged.
     marker = torch.full((2, 2, tokens, heads, width), 7.0, device="cuda").to(dtype)
@@ -100,23 +99,17 @@ DENSE_FAMILIES = {
 
 
 @needs_blackwell
-@pytest.mark.parametrize("low_format", ["raw", "nvfp4_rows"])
+@pytest.mark.parametrize("low_format", ["nvfp4_rows"])
 @pytest.mark.parametrize("family", list(DENSE_FAMILIES))
 def test_a_dense_family_reads_gpu_lo_through_the_configuration(family, low_format, monkeypatch):
     """The base manager class with ``cache_levels: {mode: first_last_n}`` and nothing else: it attaches the dense
     staging reader itself; the policy moves the blocks outside the first 64 and the last 64 tokens to gpu.lo;
     a generation step's real attention metadata stages every full-history layer inside main's staging context
-    and each staged block holds the bytes written (gpu.hi) or what the low format holds (gpu.lo: the bytes
-    written for ``raw``, an independent decode of the page for ``nvfp4_rows``). Sliding-window layers are never
-    read in gpu.lo and hold no page there. Nothing is pulled back into level 0 to be read.
-
-    With the lossless format the staged tensor is the one a manager with ONE GPU level holds for the same
-    bytes."""
-    import cache_levels_helpers as helpers
-
+    and each staged block holds the bytes written (gpu.hi) or what the low format holds (gpu.lo: an independent
+    decode of the page). Sliding-window layers are never read in gpu.lo and hold no page there. Nothing is pulled
+    back into level 0 to be read."""
     read_layers = DENSE_FAMILIES[family]
     world = _Dense(monkeypatch, low_format=low_format, family=family)
-    plain = None
     try:
         manager, reader = world.manager, world.reader
         native = manager.impl
@@ -127,11 +120,7 @@ def test_a_dense_family_reads_gpu_lo_through_the_configuration(family, low_forma
         assert (
             manager._cache_levels_mover.reader is reader and reader.layout.low_format == low_format
         )
-        assert (reader.kind, reader.read_mode, sorted(reader.connections)) == (
-            "staging",
-            "convert",
-            ["convert"],
-        )
+        assert reader.kind == "staging"
         rules = manager._cache_levels_rules
         assert (rules["mode"], rules["low_format"], rules["reasons"]) == (
             "first_last_n",
@@ -166,50 +155,17 @@ def test_a_dense_family_reads_gpu_lo_through_the_configuration(family, low_forma
             4 * world.block * len(read_layers),
             4 * world.block * len(read_layers),
         )
-        counts = reader.read_counts()
-        assert (counts["level0_rows"], counts["level1_rows"]) == (level0_rows, level1_rows)
-        assert (counts["level0_blocks"], counts["level1_blocks"]) == (
-            4 * len(read_layers),
-            4 * len(read_layers),
-        )
         ops = {str(name): int(pages) for name, pages in native.migration_op_pages().items()}
         assert (
             ops.get("DECODE_LOW", 0) == 0 and ops.get("ENCODE_LOW", 0) > 0
         )  # converted once, never pulled back
-        state = manager._cache_levels_mover.state()
-        assert (state["read_kind"], state["read_requested"], state["read_taken"]) == (
-            "staging",
-            "convert",
-            "convert",
-        )
-        if low_format != "raw":
-            return
-        # The lossless format: a manager of the same class with ONE GPU level, holding the same bytes.
-        plain = _Dense(monkeypatch, levels=False, family=family)
-        assert plain.reader is None and plain.manager.impl.read_in_place_level is None
-        for layer in read_layers:
-            for index in range(8):
-                page = plain.blocks.pages(plain.request_id, layer)[index]
-                assert page >= 0
-                plain.blocks.view(layer)[page].copy_(
-                    world.blocks.written[world.request_id, layer, index]
-                )
-        torch.cuda.synchronize()
-        for (layer, index), staged_bytes in staged.items():
-            single = helpers._bytes(plain.blocks.level0(plain.request_id, layer, index)).reshape(-1)
-            assert staged_bytes.shape == single.shape and torch.equal(staged_bytes, single), (
-                layer,
-                index,
-            )
-        assert len(staged) == 8 * len(read_layers)
+        assert manager._cache_levels_mover.state()["read_kind"] == "staging"
     finally:
-        if plain is not None:
-            plain.close(monkeypatch)
         world.close(monkeypatch)
 
 
 @needs_blackwell
-@pytest.mark.parametrize("low_format", ["raw", "nvfp4_rows"])
+@pytest.mark.parametrize("low_format", ["nvfp4_rows"])
 def test_the_flashinfer_backend_reads_gpu_lo_through_the_same_reader(low_format, monkeypatch):
     """The FlashInfer attention backend on the same manager: its metadata builds main's staging copy from the
     manager's reader too, and the staged rows of both levels are the bytes written (gpu.hi) or what the low
@@ -220,9 +176,6 @@ def test_the_flashinfer_backend_reads_gpu_lo_through_the_same_reader(low_format,
     try:
         level0_rows, level1_rows = world.read(world.metadata(FlashInferAttention))
         assert (level0_rows, level1_rows) == (4 * world.block * 2, 4 * world.block * 2)
-        counts = world.reader.read_counts()
-        assert (counts["level0_rows"], counts["level1_rows"]) == (level0_rows, level1_rows)
-        assert world.reader.read_taken() == "convert"
     finally:
         world.close(monkeypatch)
 

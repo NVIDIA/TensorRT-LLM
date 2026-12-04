@@ -5,7 +5,6 @@ record, and ``LevelHooks``: what the manager tells the level methods bound to it
 
 from __future__ import annotations
 
-import weakref
 from typing import TYPE_CHECKING, Dict, Iterable, List, Optional
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.matrix import (
@@ -57,31 +56,13 @@ def matrix_summary(manager: "KVCacheManagerV2") -> dict:
 
 # ---- what the manager tells the level methods ----
 
-# Managers of this process that have a ``LevelHooks``: with none, the manager reads no attribute of the levels.
-_LIVE_HOOKS = 0
-
-
-def level_hooks_active() -> bool:
-    return _LIVE_HOOKS > 0
-
 
 def level_hooks(manager: "KVCacheManagerV2") -> "LevelHooks":
     """The ``LevelHooks`` of a manager, created on first use."""
-    global _LIVE_HOOKS
     hooks = getattr(manager, "_level_hooks", None)
     if hooks is None:
         hooks = manager._level_hooks = LevelHooks(manager)
-        _LIVE_HOOKS += 1
-        # A manager dropped without shutdown() (a failed construction) must not leave the count up.
-        weakref.finalize(manager, _release, hooks._life)
     return hooks
-
-
-def _release(life: dict) -> None:
-    global _LIVE_HOOKS
-    if not life["closed"]:
-        life["closed"] = True
-        _LIVE_HOOKS -= 1
 
 
 class LevelHooks:
@@ -97,10 +78,8 @@ class LevelHooks:
             int, set
         ] = {}  # request id -> blocks it keeps where they are (set_move_lock)
         self.steps = 0
-        self._life = {"closed": False}
 
     def close(self) -> None:
-        _release(self._life)
         self.policies = []
 
     def add_policy(self, policy: object, mover: Optional[object] = None) -> None:

@@ -375,10 +375,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
     def cache_levels_low_formats(cls, facts: object) -> tuple:
         """FP8 level 0: the 288-byte ``dsv4_records`` of the compressed history, which attention reads in the low GPU
         level."""
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import (
-            RECORD_PROVIDER,
-            RECORD_READERS,
-        )
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import RECORD_PROVIDER
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import LowFormat
 
         problems = cls._cache_levels_record_problems(facts)
@@ -390,7 +387,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
             )
 
             return (
-                LowFormat("dsv4_records", RECORD_READERS, provider=RECORD_PROVIDER),
+                LowFormat("dsv4_records", readable_on_gpu=True, provider=RECORD_PROVIDER),
             ) + mains_page_format()
         if facts.kv_dtype == DataType.BF16 and len(problems) == 1:
             return super().cache_levels_low_formats(facts)

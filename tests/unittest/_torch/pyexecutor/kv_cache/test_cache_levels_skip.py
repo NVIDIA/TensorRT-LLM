@@ -33,6 +33,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read import dsv4_records as 
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read import records as codec
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import (
     CacheLevelsSettings,
+    LowFormat,
     build_level_plan,
 )
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, is_sm_100f
@@ -87,9 +88,7 @@ def _plan(mode="no_requant_cold_page", lo_fraction=None, gpu=1 << 30, host=2 << 
     return build_level_plan(
         CacheLevelsSettings(mode=mode, lo_fraction=lo_fraction or {}),
         group_quota={"gpu": gpu, "host": host},
-        model=wiring.ModelDeclaration(
-            "test", (wiring.LowFormat("fp8rope", frozenset({"convert", "direct"})),)
-        ),
+        model=wiring.ModelDeclaration("test", (LowFormat("fp8rope", readable_on_gpu=True),)),
     )
 
 
@@ -373,7 +372,6 @@ def test_deepseek_v4_default_routes_and_reuse(native_builds):
         assert back[history]["RAW_COPY"] - pushed[history]["RAW_COPY"] >= 5
         assert back[history]["DECODE_LOW"] == 0 and int(native.device_level_moves()[1]) == 0
         reader = mover.reader
-        tables = codec._Tables(torch.device("cuda"))
         rows = TOKENS // 4
         layer_id = int(manager._layer_attn_to_layer_id[1, A.COMPRESS])
         key_layer_id = int(manager._layer_attn_to_layer_id[1, A.INDEXER_COMPRESS])
@@ -382,9 +380,7 @@ def test_deepseek_v4_default_routes_and_reuse(native_builds):
         offset = reader.layout.record_offsets[layer_id]
         for block in range(5):
             records = low_pages[level1[block], offset : offset + rows * dsv4_codec.RECORD_BYTES]
-            expected = dsv4_codec.encode_dsv4_records(
-                written[1][block * rows : (block + 1) * rows], tables
-            )
+            expected = dsv4_codec.encode_dsv4_records(written[1][block * rows : (block + 1) * rows])
             # Written once on the way down, copied since: the record of the original row; the keys unchanged.
             assert torch.equal(records.view(rows, -1), expected), block
             assert torch.equal(key_view[level1[block], :, 0], keys[block]), block
@@ -605,7 +601,6 @@ class _NativeLevels:
             self.native = build()
         self.caches = []
         self.stream = torch.cuda.Stream()
-        self.tables = codec._Tables(torch.device("cuda"))
         self.generator = torch.Generator().manual_seed(20261202)
         self.group = {
             int(layer.layer_id): int(self.native.get_layer_group_id(int(layer.layer_id)))
@@ -748,7 +743,7 @@ class _NativeLevels:
                         in_place,
                         base,
                     )
-                    records = codec.encode_records(data.view(TPB, codec.LATENT_DIM), self.tables)
+                    records = codec.encode_records(data.view(TPB, codec.LATENT_DIM))
                     assert torch.equal(
                         self._low_page(group, in_place[block]), records.reshape(-1)
                     ), (layer_id, block)

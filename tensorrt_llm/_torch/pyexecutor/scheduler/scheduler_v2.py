@@ -18,7 +18,6 @@ import os
 from collections import Counter
 from typing import Callable, Optional
 
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.hooks import level_hooks_active
 from tensorrt_llm.llmapi.llm_args import (
     CapacitySchedulerPolicy,
     ContextChunkingPolicy,
@@ -317,11 +316,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             self.chunking_enabled = True
             self.chunking_policy = ctx_chunk_config[0]
             self.chunk_unit_size = ctx_chunk_config[1]
-        if level_hooks_active():
-            # Cache levels (a KV cache manager of this process runs cache levels; the manager says whether it is this
-            # one): a request that cannot fit GPU cache level 0 by itself is refused directly; see
-            # _cache_levels_refused.
-            self._cache_levels_request_limit = kv_cache_manager.cache_levels_request_limit()
+        limit_of = getattr(kv_cache_manager, "cache_levels_request_limit", None)
+        if limit_of is not None:
+            # Cache levels (the manager says whether it runs them): a request that cannot fit GPU cache level 0 by
+            # itself is refused directly; see _cache_levels_refused.
+            self._cache_levels_request_limit = limit_of()
             if self._cache_levels_request_limit is not None:
                 logger.info(
                     "KVCacheV2Scheduler: cache-levels refuses a request longer than "
@@ -1645,7 +1644,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # under disagg keep their layers in that manager (MTP/Eagle fold them
         # in; DFlash uses explicit draft layer specs). A separate draft manager
         # gets no transfer and no paired-reuse path here.
-        if level_hooks_active() and self._cache_levels_refused(req):
+        if self._cache_levels_request_limit is not None and self._cache_levels_refused(req):
             return ScheduleAction.SKIP, 0
         try:
             prepared = self.kv_cache_manager.prepare_disagg_gen_init(req)
@@ -1681,7 +1680,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         A loading request remains outside the schedulable state range.
         """
         first_chunk = req.is_first_context_chunk
-        if level_hooks_active() and self._cache_levels_refused(req):
+        if self._cache_levels_request_limit is not None and self._cache_levels_refused(req):
             return ScheduleAction.SKIP, 0, False
         if self.chunking_enabled:
             if (
@@ -2485,7 +2484,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         Returns ``(action, tokens, scheduled_beam_width, req_it_end)``.
         *tokens* is meaningful only when *action* is ``SCHEDULED``.
         """
-        if level_hooks_active() and self._cache_levels_refused(req):
+        if self._cache_levels_request_limit is not None and self._cache_levels_refused(req):
             return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
         beam_width = (
             1 if self._single_beam else req.get_beam_width_by_iter(for_next_iteration=False)
@@ -2680,7 +2679,7 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     def _cache_levels_refused(self, req: LlmRequest) -> bool:
         """Cache levels: fail ``req`` now when it can never fit GPU cache level 0 by itself."""
-        message = self.kv_cache_manager.cache_levels_refusal(req)
+        message = self.kv_cache_manager.cache_levels_refusal(req, self._cache_levels_request_limit)
         if message is None:
             return False
         logger.warning_once(

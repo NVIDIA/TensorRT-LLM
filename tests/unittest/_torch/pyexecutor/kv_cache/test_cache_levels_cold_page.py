@@ -153,7 +153,6 @@ class _Io:
         self.latent = manager.get_unique_primary_pool().view(torch.uint8)
         self.index = [manager.get_indexer_k_cache_buffers(layer) for layer in range(LAYERS)]
         self.index_scale = manager.indexer_k_cache_page_scale
-        self.tables = codec._Tables(torch.device("cuda"))
         self.generator = torch.Generator().manual_seed(seed)
         self.written = {}  # (request id, block) -> [(latent, index) per layer]
 
@@ -208,7 +207,7 @@ class _Io:
 
     def round_trip(self, latent):
         """What a block holds after it was quantized into fp8rope records and decoded."""
-        return codec.decode_records(codec.encode_records(latent, self.tables), self.tables)
+        return codec.decode_records(codec.encode_records(latent))
 
     def check(self, request_id, blocks, kept):
         """Blocks of ``kept`` hold the bytes written; every other block the record codec's round trip of them
@@ -830,7 +829,6 @@ def test_deepseek_v4_kept_blocks_and_sliding_window_caches_under_pressure():
         mover = manager._cache_levels_mover
         native = manager.impl
         group = mover.layer_group_id
-        tables = codec._Tables(torch.device("cuda"))
         rng = np.random.default_rng(11)
         rows4 = TOKENS // RATIOS[1]
 
@@ -938,9 +936,7 @@ def test_deepseek_v4_kept_blocks_and_sliding_window_caches_under_pressure():
             expected = (
                 original
                 if block in kept
-                else dsv4_codec.decode_dsv4_records(
-                    dsv4_codec.encode_dsv4_records(original, tables), tables
-                )
+                else dsv4_codec.decode_dsv4_records(dsv4_codec.encode_dsv4_records(original))
             )
             assert torch.equal(buffer[pages[block]].view(rows4, ROW), expected), block
             assert torch.equal(key_buffer[key_pages[block]], keys[block]), block

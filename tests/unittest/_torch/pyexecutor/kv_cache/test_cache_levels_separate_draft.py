@@ -45,7 +45,6 @@ from cache_levels_helpers import (
 )
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
-from tensorrt_llm._torch.attention.backends.sparse.dsa import metadata as dsa_metadata
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels import manager as wiring
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read import records as codec
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read import sparse_dsa as lm_dsa
@@ -111,7 +110,7 @@ def _target_expected(pages, table1, layer, num_blocks):
     for block in range(num_blocks):
         latent = pages.written[1, block][layer][0]
         if table1[0, block] >= 0:
-            latent = codec.decode_records(codec.encode_records(latent, pages.tables), pages.tables)
+            latent = codec.decode_records(codec.encode_records(latent))
         rows.append(latent)
     return torch.cat(rows)
 
@@ -195,7 +194,7 @@ def test_draft_forward_on_a_separate_draft_manager_reads_as_on_main(monkeypatch,
         _start_generation(request)
 
         accepted_per_step = [0, 3, 1, 0, 2, 3, 0, 0, 1, 2] * 6
-        crossings, level1_rows_read, old_failure_seen = 0, 0, False
+        crossings, level1_rows_read = 0, 0
         for step_index, accepted in enumerate(accepted_per_step):
             request.py_draft_tokens = [0] * DRAFT_LEN
             past = request.max_beam_num_tokens - 1
@@ -240,17 +239,6 @@ def test_draft_forward_on_a_separate_draft_manager_reads_as_on_main(monkeypatch,
             counted = -(-(past + 2 * STEP) // BLOCK)
             if counted > held:
                 crossings += 1
-                if not old_failure_seen:
-                    # The check as it was (every counted block must have a page) fails on such a step.
-                    with monkeypatch.context() as patched:
-                        patched.setattr(
-                            lm_dsa.CacheLevelsBatch, "_held_blocks", lambda self, request_ids: None
-                        )
-                        with pytest.raises(
-                            RuntimeError, match=f"block {held} of request 1 .*has no page in gpu.hi"
-                        ):
-                            metadata.prepare()
-                    old_failure_seen = True
             metadata.prepare()
             torch.cuda.synchronize()
             table0, table1 = pages.check([1], held)
@@ -287,20 +275,6 @@ def test_draft_forward_on_a_separate_draft_manager_reads_as_on_main(monkeypatch,
             target_tables = (state.block_table.clone(), metadata.block_table.clone())
 
             # ---- the draft forward, on the separate draft manager ---------------------------------------------
-            if step_index == 0:
-                # What the read path did before: the two-level state followed the metadata to the draft manager.
-                with monkeypatch.context() as patched:
-                    patched.setattr(
-                        dsa_metadata,
-                        "cache_levels_of",
-                        lambda metadata: getattr(metadata, "cache_levels", None),
-                    )
-                    try:
-                        with pytest.raises(NotImplementedError, match="another KV cache manager"):
-                            prepare_attn_metadata_for_draft_replay(metadata, draft)
-                    finally:
-                        metadata.restore_draft_swaps()
-                assert metadata.kv_cache_manager is target
             saved = prepare_attn_metadata_for_draft_replay(metadata, draft)
             assert saved is not None and metadata.kv_cache_manager is draft
             assert (
@@ -358,7 +332,7 @@ def test_draft_forward_on_a_separate_draft_manager_reads_as_on_main(monkeypatch,
             and state["level0_restored_pages"] == 0
         )
         if not over_allocate:
-            assert crossings >= 3 and old_failure_seen
+            assert crossings >= 3
         for manager in (target, draft):
             manager.free_resources(request)
     finally:

@@ -150,8 +150,8 @@ def test_statistics_and_metrics(family):
     """What the executor reads every iteration after a memory-pressure round trip.
 
     The tier of each level stays its hardware with the precision beside it; one utilisation entry, one
-    byte count and one row of storage statistics per level; the allocated bytes count both GPU levels;
-    every row counts the pages a transfer displaced there; the counters of reuse count.
+    byte count and one row of storage statistics per level; the allocated bytes count both GPU levels; the
+    counters of reuse count.
     """
     manager = _manager(family, SMALL[family])
     try:
@@ -163,7 +163,6 @@ def test_statistics_and_metrics(family):
         utilization = sorted(manager.get_kv_cache_pool_utilization())
         assert utilization == ["gpu", "gpu_low", "host", "host_low"]
         assert sorted({int(row["cacheLevel"]) for row in report.storage_stats}) == [0, 1, 2, 3]
-        assert all("transferDisplacedBlocks" in row for row in report.storage_stats)
         by_level = [int(count) for count in report.allocated_bytes_by_level]
         gpu_bytes = sum(manager.get_level_allocated_bytes()[:2])
         assert len(by_level) == 4 and int(stats.allocated_bytes) == sum(by_level[:2]) == gpu_bytes

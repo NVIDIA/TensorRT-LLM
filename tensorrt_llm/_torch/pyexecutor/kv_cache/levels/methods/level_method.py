@@ -27,7 +27,6 @@ __all__ = [
     "GPU_HI",
     "GPU_LO",
     "KvLevelPolicy",
-    "LevelMethodExposure",
     "ManagerEvents",
     "NOTE_HOOKS",
     "StepInfo",
@@ -184,10 +183,8 @@ class KvLevelPolicy(KVCacheCompressionManager):
         before = getattr(mover, "pages_moved", 0)
         self.step_end(scheduled_batch.all_requests(), step_kind(scheduled_batch), scheduled_batch)
         super().update_resources(scheduled_batch, attn_metadata, kv_cache_dtype_byte_size)
-        if mover is not None and mover.pages_moved != before:
-            mover.record(
-                mover.pages_moved - before, attn_metadata
-            )  # the runtime's state and trace of the levels
+        if mover is not None:
+            mover.record(mover.pages_moved - before)  # the trace of the levels, when one is set
 
     def free_resources(self, request: "LlmRequest") -> None:
         """The executor frees a request after the manager's update of its last pass and before that pass's step end:
@@ -288,10 +285,6 @@ class KvLevelPolicy(KVCacheCompressionManager):
             for hardware, value in self.default_shares(manager).items()
             if value is not None
         }
-
-
-#: The same class under the name the method framework had for main's side of it.
-LevelMethodExposure = KvLevelPolicy
 
 
 class ManagerEvents:

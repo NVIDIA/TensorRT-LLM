@@ -181,7 +181,6 @@ class _Pages:
         self.latent = manager.get_unique_primary_pool().view(torch.uint8)
         self.index = [manager.get_indexer_k_cache_buffers(layer) for layer in range(LAYERS)]
         self.index_scale = manager.indexer_k_cache_page_scale
-        self.tables = codec._Tables(torch.device("cuda"))
         self.generator = torch.Generator().manual_seed(seed)
         self.written = {}  # (request id, block) -> [(latent, index) per layer]
         self._retired = 0
@@ -282,9 +281,7 @@ class _Pages:
                     continue
                 for layer, (latent, index) in enumerate(self.written[request_id, block]):
                     if slot1 >= 0:
-                        expected = codec.decode_records(
-                            codec.encode_records(latent, self.tables), self.tables
-                        )
+                        expected = codec.decode_records(codec.encode_records(latent))
                         read = self.gather_level1(slot1, layer)
                         view = self.reader.buffer_view(layer, "index_key", INDEX_BYTES)
                         assert torch.equal(view[slot1].view(BLOCK, INDEX_BYTES), index), (
@@ -1392,7 +1389,7 @@ def _same_bytes(result):
 # ---- dense attention: known bytes, main's NVFP4 row records, the staging metadata -------------------------------
 
 
-RAW, ROWS = row_codec.RAW, row_codec.NVFP4_ROWS
+ROWS = row_codec.NVFP4_ROWS
 
 
 def _random_values(shape, dtype, generator):
@@ -1495,17 +1492,14 @@ def _encode_rows(values, dtype):
 def _expected_low_rows(reader, layer, slot, written, dtype):
     """What the staging must present for a block that sits in gpu.lo: ``[kv, tokens, heads, dim]``.
 
-    ``raw``: the bytes written. ``nvfp4_rows``: the independent decode of the page bytes; the page bytes are
-    also compared with the reference encode of the bytes written.
+    The independent decode of the page bytes; the page bytes are also compared with the reference encode of the
+    bytes written.
     """
     staged = reader.layout.layers[layer]
     page = _low_page(reader, staged.layer_group_id, slot)
     rows = staged.kv_factor * BLOCK * staged.num_kv_heads
     region = page[staged.low_offset : staged.low_offset + rows * staged.low_row_bytes]
     region = region.view(staged.kv_factor, BLOCK, staged.num_kv_heads, staged.low_row_bytes)
-    if reader.layout.low_format == RAW:
-        assert torch.equal(region.reshape(-1), _bytes(written).reshape(-1)), (layer, slot)
-        return written
     packed, scales = _encode_rows(written, dtype)
     half, sixteenth = staged.head_dim // 2, staged.head_dim // 16
     assert torch.equal(region[..., :half], packed), (layer, slot, "packed values")
@@ -1550,10 +1544,9 @@ class _Dense:
     name = "dense"
     reader_class = "CacheLevelsStagingReader"
     kind = "staging"
-    connections = {"convert"}
 
     def __init__(
-        self, monkeypatch, seed=1, levels=True, low_format="raw", family="dense_fp8", request_id=1
+        self, monkeypatch, seed=1, levels=True, low_format=ROWS, family="dense_fp8", request_id=1
     ):
         import cache_levels_helpers as helpers  # this module: the names below are its own
 

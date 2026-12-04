@@ -15,7 +15,7 @@ from cache_levels_helpers import (  # noqa: F401  (clean_level_state: autouse)
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels import manager as wiring
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import COLD_PAGE_BLOB, RAW_FORMAT
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import COLD_PAGE_BLOB
 from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, CachePrecision
 
 HIGH, LOW = CachePrecision.HIGH, CachePrecision.LOW
@@ -37,12 +37,6 @@ def _precisions(manager):
 def _expected(kind, mode, low_format="auto"):
     """(level names, precisions, the mode that runs, the low-precision format) for a family of that kind."""
     high = (("gpu.hi", "host.hi"), [HIGH, HIGH], "offload", None)
-    if low_format == RAW_FORMAT and (mode == "cold_page" or kind != "records"):
-        return (
-            (("gpu.hi", "host.lo"), [HIGH, LOW], "cold_page", RAW_FORMAT)
-            if mode != "first_last_n"
-            else high
-        )
     if kind == "none":
         return high
     if kind == "blob":
@@ -77,7 +71,6 @@ MODES = {
     "cold_page": {"mode": "cold_page"},
     "no_requant_cold_page": {"mode": "no_requant_cold_page", "gpu_lo_fraction": 0.4},
     "first_last_n": dict(FIRST_LAST_N, gpu_lo_fraction=0.5),
-    "cold_page_raw": {"mode": "cold_page", "low_format": RAW_FORMAT},
 }
 
 
@@ -127,9 +120,7 @@ def test_every_family_builds_every_mode(family, mode):
                 # The ONE reader of the manager, with the default connection; a layer with a sliding window
                 # (layers 0 and 2 of the windowed layouts) is never read in the low GPU level.
                 reader = manager.cache_levels_reader
-                assert (
-                    reader is mover.reader and reader.read_mode == "convert" == state["read_taken"]
-                )
+                assert reader is mover.reader
                 assert (
                     state["read_kind"] == reader.kind == ("staging" if kind == "rows" else "gather")
                 )

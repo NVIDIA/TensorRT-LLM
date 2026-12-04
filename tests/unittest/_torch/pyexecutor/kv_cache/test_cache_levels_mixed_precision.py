@@ -66,7 +66,6 @@ from pydantic import ValidationError
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
 from tensorrt_llm._torch.pyexecutor import _util as util_mod
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels import hooks as cache_levels_api
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels import manager as wiring
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels import reuse as cache_levels_reuse
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels import switch as cache_levels_switch
@@ -1110,13 +1109,13 @@ def test_a_plain_manager_stays_plain_beside_a_level_method_in_both_orders():
             finally:
                 if plain_closed_first:
                     plain.shutdown()
-                    assert cache_levels_api.level_hooks_active()  # the method's manager still lives
+                    assert with_method._level_hooks is not None  # the method's manager still lives
                     _shut_down(with_method)
                 else:
                     _shut_down(with_method)
                     assert _is_main(plain)
                     plain.shutdown()
-            assert dict(os.environ) == environment and not cache_levels_api.level_hooks_active()
+            assert dict(os.environ) == environment
 
 
 def _ends_in_its_prefill_pass(manager, method, reason, request_id=1, blocks=12):

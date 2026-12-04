@@ -179,9 +179,7 @@ class _TwoLevels:
         records = _bytes_at(layout.pool_base, layout.num_slots * layout.page_bytes).view(-1, RECORD)
         #: Every 352-byte row of the gpu.lo pool, and the codec's decode of it.
         self.level1_records = records.cpu().numpy()
-        self.level1_rows = (
-            codec.decode_records(records, codec._Tables(records.device)).cpu().numpy()
-        )
+        self.level1_rows = codec.decode_records(records).cpu().numpy()
 
     def _write_level0(self, request):
         from tensorrt_llm.runtime.kv_cache_manager_v2 import PageIndexMode
@@ -332,7 +330,6 @@ def test_blocks_are_in_exactly_one_level(two_levels):
         for position, layer in enumerate(INDEX_LAYERS)
     }
     # Each gpu.lo page holds the codec's records of the latents written to its block.
-    tables = codec._Tables(torch.device("cuda"))
     for request in state.REQUESTS:
         for block, slot in enumerate(state.slots(request)[1]):
             if slot < 0:
@@ -341,7 +338,7 @@ def test_blocks_are_in_exactly_one_level(two_levels):
                 latent = torch.from_numpy(state.latent[(request, layer)][block]).cuda()
                 start = state.record_row(slot, layer, 0)
                 stored = state.level1_records[start : start + TOKENS]
-                assert np.array_equal(stored, codec.encode_records(latent, tables).cpu().numpy())
+                assert np.array_equal(stored, codec.encode_records(latent).cpu().numpy())
     # The page tables: a block's slot in its level, -1 in the other and past the blocks; gpu.hi slots kept.
     level0, level1 = state.reader.page_tables([8, 7, 9, 1234], 9)
     assert (level0[3] == -1).all() and (level1[3] == -1).all()
@@ -417,26 +414,20 @@ def test_rows_come_from_the_level_of_their_block(two_levels, phase):
 
 
 def test_a_block_without_a_page_is_refused(two_levels, monkeypatch):
-    """The step's host check refuses a block in no level, the page tables a block in both."""
+    """The step's debug check (``TLLM_DEBUG_MODE=1``) refuses a block in no level."""
     state = two_levels
-    original = state.reader.page_tables
+    original = state.reader.level1_table
 
     def lost_block(request_ids, num_blocks):
-        level0, level1 = original(request_ids, num_blocks)
+        level1 = original(request_ids, num_blocks)
         level1[0, 2] = -1  # block 2 of request 7 is in gpu.lo
-        return level0, level1
+        return level1
 
     with monkeypatch.context() as patch:
-        patch.setattr(state.reader, "page_tables", lost_block)
+        patch.setattr(lm_dsa, "NDEBUG", False)
+        patch.setattr(state.reader, "level1_table", lost_block)
         with pytest.raises(RuntimeError, match="block 2 of request 7"):
             _metadata(state, [7], 0, 1)
-    both = SimpleNamespace(
-        num_blocks=3,
-        get_base_page_indices=lambda group: np.array([4, 5, 6], dtype=np.int32),
-        get_in_place_page_indices=lambda group: [-1, 2, -1],
-    )
-    with pytest.raises(RuntimeError, match="block 1 of request 1 has a page in level 0"):
-        lm_read.CacheLevelsRead(state.reader.layout, lambda request: both).page_tables([1], 3)
 
 
 def test_indexer_keys_of_both_levels(two_levels):
@@ -514,6 +505,3 @@ def test_a_metadata_bound_to_another_manager_reads_one_level(two_levels):
     assert lm_dsa.cache_levels_of(SimpleNamespace()) is None
     metadata.kv_cache_manager = SimpleNamespace()
     assert lm_dsa.cache_levels_of(metadata) is None
-    topk = torch.zeros((1, TOPK), dtype=torch.int32, device="cuda")
-    with pytest.raises(NotImplementedError, match="another KV cache manager"):
-        metadata.cache_levels.gather_rows(_attention(0), metadata, topk, _forward_args(), True)

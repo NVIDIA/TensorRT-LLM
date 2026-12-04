@@ -19,7 +19,6 @@ import numpy as np
 import pytest
 import torch
 from cache_levels_helpers import (
-    RAW,
     ROWS,
     _Blocks,
     _bytes,
@@ -364,9 +363,6 @@ def _staged_block(staging, layer, row, block):
 FORMATS = pytest.mark.parametrize(
     "low_format,dtype,cache_type,heads,head_dim",
     [
-        (RAW, DataType.FP8, CacheType.SELF, 2, 64),
-        (RAW, DataType.BF16, CacheType.SELF, 2, 64),
-        (RAW, DataType.FP8, CacheType.SELFKONLY, 1, 576),
         (ROWS, DataType.FP8, CacheType.SELF, 2, 64),
         (ROWS, DataType.BF16, CacheType.SELF, 2, 64),
         (ROWS, DataType.HALF, CacheType.SELF, 4, 80),
@@ -477,12 +473,6 @@ def test_staged_rows_of_both_levels(low_format, dtype, cache_type, heads, head_d
                     layer,
                     block,
                 )
-        counts = reader.read_counts()
-        layers = len(blocks.layers)
-        assert counts["batches"] == 1
-        assert counts["level1_blocks"] == 3 * layers and counts["level0_blocks"] == 3 * layers
-        assert counts["level1_rows"] == 3 * BLOCK * layers
-        assert counts["level0_rows"] == (len(prompt) - 3 * BLOCK) * layers
         manager.free_resources(other)
         manager.free_resources(request)
     finally:
@@ -556,15 +546,14 @@ def test_write_back_goes_to_level_0_only(low_format, dtype, cache_type, heads, h
         _shutdown(manager)
 
 
-@pytest.mark.parametrize("low_dtype", ["nvfp4", "raw"])
-def test_write_guard(low_dtype):
+def test_write_guard():
     """Kernel level: a block without a low page (table entry -1) is written to the high pool only. The memory
     in front of the low pool (where page -1 lies) keeps its bytes."""
     from tensorrt_llm._torch.attention.kernels.blackwell import mixed_precision_kv as kernels
 
     dtype, width, heads, tokens = torch.bfloat16, 64, 2, 32
-    key = DataType.NVFP4 if low_dtype == "nvfp4" else kernels.CACHE_LEVELS_RAW_ROWS
-    row_bytes = row_codec.nvfp4_row_bytes(width) if low_dtype == "nvfp4" else width * 2
+    key = DataType.NVFP4
+    row_bytes = row_codec.nvfp4_row_bytes(width)
     generator = torch.Generator(device="cuda").manual_seed(5)
     pool = torch.randn((2, 2, tokens, heads, width), generator=generator, device="cuda").to(dtype)
     # Two pages of low pool with one page of other memory in front: page -1 of the low pool.
@@ -597,7 +586,7 @@ def test_prepare_refuses_a_gpu_lo_block_without_a_reader(backend_name):
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
     backend = TrtllmAttention if backend_name == "trtllm" else FlashInferAttention
-    manager, reader, provider = _cache_levels_manager(RAW, attach=False)
+    manager, reader, provider = _cache_levels_manager(ROWS, attach=False)
     try:
         assert reader is None and getattr(manager, "cache_levels_reader", None) is None
         blocks = _Blocks(manager, seed=4)
@@ -617,7 +606,7 @@ def test_prepare_refuses_a_gpu_lo_block_without_a_reader(backend_name):
         assert metadata._has_mixed_precision_staging()
         assert metadata.mixed_precision_staging.manager is manager
         assert metadata.get_mixed_precision_kv_view(0) is metadata.mixed_precision_staging
-        assert reader.read_counts()["level1_blocks"] == 3 * len(manager.layer_offsets)
+        assert int((reader.level1_table([1], manager.max_blocks_per_seq) >= 0).sum()) == 3
         manager.free_resources(request)
     finally:
         _shutdown(manager)
@@ -651,7 +640,7 @@ def _attention_module(attentions, manager, quant_config):
 
 
 def _logical_low_block(reader, layer, slot, dtype, pool_layout):
-    """``[kv, tokens, heads, dim]`` of a gpu.lo page: the bytes it holds (``raw``) or their independent decode."""
+    """``[kv, tokens, heads, dim]`` of a gpu.lo page: the independent decode of the bytes it holds."""
     staged = reader.layout.layers[layer]
     page = _low_page(reader, staged.layer_group_id, slot)
     rows = staged.kv_factor * BLOCK * staged.num_kv_heads
@@ -662,10 +651,7 @@ def _logical_low_block(reader, layer, slot, dtype, pool_layout):
         else (staged.kv_factor, staged.num_kv_heads, BLOCK)
     )
     region = region.view(*shape, staged.low_row_bytes)
-    if reader.layout.low_format == RAW:
-        values = region.contiguous().view(dtype).view(*shape, staged.head_dim)
-    else:
-        values = _decode_rows(region, staged.head_dim, dtype)
+    values = _decode_rows(region, staged.head_dim, dtype)
     return values if pool_layout == "NHD" else values.transpose(1, 2)
 
 
@@ -677,7 +663,7 @@ def _movable_blocks(committed, keep_first, keep_last):
     ]
 
 
-@pytest.mark.parametrize("low_format", [RAW, ROWS])
+@pytest.mark.parametrize("low_format", [ROWS])
 @pytest.mark.parametrize(
     "backend_name,dtype,kv_layout,widths,query_heads,heads",
     [
@@ -814,8 +800,6 @@ def test_attention_on_the_staging_equals_a_plain_cache(
                 block for block, slot in enumerate(after) if slot >= 0
             ) == _movable_blocks(committed, BLOCK, keep_last), (request_id, committed, keep_last)
             moved[request_id] = new
-            if low_format == RAW:
-                continue  # the plain cache already holds these bytes: its own attention wrote them
             for layer in (0, 1):
                 view = plain.get_buffers(layer, plain_layout)
                 pages = plain.get_batch_cache_indices([request_id], layer)[0]
@@ -834,7 +818,6 @@ def test_attention_on_the_staging_equals_a_plain_cache(
         return moved
 
     def compare(label, begin, end, context, expect_low_blocks):
-        counts_before = reader.read_counts()
         checksum = _low_pool_checksum(reader)
         ours, metadata = forward(sides["cache_levels"], begin, end, context)
         theirs, _ = forward(sides["plain"], begin, end, context)
@@ -842,9 +825,6 @@ def test_attention_on_the_staging_equals_a_plain_cache(
         for layer, (a, b) in enumerate(zip(ours, theirs)):
             difference = (a.float() - b.float()).abs().max().item()
             assert torch.equal(_bytes(a), _bytes(b)), (label, layer, difference)
-        counts = reader.read_counts()
-        read_low = counts["level1_blocks"] - counts_before["level1_blocks"]
-        assert read_low == expect_low_blocks * 2, (label, read_low)  # two staged layers
         staging = metadata.mixed_precision_staging
         assert staging is not None and staging.manager is cache_levels
         return staging
@@ -920,7 +900,7 @@ def _in_use(manager, level, group):
     return int(stats.total) - int(stats.free)
 
 
-@pytest.mark.parametrize("low_format", [RAW, ROWS])
+@pytest.mark.parametrize("low_format", [ROWS])
 @pytest.mark.parametrize(
     "shape,num_layers,windows",
     [
@@ -1067,7 +1047,7 @@ def test_window_life_cycle_is_not_read_at_gpu_lo(below, low_format, shape, num_l
 # ---- test 7: four levels under pressure --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("low_format", [RAW, ROWS])
+@pytest.mark.parametrize("low_format", [ROWS])
 def test_four_levels_under_pressure(low_format):
     """gpu.hi, gpu.lo, host.hi, host.lo. A request keeps its first and last block at level 0 and moves the rest
     to gpu.lo, then finishes. Pressure on level 0 pushes its kept blocks to host.hi; pressure on gpu.lo pushes
@@ -1198,12 +1178,10 @@ def test_four_levels_under_pressure(low_format):
 @pytest.mark.parametrize(
     "low_format,num_layers,windows",
     [
-        (RAW, 4, [WINDOW, WINDOW, WINDOW, MAX_SEQ_LEN]),
         (ROWS, 4, [WINDOW, WINDOW, WINDOW, MAX_SEQ_LEN]),
-        (RAW, 2, [WINDOW, MAX_SEQ_LEN]),
         (ROWS, 2, [WINDOW, MAX_SEQ_LEN]),
     ],
-    ids=["raw-unequal", "nvfp4_rows-unequal", "raw-equal", "nvfp4_rows-equal"],
+    ids=["nvfp4_rows-unequal", "nvfp4_rows-equal"],
 )
 def test_iteration_statistics_with_two_life_cycles_and_four_levels(low_format, num_layers, windows):
     """``enable_stats`` on a manager with a window and a full-history life cycle and both a HIGH and a LOW level
@@ -1240,7 +1218,7 @@ def test_iteration_statistics_with_two_life_cycles_and_four_levels(low_format, n
 # ---- two full-history life cycles --------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("low_format", [RAW, ROWS])
+@pytest.mark.parametrize("low_format", [ROWS])
 def test_two_full_history_life_cycles(low_format):
     """Two attention life cycles without a window (here: layer 1 keeps sink tokens, as appended draft layers
     have a life cycle of their own). The native manager reads both in place, so the reader must read both:
@@ -1365,14 +1343,14 @@ def test_row_codec_decodes_into_level_0_what_the_staging_reads(dtype):
 
 def test_attach_refuses_what_the_staging_cannot_present():
     """A model with layers that read another layer's KV, and the reasons a deployment gets for no gpu.lo."""
-    manager, reader, provider = _cache_levels_manager(RAW, attach=False)
+    manager, reader, provider = _cache_levels_manager(ROWS, attach=False)
     try:
         with pytest.raises(NotImplementedError, match="read another layer's KV"):
             lms.attach_cache_levels_staging_reader(manager, provider, num_kv_shared_layers=20)
         assert getattr(manager, "cache_levels_reader", None) is None
     finally:
         _shutdown(manager)
-    assert lms.dense_staging_low_formats(DataType.FP8) == (ROWS, RAW)
+    assert lms.dense_staging_low_formats(DataType.FP8) == (ROWS,)
     assert lms.dense_staging_low_formats(DataType.NVFP4) == ()
     assert (
         lms.dense_staging_unsupported_reasons(
@@ -1412,7 +1390,7 @@ def _mappings(manager):
     ]
 
 
-@pytest.mark.parametrize("low_format", [RAW, ROWS])
+@pytest.mark.parametrize("low_format", [ROWS])
 def test_cold_statistics_use_each_levels_own_pool_groups(low_format):
     """gpu.hi, gpu.lo, host.hi, host.lo; a window and a full-history layer of equal geometry: one cold group,
     its per-level ids are ((0, 1), (0,), (0, 1)), and its blocks are every slot of every level below level 0."""
@@ -1464,7 +1442,7 @@ def test_one_mapping_for_every_cold_level_is_unchanged():
     """gpu.hi, gpu.lo, host.lo (one precision below level 0): every cold level has the same mapping, so the
     membership is level 1's and no per-level ids are kept (the path of a manager without a level table)."""
     manager, _, _ = _cache_levels_manager(
-        RAW,
+        ROWS,
         num_layers=2,
         windows=[WINDOW, MAX_SEQ_LEN],
         max_seq_len=MAX_SEQ_LEN,

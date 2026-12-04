@@ -291,7 +291,7 @@ class _TwoLevels:
         records = _bytes_at(layout.pool_base, layout.num_slots * layout.page_bytes).view(-1, RECORD)
         #: Every 288-byte record of the gpu.lo pool, and the codec's decode of it.
         self.level1_records = records.cpu().numpy()
-        self.level1_rows = dsv4_codec.decode_dsv4_records(records, codec._Tables(records.device))
+        self.level1_rows = dsv4_codec.decode_dsv4_records(records)
         self.level1_rows = self.level1_rows.cpu().numpy()
 
     def _pages(self, request, layer, attn_type):
@@ -560,12 +560,11 @@ def test_records_round_trip_matches_the_numpy_reference():
     values[8, :16] = 2.0**-9
     rows = torch.from_numpy(_fp8_bytes(values)).cuda()
     rows[9, :32] = torch.tensor([0x7F, 0xFF] * 16, dtype=torch.uint8, device="cuda")
-    tables = codec._Tables(rows.device)
-    records = dsv4_codec.encode_dsv4_records(rows, tables).cpu().numpy()
+    records = dsv4_codec.encode_dsv4_records(rows).cpu().numpy()
     expected = rows.cpu().numpy()
     expected[9, :32] = 0
     assert np.array_equal(records, _numpy_encode(expected))
-    decoded = dsv4_codec.decode_dsv4_records(torch.from_numpy(records).cuda(), tables)
+    decoded = dsv4_codec.decode_dsv4_records(torch.from_numpy(records).cuda())
     assert np.array_equal(decoded.cpu().numpy(), _numpy_decode(records))
 
 
@@ -609,7 +608,7 @@ def test_blocks_are_in_exactly_one_level(two_levels):
         for i, layer in enumerate(CSA)
     }
     # Each gpu.lo page holds the codec's records of the rows written to its block, and zeros behind them.
-    tables, page_records = codec._Tables(torch.device("cuda")), layout.page_bytes // RECORD
+    page_records = layout.page_bytes // RECORD
     for request in state.REQUESTS:
         for block, slot in enumerate(state.slots(request)[1]):
             if slot < 0:
@@ -619,7 +618,7 @@ def test_blocks_are_in_exactly_one_level(two_levels):
             for layer in CSA + HCA:
                 rows = state.rows[(request, layer)][block]
                 start = state.record_index(slot, layer, 0)
-                encoded = dsv4_codec.encode_dsv4_records(torch.from_numpy(rows).cuda(), tables)
+                encoded = dsv4_codec.encode_dsv4_records(torch.from_numpy(rows).cuda())
                 stored = state.level1_records[start : start + len(rows)]
                 assert np.array_equal(stored, encoded.cpu().numpy())
 

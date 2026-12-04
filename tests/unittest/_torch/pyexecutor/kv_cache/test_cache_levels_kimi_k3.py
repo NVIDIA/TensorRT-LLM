@@ -640,7 +640,6 @@ def test_the_manager_as_the_model_builds_it_and_nothing_configured_is_main(kv_dt
 # ---- K1: the modes without a low-precision GPU level -----------------------------------------------------------
 
 COLD_PAGE = {"mode": "cold_page"}
-COLD_PAGE_RAW = {"mode": "cold_page", "low_format": "raw"}
 COLD_PAGE_ROWS = {"mode": "cold_page", "low_format": "nvfp4_rows"}
 
 
@@ -650,7 +649,6 @@ COLD_PAGE_ROWS = {"mode": "cold_page", "low_format": "nvfp4_rows"}
     [
         ("cold_page", COLD_PAGE, "bf16"),
         ("cold_page", COLD_PAGE, "fp8"),
-        ("raw", COLD_PAGE_RAW, "bf16"),
         ("nvfp4_rows", COLD_PAGE_ROWS, "bf16"),
     ],
 )
@@ -658,8 +656,8 @@ def test_pages_leave_the_gpu_and_come_back_without_a_low_gpu_level(name, cache_l
     """``mode: cold_page`` with the launcher's pressure budget: MLA pages and the state snapshot leave the GPU
     for host.lo and return. The recurrent state returns bit for bit in every format. The MLA rows return as the
     codec defines: with main's cold-page codec exactly the bytes main's own cold-page compression returns
-    (``kv_cache_compression_config``, no ``cache_levels``); with ``raw`` the bytes written; with the row records
-    the reference decode of the reference encode."""
+    (``kv_cache_compression_config``, no ``cache_levels``); with the row records the reference decode of the
+    reference encode."""
     manager = build_k3(cache_levels, kv_dtype=kv_dtype)
     try:
         state_group, mla_group = _groups(manager)
@@ -677,7 +675,7 @@ def test_pages_leave_the_gpu_and_come_back_without_a_low_gpu_level(name, cache_l
         low_page = levels[1][3][mla_group][1]
         level0_page = levels[0][3][mla_group][1]
         row = {"cold_page": LATENT // 2 + LATENT // 16, "nvfp4_rows": 328}.get(name)
-        assert low_page == (level0_page if name == "raw" else NUM_MLA * BLOCK * row)
+        assert low_page == NUM_MLA * BLOCK * row and low_page < level0_page
         assert (
             manager.impl.read_in_place_level is None and manager._cache_levels_mover.reader is None
         )
@@ -695,9 +693,6 @@ def test_pages_leave_the_gpu_and_come_back_without_a_low_gpu_level(name, cache_l
     # the request's state slot (RAW_COPY: a snapshot taken or restored is a plain copy inside level 0).
     assert (ops["DECODE_LOW"], ops["RAW_COPY"]) == (blocks + 1, 1), ops
     dtype = torch.float8_e4m3fn if kv_dtype == "fp8" else torch.bfloat16
-    if name == "raw":
-        assert _same(returned, result.written)
-        return
     assert not _same(returned, result.written), "the codec did not run"
     if name == "nvfp4_rows":
         expected = {key: _row_decode(result.written[key], dtype) for key in returned}
@@ -725,7 +720,7 @@ def test_pages_leave_the_gpu_and_come_back_without_a_low_gpu_level(name, cache_l
 # ---- K2: the quota model with a low-precision GPU level -------------------------------------------------------
 
 
-def _gpu_lo(mode, low_format="raw", fraction=None, **fields):
+def _gpu_lo(mode, low_format="nvfp4_rows", fraction=None, **fields):
     cache_levels = {"mode": mode, "low_format": low_format, **fields}
     if mode == "first_last_n":
         cache_levels["policy"] = dict(FIRST_LAST)
@@ -740,7 +735,7 @@ def _gpu_lo(mode, low_format="raw", fraction=None, **fields):
     [("first_last_n", None), ("no_requant_cold_page", None), ("first_last_n", 1.0)],
     ids=["first_last_n", "no_requant_cold_page", "first_last_n_host_all_low"],
 )
-@pytest.mark.parametrize("low_format", ["raw", "nvfp4_rows"])
+@pytest.mark.parametrize("low_format", ["nvfp4_rows"])
 def test_recurrent_state_stays_in_gpu_level_0(mode, host_lo, low_format):
     """A low-precision GPU level at the launcher's pressure budget, with the mode's own share (0.7): the manager
     builds; the state, snapshot and region bytes are in level 0 (as many state slots as on main's manager), the
@@ -820,7 +815,7 @@ def test_recurrent_state_stays_in_gpu_level_0(mode, host_lo, low_format):
         # Four levels: the state's pages go gpu.hi -> host.hi and never reach host.lo, so it holds no slots there
         # either; host.lo is all MLA pages (the history that leaves gpu.lo).
         assert skipped == [[], [state_group]] + ([[], [state_group]] if four_levels else [[]])
-        page = levels[0][3][mla_group][1] if low_format == "raw" else NUM_MLA * BLOCK * 328
+        page = NUM_MLA * BLOCK * 328
         slots = levels[1][3][mla_group][0]
         assert (
             levels[1][3][mla_group][1] == page and gpu_lo // page - 8 <= slots <= gpu_lo // page
@@ -961,7 +956,7 @@ def _check_staged_rows(
 @needs_gpu
 @pytest.mark.parametrize(
     "low_format,kv_dtype",
-    [("raw", "bf16"), ("nvfp4_rows", "bf16"), ("raw", "fp8"), ("nvfp4_rows", "fp8")],
+    [("nvfp4_rows", "bf16"), ("nvfp4_rows", "fp8")],
 )
 def test_the_policy_moves_what_is_committed_and_attention_reads_it_in_the_low_gpu_level(
     low_format, kv_dtype
@@ -986,10 +981,7 @@ def test_the_policy_moves_what_is_committed_and_attention_reads_it_in_the_low_gp
             and reader.kind == "staging"
             and reader.layout.low_format == low_format
         )
-        assert (
-            reader is manager.cache_levels_reader
-            and reader.read_mode == "convert" == reader.read_taken()
-        )
+        assert reader is manager.cache_levels_reader
         assert tuple(reader.layer_group_ids) == (mla_group,) and mover.layer_group_id == mla_group
         # Every MLA layer is staged, no KDA layer is.
         mla = _Mla(manager, 21)
@@ -1066,12 +1058,6 @@ def test_the_policy_moves_what_is_committed_and_attention_reads_it_in_the_low_gp
         assert low_blocks == list(range(1, 15))
         # Nothing was converted again and nothing was decoded back into level 0.
         assert _ops(manager, mla_group)["ENCODE_LOW"] == 14 and _ops(manager)["DECODE_LOW"] == 0
-        counts = reader.read_counts()
-        assert counts["batches"] == 2
-        assert (
-            counts["level1_blocks"] == 2 * 14 * NUM_MLA
-            and counts["level0_blocks"] == 2 * 2 * NUM_MLA
-        )
         manager.free_resources(probe)
         manager.get_kv_cache_stats()
         manager.get_iteration_stats()
@@ -1080,7 +1066,7 @@ def test_the_policy_moves_what_is_committed_and_attention_reads_it_in_the_low_gp
 
 
 @needs_gpu
-@pytest.mark.parametrize("low_format", ["raw", "nvfp4_rows"])
+@pytest.mark.parametrize("low_format", ["nvfp4_rows"])
 def test_the_attention_metadata_stages_every_mla_layer(low_format):
     """The TRTLLM attention metadata (the backend of Kimi K3's MLA layers) on the real manager: once blocks sit
     in the low GPU level, ``prepare()`` passes the guard and builds main's staging copy from the manager's
@@ -1115,12 +1101,7 @@ def test_the_attention_metadata_stages_every_mla_layer(low_format):
         assert metadata._has_mixed_precision_staging()
         staging = metadata.mixed_precision_staging
         assert staging is not None and staging.manager is manager
-        counts = reader.read_counts()
-        assert (counts["batches"], counts["level1_blocks"], counts["level0_blocks"]) == (
-            1,
-            14 * NUM_MLA,
-            2 * NUM_MLA,
-        )
+        assert int((reader.level1_table([request.py_request_id], 16) >= 0).sum()) == 14
         kda = [layer for layer in manager.layer_offsets if layer not in mla.layers]
         assert all(metadata.get_mixed_precision_kv_view(layer) is None for layer in kda)
         # The TRTLLM metadata stages pages of min(tokens_per_block, 32) tokens: a 64-token block of the manager
@@ -1162,9 +1143,7 @@ def test_the_attention_metadata_stages_every_mla_layer(low_format):
 
 
 @needs_gpu
-@pytest.mark.parametrize(
-    "low_format,tail_tokens", [("raw", 0), ("nvfp4_rows", 0), ("raw", 17), ("nvfp4_rows", 17)]
-)
+@pytest.mark.parametrize("low_format,tail_tokens", [("nvfp4_rows", 0), ("nvfp4_rows", 17)])
 def test_memory_pressure_sends_mla_pages_through_the_low_gpu_level_and_state_past_it(
     low_format, tail_tokens
 ):

@@ -34,91 +34,85 @@ KEY_ROLE = "key"
 assert RECORD_SCALE_OFFSET + SCALE_BLOCKS == RECORD_BYTES
 
 
-class _Tables:
-    """E4M3 / E2M1 lookup tables on one device."""
-
-    def __init__(self, device: torch.device) -> None:
-        codes = torch.arange(256, dtype=torch.int64)
-        exponent = (codes >> 3) & 0xF
-        mantissa = (codes & 0x7).to(torch.float64)
-        magnitude = torch.where(
-            exponent == 0,
-            mantissa * 2.0**-9,
-            (8.0 + mantissa) * torch.pow(2.0, (exponent - 10).to(torch.float64)),
-        )
-        value = torch.where(codes >= 128, -magnitude, magnitude)
-        value[0x7F] = float("nan")  # float8_e4m3fn has no infinity; these two codes are NaN
-        value[0xFF] = float("nan")
-        #: E4M3 byte -> value.
-        self.e4m3 = value.to(torch.float32).to(device)
-        #: Codes 0..126 are the non-negative finite values in ascending order.
-        self.e4m3_magnitude = magnitude[:127].to(torch.float32).to(device)
-        #: Midpoint between code c and c + 1; exact in float32.
-        self.e4m3_midpoint = ((magnitude[:126] + magnitude[1:127]) / 2).to(torch.float32).to(device)
-        positive = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
-        #: E2M1 nibble -> value; bit 3 is the sign.
-        self.e2m1 = torch.tensor(positive + [-v for v in positive], dtype=torch.float32).to(device)
-        block = torch.arange(SCALE_BLOCKS, dtype=torch.int64)
-        #: Byte, relative to RECORD_SCALE_OFFSET, that holds the scale of block b.
-        self.scale_position = (8 * (block % 4) + block // 4).to(device)
+#: E2M1 nibble -> value; bit 3 is the sign.
+E2M1_VALUES = (
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    -0.0,
+    -0.5,
+    -1.0,
+    -1.5,
+    -2.0,
+    -3.0,
+    -4.0,
+    -6.0,
+)
+_unit_scales: dict[torch.device, torch.Tensor] = {}
 
 
-def _round_to_e4m3(magnitude: torch.Tensor, tables: _Tables) -> torch.Tensor:
-    """Non-negative float32 -> E4M3 code 0..126 (int32), round to nearest, ties to the even code, saturating at 448."""
-    flat = magnitude.reshape(-1)
-    low = torch.searchsorted(tables.e4m3_midpoint, flat, right=False, out_int32=True)
-    high = torch.searchsorted(tables.e4m3_midpoint, flat, right=True, out_int32=True)
-    # low != high only on an exact midpoint, where they are the two neighbouring codes.
-    return torch.where((low & 1) == 0, low, high).view(magnitude.shape)
+def _unit_scale(device: torch.device) -> torch.Tensor:
+    scale = _unit_scales.get(device)
+    if scale is None:
+        scale = _unit_scales[device] = torch.ones(1, dtype=torch.float32, device=device)
+    return scale
 
 
-def encode_records(latent: torch.Tensor, tables: _Tables) -> torch.Tensor:
+def quantize_fp8_rows(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """FP8 rows ``[n, k]`` uint8 -> (``[n, k / 2]`` packed E2M1, ``[n, k / 16]`` E4M3 block scales), with main's NVFP4
+    quantizer on their exact BF16 values (global scale 1, scale = E4M3(max / 6)). A negative zero and the two NaN
+    codes are stored as +0, and a block whose scale rounds to 0 keeps only its sign bits (it reads back as zeros)."""
+    n = rows.shape[0]
+    rows = rows.masked_fill((rows == 0x80) | ((rows & 0x7F) == 0x7F), 0)
+    packed, scales = torch.ops.trtllm.fp4_quantize(
+        rows.view(torch.float8_e4m3fn).to(torch.bfloat16),
+        _unit_scale(rows.device),
+        16,
+        False,
+        False,
+    )
+    packed, scales = packed.view(torch.uint8).view(n, -1, 8), scales.view(torch.uint8).view(n, -1)
+    packed = torch.where((scales == 0).unsqueeze(-1), packed & 0x88, packed)
+    return packed.view(n, -1), scales
+
+
+def encode_records(latent: torch.Tensor) -> torch.Tensor:
     """FP8 latent rows ``[rows, 576]`` uint8 -> ``fp8rope`` records ``[rows, 352]`` uint8."""
     rows = latent.shape[0]
-    nope = tables.e4m3.index_select(0, latent[:, :NOPE_DIM].reshape(-1).to(torch.int32))
-    nope = nope.view(rows, SCALE_BLOCKS, 16)
-    scale_code = _round_to_e4m3(nope.abs().amax(dim=-1) / 6.0, tables)  # [rows, 32]
-    scale = tables.e4m3_magnitude.index_select(0, scale_code.reshape(-1)).view(
-        rows, SCALE_BLOCKS, 1
-    )
-    ratio = (nope / scale).abs()
-    # A block whose scale rounds to 0 (all values below 6 * 2^-10) stores zeros.
-    ratio = torch.where(scale > 0, ratio, torch.zeros_like(ratio))
-    # E2M1 magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6 are codes 0..7; ties go to the even code.
-    code = (
-        (ratio > 0.25).to(torch.uint8)
-        + (ratio >= 0.75)
-        + (ratio > 1.25)
-        + (ratio >= 1.75)
-        + (ratio > 2.5)
-        + (ratio >= 3.5)
-        + (ratio > 5.0)
-    )
-    code = (code | ((nope < 0).to(torch.uint8) << 3)).view(rows, NOPE_DIM // 2, 2)
+    packed, scales = quantize_fp8_rows(latent[:, :NOPE_DIM].contiguous())
     record = torch.empty((rows, RECORD_BYTES), dtype=torch.uint8, device=latent.device)
-    record[:, :RECORD_ROPE_OFFSET] = code[:, :, 0] | (code[:, :, 1] << 4)
+    record[:, :RECORD_ROPE_OFFSET] = packed
     record[:, RECORD_ROPE_OFFSET:RECORD_SCALE_OFFSET] = latent[:, NOPE_DIM:]
-    record[:, RECORD_SCALE_OFFSET:][:, tables.scale_position] = scale_code.to(torch.uint8)
+    # The scale of block b is at byte 8 * (b % 4) + b // 4 of the scale part.
+    record[:, RECORD_SCALE_OFFSET:] = scales.view(rows, 8, 4).transpose(1, 2).reshape(rows, -1)
     return record
 
 
-def decode_records(record: torch.Tensor, tables: _Tables) -> torch.Tensor:
-    """``fp8rope`` records ``[rows, 352]`` uint8 -> FP8 latent rows ``[rows, 576]`` uint8."""
+def decode_records(record: torch.Tensor) -> torch.Tensor:
+    """``fp8rope`` records ``[rows, 352]`` uint8 -> FP8 latent rows ``[rows, 576]`` uint8 (the NVFP4 MLA gather)."""
+    record = record.contiguous()
     rows = record.shape[0]
-    packed = record[:, :RECORD_ROPE_OFFSET]
-    nibble = torch.stack((packed & 0xF, packed >> 4), dim=-1).reshape(-1)
-    value = tables.e2m1.index_select(0, nibble.to(torch.int32)).view(rows, SCALE_BLOCKS, 16)
-    scale_code = record[:, RECORD_SCALE_OFFSET:][
-        :, tables.scale_position
-    ]  # [rows, 32], block order
-    scale = tables.e4m3.index_select(0, scale_code.reshape(-1).to(torch.int32))
-    product = value * scale.view(rows, SCALE_BLOCKS, 1)
-    code = _round_to_e4m3(product.abs(), tables).to(torch.uint8)
-    code = code | (torch.signbit(product).to(torch.uint8) << 7)
-    latent = torch.empty((rows, LATENT_DIM), dtype=torch.uint8, device=record.device)
-    latent[:, :NOPE_DIM] = code.view(rows, NOPE_DIM)
-    latent[:, NOPE_DIM:] = record[:, RECORD_ROPE_OFFSET:RECORD_SCALE_OFFSET]
-    return latent
+    latent = torch.empty((rows, 1, LATENT_DIM), dtype=torch.float8_e4m3fn, device=record.device)
+    if rows == 0:
+        return latent.view(torch.uint8).view(rows, LATENT_DIM)
+    indices = torch.arange(rows, dtype=torch.int32, device=record.device).view(rows, 1)
+    torch.ops.trtllm.nvfp4_mla_kv_cache_gather(
+        torch.tensor([[[record.data_ptr(), 0], [0, 0]]], dtype=torch.int64),
+        torch.zeros((1, 2), dtype=torch.int32),
+        indices,
+        latent,
+        torch.empty_like(indices),
+        _unit_scale(record.device),
+        0,
+        RECORD_RESIDUAL_DIM,
+        rows,
+    )
+    return latent.view(torch.uint8).view(rows, LATENT_DIM)
 
 
 @dataclass(frozen=True)
@@ -209,7 +203,6 @@ class CacheLevelsRecordCodecProvider:
         self.chunk_bytes = max(int(chunk_bytes), 1)
         #: One entry per codec created, newest last; ``states[-1].layouts`` is what a reader needs.
         self.states: list[_CodecState] = []
-        self._tables: dict[torch.device, _Tables] = {}
         self._views: dict[tuple[int, int], torch.Tensor] = {}
         self._streams: dict[int, torch.cuda.Stream] = {}
 
@@ -394,12 +387,12 @@ class CacheLevelsRecordCodecProvider:
         return layout.key_regions
 
     @staticmethod
-    def _encode(rows: torch.Tensor, tables: _Tables) -> torch.Tensor:
-        return encode_records(rows, tables)
+    def _encode(rows: torch.Tensor) -> torch.Tensor:
+        return encode_records(rows)
 
     @staticmethod
-    def _decode(records: torch.Tensor, tables: _Tables) -> torch.Tensor:
-        return decode_records(records, tables)
+    def _decode(records: torch.Tensor) -> torch.Tensor:
+        return decode_records(records)
 
     def _convert(
         self,
@@ -426,7 +419,6 @@ class CacheLevelsRecordCodecProvider:
             cold = convert_to_torch_tensor(
                 TensorWrapper(cold_base, torch.uint8, [num_cold, layout.cold_page_bytes])
             )
-            tables = self._tables_on(cold.device)
             all_cold = torch.from_numpy(cold_pages).to(cold.device)
             all_hot = torch.from_numpy(hot_slots).to(cold.device)
             for start in range(0, num_pages, chunk_pages):
@@ -439,12 +431,10 @@ class CacheLevelsRecordCodecProvider:
                     ]
                     cold_run = cold[:, region.cold_offset : region.cold_offset + region.cold_bytes]
                     if encode:
-                        records = self._encode(hot_run[hot_index].view(-1, self._row_dim), tables)
+                        records = self._encode(hot_run[hot_index].view(-1, self._row_dim))
                         cold_run[cold_index] = records.view(count, -1)
                     else:
-                        rows = self._decode(
-                            cold_run[cold_index].view(-1, self._record_bytes), tables
-                        )
+                        rows = self._decode(cold_run[cold_index].view(-1, self._record_bytes))
                         hot_run[hot_index] = rows.view(count, -1)
                 for region in layout.other_regions:
                     hot_run = self._view(region.base, region.slot_bytes, num_hot)[
@@ -467,12 +457,6 @@ class CacheLevelsRecordCodecProvider:
             )
             self._views[(base, slot_bytes)] = view
         return view
-
-    def _tables_on(self, device: torch.device) -> _Tables:
-        tables = self._tables.get(device)
-        if tables is None:
-            tables = self._tables[device] = _Tables(device)
-        return tables
 
     def _stream(self, stream: int) -> torch.cuda.Stream:
         if not stream:

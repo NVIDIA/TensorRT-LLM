@@ -98,7 +98,6 @@ class _DsaPages:
         self.latent = manager.get_unique_primary_pool().view(torch.uint8)
         self.index = [manager.get_indexer_k_cache_buffers(layer) for layer in range(LAYERS)]
         self.index_scale = manager.indexer_k_cache_page_scale
-        self.tables = codec._Tables(torch.device("cuda"))
         self.generator = torch.Generator().manual_seed(seed)
         self.written = {}  # (request id, block) -> [(latent, index) per layer]
 
@@ -137,9 +136,7 @@ class _DsaPages:
         for block, low in enumerate(in_low):
             latent = self.written[request_id, block][layer][0]
             if low:
-                latent = codec.decode_records(
-                    codec.encode_records(latent, self.tables), self.tables
-                )
+                latent = codec.decode_records(codec.encode_records(latent))
             rows.append(latent)
         return torch.cat(rows)
 
@@ -178,13 +175,13 @@ def _run_dsa(levels_on, read_mode, monkeypatch, max_tokens=8192):
 
     CALLS.clear()
     # Which kernels the read path launches (so: which ones a capture records).
-    real_convert = lm_dsa.CacheLevelsBatch._gather_rows_convert
+    real_convert = lm_dsa.CacheLevelsBatch.gather_rows
 
     def counted_convert(self, *args, **kwargs):
         _note("attention_convert_gather")
         return real_convert(self, *args, **kwargs)
 
-    monkeypatch.setattr(lm_dsa.CacheLevelsBatch, "_gather_rows_convert", counted_convert)
+    monkeypatch.setattr(lm_dsa.CacheLevelsBatch, "gather_rows", counted_convert)
     cache_levels = None
     overrides = {}
     if levels_on:
@@ -530,27 +527,15 @@ def _run_dsa(levels_on, read_mode, monkeypatch, max_tokens=8192):
                 and level1_rows_checked > 0
                 and stale_checked > 0
             )
-            counts = mover.reader.read_counts()
-            assert counts["generation_level1_rows"] > 0 and counts["generation_level0_rows"] > 0
             summary = mover.state()
             assert (
                 summary["level0_restored_pages"] == 0
             )  # nothing came back to gpu.hi in order to be read
-        else:
-            counts = {}
         assert pool_bases() == bases_at_capture  # what the graphs hold as constants did not move
         replays_expected = 16 + 2 + 2 + 2 + 2
         assert counted.captures == 2 and counted.eager == 1
         assert counted.replays == replays_expected, counted.replays
         assert counted.replays_by_batch == {2: 22, 4: 2} and counted.padded_steps == 6
-        if levels_on:
-            # The step counters of the read states (one per graph and one for the eager metadata, summed by the
-            # reader; a real run writes them into its trace) say what the test counted. The extra replays of the
-            # negative control had no prepare() and are no steps.
-            assert counts["steps_replayed_from_graph"] == counted.replays, counts
-            assert counts["steps_captured"] == counted.captures, counts
-            assert counts["steps_eager"] == counted.eager, counts
-            assert counts["steps_eager_generation_only"] == counted.eager, counts
         result = {
             "captures": counted.captures,
             "replays": counted.replays,
@@ -564,8 +549,6 @@ def _run_dsa(levels_on, read_mode, monkeypatch, max_tokens=8192):
             else 0,
             "selected_rows_checked_in_gpu_lo": level1_rows_checked,
             "blocks_read_by_one_graph_in_gpu_hi_then_gpu_lo": witnesses,
-            "read_counts": counts,
-            "read_mode_taken": lm_dsa.cache_levels_of(eager).mode if levels_on else None,
             "read_path_calls": dict(sorted(CALLS.items())),
         }
         if levels_on:
@@ -684,7 +667,6 @@ def _run_dsv4(levels_on, monkeypatch):
         if levels_on:
             assert isinstance(mover.reader, lm.Dsv4CacheLevelsRead) and mover.pages_moved == 0
         resources = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
-        tables = codec._Tables(torch.device("cuda"))
         layers = (1, 2)
 
         def pool_bases():
@@ -861,9 +843,7 @@ def _run_dsv4(levels_on, monkeypatch):
             assert mover.pages_moved > 0
         moved_after_prefill = mover.pages_moved if levels_on else 0
         round_trip = {
-            layer: dsv4_codec.decode_dsv4_records(
-                dsv4_codec.encode_dsv4_records(written[layer], tables), tables
-            )
+            layer: dsv4_codec.decode_dsv4_records(dsv4_codec.encode_dsv4_records(written[layer]))
             for layer in layers
         }
 
@@ -994,18 +974,9 @@ def _run_dsv4(levels_on, monkeypatch):
                 and level1_rows_checked > 0
                 and stale_checked > 0
             )
-            counts = mover.reader.read_counts()
-            assert counts["level1_rows"] > 0 and counts["level0_rows"] > 0
             assert mover.state()["level0_restored_pages"] == 0
-        else:
-            counts = {}
         assert pool_bases() == bases_at_capture
         assert counted.captures == 1 and counted.replays == 15 and counted.eager == 1
-        if levels_on:
-            assert counts["steps_replayed_from_graph"] == counted.replays, counts
-            assert counts["steps_captured"] == counted.captures, counts
-            assert counts["steps_eager"] == counted.eager, counts
-            assert counts["steps_eager_generation_only"] == counted.eager, counts
         result = {
             "captures": counted.captures,
             "replays": counted.replays,
@@ -1018,7 +989,6 @@ def _run_dsv4(levels_on, monkeypatch):
             else 0,
             "selected_rows_checked_in_gpu_lo": level1_rows_checked,
             "blocks_read_by_one_graph_in_gpu_hi_then_gpu_lo": witnesses,
-            "read_counts": counts,
         }
         manager.free_resources(request)
         return result
@@ -1325,13 +1295,9 @@ def test_dsa_verifying_rows_with_draft_tokens_replay_from_a_graph(monkeypatch, r
                         name
                     ]  # a block the rewind gave back: its next page is written again
 
-        counts = mover.reader.read_counts()
         summary = mover.state()
         assert mover.pages_moved > moved_after_prefill and level1_rows_checked > 0
         assert summary["level0_restored_pages"] == 0
-        # Every verifying step was a replay of the graph captured before the first move.
-        assert counts["steps_replayed_from_graph"] == len(accepted_per_step), counts
-        assert counts["steps_captured"] == 1 and counts["steps_eager"] == 0, counts
         for request in requests:
             manager.free_resources(request)
     finally:
