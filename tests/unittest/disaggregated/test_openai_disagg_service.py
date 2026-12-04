@@ -36,7 +36,6 @@ from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import (
 )
 from tensorrt_llm._utils import get_global_steady_clock_now_in_seconds
 from tensorrt_llm.disaggregated_params import DisaggregatedParams as LlmDisaggregatedParams
-from tensorrt_llm.executor.result import Logprob
 from tensorrt_llm.llmapi.disagg_utils import (
     ConditionalDisaggConfig,
     DisaggClusterConfig,
@@ -44,6 +43,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     MinimalInstances,
     ServerRole,
 )
+from tensorrt_llm.llmapi.engine_client.result import Logprob
 from tensorrt_llm.serve.conversation_id import get_request_routing_id
 from tensorrt_llm.serve.disagg_auto_scaling import DisaggClusterManager, WorkerInfo
 from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService

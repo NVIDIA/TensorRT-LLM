@@ -1828,8 +1828,8 @@ def _run_on_every_rank(monkeypatch: pytest.MonkeyPatch, case: str) -> list:
     try:
         address = os.environ.get("TLLM_SPAWN_PROXY_PROCESS_IPC_ADDR")
         if address:
+            from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionClient
             from tensorrt_llm.executor.utils import get_spawn_proxy_process_ipc_hmac_key_env
-            from tensorrt_llm.llmapi.mpi_session import RemoteMpiCommSessionClient
 
             client = RemoteMpiCommSessionClient(address, get_spawn_proxy_process_ipc_hmac_key_env())
             # The launcher's server unpickles a task by reference before it adopts

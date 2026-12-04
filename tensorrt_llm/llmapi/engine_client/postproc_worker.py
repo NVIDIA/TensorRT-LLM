@@ -9,26 +9,26 @@ from typing import (TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple,
 
 import zmq
 
-from .._utils import nvtx_range_debug
-from ..bindings import executor as tllm
-from ..llmapi.tokenizer import TransformersTokenizer, load_hf_tokenizer
-from ..llmapi.utils import print_traceback_on_error
-from ..logger import logger
-from ..sampling_params import SamplingParams
-from .ipc import ZeroMqQueue
+from ..._utils import nvtx_range_debug
+from ...bindings import executor as tllm
+from ...executor.ipc import ZeroMqQueue
+from ...executor.request import PostprocArgs, PostprocParams
+from ...executor.utils import (ErrorResponse, PostprocWorkerConfig,
+                               bucket_responses_by_frontend, is_llm_response)
+from ...logger import logger
+from ...sampling_params import SamplingParams
+from ..tokenizer import TransformersTokenizer, load_hf_tokenizer
+from ..utils import print_traceback_on_error
 from .postprocessor_hook import (end_post_processor_hook,
                                  load_post_processor_hook)
-from .request import PostprocArgs, PostprocParams
-from .utils import (ErrorResponse, PostprocWorkerConfig,
-                    bucket_responses_by_frontend, is_llm_response)
 
-# Re-exported for callers that import PostprocArgs from executor.postproc_worker.
+# Re-export PostprocArgs from the postprocessing worker module.
 _REEXPORTS = (PostprocArgs, )
 
 if TYPE_CHECKING:
-    from ..disaggregated_params import DisaggregatedParams
+    from ...disaggregated_params import DisaggregatedParams
+    from ...executor.utils import ResponseWrapper
     from .result import DetokenizedGenerationResultBase, GenerationResult
-    from .utils import ResponseWrapper
 
 __all__ = [
     "PostprocWorker",

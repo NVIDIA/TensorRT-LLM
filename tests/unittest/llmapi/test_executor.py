@@ -124,8 +124,9 @@ def test_result_stream_sequence_alignment(pytorch: bool, beam_search: bool,
                                           postproc: bool) -> None:
     from tensorrt_llm._torch.pyexecutor.llm_request import (LlmResponse,
                                                             LlmResult, PyResult)
-    from tensorrt_llm.executor.result import (Logprob, LogProbsResult,
-                                              ResponseWrapper)
+    from tensorrt_llm.llmapi.engine_client.result import (Logprob,
+                                                          LogProbsResult,
+                                                          ResponseWrapper)
 
     result = GenerationResultBase(id=0,
                                   sampling_params=SamplingParams(

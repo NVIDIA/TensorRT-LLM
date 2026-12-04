@@ -1815,7 +1815,7 @@ def test_native_time_breakdown_and_perf_metrics_roundtrip() -> None:
 
 def test_prompt_and_gen_logprobs_out_of_topk_rank_and_native_type() -> None:
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import LogProbsResult, ResponseWrapper
+    from tensorrt_llm.llmapi.engine_client.result import LogProbsResult, ResponseWrapper
     from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -2467,7 +2467,6 @@ def test_r2_review_regressions(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor import worker as worker_mod
     from tensorrt_llm.executor.request import GenerationRequest
-    from tensorrt_llm.executor.result import GenerationResult
     from tensorrt_llm.executor.utils import ErrorResponse
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
         get_global_wire_stats,
@@ -2476,6 +2475,7 @@ def test_r2_review_regressions(monkeypatch: pytest.MonkeyPatch) -> None:
         worker_publish_responses,
     )
     from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
     from tensorrt_llm.llmapi.engine_client.zmq_wire import (
         proxy_decode_raw_frame,
         proxy_send_request,

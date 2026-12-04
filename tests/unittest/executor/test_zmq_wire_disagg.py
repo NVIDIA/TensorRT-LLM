@@ -654,12 +654,12 @@ def test_proxy_falls_back_only_for_state_without_a_field() -> None:
 
 def test_worker_publishes_context_done_and_frontend_adopts_handoff() -> None:
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
-    from tensorrt_llm.executor.result import GenerationResultBase
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
         get_global_wire_stats,
         reset_global_wire_stats,
         worker_publish_responses,
     )
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
     from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -933,7 +933,7 @@ def test_disagg_generation_only_omitted_first_token_and_cumulative_logprobs() ->
     """len(lp) == len(tokens) - 1 omits token 0 cleanly; len(lp) > len(tokens) truncates to tokens."""
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import GenerationResultBase
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
     from tensorrt_llm.sampling_params import SamplingParams
 
     # Case 1: generation_only without first_gen_log_probs -> 3 tokens, 2 dict logprobs.
@@ -1007,12 +1007,12 @@ def test_context_done_populates_log_probs_and_preserves_empty_and_none_rank() ->
     """CONTEXT_DONE populates res.log_probs (single & multi-beam), preserves {} and rank=None."""
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
     from tensorrt_llm.executor.logprobs import Logprob
-    from tensorrt_llm.executor.result import GenerationResultBase
     from tensorrt_llm.executor.zmq_wire import ChannelTag, pack_raw_frame
     from tensorrt_llm.executor.zmq_wire.disagg_codec import (
         decode_first_token_logprobs,
         encode_first_token_logprobs,
     )
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
     from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -1101,8 +1101,8 @@ def test_context_done_populates_log_probs_and_preserves_empty_and_none_rank() ->
 
 def test_ctx_chunk_stats_and_request_edge_cases() -> None:
     """Verify R2 #7 (use_beam_search w/ best_of<=1), R2 #11 (ctx_chunks), R2 #14 (dp_relax)."""
-    from tensorrt_llm.executor.result import GenerationResultBase
     from tensorrt_llm.executor.zmq_wire.codec import uncarried_field_reason
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
     from tensorrt_llm.sampling_params import SamplingParams
 
     # R2 #7: use_beam_search=True with best_of<=1 and no beam_width_array is uncarried.

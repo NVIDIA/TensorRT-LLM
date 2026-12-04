@@ -205,7 +205,7 @@ class TestRequestTransferMetrics:
         self, collector, scrape, request_type
     ):
         from tensorrt_llm.disaggregated_params import DisaggregatedParams
-        from tensorrt_llm.executor.result import GenerationResultBase
+        from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
         from tensorrt_llm.sampling_params import SamplingParams
 
         result = GenerationResultBase(id=1, sampling_params=SamplingParams())
@@ -864,7 +864,7 @@ class TestPerRequestTokenCounters:
 
         GENERATION_TOKENS accumulates per candidate.
 
-        This simulates what record_stats in executor/result.py produces:
+        This simulates what record_stats in llmapi/engine_client/result.py produces:
         candidate 0 emits both PROMPT_TOKENS and GENERATION_TOKENS,
         candidates 1+ emit only GENERATION_TOKENS (prompt is shared).
         """
@@ -1123,7 +1123,7 @@ class TestCollectedRequestRecords:
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
 
-        from tensorrt_llm.executor.result import GenerationResultBase
+        from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
         from tensorrt_llm.metrics.perf import PerfMetricsCollector, PerfMetricsRecord
         from tensorrt_llm.sampling_params import SamplingParams
 
