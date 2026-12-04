@@ -2140,13 +2140,18 @@ def _reference_collapse(x: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
     return torch.sum(pre_mix.reshape(*x.shape[:-1], 1) * x.float(), dim=-2).to(x.dtype)
 
 
-def _build_mhc(hidden_size: int = V41_HIDDEN_SIZE, seed: int = 0, single_pass: bool = False) -> mHC:
+def _build_mhc(
+    hidden_size: int = V41_HIDDEN_SIZE,
+    seed: int = 0,
+    single_pass: bool = False,
+    sinkhorn_iters: int = V41_SINKHORN_ITERS,
+) -> mHC:
     """An mHC with V4.1 hyperparameters and small, well-conditioned weights."""
     torch.manual_seed(seed)
     module = mHC(
         mult=V41_HC_MULT,
         hidden_size=hidden_size,
-        sinkhorn_iters=V41_SINKHORN_ITERS,
+        sinkhorn_iters=sinkhorn_iters,
         dtype=torch.bfloat16,
         eps=V41_HC_EPS,
         norm_eps=V41_RMS_NORM_EPS,
@@ -2644,6 +2649,40 @@ def test_single_pass_boundary_weight_follows_weight_updates():
 
 @skip_pre_blackwell
 @requires_cuda
+def test_prewarm_boundary_covers_every_eager_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    """After ``prewarm_boundary``, eager lagged boundaries of every tile and of the stream path
+    compile nothing."""
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_boundary
+
+    # The deterministic fallback skips the prewarm and these kernels alike.
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    # A Sinkhorn count no other test builds, so the prewarm itself compiles the tile kernels.
+    sinkhorn_iters = V41_SINKHORN_ITERS + 1
+    module = _build_mhc(
+        V41_REAL_HIDDEN_SIZE, seed=2, single_pass=True, sinkhorn_iters=sinkhorn_iters
+    )
+    if module._boundary_weight is None:
+        pytest.skip("the single-pass mHC boundary needs SM100/SM103 and the CuTe DSL")
+    module.prewarm_boundary(1023)
+    sizes = (1, 98, 99, 126, 127, 147, 148, 168, 169, 196, 197, 1023)
+    assert all(
+        mhc_boundary.compiled(V41_REAL_HIDDEN_SIZE, with_post, sinkhorn_iters, tokens)
+        for tokens in sizes
+        for with_post in (False, True)
+    )
+    compiled = set(mhc_boundary._COMPILED)
+    norm_w = torch.ones(V41_REAL_HIDDEN_SIZE, device="cuda", dtype=torch.bfloat16)
+    for tokens in sizes:
+        residual = _residual(tokens, V41_REAL_HIDDEN_SIZE, seed=1)
+        x_prev = residual[:, 0, :].contiguous()
+        pre, post, comb = module.hc_coeffs(residual)
+        module.fused_hc_lagged(x_prev, residual, post, comb, pre, norm_weight=norm_w, norm_eps=1e-6)
+        module.pre_mapping_lagged(residual, pre, norm_weight=norm_w, norm_eps=1e-6)
+    assert mhc_boundary._COMPILED == compiled
+
+
+@skip_pre_blackwell
+@requires_cuda
 def test_fused_hc_lagged_force_deterministic_row_independent(monkeypatch: pytest.MonkeyPatch):
     """Under FORCE_DETERMINISTIC a row's lagged boundary is bitwise the same in a 1024-token batch
     and alone, whichever boundary kernels the device has."""
@@ -3028,34 +3067,43 @@ def test_split_boundary_small_coefficients_exact() -> None:
 @skip_pre_blackwell
 @requires_cuda
 def test_split_boundary_replicated_coefficients_one_launch() -> None:
-    """At <= 8 rows of a TP-replicated stream the one-launch coefficients match the split-K DeepGEMM +
-    bigfuse path up to the FP32 summation order and replay, released early into the next one."""
+    """Check mixer precision and coefficient reuse across a captured split boundary."""
     import tensorrt_llm._torch.modules.mhc.mhc_cuda as mhc_cuda
+    from tensorrt_llm._utils import get_sm_version
 
     rows = 6
     module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=5)
     module.replicated = True
-    if mhc_cuda._get_dg_fn() is None or not module._fma_coefficients_ready(rows):
-        pytest.skip("needs DeepGEMM and SM100/SM103")
+    sm = get_sm_version()
+    if sm not in (100, 103, 107):
+        pytest.skip("FMA coefficients require SM100, SM103 or SM107")
+    if sm != 107 and mhc_cuda._get_dg_fn() is None:
+        pytest.skip("DeepGEMM is needed for the TF32 reference")
+    assert module._fma_coefficients_ready(rows)
     torch.manual_seed(rows)
     x, res, post, comb, pre, weight = _split_inputs(rows)
     expected = module.split_hc_lagged(x, res, post, comb, pre, weight, V41_RMS_NORM_EPS)
     residual = expected[0]
-    runner = mhc_cuda._get_pre_mapping_runner(
-        module.mult,
-        module.hidden_size,
-        module.norm_eps,
-        module.eps,
-        module.sinkhorn_eps,
-        module.post_mult_value,
-        module.sinkhorn_iters,
-    )
-    old_post, old_comb, _, old_pre = runner.forward(
-        [residual.reshape(rows, -1), module.fn, residual, module.scale, module.base],
-        tactic=("dg_splitk", 0, 0, 128),
-        pre_mix_ext=torch.ones(rows, module.mult, device="cuda"),
-        bigfuse_residual=torch.zeros(rows, module.mult, 8, dtype=torch.bfloat16, device="cuda"),
-    )
+    if sm == 107:
+        assert module._fma_weight is not None
+        assert module._fma_weight.data_ptr() == module.fn.data_ptr()
+        old_pre, old_post, old_comb = module.hc_coeffs(residual)
+    else:
+        runner = mhc_cuda._get_pre_mapping_runner(
+            module.mult,
+            module.hidden_size,
+            module.norm_eps,
+            module.eps,
+            module.sinkhorn_eps,
+            module.post_mult_value,
+            module.sinkhorn_iters,
+        )
+        old_post, old_comb, _, old_pre = runner.forward(
+            [residual.reshape(rows, -1), module.fn, residual, module.scale, module.base],
+            tactic=("dg_splitk", 0, 0, 128),
+            pre_mix_ext=torch.ones(rows, module.mult, device="cuda"),
+            bigfuse_residual=torch.zeros(rows, module.mult, 8, dtype=torch.bfloat16, device="cuda"),
+        )
     for got, old in zip(expected[1:4], (old_pre, old_post, old_comb)):
         torch.testing.assert_close(got, old.reshape(got.shape), rtol=1e-4, atol=1e-5)
 
@@ -3110,6 +3158,21 @@ def test_split_boundary_replicated_coefficients_one_launch() -> None:
     torch.cuda.synchronize()
     for got, want in zip(out, expected[:5] + expected_next[:5]):
         assert torch.equal(got, want)
+
+    if sm == 107:
+        # A replacement must refresh the weight storage held by the captured mixer.
+        captured_weight = module._fma_weight
+        assert captured_weight is not None
+        with torch.no_grad():
+            module.fn = torch.nn.Parameter(-0.5 * module.fn, requires_grad=module.fn.requires_grad)
+            module.cache_derived_state()
+        assert module._fma_weight is captured_weight
+        graph.replay()
+        torch.cuda.synchronize()
+        refreshed = module.hc_coeffs(out[0])
+        assert not torch.equal(out[1], expected[1])
+        for got, want in zip(out[1:4], refreshed):
+            torch.testing.assert_close(got, want.reshape(got.shape), rtol=1e-4, atol=1e-5)
 
 
 @skip_pre_blackwell

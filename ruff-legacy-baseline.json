@@ -321,7 +321,7 @@
     "D212": 2,
     "D300": 7
   },
-  "tensorrt_llm/executor/proxy.py": {
+  "tensorrt_llm/llmapi/engine_client/proxy.py": {
     "D202": 1,
     "D205": 1,
     "D208": 3,
@@ -538,6 +538,9 @@
     "D205": 10,
     "D212": 19,
     "D415": 1
+  },
+  "tensorrt_llm/serve/middleware/arrival_time.py": {
+    "D212": 1
   },
   "tensorrt_llm/serve/openai_disagg_server.py": {
     "D210": 1,
