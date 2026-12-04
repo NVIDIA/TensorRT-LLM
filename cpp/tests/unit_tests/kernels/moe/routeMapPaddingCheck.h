@@ -25,9 +25,10 @@
 #include <cstdint>
 #include <vector>
 
-namespace tensorrt_llm::tests::kernels::moe_routing_padding
+namespace tensorrt_llm::tests::kernels::moeRoutingPadding
 {
 
+//! Upper bound on the number of active routing CTAs for a token/expert shape.
 inline int32_t maxNumCtasInBatchDim(int32_t numTokens, int32_t topK, int32_t numExperts, int32_t tileTokensDim)
 {
     int32_t remaining = numTokens * topK;
@@ -36,6 +37,7 @@ inline int32_t maxNumCtasInBatchDim(int32_t numTokens, int32_t topK, int32_t num
     return filled + remaining / tileTokensDim;
 }
 
+//! Copy a device buffer to the host and wait for its stream to finish.
 template <typename T>
 std::vector<T> copyToHost(tensorrt_llm::runtime::BufferManager const& bufferManager,
     tensorrt_llm::runtime::CudaStream const& stream, tensorrt_llm::runtime::IBuffer const& deviceBuffer)
@@ -46,7 +48,8 @@ std::vector<T> copyToHost(tensorrt_llm::runtime::BufferManager const& bufferMana
     return host;
 }
 
+//! Check valid token indices and require every observed active-tile padding slot to hold -1.
 void assertActiveTilePaddingIsNegOne(int32_t numTokens, int32_t tileTokensDim, int32_t permutedIdxSize,
     int32_t numNonExitingCtas, std::vector<int32_t> const& ctaLimits, std::vector<int32_t> const& p2t);
 
-} // namespace tensorrt_llm::tests::kernels::moe_routing_padding
+} // namespace tensorrt_llm::tests::kernels::moeRoutingPadding

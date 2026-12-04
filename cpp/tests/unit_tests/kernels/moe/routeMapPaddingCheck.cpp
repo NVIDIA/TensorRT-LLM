@@ -19,7 +19,7 @@
 
 #include <gtest/gtest.h>
 
-namespace tensorrt_llm::tests::kernels::moe_routing_padding
+namespace tensorrt_llm::tests::kernels::moeRoutingPadding
 {
 
 void assertActiveTilePaddingIsNegOne(int32_t numTokens, int32_t tileTokensDim, int32_t permutedIdxSize,
@@ -53,4 +53,4 @@ void assertActiveTilePaddingIsNegOne(int32_t numTokens, int32_t tileTokensDim, i
     ASSERT_GT(totalPaddingSlots, 0);
 }
 
-} // namespace tensorrt_llm::tests::kernels::moe_routing_padding
+} // namespace tensorrt_llm::tests::kernels::moeRoutingPadding

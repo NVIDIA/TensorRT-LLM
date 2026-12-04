@@ -35,7 +35,7 @@ add_library(
 target_compile_features(qwen_fp8_moe_front_padding_test_objs PRIVATE cxx_std_20)
 target_compile_definitions(
   qwen_fp8_moe_front_padding_test_objs
-  PRIVATE TRTLLM_MV2_SCOPE=qwen4_exp::qwen3_8_flash_next_fp8__sm_10x__default)
+  PRIVATE TRTLLM_MV2_SCOPE=qwen4_exp::qwen3_8_flash_next_fp8_sm_10x_default)
 target_include_directories(qwen_fp8_moe_front_padding_test_objs
                            PRIVATE "${_mv2_models_dir}")
 target_link_libraries(
@@ -51,7 +51,7 @@ add_library(
 target_compile_features(glm_fused_router_padding_test_objs PRIVATE cxx_std_20)
 target_compile_definitions(
   glm_fused_router_padding_test_objs
-  PRIVATE TRTLLM_MV2_SCOPE=glm_moe_dsa::glm_5_2_nvfp4__sm_107__low_latency)
+  PRIVATE TRTLLM_MV2_SCOPE=glm_moe_dsa::glm_5_2_nvfp4_sm_107_low_latency)
 target_include_directories(glm_fused_router_padding_test_objs
                            PRIVATE "${_mv2_models_dir}")
 target_link_libraries(

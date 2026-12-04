@@ -403,14 +403,15 @@ template <typename DataType>
 void runPostTopKPipeline(DataType const& data, uint32_t numThreadsHist, void* stream);
 
 #if defined(__CUDACC__)
+//! Initialize a rank-strided slice of active-tile padding to an out-of-bounds FC1 gather index.
 __forceinline__ __device__ void fillPermutedIdxPadding(
-    int32_t* ptrPermutedIdxToTokenIdx, int32_t mnLimit2, int32_t mnLimit1)
+    int32_t* ptrPermutedIdxToTokenIdx, int32_t paddingBegin, int32_t paddingEnd, int32_t rank = 0, int32_t numRanks = 1)
 {
     if (ptrPermutedIdxToTokenIdx != nullptr)
     {
-        for (int32_t idx = mnLimit2; idx < mnLimit1; ++idx)
+        for (int32_t paddingOffset = rank; paddingOffset < paddingEnd - paddingBegin; paddingOffset += numRanks)
         {
-            ptrPermutedIdxToTokenIdx[idx] = int32_t{-1};
+            ptrPermutedIdxToTokenIdx[paddingBegin + paddingOffset] = int32_t{-1};
         }
     }
 }

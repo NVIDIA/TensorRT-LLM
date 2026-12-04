@@ -27,7 +27,7 @@
 #include <memory>
 #include <vector>
 
-namespace tensorrt_llm::tests::kernels::moe_routing_padding
+namespace tensorrt_llm::tests::kernels::moeRoutingPadding
 {
 namespace
 {
@@ -60,37 +60,37 @@ TEST_P(GlmFusedRouterPaddingTest, InitializesActiveTilePaddingToNegOne)
     }
 
     int32_t const numTokens = GetParam();
-    constexpr int32_t hiddenDim = 6144;
-    constexpr int32_t numExperts = 256;
-    constexpr int32_t topK = 8;
-    constexpr int32_t tileTokensDim = 8;
-    constexpr float routedScalingFactor = 2.5f;
+    constexpr int32_t kHiddenDim = 6144;
+    constexpr int32_t kNumExperts = 256;
+    constexpr int32_t kTopK = 8;
+    constexpr int32_t kTileTokensDim = 8;
+    constexpr float kRoutedScalingFactor = 2.5f;
 
-    int32_t const maxCtas = maxNumCtasInBatchDim(numTokens, topK, numExperts, tileTokensDim);
-    int32_t const maxPermutedPadded = maxCtas * tileTokensDim;
+    int32_t const maxCtas = maxNumCtasInBatchDim(numTokens, kTopK, kNumExperts, kTileTokensDim);
+    int32_t const maxPermutedPadded = maxCtas * kTileTokensDim;
 
-    std::vector<__nv_bfloat16> hostHidden(static_cast<size_t>(numTokens) * hiddenDim);
+    std::vector<__nv_bfloat16> hostHidden(static_cast<size_t>(numTokens) * kHiddenDim);
     for (int32_t t = 0; t < numTokens; ++t)
     {
-        for (int32_t h = 0; h < hiddenDim; ++h)
+        for (int32_t h = 0; h < kHiddenDim; ++h)
         {
             float const val = 0.05f * std::sin(0.017f * static_cast<float>((t + 1) * 31 + h));
-            hostHidden[static_cast<size_t>(t) * hiddenDim + h] = __float2bfloat16(val);
+            hostHidden[static_cast<size_t>(t) * kHiddenDim + h] = __float2bfloat16(val);
         }
     }
 
-    std::vector<__nv_bfloat16> hostWeight(static_cast<size_t>(numExperts) * hiddenDim);
-    for (int32_t e = 0; e < numExperts; ++e)
+    std::vector<__nv_bfloat16> hostWeight(static_cast<size_t>(kNumExperts) * kHiddenDim);
+    for (int32_t e = 0; e < kNumExperts; ++e)
     {
-        for (int32_t h = 0; h < hiddenDim; ++h)
+        for (int32_t h = 0; h < kHiddenDim; ++h)
         {
             float const val = 0.05f * std::cos(0.011f * static_cast<float>((e + 1) * 19 + h));
-            hostWeight[static_cast<size_t>(e) * hiddenDim + h] = __float2bfloat16(val);
+            hostWeight[static_cast<size_t>(e) * kHiddenDim + h] = __float2bfloat16(val);
         }
     }
 
-    std::vector<__nv_bfloat16> hostBias(numExperts);
-    for (int32_t e = 0; e < numExperts; ++e)
+    std::vector<__nv_bfloat16> hostBias(kNumExperts);
+    for (int32_t e = 0; e < kNumExperts; ++e)
     {
         hostBias[e] = __float2bfloat16(0.01f * static_cast<float>((e % 11) - 5));
     }
@@ -109,8 +109,8 @@ TEST_P(GlmFusedRouterPaddingTest, InitializesActiveTilePaddingToNegOne)
     auto weight = bufferManager.gpu(hostWeight.size(), tensorrt_llm::DataType::kBF16);
     auto bias = bufferManager.gpu(hostBias.size(), tensorrt_llm::DataType::kBF16);
     auto workspace = bufferManager.gpu(hostWorkspace.size(), tensorrt_llm::DataType::kINT32);
-    auto expertWeights = bufferManager.gpu(static_cast<size_t>(numTokens) * topK, tensorrt_llm::DataType::kBF16);
-    auto expandedToPermuted = bufferManager.gpu(static_cast<size_t>(numTokens) * topK, tensorrt_llm::DataType::kINT32);
+    auto expertWeights = bufferManager.gpu(static_cast<size_t>(numTokens) * kTopK, tensorrt_llm::DataType::kBF16);
+    auto expandedToPermuted = bufferManager.gpu(static_cast<size_t>(numTokens) * kTopK, tensorrt_llm::DataType::kINT32);
     auto permutedToToken
         = bufferManager.gpu(static_cast<size_t>(maxPermutedPadded + 1), tensorrt_llm::DataType::kINT32);
     auto permutedIdxSize = bufferManager.gpu(1, tensorrt_llm::DataType::kINT32);
@@ -127,12 +127,12 @@ TEST_P(GlmFusedRouterPaddingTest, InitializesActiveTilePaddingToNegOne)
     bufferManager.setZero(*ctaToMnLimit);
     bufferManager.setZero(*numNonExitingCtas);
 
-    TRTLLM_MV2_NS::kernels::glm_moe_dsa::invokeFusedRouter(hidden->data(), weight->data(), hiddenDim,
+    TRTLLM_MV2_NS::kernels::glm_moe_dsa::invokeFusedRouter(hidden->data(), weight->data(), kHiddenDim,
         workspace->getBufferPtr<int32_t>(), bias->data(), batchedGemm::trtllm::gen::Dtype::Bfloat16, numTokens,
-        numExperts, topK, 0, numExperts, routedScalingFactor, tileTokensDim, permutedIdxSize->getBufferPtr<int32_t>(),
-        expandedToPermuted->getBufferPtr<int32_t>(), permutedToToken->getBufferPtr<int32_t>(), expertWeights->data(),
-        ctaToBatch->getBufferPtr<int32_t>(), ctaToMnLimit->getBufferPtr<int32_t>(),
-        numNonExitingCtas->getBufferPtr<int32_t>(), stream->get());
+        kNumExperts, kTopK, 0, kNumExperts, kRoutedScalingFactor, kTileTokensDim,
+        permutedIdxSize->getBufferPtr<int32_t>(), expandedToPermuted->getBufferPtr<int32_t>(),
+        permutedToToken->getBufferPtr<int32_t>(), expertWeights->data(), ctaToBatch->getBufferPtr<int32_t>(),
+        ctaToMnLimit->getBufferPtr<int32_t>(), numNonExitingCtas->getBufferPtr<int32_t>(), stream->get());
     stream->synchronize();
 
     auto const hostPermSize = copyToHost<int32_t>(bufferManager, *stream, *permutedIdxSize);
@@ -140,10 +140,10 @@ TEST_P(GlmFusedRouterPaddingTest, InitializesActiveTilePaddingToNegOne)
     auto const hostLimits = copyToHost<int32_t>(bufferManager, *stream, *ctaToMnLimit);
     auto const hostP2t = copyToHost<int32_t>(bufferManager, *stream, *permutedToToken);
 
-    assertActiveTilePaddingIsNegOne(numTokens, tileTokensDim, hostPermSize[0], hostNumCtas[0], hostLimits, hostP2t);
+    assertActiveTilePaddingIsNegOne(numTokens, kTileTokensDim, hostPermSize[0], hostNumCtas[0], hostLimits, hostP2t);
 }
 
 INSTANTIATE_TEST_SUITE_P(GlmFusedRouter, GlmFusedRouterPaddingTest, ::testing::Values(4, 12, 20));
 
 } // namespace
-} // namespace tensorrt_llm::tests::kernels::moe_routing_padding
+} // namespace tensorrt_llm::tests::kernels::moeRoutingPadding
