@@ -233,9 +233,12 @@ poll of free device memory, at most once a second, finds it free.
    loads, so the survivors have released the memory they imported from its predecessor. The authority assigns the
    next incarnation at the hello.
 2. Isolated startup: the replacement starts with membership {itself}, replays the startup record (see below), checks
-   the fingerprint (version and checkpoint `config.json`), adopts its predecessor's tuned tactics (each rank publishes
-   its own under `tuned_tactics/<rank>`, because some MoE cache keys hold the rank's expert offset), and reattaches
-   the host weights its rank wrote.
+   the fingerprint (the version, and for the model and for the draft model, if any, each checkpoint's top-level JSON
+   files and the name, size, first MiB and last MiB of each weight file the built-in HF checkpoint loader reads: its
+   SafeTensors files, or without them its `.bin` files, or else its `.pth` files; `HfWeightLoader.selected_weight_files`
+   selects them, and `check_llm_args` rejects another checkpoint loader), adopts its predecessor's tuned tactics
+   (each rank publishes its own under `tuned_tactics/<rank>`, because some MoE cache keys hold the rank's expert
+   offset), and reattaches the host weights its rank wrote.
 3. It reports `joining_ready`. The authority proposes adding it; admission uses the same INSTALL path as a failover.
 4. A replacement that fails before it served 600 s, counted from its first `COMMITTED` listing, is restarted after a
    backoff (1 s, doubling). A replacement with no startup progress for 1800 s, or not connected 1800 s after it

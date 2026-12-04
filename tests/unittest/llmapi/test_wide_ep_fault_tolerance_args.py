@@ -25,6 +25,8 @@ import pytest
 import yaml
 
 from tensorrt_llm import _wide_ep_fault_tolerance
+from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_loader import HfCheckpointLoader
+from tensorrt_llm._torch.models.checkpoints.hf.weight_loader import HfWeightLoader
 from tensorrt_llm._wide_ep_fault_tolerance import (
     FAULT_TOLERANCE_RANK_ENV,
     TURN_FAULT_TOLERANCE_OFF,
@@ -61,6 +63,14 @@ from tensorrt_llm.llmapi.llm_utils import CachedModelLoader
 pytestmark = pytest.mark.cpu_only
 
 
+class _CustomCheckpointLoader(HfCheckpointLoader):
+    pass
+
+
+class _CustomWeightLoader(HfWeightLoader):
+    pass
+
+
 def _args(**fields) -> TorchLlmArgs:
     """Return a supported configuration updated with ``fields``."""
     return TorchLlmArgs(
@@ -92,6 +102,9 @@ def _args(**fields) -> TorchLlmArgs:
         # A window without a threshold turns no acceptance-rate gate on.
         {"speculative_config": MTPDecodingConfig(max_draft_len=1, acceptance_rate_window_size=16)},
         {"max_seq_len": 8192},
+        # An unset checkpoint_format is the built-in HF checkpoint loader, which the first case uses.
+        {"checkpoint_format": "HF"},
+        {"checkpoint_loader": HfCheckpointLoader()},
         # An unset max_num_tokens is the default budget of 8192 tokens.
         {"max_num_tokens": None},
         {"max_seq_len": None, "enable_chunked_prefill": True},
@@ -202,6 +215,21 @@ def test_supported_configuration_is_accepted(fields):
         (
             {"kv_cache_compression_config": ColdPageQuantizationCompressionConfig()},
             "kv_cache_compression_config=None",
+        ),
+        # A replacement compares its checkpoint with rank 0's by the files that the built-in HF
+        # checkpoint loader reads, which no other loader promises to read.
+        (
+            {"checkpoint_format": "mistral"},
+            "the built-in HF checkpoint loader (checkpoint_format='HF', or a checkpoint_loader of "
+            "HfCheckpointLoader with an HfWeightLoader; not checkpoint_format='mistral')",
+        ),
+        (
+            {"checkpoint_loader": _CustomCheckpointLoader()},
+            "not a checkpoint_loader of _CustomCheckpointLoader with a HfWeightLoader)",
+        ),
+        (
+            {"checkpoint_loader": HfCheckpointLoader(weight_loader=_CustomWeightLoader())},
+            "not a checkpoint_loader of HfCheckpointLoader with a _CustomWeightLoader)",
         ),
         *(
             (
