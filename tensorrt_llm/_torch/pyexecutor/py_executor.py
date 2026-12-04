@@ -13317,9 +13317,9 @@ class PyExecutor:
             # This server wrote no draft distribution for the drafts received
             # from the context server; rejection sampling verifies them against
             # the one-hot row, which is exact for any fixed draft token.
-            if (self.enable_spec_decode
-                    and self.model_engine.spec_config is not None
-                    and self.model_engine.spec_config.use_rejection_sampling):
+            spec_config = getattr(self.model_engine, "spec_config", None)
+            if (self.enable_spec_decode and spec_config is not None
+                    and spec_config.use_rejection_sampling):
                 req.py_needs_onehot_draft_probs = True
             beam_width = req.py_beam_width
             if not self._update_sampler_state_for_disagg_gen_request(

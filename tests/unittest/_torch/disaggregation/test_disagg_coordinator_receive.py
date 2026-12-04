@@ -812,7 +812,7 @@ def test_receive_tail_prepares_the_batch_before_finishing_each_request() -> None
     "rejection, ctx_drafts, expected, onehot, temperature",
     [
         (False, [5], [5, 0, 0], False, 1.0),  # a narrower context server: padded
-        (True, [5, 6, 7], [0, 0, 0], True, 1.0),  # rejection: dummies on the one-hot row
+        (True, [5, 6, 7], [5, 6, 7], True, 1.0),  # rejection: drafts kept on the one-hot row
         (True, [5], [5, 0, 0], True, 0.0),  # rejection, greedy request: drafts kept, padded
     ],
 )
@@ -820,10 +820,9 @@ def test_receive_tail_sets_the_first_draft_tokens(
     rejection, ctx_drafts, expected, onehot, temperature
 ) -> None:
     """The first step's draft tokens of a received request, through the receive tail: the
-    context server's drafts padded to this server's width, or, for a sampled request under
-    rejection sampling, dummies verified against the one-hot placeholder row (no proposal row
-    exists on this server). A greedy request keeps the context drafts under rejection sampling
-    too, with the one-hot row still flagged."""
+    context server's drafts padded to this server's width. Under rejection sampling they are
+    verified against the one-hot placeholder row (no proposal row exists on this server),
+    which is exact for any fixed draft token."""
     h = CoordinatorHarness()
     events = []
     executor = _executor_over(h.coordinator, events)
