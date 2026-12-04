@@ -431,10 +431,14 @@ class TestClassicFrontendProxyEndToEnd:
                 assert not worker_ingress.poll(1), (
                     "an attached frontend must never send the engine-shutdown sentinel"
                 )
-                self._stop_dispatch_thread(
-                    proxy, result_addrs, hmac_key, serve_engine_wire_strict=True
-                )
             finally:
+                if (
+                    proxy.dispatch_result_thread is not None
+                    and proxy.dispatch_result_thread.is_alive()
+                ):
+                    self._stop_dispatch_thread(
+                        proxy, result_addrs, hmac_key, serve_engine_wire_strict=True
+                    )
                 worker_lane.close()
                 worker_ingress.close()
 

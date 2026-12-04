@@ -204,6 +204,15 @@ def _clear_client_prompt_lp_state_locked(worker_key: int, cid: int) -> None:
         _CLIENT_PROMPT_LP_SENT.discard(key)
 
 
+def clear_client_wire_state(worker: object, cid: int) -> None:
+    """Clear per-client wire metadata for ``worker`` (e.g. when retired via pickle fallback)."""
+    worker_key = _worker_state_key(worker, create=False)
+    if worker_key is None:
+        return
+    with _GLOBAL_LOCK:
+        _clear_client_prompt_lp_state_locked(worker_key, int(cid))
+
+
 def _is_single_sequence_request(worker_results: object, cid: int) -> bool:
     """Return True when ``cid`` is known to be a single-sequence or beam-search request."""
     if not isinstance(worker_results, Mapping):

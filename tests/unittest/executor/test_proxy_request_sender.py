@@ -1201,3 +1201,54 @@ def test_raw_socket_wrapper_auto_mode_rejects_malformed_magic_frames() -> None:
         w_srv.recv_frame(timeout=1.0)
     assert fallback_calls == []
     assert w_srv.pickle_fallbacks == 0
+
+
+def test_send_shutdown_sentinel_failure_raises_in_direct_and_sender_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed request-queue shutdown sentinel delivery raises in direct and background sender."""
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.proxy import _send_shutdown_sentinel
+
+    monkeypatch.setattr(worker_bridge, "send_shutdown_sentinel", lambda *_a, **_kw: False)
+
+    # 1. Direct path raises RuntimeError.
+    with pytest.raises(RuntimeError, match="Failed to deliver serve_engine.v1 shutdown sentinel"):
+        _send_shutdown_sentinel(_RecordingQueue(), "strict")
+
+    # 2. Background _RequestSender path records the failure on error_queue.
+    err_q: queue.Queue[Exception] = queue.Queue()
+    sender = _RequestSender(_RecordingQueue(), err_q, serve_engine_wire_mode="strict")
+    sender.send(b"payload")
+    sender.close(timeout=5.0, send_sentinel=True)
+    err = err_q.get_nowait()
+    assert isinstance(err, RuntimeError)
+    assert "shutdown sentinel" in str(err)
+
+
+def test_proxy_submit_raises_engine_dead_error_when_sender_rejects_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """submit() removes the pending result and raises EngineDeadError if _send_request returns False."""
+    import types
+
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.utils import EngineDeadError
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    proxy = _bare_proxy()
+    proxy._engine_dead = False
+    proxy._fatal_error = None
+    proxy._results = {}
+    proxy._num_frontends = 1
+    proxy._last_client_id = 100
+    proxy._prompt_tail = None
+    monkeypatch.setattr(proxy, "_start_dispatch_threads", lambda: None)
+    monkeypatch.setattr(proxy, "_get_logprob_params", lambda _req: None)
+    proxy._handle_background_error = types.MethodType(lambda _self: None, proxy)
+    monkeypatch.setattr(proxy, "_send_request", lambda _req: False)
+
+    req = GenerationRequest([1, 2, 3], SamplingParams(max_tokens=4))
+    with pytest.raises(EngineDeadError, match="rejected submission during shutdown"):
+        proxy.submit(req)
+    assert proxy._results == {}

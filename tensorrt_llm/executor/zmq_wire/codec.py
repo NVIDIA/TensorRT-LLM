@@ -750,15 +750,18 @@ class ZmqFinishReason(enum.IntEnum):
 
 _FINISH_REASON_CACHE: dict[int, object] | None = None
 _FINISH_REASON_TUPLE_CACHE: tuple[object, ...] | None = None
+_FINISH_REASON_LOCK = threading.Lock()
 
 
-def _get_finish_reason_map() -> dict[int, object]:
+def _init_finish_reason_caches() -> tuple[dict[int, object], tuple[object, ...]]:
     global _FINISH_REASON_CACHE, _FINISH_REASON_TUPLE_CACHE
-    if _FINISH_REASON_CACHE is None:
+    with _FINISH_REASON_LOCK:
+        if _FINISH_REASON_CACHE is not None and _FINISH_REASON_TUPLE_CACHE is not None:
+            return _FINISH_REASON_CACHE, _FINISH_REASON_TUPLE_CACHE
         try:
             from tensorrt_llm.bindings import executor as tllm
 
-            _FINISH_REASON_CACHE = {
+            mapping: dict[int, object] = {
                 0: tllm.FinishReason.NOT_FINISHED,
                 1: tllm.FinishReason.END_ID,
                 2: tllm.FinishReason.STOP_WORDS,
@@ -769,7 +772,7 @@ def _get_finish_reason_map() -> dict[int, object]:
                 7: tllm.FinishReason.NOT_FINISHED,
             }
         except (ImportError, AttributeError):
-            _FINISH_REASON_CACHE = {
+            mapping = {
                 0: ZmqFinishReason.NOT_FINISHED,
                 1: ZmqFinishReason.END_ID,
                 2: ZmqFinishReason.STOP_WORDS,
@@ -778,15 +781,25 @@ def _get_finish_reason_map() -> dict[int, object]:
                 5: ZmqFinishReason.CANCELLED,
                 7: ZmqFinishReason.NOT_FINISHED,
             }
-        _FINISH_REASON_TUPLE_CACHE = tuple(_FINISH_REASON_CACHE[i] for i in range(6))
-    return _FINISH_REASON_CACHE
+        tup = tuple(mapping[i] for i in range(6))
+        # Publish tuple before map so a lockless reader checking _FINISH_REASON_CACHE sees both set.
+        _FINISH_REASON_TUPLE_CACHE = tup
+        _FINISH_REASON_CACHE = mapping
+        return mapping, tup
+
+
+def _get_finish_reason_map() -> dict[int, object]:
+    cached = _FINISH_REASON_CACHE
+    if cached is not None:
+        return cached
+    return _init_finish_reason_caches()[0]
 
 
 def _get_finish_reason_tuple() -> tuple[object, ...]:
-    if _FINISH_REASON_TUPLE_CACHE is None:
-        _get_finish_reason_map()
-    assert _FINISH_REASON_TUPLE_CACHE is not None
-    return _FINISH_REASON_TUPLE_CACHE
+    cached = _FINISH_REASON_TUPLE_CACHE
+    if cached is not None:
+        return cached
+    return _init_finish_reason_caches()[1]
 
 
 def _resolve_finish_reason_enum(code: int) -> object:

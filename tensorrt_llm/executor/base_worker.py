@@ -1534,6 +1534,10 @@ class BaseWorker(GenerationExecutor):
         with self._results_lock:
             result = self._results.pop(client_id, None)
             self._client_id_to_request_id.pop(client_id, None)
+        if getattr(self, "_serve_engine_wire_state_key", None) is not None:
+            from .zmq_wire.worker_bridge import clear_client_wire_state
+
+            clear_client_wire_state(self, client_id)
         return result
 
     def __enter__(self):

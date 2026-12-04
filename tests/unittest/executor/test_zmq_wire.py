@@ -3429,8 +3429,20 @@ def test_profile_ack_frame_roundtrip_and_strict_queue() -> None:
         )
         try:
             cli_q.setup_lazily()
+            srv_q.setup_lazily()
+            assert srv_q.socket is not None
+            assert _pyzmq is not None
+            srv_q.socket.setsockopt(_pyzmq.RCVTIMEO, 5000)
+
+            def _get_bounded(label: str) -> object:
+                assert _pyzmq is not None
+                try:
+                    return srv_q.get()
+                except _pyzmq.Again as exc:
+                    raise AssertionError(f"Timed out waiting for {label}") from exc
+
             assert send_profile_ack_frame(cli_q, "start", None, strict=True) is True
-            frame_start = srv_q.get()
+            frame_start = _get_bounded("start profile ack")
             assert isinstance(frame_start, RawServeEngineFrame)
             assert decode_profile_ack_raw_frame(frame_start.data, srv_q.hmac_key) == (
                 "start",
@@ -3438,7 +3450,7 @@ def test_profile_ack_frame_roundtrip_and_strict_queue() -> None:
             )
 
             assert send_profile_ack_frame(cli_q, "stop", "already active", strict=True) is True
-            frame_stop = srv_q.get()
+            frame_stop = _get_bounded("stop profile ack")
             assert isinstance(frame_stop, RawServeEngineFrame)
             assert decode_profile_ack_raw_frame(frame_stop.data, srv_q.hmac_key) == (
                 "stop",
@@ -3448,7 +3460,7 @@ def test_profile_ack_frame_roundtrip_and_strict_queue() -> None:
             # Pickled tuple on strict profile_ack_queue must raise StrictProtoWireError before pickle.loads.
             cli_q.put(("start", None))
             with pytest.raises(StrictProtoWireError):
-                srv_q.get()
+                _get_bounded("strict rejection of pickled profile ack")
         finally:
             cli_q.close()
             srv_q.close()
@@ -4987,11 +4999,13 @@ def test_proxy_submit_pops_results_when_request_sender_closed() -> None:
         req_direct.set_id(77)
         assert proxy._send_request(req_direct) is False
 
+        from tensorrt_llm.executor.utils import EngineDeadError
+
         req_submit = GenerationRequest(
             prompt_token_ids=[1, 2, 3], sampling_params=SamplingParams(max_tokens=4)
         )
-        res = proxy.submit(req_submit)
-        assert res is not None
+        with pytest.raises(EngineDeadError, match="rejected submission during shutdown"):
+            proxy.submit(req_submit)
         assert req_submit.id not in proxy._results
         assert proxy._results == {}
         assert cap_q.sent == []
@@ -5655,6 +5669,8 @@ def test_worker_main_stops_await_response_thread_before_shutdown_sentinel_and_re
             else:
                 events.append("response_frame")
             sent_frames.append(data)
+            if tag == ChannelTag.SERVER_MESSAGE:
+                published_at_least_once.set()
 
         def send_raw_noblock(self, data: bytes, **_kwargs: object) -> bool:
             self.send_raw(data)
@@ -5674,7 +5690,6 @@ def test_worker_main_stops_await_response_thread_before_shutdown_sentinel_and_re
             del timeout
             self._step += 1
             time.sleep(0.01)
-            published_at_least_once.set()
             return [
                 ZmqStepResponse(
                     client_id=990,
@@ -5818,6 +5833,7 @@ def test_worker_main_stops_await_response_thread_before_shutdown_sentinel_and_re
         assert last_tag == ChannelTag.SHUTDOWN_SENTINEL
 
         # Every response frame sent prior to shutdown has strictly monotonic frame_seq starting at 1.
+        assert len(sent_frames) >= 2
         seqs: list[int] = []
         for raw in sent_frames[:-1]:
             tag, _, payload = unpack_raw_frame(raw, key)
@@ -6205,6 +6221,82 @@ def test_worker_publish_responses_clears_wire_caches_on_send_failure(
             assert (wkey, cid) not in worker_bridge._CLIENT_FIRST_GEN_TOKEN
             assert (wkey, cid, 0) not in worker_bridge._CLIENT_PROMPT_LP_SENT
             assert (wkey, cid) not in worker_bridge._CLIENT_CTX_CHUNKS_SENT
+    finally:
+        worker_bridge.reset_worker_wire_state()
+
+
+def test_finish_reason_cache_concurrent_init_publishes_map_and_tuple_together(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent readers initializing finish-reason caches never see map set before tuple."""
+    import threading
+
+    from tensorrt_llm.executor.zmq_wire import codec
+
+    monkeypatch.setattr(codec, "_FINISH_REASON_CACHE", None)
+    monkeypatch.setattr(codec, "_FINISH_REASON_TUPLE_CACHE", None)
+
+    barrier = threading.Barrier(8)
+    errors: list[BaseException] = []
+    results: list[tuple[object, object]] = []
+    results_lock = threading.Lock()
+
+    def _worker(idx: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            if idx % 2 == 0:
+                m = codec._get_finish_reason_map()
+                t = codec._get_finish_reason_tuple()
+            else:
+                t = codec._get_finish_reason_tuple()
+                m = codec._get_finish_reason_map()
+            with results_lock:
+                results.append((m, t))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=5.0)
+        assert not th.is_alive()
+
+    assert errors == []
+    assert len(results) == 8
+    first_map, first_tuple = results[0]
+    for m, t in results[1:]:
+        assert m is first_map
+        assert t is first_tuple
+
+
+def test_auto_mode_pickle_final_clears_worker_wire_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retiring a request via BaseWorker._pop_result after pickle fallback clears wire caches."""
+    import threading
+
+    from tensorrt_llm.executor.base_worker import BaseWorker
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    worker = BaseWorker.__new__(BaseWorker)
+    worker._collective_shutdown_failed = True
+    worker._results_lock = threading.Lock()
+    worker._results = {4101: object()}
+    worker._client_id_to_request_id = {4101: 4101}
+
+    worker_bridge.reset_worker_wire_state()
+    try:
+        wkey = worker_bridge._worker_state_key(worker)
+        worker_bridge._CLIENT_FIRST_GEN_TOKEN[(wkey, 4101)] = 99
+        worker_bridge._CLIENT_PROMPT_LP_SENT.add((wkey, 4101, 0))
+        worker_bridge._CLIENT_CTX_CHUNKS_SENT[(wkey, 4101)] = (64, 0, 1)
+
+        popped = worker._pop_result(4101)
+        assert popped is not None
+        assert (wkey, 4101) not in worker_bridge._CLIENT_FIRST_GEN_TOKEN
+        assert (wkey, 4101, 0) not in worker_bridge._CLIENT_PROMPT_LP_SENT
+        assert (wkey, 4101) not in worker_bridge._CLIENT_CTX_CHUNKS_SENT
     finally:
         worker_bridge.reset_worker_wire_state()
 

@@ -93,7 +93,7 @@ def _has_value(value: object) -> bool:
     return True
 
 
-_NESTED_FIRST_TOKEN_LOGPROBS_REASON = (
+_NESTED_FIRST_GEN_LOGPROBS_REASON = (
     "first_gen_log_probs uses nested per-beam list entries that serve_engine.v1 "
     "cannot round-trip without altering nesting shape"
 )
@@ -136,7 +136,7 @@ def _first_token_logprobs_unsupported_reason(
     tokens = first_gen_tokens or ()
     for idx, entry in enumerate(entries):
         if isinstance(entry, (list, tuple)):
-            return _NESTED_FIRST_TOKEN_LOGPROBS_REASON
+            return _NESTED_FIRST_GEN_LOGPROBS_REASON
         if not isinstance(entry, Mapping) or len(entry) <= 1:
             continue
         sampled_id: int | None = int(tokens[idx]) if idx < len(tokens) else None
@@ -504,7 +504,7 @@ def encode_first_token_logprobs(
         has_target = idx < len(first_gen_tokens)
         sampled_id: int | None = int(first_gen_tokens[idx]) if has_target else None
         if isinstance(entry, (list, tuple)):
-            raise DisaggNotSupportedError(_NESTED_FIRST_TOKEN_LOGPROBS_REASON)
+            raise DisaggNotSupportedError(_NESTED_FIRST_GEN_LOGPROBS_REASON)
         if isinstance(entry, (int, float)) and not isinstance(entry, bool):
             out.append(
                 pb.disagg_pb2.FirstTokenLogprob(

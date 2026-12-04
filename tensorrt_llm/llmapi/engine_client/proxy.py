@@ -255,10 +255,14 @@ def _send_shutdown_sentinel(request_queue: IpcQueue,
     from ...executor.zmq_wire.worker_bridge import (
         dump_wire_stats_if_configured, send_shutdown_sentinel)
     try:
-        send_shutdown_sentinel(request_queue,
-                               strict=(serve_engine_wire_mode == "strict"))
+        delivered = send_shutdown_sentinel(
+            request_queue, strict=(serve_engine_wire_mode == "strict"))
     finally:
         dump_wire_stats_if_configured()
+    if not delivered:
+        raise RuntimeError(
+            "Failed to deliver serve_engine.v1 shutdown sentinel on request queue"
+        )
 
 
 def _create_request_sender(
@@ -1583,6 +1587,11 @@ class GenerationExecutorProxy(GenerationExecutor):
                 self._results.pop(request.id, None)
 
         self._handle_background_error()
+
+        if not sent:
+            raise EngineDeadError(
+                self._fatal_error
+                or "Proxy request sender rejected submission during shutdown")
 
         return result
 
