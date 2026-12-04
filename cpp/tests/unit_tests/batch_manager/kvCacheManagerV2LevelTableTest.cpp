@@ -1104,6 +1104,80 @@ TEST(KvCacheManagerV2LevelTableTest, SkippedLayerGroupHasNoSlotsAndItsPagesPassT
     EXPECT_THROW(makeManager({{}, {0, 1}, {}}), std::invalid_argument);
 }
 
+using Rows = std::vector<std::string>;
+
+//! One string per source level: "." for the level itself, "-" for a forbidden cell, else "<kind>:<conversion>"
+//! with P pressure, A algorithm, B both, R return, T pressure for a page that names the level as its target.
+Rows render(TransitionMatrix const& matrix)
+{
+    static constexpr char const* kKinds[] = {"-", "P", "A", "B", "R", "T"};
+    static constexpr char const* kOps[] = {"copy", "pack", "enc", "unpack", "dec", "none"};
+    Rows rows;
+    for (CacheLevel src{0}; src < matrix.numLevels(); ++src)
+    {
+        std::string row;
+        for (CacheLevel dst{0}; dst < matrix.numLevels(); ++dst)
+        {
+            auto const entry = matrix.at(src, dst);
+            row += dst == kHotLevel ? "" : " ";
+            if (src == dst)
+            {
+                row += ".";
+            }
+            else if (entry.kind == TransitionKind::kForbidden)
+            {
+                row += "-";
+            }
+            else
+            {
+                row += std::string(kKinds[static_cast<int>(entry.kind)]) + ":" + kOps[static_cast<int>(entry.op)];
+            }
+        }
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+//! The matrix of a level list; with precisions gpu.lo is read in place. Without precisions every level below
+//! level 0 has `label`.
+TransitionMatrix matrixOf(
+    std::vector<Lv> const& levels, Cells const& cells = {}, bool withPrecisions = true, CachePrecision label = kHigh)
+{
+    std::vector<CacheTier> tiers;
+    std::vector<CachePrecision> precisions;
+    std::vector<CachePrecision> labels;
+    for (Lv level : levels)
+    {
+        tiers.push_back(tierOf(level));
+        if (withPrecisions)
+        {
+            precisions.push_back(precisionOf(level));
+        }
+        labels.push_back(label);
+    }
+    return TransitionMatrix(tiers, precisions, labels, cells);
+}
+
+constexpr auto kForbid = TransitionKind::kForbidden;
+constexpr auto kByPressure = TransitionKind::kPressure;
+constexpr auto kByAlgorithm = TransitionKind::kAlgorithm;
+constexpr auto kByBoth = TransitionKind::kBoth;
+constexpr auto kOnReturn = TransitionKind::kReturn;
+
+//! The sentence a refused matrix fails with ("" when it is accepted).
+std::string refusalOf(std::vector<Lv> const& levels, Cells const& cells = {})
+{
+    try
+    {
+        matrixOf(levels, cells);
+    }
+    catch (std::invalid_argument const& error)
+    {
+        return error.what();
+    }
+    return "";
+}
+
 TEST(KvCacheManagerV2LevelTableTest, ALayerGroupWithoutSlotsAtTheSuccessorTakesThePagePressureDestination)
 {
     // Cold page without re-quantization with a high-precision host level (gpu.hi, gpu.lo, host.hi, host.lo):
@@ -1196,80 +1270,6 @@ TEST(KvCacheManagerV2LevelTableTest, ALayerGroupWithoutSlotsAtTheSuccessorTakesT
     auto both = makeManager({{}, {window.value()}, {}, {}});
     EXPECT_EQ(both->storage().pressureTarget(kHotLevel, window), hostHi);
     EXPECT_EQ(both->storage().pressureTarget(kHotLevel, kept), gpuLo);
-}
-
-using Rows = std::vector<std::string>;
-
-//! One string per source level: "." for the level itself, "-" for a forbidden cell, else "<kind>:<conversion>"
-//! with P pressure, A algorithm, B both, R return, T pressure for a page that names the level as its target.
-Rows render(TransitionMatrix const& matrix)
-{
-    static constexpr char const* kKinds[] = {"-", "P", "A", "B", "R", "T"};
-    static constexpr char const* kOps[] = {"copy", "pack", "enc", "unpack", "dec", "none"};
-    Rows rows;
-    for (CacheLevel src{0}; src < matrix.numLevels(); ++src)
-    {
-        std::string row;
-        for (CacheLevel dst{0}; dst < matrix.numLevels(); ++dst)
-        {
-            auto const entry = matrix.at(src, dst);
-            row += dst == kHotLevel ? "" : " ";
-            if (src == dst)
-            {
-                row += ".";
-            }
-            else if (entry.kind == TransitionKind::kForbidden)
-            {
-                row += "-";
-            }
-            else
-            {
-                row += std::string(kKinds[static_cast<int>(entry.kind)]) + ":" + kOps[static_cast<int>(entry.op)];
-            }
-        }
-        rows.push_back(std::move(row));
-    }
-    return rows;
-}
-
-//! The matrix of a level list; with precisions gpu.lo is read in place. Without precisions every level below
-//! level 0 has `label`.
-TransitionMatrix matrixOf(
-    std::vector<Lv> const& levels, Cells const& cells = {}, bool withPrecisions = true, CachePrecision label = kHigh)
-{
-    std::vector<CacheTier> tiers;
-    std::vector<CachePrecision> precisions;
-    std::vector<CachePrecision> labels;
-    for (Lv level : levels)
-    {
-        tiers.push_back(tierOf(level));
-        if (withPrecisions)
-        {
-            precisions.push_back(precisionOf(level));
-        }
-        labels.push_back(label);
-    }
-    return TransitionMatrix(tiers, precisions, labels, cells);
-}
-
-constexpr auto kForbid = TransitionKind::kForbidden;
-constexpr auto kByPressure = TransitionKind::kPressure;
-constexpr auto kByAlgorithm = TransitionKind::kAlgorithm;
-constexpr auto kByBoth = TransitionKind::kBoth;
-constexpr auto kOnReturn = TransitionKind::kReturn;
-
-//! The sentence a refused matrix fails with ("" when it is accepted).
-std::string refusalOf(std::vector<Lv> const& levels, Cells const& cells = {})
-{
-    try
-    {
-        matrixOf(levels, cells);
-    }
-    catch (std::invalid_argument const& error)
-    {
-        return error.what();
-    }
-    return "";
 }
 
 // The base default of a level list (B1 to B4: today's engine for the built levels, never a precision change), and
