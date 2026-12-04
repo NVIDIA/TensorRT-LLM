@@ -2110,7 +2110,11 @@ def test_native_mistral_eval_does_not_require_a_synthetic_hf_config():
 
 @pytest.mark.parametrize("prompt", [None, "[INST]Q[/INST]"])
 def test_dump_inference_results_keeps_token_id_prompts(tmp_path, prompt):
-    """A token-id prompt dumps the ids the engine received; a text prompt is re-encoded."""
+    """Token-id and text prompts both dump the ids the engine received.
+
+    Re-encoding a text prompt can give other ids, e.g. an extra BOS when the
+    request set add_special_tokens=False.
+    """
     import json
     from types import SimpleNamespace
 
@@ -2127,9 +2131,8 @@ def test_dump_inference_results_keeps_token_id_prompts(tmp_path, prompt):
     dump_inference_results(str(tmp_path), [result], tokenizer)
     record = json.loads((tmp_path / "dumped_ids.json").read_text())
     assert record["output_ids"] == [99, 2]
-    assert record["input_ids"] == ([1, 3, 10, 13, 4] if prompt is None else [7, 8])
-    if prompt is not None:
-        tokenizer.encode.assert_called_once_with(prompt)
+    assert record["input_ids"] == [1, 3, 10, 13, 4]
+    tokenizer.encode.assert_not_called()
 
 
 @pytest.mark.parametrize(

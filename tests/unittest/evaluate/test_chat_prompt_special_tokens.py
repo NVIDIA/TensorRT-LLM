@@ -199,6 +199,7 @@ def test_lm_eval_evaluator_passes_chat_template_setting_to_wrapper(apply_chat_te
         log_samples=False,
         output_path=None,
         output_dir=None,
+        reasoning_parser=None,
     )
     wrappers = []
 
