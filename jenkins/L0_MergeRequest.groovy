@@ -110,7 +110,6 @@ def getContainerURIs()
         "LLM_DOCKER_IMAGE",
         "LLM_SBSA_DOCKER_IMAGE",
         "LLM_SBSA_WHEEL_DOCKER_IMAGE",
-        "LLM_ROCKYLINUX8_PY310_DOCKER_IMAGE",
         "LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE"
     ]
     for (key in keys) {
@@ -998,7 +997,7 @@ def launchTestListCheck(pipeline, globalVars)
                 trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, false, true)
 
                 def llmPath = sh(script: "realpath ${LLM_ROOT}", returnStdout: true).trim()
-                sh "NVIDIA_TRITON_SERVER_VERSION=26.09 LLM_ROOT=${llmPath} LLM_BACKEND_ROOT=${llmPath}/triton_backend " +
+                sh "NVIDIA_TRITON_SERVER_VERSION=26.11 LLM_ROOT=${llmPath} LLM_BACKEND_ROOT=${llmPath}/triton_backend " +
                    "python3 -u ${llmPath}/scripts/check_test_list.py --l0 --qa --waive"
             }
         }
@@ -1889,6 +1888,8 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/kernels/gptKernels.cu",
         "cpp/tensorrt_llm/kernels/gptKernels.h",
         "cpp/tensorrt_llm/kernels/moe/communication/",
+        // MegaMoE CuTe DSL staging kernels and ops: the 4-GPU padding-row drop test (l0_dgx_b200).
+        "cpp/tensorrt_llm/kernels/moe/cuteDsl/",
         "cpp/tensorrt_llm/kernels/moe/loadBalance/",
         "cpp/tensorrt_llm/kernels/moe/utils/moeAlignKernels",
         "cpp/tensorrt_llm/kernels/moeCommKernelsCommon.h",
@@ -1906,6 +1907,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/runtime/worldConfig.cpp",
         "cpp/tensorrt_llm/thop/allgatherOp.cpp",
         "cpp/tensorrt_llm/thop/allreduceOp.cpp",
+        "cpp/tensorrt_llm/thop/moe/cuteDsl/",
         "cpp/tensorrt_llm/thop/moe/loadBalance/",
         "cpp/tensorrt_llm/thop/phasedFmha",
         "cpp/tensorrt_llm/thop/reducescatterOp.cpp",
@@ -1932,6 +1934,8 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tensorrt_llm/_torch/moe/",
         "tensorrt_llm/_torch/pyexecutor/_util.py",
         "tensorrt_llm/_torch/pyexecutor/cuda_graph_runner.py",
+        // Writes the per-forward live-row word that MegaMoE's padding-row drop reads.
+        "tensorrt_llm/_torch/pyexecutor/engine/runners/decoder/runner.py",
         // KVCM2 remote tier: its fabric-transport tests run only on GB300 (l0_gb300).
         "tensorrt_llm/_torch/pyexecutor/kv_cache/remote_donor.py",
         "tensorrt_llm/_torch/pyexecutor/model_engine.py",
@@ -2003,6 +2007,8 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tests/unittest/_torch/multi_gpu/",
         "tests/unittest/_torch/moe/halo_r_reference.py",
         "tests/unittest/_torch/moe/multi_gpu/",
+        "tests/unittest/_torch/moe/test_megamoe_before_launch.py",
+        "tests/unittest/_torch/moe/test_megamoe_live_rows_gpu.py",
         "tests/unittest/kv_cache_manager_v2_tests/",
         "tests/unittest/_torch/multi_gpu_modeling/",
         "tests/unittest/_torch/visual_gen/multi_gpu/",

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,6 +18,8 @@
 #include "tensorrt_llm/kernels/selectiveScan/selectiveScan.h"
 #include "tensorrt_llm/thop/thUtils.h"
 
+#include <c10/cuda/CUDAGuard.h>
+
 namespace th = torch;
 namespace tk = tensorrt_llm::kernels;
 
@@ -35,7 +37,7 @@ std::tuple<th::Tensor, th::Tensor> run_selective_scan(th::Tensor const& input, t
     int64_t const delta_rank, bool const delta_softplus, bool const remove_padding, bool const is_mamba2,
     bool const is_paged_state)
 {
-
+    c10::cuda::CUDAGuard const deviceGuard(input.device());
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     auto driver = tensorrt_llm::common::CUDADriverWrapper::getInstance();
 
@@ -127,7 +129,13 @@ std::tuple<th::Tensor, th::Tensor> run_selective_scan(th::Tensor const& input, t
         params.z_ptr = nullptr;
     }
 
-    // workspace tensors
+    // Workspace tensors must outlive the kernel launch below.
+    th::Tensor mxOs;
+    th::Tensor mxCB;
+    th::Tensor mxSt;
+    th::Tensor mxdc;
+    th::Tensor mxdA;
+    th::Tensor desc;
     if (!is_mamba2 || req_type == 1)
     { // doesn't require workspace
         params.Os_ptr = nullptr;
@@ -137,50 +145,44 @@ std::tuple<th::Tensor, th::Tensor> run_selective_scan(th::Tensor const& input, t
         params.CB_ptr = nullptr;
         params.desc_ptr = nullptr;
     }
-    else if (remove_padding)
-    {
-        int B = last_token_ids_sizes[0];
-        int BxL = input_sizes[0]; // num_tokens
-        int H = nheads;
-        int P = dim / H;
-        int G = ngroups;
-        int N = dstate;
-        int Q = chunk_size;
-        int BxC = (BxL + Q - 1) / Q + B;
-
-        auto mxOs = torch::empty({long(BxC) * H * N * P * 2}, torch::dtype(U).device(torch::kCUDA));
-        auto mxCB = torch::empty({long(BxC) * G * Q * Q * 2}, torch::dtype(U).device(torch::kCUDA));
-
-        auto mxSt = torch::empty({long(BxC) * H * N * P * 4}, torch::dtype(torch::kFloat16).device(torch::kCUDA));
-        auto mxdc = torch::empty({long(BxC) * H * Q * 4}, torch::dtype(torch::kFloat16).device(torch::kCUDA));
-        auto mxdA = torch::empty({long(BxC) * H * Q * 4}, torch::dtype(torch::kFloat16).device(torch::kCUDA));
-        auto desc = torch::empty({1024}, torch::dtype(torch::kInt64).device(torch::kCUDA));
-
-        params.Os_ptr = mxOs.data_ptr();
-        params.St_ptr = mxSt.data_ptr();
-        params.dc_ptr = mxdc.data_ptr();
-        params.dA_ptr = mxdA.data_ptr();
-        params.CB_ptr = mxCB.data_ptr();
-        params.desc_ptr = desc.data_ptr();
-    }
     else
     {
-        int B = input_sizes[0];
-        int L = input_sizes[1];
-        int H = nheads;
-        int P = dim / H;
-        int G = ngroups;
-        int N = dstate;
-        int Q = chunk_size;
-        int C = (L + Q - 1) / Q;
+        TORCH_CHECK(nheads > 0 && dim % nheads == 0, "selective_scan: dim (", dim,
+            ") must be a positive multiple of nheads (", nheads, ")");
+        TORCH_CHECK(ngroups > 0 && nheads % ngroups == 0, "selective_scan: nheads (", nheads,
+            ") must be a multiple of ngroups (", ngroups, ")");
+        TORCH_CHECK(chunk_size == 128 || chunk_size == 256,
+            "selective_scan: the Mamba2 chunk scan supports chunk_size 128 or 256, got ", chunk_size);
+        TORCH_CHECK(input.scalar_type() != torch::kFloat32,
+            "selective_scan: the Mamba2 chunk scan supports float16 and bfloat16 input only");
+        int64_t const H = nheads;
+        int64_t const P = dim / H;
+        int64_t const G = ngroups;
+        int64_t const N = dstate;
+        int64_t const Q = chunk_size;
+        int64_t numChunks = 0;
+        if (remove_padding)
+        {
+            int64_t const B = last_token_ids_sizes[0];
+            int64_t const BxL = input_sizes[0]; // num_tokens
+            numChunks = (BxL + Q - 1) / Q + B;
+        }
+        else
+        {
+            int64_t const B = input_sizes[0];
+            int64_t const L = input_sizes[1];
+            int64_t const C = (L + Q - 1) / Q;
+            numChunks = B * C;
+        }
 
-        auto mxOs = torch::empty({long(B * C) * H * N * P * 2}, torch::dtype(U).device(torch::kCUDA));
-        auto mxCB = torch::empty({long(B * C) * G * Q * Q * 2}, torch::dtype(U).device(torch::kCUDA));
+        auto const device = input.device();
+        mxOs = torch::empty({numChunks * H * N * P * 2}, torch::dtype(U).device(device));
+        mxCB = torch::empty({numChunks * G * Q * Q * 2}, torch::dtype(U).device(device));
 
-        auto mxSt = torch::empty({long(B * C) * H * N * P * 4}, torch::dtype(torch::kFloat16).device(torch::kCUDA));
-        auto mxdc = torch::empty({long(B * C) * H * Q * 4}, torch::dtype(torch::kFloat16).device(torch::kCUDA));
-        auto mxdA = torch::empty({long(B * C) * H * Q * 4}, torch::dtype(torch::kFloat16).device(torch::kCUDA));
-        auto desc = torch::empty({1024}, torch::dtype(torch::kInt64).device(torch::kCUDA));
+        mxSt = torch::empty({numChunks * H * N * P * 4}, torch::dtype(torch::kFloat16).device(device));
+        mxdc = torch::empty({numChunks * H * Q * 4}, torch::dtype(torch::kFloat16).device(device));
+        mxdA = torch::empty({numChunks * H * Q * 4}, torch::dtype(torch::kFloat16).device(device));
+        desc = torch::empty({1024}, torch::dtype(torch::kInt64).device(device));
 
         params.Os_ptr = mxOs.data_ptr();
         params.St_ptr = mxSt.data_ptr();
