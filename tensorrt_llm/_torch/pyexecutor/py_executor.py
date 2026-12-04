@@ -137,11 +137,11 @@ from .kv_cache_load import KvLoadTracker, aggregate_load
 from .kv_cache_stats import (ConversationActivityStats,
                              append_kv_cache_iteration_stats)
 # yapf: disable
-from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, ExecutorRequest,
-                          LlmRequest, LlmRequestState, LlmResponse,
-                          MultimodalEncoderRequestError, get_draft_token_length,
-                          get_mm_context_chunk_start, get_mm_items_for_chunk,
-                          get_mm_pending_items,
+from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, REQUEST_TYPE_MAPPING,
+                          ExecutorRequest, LlmRequest, LlmRequestState,
+                          LlmResponse, MultimodalEncoderRequestError,
+                          get_draft_token_length, get_mm_context_chunk_start,
+                          get_mm_items_for_chunk, get_mm_pending_items,
                           initialize_multimodal_encoder_request,
                           is_mm_context_chunk_ready,
                           needs_multimodal_item_encoding,
@@ -10989,7 +10989,7 @@ class PyExecutor:
         self._fetch_and_enqueue_requests(waiting_queue,
                                          total_num_live_requests,
                                          new_requests_hint=new_requests_hint)
-        self._cancel_queued_context_requests(waiting_queue)
+        self._cancel_queued_requests(waiting_queue)
 
         # 2b. GEN slot preemption: resume paused requests, then pause running
         # ones for at-risk waiting requests.
@@ -11076,25 +11076,25 @@ class PyExecutor:
                     self._conversation_activity_capture_time = -math.inf
         return admitted_requests
 
-    def _cancel_queued_context_requests(self,
-                                        waiting_queue: WaitingQueue) -> None:
-        """Finish cancelled CTX work before admission or rank placement.
+    def _cancel_queued_requests(self, waiting_queue: WaitingQueue) -> None:
+        """Finish cancelled queued requests before admission or rank placement.
 
-        The executor loop serializes removal with activation. Entries already
-        activated remain on the existing active-request cancellation path.
-        No model, KV, or transfer resources have been acquired for these raw
-        entries, so only a terminal response is emitted, not resource teardown.
+        Every fetch runs this before admission, so it is the only place a
+        queued entry leaves the queue on cancellation, for every request type.
+        Entries already activated remain on the active-request cancellation
+        path. Raw entries hold no model, KV, transfer or KV-connector state
+        (connectors first see a request at allocation), so only a terminal
+        response is emitted, not resource teardown.
 
         Args:
             waiting_queue: Replicated queue of accepted, unactivated requests.
         """
-        if not self.canceled_req_ids or self.kv_connector_manager is not None:
+        if not self.canceled_req_ids:
             return
         cancelled_ids = set(self.canceled_req_ids)
         cancelled_items = [
             item for item in waiting_queue
-            if item.id in cancelled_ids and item.request is not None and
-            item.request.request_type == RequestType.REQUEST_TYPE_CONTEXT_ONLY
+            if item.id in cancelled_ids and item.request is not None
         ]
         if not cancelled_items:
             return
@@ -11116,6 +11116,8 @@ class PyExecutor:
         responses = []
         for item in cancelled_items if emit_response else ():
             raw = item.request
+            assert raw is not None  # filtered above
+            inputs = ExecutorRequest.adapt(raw).inputs
             # Reuse native beam/sequence completion and result serialization,
             # without activation or copying multimodal/LoRA execution inputs.
             request = LlmRequest(
@@ -11129,8 +11131,9 @@ class PyExecutor:
                 exclude_input_from_output,
                 client_id=raw.client_id
                 if raw.client_id is not None else item.id,
-                llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+                llm_request_type=REQUEST_TYPE_MAPPING[raw.request_type],
                 return_perf_metrics=raw.output_config.return_perf_metrics,
+                arrival_time=inputs.arrival_time,
             )
             for child_id in item.child_req_ids or ():
                 request.create_child_request(child_id)

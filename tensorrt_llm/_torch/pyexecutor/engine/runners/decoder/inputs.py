@@ -67,6 +67,7 @@ from tensorrt_llm._torch.speculative.ragged_helpers import ragged_gather_index_l
 from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateTensorsSpec
 from tensorrt_llm._torch.speculative.utils import get_static_draft_len
 from tensorrt_llm._torch.utils import (
+    MOE_TRIM_GRAPH_PADDING,
     get_per_request_prefill_cuda_graph_flag,
     helix_local_len,
     set_per_request_prefill_cuda_graph_flag,
@@ -462,6 +463,27 @@ class DecoderInputPreparer:
         # Set by attach_cuda_graph_runners once the runner's CUDA graph components exist.
         self.breakable_cuda_graph_runner: BreakableCUDAGraphRunner | None = None
         self.cuda_graph_runner: CUDAGraphRunner | None = None
+        # Allocate once: captured MoE kernels retain this address across batches.
+        self._moe_row_is_padding_cuda: torch.Tensor | None = (
+            torch.empty(
+                (
+                    max(
+                        (
+                            config.max_num_tokens,
+                            *(getattr(config, "prefill_cuda_graph_num_tokens", None) or ()),
+                        )
+                    ),
+                ),
+                dtype=torch.bool,
+                device="cuda",
+            )
+            if config is not None
+            and MOE_TRIM_GRAPH_PADDING
+            and getattr(config, "prefill_cuda_graph_backend", None)
+            == PrefillCudaGraphBackend.BREAKABLE
+            else None
+        )
+        self.moe_graph_padding: torch.Tensor | None = None
         self._prepare_inputs_event: torch.cuda.Event | None = None
         self._gather_ids_buffer = (
             DeviceCopyBuffer(buffers.gather_ids_cuda, pin_memory=prefer_pinned())
@@ -733,6 +755,27 @@ class DecoderInputPreparer:
         self.iter_states["cached_kv_tokens_cuda_graph_padding"] = sum(
             num_cached_tokens_per_seq
         ) - sum(counts)
+
+    def _publish_moe_graph_padding(self, num_tokens: int, padded_num_tokens: int) -> None:
+        self.moe_graph_padding = None
+        mask = getattr(self, "_moe_row_is_padding_cuda", None)
+        if (
+            mask is None
+            or not get_per_request_prefill_cuda_graph_flag()
+            or self._config.prefill_cuda_graph_backend != PrefillCudaGraphBackend.BREAKABLE
+        ):
+            return
+        if num_tokens < 0 or num_tokens > padded_num_tokens or padded_num_tokens > mask.shape[0]:
+            raise ValueError(
+                f"Invalid BCG padding bounds: num_tokens={num_tokens}, "
+                f"padded_num_tokens={padded_num_tokens}, mask_capacity={mask.shape[0]}"
+            )
+        # Exact bucket hits also publish the mask so capture records the trim.
+        if num_tokens > 0:
+            mask[:num_tokens].fill_(False)
+        if padded_num_tokens > num_tokens:
+            mask[num_tokens:padded_num_tokens].fill_(True)
+        self.moe_graph_padding = mask[:padded_num_tokens]
 
     def pad_tokens(
         self,
@@ -1288,6 +1331,7 @@ class DecoderInputPreparer:
         buffers, and the attention and speculative metadata are prepared.
         """
         set_per_request_prefill_cuda_graph_flag(False)
+        self.moe_graph_padding = None
         # A cp_type takes effect only with context parallelism on.
         if "cp_type" in self.mapping.cp_config and self.mapping.cp_size > 1:
             cp_type = self.mapping.cp_config["cp_type"]
@@ -3359,6 +3403,7 @@ class DecoderInputPreparer:
 
         host.spec_all_rank_counts = spec_all_rank_counts
         host.virtual_num_tokens = virtual_num_tokens
+        self._publish_moe_graph_padding(total_num_tokens, virtual_num_tokens)
 
     def _build_inputs(
         self,
