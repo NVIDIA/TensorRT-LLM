@@ -788,10 +788,44 @@ def _unread_returns(native: object, plan: LevelPlan) -> Tuple[Tuple[str, str, st
     )
 
 
+def _fitted_gpu_share(manager: object, native: object, plan: LevelPlan) -> Optional[float]:
+    """A DEFAULT gpu.lo share that leaves the built gpu.hi short of the longest request (pools are whole allocation
+    units): the share that gives gpu.hi the missing blocks, at least the floor; None when it fits or is pinned."""
+    gpu = next(
+        (
+            (share, source)
+            for hardware, share, source in plan.shares
+            if hardware == Hardware.GPU.value
+        ),
+        None,
+    )
+    if gpu is None or gpu[1] == "given" or not plan.has(GPU_LO) or gpu[0] <= MIN_GPU_LO_SHARE:
+        return None
+    extra = int(getattr(manager, "_kv_alloc_extra_tokens", 0) or 0)
+    per_block = max(1, int(manager.tokens_per_block))
+    longest = int(manager.max_seq_len)
+    budget = getattr(manager._cache_levels_kv_cache_config, "max_tokens", None)
+    if budget:
+        longest = min(longest, int(budget) - extra)
+    held = max(0, min(longest, int(native.clamp_max_seq_len_for_mem(1, longest + extra)) - extra))
+    if held >= longest:
+        return None
+    gpu_bytes = sum(int(spec.quota) for spec in plan.levels if spec.hardware is Hardware.GPU)
+    held_blocks = max(1, (held + extra) // per_block)
+    want_blocks = max(held_blocks + 1, -(-(longest + extra) // per_block) + 1)
+    share = 1.0 - int(plan.levels[0].quota) * want_blocks / held_blocks / float(gpu_bytes)
+    logger.info(
+        f"Cache levels: gpu.hi held {held} of the {longest} tokens of the longest request; gpu.lo share "
+        f"{gpu[0]:.4f} -> {max(MIN_GPU_LO_SHARE, share):.4f}"
+    )
+    return max(MIN_GPU_LO_SHARE, share)
+
+
 def refine_after_build(manager: object, config: object, native: object) -> bool:
-    """Look at the first build once: the layer groups that skip a level, and with cold_page_v2 the host.hi share of the
-    layer groups that leave the GPU unquantized. Updates ``manager._level_plan`` and ``config``; True when the pools
-    must be built again (``native`` is shut down then)."""
+    """Look at the first build once: a default gpu.lo share that leaves gpu.hi short of the longest request, the layer
+    groups that skip a level, and with cold_page_v2 the host.hi share of the layer groups that leave the GPU
+    unquantized. Updates ``manager._level_plan`` and ``config``; True when the pools must be built again (``native``
+    is shut down then)."""
     plan = manager._level_plan
     method = manager._level_method
     unread: List[int] = []
@@ -799,7 +833,8 @@ def refine_after_build(manager: object, config: object, native: object) -> bool:
         skipped, unread = _unread_skips(native, plan)
     else:
         skipped = _marked_level_skips(native, plan)
-    if skipped is None:
+    gpu_share = _fitted_gpu_share(manager, native, plan)
+    if skipped is None and gpu_share is None:
         return False
     count = len(_pool_groups(native, 0))
     declared = dict(getattr(method, "level_transition_cells", None) or {})
@@ -811,9 +846,13 @@ def refine_after_build(manager: object, config: object, native: object) -> bool:
         hardware == Hardware.HOST.value and source == "given" for hardware, _, source in plan.shares
     )
     take = getattr(method, "take_unread_layer_groups", None)
-    if share and not pinned and take is not None and take(share):
-        # cold_page_v2: host.hi takes the host bytes the first build gave the layer groups that skip gpu.lo.
-        plan = plan_levels(manager, plan.choice, manager._cache_levels_main_tiers, method)
+    took = bool(share and not pinned and take is not None and take(share))
+    if gpu_share is not None or took:
+        # Planned again with the fitted gpu.lo share and (cold_page_v2) host.hi's share of the unread layer groups.
+        shares = _shares(manager, plan.choice, method)
+        if gpu_share is not None:
+            shares[Hardware.GPU] = (gpu_share, shares[Hardware.GPU][1])
+        plan = plan_levels(manager, plan.choice, manager._cache_levels_main_tiers, method, shares)
         manager._level_plan = plan
         config.cache_tiers, config.cache_tier_precisions, _ = level_plan_tiers(
             manager._cache_levels_main_tiers, plan
@@ -822,9 +861,11 @@ def refine_after_build(manager: object, config: object, native: object) -> bool:
         if refit is not None:
             refit(config)
             plan = manager._level_plan
-        if plan.has(HOST_HI):
+        if took and plan.has(HOST_HI):
             returns = ()
-    if unquantized and plan.has(HOST_HI):
+    if skipped is None:
+        skipped = []
+    elif unquantized and plan.has(HOST_HI):
         keep_read_high = bool(getattr(manager, "_has_recurrent_state", False))
         read = [group for group in range(count) if group not in unread]
         skipped = [
