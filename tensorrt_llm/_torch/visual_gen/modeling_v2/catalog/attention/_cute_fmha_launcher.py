@@ -192,6 +192,9 @@ def cute_dsl_fmha_fwd(
     # CuTe expects (B, Sq, S_lse, Sk, Hq, Hkv, Dqk, Dv).
     problem_size = (batch, seq, seq, seq, heads, heads, head_dim, head_dim)
     stream = cuda_driver.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
+    softmax_log2_value, softmax_log2_tensor = _scale_args(sm_scale * math.log2(math.exp(1.0)))
+    softmax_value, softmax_tensor = _scale_args(sm_scale)
+    output_value, output_tensor = _scale_args(scale_output)
     launch_args = (
         q_cute,
         k_cute,
@@ -203,10 +206,20 @@ def cute_dsl_fmha_fwd(
         None,  # cum_seqlen_k
         lse_cute,
         None,  # sink
-        *_scale_args(sm_scale * math.log2(math.exp(1.0))),
-        *_scale_args(sm_scale),
-        *_scale_args(scale_output),
-        *v_channel_args,
+    )
+    if qk_sf_vec:
+        launch_args += (
+            softmax_log2_value,
+            softmax_log2_tensor,
+            softmax_value,
+            softmax_tensor,
+            output_value,
+            output_tensor,
+            *v_channel_args,
+        )
+    else:
+        launch_args += (softmax_log2_value, softmax_value, output_value)
+    launch_args += (
         skip_threshold_log2,
         None,  # window_left
         None,  # window_right
@@ -215,6 +228,17 @@ def cute_dsl_fmha_fwd(
         stream,
         False,  # use_pdl
     )
+    if not qk_sf_vec:
+        launch_args += (
+            None,  # page_table
+            None,  # o_sf_tensor
+            None,  # o_sf_scale
+            None,  # o_sf_start_index
+            None,  # dynamic_work_counter
+            softmax_log2_tensor,
+            softmax_tensor,
+            output_tensor,
+        )
     key = _CacheKey(
         q.dtype,
         v.dtype,
