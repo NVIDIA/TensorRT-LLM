@@ -215,13 +215,17 @@ class GenerationLogitsReadout(DecisionReadout):
     @classmethod
     def unavailable_reason(cls, server: OpenAIServer, res: RenderResources) -> str | None:
         """Return why ``server`` cannot serve generation-logit decision reads, or ``None``."""
-        if server.use_harmony or server.tokenizer is None:
+        if getattr(server, "use_harmony", False) or getattr(server, "tokenizer", None) is None:
             return "Harmony or tokenizer-less server"
         unavailable = res.extension.decision_unavailable_reason()
         if unavailable is not None:
             return unavailable
-        if server.encode_batcher is not None:
+        if getattr(server, "encode_batcher", None) is not None:
             return "embedding checkpoint without a decision head"
+        if getattr(res.hf_config, "is_encoder_decoder", False) or getattr(
+            getattr(server.generator, "_hf_model_config", None), "is_encoder_decoder", False
+        ):
+            return "encoder-decoder models are not supported for decision reads"
         # VisualGen and MultimodalEncoder servers never mount decision endpoints; narrow
         # ``args`` from the generator union so generation fields are read directly.
         args: Any = server.generator.args
@@ -239,7 +243,7 @@ class GenerationLogitsReadout(DecisionReadout):
             )
         try:
             probe_decision_template(res)
-        except (ValueError, jinja2.TemplateError) as exc:
+        except (ValueError, TypeError, jinja2.TemplateError) as exc:
             return str(exc)
         return None
 
@@ -318,7 +322,7 @@ class PplxHeadReadout(DecisionReadout):
             return None, "serve this decision checkpoint with trtllm-serve embeddings"
         try:
             probe_decision_template(res)
-        except (ValueError, jinja2.TemplateError) as exc:
+        except (ValueError, TypeError, jinja2.TemplateError) as exc:
             return None, str(exc)
         return cls(config=config), None
 
@@ -339,7 +343,7 @@ class PplxHeadReadout(DecisionReadout):
 
 def decision_reader(server: OpenAIServer) -> DecisionReadout | None:
     """Return how this server reads candidate scores, or None when it cannot serve decisions."""
-    if server.use_harmony or server.tokenizer is None:
+    if getattr(server, "use_harmony", False) or getattr(server, "tokenizer", None) is None:
         return None
     res = RenderResources.from_server(server)
     pplx_readout, pplx_reason = PplxHeadReadout.try_from_server(server, res)
@@ -348,7 +352,7 @@ def decision_reader(server: OpenAIServer) -> DecisionReadout | None:
     if pplx_reason is not None:
         logger.warning(f"/v1/systemone and /v1/decisions are off: {pplx_reason}")
         return None
-    if server.encode_batcher is not None:
+    if getattr(server, "encode_batcher", None) is not None:
         return None
     reason = GenerationLogitsReadout.unavailable_reason(server, res)
     if reason is not None:

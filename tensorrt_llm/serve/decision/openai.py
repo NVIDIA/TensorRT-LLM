@@ -7,13 +7,18 @@ See https://developers.openai.com/api/reference/resources/decisions/methods/crea
 
 import json
 from collections.abc import Sequence
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator
 from pydantic.json_schema import SkipJsonSchema
+from pydantic_core import PydanticCustomError
 
 from ..openai_protocol import ResponseUsage
 from .scoring import ReadQuestion, ReadResult
+
+MAX_BODY_BYTES = 32 << 20
+MAX_QUESTIONS = 400
+_MAX_CHOICES = 255
 
 # The Decisions schema expresses these maxLength limits in characters.
 ShortText = Annotated[StrictStr, Field(max_length=1_048_576)]
@@ -67,7 +72,19 @@ class ChoiceOption(_Model):
 
 class OpenAIChoiceQuestion(_OpenAIQuestion):
     type: Literal["choice"]
-    choices: list[ChoiceOption] = Field(min_length=2, max_length=255)
+    choices: list[ChoiceOption] = Field(min_length=2, max_length=_MAX_CHOICES)
+
+    @field_validator("choices", mode="before")
+    @classmethod
+    def _bound_choices(cls, value: Any) -> Any:
+        if isinstance(value, list) and len(value) > _MAX_CHOICES:
+            raise PydanticCustomError(
+                "too_long",
+                f"List should have at most {_MAX_CHOICES} items after validation, "
+                "not {actual_length}",
+                {"actual_length": len(value)},
+            )
+        return value
 
     @field_validator("choices")
     @classmethod
@@ -95,16 +112,33 @@ OpenAIQuestion = Annotated[
 class OpenAIDecisionRequest(_Model):
     model: ShortText
     input: InputText | Annotated[list[UserMessage], Field(max_length=131072)]
-    questions: list[OpenAIQuestion] = Field(min_length=1, max_length=400)
+    questions: list[OpenAIQuestion] = Field(min_length=1, max_length=MAX_QUESTIONS)
     safety_identifier: Annotated[StrictStr, Field(max_length=128)] | None = None
     prompt_cache_key: None = None
     prompt_cache_options: None = None
+
+    @field_validator("questions", mode="before")
+    @classmethod
+    def _bound_questions(cls, value: Any) -> Any:
+        if isinstance(value, list) and len(value) > MAX_QUESTIONS:
+            raise PydanticCustomError(
+                "too_long",
+                f"List should have at most {MAX_QUESTIONS} items after validation, "
+                "not {actual_length}",
+                {"actual_length": len(value)},
+            )
+        return value
 
     def evidence(self) -> str:
         """The shared text: the input string, or each message's text separated by a blank line."""
         if isinstance(self.input, str):
             return self.input
         return "\n\n".join(_text(m.content) for m in self.input)
+
+
+def decode_and_validate_body(data: bytes) -> tuple[bytes, OpenAIDecisionRequest]:
+    """Decode UTF-8 JSON and validate an OpenAI Decisions request off the event loop."""
+    return data, OpenAIDecisionRequest.model_validate_json(data)
 
 
 class PredicateAnswer(_Model):

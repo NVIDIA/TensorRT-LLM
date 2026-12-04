@@ -13,6 +13,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
+from pydantic import ValidationError
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
 
@@ -52,17 +53,39 @@ def _content_encodings(request: Request) -> list[str]:
     ]
 
 
-async def _read_systemone_body(request: Request, encodings: list[str]) -> None:
-    """Apply the System One request rules and validate off the event loop."""
-    systemone.validate_encodings(encodings)
+class _DecisionBodyError(ValueError):
+    """A decision request body that failed transport-level checks, with its HTTP status."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
     data = bytearray()
     async for chunk in request.stream():
         data += chunk
-        if len(data) > systemone.MAX_BODY_BYTES:
-            raise SystemOneBodyError(413, "The request body exceeds 32 MiB.")
-    raw, validated = await asyncio.to_thread(
-        systemone.decode_and_validate_body, bytes(data), encodings
-    )
+        if len(data) > max_bytes:
+            raise _DecisionBodyError(413, f"The request body exceeds {max_bytes >> 20} MiB.")
+    return bytes(data)
+
+
+async def _read_systemone_body(request: Request, encodings: list[str]) -> None:
+    """Apply the System One request rules and validate off the event loop."""
+    systemone.validate_encodings(encodings)
+    data = await _read_bounded_body(request, systemone.MAX_BODY_BYTES)
+    raw, validated = await asyncio.to_thread(systemone.decode_and_validate_body, data, encodings)
+    # FastAPI reads the cached body and pre-validated request instead of the consumed stream.
+    request._body = raw
+    request._json = validated
+
+
+async def _read_openai_body(request: Request, encodings: list[str]) -> None:
+    """Enforce the OpenAI Decisions body cap and validate off the event loop."""
+    if encodings not in ([], ["identity"]):
+        raise _DecisionBodyError(415, "Send an uncompressed application/json request.")
+    data = await _read_bounded_body(request, openai.MAX_BODY_BYTES)
+    raw, validated = await asyncio.to_thread(openai.decode_and_validate_body, data)
     # FastAPI reads the cached body and pre-validated request instead of the consumed stream.
     request._body = raw
     request._json = validated
@@ -151,14 +174,14 @@ def decision_route_handler(route: APIRoute) -> Callable[[Request], Awaitable[Res
         try:
             if systemone_route:
                 await _read_systemone_body(request, encodings)
-            elif encodings not in ([], ["identity"]):
-                return error(request, 415, "Send an uncompressed application/json request.")
+            else:
+                await _read_openai_body(request, encodings)
             return await handle(request)
-        except SystemOneBodyError as exc:
+        except (_DecisionBodyError, SystemOneBodyError) as exc:
             return error(request, exc.status, str(exc))
         except SystemOneValidationError as exc:
             return error(request, 422, exc.errors)
-        except RequestValidationError as exc:
+        except (RequestValidationError, ValidationError) as exc:
             if systemone_route:
                 return error(request, 422, systemone.truncate_validation_errors(exc.errors()))
             selected = _select_openai_error(exc.errors())
