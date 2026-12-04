@@ -666,7 +666,9 @@ class GenerationResultBase:
                         ] * response.num_generated_tokens  # placeholder for tracing token_ids.length
                 self.do_tracing(self._outputs[0], req_perf_metrics_dict)
 
-            if response.should_abort and not self._aborted:
+            if response.abort_sent:
+                self._aborted = True
+            elif response.should_abort and not self._aborted:
                 self.abort()
 
         elif is_llm_response(response):
@@ -1081,6 +1083,14 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
     """The base class for the generation result with detokenization support."""
     # import once and avoid cyclic import
     from .postproc_worker import PostprocWorker
+
+    # Frontend postprocessing can retain the original prompt locally.
+    _generation_request: Optional["GenerationRequest"] = None
+
+    @property
+    def prompt_token_ids(self) -> Optional[List[int]]:
+        request = self._generation_request
+        return request.prompt_token_ids if request is not None else None
 
     def __init__(self,
                  id: int,

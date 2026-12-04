@@ -341,6 +341,13 @@ class GenerationRequest:
                     np.asarray(v, dtype=np.int32).tobytes())
         return v
 
+    def __copy__(self) -> "GenerationRequest":
+        # Copying locally must retain the full prompt and wire hints. The
+        # serialization hooks deliberately trim and encode the prompt.
+        request = object.__new__(type(self))
+        request.__dict__ = self.__dict__.copy()
+        return request
+
     def __getstate__(self):
         state = self.__dict__.copy()
         buf = state.pop("_prompt_token_ids_i32", None)

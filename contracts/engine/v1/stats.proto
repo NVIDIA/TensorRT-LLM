@@ -177,6 +177,8 @@ message IterationStats {
   // engine reports multi-window or tiered-pool statistics. The protocol does not flatten these internal
   // pool structures, which change with the KV cache manager.
   optional bytes kv_iter_stats_json = 31;
+  // Native metrics without a typed equivalent, retained for legacy Python statistics consumers.
+  optional bytes native_extra_json = 32;
 }
 
 // ============================================================================

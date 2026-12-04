@@ -1498,17 +1498,23 @@ def test_auto_pickles_a_python_logits_processor_and_strict_rejects_it() -> None:
     reset_global_wire_stats()
 
 
-def test_strict_rejects_postprocess_workers() -> None:
+@pytest.mark.parametrize("mode", ["off", "auto", "strict"])
+def test_frontend_postprocess_worker_config(mode: str) -> None:
     from tensorrt_llm.executor.utils import PostprocWorkerConfig
     from tensorrt_llm.llmapi.engine_client.proxy import _serve_engine_postproc_config
 
-    config = PostprocWorkerConfig(num_postprocess_workers=2)
-    assert _serve_engine_postproc_config(config, "auto") is config
-    assert (
-        _serve_engine_postproc_config(PostprocWorkerConfig(), "strict").num_postprocess_workers == 0
-    )
-    with pytest.raises(ValueError, match="num_postprocess_workers"):
-        _serve_engine_postproc_config(config, "strict")
+    config = PostprocWorkerConfig(num_postprocess_workers=2, post_processor_hook="my.Hook")
+    frontend, worker = _serve_engine_postproc_config(config, mode)
+    assert frontend is config
+    assert frontend.num_postprocess_workers == 2
+    assert frontend.post_processor_hook == "my.Hook"
+    if mode == "off":
+        assert worker is config
+    else:
+        assert worker.num_postprocess_workers == 0
+
+    disabled = PostprocWorkerConfig()
+    assert _serve_engine_postproc_config(disabled, mode) == (disabled, disabled)
 
 
 def test_await_response_helper_ignores_the_env_without_ipc_queues(
@@ -1705,8 +1711,14 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle() -> None
         _prompt_tail = None
         _engine_dead = False
         _fatal_error = None
+        doing_shutdown = False
+        _frontend_id = 0
+        _wire_session_key = object()
+        _wire_decode_logged_handles = None
         submit = GenerationExecutorProxy.submit
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
+        _get_result_queue_item = GenerationExecutorProxy._get_result_queue_item
+        _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
 
         def __init__(self) -> None:
             self._get_next_client_id = iter([101, 102]).__next__
@@ -5271,6 +5283,7 @@ def test_zero_delta_last_token_timing_distinguishes_final_from_streaming() -> No
 def test_proxy_submit_pops_results_when_request_sender_closed() -> None:
     """proxy.submit pops request.id from _results when closed _request_sender drops the request."""
     import queue as _queue
+    import threading
 
     from tensorrt_llm.executor.request import GenerationRequest
     from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy, _RequestSender
@@ -5289,6 +5302,9 @@ def test_proxy_submit_pops_results_when_request_sender_closed() -> None:
         proxy._engine_dead = False
         proxy._fatal_error = None
         proxy._results = {}
+        proxy.doing_shutdown = False
+        proxy._thinking_requests = {}
+        proxy._thinking_lock = threading.Lock()
         proxy._last_client_id = 0
         proxy._num_frontends = 1
         proxy._frontend_id = 0
@@ -5756,8 +5772,8 @@ def test_ipc_auto_mode_rejects_malformed_magic_frames_before_pickle(
     with monkeypatch.context() as mp:
         mp.setattr(ipc_mod.pickle, "loads", _fail_pickle)
 
-        # (a) Signed frame starting with 0x53 and unknown channel_tag 0x06 raises FrameFormatError.
-        unknown_tag_body = bytes([FRAME_MAGIC, 0x06]) + b"\x00" * 10
+        # (a) Signed frame starting with 0x53 and unknown channel_tag 0xff raises FrameFormatError.
+        unknown_tag_body = bytes([FRAME_MAGIC, 0xFF]) + b"\x00" * 10
         unknown_tag_sig = hmac.new(key, unknown_tag_body, hashlib.sha256).digest()
         with pytest.raises(FrameFormatError, match="Unknown serve_engine channel_tag"):
             q_auto._parse_data(unknown_tag_body + unknown_tag_sig)
@@ -9937,10 +9953,10 @@ def test_proxy_decode_preserves_empty_additional_outputs_dicts() -> None:
     assert decoded_stream.result.additional_generation_outputs == {}
 
 
-def test_trimmed_prompt_tail_request_in_worker_publish_and_strict_proxy_rejection(
+def test_trimmed_prompt_tail_request_in_worker_publish_and_strict_peer_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Trimmed GenerationRequest works in auto worker_publish/pickle tracking; strict rejects prompt tail."""
+    """Track full length after pickle trimming and validate the strict peer version."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.request import GenerationRequest
     from tensorrt_llm.executor.zmq_wire import worker_bridge
@@ -10018,12 +10034,13 @@ def test_trimmed_prompt_tail_request_in_worker_publish_and_strict_proxy_rejectio
         assert dec_rsp.result.usage is not None
         assert dec_rsp.result.usage["prompt_tokens"] == 6
 
-        # 3. Strict mode rejects gen_prompt_tail_tokens at proxy construction (validator + frontend proxy).
-        _validate_serve_engine_prompt_tail(64, "auto")
-        _validate_serve_engine_prompt_tail(0, "strict")
-        _validate_serve_engine_prompt_tail(None, "strict")
+        # 3. A strict frontend requires v1.2 to send trimmed prompts.
+        _validate_serve_engine_prompt_tail(64, "auto", 1)
+        _validate_serve_engine_prompt_tail(0, "strict", 1)
+        _validate_serve_engine_prompt_tail(None, "strict", 1)
+        _validate_serve_engine_prompt_tail(64, "strict", 2)
         with pytest.raises(ValueError, match="gen_prompt_tail_tokens"):
-            _validate_serve_engine_prompt_tail(64, "strict")
+            _validate_serve_engine_prompt_tail(64, "strict", 1)
 
         with monkeypatch.context() as mp:
             mp.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
