@@ -255,20 +255,29 @@ def _gemm_ref(a, b, a_sf, b_sf, alpha):
     ).float()
 
 
-def _nibble_match(c, ref_fp4):
+def _nibble_match(c, ref_fp4, *, worst_column=False):
     """Fraction of fp4 nibbles within +/-1 (two nibbles per uint8 byte)."""
-    c_u8 = c.view(torch.uint8).flatten().int()
-    r_u8 = ref_fp4.view(torch.uint8).flatten().int()
+    c_u8 = c.view(torch.uint8).int()
+    r_u8 = ref_fp4.view(torch.uint8).reshape_as(c_u8).int()
     lo = ((c_u8 & 0xF) - (r_u8 & 0xF)).abs()
     hi = ((c_u8 >> 4) - (r_u8 >> 4)).abs()
+    if worst_column:
+        # Each nibble position is a separate output column. An overall average
+        # can hide corruption confined to the overlapping accumulator columns.
+        lo_min = (lo <= 1).float().mean(dim=0).amin()
+        hi_min = (hi <= 1).float().mean(dim=0).amin()
+        return torch.minimum(lo_min, hi_min).item()
     return ((lo <= 1).sum().item() + (hi <= 1).sum().item()) / (c_u8.numel() * 2)
 
 
-def _sf_match(c_sf, ref_sf, m, n):
+def _sf_match(c_sf, ref_sf, m, n, *, worst_column=False):
     """Fraction of scale factors within +/-1 on the valid (first m) rows."""
     c_un = unswizzle_sf(c_sf.view(-1), pad_up(m, 128), n)[:m, :].view(torch.uint8)
     r_un = unswizzle_sf(ref_sf.view(-1), pad_up(m, 128), n)[:m, :].view(torch.uint8)
-    return ((c_un.int() - r_un.int()).abs() <= 1).sum().item() / c_un.numel()
+    matches = (c_un.int() - r_un.int()).abs() <= 1
+    if worst_column:
+        return matches.float().mean(dim=0).amin().item()
+    return matches.sum().item() / matches.numel()
 
 
 # ---------------------------------------------------------------------------
@@ -438,8 +447,10 @@ def test_dense_gemm_swiglu_fp4out_mma_n256(m: int, k: int, inter: int):
     for tactic in _mma_n256_tactics(runner, inputs):
         c, c_sf = runner.forward(inputs, tactic=tactic)
         assert c.shape == (m, inter // 2)
-        assert _nibble_match(c, ref_fp4) > 0.95, f"{tactic}: SwiGLU nibble match < 95%"
-        assert _sf_match(c_sf, ref_sf, m, inter) > 0.95, f"{tactic}: SwiGLU SF match < 95%"
+        nibble_match = _nibble_match(c, ref_fp4, worst_column=True)
+        sf_match = _sf_match(c_sf, ref_sf, m, inter, worst_column=True)
+        assert nibble_match > 0.95, f"{tactic}: worst SwiGLU nibble column {nibble_match:.2%}"
+        assert sf_match > 0.95, f"{tactic}: worst SwiGLU SF column {sf_match:.2%}"
 
 
 @skip_pre_blackwell
@@ -466,8 +477,10 @@ def test_dense_gemm_gelu_fp4out_mma_n256(m: int, k: int, n: int):
     for tactic in _mma_n256_tactics(runner, inputs):
         c, c_sf = runner.forward(inputs, tactic=tactic)
         assert c.shape == (m, n // 2)
-        assert _nibble_match(c, ref_fp4) > 0.95, f"{tactic}: GELU nibble match < 95%"
-        assert _sf_match(c_sf, ref_sf, m, n) > 0.95, f"{tactic}: GELU SF match < 95%"
+        nibble_match = _nibble_match(c, ref_fp4, worst_column=True)
+        sf_match = _sf_match(c_sf, ref_sf, m, n, worst_column=True)
+        assert nibble_match > 0.95, f"{tactic}: worst GELU nibble column {nibble_match:.2%}"
+        assert sf_match > 0.95, f"{tactic}: worst GELU SF column {sf_match:.2%}"
 
 
 # ---------------------------------------------------------------------------
