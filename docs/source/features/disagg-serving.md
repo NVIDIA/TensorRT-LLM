@@ -225,6 +225,12 @@ The same flag can select the existing no-retry FP4 MLA generation-first bridge w
 
 The sender and receiver retain resources until access is proven safe. An unresolved failure, cancellation or timeout starts the existing non-resettable quiescence grace (also `kv_transfer_timeout_ms`); expiry retains those resources and fail-stops the executor, potentially the entire shared MPI launcher job. This does not provide automatic replacement or generalized in-flight cancellation delivery.
 
+For the protected native context-first HTTP path, configure the same `internal_request_auth_key` on the coordinator, serving frontends, and CTX workers, and keep their UTC clocks synchronized. Before it accepts a CTX endpoint, each signing process sends an authenticated, read-only probe; this does not reserve a request ID, allocate KV, or dispatch GEN. Each actual reservation is still authenticated and checked against the worker's clock. A frontend signs an expiry 60 seconds ahead; when the worker receives it, that expiry must be in the future and no more than 120 seconds away. This UTC window protects **admission**; it is not the transfer timeout or the physical-quiescence grace period. A cancellation receipt means admission was closed or cancellation was queued, not that the worker has already released KV.
+
+If a metadata poll fails or the etcd autoscaling watch reports a disconnect, the coordinator stops placing new protected CTX requests. For an etcd watch, reconnecting is not enough: the coordinator must read the current registrations and verify each worker again before routing to it, even if its address and registration did not change. Fleet frontends that use local round-robin routing can still select a cached CTX address until their next coordinator refresh. The receiving worker still checks each reservation. Requests already accepted keep their original owners for cancellation and retirement.
+
+Configure the final worker URL when sending internally signed HTTP requests. The frontend does not follow redirects for these requests, including signed GEN handoffs when lifecycle enforcement is off. An unexpected redirect returns `502` to the client. Unsigned worker requests retain their existing redirect behavior.
+
 #### Basic serving example
 
 The following example illustrates general serving setup, not the ownership-enabled profile above. You could launch two context servers and one generation server as follows:
@@ -674,6 +680,21 @@ the cumulative `transfer_window_rollback_count`, `pp_reconciliation_rollback_cou
 and `cp_reconciliation_rollback_count`,
 along with `kv_deferral_count`; tentative successes do not reset these counts.
 Requests cancelled before admission have no completed admission-wait interval.
+
+For a protected context cancellation, read the following boundaries separately:
+
+- `logical_cancellation_accepted` means the worker identified by `side` (CTX or GEN) accepted the cancellation. Its KV can remain in use. `request_model_dispatch` marks the first observed dispatch of a disaggregated request to the model on that rank; it does not mean the forward completed.
+- `ctx_transfer_settled` and `gen_transfer_settled` include a snapshot of the retirement owner: `retirement_owner_closed` is its closure flag, `retirement_reason` is its first drain cause (empty if none), and `retirement_fatal_latched` is the controller's fatal flag. When there is no owner, both flags are null and the reason is `untracked`. A separate `retirement_fatal` event reports the containment reason and failure kind; process termination can prevent it from reaching stdout.
+- `request_resource_release_started` samples `transceiver_inflight` before executor cleanup. `request_resources_released` reports whether the KV cache manager V2 map contained the local request before and after cleanup (`kv_map_entry_before_release`, `kv_map_entry_after_release`) and whether the async transfer manager still lists it (`transfer_owned`). A null value means the corresponding check was unavailable. The report times this cleanup only for a unique pair with the same request identity, local request ID, process, rank, and side. Map membership, session closure, and elapsed cleanup time do not establish that the backend stopped accessing physical memory.
+- `request_response_enqueued` records a rank-local terminal response passed to `_enqueue_responses`, after its gather/publish routine returns. A rank may only stage the response or not publish it at all; the event does not acknowledge client receipt and is not emitted for nonterminal chunks. This event and `retirement_fatal` carry local IDs without a disaggregated request ID; the report retains them in `ungrouped_events` rather than guessing a match.
+
+The context-cancellation qualification test also captures every model dispatch.
+Its test-only hold applies after the lifecycle-owned native fallback sender has
+submitted and retained a KV operation, before the sender observes its completion.
+The hold blocks the CTX rank's send worker, including unrelated sends on that
+worker. It does not pause backend DMA or the retirement deadline, and is not
+installed on the direct or unowned fallback paths. Enabling diagnostics alone
+does not install a hold.
 
 Buffering is bounded; output is asynchronous and best-effort. Overflow, broken stdout, or
 process exit can lose records. The report exposes malformed, unmatched, and

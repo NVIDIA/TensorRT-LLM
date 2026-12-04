@@ -31,6 +31,7 @@ from tensorrt_llm._torch.disaggregation import diagnostics
 from tensorrt_llm._torch.disaggregation.base import TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import GenTransferStatus
+from tensorrt_llm._torch.disaggregation.lifecycle.retirement import RetirementWatchdog
 from tensorrt_llm._torch.disaggregation.native.extent import CacheExtent, Chunk
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     AgentResult,
@@ -43,6 +44,7 @@ from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coor
 from tensorrt_llm._torch.disaggregation.orchestration.admission import (
     DisaggTransferAdmissionController,
 )
+from tensorrt_llm._torch.disaggregation.orchestration.cancellation import ReceiveCancellation
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
@@ -50,6 +52,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
     LlmRequestState,
     LlmRequestType,
+    LlmResponse,
     SamplingConfig,
 )
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
@@ -1110,6 +1113,11 @@ def test_session_only_settlement_uses_session_identity_and_scope(
         status=SessionStatus.TRANSFERRED,
         has_transferring_tasks=Mock(return_value=False),
     )
+    if enforce_physical_ownership:
+        owner = RetirementWatchdog(Mock()).create_owner(expected_id, "receive", 10.0)
+        owner.request_drain("peer cancellation")
+        assert owner.close()
+        session._retirement = owner
     emit_event = Mock()
     monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
     monkeypatch.setattr(diagnostics, "emit_event", emit_event)
@@ -1123,6 +1131,11 @@ def test_session_only_settlement_uses_session_identity_and_scope(
     assert fields["request_id_scope"] == expected_scope
     assert fields["local_request_id"] is None
     assert fields["session_retired"] is True
+    assert fields["retirement_owner_closed"] is (True if enforce_physical_ownership else None)
+    assert fields["retirement_reason"] == (
+        "peer cancellation" if enforce_physical_ownership else "untracked"
+    )
+    assert fields["retirement_fatal_latched"] is (False if enforce_physical_ownership else None)
     assert "resources_drained" not in fields
     session.resources_drained.assert_not_called()
 
@@ -1495,6 +1508,84 @@ def test_backend_wait_continues_when_submission_diagnostic_callback_fails(
         task.retire_backend_done_physical_operation.assert_not_called()
 
 
+def test_logical_cancellation_is_reported_only_after_acceptance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = _disagg_request(51, 5051)
+    coordinator = _coordinator()
+    transceiver = coordinator._transceiver
+    coordinator._transfers = SimpleNamespace(requests_in_transfer=lambda: {51: request})
+    transceiver.supports_logical_context_cancellation = lambda _request: True
+    transceiver.request_logical_context_cancellation = Mock(side_effect=[False, True])
+    transceiver.has_inflight_transfer = lambda _request: True
+    monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
+    observations = []
+
+    def observe(event: str, **fields: object) -> None:
+        observations.append((event, fields, 51 in coordinator._retiring_gen_receives))
+
+    monkeypatch.setattr(diagnostics, "emit_event", observe)
+    assert not coordinator.request_logical_context_cancellation(request)
+    assert not observations
+    assert coordinator.request_logical_context_cancellation(request)
+    assert 51 in coordinator._context_cancellation_drains
+    assert [(event, fields["side"], fields["request_id"]) for event, fields, _ in observations] == [
+        ("logical_cancellation_accepted", "ctx", 5051)
+    ]
+    assert observations[0][1]["transceiver_inflight"] is True
+    observations.clear()
+    request.is_generation_only_request = True
+    request.state = LlmRequestState.DISAGG_GENERATION_INIT
+    request.py_kv_transfer_timed_out = False
+    transceiver.cancel_gen_logically = Mock(
+        side_effect=[ReceiveCancellation.PENDING, ReceiveCancellation.CANCELLED]
+    )
+    coordinator.request_cancellation = Mock(return_value=False)
+    assert coordinator.cancel_gen_logically(request) is ReceiveCancellation.PENDING
+    assert not observations
+    assert coordinator.cancel_gen_logically(request) is ReceiveCancellation.CANCELLED
+    assert len(observations) == 1
+    event, fields, retained_at_emission = observations[0]
+    assert (event, fields["side"], fields["request_id"]) == (
+        "logical_cancellation_accepted",
+        "gen",
+        5051,
+    )
+    assert retained_at_emission and fields["transceiver_inflight"] is True
+
+
+def test_model_dispatch_bounds_ordinary_events_and_preserves_qualification_repeats(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gen = _disagg_request(52, 5052)
+    gen.is_context_only_request = False
+    gen.is_generation_only_request = True
+    ctx = _disagg_request(53, 5053)
+    ctx.is_context_only_request = True
+    ordinary = SimpleNamespace(py_disaggregated_params=None)
+    aggregate = _disagg_request(54, 5054)
+    aggregate.is_context_only_request = False
+    aggregate.is_generation_only_request = False
+    batch = SimpleNamespace(all_requests=lambda: (gen, ordinary, aggregate, ctx))
+    executor = object.__new__(PyExecutor)
+    executor.global_rank = 2
+    executor.dist = SimpleNamespace(rank=2, tp_rank=1, cp_rank=0, pp_rank=0)
+    monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
+    emit = Mock()
+    monkeypatch.setattr(diagnostics, "emit_event", emit)
+    executor._emit_model_dispatch_diagnostics(batch)
+    executor._emit_model_dispatch_diagnostics(batch)
+    assert [(c.args[0], c.kwargs["side"], c.kwargs["request_id"]) for c in emit.call_args_list] == [
+        ("request_model_dispatch", "gen", 5052),
+        ("request_model_dispatch", "ctx", 5053),
+    ]
+    monkeypatch.setattr(diagnostics, "qualification_capture_enabled", lambda: True)
+    gen.py_kv_receive_cancel_outcome = ReceiveCancellation.CANCELLED
+    executor._emit_model_dispatch_diagnostics(batch)
+    executor._emit_model_dispatch_diagnostics(batch)
+    assert [c.kwargs["local_request_id"] for c in emit.call_args_list[2:]] == [52, 53, 52, 53]
+
+
 def test_request_cleanup_continues_when_diagnostic_emission_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1503,6 +1594,7 @@ def test_request_cleanup_continues_when_diagnostic_emission_fails(
         py_request_id=51,
         request_id=51,
         py_disaggregated_params=SimpleNamespace(disagg_request_id=5051),
+        py_kv_transfer_timed_out=False,
         prompt_len=128,
         state=SimpleNamespace(name="DISAGG_CONTEXT_COMPLETE"),
     )
@@ -1513,6 +1605,9 @@ def test_request_cleanup_continues_when_diagnostic_emission_fails(
     executor.resource_manager = SimpleNamespace(free_resources=Mock())
     executor._prefetched_request_ids = {request.py_request_id}
     executor._disagg_coordinator = SimpleNamespace(forget_request=Mock())
+    executor.kv_cache_transceiver = None
+    executor.kv_cache_manager = None
+    executor.async_transfer_manager = None
     executor.model_engine = SimpleNamespace(model=SimpleNamespace(release_request_state=Mock()))
     executor.draft_model_engine = SimpleNamespace(
         model=SimpleNamespace(release_request_state=Mock())
@@ -1525,13 +1620,163 @@ def test_request_cleanup_continues_when_diagnostic_emission_fails(
 
     executor._free_request_resources(request)
 
-    failing_emit.assert_called_once()
+    assert [call.args[0] for call in failing_emit.call_args_list] == [
+        "request_resource_release_started",
+        "ctx_source_kv_released",
+        "request_resources_released",
+    ]
     executor.sampler.release_request.assert_called_once_with(request)
     executor.resource_manager.free_resources.assert_called_once_with(request)
     assert request.py_request_id not in executor._prefetched_request_ids
     executor._disagg_coordinator.forget_request.assert_called_once_with(request)
     for engine in (executor.model_engine, executor.draft_model_engine):
         engine.model.release_request_state.assert_called_once_with(request.py_request_id)
+
+
+@pytest.mark.parametrize("release_fails", [False, True])
+def test_resource_release_event_follows_successful_manager_cleanup(
+    monkeypatch: pytest.MonkeyPatch, release_fails: bool
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    request = SimpleNamespace(
+        is_context_only_request=False,
+        is_generation_only_request=True,
+        py_request_id=51,
+        request_id=51,
+        py_disaggregated_params=SimpleNamespace(disagg_request_id=5051),
+        py_kv_transfer_timed_out=False,
+        state=SimpleNamespace(name="GENERATION_COMPLETE"),
+    )
+    manager = Mock(spec=KVCacheManagerV2)
+    manager.kv_cache_map = {51: object()}
+    executor = object.__new__(PyExecutor)
+    executor.kv_cache_manager = manager
+    executor.kv_cache_transceiver = SimpleNamespace(
+        has_inflight_transfer=lambda _req: release_fails
+    )
+    executor.sampler = SimpleNamespace(release_request=Mock())
+    executor.enable_attention_dp = False
+    executor._prefetched_request_ids = {51}
+    executor._disagg_coordinator = SimpleNamespace(forget_request=Mock())
+    executor.model_engine = SimpleNamespace(model=None)
+    executor.draft_model_engine = None
+    executor.global_rank = 0
+    executor.dist = SimpleNamespace(rank=0, tp_rank=0, pp_rank=0, cp_rank=0)
+    executor.async_transfer_manager = SimpleNamespace(requests_in_transfer=lambda: {})
+
+    def release(_request: object) -> None:
+        if release_fails:
+            raise RuntimeError("manager did not release")
+        manager.kv_cache_map.pop(51)
+
+    executor.resource_manager = SimpleNamespace(free_resources=release)
+    monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
+    emit = Mock()
+    monkeypatch.setattr(diagnostics, "emit_event", emit)
+    if release_fails:
+        with pytest.raises(RuntimeError, match="did not release"):
+            executor._free_request_resources(request)
+        assert [call.args[0] for call in emit.call_args_list] == [
+            "request_resource_release_started"
+        ]
+        assert emit.call_args.kwargs["transceiver_inflight"] is True
+    else:
+        executor._free_request_resources(request)
+        assert [call.args[0] for call in emit.call_args_list] == [
+            "request_resource_release_started",
+            "request_resources_released",
+        ]
+        assert emit.call_args.args == ("request_resources_released",)
+        assert emit.call_args_list[0].kwargs["transceiver_inflight"] is False
+        assert emit.call_args.kwargs["kv_map_entry_before_release"] is True
+        assert emit.call_args.kwargs["kv_map_entry_after_release"] is False
+        assert emit.call_args.kwargs["transfer_owned"] is False
+
+
+@pytest.mark.parametrize("publish_fails", [False, True])
+def test_terminal_response_diagnostics_follow_publish_and_preserve_duplicates(
+    monkeypatch: pytest.MonkeyPatch, publish_fails: bool
+) -> None:
+    executor = object.__new__(PyExecutor)
+    executor.global_rank = 0
+    final = SimpleNamespace(
+        is_final=True,
+        get_result=Mock(
+            return_value=SimpleNamespace(finish_reasons=[SimpleNamespace(name="CANCELLED")])
+        ),
+    )
+    partial = SimpleNamespace(is_final=False, get_result=Mock())
+    response = LlmResponse(51, result=final)
+    # Error takes precedence even when a non-final result is attached.
+    error = LlmResponse(52, error_msg="private detail", result=partial)
+    broken = SimpleNamespace(is_final=True, get_result=Mock(side_effect=RuntimeError("bad result")))
+    request = object()
+    executor._merged_transfer_flush = ([(51, response)], [request])
+    executor._terminate_request = Mock()
+    records = []
+    emit = Mock(wraps=diagnostics.emit_event)
+    monkeypatch.setattr(diagnostics, "emit_event", emit)
+
+    def publish(batch) -> None:
+        emit.assert_not_called()
+        assert [local_id for local_id, _ in batch] == [51, 88, 89, 90, 51, 52, 53]
+        # A single-process consumer can mutate the result as soon as it is published.
+        response.result = None
+        error.error_msg = None
+        if publish_fails:
+            raise RuntimeError("publish failed")
+
+    executor._gather_and_publish_responses = publish
+    monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
+    diagnostics._reset_diagnostic_sink_for_tests()
+    diagnostics.install_qualification_observers(records.append)
+    try:
+        batch = iter(
+            [
+                (88, None),
+                (89, LlmResponse(89, result=partial)),
+                (90, LlmResponse(90, result=broken)),
+                (51, response),
+                (52, error),
+                (53, LlmResponse(53, error_msg="private detail")),
+            ]
+        )
+        if publish_fails:
+            with pytest.raises(RuntimeError, match="publish failed"):
+                executor._enqueue_responses(batch)
+            emit.assert_not_called()
+            assert records == []
+            executor._terminate_request.assert_not_called()
+        else:
+            executor._enqueue_responses(batch)
+            diagnostics._reset_diagnostic_sink_for_tests()
+            executor._terminate_request.assert_called_once_with(request)
+            assert [
+                (
+                    r["event"],
+                    r["local_request_id"],
+                    r["terminal"],
+                    r["finish_reasons"],
+                    r["has_error"],
+                )
+                for r in records
+            ] == [
+                ("request_response_enqueued", 51, True, "CANCELLED", False),
+                ("request_response_enqueued", 51, True, "CANCELLED", False),
+                ("request_response_enqueued", 52, True, "", True),
+                ("request_response_enqueued", 53, True, "", True),
+            ]
+        diagnostics.emit_event("qualification_checkpoint", side="executor", request_id=None)
+        diagnostics._reset_diagnostic_sink_for_tests()
+        assert records[-1]["capture_errors"] == 1
+        first_error = records[-1]["capture_first_error"]
+        assert isinstance(first_error, str) and first_error.startswith("RuntimeError at ")
+    finally:
+        diagnostics._reset_diagnostic_sink_for_tests()
+        diagnostics.install_qualification_observers(None)
+    partial.get_result.assert_not_called()
+    assert all("private detail" not in str(r) for r in records)
 
 
 def test_source_unpin_continues_when_diagnostic_inspection_fails(

@@ -16,6 +16,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from tensorrt_llm._torch.disaggregation import diagnostics
 from tensorrt_llm._torch.disaggregation.base import TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus
 from tensorrt_llm._torch.disaggregation.native import transfer as transfer_mod
@@ -232,10 +233,12 @@ def test_unproven_fatal_bounds_log_join_and_always_dispatches_kill(
     kill.assert_called_once_with(diagnostics=False, communicator=None)
 
 
+@pytest.mark.parametrize("blocked", ["log", "capture"])
 def test_unproven_fatal_dispatches_kill_without_waiting_forever_for_logging(
     monkeypatch: pytest.MonkeyPatch,
+    blocked: str,
 ) -> None:
-    """A blocked logging handler cannot block the watchdog's kill dispatch."""
+    """Neither blocked output can prevent the worker's fatal callback from dispatching kill."""
     from tensorrt_llm._torch.disaggregation import transceiver
 
     kill = Mock()
@@ -243,7 +246,9 @@ def test_unproven_fatal_dispatches_kill_without_waiting_forever_for_logging(
     release = threading.Event()
     finished = threading.Event()
 
-    def blocked_log(*_args: object) -> None:
+    records: list[diagnostics.DiagnosticRecord] = []
+
+    def block_output(*_args: object) -> None:
         """Hold the diagnostic write until containment has already dispatched."""
         entered.set()
         try:
@@ -252,15 +257,34 @@ def test_unproven_fatal_dispatches_kill_without_waiting_forever_for_logging(
             finished.set()
 
     monkeypatch.setattr(hang_detector, "propagate_hard_kill", kill)
-    monkeypatch.setattr(transceiver.logger, "critical", blocked_log)
+
+    def capture(record: diagnostics.DiagnosticRecord) -> None:
+        records.append(record)
+        block_output()
+
+    monkeypatch.setattr(
+        transceiver.logger, "critical", block_output if blocked == "log" else Mock()
+    )
+    monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", blocked == "capture")
+    if blocked == "capture":
+        diagnostics.install_qualification_observers(capture)
+    worker = object.__new__(transfer_mod.TransferWorker)
+    worker._config = SimpleNamespace(quiescence_fatal_callback=_fail_unproven_kv_transfer)
     event = QuiescenceFatalEvent(12, "receive", "cancelled", 1.0, 2.0, 2.0)
     try:
-        _fail_unproven_kv_transfer(event)
+        worker._on_quiescence_fatal(event)
         assert entered.wait(timeout=1)
         assert not finished.is_set()
         kill.assert_called_once_with(diagnostics=False, communicator=None)
+        if blocked == "capture":
+            assert [(r["event"], r["side"], r["local_request_id"]) for r in records] == [
+                ("retirement_fatal", "gen", 12)
+            ]
     finally:
         release.set()
+        if blocked == "capture":
+            diagnostics._reset_diagnostic_sink_for_tests()
+            diagnostics.install_qualification_observers(None)
         assert finished.wait(timeout=1)
 
 
@@ -279,6 +303,51 @@ def test_deadline_hard_kill_bypasses_blocking_diagnostic_helpers(
     kill.assert_called_once_with(os.getpid(), signal.SIGKILL)
     flush.assert_not_called()
     log.assert_not_called()
+
+
+def test_agent_wide_fatal_has_no_synthetic_request_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An agent-wide recovery failure must remain readable as an ungrouped report event."""
+    from tensorrt_llm._torch.disaggregation import transceiver
+
+    emit = Mock()
+    monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
+    monkeypatch.setattr(diagnostics, "emit_event", emit)
+    monkeypatch.setattr(transceiver.logger, "critical", Mock())
+    transceiver._log_unproven_kv_transfer(QuiescenceFatalEvent(-1, "send", "recovery", 1, 2, 2))
+    assert emit.call_args.kwargs["side"] == "runtime"
+    assert emit.call_args.kwargs["request_id"] is None
+    assert emit.call_args.kwargs["local_request_id"] is None
+
+
+@pytest.mark.parametrize(
+    ("session_type", "direction"),
+    [(transfer_mod.TxSession, "send"), (transfer_mod.RxSession, "receive")],
+)
+def test_shutdown_recovery_attributes_the_expired_session(
+    monkeypatch: pytest.MonkeyPatch, session_type: type, direction: str
+) -> None:
+    """Shutdown reports the endpoint that still owns the timed-out session."""
+    from tensorrt_llm._torch.disaggregation import transceiver
+
+    sender = object.__new__(transfer_mod.Sender)
+    sender._agent = SimpleNamespace(name="test")
+    sender._agent_generation = 1
+    sender._retirement_timeout_s = 1.0
+    fatal = sender._recovery_fatal_callback = Mock()
+    runtime = object.__new__(transceiver.KvCacheTransceiverV2)
+    runtime._transfer_worker = SimpleNamespace(_sender=sender)
+    runtime._agent_recovery = True
+    monkeypatch.setattr(runtime, "_retirement_blocked", lambda _: True)
+    monkeypatch.setattr(transceiver, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 2])))
+    session = Mock(spec=session_type)
+    session._enforce_physical_ownership = False
+    with pytest.raises(RuntimeError, match="shutdown retirement timed out"):
+        runtime._close_session_or_raise(session, 12, "shutdown")
+    (event,) = fatal.call_args.args
+    assert (event.request_id, event.direction) == (12, direction)
+    session.close.assert_not_called()
 
 
 @pytest.mark.parametrize("exposure", ["never_exposed", "settled_before_grace", "unresolved"])

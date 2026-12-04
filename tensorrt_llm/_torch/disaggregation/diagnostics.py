@@ -40,7 +40,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Iterator, Optional, TypeAlias
+from typing import TYPE_CHECKING, Callable, Iterator, Optional, TypeAlias
 
 if TYPE_CHECKING:
     from tensorrt_llm import DisaggregatedParams
@@ -65,6 +65,114 @@ DiagnosticValue: TypeAlias = str | int | float | bool | None
 DiagnosticRecord: TypeAlias = dict[str, DiagnosticValue]
 DiagnosticTimestamp: TypeAlias = tuple[int, int]
 
+# Qualification observers are installed explicitly in owned test processes.
+# Ordinary serving keeps its nonblocking, best-effort diagnostic sink.
+_capture_lock = threading.RLock()
+_capture_observer: Callable[[DiagnosticRecord], None] | None = None
+_capture_sequence = 0
+_capture_errors = 0
+_capture_first_error: str | None = None
+_submitted_observer: Callable[[int, int, int, int | None], None] | None = None
+
+
+def qualification_capture_enabled() -> bool:
+    """Whether the owned qualification process requires all dispatch edges."""
+    return _capture_observer is not None
+
+
+def install_qualification_observers(
+    capture: Callable[[DiagnosticRecord], None] | None,
+    submitted: Callable[[int, int, int, int | None], None] | None = None,
+) -> None:
+    """Install or clear process-local, test-only observers before serving work.
+
+    Args:
+        capture: Receive a copy from the normal stdout writer, not a request
+            thread. Tests require contiguous sequences, no drop records and a
+            zero-error checkpoint from each process.
+        submitted: Optional bounded hold point called with the stable request
+            ID, instance rank, peer rank and KV slice ID (None for AUX).
+
+    Installation requires diagnostics enabled. Reset observers after the owned
+    test has stopped submitting work. Only the native sender's ownership-
+    protected fallback path binds the hold point.
+    """
+    global _capture_observer, _submitted_observer
+    global _capture_sequence, _capture_errors, _capture_first_error
+    if capture is not None and not DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
+        raise ValueError("qualification capture requires enabled diagnostics")
+    if submitted is not None and capture is None:
+        raise ValueError("a submitted observer requires reliable diagnostic capture")
+    with _capture_lock:
+        _capture_observer = capture
+        _submitted_observer = submitted
+        _capture_sequence = 0
+        _capture_errors = 0
+        _capture_first_error = None
+
+
+def _record_capture_error(error: Exception) -> None:
+    global _capture_errors, _capture_first_error
+    if _capture_observer is not None:
+        with _capture_lock:
+            _capture_errors += 1
+            if _capture_first_error is None:
+                frame = error.__traceback__
+                while frame is not None and frame.tb_next is not None:
+                    frame = frame.tb_next
+                location = (
+                    f"{frame.tb_frame.f_code.co_name}:{frame.tb_lineno}" if frame else "observer"
+                )
+                _capture_first_error = f"{type(error).__name__} at {location}"
+
+
+def _capture_record(record: DiagnosticRecord) -> None:
+    """Mirror a written record; never call a file observer under a producer lock."""
+    global _capture_sequence
+    with _capture_lock:
+        observer = _capture_observer
+        if observer is None:
+            return
+        _capture_sequence += 1
+        snapshot = dict(
+            record,
+            capture_sequence=_capture_sequence,
+            capture_errors=_capture_errors,
+            capture_first_error=_capture_first_error,
+        )
+    try:
+        observer(snapshot)
+    except Exception as error:
+        _record_capture_error(error)
+
+
+def observe_backend_submitted(
+    request_id: int | None, instance_rank: int, peer_rank: int, slice_id: int | None
+) -> None:
+    """Notify an explicitly installed qualification hold point after rooting.
+
+    Args:
+        request_id: Stable transfer ID. A missing ID invalidates qualification.
+        instance_rank: Sender's rank in its instance.
+        peer_rank: Destination rank.
+        slice_id: KV slice index, or None for AUX.
+
+    On the owned native fallback path the callback delays the sender thread,
+    including other sends queued to that thread. It does not stop backend DMA,
+    other executor threads, or any physical retirement deadline.
+    Callback failures are latched for qualification, never ownership decisions.
+    """
+    observer = _submitted_observer
+    if observer is None:
+        return
+    if request_id is None:
+        _record_capture_error(ValueError("submitted observer requires a stable request ID"))
+        return
+    try:
+        observer(request_id, instance_rank, peer_rank, slice_id)
+    except Exception as error:
+        _record_capture_error(error)
+
 
 @contextmanager
 def suppress_diagnostic_errors() -> Iterator[None]:
@@ -76,8 +184,9 @@ def suppress_diagnostic_errors() -> Iterator[None]:
     """
     try:
         yield
-    except Exception:
+    except Exception as error:
         # Diagnostics are best-effort and must never affect request progress.
+        _record_capture_error(error)
         return
 
 
@@ -100,6 +209,17 @@ def get_request_id(request: LlmRequest) -> int | None:
         if params.ctx_request_id is not None:
             return params.ctx_request_id
     return request.py_request_id
+
+
+def get_request_side(request: LlmRequest) -> str | None:
+    """Return the role of a CTX-only or GEN-only disaggregated request."""
+    if request.py_disaggregated_params is None:
+        return None
+    if request.is_context_only_request:
+        return "ctx"
+    if request.is_generation_only_request:
+        return "gen"
+    return None
 
 
 def emit_request_event(
@@ -339,6 +459,8 @@ class _AsyncDiagnosticSink:
         record["host"] = _host_identity()
         record["pid"] = self.pid
         self._write(record)
+        if _capture_observer is not None:
+            _capture_record(record)
 
     def _write_drop_record(self) -> None:
         dropped = self._take_dropped()
@@ -357,8 +479,10 @@ class _AsyncDiagnosticSink:
                     "dropped_events": dropped,
                 }
             )
-        except Exception:
-            # Preserve overflow accounting across transient output failures.
+        except Exception as error:
+            # The next record can be a qualification checkpoint even if the
+            # loss notice failed. Latch that failure before the writer proceeds.
+            _record_capture_error(error)
             self._record_dropped(dropped)
             raise
 
@@ -426,9 +550,12 @@ _sink: Optional[_AsyncDiagnosticSink] = None
 
 def _reset_sink_after_fork() -> None:
     """Discard inherited thread and lock state in a forked child."""
-    global _sink, _sink_lock
+    global _sink, _sink_lock, _capture_lock, _capture_observer, _submitted_observer
     _sink = None
     _sink_lock = threading.Lock()
+    _capture_lock = threading.RLock()
+    _capture_observer = None
+    _submitted_observer = None
 
 
 def _get_sink(pid: int) -> _AsyncDiagnosticSink:
@@ -530,6 +657,7 @@ def emit_event(
             record["peer_rank"] = peer_rank
         record.update(details)
         _get_sink(pid).submit(record)
-    except Exception:
+    except Exception as error:
         # Diagnostics are best-effort and must never affect request progress.
+        _record_capture_error(error)
         return

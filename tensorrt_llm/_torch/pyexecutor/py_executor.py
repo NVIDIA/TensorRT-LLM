@@ -794,6 +794,20 @@ def _request_flag(request, name: str) -> bool:
     return bool(value)
 
 
+def _index_queued_context_request(targets: dict[str, set[int]],
+                                  item: RequestQueueItem) -> None:
+    """Add a queued CTX request to the token lookup for this queue pass.
+
+    Args:
+        targets: Executor IDs keyed by context cancellation token.
+        item: A previously queued or newly accepted request.
+    """
+    token = item.context_cancellation_token
+    if (token is not None and item.request is not None and
+            item.request.request_type == RequestType.REQUEST_TYPE_CONTEXT_ONLY):
+        targets.setdefault(token, set()).add(item.id)
+
+
 def _single_rank_adp_skips_padding(executor: "PyExecutor") -> bool:
     """Whether a single-rank attention-DP group can skip ADP dummy padding.
 
@@ -3033,6 +3047,36 @@ class PyExecutor:
             client_id: Original frontend identity of the retained CTX request.
         """
         self.executor_request_queue.enqueue_context_transfer_cancel(client_id)
+
+    def supports_logical_context_cancellation(
+            self, request: Optional[LlmRequest] = None) -> bool:
+        """Expose the executor's qualified independent CTX retirement capability.
+
+        Args:
+            request: Exact request to check, or None for the runtime capability.
+
+        Returns:
+            Whether the transfer coordinator owns cancellation independently of
+            response completion. Connector-backed requests remain unsupported.
+        """
+        return (self.kv_connector_manager is None
+                and self.disagg.supports_logical_context_cancellation(request)
+                is True)
+
+    def cancel_context_request(self, token: str) -> None:
+        """Queue intent for a worker-authenticated context request instance.
+
+        Successful enqueue is neither cancellation handling nor a
+        physical-retirement receipt.
+
+        Args:
+            token: Single-use identity validated by the admission owner.
+
+        Raises:
+            RuntimeError: The cancellation queue closed before enqueue.
+        """
+        if not self.executor_request_queue.enqueue_context_token_cancel(token):
+            raise RuntimeError("Context cancellation queue is closed")
 
     def _start_mpi_progress_thread(self) -> None:
         """Start a native thread that keeps this rank's MPI sends moving.
@@ -10174,12 +10218,15 @@ class PyExecutor:
             req.parent_request_id if req.is_child else req.py_request_id
             for req in itertools.chain(self.active_requests, retained))
         client_ids = {req.py_client_id for req in retained}
+        tokens = set(self._context_cancellation_targets(waiting_queue))
         if self.enable_attention_dp:
             # Every bridge rank enters this fixed drain-fetch slot, including
             # empty ranks. Rank zero need not own the request being cancelled.
-            participants = self.dist.tp_allgather((request_ids, client_ids))
-            request_ids = set().union(*(ids for ids, _ in participants))
-            client_ids = set().union(*(ids for _, ids in participants))
+            participants = self.dist.tp_allgather(
+                (request_ids, client_ids, tokens))
+            request_ids = set().union(*(ids for ids, _, _ in participants))
+            client_ids = set().union(*(ids for _, ids, _ in participants))
+            tokens = set().union(*(ids for _, _, ids in participants))
         if self.dist.rank != 0:
             return []
         self.request_accumulated.extend(
@@ -10188,9 +10235,12 @@ class PyExecutor:
         cancellations = []
         deferred = []
         for item in self.request_accumulated:
-            matches_existing = (item.id in request_ids
-                                if item.cancel_context_client_id is None else
-                                item.cancel_context_client_id in client_ids)
+            if item.cancel_context_token is not None:
+                matches_existing = item.cancel_context_token in tokens
+            elif item.cancel_context_client_id is not None:
+                matches_existing = item.cancel_context_client_id in client_ids
+            else:
+                matches_existing = item.id in request_ids
             if item.is_canceled_request and matches_existing:
                 cancellations.append(item)
             else:
@@ -11267,6 +11317,7 @@ class PyExecutor:
         """Handle special signals."""
         accepted_new_requests = []
         finished_prefix_load_ids = []
+        context_targets: dict[str, set[int]] | None = None
         for idx, req_item in enumerate(new_requests):
             if req_item.is_prefix_load_completion_request:
                 finished_prefix_load_ids.extend(
@@ -11275,7 +11326,15 @@ class PyExecutor:
                 self.is_shutdown = True
                 break
             elif req_item.is_canceled_request:
-                if req_item.cancel_context_client_id is None:
+                token = req_item.cancel_context_token
+                if token is not None:
+                    if context_targets is None:
+                        context_targets = self._context_cancellation_targets(
+                            itertools.chain(self.waiting_queue,
+                                            accepted_new_requests))
+                    self.canceled_req_ids.extend(
+                        sorted(context_targets.get(token, ())))
+                elif req_item.cancel_context_client_id is None:
                     self.canceled_req_ids.append(req_item.id)
                 else:
                     # Never reinterpret a client ID as an executor ID. A late
@@ -11307,12 +11366,40 @@ class PyExecutor:
                 self._benchmark_stage_vote_pending = True
             else:
                 accepted_new_requests.append(req_item)
+                if context_targets is not None:
+                    # Later submissions only become visible to later cancels.
+                    _index_queued_context_request(context_targets, req_item)
 
         if finished_prefix_load_ids:
             self._defer_connector_load_cancellations()
             self.kv_connector_manager.finish_prefix_loads(
                 finished_prefix_load_ids)
         return accepted_new_requests
+
+    def _context_cancellation_targets(
+            self,
+            queued_requests: Iterable[RequestQueueItem]) -> dict[str, set[int]]:
+        """Map context tokens to existing work on this side of a control barrier.
+
+        Args:
+            queued_requests: Unscheduled requests already visible to cancellation.
+
+        Returns:
+            Executor identities keyed by the exact context cancellation token.
+        """
+        targets: dict[str, set[int]] = {}
+        for item in queued_requests:
+            _index_queued_context_request(targets, item)
+        transfers = self.async_transfer_manager.requests_in_transfer().values()
+        for req in itertools.chain(self.active_requests, transfers):
+            token = getattr(req.py_disaggregated_params,
+                            "context_cancellation_token", None)
+            if token is not None and self.supports_logical_context_cancellation(
+                    req):
+                targets.setdefault(token,
+                                   set()).add(req.parent_request_id if req.
+                                              is_child else req.py_request_id)
+        return targets
 
     def _update_new_active_requests_queue_latency(
             self, new_requests: List[RequestQueueItem]):
@@ -13402,6 +13489,9 @@ class PyExecutor:
         )
         def forward(scheduled_requests, resource_manager, new_tensors_device,
                     cache_indirection_buffer):
+            if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
+                with disagg_diagnostics.suppress_diagnostic_errors():
+                    self._emit_model_dispatch_diagnostics(scheduled_requests)
             return self.model_engine.forward(
                 scheduled_requests,
                 resource_manager,
@@ -13518,6 +13608,28 @@ class PyExecutor:
                 self._kv_connector_fail(error_msg)
             self._handle_errors(error_msg)
             return None
+
+    def _emit_model_dispatch_diagnostics(
+            self, scheduled_requests: ScheduledRequests) -> None:
+        capture_all = disagg_diagnostics.qualification_capture_enabled()
+        for request in scheduled_requests.all_requests():
+            with disagg_diagnostics.suppress_diagnostic_errors():
+                side = disagg_diagnostics.get_request_side(request)
+                if side is None:
+                    continue
+                # Qualification needs every dispatch, including an erroneous
+                # repeat after cancellation. Bound the ordinary sink to one
+                # event per Python request without retaining the request or ID.
+                if not capture_all:
+                    if getattr(request, "_disagg_diagnostics_dispatched",
+                               False) is True:
+                        continue
+                    request._disagg_diagnostics_dispatched = True
+                disagg_diagnostics.emit_request_event("request_model_dispatch",
+                                                      request,
+                                                      side=side,
+                                                      rank=self.global_rank,
+                                                      dist=self.dist)
 
     def _update_generation_requests_that_will_complete_next_iteration(
             self, generation_requests: list[LlmRequest]):
@@ -14053,12 +14165,31 @@ class PyExecutor:
 
     def _free_request_resources(self, request: LlmRequest) -> None:
         """Release execution resources without removing response routing."""
+        diagnostic_side = None
+        kv_map_entry_before_release = None
         connector = getattr(self, "kv_connector_manager", None)
         if (self.enable_attention_dp and connector is not None
                 and connector.has_pending_transfers(request.request_id)):
             self._kv_connector_fail(
                 f"Attempted to release request {request.request_id} with pending DMA"
             )
+        if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
+            with disagg_diagnostics.suppress_diagnostic_errors():
+                diagnostic_side = disagg_diagnostics.get_request_side(request)
+                if diagnostic_side is not None:
+                    if isinstance(self.kv_cache_manager, KVCacheManagerV2):
+                        kv_map_entry_before_release = (
+                            request.py_request_id
+                            in self.kv_cache_manager.kv_cache_map)
+                    transceiver = self.kv_cache_transceiver
+                    disagg_diagnostics.emit_request_event(
+                        "request_resource_release_started",
+                        request,
+                        side=diagnostic_side,
+                        rank=self.global_rank,
+                        dist=self.dist,
+                        transceiver_inflight=transceiver.has_inflight_transfer(
+                            request) if transceiver is not None else None)
         self.sampler.release_request(request)
         self.resource_manager.free_resources(request)
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
@@ -14081,6 +14212,26 @@ class PyExecutor:
                               "release_request_state", None)
             if release is not None:
                 release(request.py_request_id)
+
+        if diagnostic_side is not None:
+            with disagg_diagnostics.suppress_diagnostic_errors():
+                manager = self.kv_cache_manager
+                transfers = self.async_transfer_manager
+                disagg_diagnostics.emit_request_event(
+                    "request_resources_released",
+                    request,
+                    side=diagnostic_side,
+                    rank=self.global_rank,
+                    dist=self.dist,
+                    kv_map_entry_before_release=kv_map_entry_before_release,
+                    kv_map_entry_after_release=(
+                        request.py_request_id in manager.kv_cache_map
+                        if isinstance(manager, KVCacheManagerV2) else None),
+                    transfer_owned=(request.py_request_id
+                                    in transfers.requests_in_transfer()
+                                    if transfers is not None else None),
+                    transfer_timed_out=request.py_kv_transfer_timed_out,
+                    state=request.state.name)
 
     def _do_terminate_request(self, request: LlmRequest) -> None:
         self._free_request_resources(request)
@@ -14676,14 +14827,52 @@ class PyExecutor:
     @nvtx_range("_enqueue_responses")
     def _enqueue_responses(self, responses: Iterable[Tuple[int, LlmResponse]]):
         merged, self._merged_transfer_flush = self._merged_transfer_flush, None
-        if merged is None:
-            self._gather_and_publish_responses(responses)
-            return
-        # A merged transfer flush: its responses go first in the gather and its
-        # requests terminate after the gather has published them.
-        self._gather_and_publish_responses(merged[0] + list(responses))
-        for request in merged[1]:
-            self._terminate_request(request)
+        if merged is not None:
+            responses = merged[0] + list(responses)
+        summaries: Sequence[tuple[int, bool, str]] = ()
+        if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
+            if not isinstance(responses, list):
+                responses = list(responses)
+            summaries = self._terminal_response_summaries(responses)
+        self._gather_and_publish_responses(responses)
+        for request_id, has_error, finish_reasons in summaries:
+            with disagg_diagnostics.suppress_diagnostic_errors():
+                disagg_diagnostics.emit_event("request_response_enqueued",
+                                              side="executor",
+                                              request_id=None,
+                                              local_request_id=request_id,
+                                              rank=self.global_rank,
+                                              has_error=has_error,
+                                              terminal=True,
+                                              finish_reasons=finish_reasons)
+        if merged is not None:
+            for request in merged[1]:
+                self._terminate_request(request)
+
+    @staticmethod
+    def _terminal_response_summaries(
+        responses: Iterable[tuple[int, LlmResponse]],
+    ) -> list[tuple[int, bool, str]]:
+        """Copy terminal metadata before a consumer can deserialize the shared result."""
+        summaries = []
+        for item in responses:
+            with disagg_diagnostics.suppress_diagnostic_errors():
+                request_id, response = item
+                if response is None:
+                    continue
+                if response.has_error():
+                    summaries.append((request_id, True, ""))
+                    continue
+                result = response.result
+                if result is None:
+                    raise ValueError("response has neither error nor result")
+                if not result.is_final:
+                    continue
+                reasons = "|".join(
+                    reason.name
+                    for reason in result.get_result().finish_reasons)
+                summaries.append((request_id, False, reasons))
+        return summaries
 
     def _gather_and_publish_responses(self,
                                       responses: Iterable[Tuple[int,
