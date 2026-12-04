@@ -37,6 +37,8 @@ constexpr TorchRegistration kRegistrations[] = {{"trtllm::default_moe_routing_op
     {"trtllm::llama4_moe_tp8ep1_min_latency", c10::DispatchKey::CUDA, true},
     {"trtllm::marlin_nvfp4_moe_gemm", c10::DispatchKey::CUDA, true},
     {"trtllm::megamoe_prepare", c10::DispatchKey::CUDA, true},
+    {"trtllm::megamoe_stage_inputs", c10::DispatchKey::CUDA, true},
+    {"trtllm::megamoe_stage_routes", c10::DispatchKey::CUDA, true},
     {"trtllm::memset_expert_ids", c10::DispatchKey::CUDA, true},
     {"trtllm::migrate_to_host_accessible", c10::DispatchKey::CUDA, true},
     {"trtllm::mnnvl_moe_alltoallv_prepare_without_allgather", c10::DispatchKey::CUDA, true},
@@ -63,6 +65,13 @@ constexpr TorchRegistration kRegistrations[] = {{"trtllm::default_moe_routing_op
     {"trtllm::moe_output_memset_from_expert_counts_inplace", c10::DispatchKey::CUDA, true},
     {"trtllm::moe_output_memset_inplace", c10::DispatchKey::CUDA, true},
     {"trtllm::moe_permute", c10::DispatchKey::CUDA, true}, {"trtllm::moe_permute_op", c10::DispatchKey::CUDA, true},
+    {"trtllm::moe_rebalance_halo_r_create", c10::DispatchKey::CompositeExplicitAutograd, true},
+    {"trtllm::moe_rebalance_halo_r_destroy", c10::DispatchKey::CompositeExplicitAutograd, true},
+    {"trtllm::moe_rebalance_halo_r_handle", c10::DispatchKey::CompositeExplicitAutograd, true},
+    {"trtllm::moe_rebalance_halo_r_join", c10::DispatchKey::CompositeExplicitAutograd, true},
+    {"trtllm::moe_rebalance_halo_r_relay_counts", c10::DispatchKey::CompositeExplicitAutograd, true},
+    {"trtllm::moe_rebalance_halo_r_submit_fused", c10::DispatchKey::CompositeExplicitAutograd, true},
+    {"trtllm::moe_rebalance_halo_r_wait_routes", c10::DispatchKey::CompositeExplicitAutograd, true},
     {"trtllm::moe_rebalance_tma_bind_fused", c10::DispatchKey::CompositeExplicitAutograd, true},
     {"trtllm::moe_rebalance_tma_bind_gpu_direct", c10::DispatchKey::CompositeExplicitAutograd, true},
     {"trtllm::moe_rebalance_tma_config", c10::DispatchKey::CompositeExplicitAutograd, true},
@@ -102,9 +111,9 @@ TEST(TorchMoeRegistration, ExcludesUnrelatedOperators)
 
 TEST(TorchMoeRegistration, CustomClasses)
 {
-    for (auto const* name : {"Bf16MoERunner", "EagerMoeWorkspaceScope", "MoeRebalanceTmaState", "FusedMoeRunner",
-             "FP8BlockScaleMoERunner", "FP4BlockScaleMoERunner", "FP8FP4BlockScaleMoERunner",
-             "Bf16MxE2m1BlockScaleMoERunner", "MxE4m3MxE2m1BlockScaleMoERunner"})
+    for (auto const* name : {"Bf16MoERunner", "EagerMoeWorkspaceScope", "MoeRebalanceHaloRState",
+             "MoeRebalanceTmaState", "FusedMoeRunner", "FP8BlockScaleMoERunner", "FP4BlockScaleMoERunner",
+             "FP8FP4BlockScaleMoERunner", "Bf16MxE2m1BlockScaleMoERunner", "MxE4m3MxE2m1BlockScaleMoERunner"})
     {
         EXPECT_NE(torch::getCustomClass(std::string("__torch__.torch.classes.trtllm.") + name), nullptr) << name;
     }
