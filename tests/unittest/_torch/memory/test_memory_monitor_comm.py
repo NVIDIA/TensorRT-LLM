@@ -43,41 +43,106 @@ def _monitor_on(monkeypatch):
     tagging.clear_claims()
 
 
-class _SymmInstance:
-    def __init__(self, nbytes):
-        self.buffer = torch.empty(nbytes, dtype=torch.uint8)
-
-
-class _AllReduce(torch.nn.Module):
-    def __init__(self, inst):
-        super().__init__()
-        self.symm_mem_allreduce = inst
-
-
 @pytest.mark.cpu_only
-def test_symm_mem_walks_the_claimed_model_and_counts_shared_buffers_once():
-    assert SymmMemProvider().available() is False, "no claimed model, nothing to walk"
+def test_symm_mem_counts_registered_shared_buffers_once(monkeypatch):
+    from types import SimpleNamespace
 
-    # Claims are weak: keep the model alive, or the provider would find no
-    # claimed model rather than one without symmetric memory.
-    unused = torch.nn.Sequential(_AllReduce(None))
-    tagging.claim_module_memory(unused, "WEIGHTS")
-    assert SymmMemProvider().available(), "the claimed model is walked"
-    assert SymmMemProvider().collect() == [], "symmetric memory not in use"
-    del unused
-    tagging.clear_claims()
+    from tensorrt_llm._torch.distributed import symm_mem_allreduce as symm
+    from tensorrt_llm._torch.memory.monitor import providers
 
-    shared = _SymmInstance(8 * MB)
-    model = torch.nn.Sequential(
-        _AllReduce(shared), _AllReduce(shared), _AllReduce(_SymmInstance(2 * MB))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 0))
+    monkeypatch.setattr(symm.torch_symm_mem, "enable_symm_mem_for_group", lambda group: None)
+    monkeypatch.setattr(
+        symm.torch_symm_mem, "rendezvous", lambda *args: SimpleNamespace(multicast_ptr=1)
     )
-    tagging.claim_module_memory(model, "WEIGHTS")
-    entries = SymmMemProvider().collect()
-    assert len(entries) == 1
-    assert entries[0].size_bytes == 10 * MB
-    assert entries[0].category is Category.COMM_SYMM_MEM
-    # The allocator rounds up; the request is a lower bound.
-    assert entries[0].basis is Basis.REQUESTED
+    buffers = [torch.empty(8 * MB, dtype=torch.uint8), torch.empty(2 * MB, dtype=torch.uint8)]
+    # A smaller view at offset 0 of buffers[0] must not overwrite the 8 MiB size.
+    allocations = [buffers[0], buffers[0][: 1 * MB], buffers[1]]
+    monkeypatch.setattr(symm.torch_symm_mem, "empty", lambda *args, **kwargs: allocations.pop(0))
+    token = providers.begin_executor()
+    modules = [
+        symm.SymmetricMemoryAllReduce(
+            SimpleNamespace(tp_size=6, tp_rank=0), group=SimpleNamespace(group_name="test")
+        )
+        for _ in range(3)
+    ]
+    provider = next(p for p in default_providers() if isinstance(p, SymmMemProvider))
+    (entry,) = provider.collect()
+    assert entry.size_bytes == 10 * MB and entry.basis is Basis.REQUESTED
+    assert entry.category is Category.COMM_SYMM_MEM
+    other = providers.begin_executor()
+    ignored = torch.empty(MB, dtype=torch.uint8)
+    providers.register_component(SymmMemProvider, ignored, 0)
+    assert provider.collect()[0].size_bytes == 10 * MB
+    providers.end_executor(other)
+    del modules, buffers
+    assert provider.collect() == []
+    providers.end_executor(token)
+    assert all(not isinstance(p, SymmMemProvider) for p in default_providers())
+
+    # MegaMoE symmetric memory allocation, cache-hit re-registration, and
+    # process-cached re-registration across executors (even without cache hits).
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe
+
+    if hasattr(megamoe, "MegaMoeSymmMemProvider"):
+        with monkeypatch.context() as m:
+            m.setattr(megamoe.dist, "is_available", lambda: True)
+            m.setattr(megamoe.dist, "is_initialized", lambda: True)
+            m.setattr(megamoe.torch.cuda, "current_device", lambda: 0)
+            m.setattr(megamoe.torch_symm_mem, "enable_symm_mem_for_group", lambda _g: None)
+            megamoe_allocs = [
+                torch.empty(4 * MB, dtype=torch.uint8),
+                torch.empty(2 * MB, dtype=torch.uint8),
+            ]
+            m.setattr(
+                megamoe.torch_symm_mem,
+                "empty",
+                lambda nbytes, **kw: megamoe_allocs.pop(0),
+            )
+            m.setattr(
+                megamoe.torch_symm_mem,
+                "rendezvous",
+                lambda buf, _g: SimpleNamespace(buffer_ptrs=[buf.data_ptr(), buf.data_ptr()]),
+            )
+            m.setattr(megamoe, "_MEGAMOE_SYMM_PROVIDER_CACHE", {})
+            m.setattr(megamoe, "_MEGAMOE_PROFILING_SCRATCH_CACHE", {})
+            pg = SimpleNamespace(group_name="ep_test")
+            exec1 = providers.begin_executor()
+            try:
+                kw = dict(
+                    process_group=pg,
+                    world_size=2,
+                    rank=0,
+                    hidden_size=128,
+                    max_tokens_per_rank=4,
+                    num_topk=2,
+                    output_dtype=torch.bfloat16,
+                    combine_format="bf16",
+                    shared_workspace_bytes=1024,
+                )
+                p1 = megamoe.get_megamoe_symm_provider(**kw)
+                s1 = megamoe.get_megamoe_profiling_scratch(**kw)
+                symm_p = next(p for p in default_providers() if isinstance(p, SymmMemProvider))
+                assert symm_p.collect()[0].size_bytes == 6 * MB
+            finally:
+                providers.end_executor(exec1)
+            # A subsequent monitored executor inherits live process-cached MegaMoE buffers
+            # immediately via begin_executor() even before hitting those cache keys.
+            exec2 = providers.begin_executor()
+            try:
+                symm_p2 = next(p for p in default_providers() if isinstance(p, SymmMemProvider))
+                assert symm_p2.collect()[0].size_bytes == 6 * MB
+                # Explicit cache-hit paths also re-register if a buffer was discarded.
+                symm_p2.discard(p1._buf)
+                symm_p2.discard(s1._buf)
+                assert symm_p2.collect() == []
+                assert megamoe.get_megamoe_symm_provider(**kw) is p1
+                assert megamoe.get_megamoe_profiling_scratch(**kw) is s1
+                symm_p3 = next(p for p in default_providers() if isinstance(p, SymmMemProvider))
+                assert symm_p3.collect()[0].size_bytes == 6 * MB
+            finally:
+                providers.end_executor(exec2)
 
 
 def _workspace(nbytes):
@@ -89,7 +154,7 @@ def test_mcast_allreduce_counts_active_and_retired_workspaces(monkeypatch):
     from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 
     kinds = {type(p) for p in default_providers()}
-    assert {SymmMemProvider, McastAllReduceProvider, IpcMemoryProvider} <= kinds
+    assert {McastAllReduceProvider, IpcMemoryProvider} <= kinds
 
     def workspaces(active, retired):
         monkeypatch.setattr(MNNVLAllReduce, "allreduce_mnnvl_workspaces", active)

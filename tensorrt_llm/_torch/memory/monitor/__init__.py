@@ -16,8 +16,8 @@
 
 ``memory_monitor_config`` in the LLM arguments, or ``TLLM_MEM_MONITOR``,
 selects a mode (see :func:`mode`). By default only an out-of-memory error
-that reaches the executor's error handling produces a report, and nothing
-is recorded or hooked in the meantime; full mode also records startup,
+that reaches the executor's error handling produces a report, and a PyTorch observer
+captures allocation failures after startup when snapshots are enabled; full mode also records startup,
 reports when it completes and watches the whole process for out-of-memory
 errors. The monitor follows one executor per process.
 
