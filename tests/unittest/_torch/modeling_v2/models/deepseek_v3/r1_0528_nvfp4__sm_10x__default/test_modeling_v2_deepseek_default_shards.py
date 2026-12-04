@@ -51,8 +51,19 @@ from tensorrt_llm.mapping import Mapping
 pytestmark = pytest.mark.cpu_only
 
 
+@pytest.fixture(autouse=True)
+def _one_torch_thread():
+    """These checks run many small tensor ops: one torch thread a process keeps them from
+    contending with the other test processes of a shared CPU node."""
+    saved = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(saved)
+
+
 _LAYOUTS = sorted(routing._DEFAULT_LAYOUTS)
-_MTP_LAYOUTS = sorted(routing._MTP_LAYOUTS)
+# The MTP layouts that run without EPLB; dep36 runs only as EPLB slots.
+_MTP_LAYOUTS = sorted(routing._MTP_LAYOUTS & routing._DEFAULT_LAYOUTS)
 
 # The oracle: one rank, attention TP, nothing split.
 _WS1 = (1, False, 1, 1)
@@ -71,6 +82,13 @@ def _first_per(key) -> list:
 # expert share on (moe_tp, moe_ep) alone.
 _ATTN_LAYOUTS = _first_per(lambda lay: 1 if lay[1] else lay[0])
 _EXPERT_LAYOUTS = _first_per(lambda lay: (lay[2], lay[3]))
+
+
+def _ranks(ws: int) -> list[int]:
+    """The ranks a per-rank check visits: all of them up to eight, else the first two, the
+    middle and the last. Every rank's window is the same size, so these cover the first and
+    last window and a neighbour's offset."""
+    return list(range(ws)) if ws <= 8 else sorted({0, 1, ws // 2, ws - 1})
 
 
 def _layout_id(layout) -> str:
@@ -121,7 +139,8 @@ def _default_core(layout, rank: int, cfg, mtp: bool = False) -> SimpleNamespace:
             mapping=_mapping(layout, rank),
             torch_dtype=torch.bfloat16,
             spec_config=object() if mtp else None,
-        )
+        ),
+        eplb_layers={},
     )
     core.dims = D.MODEL_WEIGHTS.dims(core)
     return core
@@ -382,7 +401,7 @@ def test_attention_operands_are_the_ws1_operands_of_the_rank_share(layout, mtp):
     layer = cfg.num_hidden_layers if mtp else 0
     prefix = f"model.layers.{layer}.self_attn"
     qs, os_ = [], []
-    for rank in range(layout[0]):
+    for rank in _ranks(layout[0]):
         core = _default_core(layout, rank, cfg, mtp)
         d = core.dims
         if rank >= d.attn_tp:
@@ -430,7 +449,7 @@ def test_mlp_operands_are_the_ws1_operands_of_the_rank_share(layout, family):
     and the cut is all that is read."""
     cfg = _cfg(hidden_size=256)
     layer = 0 if family == "dense" else cfg.first_k_dense_replace
-    for rank in range(layout[0]):
+    for rank in _ranks(layout[0]):
         core = _default_core(layout, rank, cfg)
         d = core.dims
         ckpt = _Checkpoint(cfg)
@@ -464,7 +483,7 @@ def test_expert_operands_are_the_ws1_operands_of_the_rank_share(layout):
     the cut is all that is read."""
     cfg = _cfg(hidden_size=256)
     layer = cfg.first_k_dense_replace
-    for rank in range(layout[0]):
+    for rank in _ranks(layout[0]):
         core = _default_core(layout, rank, cfg)
         d = core.dims
         share = _cfg(hidden_size=256, moe_intermediate_size=d.moe_inter)
@@ -494,7 +513,7 @@ def test_mtp_shared_expert_is_the_ws1_one_of_the_rank_share(layout):
     the trunk's NVFP4 one: gate and up rows, down columns, one value an element."""
     cfg = _cfg(hidden_size=256)
     layer = cfg.num_hidden_layers
-    for rank in range(layout[0]):
+    for rank in _ranks(layout[0]):
         core = _default_core(layout, rank, cfg, mtp=True)
         d = core.dims
         ckpt = _Checkpoint(cfg)
@@ -518,7 +537,7 @@ def test_mtp_expert_operands_are_the_ws1_operands_of_the_rank_share(layout):
     as the trunk's: `[up ; gate]` rows of the slice for FC1, its columns for FC2."""
     cfg = _cfg(hidden_size=256)
     layer = cfg.num_hidden_layers
-    for rank in range(layout[0]):
+    for rank in _ranks(layout[0]):
         core = _default_core(layout, rank, cfg, mtp=True)
         d = core.dims
         share = _cfg(hidden_size=256, moe_intermediate_size=d.moe_inter)
@@ -550,7 +569,7 @@ def test_mtp_own_weights_are_replicated(layout):
     cfg = _cfg(hidden_size=256)
     layer = cfg.num_hidden_layers
     q = f"model.layers.{layer}"
-    for rank in range(layout[0]):
+    for rank in _ranks(layout[0]):
         core = _default_core(layout, rank, cfg, mtp=True)
         ckpt = _Checkpoint(cfg)
         for name, key in (
@@ -602,12 +621,18 @@ _TINY = dict(
     q_lora_rank=64,
     vocab_size=1001,
     first_k_dense_replace=1,
-    n_routed_experts=16,  # divisible by every admitted EP size, up to dep16's
+    n_routed_experts=16,  # divisible by every EP size up to dep16's; see `_tiny`
     moe_intermediate_size=1024,
     n_shared_experts=1,
     intermediate_size=1024,
     num_nextn_predict_layers=1,
 )
+
+
+def _tiny(layout) -> SimpleNamespace:
+    """The tiny model at `layout`: 16 routed experts while its EP size divides 16, else 288,
+    which 32 and 36 EP ranks split -- 9 and 8 a rank."""
+    return SimpleNamespace(**dict(_TINY, n_routed_experts=16 if 16 % layout[3] == 0 else 288))
 
 
 def _tiny_keys(cfg) -> list[str]:
@@ -751,10 +776,10 @@ def test_load_reads_only_the_rank_share(layout, mtp, monkeypatch):
     experts; without it, it is left whole."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda *a, **k: None)
-    cfg = SimpleNamespace(**_TINY)
+    cfg = _tiny(layout)
     keys = _tiny_keys(cfg)
     mtp_prefix = f"model.layers.{cfg.num_hidden_layers}."
-    for rank in range(layout[0]):
+    for rank in _ranks(layout[0]):
         core = _default_core(layout, rank, cfg, mtp)
         d = core.dims
         core.w = D.MODEL_WEIGHTS.declare(d)
@@ -768,6 +793,7 @@ def test_load_reads_only_the_rank_share(layout, mtp, monkeypatch):
         D.MODEL_WEIGHTS.load(model, ckpt)
         # Every key has left the dict: unread ones at the start, read ones after their last read.
         assert not set(ckpt.keys()), sorted(ckpt.keys())[:4]
+        _assert_slot_scales_are_the_expert_products(core)
         _assert_released_promptly(core, ckpt, keys)
 
         seen = [k for k, _, _ in ckpt.reads]
@@ -795,3 +821,16 @@ def test_load_reads_only_the_rank_share(layout, mtp, monkeypatch):
             and not (".mlp.experts." in k and not lo <= int(k.split(".")[5]) < hi)
         }
         assert read_mtp == want, (sorted(want - read_mtp)[:4], sorted(read_mtp - want)[:4])
+
+
+def _assert_slot_scales_are_the_expert_products(core) -> None:
+    """Each trunk layer's per-slot output scales are bitwise the products of the per-expert
+    scalars of the expert each slot holds, in fp32 and in the runner's order."""
+    d, w = core.dims, core.w
+    for i in range(d.dense_layers, d.num_layers):
+        held = torch.tensor(d.slots[i].slot_experts)
+        isc1, e_isc2 = w[f"l{i}_mlp_isc1"], w[f"l{i}_e_isc2"][held]
+        gate1 = isc1[0] * w[f"l{i}_e_ws2_1"][held]
+        assert torch.equal(w[f"l{i}_out1_gate_scale"], gate1), i
+        assert torch.equal(w[f"l{i}_out1_scale"], gate1 / e_isc2), i
+        assert torch.equal(w[f"l{i}_out2_scale"], e_isc2 * w[f"l{i}_e_ws2_2"][held]), i
