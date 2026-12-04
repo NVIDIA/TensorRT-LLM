@@ -489,6 +489,25 @@ def _compute_capability(device: torch.device) -> tuple[int, int] | None:
     return None if capability == (10, 7) and not is_sm107_target() else capability
 
 
+def _nvfp4_main_kernel_serves(
+    swa_cache_format: SwaCacheFormat, main_cache_format: PrimsTSMainFormat
+) -> bool:
+    """Whether the native FP8+NVFP4 MAIN kernel may serve plans over these cache formats.
+
+    It reads ``swa_fp8`` SWA rows and NVFP4 MAIN records and decodes MAIN at unit scale,
+    taking the SWA rows' storage scale ``2**e`` only as its FP8 pool's tensor scale. The gather
+    and producer kernels decode MAIN into the SWA rows' domain instead (``decode_main_*`` and
+    ``PackedKvProducer.main_scale_exponent``), where it saturates at ``448 * 2**e``. Only at
+    ``e = 0`` do both decode every MAIN record to the same value, so only then may a tile's row
+    count select this kernel.
+    """
+    return (
+        swa_cache_format == "swa_fp8"
+        and main_cache_format == "main"
+        and swa_scale_exponent(swa_cache_format) == 0
+    )
+
+
 def decodes_nvfp4_main(
     device: torch.device | str | int,
     rows: int,
@@ -499,10 +518,11 @@ def decodes_nvfp4_main(
 ) -> bool:
     """Whether a valid-prefix plan over ``swa_fp8`` SWA and NVFP4 MAIN of this geometry
     decodes the MAIN records in the attention kernel (see :func:`_select_nvfp4_profile`).
+    At a non-unit ``swa_fp8`` storage scale none does (:func:`_nvfp4_main_kernel_serves`).
 
     ``quantized_output`` asks it of a plan that stores the grouped MXFP8 output.
     """
-    if not max_extra_topk:
+    if not max_extra_topk or not _nvfp4_main_kernel_serves("swa_fp8", "main"):
         return False
     capacity = _validate_geometry(rows, heads, max_topk, max_extra_topk)
     device, _ = _resolve_cuda_device(device)
@@ -705,7 +725,7 @@ def _resolve_launch(
         valid_prefix and gathers_plain_rows(swa_cache_format, main_cache_format, max_extra_topk)
     ):
         gather = None
-    if not (valid_prefix and swa_cache_format == "swa_fp8" and main_cache_format == "main"):
+    if not (valid_prefix and _nvfp4_main_kernel_serves(swa_cache_format, main_cache_format)):
         nvfp4 = None
     return _Launch(
         device,
@@ -940,8 +960,7 @@ def _precompile_specs(
     )
     nvfp4s = (
         valid_prefix
-        and swa_cache_format == "swa_fp8"
-        and main_cache_format == "main"
+        and _nvfp4_main_kernel_serves(swa_cache_format, main_cache_format)
         and max_extra_topk > 0
     )
     # Specs compare without their kernel object, so equal kernels collapse.
@@ -1252,10 +1271,12 @@ class PackedSparseMLA:
 
     @property
     def workspace_tensors(self) -> tuple[torch.Tensor, ...]:
-        """Actual plan-held views; all share the caller's byte arena storage."""
+        """Actual plan-held tensors: views of the caller's byte arena, plus the E4M3 Q of its own
+        that a plan of more than ``_Q8_ARENA_ROWS`` rows makes on its first BF16 Q."""
         if self._state is None:
             return ()
-        return tuple(self._state.buffers.values())
+        own = () if self._q8 is None else (self._q8,)
+        return (*self._state.buffers.values(), *own)
 
     def plan(
         self,
@@ -1813,10 +1834,11 @@ class PackedSparseMLA:
         sinks_or_none = state.buffers["no_sinks"] if sinks is None else sinks
         nvfp4 = state.nvfp4
         # The E4M3 Q holds E4M3(q / q_scale), so every kernel scales Q.K by q_scale.
-        # swa_fp8 rows hold E4M3(x / s). The NVFP4 MAIN kernel takes s as its FP8 SWA pool's
-        # tensor scale. The gather and producer kernels read MAIN decoded into the same
-        # domain (``decode_main_*`` and ``PackedKvProducer.main_scale_exponent``) and scale
-        # Q.K and the output by s instead. All are exact for powers of two.
+        # swa_fp8 rows hold E4M3(x / s). The gather and producer kernels read MAIN decoded
+        # into the same domain (``decode_main_*`` and ``PackedKvProducer.main_scale_exponent``)
+        # and scale Q.K and the output by s. The NVFP4 MAIN kernel, which plans take only at
+        # s = 1 (``_nvfp4_main_kernel_serves``), takes s as its FP8 SWA pool's tensor scale.
+        # All are exact for powers of two.
         query_softmax_scale = softmax_scale * state.q_scale
         folded_softmax_scale = query_softmax_scale * state.swa_scale
         folded_output_scale = output_scale * state.swa_scale

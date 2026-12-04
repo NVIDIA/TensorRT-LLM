@@ -698,6 +698,123 @@ def test_prims_ts_generation_decodes_nvfp4_main_in_kernel(
 
 
 @skip_prims_ts_unsupported
+@pytest.mark.parametrize("exponent", [-2, 2])
+@torch.inference_mode()
+def test_prims_ts_generation_main_values_independent_of_tile_rows(
+    exponent: int, swa_fp8_storage_exponent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At a non-unit swa_fp8 storage scale a request attends the same MAIN values in a tile that
+    keeps its selection bank and in a tile of ``_EARLY_SELECTION_BANK_ROWS`` rows, which at unit
+    scale the NVFP4 MAIN kernel serves.
+
+    Request 0 weights one MAIN row whose elements of 1024 decode in the SWA rows' domain to
+    ``448 * 2**-2`` (e = -2) or to about 1024 (e = 2), and at unit scale to at most 448.
+    """
+    from dataclasses import replace
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import prims_ts
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+
+    _forbid_prims_ts_staging(monkeypatch)
+    swa_fp8_storage_exponent(exponent)
+    heads = 64
+    attn = _backend(heads, compute_backend="prims_ts", kv_cache_dtype="fp8")
+    sink = torch.linspace(-1.0, 1.0, heads, device="cuda")
+    ready = torch.cuda.Event()
+    ready.record()
+
+    def tile(count: int, seed: int) -> tuple[torch.Tensor, ...]:
+        torch.manual_seed(seed)
+        return (
+            torch.randn(count, heads, 512, device="cuda", dtype=torch.bfloat16),
+            torch.randn(count, 128, 512, device="cuda", dtype=torch.bfloat16),
+            torch.randn(count, 512, 512, device="cuda", dtype=torch.bfloat16),
+            torch.ones(count, 128, device="cuda", dtype=torch.bool),
+            torch.ones(count, 512, device="cuda", dtype=torch.bool),
+        )
+
+    banked_tile = tile(192, 523)
+    large_tile = tile(prims_ts._EARLY_SELECTION_BANK_ROWS, 524)
+    for large, banked in zip(large_tile, banked_tile):
+        large[0].copy_(banked[0])
+    # Request 0's Q reads only those 16 channels, so that MAIN row dominates its softmax.
+    for q, _, main, _, _ in (banked_tile, large_tile):
+        main[0, 5, :16] = 1024.0
+        q[0] = 0.0
+        q[0, :, :16] = 0.25
+
+    def request_zero(inputs: tuple[torch.Tensor, ...]) -> torch.Tensor:
+        q, swa, main, swa_valid, main_valid = inputs
+        args = _inputs(
+            q, swa, main, swa_valid, main_valid, sink, swa_cache_format=attn.swa_cache_format
+        )
+        args = replace(
+            args, sparse_backend_args=replace(args.sparse_backend_args, selection_ready=ready)
+        )
+        metadata = CSA2TrtllmMetadata.for_query_tile(q, 512, kv_input_mode="packed")
+        out = _helper_forward(attn, q.flatten(1), metadata, args)
+        return out.view(q.shape[0], heads, 512)[0].float()
+
+    expected = request_zero(banked_tile)
+    assert expected[:, :16].abs().amin() > 100
+    torch.testing.assert_close(request_zero(large_tile), expected, atol=5e-2, rtol=2e-2)
+
+
+@skip_prims_ts_unsupported
+@torch.inference_mode()
+def test_prims_ts_large_plan_query_counts_once_in_workspace(
+    q_fp8_exponent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A plan of more rows than its arena's E4M3 Q holds rounds a BF16 Q into an E4M3 Q of its
+    own on its first run. The metadata's workspace bytes count that Q once and a rerun of the
+    plan adds nothing. The reservation charges one such Q at a non-unit Q scale, at which
+    context tiles round their BF16 Q."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import _prims_ts_packed
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import prims_ts as prims_ts_module
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+
+    _forbid_prims_ts_staging(monkeypatch)
+    count, heads = 40, 16
+    monkeypatch.setattr(_prims_ts_packed, "_Q8_ARENA_ROWS", count - 1)
+    attn = _backend(heads, compute_backend="prims_ts", kv_cache_dtype="fp8")
+    torch.manual_seed(521)
+    q = torch.randn(count, heads, 512, device="cuda", dtype=torch.bfloat16)
+    swa = torch.randn(count, 128, 512, device="cuda", dtype=torch.bfloat16)
+    args = _inputs(
+        q,
+        swa,
+        None,
+        torch.ones(count, 128, device="cuda", dtype=torch.bool),
+        None,
+        torch.zeros(heads, device="cuda"),
+        swa_cache_format=attn.swa_cache_format,
+    )
+    metadata = CSA2TrtllmMetadata.for_query_tile(q, 0, kv_input_mode="packed")
+    first = _helper_forward(attn, q.flatten(1), metadata, args).clone()
+    (record,) = metadata.fmha_plan_caches[prims_ts_module._PLAN_CACHE_KEY].values()
+    own = record["wrapper"]._q8
+    assert own is not None and own.numel() == count * heads * 512
+    assert sum(tensor is own for tensor in record["owned_tensors"]) == 1
+    counted = metadata.get_workspace_bytes()
+    record["owned_tensors"] = tuple(t for t in record["owned_tensors"] if t is not own)
+    assert counted - metadata.get_workspace_bytes() == own.untyped_storage().nbytes()
+    again = _helper_forward(attn, q.flatten(1), metadata, args)
+    assert metadata.get_workspace_bytes() == counted
+    torch.testing.assert_close(again, first, atol=0, rtol=0)
+
+    def reservations() -> tuple[int, int]:
+        reserve = prims_ts_module.workspace_reservation_bytes
+        return reserve(q.device, heads, 128, count), reserve(q.device, heads, 128, count - 1)
+
+    q_fp8_exponent(0)
+    unit = reservations()
+    q_fp8_exponent(-1)
+    scaled = reservations()
+    assert scaled[0] - unit[0] == own.numel()
+    assert scaled[1] == unit[1]
+
+
+@skip_prims_ts_unsupported
 @pytest.mark.parametrize("route", ["nvfp4", "bank", "hybrid"])
 @torch.inference_mode()
 def test_prims_ts_group_layers_share_main_compaction(

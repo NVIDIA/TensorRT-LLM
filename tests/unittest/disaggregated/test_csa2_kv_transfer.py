@@ -400,6 +400,64 @@ def test_csa2_transfer_rejects_mismatched_swa_layout(local_dtype, peer_dtype):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("ctx_dtype,gen_dtype", [("fp8", "fp8_ds_mla"), ("fp8_ds_mla", "fp8")])
+def test_csa2_receiver_rejects_mismatched_swa_layout_before_registering(
+    monkeypatch: pytest.MonkeyPatch, ctx_dtype: str, gen_dtype: str
+) -> None:
+    """A generation worker rejects a context peer of another SWA record size unregistered.
+
+    The rejection comes before the worker sends that peer its registration, and later
+    requests fail on the cached rejection.
+    """
+    monkeypatch.setenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", "0")
+    layout = CSA2Layout((0, 2, 2, 1, 1, 1), (1, 3), (1, 3, 4), candidate_source_layer_id=3)
+    config = CacheTransceiverConfig(
+        backend="NIXL", transceiver_runtime="PYTHON", max_tokens_in_buffer=512
+    )
+
+    with ExitStack() as workers:
+
+        def start(kv_cache_dtype: str):
+            (manager,) = _managers(1, 1, False, layout, kv_cache_dtype=kv_cache_dtype)
+            workers.callback(manager.shutdown)
+            (tc,) = create_instance_transceivers(1, 1, False, [manager], config)
+            workers.callback(tc.shutdown)
+            return tc
+
+        ctx, gen = start(ctx_dtype), start(gen_dtype)
+        endpoint = get_ctx_info_endpoint(ctx)
+        assert endpoint
+        gen_req = LlmRequest(
+            request_id=1,
+            max_new_tokens=1,
+            input_tokens=list(range(2 * TOKENS_PER_BLOCK)),
+            sampling_config=SamplingConfig(),
+            is_streaming=False,
+            llm_request_type=LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY,
+        )
+        gen_req.py_disaggregated_params = DisaggregatedParams(
+            ctx_request_id=0,
+            ctx_dp_rank=0,
+            ctx_info_endpoint=endpoint,
+            disagg_request_id=uuid.uuid4().int & 0x7FFFFFFFFFFFFFFF,
+        )
+
+        def register(*args, **kwargs):
+            pytest.fail("the generation worker registered with an incompatible context peer")
+
+        monkeypatch.setattr(gen._transfer_worker._receiver, "_get_or_connect_dealer", register)
+        with pytest.raises(
+            PeerIncompatibleError, match=r"replicated view .* kv_cache_config\.dtype"
+        ) as first:
+            gen._transfer_worker.prepare_rank_info(gen_req)
+        assert str(CSA2CacheRole.SWA.role) in str(first.value)
+        with pytest.raises(PeerIncompatibleError) as cached:
+            gen._transfer_worker.prepare_rank_info(gen_req)
+        assert str(cached.value) == str(first.value)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("ctx_tp,gen_tp", [(1, 1), (2, 1), (1, 2)])
 @pytest.mark.parametrize(
     "policy,remote_tail",

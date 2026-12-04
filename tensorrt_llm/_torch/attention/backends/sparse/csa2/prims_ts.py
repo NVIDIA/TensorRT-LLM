@@ -96,7 +96,10 @@ def workspace_reservation_bytes(
 
     All wrapper Q8/reduction/LSE/dummy storage is carved from the byte
     workspace (Q8 only for plans of up to ``_Q8_ARENA_ROWS`` rows). Plans own no
-    additional defaults or cache tensors. Compact
+    additional defaults or cache tensors, except that a plan of more rows than that
+    rounds a BF16 Q into an E4M3 Q of its own: context tiles take BF16 Q at a non-unit
+    Q scale (``q_fp8_scale_exponent``), so then one such Q of ``queries`` rows is
+    reserved. Compact
     metadata is the only separate allocation, plus, for widths with MAIN rows,
     the reserved storage of the device's decoded context MAIN bank and its
     one-byte row marks (a phase that owns more MAIN rows grows them past the
@@ -116,7 +119,19 @@ def workspace_reservation_bytes(
             )
             bank += 2 * 4 * selections
             bank += 8 * (min(main_pool_rows, main_record_owners_reserved_rows()) + 1)
-    return _workspace_capacity(device, heads, width, queries) + 4 * queries * (width + 2) + bank
+    from ._prims_ts_packed import _Q8_ARENA_ROWS
+
+    own_query = (
+        queries * heads * _HEAD_DIM
+        if queries > _Q8_ARENA_ROWS and q_fp8_scale_exponent() != 0
+        else 0
+    )
+    return (
+        _workspace_capacity(device, heads, width, queries)
+        + 4 * queries * (width + 2)
+        + bank
+        + own_query
+    )
 
 
 def _selection_bank_rows(metadata: CSA2TrtllmMetadata) -> int:
@@ -438,8 +453,9 @@ class CSA2PrimsTS(CSA2ComputeCapabilities):
             "warmed": False,
             "metadata": _metadata_view(arena["metadata"], rows),
             "arena": arena,
-            # Only workspace views are plan-owned; persistent cache tensors
+            # Only workspace tensors are plan-owned; persistent cache tensors
             # are live launch arguments and must not enter storage accounting.
+            # Each run refreshes them, since a large plan's first BF16 Q adds one.
             "owned_tensors": wrapper.workspace_tensors,
         }
         plans[key] = record
@@ -740,6 +756,8 @@ class CSA2PrimsTS(CSA2ComputeCapabilities):
                 output_quant=mxfp8,
             )
             record["warmed"] = True
+            # A large plan's first BF16 Q made it an E4M3 Q of its own (workspace_tensors).
+            record["owned_tensors"] = wrapper.workspace_tensors
             if mxfp8 is not None:
                 raw.state.output_mxfp8_written = True
             return output

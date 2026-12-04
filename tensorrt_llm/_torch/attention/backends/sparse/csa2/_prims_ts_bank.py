@@ -517,6 +517,7 @@ def decode_main_records(
 
 
 _OWNERS_CACHE_KEY = "csa2_prims_ts_main_record_owners"
+_RETIRED_OWNERS_CACHE_KEY = "csa2_prims_ts_main_record_owners_retired"
 _EPOCH_CACHE_KEY = "csa2_prims_ts_main_record_epoch"
 _OWNER_BLOCK = 1024
 # An owner slot keeps the selection in its low OWNER_SELECTION_BITS and the epoch above them.
@@ -545,6 +546,9 @@ def main_record_owners(
     cleared. Both are
     allocated zero-filled outside CUDA Graph capture and only grow; the fill completes
     before this returns, since compaction may claim on a stream that does not wait for it.
+    A larger pool replaces the owner slots with a larger allocation and retains the previous
+    one for the CUDA Graphs that captured it. A replay claims and reads those old slots with
+    its own epoch, while eager calls use the new ones.
     """
     key = (_OWNERS_CACHE_KEY, device)
     owners = arenas.get(key)
@@ -553,6 +557,8 @@ def main_record_owners(
             raise RuntimeError(
                 "CSA2 PrimTS MAIN record owners cannot be allocated during CUDA Graph capture"
             )
+        if owners is not None:
+            arenas.setdefault((_RETIRED_OWNERS_CACHE_KEY, device), []).append(owners)
         owners = torch.zeros((max(pool_rows, 1),), device=device, dtype=torch.int64)
         arenas[key] = owners
         arenas.setdefault(

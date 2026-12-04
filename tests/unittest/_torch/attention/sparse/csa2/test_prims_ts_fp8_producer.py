@@ -993,6 +993,10 @@ def test_prims_ts_large_plan_rounds_bf16_query_outside_the_arena(
     monkeypatch.setattr(packed, "_Q8_ARENA_ROWS", rows - 1)
     own, out, lse = _run_gather_case(packed, case, valid_prefix=True)
     assert own._state.query is None and own._state.buffers["q8"].shape[0] == 0
+    # The plan's own E4M3 Q is workspace the plan holds, listed once beside its arena views.
+    assert own._q8 is not None and own._q8.numel() == rows * 64 * 512
+    assert sum(tensor is own._q8 for tensor in own.workspace_tensors) == 1
+    assert arena._q8 is None
     assert (
         full
         - packed.get_packed_sparse_mla_workspace_size(
@@ -1534,6 +1538,45 @@ def test_prims_ts_nvfp4_main_admission() -> None:
     assert not packed.decodes_nvfp4_main(device, 1252, 64, 128, 0)
 
 
+@pytest.mark.parametrize("exponent", [-2, 2])
+def test_prims_ts_nvfp4_main_needs_unit_swa_storage_scale(
+    exponent: int, swa_fp8_storage_exponent: Callable[[int], None]
+) -> None:
+    """The NVFP4 MAIN kernel decodes MAIN at unit scale and the other kernels in the SWA rows'
+    domain, so at a non-unit swa_fp8 storage scale no plan binds it or precompiles it, and
+    every tile decodes MAIN in the SWA rows' domain whatever its row count."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import _prims_ts_packed as packed
+
+    device = torch.device("cuda", 0)
+    rows = torch.cuda.get_device_properties(device).multi_processor_count + 1
+    options = dict(
+        max_topk=128,
+        max_extra_topk=512,
+        has_sinks=True,
+        swa_cache_format="swa_fp8",
+        main_cache_format="main",
+        valid_prefix=True,
+        output_groups=None,
+        raw_selections=False,
+    )
+    assert not packed.gathers_plain_rows("swa_fp8", "main", 512)
+
+    def nvfp4_launch() -> object:
+        return packed._resolve_launch(
+            device, rows, 64, 128, 512, "swa_fp8", valid_prefix=True
+        ).nvfp4
+
+    swa_fp8_storage_exponent(0)
+    assert packed.decodes_nvfp4_main(device, rows, 64, 128, 512)
+    assert nvfp4_launch() is not None
+    assert packed._precompile_specs(device, rows, 64, **options)[1]
+    swa_fp8_storage_exponent(exponent)
+    assert not packed.decodes_nvfp4_main(device, rows, 64, 128, 512)
+    assert not packed.decodes_nvfp4_main(device, rows, 64, 128, 512, quantized_output=True)
+    assert nvfp4_launch() is None
+    assert not packed._precompile_specs(device, rows, 64, **options)[1]
+
+
 @pytest.mark.parametrize("route", ["nvfp4", "gather"])
 @torch.inference_mode()
 def test_prims_ts_dependent_launch_reads_after_preceding_writer(
@@ -1811,6 +1854,62 @@ def test_prims_ts_main_records_dedup(start_epoch: int) -> None:
         check(records)
     with pytest.raises(ValueError, match="like records"):
         dedup_main_records(main, records, bank_rows[:-1], bank, arenas)
+
+
+@torch.inference_mode()
+def test_prims_ts_main_record_owners_outlive_growth_for_captured_graphs() -> None:
+    """A CUDA Graph captured over a small MAIN pool keeps deduplicating exactly after an eager
+    call over a larger pool grows the owner slots: the slots it captured stay allocated."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import _prims_ts_bank as prims_bank
+
+    torch.manual_seed(4113)
+    device = torch.device("cuda", torch.cuda.current_device())
+    small, large = _pool("main", 288, 300), _pool("main", 288, 3000)
+    rows, width = 8, 512
+    arenas, plain_arenas = {}, {}
+    bank = prims_bank.main_records_storage(arenas, device, rows * width)
+    plain = prims_bank.main_records_storage(plain_arenas, device, rows * width)
+    bank_rows = torch.empty((rows, width), device=device, dtype=torch.int32)
+
+    def case(pool: torch.Tensor, seed: int) -> torch.Tensor:
+        generator = torch.Generator(device=device).manual_seed(seed)
+        records = torch.randint(
+            0, pool.shape[0], (rows, width), device=device, generator=generator
+        ).to(torch.int32)
+        records[:, -5:] = -1
+        return records.contiguous()
+
+    records = case(small, 1)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        prims_bank.dedup_main_records(small, records, bank_rows, bank, arenas)
+    torch.cuda.current_stream().wait_stream(stream)
+    captured = prims_bank.main_record_owners(arenas, device, small.shape[0])[0]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        prims_bank.dedup_main_records(small, records, bank_rows, bank, arenas)
+
+    prims_bank.dedup_main_records(large, case(large, 2), bank_rows, bank, arenas)
+    assert prims_bank.main_record_owners(arenas, device, large.shape[0])[0].shape[0] >= 3000
+    retired = arenas[(prims_bank._RETIRED_OWNERS_CACHE_KEY, device)]
+    assert any(slots is captured for slots in retired)
+    del captured, retired
+    # Storage the captured slots released would be reused here; its slots win every claim.
+    spoiler = torch.full(
+        (small.shape[0],), torch.iinfo(torch.int64).max, device=device, dtype=torch.int64
+    )
+    for seed in (3, 4):
+        records.copy_(case(small, seed))
+        graph.replay()
+        torch.cuda.synchronize()
+        prims_bank.decode_main_records(small, records, plain, plain_arenas)
+        owners = _dedup_reference(records.cpu(), small.shape[0]).to(device)
+        torch.testing.assert_close(bank_rows, owners, atol=0, rtol=0)
+        valid = (records >= 0).view(-1)
+        read = bank[bank_rows.view(-1).long()]
+        torch.testing.assert_close(read[valid], plain[valid], atol=0, rtol=0)
+    del spoiler
 
 
 @pytest.mark.parametrize("mapped", [False, True], ids=["physical", "paged"])
