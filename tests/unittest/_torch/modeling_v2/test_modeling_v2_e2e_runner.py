@@ -1113,7 +1113,17 @@ def test_case_env_reaches_engine_workers_and_is_restored(
     assert os.environ["MV2_TEST_ENGINE"] == "original"
 
 
-def test_expand_case_expands_models_root_in_benchmark_evaluator_kwargs() -> None:
+def test_expand_case_expands_models_root_in_benchmark_evaluator_kwargs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(_REPO / "tests"))
+    monkeypatch.syspath_prepend(str(_REPO / "tests/integration"))
+    monkeypatch.setenv("LLM_MODELS_ROOT", str(tmp_path))
+    monkeypatch.setenv("INTEGRATION_TEST", "0")
+    monkeypatch.delenv("TRTLLM_ACCURACY_NO_REFERENCE", raising=False)
+    from defs.accuracy import accuracy_core
+    from defs.accuracy.modeling_v2 import _e2e as runner
+
     doc = _document(
         cases=[
             {
@@ -1129,14 +1139,40 @@ def test_expand_case_expands_models_root_in_benchmark_evaluator_kwargs() -> None
                             "dataset_path": "${LLM_MODELS_ROOT}/datasets/mmlu",
                             "num_samples": 16,
                         },
+                        "reference_entry": {"accuracy": 80.0, "num_samples": 16},
                     }
                 ],
             }
         ]
     )
-    case = e2e.parse_cases(doc)[0]
-    expanded = e2e.expand_case(case, lambda: "/models")
+    case = runner.parse_cases(doc)[0]
+    expanded = runner.expand_case(case, lambda: str(tmp_path))
+    expected_path = str(tmp_path / "datasets/mmlu")
     assert expanded["datasets"][0]["evaluator_kwargs"] == {
-        "dataset_path": "/models/datasets/mmlu",
+        "dataset_path": expected_path,
         "num_samples": 16,
     }
+
+    seen_kwargs: dict[str, Any] = {}
+
+    class StubEvaluator:
+        def __init__(self, **kwargs: Any) -> None:
+            seen_kwargs.update(kwargs)
+            self.num_samples = kwargs["num_samples"]
+            self.evaluated_samples = kwargs["num_samples"]
+
+        def evaluate(self, llm: Any, sampling_params: Any, streaming: bool, **kwargs: Any) -> float:
+            return 85.0
+
+    monkeypatch.setattr(accuracy_core.MMLU, "EVALUATOR_CLS", StubEvaluator)
+    llm = SimpleNamespace(
+        args=SimpleNamespace(
+            dtype="auto",
+            speculative_config=None,
+            quant_config=SimpleNamespace(quant_algo=None, kv_cache_quant_algo=None),
+        )
+    )
+    outcome = runner._run_benchmark(llm, expanded, {}, expanded["datasets"][0])
+    assert outcome.passed, outcome.detail
+    assert seen_kwargs["dataset_path"] == expected_path
+    assert seen_kwargs["num_samples"] == 16
