@@ -1,0 +1,129 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU-only unit tests for MiniMax-H3 V2 cross-step AdaLN precompute and layout-info fast paths."""
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.transformer import (
+    MiniMaxH3Transformer3DModel,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import (
+    MINIMAX_H3_TEXT_TAG,
+    build_packed_sequence,
+    build_row_timesteps,
+)
+
+from .test_minimax_h3_transformer import _initialize_weights, _make_model_config
+
+
+@pytest.mark.cpu_only
+def test_prepare_adaln_plan_and_layout_info_match_unbatched_forward():
+    cfg = _make_model_config(num_layers=2, num_refiner_layers=1)
+    model = MiniMaxH3Transformer3DModel(cfg).eval()
+    _initialize_weights(model)
+
+    layout = build_packed_sequence(
+        torch.full((4,), MINIMAX_H3_TEXT_TAG, dtype=torch.long),
+        video_frames=2,
+        video_height=2,
+        video_width=2,
+        audio_frames=3,
+        patch_size=(1, 2, 2),
+    )
+    ts_plan = [
+        build_row_timesteps(layout, 0.0, 0.0, 0.1, 1.0),
+        build_row_timesteps(layout, 0.25, 0.35, 0.25, 1.0),
+        build_row_timesteps(layout, 0.75, 0.85, 0.75, 1.0),
+    ]
+    g = torch.Generator().manual_seed(11)
+    prompt = torch.randn((1, 4, cfg.pretrained_config.text_dim), generator=g, dtype=torch.bfloat16)
+    v_lat = torch.randn(
+        (1, layout.video_indices.numel(), cfg.pretrained_config.video_patch_dim),
+        generator=g,
+        dtype=torch.float32,
+    )
+    a_lat = torch.randn(
+        (1, layout.audio_indices.numel(), cfg.pretrained_config.audio_in_channels),
+        generator=g,
+        dtype=torch.float32,
+    )
+
+    with torch.inference_mode():
+        ctx_plain = model.prepare_static_context(prompt, layout.position_ids)
+        ctx_fast = model.prepare_static_context(prompt, layout.position_ids)
+        info = model.attach_layout_info(
+            ctx_fast,
+            token_tags=layout.token_tags,
+            video_indices=layout.video_indices,
+            audio_indices=layout.audio_indices,
+            text_indices=layout.text_indices,
+            num_condition_video_rows=layout.num_condition_video_rows,
+            timestep_plan=ts_plan,
+            cpu_timestep_plan=ts_plan,
+        )
+        assert info.pack_kind == "t2va"
+
+        adaln_plan = model.prepare_adaln_plan([u for u, _ in ts_plan])
+        assert adaln_plan is not None and len(adaln_plan) == len(ts_plan)
+
+        for step_idx, (u_ts, ts_idx) in enumerate(ts_plan):
+            v_ref, a_ref = model(
+                hidden_states=v_lat,
+                audio_hidden_states=a_lat,
+                encoder_hidden_states=None,
+                timestep=torch.tensor([1.0 - 0.25 * step_idx]),
+                conditioning_timesteps=u_ts,
+                timestep_indices=ts_idx,
+                token_tags=layout.token_tags,
+                position_ids=None,
+                video_indices=layout.video_indices,
+                audio_indices=layout.audio_indices,
+                text_indices=layout.text_indices,
+                return_dict=False,
+                static_context=ctx_plain,
+            )
+            v_opt, a_opt = model(
+                hidden_states=v_lat,
+                audio_hidden_states=a_lat,
+                encoder_hidden_states=None,
+                timestep=torch.tensor([1.0 - 0.25 * step_idx]),
+                conditioning_timesteps=u_ts,
+                timestep_indices=ts_idx,
+                token_tags=layout.token_tags,
+                position_ids=None,
+                video_indices=layout.video_indices,
+                audio_indices=layout.audio_indices,
+                text_indices=layout.text_indices,
+                return_dict=False,
+                static_context=ctx_fast,
+                precomputed_adaln=adaln_plan[step_idx],
+            )
+            torch.testing.assert_close(v_opt, v_ref, rtol=1e-2, atol=1e-2)
+            torch.testing.assert_close(a_opt, a_ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.cpu_only
+def test_attach_layout_info_rejects_out_of_range_token_tags():
+    cfg = _make_model_config(num_layers=1, num_refiner_layers=0)
+    model = MiniMaxH3Transformer3DModel(cfg).eval()
+    layout = build_packed_sequence(
+        torch.full((2,), MINIMAX_H3_TEXT_TAG, dtype=torch.long),
+        video_frames=1,
+        video_height=2,
+        video_width=2,
+        audio_frames=1,
+        patch_size=(1, 2, 2),
+    )
+    prompt = torch.zeros((1, 2, cfg.pretrained_config.text_dim), dtype=torch.bfloat16)
+    ctx = model.prepare_static_context(prompt, layout.position_ids)
+    bad_tags = layout.token_tags.clone()
+    bad_tags[0] = 99
+    with pytest.raises(ValueError, match="token_tags"):
+        model.attach_layout_info(
+            ctx,
+            token_tags=bad_tags,
+            video_indices=layout.video_indices,
+            audio_indices=layout.audio_indices,
+            text_indices=layout.text_indices,
+        )

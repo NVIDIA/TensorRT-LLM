@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 
+from .dense_attention import PADDED_ATTENTION
+
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 
@@ -114,7 +116,7 @@ def shard_refiner_inputs(
         if not supports_key_padding_mask:
             raise NotImplementedError(
                 "Padded token-refiner sequences require key_padding_mask support; "
-                "use VANILLA, FA4, TRTLLM or FLASHINFER."
+                f"use {PADDED_ATTENTION}."
             )
         if backend != "TRTLLM":
             # Attention caches use the mask version to detect changes.
@@ -135,6 +137,11 @@ def shard_dit_inputs(
     sharder: H3SequenceSharder,
     backend: str,
     supports_key_padding_mask: bool,
+    requires_trailing_padding: bool,
+    *,
+    has_existing_padding: bool | None = None,
+    valid_seq_len_if_padded: int | None = None,
+    has_interior_padding: bool | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -142,15 +149,23 @@ def shard_dit_inputs(
     tuple[torch.Tensor, torch.Tensor],
     torch.Tensor | None,
     int | None,
+    torch.Tensor,
 ]:
+    """Pad and shard the DiT inputs. The returned token tags cover the whole padded sequence,
+    which each attention call sees."""
     sequence_length = token_tags.shape[0]
     pad = _padding_to_multiple(sequence_length, sharder.size)
-    has_existing_padding = bool((token_tags < 0).any())
+    if has_existing_padding is None:
+        has_existing_padding = bool((token_tags < 0).any())
     valid_seq_len = None
     if backend == "TRTLLM" and (pad or has_existing_padding):
         valid_seq_len = sequence_length
         if has_existing_padding:
-            valid_seq_len = int((token_tags >= 0).sum().item())
+            valid_seq_len = (
+                valid_seq_len_if_padded
+                if valid_seq_len_if_padded is not None
+                else int((token_tags >= 0).sum().item())
+            )
     token_tags_for_mask = token_tags
     if pad:
         packed_hidden_states = _pad_tensor_dim(packed_hidden_states, 1, pad)
@@ -165,17 +180,21 @@ def shard_dit_inputs(
             raise NotImplementedError(
                 "Padded packed sequences (negative token_tags) need an attention "
                 "backend that honours key_padding_mask; the "
-                f"{backend} backend cannot express it. Use "
-                "VANILLA, FA4, TRTLLM or FLASHINFER."
+                f"{backend} backend cannot express it under this configuration. Use "
+                f"{PADDED_ATTENTION}."
             )
-        # FA4 seqused_k and TRTLLM prefix trimming require trailing padding.
-        # Ulysses appends padding in this layout.
-        if backend in ("FA4", "TRTLLM") and bool(
-            ((token_tags_for_mask[:-1] < 0) & (token_tags_for_mask[1:] >= 0)).any()
-        ):
-            raise NotImplementedError(
-                f"{backend} requires trailing packed-row padding; use VANILLA for interior padding."
+        # Ulysses appends trailing padding only, so interior padding depends only on the unpadded tags.
+        if requires_trailing_padding:
+            interior = (
+                has_interior_padding
+                if has_interior_padding is not None
+                else bool(((token_tags_for_mask[:-1] < 0) & (token_tags_for_mask[1:] >= 0)).any())
             )
+            if interior:
+                raise NotImplementedError(
+                    f"{backend} requires trailing packed-row padding; use VANILLA or unquantized "
+                    "FLASHINFER for interior padding."
+                )
         if backend != "TRTLLM":
             # Attention caches use the mask version to detect changes.
             with torch.inference_mode(False):
@@ -201,4 +220,5 @@ def shard_dit_inputs(
         rotary_emb,
         key_padding_mask,
         valid_seq_len,
+        token_tags_for_mask,
     )
