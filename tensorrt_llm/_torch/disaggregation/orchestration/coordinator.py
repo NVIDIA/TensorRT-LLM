@@ -676,14 +676,19 @@ class DisaggTransferCoordinator:
         )
 
     def agree_pp_handoff_stops(
-        self, cancellations: Set[int], timeouts: Set[int], ready: Set[int], failed: Set[int]
-    ) -> Tuple[Set[int], Set[int], Set[int], Set[int]]:
+        self,
+        cancellations: Set[int],
+        timeouts: Set[int],
+        ready: Set[int],
+        failed: Set[int],
+        pending: bool,
+    ) -> Tuple[Set[int], Set[int], Set[int], Set[int], bool]:
         """Agree on stop reasons and intersect retirement votes across a PP replica.
 
         Called before scheduling even by stages with no local deadline or abort.
         Attention-DP lanes own independent requests.
         """
-        vote = (cancellations, timeouts, ready, failed)
+        vote = (cancellations, timeouts, ready, failed, pending)
         if self._enable_attention_dp:
             local = self._dist.cp_allgather(vote) if self._dist.cp_size > 1 else [vote]
             votes = [v for stage in self._dist.pp_allgather(local) for v in stage]
@@ -697,7 +702,7 @@ class DisaggTransferCoordinator:
         drained -= aborted - set.intersection(*(v[0] for v in votes))
         # A failed shard determines the outcome, but all shards must still drain.
         committed_failures = set().union(*(v[3] for v in votes))
-        return aborted, expired, drained, committed_failures
+        return aborted, expired, drained, committed_failures, any(v[4] for v in votes)
 
     def align_gen_cancellation(
         self, ready: List[LlmRequest], active: List[LlmRequest], cancel_ids: List[int]
@@ -2129,9 +2134,14 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
         return False
 
     def agree_pp_handoff_stops(
-        self, cancellations: Set[int], timeouts: Set[int], ready: Set[int], failed: Set[int]
-    ) -> Tuple[Set[int], Set[int], Set[int], Set[int]]:
-        return cancellations, timeouts, ready, failed
+        self,
+        cancellations: Set[int],
+        timeouts: Set[int],
+        ready: Set[int],
+        failed: Set[int],
+        pending: bool,
+    ) -> Tuple[Set[int], Set[int], Set[int], Set[int], bool]:
+        return cancellations, timeouts, ready, failed, pending
 
     def align_gen_cancellation(
         self, ready: List[LlmRequest], active: List[LlmRequest], cancel_ids: List[int]

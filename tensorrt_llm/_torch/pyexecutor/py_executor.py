@@ -932,6 +932,8 @@ class PyExecutor:
     # Whether the overlap loop defers the KV cache close of finished
     # generation-only requests (kv_cache_config.defer_generation_only_release).
     _defer_generation_only_release = False
+    # Set only when the voting group agrees it can skip the PP handoff collective.
+    _pp_handoff_vote_idle = False
     # Whether the model forward runs under torch.compile; read once at construction.
     _uses_torch_compile = False
     # TLLM_BENCHMARK_REQ_QUEUES_SIZE schedule state; see _configure_benchmark_req_queues_size.
@@ -1514,6 +1516,7 @@ class PyExecutor:
         self._enable_remote_tail_adp = False
         self._remote_tail_phase = RemoteTailPhase.NONE
         self.active_requests: List[LlmRequest] = []
+        self._pp_handoff_vote_idle = self.dist.pp_size > 1 and self.kv_cache_transceiver is not None
         self.expected_num_active_requests = 0
         # Buffer for responses staged by rank-divergent paths (disagg transfer
         # completion, ADP error handling). With ADP, _enqueue_responses does a
@@ -11344,6 +11347,12 @@ class PyExecutor:
                 self._benchmark_stage_vote_pending = True
             else:
                 accepted_new_requests.append(req_item)
+                # Every stage sees this envelope before admission, validation or
+                # attention-DP placement can produce different local work.
+                if (self._pp_handoff_vote_idle and req_item.request is not None
+                        and req_item.request.request_type
+                        == RequestType.REQUEST_TYPE_GENERATION_ONLY):
+                    self._pp_handoff_vote_idle = False
 
         if finished_prefix_load_ids:
             self._defer_connector_load_cancellations()
@@ -13059,7 +13068,8 @@ class PyExecutor:
         coordinator owns timeout retirement instead. PP stages hold a stopped
         request out of scheduling until every owner agrees it can retire.
         """
-        if self.kv_cache_transceiver is None:
+        if self.kv_cache_transceiver is None or (pipeline_parallel and
+                                                 self._pp_handoff_vote_idle):
             return set()
         inflight_cancel = self.disagg.inflight_cancel_active()
         if inflight_cancel and not pipeline_parallel:
@@ -13111,10 +13121,18 @@ class PyExecutor:
         failed = []
         if pipeline_parallel:
             ready = {req.py_request_id for req in cancelled + timed_out}
-            aborted, expired, drained, failures = self.disagg.agree_pp_handoff_stops(
-                cancel_votes, timeout_votes, ready, failure_votes)
+            # The broadcast may precede activation by several iterations.
+            # A nonempty waiting queue conservatively keeps this group awake.
+            pending = bool(self.waiting_queue or previous_held) or any(
+                self._awaits_gen_handoff(req) or
+                (req.is_generation_only_request
+                 and req.state == LlmRequestState.DISAGG_TRANS_ERROR)
+                for req in self.active_requests)
+            aborted, expired, drained, failures, any_pending = self.disagg.agree_pp_handoff_stops(
+                cancel_votes, timeout_votes, ready, failure_votes, pending)
             stopping = aborted | expired
             held = stopping - drained
+            self._pp_handoff_vote_idle = not (any_pending or held)
             drained_failures = failures & drained & aborted
             cancelled, timed_out = [], []
             for req in self.active_requests if stopping else ():
