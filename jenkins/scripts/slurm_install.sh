@@ -23,9 +23,9 @@ bashUtilsPath="$(dirname "${BASH_SOURCE[0]}")/$(basename "${BASH_SOURCE[0]}" | s
 source "$bashUtilsPath"
 
 # The read helper (jenkins/scripts/fetch_build_artifact.sh) sits beside this script, under the same
-# per-job prefix. LLM_ARTIFACTS_PRIMARY, ARTIFACTORY_NETRC and ARTIFACTORY_CREDENTIAL_ID reach it
-# from the job script. fetchHelperPath is used after slurm_install_setup changes into
-# $resourcePathNode, so run or source this script by an absolute path.
+# per-job prefix. ARTIFACTORY_NETRC and ARTIFACTORY_CREDENTIAL_ID reach it from the job script.
+# fetchHelperPath is used after slurm_install_setup changes into $resourcePathNode, so run or
+# source this script by an absolute path.
 fetchHelperPath="$(dirname "${BASH_SOURCE[0]}")/$(basename "${BASH_SOURCE[0]}" | sed 's/slurm_install\.sh/fetch_build_artifact.sh/')"
 # The read helper's exit status for a transfer that still failed after its own retries, the one
 # failure of the helper that the download tries again. Its other failures, such as an absent package
@@ -39,7 +39,7 @@ FETCH_TRANSFER_FAILED=4
 # share the one file in the job workspace: each marks its download finished beside it and goes on to
 # install the package, and the node that finds every node of this run of the step finished deletes
 # it. No later step of the job downloads the package again. A run that Slurm requeues after the
-# deletion has no netrc, so its download fails whenever it needs artifactory.nvidia.com.
+# deletion has no netrc, so its download fails.
 remove_artifactory_netrc() {
     local netrc="${ARTIFACTORY_NETRC:-}"
     if [ -z "$netrc" ]; then
@@ -117,12 +117,6 @@ slurm_install_setup() {
             resourcePathNode=/tmp
             download_cpp_tests
             remove_artifactory_netrc
-            # mamba-ssm and causal-conv1d are compiled here rather than baked into the fat
-            # sqsh, as on the agent path in L0_Test.groovy: only Ray jobs pay for the build,
-            # and other stages keep the same environment as the non-fat path.
-            if [[ $pytestCommand == *--run-ray* ]]; then
-                retry_command --timeout 2700 bash "$resourcePathNode/TensorRT-LLM/src/jenkins/scripts/install_mamba.sh"
-            fi
         else
             cd "$resourcePathNode"
             archive_path="$resourcePathNode/$tarName"
@@ -155,9 +149,6 @@ slurm_install_setup() {
             llmSrcNode=$resourcePathNode/TensorRT-LLM/src
             retry_command --timeout 2700 bash -c "cd $llmSrcNode && pip3 install --retries 10 -r requirements-dev.txt"
             retry_command --timeout 2700 bash -c "cd $llmSrcNode && pip3 install --retries 10 -r requirements-grpc-smg.txt"
-            if [[ $pytestCommand == *--run-ray* ]]; then
-                retry_command --timeout 2700 bash "$llmSrcNode/jenkins/scripts/install_mamba.sh"
-            fi
             retry_command --timeout 2700 bash -c "cd $resourcePathNode && pip3 install --retries 10 --force-reinstall --no-deps TensorRT-LLM/tensorrt_llm-*.whl"
         fi
         llmSrcNode=$resourcePathNode/TensorRT-LLM/src

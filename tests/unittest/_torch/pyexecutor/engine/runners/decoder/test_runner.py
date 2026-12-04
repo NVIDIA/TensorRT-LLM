@@ -36,9 +36,11 @@ from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.utils import (
     get_model_extra_attrs,
     is_torch_compiling,
+    model_extra_attrs,
     set_per_request_prefill_cuda_graph_flag,
     torch_compiling,
 )
+from tensorrt_llm.mapping import Mapping
 
 if TYPE_CHECKING:
     from typing import Any
@@ -54,6 +56,7 @@ def _make_decoder_runner(
     runner_enabled: bool = True,
     private_decoder: bool = False,
     runtime_hooks: RuntimeHooks | None = None,
+    mapping: Mapping | None = None,
     **config_changes: Any,
 ) -> tuple[DecoderRunner, Mock, Mock, Mock, dict[str, object]]:
     config = decoder_config(
@@ -92,6 +95,7 @@ def _make_decoder_runner(
         model=model,
         backend=backend,
         get_runtime_tokens_per_gen_step=Mock(return_value=1),
+        mapping=mapping,
     )
     metadata = Mock()
     decoder._metadata.attn_metadata = metadata
@@ -320,6 +324,40 @@ def test_encoder_replay_with_context_logits(has_workspace: bool, has_processor: 
     torch.testing.assert_close(stored, hidden[3:5])
     (diff_logits,) = scoring.py_result.get_diff().context_logits_list
     assert diff_logits.data_ptr() == stored.data_ptr()
+
+
+@pytest.mark.cpu_only
+def test_full_context_logits_mixed_with_decode() -> None:
+    """Only B requests prompt scores. A and B both occupy their full token spans."""
+    engine, _, resources, _, _ = _make_decoder_runner(None)
+    engine._model.returns_full_context_logits = True
+    a, b, c = _make_request_stub(1, 3), _make_request_stub(2, 2), _make_request_stub(3)
+    for request in (a, b):
+        request.context_current_position = 0
+        request.context_remaining_length = request.context_chunk_size = request.py_prompt_len
+        request.py_result = Mock()
+    b.py_return_context_logits = b.py_context_logits_explicit = True
+    b.prepopulated_prompt_len = 0
+    b.py_prompt_logprobs = None
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [a, b]
+    batch.generation_requests = [c]
+
+    raw = torch.tensor(
+        [[8, 0, 0], [0, 7, 1], [1, 6, 0], [9, 1, 0], [0, 8, 2], [1, 0, 10]], dtype=torch.float32
+    )
+    engine._forward_step.return_value = {"logits": raw}
+    with patch("tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs.torch.cuda.Event"):
+        outputs = engine.forward(
+            ScheduledInputs(batch=batch, gather_context_logits=True), resource_manager=resources
+        )
+
+    a.py_result.append_context_logits.assert_not_called()
+    b.py_result.append_context_logits.assert_called_once()
+    torch.testing.assert_close(b.py_result.append_context_logits.call_args.args[0], raw[3:5])
+    assert outputs["context_logits_handled"]
+    torch.testing.assert_close(outputs["logits"], raw[[2, 4, 5]])
+    assert outputs["logits"][-1].argmax().item() == 2
 
 
 @pytest.mark.cpu_only
@@ -1069,6 +1107,7 @@ def test_prefill_compile_scopes_whole_model_forward(
         _model_caller=ModelCaller(model, prefill_compile_only=prefill_only),
         _eager_workspace_reclaimer=None,
         _moe_workspace_reclaimer=None,
+        _inputs=SimpleNamespace(moe_graph_padding=None),
     )
     monkeypatch.setattr(model_call_module, "get_model_extra_attrs", lambda: {})
     monkeypatch.setattr(
@@ -1089,6 +1128,37 @@ def test_prefill_compile_scopes_whole_model_forward(
         assert is_torch_compiling()
     expected = eligible if prefill_only else True
     assert observed == [expected] * (1 if raises else 2)
+
+
+@pytest.mark.cpu_only
+def test_model_forward_publishes_and_clears_moe_padding() -> None:
+    padding = torch.tensor([False, True])
+    observed = []
+    metadata = Mock()
+
+    def forward(*, attn_metadata: object) -> None:
+        assert attn_metadata is metadata
+        observed.append(model_call_module.get_model_extra_attrs()["moe_graph_padding"])
+
+    model = SimpleNamespace(
+        model_config=SimpleNamespace(extra_attrs={"moe_graph_padding": padding}),
+        forward=forward,
+    )
+    caller = ModelCaller(model)
+    inputs_holder = SimpleNamespace(moe_graph_padding=padding)
+    engine = SimpleNamespace(
+        _model_caller=caller,
+        _eager_workspace_reclaimer=None,
+        _moe_workspace_reclaimer=None,
+        _inputs=inputs_holder,
+    )
+    with model_extra_attrs({}):
+        DecoderRunner._model_forward(engine, is_dummy=False, attn_metadata=metadata)
+        inputs_holder.moe_graph_padding = None
+        DecoderRunner._model_forward(engine, is_dummy=False, attn_metadata=metadata)
+        caller(attn_metadata=metadata)
+    assert observed[0] is padding
+    assert observed[1:] == [None, None]
 
 
 @pytest.mark.cpu_only
@@ -1153,3 +1223,87 @@ def test_decoder_runner_forward_enters_model_context() -> None:
 
     engine._forward_decoder.assert_called_once_with(inputs, resources, is_dummy=False)
     assert get_model_extra_attrs() is None
+
+
+# A padded decode of one-model MTP with three draft tokens: 8 requests of 4 rows each, the
+# last 3 of them CUDA graph padding, so the forward's word is R/P = 5/8 over 32 rows.
+_LIVE_REAL, _LIVE_REQUESTS, _LIVE_ROWS_PER_REQUEST = 5, 8, 4
+
+
+def _padded_decode(
+    mapping: Mapping | None = None,
+) -> tuple[DecoderRunner, Mock, Mock, ScheduledInputs]:
+    """A runner whose graph batch pads ``_LIVE_REAL`` generation requests to ``_LIVE_REQUESTS``."""
+    key = KeyType(batch_size=_LIVE_REQUESTS, draft_len=0)
+    engine, backend, resources, _, _ = _make_decoder_runner(key, mapping=mapping)
+    requests = [_make_request_stub(i) for i in range(_LIVE_REQUESTS)]
+    for request in requests[_LIVE_REAL:]:
+        request.is_dummy = True
+    padded = ScheduledRequests()
+    padded.generation_requests = requests
+    backend.pad_batch.side_effect = lambda batch, *_args: nullcontext(padded)
+    graph_metadata = backend.maybe_get_cuda_graph.return_value[0]
+    graph_metadata.num_contexts = 0
+    graph_metadata.seq_lens = torch.full(
+        (_LIVE_REQUESTS,), _LIVE_ROWS_PER_REQUEST, dtype=torch.int32
+    )
+    batch = ScheduledRequests()
+    batch.generation_requests = requests[:_LIVE_REAL]
+    return engine, backend, resources, ScheduledInputs(batch=batch)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("is_dummy", [False, True])
+def test_decoder_writes_the_live_row_word_before_the_graph_runs(is_dummy: bool) -> None:
+    """The padded decode writes R/P once, before the replay; a dummy forward keeps every row."""
+    from tensorrt_llm._torch.moe import live_rows
+
+    engine, backend, resources, inputs = _padded_decode()
+    word = Mock()
+    engine._live_row_word = word
+    order = Mock()
+    order.attach_mock(word.write, "write")
+    order.attach_mock(backend.replay, "replay")
+    with patch(
+        "tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs.torch.cuda.Event",
+        return_value=Mock(),
+    ):
+        engine.forward(inputs, resource_manager=resources, is_dummy=is_dummy)
+    expected = live_rows.ALL_ROWS if is_dummy else live_rows.encode(_LIVE_REAL, _LIVE_REQUESTS)
+    word.write.assert_called_once_with(expected)
+    assert [call[0] for call in order.mock_calls][:2] == ["write", "replay"]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("helix", [False, True])
+def test_live_row_word_keeps_every_row_of_a_helix_cp_slice(helix: bool) -> None:
+    """Helix CP: each CP rank's MoE runs on a slice of the forward's rows, so it keeps them all."""
+    from tensorrt_llm._torch.moe import live_rows
+    from tensorrt_llm.mapping import CpType
+
+    if helix:
+        mapping = Mapping(
+            world_size=2,
+            tp_size=1,
+            cp_size=2,
+            cp_config={"cp_type": CpType.HELIX},
+            enable_attention_dp=True,
+        )
+    else:
+        mapping = Mapping(world_size=2, tp_size=2, enable_attention_dp=True)
+    engine, *_ = _make_decoder_runner(None, mapping=mapping)
+    # What the runner writes for the padded decode above.
+    engine._live_row_word.write(live_rows.encode(_LIVE_REAL, _LIVE_REQUESTS))
+    with (
+        patch.object(live_rows.LiveRowWord, "tensor", lambda word, device: word),
+        model_extra_attrs(engine._model.extra_attrs),
+    ):
+        word = live_rows.current_word("cuda:0")._value
+    rows = _LIVE_REQUESTS * _LIVE_ROWS_PER_REQUEST
+    if helix:
+        # CP rank 0 launches over rows 0-15 (requests 0-3, all real); read with the forward's
+        # word it would keep 16 / 8 * 5 = 10 of them.
+        assert live_rows.live_row_count(word, rows // 2) == rows // 2
+    else:
+        # A launch over the whole forward keeps the 20 rows of the 5 real requests.
+        assert live_rows.live_row_count(word, rows) == 20

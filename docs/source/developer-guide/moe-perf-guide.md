@@ -618,7 +618,7 @@ Every server of a DWDP group must set the same `enable_dense`: setup compares it
 
 ### MoE Perf Dashboard
 
-The **MoE Perf Dashboard** publishes MoE performance of typical workloads on key models. The recommended configuration in this guide is summarized from these sweeps. Browse it at [MoE Perf Dashboard](./moe-perf-dashboard.md).
+The **MoE Perf Dashboard** publishes the latest sweep results for typical workloads on key models. The backend recommendations in this guide are based on the `1.4.0rc3` sweeps. Browse it at [MoE Perf Dashboard](./moe-perf-dashboard.md).
 
 Covered Models with MoE Configuration:
 

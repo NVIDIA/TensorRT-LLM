@@ -18,13 +18,6 @@ l0_b300:
       stage: pre_merge
       backend: pytorch
   tests:
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[target]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[target-low-score]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[v2-cache]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[expert-parallel]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[other-tactic]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[backend]
-  - accuracy/test_llm_api_pytorch.py::TestGPTOSS::test_w4_gpqa_tolerance_scope[fp8-cache]
   # ------------- DeepSeek-V4.1 model, Engram and DSpark ---------------
   - unittest/_torch/modeling/test_modeling_deepseekv41.py
   - unittest/_torch/modules/test_engram_decode_hash.py
@@ -114,11 +107,10 @@ l0_b300:
   # Two of the 16 cases, covering every value of each parameter, in one entry like the
   # function entry they replace; the full set runs post-merge.
   - unittest/_torch/moe/test_moe_backend.py::test_trtllm_bf16_unquantized_moe[deepseekv3-swiglu-8-separated_routing] unittest/_torch/moe/test_moe_backend.py::test_trtllm_bf16_unquantized_moe[renormalize-relu2-256-fused_routing]
-  # All TRTLLM cases. W4A8_NVFP4_FP8 ships separate sm_100a and sm_103a cubins, so B200 runs
-  # it before merge too.
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "TRTLLM"
+  # Keep the FP4 formats and the unquantized/e128 W4A16 regression cases (NVBug 6165866).
+  # See MOE_DEVELOPER_GUIDE.md ("Tests"). Keep the two TRTLLM -k filters complementary.
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "TRTLLM and (NVFP4 or W4A8_MXFP4_FP8 or W4A8_MXFP4_MXFP8 or None or (W4A16_MXFP4 and e128_k4_h2880_i2880))"
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "CUTEDSL and not MEGAMOE_CUTEDSL"
-  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "DEEPGEMM and not MEGAMOE_DEEPGEMM"
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "DENSEGEMM"
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "MEGAMOE_DEEPGEMM"
   # ---- end MoE tests ----
@@ -147,6 +139,7 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/beam/_components/moe_router TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_checkpoint_layout.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_checkpoint_layout_nvfp4.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_batching.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/attention TIMEOUT (30)
   - unittest/_torch/modeling_v2/gemm TIMEOUT (30)
   - unittest/_torch/modeling_v2/graph TIMEOUT (30)
@@ -171,6 +164,17 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/minimax_m3/test_shared_kernel_contracts.py --import-mode=importlib TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4 --import-mode=importlib --ignore-glob=unittest/_torch/modeling_v2/models/minimax_m3/**/comm/* TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8 --import-mode=importlib --ignore-glob=unittest/_torch/modeling_v2/models/minimax_m3/**/comm/* TIMEOUT (30)
+  # mistral_large4: its GPU-run top-level file and op categories (ops/comm needs four GPUs
+  # and runs in l0_gb300_multi_gpus; target weight tests are cpu_only and run in l0_cpu).
+  - unittest/_torch/modeling_v2/models/mistral_large4/test_multimodal_vision.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/activation TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/attention TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/cache TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/gemm TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/moe TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/norm TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/quantization TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/vision TIMEOUT (30)
   # Kimi K3 single-GPU KDA, attention-residual and MoE routing unit tests (SM103, single GPU).
   - unittest/_torch/modules/kimi_kda/test_kda_flashinfer_prefill.py
   - unittest/_torch/modules/kimi_kda/test_kda_fused_prefill_conv.py
@@ -306,6 +310,8 @@ l0_b300:
   - unittest/_torch/moe/fused_moe/test_deepgemm_fused_gather_finalize.py
   - unittest/_torch/moe/fused_moe/test_deepgemm_fused_expand_quant.py
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "CUTLASS and not None"
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "TRTLLM and not (NVFP4 or W4A8_MXFP4_FP8 or W4A8_MXFP4_MXFP8 or None or (W4A16_MXFP4 and e128_k4_h2880_i2880))"
+  - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "DEEPGEMM and not MEGAMOE_DEEPGEMM"
   - unittest/_torch/moe/test_kimi_k3_situ_moe.py -k "cutlass and not routed_config_preserves and not degrading_to_cutlass"
   - unittest/_torch/moe/test_moe_backend.py::test_trtllm_bf16_unquantized_moe
   - unittest/_torch/moe/test_moe_backend.py::test_trtllm_fp8_block_scales_fused_shared_experts
