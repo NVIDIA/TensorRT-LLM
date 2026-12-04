@@ -78,12 +78,56 @@ entry: Any = None
 RANK = 0
 WORLD = 1
 GROUP: List[int] = [0]
+# The entry's own cells, then each target's (`_target_cells`).
+CELLS: Tuple[Any, ...] = ()
 # The engine's own cross-rank synchronisation object, built from the real
 # Mapping a serving engine builds under attention data parallelism. Bound in
 # the rank body for the same reason as the rest.
 HOST_GROUP: Any = None
 SUBGROUPS: Dict[Tuple[int, ...], Any] = {}
 PG_BOXED: Any = None
+
+
+def _target_cells() -> Dict[str, Tuple[Any, ...]]:
+    """`TARGET_CELLS`: the shapes each shipped target calls this entry with, by
+    target directory under `models/`. The entry's own `CELLS` are the op's
+    whoever calls it.
+
+    A function the rank body calls: `Cell` lives in tensorrt_llm, which the
+    launcher must not import.
+    """
+    from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
+
+    # Ergo under attention DP gathers every rank's rows for the routed
+    # experts: bf16 at hidden 8192, `sizes=None` once each rank has padded to
+    # the group's largest row count. The group is every rank: 4 or 8 in one
+    # node, 8 over two GB300 trays, 16 over four. A run certifies the group
+    # size it is launched at.
+    ergo = dict(trailing=(8192,), dtype=torch.bfloat16, sizes=None)
+    return {
+        "ergo/ergo_mxfp4__sm_103__default": (
+            Cell(
+                why="ergo attention DP, decode: one row per rank, hidden 8192",
+                spec=dict(rows=1, **ergo),
+            ),
+            Cell(
+                why="ergo attention DP, a DSpark verify step of one request per rank: 9 rows",
+                spec=dict(rows=9, **ergo),
+            ),
+            Cell(
+                why="ergo attention DP, a DSpark verify step of 8 requests per rank: 72 rows",
+                spec=dict(rows=72, **ergo),
+            ),
+            Cell(
+                why="ergo attention DP, a 2048-row prefill chunk per rank",
+                spec=dict(rows=2048, **ergo),
+            ),
+            Cell(
+                why="ergo attention DP, a max_num_tokens prefill chunk per rank: 16384 rows",
+                spec=dict(rows=16384, **ergo),
+            ),
+        ),
+    }
 
 
 def _host_allgather(obj: Any) -> List[Any]:
@@ -353,7 +397,7 @@ def check_cuda_graph_captures_a_cold_first_call() -> None:
 
 
 def check_certified_cells() -> None:
-    """Drive the entry's own cell list, inside `validating`.
+    """Drive `entry.allgather.CELLS` and the targets' cells, inside `validating`.
 
     The other checks in this file say things no cell can -- CUDA graph
     behaviour, call-order disagreement, which stream the call lands on. This one
@@ -361,7 +405,7 @@ def check_certified_cells() -> None:
     certified over, the gather is the concatenation, and the guard admits the
     input a shipped target passes.
     """
-    for i, cell in enumerate(entry.allgather.CELLS):
+    for i, cell in enumerate(CELLS):
         spec = cell.spec
         rows, trailing, dtype = spec["rows"], spec["trailing"], spec["dtype"]
         seed = 9000 + 13 * i
@@ -940,7 +984,8 @@ CHECKS = (
 def _run_one_rank(device: Optional[int] = None) -> int:
     """Body of one spawned rank: run every test; a failing rank exits nonzero
     and the launcher kills its siblings."""
-    global RANK, WORLD, GROUP, HOST_GROUP, SUBGROUPS, PG_BOXED, allgather, validating, entry
+    global RANK, WORLD, GROUP, HOST_GROUP, SUBGROUPS, PG_BOXED, CELLS
+    global allgather, validating, entry
     os.environ.setdefault("TLLM_DISABLE_MPI", "1")
     rank = int(os.environ["RANK"])
     world = int(os.environ["WORLD_SIZE"])
@@ -961,7 +1006,7 @@ def _run_one_rank(device: Optional[int] = None) -> int:
     # the certified shape, and the wrapper hands the boxed group to the _pg
     # symbol -- the same routing the product's non-MPI mode does in
     # _torch/distributed/ops.py. The partial is only the call surface: the
-    # guard is armed on the entry itself, and `reference` and
+    # guard is armed on the entry itself, and `reference` and the entry's own
     # `CELLS` are read off `entry.allgather` directly.
     PG_BOXED = dist.distributed_c10d._get_default_group().boxed()
     allgather = functools.partial(entry.allgather, process_group=PG_BOXED)
@@ -972,9 +1017,11 @@ def _run_one_rank(device: Optional[int] = None) -> int:
     # to these rank processes; the pytest process that launched them never sees
     # it, which is what its own sys.path check is there to protect.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from _cells import certified_cells
     from _validating import validating as _validating_cm
 
     validating = _validating_cm
+    CELLS = certified_cells(entry.allgather, _target_cells())
     RANK = rank
     WORLD = world
     GROUP = list(range(WORLD))

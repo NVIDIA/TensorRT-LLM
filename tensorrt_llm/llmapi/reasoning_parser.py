@@ -156,6 +156,12 @@ class ReasoningParserFactory:
         return bool(entry
                     and getattr(entry[0], "needs_raw_special_tokens", False))
 
+    @classmethod
+    def thinking_bad_words(cls, reasoning_parser: str) -> tuple[str, ...]:
+        """See ``BaseReasoningParser.thinking_bad_words``."""
+        entry = cls._parsers.get(reasoning_parser.lower())
+        return tuple(entry[0].thinking_bad_words) if entry else ()
+
 
 class BaseReasoningParser(ABC):
 
@@ -176,6 +182,13 @@ class BaseReasoningParser(ABC):
     resolves_thinking_from_prompt: ClassVar[bool] = False
     reasoning_start: ClassVar[str]
     reasoning_end: ClassVar[str]
+
+    # Token sequences the model must not write at the reasoning block the
+    # prompt opens, as text the tokenizer encodes: the last token of an entry
+    # is banned where the tokens before it end the sequence, the prompt
+    # included. The chat endpoint adds them to a request's bad words where the
+    # deployment applies bad words on the device (``add_thinking_bad_words``).
+    thinking_bad_words: ClassVar[tuple[str, ...]] = ()
 
     @classmethod
     def resolve_unmarked_prompt(cls, tail: str) -> Optional[bool]:
@@ -724,6 +737,7 @@ MODEL_TYPE_TO_REASONING_PARSER: dict[str, str] = {
     "deepseek_v4": "deepseek_v4",
     "deepseek_v41": "deepseek_v41",
     "deepseek_v41_text": "deepseek_v41",
+    "ergo": "ergo",
     "nemotron_h": "nemotron-v3",
     "nemotron_h_puzzle": "nemotron-v3",
     "nemotron_h_omni": "nemotron-v3",
@@ -1743,6 +1757,7 @@ class KimiK31ReasoningParser(KimiK3ReasoningParser):
 # class it has not defined yet. The classes are re-exported lazily below so
 # callers can import every parser from this module.
 _MODEL_REASONING_PARSERS = {
+    "ErgoReasoningParser": "tensorrt_llm.llmapi.reasoning.ergo",
     "MistralLarge4ReasoningParser":
     "tensorrt_llm.llmapi.reasoning.mistral_large_4",
     "MuseSparkReasoningParser": "tensorrt_llm.llmapi.reasoning.musespark",

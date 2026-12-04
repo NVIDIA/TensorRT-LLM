@@ -155,8 +155,10 @@ class Allreduce(OpWrapper):
     )
 
     note = """
-    Only `RESIDUAL_RMS_NORM` is certified: it is the one fusion the targets
-    call. `reference` also computes `NONE`; the quantizing fusions (FP8, NVFP4
+    Two modes are certified. `RESIDUAL_RMS_NORM` is the one fusion the targets
+    call, at the cells above. `NONE` is the plain sum, with `residual` and
+    `norm_weight` None: the Ergo target calls it, and its cells are in the
+    certification matrix, keyed by target. The quantizing fusions (FP8, NVFP4
     outputs) are not modelled.
 
     The cells run the `_pg` symbol, because the certification matrix starts its

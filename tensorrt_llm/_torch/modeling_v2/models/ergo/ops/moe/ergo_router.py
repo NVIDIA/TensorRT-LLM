@@ -1,0 +1,230 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Ergo's router: sigmoid scores, a bias that steers the choice, renormalized top-k weights.
+
+    scores  = sigmoid(logits)                              logits = x @ gate_kernel, fp32
+    ids     = top_k(scores + router_bias)
+    weights = scores[ids] / sum(scores[ids]) * routed_scaling_factor
+
+The bias chooses the experts and never reaches the weights: the weights are gathered from the
+unbiased scores. Every rank that holds the same `x` computes the same ids, which is what lets
+each rank run only its own experts on them.
+
+Two entries:
+
+* `ergo_router` starts at the logits and is one kernel a step: a program sorts one token's
+  biased scores and writes its ids and weights.
+* `ergo_router_logits` computes the logits of a few rows as fp32 dot products, one program per
+  token and expert block. A decode step has too few rows for a GEMM library call to pay off.
+
+A ModelCore computes the logits of a larger step with `gemm/cublas_mm` at an fp32 output, an
+IEEE fp32 accumulation of the bf16 operands; a plain torch fp32 product is TF32 on this
+hardware, about 1e-3 relative, enough to swap two experts whose scores are close.
+"""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+
+_ROUTER_WARPS = 4
+# The sort key keeps an expert id in its low 8 bits.
+_MAX_EXPERTS = 256
+
+
+@triton.jit
+def _router_kernel(
+    logits_ptr,  # [T, EXPERTS] fp32
+    bias_ptr,  # [EXPERTS] fp32
+    ids_ptr,  # [T, TOP_K] int32
+    weights_ptr,  # [T, TOP_K] fp32
+    scale,
+    EXPERTS: tl.constexpr,
+    TOP_K: tl.constexpr,
+):
+    """Top-k of `sigmoid(logits) + bias`, weighted by the unbiased scores renormalized to sum
+    to `scale`. Picks come out in descending order; an exact tie goes to the lowest id."""
+    tl.static_assert(EXPERTS <= 256)
+    row = tl.program_id(0)
+    expert = tl.arange(0, EXPERTS)
+    scores = tl.sigmoid(tl.load(logits_ptr + row * EXPERTS + expert))
+    ranked = scores + tl.load(bias_ptr + expert)
+    # Both signed zeros must sort as one value before the id breaks the tie.
+    ranked = tl.where(ranked == 0.0, 0.0, ranked)
+    bits = ranked.to(tl.uint32, bitcast=True)
+    ordered = tl.where((bits >> 31) != 0, ~bits, bits ^ 0x80000000).to(tl.uint32)
+    keys = (ordered.to(tl.uint64) << 32) | (255 - expert).to(tl.uint64)
+    sorted_keys = tl.sort(keys, descending=True)
+    ids = 255 - (sorted_keys & 0xFFFFFFFF).to(tl.int32)
+    picked = tl.gather(scores, ids, axis=0)
+    picked = tl.where(expert < TOP_K, picked, 0.0)
+    weights = tl.div_rn(picked, tl.sum(picked, axis=0)) * scale
+    tl.store(ids_ptr + row * TOP_K + expert, ids, expert < TOP_K)
+    tl.store(weights_ptr + row * TOP_K + expert, weights, expert < TOP_K)
+
+
+@triton.jit
+def _router_logits_kernel(
+    x_ptr,  # [T, HIDDEN] activation dtype
+    weight_ptr,  # [EXPERTS, HIDDEN] activation dtype: one expert's router row after another
+    out_ptr,  # [T, EXPERTS] fp32
+    EXPERTS: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """`ROWS` experts' logits of one token: fp32 dot products of the token with each router row."""
+    token = tl.program_id(0)
+    expert = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
+    offs = tl.arange(0, HIDDEN)
+    x = tl.load(x_ptr + token * HIDDEN + offs).to(tl.float32)
+    weight = tl.load(
+        weight_ptr + expert[:, None] * HIDDEN + offs[None, :], expert[:, None] < EXPERTS, other=0.0
+    ).to(tl.float32)
+    tl.store(
+        out_ptr + token * EXPERTS + expert, tl.sum(weight * x[None, :], axis=1), expert < EXPERTS
+    )
+
+
+class ErgoRouter(OpWrapper):
+    """`logits` `[T, E]` fp32, `router_bias` `[E]` fp32 ->
+    `(ids [T, top_k] int32, weights [T, top_k] fp32)`."""
+
+    ARCHS = frozenset({Arch.SM_103})
+
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="the model's router at a prefill step",
+            spec=dict(tokens=513, experts=256, top_k=8, scale=2.8284271247461903),
+        ),
+        Cell(
+            why="one decode token",
+            spec=dict(tokens=1, experts=256, top_k=8, scale=2.8284271247461903),
+        ),
+    )
+
+    note = """
+    One Triton program a token, fp32. `reference` is the same arithmetic in fp64 with torch's
+    top-k, so the two can pick different experts only where two biased scores are within an
+    fp32 rounding of each other. A token's ids come out in descending order of its biased
+    scores, and two scores that are exactly equal go to the lower id first. At most 256
+    experts: the sort key holds an id in eight bits.
+    """
+
+    def __call__(
+        self,
+        logits: torch.Tensor,
+        router_bias: torch.Tensor,
+        top_k: int,
+        routed_scaling_factor: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        tokens, experts = logits.shape
+        ids = torch.empty((tokens, top_k), dtype=torch.int32, device=logits.device)
+        weights = torch.empty((tokens, top_k), dtype=torch.float32, device=logits.device)
+        _router_kernel[(tokens,)](
+            logits,
+            router_bias,
+            ids,
+            weights,
+            routed_scaling_factor,
+            EXPERTS=experts,
+            TOP_K=top_k,
+            num_warps=_ROUTER_WARPS,
+        )
+        return ids, weights
+
+    def reference(
+        self,
+        logits: torch.Tensor,
+        router_bias: torch.Tensor,
+        top_k: int,
+        routed_scaling_factor: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The same arithmetic in fp64, plain torch."""
+        scores = torch.sigmoid(logits.double())
+        ids = torch.topk(scores + router_bias.double(), k=top_k, dim=-1).indices
+        weights = scores.gather(1, ids)
+        weights = weights / weights.sum(dim=-1, keepdim=True) * routed_scaling_factor
+        return ids.to(torch.int32), weights.float()
+
+    def is_valid(
+        self,
+        logits: torch.Tensor,
+        router_bias: torch.Tensor,
+        top_k: int,
+        routed_scaling_factor: float,
+    ) -> None:
+        assert logits.dtype == torch.float32 and logits.dim() == 2, (
+            "logits are fp32 [T, E]: bf16 logits lose the differences the top-k decides on"
+        )
+        assert logits.is_contiguous(), "logits are a contiguous [T, E]"
+        assert router_bias.dtype == torch.float32 and router_bias.shape == (logits.shape[1],)
+        assert 0 < top_k <= logits.shape[1]
+        assert logits.shape[1] <= _MAX_EXPERTS, "the kernel sorts at most 256 experts"
+
+
+class ErgoRouterLogits(OpWrapper):
+    """`x` `[T, H]` and `weight_rows` `[E, H]` in the activation dtype ->
+    `x @ weight_rows.T` accumulated in fp32, `[T, E]` fp32."""
+
+    ARCHS = frozenset({Arch.SM_103})
+
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="one decode token against the model's 256 router rows",
+            spec=dict(tokens=1, experts=256, hidden=8192),
+        ),
+        Cell(
+            why="a speculative decode step: the anchor and eight draft tokens of one request",
+            spec=dict(tokens=9, experts=256, hidden=8192),
+        ),
+        Cell(
+            why="the largest step the ModelCore sends here",
+            spec=dict(tokens=15, experts=256, hidden=8192),
+        ),
+    )
+
+    note = """
+    For a few rows only: a program is one token and one or two experts, so the work grows with
+    `T * E` programs where a GEMM tiles it. `weight_rows` is the router weight as stored,
+    `[experts, hidden]` rows, not the column-major view `gemm/cublas_mm` takes. Fused
+    multiply-add is off, so each product is rounded before it is summed.
+    """
+
+    def __call__(self, x: torch.Tensor, weight_rows: torch.Tensor) -> torch.Tensor:
+        tokens, hidden = x.shape
+        experts = weight_rows.shape[0]
+        out = torch.empty((tokens, experts), dtype=torch.float32, device=x.device)
+        # Experts a program and warps a program, as measured for these shapes on GB300.
+        rows, warps = (1, 16) if tokens <= 2 else (2, 4)
+        _router_logits_kernel[(tokens, experts // rows)](
+            x,
+            weight_rows,
+            out,
+            EXPERTS=experts,
+            HIDDEN=hidden,
+            ROWS=rows,
+            num_warps=warps,
+            enable_fp_fusion=False,
+        )
+        return out
+
+    def reference(self, x: torch.Tensor, weight_rows: torch.Tensor) -> torch.Tensor:
+        """fp64 products and sums, rounded once to fp32."""
+        with true_fp32_matmul():
+            return (x.double() @ weight_rows.double().t()).float()
+
+    def is_valid(self, x: torch.Tensor, weight_rows: torch.Tensor) -> None:
+        assert x.dim() == 2 and x.is_contiguous(), "x is a contiguous [T, H]"
+        assert weight_rows.is_contiguous() and weight_rows.shape[1] == x.shape[1], (
+            "weight_rows is the router weight as contiguous [E, H] rows"
+        )
+        assert weight_rows.dtype == x.dtype, "both operands are in the activation dtype"
+        assert weight_rows.shape[0] % 2 == 0, "a program holds two experts once T is over 2"
+        assert x.shape[1] & (x.shape[1] - 1) == 0, "the hidden size is a power of two"
+
+
+ergo_router = ErgoRouter()
+ergo_router_logits = ErgoRouterLogits()

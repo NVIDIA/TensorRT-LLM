@@ -40,6 +40,12 @@ l0_gb300_multi_gpus:
   - accuracy/modeling_v2/gpt_oss/gpt_oss_120b__sm_10x__default/test_accuracy.py::TestModelingV2GptOss120bSm10xDefault::test_gsm8k[tp2]
   - accuracy/modeling_v2/gpt_oss/gpt_oss_120b__sm_10x__default/test_accuracy.py::TestModelingV2GptOss120bSm10xDefault::test_gsm8k[tp4_ep4]
   - accuracy/modeling_v2/gpt_oss/gpt_oss_120b__sm_10x__default/test_accuracy.py::TestModelingV2GptOss120bSm10xDefault::test_gsm8k[dep4_moetp2_ep2]
+  # Ergo modeling_v2 ModelCore (MXFP4 experts, sm_103), the whole model on four GB300 GPUs: GSM8K under
+  # attention TP and attention DP, and with DSpark over an FP8 KV cache plus its acceptance gate. A case
+  # loads the 583 GiB checkpoint and runs about 25 minutes.
+  - accuracy/modeling_v2/ergo/ergo_mxfp4__sm_103__default/test_accuracy.py::TestModelingV2ErgoMxfp4Sm103Default::test_gsm8k[tep4] TIMEOUT (60)
+  - accuracy/modeling_v2/ergo/ergo_mxfp4__sm_103__default/test_accuracy.py::TestModelingV2ErgoMxfp4Sm103Default::test_gsm8k[dep4] TIMEOUT (60)
+  - accuracy/modeling_v2/ergo/ergo_mxfp4__sm_103__default/test_accuracy.py::TestModelingV2ErgoMxfp4Sm103Default::test_dspark8_fp8_kv_gsm8k_and_acceptance TIMEOUT (60)
   - accuracy/modeling_v2/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::test_gsm8k[tp4]
   - accuracy/modeling_v2/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::test_gsm8k[tp4_ep4]
   - accuracy/modeling_v2/deepseek_v3/r1_0528_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2DeepseekR10528Nvfp4Sm10xDefault::test_gsm8k[dep4_moetp4]

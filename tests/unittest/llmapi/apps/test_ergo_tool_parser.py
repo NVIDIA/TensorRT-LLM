@@ -1,0 +1,320 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Tests for the Ergo control-token tool-call format."""
+
+import json
+
+import pytest
+
+from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam, FunctionDefinition
+from tensorrt_llm.serve.tool_parser.ergo_parser import ErgoToolParser
+from tensorrt_llm.serve.tool_parser.tool_parser_factory import (
+    MODEL_TYPE_TO_TOOL_PARSER,
+    ToolParserFactory,
+    resolve_auto_tool_parser,
+)
+
+pytestmark = pytest.mark.cpu_only
+
+BOT, EOT = "<ctrl3>", "<ctrl4>"
+
+
+def _call(name, **arguments) -> str:
+    """One call as the model writes it: compact JSON between the two tokens."""
+    payload = json.dumps({"name": name, "arguments": arguments}, separators=(",", ":"))
+    return BOT + payload + EOT
+
+
+WEATHER = _call("get_weather", city="Paris", unit="celsius")
+SEARCH = _call("search_web", query="rain < 5 mm")
+
+WEATHER_CALL = ("get_weather", {"city": "Paris", "unit": "celsius"})
+SEARCH_CALL = ("search_web", {"query": "rain < 5 mm"})
+
+# (text, content, calls as (name, arguments)).
+REPLIES = [
+    (WEATHER, "", [("get_weather", {"city": "Paris", "unit": "celsius"})]),
+    (
+        "Let me check." + WEATHER,
+        "Let me check.",
+        [("get_weather", {"city": "Paris", "unit": "celsius"})],
+    ),
+    (
+        "Two lookups." + WEATHER + SEARCH,
+        "Two lookups.",
+        [
+            ("get_weather", {"city": "Paris", "unit": "celsius"}),
+            ("search_web", {"query": "rain < 5 mm"}),
+        ],
+    ),
+    (_call("get_time"), "", [("get_time", {})]),
+    ("It is 7 C and raining.", "It is 7 C and raining.", []),
+    ("1 < 2", "1 < 2", []),
+]
+
+
+@pytest.fixture
+def tools():
+    def tool(name, **properties):
+        parameters = {"type": "object", "properties": properties}
+        return ChatCompletionToolsParam(
+            type="function", function=FunctionDefinition(name=name, parameters=parameters)
+        )
+
+    return [
+        tool("get_weather", city={"type": "string"}, unit={"type": "string"}),
+        tool("search_web", query={"type": "string"}),
+        tool("get_time"),
+    ]
+
+
+def _whole(text, tools) -> tuple[str, list]:
+    result = ErgoToolParser().detect_and_parse(text, tools)
+    return result.normal_text, [(call.name, json.loads(call.parameters)) for call in result.calls]
+
+
+def _stream(increments, tools) -> tuple[ErgoToolParser, str, list]:
+    """The parser after finish(), and the content and calls a client assembles.
+
+    A call is (name, the arguments text it was sent).
+    """
+    parser = ErgoToolParser()
+    results = [parser.parse_streaming_increment(piece, tools) for piece in increments]
+    results.append(parser.finish(tools))
+    names, arguments = {}, {}
+    for result in results:
+        for call in result.calls:
+            if call.name:
+                assert call.tool_index not in names, f"tool {call.tool_index} named twice"
+                names[call.tool_index] = call.name
+            if call.parameters:
+                arguments[call.tool_index] = arguments.get(call.tool_index, "") + call.parameters
+    calls = [
+        (names.get(index), arguments.get(index, ""))
+        for index in sorted(names.keys() | arguments.keys())
+    ]
+    return parser, "".join(result.normal_text for result in results), calls
+
+
+def _streamed(increments, tools) -> tuple[str, list]:
+    """The content and calls a client assembles from the increments and finish()."""
+    _, content, calls = _stream(increments, tools)
+    return content, [(name, json.loads(arguments or "{}")) for name, arguments in calls]
+
+
+def _pieces(text, size) -> list[str]:
+    return [text[start : start + size] for start in range(0, len(text), size)]
+
+
+@pytest.mark.parametrize(("text", "content", "calls"), REPLIES)
+def test_whole_text(tools, text, content, calls) -> None:
+    assert _whole(text, tools) == (content, calls)
+
+
+@pytest.mark.parametrize(("text", "content", "calls"), REPLIES)
+def test_stream_gives_the_whole_text_result_however_it_is_split(
+    tools, text, content, calls
+) -> None:
+    assert _streamed([text], tools) == (content, calls)
+    assert _streamed(list(text), tools) == (content, calls)
+    for cut in range(len(text) + 1):
+        assert _streamed([text[:cut], text[cut:]], tools) == (content, calls), cut
+
+
+def test_has_tool_call() -> None:
+    parser = ErgoToolParser()
+    assert parser.has_tool_call("text " + WEATHER)
+    assert not parser.has_tool_call('{"name":"get_weather","arguments":{}}')
+
+
+# Payloads that are not a call (not JSON, not an object, no string name): (payload, the reply around it).
+NOT_CALLS = [
+    "get_weather(city=Paris)",
+    '["get_weather"]',
+    '{"arguments":{"city":"Paris"}}',
+    '{"name":7}',
+    '{"name":"","arguments":{}}',
+    "",
+]
+
+
+@pytest.mark.parametrize("payload", NOT_CALLS)
+def test_a_payload_that_is_not_a_call_is_content(tools, payload) -> None:
+    """The reply is never empty because its call did not parse, and the calls after it are read."""
+    text = "Checking." + BOT + payload + EOT + SEARCH
+    expected = ("Checking." + payload, [("search_web", {"query": "rain < 5 mm"})])
+    assert _whole(text, tools) == expected
+    assert _streamed([text], tools) == expected
+    assert _streamed(list(text), tools) == expected
+    for cut in range(len(text) + 1):
+        assert _streamed([text[:cut], text[cut:]], tools) == expected, cut
+
+
+def test_a_payload_that_is_not_a_call_after_a_call_is_content(tools) -> None:
+    text = WEATHER + BOT + "not json" + EOT
+    expected = ("not json", [("get_weather", {"city": "Paris", "unit": "celsius"})])
+    assert _whole(text, tools) == expected
+    assert _streamed([text], tools) == expected
+    assert _streamed(list(text), tools) == expected
+
+
+def test_malformed_arguments_in_a_whole_reply_are_content(tools) -> None:
+    text = BOT + '{"name":"get_weather","arguments":MALFORMED}' + EOT + SEARCH
+    content, calls = _whole(text, tools)
+    assert content == '{"name":"get_weather","arguments":MALFORMED}'
+    assert calls == [("search_web", {"query": "rain < 5 mm"})]
+    assert _streamed([text], tools) == (content, calls)
+
+
+# Payloads that stream a name and then turn out not to be a call.
+BROKEN_AFTER_THE_NAME = [
+    '{"name":"get_weather","arguments":MALFORMED}',
+    '{"name":"get_weather","arguments":{"city":"Paris"',
+    '{"name":"get_weather","arguments":{"city":"Paris"},oops}',
+    '{"name":"get_weather","arguments":{"city":"Paris"},"parameters":{"city":"Rome"}}',
+]
+
+
+@pytest.mark.parametrize("payload", BROKEN_AFTER_THE_NAME)
+def test_a_call_that_breaks_after_its_name_was_streamed_ends_there(tools, payload) -> None:
+    """The client keeps the name and the arguments so far, and the call after it is read."""
+    text = "Checking." + BOT + payload + EOT + SEARCH
+    for size in (1, 3, 7):
+        parser, content, calls = _stream(_pieces(text, size), tools)
+        assert content == "Checking.", size
+        assert [name for name, _ in calls] == ["get_weather", "search_web"], size
+        assert json.dumps({"city": "Paris"}).startswith(calls[0][1]), size
+        assert json.loads(calls[1][1]) == {"query": "rain < 5 mm"}, size
+        assert (parser._buffer, parser._held) == ("", ""), size
+        again = parser.finish(tools)
+        assert (again.normal_text, again.calls) == ("", []), size
+    # One increment brings the whole payload before a name is reported, so it is content.
+    assert _streamed([text], tools) == _whole(text, tools)
+    assert _whole(text, tools) == ("Checking." + payload, [SEARCH_CALL])
+
+
+def test_a_call_that_breaks_after_its_name_does_not_hold_back_the_text_after_it(tools) -> None:
+    text = WEATHER + BOT + '{"name":"get_time","arguments":{"a":[1,' + EOT + " Done."
+    for size in (1, 3, 7):
+        parser, content, calls = _stream(_pieces(text, size), tools)
+        assert content == " Done.", size
+        assert [name for name, _ in calls] == ["get_weather", "get_time"], size
+        assert json.loads(calls[0][1]) == {"city": "Paris", "unit": "celsius"}, size
+        assert (parser._buffer, parser._held) == ("", ""), size
+
+
+# Replies with text outside their calls: (text, content, calls as (name, arguments)).
+TEXT_AROUND_CALLS = [
+    ("A" + WEATHER + " done.", "A done.", [WEATHER_CALL]),
+    ("A" + WEATHER + " then " + SEARCH + " done.", "A then  done.", [WEATHER_CALL, SEARCH_CALL]),
+    ("A" + WEATHER + " then" + BOT + '{"na', 'A then{"na', [WEATHER_CALL]),
+    (
+        "A" + BOT + "not json" + EOT + " then " + WEATHER + " done.",
+        "Anot json then  done.",
+        [WEATHER_CALL],
+    ),
+    # Text that opens a JSON value after a call does not change how the call is read.
+    (WEATHER + " see [b", " see [b", [WEATHER_CALL]),
+    (WEATHER + BOT + '{"a":[1,' + EOT, '{"a":[1,', [WEATHER_CALL]),
+    # A closing token without a call is dropped.
+    ("A" + EOT + " b" + WEATHER + " c" + EOT + " d", "A b c d", [WEATHER_CALL]),
+]
+
+
+@pytest.mark.parametrize(("text", "content", "calls"), TEXT_AROUND_CALLS)
+def test_text_outside_the_calls_is_content_in_both_modes(tools, text, content, calls) -> None:
+    assert _whole(text, tools) == (content, calls)
+    assert _streamed([text], tools) == (content, calls)
+    for size in (1, 3, 7):
+        assert _streamed(_pieces(text, size), tools) == (content, calls), size
+    for cut in range(len(text) + 1):
+        assert _streamed([text[:cut], text[cut:]], tools) == (content, calls), cut
+
+
+def test_a_call_cut_off_before_its_close_is_content(tools) -> None:
+    payload = '{"name":"get_weather","arguments":{"city":"Par'
+    assert _whole("Checking." + BOT + payload, tools) == ("Checking." + payload, [])
+
+
+def test_a_stream_cut_off_before_the_name_of_a_call_is_content(tools) -> None:
+    text = "Checking." + BOT + '{"na'
+    assert _streamed([text], tools) == ("Checking." + '{"na', [])
+    assert _streamed(list(text), tools) == ("Checking." + '{"na', [])
+
+
+def test_a_stream_cut_off_after_the_name_keeps_the_call(tools) -> None:
+    """The name went to the client already, so the call stays a call with the arguments so far."""
+    text = BOT + '{"name":"get_time","arguments":{'
+    parser = ErgoToolParser()
+    results = [parser.parse_streaming_increment(piece, tools) for piece in text]
+    results.append(parser.finish(tools))
+    assert [call.name for result in results for call in result.calls if call.name] == ["get_time"]
+    assert "".join(result.normal_text for result in results) == ""
+
+
+def test_parameters_key_is_read_as_arguments(tools) -> None:
+    text = BOT + '{"name":"search_web","parameters":{"query":"x"}}' + EOT
+    assert _whole(text, tools) == ("", [("search_web", {"query": "x"})])
+
+
+def test_an_undefined_tool_is_reported_with_index_minus_one(tools) -> None:
+    result = ErgoToolParser().detect_and_parse(_call("no_such_tool"), tools)
+    assert [(call.name, call.tool_index) for call in result.calls] == [("no_such_tool", -1)]
+
+
+def test_finish_releases_text_held_as_a_possible_marker(tools) -> None:
+    """A `<` that ends an increment waits for the next one; none comes."""
+    parser = ErgoToolParser()
+    assert parser.parse_streaming_increment("if a <", tools).normal_text == "if a "
+    assert parser.finish(tools).normal_text == "<"
+    assert parser.finish(tools).normal_text == ""
+
+
+def test_structure_info_frames_a_call_the_way_the_model_writes_it() -> None:
+    info = ErgoToolParser().structure_info()("get_weather")
+    assert info.trigger == BOT
+    call = info.begin + '{"city":"Paris"}' + info.end
+    assert call == _call("get_weather", city="Paris")
+
+
+def test_factory_and_auto_resolution(tmp_path) -> None:
+    assert isinstance(ToolParserFactory.create_tool_parser("ergo"), ErgoToolParser)
+    assert ErgoToolParser.needs_raw_special_tokens
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "ergo"}))
+    assert resolve_auto_tool_parser(str(tmp_path)) == MODEL_TYPE_TO_TOOL_PARSER["ergo"] == "ergo"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_turn_through_the_reasoning_parser_and_then_this_parser(tools, streaming) -> None:
+    """What the serving layer does with a raw turn: reasoning first, then the calls in its content."""
+    turn = "The user wants the weather.<ctrl2>Let me check." + WEATHER + SEARCH + "<ctrl100>"
+    reasoning_parser = ReasoningParserFactory.create_reasoning_parser("ergo")
+    if streaming:
+        deltas = [turn[start : start + 7] for start in range(0, len(turn), 7)]
+        parsed = [reasoning_parser.parse_delta(delta) for delta in deltas]
+        parsed.append(reasoning_parser.finish())
+        reasoning = "".join(result.reasoning_content for result in parsed)
+        content, calls = _streamed([result.content for result in parsed], tools)
+    else:
+        result = reasoning_parser.parse(turn)
+        reasoning = result.reasoning_content
+        content, calls = _whole(result.content, tools)
+    assert reasoning == "The user wants the weather."
+    assert content == "Let me check."
+    assert calls == [
+        ("get_weather", {"city": "Paris", "unit": "celsius"}),
+        ("search_web", {"query": "rain < 5 mm"}),
+    ]

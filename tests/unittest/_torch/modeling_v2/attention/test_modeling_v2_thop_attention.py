@@ -7549,6 +7549,68 @@ def _qwen4_prefill_chunk(base: dict) -> dict:
     )
 
 
+#: One rank of the Ergo ModelCore's attention call: packed-QKV causal GQA at head size 128,
+#: no sinks, rope applied outside, the paged-context path on. 16 q / 2 kv heads at attention
+#: TP4, 8 / 1 at TP8, all 64 / 8 under attention DP.
+_ERGO_TP4 = dict(
+    input_type=STANDARD,
+    num_heads=16,
+    num_kv_heads=2,
+    head_size=128,
+    v_head_dim=128,
+    sinks=False,
+    quant_mode=0,
+    mask_type=MASK_CAUSAL,
+    tokens_per_block=32,
+    use_paged_context_fmha=True,
+)
+_ERGO_TP8 = dict(_ERGO_TP4, num_heads=8, num_kv_heads=1)
+_ERGO_DP = dict(_ERGO_TP4, num_heads=64, num_kv_heads=8)
+#: The same call over an fp8-e4m3 pool at kv scale 1.0 (fp32 [1] scale tensors, quant_mode 128).
+_ERGO_FP8 = dict(quant_mode=QM_FP8_KV_CACHE, kv_scale=1.0)
+#: The window a local layer passes, and a global layer's (none: the op gets max_seq_len).
+_ERGO_LOCAL, _ERGO_GLOBAL = 512, None
+#: Query rows of one request in a DSpark verify step: the anchor and eight draft tokens.
+_ERGO_VERIFY = 9
+
+
+def _ergo_step(
+    base: dict,
+    window: Optional[int],
+    cached: tuple[int, ...],
+    new: tuple[int, ...],
+    num_contexts: int,
+    p: int = 1,
+    **overrides,
+) -> dict:
+    """One Ergo attention call: `cached` and `new` rows per sequence, contexts first, over a
+    pool with a page for every row and 32 unwritten pages."""
+    pages = sum(-(-(c + n) // base["tokens_per_block"]) for c, n in zip(cached, new))
+    return dict(
+        base,
+        window=window,
+        max_num_requests=max(4, len(new)),
+        num_blocks=pages + 32,
+        cached=cached,
+        new=new,
+        num_contexts=num_contexts,
+        predicted_tokens_per_seq=p,
+        **overrides,
+    )
+
+
+def _ergo_verify(base: dict, window: Optional[int], cached: tuple[int, ...], **overrides) -> dict:
+    """A DSpark verify step: one block of `_ERGO_VERIFY` rows per history in `cached`."""
+    return _ergo_step(
+        base, window, cached, (_ERGO_VERIFY,) * len(cached), 0, p=_ERGO_VERIFY, **overrides
+    )
+
+
+def _ergo_prefill_chunk(base: dict, window: Optional[int]) -> dict:
+    """max_num_tokens of fresh prefill: eight 2048-token contexts, 16384 q rows."""
+    return _ergo_step(base, window, (0,) * 8, (2048,) * 8, 8)
+
+
 # The shapes each shipped target calls this entry with, by target directory
 # under `models/`. The entry's own `CELLS` are the op's whoever calls it.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
@@ -7648,6 +7710,115 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
                 quant_mode=QM_FP8_KV_CACHE,
                 predicted_tokens_per_seq=4,
             ),
+        ),
+    ),
+    # Local layers (window 512) and global layers alternate inside one engine, so both window
+    # classes are live every step. A DSpark verify step is P=9. The fp8 cells keep every KV
+    # range inside what `reference` models: one 128-key tile at P=9, a 200-token history at P=1.
+    "ergo/ergo_mxfp4__sm_103__default": (
+        Cell(
+            why="ergo tp4 local chunked prefill: 16q/2kv d128, window 512, a 40-row chunk "
+            "over a 600-token cached prefix",
+            spec=_ergo_step(_ERGO_TP4, _ERGO_LOCAL, (600,), (40,), 1),
+        ),
+        Cell(
+            why="ergo tp4 local decode: histories 511, 512 and 513 around the 512-key window",
+            spec=_ergo_step(_ERGO_TP4, _ERGO_LOCAL, (511, 512, 513), (1, 1, 1), 0),
+        ),
+        Cell(
+            why="ergo tp4 global decode: no window, histories 511, 512 and 513",
+            spec=_ergo_step(_ERGO_TP4, _ERGO_GLOBAL, (511, 512, 513), (1, 1, 1), 0),
+        ),
+        Cell(
+            why="ergo tp4 local verify P=9: one DSpark block over a 600-token history, every "
+            "row past the window",
+            spec=_ergo_verify(_ERGO_TP4, _ERGO_LOCAL, (600,)),
+        ),
+        Cell(
+            why="ergo tp4 local verify P=9 G=8: 72 rows over histories 1..600, window 512",
+            spec=_ergo_verify(_ERGO_TP4, _ERGO_LOCAL, _spread(8, 600)),
+        ),
+        Cell(
+            why="ergo tp4 global verify P=9 G=8: 72 rows over histories 1..600, no window",
+            spec=_ergo_verify(_ERGO_TP4, _ERGO_GLOBAL, _spread(8, 600)),
+        ),
+        Cell(
+            why="ergo tp4 local prefill chunk: one fresh 2048-token context, window 512",
+            spec=_ergo_step(_ERGO_TP4, _ERGO_LOCAL, (0,), (2048,), 1),
+        ),
+        Cell(
+            why="ergo tp4 global prefill chunk: eight fresh 2048-token contexts, 16384 rows",
+            spec=_ergo_prefill_chunk(_ERGO_TP4, _ERGO_GLOBAL),
+        ),
+        Cell(
+            why="ergo tp4 global mixed step: a fresh 20-row context ahead of two P=9 blocks "
+            "over histories 70 and 35",
+            spec=_ergo_step(_ERGO_TP4, _ERGO_GLOBAL, (0, 70, 35), (20, 9, 9), 1, p=_ERGO_VERIFY),
+        ),
+        Cell(
+            why="ergo tp4 fp8 pool local paged prefill: 48 fresh rows beside 33 over a "
+            "48-token e4m3 prefix",
+            spec=_ergo_step(_ERGO_TP4, _ERGO_LOCAL, (0, 48), (48, 33), 2, **_ERGO_FP8),
+        ),
+        Cell(
+            why="ergo tp4 fp8 pool global packed prefill: the FMHA reads the bf16 q rows, "
+            "48 and 17 fresh rows",
+            spec=_ergo_step(
+                _ERGO_TP4,
+                _ERGO_GLOBAL,
+                (0, 0),
+                (48, 17),
+                2,
+                use_paged_context_fmha=False,
+                **_ERGO_FP8,
+            ),
+        ),
+        Cell(
+            why="ergo tp4 fp8 pool local decode: histories 200 and 48 span pages and KV tiles",
+            spec=_ergo_step(_ERGO_TP4, _ERGO_LOCAL, (200, 48), (1, 1), 0, **_ERGO_FP8),
+        ),
+        Cell(
+            why="ergo tp4 fp8 pool global verify P=9: two DSpark blocks over histories 70 and 35",
+            spec=_ergo_verify(_ERGO_TP4, _ERGO_GLOBAL, (70, 35), **_ERGO_FP8),
+        ),
+        Cell(
+            why="ergo tp4 fp8 pool local verify P=9 G=8: 72 rows over histories 1..118, "
+            "one KV tile",
+            spec=_ergo_verify(_ERGO_TP4, _ERGO_LOCAL, _spread(8, 118), **_ERGO_FP8),
+        ),
+        Cell(
+            why="ergo tp8 local decode: 8q/1kv d128, histories 511, 512 and 513",
+            spec=_ergo_step(_ERGO_TP8, _ERGO_LOCAL, (511, 512, 513), (1, 1, 1), 0),
+        ),
+        Cell(
+            why="ergo tp8 local verify P=9 G=8: 72 rows over histories 1..600, window 512",
+            spec=_ergo_verify(_ERGO_TP8, _ERGO_LOCAL, _spread(8, 600)),
+        ),
+        Cell(
+            why="ergo tp8 global prefill chunk: eight fresh 2048-token contexts, 16384 rows",
+            spec=_ergo_prefill_chunk(_ERGO_TP8, _ERGO_GLOBAL),
+        ),
+        Cell(
+            why="ergo tp8 fp8 pool global verify P=9: two DSpark blocks over histories 70 and 35",
+            spec=_ergo_verify(_ERGO_TP8, _ERGO_GLOBAL, (70, 35), **_ERGO_FP8),
+        ),
+        Cell(
+            why="ergo attention DP local decode: 64q/8kv d128, histories 511, 512 and 513",
+            spec=_ergo_step(_ERGO_DP, _ERGO_LOCAL, (511, 512, 513), (1, 1, 1), 0),
+        ),
+        Cell(
+            why="ergo attention DP local verify P=9 G=8: 72 rows over histories 1..600, window 512",
+            spec=_ergo_verify(_ERGO_DP, _ERGO_LOCAL, _spread(8, 600)),
+        ),
+        Cell(
+            why="ergo attention DP global prefill chunk: eight fresh 2048-token contexts, "
+            "16384 rows",
+            spec=_ergo_prefill_chunk(_ERGO_DP, _ERGO_GLOBAL),
+        ),
+        Cell(
+            why="ergo attention DP fp8 pool local verify P=9 G=8: 72 rows over histories "
+            "1..118, one KV tile",
+            spec=_ergo_verify(_ERGO_DP, _ERGO_LOCAL, _spread(8, 118), **_ERGO_FP8),
         ),
     ),
     "gpt_oss/gpt_oss_120b__sm_10x__default": (

@@ -1,0 +1,411 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Weight table: Ergo / MXFP4 routed experts / sm_103 / default.
+
+One `W` per weight role, carrying its shape, checkpoint source, dtype and load-time transform,
+declared at this rank's share. Every share is computed once, in `dims`, from the engine's
+`Mapping`. Checkpoint tensors are HF `[out, in]` row-major unless noted.
+
+* **Attention heads** are split over the attention TP group. `wqkv` packs
+  `[q heads; k heads; v heads]` along its rows: a rank holds its share of the 64 q heads and of
+  the 8 kv heads (16 and 2 at TP 4, 8 and 1 at TP 8), and the matching `wo` input columns. The q
+  and k norms are per head dimension (`[head_dim]`) and replicated.
+
+* **Routed experts** are split over the MoE EP group: a rank holds the contiguous id window
+  `[expert_offset, expert_offset + local_experts)` of `up_proj`, `down_proj`, their scales and
+  the per-expert output norm scales. Only that window is read from the checkpoint. An expert is
+  not split any further: its output is normalized on its own before the routes are summed.
+
+* **The shared expert and the leading dense feed-forward** are split over the attention TP
+  group along their intermediate dimension: a rank holds a contiguous `1 / attn_tp` of the
+  intermediate units, the matching rows of the up projection and input columns of the down
+  projection. The ranks' outputs are partial sums.
+
+* Everything else is replicated: the fp32 embedding, every norm and residual scale and the
+  router. lm_head is the shell's, vocab-parallel under TP; `load` slices it to whatever the
+  shell built.
+
+Dtypes follow the checkpoint: fp32 for the embedding, norms, residual scales and router bias,
+bf16 for the GEMM weights (the router kernel among them), uint8 for the MXFP4 experts.
+"""
+
+from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any, Callable
+
+import torch
+import torch.nn as nn
+
+from ..ops.moe.ergo_mxfp4_experts import kernel_scales, kernel_weights
+
+#: Which layers carry a weight.
+ALL_LAYERS = "all"
+DENSE_LAYERS = "dense"  # the leading layers whose feed-forward is one dense ReLU2 block
+MOE_LAYERS = "moe"
+
+
+@dataclass(frozen=True)
+class W:
+    """One weight role: what it is, where its bytes come from, what happens on the way.
+
+    `shape` takes the dimension bundle and returns the declared shape at this rank's share.
+    `src` is a checkpoint key template, with `{p}` standing for the layer prefix.
+    `layers` says which layers carry this weight, or `None` for a weight that is not per-layer.
+    `window` returns the index applied to the lazy checkpoint tensor before it is read, so a
+    rank reads only its share from disk. `None` reads the whole tensor.
+    `transform` runs on the tensor that was read, on the destination's device.
+    """
+
+    name: str
+    shape: Callable[[Any], tuple[int, ...]]
+    src: str
+    dtype: torch.dtype | None = None
+    layers: str | None = ALL_LAYERS
+    window: Callable[[Any], Any] | None = None
+    transform: Callable | None = None
+
+    def layer_indices(self, d: SimpleNamespace) -> list[int] | None:
+        """The layers this weight exists on, or None if it is not per-layer."""
+        if self.layers is None:
+            return None
+        if self.layers == DENSE_LAYERS:
+            return list(range(d.num_dense))
+        if self.layers == MOE_LAYERS:
+            return list(range(d.num_dense, d.num_layers))
+        return list(range(d.num_layers))
+
+
+def _qkv_rows(t: torch.Tensor, core) -> torch.Tensor:
+    """`wqkv` `[(Hq + 2 Hkv) * hd, H]` -> this rank's `[q_local; k_local; v_local]` rows."""
+    d = core.dims
+    q_all, kv_all = d.heads_q_total * d.head_dim, d.heads_kv_total * d.head_dim
+    assert t.shape[0] == q_all + 2 * kv_all, (tuple(t.shape), q_all, kv_all)
+    q = t[d.attn_tp_rank * d.q_width : (d.attn_tp_rank + 1) * d.q_width]
+    k = t[q_all + d.attn_tp_rank * d.kv_width : q_all + (d.attn_tp_rank + 1) * d.kv_width]
+    v = t[
+        q_all + kv_all + d.attn_tp_rank * d.kv_width : q_all
+        + kv_all
+        + (d.attn_tp_rank + 1) * d.kv_width
+    ]
+    return torch.cat([q, k, v], dim=0).contiguous()
+
+
+def _o_cols(t: torch.Tensor, core) -> torch.Tensor:
+    """`wo` `[H, Hq * hd]` -> this rank's input columns."""
+    d = core.dims
+    return t[:, d.attn_tp_rank * d.q_width : (d.attn_tp_rank + 1) * d.q_width].contiguous()
+
+
+def _transpose(t: torch.Tensor, core) -> torch.Tensor:
+    """`[in, out]` -> `[out, in]`, row-major."""
+    return t.t().contiguous()
+
+
+def _dense_down_cols(t: torch.Tensor, core) -> torch.Tensor:
+    """`down` `[H, dense_inter]` -> this rank's input columns."""
+    return t[:, _share(core.dims, core.dims.dense_local)].contiguous()
+
+
+def _shared_up_rows(t: torch.Tensor, core) -> torch.Tensor:
+    """`shared_up_proj` `[H, shared_inter]` (in, out) -> this rank's units, `[shared_local, H]`."""
+    return t[:, _share(core.dims, core.dims.shared_local)].t().contiguous()
+
+
+def _share(d, width: int) -> slice:
+    """This attention-TP rank's contiguous share of a dimension split into `width`-wide parts."""
+    return slice(d.attn_tp_rank * width, (d.attn_tp_rank + 1) * width)
+
+
+def _kernel_weights(t: torch.Tensor, core) -> torch.Tensor:
+    return kernel_weights(t)
+
+
+def _kernel_scales(t: torch.Tensor, core) -> torch.Tensor:
+    return kernel_scales(t)
+
+
+def _expert_window(d) -> slice:
+    """This rank's expert window, along dim 0 of an expert stack."""
+    return slice(d.expert_offset, d.expert_offset + d.local_experts)
+
+
+class ErgoMxfp4DefaultWeights:
+    """Ergo / MXFP4 routed experts / sm_103 / default.
+
+    The table, and the passes over it: `dims` computes this rank's share, `declare` allocates
+    every weight the table names at that share, `manifest` maps checkpoint keys onto them,
+    `load` fills them. `declare` and `manifest` share one "which parameters exist" decision
+    (`_targets`), so they cannot disagree about a weight.
+    """
+
+    FP32 = torch.float32
+    U8 = torch.uint8
+
+    WEIGHTS: tuple[W, ...] = (
+        W("embed", lambda d: (d.vocab, d.hidden), "tok_embeddings.weight", FP32, layers=None),
+        W("final_norm", lambda d: (d.hidden,), "norm.weight", FP32, layers=None),
+        # --- attention
+        W("norm1", lambda d: (d.hidden,), "{p}.attention_norm.weight", FP32),
+        W(
+            "qkv",
+            lambda d: (d.q_width + 2 * d.kv_width, d.hidden),
+            "{p}.attention.wqkv.weight",
+            transform=_qkv_rows,
+        ),
+        W("q_norm", lambda d: (d.head_dim,), "{p}.attention.q_norm.weight", FP32),
+        W("k_norm", lambda d: (d.head_dim,), "{p}.attention.k_norm.weight", FP32),
+        W("o", lambda d: (d.hidden, d.q_width), "{p}.attention.wo.weight", transform=_o_cols),
+        W("post_attn_norm", lambda d: (d.hidden,), "{p}.post_attention_norm.weight", FP32),
+        W("post_attn_scale", lambda d: (d.hidden,), "{p}.post_attention_residual.scale", FP32),
+        # --- feed-forward, every layer
+        W("norm2", lambda d: (d.hidden,), "{p}.ffn_norm.weight", FP32),
+        W("post_ffn_norm", lambda d: (d.hidden,), "{p}.post_ffn_norm.weight", FP32),
+        W("post_ffn_scale", lambda d: (d.hidden,), "{p}.post_ffn_residual.scale", FP32),
+        # --- feed-forward, the leading dense layers
+        W(
+            "dense_up",
+            lambda d: (d.dense_local, d.hidden),
+            "{p}.feed_forward.up.weight",
+            layers=DENSE_LAYERS,
+            window=lambda d: _share(d, d.dense_local),
+        ),
+        W(
+            "dense_down",
+            lambda d: (d.hidden, d.dense_local),
+            "{p}.feed_forward.down.weight",
+            layers=DENSE_LAYERS,
+            transform=_dense_down_cols,
+        ),
+        # --- feed-forward, the MoE layers
+        # The checkpoint stores the router kernel [in, out]; loaded [out, in] for the GEMM op.
+        W(
+            "router",
+            lambda d: (d.num_experts, d.hidden),
+            "{p}.feed_forward.gate_kernel",
+            layers=MOE_LAYERS,
+            transform=_transpose,
+        ),
+        W(
+            "router_bias",
+            lambda d: (d.num_experts,),
+            "{p}.feed_forward.router_bias",
+            FP32,
+            layers=MOE_LAYERS,
+        ),
+        W(
+            "fc1_w",
+            lambda d: (d.local_experts, d.inter, d.hidden // 2),
+            "{p}.feed_forward.up_proj",
+            U8,
+            layers=MOE_LAYERS,
+            window=_expert_window,
+            transform=_kernel_weights,
+        ),
+        W(
+            "fc1_s",
+            lambda d: (d.local_experts, d.inter, d.hidden // 32),
+            "{p}.feed_forward.up_proj_scale",
+            U8,
+            layers=MOE_LAYERS,
+            window=_expert_window,
+            transform=_kernel_scales,
+        ),
+        W(
+            "fc2_w",
+            lambda d: (d.local_experts, d.hidden, d.inter // 2),
+            "{p}.feed_forward.down_proj",
+            U8,
+            layers=MOE_LAYERS,
+            window=_expert_window,
+            transform=_kernel_weights,
+        ),
+        W(
+            "fc2_s",
+            lambda d: (d.local_experts, d.hidden, d.inter // 32),
+            "{p}.feed_forward.down_proj_scale",
+            U8,
+            layers=MOE_LAYERS,
+            window=_expert_window,
+            transform=_kernel_scales,
+        ),
+        W(
+            "expert_norm",
+            lambda d: (d.local_experts, d.hidden),
+            "{p}.feed_forward.expert_output_norm.scale",
+            FP32,
+            layers=MOE_LAYERS,
+            window=_expert_window,
+        ),
+        # The checkpoint stores the shared expert's projections [in, out]
+        # (`x @ shared_up @ shared_down`). They are loaded [out, in], like every other GEMM
+        # weight here, because the GEMM op reads its second operand as a transposed view.
+        W(
+            "shared_up",
+            lambda d: (d.shared_local, d.hidden),
+            "{p}.feed_forward.shared_up_proj",
+            layers=MOE_LAYERS,
+            transform=_shared_up_rows,
+        ),
+        W(
+            "shared_down",
+            lambda d: (d.hidden, d.shared_local),
+            "{p}.feed_forward.shared_down_proj",
+            layers=MOE_LAYERS,
+            window=lambda d: _share(d, d.shared_local),
+            transform=_transpose,
+        ),
+        W(
+            "shared_norm",
+            lambda d: (d.hidden,),
+            "{p}.feed_forward.shared_expert_output_norm.scale",
+            FP32,
+            layers=MOE_LAYERS,
+        ),
+    )
+
+    #: Free the allocator's cache after each layer's last expert operand: the transforms
+    #: leave a layer's worth of temporaries behind.
+    RELEASE_AFTER = "_fc2_s"
+
+    def dims(self, core) -> SimpleNamespace:
+        """Every per-rank width, from the config and the engine's Mapping."""
+        cfg = core.model_config.pretrained_config
+        m = core.model_config.mapping
+        # Under attention DP a rank holds every head and whole projections.
+        attention_dp = bool(m.enable_attention_dp)
+        attn_tp = 1 if attention_dp else m.tp_size
+        assert cfg.num_attention_heads % attn_tp == 0, (cfg.num_attention_heads, attn_tp)
+        assert cfg.num_key_value_heads % attn_tp == 0, (
+            f"{cfg.num_key_value_heads} kv heads do not split over attention TP {attn_tp}; "
+            "replicating kv heads is not implemented"
+        )
+        assert cfg.num_experts % m.moe_ep_size == 0, (cfg.num_experts, m.moe_ep_size)
+        assert cfg.shared_intermediate_size % attn_tp == 0, (cfg.shared_intermediate_size, attn_tp)
+        assert cfg.first_dense_intermediate_size % attn_tp == 0, (
+            cfg.first_dense_intermediate_size,
+            attn_tp,
+        )
+        heads_q = cfg.num_attention_heads // attn_tp
+        heads_kv = cfg.num_key_value_heads // attn_tp
+        local_experts = cfg.num_experts // m.moe_ep_size
+        return SimpleNamespace(
+            num_layers=cfg.num_hidden_layers,
+            num_dense=cfg.num_dense_blocks,
+            hidden=cfg.hidden_size,
+            head_dim=cfg.head_dim,
+            heads_q_total=cfg.num_attention_heads,
+            heads_kv_total=cfg.num_key_value_heads,
+            attn_tp=attn_tp,
+            attn_tp_rank=0 if attention_dp else m.tp_rank,
+            heads_q=heads_q,
+            heads_kv=heads_kv,
+            q_width=heads_q * cfg.head_dim,
+            kv_width=heads_kv * cfg.head_dim,
+            num_experts=cfg.num_experts,
+            top_k=cfg.num_experts_per_tok,
+            local_experts=local_experts,
+            expert_offset=m.moe_ep_rank * local_experts,
+            inter=cfg.moe_intermediate_size,
+            shared_local=cfg.shared_intermediate_size // attn_tp,
+            dense_local=cfg.first_dense_intermediate_size // attn_tp,
+            vocab=cfg.vocab_size,
+            dtype=core.model_config.torch_dtype,
+        )
+
+    def declare(self, d: SimpleNamespace) -> nn.ParameterDict:
+        """Allocate every weight the table declares, at this rank's share.
+
+        Meta-init intercepts `torch.empty` here -- real CUDA storage arrives when the engine
+        materializes the registry.
+        """
+        w = nn.ParameterDict()
+        for entry in self.WEIGHTS:
+            dtype = entry.dtype or d.dtype
+            for key, _, _ in self._targets(entry, d):
+                w[key] = nn.Parameter(
+                    torch.empty(*entry.shape(d), dtype=dtype), requires_grad=False
+                )
+        return w
+
+    def _targets(self, entry: W, d: SimpleNamespace) -> list[tuple[str, int | None, str]]:
+        """`[(param key, layer index | None, checkpoint layer prefix), ...]`.
+
+        One place decides which parameters an entry declares, so `declare` and `manifest`
+        cannot disagree about whether a weight exists.
+        """
+        layers = entry.layer_indices(d)
+        if layers is None:
+            return [(entry.name, None, "")]
+        return [(f"l{i}_{entry.name}", i, f"layers.{i}") for i in layers]
+
+    def manifest(self, core) -> dict[str, tuple[str, W]]:
+        """param key -> (checkpoint key, table entry)."""
+        d = core.dims
+        rows: dict[str, tuple[str, W]] = {}
+        for entry in self.WEIGHTS:
+            for key, _, prefix in self._targets(entry, d):
+                rows[key] = (entry.src.format(p=prefix), entry)
+        return rows
+
+    def load(self, model, weights) -> None:
+        """Fill every declared weight from the checkpoint, and lm_head.
+
+        A windowed entry indexes the lazy checkpoint tensor before reading, so a rank reads its
+        own experts and nothing else of an expert stack. Everything else is read whole.
+        """
+        core = model.model
+        d = core.dims
+        manifest = self.manifest(core)
+        consumed: set[str] = set()
+
+        def fill(param: nn.Parameter, ckpt_key: str, window, transform) -> None:
+            assert ckpt_key in weights, f"checkpoint key missing: {ckpt_key}"
+            dst = param.data
+            # Indexing materializes the lazy slice.
+            src = weights[ckpt_key][window if window is not None else slice(None)]
+            src = src.to(dst.device, non_blocking=True)
+            if transform is not None:
+                src = transform(src, core)
+            assert dst.shape == src.shape, (ckpt_key, tuple(dst.shape), tuple(src.shape))
+            assert src.dtype == dst.dtype, (ckpt_key, src.dtype, dst.dtype)
+            dst.copy_(src, non_blocking=True)
+            consumed.add(ckpt_key)
+
+        assert set(manifest.keys()) == set(core.w.keys()), (
+            "manifest/parameter drift",
+            set(manifest.keys()) ^ set(core.w.keys()),
+        )
+        for param_key, (ckpt_key, entry) in manifest.items():
+            window = entry.window(d) if entry.window is not None else None
+            fill(core.w[param_key], ckpt_key, window, entry.transform)
+            if param_key.endswith(self.RELEASE_AFTER):
+                torch.cuda.empty_cache()
+
+        # The shell builds lm_head vocab-parallel under TP; take the rows it built. A vocab
+        # that does not split evenly leaves zero rows at the end of the last shard, as the
+        # built-in LMHead pads them.
+        lm_head = model.lm_head.weight
+        rows = lm_head.shape[0]
+        vocab = d.vocab
+        tp_rank = 0 if rows == vocab else core.model_config.mapping.tp_rank
+        start = tp_rank * rows
+        assert rows == vocab or rows * core.model_config.mapping.tp_size >= vocab, (rows, vocab)
+
+        def _lm_head_rows(t: torch.Tensor, core) -> torch.Tensor:
+            t = t.to(lm_head.dtype)
+            if t.shape[0] == rows:
+                return t.contiguous()
+            out = torch.zeros(rows, t.shape[1], dtype=t.dtype, device=t.device)
+            out[: t.shape[0]] = t
+            return out
+
+        fill(lm_head, "output.weight", slice(start, min(start + rows, vocab)), _lm_head_rows)
+
+        torch.cuda.synchronize()
+        # Every key in this checkpoint is one the table names; nothing is meant to be left
+        # untouched, on any rank.
+        leftover = set(weights.keys()) - consumed
+        assert not leftover, f"unconsumed checkpoint keys: {sorted(leftover)[:8]}"
+
+
+MODEL_WEIGHTS = ErgoMxfp4DefaultWeights()

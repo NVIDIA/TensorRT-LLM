@@ -1,0 +1,260 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""GPU tests for the ergo_router and ergo_router_logits entries."""
+
+import zlib
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import ergo_router as op
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import (
+    ergo_router_logits as logits_op,
+)
+
+__extra_import_path__ = ["../../../.."]
+from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
+
+assert torch.cuda.is_available(), "ergo_router requires a CUDA device"
+
+# `ergo_router_logits` against fp64, in fp32 ulp of a token's largest logit. A logit is a sum
+# of 8192 products of bf16 values, each exact in fp32, accumulated in fp32. The kernel measures
+# 1.1 ulp at most on GB300 over its cells; the gates leave an order of magnitude for another
+# order of summation. A missing or misplaced router row moves a logit by its whole value.
+LOGITS_ELEMENT_ULP = 32.0
+LOGITS_RMS_ULP = 8.0
+
+# The dot products against `gemm/cublas_mm` at an fp32 output: two fp32 accumulations of the
+# same products, each in its own order. cuBLAS's is the looser of the two against fp64, and
+# the pair measures 17.1 ulp per element and 14.1 ulp RMS on GB300. The gates leave several
+# times that for another cuBLAS kernel choice.
+GEMM_ELEMENT_ULP = 128.0
+GEMM_RMS_ULP = 64.0
+
+# The model's routed_scaling_factor, 2 * sqrt(2), as the entry's cells carry it.
+SCALE = 2.8284271247461903
+
+# The weights are a sigmoid, a sum of top_k of them and one division, in fp32 against fp64:
+# a few fp32 ulp (1.2e-7 relative). The op is plain torch; on a CPU the worst weight over 20
+# seeds of each cell is 2.7e-7 relative. 4e-6 is about 32 ulp. Weights taken from the biased
+# scores, the mistake this band is here to catch, are off by tens of percent.
+WEIGHT_RTOL = 4e-6
+
+# Two biased scores closer than this can order differently in fp32 and fp64. A score is a
+# sigmoid plus a bias, at most about 2: each of the two fp32 operations rounds by at most
+# 1.2e-7, and 1e-6 leaves a factor of four.
+TIE = 1e-6
+
+
+def _seed(text: str) -> int:
+    return zlib.crc32(text.encode()) % 2**31
+
+
+def _inputs(tokens: int, experts: int, seed: int):
+    """fp32 logits `[T, E]` a few units wide and a small fp32 bias `[E]`."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    logits = 2.0 * torch.randn(tokens, experts, generator=g, device="cuda")
+    bias = 0.05 * torch.randn(experts, generator=g, device="cuda")
+    return logits, bias
+
+
+def _unbiased_weights(logits: torch.Tensor, ids: torch.Tensor, scale: float) -> torch.Tensor:
+    """The weights of the chosen experts from the unbiased scores, in fp64."""
+    scores = torch.sigmoid(logits.double()).gather(1, ids.long())
+    return scores / scores.sum(-1, keepdim=True) * scale
+
+
+@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why for c in op.CELLS])
+def test_certified_cells(cell, certifying) -> None:  # noqa: F811
+    certifying(op)
+    spec = cell.spec
+    tokens, experts, top_k, scale = spec["tokens"], spec["experts"], spec["top_k"], spec["scale"]
+    logits, bias = _inputs(tokens, experts, _seed(cell.why))
+    ids, weights = op(logits, bias, top_k, scale)
+    ref_ids, ref_weights = op.reference(logits, bias, top_k, scale)
+
+    assert ids.shape == (tokens, top_k) and ids.dtype == torch.int32
+    assert weights.shape == (tokens, top_k) and weights.dtype == torch.float32
+    # The selection is a set; order the two by expert id before comparing.
+    order, ref_order = ids.long().sort(-1), ref_ids.long().sort(-1)
+    assert (order.values[:, 1:] != order.values[:, :-1]).all(), "an expert was chosen twice"
+    assert order.values.min() >= 0 and order.values.max() < experts
+
+    # fp32 and fp64 may choose differently only where the last expert in and the first one
+    # out are within an fp32 rounding of each other. Everywhere else the choice is the same.
+    biased = torch.sigmoid(logits.double()) + bias.double()
+    top = biased.topk(top_k + 1, dim=-1).values
+    decided = (top[:, top_k - 1] - top[:, top_k]) > TIE
+    assert decided.float().mean().item() >= 0.99, "nearly every token has a clear choice"
+    assert torch.equal(order.values[decided], ref_order.values[decided])
+    torch.testing.assert_close(
+        weights.gather(1, order.indices)[decided],
+        ref_weights.gather(1, ref_order.indices)[decided],
+        rtol=WEIGHT_RTOL,
+        atol=0.0,
+    )
+    torch.testing.assert_close(
+        weights.sum(-1), torch.full_like(weights[:, 0], scale), rtol=WEIGHT_RTOL, atol=0.0
+    )
+
+
+def test_bias_moves_the_choice_and_not_the_weights() -> None:
+    """A bias changes which experts are chosen; the weights still come from the plain scores."""
+    tokens, experts, top_k = 64, 256, 8
+    logits, _ = _inputs(tokens, experts, 11)
+    no_bias = torch.zeros(experts, device="cuda")
+    plain_ids, _ = op(logits, no_bias, top_k, SCALE)
+
+    # Three experts favoured far beyond any score difference: a score is below 1.
+    favoured = torch.tensor([5, 77, 200], device="cuda")
+    bias = no_bias.clone()
+    bias[favoured] = 10.0
+    ids, weights = op(logits, bias, top_k, SCALE)
+
+    chosen = ids.long()
+    assert (chosen.unsqueeze(-1) == favoured).any(1).all(), "every token takes the favoured three"
+    assert not torch.equal(chosen.sort(-1).values, plain_ids.long().sort(-1).values)
+
+    torch.testing.assert_close(
+        weights,
+        _unbiased_weights(logits, ids, SCALE).float(),
+        rtol=WEIGHT_RTOL,
+        atol=0.0,
+    )
+    # Weights taken from the biased scores would give the favoured three almost everything.
+    biased = (torch.sigmoid(logits.double()) + bias.double()).gather(1, chosen)
+    rival = (biased / biased.sum(-1, keepdim=True) * SCALE).float()
+    assert (weights - rival).abs().max().item() > 0.1
+
+
+@pytest.mark.parametrize("scale", [SCALE, 1.0, 8.0])
+def test_weights_sum_to_the_routed_scaling_factor(scale) -> None:
+    logits, bias = _inputs(129, 256, 13)
+    ids, weights = op(logits, bias, 8, scale)
+    assert (weights > 0).all()
+    torch.testing.assert_close(
+        weights.sum(-1), torch.full_like(weights[:, 0], scale), rtol=WEIGHT_RTOL, atol=0.0
+    )
+    torch.testing.assert_close(
+        weights, _unbiased_weights(logits, ids, scale).float(), rtol=WEIGHT_RTOL, atol=0.0
+    )
+
+
+@pytest.mark.parametrize("case", ["bf16_logits", "bf16_bias", "top_k_past_the_experts"])
+def test_guard(case) -> None:
+    logits, bias = _inputs(4, 16, 3)
+    top_k, match = 4, None
+    if case == "bf16_logits":
+        logits, match = logits.to(torch.bfloat16), "fp32"
+    elif case == "bf16_bias":
+        bias = bias.to(torch.bfloat16)
+    else:
+        top_k = 17
+    with pytest.raises(AssertionError, match=match):
+        with validating(op):
+            op(logits, bias, top_k, SCALE)
+
+
+def test_ids_come_in_descending_order_and_a_tie_goes_to_the_lower_id() -> None:
+    """The order of a token's picks is part of the contract: the expert kernel and every rank
+    read the same `[T, top_k]` layout. Exactly equal biased scores are ordered by expert id."""
+    experts, top_k = 256, 8
+    logits = torch.full((3, experts), -20.0, device="cuda")
+    bias = torch.zeros(experts, device="cuda")
+    # Token 0: distinct scores, highest at id 200 down to id 193.
+    logits[0, 193:201] = torch.arange(1.0, 9.0, device="cuda")
+    # Token 1: sixteen experts with the same logit; the eight lowest ids win, in id order.
+    logits[1, 40:72:2] = 3.0
+    # Token 2: every logit equal, so ids 0..7.
+    logits[2] = 0.5
+    ids, weights = op(logits, bias, top_k, SCALE)
+    assert ids[0].tolist() == [200, 199, 198, 197, 196, 195, 194, 193]
+    assert ids[1].tolist() == list(range(40, 56, 2))
+    assert ids[2].tolist() == list(range(8))
+    assert (weights[0, :-1] > weights[0, 1:]).all(), "weights follow the order of the picks"
+    torch.testing.assert_close(weights[2], torch.full((top_k,), SCALE / top_k, device="cuda"))
+
+
+def test_runs_inside_a_cuda_graph() -> None:
+    """A decode step is replayed from a CUDA graph and must read the logits' current contents."""
+    logits, bias = _inputs(9, 256, 21)
+    op(logits, bias, 8, SCALE)  # compile outside the capture
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ids, weights = op(logits, bias, 8, SCALE)
+    fresh, _ = _inputs(9, 256, 22)
+    logits.copy_(fresh)
+    graph.replay()
+    torch.cuda.synchronize()
+    want_ids, want_weights = op(logits, bias, 8, SCALE)
+    assert torch.equal(ids, want_ids) and torch.equal(weights, want_weights)
+
+
+def _logits_inputs(tokens: int, experts: int, hidden: int, seed: int):
+    """bf16 `x` `[T, H]` and router rows `[E, H]` at a scale that gives logits a few units wide."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    x = torch.randn(tokens, hidden, generator=g, device="cuda").to(torch.bfloat16)
+    rows = (0.03 * torch.randn(experts, hidden, generator=g, device="cuda")).to(torch.bfloat16)
+    return x, rows.contiguous()
+
+
+@pytest.mark.parametrize("cell", logits_op.CELLS, ids=[c.why[:48] for c in logits_op.CELLS])
+def test_router_logits_certified_cells(cell, certifying) -> None:  # noqa: F811
+    certifying(logits_op)
+    spec = cell.spec
+    x, rows = _logits_inputs(spec["tokens"], spec["experts"], spec["hidden"], _seed(cell.why))
+    out = logits_op(x, rows)
+    ref = logits_op.reference(x, rows)
+    assert out.shape == (spec["tokens"], spec["experts"]) and out.dtype == torch.float32
+    scale = ref.abs().amax(dim=1, keepdim=True)
+    print(
+        f"\n  router logits: largest difference {((out - ref).abs() / scale).max().item() / 2.0**-23:.1f} ulp"
+    )
+    assert_within_ulp(out, ref, element_ulp=LOGITS_ELEMENT_ULP, rms_ulp=LOGITS_RMS_ULP)
+
+
+def test_router_logits_route_like_the_gemm() -> None:
+    """The two ways a ModelCore computes logits choose the same experts: these dot products for
+    a decode step, `gemm/cublas_mm` at an fp32 output for a larger one."""
+    x, rows = _logits_inputs(15, 256, 8192, 31)
+    bias = 0.05 * torch.randn(
+        256, generator=torch.Generator(device="cuda").manual_seed(32), device="cuda"
+    )
+    ours = logits_op(x, rows)
+    gemm = cublas_mm(x, rows.t(), out_dtype=torch.float32)
+    scale = gemm.abs().amax(dim=1, keepdim=True)
+    print(
+        f"\n  router logits against cublas_mm: largest difference "
+        f"{((ours - gemm).abs() / scale).max().item() / 2.0**-23:.1f} ulp"
+    )
+    assert_within_ulp(ours, gemm, element_ulp=GEMM_ELEMENT_ULP, rms_ulp=GEMM_RMS_ULP)
+    biased = torch.sigmoid(gemm.double()) + bias.double()
+    top = biased.topk(9, dim=-1).values
+    decided = (top[:, 7] - top[:, 8]) > TIE * 100
+    assert decided.any()
+    ids_ours, _ = op(ours, bias, 8, SCALE)
+    ids_gemm, _ = op(gemm, bias, 8, SCALE)
+    assert torch.equal(ids_ours.sort(-1).values[decided], ids_gemm.sort(-1).values[decided])
+
+
+@pytest.mark.parametrize("case", ["column_major_weight", "fp32_weight", "odd_experts"])
+def test_router_logits_guard(case) -> None:
+    x, rows = _logits_inputs(3, 16, 64, 5)
+    logits_op.is_valid(x, rows)
+    match = None
+    if case == "column_major_weight":
+        # The `.t()` view `gemm/cublas_mm` takes is not what this entry reads.
+        rows, match = torch.randn(64, 16, device="cuda").to(torch.bfloat16).t(), "contiguous"
+    elif case == "fp32_weight":
+        rows, match = rows.float(), "activation dtype"
+    else:
+        rows = rows[:15].contiguous()
+    with pytest.raises(AssertionError, match=match):
+        logits_op.is_valid(x, rows)
+
+
+def test_guard_refuses_more_than_256_experts() -> None:
+    logits, bias = _inputs(2, 512, 7)
+    with pytest.raises(AssertionError, match="256"):
+        op.is_valid(logits, bias, 8, SCALE)

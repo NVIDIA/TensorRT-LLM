@@ -166,9 +166,67 @@ _QWEN_TP2_ROW = dict(_QWEN_MAIN, num_heads_q=12, num_heads_k=1, num_heads_v=16)
 _QWEN_TP4_ROW = dict(_QWEN_MAIN, num_heads_q=6, num_heads_k=1, num_heads_v=10)
 _QWEN_TP4_MTP = dict(_QWEN_MAIN, num_heads_q=6, num_heads_k=1, num_heads_v=1)
 
+# Ergo's local layers ask for the RoPE half only (`is_qk_norm=False`), on adjacent pairs
+# (`is_neox=False`) over the whole head: head_dim 128, base 1e6, unscaled. One rank holds
+# 16 q / 2 k / 2 v heads at attention TP4, 8 / 1 / 1 at TP8 and all 64 / 8 / 8 under attention
+# DP. A prefill chunk runs at positions `0..T-1`; the decode cells draw theirs below
+# `max_position`.
+_ERGO_ROPE = dict(head_dim=128, rotary_dim=128, base=1e6, is_neox=False, is_qk_norm=False)
+_ERGO_TP4 = dict(num_heads_q=16, num_heads_k=2, num_heads_v=2, **_ERGO_ROPE)
+_ERGO_TP8 = dict(num_heads_q=8, num_heads_k=1, num_heads_v=1, **_ERGO_ROPE)
+_ERGO_DP = dict(num_heads_q=64, num_heads_k=8, num_heads_v=8, **_ERGO_ROPE)
+_ERGO_DECODE = dict(max_position=32768)
+
 # The shapes each shipped target calls this entry with, by target directory
 # under `models/`. The entry's own `CELLS` are the op's whoever calls it.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "ergo/ergo_mxfp4__sm_103__default": (
+        Cell(
+            why="ergo tp4 rope, 1 token: a local layer's decode step, adjacent pairs, "
+            "16q/2k/2v d128",
+            spec=dict(tokens=1, **_ERGO_TP4, **_ERGO_DECODE),
+        ),
+        Cell(
+            why="ergo tp4 rope, 9 rows: a DSpark verify step of one request",
+            spec=dict(tokens=9, **_ERGO_TP4, **_ERGO_DECODE),
+        ),
+        Cell(
+            why="ergo tp4 rope, 72 rows: a DSpark verify step of 8 requests",
+            spec=dict(tokens=72, **_ERGO_TP4, **_ERGO_DECODE),
+        ),
+        Cell(
+            why="ergo tp4 rope, 2048 rows: a prefill chunk",
+            spec=dict(tokens=2048, **_ERGO_TP4),
+        ),
+        Cell(
+            why="ergo tp4 rope, 16384 rows: a max_num_tokens prefill chunk",
+            spec=dict(tokens=16384, **_ERGO_TP4),
+        ),
+        Cell(
+            why="ergo tp8 rope, 1 token: decode, 8q/1k/1v d128",
+            spec=dict(tokens=1, **_ERGO_TP8, **_ERGO_DECODE),
+        ),
+        Cell(
+            why="ergo tp8 rope, 72 rows: a DSpark verify step of 8 requests",
+            spec=dict(tokens=72, **_ERGO_TP8, **_ERGO_DECODE),
+        ),
+        Cell(
+            why="ergo tp8 rope, 16384 rows: a max_num_tokens prefill chunk",
+            spec=dict(tokens=16384, **_ERGO_TP8),
+        ),
+        Cell(
+            why="ergo attention DP rope, 1 token: decode, all 64q/8k/8v d128",
+            spec=dict(tokens=1, **_ERGO_DP, **_ERGO_DECODE),
+        ),
+        Cell(
+            why="ergo attention DP rope, 9 rows: a DSpark verify step of one request",
+            spec=dict(tokens=9, **_ERGO_DP, **_ERGO_DECODE),
+        ),
+        Cell(
+            why="ergo attention DP rope, 16384 rows: a max_num_tokens prefill chunk",
+            spec=dict(tokens=16384, **_ERGO_DP),
+        ),
+    ),
     "gpt_oss/gpt_oss_120b__sm_10x__default": (
         Cell(
             why="default target at attention TP8: 8q/1k/1v heads per rank",

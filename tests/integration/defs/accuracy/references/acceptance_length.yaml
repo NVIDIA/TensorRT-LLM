@@ -345,3 +345,11 @@ ModelingV2Glm53FlashNvfp4Sm10xTp4::mtp3:
   # gate is not self-referential; min_al is 95% of it.
   ref_al: 3.3897
   min_al: 3.2202
+
+# Read by TestModelingV2ErgoMxfp4Sm103Default::test_dspark8_fp8_kv_gsm8k_and_acceptance. Ergo has
+# no built-in implementation, so there is no stock leg to take the anchor from. max_draft_len is
+# 8, so acceptance length lives in [1.0, 9.0].
+ModelingV2ErgoMxfp4Sm103Default::dspark8:
+  # Full gsm8k at TEP4 on four GB300 GPUs under the test's config: 6.4137. min_al is 95% of it.
+  ref_al: 6.4137
+  min_al: 6.0930

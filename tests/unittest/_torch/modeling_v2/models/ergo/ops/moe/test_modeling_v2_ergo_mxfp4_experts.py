@@ -1,0 +1,372 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""GPU tests for the ergo_mxfp4_experts entry and its weight-layout helpers."""
+
+import zlib
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_mxfp4_experts import (
+    dequantize_mxfp4,
+    kernel_scales,
+    kernel_weights,
+)
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_mxfp4_experts import (
+    ergo_mxfp4_experts as op,
+)
+
+__extra_import_path__ = ["../../../.."]
+from _validating import assert_within_ulp, certifying  # noqa: E402,F401
+
+assert torch.cuda.is_available(), "ergo_mxfp4_experts requires a CUDA device"
+
+EPS = 1e-6
+# The model's routed_scaling_factor, 2 * sqrt(2): what a token's weights sum to.
+ROUTED_SCALE = 2.8284271247461903
+
+# The kernel requantizes FC1's activation to MXFP8 before FC2; `reference` keeps it in fp32.
+# E4M3 keeps three mantissa bits, so a rounded activation is off by up to 1/16 of its power
+# of two. FC2 over random weights is a random-sign sum of those activations and inherits
+# their relative error whole. Modelled in torch on these weights (round the fp32 activation
+# to E4M3 under one power-of-two scale per 32 values, then the same FC2): relative L2 0.026,
+# lowest per-token cosine 0.9995. That is the worst case for this gap: on the checkpoint,
+# where FC2's sum is not random, the entry's note records 1.4% and cosine 0.9997.
+# The gates are about twice the model: relative L2 0.05, cosine 0.998 (relative L2 0.063).
+# A structural mistake is far outside both: a wrong row shuffle or a wrong expert leaves the
+# two uncorrelated, and one dropped route of a token's two or three is tens of percent.
+MAX_REL_L2 = 0.05
+MIN_COSINE = 0.998
+
+# UE8M0 exponents of the random weights, chosen so the intermediate values are of order one
+# for unit-RMS inputs. A random E2M1 code has RMS 2.9, so FC1 over 8192 inputs is about
+# 265 * 2^e and FC2 over 4096 squared activations about 430 * 2^e.
+FC1_EXPONENT = -8
+FC2_EXPONENT = -9
+WEIGHT_SEED = 1234
+
+# How many of a token's top_k routes are this rank's, cycled over the tokens. With 8 of 256
+# experts chosen and a quarter of them local, the mean is 2 and a token can have none. The EP8
+# and EP16 cells run the same pattern, denser than uniform routing gives a rank of 32 or 16
+# experts (a mean of 1 and of 0.5).
+LOCAL_ROUTES = (2, 1, 0, 3, 2, 8, 1, 2)
+
+# E2M1 by 4-bit code: bit 3 is the sign, bits 0-2 pick the magnitude.
+E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+# The model's shape, as the entry's cells carry it.
+MODEL = {k: v for k, v in op.CELLS[0].spec.items() if k != "tokens"}
+
+
+def _seed(text: str) -> int:
+    return zlib.crc32(text.encode()) % 2**31
+
+
+def _mxfp4(g, experts: int, rows: int, k: int, exponent: int):
+    """Random checkpoint-layout MXFP4: packed E2M1 pairs `[E, rows, K / 2]` and UE8M0 scale
+    bytes `[E, rows, K / 32]` within one binade of `2^exponent`."""
+    packed = torch.randint(
+        0, 256, (experts, rows, k // 2), generator=g, dtype=torch.uint8, device="cuda"
+    )
+    scales = torch.randint(
+        127 + exponent - 1,
+        127 + exponent + 2,
+        (experts, rows, k // 32),
+        generator=g,
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    return packed, scales
+
+
+def _weights(local: int, inter: int, hidden: int):
+    """One rank's experts in both layouts: (checkpoint, kernel), each (fc1_w, fc1_s, fc2_w, fc2_s)."""
+    g = torch.Generator(device="cuda").manual_seed(WEIGHT_SEED)
+    up, up_s = _mxfp4(g, local, inter, hidden, FC1_EXPONENT)
+    down, down_s = _mxfp4(g, local, hidden, inter, FC2_EXPONENT)
+    kernel = (kernel_weights(up), kernel_scales(up_s), kernel_weights(down), kernel_scales(down_s))
+    return (up, up_s, down, down_s), kernel
+
+
+@pytest.fixture(scope="module")
+def expert_weights():
+    """Random experts per shape, built once for the module: at the model's shape the two
+    layouts of 64 experts are about 4.6 GB."""
+    built = {}
+
+    def get(local: int, inter: int, hidden: int):
+        key = (local, inter, hidden)
+        if key not in built:
+            built[key] = _weights(*key)
+        return built[key]
+
+    yield get
+    built.clear()
+    torch.cuda.empty_cache()
+
+
+def _routing(g, tokens, experts, top_k, local, offset, local_routes):
+    """Distinct global expert ids per token, a known number of them on this rank and in a
+    random order, with positive weights that sum to the routed scaling factor."""
+    inside = torch.arange(offset, offset + local)
+    outside = torch.cat([torch.arange(0, offset), torch.arange(offset + local, experts)])
+    ids = torch.empty(tokens, top_k, dtype=torch.long)
+    for t in range(tokens):
+        n = local_routes[t % len(local_routes)]
+        row = torch.cat(
+            [
+                inside[torch.randperm(local, generator=g)[:n]],
+                outside[torch.randperm(experts - local, generator=g)[: top_k - n]],
+            ]
+        )
+        ids[t] = row[torch.randperm(top_k, generator=g)]
+    weights = torch.rand(tokens, top_k, generator=g) + 0.1
+    weights = weights / weights.sum(-1, keepdim=True) * ROUTED_SCALE
+    return ids.to(torch.int32).cuda(), weights.float().cuda()
+
+
+def _args(
+    spec, seed, weights, rank=1, local_routes=LOCAL_ROUTES, out_dtype=torch.float32, append=False
+):
+    """One call as (arguments of `__call__`, arguments of `reference`).
+
+    The two differ in the weight layout only: `__call__` takes the kernel layout,
+    `reference` the checkpoint layout it dequantizes. `rank` picks the expert window.
+    With `append`, random `[T, H]` rows in `out_dtype` ride behind the sums.
+    """
+    local, hidden, inter = spec["local"], spec["hidden"], spec["intermediate"]
+    experts, top_k, tokens = spec["experts"], spec["top_k"], spec["tokens"]
+    offset = rank * local
+    checkpoint, kernel = weights(local, inter, hidden)
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    x = torch.randn(tokens, hidden, generator=g, device="cuda").to(torch.bfloat16)
+    norm_scale = 1.0 + 0.2 * torch.randn(local, hidden, generator=g, device="cuda")
+    ids, route_weights = _routing(
+        torch.Generator().manual_seed(seed), tokens, experts, top_k, local, offset, local_routes
+    )
+    scale_ones = torch.ones(local, dtype=torch.float32, device="cuda")
+    behind = (
+        torch.randn(tokens, hidden, generator=g, device="cuda").to(out_dtype) if append else None
+    )
+    tail = [scale_ones, norm_scale, experts, top_k, inter, offset, local, EPS, out_dtype, behind]
+    return [x, ids, route_weights, *kernel, *tail], [x, ids, route_weights, *checkpoint, *tail]
+
+
+def _has_local_route(args) -> torch.Tensor:
+    """`[T]` bool: whether a token has at least one route in this rank's window."""
+    ids, offset, local = args[1].long(), args[12], args[13]
+    return ((ids >= offset) & (ids < offset + local)).any(-1)
+
+
+def _gap(out: torch.Tensor, ref: torch.Tensor):
+    """(relative L2 over the whole output, lowest cosine over the rows `ref` is nonzero on)."""
+    o, r = out.double(), ref.double()
+    rel = ((o - r).norm() / r.norm().clamp_min(1e-30)).item()
+    live = r.norm(dim=-1) > 0
+    if not live.any():
+        return rel, 1.0
+    return rel, torch.nn.functional.cosine_similarity(o[live], r[live], dim=-1).min().item()
+
+
+def _check(out: torch.Tensor, ref: torch.Tensor, call_args, label: str) -> None:
+    tokens, hidden = call_args[0].shape
+    assert out.shape == (tokens, hidden) and out.dtype == torch.float32
+    assert torch.isfinite(out).all(), "an uninitialized kernel row reached the output"
+    live = _has_local_route(call_args)
+    # A token none of whose experts are this rank's contributes nothing, exactly.
+    assert torch.count_nonzero(out[~live]) == 0
+    assert torch.count_nonzero(ref[~live]) == 0
+    assert (out[live].abs().amax(-1) > 0).all()
+    rel, cos = _gap(out, ref)
+    print(f"\n  {label}: relative L2 {rel:.4f}, lowest cosine {cos:.5f}")
+    assert rel < MAX_REL_L2, f"relative L2 {rel:.4f}"
+    assert cos > MIN_COSINE, f"lowest per-token cosine {cos:.5f}"
+
+
+@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:48] for c in op.CELLS])
+def test_certified_cells(cell, certifying, expert_weights) -> None:  # noqa: F811
+    certifying(op)
+    call_args, ref_args = _args(cell.spec, _seed(cell.why), expert_weights)
+    out = op(*call_args)
+    ref = op.reference(*ref_args)
+    _check(out, ref, call_args, cell.why[:48])
+
+
+def test_token_with_no_local_route_is_an_exact_zero_row(expert_weights) -> None:
+    """Token 2 routes to other ranks' experts only; its row is exactly zero, its neighbours' not.
+
+    Run on the last rank, whose window ends at the last expert id.
+    """
+    spec = dict(MODEL, tokens=5)
+    rank = spec["experts"] // spec["local"] - 1
+    call_args, ref_args = _args(spec, 17, expert_weights, rank=rank, local_routes=(2, 1, 0, 3, 8))
+    assert _has_local_route(call_args).tolist() == [True, True, False, True, True]
+    out = op(*call_args)
+    assert torch.count_nonzero(out[2]) == 0
+    _check(out, op.reference(*ref_args), call_args, "5 tokens, token 2 not local")
+
+
+def test_step_with_no_local_route_is_all_zero(expert_weights) -> None:
+    """One decode token whose experts are all on other ranks: the kernel is called with no
+    route to run. With uniform routing that is about one decode step in ten on a given rank.
+
+    Run on rank 0, whose window starts at expert id 0.
+    """
+    spec = dict(MODEL, tokens=1)
+    call_args, ref_args = _args(spec, 19, expert_weights, rank=0, local_routes=(0,))
+    assert not _has_local_route(call_args).any()
+    out = op(*call_args)
+    assert out.shape == (1, spec["hidden"]) and out.dtype == torch.float32
+    assert torch.count_nonzero(out) == 0
+    assert torch.count_nonzero(op.reference(*ref_args)) == 0
+
+
+def test_bf16_sums_with_appended_rows_are_one_message(expert_weights) -> None:
+    """What an attention-TP step asks for: the sums rounded to bf16, and the shared expert's
+    partial output copied behind them, bit for bit."""
+    spec = dict(MODEL, tokens=33)
+    call_args, ref_args = _args(spec, 31, expert_weights, out_dtype=torch.bfloat16, append=True)
+    behind = call_args[-1]
+    out = op(*call_args)
+    assert out.shape == (66, spec["hidden"]) and out.dtype == torch.bfloat16
+    assert torch.equal(out[33:], behind), "the appended rows are copied as they are"
+    ref = op.reference(*ref_args)
+    assert torch.equal(ref[33:], behind)
+    _check(out[:33].float(), ref[:33].float(), call_args, "33 tokens, bf16 with appended rows")
+    # The same sums as the fp32 call, rounded once: the kernel accumulates in fp32 either way.
+    # Two runs of the expert GEMMs need not agree to the bit, so a sum on a rounding boundary
+    # may land one bf16 step apart (2 ulp of the row's largest value at most).
+    fp32_args = call_args[:-2] + [torch.float32, None]
+    rounded = op(*fp32_args).to(torch.bfloat16)
+    assert_within_ulp(out[:33], rounded, element_ulp=2.0, rms_ulp=0.5)
+
+
+def test_runs_under_inference_mode(expert_weights) -> None:
+    """The engine runs every forward under inference mode."""
+    call_args, ref_args = _args(dict(MODEL, tokens=33), 23, expert_weights)
+    ref = op.reference(*ref_args)
+    with torch.inference_mode():
+        out = op(*call_args)
+    _check(out, ref, call_args, "33 tokens under inference mode")
+
+
+def test_dequantize_mxfp4_hand_built() -> None:
+    """Value `2j` is the low nibble of byte `j`, value `2j + 1` the high nibble, and scale
+    byte `s` multiplies its 32 values by `2^(s - 127)`."""
+    # Two bytes spelled out: 0x21 holds codes 1 then 2 (0.5, 1.0); 0x9F holds codes 15 then 9
+    # (-6.0, -0.5). The scale byte 128 doubles them.
+    packed = torch.zeros(1, 16, dtype=torch.uint8, device="cuda")
+    packed[0, 0], packed[0, 1] = 0x21, 0x9F
+    scales = torch.tensor([[128]], dtype=torch.uint8, device="cuda")
+    assert dequantize_mxfp4(packed, scales)[0, :4].tolist() == [1.0, 2.0, -12.0, -1.0]
+
+    # Two rows of K = 64 covering every code, with a different scale per 32-value block.
+    codes = [
+        [*range(16), *reversed(range(16)), *range(8, 16), *range(8), *range(16)],
+        [(3 * i + 1) % 16 for i in range(64)],
+    ]
+    scale_bytes = [[127, 130], [124, 117]]
+    packed = torch.tensor(
+        [[row[2 * j] | (row[2 * j + 1] << 4) for j in range(32)] for row in codes],
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    scales = torch.tensor(scale_bytes, dtype=torch.uint8, device="cuda")
+    want = torch.tensor(
+        [
+            [
+                (-1.0 if code & 8 else 1.0)
+                * E2M1_MAGNITUDES[code & 7]
+                * 2.0 ** (scale_bytes[r][i // 32] - 127)
+                for i, code in enumerate(row)
+            ]
+            for r, row in enumerate(codes)
+        ],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    got = dequantize_mxfp4(packed, scales)
+    assert got.dtype == torch.float32 and got.shape == (2, 64)
+    assert torch.equal(got, want)
+    # Leading dimensions pass through: the expert stack is [E, rows, K / 2].
+    assert torch.equal(dequantize_mxfp4(packed[None], scales[None]), want[None])
+
+
+def test_kernel_weights_is_flashinfer_row_shuffle_per_expert() -> None:
+    from flashinfer import shuffle_matrix_a
+
+    g = torch.Generator(device="cuda").manual_seed(29)
+    packed = torch.randint(0, 256, (3, 256, 64), generator=g, dtype=torch.uint8, device="cuda")
+    out = kernel_weights(packed)
+    assert out.shape == packed.shape and out.dtype == torch.uint8 and out.is_contiguous()
+    for e in range(packed.shape[0]):
+        assert torch.equal(out[e], shuffle_matrix_a(packed[e].contiguous(), 128))
+
+    # A row shuffle and nothing else: tag every row with its index and read the order back.
+    tags = torch.arange(256, dtype=torch.uint8, device="cuda").view(1, 256, 1)
+    order = kernel_weights(tags.expand(3, 256, 64).contiguous())
+    assert (order == order[:, :, :1]).all(), "a row's bytes stay together"
+    assert torch.equal(
+        order[:, :, 0].long().sort(-1).values, torch.arange(256, device="cuda").expand(3, 256)
+    ), "every row appears once"
+    assert torch.equal(order[0], order[1]) and torch.equal(order[0], order[2])
+
+
+def _tiny_args():
+    """Valid arguments at a toy shape, for the guard only: nothing here reaches the kernel."""
+    local, hidden, inter, experts, top_k = 2, 64, 32, 8, 2
+    x = torch.zeros(3, hidden, dtype=torch.bfloat16, device="cuda")
+    ids = torch.zeros(3, top_k, dtype=torch.int32, device="cuda")
+    weights = torch.ones(3, top_k, dtype=torch.float32, device="cuda")
+    fc1_w = torch.zeros(local, inter, hidden // 2, dtype=torch.uint8, device="cuda")
+    fc1_s = torch.zeros(local, inter, hidden // 32, dtype=torch.uint8, device="cuda")
+    fc2_w = torch.zeros(local, hidden, inter // 2, dtype=torch.uint8, device="cuda")
+    fc2_s = torch.zeros(local, hidden, inter // 32, dtype=torch.uint8, device="cuda")
+    scale_ones = torch.ones(local, dtype=torch.float32, device="cuda")
+    norm_scale = torch.ones(local, hidden, dtype=torch.float32, device="cuda")
+    return [x, ids, weights, fc1_w, fc1_s, fc2_w, fc2_s, scale_ones, norm_scale] + [
+        experts,
+        top_k,
+        inter,
+        0,
+        local,
+        EPS,
+        torch.float32,
+        None,
+    ]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "fp32_x",
+        "int64_ids",
+        "gated_fc1_rows",
+        "float_scales",
+        "norm_scale_all_experts",
+        "append_in_another_dtype",
+    ],
+)
+def test_guard(case) -> None:
+    """`is_valid` is called directly, not through a guarded op call: a guard that wrongly
+    admitted one of these would hand the kernel toy weights."""
+    args = _tiny_args()
+    op.is_valid(*args)
+    match = None
+    if case == "fp32_x":
+        args[0], match = args[0].float(), "bf16"
+    elif case == "int64_ids":
+        args[1] = args[1].long()
+    elif case == "gated_fc1_rows":
+        # A gated expert's FC1 has 2 I rows; these experts have I.
+        args[3], match = torch.cat([args[3], args[3]], dim=1), "I rows"
+    elif case == "float_scales":
+        args[4], match = args[4].view(torch.float8_e4m3fn), "uint8"
+    elif case == "norm_scale_all_experts":
+        # The scales of all 8 experts instead of this rank's window of 2.
+        args[8], match = torch.ones(8, 64, device="cuda"), "window"
+    else:
+        # The rows behind the sums are copied as they are, so they must be in the output dtype.
+        args[16], match = torch.zeros(3, 64, dtype=torch.bfloat16, device="cuda"), "output dtype"
+    with pytest.raises(AssertionError, match=match):
+        op.is_valid(*args)

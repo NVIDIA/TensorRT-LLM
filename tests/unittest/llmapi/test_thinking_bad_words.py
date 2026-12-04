@@ -1,0 +1,125 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Tests for the bad words a reasoning parser declares for its reasoning block."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from tensorrt_llm.llmapi.reasoning_parser import ErgoReasoningParser, ReasoningParserFactory
+from tensorrt_llm.llmapi.thinking_bad_words import (
+    add_thinking_bad_words,
+    applies_bad_words_on_device,
+)
+from tensorrt_llm.sampling_params import SamplingParams
+
+pytestmark = pytest.mark.cpu_only
+
+
+class _Mode:
+    """The part of a speculative decoding mode the deployment check reads."""
+
+    def __init__(self, one_engine: bool) -> None:
+        self._one_engine = one_engine
+
+    def use_one_engine(self) -> bool:
+        return self._one_engine
+
+    def is_sa(self) -> bool:
+        return False
+
+    def is_eagle3_one_model(self) -> bool:
+        return False
+
+
+def _spec(one_engine: bool = True, **fields) -> SimpleNamespace:
+    return SimpleNamespace(spec_dec_mode=_Mode(one_engine), **fields)
+
+
+ERGO_WORDS = list(ErgoReasoningParser.thinking_bad_words)
+
+
+def test_only_declaring_parsers_have_words():
+    assert ReasoningParserFactory.thinking_bad_words("ergo") == tuple(ERGO_WORDS)
+    assert ReasoningParserFactory.thinking_bad_words("ERGO") == tuple(ERGO_WORDS)
+    assert ReasoningParserFactory.thinking_bad_words("deepseek-r1") == ()
+    assert ReasoningParserFactory.thinking_bad_words("no-such-parser") == ()
+
+
+def test_ergo_words_are_anchored_on_the_reasoning_start():
+    start, end = ErgoReasoningParser.reasoning_start, ErgoReasoningParser.reasoning_end
+    # The opener itself, and the tokens that must not follow the opener the prompt ends with.
+    assert ERGO_WORDS[0] == start
+    assert start + end in ERGO_WORDS
+    assert all(word.startswith(start) for word in ERGO_WORDS)
+    assert len(set(ERGO_WORDS)) == len(ERGO_WORDS)
+
+
+@pytest.mark.parametrize(
+    "speculative_config, applies",
+    [
+        # TorchSampler deployments: no speculative decoding, or a two-model mode.
+        (None, False),
+        (_spec(one_engine=False), False),
+        (_spec(), False),
+        (_spec(enable_penalty=False), False),
+        (_spec(enable_penalty=True), True),
+        (_spec(enable_penalty=True, use_relaxed_acceptance_for_thinking=True), False),
+        (_spec(enable_penalty=True, use_dynamic_tree=True), False),
+    ],
+)
+def test_applies_bad_words_on_device(speculative_config, applies):
+    assert applies_bad_words_on_device(speculative_config) is applies
+
+
+@pytest.mark.parametrize(
+    "bad, expected",
+    [
+        (None, ERGO_WORDS),
+        ("foo", ["foo"] + ERGO_WORDS),
+        (["foo", "bar"], ["foo", "bar"] + ERGO_WORDS),
+        # A word the request already carries is not repeated.
+        (["<ctrl1>", "foo"], ["<ctrl1>", "foo"] + ERGO_WORDS[1:]),
+    ],
+)
+def test_words_are_appended_to_the_request(bad, expected):
+    on_device = _spec(enable_penalty=True)
+    params = SamplingParams(bad=bad)
+    add_thinking_bad_words(params, reasoning_parser="ergo", speculative_config=on_device)
+    assert params.bad == expected
+    # Applying it again changes nothing.
+    add_thinking_bad_words(params, reasoning_parser="ergo", speculative_config=on_device)
+    assert params.bad == expected
+
+
+@pytest.mark.parametrize(
+    "reasoning_parser, speculative_config",
+    [
+        (None, _spec(enable_penalty=True)),
+        ("deepseek-r1", _spec(enable_penalty=True)),
+        # The one-model speculative sampler would reject the request.
+        ("ergo", _spec(enable_penalty=False)),
+        # TorchSampler would copy the token history on every step.
+        ("ergo", None),
+        ("ergo", _spec(one_engine=False)),
+    ],
+)
+def test_request_is_left_alone(reasoning_parser, speculative_config):
+    for bad in (None, ["foo"]):
+        params = SamplingParams(bad=bad)
+        add_thinking_bad_words(
+            params, reasoning_parser=reasoning_parser, speculative_config=speculative_config
+        )
+        assert params.bad == bad
