@@ -279,9 +279,6 @@ print(reply.reasoning_content)  # the analysis-channel text
 llm.shutdown()
 ```
 
-Set both environment variables before constructing `LLM`, as above, or export them in the shell
-that starts Python: the worker processes it starts read them.
-
 ## Disaggregated serving
 
 The context worker runs on one node and the generation worker on a second node. Both use the same
@@ -453,8 +450,7 @@ The same recipes run behind the standard [NVIDIA Dynamo](https://github.com/ai-d
 frontend and TensorRT LLM worker (`dynamo.frontend` and `dynamo.trtllm`),
 aggregated on one node or disaggregated with a prefill worker on one node and a decode worker on
 a second node. These steps were tested with the `ai-dynamo` and `ai-dynamo-runtime`
-`1.7.0.dev20261101` packages, unmodified; that release pins `tensorrt-llm==1.4.0rc2`, the version
-of the TensorRT LLM build containing this guide.
+`1.7.0.dev20261101` packages, unmodified. That Dynamo release pins `tensorrt-llm==1.4.0rc2`.
 
 ### Install Dynamo next to TensorRT LLM
 
