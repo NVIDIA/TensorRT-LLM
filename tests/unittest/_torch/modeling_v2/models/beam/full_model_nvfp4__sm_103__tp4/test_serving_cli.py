@@ -579,13 +579,21 @@ def test_recipe_scale_validation_and_override(tmp_path, cuda_shape, monkeypatch)
     assert loader.kv_cache_scales["source"] == override
 
 
-def test_explicit_cli_flags_win_over_the_recipe(tmp_path, cuda_shape):
+def test_explicit_cli_flags_win_over_the_recipe(tmp_path, cuda_shape, monkeypatch):
     """Documented precedence: an explicit flag overrides its recipe value, nothing else."""
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
     model = _tokenizer_dir(tmp_path / "ckpt")
     config = _materialize(_RECIPES["aggregated"], tmp_path, _drafter_dir(tmp_path / "drafter"))
-    args = TorchLlmArgs(**_serve_llm_kwargs(model, config, "--max_batch_size", "4"))
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    monkeypatch.chdir(work_dir)
+    override = _scale_file(work_dir / "override.json")
+    kwargs = _serve_llm_kwargs(
+        model, config, "--max_batch_size", "4", "--set", "beam_kv_cache_scale_file=./override.json"
+    )
+    args = TorchLlmArgs(**kwargs)
+    assert args.beam_kv_cache_scale_file == override
     assert args.max_batch_size == 4
     assert args.cuda_graph_config is None and args.disable_overlap_scheduler
     assert args.kv_cache_config.dtype == "fp8" and not args.enable_chunked_prefill
