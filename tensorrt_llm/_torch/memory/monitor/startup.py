@@ -74,8 +74,10 @@ __all__ = [
     "residual_breakdown",
     "begin_stage",
     "StageSample",
+    "StartupReport",
     "advice_for_stage",
     "baseline",
+    "baseline_sites",
     "clear",
     "failed_stage",
     "memory_plan",
@@ -231,6 +233,9 @@ _plan: MemoryPlan | None = None
 #: Group totals recorded once startup (including warmup) completes. Later
 #: reports show each group's change against it.
 _baseline: dict[Group, int | None] | None = None
+#: Per-site untagged PyTorch bytes present when the warmup baseline was taken,
+#: so serving-time growth suggestions rank sites by post-warmup growth.
+_baseline_sites: dict[str, int] | None = None
 
 
 #: Nesting depth of :func:`recording_paused`; writers are no-ops while positive.
@@ -267,7 +272,7 @@ def _process_used() -> int | None:
 def _known_outside_torch() -> int:
     return sum(
         e.size_bytes
-        for e in collect_all()
+        for e in collect_all(device_index=torch.cuda.current_device())
         if e.placement is Placement.NON_TORCH and e.counts_toward_total and e.size_bytes
     )
 
@@ -376,15 +381,21 @@ def record_failed_stage(
     _active_stage = None
 
 
-def record_baseline(sizes: dict[Group, int | None]) -> None:
-    """Keep the group totals of the report taken when startup completed."""
-    global _baseline
+def record_baseline(sizes: dict[Group, int | None], sites: dict[str, int] | None = None) -> None:
+    """Keep the group totals and per-site untagged sizes when startup completed."""
+    global _baseline, _baseline_sites
     _baseline = dict(sizes)
+    _baseline_sites = dict(sites) if sites else {}
 
 
 def baseline() -> dict[Group, int | None] | None:
     """Group totals when startup completed, or ``None`` before that."""
     return _baseline
+
+
+def baseline_sites() -> dict[str, int] | None:
+    """Per-site untagged bytes at the warmup baseline, or ``None`` before that."""
+    return _baseline_sites
 
 
 def record_memory_plan(
@@ -420,7 +431,7 @@ def advice_for_stage(stage: str) -> str | None:
 
 def clear() -> None:
     """Forget everything recorded, the baseline included; called as each executor's startup begins."""
-    global _sizing, _failed, _plan, _first, _active_stage, _baseline
+    global _sizing, _failed, _plan, _first, _active_stage, _baseline, _baseline_sites
     _stages.clear()
     _regions.clear()
     _open_regions.clear()
@@ -431,14 +442,32 @@ def clear() -> None:
     _names.clear()
     _advice.clear()
     _baseline = None
+    _baseline_sites = None
     _sizing = False
 
 
-def render_stage_lines() -> list[str]:
+@dataclass(frozen=True)
+class StartupReport:
+    """Startup metadata retained by a single GPU memory capture."""
+
+    plan: MemoryPlan | None
+    steps: tuple[StageSample, ...] | None
+    failed: StageSample | None
+
+    @classmethod
+    def capture(cls, include_steps: bool, include_failed: bool = True) -> StartupReport:
+        return cls(
+            memory_plan(),
+            stages() if include_steps else None,
+            failed_stage() if include_failed else None,
+        )
+
+
+def render_stage_lines(steps: tuple[StageSample, ...], failed: StageSample | None) -> list[str]:
     """Memory taken by each startup step, and the step that failed, if any."""
-    if not _stages and _failed is None:
+    if not steps and failed is None:
         return []
-    per_process = bool(_stages) and all(s.process_taken is not None for s in _stages)
+    per_process = bool(steps) and all(s.process_taken is not None for s in steps)
     if per_process:
         out = ["  Memory taken by each startup step (this process):"]
     else:
@@ -446,19 +475,19 @@ def render_stage_lines() -> list[str]:
             "  Memory taken by each startup step (device-wide; another process "
             "freeing or taking memory distorts these):"
         ]
-    for sample in _stages:
+    for sample in steps:
         taken = sample.process_taken if per_process else sample.device_taken
         # Value first: step names vary too much in length to align after them.
         out.append(f"    {signed_gib(taken, 8)} GiB  {sample.name}")
-    if _failed is not None:
+    if failed is not None:
         taken = (
-            f"; this process took {signed_gib(_failed.process_taken)} GiB in it before failing"
-            if _failed.process_taken is not None
+            f"; this process took {signed_gib(failed.process_taken)} GiB in it before failing"
+            if failed.process_taken is not None
             else ""
         )
         out.append(
-            f"      FAILED      {_failed.name} "
-            f"(free device memory before it: {_failed.free_before / GIB:.2f} GiB{taken})"
+            f"      FAILED      {failed.name} "
+            f"(free device memory before it: {failed.free_before / GIB:.2f} GiB{taken})"
         )
     return out
 
@@ -469,7 +498,7 @@ _PLAN_TOLERANCE = 256 << 20
 
 
 def render_plan_lines(
-    device_used: int, kv_capacity: int | None, reusable: int | None = None
+    plan: MemoryPlan | None, device_used: int, kv_capacity: int | None, reusable: int | None = None
 ) -> list[str]:
     """Compare device usage now against the plan KV cache sizing made.
 
@@ -477,21 +506,21 @@ def render_plan_lines(
     Sizing measured after emptying that cache, and the workload can reuse it,
     so it is not counted against the plan.
     """
-    if _plan is None:
+    if plan is None:
         return []
     out = []
-    planned = _plan.non_kv_peak + (kv_capacity or 0)
+    planned = plan.non_kv_peak + (kv_capacity or 0)
     in_use = device_used - (reusable or 0)
     over = in_use - planned
     kv = f" + KV cache {kv_capacity / GIB:.2f} GiB" if kv_capacity else ""
     cache = f", excluding {reusable / GIB:.2f} GiB of free PyTorch cache" if reusable else ""
     out.append(
-        f"  Startup plan: peak outside the KV cache {_plan.non_kv_peak / GIB:.2f} GiB{kv} "
+        f"  Startup plan: peak outside the KV cache {plan.non_kv_peak / GIB:.2f} GiB{kv} "
         f"= {planned / GIB:.2f} GiB; device now {in_use / GIB:.2f} GiB{cache} ({signed_gib(over)})."
     )
-    if _plan.activation is not None:
+    if plan.activation is not None:
         out.append(
-            f"    of which the profiled forward pass allocated {_plan.activation / GIB:.2f} GiB "
+            f"    of which the profiled forward pass allocated {plan.activation / GIB:.2f} GiB "
             "in PyTorch."
         )
     if over > _PLAN_TOLERANCE:
@@ -499,8 +528,8 @@ def render_plan_lines(
             f"  Usage exceeds the startup plan by {over / GIB:.2f} GiB: the workload needs more "
             "than profiling measured, or another process grew."
         )
-    if _plan.budget is not None:
-        out.extend(_plan.budget.render())
+    if plan.budget is not None:
+        out.extend(plan.budget.render())
     return out
 
 

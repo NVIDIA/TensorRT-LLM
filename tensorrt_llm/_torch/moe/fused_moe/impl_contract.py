@@ -40,6 +40,7 @@ class MoEStaticCapability:
 
     # Legacy gate: ``moe.backend.__class__ == CutlassFusedMoE`` in MoEScheduler.
     supports_moe_lora: bool = False
+    supports_graph_padding_trim: bool = False
     # Legacy gate: CuteDslFusedMoE isinstance check in ConfigurableMoE DWDP.
     supports_dwdp: bool = False
     # Legacy gate: ``assert moe_cls in supported_load_balancer_backends`` in
@@ -809,6 +810,7 @@ class MoEReplicaPlan:
     ready_generation: int
     reserved_sms: int
     _wait_for_routes: Callable[[], None] = field(repr=False, compare=False)
+    ready_generation_tensor: Optional[torch.Tensor] = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         resident = int(self.resident_experts_per_rank)
@@ -891,6 +893,12 @@ class MoERunContext:
     lamport_fc2_out: Optional[torch.Tensor] = None
     # produced by per-layer dynamic EPLB; None for standard EPLB and OFF.
     replica_plan: Optional[MoEReplicaPlan] = None
+    # produced by a fused-communication scheduler: the stream wait the impl must
+    # issue on its launch stream after its own input preparation and before
+    # its first kernel that waits for peer ranks (the load balancer's statistic
+    # allreduce on its auxiliary stream). Passed only to an impl that declares
+    # ``takes_before_launch``; None when there is nothing to wait for.
+    before_launch: Optional[Callable[[], None]] = None
     # produced by routing when the impl's ``try_route_with_sort`` routed this
     # forward: the ``moe_sort`` tables of ``token_selected_experts``.
     sort_tables: Optional[MoESortTables] = None

@@ -28,7 +28,7 @@ tests pin that contract by asserting bitwise equality against a single-shot
 load across every bucket order, including the case that regressed the BF16
 path (a w2-only bucket arriving after the w3/w1 bucket).
 
-``MXFP8CuteDslFusedMoEMethod`` (the CUTEDSL backend on Rubin/SM107) layers a
+``MXFP8CuteDslFusedMoEMethod`` (the CUTEDSL backend on SM100/SM103/SM107) layers a
 second non-involutive transform on top -- the SwiGLU gate/up interleave of the
 FC1 weight and its scales for the fused FC12 kernel -- so the same matrix runs
 for both backends, plus a layout check that the CuTe DSL storage is exactly the
@@ -39,11 +39,14 @@ from typing import Dict
 
 import pytest
 import torch
-from _torch.moe.moe_test_utils import finalize_moe_refit, refit_moe_in_buckets
+from _torch.moe.moe_test_utils import (
+    finalize_moe_refit,
+    mxfp8_fused_fc12_skip_reason,
+    refit_moe_in_buckets,
+)
 from transformers.configuration_utils import PretrainedConfig
 from utils.util import getSMVersion
 
-from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.moe.fused_moe import RenormalizeMoeRoutingMethod
 from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe
@@ -81,13 +84,8 @@ BACKENDS = ["CUTLASS", "CUTEDSL"]
 def _skip_if_backend_unavailable(backend: str) -> None:
     if backend == "CUTLASS" and get_sm_version() not in (100, 103, 107):
         pytest.skip("CUTLASS MXFP8 MoE is limited to SM100/SM103/SM107 by can_implement")
-    if backend == "CUTEDSL" and not (
-        get_sm_version() == 107 and IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE
-    ):
-        pytest.skip(
-            "CUTEDSL MXFP8 MoE requires Rubin (SM107) with a CuTe DSL "
-            "build that supports the fused FC12 kernel"
-        )
+    if backend == "CUTEDSL" and (reason := mxfp8_fused_fc12_skip_reason()) is not None:
+        pytest.skip(reason)
 
 
 def _make_module(
@@ -472,3 +470,35 @@ def test_mxfp8_fused_gate_up_proj_refit_matches_vanilla_load(backend):
     refit_moe_in_buckets(module, [_fused(weights_a)])
     refit_moe_in_buckets(module, [_fused(weights_b, {"w1", "w3"}), _fused(weights_b, {"w2"})])
     _assert_matches(module, expected_b, "FUSED_GATE_UP_PROJ refit")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "rebuilt, cleared",
+    [
+        ({"w3_w1_weight"}, False),
+        ({"w3_w1_weight_scale"}, True),
+        ({"w3_w1_weight", "w3_w1_weight_scale"}, True),
+        ({"w2_weight"}, False),
+    ],
+    ids=["fc1_weight", "fc1_scale", "both", "fc2_only"],
+)
+def test_mxfp8_cutedsl_pre_reload_resets_interleave_state_of_rebuilt_fc1(
+    rebuilt: set, cleared: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recreated FC1 scale parameter holds no slot in the CuTe DSL
+    interleaved layout, so ``pre_reload_weights`` must forget its interleave
+    state, and only then: a scale parameter left in place keeps its slots'
+    layout for a partial refit to build on. The FC1 weight has no such state;
+    it is written in the kernel layout at load time."""
+    monkeypatch.setattr(
+        MXFP8CuteDslFusedMoEMethod.__mro__[1], "pre_reload_weights", lambda self, module: None
+    )
+    module = torch.nn.Module()
+    module.rebuild_tensor_metadata = {name: None for name in rebuilt}
+    module._cute_dsl_mxfp8_w3_w1_scale_interleaved = {0, 1, 2}
+
+    MXFP8CuteDslFusedMoEMethod.__new__(MXFP8CuteDslFusedMoEMethod).pre_reload_weights(module)
+
+    slots = module._cute_dsl_mxfp8_w3_w1_scale_interleaved
+    assert slots == (set() if cleared else {0, 1, 2}), slots
