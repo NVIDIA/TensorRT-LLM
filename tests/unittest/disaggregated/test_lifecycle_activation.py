@@ -3,7 +3,7 @@
 """CPU checks for explicit, executor-wide lifecycle activation before publication."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import pytest
 from test_context_first_profile import _page_table
@@ -326,7 +326,9 @@ def test_factory_leaves_python_policy_failure_to_rank_agreement(
 ) -> None:
     """An invalid Python rank must join the collective instead of failing in the factory."""
     monkeypatch.setenv(transceiver._KV_LIFECYCLE_ENFORCEMENT_ENV, "invalid")
-    constructor = Mock(side_effect=lambda *args: _select(activation))
+    constructor = create_autospec(
+        transceiver.KvCacheTransceiverV2, side_effect=lambda *_args, **_kwargs: _select(activation)
+    )
     monkeypatch.setattr(transceiver, "KvCacheTransceiverV2", constructor)
     monkeypatch.setattr(factory, "is_disagg_inflight_cancel_enabled", lambda: False)
     with pytest.raises(ValueError, match="KV lifecycle initialization rejected"):

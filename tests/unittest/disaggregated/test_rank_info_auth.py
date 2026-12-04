@@ -400,6 +400,7 @@ def test_rank_info_admission_waits_for_asymmetric_receive_fences(
         )
         fence = Mock(query=Mock(return_value=rank == 0))
         coordinator = object.__new__(DisaggTransferCoordinator)
+        coordinator._dist = SimpleNamespace(rank=rank, pp_size=tc._mapping.pp_size)
         coordinator._transceiver = tc
         coordinator._defer_unready_gen_receives = True
         coordinator._unpublished_gen_receives = {7: (req, fence)}
