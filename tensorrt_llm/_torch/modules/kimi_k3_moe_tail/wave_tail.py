@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-License-Identifier: Apache-2.0
-# Adapted from vLLM (Apache-2.0), with TensorRT-LLM changes: the one-group path of WaveMoeTail in
+# Adapted from vLLM (Apache-2.0), with TensorRT-LLM changes: WaveMoeTail in
 # https://github.com/vllm-project/vllm/blob/dc2137cd398462c0b1bc5367aeb8d0c56c7ef007/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/tail.py
 # and the inline-PTX helpers it uses from
 # https://github.com/vllm-project/vllm/blob/dc2137cd398462c0b1bc5367aeb8d0c56c7ef007/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/common/primitives.py
 """One-kernel Kimi K3 latent-MoE tail for up to 8 tokens at TP8 (the "wave" tail, after vLLM's
-``WaveMoeTail``).
+``WaveMoeTail``), and for up to 32 tokens behind routed experts that publish.
 
 One launch of 112 CTAs (seven 16-CTA clusters, one CTA per SM, 256 threads) replaces the
 collective and the up-projection of ``latent_moe_tail`` and their flags protocol:
@@ -35,9 +35,9 @@ read it, so the host passes nothing that depends on the call sequence and CUDA g
 it. Each launch re-arms the slot of the previous launch (complete by then) after its own output
 is out.
 
-More than 8 tokens (more than one 8-token MMA group) keep the collective and the up-projection:
-neither vLLM's way of handling them (an all-reduce into a local buffer that every cluster then
-reads) nor polling the sources directly measured faster on GB300.
+More than 8 tokens (more than one 8-token MMA group) behind the TRTLLM-Gen runner keep the collective
+and the up-projection: neither vLLM's way of handling them (an all-reduce into a local buffer that
+every cluster then reads) nor polling the sources directly measured faster on GB300.
 
 Numerics are those of the collective and the up-projection except for the summation order of
 the sum of squares and of the up-projection: rank-order FP32 sum of the routed fragments, one
@@ -53,6 +53,13 @@ expert's partial of such a step goes out from :class:`SharedPushKernel`, a small
 the shared expert on its own stream, long before the experts end: the tail's clusters wait
 for those rows as well, so sent from the tail they would hold back fragments that arrive
 earlier than they used to.
+
+A ``published`` launch takes up to ``MAX_GROUPS`` 8-token MMA groups where the tail's regions are
+built with that ``capacity`` (tokens per slot): warp ``t`` then serves token ``t`` of every group and
+CTA ``q`` of a cluster owns line ``q % 2`` of token ``q // 2`` of every group. The first polls of all
+groups are issued together; each group has its own x, squares and line areas in shared memory and the
+groups share the two barriers, so a launch does the groups one after another on the weights it
+holds in registers. A token's arithmetic does not depend on its group.
 """
 
 from collections.abc import Iterable
@@ -85,8 +92,12 @@ from .primitives import (
 TP = 8
 LATENT, HIDDEN = 3584, 7168
 SHARD = HIDDEN // TP
-#: Tokens per slot of the two regions (one 8-token MMA group).
-CAPACITY = 8
+#: Tokens of one MMA group.
+GROUP = 8
+#: Tokens per slot of the two regions, unless a tail is built for published launches of more tokens.
+CAPACITY = GROUP
+#: MMA groups of a published launch at most.
+MAX_GROUPS = 4
 shuffle = cute.arch.shuffle_sync
 
 
@@ -325,24 +336,41 @@ def scatter_reduce(values, lane, count: cutlass.Constexpr[int]):
 
 
 # --------------------------------------------------------------------------- the kernel
-# Shared memory (bytes): x [8 tokens, 224] BF16; MMA partials [8 warps, 8 tokens, 16 rows] FP32;
-# gathered squares [8 tokens, 16 slices, 28 lanes] FP32; the owned line's partials [16 slices, 64]
-# FP32 and its shared-shard rows [64] FP32; two barriers.
-_X, _PG, _SQ, _CELLS, _RS, _BAR = 0, 3584, 7680, 22016, 26112, 26368
+# Shared memory (bytes). Per MMA group: x [8 tokens, 224] BF16; gathered squares [8 tokens, 16 slices,
+# 28 lanes] FP32; the owned line's partials [16 slices, 64] FP32 and its shared-shard rows [64] FP32.
+# Once: MMA partials [8 warps, 8 tokens, 16 rows] FP32 and two barriers.
+_X_BYTES, _PG_BYTES, _SQ_BYTES, _CELLS_BYTES, _RS_BYTES = 3584, 4096, 14336, 4096, 256
+
+
+def _areas(groups: int) -> tuple[int, int, int, int, int, int]:
+    """Byte offsets of (x, MMA partials, squares, line partials, shared-shard rows, barriers) for
+    ``groups`` MMA groups."""
+    pg = groups * _X_BYTES
+    sq = pg + _PG_BYTES
+    cells = sq + groups * _SQ_BYTES
+    rs = cells + groups * _CELLS_BYTES
+    return 0, pg, sq, cells, rs, rs + groups * _RS_BYTES
 
 
 class WaveTailKernel:
-    """The wave tail for exactly ``m`` tokens (1..8) on TP rank ``rank``."""
+    """The wave tail for exactly ``m`` tokens on TP rank ``rank``: 1..8, or for a ``published`` launch
+    up to ``capacity`` (the tokens per slot of the two regions; at most ``MAX_GROUPS`` MMA groups)."""
 
     threads, grid, cluster = 256, 112, 16
-    #: One CTA per SM: the kernel uses about 26 KB, the request makes every CTA own an SM.
+    #: One CTA per SM: the kernel uses about 26 KB (22 KB more per further MMA group), the request
+    #: makes every CTA own an SM.
     smem = 116 * 1024
     poll_ns = 64
 
-    def __init__(self, m: int, rank: int, published: bool = False):
-        if not 1 <= m <= CAPACITY:
-            raise ValueError(f"wave tail supports 1..{CAPACITY} tokens, got {m}")
-        self.m, self.rank, self.published = m, rank, published
+    def __init__(self, m: int, rank: int, published: bool = False, capacity: int = CAPACITY):
+        limit = min(capacity, GROUP * MAX_GROUPS) if published else GROUP
+        if capacity < GROUP or not 1 <= m <= limit:
+            raise ValueError(f"wave tail supports 1..{limit} tokens, got {m}")
+        self.m, self.rank, self.published, self.capacity = m, rank, published, capacity
+        #: Tokens of each MMA group.
+        self.counts = tuple(min(GROUP, m - start) for start in range(0, m, GROUP))
+        self.areas = _areas(len(self.counts))
+        assert self.areas[-1] + 16 <= self.smem
 
     @cute.jit
     def __call__(
@@ -409,36 +437,39 @@ class WaveTailKernel:
             cute.arch.griddepcontrol_launch_dependents()
         tid, warp, lane, block = thread()
         q = cute.arch.block_idx_in_cluster()
-        m, rank = self.m, self.rank
+        m, rank, counts, capacity = self.m, self.rank, self.counts, self.capacity
+        groups = len(counts)
         row0 = block // self.cluster * 128
         gq, tq = lane // 4, lane % 4
-        owner = q < 2 * m
+        # A CTA owns a line of token q // 2 of every group that has that token: of every group but
+        # the last, and of the last one where ``owner``.
+        owner = q < 2 * counts[-1]
         own_token, own_line = q // 2, q % 2
         rs_j, lat = 4 * warp + lane - 28, lane < 28
-        rs_lane = (lane >= 28) & owner & (rs_j < 8)
         sm = (
             cutlass.utils.SmemAllocator()
             .allocate_tensor(Uint8, cute.make_layout(self.smem), 128)
             .iterator
         )
-        xs = view(sm, _X, BFloat16, 1792).iterator
-        pg = view(sm, _PG, Float32, 1024)
-        squares = view(sm, _SQ, Float32, 3584)
-        cells = view(sm, _CELLS, Float32, 1024)
-        rs_sum = view(sm, _RS, Float32, 64)
-        bar = view(sm, _BAR, Uint64, 2).iterator
+        x_at, pg_at, sq_at, cells_at, rs_at, bar_at = self.areas
+        xs = [view(sm, x_at + g * _X_BYTES, BFloat16, 1792).iterator for g in range(groups)]
+        pg = view(sm, pg_at, Float32, 1024)
+        squares = [view(sm, sq_at + g * _SQ_BYTES, Float32, 3584) for g in range(groups)]
+        cells = [view(sm, cells_at + g * _CELLS_BYTES, Float32, 1024) for g in range(groups)]
+        rs_sum = [view(sm, rs_at + g * _RS_BYTES, Float32, 64) for g in range(groups)]
+        bar = view(sm, bar_at, Uint64, 2).iterator
         if tid == 0:
             init_barriers(bar, 2)
             # Every CTA of the cluster sends 28 lane sums per token.
             cute.arch.mbarrier_arrive_and_expect_tx(bar, self.cluster * m * 28 * 4)
-            size = 4096 if owner else 0
+            size = 4096 * groups if owner else 4096 * (groups - 1)
             cute.arch.mbarrier_arrive_and_expect_tx(bar + 1, size)
         cute.arch.cluster_arrive_relaxed()
-        # The MMA group always has 8 token columns: the ones past m are zero.
-        for i in cutlass.range(tid, (8 - m) * 28, self.threads, unroll=1):
-            store_shared_words(xs + m * 224 + 8 * i, (Uint32(0),) * 4)
+        # An MMA group always has 8 token columns: the ones past the last token are zero.
+        for i in cutlass.range(tid, (GROUP - counts[-1]) * 28, self.threads, unroll=1):
+            store_shared_words(xs[-1] + counts[-1] * 224 + 8 * i, (Uint32(0),) * 4)
         gx = cute.make_rmem_tensor(4, Uint32)
-        if lat & (warp < m):
+        if lat & (warp < counts[0]):
             for k, v in enumerate(load_words(gamma.iterator + q * 224 + 8 * lane, count=4)):
                 gx[k] = v
         # Rows 16 warp + gq (+ 8) of the cluster's tile, columns 224 q + 32 k + 8 tq.
@@ -456,7 +487,7 @@ class WaveTailKernel:
         prev_slot, prev_m = Int32(prev[0]), Int32(prev[1])
         slot = (prev_slot + 1) % NUM_LAMPORT_BUFFERS
         # This rank's first token row in the slot, and the slot's first row.
-        mine, first = (slot * TP + rank) * CAPACITY, slot * TP * CAPACITY
+        mine, first = (slot * TP + rank) * capacity, slot * TP * capacity
 
         # Cluster 0: this rank's latent fragment (top-16 weighted sum), multicast to every rank
         # (the experts did it for a published launch).
@@ -484,38 +515,56 @@ class WaveTailKernel:
             offset = (mine + token) * SHARD + column % SHARD
             store_relaxed(peers[column // SHARD] + Int64(offset) * 2, clean)
 
-        # Lanes 0..27 of warp t poll token t's latent slice; lanes 28..31 of an owner's warps 0
-        # and 1 poll the eight 16-byte chunks of its output line's shared shard.
-        xwords = cute.make_rmem_tensor(4, Uint32)
-        sq = Float32(0)
-        if lat & (warp < m) | rs_lane:
-            rs_at = (first + own_token) * SHARD + row0 + 64 * own_line + 8 * (rs_j & 7)
-            ptr = latent.iterator + (first + warp) * LATENT + 224 * q + 8 * lane
-            ptr = ptr if lat else rs.iterator + rs_at
-            stride = CAPACITY * (LATENT if lat else SHARD)
-            sums = self.sum_sources(self.poll(ptr, stride))
-            if lat:
-                sq = self.latent_words(sums, xwords)
-            else:
-                for j in cutlass.range_constexpr(8):
-                    rs_sum[8 * rs_j + j] = round_bf16(sums[j])
+        # Lanes 0..27 of warp t poll the latent slice of token t of every group; lanes 28..31 of the
+        # warps 0 and 1 of a line's owner poll the eight 16-byte chunks of that line's shared shard.
+        # The first loads of all groups are issued before any is polled again.
+        xwords = [cute.make_rmem_tensor(4, Uint32) for _ in range(groups)]
+        values = [cute.make_rmem_tensor((TP, 4), Uint32) for _ in range(groups)]
+        sq = zeros(groups, Float32)
+        pending = zeros(groups, Uint32)
+        stride = capacity * (LATENT if lat else SHARD)
+        ptrs = []
+        for g in cutlass.range_constexpr(groups):
+            token = GROUP * g
+            line_at = (first + token + own_token) * SHARD + row0 + 64 * own_line + 8 * (rs_j & 7)
+            ptr = latent.iterator + (first + token + warp) * LATENT + 224 * q + 8 * lane
+            ptr = ptr if lat else rs.iterator + line_at
+            ptrs.append(ptr)
+            if lat & (warp < counts[g]) | (lane >= 28) & (q < 2 * counts[g]) & (rs_j < 8):
+                pending[g] = self.poll_once(values[g], ptr, stride)
+        for g in cutlass.range_constexpr(groups):
+            if lat & (warp < counts[g]) | (lane >= 28) & (q < 2 * counts[g]) & (rs_j < 8):
+                sq[g] = self.gather(
+                    values[g], pending[g], ptrs[g], stride, xwords[g], rs_sum[g], (lat, rs_j)
+                )
         cute.arch.sync_warp()
         cute.arch.cluster_wait()
-        self.push_squares(squares, sq, bar, (q, warp, lane))
+        for g in cutlass.range_constexpr(groups):
+            self.push_squares(squares[g], sq[g], bar, (q, warp, lane), counts[g])
         wait(bar)
         cute.arch.sync_warp()
-        if warp < m:
-            total = self.square_total(squares, warp, lane)
-            if lat:
-                self.scale_words(xwords, gx, inv_rms(total, eps), xs, warp, lane)
+        for g in cutlass.range_constexpr(groups):
+            self.normalize(squares[g], xwords[g], gx, eps, xs[g], (warp, lane, lat), counts[g])
         cute.arch.sync_warp()
         cute.arch.sync_threads()
         # Every thread of this CTA has read ``state`` by now.
         if tid == 0:
             red_async_release_gpu_add_u32(state.iterator + 2, Uint32(1))
-        self.mma_group(a, xs, pg, cells, bar, (q, warp, lane, gq, tq))
-        if owner & (warp == 0):
-            self.write_line(cells, rs_sum, bar, output_mc, (lane, row0, own_token, own_line))
+        for g in cutlass.range_constexpr(groups):
+            if cutlass.const_expr(g > 0):
+                # The warp has read its partials of the previous group.
+                cute.arch.sync_warp()
+            self.mma_group(a, xs[g], pg, cells[g], bar, (q, warp, lane, gq, tq), counts[g])
+        if warp == 0:
+            for g in cutlass.range_constexpr(groups):
+                if q < 2 * counts[g]:
+                    self.write_line(
+                        cells[g],
+                        rs_sum[g],
+                        bar,
+                        output_mc,
+                        (lane, row0, GROUP * g + own_token, own_line),
+                    )
         # After the output is out: re-arm the previous launch's slot, then advance the rotation
         # once all CTAs have read it.
         self.rearm(latent, rs, prev_slot, prev_m, block, tid)
@@ -527,12 +576,17 @@ class WaveTailKernel:
             store_words(state.iterator, (Uint32(slot), Uint32(m), Uint32(0), Uint32(0)))
 
     @cute.jit
-    def poll(self, base, stride):
-        """The eight ranks' 16-byte chunks; re-polls the ones that still hold the sentinel."""
-        values = cute.make_rmem_tensor((TP, 4), Uint32)
+    def poll_once(self, values, base, stride):
+        """Load the eight ranks' 16-byte chunks; returns a bit per rank whose chunk still holds the
+        sentinel."""
         pending = Uint32(0)
         for source in cutlass.range_constexpr(TP):
             pending |= self.poll_source(values, source, base + source * stride)
+        return pending
+
+    @cute.jit
+    def poll_rest(self, values, pending, base, stride):
+        """Re-poll the ranks of ``pending`` until no chunk holds the sentinel."""
         while pending != 0:
             sleep_ns(self.poll_ns)
             again = Uint32(0)
@@ -540,7 +594,31 @@ class WaveTailKernel:
                 if (pending & (Uint32(1) << source)) != 0:
                     again |= self.poll_source(values, source, base + source * stride)
             pending = again
-        return values
+
+    @cute.jit
+    def gather(self, values, pending, base, stride, xwords, rs_sum, ids):
+        """Complete the poll of a lane's chunk of one group and reduce it over the ranks: a latent lane
+        keeps its BF16 words in ``xwords`` and returns their square sum, a shared-shard lane stores
+        its eight values of the owned line."""
+        lat, rs_j = ids
+        self.poll_rest(values, pending, base, stride)
+        sums = self.sum_sources(values)
+        s2 = Float32(0)
+        if lat:
+            s2 = self.latent_words(sums, xwords)
+        else:
+            for j in cutlass.range_constexpr(8):
+                rs_sum[8 * rs_j + j] = round_bf16(sums[j])
+        return s2
+
+    @cute.jit
+    def normalize(self, squares, xwords, gx, eps, xs, ids, count: cutlass.Constexpr[int]):
+        """RMS-normalize the warp's token of a group of ``count`` tokens into ``xs``."""
+        warp, lane, lat = ids
+        if warp < count:
+            total = self.square_total(squares, warp, lane)
+            if lat:
+                self.scale_words(xwords, gx, inv_rms(total, eps), xs, warp, lane)
 
     @cute.jit
     def poll_source(self, values, source: cutlass.Constexpr[int], ptr):
@@ -569,10 +647,11 @@ class WaveTailKernel:
         return s2
 
     @cute.jit
-    def push_squares(self, squares, s2, bar, ids):
-        """The warp's token's 28 lane sums of this slice to every CTA of the cluster."""
+    def push_squares(self, squares, s2, bar, ids, count: cutlass.Constexpr[int]):
+        """The warp's token's 28 lane sums of this slice to every CTA of the cluster (a group of
+        ``count`` tokens)."""
         q, warp, lane = ids
-        if warp < self.m:
+        if warp < count:
             chunk, first = lane % 7, lane // 7
             vector = tuple(shuffle(s2, 4 * chunk + i) for i in range(4))
             if first < 4:
@@ -600,8 +679,9 @@ class WaveTailKernel:
         store_shared_words(xs + warp * 224 + 8 * lane, packed)
 
     @cute.jit
-    def mma_group(self, a, xs, pg, cells, bar, ids):
-        """Two seven-step BF16 MMA chains; each 4-row partial goes to its 64-row line's owner."""
+    def mma_group(self, a, xs, pg, cells, bar, ids, count: cutlass.Constexpr[int]):
+        """Two seven-step BF16 MMA chains of a group of ``count`` tokens; each 4-row partial goes to
+        its 64-row line's owner."""
         q, warp, lane, gq, tq = ids
         b = [load_shared_words(xs + gq * 224 + 8 * tq + 32 * k) for k in range(7)]
         d = e = (Float32(0),) * 4
@@ -613,7 +693,7 @@ class WaveTailKernel:
             pg[warp * 128 + (2 * tq + i % 2) * 16 + gq + 8 * (i // 2)] = d[i] + e[i]
         cute.arch.sync_warp()
         token, row = lane // 4, 16 * warp + 4 * (lane % 4)
-        if token < self.m:
+        if token < count:
             values = load_shared_f32x4(pg.iterator + warp * 128 + 4 * lane)
             # Line 2 token + row // 64 is owned by the CTA of that rank in the cluster.
             push_floats(cells.iterator + q * 64 + row % 64, values, bar + 1, 2 * token + row // 64)
@@ -646,13 +726,13 @@ class WaveTailKernel:
             if i < nl:
                 row, frag = i // (LATENT // 8), i % (LATENT // 8)
                 source, token = row // m, row % m
-                dst = latent.iterator + ((slot * TP + source) * CAPACITY + token) * LATENT
+                dst = latent.iterator + ((slot * TP + source) * self.capacity + token) * LATENT
                 store_lamport_sentinel_128(dst + 8 * frag)
             else:
                 j = i - nl
                 row, frag = j // (SHARD // 8), j % (SHARD // 8)
                 source, token = row // m, row % m
-                dst = rs.iterator + ((slot * TP + source) * CAPACITY + token) * SHARD
+                dst = rs.iterator + ((slot * TP + source) * self.capacity + token) * SHARD
                 store_lamport_sentinel_128(dst + 8 * frag)
 
 
@@ -665,10 +745,10 @@ class SharedPushKernel:
 
     threads = 256
 
-    def __init__(self, m: int, rank: int):
-        if not 1 <= m <= CAPACITY:
-            raise ValueError(f"wave tail supports 1..{CAPACITY} tokens, got {m}")
-        self.m, self.rank = m, rank
+    def __init__(self, m: int, rank: int, capacity: int = CAPACITY):
+        if not 1 <= m <= capacity:
+            raise ValueError(f"wave tail supports 1..{capacity} tokens, got {m}")
+        self.m, self.rank, self.capacity = m, rank, capacity
         self.grid = (m * (HIDDEN // 8) + self.threads - 1) // self.threads
 
     @cute.jit
@@ -686,7 +766,7 @@ class SharedPushKernel:
         cute.arch.griddepcontrol_launch_dependents()
         prev = load_words(state.iterator, count=2, in_place=True)
         slot = (Int32(prev[0]) + 1) % NUM_LAMPORT_BUFFERS
-        mine = (slot * TP + self.rank) * CAPACITY
+        mine = (slot * TP + self.rank) * self.capacity
         task = block * self.threads + tid
         if task < self.m * (HIDDEN // 8):
             token, column = task // (HIDDEN // 8), 8 * (task % (HIDDEN // 8))
@@ -697,10 +777,10 @@ class SharedPushKernel:
 
 
 # --------------------------------------------------------------------------- host side
-def region_bytes() -> dict[str, int]:
-    """Bytes of the two symmetric regions: latent ``[3, TP, CAPACITY, 3584]`` and shared shard
-    ``[3, TP, CAPACITY, 896]``, BF16."""
-    rows = NUM_LAMPORT_BUFFERS * TP * CAPACITY
+def region_bytes(capacity: int = CAPACITY) -> dict[str, int]:
+    """Bytes of the two symmetric regions: latent ``[3, TP, capacity, 3584]`` and shared shard
+    ``[3, TP, capacity, 896]``, BF16."""
+    rows = NUM_LAMPORT_BUFFERS * TP * capacity
     return {"latent": rows * LATENT * 2, "rs": rows * SHARD * 2}
 
 
@@ -708,9 +788,11 @@ class WaveTail:
     """The compiled wave tails of one rank over caller-owned symmetric regions.
 
     ``latent`` / ``rs`` are this rank's views of the two regions (sentinel-filled by the caller
-    before any rank launches), ``latent_mc`` the latent region's multicast address, ``rs_peers``
-    the peers' addresses of the shard region and ``output_mc`` the multicast address of the
-    tail's output mailbox ``[1, tokens, 7168]``."""
+    before any rank launches; :func:`region_bytes` of ``capacity`` tokens per slot), ``latent_mc``
+    the latent region's multicast address, ``rs_peers`` the peers' addresses of the shard region and
+    ``output_mc`` the multicast address of the tail's output mailbox ``[1, tokens, 7168]``.
+    ``token_counts`` (each at most 8) are served behind any routed experts, ``published_counts`` (each
+    at most ``capacity``) behind experts that publish."""
 
     def __init__(
         self,
@@ -718,6 +800,7 @@ class WaveTail:
         rank: int,
         token_counts: Iterable[int],
         published_counts: Iterable[int] = (),
+        capacity: int = CAPACITY,
         latent: torch.Tensor,
         rs: torch.Tensor,
         latent_mc: int,
@@ -733,10 +816,10 @@ class WaveTail:
         self._state = torch.tensor(
             [NUM_LAMPORT_BUFFERS - 1, 0, 0, 0], dtype=torch.int32, device=device
         )
-        self.rank = rank
+        self.rank, self.capacity = rank, capacity
         self._compiled, self._compiled_published, self._compiled_push = {}, {}, {}
-        published_counts = set(published_counts)
-        for m in sorted(set(token_counts) | published_counts):
+        token_counts, published_counts = set(token_counts), set(published_counts)
+        for m in sorted(token_counts | published_counts):
             gemm2 = torch.empty((m * 16, LATENT), dtype=torch.bfloat16, device=device)
             weights = torch.empty((m, 16), dtype=torch.bfloat16, device=device)
             index = torch.empty((m, 16), dtype=torch.int32, device=device)
@@ -744,15 +827,19 @@ class WaveTail:
             up = torch.empty((SHARD, LATENT), dtype=torch.bfloat16, device=device)
             gamma = torch.empty((LATENT,), dtype=torch.bfloat16, device=device)
             args = self._args(gemm2, weights, index, shared, up, gamma)
-            self._compiled[m] = cute.compile(WaveTailKernel(m, rank), *args)
+            if m in token_counts:
+                self._compiled[m] = cute.compile(WaveTailKernel(m, rank, capacity=capacity), *args)
             if m in published_counts:
-                self._compiled_published[m] = cute.compile(WaveTailKernel(m, rank, True), *args)
+                self._compiled_published[m] = cute.compile(
+                    WaveTailKernel(m, rank, True, capacity), *args
+                )
                 self._compiled_push[m] = cute.compile(
-                    SharedPushKernel(m, rank), *self._push_args(shared)
+                    SharedPushKernel(m, rank, capacity), *self._push_args(shared)
                 )
 
-    def supports(self, m: int) -> bool:
-        return m in self._compiled
+    def supports(self, m: int, published: bool = False) -> bool:
+        """Whether an ``m``-token step is served (``published``: behind routed experts that publish)."""
+        return m in (self._compiled_published if published else self._compiled)
 
     def _push_args(self, shared):
         return (
@@ -776,7 +863,7 @@ class WaveTail:
         return dict(
             rank=self.rank,
             ranks=TP,
-            capacity=CAPACITY,
+            capacity=self.capacity,
             buffers=NUM_LAMPORT_BUFFERS,
             state=self._state,
             latent_mc=self._latent_mc,
