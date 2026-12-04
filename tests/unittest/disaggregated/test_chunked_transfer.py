@@ -447,14 +447,15 @@ def test_rx_session_process_aux_completes_at_expected_transfers():
     """Aux completes only once the expected transfer count is reached."""
     session = _make_rx_session(1)
     session._kv_tasks[0].expected_transfers = 2
+    _publish_report_tokens(session, (0, 1))
 
-    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    session.process_aux_agent_result(0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
     assert session._aux_status != TaskStatus.TRANSFERRED
 
-    session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    session.process_aux_agent_result(0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
     assert session._aux_status != TaskStatus.TRANSFERRED
 
-    session.process_aux_agent_result(1, AgentResult.SUCCESS)
+    session.process_aux_agent_result(1, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
     assert session._aux_status == TaskStatus.TRANSFERRED
 
 

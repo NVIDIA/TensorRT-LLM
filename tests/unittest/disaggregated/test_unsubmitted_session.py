@@ -191,7 +191,7 @@ def test_worker_orders_session_ack_after_piece_reports(
         if message == acknowledgement:
             ack_attempts += 1
             if ack_fails_once and ack_attempts == 1:
-                assert (401, 0) in sender._pending_session_quiescence
+                assert (401, 0, b"") in sender._pending_session_quiescence
                 raise RuntimeError("ACK delivery failed")
         sent.append(message)
         if message == acknowledgement:
