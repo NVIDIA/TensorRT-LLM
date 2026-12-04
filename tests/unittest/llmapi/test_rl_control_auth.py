@@ -20,7 +20,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from test_common.serve.fakes import FakeAsyncLLM, FakeLlmArgs
 
-from tensorrt_llm._torch.async_llm import AsyncLLM
+from tensorrt_llm.llmapi.async_llm import AsyncLLM
 from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.rl_control_auth import RL_CONTROL_AUTH_HEADER, build_rl_control_auth_headers
 

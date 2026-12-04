@@ -2656,7 +2656,7 @@ def test_pooled_router_keys_match_runtime(
 
 
 def test_disagg_node_id_matches_runtime(schemas: dict[str, dict]) -> None:
-    from tensorrt_llm.llmapi.disagg_utils import DISAGG_NODE_ID_BITS
+    from tensorrt_llm.disaggregated_params import DISAGG_NODE_ID_BITS
 
     validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
     maximum = (1 << DISAGG_NODE_ID_BITS) - 1
