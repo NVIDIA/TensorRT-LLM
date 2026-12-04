@@ -429,6 +429,12 @@ class K3MlaDecodeFp8(OpWrapper):
                 bound = kv_len - (s_q - 1) + t
                 if kv_bounds is not None:
                     bound = int(kv_bounds[b * s_q + t])
+                if bound <= 0:
+                    out[:, :, t, b].zero_()
+                    if stats is not None:
+                        stats[b * s_q + t, :, 0] = float("-inf")
+                        stats[b * s_q + t, :, 1] = 0.0
+                    continue
                 ql = q_latent[:, :, t, b].float()
                 qr = q_rope[:, :, t, b].float()
                 logits = (ql @ k_lat[:bound].t() + qr @ k_rope[:bound].t()) * sm

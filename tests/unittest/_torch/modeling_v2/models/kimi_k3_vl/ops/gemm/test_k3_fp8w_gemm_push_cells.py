@@ -39,9 +39,8 @@ WORLD = 4
 #: One Lamport buffer: the largest cell (128 x 7168 two-shot over 4 ranks) needs 3.7 MB.
 BUFFER_BYTES = 8 << 20
 ELEMENT_ULP, RMS_ULP = 8, 2
-SHARED_ENTRIES = ("k3_fp8w_lowm_gemm_push", "k3_fp8w_mid_gemm_push")
-ENTRIES = (*SHARED_ENTRIES, "k3_fp8w_lowm_mxfp8_push")
-ULL_ENTRIES = (*SHARED_ENTRIES, "k3_fp8w_lowm_mxfp8_push_ull")
+ENTRIES = ("k3_fp8w_lowm_gemm_push", "k3_fp8w_mid_gemm_push", "k3_fp8w_lowm_mxfp8_push")
+ULL_ENTRIES = ("k3_fp8w_lowm_mxfp8_push_ull",)
 
 
 def _weight(n, k, seed):
