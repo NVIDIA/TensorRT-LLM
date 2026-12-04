@@ -17,8 +17,9 @@
 The kernels read the switch once per process. This process runs them with the switch unset, a child
 process runs them on the same inputs with it set, and the test compares what they wrote: the context
 append kernel (into an NVFP4 ``fp8rope`` record cache, for a fresh and a cached-prefix request) and
-the generation kernel (into a BF16 cache, with and without MTP) multiply the rotated RoPE part of Q
-and K by the mixing matrix and leave everything else alone.
+the generation kernel (into an unquantized cache, with and without MTP), each with BF16 and FP16
+inputs, multiply the rotated RoPE part of Q and K by the mixing matrix and leave everything else
+alone.
 
 The child also checks that the paths in ``REFUSALS`` refuse the switch, each naming what it refused
 (the fused kv-norm kernels, which need the DeepSeek-V4 layout, are not run), and that MLA attention
@@ -53,6 +54,8 @@ INPUT_LENS = (TOKENS_PER_BLOCK + 7, 2 * TOKENS_PER_BLOCK + 5)
 # Generation: the tokens before the new ones, the first ending at a page boundary.
 GEN_CACHED_LENS = (TOKENS_PER_BLOCK - 1, 2 * TOKENS_PER_BLOCK + 3)
 GEN_TOKENS_PER_SEQ = (1, 4)
+# The input dtypes the mixing covers.
+INPUT_DTYPES = {"BF16": torch.bfloat16, "FP16": torch.float16}
 # The fp8rope record: 256 B of E2M1 NoPE, the 64 RoPE values as E4M3, then the 32 NoPE block scales.
 RECORD_RESIDUAL_DIM = 2 * ROPE_DIM
 RECORD_BYTES = (LATENT_DIM + ROPE_DIM + RECORD_RESIDUAL_DIM) // 2
@@ -195,13 +198,13 @@ def _generate(
     tokens_per_seq: int,
     q_rope_applied: bool = False,
 ) -> dict[str, torch.Tensor]:
-    """Run the generation kernel into a BF16 cache: ``tokens_per_seq`` new tokens for each request,
-    after ``GEN_CACHED_LENS`` tokens. Returns fused_q as the kernel left it (the rotated Q in its
-    tail) and the appended latent rows."""
+    """Run the generation kernel into an unquantized cache in the inputs' dtype: ``tokens_per_seq``
+    new tokens for each request, after ``GEN_CACHED_LENS`` tokens. Returns fused_q as the kernel
+    left it (the rotated Q in its tail) and the appended latent rows."""
     totals = [cached + tokens_per_seq for cached in GEN_CACHED_LENS]
     block_offsets, num_blocks = _page_table(totals)
     data = torch.zeros(
-        (num_blocks, TOKENS_PER_BLOCK, LATENT_DIM + ROPE_DIM), dtype=torch.bfloat16, device="cuda"
+        (num_blocks, TOKENS_PER_BLOCK, LATENT_DIM + ROPE_DIM), dtype=latent.dtype, device="cuda"
     )
     num_seqs = len(GEN_CACHED_LENS)
     fused_q_out = fused_q.clone()
@@ -259,12 +262,13 @@ def _generate(
     return {"fused_q": fused_q_out.cpu(), "latent": torch.stack(rows).cpu()}
 
 
-def _kernel_outputs() -> dict:
-    """What the append and generation kernels write for fixed inputs, under this process's switch."""
+def _kernel_outputs(dtype: torch.dtype) -> dict:
+    """What the append and generation kernels write for fixed ``dtype`` inputs, under this process's
+    switch."""
     generator = torch.Generator(device="cuda").manual_seed(0)
 
     def randn(*shape: int) -> torch.Tensor:
-        return torch.randn(*shape, device="cuda", generator=generator, dtype=torch.bfloat16)
+        return torch.randn(*shape, device="cuda", generator=generator, dtype=dtype)
 
     num_tokens = sum(INPUT_LENS)
     q = randn(num_tokens, NUM_HEADS * (NOPE_HEAD_DIM + ROPE_DIM))
@@ -368,7 +372,7 @@ def _child(out_path: str) -> None:
     """With the switch set: the kernels' outputs, the refusals, and the reference comparisons."""
     from tensorrt_llm._torch.attention.mla_rope_hadamard import mla_rope_hadamard_enabled
 
-    result = _kernel_outputs()
+    result = {"kernels": {name: _kernel_outputs(dtype) for name, dtype in INPUT_DTYPES.items()}}
     # The kernels have read the switch; nothing reads the environment again.
     os.environ[SWITCH] = "0"
     mla_rope_hadamard_enabled.cache_clear()
@@ -503,10 +507,54 @@ def _relative(error: torch.Tensor, reference: torch.Tensor) -> float:
 
 
 def _assert_mixed(on: torch.Tensor, off: torch.Tensor, what: str) -> None:
-    """``on`` is ``off`` times the mixing matrix, up to BF16 rounding, and differs from ``off``."""
+    """``on`` is ``off`` times the mixing matrix, up to 16-bit rounding, and differs from ``off``."""
     expected = off.double() @ mixing_matrix().T
     assert _relative(on - expected, expected) < 1e-2, what
     assert _relative(on.double() - off.double(), expected) > 0.5, f"{what}: not mixed"
+
+
+def _check_kernels(off: dict, on: dict, inputs: str) -> None:
+    """What the kernels wrote for ``inputs`` inputs without (``off``) and with (``on``) the switch:
+    the rotated RoPE parts of Q and K are mixed, everything else is the same."""
+    # The context append kernel: the NoPE parts and the NoPE half of the records are not touched.
+    what = f"{inputs} inputs, append kernel"
+    for key in ("q_in", "latent_in"):
+        assert torch.equal(off[key], on[key]), f"{what}, {key}"
+    q_off = off["q"].view(-1, NUM_HEADS, NOPE_HEAD_DIM + ROPE_DIM)
+    q_on = on["q"].view(-1, NUM_HEADS, NOPE_HEAD_DIM + ROPE_DIM)
+    assert torch.equal(q_on[..., :NOPE_HEAD_DIM], q_off[..., :NOPE_HEAD_DIM]), what
+    assert torch.equal(on["latent"][:, :LATENT_DIM], off["latent"][:, :LATENT_DIM]), what
+    rope_bytes = torch.zeros(RECORD_BYTES, dtype=torch.bool)
+    rope_bytes[RECORD_ROPE] = True
+    assert torch.equal(on["records"][:, ~rope_bytes], off["records"][:, ~rope_bytes]), what
+    # The rotated RoPE parts of Q and K are multiplied by the mixing matrix.
+    _assert_mixed(q_on[..., NOPE_HEAD_DIM:], q_off[..., NOPE_HEAD_DIM:], f"{what}, Q")
+    _assert_mixed(on["latent"][:, LATENT_DIM:], off["latent"][:, LATENT_DIM:], f"{what}, K")
+    # The record holds the E4M3 rounding of the K RoPE part the kernel returned.
+    for result in (off, on):
+        stored = result["records"][:, RECORD_ROPE].contiguous().view(torch.float8_e4m3fn)
+        expected = result["latent"][:, LATENT_DIM:].float().to(torch.float8_e4m3fn)
+        assert torch.equal(stored.float(), expected.float()), f"{what}, records"
+
+    # The generation kernel: the rotated Q in fused_q's tail and the appended K are mixed, the
+    # absorbed Q in fused_q's head and the latent NoPE part are not touched.
+    for tokens_per_seq in GEN_TOKENS_PER_SEQ:
+        gen_off, gen_on = off[f"generation_{tokens_per_seq}"], on[f"generation_{tokens_per_seq}"]
+        what = f"{inputs} inputs, generation kernel, {tokens_per_seq} token(s) per sequence"
+        assert torch.equal(gen_on["fused_q_in"], gen_off["fused_q_in"]), what
+        for gen in (gen_off, gen_on):
+            assert torch.equal(
+                gen["fused_q"][..., :LATENT_DIM], gen["fused_q_in"][..., :LATENT_DIM]
+            ), what
+        assert torch.equal(gen_on["latent"][:, :LATENT_DIM], gen_off["latent"][:, :LATENT_DIM]), (
+            what
+        )
+        _assert_mixed(
+            gen_on["fused_q"][..., LATENT_DIM:], gen_off["fused_q"][..., LATENT_DIM:], f"{what}, Q"
+        )
+        _assert_mixed(
+            gen_on["latent"][:, LATENT_DIM:], gen_off["latent"][:, LATENT_DIM:], f"{what}, K"
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -516,7 +564,7 @@ def test_mla_rope_hadamard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
 
     if os.environ.get(SWITCH) is not None:
         pytest.skip(f"{SWITCH} is set in the test environment")
-    off = _kernel_outputs()
+    off = {name: _kernel_outputs(dtype) for name, dtype in INPUT_DTYPES.items()}
     # Read once: setting the variable now changes nothing in this process.
     monkeypatch.setenv(SWITCH, "1")
     mla_rope_hadamard_enabled.cache_clear()
@@ -526,42 +574,8 @@ def test_mla_rope_hadamard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert "MLA RoPE mixing is on" in on["log"]
     assert on["read_once"], "the switch was read again after the environment changed"
 
-    # The context append kernel: the NoPE parts and the NoPE half of the records are not touched.
-    for key in ("q_in", "latent_in"):
-        assert torch.equal(off[key], on[key]), key
-    q_off = off["q"].view(-1, NUM_HEADS, NOPE_HEAD_DIM + ROPE_DIM)
-    q_on = on["q"].view(-1, NUM_HEADS, NOPE_HEAD_DIM + ROPE_DIM)
-    assert torch.equal(q_on[..., :NOPE_HEAD_DIM], q_off[..., :NOPE_HEAD_DIM])
-    assert torch.equal(on["latent"][:, :LATENT_DIM], off["latent"][:, :LATENT_DIM])
-    rope_bytes = torch.zeros(RECORD_BYTES, dtype=torch.bool)
-    rope_bytes[RECORD_ROPE] = True
-    assert torch.equal(on["records"][:, ~rope_bytes], off["records"][:, ~rope_bytes])
-    # The rotated RoPE parts of Q and K are multiplied by the mixing matrix.
-    _assert_mixed(q_on[..., NOPE_HEAD_DIM:], q_off[..., NOPE_HEAD_DIM:], "append kernel, Q")
-    _assert_mixed(on["latent"][:, LATENT_DIM:], off["latent"][:, LATENT_DIM:], "append kernel, K")
-    # The record holds the E4M3 rounding of the K RoPE part the kernel returned.
-    for result in (off, on):
-        stored = result["records"][:, RECORD_ROPE].contiguous().view(torch.float8_e4m3fn)
-        expected = result["latent"][:, LATENT_DIM:].float().to(torch.float8_e4m3fn)
-        assert torch.equal(stored.float(), expected.float())
-
-    # The generation kernel: the rotated Q in fused_q's tail and the appended K are mixed, the
-    # absorbed Q in fused_q's head and the latent NoPE part are not touched.
-    for tokens_per_seq in GEN_TOKENS_PER_SEQ:
-        gen_off, gen_on = off[f"generation_{tokens_per_seq}"], on[f"generation_{tokens_per_seq}"]
-        assert torch.equal(gen_on["fused_q_in"], gen_off["fused_q_in"])
-        for gen in (gen_off, gen_on):
-            assert torch.equal(
-                gen["fused_q"][..., :LATENT_DIM], gen["fused_q_in"][..., :LATENT_DIM]
-            )
-        assert torch.equal(gen_on["latent"][:, :LATENT_DIM], gen_off["latent"][:, :LATENT_DIM])
-        what = f"generation kernel, {tokens_per_seq} token(s) per sequence"
-        _assert_mixed(
-            gen_on["fused_q"][..., LATENT_DIM:], gen_off["fused_q"][..., LATENT_DIM:], f"{what}, Q"
-        )
-        _assert_mixed(
-            gen_on["latent"][:, LATENT_DIM:], gen_off["latent"][:, LATENT_DIM:], f"{what}, K"
-        )
+    for inputs in INPUT_DTYPES:
+        _check_kernels(off[inputs], on["kernels"][inputs], inputs)
 
     # Every path that cannot mix refuses the switch and names what it refused.
     for what, fragment in REFUSALS.items():
