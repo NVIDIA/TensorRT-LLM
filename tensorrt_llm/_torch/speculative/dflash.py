@@ -2275,7 +2275,7 @@ class DFlashWorker(SpecWorkerBase):
         self.import_disagg_context(request_id, draft["draft_ctx_len"], draft["next_position"])
 
     def start_disagg_with_empty_draft_context(self, request_id: int) -> None:
-        """Use private draft history for a receive whose target KV has no draft cursor."""
+        """Use private history when target KV has no verified shared draft prefix."""
         self._pending_disagg_imports.pop(request_id, None)
         self._untrusted_disagg_contexts.add(request_id)
 
@@ -2565,9 +2565,15 @@ class DFlashWorker(SpecWorkerBase):
         ctx_len_updates = {}
         ctx_base_updates = {}
         offset = 0
-        verify_history = getattr(self, "_ctx_has_position_cap", False) or getattr(
-            self, "generic_disagg_handoff_enabled", False
-        )
+        generic_handoff = getattr(self, "generic_disagg_handoff_enabled", False)
+        verify_history = getattr(self, "_ctx_has_position_cap", False) or generic_handoff
+
+        def skipped_store(req_id: int) -> None:
+            # Slot state is evicted between batches. Remember that this request
+            # has no readable shared draft prefix until it finishes or imports one.
+            if generic_handoff:
+                self.start_disagg_with_empty_draft_context(req_id)
+
         num_contexts = attn_metadata.num_contexts
         # A context write addresses pages through row i of the block table, so
         # it must fit that row's allocation as well as the arena's length.
@@ -2602,6 +2608,7 @@ class DFlashWorker(SpecWorkerBase):
                 )
                 is None
             ):
+                skipped_store(req_id)
                 logger.warning("DFlash: no free slots, skipping context store")
                 self._req_ctx_pos.pop(req_id, None)
                 offset += slen
@@ -2612,12 +2619,14 @@ class DFlashWorker(SpecWorkerBase):
             cap = self._max_ctx if ctx_alloc is None else min(self._max_ctx, ctx_alloc[i])
             if verify_history and (
                 req_id in self._private_tail_requests
+                or (generic_handoff and req_id in self._untrusted_disagg_contexts)
                 or (reset and first_pos > 0)
                 or first_pos + slen > cap
             ):
                 # A target prefix hit cannot distinguish draft KV written by
                 # a fitting prefill from pages published by an oversized one.
                 # Keep the target's shared pages and write no draft KV there.
+                skipped_store(req_id)
                 self._private_tail_requests.add(req_id)
                 ctx_len_updates[slot] = 0
                 self._req_ctx_pos[req_id] = first_pos + slen
@@ -2628,6 +2637,7 @@ class DFlashWorker(SpecWorkerBase):
             # one does not, so the slot reads from a base above it.
             start = self._ctx_store_start(cur, first_pos)
             if start is None:
+                skipped_store(req_id)
                 if verify_history:
                     self._private_tail_requests.add(req_id)
                 # Request-level, like the overflow below: the slot is released
@@ -2648,6 +2658,7 @@ class DFlashWorker(SpecWorkerBase):
                 ctx_base_updates[slot] = base
             cur = start
             if cur + slen > cap:
+                skipped_store(req_id)
                 if self._drop_overflowing_chunk(req_id, slot, first_pos + slen, ctx_len_updates):
                     offset += slen
                     continue
