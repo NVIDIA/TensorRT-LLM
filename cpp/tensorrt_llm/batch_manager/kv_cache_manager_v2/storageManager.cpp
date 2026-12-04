@@ -4238,7 +4238,30 @@ void StorageManager::adjustArenaPools(TypedVec<PoolGroupIndex, TypedVec<PoolInde
         move(i);
     }
 
-    // 3. Every slot id in a group's window is bound again, ready to be allocated.
+    // 3. Every slot id in a group's window is bound again, ready to be allocated. A free id can now be
+    //    bound to bound-pool memory that another id named before, while its ready event still describes
+    //    the memory it named itself: work still pending on the new memory (an offload of a slot released
+    //    in step 1, a copy in step 2) would not order the id's next user. Let it finish first. The
+    //    rebalance runs between iterations, so only such work is waited for, and only when a group
+    //    with bound pools moved.
+    bool rebinds = false;
+    for (PoolGroupIndex pgIdx{0}; pgIdx < numPg && !rebinds; ++pgIdx)
+    {
+        if (!arena.inArena(pgIdx) || oldWindows[pgIdx].size() < 2)
+            continue;
+        for (PoolIndex poolIdx{0}; poolIdx < oldWindows[pgIdx].size(); ++poolIdx)
+        {
+            if (oldWindows[pgIdx][poolIdx] != newWindows[pgIdx][poolIdx])
+            {
+                rebinds = true;
+                break;
+            }
+        }
+    }
+    if (rebinds)
+    {
+        cuCheck(cuCtxSynchronize());
+    }
     for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
     {
         if (arena.inArena(pgIdx))
