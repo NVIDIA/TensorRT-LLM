@@ -312,7 +312,6 @@ class BeamFullModelNvfp4Sm103Tp4(BeamCheckpointLayoutNvfp4Sm103Tp4):
                         "mlp": "sparse" if self.schedule.is_sparse(layer) else "dense",
                         "attention": "sliding" if sliding else "full",
                         "window": self.window if sliding else attn_metadata.max_seq_len,
-                        "output_sq_norm": x.float().square().sum(),
                     }
                 )
         selected = x if len(rows) == num_tokens and rows == list(range(num_tokens)) else x[rows]
