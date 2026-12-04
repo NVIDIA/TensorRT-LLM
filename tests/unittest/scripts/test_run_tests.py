@@ -56,6 +56,7 @@ def _import_runner_modules():
 
 _orig_sys_path = list(sys.path)
 run_tests, commands, execution, render, results = _import_runner_modules()
+_sys_path_after_import = list(sys.path)
 RunOutcome = execution.RunOutcome
 
 ATTENTION_DIR = (
@@ -755,39 +756,71 @@ class RunPytestTest(unittest.TestCase):
                 self.assertEqual(signal.getsignal(signal.SIGTERM), prev_handler)
 
     def test_sigterm_during_startup_terminates_spawned_process_and_restores_handler(self) -> None:
-        output_dir = _tmp_dir(self)
-        prev_handler = signal.getsignal(signal.SIGTERM)
-        real_popen = execution.subprocess.Popen
-        spawned: list[subprocess.Popen] = []
-
-        def _track_popen(*args, **kwargs):
-            proc = real_popen(*args, **kwargs)
-            spawned.append(proc)
-            return proc
-
-        def _sigterm_on_timer_init(*_args, **_kwargs):
-            # Deliver SIGTERM right after Popen returns, before timer.start()
-            # or the stdout loop begins.
-            os.kill(os.getpid(), signal.SIGTERM)
+        import threading
 
         cmd = f"{sys.executable} -c 'import time; time.sleep(30)'"
-        with (
-            mock.patch.object(execution.sys, "stdout", io.StringIO()),
-            mock.patch.object(execution.subprocess, "Popen", side_effect=_track_popen),
-            mock.patch.object(execution.threading, "Timer", side_effect=_sigterm_on_timer_init),
-        ):
-            with self.assertRaises(SystemExit) as ctx:
-                execution.run_pytest(cmd, str(output_dir), collection_timeout=10.0)
-        self.assertEqual(ctx.exception.code, 128 + signal.SIGTERM)
-        self.assertEqual(len(spawned), 1)
-        self._assert_pid_not_live(spawned[0].pid)
-        self.assertEqual(signal.getsignal(signal.SIGTERM), prev_handler)
+        for mode in ("in_timer_init", "in_timer_start_unstarted", "timer_start_raises"):
+            with self.subTest(mode=mode):
+                output_dir = _tmp_dir(self)
+                prev_handler = signal.getsignal(signal.SIGTERM)
+                real_popen = execution.subprocess.Popen
+                spawned: list[subprocess.Popen] = []
+
+                def _track_popen(*args, **kwargs):
+                    proc = real_popen(*args, **kwargs)
+                    spawned.append(proc)
+                    return proc
+
+                class _TimerStartSigterm(threading.Timer):
+                    def start(self) -> None:
+                        # Deliver SIGTERM before super().start() launches the OS thread,
+                        # so `timer` is assigned but unstarted when finally: runs.
+                        os.kill(os.getpid(), signal.SIGTERM)
+
+                class _TimerStartError(threading.Timer):
+                    def start(self) -> None:
+                        raise RuntimeError("cannot start timer thread")
+
+                real_timer = threading.Timer
+
+                if mode == "in_timer_init":
+                    timer_patch = mock.patch.object(
+                        execution.threading,
+                        "Timer",
+                        side_effect=lambda *a, **kw: (
+                            os.kill(os.getpid(), signal.SIGTERM),
+                            real_timer(*a, **kw),
+                        )[1],
+                    )
+                elif mode == "in_timer_start_unstarted":
+                    timer_patch = mock.patch.object(
+                        execution.threading, "Timer", _TimerStartSigterm
+                    )
+                else:
+                    timer_patch = mock.patch.object(execution.threading, "Timer", _TimerStartError)
+
+                with (
+                    mock.patch.object(execution.sys, "stdout", io.StringIO()),
+                    mock.patch.object(execution.subprocess, "Popen", side_effect=_track_popen),
+                    timer_patch,
+                ):
+                    if mode == "timer_start_raises":
+                        with self.assertRaisesRegex(RuntimeError, "cannot start timer thread"):
+                            execution.run_pytest(cmd, str(output_dir), collection_timeout=10.0)
+                    else:
+                        with self.assertRaises(SystemExit) as ctx:
+                            execution.run_pytest(cmd, str(output_dir), collection_timeout=10.0)
+                        self.assertEqual(ctx.exception.code, 128 + signal.SIGTERM)
+                self.assertEqual(len(spawned), 1)
+                self._assert_pid_not_live(spawned[0].pid)
+                self.assertEqual(signal.getsignal(signal.SIGTERM), prev_handler)
 
 
 class AppendTargetFilesTest(unittest.TestCase):
     def test_module_import_restores_sys_path_whether_initially_present_or_absent(self) -> None:
-        # Verify the module-level import restored the original sys.path.
-        self.assertEqual(sys.path, _orig_sys_path)
+        # Compare immediately around module import so later pytest collection
+        # changes to sys.path cannot cause false failures.
+        self.assertEqual(_sys_path_after_import, _orig_sys_path)
         for initially_present in (False, True):
             with self.subTest(initially_present=initially_present):
                 baseline = [p for p in sys.path if p != _SCRIPTS_DIR]
