@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import shlex
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -76,6 +76,8 @@ class ServeSpec:
     max_tokens: int = DEFAULT_MAX_TOKENS
     #: Seconds the server may take to answer ``/health``.
     timeout: int = BOOT_TIMEOUT_S
+    #: Environment variables the server runs under.
+    env: Mapping[str, str] | None = None
 
     @classmethod
     def from_task(cls, task_data: Mapping[str, Any], unit: str | None = None) -> "ServeSpec":
@@ -98,6 +100,7 @@ class ServeSpec:
             prompt=str(test.prompt or default.prompt),
             max_tokens=int(test.max_tokens or default.max_tokens),
             timeout=int(test.timeout or default.timeout),
+            env={str(k): str(v) for k, v in (test.env or {}).items()} if test.env else None,
         )
 
 
@@ -325,7 +328,7 @@ def run_serve_gate(
     spec = spec or ServeSpec.from_task(task_data, unit)
     _verdict = verdict_factory(inspect_tree(task_data))
 
-    env = with_mode(environment, MODE_REQUIRE)
+    env = with_mode(replace(environment, env={**environment.env, **(spec.env or {})}), MODE_REQUIRE)
     if boot is None:
         boot = resolve_boot_spec(
             task_data, unit, task_data.get("features") if features is None else features

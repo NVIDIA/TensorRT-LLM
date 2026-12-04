@@ -169,8 +169,6 @@ BENCHMARKS: dict[str, str] = {
     "json_mode_eval": "JsonModeEval",
     "longbench_v1": "LongBenchV1",
     "longbench_v2": "LongBenchV2",
-    "passkey_retrieval_64k": "PassKeyRetrieval64k",
-    "passkey_retrieval_128k": "PassKeyRetrieval128k",
 }
 DATASETS: tuple[str, ...] = (DATASET_GENERATE, DATASET_ACCEPTANCE, *BENCHMARKS)
 
@@ -186,8 +184,6 @@ DATASET_REF_MINUTES: dict[str, float] = {
     "gsm8k": 6.0,
     "mmlu": 10.0,
     "mmmu": 12.0,
-    "passkey_retrieval_64k": 8.0,
-    "passkey_retrieval_128k": 15.0,
     "gpqa_diamond": 32.0,
     "longbench_v1": 45.0,
     "longbench_v2": 60.0,

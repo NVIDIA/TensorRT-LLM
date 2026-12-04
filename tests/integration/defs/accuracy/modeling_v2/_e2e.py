@@ -648,6 +648,10 @@ def expand_case(case: Mapping[str, Any], models_root: Callable[[], str]) -> dict
         if dataset["kind"] == "generate":
             for entry in dataset["prompts"]:
                 entry["images"] = expand_models_root(entry["images"], models_root)
+        elif dataset["kind"] == "benchmark" and dataset.get("evaluator_kwargs"):
+            dataset["evaluator_kwargs"] = expand_models_root(
+                dataset["evaluator_kwargs"], models_root
+            )
         elif dataset["kind"] == "acceptance" and dataset["workload"]["dataset"]:
             source = dataset["workload"]["dataset"]["source"]
             dataset["workload"]["dataset"]["source"] = expand_models_root(source, models_root)

@@ -74,8 +74,8 @@ features: []
 # turns it off; any other name is a test of the spec's own, with a `purpose` and `datasets` or
 # `pytest`. `datasets` run in order on one engine through the target's generated e2e test
 # (`generate`, `acceptance`, and the accuracy_core benchmarks: gsm8k, mmlu, gpqa_diamond, mmmu,
-# cnn_dailymail, json_mode_eval, longbench_v1, longbench_v2, passkey_retrieval_64k,
-# passkey_retrieval_128k), each benchmark judged against its references row. `pytest` names nodes
+# cnn_dailymail, json_mode_eval, longbench_v1, longbench_v2), each benchmark judged against its
+# references row. `pytest` names nodes
 # of the tree, judged by their JUnit report (a skip fails it); with `members` once per member
 # with that member's configuration (`MV2FLOW_LLM_OPTIONS`, `MV2FLOW_MODEL`, `MV2FLOW_FEATURE`,
 # `MV2FLOW_MEMBER`), with `devices` (default 1) once. A test runs at a stage: `landing` (the
@@ -98,9 +98,9 @@ features: []
 #       datasets: [generate, gsm8k, mmlu]
 #       stage: delivery
 #     long_ctx:
-#       purpose: a 64k-token passkey is retrieved on every member, past the sparse TopK budget
-#       datasets: [passkey_retrieval_64k]
-#       config: {max_seq_len: 70000, enable_chunked_prefill: true}
+#       purpose: LongBench v2 passes on every member, past the sparse TopK budget
+#       datasets: [longbench_v2]
+#       config: {max_seq_len: 131072, enable_chunked_prefill: true}
 #       extra_checks: [sparse_topk_exceeded]
 #       members: all
 #       stage: delivery

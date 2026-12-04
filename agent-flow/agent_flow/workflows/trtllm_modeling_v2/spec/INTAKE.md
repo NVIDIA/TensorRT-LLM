@@ -167,7 +167,6 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   | `json_mode_eval` / `cnn_dailymail` | 100 x 512 / 512 x 100 | ~1-4 min (est.) | `landing` |
   | `gsm8k` (non-thinking) | 1319 x 256 out | **~4-6 min** (DEP ~4m, TEP/TP ~6m) | `landing` |
   | `mmlu` / `mmmu` | 4096 x 2 out / 900 x 512 + vision | ~5-15 min (est.) | `landing` at 1 member; `delivery` for `all` |
-  | `passkey_retrieval_64k` / `128k` | 20 x 64k / 128k, 50 out | ~8-15 min (est.) | `landing` at 1 member; `delivery` for `all` |
   | `gpqa_diamond` | 198 x 32768 out (~1.1M gen tok) | **~20-32 min** (DEP ~20m, TEP/TP ~32m) | `delivery` |
   | `longbench_v1` / `longbench_v2` | multi-task / 215 x 120k in, 32k out | ~45-60+ min (est.) | `delivery` |
 
@@ -221,10 +220,10 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   | `extra_checks` | post-dataset assertion function names (`f(result)`) in target `extra_checks.py` or shared `_extra_checks.py` |
 - **The catalog.** `generate` (the boot prompts), `acceptance` (a speculator's acceptance length),
   and the `accuracy_core` benchmarks by their references file: `gsm8k`, `mmlu`,
-  `gpqa_diamond`, `mmmu`, `cnn_dailymail`, `json_mode_eval`, `longbench_v1`, `longbench_v2`,
-  `passkey_retrieval_64k`, `passkey_retrieval_128k`. One test's datasets run in order on one
-  load of the engine; another stage is another test. Another evaluation is a test of the tree,
-  named with `pytest`, written to the tree's own harness (`accuracy_core.py`, its references).
+  `gpqa_diamond`, `mmmu`, `cnn_dailymail`, `json_mode_eval`, `longbench_v1`, `longbench_v2`.
+  One test's datasets run in order on one load of the engine; another stage is another test.
+  Another evaluation is a test of the tree, named with `pytest`, written to the tree's own
+  harness (`accuracy_core.py`, its references).
 - **Protocol.** Score the benchmark (GSM8K by default) under the protocol its references row was
   measured under: few-shot completion, or for a model that only works chat-formatted
   `accuracy.evaluator_kwargs` (accuracy_core's `extra_evaluator_kwargs`, as the tree's own test

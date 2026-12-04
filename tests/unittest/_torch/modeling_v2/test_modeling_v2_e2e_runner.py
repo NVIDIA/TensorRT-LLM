@@ -1087,3 +1087,32 @@ def test_case_env_reaches_engine_workers_and_is_restored(
     with pytest.raises(RuntimeError, match="engine construction reached"):
         runner.run_case(case)
     assert os.environ["MV2_TEST_ENGINE"] == "original"
+
+
+def test_expand_case_expands_models_root_in_benchmark_evaluator_kwargs() -> None:
+    doc = _document(
+        cases=[
+            {
+                "id": "core-e2e-tp1",
+                "devices": 1,
+                "llm": {"modeling_v2": "require"},
+                "datasets": [
+                    {
+                        "name": "mmlu",
+                        "kind": "benchmark",
+                        "task": "MMLU",
+                        "evaluator_kwargs": {
+                            "dataset_path": "${LLM_MODELS_ROOT}/datasets/mmlu",
+                            "num_samples": 16,
+                        },
+                    }
+                ],
+            }
+        ]
+    )
+    case = e2e.parse_cases(doc)[0]
+    expanded = e2e.expand_case(case, lambda: "/models")
+    assert expanded["datasets"][0]["evaluator_kwargs"] == {
+        "dataset_path": "/models/datasets/mmlu",
+        "num_samples": 16,
+    }
