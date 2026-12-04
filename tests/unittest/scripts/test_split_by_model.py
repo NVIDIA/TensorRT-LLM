@@ -127,6 +127,22 @@ def test_unrecorded_tests_count_the_mean() -> None:
     assert groups[0].duration == pytest.approx(30 + 10 + 20)
 
 
+def test_without_recorded_durations_every_test_counts_one_second() -> None:
+    # A list whose tests have no recorded duration yet: each counts 1 s. The share is 7 / 3 s, so
+    # the model's three tests form the pieces [m_0, m_1] and [m_2], six units for three shards.
+    items = [_Item(f"a.py::TestM::test_{i}", "/models/m") for i in range(3)]
+    items += [_Item(f"b.py::test_{i}") for i in range(4)]
+    groups = split_by_model.split_by_model(3, items, {})
+    shards = _shards(groups)
+    assert sorted(sum(shards, [])) == sorted(item.nodeid for item in items)
+    assert all(shards)
+    (model_shard,) = [s for s in shards if "a.py::TestM::test_0" in s]
+    assert model_shard.index("a.py::TestM::test_1") == model_shard.index("a.py::TestM::test_0") + 1
+    # Only m_1 follows a test of its model in its unit.
+    factor = split_by_model.FOLLOWER_DURATION_FACTOR
+    assert sum(g.duration for g in groups) == pytest.approx(6 + factor)
+
+
 def test_the_partition_does_not_depend_on_where_the_models_live() -> None:
     spec = [
         ("a.py::TestGlm::test_tp", "glm", 300),
