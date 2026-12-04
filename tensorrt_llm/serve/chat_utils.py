@@ -22,7 +22,7 @@ from typing_extensions import Required
 
 from tensorrt_llm.inputs import (ContentFormat, ConversationMessage,
                                  MultimodalData, MultimodalDataTracker,
-                                 load_base64_image_embeds)
+                                 async_load_base64_tensor, media_io)
 from tensorrt_llm.inputs.media_io import (MEDIA_IO_REGISTRY, BaseMediaIO,
                                           is_local_media_url)
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
@@ -185,7 +185,8 @@ def parse_chat_message_content_part(
         image_grid_thw = cast(dict, part)["image_embeds"].get("image_grid_thw")
 
         async def decode_image_embeds():
-            embeds = load_base64_image_embeds(str_content)
+            embeds = await async_load_base64_tensor(
+                str_content, max_bytes=media_io._MAX_RESPONSE_BYTES)
             if image_grid_thw is None:
                 return embeds
             return {"mm_embeddings": embeds, "image_grid_thw": image_grid_thw}

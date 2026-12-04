@@ -111,7 +111,8 @@ def test_qwen3_vl_attach_multimodal_embeddings_builds_mrope_config():
                                       return_tensors="pt")
 
     multimodal_data = extra_processed_inputs["multimodal_data"]
-    assert multimodal_data["multimodal_embedding"] == [image_embedding]
+    torch.testing.assert_close(multimodal_data["multimodal_embedding"],
+                               [image_embedding])
 
     mrope_config = multimodal_data["mrope_config"]
     expected_position_ids = torch.tensor(
@@ -334,6 +335,18 @@ def test_llava_next_attached_embeddings_are_keyed_per_image() -> None:
                      [first[:2], second])[1]["multimodal_input"]
     assert uneven.multimodal_positions == [1, 4]
     assert uneven.multimodal_lengths == [2, 3]
+
+
+@pytest.mark.parametrize("prompt_token_ids,embeddings", [
+    pytest.param([9, 9], [torch.ones(2, 4), torch.ones(2, 3)], id="list"),
+    pytest.param([9], torch.ones(1, 2, 3), id="tensor"),
+])
+def test_llava_next_rejects_mismatched_embedding_width(prompt_token_ids,
+                                                       embeddings) -> None:
+    processor = _make_llava_next_processor(hidden_size=4, image_token_index=9)
+    with pytest.raises(ValueError,
+                       match="width 3 must match model hidden size 4"):
+        _attach(processor, {"prompt_token_ids": prompt_token_ids}, embeddings)
 
 
 def test_llama4_attached_embeddings_are_keyed_per_image() -> None:

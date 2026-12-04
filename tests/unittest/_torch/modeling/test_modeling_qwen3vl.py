@@ -52,7 +52,8 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
     MultimodalRuntimeData,
 )
-from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
+from tensorrt_llm.inputs.registry import _MAX_EMBEDDING_MAGNITUDE
+from tensorrt_llm.llmapi.llm import LLM, BaseLLM, PreprocessedInputs
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig, MultimodalEncoderCudaGraphConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -1703,6 +1704,101 @@ def test_qwen_vl_embeddings_with_image_grid_match_processor_path(model, sizes):
             swapped["multimodal_data"]["mrope_config"]["mrope_position_ids"],
             ref_mrope["mrope_position_ids"],
         )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "make,error",
+    [
+        (lambda shape: torch.full(shape, float("nan"), dtype=torch.float16), "finite"),
+        (lambda shape: torch.full(shape, float("inf")), "finite"),
+        (lambda shape: torch.ones(shape, dtype=torch.int32), "dtype"),
+        (lambda shape: torch.ones(shape, dtype=torch.float64), "dtype"),
+        (
+            lambda shape: torch.full(shape, -_MAX_EMBEDDING_MAGNITUDE * 1.01, dtype=torch.bfloat16),
+            "magnitude",
+        ),
+        (
+            lambda shape: torch.full(shape, torch.finfo(torch.bfloat16).max, dtype=torch.bfloat16),
+            "magnitude",
+        ),
+        (lambda shape: torch.ones(shape).to_sparse(), "dense tensor"),
+        (lambda shape: torch.ones(shape, device="meta"), "dense tensor"),
+        # An undecoded payload given as the modality's whole value.
+        (lambda shape: "AAAA", "tensor or a sequence of items"),
+    ],
+    ids=[
+        "nan",
+        "inf",
+        "integer",
+        "float64",
+        "below-minimum",
+        "bf16-maximum",
+        "sparse",
+        "meta",
+        "string",
+    ],
+)
+def test_invalid_embedding_rejects_only_its_request(make, error) -> None:
+    processor, width = _make_qwen_vl_embedding_processor("qwen3", [11, 12, 13])
+
+    def attach(embedding):
+        items = embedding
+        if isinstance(embedding, torch.Tensor):
+            items = [{"mm_embeddings": embedding, "image_grid_thw": [1, 2, 2]}]
+        return processor.attach_multimodal_embeddings(
+            {"prompt": "Describe."}, {"image": items}, SamplingParams()
+        )
+
+    with pytest.raises(ValueError, match=error):
+        attach(make((1, width)))
+    good = torch.arange(2 * width, dtype=torch.float32)[::2].unsqueeze(0)
+    good[0, 0] = _MAX_EMBEDDING_MAGNITUDE
+    good[0, 1] = -_MAX_EMBEDDING_MAGNITUDE
+    good.requires_grad_()
+    ids, extra = attach(good)
+    assert ids == [11, 12, 13]
+    (accepted,) = extra["multimodal_data"]["multimodal_embedding"]
+    assert not accepted.requires_grad
+    torch.testing.assert_close(accepted, good.detach())
+
+
+@pytest.mark.cpu_only
+def test_llm_preprocess_large_qwen3vl_embedding_and_its_slice() -> None:
+    processor, _ = _make_qwen_vl_embedding_processor("qwen3", [11, 12, 13])
+    processor.config.text_config.hidden_size = QWEN3_VL_8B_CONFIG["text_config"]["hidden_size"]
+    indexes = QWEN3_VL_8B_CONFIG["vision_config"]["deepstack_visual_indexes"]
+    processor.config.vision_config.deepstack_visual_indexes = indexes
+    width = processor.config.text_config.hidden_size * (1 + len(indexes))
+    embedding = torch.ones(80 * 81, width, dtype=torch.bfloat16)
+    assert embedding.nbytes > 200 * 1024**2
+    llm = object.__new__(LLM)
+    llm.shutdown = MagicMock()
+    llm._prepare_sampling_params = MagicMock(return_value=SamplingParams())
+    llm._hf_model_config = processor.config
+    llm.input_processor = processor
+
+    def preprocess(features: torch.Tensor, grid: list[int]) -> torch.Tensor:
+        inputs = {
+            "prompt": "Describe.",
+            "multi_modal_embeddings": {
+                "image": [{"mm_embeddings": features, "image_grid_thw": grid}]
+            },
+        }
+        # Request preparation can be checked before allocating a process-shared segment.
+        with patch.object(MultimodalParams, "to_handle"):
+            prepared = llm.preprocess(inputs)
+        assert prepared.prompt_token_ids == [11, *([12] * len(features)), 13]
+        (accepted,) = prepared.multimodal_params.multimodal_data["multimodal_embedding"]
+        return accepted
+
+    assert preprocess(embedding, [1, 160, 162]).shape == embedding.shape
+    transposed = torch.linspace(-1, 1, 4 * width).view(2, width, 2)[1].T
+    for view, grid in [(embedding[-1:], [1, 2, 2]), (transposed, [1, 2, 4])]:
+        part = preprocess(view, grid)
+        torch.testing.assert_close(part, view)
+        assert part.is_contiguous()
+        assert part.untyped_storage().nbytes() == part.nbytes
 
 
 @pytest.mark.cpu_only
