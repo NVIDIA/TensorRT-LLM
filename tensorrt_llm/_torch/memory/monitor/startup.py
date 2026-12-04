@@ -268,7 +268,7 @@ def _process_used() -> int | None:
 def _known_outside_torch() -> int:
     return sum(
         e.size_bytes
-        for e in collect_all()
+        for e in collect_all(device_index=torch.cuda.current_device())
         if e.placement is Placement.NON_TORCH and e.counts_toward_total and e.size_bytes
     )
 
