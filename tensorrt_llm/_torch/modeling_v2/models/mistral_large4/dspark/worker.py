@@ -432,7 +432,6 @@ class MistralLarge4DSparkWorker(DSparkWorker):
     ) -> dict:
         """Fused paged-latent generation prologue using ``embed_draft_block`` and async ctx proj."""
         pre = self._pending_ctx_projection
-        self._pending_ctx_projection = None
 
         num_contexts = attn_metadata.num_contexts
         num_gens = attn_metadata.num_seqs - num_contexts
@@ -466,6 +465,7 @@ class MistralLarge4DSparkWorker(DSparkWorker):
 
         if pre is not None:
             torch.cuda.current_stream().wait_event(pre["ev"])
+            self._pending_ctx_projection = None
             latent = pre["k"]
         else:
             gen_start = attn_metadata.num_ctx_tokens

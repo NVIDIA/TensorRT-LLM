@@ -579,6 +579,9 @@ class Ml4IxQFused(OpWrapper):
     ) -> bool:
         rows = x.shape[0]
         if x.is_cuda and serves(rows, cfg=cfg):
+            external_kw = wp is None and kw_w is not None
+            if external_kw and keys_ready is not None:
+                keys_ready.wait()
             ok = _run(
                 x,
                 norm_weight,
@@ -600,7 +603,7 @@ class Ml4IxQFused(OpWrapper):
             )
             if not ok:
                 raise RuntimeError(f"ml4_ix_q_fused rejected served row count {rows}")
-            if keys_ready is not None:
+            if not external_kw and keys_ready is not None:
                 keys_ready.wait()
             return True
         if cfg is not None:

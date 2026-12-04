@@ -527,7 +527,10 @@ def ml4_mx_gemv_kernel(
         prims.tcgen05_relinquish_alloc_permit()
     prims.fence_mbarrier_init()
     if cutlass.const_expr(split > 1):
-        prims.barrier_cluster_arrive_relaxed()
+        if cutlass.const_expr(ugpu):
+            prims.barrier_cluster_arrive()
+        else:
+            prims.barrier_cluster_arrive_relaxed()
         prims.barrier_cluster_wait()
     prims.barrier_cta_sync(0)
 

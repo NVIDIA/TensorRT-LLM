@@ -199,19 +199,23 @@ def _spawn_ranks() -> None:
     deadline = time.monotonic() + DEADLINE_S
     live = set(range(world_size))
     failure = None
-    while live and failure is None:
-        if time.monotonic() > deadline:
-            failure = f"did not finish in {DEADLINE_S}s (wedged)"
-            break
-        for r in sorted(live):
-            code = children[r].poll()
-            if code is None:
-                continue
-            live.discard(r)
-            if code != 0:
-                failure = f"rank {r} exited {code}"
+    try:
+        while live and failure is None:
+            if time.monotonic() > deadline:
+                failure = f"did not finish in {DEADLINE_S}s (wedged)"
                 break
-        time.sleep(0.5)
+            for r in sorted(live):
+                code = children[r].poll()
+                if code is None:
+                    continue
+                live.discard(r)
+                if code != 0:
+                    failure = f"rank {r} exited {code}"
+                    break
+            time.sleep(0.5)
+    except BaseException:
+        _kill_all()
+        raise
     if failure is not None:
         _kill_all()
         raise AssertionError(f"the {world_size}-rank run failed: {failure}")

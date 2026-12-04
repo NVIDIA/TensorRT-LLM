@@ -392,6 +392,7 @@ class _IncrementalBlockOffsetPatcher:
     def __init__(self) -> None:
         self._shadows: dict[int, tuple[object, tuple, np.ndarray, list[list[int]]]] = {}
         self._stage_ring: list[torch.Tensor] = []
+        self._stage_events: list[Optional[torch.cuda.Event]] = []
         self._stage_idx: int = 0
         self._stage_cap: int = 0
         self._k1 = torch.empty(1, dtype=torch.int32)
@@ -400,17 +401,24 @@ class _IncrementalBlockOffsetPatcher:
     def clear(self) -> None:
         self._shadows.clear()
 
-    def _get_stage(self, n_ints: int, device: torch.device) -> torch.Tensor:
+    def _get_stage(self, n_ints: int, device: torch.device) -> tuple[int, torch.Tensor]:
         if n_ints > self._stage_cap or not self._stage_ring:
+            for ev in self._stage_events:
+                if ev is not None and not ev.query():
+                    ev.synchronize()
             cap = max(n_ints, 256)
             self._stage_ring = [
                 numa_pinned_empty(cap, dtype=torch.int32, device=device) for _ in range(4)
             ]
+            self._stage_events = [None] * 4
             self._stage_cap = cap
             self._stage_idx = 0
-        buf = self._stage_ring[self._stage_idx]
-        self._stage_idx = (self._stage_idx + 1) & 3
-        return buf
+        slot = self._stage_idx
+        self._stage_idx = (slot + 1) & 3
+        ev = self._stage_events[slot]
+        if ev is not None and not ev.query():
+            ev.synchronize()
+        return slot, self._stage_ring[slot]
 
     @staticmethod
     def _build_snapshot(
@@ -579,16 +587,24 @@ class _IncrementalBlockOffsetPatcher:
                 step_inputs.copy_(dst_tensor[p, s, 0, lo:hi], k_t)
                 step_inputs.copy_(dst_tensor[p, s, 1, lo:hi], v_t)
             else:
-                stage = self._get_stage(span * 2, dst_tensor.device)
+                slot, stage = self._get_stage(span * 2, dst_tensor.device)
                 stage[:span].copy_(k_t)
                 stage[span : 2 * span].copy_(v_t)
-                if stream is not None and stream != cur_stream:
-                    with torch.cuda.stream(stream):
+                copy_stream = (
+                    stream if (stream is not None and stream != cur_stream) else cur_stream
+                )
+                if copy_stream != cur_stream:
+                    with torch.cuda.stream(copy_stream):
                         dst_tensor[p, s, 0, lo:hi].copy_(stage[:span], non_blocking=True)
                         dst_tensor[p, s, 1, lo:hi].copy_(stage[span : 2 * span], non_blocking=True)
                 else:
                     dst_tensor[p, s, 0, lo:hi].copy_(stage[:span], non_blocking=True)
                     dst_tensor[p, s, 1, lo:hi].copy_(stage[span : 2 * span], non_blocking=True)
+                ev = self._stage_events[slot]
+                if ev is None:
+                    ev = torch.cuda.Event()
+                    self._stage_events[slot] = ev
+                ev.record(copy_stream)
             snap[p, s, lo:hi] = cur_row[lo:hi]
         return "incremental"
 

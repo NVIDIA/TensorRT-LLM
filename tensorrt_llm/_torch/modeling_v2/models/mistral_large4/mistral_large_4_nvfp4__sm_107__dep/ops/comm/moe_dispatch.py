@@ -65,7 +65,7 @@ class MoeDispatch(OpWrapper):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if max(counts) <= comm.one_shot_max_rows:
             return lamport_moe_dispatch(codes, scales, ids, weights, counts, comm.lamport)
-        scales_2d = scales.view(codes.shape[0], -1)
+        scales_2d = scales.view(codes.shape[0], codes.shape[1] // 8)
         if comm.a2a is not None:
             out_codes, out_scales, out_ids, out_weights = a2a_moe_dispatch(
                 codes, scales_2d, ids, weights, counts, comm.a2a
@@ -86,9 +86,13 @@ class MoeDispatch(OpWrapper):
         if max(counts) <= comm.one_shot_max_rows:
             return lamport_moe_dispatch.reference(per_rank_inputs, counts, comm.lamport)
         if comm.a2a is not None:
-            per_rank_2d = [(c, s.view(c.shape[0], -1), i, w) for c, s, i, w in per_rank_inputs]
+            per_rank_2d = [
+                (c, s.view(c.shape[0], c.shape[1] // 8), i, w) for c, s, i, w in per_rank_inputs
+            ]
             return a2a_moe_dispatch.reference(per_rank_2d, comm.a2a.ep_rank, comm.a2a.num_experts)
-        per_rank_2d = [(c, s.view(c.shape[0], -1), i, w) for c, s, i, w in per_rank_inputs]
+        per_rank_2d = [
+            (c, s.view(c.shape[0], c.shape[1] // 8), i, w) for c, s, i, w in per_rank_inputs
+        ]
         out_codes, out_scales, out_ids, out_weights = allgather_list.reference(
             per_rank_2d, None if len(set(counts)) == 1 else list(counts), comm.dp_group
         )
@@ -106,7 +110,7 @@ class MoeDispatch(OpWrapper):
         if max(counts) <= comm.one_shot_max_rows:
             lamport_moe_dispatch.is_valid(codes, scales, ids, weights, counts, comm.lamport)
             return
-        scales_2d = scales.view(codes.shape[0], -1)
+        scales_2d = scales.view(codes.shape[0], codes.shape[1] // 8)
         if comm.a2a is not None:
             a2a_moe_dispatch.is_valid(codes, scales_2d, ids, weights, counts, comm.a2a)
             return

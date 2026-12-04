@@ -1253,9 +1253,7 @@ class DecodeTarget:
                 gemv_ugpu=False,
                 device=dev,
                 max_batch_size=cfg_max_batch,
-                use_cuda_graph=(
-                    core.model_config.use_cuda_graph if cfg_max_batch is not None else True
-                ),
+                use_cuda_graph=bool(getattr(core.model_config, "use_cuda_graph", True)),
             )
             if ugpu_info is not None:
                 self._moe_locality_mode = ugpu_info.moe_locality_mode

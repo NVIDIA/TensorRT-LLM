@@ -258,3 +258,233 @@ def test_perf_cache_manager_block_offset_patcher_gating(monkeypatch, mode: str) 
         assert patch_calls == []
         assert len(full_calls) == 1
         assert mgr._uncached_block_offset_gen == 1
+
+
+def test_block_offset_patcher_fences_staging_slots() -> None:
+    """Reusing a staging ring slot waits on its recorded completion event."""
+    patcher = rh._IncrementalBlockOffsetPatcher()
+    synced: list[int] = []
+
+    class _FakeEvent:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.done = False
+
+        def query(self) -> bool:
+            return self.done
+
+        def synchronize(self) -> None:
+            synced.append(self.idx)
+            self.done = True
+
+    slot0, _ = patcher._get_stage(4, torch.device("cpu"))
+    assert slot0 == 0
+    patcher._stage_events[0] = _FakeEvent(0)
+    for expected in (1, 2, 3):
+        slot, _ = patcher._get_stage(4, torch.device("cpu"))
+        assert slot == expected
+    assert synced == []
+    reused, _ = patcher._get_stage(4, torch.device("cpu"))
+    assert reused == 0
+    assert synced == [0]
+
+
+def test_dspark_worker_keeps_pending_projection_on_embedding_error(monkeypatch) -> None:
+    """An exception in `_draft_block_embedding` leaves `_pending_ctx_projection` for cleanup."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark import worker as wmod
+
+    waited: list[object] = []
+
+    class _FakeStream:
+        def wait_event(self, ev) -> None:
+            waited.append(ev)
+
+    fake_ev = object()
+    worker = object.__new__(wmod.MistralLarge4DSparkWorker)
+    worker.__dict__.update(
+        _pending_ctx_projection={"ev": fake_ev, "k": None, "v": None, "keep": ()},
+        _batch_to_slot_buffer=SimpleNamespace(tensor=torch.zeros(2, dtype=torch.int32)),
+        _ctx_len=torch.zeros(2, dtype=torch.int32),
+        _ctx_base_pages=torch.zeros(2, dtype=torch.int32),
+        _ctx_block_counts=torch.zeros(2, dtype=torch.int32),
+        _ctx_block_tables=torch.zeros(2, 2, dtype=torch.int32),
+        _dummy_slot=1,
+        _max_ctx=16,
+        _ctx_page_size=32,
+    )
+    monkeypatch.setattr(wmod.MistralLarge4DSparkWorker, "_draft_tokens_per_req", 4, raising=False)
+    monkeypatch.setattr(wmod.MistralLarge4DSparkWorker, "_compute_block_size", 4, raising=False)
+
+    monkeypatch.setattr(
+        wmod,
+        "dflash_paged_latent_prepare",
+        lambda *args, **kwargs: SimpleNamespace(bonus=torch.zeros(1, dtype=torch.int32)),
+    )
+    monkeypatch.setattr(
+        worker,
+        "_draft_block_embedding",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *args, **kwargs: _FakeStream())
+
+    md = SimpleNamespace(
+        num_contexts=0,
+        num_seqs=1,
+        _seq_lens_cuda=torch.ones(1, dtype=torch.int32),
+        _seq_lens=torch.ones(1, dtype=torch.int32),
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        worker._prepare_paged_latent_gen_inputs(
+            torch.zeros(1, dtype=torch.int32),
+            torch.zeros(1, dtype=torch.int32),
+            md,
+            SimpleNamespace(),
+            SimpleNamespace(),
+            4,
+            0,
+            None,
+        )
+    assert worker._pending_ctx_projection is not None
+    worker._drain_pending_ctx_projection()
+    assert waited == [fake_ev]
+    assert worker._pending_ctx_projection is None
+
+
+def test_moe_dispatch_handles_zero_local_rows(monkeypatch) -> None:
+    """Large-step MoE dispatch handles a zero-row local DEP rank without `view(0, -1)` failure."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm import (  # noqa: E501
+        moe_dispatch as md_mod,
+    )
+
+    seen_shapes: list[tuple[int, ...]] = []
+
+    def _fake_allgather(tensors, sizes, dp_group, dp_pg):
+        seen_shapes.extend(tuple(t.shape) for t in tensors)
+        return list(tensors)
+
+    monkeypatch.setattr(md_mod, "allgather_list", _fake_allgather)
+    codes = torch.empty((0, 3072), dtype=torch.uint8)
+    scales = torch.empty((0,), dtype=torch.uint8)
+    ids = torch.empty((0, 4), dtype=torch.int32)
+    weights = torch.empty((0, 4), dtype=torch.bfloat16)
+    comm = SimpleNamespace(
+        one_shot_max_rows=512, a2a=None, dp_group=[0, 1], dp_pg=None, lamport=None
+    )
+    out = md_mod.moe_dispatch(codes, scales, ids, weights, [0, 600], comm)
+    assert seen_shapes == [(0, 3072), (0, 384), (0, 4), (0, 4)]
+    assert out[1].shape == (0,)
+
+
+def test_ml4_ix_q_fused_waits_before_run_in_external_kw_mode(monkeypatch) -> None:
+    """External `kw_w` mode waits on `keys_ready` before `_run`; inline `wp` waits after."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.gemm import (  # noqa: E501
+        ml4_ix_q_fused as ix_mod,
+    )
+
+    order: list[str] = []
+
+    class _FakeCudaTensor:
+        is_cuda = True
+        shape = (4, 6144)
+
+    class _FakeEvent:
+        def wait(self) -> None:
+            order.append("wait")
+
+    monkeypatch.setattr(ix_mod, "serves", lambda *a, **kw: True)
+    monkeypatch.setattr(ix_mod, "_run", lambda *a, **kw: (order.append("run"), True)[1])
+
+    order.clear()
+    ix_mod.ml4_ix_q_fused(
+        _FakeCudaTensor(),
+        None,
+        None,
+        1e-6,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        1.0,
+        None,
+        None,
+        wp=None,
+        kw_w=object(),
+        keys_ready=_FakeEvent(),
+    )
+    assert order == ["wait", "run"]
+
+    order.clear()
+    ix_mod.ml4_ix_q_fused(
+        _FakeCudaTensor(),
+        None,
+        None,
+        1e-6,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        1.0,
+        None,
+        None,
+        wp=object(),
+        kw_w=None,
+        keys_ready=_FakeEvent(),
+    )
+    assert order == ["run", "wait"]
+
+
+def test_ml4_mx_gemv_rejects_unsupported_ar_split() -> None:
+    """Passing a fused all-reduce descriptor with split > 4 raises ValueError."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.gemm import (  # noqa: E501
+        ml4_mx_gemv as gemv_mod,
+    )
+
+    x = torch.empty((4, 6144), dtype=torch.bfloat16)
+    w = torch.empty((512, 6144), dtype=torch.float8_e4m3fn)
+    ws = torch.empty((512 * 6144 // 32,), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="split <= 4"):
+        gemv_mod._run(x, w, ws, cfg=(8, 3, False, 1), ar=(0, 0, 0, 16, 8, 1))
+
+
+def test_auto_ugpu_placement_degrades_gracefully_on_unsupported_device(monkeypatch) -> None:
+    """`moe_locality_mode='auto'` skips placement on devices without locality support."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp import (  # noqa: E501
+        weights as tp_weights,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.gemm import (  # noqa: E501
+        locality as loc_mod,
+    )
+
+    layer = SimpleNamespace(
+        wq=SimpleNamespace(device=torch.device("cuda:0")),
+        moe=SimpleNamespace(fc1_w=SimpleNamespace(shape=(128, 1536, 6144))),
+    )
+    monkeypatch.setattr(
+        loc_mod.LocalityMap,
+        "get",
+        classmethod(lambda cls, dev: (_ for _ in ()).throw(RuntimeError("no locality"))),
+    )
+    assert (
+        tp_weights.place_target_ugpu_weights(
+            [layer],
+            moe_locality_mode="auto",
+            gemv_ugpu=False,
+            device=torch.device("cuda:0"),
+            max_batch_size=4,
+            use_cuda_graph=True,
+        )
+        is None
+    )
+    with pytest.raises(RuntimeError, match="no locality"):
+        tp_weights.place_target_ugpu_weights(
+            [layer],
+            moe_locality_mode="n_split",
+            gemv_ugpu=False,
+            device=torch.device("cuda:0"),
+            max_batch_size=4,
+            use_cuda_graph=True,
+        )

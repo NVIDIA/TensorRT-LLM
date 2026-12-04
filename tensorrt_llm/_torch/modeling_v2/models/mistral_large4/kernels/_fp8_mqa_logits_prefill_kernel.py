@@ -372,8 +372,9 @@ class Fp8MqaLogitsPrefillKernel:
             defer_sync=True,
         )
 
-        # TMEM: math warp 0 allocates and frees (the last reader); the UMMA warps retrieve.
+        # TMEM: math warp 0 allocates and frees after all math warps finish; UMMA warps retrieve.
         tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=1, num_threads=32 * mw + 64)
+        tmem_free_barrier = pipeline.NamedBarrier(barrier_id=2, num_threads=32 * mw)
         tmem = utils.TmemAllocator(
             storage.tmem_holding_buf,
             barrier_for_retrieve=tmem_alloc_barrier,
@@ -461,103 +462,7 @@ class Fp8MqaLogitsPrefillKernel:
 
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
-        if warp_idx == mw:
-            cute.arch.warpgroup_reg_dealloc(24)
-            q_prod = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.num_q_stages
-            )
-            kv_prod = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.num_kv_stages
-            )
-            item = cta
-            while item < num_items:
-                qb, sp_lo, sp_hi, c_lo, c_hi = self._item(
-                    item, mStarts, mEnds, num_rows, num_keys, num_kb, kv_per_split, num_splits
-                )
-                if c_hi > c_lo:
-                    q_pipeline.producer_acquire(q_prod)
-                    bar = q_pipeline.producer_get_barrier(q_prod)
-                    cute.copy(
-                        tma_atom_b, tBgB[(None, qb, 0, 0)], tBsB[(None, q_prod.index)],
-                        tma_bar_ptr=bar,
-                    )  # fmt: skip
-                    cute.copy(
-                        tma_atom_w, tWgW[(None, qb)], tWsW[(None, q_prod.index)], tma_bar_ptr=bar
-                    )
-                    q_prod.advance()
-                    kb = c_lo
-                    while kb < c_hi:
-                        kv_pipeline_0.producer_acquire(kv_prod)
-                        bar = kv_pipeline_0.producer_get_barrier(kv_prod)
-                        cute.copy(
-                            tma_atom_a, tAgA[(None, kb, 0, 0)], tAsA_0[(None, kv_prod.index)],
-                            tma_bar_ptr=bar,
-                        )  # fmt: skip
-                        cute.copy(
-                            tma_atom_s, tSgS[(None, kb)], tSsS_0[(None, kv_prod.index)],
-                            tma_bar_ptr=bar,
-                        )  # fmt: skip
-                        kv_prod.advance()
-                        kb = kb + 2
-                item = item + num_ctas
-
-        elif warp_idx == mw + 1:
-            cute.arch.warpgroup_reg_dealloc(24)
-            kv_prod = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.num_kv_stages
-            )
-            item = cta
-            while item < num_items:
-                qb, sp_lo, sp_hi, c_lo, c_hi = self._item(
-                    item, mStarts, mEnds, num_rows, num_keys, num_kb, kv_per_split, num_splits
-                )
-                kb = c_lo + 1
-                while kb < c_hi:
-                    kv_pipeline_1.producer_acquire(kv_prod)
-                    bar = kv_pipeline_1.producer_get_barrier(kv_prod)
-                    cute.copy(
-                        tma_atom_a, tAgA[(None, kb, 0, 0)], tAsA_1[(None, kv_prod.index)],
-                        tma_bar_ptr=bar,
-                    )  # fmt: skip
-                    cute.copy(
-                        tma_atom_s, tSgS[(None, kb)], tSsS_1[(None, kv_prod.index)],
-                        tma_bar_ptr=bar,
-                    )  # fmt: skip
-                    kv_prod.advance()
-                    kb = kb + 2
-                item = item + num_ctas
-
-        elif warp_idx == mw + 2 or warp_idx == mw + 3:
-            cute.arch.warpgroup_reg_dealloc(24)
-            group = warp_idx - (mw + 2)
-            tmem.wait_for_alloc()
-            tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
-            q_cons = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.num_q_stages
-            )
-            kv_cons = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.num_kv_stages
-            )
-            umma_prod = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.num_umma_stages
-            )
-            if group == 0:
-                self._umma_loop(
-                    tiled_mma, cute.make_tensor(tmem_ptr, tCtAcc_fake.layout), tCrA_0, tCrB,
-                    num_k_blocks, q_pipeline, kv_pipeline_0, umma_pipeline_0, q_cons, kv_cons,
-                    umma_prod, 0, cta, num_ctas, num_items, mStarts, mEnds, num_rows, num_keys, num_kb,
-                    kv_per_split, num_splits,
-                )  # fmt: skip
-            else:
-                self._umma_loop(
-                    tiled_mma,
-                    cute.make_tensor(tmem_ptr + cols_per_group, tCtAcc_fake.layout), tCrA_1,
-                    tCrB, num_k_blocks, q_pipeline, kv_pipeline_1, umma_pipeline_1, q_cons,
-                    kv_cons, umma_prod, 1, cta, num_ctas, num_items, mStarts, mEnds, num_rows,
-                    num_keys, num_kb, kv_per_split, num_splits,
-                )  # fmt: skip
-
-        elif is_math_warp:
+        if is_math_warp:
             cute.arch.warpgroup_reg_alloc(self.math_regs)
             tmem.allocate(cols_per_group * 2)
             tmem.wait_for_alloc()
@@ -583,10 +488,104 @@ class Fp8MqaLogitsPrefillKernel:
                         tidx % 128, cta, num_ctas, num_items, mStarts, mEnds, mLogits, num_rows,
                         num_keys, num_kb, kv_per_split, num_splits,
                     )  # fmt: skip
+            tmem_free_barrier.arrive_and_wait()
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)
         else:
             cute.arch.warpgroup_reg_dealloc(24)
+            if warp_idx == mw:
+                q_prod = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Producer, self.num_q_stages
+                )
+                kv_prod = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Producer, self.num_kv_stages
+                )
+                item = cta
+                while item < num_items:
+                    qb, sp_lo, sp_hi, c_lo, c_hi = self._item(
+                        item, mStarts, mEnds, num_rows, num_keys, num_kb, kv_per_split, num_splits
+                    )
+                    if c_hi > c_lo:
+                        q_pipeline.producer_acquire(q_prod)
+                        bar = q_pipeline.producer_get_barrier(q_prod)
+                        cute.copy(
+                            tma_atom_b, tBgB[(None, qb, 0, 0)], tBsB[(None, q_prod.index)],
+                            tma_bar_ptr=bar,
+                        )  # fmt: skip
+                        cute.copy(
+                            tma_atom_w, tWgW[(None, qb)], tWsW[(None, q_prod.index)],
+                            tma_bar_ptr=bar,
+                        )  # fmt: skip
+                        q_prod.advance()
+                        kb = c_lo
+                        while kb < c_hi:
+                            kv_pipeline_0.producer_acquire(kv_prod)
+                            bar = kv_pipeline_0.producer_get_barrier(kv_prod)
+                            cute.copy(
+                                tma_atom_a, tAgA[(None, kb, 0, 0)], tAsA_0[(None, kv_prod.index)],
+                                tma_bar_ptr=bar,
+                            )  # fmt: skip
+                            cute.copy(
+                                tma_atom_s, tSgS[(None, kb)], tSsS_0[(None, kv_prod.index)],
+                                tma_bar_ptr=bar,
+                            )  # fmt: skip
+                            kv_prod.advance()
+                            kb = kb + 2
+                    item = item + num_ctas
+
+            elif warp_idx == mw + 1:
+                kv_prod = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Producer, self.num_kv_stages
+                )
+                item = cta
+                while item < num_items:
+                    qb, sp_lo, sp_hi, c_lo, c_hi = self._item(
+                        item, mStarts, mEnds, num_rows, num_keys, num_kb, kv_per_split, num_splits
+                    )
+                    kb = c_lo + 1
+                    while kb < c_hi:
+                        kv_pipeline_1.producer_acquire(kv_prod)
+                        bar = kv_pipeline_1.producer_get_barrier(kv_prod)
+                        cute.copy(
+                            tma_atom_a, tAgA[(None, kb, 0, 0)], tAsA_1[(None, kv_prod.index)],
+                            tma_bar_ptr=bar,
+                        )  # fmt: skip
+                        cute.copy(
+                            tma_atom_s, tSgS[(None, kb)], tSsS_1[(None, kv_prod.index)],
+                            tma_bar_ptr=bar,
+                        )  # fmt: skip
+                        kv_prod.advance()
+                        kb = kb + 2
+                    item = item + num_ctas
+
+            elif warp_idx == mw + 2 or warp_idx == mw + 3:
+                group = warp_idx - (mw + 2)
+                tmem.wait_for_alloc()
+                tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
+                q_cons = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Consumer, self.num_q_stages
+                )
+                kv_cons = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Consumer, self.num_kv_stages
+                )
+                umma_prod = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Producer, self.num_umma_stages
+                )
+                if group == 0:
+                    self._umma_loop(
+                        tiled_mma, cute.make_tensor(tmem_ptr, tCtAcc_fake.layout), tCrA_0, tCrB,
+                        num_k_blocks, q_pipeline, kv_pipeline_0, umma_pipeline_0, q_cons, kv_cons,
+                        umma_prod, 0, cta, num_ctas, num_items, mStarts, mEnds, num_rows, num_keys,
+                        num_kb, kv_per_split, num_splits,
+                    )  # fmt: skip
+                else:
+                    self._umma_loop(
+                        tiled_mma,
+                        cute.make_tensor(tmem_ptr + cols_per_group, tCtAcc_fake.layout), tCrA_1,
+                        tCrB, num_k_blocks, q_pipeline, kv_pipeline_1, umma_pipeline_1, q_cons,
+                        kv_cons, umma_prod, 1, cta, num_ctas, num_items, mStarts, mEnds, num_rows,
+                        num_keys, num_kb, kv_per_split, num_splits,
+                    )  # fmt: skip
 
     @cute.jit
     def _umma_loop(

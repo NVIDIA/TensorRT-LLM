@@ -163,7 +163,14 @@ def place_target_ugpu_weights(
         raise RuntimeError(
             f"[ML4 sm_107] Paradigm-B uGPU placement requires a CUDA device, got {dev}"
         )
-    lm = LocalityMap.get(dev)
+    auto_only = moe_locality_mode == "auto" and not gemv_ugpu
+    try:
+        lm = LocalityMap.get(dev)
+    except RuntimeError as exc:
+        if auto_only:
+            logger.info(f"[ML4 sm_107] Paradigm-B MoE uGPU skipped on {dev}: {exc}")
+            return None
+        raise
 
     if resolved_moe_mode != "none":
         req_per_domain = required_moe_ctas_per_domain(lm.num_sms, shared=True)
@@ -175,6 +182,9 @@ def place_target_ugpu_weights(
             required_per_domain=req_per_domain,
         )
         if fallback_reason is not None:
+            if auto_only:
+                logger.info(f"[ML4 sm_107] Paradigm-B MoE uGPU skipped on {dev}: {fallback_reason}")
+                return None
             raise RuntimeError(
                 f"[ML4 sm_107] Paradigm-B MoE uGPU unsupported on {dev}: {fallback_reason}"
             )

@@ -259,13 +259,6 @@ class MoeAlltoAllWorkspace:
             None,
             False,
         )
-        self._dispatch_state = {
-            "phase": "dispatched",
-            "combine_payload_offset": int(combine_payload_offset),
-            "local_num_tokens": int(token_selected_slots.size(0)),
-            "runtime_max_tokens_per_rank": runtime_max,
-        }
-
         hidden_recv = recv_buffers[0]
         if hidden_states_sf is not None:
             sf_recv: Optional[torch.Tensor] = recv_buffers[1]
@@ -285,6 +278,13 @@ class MoeAlltoAllWorkspace:
             self.ep_rank,
             self.invalid_token_expert_id,
         )
+
+        self._dispatch_state = {
+            "phase": "dispatched",
+            "combine_payload_offset": int(combine_payload_offset),
+            "local_num_tokens": int(token_selected_slots.size(0)),
+            "runtime_max_tokens_per_rank": runtime_max,
+        }
 
         hidden_recv = hidden_recv.view(-1, hidden_recv.shape[-1])
         if sf_recv is not None:

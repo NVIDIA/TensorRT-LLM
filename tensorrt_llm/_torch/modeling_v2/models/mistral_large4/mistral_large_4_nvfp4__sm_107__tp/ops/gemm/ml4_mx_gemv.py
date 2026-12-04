@@ -327,7 +327,11 @@ def _run(
         a_tmem = False
 
     ar_ws, ar_flags, ar_rank, ar_mode, ar_push, ar_world, ar_maxt = (0, 0, 0, 0, 0, 1, 8)
-    if ar is not None and split <= 4 and n % 2 == 0:
+    if ar is not None:
+        if split > 4 or n % 2 != 0:
+            raise ValueError(
+                f"ml4_mx_gemv: fused allreduce requires split <= 4 and even N, got split={split}, n={n}"
+            )
         if len(ar) == 7:
             ar_ws, ar_flags, ar_rank, ar_world, ar_maxt, ar_push, ar_mode = ar
         else:
