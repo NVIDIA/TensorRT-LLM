@@ -18,6 +18,7 @@ import ctypes
 import os
 import struct
 import sys
+import threading
 from collections.abc import Sequence
 from functools import lru_cache
 from importlib.util import find_spec
@@ -321,8 +322,14 @@ class _BatchScratchSlot:
     def ensure(self, num_bytes: int) -> None:
         if num_bytes <= self.capacity:
             return
-        _unwrap(drv.cuMemFreeHost(self.host_ptr))
-        _unwrap(drv.cuMemFree(self.dev_ptr))
+        old_host, old_dev = self.host_ptr, self.dev_ptr
+        self.host_ptr = 0
+        self.dev_ptr = 0
+        self.capacity = 0
+        if old_host:
+            _unwrap(drv.cuMemFreeHost(old_host))
+        if old_dev:
+            _unwrap(drv.cuMemFree(old_dev))
         self._alloc(max(num_bytes * 2, 256 << 10))
 
     def is_ready(self) -> bool:
@@ -335,17 +342,36 @@ class _BatchScratchSlot:
         return False
 
 
+_BATCH_SCRATCH_LOCK = threading.Lock()
 _BATCH_SCRATCH_POOL: list[_BatchScratchSlot] = []
 _BATCH_ARG_TYPES = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32)
+_MAX_BATCH_SLEEP_NS = 1_000_000
+_MAX_SCRATCH_SLOTS = 8
+_NUM_SCRATCH_SLOTS = 0
 
 
 def _acquire_scratch(num_bytes: int) -> _BatchScratchSlot:
-    for idx, slot in enumerate(_BATCH_SCRATCH_POOL):
-        if slot.is_ready():
-            slot = _BATCH_SCRATCH_POOL.pop(idx)
-            slot.ensure(num_bytes)
-            return slot
-    return _BatchScratchSlot(num_bytes)
+    global _NUM_SCRATCH_SLOTS
+    wait_slot: _BatchScratchSlot | None = None
+    with _BATCH_SCRATCH_LOCK:
+        for idx, slot in enumerate(_BATCH_SCRATCH_POOL):
+            if slot.is_ready():
+                slot = _BATCH_SCRATCH_POOL.pop(idx)
+                break
+        else:
+            slot = None
+            if _NUM_SCRATCH_SLOTS < _MAX_SCRATCH_SLOTS:
+                _NUM_SCRATCH_SLOTS += 1
+            elif _BATCH_SCRATCH_POOL:
+                wait_slot = _BATCH_SCRATCH_POOL.pop(0)
+    if wait_slot is not None:
+        _unwrap(drv.cuEventSynchronize(wait_slot.event))
+        wait_slot.ensure(num_bytes)
+        return wait_slot
+    if slot is None:
+        return _BatchScratchSlot(num_bytes)
+    slot.ensure(num_bytes)
+    return slot
 
 
 def encode_token(token: TokenIdExt) -> int:
@@ -381,7 +407,8 @@ def _launch_values_batch(
     _unwrap(drv.cuMemcpyHtoDAsync(slot.dev_ptr, slot.host_ptr, total_bytes, stream))
 
     kernel = _get_batch_kernel(kernel_name)
-    args = (slot.dev_ptr, slot.dev_ptr + tok_offset, _SLEEP_TIME_NS)
+    sleep_ns = min(_SLEEP_TIME_NS * num_tasks, _MAX_BATCH_SLEEP_NS) if _SLEEP_TIME_NS else 0
+    args = (slot.dev_ptr, slot.dev_ptr + tok_offset, sleep_ns)
     _unwrap(
         drv.cuLaunchKernel(
             kernel._handle,
@@ -398,7 +425,8 @@ def _launch_values_batch(
         )
     )
     _unwrap(drv.cuEventRecord(slot.event, stream))
-    _BATCH_SCRATCH_POOL.append(slot)
+    with _BATCH_SCRATCH_LOCK:
+        _BATCH_SCRATCH_POOL.append(slot)
 
 
 def fill_values_batch(

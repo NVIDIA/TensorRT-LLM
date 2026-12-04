@@ -128,15 +128,18 @@ class FakeEngine:
             ]
             for layer in config.layers
         }
+
+    @cached_property
+    def _buffer_specs(self) -> tuple[_BufferSpec, ...]:
         specs: list[_BufferSpec] = []
-        for layer_cfg in sorted(config.layers, key=lambda layer: layer.layer_id):
+        for layer_cfg in sorted(self.cfg.layers, key=lambda layer: layer.layer_id):
             is_ssm = isinstance(layer_cfg, SsmLayerConfig)
             window_size = None if is_ssm else layer_cfg.window_size
             sink = 0 if is_ssm else value_or(layer_cfg.num_sink_tokens, 0)
             for buf_id, buf in enumerate(layer_cfg.buffers):
-                tpb = 1 if is_ssm else (buf.tokens_per_block_override or config.tokens_per_block)
+                tpb = 1 if is_ssm else (buf.tokens_per_block_override or self.cfg.tokens_per_block)
                 token_bytes = buf.size if is_ssm else exact_div(buf.size, tpb)
-                head_bytes = exact_div(token_bytes, num_heads)
+                head_bytes = exact_div(token_bytes, self.num_heads)
                 values_per_head = exact_div(head_bytes, _VALUE_SIZE)
                 specs.append(
                     _BufferSpec(
@@ -152,7 +155,7 @@ class FakeEngine:
                         sink=sink,
                     )
                 )
-        self._buffer_specs: tuple[_BufferSpec, ...] = tuple(specs)
+        return tuple(specs)
 
     @cached_property
     def layers(self) -> dict[LayerId, AttentionLayerConfig | SsmLayerConfig]:
