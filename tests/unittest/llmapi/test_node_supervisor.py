@@ -918,6 +918,22 @@ def test_unreachable_rendezvous_warns(tmp_path, deployment, monkeypatch):
     _shut_down(running, authority)
 
 
+def test_unreachable_rendezvous_logs_no_store_errors(tmp_path, deployment, monkeypatch, capfd):
+    """Connect attempts before the authority listens leave no store client errors on stderr."""
+    monkeypatch.setattr(supervisor_module, "_CONNECT_WARNING_INTERVAL_S", 1.0)
+    warnings = []
+    monkeypatch.setattr(
+        logger, "warning", lambda message, *args, **kwargs: warnings.append(message)
+    )
+    authority, environ = deployment
+    running = Running(tmp_path, environ)
+    _until(lambda: sum("Cannot connect to the membership authority" in w for w in warnings) >= 2)
+    authority.start()
+    _until(lambda: authority.hellos)
+    _shut_down(running, authority)
+    assert "[c10d]" not in capfd.readouterr().err
+
+
 def test_wrong_shared_secret_ends_supervisor(tmp_path, deployment, monkeypatch):
     """End with status 1 and start no rank when the store's values carry another shared secret."""
     authority, environ = deployment
@@ -1143,13 +1159,15 @@ def test_rejoining_node_starts_replacements(tmp_path, deployment, monkeypatch):
     """
     authority, environ = deployment
     connects = []
-    open_store = membership.open_store
+    open_connection = supervisor_module.NodeSupervisor._open_connection
 
-    def open_counted_store(*args):
-        connects.append(args)
-        return open_store(*args)
+    def open_counted_connection(self, connecting):
+        connects.append(connecting)
+        open_connection(self, connecting)
 
-    monkeypatch.setattr(membership, "open_store", open_counted_store)
+    monkeypatch.setattr(
+        supervisor_module.NodeSupervisor, "_open_connection", open_counted_connection
+    )
     running = Running(tmp_path, environ, rejoin=True)
     _until(lambda: len(connects) >= 3)
     assert not list(tmp_path.glob("rank-*.json"))

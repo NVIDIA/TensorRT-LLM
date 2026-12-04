@@ -806,8 +806,14 @@ class NodeSupervisor:
         end of the node's ranks, as the stop makes them end.
         """
         membership = self._membership
+        address = os.environ[membership.RENDEZVOUS_ENV]
         try:
-            store = membership.open_store(os.environ[membership.RENDEZVOUS_ENV], _CONNECT_TIMEOUT_S)
+            # The store client logs each refused try with a C++ backtrace, while the authority may
+            # not listen yet for the whole start of the deployment. A plain connect fails silently.
+            socket.create_connection(
+                membership.rendezvous_host_port(address), _CONNECT_TIMEOUT_S
+            ).close()
+            store = membership.open_store(address, _CONNECT_TIMEOUT_S)
             if self._connecting is not connecting:
                 raise ConnectionAbortedError("the node supervisor stopped")
             connection = membership.open_node_supervisor_connection(
