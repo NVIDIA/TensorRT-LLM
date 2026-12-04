@@ -609,26 +609,29 @@ def test_measuring_pool_holds_the_warmup_and_the_window():
 @pytest.mark.parametrize("chunk_frames, lengths", [(1, [9]), (2, [13]), (4, [21, 9, 13])])
 def test_warmup_lengths_reach_every_forward_a_rollout_runs(chunk_frames, lengths):
     """The warm rollouts run, between them, every forward a rollout of any length
-    runs: the given first frame's clean pass, a full chunk's denoising steps and
-    clean pass, and the denoising steps of every shorter last chunk."""
+    runs. With a first frame: that frame's clean pass, a full chunk's denoising steps
+    and clean pass, and the denoising steps of every shorter last chunk. Without one,
+    frame 0 is denoised too and every chunk carries null action rows."""
     pipe = _envelope_pipe()
     pipe.sim = sim_settings(dict(CHECKPOINT_BLOCK, chunk_size=chunk_frames))
     assert pipe.default_warmup_num_frames == lengths
 
-    def forwards(num_pixel_frames):
-        """``(clean pass, chunk frames)`` of every forward of a first-frame request."""
+    def forwards(num_pixel_frames, first_frame_given):
+        """``(clean pass, chunk frames, null action rows)`` of every forward."""
         num_latent_frames = pipe._latent_frames(num_pixel_frames)
         kinds = set()
         for f0, f1 in pipe.sim.chunk_ranges(num_latent_frames):
-            if f0 > 0:  # the given first frame is not denoised
-                kinds.add((False, f1 - f0))
+            null_actions = f0 == 0 or not first_frame_given
+            if f0 > 0 or not first_frame_given:  # a given first frame is not denoised
+                kinds.add((False, f1 - f0, null_actions))
             if f1 < num_latent_frames:
-                kinds.add((True, f1 - f0))
+                kinds.add((True, f1 - f0, null_actions))
         return kinds
 
-    warmed = set().union(*(forwards(n) for n in lengths))
-    served = set().union(*(forwards(4 * n + 1) for n in range(1, 3 * chunk_frames + 3)))
-    assert warmed == served
+    for given in (True, False):
+        warmed = set().union(*(forwards(n, given) for n in lengths))
+        served = set().union(*(forwards(4 * n + 1, given) for n in range(1, 3 * chunk_frames + 3)))
+        assert warmed == served
 
 
 def test_warmup_plan_keeps_every_default_length():
@@ -650,23 +653,35 @@ def test_warmup_plan_keeps_every_default_length():
     assert None in pipe.request_warmup_cache_key(SimpleNamespace())
 
 
-def test_warmup_request_is_a_served_request(monkeypatch):
-    """Warmup sends what a client sends: a first frame of the listed size, null action
-    rows of the checkpoint's default embodiment, forward dynamics, and a prompt that
-    fills the text cache. Size and length are left to the request path."""
+def test_warmup_requests_are_served_requests(monkeypatch):
+    """Warmup sends, per shape, what clients send, each with a prompt that fills the
+    text cache. First forward dynamics: a first frame of the listed size and null
+    action rows of the checkpoint's default embodiment, with size and length left to
+    the request path. Then a request without a first frame and without actions, at the
+    same size and length and with its prompt as given."""
     sent = []
     monkeypatch.setattr(Cosmos3SimPipeline, "forward", lambda self, **kwargs: sent.append(kwargs))
     pipe = _envelope_pipe()
     pipe.sim = sim_settings(CHECKPOINT_BLOCK)
     pipe._run_warmup(480, 832, 13, 4)
-    (request,) = sent
-    assert len(request["prompt"].split()) == 512 and request["max_sequence_length"] == 512
-    assert request["image"].size == (832, 480) and request["image"].mode == "RGB"
-    assert request["action_mode"] == "forward_dynamics"
-    assert request["domain_name"] == "agibotworld"
-    assert request["action"].shape == (12, 59) and not request["action"].any()
-    assert request["action_chunk_size"] == 12 and request["use_guardrails"] is False
-    assert not {"height", "width", "num_frames", "seed"} & set(request)
+    with_actions, without_actions = sent
+    for request in sent:
+        assert len(request["prompt"].split()) == 512 and request["max_sequence_length"] == 512
+        assert request["use_guardrails"] is False and "seed" not in request
+    assert with_actions["prompt"] == without_actions["prompt"]
+
+    assert with_actions["image"].size == (832, 480) and with_actions["image"].mode == "RGB"
+    assert with_actions["action_mode"] == "forward_dynamics"
+    assert with_actions["domain_name"] == "agibotworld"
+    assert with_actions["action"].shape == (12, 59) and not with_actions["action"].any()
+    assert with_actions["action_chunk_size"] == 12
+    assert not {"height", "width", "num_frames"} & set(with_actions)
+
+    assert not {"image", "action", "action_mode", "action_chunk_size"} & set(without_actions)
+    size = (without_actions["height"], without_actions["width"], without_actions["num_frames"])
+    assert size == (480, 832, 13)
+    assert without_actions["use_duration_template"] is False
+    assert without_actions["use_resolution_template"] is False
 
 
 def test_every_warmup_request_ends_with_the_rank_status_exchange(monkeypatch):
@@ -686,14 +701,26 @@ def test_every_warmup_request_ends_with_the_rank_status_exchange(monkeypatch):
 
     monkeypatch.setattr(Cosmos3SimPipeline, "forward", lambda self, **kwargs: None)
     pipe._run_warmup(480, 832, 13, 4)
-    assert exchanged == [None]
+    assert exchanged == [None, None]  # one exchange per request of the shape
 
     failure = RuntimeError("chunk decode failed")
+    exchanged.clear()
 
     def fail(self, **kwargs):
         raise failure
 
     monkeypatch.setattr(Cosmos3SimPipeline, "forward", fail)
+    with pytest.raises(RuntimeError, match="chunk decode failed"):
+        pipe._run_warmup(480, 832, 13, 4)
+    assert exchanged == [failure]  # the shape's second request is not sent
+
+    # A failure of the second request is exchanged as well.
+    exchanged.clear()
+    monkeypatch.setattr(
+        Cosmos3SimPipeline,
+        "forward",
+        lambda self, **kwargs: fail(self) if "image" not in kwargs else None,
+    )
     with pytest.raises(RuntimeError, match="chunk decode failed"):
         pipe._run_warmup(480, 832, 13, 4)
     assert exchanged == [None, failure]
