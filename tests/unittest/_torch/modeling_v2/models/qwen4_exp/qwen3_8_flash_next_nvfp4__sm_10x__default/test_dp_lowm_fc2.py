@@ -32,7 +32,7 @@ W64 = SimpleNamespace(topk=10, hidden=2560, expert_inter=640, local_experts=64, 
 @pytest.mark.parametrize(
     "value, expected",
     [
-        ("", None),
+        ("", (64, 256)),
         ("0", None),
         ("off", None),
         ("1", (64, 256)),

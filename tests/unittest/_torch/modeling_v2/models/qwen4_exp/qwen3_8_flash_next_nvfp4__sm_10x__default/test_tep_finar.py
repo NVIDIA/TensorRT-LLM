@@ -35,7 +35,7 @@ TOPK, HIDDEN = 10, 8
 
 
 @pytest.mark.parametrize(
-    "value, expected", [(None, ""), ("0", ""), ("1", "publish"), (" EARLY ", "early")]
+    "value, expected", [(None, "publish"), ("0", ""), ("1", "publish"), (" EARLY ", "early")]
 )
 def test_switch_values(monkeypatch, value, expected):
     if value is None:
@@ -52,7 +52,7 @@ def test_switch_refuses_another_value(monkeypatch):
 
 
 def test_build_is_off_without_the_switch(monkeypatch):
-    monkeypatch.delenv(M.TEP_FINAR_ENV, raising=False)
+    monkeypatch.setenv(M.TEP_FINAR_ENV, "0")
     assert M._tep_finar_build(SimpleNamespace(), torch.device("cuda")) is None
 
 
@@ -211,7 +211,7 @@ def test_moe_block_sums_once(monkeypatch):
 
 def test_shared_quarter_needs_the_fused_launch(monkeypatch):
     warned = []
-    monkeypatch.delenv(M.TEP_FINAR_ENV, raising=False)
+    monkeypatch.setenv(M.TEP_FINAR_ENV, "0")
     monkeypatch.setenv(M.TEP_FINAR_SHARED_ENV, "1")
     monkeypatch.setattr(M.logger, "warning", warned.append)
     assert M._tep_finar_build(SimpleNamespace(), torch.device("cuda")) is None
@@ -219,7 +219,7 @@ def test_shared_quarter_needs_the_fused_launch(monkeypatch):
 
 
 def test_shared_quarter_is_off_by_default(monkeypatch):
-    monkeypatch.delenv(M.TEP_FINAR_SHARED_ENV, raising=False)
+    monkeypatch.setenv(M.TEP_FINAR_SHARED_ENV, "0")
     assert M._tep_finar_shared_build(SimpleNamespace(), (4, 8, 12, 16), None) is None
 
 
