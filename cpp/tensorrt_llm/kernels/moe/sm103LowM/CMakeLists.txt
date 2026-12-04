@@ -16,6 +16,8 @@
 #
 
 if("103" IN_LIST CMAKE_CUDA_ARCHITECTURES_ORIG)
+  # Preserve IEEE expf/log1pf rounding in route-quant when FAST_MATH=ON.
+  string(REPLACE "--use_fast_math" "" CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS}")
   add_library(
     moe_sm103_lowm_src OBJECT sm103LowMMoeFc1.cu sm103LowMMoeFc2.cu
                               sm103LowMRouteQuant.cu sm103FastSharedFc1.cu)

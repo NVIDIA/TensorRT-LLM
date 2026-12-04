@@ -17,6 +17,7 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/kernels/moe/sm103LowM/sm103LowMMoe.h"
 #include "tensorrt_llm/kernels/moe/sm103LowM/sm103LowMMoePtx.cuh"
 
@@ -129,9 +130,9 @@ __device__ __forceinline__ uint32_t swigluBf16x2Limit(uint32_t gate, uint32_t up
 
 #endif // defined(__CUDA_ARCH__)
 
-//! Swap-AB shared-expert FC1 + clamped SwiGLU kernel (1 CTA per 8 output columns, 2 CTAs/SM, 0 spills).
+//! Swap-AB shared-expert FC1 + clamped SwiGLU kernel (1 CTA per 8 output columns, 2 CTAs/SM).
 //! Packs 8 gate rows and 8 up rows into a single m16n8k16 MMA tile, halving CTA count and MMAs.
-template <bool kUsePdl, bool kReleaseAfterWait>
+template <bool kUsePdl>
 __global__ void __launch_bounds__(kThreads, 2) fastSharedFc1SwapAbKernel(int32_t numTokens, int32_t halfN,
     __nv_bfloat16 const* __restrict__ xIn, uint8_t const* __restrict__ w13, uint8_t const* __restrict__ s13,
     float swigluLimit, __nv_bfloat16* __restrict__ out)
@@ -167,16 +168,8 @@ __global__ void __launch_bounds__(kThreads, 2) fastSharedFc1SwapAbKernel(int32_t
 
     if constexpr (kUsePdl)
     {
-        if constexpr (kReleaseAfterWait)
-        {
-            detail::pdlWait();
-            detail::pdlLaunchDependents();
-        }
-        else
-        {
-            detail::pdlLaunchDependents();
-            detail::pdlWait();
-        }
+        detail::pdlWait();
+        detail::pdlLaunchDependents();
     }
 
     int const cid = blockIdx.x;
@@ -251,25 +244,13 @@ __global__ void __launch_bounds__(kThreads, 2) fastSharedFc1SwapAbKernel(int32_t
 #endif // defined(__CUDA_ARCH__)
 }
 
-template <bool kUsePdl, bool kReleaseAfterWait>
+template <bool kUsePdl>
 void launchFastSharedFc1Impl(FastSharedFc1Params const& params, cudaStream_t stream)
 {
-    cudaLaunchConfig_t cfg{};
-    cfg.gridDim = dim3(static_cast<uint32_t>(params.halfN / 8), 1U, 1U);
-    cfg.blockDim = dim3(kThreads, 1U, 1U);
-    cfg.dynamicSmemBytes = 0U;
-    cfg.stream = stream;
-    cudaLaunchAttribute attrs[1]{};
-    if constexpr (kUsePdl)
-    {
-        attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        attrs[0].val.programmaticStreamSerializationAllowed = 1;
-        cfg.attrs = attrs;
-        cfg.numAttrs = 1;
-    }
-    TLLM_CUDA_CHECK(cudaLaunchKernelEx(&cfg, fastSharedFc1SwapAbKernel<kUsePdl, kReleaseAfterWait>, params.numTokens,
+    common::launchWithPdl("sm103FastSharedFc1", kUsePdl, fastSharedFc1SwapAbKernel<kUsePdl>,
+        dim3(static_cast<uint32_t>(params.halfN / 8), 1U, 1U), dim3(kThreads, 1U, 1U), 0U, stream, params.numTokens,
         params.halfN, static_cast<__nv_bfloat16 const*>(params.xBf16), params.w13, params.s13, params.swigluLimit,
-        static_cast<__nv_bfloat16*>(params.outBf16)));
+        static_cast<__nv_bfloat16*>(params.outBf16));
 }
 
 } // namespace
@@ -282,17 +263,13 @@ void runFastSharedFc1(FastSharedFc1Params const& params, cudaStream_t stream)
     TLLM_CHECK_WITH_INFO(params.halfN > 0 && (params.halfN % 8) == 0,
         "sm103_fast_shared_fc1_swiglu: halfN (%d) must be a positive multiple of 8", params.halfN);
 
-    if (!params.enablePdl)
+    if (params.enablePdl)
     {
-        launchFastSharedFc1Impl<false, true>(params, stream);
-    }
-    else if (params.releaseAfterWait)
-    {
-        launchFastSharedFc1Impl<true, true>(params, stream);
+        launchFastSharedFc1Impl<true>(params, stream);
     }
     else
     {
-        launchFastSharedFc1Impl<true, false>(params, stream);
+        launchFastSharedFc1Impl<false>(params, stream);
     }
 }
 

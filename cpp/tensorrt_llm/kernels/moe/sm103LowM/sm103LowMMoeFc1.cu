@@ -17,6 +17,7 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/kernels/moe/sm103LowM/sm103LowMMoe.h"
 #include "tensorrt_llm/kernels/moe/sm103LowM/sm103LowMMoePtx.cuh"
 
@@ -90,25 +91,6 @@ __device__ __forceinline__ float reduxMaxAbsF32(float x)
     return r;
 }
 
-__device__ __forceinline__ uint32_t f32ToE4m3Byte(float x)
-{
-    uint32_t out = 0U;
-    asm("{\n\t.reg .b16 t;\n\tcvt.rn.satfinite.e4m3x2.f32 t, 0f00000000, %1;\n\tcvt.u32.u16 %0, t;\n\t}"
-        : "=r"(out)
-        : "f"(x));
-    return out & 0xFFU;
-}
-
-__device__ __forceinline__ float e4m3ByteToF32(uint32_t b)
-{
-    float out = 0.0F;
-    asm("{\n\t.reg .b16 t, l, u;\n\t.reg .b32 h;\n\tcvt.u16.u32 t, %1;\n\tcvt.rn.f16x2.e4m3x2 h, t;\n\t"
-        "mov.b32 {l, u}, h;\n\tcvt.f32.f16 %0, l;\n\t}"
-        : "=f"(out)
-        : "r"(b));
-    return out;
-}
-
 __device__ __forceinline__ uint32_t f32x2ToE2m1x2(float hi, float lo)
 {
     uint32_t out = 0U;
@@ -122,13 +104,6 @@ __device__ __forceinline__ float ex2Approx(float x)
 {
     float y = 0.0F;
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
-
-__device__ __forceinline__ float rcpApprox(float x)
-{
-    float y = 0.0F;
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
 }
 
@@ -153,15 +128,15 @@ __device__ __forceinline__ void fc1SwigluQuantStore8x4(float xv, float a1, float
     float const gate = __shfl_xor_sync(0xFFFFFFFFU, xv, 8);
     float const gc = kHasClamp ? fmaxf(fminf(gate, lim), kNegFltMax) : gate;
     float const uc = kHasClamp ? fmaxf(fminf(xv, lim), -lim) : xv;
-    float const sgm = rcpApprox(addRnF32(ex2Approx(-mulRnF32(gc, c1)), 1.0F));
+    float const sgm = detail::rcpApproxFtz(addRnF32(ex2Approx(-mulRnF32(gc, c1)), 1.0F));
     float const gs = mulRnF32(gc, sgm);
     float hv = mulRnF32(mulRnF32(uc, a1), gs);
     hv = isUp ? hv : 0.0F;
 
     float const amax = reduxMaxAbsF32(mulRnF32(hv, c));
-    uint32_t const sfb = f32ToE4m3Byte(mulRnF32(amax, kRcp6));
-    float const sff = e4m3ByteToF32(sfb);
-    float const osc = (sfb != 0U) ? rcpApprox(sff) : 0.0F;
+    uint32_t const sfb = detail::f32ToE4m3Byte(mulRnF32(amax, kRcp6));
+    float const sff = detail::e4m3ByteToF32(sfb);
+    float const osc = (sfb != 0U) ? detail::rcpApproxFtz(sff) : 0.0F;
     float const qv = mulRnF32(mulRnF32(hv, osc), c);
 
     uint32_t const b = f32x2ToE2m1x2(__shfl_down_sync(0xFFFFFFFFU, qv, 16), qv);
@@ -187,7 +162,7 @@ struct alignas(1024) Fc1Sm103Smem
     uint8_t sSFA[kStages][kAtoms * 2048];
     // Packed 128B-stride sSFB (4 x 128B per K=256 atom) eliminates SMEM zeroing.
     uint8_t sSFB[kStages][kAtoms * 512];
-    uint8_t sSFB_tail_pad[384];
+    uint8_t sSfbTailPad[384];
     uint64_t abFull[kStages];
     uint64_t abEmpty[kStages];
     uint64_t accFull[kNumAcc];
@@ -363,7 +338,7 @@ __global__ void __launch_bounds__(kThreads, 1)
 #endif // defined(__CUDA_ARCH__)
 }
 
-template <int kStages, int kMaxRowsPerTile, bool kEvict, bool kUsePdl, int kPdlMode, bool kHasClamp>
+template <int kStages, int kMaxRowsPerTile, bool kUsePdl, bool kHasClamp>
 __global__ void __launch_bounds__(kThreads, 1) fc1Sm103Kernel(CUtensorMap const __grid_constant__ tmapW31,
     uint8_t const* __restrict__ w31Sf, uint8_t const* __restrict__ xq, uint8_t const* __restrict__ xsf,
     int32_t const* __restrict__ p2t, int32_t const* __restrict__ ctaBatch, int32_t const* __restrict__ ctaLimit,
@@ -447,7 +422,7 @@ __global__ void __launch_bounds__(kThreads, 1) fc1Sm103Kernel(CUtensorMap const 
     {
         if (warp == 0)
         {
-            if constexpr (kUsePdl && (kPdlMode == 1 || kPdlMode == 3))
+            if constexpr (kUsePdl)
             {
                 detail::pdlLaunchDependents();
             }
@@ -463,7 +438,7 @@ __global__ void __launch_bounds__(kThreads, 1) fc1Sm103Kernel(CUtensorMap const 
     {
         int const defaultKt = (k1Tiles >= 3) ? (k1Tiles - 3) : 0;
         int const effPdlKt = (pdlKt < 0) ? defaultKt : ((pdlKt >= k1Tiles) ? (k1Tiles - 1) : pdlKt);
-        uint64_t const wp = kEvict ? detail::evictFirstPolicy() : 0ULL;
+        uint64_t const wp = detail::evictFirstPolicy();
         int step = 0;
 
         for (int u = bidx; u < totalWork; u += gdx)
@@ -488,12 +463,12 @@ __global__ void __launch_bounds__(kThreads, 1) fc1Sm103Kernel(CUtensorMap const 
                     constexpr uint32_t kABytes = 16384U * kAtoms;
                     constexpr uint32_t kSBytes = 2048U * kAtoms;
                     detail::mbarArriveExpectTx(&sm.abFull[idx], kABytes + kSBytes);
-                    detail::tmaLoad3d<kEvict>(
+                    detail::tmaLoad3d<true>(
                         detail::smemAddr(sm.sA[idx]), &tmapW31, &sm.abFull[idx], 0, yRow, kt * 2, wp);
-                    detail::bulkLoad1d<kEvict>(detail::smemAddr(sm.sSFA[idx]),
+                    detail::bulkLoad1d<true>(detail::smemAddr(sm.sSFA[idx]),
                         sfBase + static_cast<int64_t>(kt) * kSBytes, kSBytes, &sm.abFull[idx], wp);
                 }
-                if constexpr (kUsePdl && kPdlMode == 3)
+                if constexpr (kUsePdl)
                 {
                     if (u + gdx >= totalWork && kt == effPdlKt)
                     {
@@ -502,10 +477,6 @@ __global__ void __launch_bounds__(kThreads, 1) fc1Sm103Kernel(CUtensorMap const 
                 }
                 ++step;
             }
-        }
-        if constexpr (kUsePdl && kPdlMode == 1)
-        {
-            detail::pdlLaunchDependents();
         }
     }
     else if (warp == 1)
@@ -593,9 +564,9 @@ __global__ void __launch_bounds__(kThreads, 1) fc1Sm103Kernel(CUtensorMap const 
                         detail::tcgen05CpSf(tsfaBase + p * 4U, sfaA + p * 512U);
                         detail::tcgen05CpSf(tsfbBase + p * 4U, sfbA + p * 128U);
                     }
-                    detail::issueMmaK256<true>(tmemAcc, detail::smemAddr(sm.sA[sidx]), detail::smemAddr(sm.sB[sidx]),
+                    detail::issueMmaK256<false>(tmemAcc, detail::smemAddr(sm.sA[sidx]), detail::smemAddr(sm.sB[sidx]),
                         tsfaBase, tsfbBase, kt == 0);
-                    detail::issueMmaK256<true>(tmemAcc, detail::smemAddr(sm.sA[sidx]) + 16384U,
+                    detail::issueMmaK256<false>(tmemAcc, detail::smemAddr(sm.sA[sidx]) + 16384U,
                         detail::smemAddr(sm.sB[sidx]) + 1024U, tsfaBase + 16U, tsfbBase + 16U, false);
                     detail::tcgen05Commit(&sm.abEmpty[sidx]);
                 }
@@ -674,8 +645,9 @@ __global__ void __launch_bounds__(kThreads, 1) fc1Sm103Kernel(CUtensorMap const 
                 detail::mbarArrive(&sm.accEmpty[aidx]);
                 ++accStep;
 
+                int const effRows = (rows > kTileN) ? kTileN : rows;
 #pragma unroll 1
-                for (int j = 0; j < rows; ++j)
+                for (int j = 0; j < effRows; ++j)
                 {
                     fc1SwigluQuantStore8x4<kHasClamp>(selectRacc(rAcc, j), a1V, cV, c1V, limV, isUp, y, j, mt, wq, lane,
                         iBytes, m1Tiles, hWs, hsf8x4Ws);
@@ -711,72 +683,43 @@ CUtensorMap getCachedTmapW31(void const* base, int64_t rows, int64_t colsBytes, 
     return it->second;
 }
 
-template <int kStages, int kMaxRowsPerTile, bool kEvict, bool kUsePdl, int kPdlMode, bool kHasClamp>
+template <int kStages, int kMaxRowsPerTile, bool kUsePdl, bool kHasClamp>
 void launchFc1Impl(CUtensorMap const& tmapW31, LowMFc1Params const& params, cudaStream_t stream)
 {
-    auto kernel = fc1Sm103Kernel<kStages, kMaxRowsPerTile, kEvict, kUsePdl, kPdlMode, kHasClamp>;
+    auto kernel = fc1Sm103Kernel<kStages, kMaxRowsPerTile, kUsePdl, kHasClamp>;
     constexpr size_t kSmemBytes = sizeof(Fc1Sm103Smem<kStages>);
     detail::ensureDynamicSmemAttr(kernel, kSmemBytes);
 
-    cudaLaunchConfig_t cfg{};
-    cfg.gridDim = dim3(static_cast<uint32_t>(params.gridCtas), 1U, 1U);
-    cfg.blockDim = dim3(kThreads, 1U, 1U);
-    cfg.dynamicSmemBytes = kSmemBytes;
-    cfg.stream = stream;
-    cudaLaunchAttribute attrs[1]{};
-    if constexpr (kUsePdl)
-    {
-        attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        attrs[0].val.programmaticStreamSerializationAllowed = 1;
-        cfg.attrs = attrs;
-        cfg.numAttrs = 1;
-    }
-    TLLM_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, tmapW31, params.w31Sf, params.xq, params.xsf, params.p2t,
+    common::launchWithPdl("sm103LowMMoeFc1", kUsePdl, kernel, dim3(static_cast<uint32_t>(params.gridCtas), 1U, 1U),
+        dim3(kThreads, 1U, 1U), kSmemBytes, stream, tmapW31, params.w31Sf, params.xq, params.xsf, params.p2t,
         params.ctaBatch, params.ctaLimit, params.numCtasPtr, params.maxCtas, params.hiddenSize, params.intermediateSize,
-        params.scaleC, params.alpha1, params.clampLim, params.hWs, params.hsf8x4Ws, params.pdlKt));
-}
-
-template <int kStages, int kMaxRowsPerTile, bool kEvict, bool kHasClamp>
-void dispatchFc1Pdl(CUtensorMap const& tmapW31, LowMFc1Params const& params, cudaStream_t stream)
-{
-    if (!params.enablePdl || params.pdlMode == 0)
-    {
-        launchFc1Impl<kStages, kMaxRowsPerTile, kEvict, false, 0, kHasClamp>(tmapW31, params, stream);
-    }
-    else if (params.pdlMode == 1)
-    {
-        launchFc1Impl<kStages, kMaxRowsPerTile, kEvict, true, 1, kHasClamp>(tmapW31, params, stream);
-    }
-    else
-    {
-        launchFc1Impl<kStages, kMaxRowsPerTile, kEvict, true, 3, kHasClamp>(tmapW31, params, stream);
-    }
+        params.scaleC, params.alpha1, params.clampLim, params.hWs, params.hsf8x4Ws, params.pdlKt);
 }
 
 template <int kStages, int kMaxRowsPerTile>
 void dispatchFc1Flags(CUtensorMap const& tmapW31, LowMFc1Params const& params, cudaStream_t stream)
 {
     bool const hasClamp = params.clampLim != nullptr;
-    if (params.evictFirst)
+    if (params.enablePdl)
     {
         if (hasClamp)
         {
-            dispatchFc1Pdl<kStages, kMaxRowsPerTile, true, true>(tmapW31, params, stream);
+            launchFc1Impl<kStages, kMaxRowsPerTile, true, true>(tmapW31, params, stream);
         }
         else
         {
-            dispatchFc1Pdl<kStages, kMaxRowsPerTile, true, false>(tmapW31, params, stream);
+            launchFc1Impl<kStages, kMaxRowsPerTile, true, false>(tmapW31, params, stream);
         }
     }
     else
     {
         if (hasClamp)
         {
-            dispatchFc1Pdl<kStages, kMaxRowsPerTile, false, true>(tmapW31, params, stream);
+            launchFc1Impl<kStages, kMaxRowsPerTile, false, true>(tmapW31, params, stream);
         }
         else
         {
-            dispatchFc1Pdl<kStages, kMaxRowsPerTile, false, false>(tmapW31, params, stream);
+            launchFc1Impl<kStages, kMaxRowsPerTile, false, false>(tmapW31, params, stream);
         }
     }
 }
@@ -805,7 +748,7 @@ bool isSupported()
     if (supported)
     {
         cudaFuncAttributes attributes{};
-        if (cudaFuncGetAttributes(&attributes, fc1Sm103Kernel<5, 8, true, true, 3, true>) != cudaSuccess)
+        if (cudaFuncGetAttributes(&attributes, fc1Sm103Kernel<5, 8, true, true>) != cudaSuccess)
         {
             static_cast<void>(cudaGetLastError());
             supported = false;
@@ -831,27 +774,17 @@ void runBuildTile8Tables(BuildTile8TablesParams const& params, cudaStream_t stre
         "sm103_build_tile8_tables: requires numTokens*topK <= %d and 0 < localNum <= %d", kMaxTile8Routes,
         kMaxTile8Experts);
 
-    cudaLaunchConfig_t cfg{};
-    cfg.gridDim = dim3(1U, 1U, 1U);
-    cfg.blockDim = dim3(kThreads, 1U, 1U);
-    cfg.dynamicSmemBytes = 0U;
-    cfg.stream = stream;
-    cudaLaunchAttribute attrs[1]{};
     if (params.enablePdl)
     {
-        attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        attrs[0].val.programmaticStreamSerializationAllowed = 1;
-        cfg.attrs = attrs;
-        cfg.numAttrs = 1;
-        TLLM_CUDA_CHECK(cudaLaunchKernelEx(&cfg, buildTile8TablesKernel<true>, params.topkIds, params.numTokens,
-            params.topK, params.localOffset, params.localNum, params.e2p, params.p2t, params.ctaBatch, params.ctaLimit,
-            params.numCtasPtr));
+        common::launchWithPdl("sm103BuildTile8Tables", true, buildTile8TablesKernel<true>, dim3(1U, 1U, 1U),
+            dim3(kThreads, 1U, 1U), 0U, stream, params.topkIds, params.numTokens, params.topK, params.localOffset,
+            params.localNum, params.e2p, params.p2t, params.ctaBatch, params.ctaLimit, params.numCtasPtr);
     }
     else
     {
-        TLLM_CUDA_CHECK(cudaLaunchKernelEx(&cfg, buildTile8TablesKernel<false>, params.topkIds, params.numTokens,
-            params.topK, params.localOffset, params.localNum, params.e2p, params.p2t, params.ctaBatch, params.ctaLimit,
-            params.numCtasPtr));
+        common::launchWithPdl("sm103BuildTile8Tables", false, buildTile8TablesKernel<false>, dim3(1U, 1U, 1U),
+            dim3(kThreads, 1U, 1U), 0U, stream, params.topkIds, params.numTokens, params.topK, params.localOffset,
+            params.localNum, params.e2p, params.p2t, params.ctaBatch, params.ctaLimit, params.numCtasPtr);
     }
 }
 

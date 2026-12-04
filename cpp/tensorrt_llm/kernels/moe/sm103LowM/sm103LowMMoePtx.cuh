@@ -293,6 +293,32 @@ __device__ __forceinline__ void stGlobalV2B32(void* ptr, uint32_t w0, uint32_t w
     asm volatile("st.global.v2.b32 [%0], {%1, %2};" ::"l"(ptr), "r"(w0), "r"(w1) : "memory");
 }
 
+__device__ __forceinline__ float rcpApproxFtz(float x)
+{
+    float y = 0.0F;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+__device__ __forceinline__ uint32_t f32ToE4m3Byte(float x)
+{
+    uint32_t out = 0U;
+    asm("{\n\t.reg .b16 pair;\n\tcvt.rn.satfinite.e4m3x2.f32 pair, 0f00000000, %1;\n\tcvt.u32.u16 %0, pair;\n\t}"
+        : "=r"(out)
+        : "f"(x));
+    return out & 0xFFU;
+}
+
+__device__ __forceinline__ float e4m3ByteToF32(uint32_t code)
+{
+    float out = 0.0F;
+    asm("{\n\t.reg .b16 pair, lo, hi;\n\t.reg .b32 halves;\n\tcvt.u16.u32 pair, %1;\n\t"
+        "cvt.rn.f16x2.e4m3x2 halves, pair;\n\tmov.b32 {lo, hi}, halves;\n\tcvt.f32.f16 %0, lo;\n\t}"
+        : "=f"(out)
+        : "r"(code));
+    return out;
+}
+
 template <bool kUseU96>
 __device__ __forceinline__ void issueMmaK256(
     uint32_t tmemAcc, uint32_t saAddr, uint32_t sbAddr, uint32_t tsfaBase, uint32_t tsfbBase, bool firstK)

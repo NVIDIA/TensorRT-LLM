@@ -17,6 +17,7 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/kernels/moe/sm103LowM/sm103LowMMoe.h"
 #include "tensorrt_llm/kernels/moe/sm103LowM/sm103LowMMoePtx.cuh"
 
@@ -101,7 +102,7 @@ struct alignas(1024) Fc2PackK256Smem
     uint8_t sB[kStages][1024];
     // Packed 128B-stride sSFB (4 x 128B per K=256 stage) eliminates SMEM zeroing.
     uint8_t sSFB[kStages][512];
-    uint8_t sSFB_tail_pad[384];
+    uint8_t sSfbTailPad[384];
     uint64_t aFull[kStages];
     uint64_t bFull[kStages];
     uint64_t abEmpty[kStages];
@@ -111,10 +112,9 @@ struct alignas(1024) Fc2PackK256Smem
     uint32_t tmemBase;
 };
 
-template <int kStages, int kMinCsm, int kFixedHidden, int kFixedInter, bool kHasTail64, bool kEvict, bool kUsePdl,
-    bool kReleaseAfterWait, bool kZeroTail>
+template <int kStages, int kMinCsm, int kFixedHidden, int kFixedInter, bool kHasTail64, bool kUsePdl, bool kZeroTail>
 __global__ void __launch_bounds__(kThreads, kMinCsm) fc2PackK256Sm103Kernel(
-    CUtensorMap const __grid_constant__ tmapW2_128, CUtensorMap const __grid_constant__ tmapW2_32,
+    CUtensorMap const __grid_constant__ tmapW2Col128, CUtensorMap const __grid_constant__ tmapW2Col32,
     uint8_t const* __restrict__ w2Ptr, uint8_t const* __restrict__ w2SfPtr, uint8_t const* __restrict__ actPtr,
     uint8_t const* __restrict__ actSfPtr, float const* __restrict__ scalePtr, int32_t const* __restrict__ ctaBatch,
     int32_t const* __restrict__ ctaLimit, int32_t const* __restrict__ numCtasPtr, int32_t maxCtas, int32_t hiddenSizeIn,
@@ -154,10 +154,7 @@ __global__ void __launch_bounds__(kThreads, kMinCsm) fc2PackK256Sm103Kernel(
     {
         if constexpr (kUsePdl)
         {
-            if constexpr (kReleaseAfterWait)
-            {
-                detail::pdlWait();
-            }
+            detail::pdlWait();
             if (warp == 0)
             {
                 detail::pdlLaunchDependents();
@@ -176,10 +173,10 @@ __global__ void __launch_bounds__(kThreads, kMinCsm) fc2PackK256Sm103Kernel(
 
     if (warp == 0)
     {
-        detail::prefetchTmap(&tmapW2_128);
+        detail::prefetchTmap(&tmapW2Col128);
         if constexpr (kHasTail64)
         {
-            detail::prefetchTmap(&tmapW2_32);
+            detail::prefetchTmap(&tmapW2Col32);
         }
         if (detail::electOne())
         {
@@ -200,7 +197,7 @@ __global__ void __launch_bounds__(kThreads, kMinCsm) fc2PackK256Sm103Kernel(
             detail::mbarInitFence();
 
             // Issue initial tile-0 weight TMA loads before __syncthreads() to hide prologue latency.
-            uint64_t const wp0 = kEvict ? detail::evictFirstPolicy() : 0ULL;
+            uint64_t const wp0 = detail::evictFirstPolicy();
             int const yRow0 = e0 * hiddenSize + mt0 * kTileM;
             uint8_t const* sf0 = w2SfPtr + (static_cast<int64_t>(e0) * mTiles + mt0) * w2SfTileBytes;
 
@@ -210,17 +207,16 @@ __global__ void __launch_bounds__(kThreads, kMinCsm) fc2PackK256Sm103Kernel(
                 if (!kHasTail64 || kt < fullK256)
                 {
                     detail::mbarArriveExpectTx(&sm.aFull[kt], 16384U + 2048U);
-                    detail::tmaLoad2d<kEvict>(
-                        detail::smemAddr(sm.sA[kt]), &tmapW2_128, &sm.aFull[kt], kt * 128, yRow0, wp0);
-                    detail::bulkLoad1d<kEvict>(
-                        detail::smemAddr(sm.sSFA[kt]), sf0 + kt * 2048, 2048U, &sm.aFull[kt], wp0);
+                    detail::tmaLoad2d<true>(
+                        detail::smemAddr(sm.sA[kt]), &tmapW2Col128, &sm.aFull[kt], kt * 128, yRow0, wp0);
+                    detail::bulkLoad1d<true>(detail::smemAddr(sm.sSFA[kt]), sf0 + kt * 2048, 2048U, &sm.aFull[kt], wp0);
                 }
                 else
                 {
                     detail::mbarArriveExpectTx(&sm.aFull[kt], 4096U + 512U);
-                    detail::tmaLoad2d<kEvict>(
-                        detail::smemAddr(sm.sA[kt]), &tmapW2_32, &sm.aFull[kt], fullK256 * 128, yRow0, wp0);
-                    detail::bulkLoad1d<kEvict>(
+                    detail::tmaLoad2d<true>(
+                        detail::smemAddr(sm.sA[kt]), &tmapW2Col32, &sm.aFull[kt], fullK256 * 128, yRow0, wp0);
+                    detail::bulkLoad1d<true>(
                         detail::smemAddr(sm.sSFA[kt]), sf0 + fullK256 * 2048, 512U, &sm.aFull[kt], wp0);
                 }
             }
@@ -228,17 +224,9 @@ __global__ void __launch_bounds__(kThreads, kMinCsm) fc2PackK256Sm103Kernel(
     }
     __syncthreads();
 
-    if constexpr (kUsePdl && !kReleaseAfterWait)
-    {
-        if (warp == 0)
-        {
-            detail::pdlLaunchDependents();
-        }
-    }
-
     if (warp == 0)
     {
-        uint64_t const wp = kEvict ? detail::evictFirstPolicy() : 0ULL;
+        uint64_t const wp = detail::evictFirstPolicy();
         if constexpr (kFixedInter == 576)
         {
             int step = 3;
@@ -264,17 +252,17 @@ __global__ void __launch_bounds__(kThreads, kMinCsm) fc2PackK256Sm103Kernel(
                         if (kt < 2)
                         {
                             detail::mbarArriveExpectTx(&sm.aFull[idx], 16384U + 2048U);
-                            detail::tmaLoad2d<kEvict>(
-                                detail::smemAddr(sm.sA[idx]), &tmapW2_128, &sm.aFull[idx], kt * 128, yRow, wp);
-                            detail::bulkLoad1d<kEvict>(
+                            detail::tmaLoad2d<true>(
+                                detail::smemAddr(sm.sA[idx]), &tmapW2Col128, &sm.aFull[idx], kt * 128, yRow, wp);
+                            detail::bulkLoad1d<true>(
                                 detail::smemAddr(sm.sSFA[idx]), sfBase + kt * 2048, 2048U, &sm.aFull[idx], wp);
                         }
                         else
                         {
                             detail::mbarArriveExpectTx(&sm.aFull[idx], 4096U + 512U);
-                            detail::tmaLoad2d<kEvict>(
-                                detail::smemAddr(sm.sA[idx]), &tmapW2_32, &sm.aFull[idx], 256, yRow, wp);
-                            detail::bulkLoad1d<kEvict>(
+                            detail::tmaLoad2d<true>(
+                                detail::smemAddr(sm.sA[idx]), &tmapW2Col32, &sm.aFull[idx], 256, yRow, wp);
+                            detail::bulkLoad1d<true>(
                                 detail::smemAddr(sm.sSFA[idx]), sfBase + 4096, 512U, &sm.aFull[idx], wp);
                         }
                     }
@@ -311,17 +299,17 @@ __global__ void __launch_bounds__(kThreads, kMinCsm) fc2PackK256Sm103Kernel(
                         if (!kHasTail64 || kt < fullK256)
                         {
                             detail::mbarArriveExpectTx(&sm.aFull[idx], 16384U + 2048U);
-                            detail::tmaLoad2d<kEvict>(
-                                detail::smemAddr(sm.sA[idx]), &tmapW2_128, &sm.aFull[idx], kt * 128, yRow, wp);
-                            detail::bulkLoad1d<kEvict>(
+                            detail::tmaLoad2d<true>(
+                                detail::smemAddr(sm.sA[idx]), &tmapW2Col128, &sm.aFull[idx], kt * 128, yRow, wp);
+                            detail::bulkLoad1d<true>(
                                 detail::smemAddr(sm.sSFA[idx]), sfBase + kt * 2048, 2048U, &sm.aFull[idx], wp);
                         }
                         else
                         {
                             detail::mbarArriveExpectTx(&sm.aFull[idx], 4096U + 512U);
-                            detail::tmaLoad2d<kEvict>(
-                                detail::smemAddr(sm.sA[idx]), &tmapW2_32, &sm.aFull[idx], fullK256 * 128, yRow, wp);
-                            detail::bulkLoad1d<kEvict>(
+                            detail::tmaLoad2d<true>(
+                                detail::smemAddr(sm.sA[idx]), &tmapW2Col32, &sm.aFull[idx], fullK256 * 128, yRow, wp);
+                            detail::bulkLoad1d<true>(
                                 detail::smemAddr(sm.sSFA[idx]), sfBase + fullK256 * 2048, 512U, &sm.aFull[idx], wp);
                         }
                     }
@@ -335,10 +323,7 @@ __global__ void __launch_bounds__(kThreads, kMinCsm) fc2PackK256Sm103Kernel(
         if constexpr (kUsePdl)
         {
             detail::pdlWait();
-            if constexpr (kReleaseAfterWait)
-            {
-                detail::pdlLaunchDependents();
-            }
+            detail::pdlLaunchDependents();
         }
         int const row = lane >> 2;
         int const pair = lane & 3;
@@ -572,9 +557,7 @@ TmapPair getCachedW2Tmaps(void const* base, int64_t rows, int64_t colsBytes, int
         TmapPair tp{};
         cuuint64_t const dims[2] = {static_cast<cuuint64_t>(colsBytes), static_cast<cuuint64_t>(rows)};
         cuuint64_t const strides[1] = {static_cast<cuuint64_t>(colsBytes)};
-        CUtensorMapL2promotion const promo128 = (l2Promo == 2)
-            ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B
-            : ((l2Promo == 1) ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B : CU_TENSOR_MAP_L2_PROMOTION_NONE);
+        CUtensorMapL2promotion const promo128 = detail::toL2Promotion(l2Promo);
         cuuint32_t const box128[2] = {128U, 128U};
         tp.m128 = detail::encodeTensorMapTiled(2, base, dims, strides, box128, CU_TENSOR_MAP_SWIZZLE_128B, promo128);
         cuuint32_t const box32[2] = {32U, 128U};
@@ -585,76 +568,42 @@ TmapPair getCachedW2Tmaps(void const* base, int64_t rows, int64_t colsBytes, int
     return it->second;
 }
 
-template <int kStages, int kMinCsm, int kFixedHidden, int kFixedInter, bool kHasTail64, bool kEvict, bool kUsePdl,
-    bool kReleaseAfterWait, bool kZeroTail>
+template <int kStages, int kMinCsm, int kFixedHidden, int kFixedInter, bool kHasTail64, bool kUsePdl, bool kZeroTail>
 void launchFc2Impl(TmapPair const& tp, LowMFc2Params const& params, cudaStream_t stream)
 {
-    auto kernel = fc2PackK256Sm103Kernel<kStages, kMinCsm, kFixedHidden, kFixedInter, kHasTail64, kEvict, kUsePdl,
-        kReleaseAfterWait, kZeroTail>;
+    auto kernel = fc2PackK256Sm103Kernel<kStages, kMinCsm, kFixedHidden, kFixedInter, kHasTail64, kUsePdl, kZeroTail>;
     constexpr size_t kSmemBytes = sizeof(Fc2PackK256Smem<kStages>);
     detail::ensureDynamicSmemAttr(kernel, kSmemBytes);
 
-    cudaLaunchConfig_t cfg{};
-    cfg.gridDim = dim3(static_cast<uint32_t>(params.gridCtas), 1U, 1U);
-    cfg.blockDim = dim3(kThreads, 1U, 1U);
-    cfg.dynamicSmemBytes = kSmemBytes;
-    cfg.stream = stream;
-    cudaLaunchAttribute attrs[1]{};
-    if constexpr (kUsePdl)
-    {
-        attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        attrs[0].val.programmaticStreamSerializationAllowed = 1;
-        cfg.attrs = attrs;
-        cfg.numAttrs = 1;
-    }
-    TLLM_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, tp.m128, tp.m32, params.w2, params.w2Sf, params.act, params.actSf,
+    common::launchWithPdl("sm103LowMMoeFc2", kUsePdl, kernel, dim3(static_cast<uint32_t>(params.gridCtas), 1U, 1U),
+        dim3(kThreads, 1U, 1U), kSmemBytes, stream, tp.m128, tp.m32, params.w2, params.w2Sf, params.act, params.actSf,
         params.scale, params.ctaBatch, params.ctaLimit, params.numCtasPtr, params.maxCtas, params.hiddenSize,
-        params.intermediateSize, static_cast<__nv_bfloat16*>(params.outBf16)));
-}
-
-template <int kStages, int kMinCsm, int kFixedHidden, int kFixedInter, bool kHasTail64, bool kEvict, bool kZeroTail>
-void dispatchFc2Pdl(TmapPair const& tp, LowMFc2Params const& params, cudaStream_t stream)
-{
-    if (!params.enablePdl)
-    {
-        launchFc2Impl<kStages, kMinCsm, kFixedHidden, kFixedInter, kHasTail64, kEvict, false, true, kZeroTail>(
-            tp, params, stream);
-    }
-    else if (params.releaseAfterWait)
-    {
-        launchFc2Impl<kStages, kMinCsm, kFixedHidden, kFixedInter, kHasTail64, kEvict, true, true, kZeroTail>(
-            tp, params, stream);
-    }
-    else
-    {
-        launchFc2Impl<kStages, kMinCsm, kFixedHidden, kFixedInter, kHasTail64, kEvict, true, false, kZeroTail>(
-            tp, params, stream);
-    }
+        params.intermediateSize, static_cast<__nv_bfloat16*>(params.outBf16));
 }
 
 template <int kStages, int kMinCsm, int kFixedHidden, int kFixedInter, bool kHasTail64>
 void dispatchFc2Flags(TmapPair const& tp, LowMFc2Params const& params, cudaStream_t stream)
 {
-    if (params.evictFirst)
+    if (params.enablePdl)
     {
         if (params.zeroTail)
         {
-            dispatchFc2Pdl<kStages, kMinCsm, kFixedHidden, kFixedInter, kHasTail64, true, true>(tp, params, stream);
+            launchFc2Impl<kStages, kMinCsm, kFixedHidden, kFixedInter, kHasTail64, true, true>(tp, params, stream);
         }
         else
         {
-            dispatchFc2Pdl<kStages, kMinCsm, kFixedHidden, kFixedInter, kHasTail64, true, false>(tp, params, stream);
+            launchFc2Impl<kStages, kMinCsm, kFixedHidden, kFixedInter, kHasTail64, true, false>(tp, params, stream);
         }
     }
     else
     {
         if (params.zeroTail)
         {
-            dispatchFc2Pdl<kStages, kMinCsm, kFixedHidden, kFixedInter, kHasTail64, false, true>(tp, params, stream);
+            launchFc2Impl<kStages, kMinCsm, kFixedHidden, kFixedInter, kHasTail64, false, true>(tp, params, stream);
         }
         else
         {
-            dispatchFc2Pdl<kStages, kMinCsm, kFixedHidden, kFixedInter, kHasTail64, false, false>(tp, params, stream);
+            launchFc2Impl<kStages, kMinCsm, kFixedHidden, kFixedInter, kHasTail64, false, false>(tp, params, stream);
         }
     }
 }

@@ -36,7 +36,7 @@ constexpr int kMaxRouteQuantTopK = 32;
 constexpr int kFastSharedFc1Hidden = 5120;
 constexpr int kFastSharedFc1MaxTokens = 8;
 
-//! Frontier variants for the SM103 packed-sSFB 64-col TMEM FC2 kernel.
+//! Variants for the SM103 packed-sSFB 64-col TMEM FC2 kernel.
 enum class LowMFc2Variant : int
 {
     kCompact3Cta = 0,   //!< 3 stages, 3 CTAs/SM (60 KB SMEM), co-resides with FC1.
@@ -59,7 +59,7 @@ struct BuildTile8TablesParams
     bool enablePdl{true};
 };
 
-//! Parameters for the SM103 zero-spill tcgen05 NVFP4 MoE FC1+SwiGLU+Quant kernel.
+//! Parameters for the SM103 tcgen05 NVFP4 MoE FC1+SwiGLU+Quant kernel.
 struct LowMFc1Params
 {
     uint8_t const* xq{nullptr};       //!< [numTokens, hiddenSize / 2] E2M1x2 activations.
@@ -79,16 +79,14 @@ struct LowMFc1Params
     float const* clampLim{nullptr}; //!< Optional [E_local] gemm1_clamp_limit (nullptr = unclamped).
     uint8_t* hWs{nullptr};          //!< [maxCtas * 8, intermediateSize / 2] quantized FC1 output.
     uint8_t* hsf8x4Ws{nullptr};     //!< [maxCtas * (intermediateSize / 64) * 32] 8x4 E4M3 scales.
-    bool compactM2{false};          //!< True when every active tile has <= 2 rows (157 KB S4, tcgen05.ld.x2).
+    bool compactM2{false};          //!< True when numTokens <= 2 (157 KB 4-stage, tcgen05.ld.x2).
     int32_t gridCtas{0};
-    bool evictFirst{true};
-    int32_t l2Promo{3}; //!< 0=none, 1=64B, 2=128B, 3=256B.
+    int32_t l2Promo{3};             //!< 0=none, 1=64B, 2=128B, 3=256B.
     bool enablePdl{true};
-    int32_t pdlMode{3}; //!< 0=off, 1=post-loop release, 3=mid-K release at pdlKt.
-    int32_t pdlKt{-1};  //!< Mid-K release tile index (-1 = kernel default).
+    int32_t pdlKt{-1};              //!< Mid-K PDL release tile index (-1 = kernel default).
 };
 
-//! Parameters for the SM103 zero-spill 64-col TMEM packed-sSFB NVFP4 MoE FC2 kernel.
+//! Parameters for the SM103 64-col TMEM packed-sSFB NVFP4 MoE FC2 kernel.
 struct LowMFc2Params
 {
     uint8_t const* act{nullptr};        //!< [maxCtas * 8, intermediateSize / 2] E2M1x2 FC1 output.
@@ -106,14 +104,12 @@ struct LowMFc2Params
     void* outBf16{nullptr};      //!< [maxCtas * 8, hiddenSize] BF16 output.
     LowMFc2Variant variant{LowMFc2Variant::kCompact3Cta};
     int32_t gridCtas{0};
-    bool evictFirst{true};
     bool enablePdl{true};
-    bool releaseAfterWait{true}; //!< Release dependents only after pdl_wait (required for Lamport).
-    int32_t l2Promo{0};          //!< 0=none, 1=128B, 2=256B.
-    bool zeroTail{false};        //!< Add +0.0f before scale for signed-zero cubin parity.
+    int32_t l2Promo{0};   //!< 0=none, 1=64B, 2=128B, 3=256B.
+    bool zeroTail{false}; //!< Add +0.0f before scale for signed-zero cubin parity.
 };
 
-//! Parameters for the SM103 M-way parallel Split-K Route+Quant kernel (M735 safe PDL semantics).
+//! Parameters for the SM103 M-way parallel Split-K Route+Quant kernel.
 struct LowMRouteQuantParams
 {
     float const* parts{nullptr};          //!< [splits, numRows, numExperts] or [numRows, numExperts].
@@ -143,8 +139,7 @@ struct LowMRouteQuantParams
     int8_t const* countRows{nullptr};     //!< Optional [countRowsLen] row mask.
     int32_t countRowOffset{0};
     int64_t countRowsLen{0};
-    uint8_t* sharedNvfp4Sf{nullptr};  //!< Optional 128x4 swizzled shared NVFP4 scale output.
-    uint8_t const* unrouted{nullptr}; //!< Optional [numRows] non-zero skips routing.
+    int32_t const* liveRowWord{nullptr}; //!< Optional [1] int32 live-row word for dropping staged padding rows.
     float routedScalingFactor{1.0F};
     bool enablePdl{true};
 };
@@ -160,7 +155,6 @@ struct FastSharedFc1Params
     float swigluLimit{0.0F};     //!< Positive BF16-representable clamp limit.
     void* outBf16{nullptr};      //!< [numTokens, halfN] contiguous BF16 output.
     bool enablePdl{true};
-    bool releaseAfterWait{true};
 };
 
 //! Returns true if the current device is SM103 and this binary includes the SM103 Low-M MoE kernels.
@@ -172,7 +166,7 @@ void runBuildTile8Tables(BuildTile8TablesParams const& params, cudaStream_t stre
 //! Launches the SM103 Low-M tcgen05 NVFP4 FC1+SwiGLU+Quant kernel.
 void runLowMFc1(LowMFc1Params const& params, cudaStream_t stream);
 
-//! Launches the SM103 Low-M tcgen05 NVFP4 FC2 frontier kernel.
+//! Launches the SM103 Low-M tcgen05 NVFP4 FC2 kernel.
 void runLowMFc2(LowMFc2Params const& params, cudaStream_t stream);
 
 //! Launches the SM103 M-way parallel Split-K Route+Quant kernel.

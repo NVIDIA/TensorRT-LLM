@@ -1420,10 +1420,6 @@ def dsv4_route_nvfp4_quant(
     ):
         return ids, weights, x_fp4.view(torch.uint8), x_sf, tables
     if num_tokens > 0:
-        from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import sm103_lowm_moe_supported
-
-        split_stride = logits.stride(0) if splits > 1 else 0
-        row_stride = logits.stride(1) if splits > 1 else logits.stride(0)
         if (
             not with_routing_tables
             and mxfp8 is None
@@ -1437,47 +1433,60 @@ def dsv4_route_nvfp4_quant(
             and hidden_size % 64 == 0
             and weights_dtype in (torch.float32, torch.bfloat16)
             and (staged_ids is None or staged_ids.dtype in (torch.int32, torch.int64))
-            and logits.dtype == torch.float32
-            and logits.stride(-1) == 1
-            and split_stride % 2 == 0
-            and row_stride % 2 == 0
-            and selection_bias.dtype == torch.float32
-            and selection_bias.is_contiguous()
-            and x.dtype == torch.bfloat16
-            and x.is_contiguous()
-            and x.data_ptr() % 32 == 0
-            and logits.data_ptr() % 8 == 0
-            and selection_bias.data_ptr() % 8 == 0
-            and x_fp4.data_ptr() % 8 == 0
-            and x_sf.data_ptr() % 4 == 0
-            and sm103_lowm_moe_supported(device)
         ):
-            torch.ops.trtllm.sm103_lowm_route_quant(
-                logits,
-                selection_bias,
-                x,
-                global_scale.view(1),
-                ids,
-                weights,
-                x_fp4,
-                x_sf,
-                staged_ids,
-                slot_of_expert,
-                count_hist,
-                count_flag,
-                count_bound,
-                count_rows,
-                int(count_row_offset),
-                None,
-                None,
-                float(routed_scaling_factor),
-                bool(replicas),
-                bool(TRTLLM_ENABLE_PDL),
+            from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import (
+                sm103_lowm_moe_supported,
             )
-            if staged is not None:
-                rows = slice(0, num_tokens)
-                return ids, weights[rows], x_fp4[rows].view(torch.uint8), x_sf[rows], None
-            return ids, weights, x_fp4.view(torch.uint8), x_sf, tables
+
+            if sm103_lowm_moe_supported(device):
+                split_stride = logits.stride(0) if splits > 1 else 0
+                row_stride = logits.stride(1) if splits > 1 else logits.stride(0)
+                if (
+                    logits.dtype == torch.float32
+                    and logits.stride(-1) == 1
+                    and split_stride % 2 == 0
+                    and row_stride % 2 == 0
+                    and selection_bias.dtype == torch.float32
+                    and selection_bias.is_contiguous()
+                    and x.dtype == torch.bfloat16
+                    and x.is_contiguous()
+                    and x.data_ptr() % 32 == 0
+                    and logits.data_ptr() % 8 == 0
+                    and selection_bias.data_ptr() % 8 == 0
+                    and x_fp4.data_ptr() % 8 == 0
+                    and x_sf.data_ptr() % 4 == 0
+                ):
+                    torch.ops.trtllm.sm103_lowm_route_quant(
+                        logits,
+                        selection_bias,
+                        x,
+                        global_scale.view(1),
+                        ids,
+                        weights,
+                        x_fp4,
+                        x_sf,
+                        staged_ids,
+                        slot_of_expert,
+                        count_hist,
+                        count_flag,
+                        count_bound,
+                        count_rows,
+                        int(count_row_offset),
+                        None if live_row_word is None else live_row_word.view(1).contiguous(),
+                        float(routed_scaling_factor),
+                        bool(replicas),
+                        bool(TRTLLM_ENABLE_PDL),
+                    )
+                    if staged is not None:
+                        rows = slice(0, num_tokens)
+                        return (
+                            ids,
+                            weights[rows],
+                            x_fp4[rows].view(torch.uint8),
+                            x_sf[rows],
+                            None,
+                        )
+                    return ids, weights, x_fp4.view(torch.uint8), x_sf, tables
         _compile(
             num_experts,
             top_k,
