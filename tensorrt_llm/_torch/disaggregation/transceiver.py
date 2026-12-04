@@ -1594,6 +1594,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """Scan sessions and return (completed_rids, failed_rids)."""
         completed, failed = [], []
         for rid, session in sessions.items():
+            if isinstance(session, RxSession):
+                session.progress_cancel_notification()
             if session.is_completed():
                 completed.append(rid)
             elif session.has_failed():
@@ -1738,6 +1740,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             deadline = started_at + timeout_s
             session.cancel()
             while self._retirement_blocked(session):
+                if isinstance(session, RxSession):
+                    session.progress_cancel_notification()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     if recovery_enabled:
@@ -2157,6 +2161,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """Retry close for synchronous receives left open by the blocking call."""
         retired = False
         for rid, session in list(self._recv_sessions.items()):
+            if isinstance(session, RxSession):
+                session.progress_cancel_notification()
             if self._retirement_blocked(session) or session.close() is False:
                 continue
             req = self._recv_reqs.pop(rid)
