@@ -51,6 +51,7 @@ text-only input (the vision tower is not built and a step carrying image
 input raises). ``torch.compile`` is supported only with ``prefill_cuda_graph_backend='piecewise'``: eligible prefill
 and mixed batches compile; decode and above-ceiling prefill retain their eager paths. Breakable prefill CUDA graphs
 are not supported.
+For the covered NVFP4 sparse producer configuration, require mode rejects disabled QKV/index fusion at construction.
 """
 
 from __future__ import annotations
