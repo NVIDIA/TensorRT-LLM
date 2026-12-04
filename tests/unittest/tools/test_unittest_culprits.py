@@ -449,11 +449,11 @@ _FAKE_CASE = "unittest/fake"
 _FAKE_CASE_FN = _unittest_case_filename(_FAKE_CASE)
 
 
-def _run_with_two_workers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, venv: _ScriptedVenv
+def _run_wrapper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, venv: _ScriptedVenv, workers: int = 2
 ) -> Path:
-    """Run the wrapper on a fake case with two workers and return its final report."""
-    monkeypatch.setenv("LLM_TEST_PARALLEL_OVERRIDE", "2")
+    """Run the wrapper on a fake case with ``workers`` workers and return its final report."""
+    monkeypatch.setenv("LLM_TEST_PARALLEL_OVERRIDE", str(workers))
     monkeypatch.setitem(sys.modules, "pynvml", _no_nvml())
     options = {"--run-ray": False}
     request = SimpleNamespace(
@@ -475,7 +475,7 @@ def test_worker_run_without_no_xdist_tests_is_one_phase(
 ) -> None:
     venv = _ScriptedVenv([{"serial_list": [], "tests": {"t1": "passed", "t2": "passed"}}])
 
-    report = _run_with_two_workers(tmp_path, monkeypatch, venv)
+    report = _run_wrapper(tmp_path, monkeypatch, venv)
 
     assert venv.phases() == ["parallel"]
     assert venv.commands[0][venv.commands[0].index("-n") + 1] == "2"
@@ -493,7 +493,7 @@ def test_no_xdist_tests_run_serially_after_the_workers(
         ]
     )
 
-    report = _run_with_two_workers(tmp_path, monkeypatch, venv)
+    report = _run_wrapper(tmp_path, monkeypatch, venv)
 
     assert venv.phases() == ["parallel", "serial"]
     serial = venv.commands[1]
@@ -513,7 +513,7 @@ def test_bundle_of_only_no_xdist_tests_reports_the_serial_phase(
         ]
     )
 
-    report = _run_with_two_workers(tmp_path, monkeypatch, venv)
+    report = _run_wrapper(tmp_path, monkeypatch, venv)
 
     assert venv.phases() == ["parallel", "serial"]
     assert _report_outcomes(report) == {"test_alone": "passed"}
@@ -534,7 +534,7 @@ def test_failed_parallel_phase_retries_before_the_serial_phase(
         ]
     )
 
-    report = _run_with_two_workers(tmp_path, monkeypatch, venv)
+    report = _run_wrapper(tmp_path, monkeypatch, venv)
 
     # The retry keeps deselecting no_xdist tests, so they run once, in the serial phase.
     assert venv.phases() == ["parallel", "parallel --lf", "serial"]
@@ -552,7 +552,7 @@ def test_failed_serial_phase_fails_the_bundle(
     )
 
     with pytest.raises(AssertionError, match="failure reported in unittests") as error:
-        _run_with_two_workers(tmp_path, monkeypatch, venv)
+        _run_wrapper(tmp_path, monkeypatch, venv)
 
     assert "FAILED test_fake::test_alone" in str(error.value)
     assert venv.phases() == ["parallel", "serial"]
@@ -569,7 +569,7 @@ def test_serial_phase_without_report_is_fatal(
     )
 
     with pytest.raises(AssertionError, match=r"\(no_xdist phase\)"):
-        _run_with_two_workers(tmp_path, monkeypatch, venv)
+        _run_wrapper(tmp_path, monkeypatch, venv)
 
     assert venv.phases() == ["parallel", "serial"]
 
@@ -580,7 +580,7 @@ def test_parallel_phase_without_report_or_no_xdist_tests_is_fatal(
     venv = _ScriptedVenv([{"serial_list": [], "returncode": 5}])
 
     with pytest.raises(AssertionError, match=r"\(parallel phase\)"):
-        _run_with_two_workers(tmp_path, monkeypatch, venv)
+        _run_wrapper(tmp_path, monkeypatch, venv)
 
     assert venv.phases() == ["parallel"]
 
@@ -597,7 +597,7 @@ def test_unlisted_no_xdist_tests_still_run_after_a_retry(
         ]
     )
 
-    report = _run_with_two_workers(tmp_path, monkeypatch, venv)
+    report = _run_wrapper(tmp_path, monkeypatch, venv)
 
     assert venv.phases() == ["parallel", "parallel --lf", "serial"]
     assert _report_outcomes(report) == {"t1": "passed", "t2": "passed", "test_alone": "passed"}
@@ -614,7 +614,7 @@ def test_unlisted_bundle_without_no_xdist_tests_passes(
         ]
     )
 
-    report = _run_with_two_workers(tmp_path, monkeypatch, venv)
+    report = _run_wrapper(tmp_path, monkeypatch, venv)
 
     assert venv.phases() == ["parallel", "parallel --lf", "serial"]
     assert _report_outcomes(report) == {"t1": "passed", "t2": "passed"}
@@ -641,8 +641,29 @@ def test_files_from_an_earlier_run_do_not_leak_into_the_report(
         ]
     )
 
-    report = _run_with_two_workers(tmp_path, monkeypatch, venv)
+    report = _run_wrapper(tmp_path, monkeypatch, venv)
 
     assert venv.phases() == ["parallel", "serial"]
     assert _report_outcomes(report) == {"test_alone": "passed"}
     assert sorted(path.name for path in output_dir.iterdir()) == [report.name]
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_report_from_an_earlier_run_is_not_blamed_for_a_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workers: int
+) -> None:
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    stale = output_dir / f"results-sub-unittests-{_FAKE_CASE_FN}.xml"
+    _write_junit(str(stale), {"old": "failed"})
+    # With two workers, every test is no_xdist and the serial phase then crashes.
+    runs = [{"returncode": 1}]
+    if workers == 2:
+        runs = [{"serial_list": ["unittest/fake/test_a.py::test_alone"], "returncode": 5}] + runs
+    venv = _ScriptedVenv(runs)
+
+    with pytest.raises(AssertionError) as error:
+        _run_wrapper(tmp_path, monkeypatch, venv, workers=workers)
+
+    assert "old" not in str(error.value)
+    assert not stale.exists()

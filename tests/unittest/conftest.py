@@ -417,6 +417,10 @@ def pytest_sessionstart(session):
     import torch._inductor.async_compile  # noqa: F401
 
 
+# Bound at import, before any test can monkeypatch torch.cuda.is_initialized.
+_cuda_is_initialized = torch.cuda.is_initialized
+
+
 @pytest.fixture(autouse=True)
 def cuda_error_early_quit(capfd):
     """
@@ -431,11 +435,11 @@ def cuda_error_early_quit(capfd):
         try:
             yield
             # The test's torch.cuda monkeypatches are still active here: a
-            # mocked synchronize(), current_device() or device_count() must not
-            # decide whether this worker quits. Synchronize the device CUDA
-            # really uses through the C binding, and only if this process has
-            # initialized CUDA.
-            if torch.cuda.is_initialized():
+            # mocked synchronize(), current_device(), device_count() or
+            # is_initialized() must not decide whether this worker quits.
+            # Synchronize the device CUDA really uses through the C binding,
+            # and only if this process has initialized CUDA.
+            if _cuda_is_initialized():
                 torch._C._cuda_synchronize()
         except RuntimeError as e:
             msg = str(e)

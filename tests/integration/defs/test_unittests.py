@@ -477,6 +477,11 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                     if not drained:
                         print("Some pending S3 test logs could not be drained")
 
+    # CI reruns a failed test in the same directory: a report left by the
+    # earlier run of this case must not stand for this one.
+    if os.path.exists(output_xml):
+        os.remove(output_xml)
+
     if num_workers == 1:
         # Do not bother with pytest-xdist at all if we don't need parallel execution
         command += ["-p", "no:xdist", f"--periodic-junit-xmlpath={output_xml}"]

@@ -53,9 +53,9 @@ def split_items(config: pytest.Config, items: list[pytest.Item]) -> None:
     phase = config.getoption("--xdist-phase", default=None)
     if phase is None:
         return
-    serial = [item for item in items if item.get_closest_marker(NO_XDIST_MARKER) is not None]
-    serial_ids = {id(item) for item in serial}
-    parallel = [item for item in items if id(item) not in serial_ids]
+    serial, parallel = [], []
+    for item in items:
+        (serial if item.get_closest_marker(NO_XDIST_MARKER) is not None else parallel).append(item)
     keep, drop = (parallel, serial) if phase == "parallel" else (serial, parallel)
     if drop:
         config.hook.pytest_deselected(items=drop)
