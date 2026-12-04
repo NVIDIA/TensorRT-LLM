@@ -17,6 +17,7 @@
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import TrtllmGenNvfp4Weights
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor
 
 from ..impl_contract import (
@@ -27,6 +28,7 @@ from ..impl_contract import (
     MoERoutingTables,
 )
 from ..impl_identity import register_moe_impl
+from ..quantization import NVFP4TRTLLMGenFusedMoEBaseMethod
 from .eligibility import check_trtllm_gen_leaf
 from .fp4_block_scale import TRTLLMGenNvfp4Base
 from .identity import PROVIDER_TRTLLM, trtllm_gen_descriptor
@@ -60,6 +62,7 @@ class TrtllmTrtllmGenNvfp4Impl(TRTLLMGenNvfp4Base):
 
     #: The native op's ``lamport_fc2_out``.
     takes_lamport_fc2_out = True
+    use_shared_nvfp4_core = True
 
     #: Rows up to which the route kernel's tables split each call's experts over the EP ranks.
     dynamic_ep_max_rows = ROUTING_TABLES_MAX_TOKENS if IS_CUTLASS_DSL_AVAILABLE else 0
@@ -74,9 +77,29 @@ class TrtllmTrtllmGenNvfp4Impl(TRTLLMGenNvfp4Base):
     def can_implement(cls, p: MoEProblem, d: MoEDeployment) -> MoEEligibility:
         return check_trtllm_gen_leaf(cls, p, d)
 
+    def _get_quant_method(self) -> NVFP4TRTLLMGenFusedMoEBaseMethod:
+        method = super()._get_quant_method()
+        method.use_shared_nvfp4_core = self.use_shared_nvfp4_core
+        return method
+
     def cache_derived_state(self) -> None:
         """Also decide, once loaded, whether routing fuses with the input quantization."""
         super().cache_derived_state()
+        if self.use_shared_nvfp4_core:
+            self._nvfp4_weights = TrtllmGenNvfp4Weights(
+                fc1_weight=self.w3_w1_weight,
+                fc1_weight_scale=self.w3_w1_weight_scale,
+                fc2_weight=self.w2_weight,
+                fc2_weight_scale=self.w2_weight_scale,
+                fc1_quant_scale=self.fc31_input_scale,
+                fc1_gate_alpha=self.fc31_alpha,
+                fc1_scale_c=self.fc31_scale_c,
+                fc2_alpha=self.fc2_alpha,
+                hidden_size=self.hidden_size,
+                intermediate_size_per_partition=self.intermediate_size_per_partition,
+                fc1_bias=self.w3_w1_bias if self.bias else None,
+                fc2_bias=self.w2_bias if self.bias else None,
+            )
         self._fuses_route = (
             IS_CUTLASS_DSL_AVAILABLE and self.routing_method.sqrt_softplus_bias_selection
         )

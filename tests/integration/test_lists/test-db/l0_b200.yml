@@ -793,6 +793,8 @@ l0_b200:
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "DENSEGEMM"
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "MEGAMOE_DEEPGEMM"
   - unittest/_torch/moe/kernels/parallel
+  - unittest/_torch/moe/test_trtllm_gen_nvfp4_pilot_pack.py
+  - unittest/_torch/moe/test_trtllm_gen_nvfp4_pilot_runtime.py
   - unittest/_torch/moe/test_kimi_k3_situ_moe.py
   - unittest/_torch/moe/test_kimi_k3_mlp.py
   - unittest/_torch/moe/test_moe_routing.py

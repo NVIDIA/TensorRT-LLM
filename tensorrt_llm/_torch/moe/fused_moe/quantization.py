@@ -30,6 +30,7 @@ from tensorrt_llm._torch.mmap_utils import advise_tensor_pageout
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.modules.linear import (TensorParallelMode,
                                                 load_weight_shard)
+from tensorrt_llm._torch.moe.core.trtllm_gen import nvfp4
 from tensorrt_llm._torch.moe.core.trtllm_gen.row_permutation import (
     trtllmgen_maybe_get_cached_w2_permute_indices,
     trtllmgen_maybe_get_cached_w3_w1_permute_indices)
@@ -5760,7 +5761,8 @@ class NVFP4TRTLLMGenFusedMoEBaseMethod(NVFP4FusedMoEMethod):
 
     # Cache the permute indices during weight loading to avoid recompute
     # This assumes the same input shape always results in the same permute indices
-    _cache_permute_indices: Dict[torch.Size, torch.Tensor] = {}
+    _cache_permute_indices: dict[tuple, torch.Tensor] = {}
+    use_shared_nvfp4_core = False
 
     def create_weights(self,
                        module: torch.nn.Module,
@@ -5850,6 +5852,15 @@ class NVFP4TRTLLMGenFusedMoEBaseMethod(NVFP4FusedMoEMethod):
         dst_w3_w1_weight_gpu = dst_w3_w1_weight if dst_on_gpu else dst_w3_w1_weight.cuda(
         )
 
+        if self.use_shared_nvfp4_core:
+            nvfp4.transform_trtllm_gen_nvfp4_fc1_weight_inplace(
+                dst_w3_w1_weight_gpu,
+                is_gated=True,
+                cache=self._cache_permute_indices)
+            if not dst_on_gpu:
+                dst_w3_w1_weight.copy_(dst_w3_w1_weight_gpu)
+            return
+
         permute_indices = trtllmgen_maybe_get_cached_w3_w1_permute_indices(
             dst_w3_w1_weight_gpu, self._cache_permute_indices, epilogue_tile_m)
 
@@ -5893,6 +5904,13 @@ class NVFP4TRTLLMGenFusedMoEBaseMethod(NVFP4FusedMoEMethod):
         dst_on_gpu = dst_w2_weight.device.type == "cuda"
         dst_w2_weight_gpu = dst_w2_weight if dst_on_gpu else dst_w2_weight.cuda(
         )
+
+        if self.use_shared_nvfp4_core:
+            nvfp4.transform_trtllm_gen_nvfp4_fc2_weight_inplace(
+                dst_w2_weight_gpu, cache=self._cache_permute_indices)
+            if not dst_on_gpu:
+                dst_w2_weight.copy_(dst_w2_weight_gpu)
+            return
 
         permute_indices = trtllmgen_maybe_get_cached_w2_permute_indices(
             dst_w2_weight_gpu, self._cache_permute_indices, epilogue_tile_m)
@@ -5976,6 +5994,15 @@ class NVFP4TRTLLMGenFusedMoEBaseMethod(NVFP4FusedMoEMethod):
         )
 
         # Get permute indices
+        if self.use_shared_nvfp4_core and num_elts_per_sf == 16:
+            nvfp4.transform_trtllm_gen_nvfp4_fc1_scale_inplace(
+                dst_w3_w1_weight_scale_gpu,
+                is_gated=is_gated_act_gemm,
+                cache=self._cache_permute_indices)
+            if not dst_on_gpu:
+                dst_w3_w1_weight_scale.copy_(dst_w3_w1_weight_scale_gpu)
+            return
+
         permute_indices = trtllmgen_maybe_get_cached_w3_w1_permute_indices(
             dst_w3_w1_weight_scale_gpu.view(float4_sf_dtype),
             self._cache_permute_indices,
@@ -6024,6 +6051,13 @@ class NVFP4TRTLLMGenFusedMoEBaseMethod(NVFP4FusedMoEMethod):
         )
 
         # Get permute indices
+        if self.use_shared_nvfp4_core and num_elts_per_sf == 16:
+            nvfp4.transform_trtllm_gen_nvfp4_fc2_scale_inplace(
+                dst_w2_weight_scale_gpu, cache=self._cache_permute_indices)
+            if not dst_on_gpu:
+                dst_w2_weight_scale.copy_(dst_w2_weight_scale_gpu)
+            return
+
         permute_indices = trtllmgen_maybe_get_cached_w2_permute_indices(
             dst_w2_weight_scale_gpu.view(float4_sf_dtype),
             self._cache_permute_indices,
@@ -6435,6 +6469,13 @@ class NVFP4TRTLLMGenFusedMoEMethod(NVFP4TRTLLMGenFusedMoEBaseMethod):
         """Apply trtllm-gen specific shuffle to the w3_w1 weight buffer (with gated act support)."""
         epilogue_tile_m = 128
 
+        if self.use_shared_nvfp4_core:
+            nvfp4.transform_trtllm_gen_nvfp4_fc1_weight_inplace(
+                dst_w3_w1_weight_gpu,
+                is_gated=module.is_gated_activation,
+                cache=self._cache_permute_indices)
+            return
+
         permute_indices = trtllmgen_maybe_get_cached_w3_w1_permute_indices(
             dst_w3_w1_weight_gpu,
             self._cache_permute_indices,
@@ -6580,6 +6621,15 @@ class NVFP4TRTLLMGenFusedMoEMethod(NVFP4TRTLLMGenFusedMoEBaseMethod):
         dst_w3_w1_weight_scale_gpu = dst_w3_w1_weight_scale if dst_on_gpu else dst_w3_w1_weight_scale.cuda(
         )
 
+        if self.use_shared_nvfp4_core and num_elts_per_sf == 16:
+            nvfp4.transform_trtllm_gen_nvfp4_fc1_scale_inplace(
+                dst_w3_w1_weight_scale_gpu,
+                is_gated=is_gated_act_gemm,
+                cache=self._cache_permute_indices)
+            if not dst_on_gpu:
+                dst_w3_w1_weight_scale.copy_(dst_w3_w1_weight_scale_gpu)
+            return
+
         permute_indices = trtllmgen_maybe_get_cached_w3_w1_permute_indices(
             dst_w3_w1_weight_scale_gpu.view(float4_sf_dtype),
             self._cache_permute_indices,
@@ -6641,6 +6691,13 @@ class NVFP4TRTLLMGenFusedMoEMethod(NVFP4TRTLLMGenFusedMoEBaseMethod):
         dst_on_gpu = dst_w2_weight_scale.device.type == "cuda"
         dst_w2_weight_scale_gpu = dst_w2_weight_scale if dst_on_gpu else dst_w2_weight_scale.cuda(
         )
+
+        if self.use_shared_nvfp4_core and num_elts_per_sf == 16:
+            nvfp4.transform_trtllm_gen_nvfp4_fc2_scale_inplace(
+                dst_w2_weight_scale_gpu, cache=self._cache_permute_indices)
+            if not dst_on_gpu:
+                dst_w2_weight_scale.copy_(dst_w2_weight_scale_gpu)
+            return
 
         permute_indices = trtllmgen_maybe_get_cached_w2_permute_indices(
             dst_w2_weight_scale_gpu.view(float4_sf_dtype),
