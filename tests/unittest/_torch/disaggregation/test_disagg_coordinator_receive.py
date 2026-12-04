@@ -33,6 +33,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
     NoopDisaggCoordinator,
 )
 from tensorrt_llm._torch.pyexecutor.adp_iter_stats import ADPIterStatsBuffer
+from tensorrt_llm._torch.pyexecutor.disagg_adapter import PyExecutorEffects
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmResponse
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
@@ -1292,14 +1293,14 @@ def _native_received_request(rid: int, **request_options) -> LlmRequest:
     return request
 
 
-def _flushing_executor(coordinator: DisaggTransferCoordinator, active) -> PyExecutor:
+def _flushing_executor(coordinator: DisaggTransferCoordinator, active, rank: int = 0) -> PyExecutor:
     """``_closing_executor`` whose synchronized flush enqueues responses and
     terminates requests for real; only the sampler and resource release are mocks."""
     executor = _closing_executor(coordinator, active)
     del executor._enqueue_responses
     del executor._terminate_request
     executor.dist = SimpleNamespace(
-        rank=0, cp_size=1, mapping=SimpleNamespace(tp_group=[0], has_cp_helix=lambda: False)
+        rank=rank, cp_size=1, mapping=SimpleNamespace(tp_group=[rank], has_cp_helix=lambda: False)
     )
     executor.gather_all_responses = False
     executor._response_channel = ResponseChannel()
@@ -1349,6 +1350,67 @@ def test_close_out_of_a_native_request_responds_and_releases_once(
     assert h.transceiver.call_log == ["commit_blocks_for_reuse:1"]
     executor.sampler.release_request.assert_called_once_with(request)
     executor.resource_manager.free_resources.assert_called_once_with(request)
+
+
+@pytest.mark.parametrize("backend_failure", [True, False], ids=["transfer_error", "healthy_abort"])
+def test_pp_abort_preserves_the_drained_transfer_outcome(backend_failure: bool) -> None:
+    group = FakeDistGroup(world_size=2, tp_size=1)
+
+    def run_stage(rank):
+        dist = group.rank(rank)
+        dist.pp_size = 2
+        h = CoordinatorHarness(dist=dist)
+        req = _native_received_request(7)
+        h.transceiver.request_and_receive_async(req)
+        if backend_failure and rank == 1:
+            # Recovery latches the outcome before the abort. The status poll
+            # reports it only once the destination writer has drained.
+            h.transceiver.finish_recv(req, "error")
+        executor = _flushing_executor(h.coordinator, [req], rank=rank)
+        assert executor.resource_manager is not None
+        free_resources = executor.resource_manager.free_resources
+        assert isinstance(free_resources, Mock)
+        executor.kv_cache_transceiver = h.transceiver
+        executor._fatal_error = None
+        h.registry.active_requests = lambda: executor.active_requests
+        h.registry.canceled = executor.canceled_req_ids
+        h.effects.fail_requests = PyExecutorEffects(executor).fail_requests
+        writer_drained = rank == 0
+        cancel = h.transceiver.cancel_request
+        h.transceiver.cancel_request = lambda request: writer_drained and cancel(request)
+        executor.canceled_req_ids.append(7)
+
+        held = set()
+        for _ in range(2):
+            held = executor._cancel_pending_gen_receives(pipeline_parallel=True, previous_held=held)
+            executor._flush_pending_transfer_responses()
+            assert held == {7}
+            assert executor.active_requests == [req]
+            assert not executor._response_channel.responses.get(7)
+            free_resources.assert_not_called()
+
+        writer_drained = True
+        h.coordinator.reap_gen_receives()
+        if backend_failure and rank == 1:
+            assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
+        assert not executor._response_channel.responses.get(7)
+        for _ in range(2):
+            held = executor._cancel_pending_gen_receives(pipeline_parallel=True, previous_held=held)
+            assert not held
+            h.coordinator.reap_gen_receives()
+            executor._flush_pending_transfer_responses()
+        assert not executor.canceled_req_ids and not executor.active_requests
+        free_resources.assert_called_once_with(req)
+        return list(executor._response_channel.responses.get(7, ()))
+
+    root_responses, peer_responses = group.run(run_stage)
+    assert not peer_responses
+    (response,) = root_responses
+    if backend_failure:
+        assert response.error_msg == _GEN_ERROR_MSG
+    else:
+        assert not response.has_error()
+        assert response.result.get_result().finish_reasons == [FinishReason.CANCELLED]
 
 
 def _closed_out_response(request: LlmRequest) -> LlmResponse:

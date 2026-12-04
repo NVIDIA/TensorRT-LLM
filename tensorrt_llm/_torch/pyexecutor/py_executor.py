@@ -13132,7 +13132,7 @@ class PyExecutor:
             return set()
         canceled_ids = set(self.canceled_req_ids)
         cancelled, timed_out = [], []
-        cancel_votes, timeout_votes = set(), set()
+        cancel_votes, timeout_votes, failure_votes = set(), set(), set()
         # An abort may precede admission, and a peer's previous stop must be
         # retried even if our receive completed. Otherwise only posted
         # receives can have an in-flight deadline.
@@ -13144,9 +13144,14 @@ class PyExecutor:
             rid = request.py_request_id
             prior = getattr(request, "py_pp_handoff_stop", None)
             already_stopping = prior in ("cancel", "timeout")
-            if not already_stopping and not self._awaits_gen_handoff(request):
-                continue
             client_id = _root_request_id(request)
+            # Recovery can retire a failed receive before this stage sees the abort.
+            failed_abort = (pipeline_parallel and client_id in canceled_ids
+                            and request.is_generation_only_request and
+                            request.state == LlmRequestState.DISAGG_TRANS_ERROR)
+            if not (already_stopping or failed_abort
+                    or self._awaits_gen_handoff(request)):
+                continue
             if client_id in canceled_ids or prior == "cancel":
                 if not pipeline_parallel and (
                         self._kv_connector_moves_kv
@@ -13165,14 +13170,18 @@ class PyExecutor:
                 timeout_votes.add(rid)
                 if self.disagg.request_cancellation(request, failed=True):
                     timed_out.append(request)
+            if pipeline_parallel and request.state == LlmRequestState.DISAGG_TRANS_ERROR:
+                failure_votes.add(rid)
 
         held = set()
+        failed = []
         if pipeline_parallel:
             ready = {req.py_request_id for req in cancelled + timed_out}
-            aborted, expired, drained = self.disagg.agree_pp_handoff_stops(
-                cancel_votes, timeout_votes, ready)
+            aborted, expired, drained, failures = self.disagg.agree_pp_handoff_stops(
+                cancel_votes, timeout_votes, ready, failure_votes)
             stopping = aborted | expired
             held = stopping - drained
+            drained_failures = failures & drained & aborted
             cancelled, timed_out = [], []
             for req in self.active_requests if stopping else ():
                 rid = req.py_request_id
@@ -13182,11 +13191,21 @@ class PyExecutor:
                     req.py_pp_handoff_stop = "cancel" if rid in aborted else "timeout"
                 else:
                     req.py_pp_handoff_stop = None
-                    (cancelled if rid in aborted else timed_out).append(req)
+                    if rid in drained_failures:
+                        req.state = LlmRequestState.DISAGG_TRANS_ERROR
+                        failed.append(req)
+                    else:
+                        (cancelled if rid in aborted else timed_out).append(req)
         for request in timed_out:
             request.state = LlmRequestState.DISAGG_TRANS_ERROR
         for request in cancelled:
-            self._finish_and_stage_cancelled_request(request)
+            if pipeline_parallel and (
+                    request.py_kv_transfer_timed_out
+                    or getattr(request, "py_kv_transfer_committed_cause",
+                               None) is not None):
+                self.disagg.record_cancelled_transfer_outcome(request)
+            self._finish_and_stage_cancelled_request(
+                request, save_kv=self._kv_connector_moves_kv)
         if cancelled or timed_out:
             # The timeout buffer owns these requests until the rank-wide drain.
             # Neither the response pass nor the generic transfer-error vote owns them.
@@ -13195,16 +13214,25 @@ class PyExecutor:
                 req for req in self.active_requests
                 if req.py_request_id not in retired_ids
             ]
-        if cancelled:
+        if cancelled or failed:
+            failed_ids = {request.py_request_id for request in failed}
             still_active = {
                 _root_request_id(request)
                 for request in self.active_requests
+                if request.py_request_id not in failed_ids
             }
-            done_ids = {_root_request_id(request) for request in cancelled}
+            done_ids = {
+                _root_request_id(request)
+                for request in cancelled + failed
+            }
             self.canceled_req_ids[:] = [
                 req_id for req_id in self.canceled_req_ids
                 if req_id not in done_ids or req_id in still_active
             ]
+        if failed:
+            # The vote certified this child's drain even if a sibling still owns
+            # the parent's abort. Deliver it through the transfer-error path.
+            self.disagg.fail_gen_transfer_requests(failed)
         self.disagg.fail_timed_out(timed_out)
         return held
 
