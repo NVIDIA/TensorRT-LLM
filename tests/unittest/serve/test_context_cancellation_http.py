@@ -44,6 +44,7 @@ from tensorrt_llm.serve.openai_protocol import (
     CompletionResponseChoice,
     ContextCancellationRequest,
     ContextCancellationReservationRequest,
+    ConversationParams,
     DisaggregatedParams,
     UsageInfo,
     to_llm_disaggregated_params,
@@ -51,7 +52,12 @@ from tensorrt_llm.serve.openai_protocol import (
 from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.output_length_predictor import OutputLengthPriority
 from tensorrt_llm.serve.responses_utils import ClosingStreamingResponse
-from tensorrt_llm.serve.router import CoordinatorDelegatingRouter, Router, ServerPreparationPending
+from tensorrt_llm.serve.router import (
+    ConversationRouter,
+    CoordinatorDelegatingRouter,
+    Router,
+    ServerPreparationPending,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -179,6 +185,52 @@ async def test_ctx_pool_withdrawn_after_readiness_returns_503(
     assert response.value.status_code == 503
     service._ctx_client.reserve_context_cancellation.assert_not_awaited()
     service._gen_client.send_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_conversation_loses_last_ctx_during_hashing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Revocation during placement is 503; excluding an admitted worker is not."""
+    service = _service(monkeypatch)
+    service._coordinator.is_ready = AsyncMock(return_value=True)
+    router = ConversationRouter(ServerRole.CONTEXT, require_context_cancellation=True)
+    service._ctx_router = router
+    server = "ctx:8000"
+    monkeypatch.setattr(
+        router,
+        "_fetch_server_info",
+        AsyncMock(return_value={"supports_logical_context_cancellation": True}),
+    )
+    request = CompletionRequest(
+        model="model", prompt="hello", conversation_params=ConversationParams(conversation_id="new")
+    )
+    loop = asyncio.get_running_loop()
+    content_hashes = router._conversation_content_hashes
+
+    def revoke_while_hashing(req: CompletionRequest) -> list[int]:
+        asyncio.run_coroutine_threadsafe(router.remove_server(server), loop).result(timeout=5)
+        return content_hashes(req)
+
+    try:
+        assert await router.add_server(server)
+        with monkeypatch.context() as patch:
+            patch.setattr(router, "_conversation_content_hashes", revoke_while_hashing)
+            with pytest.raises(ServerPreparationPending) as failure:
+                await service.openai_completion(request)
+        metrics = Mock()
+        with pytest.raises(HTTPException) as response:
+            OpenAIDisaggServer._handle_exception(
+                SimpleNamespace(_perf_metrics_collector=metrics), failure.value
+            )
+        assert response.value.status_code == 503
+        metrics.internal_errors.inc.assert_not_called()
+        service._ctx_client.reserve_context_cancellation.assert_not_awaited()
+        service._ctx_client.send_request.assert_not_awaited()
+        assert not router._req_routing_table
+        assert await router.add_server(server)
+        with pytest.raises(ValueError, match="after excluding"):
+            await router.get_next_server(request, exclude_server=server)
+    finally:
+        await router.close()
 
 
 def test_cancellation_auth_is_required_and_bound_to_action_and_identity() -> None:

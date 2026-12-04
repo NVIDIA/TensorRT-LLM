@@ -111,7 +111,7 @@ def test_token_cancellation_completes_only_matching_queued_ctx(already_waiting: 
 
     for engine in engines:
         assert engine.canceled_req_ids == [cancelled_id]
-        engine._cancel_queued_context_requests(engine.waiting_queue)
+        engine._cancel_queued_requests(engine.waiting_queue)
         assert [item.id for item in engine.waiting_queue] == [healthy_id]
         assert not engine.canceled_req_ids
         engine._do_terminate_request.assert_not_called()
