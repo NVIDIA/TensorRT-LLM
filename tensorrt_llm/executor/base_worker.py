@@ -1468,7 +1468,12 @@ class BaseWorker(GenerationExecutor):
                       output_dir: Optional[str] = None,
                       num_steps: Optional[int] = None,
                       start_step: int = 0,
-                      activities: Optional[List[str]] = None) -> None:
+                      activities: Optional[List[str]] = None,
+                      *,
+                      with_stack: bool = False,
+                      record_shapes: bool = True,
+                      profile_memory: bool = False,
+                      profile_prefix: Optional[str] = None) -> None:
         """Forward profiling request to the underlying PyExecutor engine.
 
         Logs a warning if the engine is uninitialized or does not expose
@@ -1486,7 +1491,11 @@ class BaseWorker(GenerationExecutor):
         start_fn(output_dir=output_dir,
                  num_steps=num_steps,
                  start_step=start_step,
-                 activities=activities)
+                 activities=activities,
+                 with_stack=with_stack,
+                 record_shapes=record_shapes,
+                 profile_memory=profile_memory,
+                 profile_prefix=profile_prefix)
 
     def stop_profile(self) -> None:
         """Forward stop_profile request to the underlying PyExecutor engine."""

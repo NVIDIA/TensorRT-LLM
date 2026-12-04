@@ -52,7 +52,7 @@ from pydantic import (AliasChoices, BaseModel, ConfigDict, Field,
                       model_serializer, model_validator)
 from typing_extensions import Annotated, Required, TypeAlias, TypedDict
 
-from tensorrt_llm.executor.request import LoRARequest
+from tensorrt_llm.executor.request import LoRARequest, validate_profile_prefix
 from tensorrt_llm.inputs.media_io import MediaModality
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
 from tensorrt_llm.kv_hints import KvHintsEnvelope
@@ -2821,18 +2821,20 @@ class VideoJobList(OpenAIBaseModel):
 UCompletionRequest = Union[CompletionRequest, ChatCompletionRequest]
 UCompletionResponse = Union[CompletionResponse, ChatCompletionResponse]
 
-ProfileActivity = Literal["CPU", "GPU", "CUDA_PROFILER"]
+ProfileActivity = Literal["CPU", "GPU", "CUDA", "MEM", "CUDA_PROFILER"]
 
 
 class StartProfileRequest(OpenAIBaseModel):
     """Request body for the POST /start_profile endpoint."""
     output_dir: Optional[str] = Field(
         default=None,
+        min_length=1,
         description="Directory where chrome traces are written. Defaults "
         "to the TLLM_TORCH_PROFILER_DIR environment variable, "
-        "then a temporary directory.")
+        "then one temporary directory for all ranks.")
     num_steps: Optional[PositiveInt] = Field(
         default=None,
+        strict=True,
         description="Number of iterations to profile. Must be >= 1 if "
         "provided; if omitted, profiling runs until /stop_profile is "
         "called. ``num_steps == 0`` is rejected because the profile "
@@ -2841,10 +2843,40 @@ class StartProfileRequest(OpenAIBaseModel):
         "as stale, and the window would run forever.")
     start_step: NonNegativeInt = Field(
         default=0,
+        strict=True,
         description="Skip this many iterations before profiling begins. "
         "Must be >= 0.")
     activities: List[ProfileActivity] = Field(
         default_factory=lambda: ["CPU", "GPU"],
-        description="Which activities to trace. Supported values: "
-        "'CPU', 'GPU', 'CUDA_PROFILER'. Unknown values are rejected at "
-        "schema validation time.")
+        min_length=1,
+        description="Activities to trace. MEM enables memory profiling and "
+        "defaults to CPU and GPU when no torch activity is selected. "
+        "CUDA_PROFILER by itself captures only CUDA profiler markers.")
+    with_stack: bool = Field(default=False,
+                             strict=True,
+                             description="Record source stack traces.")
+    record_shapes: bool = Field(default=True,
+                                strict=True,
+                                description="Record operator input shapes.")
+    profile_memory: bool = Field(default=False,
+                                 strict=True,
+                                 description="Track tensor memory allocations.")
+    profile_prefix: Optional[str] = Field(
+        default=None,
+        description="Prefix for each trace filename. Must be non-empty and "
+        "contain no path separators, '..', or NUL bytes. The trace "
+        "basename must fit within 240 UTF-8 bytes.")
+
+    @field_validator("profile_prefix")
+    @classmethod
+    def _validate_profile_prefix(cls, value: str | None) -> str | None:
+        return validate_profile_prefix(value)
+
+    @field_validator("activities", mode="before")
+    @classmethod
+    def _normalize_profile_activities(cls, value: object) -> object:
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("activities must be a non-empty list or tuple.")
+        return [
+            name.upper() if isinstance(name, str) else name for name in value
+        ]

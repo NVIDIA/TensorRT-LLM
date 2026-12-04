@@ -53,6 +53,56 @@
 # default change or a rename, both of which the gate does catch.
 
 models:
+  StartProfileRequest:
+    fields:
+      output_dir:
+        kind: extension
+        type: Optional[str]
+        default: null
+        status: prototype
+        required: false
+      num_steps:
+        kind: extension
+        type: Optional[PositiveInt]
+        default: null
+        status: prototype
+        required: false
+      start_step:
+        kind: extension
+        type: NonNegativeInt
+        default: 0
+        status: prototype
+        required: false
+      activities:
+        kind: extension
+        type: List[Literal["CPU", "GPU", "CUDA", "MEM", "CUDA_PROFILER"]]
+        default: '<factory:<lambda>>'
+        status: prototype
+        required: false
+      with_stack:
+        kind: extension
+        type: bool
+        default: false
+        status: prototype
+        required: false
+      record_shapes:
+        kind: extension
+        type: bool
+        default: true
+        status: prototype
+        required: false
+      profile_memory:
+        kind: extension
+        type: bool
+        default: false
+        status: prototype
+        required: false
+      profile_prefix:
+        kind: extension
+        type: Optional[str]
+        default: null
+        status: prototype
+        required: false
   CompletionRequest:
     fields:
       kv_hints:

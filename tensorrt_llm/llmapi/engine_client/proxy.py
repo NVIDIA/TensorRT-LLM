@@ -703,31 +703,30 @@ class GenerationExecutorProxy(GenerationExecutor):
         self._send_request(CancellingRequest(request_id))
 
     # Per-call timeouts for the synchronous worker round-trip. The stop
-    # path can take up to 30s because PyExecutor.stop_profile itself
-    # polls ``_profile_enabled`` for that long while the executor loop
-    # flushes the chrome trace; we add a small safety margin.
+    # path can take up to 30s while PyExecutor.stop_profile waits for
+    # the trace to flush. The IPC timeout includes a safety margin.
     _START_PROFILE_ACK_TIMEOUT_S = 60.0
     _STOP_PROFILE_ACK_TIMEOUT_S = 35.0
 
-    def _wait_profile_ack(self, expected_kind: str, timeout: float) -> None:
+    def _wait_profile_ack(self, expected_kind: str, request_id: str,
+                          timeout: float) -> None:
         """Block on the worker's ack queue for a profile control request.
 
         Waits for the worker to push an ack on ``profile_ack_queue``
-        matching ``expected_kind`` ("start" or "stop"), or until the
+        matching ``expected_kind`` ("start" or "stop") and ``request_id``, or until the
         cumulative ``timeout`` elapses across any number of stale-ack
         consumptions.
 
         If a stale or out-of-order ack is read (e.g. the previous call
         timed out and its ack arrived after we returned), we discard it
-        and keep waiting for the expected kind. Returning on a mismatch
+        and keep waiting for the matching request. Returning on a mismatch
         would break the synchronous contract: the next call could return
         before its own request has been processed, making the documented
         guarantee ("trace is on disk by the time /stop_profile returns
         200") unsound under back-to-back invocations.
 
-        If the worker reports a rejection (non-empty error message), we
-        re-raise as ``RuntimeError`` so the HTTP layer can map "already
-        in progress" / "pending" to 409. On true timeout we log a warning
+        Validation errors retain their type across IPC. Other rejections
+        raise ``RuntimeError``. On true timeout we log a warning
         and return — the chrome trace may still be flushing on the
         backend, but blocking the FastAPI event loop indefinitely is
         worse than a possibly-stale 200.
@@ -749,17 +748,18 @@ class GenerationExecutorProxy(GenerationExecutor):
                     f"worker ack after {timeout:.1f}s. The chrome trace "
                     "may not be on disk yet.")
                 return
-            kind, error_msg = ack
-            if kind != expected_kind:
-                # Out-of-order ack from a previous call; discard and keep
-                # waiting for the ack that belongs to this request.
+            kind, error, *rest = ack
+            if kind != expected_kind or len(rest) != 1 or rest[0] != request_id:
                 logger.warning(
-                    f"profile ack kind mismatch (expected "
-                    f"{expected_kind!r}, got {kind!r}); discarding stale "
-                    "ack and continuing to wait.")
+                    f"Discarding stale profile ack for {kind!r} "
+                    f"(request ID {rest[0] if len(rest) == 1 else None!r}); "
+                    f"waiting for {expected_kind!r} (request ID {request_id!r})."
+                )
                 continue
-            if error_msg:
-                raise RuntimeError(error_msg)
+            if isinstance(error, ValueError):
+                raise error
+            if error is not None:
+                raise RuntimeError(error)
             return
 
     def _ensure_profile_ack_queue(self):
@@ -784,7 +784,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         """
         request.ack_addr = self._ensure_profile_ack_queue()
         self._send_request(request)
-        self._wait_profile_ack(kind, timeout)
+        self._wait_profile_ack(kind, request.request_id, timeout)
 
     def _submit_profile_control(self, kind: str, request,
                                 timeout: float) -> None:
@@ -817,7 +817,12 @@ class GenerationExecutorProxy(GenerationExecutor):
                       output_dir=None,
                       num_steps=None,
                       start_step: int = 0,
-                      activities=None) -> None:
+                      activities=None,
+                      *,
+                      with_stack: bool = False,
+                      record_shapes: bool = True,
+                      profile_memory: bool = False,
+                      profile_prefix: Optional[str] = None) -> None:
         """Forward runtime profiling start to the IPC worker process.
 
         Blocks until the worker has processed the request, then
@@ -836,7 +841,11 @@ class GenerationExecutorProxy(GenerationExecutor):
         request = StartProfileRequest(output_dir=output_dir,
                                       num_steps=num_steps,
                                       start_step=start_step,
-                                      activities=activities)
+                                      activities=activities,
+                                      with_stack=with_stack,
+                                      record_shapes=record_shapes,
+                                      profile_memory=profile_memory,
+                                      profile_prefix=profile_prefix)
         self._submit_profile_control("start", request,
                                      self._START_PROFILE_ACK_TIMEOUT_S)
 
