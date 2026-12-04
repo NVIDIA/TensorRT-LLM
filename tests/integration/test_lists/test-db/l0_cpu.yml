@@ -325,6 +325,11 @@ l0_cpu:
   - unittest/_torch/visual_gen/test_flux_infer.py
   - unittest/_torch/visual_gen/test_cosmos3_guardrails.py
   - unittest/_torch/visual_gen/test_cosmos3_example_prompts.py
+  # Cosmos3 multiview: l0_b200 runs these with -m "not cpu_only", so this entry runs the cpu_only cases.
+  - unittest/_torch/visual_gen/test_cosmos3_multiview.py
+  - unittest/_torch/visual_gen/test_cosmos3_multiview_attention.py
+  - unittest/_torch/visual_gen/test_cosmos3_multiview_inputs.py
+  - unittest/_torch/visual_gen/test_cosmos3_multiview_pipeline.py
   - unittest/evaluate/visual_gen/test_generation_evaluation_pipeline.py
   - unittest/_torch/visual_gen/test_ltx2_pipeline.py
   - unittest/_torch/visual_gen/test_ltx23_registry.py
