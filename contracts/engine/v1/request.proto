@@ -76,7 +76,7 @@ message Request {
   KvParams kv = 66;
   // W3C trace context; unset = none.
   TraceContext trace = 69;
-  // Disaggregated serving fields; must not be set when phase = AGGREGATED.
+  // Disaggregated serving fields; prompt-tail trimming applies to GENERATION_ONLY.
   DisaggParams disagg = 70;
 
   // 74-79 are reserved for disaggregated n > 1 and encoder disaggregation.
@@ -245,7 +245,7 @@ message SamplingParams {
   // best by cum_logprob. 0 or unset = 1. Bounded by Capabilities.sampling.max_num_sequences; under
   // disaggregation any value > 1 is rejected before acceptance with UNSUPPORTED_IN_DISAGG.
   uint32 num_sequences = 1;
-  // > 1 selects beam search, in which case num_sequences must be 1. 0 or unset = 1. Domain:
+  // > 1 implies beam search when use_beam_search is unset. 0 or unset = 1. Domain:
   // Capabilities.beam.beam_width (TensorRT-LLM declares VALUES{max_beam_width}).
   uint32 beam_width = 2;
   // Number of beams returned in beam mode (native num_return_sequences); unset = beam_width.
@@ -292,6 +292,12 @@ message SamplingParams {
   repeated LogitBias logit_bias = 21;
   // Whether logprobs come from raw or processed logits; must be in Capabilities.logprobs.modes.
   LogprobsMode logprobs_mode = 22;
+  // Unset = infer from beam_width > 1 or a non-empty beam_width_array.
+  optional bool use_beam_search = 23;
+  // Unset = engine default; true requests watermarking and false opts out.
+  optional bool watermarking = 24;
+  // Decoder output tokens already present in the decoder input prefix.
+  repeated sfixed32 decoder_output_token_prefix = 25;
 }
 
 // ============================================================================
@@ -544,6 +550,9 @@ message DisaggParams {
   // On GENERATION_ONLY, copied by the frontend from the context result (FinalInfo.prefill_usage of the
   // context leg); the engine may ignore it (used for echo and consistency checks).
   PrefillUsage prefill_usage = 4;
+  // Number of leading prompt tokens omitted on the wire. The worker restores
+  // them as zeros. Zero means Request.prompt_tokens contains the full prompt.
+  uint32 prompt_tail_omitted_tokens = 5;
 
   // 10-19 are reserved for disaggregated n > 1 (an independent disagg_request_id per sequence); 20-29
   // for encoder disaggregation.

@@ -485,14 +485,12 @@ def test_unsupported_disagg_state_is_reported() -> None:
     ctx = _request([1, 2], types.SimpleNamespace(request_type="context_only"))
     assert unsupported_request_reason(ctx) is None
 
-    tail = _request([1, 2, 3])
-    tail._prompt_tail_tokens = 2
     handles = _request(
         [1, 2],
         types.SimpleNamespace(request_type="context_only", mrope_position_ids_handle={"h": 1}),
     )
     unknown = _request([1], types.SimpleNamespace(request_type="encode_only"))
-    for req in (tail, handles, unknown):
+    for req in (handles, unknown):
         assert unsupported_request_reason(req) is not None
         with pytest.raises(DisaggNotSupportedError):
             encode_generation_requests([req])
@@ -571,6 +569,75 @@ def _send_and_decode(req: object, mode: str) -> object:
     assert proxy_send_request(q, req, mode=mode) is True
     (decoded,) = worker_decode_raw_frame(q.sent[0], key)
     return decoded
+
+
+def test_strict_proxy_trims_prompt_tail_and_worker_restores_length() -> None:
+    from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+        get_global_wire_stats,
+        reset_global_wire_stats,
+    )
+
+    req = _native_request(
+        30,
+        request_type="generation_only",
+        disagg_request_id=1 << 40,
+        ctx_request_id=777,
+        first_gen_tokens=[44],
+        schedule_style=DisaggScheduleStyle.CONTEXT_FIRST,
+    )
+    req._prompt_tail_tokens = 2
+    proto = encode_generation_requests([req]).submit_batch.requests[0]
+    assert list(proto.prompt_tokens) == [7, 8]
+    assert proto.disagg.prompt_tail_omitted_tokens == 2
+
+    reset_global_wire_stats()
+    rebuilt = _send_and_decode(req, "strict")
+    assert list(rebuilt.prompt_token_ids) == [0, 0, 7, 8]
+    assert rebuilt.prompt_len == req.prompt_len == 4
+    assert list(req.prompt_token_ids) == [5, 6, 7, 8]
+    assert get_global_wire_stats()["pickle_fallbacks"] == 0
+    reset_global_wire_stats()
+
+
+@pytest.mark.parametrize(
+    "phase,tokens,omitted,engine_limit,error",
+    [
+        (pb.common_pb2.PHASE_AGGREGATED, [4], 1, None, "requires generation_only"),
+        (pb.common_pb2.PHASE_CONTEXT_ONLY, [4], 1, None, "requires generation_only"),
+        (pb.common_pb2.PHASE_GENERATION_ONLY, [], 1, None, "non-empty tail"),
+        (pb.common_pb2.PHASE_GENERATION_ONLY, [4], 1 << 20, None, "exceeds max_seq_len"),
+        (pb.common_pb2.PHASE_GENERATION_ONLY, [4], 4, 4, "exceeds max_seq_len"),
+        (pb.common_pb2.PHASE_CONTEXT_ONLY, [1, 2, 3, 4], 0, 2, None),
+    ],
+)
+def test_worker_restores_only_valid_bounded_generation_tails(
+    phase: int,
+    tokens: list[int],
+    omitted: int,
+    engine_limit: int | None,
+    error: str | None,
+) -> None:
+    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import _decode_and_reconstruct_or_error
+
+    request = pb.request_pb2.Request(
+        handle=31,
+        phase=phase,
+        prompt_tokens=tokens,
+        stop=pb.request_pb2.StopParams(end_id=2, max_tokens=1),
+    )
+    request.disagg.prompt_tail_omitted_tokens = omitted
+    worker = types.SimpleNamespace(
+        max_seq_len=engine_limit,
+        engine=types.SimpleNamespace(max_seq_len=engine_limit),
+    )
+    decoded = _decode_and_reconstruct_or_error(request, worker)
+    if error is not None:
+        assert isinstance(decoded, ErrorResponse)
+        assert error in decoded.error_msg
+    else:
+        assert decoded.prompt_token_ids == tokens
 
 
 @pytest.mark.parametrize("mode", ["auto", "strict"])
@@ -1100,20 +1167,20 @@ def test_context_done_populates_log_probs_and_preserves_empty_and_none_rank() ->
 
 
 def test_ctx_chunk_stats_and_request_edge_cases() -> None:
-    """Verify R2 #7 (use_beam_search w/ best_of<=1), R2 #11 (ctx_chunks), R2 #14 (dp_relax)."""
+    """Check beam flags, context chunk stats, and optional DP scheduling."""
     from tensorrt_llm.executor.zmq_wire.codec import uncarried_field_reason
     from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
     from tensorrt_llm.sampling_params import SamplingParams
 
-    # R2 #7: use_beam_search=True with best_of<=1 and no beam_width_array is uncarried.
+    # The explicit beam flag distinguishes single-beam requests.
     req_beam1 = _MockGenerationRequest(
         prompt_token_ids=[1, 2],
         sampling_params=_MockSamplingParams(use_beam_search=True, n=1, best_of=1),
         id=901,
     )
-    reason = uncarried_field_reason(req_beam1)
-    assert reason is not None and "use_beam_search" in reason
-    # With beam_width_array or best_of > 1 it remains carryable.
+    assert uncarried_field_reason(req_beam1) is None
+    assert encode_generation_requests([req_beam1]).submit_batch.requests[0].sampling.use_beam_search
+    # A variable beam-width array remains supported alongside the flag.
     req_bwa = _MockGenerationRequest(
         prompt_token_ids=[1, 2],
         sampling_params=_MockSamplingParams(

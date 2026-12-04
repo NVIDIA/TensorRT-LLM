@@ -94,8 +94,6 @@ def _has_value(value: object) -> bool:
 
 def unsupported_request_reason(req: object) -> Optional[str]:
     """Return why a GenerationRequest cannot be encoded, or None if it can."""
-    if getattr(req, "_prompt_tail_tokens", 0):
-        return "it uses the prompt-tail transport (gen_prompt_tail_tokens)"
     dp = getattr(req, "disaggregated_params", None)
     if dp is None:
         return None
@@ -320,16 +318,18 @@ def _set_multimodal(
 # ============================================================================
 
 
-def encode_request_disagg(dp: object) -> tuple[int, Optional[ProtoMessage]]:
+def encode_request_disagg(
+    dp: object, *, prompt_tail_omitted_tokens: int = 0
+) -> tuple[int, Optional[ProtoMessage]]:
     """Encode DisaggregatedParams into (Request.phase, request_pb2.DisaggParams or None)."""
-    if dp is None:
+    if dp is None and not prompt_tail_omitted_tokens:
         return pb.common_pb2.PHASE_AGGREGATED, None
     request_type = str(getattr(dp, "request_type", None) or "context_and_generation").lower()
     phase = REQUEST_TYPE_TO_PHASE.get(request_type)
     if phase is None:
         raise ValueError(f"Unknown disaggregated request_type: {request_type!r}")
 
-    msg = pb.request_pb2.DisaggParams()
+    msg = pb.request_pb2.DisaggParams(prompt_tail_omitted_tokens=prompt_tail_omitted_tokens)
     disagg_request_id = getattr(dp, "disagg_request_id", None)
     if disagg_request_id is not None:
         msg.request_id = int(disagg_request_id)

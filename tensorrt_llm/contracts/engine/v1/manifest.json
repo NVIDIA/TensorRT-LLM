@@ -6,16 +6,16 @@
     "engine/v1/control.proto": "380d438812746d4e53d55b7de56b9261f10a93b317956c47523640194c71f0ea",
     "engine/v1/disagg.proto": "3349fafe49f3444ed27d0a20e01e8e331081c529f0b87cd485ed80b5dbb0e0ce",
     "engine/v1/output.proto": "9290fc911233f6f6dfbc52a664754b3bc93de13ee0582aff53bc414493a1f2d4",
-    "engine/v1/request.proto": "69c2542094d5ea5945e1ad114bc1e067d4ac5fbbef5034b6196b33e672f0bd29",
+    "engine/v1/request.proto": "4c18f1560752892d67e2b55fd40ca101e5bb8e827aed0c08106005b9db35d4ce",
     "engine/v1/session.proto": "1f8d0adefb5c42cbb6d9afbf08917a80b63a3a05f03adb2ad15b4678c45e0c69",
     "engine/v1/stats.proto": "9d0caf7c84334ec2d0c9c5b8e4b554230bb2ed8ee66b14aa2a32cb59c9e1bf03"
   },
   "protocol_version": {
     "major": 1,
-    "minor": 1
+    "minor": 2
   },
   "runtime_floors": {
     "protobuf": "6.33.6"
   },
-  "tree_digest": "sha256-tree-v1:becf8eb3d361ed90a305cb309addc4239e32e3717eb432eef9179e739a1bf01f"
+  "tree_digest": "sha256-tree-v1:c9ff2699c03641669d028ff8743f7d92176542abf3fb6bb58f3e8d902dfc90ba"
 }

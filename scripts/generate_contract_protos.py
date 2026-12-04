@@ -475,7 +475,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.update_manifest and args.proto_root is None:
         manifest = {
             "contract": _CONTRACT_NAME,
-            "protocol_version": {"major": 1, "minor": 1},
+            "protocol_version": {"major": 1, "minor": 2},
             "tree_digest": tree_digest,
             "files": per_file,
             "runtime_floors": {
