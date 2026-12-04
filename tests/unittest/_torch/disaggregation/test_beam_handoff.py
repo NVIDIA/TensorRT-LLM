@@ -22,7 +22,6 @@ under test:
 
 from __future__ import annotations
 
-import ctypes
 import hashlib
 import json
 import types
@@ -35,7 +34,6 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import KvCacheTrans
 from tensorrt_llm._torch.disaggregation.native.auxiliary import (
     HANDOFF_RECORD_WORDS,
     AuxBuffer,
-    build_aux_transfer_layout,
     decode_handoff_record,
     encode_handoff_record,
 )
@@ -94,9 +92,8 @@ def test_handoff_record_round_trips_through_its_words():
         decode_handoff_record([0, 1, 2])
 
 
-def test_aux_slot_carries_the_record_through_the_transfer_layout():
-    """The record written into a sender slot reads back from the receiver slot after a copy of
-    exactly the items the auxiliary transfer layout names, as the NIXL write moves them."""
+def test_aux_result_carries_the_beam_handoff():
+    """Round-trip the Beam request through the AUX result payload."""
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType
     from tensorrt_llm.bindings import executor as tllme
 
@@ -113,7 +110,6 @@ def test_aux_slot_carries_the_record_through_the_transfer_layout():
     src = AuxBuffer(max_slot_num=4, beam_width=1, max_draft_len=7, transfer_handoff_aux=True)
     dst = AuxBuffer(max_slot_num=4, beam_width=1, max_draft_len=7, transfer_handoff_aux=True)
     assert len(src.meta.ptrs) == 5 and int(src.meta.item_sizes[4]) == 8 * HANDOFF_RECORD_WORDS
-    layout = build_aux_transfer_layout(src.meta, dst.meta)
     src_slot, dst_slot = src.alloc_slot().id, dst.alloc_slot().id
     dst_slot = dst.alloc_slot().id  # a different slot index on the receiver
     assert req.py_disagg_handoff is None
@@ -123,17 +119,13 @@ def test_aux_slot_carries_the_record_through_the_transfer_layout():
     record = _record()
     req.py_disagg_handoff = record
     src.fill_slot(src_slot, req)
-    for base_s, base_d, size_s in zip(
-        layout.src_base_ptrs, layout.dst_base_ptrs, layout.src_item_sizes
-    ):
-        ctypes.memmove(
-            int(base_d) + dst_slot * int(size_s), int(base_s) + src_slot * int(size_s), int(size_s)
-        )
+    dst.install_payload(dst_slot, src.encode_slot(src_slot))
     assert dst.get_slot_handoff(dst_slot) == {**record, "identity": record["identity"][:32]}
     assert dst.get_slot_tokens(dst_slot) == ([17], [0] * 7)
     req.py_disagg_handoff = None
     src.fill_slot(src_slot, req)
-    assert src.get_slot_handoff(src_slot) is None
+    dst.install_payload(dst_slot, src.encode_slot(src_slot))
+    assert dst.get_slot_handoff(dst_slot) is None
 
 
 # ---------------------------------------------------------------------------------- identity
