@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Adapt from
 # https://github.com/vllm-project/vllm/blob/2e33fe419186c65a18da6668972d61d7bbc31564/vllm/inputs/data.py
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List, Union, overload
 
 import torch
 from typing_extensions import NotRequired, TypedDict
@@ -139,6 +139,18 @@ PromptInputs = Union[str, List[int], TextPrompt, TokensPrompt]
 
 # Inputs ``LLM.generate`` and ``generate_async`` accept.
 GenerationInputs = Union[PromptInputs, EmbedsPrompt]
+
+
+@overload
+def prompt_inputs(inputs: PromptInputs) -> Union[TextPrompt, TokensPrompt]:
+    ...
+
+
+@overload
+def prompt_inputs(
+        inputs: GenerationInputs
+) -> Union[TextPrompt, TokensPrompt, EmbedsPrompt]:
+    ...
 
 
 def prompt_inputs(
