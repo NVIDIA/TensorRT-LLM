@@ -14,7 +14,7 @@
 # limitations under the License.
 """The LLM API's client of the engine host.
 
-Starts with the classic IPC proxy (``GenerationExecutorProxy`` and
+Includes the classic IPC proxy (``GenerationExecutorProxy`` and
 ``GenerationExecutorFrontendProxy``) that talks to the rank-0 engine worker
 over ZeroMQ IPC queues. It uses the requests, responses and queues defined by
 ``tensorrt_llm.executor``; the remaining engine-to-frontend imports are

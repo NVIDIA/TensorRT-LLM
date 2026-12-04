@@ -1,0 +1,252 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// trtllm.engine.v1: bidirectional session stream service.
+//
+// Session model:
+//   * Each frontend process opens exactly one SessionService.Stream per host; the stream is the route.
+//   * Opening handshake: the first ClientMessage must be `open` and the first ServerMessage must be
+//     `accepted`. A major version mismatch closes the stream with gRPC FAILED_PRECONDITION; any other
+//     message before `open` closes it with INVALID_ARGUMENT.
+//   * An error of a single request never closes the session: errors before acceptance go to
+//     SubmitAck.rejected, errors after acceptance are terminal ERROR rows in a Frame.
+//   * A session closes for only three reasons: a protocol violation (INVALID_ARGUMENT); host shutdown or
+//     engine death (terminal rows and a SessionNotice are written first); or the slow-consumer hard
+//     limit / stall timeout (UNAVAILABLE; the host writes no terminal rows and the frontend synthesizes
+//     SLOW_CONSUMER for its in-flight requests).
+//   * When the frontend disconnects or cancels the stream, the host cancels all in-flight requests of the
+//     session, frees the session's blobs, and automatically releases the handoffs of CONTEXT_DONE rows
+//     still unsent in the outbox (counted in DisaggLoadInfo.released_undelivered_handoffs). Handoffs
+//     already delivered are not affected.
+
+syntax = "proto3";
+
+package trtllm.engine.v1;
+
+import "engine/v1/capabilities.proto";
+import "engine/v1/common.proto";
+import "engine/v1/output.proto";
+import "engine/v1/request.proto";
+import "engine/v1/stats.proto";
+
+// ============================================================================
+// Session handshake and limits
+// ============================================================================
+
+// Frontend session preferences.
+message SessionPreferences {
+  // Large-object delivery methods in order of preference (for example [SHM, INLINE, BLOB_FETCH] or
+  // [CUDA_IPC, SHM, INLINE, BLOB_FETCH]); empty = [INLINE, BLOB_FETCH]. The host picks the delivery
+  // method by intersecting this list, in order, with Capabilities.tensor.deliveries.
+  repeated TensorDelivery tensor_delivery = 1;
+  // Maximum inline tensor size the frontend wants (bytes; 0 = host default); the effective value is
+  // min(frontend value, Capabilities.tensor.max_inline_bytes).
+  uint64 max_inline_tensor_bytes = 2;
+  // Whether this session wants per-iteration statistics pushes (default false). To avoid N duplicate
+  // copies across frontends, the host pushes only to the earliest-opened session that asked for them.
+  bool want_iteration_stats = 3;
+}
+
+// First message sent by the frontend.
+message SessionOpen {
+  // Protocol version supported by the frontend (major must be 1; minor is the highest minor the
+  // frontend supports).
+  ProtocolVersion version = 1;
+  // Human-readable frontend label (host name, pid, role, ...), for logs and monitoring only; not used
+  // for routing.
+  string frontend_label = 2;
+  // Frontend preferences.
+  SessionPreferences want = 3;
+}
+
+// Session limits and flow-control parameters set by the host.
+message SessionLimits {
+  // Maximum rows per frame.
+  uint32 max_rows_per_frame = 1;
+  // Maximum bytes per frame (the host leaves enough headroom below the gRPC per-message limit).
+  uint64 max_frame_bytes = 2;
+  // Maximum in-flight requests of this session (beyond it rows are rejected with OVERLOADED).
+  uint32 max_inflight_requests = 3;
+  // Maximum requests per SubmitBatch.
+  uint32 max_submit_batch = 4;
+  // Maximum serialized bytes per SubmitBatch; must be <= the host's gRPC MaxReceiveMessageSize minus
+  // headroom.
+  uint64 max_submit_bytes = 5;
+  // Maximum bytes per Request. Beyond it the frontend must move payloads to UploadBlob first; if it still
+  // does not fit, the frontend fails the request locally with 400 and does not send it.
+  uint64 max_request_bytes = 6;
+  // Maximum inline tensor bytes in effect for this session.
+  uint64 max_inline_tensor_bytes = 7;
+  // The frontend reports consumed_frame_seq at least once every this many consumed frames (frame-count
+  // trigger).
+  uint32 progress_interval_frames = 8;
+  // Unconsumed-frame threshold that triggers merging of backlogged frames (merge when emitted frame_seq
+  // - consumed_frame_seq > this value).
+  uint32 merge_unconsumed_frames = 9;
+  // Unconsumed-byte threshold that triggers merging of backlogged frames.
+  uint64 merge_unconsumed_bytes = 10;
+  // Soft watermark (unconsumed bytes = outbox bytes + bytes written but not acknowledged): above it new
+  // submissions are rejected per row with OVERLOADED.
+  uint64 session_soft_unconsumed_bytes = 11;
+  // Hard limit: above it the session is judged a slow consumer; in-flight requests are cancelled and the
+  // session is closed with UNAVAILABLE.
+  uint64 session_hard_unconsumed_bytes = 12;
+  // Stall timeout (milliseconds). The timer runs only while there are unacknowledged frames
+  // (emitted_frame_seq > consumed_frame_seq) and either the outbox is non-empty or the unconsumed bytes
+  // exceed merge_unconsumed_bytes; if consumed_frame_seq does not advance for this long, the session is
+  // judged a slow consumer. With an empty outbox and unconsumed bytes <= merge_unconsumed_bytes the timer
+  // does not run, so infrequent trailing frames do not kill a healthy session.
+  uint32 session_stall_timeout_ms = 13;
+  // Blob byte quota in effect for this session.
+  uint64 session_blob_quota_bytes = 14;
+  // Timer fallback for standalone Progress messages (milliseconds): when consumed frames remain
+  // unreported and more than this long has passed since the last report, the frontend must send a
+  // standalone Progress. 0 = not overridden by the host; the frontend then uses
+  // max(1, session_stall_timeout_ms / 4).
+  uint32 progress_interval_ms = 15;
+}
+
+// First message sent by the host.
+message SessionAccepted {
+  // Protocol version in effect for this session: majors must be equal and minor = min(frontend minor,
+  // host minor).
+  ProtocolVersion version = 1;
+  // Session id assigned by the host (unique within the host process; for logs only).
+  uint64 session_id = 2;
+  // Full snapshot of the host's current capabilities (the host merges what the engine adapter declares
+  // with what the host core supports), filtered to the minor in effect.
+  Capabilities capabilities = 3;
+  // Session limits and flow-control parameters.
+  SessionLimits limits = 4;
+  // Host monotonic clock at handshake (nanoseconds); only for same-machine diagnostics, not comparable
+  // across machines.
+  uint64 host_clock_ns = 5;
+}
+
+// ============================================================================
+// Submission, cancellation and consumption progress
+// ============================================================================
+
+// Batch submission of requests.
+// The frontend batches per event-loop turn (no timers), with at most limits.max_submit_batch requests
+// and at most limits.max_submit_bytes in total. One batch may mix AGGREGATED, CONTEXT_ONLY and
+// GENERATION_ONLY requests; handles must not repeat within a batch.
+message SubmitBatch {
+  repeated Request requests = 1;
+  // Piggybacked consumption progress (the largest frame_seq the frontend reader has decoded and
+  // dispatched); 0 = not carried / no frame consumed yet.
+  uint64 consumed_frame_seq = 2;
+}
+
+// One cancellation item.
+message CancelItem {
+  // Handle of the request to cancel.
+  uint64 handle = 1;
+  // Cancellation source (frontends may only send CLIENT_DISCONNECTED, STOP_STRING, POSTPROC_TERMINATE,
+  // DEADLINE or SHUTDOWN).
+  CancelReason reason = 2;
+}
+
+// Batch cancellation. Asynchronous and idempotent, with no separate ack (the terminal row of each
+// in-flight request is the ack). A no-op for handles that are DONE, CONTEXT_DONE or unknown (the engine
+// guarantees that cancelling after CONTEXT_DONE does nothing).
+message CancelBatch {
+  repeated CancelItem cancels = 1;
+  // true = cancel every in-flight request of this session (cancels[] may then be ignored; all_reason is
+  // used).
+  bool all = 2;
+  // Cancellation reason used when all = true.
+  CancelReason all_reason = 3;
+  // Piggybacked consumption progress; 0 = not carried / no frame consumed yet.
+  uint64 consumed_frame_seq = 4;
+}
+
+// Standalone consumption progress report.
+// When a SubmitBatch or CancelBatch is going out, progress is piggybacked on its consumed_frame_seq.
+// Otherwise, while consumed frames remain unreported (local_consumed > last_reported), a Progress is
+// sent as soon as any one of these holds:
+//   1. frames: local_consumed - last_reported >= limits.progress_interval_frames;
+//   2. bytes: bytes of frames consumed since the last report >= min(limits.session_soft_unconsumed_bytes
+//      / 4, limits.merge_unconsumed_bytes / 2) (a term whose limit is 0 is ignored);
+//   3. timer: more than progress_interval_ms has passed since the last report (or since the first
+//      unreported frame arrived), where progress_interval_ms = limits.progress_interval_ms if > 0, else
+//      max(1, session_stall_timeout_ms / 4).
+message Progress {
+  // Largest Frame.frame_seq the frontend reader has decoded and dispatched.
+  uint64 consumed_frame_seq = 1;
+}
+
+// ============================================================================
+// Session notices
+// ============================================================================
+
+// Session-level notice kind (every notice is a frame-merging barrier).
+enum SessionNoticeKind {
+  SESSION_NOTICE_KIND_UNSPECIFIED = 0;
+  // The host is draining: new submissions are rejected per row with DRAINING, while in-flight requests
+  // and active handoffs drain normally.
+  SESSION_NOTICE_KIND_DRAINING = 1;
+  // The engine died fatally: the host has already written ERROR(ENGINE_DEAD) terminal rows for all
+  // in-flight requests, then sends this notice and closes the session.
+  SESSION_NOTICE_KIND_ENGINE_DEAD = 2;
+  // Static capabilities changed (run-time LoRA set changes are excluded; they use the non-barrier
+  // LoraSetChanged). Always carries a full capabilities snapshot.
+  SESSION_NOTICE_KIND_CAPABILITIES_CHANGED = 3;
+}
+
+// Session-level barrier notice.
+message SessionNotice {
+  SessionNoticeKind kind = 1;
+  // Set only when kind = CAPABILITIES_CHANGED (full snapshot).
+  Capabilities capabilities = 2;
+  // Human-readable message (logs only).
+  string message = 3;
+}
+
+// ============================================================================
+// Stream envelopes and service
+// ============================================================================
+
+// Frontend -> host message envelope.
+message ClientMessage {
+  oneof payload {
+    // First message of the session; sent exactly once.
+    SessionOpen open = 1;
+    // Batch submission (may piggyback consumed_frame_seq).
+    SubmitBatch submit_batch = 2;
+    // Batch cancellation (may piggyback consumed_frame_seq).
+    CancelBatch cancel_batch = 3;
+    // Standalone consumption progress report.
+    Progress progress = 4;
+  }
+
+  // 10-19 are reserved for upstream session messages of later minor versions.
+  reserved 10 to 19;
+}
+
+// Host -> frontend message envelope.
+message ServerMessage {
+  oneof payload {
+    // First reply of the session; sent exactly once.
+    SessionAccepted accepted = 1;
+    // Output frame (acks / iteration_stats / lora_set_changed are preferably piggybacked on it).
+    Frame frame = 2;
+    // SubmitAck sent alone when no frame is pending (otherwise piggybacked in Frame.acks[]).
+    SubmitAck submit_ack = 3;
+    // Session-level barrier notice (DRAINING / ENGINE_DEAD / CAPABILITIES_CHANGED).
+    SessionNotice notice = 4;
+    // Iteration statistics pushed alone when no frame is pending (only to the one session that set
+    // want_iteration_stats).
+    IterationStats iteration_stats = 5;
+    // LoRA set delta sent alone when no frame is pending (non-barrier).
+    LoraSetChanged lora_set_changed = 6;
+  }
+
+  // 10-19 are reserved for downstream session messages of later minor versions.
+  reserved 10 to 19;
+}
+
+// Frontend <-> host session service (one bidirectional stream per frontend per host).
+service SessionService {
+  rpc Stream(stream ClientMessage) returns (stream ServerMessage);
+}
