@@ -108,6 +108,7 @@ l0_b300:
   # function entry they replace; the full set runs post-merge.
   - unittest/_torch/moe/test_moe_backend.py::test_trtllm_bf16_unquantized_moe[deepseekv3-swiglu-8-separated_routing] unittest/_torch/moe/test_moe_backend.py::test_trtllm_bf16_unquantized_moe[renormalize-relu2-256-fused_routing]
   # Keep the FP4 formats and the unquantized/e128 W4A16 regression cases (NVBug 6165866).
+  # See MOE_DEVELOPER_GUIDE.md ("Tests"). Keep the two TRTLLM -k filters complementary.
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "TRTLLM and (NVFP4 or W4A8_MXFP4_FP8 or W4A8_MXFP4_MXFP8 or None or (W4A16_MXFP4 and e128_k4_h2880_i2880))"
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "CUTEDSL and not MEGAMOE_CUTEDSL"
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "DENSEGEMM"

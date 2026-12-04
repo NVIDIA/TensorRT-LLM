@@ -1975,6 +1975,7 @@ MULTI_GPU_TEST_PARAMS += _generate_focused_multi_gpu_test_params(
 # The full matrix runs post-merge. The pre-merge rows cover selected DEP
 # communication paths (comm), TTP weight sharding (shard), and MegaMoE kernels
 # with fused communication (fused).
+# See MOE_DEVELOPER_GUIDE.md ("Tests") for when to add a _PremergeCase row.
 _MULTI_GPU_ARGNAMES = (
     "parallel_mode",
     "comm_method_type",
@@ -2041,10 +2042,13 @@ _MULTI_GPU_PREMERGE_CASES = {
         _PremergeCase("comm", "DEP", "ALLGATHER", "MARLIN", "NVFP4", _E60),
     ],
     100: [
+        # The TRTLLM kernel consumes the top-k routing results computed before dispatch.
         _PremergeCase("comm", "DEP", _ONE_SIDED, "TRTLLM", "NVFP4", _E8),
         _PremergeCase("comm", "DEP", _ONE_SIDED, "TRTLLM", "W4A8_MXFP4_MXFP8", _E8),
         _PremergeCase("comm", "DEP", _TWO_SIDED, "TRTLLM", "W4A8_MXFP4_MXFP8", _E8),
+        # DeepEP sends activations quantized to NVFP4 before dispatch.
         _PremergeCase("comm", "DEP", _DEEPEP, "TRTLLM", "NVFP4", _E8),
+        # DeepEP low-latency sends BF16 here: hidden size 2048 lacks NVFP4 dispatch support.
         _PremergeCase("comm", "DEP", _DEEPEP_LL, "CUTEDSL", "NVFP4", _E60),
         _PremergeCase("shard", "TTP", None, "CUTLASS", "NVFP4", _E8),
         _PremergeCase("shard", "TTP", None, "CUTEDSL", "NVFP4", _E8),
@@ -2078,6 +2082,7 @@ _MULTI_GPU_PREMERGE_CASES = {
             "DeepSeekV3",
         ),
     ],
+    # DGX B300 covers the SM103-specific kernels for these backend/format combinations.
     103: [
         _PremergeCase("comm", "DEP", _DEEPEP, "CUTEDSL", "NVFP4", _E60),
         _PremergeCase("comm", "DEP", _DEEPEP, "TRTLLM", "W4A8_NVFP4_FP8", _E60),

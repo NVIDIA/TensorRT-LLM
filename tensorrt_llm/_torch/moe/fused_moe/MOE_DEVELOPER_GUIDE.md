@@ -411,6 +411,16 @@ being replaced: do not add tests there. A test that needs no GPU carries the
 `cpu_only` mark, which is what the CPU stage collects; `tests/AGENTS.md` says
 which CI list runs a test.
 
+Choose pre-merge representatives for `test_moe_module.py` from non-CUTLASS
+cases using `NVFP4`, `W4A8_NVFP4_FP8`, `W4A8_MXFP4_MXFP8`, or
+`W4A8_MXFP4_FP8`. Schedule CUTLASS cases, other formats, and unquantized
+BF16/FP16 cases post-merge by default. Keep cases that cover a relevant NVBug
+from the past three months. Apply this rule to new `_PremergeCase` rows and
+the single-GPU `-k` filters in `l0_b200.yml` and `l0_b300.yml`.
+The B200 CUTLASS TTP NVFP4 case stays pre-merge because it exercises the same
+topology as NVBug 6843482 (the case uses BF16 and the bug involved FP16).
+The B300 single-GPU CuTeDSL filter selects the whole backend, including MXFP8.
+
 Before merge, the DGX stages run `test_moe_multi_gpu_premerge` instead of the
 per-backend `test_configurable_moe_multi_gpu` entries, which run post-merge. It reruns
 the matrix cases that `_MULTI_GPU_PREMERGE_CASES` in `test_moe_module.py` lists
