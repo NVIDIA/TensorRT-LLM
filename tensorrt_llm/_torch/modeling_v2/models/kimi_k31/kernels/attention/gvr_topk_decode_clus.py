@@ -144,7 +144,7 @@ class GvrClusKernel:
         self.cmp = cmp_  # value logic uses rt args
         self.hb = nbs
         self.stepc = blk * u
-        self.pfd = u if u < 4 else 4  # PFD=min(U,4)
+        self.pfd = min(u, 1 if self.det and cs in (2, 4) else 4)  # PFD=min(U,4)
         self.lb = nbs.bit_length() - 1  # log2(NBS)=8
         # dynamic-region byte map: hist | cbuf(int2) | ck64c | mrg
         self.cbuf_bytes = (scap + 4) * 8
@@ -764,6 +764,16 @@ class GvrClusKernel:
             # (empty for U<=PFD — every row-pass float4 then comes from pf[])
             att = cutlass.Int32(0)
             running = cutlass.Int32(1)
+            if cutlass.const_expr(not self.det or self.cs in (2, 4)):
+                # These ranks saw the same sample. The candidate path verifies the full
+                # row before it emits, including when the sampled crossing bin was coarse.
+                if n > SCAP:
+                    if T == cutlass.Float32(C.SENT_LO):
+                        running = cutlass.Int32(0)
+                    elif sok != cutlass.Int32(0):
+                        if tot0 >= TGT:
+                            if s_res[C.RES_M] * cutlass.Int32(2) >= tot0:
+                                running = cutlass.Int32(0)
             while running != cutlass.Int32(0):
                 if att > cutlass.Int32(0):  # retry preamble
                     # exactness: re-prime pf[] (holds stale roll data)
@@ -1445,6 +1455,49 @@ class GvrClusKernel:
                                 )
                             t2 = t2 + cutlass.Int32(BLK)
 
+            if cutlass.const_expr(self.det and self.cs in (2, 4)):
+                if degen != cutlass.Int32(0):
+                    prefix = C._tie_prefix_length(x_addr, n, s_wmn, s_ws, tidx, lane, rank, BLK, CS)
+                    if prefix == n:
+                        j = rank * cutlass.Int32(BLK) + tidx
+                        while j < k:
+                            out_row[j] = j
+                            j = j + cutlass.Int32(BLK * CS)
+                        degen = cutlass.Int32(2)
+                    elif (prefix & cutlass.Int32(~3)) > (
+                        (k + cutlass.Int32(3)) & cutlass.Int32(~3)
+                    ):
+                        # Keep at least K equal keys. Index order is preserved on the compact row.
+                        degen = (
+                            cutlass.Int32(1)
+                            + (prefix & cutlass.Int32(~3))
+                            - ((k + cutlass.Int32(3)) & cutlass.Int32(~3))
+                        )
+                    else:
+                        result = C._tie_candidate_row(
+                            x_addr,
+                            n,
+                            k,
+                            out_row,
+                            s_hist,
+                            sbase,
+                            tidx,
+                            lane,
+                            rank,
+                            BLK,
+                            CS,
+                            self.cbuf_bytes,
+                            stage_cap=self.cmp,
+                        )
+                        if result == cutlass.Int32(1):
+                            degen = cutlass.Int32(2)
+                        elif result < cutlass.Int32(0):
+                            degen = cutlass.Int32(0)
+                            whole = cutlass.Int32(0)
+                            mc = -result
+                            above = cutlass.Int32(0)
+                            need = k
+
             # ============ EXIT RENDEZVOUS ============
             # all DSMEM traffic retired; the ONLY exit rendezvous. rank!=0
             # falls through to the kernel end (post-barrier asymmetric exit);
@@ -1820,287 +1873,37 @@ class GvrClusKernel:
                                         lane,
                                     )
                                     it = it + cutlass.Int32(1)
-                else:
-                    rlo = cutlass.Uint32(0)
-                    rhi = cutlass.Uint32(0xFFFFFFFF)
-                    above2 = cutlass.Int32(0)
-                    need2 = k
-                    m2 = n
-                    ethr = cutlass.Int64(0)
-                    tie_m = cutlass.Int32(1)
-                    brk = cutlass.Int32(0)
-                    lev = cutlass.Int32(0)
-                    while brk == cutlass.Int32(0):  # <=8 levels
-                        if need2 == m2:
-                            ethr = cutlass.Int64(cutlass.Uint32(rlo)) - cutlass.Int64(1)
-                            above2 = above2 + m2
-                            need2 = cutlass.Int32(0)
-                            tie_m = cutlass.Int32(0)
-                            brk = cutlass.Int32(1)
-                        elif cutlass.Uint32(rlo) >= cutlass.Uint32(rhi):
-                            ethr = cutlass.Int64(cutlass.Uint32(rlo))
-                            brk = cutlass.Int32(1)
-                        elif lev >= cutlass.Int32(8):
-                            ethr = cutlass.Int64(cutlass.Uint32(rlo))
-                            brk = cutlass.Int32(1)
-                        else:
-                            d2 = cutlass.Uint32(rhi) - cutlass.Uint32(rlo)
-                            b2_ = cutlass.Int32(32) - C.clz_i32(
-                                cutlass.Int32(d2 | cutlass.Uint32(1))
-                            )
-                            sh2 = b2_ - cutlass.Int32(self.lb)
-                            if sh2 < cutlass.Int32(0):
-                                sh2 = cutlass.Int32(0)
-                            sh2u = cutlass.Uint32(sh2)
-                            if tidx < cutlass.Int32(NBS):  # per-level clear
-                                s_hist[tidx] = cutlass.Int32(0)
-                            cute.arch.barrier()  # ---- barrier (level clear) ----
-                            i = tidx
-                            while i < n:  # whole row
-                                uq = C.fkey(C.ldg_f32(x_addr, i))
-                                if uq >= cutlass.Uint32(rlo):
-                                    if uq <= cutlass.Uint32(rhi):
-                                        du = (uq - cutlass.Uint32(rlo)) >> sh2u
-                                        if du > cutlass.Uint32(NBS - 1):
-                                            du = cutlass.Uint32(NBS - 1)
-                                        C.atomic_add_cta(
-                                            s_hist.iterator + cutlass.Int32(du), cutlass.Int32(1)
-                                        )
-                                i = i + cutlass.Int32(BLK)
-                            cute.arch.barrier()  # ---- barrier (level hist) ----
-                            # block-parallel scan (ONE internal barrier; only
-                            # use of ws in this kernel)
-                            C.scan_cross(
-                                s_hist,
-                                s_ws,
-                                need2,
-                                tidx,
-                                s_res,
-                                cutlass.Int32(0),
-                                blk=BLK,
-                                nb=NBS,
-                                two=False,
-                            )
-                            cute.arch.barrier()  # ---- barrier (level scan) ----
-                            above2 = above2 + s_res[C.RES_ABOVE]
-                            need2 = need2 - s_res[C.RES_ABOVE]
-                            m2 = s_res[C.RES_M]
-                            sB = s_res[C.RES_B]
-                            nlo = cutlass.Uint32(rlo) + (cutlass.Uint32(sB) << sh2u)
-                            if sB != cutlass.Int32(NBS - 1):
-                                rhi = nlo + ((cutlass.Uint32(1) << sh2u) - cutlass.Uint32(1))
-                            rlo = nlo
-                            lev = lev + cutlass.Int32(1)
-                    if tidx == cutlass.Int32(0):
-                        s_scal[1] = cutlass.Int32(0)
-                        s_scal[2] = cutlass.Int32(0)
-                    cute.arch.barrier()  # ---- barrier (emit counters) ----
-                    nA = k
-                    nT = cutlass.Int32(0)
-                    if tie_m != cutlass.Int32(0):
-                        nA = above2
-                        nT = need2
-                    it2 = (n + cutlass.Int32(BLK - 1)) // cutlass.Int32(BLK)
-                    if cutlass.const_expr(self.det):
-                        det_lo = cutlass.Uint32(0xFFFFFFFF) - (
-                            cutlass.Uint32(n) - cutlass.Uint32(1)
-                        )  # ~idx >= 2^32 - n
-                        det_hi = cutlass.Uint32(0xFFFFFFFF)
-                        det_need = need2
-                        det_thr = cutlass.Int64(-1)
-                        det_sh = cutlass.Uint32(0)
-                        det_ph = cutlass.Int32(1)
-                        if need2 > cutlass.Int32(0):
-                            if m2 > need2:
-                                det_ph = cutlass.Int32(0)
-                        if det_ph == cutlass.Int32(0):
-                            if m2 == n:  # every valid position ties: take the first L positions
-                                det_thr = cutlass.Int64(
-                                    cutlass.Uint32(0xFFFFFFFF)
-                                    - cutlass.Uint32(cutlass.Int32(0) + need2 - cutlass.Int32(1))
-                                ) - cutlass.Int64(1)
-                                det_ph = cutlass.Int32(1)
-                        while det_ph <= cutlass.Int32(1):
-                            if det_ph == cutlass.Int32(0):
-                                det_d = cutlass.Uint32(det_hi) - cutlass.Uint32(det_lo)
-                                det_bw = cutlass.Int32(32) - C.clz_i32(
-                                    cutlass.Int32(det_d | cutlass.Uint32(1))
-                                )
-                                det_s = det_bw - cutlass.Int32(self.lb)
-                                if det_s < cutlass.Int32(0):
-                                    det_s = cutlass.Int32(0)
-                                det_sh = cutlass.Uint32(det_s)
-                                if tidx < cutlass.Int32(NBS):
-                                    s_hist[tidx] = cutlass.Int32(0)
-                                cute.arch.barrier()  # ---- barrier (det level clear) ----
-                            dc1 = cutlass.Int32(0)  # CLUS FAST: class counts, pass 1
-                            dc2 = cutlass.Int32(0)
-                            it = cutlass.Int32(0)
-                            while it < it2:
-                                i = it * cutlass.Int32(BLK) + tidx
-                                p1 = cutlass.Int32(0)
-                                p2 = cutlass.Int32(0)
-                                if i < n:
-                                    uq = C.fkey(C.ldg_f32(x_addr, i))
-                                    iu = cutlass.Int64(uq)
-                                    if iu > ethr:
-                                        p1 = cutlass.Int32(1)
-                                    if tie_m != cutlass.Int32(0):
-                                        if iu == ethr:
-                                            det_u = cutlass.Uint32(0xFFFFFFFF) - cutlass.Uint32(i)
-                                            if det_ph == cutlass.Int32(0):
-                                                if cutlass.Uint32(det_u) >= cutlass.Uint32(det_lo):
-                                                    if cutlass.Uint32(det_u) <= cutlass.Uint32(
-                                                        det_hi
-                                                    ):
-                                                        det_b = (
-                                                            cutlass.Uint32(det_u)
-                                                            - cutlass.Uint32(det_lo)
-                                                        ) >> cutlass.Uint32(det_sh)
-                                                        if det_b > cutlass.Uint32(NBS - 1):
-                                                            det_b = cutlass.Uint32(NBS - 1)
-                                                        C.atomic_add_cta(
-                                                            s_hist.iterator + cutlass.Int32(det_b),
-                                                            cutlass.Int32(1),
-                                                        )
-                                            else:
-                                                if cutlass.Int64(cutlass.Uint32(det_u)) > det_thr:
-                                                    p2 = cutlass.Int32(1)
-                                if det_ph == cutlass.Int32(1):
-                                    dc1 = dc1 + p1
-                                    dc2 = dc2 + p2
-                                it = it + cutlass.Int32(1)
-                            if det_ph == cutlass.Int32(1):
-                                s1_, s2_ = C.warp_incl_scan_add2(dc1, dc2, lane)
-                                if lane == cutlass.Int32(31):
-                                    s_ws[wid] = s1_
-                                    s_wmn[wid] = cutlass.Uint32(s2_)
-                                cute.arch.barrier()  # DET CLUS: warp totals published
-                                v1_ = cutlass.Int32(0)
-                                v2_ = cutlass.Int32(0)
-                                if lane < cutlass.Int32(NW):
-                                    v1_ = s_ws[lane]
-                                    v2_ = cutlass.Int32(s_wmn[lane])
-                                i1_, i2_ = C.warp_incl_scan_add2(v1_, v2_, lane)
-                                p1e = (
-                                    cute.arch.shuffle_sync(i1_, wid)
-                                    - cute.arch.shuffle_sync(v1_, wid)
-                                    + (s1_ - dc1)
-                                )
-                                p2e = (
-                                    cute.arch.shuffle_sync(i2_, wid)
-                                    - cute.arch.shuffle_sync(v2_, wid)
-                                    + (s2_ - dc2)
-                                )
-                                it = cutlass.Int32(0)
-                                while it < it2:
-                                    i = it * cutlass.Int32(BLK) + tidx
-                                    p1 = cutlass.Int32(0)
-                                    p2 = cutlass.Int32(0)
-                                    if i < n:
-                                        uq = C.fkey(C.ldg_f32(x_addr, i))
-                                        iu = cutlass.Int64(uq)
-                                        if iu > ethr:
-                                            p1 = cutlass.Int32(1)
-                                        if tie_m != cutlass.Int32(0):
-                                            if iu == ethr:
-                                                det_u = cutlass.Uint32(0xFFFFFFFF) - cutlass.Uint32(
-                                                    i
-                                                )
-                                                if det_ph == cutlass.Int32(0):
-                                                    if cutlass.Uint32(det_u) >= cutlass.Uint32(
-                                                        det_lo
-                                                    ):
-                                                        if cutlass.Uint32(det_u) <= cutlass.Uint32(
-                                                            det_hi
-                                                        ):
-                                                            det_b = (
-                                                                cutlass.Uint32(det_u)
-                                                                - cutlass.Uint32(det_lo)
-                                                            ) >> cutlass.Uint32(det_sh)
-                                                            if det_b > cutlass.Uint32(NBS - 1):
-                                                                det_b = cutlass.Uint32(NBS - 1)
-                                                            C.atomic_add_cta(
-                                                                s_hist.iterator
-                                                                + cutlass.Int32(det_b),
-                                                                cutlass.Int32(1),
-                                                            )
-                                                else:
-                                                    if (
-                                                        cutlass.Int64(cutlass.Uint32(det_u))
-                                                        > det_thr
-                                                    ):
-                                                        p2 = cutlass.Int32(1)
-                                    if p1 != cutlass.Int32(0):
-                                        if p1e < nA:
-                                            out_row[p1e] = i
-                                        p1e = p1e + cutlass.Int32(1)
-                                    if p2 != cutlass.Int32(0):
-                                        if p2e < nT:
-                                            out_row[nA + p2e] = i
-                                        p2e = p2e + cutlass.Int32(1)
-                                    it = it + cutlass.Int32(1)
-                            if det_ph == cutlass.Int32(0):
-                                cute.arch.barrier()  # ---- barrier (det level hist) ----
-                                C.scan_cross(
-                                    s_hist,
-                                    s_ws,
-                                    det_need,
-                                    tidx,
-                                    s_res,
-                                    cutlass.Int32(0),
-                                    blk=BLK,
-                                    nb=NBS,
-                                    two=False,
-                                )
-                                cute.arch.barrier()  # ---- barrier (det level scan) ----
-                                det_need = det_need - s_res[C.RES_ABOVE]
-                                det_m = s_res[C.RES_M]
-                                det_bin = s_res[C.RES_B]
-                                det_nlo = cutlass.Uint32(det_lo) + (
-                                    cutlass.Uint32(det_bin) << cutlass.Uint32(det_sh)
-                                )
-                                if det_bin != cutlass.Int32(NBS - 1):
-                                    det_top = det_nlo + (
-                                        (cutlass.Uint32(1) << cutlass.Uint32(det_sh))
-                                        - cutlass.Uint32(1)
-                                    )
-                                    # clamped top edge: the ~index range starts at 2^32 - n,
-                                    # so the top bin can wrap past 2^32 - 1
-                                    if cutlass.Uint32(det_top) >= cutlass.Uint32(det_nlo):
-                                        if cutlass.Uint32(det_top) < cutlass.Uint32(det_hi):
-                                            det_hi = det_top
-                                det_lo = det_nlo
-                                if det_need == det_m:
-                                    det_thr = cutlass.Int64(cutlass.Uint32(det_lo)) - cutlass.Int64(
-                                        1
-                                    )
-                                    det_ph = cutlass.Int32(1)
-                                elif cutlass.Uint32(det_lo) >= cutlass.Uint32(det_hi):
-                                    det_thr = cutlass.Int64(cutlass.Uint32(det_lo)) - cutlass.Int64(
-                                        1
-                                    )
-                                    det_ph = cutlass.Int32(1)
-                            else:
-                                det_ph = cutlass.Int32(2)
-                    else:
-                        it = cutlass.Int32(0)
-                        while it < it2:
-                            i = it * cutlass.Int32(BLK) + tidx
-                            p1 = cutlass.Int32(0)
-                            p2 = cutlass.Int32(0)
-                            if i < n:
-                                uq = C.fkey(C.ldg_f32(x_addr, i))
-                                iu = cutlass.Int64(uq)
-                                if iu > ethr:
-                                    p1 = cutlass.Int32(1)
-                                if tie_m != cutlass.Int32(0):
-                                    if iu == ethr:
-                                        p2 = cutlass.Int32(1)
-                            self._ballot_pair_emit(
-                                p1, p2, i, cutlass.Int32(0), nA, nA, nT, out_row, s_scal, lane
-                            )
-                            it = it + cutlass.Int32(1)
+                elif cutlass.const_expr(
+                    not self.det or self.cs not in (2, 4)
+                ) or degen != cutlass.Int32(2):
+                    skip = cutlass.Int32(0)
+                    if cutlass.const_expr(self.det and self.cs in (2, 4)):
+                        skip = degen - cutlass.Int32(1)
+                    C.tie_degen_row(
+                        x_addr + cutlass.Int64(skip) * cutlass.Int64(4),
+                        n - skip,
+                        k,
+                        out_row,
+                        s_hist,
+                        s_res,
+                        s_wmn,
+                        s_wmx,
+                        sbase,
+                        tidx,
+                        lane,
+                        BLK,
+                        NBS,
+                        self.cbuf_bytes,
+                        1,  # BLK=1024 at the 64-register wall: one vector per lane
+                    )
+                    if skip > cutlass.Int32(0):
+                        kept = (k + cutlass.Int32(3)) & cutlass.Int32(~3)
+                        j = tidx
+                        while j < k:
+                            idx = out_row[j]
+                            if idx >= kept:
+                                out_row[j] = idx + skip
+                            j = j + cutlass.Int32(BLK)
 
     # ------------------------------------------------------------------
     # host launcher: grid dim3(CS, b) + cluster (CS,1,1);

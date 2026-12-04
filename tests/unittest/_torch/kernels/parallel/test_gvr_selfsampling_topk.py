@@ -468,6 +468,128 @@ def test_selfsampling_topk_varlen_values():
     _run_varlen_case([40000, 1900], 2, 4, 512, seed=5, with_values=True)
 
 
+def _order_keys(values):
+    """The kernels' total order on fp32 (sign-aware bit key, +0.0 above -0.0), held in int64."""
+    bits = values.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    return torch.where(bits >= 0x80000000, 0xFFFFFFFF - bits, bits | 0x80000000)
+
+
+def _fill_tie_row(row, n, pattern, gen, top_k):
+    """Rows whose K-th score sits in a tie class of most of the row (unwritten KV pages score 0)."""
+    row[:n] = 0.0
+    if pattern == "zero_prefix":  # generated tokens only at the end of the row
+        tail = min(1500, n // 8)
+        row[n - tail : n] = torch.randn(tail, generator=gen, device=_DEV)
+    elif pattern == "few_above":  # a third of the top-K above the tie class, anywhere
+        pos = torch.randperm(n, generator=gen, device=_DEV)[: top_k // 3]
+        row[pos] = 1.0
+
+
+@pytest.mark.parametrize("deterministic", [False, True], ids=["default", "det"])
+@pytest.mark.parametrize("pattern", ["equal", "zero_prefix", "few_above"])
+@pytest.mark.parametrize(
+    "kv,next_n,cr,top_k",
+    [
+        ([180000] * 8, 5, 1, 2048),  # one CTA per row
+        ([180000], 5, 1, 2048),  # SPLIT: the last CTA runs the whole-row path
+        ([180000] * 30, 5, 1, 2048),  # 150 rows: 512-thread CTAs
+        # n = 150000 rows: the first index level's top bin (the smallest indices) is partial
+        ([600001, 1048512], 2, 4, 512),
+        ([1048512] * 16, 2, 4, 512),  # 4-CTA clusters: rank 0 runs the whole-row path
+        ([1048512] * 32, 2, 4, 1024),  # 2-CTA clusters
+    ],
+    ids=[
+        "k2048_rows40",
+        "k2048_split",
+        "k2048_rows150",
+        "k512_cr4_split",
+        "k512_clus4",
+        "k1024_clus2",
+    ],
+)
+def test_selfsampling_topk_varlen_tie_heavy_rows(kv, next_n, cr, top_k, pattern, deterministic):
+    """A K-th score inside a tie class of most of the row (whole-row degenerate path): the
+    default build returns the top-K values; the deterministic build returns the smallest
+    tied indices, identically on every launch."""
+    rows = len(kv) * next_n
+    n_r = [(kv[r // next_n] - next_n + (r % next_n) + 1) // cr for r in range(rows)]
+    npad = (max(n_r) + 63) // 64 * 64
+    gen = torch.Generator(device=_DEV).manual_seed(rows + top_k)
+    logits = torch.full((rows, npad), 3e38, dtype=torch.float32, device=_DEV)
+    for r in range(rows):
+        _fill_tie_row(logits[r], n_r[r], pattern, gen, top_k)
+    kv_lens = torch.tensor(kv, dtype=torch.int32, device=_DEV)
+    launches = []
+    for _ in range(2 if deterministic else 1):
+        indices = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+        ss_host.run_varlen(
+            logits, kv_lens, indices, next_n=next_n, compress_ratio=cr, deterministic=deterministic
+        )
+        launches.append(indices)
+    torch.cuda.synchronize()
+    if deterministic:
+        assert torch.equal(launches[0], launches[1]), "deterministic launches differ"
+    indices = launches[0]
+    for r in range(rows):
+        n = n_r[r]
+        idx = indices[r].to(torch.int64)
+        assert int(idx.min()) >= 0 and int(idx.max()) < n, f"row {r}: index out of range"
+        assert int(torch.unique(idx).numel()) == top_k, f"row {r}: duplicate indices"
+        ref = torch.sort(-_order_keys(logits[r, :n]), stable=True).indices[:top_k]
+        if deterministic:
+            assert torch.equal(torch.sort(idx).values, torch.sort(ref).values), (
+                f"row {r}: not the smallest tied indices"
+            )
+        else:
+            got = torch.sort(logits[r, idx] + 0.0, descending=True).values
+            want = torch.sort(logits[r, ref] + 0.0, descending=True).values
+            assert torch.equal(got, want), f"row {r} inexact"
+
+
+@pytest.mark.parametrize("rest", ["distinct", "ties"])
+@pytest.mark.parametrize(
+    "rows,top_k",
+    [(32, 2048), (2, 512)],
+    ids=["k2048_rows32", "k512_split"],
+)
+def test_selfsampling_topk_varlen_det_ties_at_row_start(rows, top_k, rest):
+    """Deterministic tie break inside the first index level's top bin.
+
+    The K-th score is a tie class at the smallest indices [0, 400) of rows of n = 2^17 + 400
+    (the rest below it, or tied with it too), and half of those 400 ties are wanted. The index
+    range [2^32 - n, 2^32 - 1] is n wide, so its top bin of 1024 indices is partial: an index
+    narrowing that wrapped its upper bound past 2^32 kept more ties than wanted and returned a
+    launch-dependent set.
+    """
+    ties, need = 400, 200
+    n = (1 << 17) + ties
+    npad = (n + 63) // 64 * 64
+    gen = torch.Generator(device=_DEV).manual_seed(n + top_k)
+    logits = torch.full((rows, npad), 3e38, dtype=torch.float32, device=_DEV)
+    for r in range(rows):
+        if rest == "ties":
+            logits[r, :n] = 0.0
+        else:
+            logits[r, :n] = -1.0 - torch.rand(n, generator=gen, device=_DEV)
+        logits[r, :ties] = 0.0
+        pos = ties + torch.randperm(n - ties, generator=gen, device=_DEV)[: top_k - need]
+        logits[r, pos] = 1.0 + torch.rand(top_k - need, generator=gen, device=_DEV)
+    kv_lens = torch.full((rows,), n, dtype=torch.int32, device=_DEV)
+    launches = []
+    for _ in range(2):
+        indices = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+        ss_host.run_varlen(logits, kv_lens, indices, deterministic=True)
+        launches.append(indices)
+    torch.cuda.synchronize()
+    assert torch.equal(launches[0], launches[1]), "deterministic launches differ"
+    for r in range(rows):
+        ref = torch.sort(-_order_keys(logits[r, :n]), stable=True).indices[:top_k]
+        got = launches[0][r].to(torch.int64)
+        assert torch.equal(torch.sort(got).values, torch.sort(ref).values), (
+            f"row {r}: not the smallest tied indices"
+        )
+
+
 @pytest.mark.parametrize(
     "rows,base,step,top_k",
     [
@@ -3340,6 +3462,117 @@ def _check_low_varlen_exact(
         if output_values is not None:
             assert torch.equal(output_values[row, :count], gathered.float())
             assert bool((output_values[row, count:] == torch.finfo(torch.float32).min).all())
+
+
+@_LOW_DTYPE_PARAMS
+def test_selfsampling_topk_low_precision_tie_rows(dtype: torch.dtype) -> None:
+    """A packed vector can cross the valid boundary on any of the five decode steps."""
+    batch, next_n, k, width = 32, 5, 2048, 180032
+    kv = [180003, 65539, k + 3, 4] * (batch // 4)
+    lengths = [max(0, n - next_n + j + 1) for n in kv for j in range(next_n)]
+    logits = torch.full((batch * next_n, width), float("inf"), dtype=dtype, device=_DEV)
+    for r, n in enumerate(lengths):
+        row = logits[r, :n]
+        row.zero_()
+        if r % next_n == 1 and n:
+            row[-15:] = 2
+        elif r % next_n == 2 and n:
+            row[::17] = -0.0
+            row[-1] = float("inf")
+        elif r % next_n == 3 and n:
+            row[0] = -1
+            row[7::37] = 1
+        elif r % next_n == 4 and n:
+            row[1::2] = -float("inf")
+            row[3::71] = 1
+    lens = torch.tensor(kv, device=_DEV, dtype=torch.int32)
+    indices = torch.full((batch * next_n, k), -7, dtype=torch.int32, device=_DEV)
+    values = torch.full((batch * next_n, k + 13), 7.0, device=_DEV)
+
+    def run():
+        ss_host.run_varlen(
+            logits, lens, indices, max_seq_len=width, next_n=next_n, compress_ratio=1, values=values
+        )
+
+    run()
+    _check_low_varlen_exact(logits, indices, lengths, values)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    shorter = [min(n, k + 11) for n in kv]
+    lens.copy_(torch.tensor(shorter, dtype=torch.int32, device=_DEV))
+    graph.replay()
+    lengths = [max(0, n - next_n + j + 1) for n in shorter for j in range(next_n)]
+    _check_low_varlen_exact(logits, indices, lengths, values)
+
+
+def test_selfsampling_bf16_cluster_long_zero_prefix_replay() -> None:
+    """A zero sample can hide winners in either CTA, a partial vector, or the padded tail."""
+    batch, next_n, cr, k, width = 32, 2, 4, 512, 262144
+    kv = [width * cr - 64, width * cr - 17, (k + 1) * cr, 0] * (batch // 4)
+    lens = torch.tensor(kv, device=_DEV, dtype=torch.int32)
+    logits = torch.empty((batch * next_n, width), dtype=torch.bfloat16, device=_DEV)
+    indices = torch.full((batch * next_n, k), -7, dtype=torch.int32, device=_DEV)
+    values = torch.full((batch * next_n, k + 1), 7.0, device=_DEV)
+
+    def fill(lengths: list[int], step: int) -> None:
+        logits.fill_(float("inf"))
+        for r, n in enumerate(lengths):
+            row = logits[r, :n]
+            row.zero_()
+            if not n:
+                continue
+            pattern = (r // 2 + r % 2 + step) % 10
+            if pattern == 1:
+                row[-1] = float("inf")
+            elif pattern == 2:
+                row[n // 2] = 2.0
+                row[min(n - 1, 8199)] = 3.0
+            elif pattern == 3:
+                row[-min(n, 1500) :: 3] = 1.0
+            elif pattern == 4:
+                row[::3] = -0.0
+                row[19::397] = 1.0
+            elif pattern == 5:
+                row[0] = -float("inf")
+                row[1::467] = 1.0
+            elif pattern == 6:
+                row.fill_(-0.0)
+                row[n // 4] = float("inf")
+            elif pattern in (7, 8):
+                # Aligned 7680- and 7688-score windows straddle the 8196-record staging limit.
+                row[0] = 1.0
+                row[min(n - 1, 7679 + (pattern - 7) * 8)] = 2.0
+            elif pattern == 9:
+                row[n // 8 : n // 8 + 600] = 1.0
+                row[3 * n // 4 : 3 * n // 4 + 600] = 2.0
+
+    def run() -> None:
+        ss_host.run_varlen(
+            logits,
+            lens,
+            indices,
+            max_seq_len=width * cr,
+            next_n=next_n,
+            compress_ratio=cr,
+            values=values,
+        )
+
+    lengths = _bf16_varlen_lengths(kv, next_n, cr, width)
+    fill(lengths, 0)
+    run()
+    _check_low_varlen_exact(logits, indices, lengths, values)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    kv = kv[1:] + kv[:1]
+    lens.copy_(torch.tensor(kv, dtype=torch.int32, device=_DEV))
+    lengths = _bf16_varlen_lengths(kv, next_n, cr, width)
+    fill(lengths, 1)
+    indices.fill_(-7)
+    values.fill_(7.0)
+    graph.replay()
+    _check_low_varlen_exact(logits, indices, lengths, values)
 
 
 def _routes_as_picked() -> bool:
