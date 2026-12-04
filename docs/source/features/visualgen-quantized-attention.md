@@ -14,6 +14,7 @@ This feature is in **beta** stage. APIs, supported models, and optimization opti
 - [FP8 and MXFP8 in the cuDNN Backend](#fp8-and-mxfp8-in-the-cudnn-backend)
 - [MXFP8 and NVFP4 in the `CUTEDSL` and `FlashInfer` backends](#mxfp8-and-nvfp4-in-the-cutedsl-and-flashinfer-backends)
 - [DeCo-Attention in the `CUTEDSL` backend](#deco-attention-in-the-cutedsl-backend)
+  - [Tuning DeCo-Attention](#tuning-deco-attention)
 - [Layer and step exclusions](#layer-and-step-exclusions)
 - [Interaction With Other Features](#interaction-with-other-features)
 
@@ -63,7 +64,7 @@ Video quality is generally more sensitive to BMM1 accuracy than BMM2 accuracy, s
 - The `CUDNN` backend requires Q/K and V to use the same format. Use `fp8` for per-tensor scaling or `mxfp8` for block scaling.
 - For VC-Attention (`algorithm: vc_attention`), `repair_budget: 0.005` (0.5% of the tokens as repair rows) runs faster than the default tile means at unchanged quality; `0.005` to `0.02` is the useful range.
 - For `CUTEDSL` MXFP8 or NVFP4 recipes, `v_scale_granularity: per_channel` uses a separate V scale per head and channel, while `v_scale_granularity: per_tensor` uses one tensor-wide V scale. Try the per-channel variant when the tensor-wide scale loses quality.
-- DeCo-Attention (`algorithm: deco_attention`) defaults to FP8 PV on all supported GPUs, including RTX Blackwell. On SM120, set `v_dtype: nvfp4` to run the PV product in 4 bits.
+- DeCo-Attention (`algorithm: deco_attention`) defaults to a shared basis and FP8 PV on all supported GPUs, including RTX Blackwell. See [Tuning DeCo-Attention](#tuning-deco-attention) for quality and latency trade-offs.
 
 After a recipe meets the quality target, benchmark its end-to-end throughput with the production workload.
 
@@ -348,7 +349,7 @@ The two terms share the compensation channels that the kernels of the GPU offer:
 | SM100, SM103, SM120 | at most 64 | `32` / `32` |
 | SM107 | at most 128 | `64` / `64` |
 
-- **Channels and bases.** Each residual uses a multiple of 16 channels. Set either count to zero to drop that term. The default `basis: shared` uses one eigendecomposition of the sum of the trace-normalized Q and K Gram matrices for both residuals. With `basis: separate`, each residual uses the leading directions of the other operand's Gram matrix. Using two bases often improved video fidelity in the ablation and requires a second eigendecomposition when both terms are active.
+- **Channels and bases.** Each residual uses a multiple of 16 channels. Set either count to zero to drop that term. The default `basis: shared` uses one eigendecomposition of the sum of the trace-normalized Q and K Gram matrices for both residuals. With `basis: separate`, each residual uses the leading directions of the other operand's Gram matrix.
 - **Sampling.** For a padded sequence of length `S`, the default budget is `min(S, max(1024, floor(S / 64)))`. For example, with 65,536 positions, 200 valid text or audio tokens and sufficient visual tokens, each Gram matrix uses 1,024 visual rows and all 200 text or audio rows. Padding is excluded from both groups.
 
 **Configuration.**
@@ -375,7 +376,17 @@ attention_config:
     algorithm: deco_attention
 ```
 
-For a packed multimodal model, setting `visual_weight: 0.8` under `quant_attention_config` gives visual tokens 80% and the pooled text and audio tokens 20%. On a video-only model, any accepted value gives video 100%.
+### Tuning DeCo-Attention
+
+Start with the minimal YAML above and check that the target layer runs DeCo. Self-attention below 8,192 tokens uses `VANILLA`. Compare each change against the default using the same prompts, seeds, resolution and denoising steps. Measure LPIPS against BF16 and time both preparation and the full self-attention call.
+
+| Goal | What to change under `quant_attention_config` |
+|---|---|
+| Improve video fidelity | Leave `q_channels` and `k_channels` at the GPU defaults. Total compensation channels had the largest effect on video LPIPS in the ablations, and an even split worked well. To tune further, try `basis: separate` at the same channel counts and sample rates. It often lowered video LPIPS and costs a second eigensolve when both terms are active. |
+| Reduce preparation time | Keep `basis: shared` and lower `q_sample_rate` and `k_sample_rate` together. With the default `min_sample_rows: 1024`, halving both rates from 1/64 to `0.0078125` (1/128) cuts each sample budget from 2,048 to 1,024 at a padded length of 131,072. At 65,536 both rates give 1,024. A smaller budget there also requires lowering the floor. |
+| Change the balance in joint attention | When both groups are present and tagged, the default gives visual rows 70% and pooled text/audio rows 30%. Set `visual_weight: 0.8` for an 80/20 split, or lower the weight to give text/audio more influence on the basis. A single valid group gets 100%, as video does in Wan2.2 self-attention. |
+| Try a narrower QK product on Rubin (SM107) | Set `q_channels: 32` and `k_channels: 32` to take the product from the default 256 channels to 192. Compare full attention latency and LPIPS on the target workload. |
+| Prioritize throughput on RTX Blackwell (SM120) | Try `v_dtype: nvfp4`. Compare outputs per second at your production batch size and LPIPS against the `v_dtype: fp8` default. |
 
 For the earlier channel, format and sampling settings on **untagged** sequences, use `v_dtype: fp8`, `q_channels: 32`, `k_channels: 32`, `basis: shared`, both sample rates of `0.00390625` (1/256), and `min_sample_rows: null`.
 
