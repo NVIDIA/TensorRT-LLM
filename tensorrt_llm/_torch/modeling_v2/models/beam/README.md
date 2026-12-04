@@ -165,9 +165,9 @@ The Python NIXL transceiver moves each request's KV cache, including the drafter
 layers, plus the draft-context cursor. The generation worker continues from that
 state without replaying the target prompt. Peer checks compare checkpoint
 manifests, layout, cache layers and scale digests; they do not hash all weight
-bytes, so provision identical checkpoint contents on both workers. Both workers
-must keep the drafter's layers in the target's cache (the default); with
-`TRTLLM_DISAGG_SHARED_DRAFT_KV=0` they refuse to start. Omit `speculative_config`
+bytes, so provision identical checkpoint contents on both workers. Before starting
+the prefill and decode workers, export `TRTLLM_DISAGG_SHARED_DRAFT_KV=1` on both
+nodes so the drafter's layers travel with the target's cache. Omit `speculative_config`
 on both workers for ordinary decoding.
 
 **Limits:** greedy outputs can differ between batch sizes, between fresh and

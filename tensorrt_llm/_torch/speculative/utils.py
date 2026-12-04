@@ -900,11 +900,11 @@ def get_disagg_handoff_kwargs(model_engine, kv_cache_manager,
         if getattr(model_engine.model, "supports_draft_kv_transfer", False):
             if not holds_draft:
                 raise ValueError(
-                    "the model's disaggregated handoff carries the drafter's context, "
-                    "which needs the drafter's KV layers in the target's KV cache "
-                    "manager; this engine keeps a separate draft KV cache. Run DFlash "
-                    "with attention_backend TRTLLM and without "
-                    "TRTLLM_DISAGG_SHARED_DRAFT_KV=0 on both workers.")
+                    "The drafter's context must travel in the target's KV cache, "
+                    "but this engine keeps a separate draft KV cache. "
+                    "Set DFlash attention_backend to TRTLLM and export "
+                    "TRTLLM_DISAGG_SHARED_DRAFT_KV=1 on both the prefill and decode workers."
+                )
             transfer_kwargs["verify_draft_page_reuse"] = True
     elif (cache_transceiver_config.transceiver_runtime == "PYTHON"
           and model_engine.spec_config is not None
