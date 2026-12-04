@@ -8537,6 +8537,10 @@ class PyExecutor:
                 mgr.impl.adjust()
             except OutOfPagesError as e:
                 logger.warning(f"KV pool adjust() failed: {e!r}")
+            finally:
+                # Block indices of running requests may have been rewritten (a failed adjust()
+                # can have moved some): the next steady decode step must copy the block table.
+                mgr.invalidate_batch_block_table_keys()
             if getattr(self, "_enable_remote_tail_adp", False):
                 # adjust_needs_suspend is decided per rank, and a rank can be here on a peer's
                 # need. A peer that suspended gathers the reserved row below, so this rank joins
@@ -8556,6 +8560,9 @@ class PyExecutor:
             mgr.impl.adjust()
         except OutOfPagesError as e:
             logger.warning(f"KV pool adjust() failed: {e!r}")
+        finally:
+            # Resumed requests can get any block back on another page.
+            mgr.invalidate_batch_block_table_keys()
 
         remote_tail_adp = getattr(self, "_enable_remote_tail_adp", False)
         if remote_tail_adp:

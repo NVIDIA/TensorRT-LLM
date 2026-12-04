@@ -11443,13 +11443,22 @@ class KVCacheManagerV2(BaseResourceManager):
     # most one block and the rewind of its rejected drafts frees at most one, so only the last block can come back
     # on another page; two cover any step of fewer than two blocks' tokens.
     _BLOCK_TABLE_KEY_TAIL_BLOCKS = 2
+    # Part of every batch_block_table_key; invalidate_batch_block_table_keys bumps it (per instance).
+    _block_table_generation = 0
+
+    def invalidate_batch_block_table_keys(self) -> None:
+        """Make every batch_block_table_key computed so far stale. Called after a pool rebalance's
+        adjust(): it can move any block of an active request, so a key over the trailing blocks
+        alone could match a device table that still names the old page."""
+        self._block_table_generation += 1
 
     def batch_block_table_key(self, request_ids: List[int]) -> Optional[tuple]:
         """Key of the rows ``copy_batch_block_offsets`` writes for ``request_ids``: equal keys mean an identical
         copy for a batch of fewer than two blocks' tokens per request and step. Per request: its block count and
-        the page indices of its last blocks (beam 0). None where the device table is not a plain copy of the host
-        table (per-layer page tables, sparse KV offload) or blocks can change otherwise (block or scratch reuse, a
-        finite attention window freeing earlier blocks, other beams)."""
+        the page indices of its last blocks (beam 0), and for the batch the block-table generation, which a pool
+        rebalance bumps (it can move earlier blocks too). None where the device table is not a plain copy of the
+        host table (per-layer page tables, sparse KV offload) or blocks can change otherwise (block or scratch
+        reuse, a finite attention window freeing earlier blocks, other beams)."""
         if (
             self.enable_swa_scratch_reuse
             or self.enable_block_reuse
@@ -11472,7 +11481,7 @@ class KVCacheManagerV2(BaseResourceManager):
             row = self.index_mapper.get_index(request_id) * self.max_beam_width
             first = max(0, num_blocks - self._BLOCK_TABLE_KEY_TAIL_BLOCKS)
             keys.append((num_blocks, host[:, row, 0, first:num_blocks].tobytes()))
-        return tuple(keys)
+        return (self._block_table_generation, tuple(keys))
 
     @staticmethod
     def _derive_reuse_salt(cache_salt: str | None) -> str | None:

@@ -339,6 +339,19 @@ def test_block_key_sees_a_reallocated_last_block():
     assert m.batch_block_table_key([5, 6]) is None
 
 
+def test_block_key_changes_when_a_rebalance_may_have_moved_earlier_blocks():
+    """A pool rebalance can move a request's earlier block while its block count and last pages stay
+    the same; the key must still change, or the steady step reuses a table naming the old page."""
+    m = _manager()
+    _add(m, 5, 2, [7, 8, 9])
+    key = m.batch_block_table_key([5])
+    _add(m, 5, 2, [12, 8, 9])  # in-place relocation moved block 0
+    m.invalidate_batch_block_table_keys()
+    moved = m.batch_block_table_key([5])
+    assert moved is not None and moved != key
+    assert m.batch_block_table_key([5]) == moved
+
+
 @pytest.mark.parametrize("change", ["window", "beams"])
 def test_block_key_unavailable_where_earlier_blocks_or_other_beams_change(change):
     m = _manager()
@@ -512,7 +525,7 @@ def _repage_last_block(manager, request, other):
         after = manager.batch_block_table_key([rid])
         if after != before:
             break
-    assert after[0][0] == before[0][0] and after != before
+    assert after[1][0][0] == before[1][0][0] and after != before
 
 
 def _previous_step_tensors(gen, t, num_slots=8):
