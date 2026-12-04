@@ -25,6 +25,7 @@ from tensorrt_llm._torch.modules.mxfp8_swapab import (
     tma_padded_row_target,
 )
 from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter
+from tensorrt_llm.logger import logger
 
 
 @cache
@@ -376,23 +377,26 @@ class _FP8QueryTactic(NamedTuple):
     b_evict_first: bool = False
     early_pdl_mode: int = 0
     pdl_prefetch_b: int = 0
+    min_rows: int = 1
+    max_rows: int | None = None
 
 
-# Curated Low-M / Mid-M / High-M (M693 / Hi-Proj / C285) FP8 Q-B persistent CuTe DSL tactics.
+# Curated Low-M / Mid-M / High-M FP8 Q-B persistent CuTe DSL tactics.
+# Indices are stable for AutoTuner JSON cache serialization (append-only).
 _FP8_QUERY_TACTICS: tuple[_FP8QueryTactic, ...] = (
     # Low-M (m <= 128)
-    _FP8QueryTactic((128, 256), (1, 1), 1, True, True, 0, 0),
-    _FP8QueryTactic((128, 256), (1, 1), 1, True, True, 1, 4),
-    _FP8QueryTactic((128, 128), (1, 1), 1, True, True, 0, 0),
-    _FP8QueryTactic((128, 128), (1, 1), 1, True, True, 1, 4),
-    # Mid-M / High-M (m > 128, including M693 256x192 / 256x256 sw=4 and long-prefill 4x1)
-    _FP8QueryTactic((128, 128), (1, 1), 1, True, False, 0, 0),
-    _FP8QueryTactic((256, 192), (2, 1), 1, True, True, 0, 0),
-    _FP8QueryTactic((256, 192), (2, 1), 1, True, False, 0, 4),
-    _FP8QueryTactic((256, 256), (2, 1), 1, True, False, 0, 0),
-    _FP8QueryTactic((256, 256), (2, 1), 4, True, False, 0, 0),
-    _FP8QueryTactic((256, 256), (2, 1), 8, False, False, 0, 0),
-    _FP8QueryTactic((256, 192), (4, 1), 32, False, False, 0, 0),
+    _FP8QueryTactic((128, 256), (1, 1), 1, True, True, 0, 0, min_rows=1, max_rows=128),
+    _FP8QueryTactic((128, 256), (1, 1), 1, True, True, 1, 4, min_rows=1, max_rows=128),
+    _FP8QueryTactic((128, 128), (1, 1), 1, True, True, 0, 0, min_rows=1, max_rows=128),
+    _FP8QueryTactic((128, 128), (1, 1), 1, True, True, 1, 4, min_rows=1, max_rows=128),
+    # Mid-M 1-CTA option (256 < m <= 384) and 2-CTA / 4-CTA High-M persistent schedules
+    _FP8QueryTactic((128, 128), (1, 1), 1, True, False, 0, 0, min_rows=257, max_rows=384),
+    _FP8QueryTactic((256, 192), (2, 1), 1, True, True, 0, 0, min_rows=129),
+    _FP8QueryTactic((256, 192), (2, 1), 1, True, False, 0, 4, min_rows=129),
+    _FP8QueryTactic((256, 256), (2, 1), 1, True, False, 0, 0, min_rows=129),
+    _FP8QueryTactic((256, 256), (2, 1), 4, True, False, 0, 0, min_rows=1024),
+    _FP8QueryTactic((256, 256), (2, 1), 8, False, False, 0, 0, min_rows=4096),
+    _FP8QueryTactic((256, 192), (4, 1), 32, False, False, 0, 0, min_rows=4096),
 )
 
 
@@ -462,6 +466,15 @@ def _run_fp8_query_gemm(
         active,
     )
     if key not in store and torch.cuda.is_current_stream_capturing():
+        logger.warning(
+            "[CSA2] Skipping fp8_query_gemm during CUDA graph capture: uncompiled kernel for "
+            "tile=%s cluster=%s shape=(m=%d, n=%d, k=%d)",
+            tile,
+            cluster,
+            m,
+            n,
+            k,
+        )
         return False
     target_m = tma_padded_row_target(m)
     m_exec = (
@@ -569,21 +582,10 @@ class FP8QueryGemmRunner(TunableRunner):
         n = weight.shape[0]
         valid: list[int] = []
         for idx, tactic in enumerate(_FP8_QUERY_TACTICS):
-            tile, cluster = tactic.tile, tactic.cluster
-            if m <= 128:
-                if tile[0] > 128 or (tile[1] == 256 and n % 256 != 0):
-                    continue
-                if idx == 4:
-                    continue
-            else:
-                if tile[0] <= 128 and not (256 < m <= 384 and idx == 4):
-                    continue
-                if cluster[0] >= 4 and m < 4096:
-                    continue
-                if tactic.swizzle_size >= 8 and m < 4096:
-                    continue
-                if tactic.swizzle_size == 4 and m < 1024:
-                    continue
+            if m < tactic.min_rows or (tactic.max_rows is not None and m > tactic.max_rows):
+                continue
+            if tactic.tile[1] == 256 and n % 256 != 0:
+                continue
             valid.append(idx)
         return valid
 

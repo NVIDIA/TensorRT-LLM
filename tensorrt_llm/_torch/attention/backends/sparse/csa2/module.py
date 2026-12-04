@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import Literal
 
@@ -294,11 +293,11 @@ class DeepseekV41Attention(nn.Module):
         )
         self.index_heads = index_heads
         self.index_head_dim = index_head_dim
+        # Offer cutedsl_splitk on SM100/SM103; runtime FORCE_DETERMINISTIC gating is evaluated
+        # in one place (mxfp8_splitk_allowed / is_force_deterministic) so init and call time agree.
         splitk_backends = (
             [*MXFP8_DEFAULT_BACKENDS, "cutedsl_splitk"]
-            if projection_quantization == "mxfp8"
-            and get_sm_version() in (100, 103)
-            and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
+            if projection_quantization == "mxfp8" and get_sm_version() in (100, 103)
             else None
         )
         self.wq_a = Linear(

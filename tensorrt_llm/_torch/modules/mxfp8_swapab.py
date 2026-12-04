@@ -15,17 +15,18 @@
 
 """Autotunable Blackwell CuTe DSL MXFP8 dense GEMM backends and zero-copy TMA row padding.
 
-Provides three lossless native MXFP8 (E4M3 x swizzled UE8M0, block size 32) CuTe DSL
-backends on Blackwell (SM100/SM103/SM107):
+Provides three native MXFP8 (E4M3 x swizzled UE8M0, block size 32) CuTe DSL backends on
+Blackwell (SM100/SM103/SM107):
 
-- :class:`MXFP8SwapABGemmRunner` (``cutedsl_swap_ab``): Swap-AB tiles with M605
-  ``a_evict_first`` L2 eviction for streamed weights and M720 zero-copy TMA row padding.
-- :class:`MXFP8DenseCuTeDSLRunner` (``cutedsl_dense``): Bitwise-exact (``split_k=1``)
-  Low-M/Mid-M/High-M persistent CuTe DSL tactics covering L2 cache policies
+- :class:`MXFP8SwapABGemmRunner` (``cutedsl_swap_ab``): Swap-AB tiles with ``a_evict_first``
+  L2 eviction for streamed weights and zero-copy TMA row padding on SM103.
+- :class:`MXFP8DenseCuTeDSLRunner` (``cutedsl_dense``): Bitwise-exact (``split_k=1``, FP32
+  K-accumulation) Low-M/Mid-M/High-M persistent CuTe DSL tactics covering L2 cache policies
   (``a_evict_first`` / ``b_evict_first``), PDL prefetch/early-PDL, rasterization, and
   cluster swizzle.
 - :class:`MXFP8SplitKCuTeDSLRunner` (``cutedsl_splitk``): Low-M narrow-grid hardware
-  TMA-reduce Split-K tactics for long-K projections when determinism is not forced.
+  TMA-reduce BF16 Split-K tactics for long-K projections (native MXFP8 format, non-deterministic;
+  disabled automatically when ``FORCE_DETERMINISTIC=1``).
 """
 
 from __future__ import annotations
@@ -69,9 +70,9 @@ class _CuTeGemmConfig(NamedTuple):
 
 
 # Bitwise-exact (split_k=1) persistent CuTe DSL tactics profiled by MXFP8DenseCuTeDSLRunner.
-# Indices are stable for AutoTuner JSON cache serialization.
+# Indices are stable for AutoTuner JSON cache serialization (append-only).
 _DENSE_CONFIGS: tuple[_CuTeGemmConfig, ...] = (
-    # Low-M (m <= 256): Swap-AB with M605 a_evict_first + PDL, plus normal 1-CTA tiles.
+    # Low-M (m <= 256): Swap-AB with a_evict_first + PDL, plus normal 1-CTA tiles.
     _CuTeGemmConfig(
         (128, 64), (1, 1), True, a_evict_first=True, early_pdl_mode=1, pdl_prefetch_a=4
     ),
@@ -84,7 +85,7 @@ _DENSE_CONFIGS: tuple[_CuTeGemmConfig, ...] = (
     _CuTeGemmConfig((128, 128), (1, 1), False, b_evict_first=True, pdl_prefetch_b=4),
     _CuTeGemmConfig((128, 192), (1, 1), False, b_evict_first=True),
     _CuTeGemmConfig((128, 256), (1, 1), False, b_evict_first=True),
-    # Mid-M / High-M (m > 128): 2-CTA persistent tiles including M693/M569/Peak winners.
+    # Mid-M / High-M (m > 128): 2-CTA persistent tiles across cluster/swizzle/raster schedules.
     _CuTeGemmConfig(
         (256, 128), (2, 1), False, b_evict_first=False, raster_along_m=False, pdl_prefetch_b=4
     ),
@@ -108,8 +109,9 @@ _DENSE_CONFIGS: tuple[_CuTeGemmConfig, ...] = (
 )
 
 # Low-M narrow-grid hardware TMA-reduce Split-K tactics (MXFP8SplitKCuTeDSLRunner).
+# Indices are stable for AutoTuner JSON cache serialization (append-only).
 _SPLITK_CONFIGS: tuple[_CuTeGemmConfig, ...] = (
-    # Swap-AB (128, 64) with M605 a_evict_first + early PDL + prefetch A (M645/M562/M609 QKV-A).
+    # Swap-AB (128, 64) with a_evict_first + early PDL + prefetch A for narrow-N low-M GEMMs.
     _CuTeGemmConfig(
         (128, 64), (1, 1), True, a_evict_first=True, early_pdl_mode=1, pdl_prefetch_a=4, split_k=4
     ),
@@ -119,10 +121,10 @@ _SPLITK_CONFIGS: tuple[_CuTeGemmConfig, ...] = (
     _CuTeGemmConfig(
         (128, 64), (1, 1), True, a_evict_first=True, early_pdl_mode=1, pdl_prefetch_a=4, split_k=10
     ),
-    # Swap-AB (256, 64) for 128 < M <= 256 (M536/M562).
+    # Swap-AB (256, 64) for 128 < M <= 256.
     _CuTeGemmConfig((256, 64), (2, 1), True, a_evict_first=True, pdl_prefetch_a=4, split_k=2),
     _CuTeGemmConfig((256, 64), (2, 1), True, a_evict_first=True, pdl_prefetch_a=4, split_k=3),
-    # Normal (128, 64) and (128, 128) with b_evict_first (M505/M587/M645 O-B & QKV-A).
+    # Normal (128, 64) and (128, 128) with b_evict_first + early PDL + prefetch B.
     _CuTeGemmConfig(
         (128, 64), (1, 1), False, b_evict_first=True, early_pdl_mode=1, pdl_prefetch_b=4, split_k=5
     ),
@@ -137,8 +139,18 @@ _SPLITK_CONFIGS: tuple[_CuTeGemmConfig, ...] = (
 _COMPILED: dict = {}
 _ALPHA: dict[int, torch.Tensor] = {}
 
-# SM103 zero-copy TMA row-alignment targets (M720): 24 -> 32 and 48 -> 64.
+# SM103 zero-copy TMA row-alignment targets: 24 -> 32 and 48 -> 64.
 _TMA_PAD_TARGETS: dict[int, int] = {24: 32, 48: 64}
+
+
+def is_force_deterministic() -> bool:
+    """Whether ``FORCE_DETERMINISTIC=1`` disables non-deterministic Split-K tactics."""
+    return os.environ.get("FORCE_DETERMINISTIC", "0") == "1"
+
+
+def mxfp8_splitk_allowed() -> bool:
+    """Single runtime predicate governing SM100/SM103 Split-K MXFP8 GEMM eligibility."""
+    return get_sm_version() in (100, 103) and not is_force_deterministic()
 
 
 def _pad(x: int, a: int) -> int:
@@ -262,7 +274,7 @@ def _run_cutedsl_mxfp8_gemm(
 ) -> torch.Tensor:
     """Execute ``act[M, K] @ weight[N, K].T`` using persistent CuTe DSL with TVM-FFI.
 
-    Applies M720 zero-copy TMA row padding (24->32, 48->64) on SM103 whenever ``act``
+    Applies zero-copy TMA row padding (24->32, 48->64) on SM103 whenever ``act``
     carries sufficient trailing backing storage; the output buffer is allocated at the
     padded height and sliced back to ``[:M]`` so rows ``0..M-1`` are bitwise identical.
     """
@@ -473,8 +485,8 @@ def mxfp8_swapab_gemm(
 class MXFP8DenseCuTeDSLRunner(TunableRunner):
     """Profile bitwise-exact (``split_k=1``) Blackwell persistent CuTe DSL MXFP8 tactics.
 
-    Exposes Low-M Swap-AB M605 (``a_evict_first`` + PDL) and Mid-M/High-M persistent
-    tiles (including M693 cluster/swizzle/rasterization schedules) in AutoTuner.
+    Exposes Low-M Swap-AB (``a_evict_first`` + PDL) and Mid-M/High-M persistent tiles
+    (cluster/swizzle/rasterization schedules) in AutoTuner.
     """
 
     tuning_config = TuningConfig()
@@ -562,7 +574,7 @@ class MXFP8SplitKCuTeDSLRunner(TunableRunner):
     def get_valid_tactics(
         self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
     ) -> list[int]:
-        if os.environ.get("FORCE_DETERMINISTIC", "0") == "1":
+        if is_force_deterministic():
             return []
         if not _valid_mxfp8_inputs(self.output_dtype, inputs):
             return []
@@ -598,7 +610,7 @@ class MXFP8SplitKCuTeDSLRunner(TunableRunner):
         return valid
 
     def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1) -> torch.Tensor:
-        if os.environ.get("FORCE_DETERMINISTIC", "0") == "1":
+        if is_force_deterministic():
             raise ValueError("MXFP8 Split-K CuTe DSL GEMM is disabled when FORCE_DETERMINISTIC=1")
         if not _valid_mxfp8_inputs(self.output_dtype, inputs):
             raise ValueError("Unsupported inputs or tactic for the MXFP8 Split-K CuTe DSL GEMM")

@@ -3,12 +3,16 @@
 
 """MXFP8 GEMM implementations with explicit, externally selected tactics.
 
-Candidates accumulate over K in FP32 without split-K. The SM107 native backend can differ from
-the Blackwell backends at BF16 rounding boundaries; its accuracy contract is the MXFP8 operator
-tolerance against dequantized operands, rather than equality to another backend's output bytes.
+All backends in ``MXFP8_DEFAULT_BACKENDS`` (including ``cutedsl_dense``) accumulate over K in
+FP32 without split-K and match each other bit for bit on Blackwell. The optional
+``cutedsl_splitk`` backend keeps native MXFP8 operands (no weight/activation down-quantization)
+and reduces K slices through hardware TMA BF16 atomic add; it is non-deterministic and
+automatically disabled (with cached tactics falling back to a deterministic backend) when
+``FORCE_DETERMINISTIC=1``. The SM107 native backend can differ from Blackwell backends at BF16
+rounding boundaries; its accuracy contract is the MXFP8 operator tolerance against dequantized
+operands, rather than equality to another backend's output bytes.
 """
 
-import os
 from functools import lru_cache
 from typing import ClassVar
 
@@ -29,6 +33,7 @@ from ..modules.mxfp8_swapab import (
     MXFP8DenseCuTeDSLRunner,
     MXFP8SplitKCuTeDSLRunner,
     MXFP8SwapABGemmRunner,
+    is_force_deterministic,
 )
 
 MXFP8_DEFAULT_BACKENDS = (
@@ -377,7 +382,7 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
                     return runner(inputs, tactic=-1)
             raise ValueError("No allowed MXFP8 GEMM backend supports these inputs")
         backend, sub_tactic = tactic
-        if backend == "cutedsl_splitk" and os.environ.get("FORCE_DETERMINISTIC", "0") == "1":
+        if backend == "cutedsl_splitk" and is_force_deterministic():
             # A profiling cache written without determinism must not launch non-deterministic
             # Split-K under FORCE_DETERMINISTIC=1; fall back to an allowed deterministic backend.
             return self.forward(inputs, tactic=-1)

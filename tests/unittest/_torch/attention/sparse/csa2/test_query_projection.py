@@ -280,7 +280,7 @@ def test_sm107_fp8_query_changed_input_graph_fp32_reference(m, with_amax):
 @pytest.mark.parametrize("with_amax", [False, True])
 @torch.inference_mode()
 def test_fp8_query_gemm_tma_pad_and_autotuner_bitwise(monkeypatch, with_amax):
-    """M720 TMA row padding (M=48->64) and AutoTuner tactics match query_gemm_rope bit for bit,
+    """SM103 TMA row padding (M=48->64) and AutoTuner tactics match query_gemm_rope bit for bit,
     including amax exclusion of NaN padding rows and safe unpadded-buffer guard."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2.query_projection import (
         FP8QueryGemmRunner,
@@ -425,3 +425,89 @@ def test_rank_divergent_tuning_uses_no_group_collectives(monkeypatch):
     tuner._dist = _MergeDist()  # type: ignore[assignment]
     agree_mxfp8_tactics("test::mxfp8_rank_divergent")
     assert merged_scopes == [{CSA2_FP8_QUERY_AUTOTUNED_OP, CSA2_GROUPED_OUTPUT_AUTOTUNED_OP}]
+
+
+@skip_pre_blackwell
+@torch.inference_mode()
+def test_fp8_query_gemm_sm107_and_tactic_row_bounds(monkeypatch):
+    """Verify the refactored use_sm107_mma path disables reclaim_sc, wide_fp8_epi, and SM103
+    TMA row padding, and that FP8QueryGemmRunner row-range filtering uses explicit tactic bounds."""
+    import cutlass.cute as cute
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection
+    from tensorrt_llm._torch.modules.mxfp8_swapab import alloc_tma_padded
+
+    # Verify explicit min_rows / max_rows filtering across Low-M, Mid-M, and High-M boundaries.
+    runner = query_projection.FP8QueryGemmRunner(False, torch.int32)
+    dummy_w = torch.empty((4096, 256), dtype=torch.float8_e4m3fn, device="cuda")
+    dummy_ws = torch.empty(1, dtype=torch.uint8, device="cuda")
+    dummy_alpha = torch.ones(1, dtype=torch.float32, device="cuda")
+    dummy_cs = torch.empty(1, dtype=torch.float32, device="cuda")
+    for m, expect_idx4 in (
+        (24, False),
+        (128, False),
+        (256, False),
+        (320, True),
+        (384, True),
+        (512, False),
+    ):
+        inp = [
+            torch.empty((m, 256), dtype=torch.float8_e4m3fn, device="cuda"),
+            dummy_ws,
+            dummy_w,
+            dummy_ws,
+            dummy_alpha,
+            torch.empty((m,), dtype=torch.int32, device="cuda"),
+            dummy_cs,
+        ]
+        valid = runner.get_valid_tactics(inp, None)
+        assert (4 in valid) == expect_idx4, (m, valid)
+
+    # Exercise _run_fp8_query_gemm(..., use_sm107_mma=True) and confirm kernel kwargs & m_exec.
+    m, heads, k = 24, 8, 256
+    act, act_s, w, w_s, alpha, pos, cos_sin = _problem(m, heads, k=k, seed=77)
+    padded_act, _ = alloc_tma_padded(m, k, dtype=torch.float8_e4m3fn, device="cuda")
+    padded_act.copy_(act)
+    quant_q, q_backed = alloc_tma_padded(m, heads * 512, dtype=torch.float8_e4m3fn, device="cuda")
+
+    captured_kwargs: list[dict] = []
+    launched_shapes: list[tuple] = []
+
+    class _FakeKernel:
+        def __init__(self, *args, **kwargs):
+            captured_kwargs.append(kwargs)
+
+        def wrapper_query_fp8(self, *args, **kwargs):
+            return None
+
+    def _fake_compile(_fn, *args, **kwargs):
+        def _compiled(*call_args):
+            launched_shapes.append(call_args[:3])
+
+        return _compiled
+
+    monkeypatch.setattr(query_projection, "_kernel_type", lambda: _FakeKernel)
+    monkeypatch.setattr(cute, "compile", _fake_compile)
+    monkeypatch.setattr(query_projection, "_COMPILED", {})
+
+    assert query_projection._run_fp8_query_gemm(
+        padded_act,
+        act_s,
+        w,
+        w_s,
+        alpha,
+        pos,
+        cos_sin,
+        quant_q,
+        None,
+        tile=(128, 256),
+        cluster=(1, 1),
+        use_sm107_mma=True,
+        output_padded_rows=q_backed,
+    )
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0]["use_sm107_mma"] is True
+    assert captured_kwargs[0]["reclaim_sc"] is False
+    assert captured_kwargs[0]["wide_fp8_epi"] is False
+    # SM107 must keep m_exec == m (no SM103 TMA row padding to 32): shape_args[:3] == (m, m, 1).
+    assert launched_shapes == [(m, m, 1)]

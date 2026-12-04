@@ -3872,13 +3872,40 @@ def test_grouped_output_mxfp8_fast_epilogue_and_autotuner_bitwise(monkeypatch, r
         unswizzle(expected_scale.view(sf_rows, -1))[:rows],
     )
 
-    # Reject invalid early_pdl_mode before cache lookup even when early_pdl=False is already cached.
-    w_dense = weight[0].contiguous()
-    ws_dense = weight_scale.reshape(groups, -1)[0].contiguous()
-    a_dense = quantized[0].contiguous()
-    as_dense = scales.reshape(groups, -1)[0].contiguous()
-    dense_mxfp8_gemm(a_dense, as_dense, w_dense, ws_dense, alpha, early_pdl=False)
-    with pytest.raises(ValueError, match="early_pdl_mode"):
+    # Capture-time cache miss must skip inverse_rope_mxfp8 completely instead of recording a
+    # discarded inverse-RoPE kernel into the CUDA graph.
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection as proj_mod
+
+    monkeypatch.setattr(proj_mod, "_COMPILED", {})
+    monkeypatch.setattr(
+        proj_mod,
+        "inverse_rope_mxfp8",
+        lambda *args, **kwargs: pytest.fail(
+            "inverse_rope_mxfp8 must not run on capture cache miss"
+        ),
+    )
+    miss_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(miss_graph):
+        missed = grouped_output_mxfp8(
+            output,
+            positions,
+            cos_sin,
+            weight,
+            weight_scale,
+            alpha,
+            quantize_output=True,
+            tune=False,
+        )
+    assert missed is None
+
+    # dense_mxfp8_gemm preserves the 256-column alignment requirement of its (256, 256) tile.
+    w_bad = weight[0, :128].contiguous()
+    ws_bad = weight_scale.reshape(groups, -1)[0, : 128 * depth // 32].contiguous()
+    with pytest.raises(ValueError, match="unsupported input"):
         dense_mxfp8_gemm(
-            a_dense, as_dense, w_dense, ws_dense, alpha, early_pdl=True, early_pdl_mode=0
+            quantized[0].contiguous(),
+            scales.reshape(groups, -1)[0].contiguous(),
+            w_bad,
+            ws_bad,
+            alpha,
         )
