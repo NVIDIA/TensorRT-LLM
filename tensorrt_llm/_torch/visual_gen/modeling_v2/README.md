@@ -7,6 +7,8 @@ Keep changes for one deployment local to its pipeline so developers can merge wo
 
 ## Architecture
 
+These layout and boundary rules apply when cleaning up code for merge; during performance exploration, prototyping copies and temporary switches are fine as long as the merged PR conforms and re-validates latency and quality.
+
 ### Code layout
 
 | Location | What belongs here |
@@ -32,6 +34,21 @@ Keep changes for one deployment local to its pipeline so developers can merge wo
 
 **The boundary between a component and an op is flexible. In general, a component implements part of the model’s behavior, and an op defines a smaller unit of work.** Extract an op when you can describe its behavior from its inputs and have a reason to test it independently or replace its implementation.
 
+#### What is decided, where and when
+
+| When | Where | What is decided | By what |
+| --- | --- | --- | --- |
+| Before loading weights | Family router | Which target pipeline serves the deployment | Checkpoint and `pipeline_config` (rank-invariant) |
+| At load (`__init__` / weight prep) | Pipeline & Component | Static kernel eligibility, module swaps, weight packing or folding, stream, transport, and static buffer setup | GPU arch, dtype, quantization, parallel layout, weight shapes |
+| Per step (`forward`) | Component | What the step computes and which op sequence runs (at most a single `op.can_use(...)` fast path for boundary-changing fusions) | Dynamic step inputs, layout metadata, optional precomputed or deferred state |
+| Per op call | `OpWrapper` (`ops/` or `catalog/`) | Which kernel backend runs for one op boundary | Dynamic tensor shape and runtime availability |
+
+#### Placing fused kernels and controlling branches
+
+- **Catalog vs. family kernels.** Place a kernel in `catalog/` when another family can pass its tensors unchanged (for example, a general BF16 GEMM or SwiGLU epilogue). Place a Python kernel (Triton or CuTe-DSL) specialized to one family’s dimensions, layout, or cross-op fusion boundary in `models/<family>/kernels/`, wrapped by a stateless `OpWrapper` in `models/<family>/ops/` with `reference()`, `is_valid()`, `CELLS`, and `ARCHS`. Place native CUDA/C++ sources in `catalog/<category>/csrc/`, `models/<family>/csrc/`, or `models/<family>/<target>/csrc/`.
+- **Op contract and branch control.** Call every custom GPU kernel invoked in `forward` (Triton, CuTe-DSL, or CUDA) through a stateless `OpWrapper`; plain PyTorch ops and one-time load helpers (such as weight packing or `weight_norm` folding) need no `OpWrapper`. For collective or workspace-backed ops, pass caller-owned transport or workspace state into a stateless `OpWrapper` at the op boundary; internal synchronization helpers inside a runtime transport need no separate `OpWrapper`. Keep same-boundary backend dispatch inside `ops/` so the calling component adds no branches, and centralize guards for boundary-changing fusions in `op.can_use(...)`.
+- **Resource ownership.** Each model pipeline owns its runtime resources (pools, transports, workspaces) outside global state and config objects, passes them explicitly to components, and releases them in `cleanup()`.
+
 Keep parallel rules with their caller. Create a component when several operations must coordinate computation and communication. [H3 attention and Ulysses](models/minimax_h3/README.md#attention-and-parallelism)
 
 ### Routing
@@ -47,7 +64,9 @@ Keep parallel rules with their caller. Create a component when several operation
 - **Prefer a self-contained V2 implementation from op to kernel.** Check the LLM and VisualGen V2 catalogs first. Use VisualGen runtime services and public third-party APIs directly.
 - **Keep V1 model and backend implementations unchanged during migration.** Keep model decisions in the V2 family or target and put each adapter with its V2 caller.
 - **Treat imports from a V1 backend as an exception.** Reuse a mature, model-agnostic kernel or runner through its existing interface when reimplementing it would duplicate substantial work. Attention and GEMM are common examples. Write or port a V2 kernel if existing implementations fall short on results, layout, hardware support or measured performance.
-- **List every V1 backend dependency in the migration PR for review.** Give the V2 caller, V1 file and symbol, and reason for reuse. Include indirect calls and fallbacks. If there are no exceptions, say so.
+- **List every V1 backend dependency in the PR for review.** Give the V2 caller, V1 file and symbol, and reason for reuse. Include indirect calls and fallbacks. If there are no exceptions, say so.
+- **Sharing new optimizations across V1 and V2 during coexistence.** V1 code does not import `modeling_v2/catalog/` because CBTS narrows catalog changes to V2 families and skips V1 tests. Put policy-free transport or kernel primitives in shared runtime (`visual_gen/parallel/`, shared kernels, or native ops), and wrap them separately in V1 adapters and V2 `catalog/` `OpWrapper`s so each side owns its scheduling policy and V1 can retire independently.
+- **No cross-family imports and no quality regressions.** Sibling families under `models/` never import each other; promote shared ops to `catalog/` or keep a documented family copy. Any other rule exception must be justified in the PR description and recorded in `test_dependencies.py` where applicable for the model owner to decide.
 
 ## Feature development during migration
 
