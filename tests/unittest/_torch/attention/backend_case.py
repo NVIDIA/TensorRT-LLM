@@ -4,8 +4,8 @@
 
 A :class:`BackendCase` fully describes one attention forward (shapes, dtypes,
 mask, RoPE, cache state) in a JSON-serializable form. :func:`run_case` runs the
-VanillaAttention *golden* plus every supported backend through a real
-``KVCacheManager`` and asserts the backends match the golden.
+VanillaAttention *golden* plus each backend in ``BACKENDS_UNDER_TEST`` through a
+real ``KVCacheManager`` and asserts the backends match the golden.
 
 The same machinery is reused by the synthetic sweep (random cases) and the
 replay suite (captured cases) — a captured case is just a serialized
@@ -32,7 +32,6 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm._torch.attention.backends.sparse import get_sparse_attn_kv_cache_manager
 from tensorrt_llm._torch.attention.backends.sparse.dsa import DSABackendForwardArgs
 from tensorrt_llm._torch.attention.backends.utils import create_attention, get_attention_backend
-from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
@@ -58,9 +57,9 @@ FP4_ATOL = 6e-1
 SPARSE_ATOL = 1e-1
 SPARSE_RTOL = 1e-2
 
-# Backends compared against the VanillaAttention golden. FlashInfer is only
-# included when available, so callers can iterate this list unconditionally.
-BACKENDS_UNDER_TEST = ("TRTLLM",) + (("FLASHINFER",) if IS_FLASHINFER_AVAILABLE else ())
+# Backends compared against the VanillaAttention golden. The FlashInfer backend
+# is tested in its own suites (test_flashinfer_*.py).
+BACKENDS_UNDER_TEST = ("TRTLLM",)
 DEFAULT_MAX_NUM_TOKENS = 8192
 
 

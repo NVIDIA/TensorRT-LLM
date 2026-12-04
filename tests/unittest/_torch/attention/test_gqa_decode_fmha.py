@@ -109,7 +109,6 @@ def test_gqa_decode_matches_golden(
         "create_attention",
         functools.partial(backend_case.create_attention, gqa_decode=GqaDecodeSetup()),
     )
-    monkeypatch.setattr(backend_case, "BACKENDS_UNDER_TEST", ("TRTLLM",))
     taken = []
     for cls in (GqaSplitKvFmha, GqaSegmentedFmha):
 
@@ -156,7 +155,6 @@ def test_generation_call_loads_trtllm_gen_decode_module(monkeypatch: pytest.Monk
         "create_attention",
         functools.partial(backend_case.create_attention, gqa_decode=GqaDecodeSetup()),
     )
-    monkeypatch.setattr(backend_case, "BACKENDS_UNDER_TEST", ("TRTLLM",))
     taken = []
     run_split_kv = GqaSplitKvFmha._run_dedicated
 
