@@ -1782,7 +1782,8 @@ def test_kda_layers_resolve_through_the_shared_breakable_graph_registry(monkeypa
         layer.layer_idx_str: layer for layer in layers
     }
 
-    metadata = Mock(spec=AttentionMetadata)
+    num_tokens = 3
+    metadata = Mock(spec=AttentionMetadata, num_tokens=num_tokens)
     calls = []
 
     def forward_impl(layer):
@@ -1796,7 +1797,7 @@ def test_kda_layers_resolve_through_the_shared_breakable_graph_registry(monkeypa
     for layer in layers:
         monkeypatch.setattr(layer, "_forward_impl", forward_impl(layer))
         monkeypatch.setattr(layer, "_project_output", lambda core: core)
-    hidden = torch.zeros(3, config.hidden_size, dtype=torch.bfloat16, device="cuda")
+    hidden = torch.zeros(num_tokens + 1, config.hidden_size, dtype=torch.bfloat16, device="cuda")
     attrs = {"attention_metadata": lambda: metadata, "kda_layers": registry}
     with model_extra_attrs(attrs), enable_breakable_cuda_graph():
         for layer in layers:
@@ -1806,8 +1807,9 @@ def test_kda_layers_resolve_through_the_shared_breakable_graph_registry(monkeypa
             )
             # The forward's metadata argument is unused: the op reads the live one.
             core = layer(hidden, None)
-            assert core.shape == (3, layer.num_heads, layer.head_dim)
-            assert torch.equal(core, torch.ones_like(core))
+            assert core.shape == (num_tokens + 1, layer.num_heads, layer.head_dim)
+            assert torch.equal(core[:num_tokens], torch.ones_like(core[:num_tokens]))
+            assert not core[num_tokens:].any()
     assert [(layer, meta) for layer, meta, _ in calls] == [(layer, metadata) for layer in layers]
 
 
