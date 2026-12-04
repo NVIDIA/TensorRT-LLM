@@ -251,6 +251,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
         self._reaper_wakeup: Optional[asyncio.Event] = None
         self._reaper_task: Optional[asyncio.Task] = None
         self._reaper_next_deadline: float = float("inf")
+        self._reaper_release_tasks: set[asyncio.Task] = set()
         self._reservation_locks = [
             asyncio.Lock() for _ in range(COORDINATOR_RESERVATION_LOCK_STRIPES)
         ]
@@ -505,13 +506,37 @@ class DisaggCoordinatorService(DisaggCoordinator):
             self._wake_reaper_if_idle()
         return removed
 
+    async def _release_expired_reservation(
+        self,
+        entry_key: tuple[str, int],
+        entry_seq: int,
+        entry_router: Router,
+    ) -> None:
+        try:
+            async with self._reservation_lock(entry_key):
+                live_entry = self._reservation_deadlines.get(entry_key)
+                if live_entry is None or live_entry[1] != entry_seq:
+                    return
+                self._reservation_deadlines.pop(entry_key, None)
+                timeout_s = self._reservation_timeout_for(entry_router)
+                logger.warning(
+                    f"Releasing stale coordinator reservation for "
+                    f"role={entry_key[0]}, req_id={entry_key[1]} after {timeout_s}s"
+                )
+                await entry_router.finish_request_by_id(entry_key[1], False)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"Failed releasing stale coordinator reservation for "
+                f"role={entry_key[0]}, req_id={entry_key[1]}: {e}"
+            )
+
     async def _reap_expired_reservations(self) -> None:
         """Single background task expiring stale reservations in deadline order.
 
         Exits automatically once no active reservations remain so short-lived
         coordinators leave no pending background task behind.
         """
-        stale_drain_yield_batch = 1024
+        heap_drain_yield_batch = 1024
         try:
             while True:
                 stale_popped = 0
@@ -521,7 +546,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
                     if current is None or current[1] != seq:
                         heapq.heappop(self._reservation_heap)
                         stale_popped += 1
-                        if stale_popped >= stale_drain_yield_batch:
+                        if stale_popped >= heap_drain_yield_batch:
                             stale_popped = 0
                             await asyncio.sleep(0)
                         continue
@@ -545,38 +570,27 @@ class DisaggCoordinatorService(DisaggCoordinator):
                     continue
 
                 expired: list[tuple[tuple[str, int], int, Router]] = []
-                while self._reservation_heap and self._reservation_heap[0][0] <= now:
+                due_popped = 0
+                while (
+                    self._reservation_heap
+                    and self._reservation_heap[0][0] <= now
+                    and due_popped < heap_drain_yield_batch
+                ):
                     _dl, seq, key = heapq.heappop(self._reservation_heap)
+                    due_popped += 1
                     current = self._reservation_deadlines.get(key)
                     if current is not None and current[1] == seq:
                         expired.append((key, seq, current[2]))
 
-                async def _release_one(
-                    entry: tuple[tuple[str, int], int, Router],
-                ) -> None:
-                    entry_key, entry_seq, entry_router = entry
-                    try:
-                        async with self._reservation_lock(entry_key):
-                            live_entry = self._reservation_deadlines.get(entry_key)
-                            if live_entry is None or live_entry[1] != entry_seq:
-                                return
-                            self._reservation_deadlines.pop(entry_key, None)
-                            timeout_s = self._reservation_timeout_for(entry_router)
-                            logger.warning(
-                                f"Releasing stale coordinator reservation for "
-                                f"role={entry_key[0]}, req_id={entry_key[1]} after {timeout_s}s"
-                            )
-                            await entry_router.finish_request_by_id(entry_key[1], False)
-                    except Exception as e:  # noqa: BLE001
-                        logger.warning(
-                            f"Failed releasing stale coordinator reservation for "
-                            f"role={entry_key[0]}, req_id={entry_key[1]}: {e}"
-                        )
+                for entry_key, entry_seq, entry_router in expired:
+                    release_task = asyncio.create_task(
+                        self._release_expired_reservation(entry_key, entry_seq, entry_router)
+                    )
+                    self._reaper_release_tasks.add(release_task)
+                    release_task.add_done_callback(self._reaper_release_tasks.discard)
 
-                if len(expired) == 1:
-                    await _release_one(expired[0])
-                elif expired:
-                    await asyncio.gather(*(_release_one(entry) for entry in expired))
+                if due_popped >= heap_drain_yield_batch:
+                    await asyncio.sleep(0)
         finally:
             if self._reaper_task is asyncio.current_task():
                 self._reaper_task = None
@@ -598,6 +612,9 @@ class DisaggCoordinatorService(DisaggCoordinator):
     async def finish_batch(self, role: str, items: Sequence[tuple[int, bool]]) -> None:
         """Release a batch of non-pooled reservations for ``role`` in one call.
 
+        Independent reservation lock stripes settle concurrently while items
+        mapping to the same stripe preserve their order in ``items``.
+
         Args:
             role: Target router role (``"context"``, ``"ctx"``, ``"generation"``, or ``"gen"``).
             items: Sequence of ``(req_id, success)`` pairs to release.
@@ -613,13 +630,34 @@ class DisaggCoordinatorService(DisaggCoordinator):
         if router.pooled:
             raise ValueError("batched finish is not supported for pooled routers")
         is_gen = normalized_role == "generation"
+        num_stripes = len(self._reservation_locks)
+        by_stripe: dict[int, list[tuple[int, bool]]] = {}
         for req_id, success in items:
-            if is_gen:
-                self._prediction_keys.pop(req_id, None)
-            reservation_key = (normalized_role, req_id)
-            async with self._reservation_lock(reservation_key):
-                self._disarm_reservation(reservation_key, wake_if_empty=False)
-                await router.finish_request_by_id(req_id, success)
+            stripe_idx = hash((normalized_role, req_id)) % num_stripes
+            by_stripe.setdefault(stripe_idx, []).append((req_id, success))
+
+        async def _finish_stripe(
+            stripe_lock: asyncio.Lock,
+            stripe_items: list[tuple[int, bool]],
+        ) -> None:
+            for item_req_id, item_success in stripe_items:
+                if is_gen:
+                    self._prediction_keys.pop(item_req_id, None)
+                reservation_key = (normalized_role, item_req_id)
+                async with stripe_lock:
+                    self._disarm_reservation(reservation_key, wake_if_empty=False)
+                    await router.finish_request_by_id(item_req_id, item_success)
+
+        if len(by_stripe) == 1:
+            stripe_idx, stripe_items = next(iter(by_stripe.items()))
+            await _finish_stripe(self._reservation_locks[stripe_idx], stripe_items)
+        else:
+            await asyncio.gather(
+                *(
+                    _finish_stripe(self._reservation_locks[stripe_idx], stripe_items)
+                    for stripe_idx, stripe_items in by_stripe.items()
+                )
+            )
         self._wake_reaper_if_idle()
         self._api_lat(f"finish_batch[{role}]").record(time.monotonic() - _t0)
 
@@ -702,9 +740,17 @@ class DisaggCoordinatorService(DisaggCoordinator):
         self._reaper_task = None
         self._reaper_wakeup = None
         self._reaper_next_deadline = float("inf")
+        pending_tasks: list[asyncio.Task] = []
         if reaper is not None:
             reaper.cancel()
-            await asyncio.gather(reaper, return_exceptions=True)
+            pending_tasks.append(reaper)
+        release_tasks = list(self._reaper_release_tasks)
+        self._reaper_release_tasks.clear()
+        for task in release_tasks:
+            task.cancel()
+            pending_tasks.append(task)
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
         if self._disagg_cluster_manager:
             await self._disagg_cluster_manager.stop()
         if self._metadata_server:

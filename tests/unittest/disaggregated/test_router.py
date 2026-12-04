@@ -3991,11 +3991,16 @@ async def test_coordinator_reaper_heap_compaction_preserves_live_expiry():
 
 
 @pytest.mark.asyncio
-async def test_coordinator_reaper_yields_during_large_stale_heap_drain():
-    """Draining >1024 stale heap entries yields so concurrent selects proceed."""
+async def test_coordinator_reaper_yields_during_large_stale_heap_drain(
+        monkeypatch):
+    """Draining >1024 stale entries (all-stale or live-head due scan) yields mid-drain."""
+    import heapq as stdlib_heapq
+    import time
+
     from tensorrt_llm.llmapi.disagg_utils import (CtxGenServerConfig,
                                                   DisaggServerConfig,
                                                   ServerRole)
+    from tensorrt_llm.serve import disagg_coordinator as coord_mod
     from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
 
     config = DisaggServerConfig(
@@ -4007,36 +4012,46 @@ async def test_coordinator_reaper_yields_during_large_stale_heap_drain():
             CtxGenServerConfig(type="gen", hostname="127.0.0.1", port=9101),
         ],
     )
+
+    # Case 1: all-stale heap head drains with yields; probe is enqueued on the
+    # first stale pop so it cannot run before the drain begins (even on Py 3.10).
     coordinator = DisaggCoordinatorService(
         config,
         lambda *args, **kwargs: None,
         reservation_timeout_secs=60.0,
     )
+    orig_heappop = stdlib_heapq.heappop
     try:
         stale_count = 2100
         for rid in range(stale_count):
             await coordinator.select("generation", {}, rid, None)
         reaper = coordinator._reaper_task
         assert reaper is not None
-        # Let the reaper enter wakeup.wait() before finishing all reservations.
         await asyncio.sleep(0)
-        assert coordinator._reaper_wakeup is not None
-        assert not coordinator._reaper_wakeup.is_set()
-
-        # Finishing all 2100 reservations schedules the reaper ahead of new tasks.
-        await coordinator.finish_batch("generation",
-                                       [(rid, True)
-                                        for rid in range(stale_count)])
-        assert len(coordinator._reservation_heap) == stale_count
 
         heap_len_at_select: list[int] = []
+        select_done = asyncio.Event()
+        armed_probe = False
 
         async def _concurrent_select():
             heap_len_at_select.append(len(coordinator._reservation_heap))
             await coordinator.select("generation", {}, 9999, None)
+            select_done.set()
 
-        select_task = asyncio.create_task(_concurrent_select())
-        await asyncio.wait_for(select_task, timeout=2.0)
+        def _hooked_heappop(heap):
+            nonlocal armed_probe
+            item = orig_heappop(heap)
+            if heap is coordinator._reservation_heap and not armed_probe:
+                armed_probe = True
+                asyncio.get_running_loop().create_task(_concurrent_select())
+            return item
+
+        monkeypatch.setattr(coord_mod.heapq, "heappop", _hooked_heappop)
+        await coordinator.finish_batch("generation",
+                                       [(rid, True)
+                                        for rid in range(stale_count)])
+        await asyncio.wait_for(select_done.wait(), timeout=2.0)
+        monkeypatch.setattr(coord_mod.heapq, "heappop", orig_heappop)
         assert len(heap_len_at_select) == 1
         assert 0 < heap_len_at_select[0] < stale_count
 
@@ -4044,4 +4059,318 @@ async def test_coordinator_reaper_yields_during_large_stale_heap_drain():
         await asyncio.wait_for(reaper, timeout=2.0)
         assert coordinator._reaper_task is None
     finally:
+        monkeypatch.setattr(coord_mod.heapq, "heappop", orig_heappop)
+        await coordinator.stop()
+
+    # Case 2: live due entry at the heap head followed by >1024 stale due entries
+    # must also yield during the due scan so another callback observes progress.
+    mixed_coord = DisaggCoordinatorService(
+        config,
+        lambda *args, **kwargs: None,
+        reservation_timeout_secs=60.0,
+    )
+    assert isinstance(mixed_coord.gen_router, LoadBalancingRouter)
+    try:
+        live_expired = asyncio.Event()
+        orig_finish = mixed_coord.gen_router.finish_request_by_id
+
+        async def _track_live_expire(req_id, success=True):
+            await orig_finish(req_id, success)
+            if req_id == 0 and not success:
+                live_expired.set()
+
+        mixed_coord.gen_router.finish_request_by_id = _track_live_expire
+
+        total = 2101
+        for rid in range(total):
+            await mixed_coord.select("generation", {}, rid, None)
+        await asyncio.sleep(0)
+        await mixed_coord.finish_batch("generation",
+                                       [(rid, True) for rid in range(1, total)])
+        assert len(mixed_coord._reservation_heap) == total
+        assert ("generation", 0) in mixed_coord._reservation_deadlines
+
+        # Make every heap entry simultaneously due with live rid=0 at the front.
+        due_dl = time.monotonic() - 1.0
+        _, live_seq, live_router = mixed_coord._reservation_deadlines[(
+            "generation", 0)]
+        mixed_coord._reservation_deadlines[("generation", 0)] = (
+            due_dl,
+            live_seq,
+            live_router,
+        )
+        mixed_coord._reservation_heap[:] = [
+            (due_dl, seq, key)
+            for _dl, seq, key in mixed_coord._reservation_heap
+        ]
+        stdlib_heapq.heapify(mixed_coord._reservation_heap)
+
+        seen_during_due_scan: list[int] = []
+        callback_ran = asyncio.Event()
+        armed_due_probe = False
+
+        def _observe_due_scan():
+            seen_during_due_scan.append(len(mixed_coord._reservation_heap))
+            callback_ran.set()
+
+        def _hooked_due_heappop(heap):
+            nonlocal armed_due_probe
+            item = orig_heappop(heap)
+            if heap is mixed_coord._reservation_heap and not armed_due_probe:
+                armed_due_probe = True
+                asyncio.get_running_loop().call_soon(_observe_due_scan)
+            return item
+
+        monkeypatch.setattr(coord_mod.heapq, "heappop", _hooked_due_heappop)
+        assert mixed_coord._reaper_wakeup is not None
+        mixed_coord._reaper_wakeup.set()
+        await asyncio.wait_for(callback_ran.wait(), timeout=2.0)
+        await asyncio.wait_for(live_expired.wait(), timeout=2.0)
+        monkeypatch.setattr(coord_mod.heapq, "heappop", orig_heappop)
+        assert len(seen_during_due_scan) == 1
+        assert 0 < seen_during_due_scan[0] < total
+        assert ("generation", 0) not in mixed_coord._reservation_deadlines
+    finally:
+        monkeypatch.setattr(coord_mod.heapq, "heappop", orig_heappop)
+        await mixed_coord.stop()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_reaper_releases_later_role_while_earlier_release_waits(
+):
+    """A blocked context release must not delay a later generation reservation's expiry."""
+    from tensorrt_llm.llmapi.disagg_utils import (CtxGenServerConfig,
+                                                  DisaggServerConfig,
+                                                  ServerRole)
+    from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
+
+    config = DisaggServerConfig(
+        ctx_router_config=RouterConfig(type="load_balancing",
+                                       server_role=ServerRole.CONTEXT),
+        gen_router_config=RouterConfig(type="load_balancing",
+                                       server_role=ServerRole.GENERATION),
+        server_configs=[
+            CtxGenServerConfig(type="ctx", hostname="127.0.0.1", port=9100),
+            CtxGenServerConfig(type="gen", hostname="127.0.0.1", port=9101),
+        ],
+    )
+    coordinator = DisaggCoordinatorService(
+        config,
+        lambda *args, **kwargs: None,
+        reservation_timeout_secs=0.03,
+    )
+    assert isinstance(coordinator.ctx_router, LoadBalancingRouter)
+    assert isinstance(coordinator.gen_router, LoadBalancingRouter)
+    ctx_gate = asyncio.Event()
+    ctx_lock_held = asyncio.Event()
+    ctx_release_done = asyncio.Event()
+    gen_release_done = asyncio.Event()
+
+    orig_ctx_finish = coordinator.ctx_router.finish_request_by_id
+    orig_gen_finish = coordinator.gen_router.finish_request_by_id
+
+    async def _track_ctx_finish(req_id, success=True):
+        await orig_ctx_finish(req_id, success)
+        if req_id == 1 and not success:
+            ctx_release_done.set()
+
+    async def _track_gen_finish(req_id, success=True):
+        await orig_gen_finish(req_id, success)
+        if req_id == 2 and not success:
+            gen_release_done.set()
+
+    coordinator.ctx_router.finish_request_by_id = _track_ctx_finish
+    coordinator.gen_router.finish_request_by_id = _track_gen_finish
+
+    async def _hold_ctx_router_lock():
+        async with coordinator.ctx_router._lock:
+            ctx_lock_held.set()
+            await ctx_gate.wait()
+
+    lock_holder = None
+    try:
+        await coordinator.select("context", {}, 1, None)
+        lock_holder = asyncio.create_task(_hold_ctx_router_lock())
+        await asyncio.wait_for(ctx_lock_held.wait(), timeout=2.0)
+
+        # Arm generation after ctx_router._lock is held; its expiry must
+        # complete while the context expiry task is still waiting on ctx_gate.
+        await coordinator.select("generation", {}, 2, None)
+        await asyncio.wait_for(gen_release_done.wait(), timeout=2.0)
+        assert not ctx_release_done.is_set()
+        assert ("generation", 2) not in coordinator._reservation_deadlines
+        assert (sum(
+            st._num_active_requests
+            for st in coordinator.gen_router._server_state.values()) == 0)
+
+        ctx_gate.set()
+        await asyncio.wait_for(lock_holder, timeout=2.0)
+        await asyncio.wait_for(ctx_release_done.wait(), timeout=2.0)
+        assert ("context", 1) not in coordinator._reservation_deadlines
+    finally:
+        ctx_gate.set()
+        if lock_holder is not None and not lock_holder.done():
+            await asyncio.gather(lock_holder, return_exceptions=True)
+        await coordinator.stop()
+        assert coordinator._reaper_release_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_finish_batch_settles_independent_stripes_concurrently(
+):
+    """finish_batch settles free stripes concurrently while preserving same-stripe order."""
+    from tensorrt_llm.llmapi.disagg_utils import (CtxGenServerConfig,
+                                                  DisaggServerConfig,
+                                                  ServerRole)
+    from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
+
+    config = DisaggServerConfig(
+        ctx_router_config=RouterConfig(
+            type="conversation",
+            server_role=ServerRole.CONTEXT,
+            args={
+                "new_conversation_min_match_blocks": 1,
+                "new_conversation_follow": "always",
+            },
+        ),
+        gen_router_config=RouterConfig(type="load_balancing",
+                                       server_role=ServerRole.GENERATION),
+        server_configs=[
+            CtxGenServerConfig(type="ctx", hostname="127.0.0.1", port=9100),
+            CtxGenServerConfig(type="gen", hostname="127.0.0.1", port=9101),
+        ],
+    )
+    coordinator = DisaggCoordinatorService(
+        config,
+        lambda *args, **kwargs: None,
+        reservation_timeout_secs=0.06,
+    )
+    assert isinstance(coordinator.ctx_router, ConversationRouter)
+    assert isinstance(coordinator.gen_router, LoadBalancingRouter)
+
+    num_stripes = len(coordinator._reservation_locks)
+    req_g = 100
+    gen_stripe = hash(("generation", req_g)) % num_stripes
+    req_a = next(i for i in range(1, 10000)
+                 if hash(("context", i)) % num_stripes == gen_stripe)
+    req_b = next(i for i in range(1, 10000)
+                 if hash(("context", i)) % num_stripes != gen_stripe)
+    req_a2 = next(i for i in range(req_a + 1, 20000)
+                  if hash(("context", i)) % num_stripes == gen_stripe)
+
+    gen_gate = asyncio.Event()
+    gen_lock_held = asyncio.Event()
+    b_committed = asyncio.Event()
+
+    orig_ctx_finish = coordinator.ctx_router.finish_request_by_id
+    observed_ctx_finishes: list[tuple[int, bool]] = []
+
+    async def _track_ctx_finish(req_id, success=True):
+        observed_ctx_finishes.append((req_id, success))
+        await orig_ctx_finish(req_id, success)
+        if req_id == req_b and success:
+            b_committed.set()
+
+    coordinator.ctx_router.finish_request_by_id = _track_ctx_finish
+
+    async def _hold_gen_router_lock():
+        async with coordinator.gen_router._lock:
+            gen_lock_held.set()
+            await gen_gate.wait()
+
+    lock_holder = None
+    gen_finish_task = None
+    batch_task = None
+    try:
+        # Establish baseline conv_b token count of 20.
+        await coordinator.select(
+            "context",
+            {
+                "conversation_id": "conv_b",
+                "block_hashes": [],
+                "num_tokens": 20,
+            },
+            999,
+            None,
+        )
+        await coordinator.finish("context", 999, True)
+        assert coordinator.ctx_router._conv_num_tokens["conv_b"] == 20
+
+        # Place req_a (colliding stripe with req_g), req_b (free stripe, count 75), and req_g.
+        await coordinator.select(
+            "context",
+            {
+                "conversation_id": "conv_a",
+                "block_hashes": [],
+                "num_tokens": 10,
+            },
+            req_a,
+            None,
+        )
+        await coordinator.select(
+            "context",
+            {
+                "conversation_id": "conv_b",
+                "num_tokens": 75,
+            },
+            req_b,
+            None,
+        )
+        await coordinator.select("generation", {}, req_g, None)
+        assert coordinator.ctx_router._conv_num_tokens["conv_b"] == 75
+
+        # Block generation finish on gen_router._lock while it holds req_a's stripe lock.
+        lock_holder = asyncio.create_task(_hold_gen_router_lock())
+        await asyncio.wait_for(gen_lock_held.wait(), timeout=2.0)
+        gen_finish_task = asyncio.create_task(
+            coordinator.finish("generation", req_g, True))
+        while not coordinator._reservation_locks[gen_stripe].locked():
+            await asyncio.sleep(0)
+
+        # Start context batch [(req_a, True), (req_b, True)]: req_b must commit
+        # before expiry while req_a remains blocked behind gen_gate.
+        batch_task = asyncio.create_task(
+            coordinator.finish_batch("context", [(req_a, True), (req_b, True)]))
+        await asyncio.wait_for(b_committed.wait(), timeout=2.0)
+        assert not batch_task.done()
+        assert ("context", req_b) not in coordinator._reservation_deadlines
+        assert coordinator.ctx_router._conv_num_tokens["conv_b"] == 75
+        assert ("req_id", req_b) not in coordinator.ctx_router._conv_tokens_undo
+
+        gen_gate.set()
+        await asyncio.wait_for(lock_holder, timeout=2.0)
+        await asyncio.wait_for(gen_finish_task, timeout=2.0)
+        await asyncio.wait_for(batch_task, timeout=2.0)
+        assert coordinator.ctx_router._conv_num_tokens["conv_b"] == 75
+
+        # Verify order is preserved for items sharing the same stripe.
+        observed_ctx_finishes.clear()
+        await coordinator.select(
+            "context",
+            {
+                "conversation_id": "conv_s1",
+                "block_hashes": [],
+                "num_tokens": 10,
+            },
+            req_a,
+            None,
+        )
+        await coordinator.select(
+            "context",
+            {
+                "conversation_id": "conv_s2",
+                "block_hashes": [],
+                "num_tokens": 10,
+            },
+            req_a2,
+            None,
+        )
+        await coordinator.finish_batch("context", [(req_a, True),
+                                                   (req_a2, False)])
+        assert observed_ctx_finishes == [(req_a, True), (req_a2, False)]
+    finally:
+        gen_gate.set()
+        for task in (lock_holder, gen_finish_task, batch_task):
+            if task is not None and not task.done():
+                await asyncio.gather(task, return_exceptions=True)
         await coordinator.stop()
