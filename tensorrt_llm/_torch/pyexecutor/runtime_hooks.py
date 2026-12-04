@@ -363,7 +363,11 @@ class RuntimeHooks:
     # The model's own cold-page codec for its KV cache when no kv_cache_compression_config is set:
     # called once, with the KV cache config, before the KV cache manager is built; returns a
     # KVCacheCompressionManager that provides a cold-page codec (`provides_cold_page_codec`), or
-    # None. None keeps the default (no codec: pages leave the GPU as they are).
+    # None. None keeps the default (no codec: pages leave the GPU as they are). Note: the first
+    # call happens during `build_managers(estimating_kv_cache=True)` where offload-tier budgets
+    # (`host_cache_size`, `disk_cache_size`, `remote_cache_config`) are stripped by
+    # `_drop_explicit_offload_tier_budgets()`, and the returned provider is cached across both
+    # estimation and real builds — providers must therefore not gate on offload-tier budgets.
     cold_page_codec: Optional[Callable[[object], Optional[object]]] = None
     # A subclass of the attention backend class the engine resolves for the model (``attn_backend`` and the model's
     # sparse attention parameters); the engine uses this subclass instead, and with it the subclass's metadata class
@@ -378,7 +382,11 @@ class RuntimeHooks:
         Such a skip is sound only while no other engine writes those buffers, so the engine
         then gives its CUDA graph metadata a buffer pool of its own.
         """
-        return self.skip_unchanged_h2d or self.msa.skip_unchanged_block_offsets
+        return (
+            self.skip_unchanged_h2d
+            or self.msa.skip_unchanged_block_offsets
+            or self.qsa.steady_decode
+        )
 
 
 DEFAULT_RUNTIME_HOOKS = RuntimeHooks()

@@ -286,7 +286,7 @@ class GDNMambaMetadata(Mamba2Metadata):
                 vals["cu"].append(start + length)
             else:
                 before, after = entry.num_before, entry.num_after
-                if before + after != length or before < width:
+                if before + after != length or before < width or after <= 0:
                     raise RuntimeError(
                         f"In-forward Mamba snapshot: request {rid} chunk of "
                         f"{length} tokens does not match the plan ({before} + "
@@ -341,8 +341,8 @@ class GDNMambaMetadata(Mamba2Metadata):
             name: self._inforward_split_buf[start : start + len(vals[name])]
             for name, start in zip(_INFORWARD_SPLIT_FIELDS, offsets)
         }
-        tail_lo = vals["tail_tok"][0] if k == 1 else -1
-        tail_hi = vals["tail_tok"][-1] + 1 if k == 1 else -1
+        tail_lo = vals["tail_tok"][0] if k == 1 and vals["tail_tok"] else -1
+        tail_hi = vals["tail_tok"][-1] + 1 if k == 1 and vals["tail_tok"] else -1
         self.inforward_split = InforwardSnapshotSplit(
             k=k, num_tail_tokens=num_tail_tokens, **views, tail_lo=tail_lo, tail_hi=tail_hi
         )

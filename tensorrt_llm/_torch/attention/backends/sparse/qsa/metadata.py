@@ -459,6 +459,8 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
                 else None
             ),
         )
+        if getattr(self, "beam_width", 1) != 1:
+            return False, False
         keys = list(last)
         taken = [False, False]
         for i, (manager, block_offsets, table) in enumerate(zip(managers, offsets, tables)):
