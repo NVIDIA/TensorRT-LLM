@@ -658,7 +658,6 @@ def _make_nixl_agent(name: str, backend_params: dict) -> "NixlTransferAgent":
 _MPOL_DEFAULT = 0
 _MPOL_PREFERRED = 1
 _MPOL_BIND = 2
-_MPOL_LOCAL = 4
 _MPOL_PREFERRED_MANY = 5
 _MPOL_MODE_FLAGS_MASK = 0x1FFF  # mode flags start at bit 13 (MPOL_F_NUMA_BALANCING)
 _MPOL_F_RELATIVE_NODES = 1 << 14
@@ -682,13 +681,14 @@ def _launcher_allows_auto_numa(node: int, host_nodes: list[int]) -> Optional[boo
     """Whether the current thread's NUMA memory policy allows automatic ``MPOL_PREFERRED``
     placement on `node`.
 
-    Returns ``True`` when the launcher left the default/local policy (and `node` is permitted by
-    cpuset) or bound/preferred memory across all cpuset-allowed host memory nodes including `node`
-    (e.g., ``numactl -m 0,1`` on a two-socket host or a two-node cgroup). Returns ``False`` when
-    the launcher set an explicit policy that must be preserved (e.g., ``--interleave``,
-    ``--preferred``, relative node masks, ``--membind`` excluding `node` or restricting to a
-    strict subset of allowed host nodes, or a single-node ``--membind``). Returns ``None`` when
-    libnuma or ``get_mempolicy`` is unavailable.
+    Returns ``True`` when the launcher left the default policy (``MPOL_DEFAULT``, and `node` is
+    permitted by cpuset) or bound/preferred memory across all cpuset-allowed host memory nodes
+    including `node` (e.g., ``numactl -m 0,1`` on a two-socket host or a two-node cgroup). Returns
+    ``False`` when the launcher set an explicit policy that must be preserved (including
+    ``--localalloc`` whether reported as ``MPOL_LOCAL`` or empty-mask ``MPOL_PREFERRED``,
+    ``--interleave``, ``--preferred``, relative node masks, ``--membind`` excluding `node` or
+    restricting to a strict subset of allowed host nodes, or a single-node ``--membind``). Returns
+    ``None`` when libnuma or ``get_mempolicy`` is unavailable.
     """
     if node < 0:
         return False
@@ -735,7 +735,7 @@ def _launcher_allows_auto_numa(node: int, host_nodes: list[int]) -> Optional[boo
         return False
 
     policy_mode = mode.value & _MPOL_MODE_FLAGS_MASK
-    if policy_mode in (_MPOL_DEFAULT, _MPOL_LOCAL):
+    if policy_mode == _MPOL_DEFAULT:
         return True
     if policy_mode in (_MPOL_BIND, _MPOL_PREFERRED_MANY):
         policy_nodes = _mask_node_set(policy_mask, n_words, bits_per_long)
