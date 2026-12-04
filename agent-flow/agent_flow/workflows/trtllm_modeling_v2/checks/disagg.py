@@ -39,7 +39,13 @@ from ..spec.verification import (
 )
 from . import check_config
 from .check_runtime import MODE_REQUIRE, ShellRunner, default_shell_runner, gate_workdir, with_mode
-from .eval_score import eval_arguments, hypothesis_threshold, judge_score
+from .eval_score import (
+    eval_arguments,
+    evaluator_num_samples,
+    hypothesis_threshold,
+    judge_score,
+    total_num_samples,
+)
 from .harness import disagg_driver, workload_io
 from .verdict import GateResult, inspect_tree, lost_session, verdict_factory
 
@@ -231,12 +237,19 @@ def run_served_gate(
         nodes, layout = spec.placement()
     except (KeyError, OSError, TypeError, ValueError) as exc:
         return _verdict(passed=False, detail=f"nothing was loaded: {exc}", **common)
-    effective_row = dict(row.entry)
-    if protocol.get("num_samples") is not None:
-        effective_row["num_samples"] = protocol["num_samples"]
     repo = task_data["trtllm_repo_path"]
     task = BENCHMARKS[benchmark]
+    effective_row = dict(row.entry)
+    explicit_limit = protocol.get("num_samples")
     try:
+        if explicit_limit is not None:
+            if (
+                isinstance(explicit_limit, bool)
+                or not isinstance(explicit_limit, int)
+                or explicit_limit < 1
+            ):
+                raise ValueError(f"num_samples must be a positive integer, got {explicit_limit!r}")
+            effective_row["num_samples"] = total_num_samples(repo, task, explicit_limit)
         threshold = hypothesis_threshold(repo, task, reference, row=effective_row)
     except ValueError as exc:
         return _verdict(passed=False, detail=str(exc), **common)
@@ -244,7 +257,11 @@ def run_served_gate(
         return _verdict(
             passed=False, detail=f"missing hypothesis test constants for {task}", **common
         )
-    protocol["num_samples"] = threshold.samples
+    if explicit_limit is None:
+        try:
+            protocol["num_samples"] = evaluator_num_samples(repo, task, threshold.samples)
+        except ValueError as exc:
+            return _verdict(passed=False, detail=str(exc), **common)
     arguments = eval_arguments(protocol)
     common["reference"] = reference
     model = str(task_data["checkpoint_path"])

@@ -1109,3 +1109,80 @@ def test_explicit_threshold_forwards_row_sample_limit_without_a_task_constant(
     assert "--num_samples 16" in _lines(tmp_path / "gates" / "e2e.disagg.tep4")[-1]
     del row["threshold"]
     assert eval_score.hypothesis_threshold(repo, "GSM8K", 73.0, row=row).samples == 16
+
+
+def test_mmmu_disagg_converts_reference_total_but_keeps_explicit_per_subject_limit(
+    site, tmp_path: Path
+) -> None:
+    repo = Path(site["trtllm_repo_path"])
+    (repo / eval_score.ACCURACY_CORE).write_text(
+        "class MMMU:\n    ALPHA = 0.05\n    SIGMA = 50\n    NUM_SAMPLES = 900\n    NUM_SUBJECTS = 30\n"
+    )
+    ref_dir = repo / "tests/integration/defs/accuracy/references"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    (ref_dir / "mmmu.yaml").write_text(
+        yaml.safe_dump({"org/model": [{"accuracy": 70.0, "num_samples": 90}]})
+    )
+    dep = _deployment(tmp_path / "mmmu", (1, 1), (1, 1))
+    task = {
+        **site,
+        "accuracy": {},
+        "verification": {
+            "disagg": {
+                "mmmu_row": {
+                    "purpose": "MMMU from reference row total",
+                    "deployment": dep,
+                    "datasets": ["mmmu"],
+                },
+                "mmmu_explicit": {
+                    "purpose": "MMMU with explicit per-subject limit",
+                    "deployment": dep,
+                    "datasets": ["mmmu"],
+                    "evaluator_kwargs": {"num_samples": 2},
+                },
+            }
+        },
+    }
+    tests = {(t.feature, t.name): t for t in contract_mod.run_tests(task, 4)}
+    env = replace(resolve_environment(task, world_size=4), kind="local")
+
+    # Reference row num_samples=90 (total) -> --num_samples 3 (per subject).
+    res_row = disagg.run_disagg_gate(
+        env,
+        task_data=task,
+        workdir=tmp_path / "gates",
+        runner=_answers(_measurement(71.0, 90)),
+        unit="disagg",
+        member="tep4",
+        test=tests[("disagg", "mmmu_row")],
+    )
+    assert res_row.passed and res_row.samples == 90, res_row.detail
+    assert " mmmu --num_samples 3'" in _lines(tmp_path / "gates" / "mmmu_row.disagg.tep4")[-1]
+
+    # Explicit evaluator_kwargs.num_samples=2 (per subject) -> --num_samples 2 unchanged.
+    res_exp = disagg.run_disagg_gate(
+        env,
+        task_data=task,
+        workdir=tmp_path / "gates",
+        runner=_answers(_measurement(71.0, 60)),
+        unit="disagg",
+        member="tep4",
+        test=tests[("disagg", "mmmu_explicit")],
+    )
+    assert res_exp.passed and res_exp.samples == 60, res_exp.detail
+    assert " mmmu --num_samples 2'" in _lines(tmp_path / "gates" / "mmmu_explicit.disagg.tep4")[-1]
+
+    # Non-divisible reference row num_samples=100 fails before launching servers.
+    (ref_dir / "mmmu.yaml").write_text(
+        yaml.safe_dump({"org/model": [{"accuracy": 70.0, "num_samples": 100}]})
+    )
+    res_bad = disagg.run_disagg_gate(
+        env,
+        task_data=task,
+        workdir=tmp_path / "gates",
+        runner=lambda *_: pytest.fail("indivisible MMMU num_samples launched an engine"),
+        unit="disagg",
+        member="tep4",
+        test=tests[("disagg", "mmmu_row")],
+    )
+    assert not res_bad.passed and "30 subjects" in res_bad.detail
