@@ -520,6 +520,25 @@ def test_a_hand_back_that_failed_refuses_every_later_forward(no_route):
 
 
 @pytest.mark.cpu_only
+def test_a_release_that_raised_is_not_issued_again(no_route):
+    """A target's own `release` whose hand-back raised: the scope does not issue the hand-back
+    a second time -- which the balancer would refuse with an error of its own -- but says the
+    hand-back failed, and later scopes are refused."""
+    log: list = []
+    layers = EplbLayers()
+    layer = layers.add(EplbLayer(_FailingLayer(True, log=log, name=0, fail="set"), _slots()))
+    with pytest.raises(RuntimeError, match="failed earlier in this forward") as raised:
+        with layers.forward_scope():
+            _route(layer, _ids([0, 1]), last=True)
+            layer.release()
+    assert "set failed" in str(raised.value.__context__)
+    assert log == [(0, "wait"), (0, "waited"), (0, "count"), (0, "set")]
+    with pytest.raises(RuntimeError, match="could not hand every EPLB layer back"):
+        with layers.forward_scope():
+            pass
+
+
+@pytest.mark.cpu_only
 def test_nested_scopes_end_the_forward_once(no_route):
     """The core's scope inside the shell's: only the outer one hands back and joins."""
     layers, log = _layers(True)

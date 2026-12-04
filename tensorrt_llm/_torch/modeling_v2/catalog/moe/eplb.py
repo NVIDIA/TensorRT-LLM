@@ -460,6 +460,8 @@ class EplbLayer:
     def _reset(self) -> None:
         """Forget the forward: the next one takes the layer again."""
         self._prepared = self._taken = self._released = self._joined = False
+        # Set when the CPU stage is issued: a hand-back that raised is not issued again.
+        self._releasing = False
         self._count_closed = False
         # The ids each statistic of this forward read. The balancer may count them on its
         # own stream, which joins the forward's only when the layer is closed, so they
@@ -604,11 +606,17 @@ class EplbLayer:
         layer is closed. Once per forward: a no-op after that and without online EPLB."""
         if not self.online or self._released:
             return
+        if self._releasing:
+            raise RuntimeError(
+                "handing this EPLB layer back to the load balancer failed earlier in this "
+                "forward, and the balancer waits for it: the forward cannot hand it back"
+            )
         self._take()
         if self._counted_ids and not self._count_closed:
             # No rows count nothing; the call only completes the statistic.
             no_tokens = self._counted_ids[-1][:0]
             self.balancer_layer.update_statistic_with_global_ids(no_tokens, False, True)
+        self._releasing = True
         self.balancer_layer.start_set_cpu_stage()
         self._released = True
         order = self._in_scope()
