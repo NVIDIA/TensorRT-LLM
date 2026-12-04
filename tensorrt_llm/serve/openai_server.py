@@ -3792,6 +3792,18 @@ class OpenAIServer:
                     mm_processor_kwargs=request.mm_processor_kwargs,
                 )
 
+            # Reject embeddings before any media is loaded or decoded.
+            media = [
+                item for message in conversation
+                for item in message.get("media") or ()
+            ]
+            if any(item["is_embedding"] for item in media):
+                mm_coroutines.close()
+                for item in media:
+                    if asyncio.iscoroutine(item["data"]):
+                        item["data"].close()
+                raise ValueError("Cannot use multimodal embeddings as input")
+
             mm_data = mm_embeddings = None
             if request.prompt_token_ids is not None:
                 prompt = request.prompt_token_ids
@@ -3819,8 +3831,6 @@ class OpenAIServer:
 
             if request.prompt_token_ids is not None:
                 mm_data, mm_embeddings = await mm_coroutines
-            if mm_embeddings:
-                raise ValueError("Cannot use multimodal embeddings as input")
             if mm_data is not None:
                 self._attach_multimodal_data(prompt, request, mm_data,
                                              mm_item_order)
