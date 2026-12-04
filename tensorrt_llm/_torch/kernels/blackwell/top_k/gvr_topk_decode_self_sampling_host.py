@@ -2552,6 +2552,31 @@ def _tallws_launcher(
     return ("tallws", launch, pre, ())
 
 
+# Minimum FP32 row length for SM103 clustered-streaming DSMEM histogram push + fused merge.
+# Clusters of >= 4 CTAs on SM103 only enter the streaming clus family above 65,536 elements
+# (shorter rows stay in reg / reg_clus), while 2-CTA clusters keep the default merge.
+_SM103_FP32_CLUS_PUSH_FUSED_MIN_N = 65536
+
+
+def _sm103_fp32_clus_push_fused(
+    n_kernel: int,
+    k: int,
+    cluster_size: int,
+    sm_version: int,
+    dtype: torch.dtype,
+    det: bool,
+) -> bool:
+    """Whether an SM103 FP32 clustered-streaming launch enables DSMEM push + fused merge."""
+    return (
+        sm_version == 103
+        and dtype is torch.float32
+        and not det
+        and k <= 1024
+        and cluster_size >= 4
+        and n_kernel > _SM103_FP32_CLUS_PUSH_FUSED_MIN_N
+    )
+
+
 def _route_fp32_varlen(
     num_rows: int,
     n: int,
@@ -3474,9 +3499,14 @@ def _varlen_launcher(
         if dtype is torch.bfloat16:
             clus_options["async_refine_bf16"] = True
         if dtype is torch.bfloat16 and int(plan_free["tpl"][4]) >= 3:
-            clus_options["fused_merge_bf16"] = True
+            clus_options["fused_merge"] = True
         if dtype is torch.bfloat16 and k <= 1024:
-            clus_options["push_merge_bf16"] = True
+            clus_options["push_merge"] = True
+        if _sm103_fp32_clus_push_fused(
+            n_kernel, k, int(plan_free["tpl"][4]), sm_version, dtype, det
+        ):
+            clus_options["push_merge"] = True
+            clus_options["fused_merge"] = True
         compile_kwargs = dict(
             scap=rt_f["SCAP"],
             cmp_=rt_f["CMP"],

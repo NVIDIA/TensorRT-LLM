@@ -1013,7 +1013,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     auto kvCacheStatus = nb::enum_<kv::KvCache::Status>(m, "KvCacheStatus")
                              .value("ACTIVE", kv::KvCache::Status::ACTIVE)
                              .value("SUSPENDED", kv::KvCache::Status::SUSPENDED)
-                             .value("CLOSED", kv::KvCache::Status::CLOSED);
+                             .value("CLOSED", kv::KvCache::Status::CLOSED)
+                             .value("UNMATERIALIZED", kv::KvCache::Status::UNMATERIALIZED);
 
     nb::class_<kv::MmItemContext>(m, "MmItemContext")
         .def(
@@ -2039,7 +2040,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 kv::Priority coldTierOffloadMinPriority, std::optional<size_t> hostSparsePoolQuota,
                 std::vector<kv::RegionConfig> regions, kv::HostMemBackingConfig hostMemBacking,
                 std::optional<kv::BatchDesc> coldTypicalStep, int hostCopyThreads, int copyStreamBusySkip,
-                int pageStagingMiB, int pageStagingDepth)
+                int pageStagingMiB, int pageStagingDepth, int reuseMatchAlignment)
             {
                 new (cfg) kv::KVCacheManagerConfig();
                 cfg->tokensPerBlock = tokensPerBlock;
@@ -2055,6 +2056,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 cfg->maxUtilForResume = maxUtilForResume;
                 cfg->enablePartialReuse = enablePartialReuse;
                 cfg->reuseMatchBackoff = reuseMatchBackoff;
+                cfg->reuseMatchAlignment = reuseMatchAlignment;
                 cfg->typicalStep = std::move(typicalStep);
                 cfg->constraints = std::move(constraints);
                 cfg->initialPoolRatio = std::move(initialPoolRatio);
@@ -2091,7 +2093,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("cold_typical_step").none() = std::nullopt, nb::arg("host_copy_threads") = 1,
             nb::arg("copy_stream_busy_skip") = 0,
             nb::arg("page_staging_mib") = kv::KVCacheManagerConfig::kDefaultPageStagingMiB,
-            nb::arg("page_staging_depth") = 1)
+            nb::arg("page_staging_depth") = 1, nb::arg("reuse_match_alignment") = 1)
         .def_rw("tokens_per_block", &kv::KVCacheManagerConfig::tokensPerBlock)
         .def_rw("cache_tiers", &kv::KVCacheManagerConfig::cacheTiers)
         .def_rw("layers", &kv::KVCacheManagerConfig::layers)
@@ -2101,6 +2103,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_rw("max_util_for_resume", &kv::KVCacheManagerConfig::maxUtilForResume)
         .def_rw("enable_partial_reuse", &kv::KVCacheManagerConfig::enablePartialReuse)
         .def_rw("reuse_match_backoff", &kv::KVCacheManagerConfig::reuseMatchBackoff)
+        .def_rw("reuse_match_alignment", &kv::KVCacheManagerConfig::reuseMatchAlignment)
         .def_rw("enable_partial_commit", &kv::KVCacheManagerConfig::enablePartialCommit)
         .def_rw("cold_tier_offload_min_priority", &kv::KVCacheManagerConfig::coldTierOffloadMinPriority)
         .def_rw("typical_step", &kv::KVCacheManagerConfig::typicalStep)
@@ -2348,6 +2351,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_prop_ro("reuse_status", &kv::KvCache::reuseStatus, nb::rv_policy::copy)
         .def("_get_num_reusable_tokens_before_hybrid_pruning", &kv::KvCache::numReusableTokensBeforeHybridPruning)
         .def("_get_num_reusable_tokens_before_pruning", &kv::KvCache::numReusableTokensBeforePruning)
+        .def("_get_num_reusable_tokens_before_alignment", &kv::KvCache::numReusableTokensBeforeAlignment)
         // Both setters reach resize(), which takes the exclusive API lock: release the GIL first.
         .def_prop_rw("history_length", &kv::KvCache::historyLength,
             [](kv::KvCache& self, int hist)
@@ -3224,6 +3228,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("manager"), nb::arg("stream"), nb::arg("index_tables"), nb::arg("max_batch_size") = nb::none(),
             nb::arg("max_blocks_per_seq") = nb::none(), nb::arg("mode") = nb::none(),
             nb::arg("max_total_input_tokens") = nb::none(), nb::keep_alive<1, 2>(),
+            nb::call_guard<nb::gil_scoped_release>(),
             "The KV caches stepped together, and their device-side page tables.\n\n"
             "index_tables names what a consumer needs addressable together, and is required: pass [] "
             "to convert no indices, which is a choice about what the consumer reads rather than an "
@@ -3780,6 +3785,15 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     });
             },
             nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("target"))
+        .def("release_gpu_memory", &kv::KvCacheManager::releaseGpuMemory, nb::arg("discard") = false,
+            nb::call_guard<nb::gil_scoped_release>())
+        .def("validate_memory_release", &kv::KvCacheManager::validateMemoryRelease, nb::arg("discard") = false,
+            nb::arg("retiring") = nb::make_tuple(), nb::call_guard<nb::gil_scoped_release>())
+        .def("is_memory_ready", &kv::KvCacheManager::isMemoryReady, nb::call_guard<nb::gil_scoped_release>())
+        .def("get_reuse_state_version", &kv::KvCacheManager::getReuseStateVersion,
+            nb::call_guard<nb::gil_scoped_release>())
+        .def("materialize_gpu_memory", &kv::KvCacheManager::materializeGpuMemory, nb::arg("zero") = false,
+            nb::call_guard<nb::gil_scoped_release>())
         .def(
             "clear_reusable_blocks", &kv::KvCacheManager::clearReusableBlocks, nb::call_guard<nb::gil_scoped_release>())
         .def(
