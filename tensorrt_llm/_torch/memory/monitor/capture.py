@@ -253,7 +253,8 @@ def capture(
     the monitor on during startup it has no startup steps or tags, but every
     component, pool and the per-process total are still read.
 
-    Every available provider is read and the startup tags and claimed
+    Every available provider on ``device_index`` is read (component groups
+    registered on other devices are skipped) and the startup tags and claimed
     modules are resolved. ``rank`` defaults to :func:`current_rank` and labels the report, so
     interleaved logs from several ranks can be told apart. Supply ``segments``
     already filtered to ``device_index`` to reuse a fault-time allocator
@@ -283,7 +284,7 @@ def capture(
         tag_map = get_frozen_map()
         by_tag, sites = live_attribution(tag_map, segments)
         pool_rows: dict[str, list[dict]] = {}
-        entries = collect_all(pool_rows=pool_rows) + _tag_entries(by_tag)
+        entries = collect_all(pool_rows=pool_rows, device_index=device_index) + _tag_entries(by_tag)
     if (
         tag in ("startup_complete", "startup_failed")
         and tag_map.supported

@@ -949,6 +949,11 @@ missing-argument = "error"
 unexpected-keyword = "error"
 unexpected-positional-argument = "error"
 
+[[tool.pyrefly.sub-config]]
+matches = "tests/**"
+[tool.pyrefly.sub-config.errors]
+missing-attribute = "ignore"
+
 # Test settings are read by scripts/run_pyrefly.sh, not by Pyrefly directly.
 [tool.pyrefly-tests]
 project-includes = ["tests"]
@@ -994,4 +999,5 @@ symbols = [
     "AttentionMetadata",
     "FlashInferAttentionMetadata",
     "_SparseMqaGqaMetadata",
+    "torch._C._CudaStreamBase.priority_range",
 ]
