@@ -349,6 +349,101 @@ async def test_workers_sign_their_registry_requests_to_a_server_with_a_key(
             await stranger._session.close()
 
 
+@timeout(10)
+@pytest.mark.asyncio
+async def test_keyed_worker_fails_fast_against_unauthenticated_direct_storage(
+        unused_tcp_port):
+    """A keyed client fails fast on a direct HTTP storage without auth.
+
+    A public OpenAIDisaggServer storage route explicitly marks itself public.
+    """
+    # Direct coordinator-backed storage with auth disabled: no VERIFIED_HEADER,
+    # no PUBLIC_STORAGE_HEADER -> keyed client must raise CoordinatorAuthError.
+    server, _ = http_server_storage(unused_tcp_port, request_auth_key=None)
+    cluster_uri = f"http://localhost:{unused_tcp_port}"
+    with server.run_in_thread():
+        keyed = create_cluster_storage_client(cluster_uri,
+                                              "test",
+                                              internal_request_auth_key="key")
+        try:
+            with pytest.raises(
+                    CoordinatorAuthError,
+                    match="does not check internal_request_auth_key"):
+                await keyed.set("/workers/a", "record", ttl=10)
+        finally:
+            await keyed._session.close()
+
+
+@timeout(10)
+@pytest.mark.asyncio
+async def test_keyed_worker_works_against_public_cluster_storage_routes(
+        unused_tcp_port):
+    """Public single-process/relay storage routes carry PUBLIC_STORAGE_HEADER."""
+    app = FastAPI()
+    storage = HttpClusterStorageServer("", "test")
+    storage.add_routes(app, public=True)
+    server = Server(
+        uvicorn.Config(app=app,
+                       host="localhost",
+                       port=unused_tcp_port,
+                       log_level="info"))
+    cluster_uri = f"http://localhost:{unused_tcp_port}"
+    with server.run_in_thread():
+        keyed = create_cluster_storage_client(cluster_uri,
+                                              "test",
+                                              internal_request_auth_key="key")
+        try:
+            assert await keyed.set("/workers/a", "record", ttl=10)
+            assert await keyed.get("/workers/a") == "record"
+        finally:
+            await keyed._session.close()
+
+
+@pytest.mark.asyncio
+async def test_oversized_cluster_name_rejected_at_startup_and_413_414_fail_fast(
+):
+    """An oversized cluster_name is rejected at startup.
+
+    HTTP 413/414 responses also raise non-retryable ValueError.
+    """
+    # ~17 KiB ASCII and percent-expanding UTF-8 both exceed MAX_TARGET_BYTES.
+    with pytest.raises(ValueError, match="cluster_name"):
+        HttpClusterStorageServer("", "a" * 17000)
+    with pytest.raises(ValueError, match="cluster_name"):
+        HttpClusterStorageServer("", "é" * 3000)
+    with pytest.raises(ValueError, match="cluster_name"):
+        create_cluster_storage_client("http://localhost:18000", "a" * 17000)
+
+    client = create_cluster_storage_client("http://localhost:18000",
+                                           "test",
+                                           internal_request_auth_key="key")
+    try:
+        for status in (413, 414):
+            fake_resp = SimpleNamespace(status=status, headers={})
+            with pytest.raises(ValueError, match=f"HTTP {status}"):
+                client._check_auth(fake_resp)
+    finally:
+        await client._session.close()
+
+
+@timeout(10)
+@pytest.mark.asyncio
+async def test_http_set_rejects_malformed_and_schema_invalid_json_with_422(
+        unused_tcp_port):
+    """Malformed JSON and schema-invalid JSON on /set return HTTP 422 and store nothing."""
+    server, storage = http_server_storage(unused_tcp_port)
+    url = f"http://localhost:{unused_tcp_port}/set"
+    with server.run_in_thread():
+        async with aiohttp.ClientSession() as session:
+            for payload in (b"{not json", b'{"value": "missing-key"}'):
+                async with session.post(
+                        url,
+                        data=payload,
+                        headers={"Content-Type": "application/json"}) as resp:
+                    assert resp.status == 422
+            assert await storage.get_prefix("") == {}
+
+
 class TestEtcdClusterStorage(TestClusterStorage):
     __test__ = True
 
@@ -677,3 +772,79 @@ async def test_registry_watch_wakes_its_consumer_from_another_thread():
         putter.join()
     # The put wakes the loop; a loop left asleep would wait until the timeout.
     assert time.monotonic() - started < 5
+
+
+@pytest.mark.asyncio
+async def test_registry_watch_add_events_is_atomic_against_cross_thread_delete(
+):
+    """A concurrent DELETE wins over a stale snapshot SET.
+
+    A DELETE arriving concurrently with initial snapshot add_events cannot be
+    overwritten by a stale snapshot SET.
+    """
+    store = HttpClusterStorageServer("", "")
+    handle = await store.watch("/w/")
+    # Hold the queue lock while a cross-thread DELETE waits to run; once add_events
+    # acquires and finishes atomically, the DELETE runs strictly after it and wins.
+    snap = [
+        WatchEvent(storage_item=StorageItem(key=f"/w/k{i}", value="v"),
+                   event_type=WatchEventType.SET) for i in range(50)
+    ]
+    delete_event = WatchEvent(storage_item=StorageItem(key="/w/k25"),
+                              event_type=WatchEventType.DELETE)
+
+    done = threading.Event()
+    await handle.add_events(snap)
+    t = threading.Thread(
+        target=lambda: (handle.put_event(delete_event), done.set()))
+    t.start()
+    t.join(timeout=5)
+    assert done.is_set()
+    drained = {e.storage_item.key: e.event_type for e in await handle.drain()}
+    assert drained["/w/k25"] == WatchEventType.DELETE
+
+
+@pytest.mark.asyncio
+async def test_registry_watch_closed_consumer_loop_does_not_fail_set():
+    """A closed consumer loop clears its cached reference instead of failing SET."""
+    store = HttpClusterStorageServer("", "")
+    handle = await store.watch("/w/")
+    closed_loop = asyncio.new_event_loop()
+    closed_loop.close()
+    handle._consumer_loop = closed_loop
+    assert await store.set("/w/alive", "1")
+    assert await store.get("/w/alive") == "1"
+    assert handle._consumer_loop is None
+
+
+@pytest.mark.asyncio
+async def test_registry_watch_coalesces_cross_thread_wakeups():
+    """Cross-thread put_event calls coalesce into one wakeup.
+
+    Many cross-thread put_event calls schedule at most one
+    call_soon_threadsafe wakeup until the loop runs it.
+    """
+    store = HttpClusterStorageServer("", "")
+    handle = await store.watch("/w/")
+    scheduled = []
+
+    class _FakeLoop:
+
+        def is_closed(self):
+            return False
+
+        def call_soon_threadsafe(self, cb):
+            scheduled.append(cb)
+
+    handle._consumer_loop = _FakeLoop()
+    for i in range(100):
+        handle.put_event(
+            WatchEvent(storage_item=StorageItem(key=f"/w/k{i}", value="v"),
+                       event_type=WatchEventType.SET))
+    assert len(scheduled) == 1
+    # Running the scheduled callback resets the flag so the next put schedules again.
+    scheduled.pop()()
+    handle.put_event(
+        WatchEvent(storage_item=StorageItem(key="/w/k100", value="v"),
+                   event_type=WatchEventType.SET))
+    assert len(scheduled) == 1

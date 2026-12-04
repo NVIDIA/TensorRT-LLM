@@ -157,6 +157,7 @@ async def test_http_cluster_storage_request_is_proxied_to_coordinator(tmp_path):
         )
         assert response.status_code == 200
         assert response.body == b'{"result":true}'
+        assert response.headers.get("x-trtllm-public-cluster-storage") == "1"
 
         # A body larger than any record is refused, and reading stops past the limit.
         chunk = b"v" * 65536
@@ -186,6 +187,41 @@ async def test_http_cluster_storage_request_is_proxied_to_coordinator(tmp_path):
         )
         response = await server._proxy_cluster_storage_request(request)
         assert response.status_code == 502
+
+        # A 422 from the coordinator (malformed/schema-invalid JSON) is relayed intact.
+        relay.return_value = (b'{"result":false}', 422, "application/json")
+        bad_request = Request(
+            {"type": "http", "method": "POST", "path": "/set", "query_string": b"", "headers": []},
+            receive,
+        )
+        response = await server._proxy_cluster_storage_request(bad_request)
+        assert response.status_code == 422
+        assert response.headers.get("x-trtllm-public-cluster-storage") == "1"
+
+
+@pytest.mark.asyncio
+async def test_fleet_public_cluster_info_hides_topology_only_with_auth_key(tmp_path):
+    """Fleet public /cluster_info drops topology fields only when auth key is set."""
+    from test_common.serve.app_factory import DisaggConfig, isolated_serve_env
+
+    full_info = {
+        "is_ready": True,
+        "server_lists": {"context": ["127.0.0.1:8001"], "generation": ["127.0.0.1:8002"]},
+    }
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_disagg_server(DisaggConfig(fleet=True))
+        server._coordinator.is_ready = AsyncMock(return_value=True)
+        server._coordinator.cluster_info = AsyncMock(return_value=full_info)
+
+        # Unauthenticated fleet keeps existing full response.
+        server._config.internal_request_auth_key = None
+        unauth_resp = await server.cluster_info()
+        assert json.loads(unauth_resp.body) == full_info
+
+        # Authenticated fleet returns readiness only.
+        server._config.internal_request_auth_key = "secret"
+        auth_resp = await server.cluster_info()
+        assert json.loads(auth_resp.body) == {"is_ready": True}
 
 
 @pytest.mark.parametrize("bounded_replay", [False, True])
