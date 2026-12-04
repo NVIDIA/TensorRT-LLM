@@ -182,7 +182,7 @@ from tensorrt_llm.version import __version__ as VERSION
 from .._utils import (AdjustedSteadyClock,
                       get_global_steady_clock_now_in_seconds, nvtx_mark,
                       set_prometheus_multiproc_dir)
-from ._telemetry import create_uvicorn_server
+from ._telemetry import create_uvicorn_server, serve_uvicorn
 from .harmony_adapter import HarmonyAdapter, get_harmony_adapter
 from .kv_hints import KvHintsRequest, KvHintsRoute
 
@@ -5092,7 +5092,7 @@ class OpenAIServer(_VideoRoutesMixin):
         registration_task = asyncio.create_task(_register_after_serving())
         self._registration_task = registration_task
         try:
-            await server.serve(sockets=sockets)
+            await serve_uvicorn(server, sockets, "Server failed to start")
             if registration_task.done() and not registration_task.cancelled():
                 await registration_task
         finally:

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from functools import partial, wraps
 from typing import Callable, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import aiohttp
 import grpc
@@ -25,10 +25,21 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve.coordinator_auth import (CoordinatorAuthError,
+from tensorrt_llm.serve.coordinator_auth import (MAX_REQUEST_BODY_BYTES,
+                                                 MAX_TARGET_BYTES,
+                                                 VERIFIED_HEADER,
+                                                 CoordinatorAuthError,
                                                  CoordinatorSession)
 from tensorrt_llm.serve.record_signing import (RECORD_SIGNATURE_FIELD,
                                                sign_record, signature_matches)
+
+# Response header set on HTTP cluster storage routes served from a public
+# OpenAIDisaggServer port (single-process or fleet relay), distinguishing them
+# from an unauthenticated direct CoordinatorServer port.
+PUBLIC_STORAGE_HEADER = "x-trtllm-public-cluster-storage"
+# Fixed overhead for "/expire?key=&ttl=<int>" plus the percent-encoded worker
+# key suffix beyond cluster_name (up to 3 * MAX_KEY_BYTES).
+_HTTP_TARGET_OVERHEAD_BYTES = 64
 
 
 def is_loopback_host(host: Optional[str]) -> bool:
@@ -158,33 +169,73 @@ class MergedWatchEventQueue(WatchEventQueue):
         self._changed = asyncio.Event()
         # The event loop of the waiting consumer.
         self._consumer_loop: Optional[asyncio.AbstractEventLoop] = None
+        # Whether a cross-thread call_soon_threadsafe wakeup is already queued.
+        self._wake_scheduled = False
 
-    def put_event(self, event: WatchEvent) -> None:
-        key = event.storage_item.key
+    def _signal_from_loop(self) -> None:
         with self._lock:
-            self._pending.pop(key, None)
-            if event.event_type == WatchEventType.SET or key in self._delivered:
-                self._pending[key] = event
-            consumer_loop = self._consumer_loop
+            self._wake_scheduled = False
+        self._changed.set()
+
+    def _merge_event_locked(self, event: WatchEvent) -> None:
+        key = event.storage_item.key
+        self._pending.pop(key, None)
+        if event.event_type == WatchEventType.SET or key in self._delivered:
+            self._pending[key] = event
+
+    def _prepare_notify_locked(
+        self, ) -> Tuple[bool, Optional[asyncio.AbstractEventLoop]]:
+        consumer_loop = self._consumer_loop
         if consumer_loop is None:
-            # No consumer has drained yet, and its first drain takes the event.
-            return
+            return False, None
+        if consumer_loop.is_closed():
+            self._consumer_loop = None
+            self._wake_scheduled = False
+            return False, None
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
             running_loop = None
         if consumer_loop is running_loop:
+            return True, None
+        if self._wake_scheduled:
+            return False, None
+        self._wake_scheduled = True
+        return False, consumer_loop
+
+    def _finish_notify(
+        self,
+        same_loop: bool,
+        notify_loop: Optional[asyncio.AbstractEventLoop],
+    ) -> None:
+        if same_loop:
             self._changed.set()
-        else:
-            consumer_loop.call_soon_threadsafe(self._changed.set)
+            return
+        if notify_loop is None:
+            return
+        try:
+            notify_loop.call_soon_threadsafe(self._signal_from_loop)
+        except RuntimeError:
+            with self._lock:
+                if self._consumer_loop is notify_loop:
+                    self._consumer_loop = None
+                self._wake_scheduled = False
+
+    def put_event(self, event: WatchEvent) -> None:
+        with self._lock:
+            self._merge_event_locked(event)
+            same_loop, notify_loop = self._prepare_notify_locked()
+        self._finish_notify(same_loop, notify_loop)
 
     def pending_count(self) -> int:
-        return len(self._pending)
+        with self._lock:
+            return len(self._pending)
 
     async def drain(self):
         while True:
             with self._lock:
                 self._consumer_loop = asyncio.get_running_loop()
+                self._wake_scheduled = False
                 events = list(self._pending.values())
                 self._pending.clear()
                 for event in events:
@@ -202,14 +253,18 @@ class MergedWatchEventQueue(WatchEventQueue):
         """Queue events of records that the consumer already knows, such as existing ones.
 
         A later removal of such a record is then queued too, even before the consumer
-        drains these events.
+        drains these events. Snapshot marking and merging happen atomically under
+        ``_lock`` so a concurrent DELETE cannot be overwritten by a stale SET.
         """
+        if not events:
+            return
         with self._lock:
             for event in events:
                 if event.event_type == WatchEventType.SET:
                     self._delivered.add(event.storage_item.key)
-        for event in events:
-            self.put_event(event)
+                self._merge_event_locked(event)
+            same_loop, notify_loop = self._prepare_notify_locked()
+        self._finish_notify(same_loop, notify_loop)
 
 
 class ClusterStorage(abc.ABC):
@@ -310,15 +365,48 @@ def _create_etcd_storage(cluster_uri: str, cluster_name: str,
 
 # All Http endpoints return {"result": <result>} and status code 400
 # if result is False or None, 200 otherwise
-def jsonify(f):
+def jsonify(f, *, public: bool = False):
 
     @wraps(f)
     async def wrapper(*args, **kwargs):
         result = await f(*args, **kwargs)
+        headers = {PUBLIC_STORAGE_HEADER: "1"} if public else None
         return JSONResponse({"result": result},
-                            status_code=200 if result else 400)
+                            status_code=200 if result else 400,
+                            headers=headers)
 
     return wrapper
+
+
+def validate_http_cluster_name(cluster_name: object) -> int:
+    """Validate ``cluster_name`` fits authenticated HTTP target and body bounds.
+
+    Returns the UTF-8 byte length of ``str(cluster_name)``.
+    """
+    name = str(cluster_name)
+    try:
+        name_bytes = len(name.encode("utf-8"))
+    except UnicodeEncodeError as error:
+        raise ValueError(
+            "disagg_cluster.cluster_name is not valid UTF-8") from error
+    max_encoded_name = (MAX_TARGET_BYTES -
+                        3 * HttpClusterStorageServer.MAX_KEY_BYTES -
+                        _HTTP_TARGET_OVERHEAD_BYTES)
+    encoded_len = len(quote(name, safe=""))
+    if encoded_len > max_encoded_name:
+        raise ValueError(
+            f"disagg_cluster.cluster_name encodes to {encoded_len} bytes, "
+            f"exceeding the {max_encoded_name}-byte limit required to fit "
+            f"HTTP cluster storage requests within MAX_TARGET_BYTES ({MAX_TARGET_BYTES})"
+        )
+    max_body = (6 * (HttpClusterStorageServer.MAX_KEY_BYTES + name_bytes +
+                     HttpClusterStorageServer.MAX_VALUE_BYTES) + 1024)
+    if max_body > MAX_REQUEST_BODY_BYTES:
+        raise ValueError(
+            f"disagg_cluster.cluster_name ({name_bytes} UTF-8 bytes) makes "
+            f"maximum /set bodies ({max_body} bytes) exceed "
+            f"MAX_REQUEST_BODY_BYTES ({MAX_REQUEST_BODY_BYTES})")
+    return name_bytes
 
 
 def key_time():
@@ -376,7 +464,7 @@ class HttpClusterStorageServer(ClusterStorage):
                  server: FastAPI = None,
                  **kwargs):
         # Worker keys embed the cluster name as get_worker_key_prefix formats it.
-        self._cluster_name_bytes = len(str(cluster_name).encode("utf-8"))
+        self._cluster_name_bytes = validate_http_cluster_name(cluster_name)
         self._storage = {}
         self._lock = asyncio.Lock()
         self._watch_handles: Dict[str, MergedWatchEventQueue] = {}
@@ -434,30 +522,51 @@ class HttpClusterStorageServer(ClusterStorage):
         return 6 * (self.MAX_KEY_BYTES + self._cluster_name_bytes +
                     self.MAX_VALUE_BYTES) + 1024
 
-    async def _set_from_request(self, request: Request) -> JSONResponse:
+    async def _set_from_request(self,
+                                request: Request,
+                                *,
+                                public: bool = False) -> JSONResponse:
         """POST /set, refusing a body larger than any record before reading all of it."""
+        headers = {PUBLIC_STORAGE_HEADER: "1"} if public else None
         limit = self.max_request_bytes()
         body = await read_body_within(request, limit)
         if body is None:
             logger.warning_once(
                 f"Cluster storage refused a request body over {limit} bytes",
                 key="cluster_storage_request_bytes")
-            return JSONResponse({"result": False}, status_code=413)
+            return JSONResponse({"result": False},
+                                status_code=413,
+                                headers=headers)
         try:
             storage_item = StorageItem.model_validate_json(body)
         except ValidationError:
-            return JSONResponse({"result": False}, status_code=422)
-        return await jsonify(self._set)(storage_item)
+            return JSONResponse({"result": False},
+                                status_code=422,
+                                headers=headers)
+        return await jsonify(self._set, public=public)(storage_item)
 
-    def add_routes(self, server: FastAPI):
-        server.add_api_route("/set", self._set_from_request, methods=["POST"])
-        server.add_api_route("/get", jsonify(self.get), methods=["GET"])
+    def add_routes(self, server: FastAPI, *, public: bool = False):
+        if public:
+
+            async def _set_public(request: Request) -> JSONResponse:
+                return await self._set_from_request(request, public=True)
+
+            server.add_api_route("/set", _set_public, methods=["POST"])
+        else:
+            server.add_api_route("/set",
+                                 self._set_from_request,
+                                 methods=["POST"])
+        server.add_api_route("/get",
+                             jsonify(self.get, public=public),
+                             methods=["GET"])
         server.add_api_route("/delete",
-                             jsonify(self.delete),
+                             jsonify(self.delete, public=public),
                              methods=["DELETE"])
-        server.add_api_route("/expire", jsonify(self.expire), methods=["GET"])
+        server.add_api_route("/expire",
+                             jsonify(self.expire, public=public),
+                             methods=["GET"])
         server.add_api_route("/get_prefix",
-                             jsonify(self.get_prefix),
+                             jsonify(self.get_prefix, public=public),
                              methods=["GET"])
 
     async def start(self):
@@ -651,6 +760,7 @@ class HttpClusterStorageClient(ClusterStorage):
                  cluster_name,
                  internal_request_auth_key=None,
                  **kwargs):
+        validate_http_cluster_name(cluster_name)
         self._session = CoordinatorSession(
             aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)),
             internal_request_auth_key)
@@ -659,9 +769,12 @@ class HttpClusterStorageClient(ClusterStorage):
         self._cluster_name = cluster_name
 
     def __del__(self):
+        session = getattr(self, "_session", None)
+        if session is None:
+            return
         try:
             if asyncio.get_event_loop():
-                asyncio.run_coroutine_threadsafe(self._session.close(),
+                asyncio.run_coroutine_threadsafe(session.close(),
                                                  asyncio.get_event_loop())
         except RuntimeError:
             pass
@@ -670,12 +783,24 @@ class HttpClusterStorageClient(ClusterStorage):
         return f"{self._cluster_uri}/{endpoint}"
 
     def _check_auth(self, resp: aiohttp.ClientResponse) -> None:
-        """Raise CoordinatorAuthError if the storage refused the request's signature."""
+        """Raise CoordinatorAuthError on auth mismatch or ValueError on static 413/414 limits."""
         if resp.status == 401:
             raise CoordinatorAuthError(
                 f"The cluster storage at {self._cluster_uri} refused a request of "
                 "this worker: set the same internal_request_auth_key on this worker "
                 "and on the server that hosts the storage")
+        if resp.status in (413, 414):
+            raise ValueError(
+                f"The cluster storage at {self._cluster_uri} rejected a request "
+                f"with HTTP {resp.status} for cluster_name {self._cluster_name!r}: "
+                "the request exceeds static coordinator body or target limits")
+        if (resp.status == 200 and self._session.signs_requests
+                and VERIFIED_HEADER not in resp.headers
+                and PUBLIC_STORAGE_HEADER not in resp.headers):
+            raise CoordinatorAuthError(
+                f"The cluster storage at {self._cluster_uri} does not check "
+                "internal_request_auth_key: set the same key on the coordinator"
+            )
 
     async def _post_json(self,
                          endpoint: str,

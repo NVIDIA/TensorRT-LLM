@@ -381,7 +381,7 @@ class DisaggClusterWorker:
         await self._cluster_storage.stop()
         try:
             success = await self._cluster_storage.delete(self.worker_key)
-        except CoordinatorAuthError as error:
+        except (CoordinatorAuthError, ValueError) as error:
             # The server shuts down all the same; the record expires.
             logger.warning(f"Worker {self.worker_info.worker_id} "
                            f"deregistration refused: {error}")

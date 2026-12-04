@@ -286,9 +286,14 @@ def test_disagg_completion_e2e_through_coordinator(
                             assert r.status == 200, await r.text()
                             return await r.json()
 
-                # The fleet's public port reports readiness only; the server lists stay
-                # with the coordinator.
-                assert asyncio.run(public_cluster_info()) == {"is_ready": True}
+                # Without internal_request_auth_key, the fleet's public /cluster_info
+                # preserves the full response for backwards compatibility.
+                info = asyncio.run(public_cluster_info())
+                assert info["is_ready"] is True
+                assert info["server_lists"] == {
+                    "context": [ctx_url],
+                    "generation": [gen_url],
+                }
 
                 async def drive():
                     async with aiohttp.ClientSession() as sess:

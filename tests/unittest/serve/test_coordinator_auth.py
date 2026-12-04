@@ -16,6 +16,7 @@
 
 import hashlib
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -190,10 +191,13 @@ def test_coordinator_refuses_a_request_target_over_its_limits(query):
     service.cluster_info.assert_not_awaited()
 
 
-async def _send_in_chunks(chunks: list[bytes]) -> tuple[list[dict], list[bytes]]:
+async def _send_in_chunks(
+    chunks: list[bytes],
+) -> tuple[list[dict], list[bytes], int]:
     """Send a signed POST whose body arrives in ``chunks``, without a declared length.
 
-    Returns the messages the middleware sends and the bodies the app receives.
+    Returns the messages the middleware sends, the bodies the app receives, and
+    how many chunks ``receive`` was asked for.
     """
     signed = CoordinatorRequestSigner("key").headers(
         "POST", URL("http://c/output_length"), b"".join(chunks)
@@ -210,8 +214,11 @@ async def _send_in_chunks(chunks: list[bytes]) -> tuple[list[dict], list[bytes]]
         for index, chunk in enumerate(chunks)
     ]
     sent, received = [], []
+    reads = 0
 
     async def receive():
+        nonlocal reads
+        reads += 1
         return messages.pop(0)
 
     async def send(message):
@@ -223,13 +230,14 @@ async def _send_in_chunks(chunks: list[bytes]) -> tuple[list[dict], list[bytes]]
         await send({"type": "http.response.body", "body": b""})
 
     await CoordinatorAuthMiddleware(app, "key")(scope, receive, send)
-    return sent, received
+    return sent, received, reads
 
 
 @pytest.mark.asyncio
 async def test_coordinator_passes_on_a_signed_body_sent_in_chunks():
-    sent, received = await _send_in_chunks([b"abcd", b"efghi"])
+    sent, received, reads = await _send_in_chunks([b"abcd", b"efghi"])
     assert received == [b"abcdefghi"]
+    assert reads == 2
     assert sent[0]["status"] == 200
     assert (VERIFIED_HEADER.encode(), b"1") in sent[0]["headers"]
 
@@ -237,9 +245,11 @@ async def test_coordinator_passes_on_a_signed_body_sent_in_chunks():
 @pytest.mark.asyncio
 async def test_coordinator_refuses_a_body_sent_in_chunks_over_its_limit(monkeypatch):
     monkeypatch.setattr(coordinator_auth, "MAX_REQUEST_BODY_BYTES", 8)
-    sent, received = await _send_in_chunks([b"abcd", b"efghi"])
+    sent, received, reads = await _send_in_chunks([b"abcd", b"efghi", b"never_read"])
     assert sent[0]["status"] == 413
     assert received == []
+    # Reading stopped on the overflowing second chunk; the third was never requested.
+    assert reads == 2
 
 
 @pytest.mark.asyncio
@@ -277,3 +287,37 @@ def test_session_signs_the_query_of_the_url_with_its_params():
     headers = sent.request.call_args.kwargs["headers"]
     verifier = CoordinatorRequestVerifier("key")
     assert verifier.admit(method, target.path, list(target.query.items()), headers)
+
+
+def test_verifier_replay_state_is_scoped_to_one_coordinator_process():
+    """Replay windows live in memory per coordinator process.
+
+    Repeats are refused on the same verifier, while a fresh verifier after
+    restart accepts a still-fresh request once and refuses a second copy.
+    """
+    now = 1_700_000_000.0
+    headers = CoordinatorRequestSigner("key").headers("POST", URL("http://c/select"), b"body")
+    now = float(int(headers["x-trtllm-coordinator-time"]))
+    first = CoordinatorRequestVerifier("key", clock=lambda: now)
+    assert first.admit("POST", "/select", [], headers) is not None
+    assert first.admit("POST", "/select", [], headers) is None
+    # Simulated coordinator restart within MAX_REQUEST_AGE_S.
+    restarted = CoordinatorRequestVerifier("key", clock=lambda: now + 5.0)
+    assert restarted.admit("POST", "/select", [], headers) is not None
+    assert restarted.admit("POST", "/select", [], headers) is None
+
+
+def test_coordinator_server_defaults_request_auth_key_from_service():
+    """Legacy CoordinatorServer(service) construction inherits service.request_auth_key."""
+    service = SimpleNamespace(
+        request_auth_key="secret-key",
+        cluster_storage=None,
+        cluster_info=AsyncMock(return_value={"is_ready": True}),
+        start=AsyncMock(),
+        stop=AsyncMock(),
+    )
+    client = TestClient(CoordinatorServer(service).app)
+    assert client.get("/cluster_info").status_code == 401
+    # Passing request_auth_key=None explicitly disables middleware.
+    unprotected = TestClient(CoordinatorServer(service, request_auth_key=None).app)
+    assert unprotected.get("/cluster_info").status_code == 200

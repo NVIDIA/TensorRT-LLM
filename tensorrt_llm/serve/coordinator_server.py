@@ -39,7 +39,7 @@ the ZMQ ingest bind for centralized mode.
 import asyncio
 import socket
 from contextlib import asynccontextmanager
-from typing import Awaitable, Optional, TypeVar
+from typing import Any, Awaitable, Optional, TypeVar
 
 import msgpack
 import uvicorn
@@ -113,18 +113,22 @@ def _effective_uds_backlog() -> int:
         return COORDINATOR_UDS_BACKLOG
 
 
+_UNSET: Any = object()
+
+
 class CoordinatorServer:
     """Serve a :class:`DisaggCoordinatorService`'s coordination API over HTTP.
 
     Args:
         coordinator: The coordinator service.
         request_auth_key: The ``internal_request_auth_key`` of the coordinator and its
-            fleets. When set, every listener answers only requests signed with it (see
-            ``coordinator_auth``).
+            fleets. Defaults to ``coordinator.request_auth_key``; pass ``None`` explicitly
+            to disable request signing. When set, every listener answers only requests
+            signed with it (see ``coordinator_auth``).
     """
 
     def __init__(
-        self, coordinator: DisaggCoordinatorService, request_auth_key: Optional[str] = None
+        self, coordinator: DisaggCoordinatorService, request_auth_key: Optional[str] = _UNSET
     ) -> None:
         self._coordinator = coordinator
         # The uvicorn servers of the running __call__.
@@ -137,9 +141,14 @@ class CoordinatorServer:
             await self._coordinator.stop()
 
         self.app = FastAPI(lifespan=lifespan)
-        if request_auth_key is not None:
+        if request_auth_key is _UNSET:
+            candidate = getattr(coordinator, "request_auth_key", None)
+            effective_auth_key = candidate if isinstance(candidate, str) else None
+        else:
+            effective_auth_key = request_auth_key
+        if effective_auth_key is not None:
             self.app.add_middleware(
-                CoordinatorAuthMiddleware, internal_request_auth_key=request_auth_key
+                CoordinatorAuthMiddleware, internal_request_auth_key=effective_auth_key
             )
         self.app.add_api_route("/select", self.select, methods=["POST"])
         self.app.add_api_route("/finish", self.finish, methods=["POST"])
