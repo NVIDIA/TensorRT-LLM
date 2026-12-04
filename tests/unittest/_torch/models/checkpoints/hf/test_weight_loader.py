@@ -132,6 +132,49 @@ def test_load_weights_ignores_consolidated_ckpt_when_sharded_ckpt_exists(
     assert set(loaded_weight_files) == expected_safetensor_filenames
 
 
+@pytest.mark.parametrize(
+    "filenames, expected_filenames",
+    [
+        (["a.safetensors", "b.bin", "c.pth"], ["a.safetensors"]),
+        (["b.bin", "a.bin", "c.pth"], ["a.bin", "b.bin"]),
+        (["c.pth"], ["c.pth"]),
+        # Hidden files do not count, and neither do files that are not weights.
+        ([".a.safetensors", "b.bin", "config.json"], ["b.bin"]),
+        (["config.json"], []),
+        # A consolidated file counts only when no other SafeTensors file exists.
+        (["consolidated.safetensors", "b.bin"], ["consolidated.safetensors"]),
+    ],
+    ids=["safetensors", "bin", "pth", "hidden", "none", "consolidated_only"],
+)
+def test_selected_weight_files_follow_the_native_loads_order(
+    tmp_path, filenames: list[str], expected_filenames: list[str]
+):
+    for filename in filenames:
+        (tmp_path / filename).touch()
+    selected = HfWeightLoader.selected_weight_files(str(tmp_path), use_consolidated=False)
+    assert selected == [str(tmp_path / filename) for filename in expected_filenames]
+
+
+def test_load_weights_reads_the_files_that_selected_weight_files_returns(tmp_path):
+    (tmp_path / "a.safetensors").touch()
+    (tmp_path / "b.bin").touch()
+    loader = HfWeightLoader()
+    with (
+        mock.patch.object(
+            HfWeightLoader, "selected_weight_files", return_value=[str(tmp_path / "b.bin")]
+        ) as selected_weight_files,
+        mock.patch.object(
+            loader, "_load_weights_in_parallel", side_effect=MyError
+        ) as load_weights_in_parallel,
+        pytest.raises(MyError),
+    ):
+        loader.load_weights(checkpoint_dir=str(tmp_path), mapping=Mapping())
+    selected_weight_files.assert_called_once_with(str(tmp_path), False)
+    weight_files, load_file = load_weights_in_parallel.call_args[0][:2]
+    assert weight_files == [str(tmp_path / "b.bin")]
+    assert load_file == loader._load_bin_or_path_file
+
+
 def test_weight_cache_reuses_raw_weights_with_fresh_consumable_wrapper(tmp_path, monkeypatch):
     monkeypatch.setenv("TRTLLM_HF_WEIGHT_CACHE", "1")
 
@@ -594,7 +637,6 @@ def test_lazy_load_records_the_checkpoint_dir(tmp_path, model_type):
     without this the model silently fell back to the shared mapping and the
     step was OOM-killed.
     """
-
     import safetensors.torch
     import torch
 
