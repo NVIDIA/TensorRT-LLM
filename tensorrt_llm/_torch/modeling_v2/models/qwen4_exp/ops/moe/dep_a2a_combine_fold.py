@@ -1605,7 +1605,7 @@ def ctas_per_slot(slots: int, hc_count: int, sm_count: int):
             return c
     if slots <= 3 * cap:
         import os as _os_spc
-        want = int(_os_spc.environ.get("TRTLLM_QWEN4_EXP_FOLD384_SPC", "2"))
+        want = 2
         if want == 3 and slots > cap:
             return -3
         if slots <= 2 * cap:
@@ -1685,7 +1685,7 @@ class A2aFold:
 
     def run(self, slots, local, src, fin=None, site=None, operands=None, eps=1e-6, pre=None, close_cpp=True):
         import os as _os2k
-        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "0") == "1" and slots > 152:
+        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and slots > 152:
             _cp = int(_os2k.environ.get("TRTLLM_QWEN4_EXP_FOLD2K_CPUSH", "15"))
             return run_2k(self, slots, local, src, fin=fin, site=site, operands=operands, eps=eps, c_push=_cp, close_cpp=close_cpp)
         """After a sentinel dispatch of `slots` token slots a rank (`local` this rank's own): the
@@ -2418,7 +2418,7 @@ def run_2k(fold, slots, local, src, fin=None, site=None, operands=None, eps=1e-6
         g2.data_ptr(), 0 if e2p is None else e2p.data_ptr(), 0 if w is None else w.data_ptr(),
         slots, stream,
     )
-    _inline_ep = (not close_cpp) and _os_2k.environ.get("TRTLLM_QWEN4_EXP_FOLD2K_INLINE_EPOCH", "0") == "1"
+    _inline_ep = (not close_cpp) and _os_2k.environ.get("TRTLLM_QWEN4_EXP_FOLD2K_INLINE_EPOCH", "1") != "0"
     if _inline_ep and not hasattr(fold, "_epoch_done_cnt"):
         fold._epoch_done_cnt = torch.zeros((1,), dtype=torch.int32, device=dev)
     done_ptr = fold._epoch_done_cnt.data_ptr() if _inline_ep else 0

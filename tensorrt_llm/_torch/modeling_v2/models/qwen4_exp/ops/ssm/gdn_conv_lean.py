@@ -123,7 +123,7 @@ def _conv_lean(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, 
     out = torch.empty((rows, c), dtype=x.dtype, device=x.device)
     if n == 0:
         return out
-    if os.environ.get("TRTLLM_QWEN4_EXP_CONV_V4", "0") == "1" and x.dtype == torch.bfloat16 and c % 512 == 0 and int(seqlen) == 4 and x.stride(1) == 1 and x.stride(0) % 8 == 0 and conv_state.stride(0) % 8 == 0 and conv_state.stride(1) == 3 and conv_state.stride(2) == 1 and x.data_ptr() % 16 == 0 and conv_state.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0 and xsave.data_ptr() % 16 == 0:
+    if os.environ.get("TRTLLM_QWEN4_EXP_CONV_V4", "1") != "0" and x.dtype == torch.bfloat16 and c % 512 == 0 and int(seqlen) == 4 and x.stride(1) == 1 and x.stride(0) % 8 == 0 and conv_state.stride(0) % 8 == 0 and conv_state.stride(1) == 3 and conv_state.stride(2) == 1 and x.data_ptr() % 16 == 0 and conv_state.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0 and xsave.data_ptr() % 16 == 0:
         return _conv_lean_v4_dispatch(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release)
     if os.environ.get("TRTLLM_QWEN4_EXP_GDN_VEC", "0") == "1" and x.dtype == torch.bfloat16 and c % 1024 == 0 and x.stride(1) == 1 and x.stride(0) % 8 == 0 and conv_state.stride(0) % 8 == 0 and conv_state.stride(1) == 3 and conv_state.stride(2) == 1 and x.data_ptr() % 16 == 0 and conv_state.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0 and xsave.data_ptr() % 16 == 0:
         return _conv_lean_vec_dispatch(x, weight, conv_state, slots, xrows, xsave, seqlen, pad_slot_id, wait, release)
@@ -389,7 +389,7 @@ def _promote_x(pool_stack, xsave, src_rows, slots, accepted, dummy, pnat, cbi, r
     if n == 0:
         return
     ridx = slots if replay_slots is None else replay_slots
-    if (os.environ.get("TRTLLM_QWEN4_EXP_GDN_VEC", "0") == "1" or os.environ.get("TRTLLM_QWEN4_EXP_PROMOTE_VEC", "0") == "1") and pool_stack.dtype == torch.bfloat16 and c % 2048 == 0 and pool_stack.stride(2) == 3 and pool_stack.stride(3) == 1 and pool_stack.stride(0) % 8 == 0 and pool_stack.stride(1) % 8 == 0 and xsave.stride(0) % 8 == 0 and pool_stack.data_ptr() % 16 == 0 and xsave.data_ptr() % 16 == 0:
+    if os.environ.get("TRTLLM_QWEN4_EXP_PROMOTE_VEC", "1") != "0" and pool_stack.dtype == torch.bfloat16 and c % 2048 == 0 and pool_stack.stride(2) == 3 and pool_stack.stride(3) == 1 and pool_stack.stride(0) % 8 == 0 and pool_stack.stride(1) % 8 == 0 and xsave.stride(0) % 8 == 0 and pool_stack.data_ptr() % 16 == 0 and xsave.data_ptr() % 16 == 0:
         _promote_x_vec_dispatch(pool_stack, xsave, src_rows, slots, accepted, dummy, pnat, cbi, replay_slots, step_width, history, pad_slot_id)
         return
     _promote_x_kernel[(layers * n, triton.cdiv(c, block_n))](

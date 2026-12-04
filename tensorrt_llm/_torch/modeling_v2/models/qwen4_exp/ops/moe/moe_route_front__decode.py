@@ -67,7 +67,7 @@ MAX_ROWS = 1024
 LEAN_MAX_ROWS = 256
 WIDE_MAX_ROWS = 2048
 #: Rows an `ids32` routing-only launch takes (routed rows as an all-to-all dispatch receives them).
-IDS32_MAX_ROWS = 6144 if os.environ.get("TRTLLM_QWEN4_EXP_DEP16_ROUTE_6144") == "1" else 4096
+IDS32_MAX_ROWS = 6144 if os.environ.get("TRTLLM_QWEN4_EXP_DEP16_ROUTE_6144", "1") != "0" else 4096
 #: "1": the lean form releases FC1 right after its wait instead of at its start (opt-in, bitwise).
 LEAN_WAIT_ENV = "TRTLLM_QWEN4_EXP_DP_ROUTE_FRONT_LEAN_WAIT"
 _SF_VEC = 16

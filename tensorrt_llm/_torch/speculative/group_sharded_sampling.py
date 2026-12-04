@@ -606,7 +606,7 @@ class GroupShardedVerify:
         g = self.group_size
         total = g * count
         params = self.params[:total]
-        if os.environ.get("TRTLLM_QWEN4_EXP_GSS_1CTA", "0") == "1" and total >= 256:
+        if os.environ.get("TRTLLM_QWEN4_EXP_GSS_1CTA", "1") != "0" and total >= 256:
             _slice_stats_1cta_kernel[(total,)](
                 slice_logits, slice_logits.stride(0), params, self.part_a, self.part_b,
                 self.calls, self.peers, self.layout["stats"], g * self.max_rows,

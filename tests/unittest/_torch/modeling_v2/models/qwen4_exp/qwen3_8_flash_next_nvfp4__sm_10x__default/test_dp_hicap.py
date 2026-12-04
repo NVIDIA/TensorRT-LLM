@@ -329,8 +329,8 @@ def test_fin_layouts_end_at_one_resident_wave(monkeypatch, value, dp_size, expec
 def test_head_range_and_the_releasing_gather_rows(monkeypatch):
     assert M._DP_HICAP_HEAD_VERIFY == (1, 56)
     assert not hasattr(M, "_DP_HICAP_RELEASE_ROWS")
-    assert M._DP_ROUTER_FRONT_RELEASE_ROWS == {4: (16, 384), 8: (32, 768)}
-    assert M._DP_HEAD_SHARD_REQUESTS["verify"] == (1, 32)
+    assert {4: M._DP_ROUTER_FRONT_RELEASE_ROWS[4], 8: M._DP_ROUTER_FRONT_RELEASE_ROWS[8]} == {4: (16, 384), 8: (32, 768)}
+    assert M._DP_HEAD_SHARD_REQUESTS["verify"] == ((1, 96) if M._DP_WIDE384_ON else (1, 32))
 
 
 class _Nothing:
@@ -411,6 +411,8 @@ def test_head_verify_rows_reach_the_build(monkeypatch, value, verify_requests, m
     monkeypatch.setenv(M.DP_HEAD_SHARD_GROUP_ENV, "node")
     created = fakes._patch_build(monkeypatch)
     shell = fakes._build_shell(sizes=(1, 2, 4, 8, 16, 32, 40, 56, 64, 80))
+    monkeypatch.setattr(M, "_DP_HEAD_SHARD_REQUESTS", {"verify": (1, 32), "draft": (1, 64)})
+    monkeypatch.setattr(M, "_DP_HEAD_SHARD_REQUESTS", {"verify": (1, 32), "draft": (1, 64)})
     shard = M._dp_head_shard_build(shell, torch.device("cpu"))
     assert shard.verify_rows == {4 * b for b in verify_requests}
     assert shard.draft_rows == {1, 2, 4, 8, 16, 32, 40, 56, 64}

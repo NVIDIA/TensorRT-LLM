@@ -499,7 +499,7 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
                 self._qsa_prev_req_ids = _prev_rids
             _cur_rids = tuple(self.request_ids)
             if (
-                os.environ.get("TRTLLM_QWEN4_EXP_QSA_COPY_INCR", "0") == "1"
+                os.environ.get("TRTLLM_QWEN4_EXP_QSA_COPY_INCR", "1") != "0"
                 and last[i] is not None
                 and _prev_rids[i] == _cur_rids
                 and len(key) == len(last[i]) == num_seqs
@@ -521,7 +521,7 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
                         _chg_t = _b[: len(_chg)]
             if (
                 _lw is None
-                and os.environ.get("TRTLLM_QWEN4_EXP_QSA_COPY_TRUNC", "0") == "1"
+                and os.environ.get("TRTLLM_QWEN4_EXP_QSA_COPY_TRUNC", "1") != "0"
                 and kv_lens is not None
                 and len(kv_lens) > 0
             ):

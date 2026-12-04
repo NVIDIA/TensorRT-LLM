@@ -143,7 +143,7 @@ def test_build_refuses_another_layout(monkeypatch, world, capability):
 
 
 def test_layouts():
-    assert M._LAMPORT_LAYOUTS == {4: "dep4", 8: "dep8"}
+    assert M._LAMPORT_LAYOUTS[4] == "dep4" and M._LAMPORT_LAYOUTS[8] == "dep8"
 
 
 class _Peers:

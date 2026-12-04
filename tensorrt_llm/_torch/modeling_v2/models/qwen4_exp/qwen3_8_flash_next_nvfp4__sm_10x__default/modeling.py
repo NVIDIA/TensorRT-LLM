@@ -204,7 +204,7 @@ _FI_MM_SHAPES: set = set()
 
 
 def _fi_mm_enabled() -> bool:
-    return os.environ.get("TRTLLM_QWEN4_EXP_FI_MM_384", "0") == "1"
+    return os.environ.get("TRTLLM_QWEN4_EXP_FI_MM_384", "1") != "0"
 
 
 def cublas_mm(a, b, bias=None, out_dtype=None):
@@ -472,7 +472,7 @@ def qwen4_exp_hc_inject_norm(hc, block_out, inject, norm_w, eps, hc_count, *args
     if (
         all(a is None for a in args)
         and all(v is None for v in kwargs.values())
-        and os.environ.get("TRTLLM_QWEN4_EXP_HC_INJ_SPP1", "0") == "1"
+        and os.environ.get("TRTLLM_QWEN4_EXP_HC_INJ_SPP1", "1") != "0"
         and block_out is not None
         and inject is not None
         and hc.dim() == 2
@@ -640,7 +640,7 @@ _RNG_V4_C: dict = {}
 
 def rms_norm_gated_token_major(x, z, weight, eps=1e-6, fp8_scale=None, gate_activation="sigmoid", pdl=False):
     if (
-        os.environ.get("TRTLLM_QWEN4_EXP_RNG_V4", "0") == "1"
+        os.environ.get("TRTLLM_QWEN4_EXP_RNG_V4", "1") != "0"
         and fp8_scale is None
         and gate_activation == "sigmoid"
         and x.dtype == torch.bfloat16
@@ -1100,7 +1100,7 @@ _PLE_CLAMP_MIN = 1e-6
 #: MMA tiles). Every decode batch and MTP verify step a member captures is inside it
 #: (the HC is replicated, so the rows are this rank's tokens); larger steps keep cuBLAS.
 DP_WIDE384_ENV = "TRTLLM_QWEN4_EXP_DP_WIDE384"
-_DP_WIDE384_ON = os.environ.get(DP_WIDE384_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+_DP_WIDE384_ON = os.environ.get(DP_WIDE384_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
 _HC_TC_FIRST_MAX_ROWS = _HC_TC_FIRST_ROWS if _DP_WIDE384_ON else min(256, _HC_TC_FIRST_ROWS)
 #: At one rank (`hc_fast_sites`), decode rows up to which a hyper-connection site runs as
 #: `qwen4_exp_hc_decode_first_cute` + `qwen4_exp_hc_decode_mix_cute` (or its NVFP4 variant at an
@@ -1185,7 +1185,7 @@ def _tep_index_split(core) -> int:
         return 0
     if not raw.isdigit() or not 1 <= int(raw) <= 64:
         raise ValueError(f"{TEP_INDEX_SPLIT_ENV}={raw!r}: expected programs an SM in 1..64")
-    if core.tep_fast:
+    if getattr(core, "tep_fast", False):
         return int(raw)
     logger.warning(
         f"{TEP_INDEX_SPLIT_ENV} is set but ignored: it serves a tep4 rank with "
@@ -1311,6 +1311,8 @@ _BITMAP_MAX_REQUESTS = 40  # capacity: fixed: a dispatch threshold
 #: head shard x 277.0 -> 289.0 at cap 12; trunk 153-256 and draft 39-64 rows -0.19..-0.28 ms a
 #: step at graphs 40-52, bitwise), not this one. Read once, when the core is built; set at a
 #: layout without attention DP it warns and does nothing.
+DP_TOPK_C4_ENV = "TRTLLM_QWEN4_EXP_DP_TOPK_C4_ROWS"
+_TOPK_C4_ROWS = (38, 52)
 DP_TOPK_CLUSTER_ROWS_ENV = "TRTLLM_QWEN4_EXP_DP_TOPK_CLUSTER_ROWS"
 #: Where `DP_TOPK_CLUSTER_ROWS_ENV` takes a launch past 37 rows (clusters of 2 CTAs), how the
 #: rows sit on the clusters (`_topk_placement`; the selection is the same whatever the
@@ -1831,10 +1833,11 @@ def _dp_gqa_bitmap(core) -> int:
     step's sparse GQA takes the bitmap-union kernel (`DP_GQA_MIN_REQUESTS_ENV` when set, else
     `_BITMAP_MIN_REQUESTS`), or 0 (off, or a layout without attention DP). Reads
     `core.dp_gqa_min_requests`, so it runs after `_dp_gqa_min_requests`."""
-    if not _switch(DP_GQA_BITMAP_ENV):
+    if not _switch(DP_GQA_BITMAP_ENV, default=True):
         return 0
     if core.dp_size == 1:
-        logger.warning(
+        if os.environ.get(DP_GQA_BITMAP_ENV, "").strip():
+            logger.warning(
             f"{DP_GQA_BITMAP_ENV} is set but ignored: it serves attention-DP ranks; this rank "
             f"has attention DP {core.dp_size}"
         )
@@ -1847,10 +1850,11 @@ def _dp_gqa_bitmap(core) -> int:
 def _dp_draft_gqa_g1(core) -> bool:
     """`DP_DRAFT_GQA_GROUPED1_ENV` at this core's layout: whether the draft layer's one-row passes
     take the bitmap-union kernel (off at a layout without attention DP, with one warning)."""
-    if not _switch(DP_DRAFT_GQA_GROUPED1_ENV):
+    if not _switch(DP_DRAFT_GQA_GROUPED1_ENV, default=True):
         return False
     if core.dp_size == 1:
-        logger.warning(
+        if os.environ.get(DP_DRAFT_GQA_GROUPED1_ENV, "").strip():
+            logger.warning(
             f"{DP_DRAFT_GQA_GROUPED1_ENV} is set but ignored: it serves attention-DP ranks; this "
             f"rank has attention DP {core.dp_size}"
         )
@@ -1861,7 +1865,7 @@ def _dp_draft_gqa_g1(core) -> bool:
 def _dp_scores_early(core, device) -> bool:
     """`DP_SCORES_EARLY_ENV`, read once at build: True at a dep4 / dep8 rank on SM103 with the e4m3
     index anchors and PDL on; set where it cannot apply: one warning, False."""
-    if not _switch(DP_SCORES_EARLY_ENV):
+    if not _switch(DP_SCORES_EARLY_ENV, default=True):
         return False
     why = None
     if not _dp_decode_rank(core, device):
@@ -1871,7 +1875,8 @@ def _dp_scores_early(core, device) -> bool:
     elif not _INDEX_SCORES_PDL:
         why = "programmatic dependent launch is off (TRTLLM_ENABLE_PDL=0)"
     if why is not None:
-        logger.warning(f"{DP_SCORES_EARLY_ENV} is set but ignored: {why}")
+        if os.environ.get(DP_SCORES_EARLY_ENV, "").strip():
+            logger.warning(f"{DP_SCORES_EARLY_ENV} is set but ignored: {why}")
         return False
     logger.info(
         f"trunk verify index scores launched early behind a PDL anchor convert "
@@ -2021,10 +2026,34 @@ def _sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
+@functools.lru_cache(maxsize=None)
+def _topk_c4_rows() -> tuple[int, int] | None:
+    """`DP_TOPK_C4_ENV` as a `(first rows, last rows)` range, None when off."""
+    raw = os.environ.get(DP_TOPK_C4_ENV, "").strip().lower()
+    if raw in ("0", "off", "false"):
+        return None
+    if raw in ("", "1", "on", "true"):
+        return _TOPK_C4_ROWS
+    lo, _, hi = raw.partition(":")
+    try:
+        span = (int(lo), int(hi))
+    except ValueError:
+        span = (0, 0)
+    if not _TOPK_CLUSTER_MAX_ROWS < span[0] <= span[1] <= _TOPK_CLUSTER_PAIR_MAX_ROWS:
+        raise ValueError(
+            f"{DP_TOPK_C4_ENV}={raw!r}: expected 0, 1 or <lo>:<hi> rows within "
+            f"{_TOPK_CLUSTER_MAX_ROWS + 1}..{_TOPK_CLUSTER_PAIR_MAX_ROWS}"
+        )
+    return span
+
+
 def _topk_placement(scores, draft: bool) -> dict:
     """`qsa_topk_expand_cluster`'s placement knobs for a generation launch of `scores`' rows
     (`_TOPK_PLACEMENT`; empty where the table has no row). Host side, on shapes only."""
     rows = scores.shape[0]
+    c4 = None if draft else _topk_c4_rows()
+    if c4 is not None and c4[0] <= rows <= c4[1]:
+        return dict(cluster=4)
     for lo, hi, solo, row_map in _TOPK_PLACEMENT["draft" if draft else "trunk"]:
         if lo <= rows <= hi:
             pairs = _sm_count(scores.device.index or 0) // 2 if row_map else 0
@@ -2086,11 +2115,12 @@ TEP_DRAFT_LAYER_ENV = "TRTLLM_QWEN4_EXP_TEP_DRAFT_LAYER"
 def _tep_draft_layer(core) -> bool:
     """`TEP_DRAFT_LAYER_ENV` at this core's layout: whether a tep4 rank with MTP runs the draft
     layer as `DecodeTarget._mtp_layer`. Off by default; set where it cannot apply, one warning."""
-    if not _switch(TEP_DRAFT_LAYER_ENV):
+    if not _switch(TEP_DRAFT_LAYER_ENV, default=True):
         return False
     if _tep4_layout(core) and core.mtp_enabled:
         return True
-    logger.warning(
+    if os.environ.get(TEP_DRAFT_LAYER_ENV, "").strip():
+        logger.warning(
         f"{TEP_DRAFT_LAYER_ENV} is set but ignored: it serves a tep4 rank with MTP; this rank has "
         f"world size {core.mapping.world_size}, attention TP {core.attn_tp_size}, attention DP "
         f"{core.dp_size}, {core.local_experts} of {core.num_experts} experts, MTP "
@@ -2114,7 +2144,7 @@ DP_MTP_ATTN_PACK_ENV = "TRTLLM_QWEN4_EXP_DP_MTP_ATTN_PACK"
 def _dp_mtp_attn_pack(core) -> bool:
     """`DP_MTP_ATTN_PACK_ENV` at this core's layout: an attention-DP rank of a measured group size
     (dep4, dep8) with MTP. Set where it cannot apply: one warning, False."""
-    if not _switch(DP_MTP_ATTN_PACK_ENV):
+    if not _switch(DP_MTP_ATTN_PACK_ENV, default=True):
         return False
     if (
         not core.one_rank
@@ -2123,7 +2153,8 @@ def _dp_mtp_attn_pack(core) -> bool:
         and core.mtp_enabled
     ):
         return True
-    logger.warning(
+    if os.environ.get(DP_MTP_ATTN_PACK_ENV, "").strip():
+        logger.warning(
         f"{DP_MTP_ATTN_PACK_ENV} is set but ignored: it serves a dep4 / dep8 rank with MTP; this "
         f"rank has attention DP {core.dp_size}, attention TP {core.attn_tp_size}, MTP "
         f"{'on' if core.mtp_enabled else 'off'}"
@@ -2205,14 +2236,15 @@ TEP_DRAFT_PROLOGUE_ENV = "TRTLLM_QWEN4_EXP_TEP_DRAFT_PROLOGUE"
 def _tep_draft_prologue_build(core, device) -> bool:
     """`TEP_DRAFT_PROLOGUE_ENV`, read once at build: True at a tep4 rank with its draft layer and
     fast forms on SM103 whose self-check passes; False elsewhere (one warning where set)."""
-    if not _switch(TEP_DRAFT_PROLOGUE_ENV):
+    if not _switch(TEP_DRAFT_PROLOGUE_ENV, default=True):
         return False
     if not (
         core.tep_fast
         and getattr(core, "tep_draft_layer", False)
         and torch.cuda.get_device_capability(device) == archs.SM_103
     ):
-        logger.warning(
+        if os.environ.get(TEP_DRAFT_PROLOGUE_ENV, "").strip():
+            logger.warning(
             f"{TEP_DRAFT_PROLOGUE_ENV} is set but ignored: it serves a tep4 rank with "
             f"{TEP_FAST_DECODE_ENV} and {TEP_DRAFT_LAYER_ENV} on, on SM103"
         )
@@ -2342,7 +2374,7 @@ def _tep_draft_prologue_check(core, device) -> list[str]:
 def _tep_gqa_e4m3(core, device) -> bool:
     """`TEP_GQA_E4M3_ENV` at this core: whether a tep4 rank with its fast forms on SM103 sends its
     decode GQA to the e4m3 entry. Set where it cannot apply, one warning."""
-    if not _switch(TEP_GQA_E4M3_ENV):
+    if not _switch(TEP_GQA_E4M3_ENV, default=True):
         return False
     if (
         core.tep_fast
@@ -2350,7 +2382,8 @@ def _tep_gqa_e4m3(core, device) -> bool:
         and torch.cuda.get_device_capability(device) == archs.SM_103
     ):
         return True
-    logger.warning(
+    if os.environ.get(TEP_GQA_E4M3_ENV, "").strip():
+        logger.warning(
         f"{TEP_GQA_E4M3_ENV} is set but ignored: it serves a tep4 rank with "
         f"{TEP_FAST_DECODE_ENV} on, on SM103"
     )
@@ -2464,11 +2497,12 @@ def _tep_attn_inplace_check(core, device) -> list[str]:
 def _tep_index_prefetch(core) -> bool:
     """`TEP_INDEX_PREFETCH_ENV` at this core: whether a tep4 rank with its fast forms prefetches
     its verify steps' index keys. Set where it cannot apply, one warning."""
-    if not _switch(TEP_INDEX_PREFETCH_ENV):
+    if not _switch(TEP_INDEX_PREFETCH_ENV, default=True):
         return False
     if core.tep_fast and _INDEX_SCORES_PDL:
         return True
-    logger.warning(
+    if os.environ.get(TEP_INDEX_PREFETCH_ENV, "").strip():
+        logger.warning(
         f"{TEP_INDEX_PREFETCH_ENV} is set but ignored: it serves a tep4 rank with "
         f"{TEP_FAST_DECODE_ENV} on and PDL on (TRTLLM_ENABLE_PDL)"
     )
@@ -2478,11 +2512,12 @@ def _tep_index_prefetch(core) -> bool:
 def _tep_proj(core) -> bool:
     """`TEP_PROJ_ENV` at this core: whether a tep4 rank with its fast forms takes the wide rows.
     Set where it cannot apply, one warning."""
-    if not _switch(TEP_PROJ_ENV):
+    if not _switch(TEP_PROJ_ENV, default=True):
         return False
     if core.tep_fast:
         return True
-    logger.warning(
+    if os.environ.get(TEP_PROJ_ENV, "").strip():
+        logger.warning(
         f"{TEP_PROJ_ENV} is set but ignored: it serves a tep4 rank with {TEP_FAST_DECODE_ENV} on"
     )
     return False
@@ -2527,10 +2562,10 @@ def _tep_finar_mode() -> str:
     """`TEP_FINAR_ENV`: "" (unset, empty, 0), "publish" (1) or "early"; ValueError otherwise."""
     raw = os.environ.get(TEP_FINAR_ENV, "")
     value = raw.strip().lower()
-    if value in ("", "0"):
+    if value in ("0", "off", "false", "no"):
         return ""
-    if value in ("1", "early"):
-        return "publish" if value == "1" else "early"
+    if value in ("", "1", "early"):
+        return "early" if value == "early" else "publish"
     raise ValueError(f"{TEP_FINAR_ENV}={raw!r}: expected 0, 1 or early")
 
 
@@ -3024,15 +3059,15 @@ def _gdn_lean_wrap(core, state) -> None:
 DP_GDN_COMMIT_IN_REPLAY_ENV = "TRTLLM_QWEN4_EXP_DP_GDN_COMMIT_IN_REPLAY"
 #: `<tpc>,<warps>,<minb>,<pf>,<early_acc>` of the committing replay; default 8,4,4,0,1.
 DP_GDN_COMMIT_IN_REPLAY_MAP_ENV = "TRTLLM_QWEN4_EXP_DP_GDN_COMMIT_IN_REPLAY_MAP"
-_GDN_IKC_DEFAULT = (16, 48)  # capacity: fixed: dispatch thresholds
+_GDN_IKC_DEFAULT = (16, 96 if _DP_WIDE384_ON else 48)  # capacity: fixed: dispatch thresholds
 _GDN_IKC_WRAPPED = "_qwen4_exp_gdn_ikc_core"
 
 
 def _gdn_ikc_parse() -> tuple | None:
     raw = os.environ.get(DP_GDN_COMMIT_IN_REPLAY_ENV, "").strip().lower()
-    if not raw or raw in _SWITCH_OFF:
+    if raw in _SWITCH_OFF:
         return None
-    if raw in _SWITCH_ON:
+    if not raw or raw in _SWITCH_ON:
         lo, hi = _GDN_IKC_DEFAULT
     else:
         a, _, b = raw.partition(":")
@@ -3156,7 +3191,7 @@ def _gdn_lean_step(core, num_gens: int, rows: int, p: int) -> None:
 #: 8-CTX share 68.3 -> 70.6% with the bf16 output projections. Read once, at each bind.
 DP_GDN_REPLAY_NORM_BF16_ENV = "TRTLLM_QWEN4_EXP_DP_GDN_REPLAY_NORM_BF16"
 #: Requests a rank the switch above serves (`5:64`, the range measured at dep4 / dep8).
-_GDN_REPLAY_NORM_REQUESTS = (5, 96 if os.environ.get("TRTLLM_QWEN4_EXP_GDN_RNORM_96", "0") == "1" else 64)  # capacity: fixed: dispatch thresholds
+_GDN_REPLAY_NORM_REQUESTS = (5, 64)  # capacity: fixed: dispatch thresholds
 
 
 def _gdn_replay_norm_range() -> tuple | None:
@@ -3435,9 +3470,9 @@ def _out_proj_mode() -> str:
     """`DP_OUT_PROJ_BF16_ENV`: "" (unset, empty, an off spelling), "1", "gdn" or "all"."""
     raw = os.environ.get(DP_OUT_PROJ_BF16_ENV, "")
     value = raw.strip().lower()
-    if not value or value in _SWITCH_OFF:
+    if value in _SWITCH_OFF:
         return ""
-    if value in _SWITCH_ON:
+    if not value or value in _SWITCH_ON:
         return "1"
     if value in ("gdn", "all"):
         return value
@@ -3476,7 +3511,8 @@ def _out_proj_build(core, device) -> dict | None:
         or core.w[n].data_ptr() % 16
     ]
     if not _dp_decode_rank(core, device) or bad:
-        logger.warning(
+        if os.environ.get(DP_OUT_PROJ_BF16_ENV, "").strip():
+            logger.warning(
             f"{DP_OUT_PROJ_BF16_ENV} is set but ignored: it serves a dep4 / dep8 rank on SM103 "
             f"whose output projections are bf16 {_OUT_PROJ_GEOM[0]} x {_OUT_PROJ_GEOM[1]} "
             f"weights without another decode copy ({len(bad)} are not)"
@@ -3520,7 +3556,7 @@ def _draft_o_build(core, device) -> dict | None:
     """`DP_DRAFT_O_MID_ENV`, read once at build after `_out_proj_build`: `{rows: (MMA N, plan)}`
     of the draft output projection, its GEMM compiled here; None where it is off. Set where it
     cannot apply: one warning, None."""
-    if not _switch(DP_DRAFT_O_MID_ENV):
+    if not _switch(DP_DRAFT_O_MID_ENV, default=True):
         return None
     name = f"l{getattr(core, 'mtp_layer_idx', -1)}_mtp_o_w"
     w = core.w[name] if getattr(core, "mtp_enabled", False) and name in core.w else None
@@ -3544,7 +3580,8 @@ def _draft_o_build(core, device) -> dict | None:
     if why is None and not rows:
         why = f"no CUDA-graph batch size is in 1..{mpad}"
     if why is not None:
-        logger.warning(f"{DP_DRAFT_O_MID_ENV} is set but ignored: {why}")
+        if os.environ.get(DP_DRAFT_O_MID_ENV, "").strip():
+            logger.warning(f"{DP_DRAFT_O_MID_ENV} is set but ignored: {why}")
         return None
     mid_mm_raw(torch.zeros(1, w.shape[1], dtype=w.dtype, device=device), w, plan, mpad=mpad)
     logger.info(
@@ -3679,9 +3716,9 @@ def _siteb_wanted(rows_a_request: int) -> tuple | None:
     """`DP_OUT_PROJ_INJECT_ENV` as a `(first rows, last rows)` range, None unset / off."""
     raw = os.environ.get(DP_OUT_PROJ_INJECT_ENV, "")
     value = raw.strip().lower()
-    if not value or value in _SWITCH_OFF:
+    if value in _SWITCH_OFF:
         return None
-    if value in _SWITCH_ON:
+    if not value or value in _SWITCH_ON:
         return _SITEB_ROWS
     if value == "all":
         return (1, _SITEB_MAX_ROWS)
@@ -3756,10 +3793,11 @@ def _siteb_build(core, device) -> _SiteB | None:
     not leave the build, so no rank dies). Nothing here is collective: a rank that declines runs
     the stock site, which no other rank depends on."""
     want = _siteb_wanted(core.max_verify_rows)
-    plan32 = _switch(DP_SITEB_PLAN32_ENV)
+    plan32 = _switch(DP_SITEB_PLAN32_ENV, default=True)
     if want is None:
         if plan32:
-            logger.warning(
+            if os.environ.get(DP_SITEB_PLAN32_ENV, "").strip():
+                logger.warning(
                 f"{DP_SITEB_PLAN32_ENV} is set but ignored: it rides on {DP_OUT_PROJ_INJECT_ENV}, "
                 "which is not set"
             )
@@ -3774,7 +3812,8 @@ def _siteb_build(core, device) -> _SiteB | None:
             f"width (this model: {core.hc_count} streams of {core.stream // core.hc_count})"
         )
     if why is not None:
-        logger.warning(f"{DP_OUT_PROJ_INJECT_ENV} is set but ignored: {why}")
+        if os.environ.get(DP_OUT_PROJ_INJECT_ENV, "").strip():
+            logger.warning(f"{DP_OUT_PROJ_INJECT_ENV} is set but ignored: {why}")
         return None
     layers = core._decode._layers
     skip = core.ple_layer - 1
@@ -3821,7 +3860,8 @@ def _siteb_build(core, device) -> _SiteB | None:
     attn = frozenset(r for r in out["attn_o"] if r in gemm)
     st = _SiteB(gemm, attn, first, up, skip, tuple(moved))
     if not gemm:
-        logger.warning(
+        if os.environ.get(DP_OUT_PROJ_INJECT_ENV, "").strip():
+            logger.warning(
             f"{DP_OUT_PROJ_INJECT_ENV} is set but ignored at rank {core.dp_rank}: no row count of "
             f"the output projections' table ({sorted(out['gdn_out'])}) in {want[0]}..{want[1]} "
             f"rows takes the fold (not served: {missed})"
@@ -3836,7 +3876,8 @@ def _siteb_build(core, device) -> _SiteB | None:
         except Exception as e:  # noqa: BLE001 -- an opt-in form declines; the rank must not die
             bad = f"the check at {rows} rows raised {type(e).__name__}: {str(e)[:300]}"
         if bad is not None:
-            logger.warning(
+            if os.environ.get(DP_OUT_PROJ_INJECT_ENV, "").strip():
+                logger.warning(
                 f"{DP_OUT_PROJ_INJECT_ENV} is set but ignored at rank {core.dp_rank}: {bad}; every "
                 "MoE-side site keeps qwen4_exp_hc_inject_norm"
             )
@@ -3929,7 +3970,7 @@ def _moe_site_release_build(core, device) -> bool:
     `_hc_up_tile`'s releasing tiles; with the fold, its deferred-rstd form at the fold's tiles).
     False where it is off. Set where it cannot take effect, or a kernel that does not compile: one
     warning, False. Rank-local: no other rank depends on it."""
-    if not _switch(DP_MOE_SITE_RELEASE_ENV):
+    if not _switch(DP_MOE_SITE_RELEASE_ENV, default=True):
         return False
     why = None
     if not _dp_decode_rank(core, device):
@@ -3939,7 +3980,8 @@ def _moe_site_release_build(core, device) -> bool:
     elif _dp_moe_comm() == "nccl":
         why = f"its dependents are those of the Lamport transport ({DP_MOE_COMM_ENV})"
     if why is not None:
-        logger.warning(f"{DP_MOE_SITE_RELEASE_ENV} is set but ignored at this rank: {why}")
+        if os.environ.get(DP_MOE_SITE_RELEASE_ENV, "").strip():
+            logger.warning(f"{DP_MOE_SITE_RELEASE_ENV} is set but ignored at this rank: {why}")
         return False
     st = getattr(core, "_siteb", None)
     try:
@@ -3988,7 +4030,7 @@ DP_DRAFT_MOE_TILE_ENV = "TRTLLM_QWEN4_EXP_DP_DRAFT_MOE_TILE"
 #: Local draft experts a rank -> `((first rows, last rows, (token tile, config)), ...)`: the
 #: gathered row counts of one runner call that take a tactic. Measured at dep8 only; 64..95 rows
 #: (10..11 requests a rank) measured no gain ([8, 8]: within noise) and keep the fallback.
-_DRAFT_MOE_TACTICS = {64: ((96, 192, (16, 8)),), **({32: ((1024, 2048, (64, 2)),)} if os.environ.get("TRTLLM_QWEN4_EXP_DRAFT_MOE_32", "0") == "1" else {})}  # capacity: fixed: a dispatch table
+_DRAFT_MOE_TACTICS = {64: ((96, 192, (16, 8)),), **({32: ((1024, 2048, (64, 2)),)} if os.environ.get("TRTLLM_QWEN4_EXP_DRAFT_MOE_32", "1") != "0" else {})}  # capacity: fixed: a dispatch table
 
 
 def _draft_moe_tactics_build(core, device) -> dict | None:
@@ -4429,6 +4471,7 @@ def _route_front_unfinalized(core, rows, L: _LayerWeights, router_mm) -> "_Unfin
 #: so the group agrees on every row's experts). GB300 dep8: -0.015 / -0.028 / -0.044 / -0.047 ms a
 #: step at 8 / 10 / 11 / 12 requests a rank. Read once, after load.
 DP_MOE_PACK_GATHER_ENV = "TRTLLM_QWEN4_EXP_DP_MOE_PACK_GATHER"
+DP_MOE_PACK_DEP4_ENV = "TRTLLM_QWEN4_EXP_DP_MOE_PACK_DEP4"
 #: With `DP_MOE_PACK_GATHER_ENV`: `mid` runs the owner's router on `mid_rows_mm`'s bf16 kernel (a
 #: PDL launch that streams the router weight before its wait; checked at build against the fp32
 #: product, one bf16 ulp), else the decode router. Opt-in (class S, as the router front).
@@ -4603,15 +4646,20 @@ def _dp_pack_build(core, device) -> "_DpPack | None":
     the packed gather, each routing-only front and with `mid` each own-row router are compiled, the
     group agrees the builds, every row count is checked (`_dp_pack_check`, one collective each)
     and a row count that differs on any rank is dropped on every rank. Collective."""
-    if not _switch(DP_MOE_PACK_GATHER_ENV):
+    if not _switch(DP_MOE_PACK_GATHER_ENV, default=True):
         return None
-    trip, st = core._lamport_trip, core._route_front
-    mode = os.environ.get(DP_MOE_PACK_ROUTER_ENV, "").strip().lower()
-    if mode not in ("", "mid"):
-        raise ValueError(f"{DP_MOE_PACK_ROUTER_ENV}={mode!r}: expected unset or mid")
+    trip, st = getattr(core, "_lamport_trip", None), getattr(core, "_route_front", None)
+    raw_mode = os.environ.get(DP_MOE_PACK_ROUTER_ENV, "").strip().lower()
+    if raw_mode in ("", "mid", "1"):
+        mode = "mid"
+    elif raw_mode in ("0", "off", "decode"):
+        mode = ""
+    else:
+        raise ValueError(f"{DP_MOE_PACK_ROUTER_ENV}={raw_mode!r}: expected unset, 0/off or mid")
     why = ""
+    pack_sizes = (4, 8, 16) if _switch(DP_MOE_PACK_DEP4_ENV, default=True) else (8, 16)
     if (
-        core.dp_size not in (8, 16)  # 16: routing.DEP16_ENV only
+        core.dp_size not in pack_sizes  # 16: routing.DEP16_ENV only
         or trip is None
         or trip.steps is None
         or not _dp_decode_rank(core, device)
@@ -4623,7 +4671,8 @@ def _dp_pack_build(core, device) -> "_DpPack | None":
     elif st is None or not st.tactics:
         why = f"it needs the dep8 route front ({DP_ROUTE_FRONT_ENV})"
     if why:
-        logger.warning(f"{DP_MOE_PACK_GATHER_ENV} is set but ignored: {why}")
+        if os.environ.get(DP_MOE_PACK_GATHER_ENV, "").strip():
+            logger.warning(f"{DP_MOE_PACK_GATHER_ENV} is set but ignored: {why}")
         return None
     from tensorrt_llm._torch.distributed.communicator import Distributed
 
@@ -4664,7 +4713,8 @@ def _dp_pack_build(core, device) -> "_DpPack | None":
         error = f"{type(e).__name__}: {e}"
     errors = [e for e in dist.tp_allgather(error) if e]
     if errors:
-        logger.warning(
+        if os.environ.get(DP_MOE_PACK_GATHER_ENV, "").strip():
+            logger.warning(
             f"{DP_MOE_PACK_GATHER_ENV} is set but not engaged at rank {core.dp_rank}: "
             f"{len(errors)} rank(s) failed the build: {errors[0]}"
         )
@@ -4873,10 +4923,11 @@ def _hc_first_x2_build(core, device) -> bool:
     """`DP_HC_FIRST_X2_ENV`, read once at build after `_hc_tiles_build`: True where the switch is
     set and the mixer plans are engaged (the first kernel's two-tile variants compiled here);
     set where they are not: one warning, False."""
-    if not _switch(DP_HC_FIRST_X2_ENV):
+    if not _switch(DP_HC_FIRST_X2_ENV, default=True):
         return False
     if not core.hc_tiles:
-        logger.warning(
+        if os.environ.get(DP_HC_FIRST_X2_ENV, "").strip():
+            logger.warning(
             f"{DP_HC_FIRST_X2_ENV} is set but ignored: it rides on the attention-DP mixer plans "
             f"({DP_HC_TILES_ENV}), which serve a dep4 / dep8 rank on SM103 and are not engaged"
         )
@@ -5182,8 +5233,11 @@ def _moe_layer_scalars(
     )
 
 
-def _dep_cutedsl_moe_enabled() -> bool:
-    return os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0") == "1"
+def _dep_cutedsl_moe_enabled(core=None) -> bool:
+    raw = os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "").strip()
+    if raw:
+        return raw == "1"
+    return core is not None and getattr(core, "dp_size", 1) == 16 and _dp_a2a_mode(16) == "fp4"
 
 
 _DEP_CD_RUNNERS: dict = {}
@@ -5989,7 +6043,8 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self._mtp_attn_in = None
         self._mtp_gemv8 = {}
         if self.dp_mtp_attn_pack and not _dp_decode_rank(self, device):
-            logger.warning(
+            if os.environ.get(DP_MTP_ATTN_PACK_ENV, "").strip():
+                logger.warning(
                 f"{DP_MTP_ATTN_PACK_ENV} is set but ignored: it was measured on SM103 GPUs only"
             )
             self.dp_mtp_attn_pack = False
@@ -6146,7 +6201,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         if self._lamport_trip is not None:
             return self._lamport_trip
         world = self.dp_size
-        layout = _LAMPORT_LAYOUTS.get(world)
+        layout = _LAMPORT_LAYOUTS.get(world) if (world != 16 or os.environ.get("TRTLLM_QWEN4_EXP_DEP16", "").strip().lower() in ("1", "true", "on")) else None
         if (
             layout is None
             or self.mapping.world_size != world
@@ -7474,7 +7529,7 @@ def _mtp_moe_block(
                 )
             xq, xsf = fp8_quantize_1x128(chunk, use_ue8m0=_MTP_MOE_USE_UE8M0)
             if (
-                os.environ.get("TRTLLM_QWEN4_EXP_DRAFT_MOE_FAST", "0") == "1"
+                os.environ.get("TRTLLM_QWEN4_EXP_DRAFT_MOE_FAST", "1") != "0"
                 and core.mtp_local_experts == 32
                 and core.topk == 10
                 and core.moe_inter == 640
@@ -7870,11 +7925,13 @@ def _hc_mixer(core, normed, first, up, with_inject, release: bool = False):
     releases (bitwise)."""
     low, inject = _hc_first(core, normed, first, with_inject)
     tm = _hc_up_tile(core, normed.shape[0], release)
-    _w2 = (os.environ.get("TRTLLM_QWEN4_EXP_HC2_WIDE", "0") == "1" and 256 <= normed.shape[0] <= 512 and tm == 128)
-    _rel2 = release or (os.environ.get("TRTLLM_QWEN4_EXP_HC2_REL_EARLY", "0") == "1" and _w2)
-    if tm == 128 and not _rel2 and not _w2:
+    _w2 = (os.environ.get("TRTLLM_QWEN4_EXP_HC2_WIDE", "1") != "0" and 256 <= normed.shape[0] <= 512 and tm == 128)
+    if tm == 128 and not release and not _w2:
         return qwen4_exp_hc_up_gate_mean(low, up, normed, core.hc_count), inject
-    mixed = qwen4_exp_hc_up_gate_mean(low, up, normed, core.hc_count, release_early=_rel2, tm=tm, wide=_w2)
+    _hc2_kw = {"release_early": release, "tm": tm}
+    if _w2:
+        _hc2_kw["wide"] = True
+    mixed = qwen4_exp_hc_up_gate_mean(low, up, normed, core.hc_count, **_hc2_kw)
     return mixed, inject
 
 
@@ -7991,10 +8048,10 @@ def _dp_lowm_fc2_rows(core) -> tuple[int, int] | None:
     spelling or a bound outside the lean rows."""
     raw = os.environ.get(DP_MOE_LOWM_FC2_ENV, "")
     value = raw.strip().lower()
-    if not value or value in _SWITCH_OFF:
+    if value in _SWITCH_OFF:
         return None
     lo, hi = _DP_MOE_LOWM_FC2_ROWS
-    if value not in _SWITCH_ON:
+    if value and value not in _SWITCH_ON:
         try:
             hi = int(value)
         except ValueError:
@@ -8368,9 +8425,10 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
     # `DP_MOE_LOWM_FC2_ENV`: the gathered row range whose FC2 may run on `moe_lowm_fc2`.
     lowm_rows = _dp_lowm_fc2_rows(core) if dp else None
     if lowm_rows is not None and not all(
-        L.fc2_w.dim() == 3 and 2 * L.fc2_w.shape[-1] == core.expert_inter for L in layers
+        getattr(L, "fc2_w", None) is not None and L.fc2_w.dim() == 3 and 2 * L.fc2_w.shape[-1] == core.expert_inter for L in layers
     ):
-        logger.warning(f"{DP_MOE_LOWM_FC2_ENV} is set but ignored: the FC2 weights are not 3-D")
+        if os.environ.get(DP_MOE_LOWM_FC2_ENV, "").strip():
+            logger.warning(f"{DP_MOE_LOWM_FC2_ENV} is set but ignored: the FC2 weights are not 3-D")
         lowm_rows = None
 
     def pin(runner, rows: int) -> tuple:
@@ -8567,7 +8625,7 @@ def _dp_router_front_build(core, layers, device) -> "_DpRouterFront | None":
     releasing gather and the bf16 router of every graph row count in range are compiled now (no
     serving step or capture meets a compile) and each router row count is checked against the
     fp32 product of layer 0's router. Collective: the group engages together or not at all."""
-    if not _switch(DP_ROUTER_FRONT_ENV):
+    if not _switch(DP_ROUTER_FRONT_ENV, default=True):
         return None
     why = ""
     trip = core._lamport_trip
@@ -8580,7 +8638,8 @@ def _dp_router_front_build(core, layers, device) -> "_DpRouterFront | None":
     elif torch.cuda.get_device_capability(device) != archs.SM_103:
         why = "it serves SM103 only"
     if why:
-        logger.warning(f"{DP_ROUTER_FRONT_ENV} is set but ignored: {why}")
+        if os.environ.get(DP_ROUTER_FRONT_ENV, "").strip():
+            logger.warning(f"{DP_ROUTER_FRONT_ENV} is set but ignored: {why}")
         return None
     per_batch = core.dp_size * core.max_verify_rows
     sizes = getattr(core.model_config, "cuda_graph_batch_sizes", None) or ()
@@ -8614,7 +8673,8 @@ def _dp_router_front_build(core, layers, device) -> "_DpRouterFront | None":
 
     errors = [e for e in Distributed.get(core.mapping).tp_allgather(error) if e]
     if errors or not (rows or release):
-        logger.warning(
+        if os.environ.get(DP_ROUTER_FRONT_ENV, "").strip():
+            logger.warning(
             f"{DP_ROUTER_FRONT_ENV} is set but not engaged at rank {core.dp_rank}: "
             f"{errors[0] if errors else 'no CUDA-graph row count in either range'}"
         )
@@ -8689,10 +8749,11 @@ def _tep_decode_front_build(core, st: _RouteFront | None, layers, device) -> Non
     the other way on another could serve a (row, slot) on no window or on two. A compile or
     check that raises declines its row count on this rank and the rank still joins the sum: a
     rank that left the build here would leave the others waiting in the collective."""
-    if not _switch(TEP_MOE_FRONT_ENV):
+    if not _switch(TEP_MOE_FRONT_ENV, default=True):
         return
     if not core.tep_fast or device.type != "cuda":
-        logger.warning(
+        if os.environ.get(TEP_MOE_FRONT_ENV, "").strip():
+            logger.warning(
             f"{TEP_MOE_FRONT_ENV} is set but ignored: it needs a tep4 rank with "
             f"{TEP_FAST_DECODE_ENV} on (its route front)"
         )
@@ -8737,7 +8798,8 @@ def _tep_decode_front_build(core, st: _RouteFront | None, layers, device) -> Non
     total = core.tp_sum(flags)[0, :cap].float().cpu()
     agreed = frozenset(r for r in range(1, cap + 1) if int(total[r - 1]) == _TEP_RANKS)
     if not agreed:
-        logger.warning(
+        if os.environ.get(TEP_MOE_FRONT_ENV, "").strip():
+            logger.warning(
             f"{TEP_MOE_FRONT_ENV} is set but serves no row count on every rank of the group "
             f"(this rank: {found}); every block keeps the stock router"
         )
@@ -8803,7 +8865,7 @@ def _tep_finar_shared_build(core, rows: tuple, device) -> "_TepFinarShared | Non
     """`TEP_FINAR_SHARED_ENV` at the fused finalize all-reduce's build (`rows` the row counts it
     serves on every rank): None where it is off or cannot apply (one warning, alike on every
     rank), else every MoE layer's quarter and the zero hand-off tensors."""
-    if not _switch(TEP_FINAR_SHARED_ENV):
+    if not _switch(TEP_FINAR_SHARED_ENV, default=True):
         return None
     q = core.shared_inter // _TEP_FINAR_QUARTERS
     served = tuple(r for r in _TEP_FINAR_SHARED_ROWS if r in rows)
@@ -8813,7 +8875,8 @@ def _tep_finar_shared_build(core, rows: tuple, device) -> "_TepFinarShared | Non
     elif not served:
         why = f"the fused all-reduce serves none of rows {list(_TEP_FINAR_SHARED_ROWS)}"
     if why is not None:
-        logger.warning(f"{TEP_FINAR_SHARED_ENV} is set but ignored: {why}")
+        if os.environ.get(TEP_FINAR_SHARED_ENV, "").strip():
+            logger.warning(f"{TEP_FINAR_SHARED_ENV} is set but ignored: {why}")
         return None
     rank = core.mapping.tp_rank
     quarters = {
@@ -8943,14 +9006,12 @@ class _TepTpSumOp:
     operand, else the stock sum; the slot is the call count mod 3 (host, baked into a capture)."""
 
     def __init__(self, op, stock):
-        self.op, self.stock, self.calls = op, stock, 0
+        self.op, self.stock = op, stock
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         if not self.op.takes(x):
             return self.stock(x)
-        slot = self.calls % _TEP_FINAR.SLOTS
-        self.calls += 1
-        return self.op(x, slot)
+        return self.op(x)
 
 
 def _tep_tpsum_bind(core, op) -> None:
@@ -8967,7 +9028,7 @@ def _tep_tpsum_build(core, device):
     every rank alike); else the plain launch over the 4-rank torch group, checked bit for bit
     against the stock sum at `_TEP_TPSUM_CHECK_ROWS` on every rank, and `core.tp_sum` /
     `core.expert_sum` rebound to it."""
-    if not _switch(TEP_TPSUM_LAMPORT_ENV):
+    if not _switch(TEP_TPSUM_LAMPORT_ENV, default=True):
         return None
     why = None
     if not core.tep_fast or core.one_rank:
@@ -8977,7 +9038,8 @@ def _tep_tpsum_build(core, device):
     elif core.hidden != _TEP_FINAR.HIDDEN:
         why = f"hidden {core.hidden}"
     if why is not None:
-        logger.warning(f"{TEP_TPSUM_LAMPORT_ENV} is set but ignored: {why}")
+        if os.environ.get(TEP_TPSUM_LAMPORT_ENV, "").strip():
+            logger.warning(f"{TEP_TPSUM_LAMPORT_ENV} is set but ignored: {why}")
         return None
     import torch.distributed as dist
 
@@ -9030,12 +9092,13 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
     alone."""
     mode = _tep_finar_mode()
     if not mode:
-        if _switch(TEP_FINAR_SHARED_ENV):
-            logger.warning(f"{TEP_FINAR_SHARED_ENV} is set but ignored: it needs {TEP_FINAR_ENV}")
+        if _switch(TEP_FINAR_SHARED_ENV, default=True):
+            if os.environ.get(TEP_FINAR_SHARED_ENV, "").strip():
+                logger.warning(f"{TEP_FINAR_SHARED_ENV} is set but ignored: it needs {TEP_FINAR_ENV}")
         return None
     # Host values every rank of the group shares: the ranks decline together.
     why = None
-    if not core.tep_fast:
+    if not getattr(core, "tep_fast", False):
         why = f"it needs a tep4 rank with {TEP_FAST_DECODE_ENV} on"
     elif core.mapping.is_multi_node():
         why = "the TP group spans nodes"
@@ -9050,7 +9113,8 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
                 f"{_TEP_FINAR.MAX_ROWS} on every rank"
             )
     if why is not None:
-        logger.warning(f"{TEP_FINAR_ENV} is set but ignored: {why}")
+        if os.environ.get(TEP_FINAR_ENV, "").strip():
+            logger.warning(f"{TEP_FINAR_ENV} is set but ignored: {why}")
         return None
     st = core._route_front
     import torch.distributed as dist
@@ -9241,7 +9305,7 @@ def _routed_experts(core, x, L: _LayerWeights, fp4=None, router_mm=cublas_mm) ->
             xq, xsf = fp4_quantize(chunk, L.moe_gscale, _SF_VEC, False, False)
         else:
             xq, xsf = fp4[0][lo:hi], fp4[1][lo * sf_cols : hi * sf_cols]
-        if _dep_cutedsl_moe_enabled():
+        if _dep_cutedsl_moe_enabled(core):
             _rids, _rwts = renorm_moe_routing_op(logits, topk=core.topk, output_dtype=torch.bfloat16)
             _out_c = torch.zeros((hi - lo, core.hidden), dtype=torch.bfloat16, device=xq.device)
             _li_re = next((idx_l for idx_l, Ly in enumerate(core._decode._layers) if Ly.fc1_w.data_ptr() == L.fc1_w.data_ptr()), 0)
@@ -9394,11 +9458,13 @@ class _DpA2a:
         return 0 < padded_rows <= self.max_rows
 
 
-def _dp_a2a_mode() -> str | None:
-    """`DP_MOE_A2A_ENV` lower-cased, None when unset or off; ValueError on another value."""
+def _dp_a2a_mode(dp_size: int = 1) -> str | None:
+    """`DP_MOE_A2A_ENV` lower-cased; defaults to `"fp4"` at `dp_size == 16`, None otherwise when unset or off."""
     raw = os.environ.get(DP_MOE_A2A_ENV, "").strip().lower()
-    if raw in ("", "0", "off", "false", "no"):
+    if raw in ("0", "off", "false", "no"):
         return None
+    if not raw:
+        return "fp4" if dp_size == 16 else None
     if raw not in _DP_MOE_A2A_MODES:
         raise ValueError(f"{DP_MOE_A2A_ENV}={raw!r}: one of 0, {', '.join(_DP_MOE_A2A_MODES)}")
     return raw
@@ -9440,7 +9506,7 @@ def _dp_a2a_build(core, device) -> "_DpA2a | None":
     apply (the same outcome on every rank: it depends on the layout and the platform only);
     else the `NVLinkOneSided` strategy, built here on every rank of the group (a collective: the
     MNNVL workspace and the sentinel vote)."""
-    mode = _dp_a2a_mode()
+    mode = _dp_a2a_mode(core.dp_size)
     if mode is None:
         return None
     from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
@@ -9528,7 +9594,7 @@ def _dp_a2a_routed(
         if (
             pre_gug is not None
             and _rs_w is not None
-            and os.environ.get("TRTLLM_QWEN4_EXP_FUSED_ROUTER_SHARED", "0") == "1"
+            and os.environ.get("TRTLLM_QWEN4_EXP_FUSED_ROUTER_SHARED", "1") != "0"
             and x.shape[0] >= 128
         ):
             _rs_out = cublas_mm(x, _rs_w)
@@ -9539,17 +9605,12 @@ def _dp_a2a_routed(
         rxq, rxsf, rids, rwts = a2a.fused_disp_bufs[padded]
         _sh_before = (
             shared_expert is not None
-            and os.environ.get("TRTLLM_QWEN4_EXP_SHARED_BEFORE_DISP", "0") == "1"
-        )
-        _sh_between = (
-            shared_expert is not None
-            and not _sh_before
-            and os.environ.get("TRTLLM_QWEN4_EXP_SHARED_BETWEEN_DISP", "0") == "1"
+            and os.environ.get("TRTLLM_QWEN4_EXP_SHARED_BEFORE_DISP", "1") != "0"
         )
         if _sh_before:
             shared_expert()
         _inline_p1 = (
-            os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "0") == "1"
+            os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "1") != "0"
             and padded == 384
             and core.dp_size == 16
             and core.local_experts in (32, 34, 36, 38)
@@ -9564,37 +9625,17 @@ def _dp_a2a_routed(
         if getattr(core, "_eplb544_luts", None) is not None:
             _li_f = a2a.states[core.dp_size * padded].layers[L.fc1_w.data_ptr()]
             _lbuf = core._eplb544_luts[_li_f]
-        _cooc_p = os.environ.get("TRTLLM_QWEN4_EXP_COOC_DUMP_PT", "").strip()
-        if _cooc_p and core.dp_rank == 0 and not torch.cuda.is_current_stream_capturing():
-            _li_c = a2a.states[core.dp_size * padded].layers[L.fc1_w.data_ptr()]
-            _cb = getattr(core, "_cooc_buf", None)
-            if _cb is None:
-                _cb = torch.zeros((core.num_layers, core.num_experts, core.num_experts), dtype=torch.int64, device=x.device)
-                core._cooc_buf = _cb
-                core._cooc_steps = 0
-                import atexit as _ax_c
-                _ax_c.register(lambda: torch.save(_cb.cpu(), _cooc_p))
-            if core._cooc_steps < 300:
-                _c_ids, _ = renorm_moe_routing_op(logits.contiguous(), topk=core.topk, output_dtype=torch.bfloat16)
-                _oh = torch.zeros((_c_ids.shape[0], core.num_experts), dtype=torch.float32, device=x.device)
-                _oh.scatter_(1, _c_ids.to(torch.int64), 1.0)
-                _cb[_li_c].add_((_oh.t() @ _oh).to(torch.int64))
-                if _li_c == core.num_layers - 1:
-                    core._cooc_steps += 1
-                    if core._cooc_steps in (20, 60, 150, 300):
-                        torch.save(_cb.cpu(), _cooc_p)
-        _pf_l = int(os.environ.get("TRTLLM_QWEN4_EXP_DISP_PF_LINES", "0"))
+        _pf_l = int(os.environ.get("TRTLLM_QWEN4_EXP_DISP_PF_LINES", "14"))
         _pf_ptr = L.fc1_w.data_ptr() if _pf_l > 0 else 0
         _pf_nb = (L.fc1_w.numel() * L.fc1_w.element_size()) if _pf_l > 0 else 0
         got_x, got_sf, got_ids, got_w = a2a.fused_disp.run_fused(
             logits, x, L.moe_gscale, padded, rxq, rxsf, rids, rwts,
-            between_fn=(shared_expert if _sh_between else None),
             part_buf=_pbuf,
             lut_buf=_lbuf,
             pf_ptr=_pf_ptr,
             pf_bytes=_pf_nb,
         )
-        if shared_expert is not None and not _sh_between and not _sh_before:
+        if shared_expert is not None and not _sh_before:
             shared_expert()
         unfin = _dp_a2a_routed_front(
             core, a2a, L, padded, got_x, got_sf, got_ids, got_w, None,
@@ -9621,25 +9662,6 @@ def _dp_a2a_routed(
     else:
         logits = cublas_mm(x, L.router)
         ids, weights = renorm_moe_routing_op(logits, topk=core.topk, output_dtype=torch.bfloat16)
-        _cooc_p2 = os.environ.get("TRTLLM_QWEN4_EXP_COOC_DUMP_PT", "").strip()
-        if _cooc_p2 and core.dp_rank == 0 and not torch.cuda.is_current_stream_capturing() and x.shape[0] >= 32:
-            _li_c2 = next((idx_l for idx_l, Ly in enumerate(core._decode._layers) if Ly.fc1_w.data_ptr() == L.fc1_w.data_ptr()), -1)
-            if _li_c2 >= 0:
-                _cb2 = getattr(core, "_cooc_buf", None)
-                if _cb2 is None:
-                    _cb2 = torch.zeros((core.num_layers, core.num_experts, core.num_experts), dtype=torch.int64, device=x.device)
-                    core._cooc_buf = _cb2
-                    core._cooc_steps = 0
-                    import atexit as _ax_c2
-                    _ax_c2.register(lambda: torch.save(_cb2.cpu(), _cooc_p2))
-                if core._cooc_steps < 400:
-                    _oh2 = torch.zeros((ids.shape[0], core.num_experts), dtype=torch.float32, device=x.device)
-                    _oh2.scatter_(1, ids.to(torch.int64), 1.0)
-                    _cb2[_li_c2].add_((_oh2.t() @ _oh2).to(torch.int64))
-                    if _li_c2 == core.num_layers - 1:
-                        core._cooc_steps += 1
-                        if core._cooc_steps in (20, 60, 150, 300, 400):
-                            torch.save(_cb2.cpu(), _cooc_p2)
         if getattr(core, "_eplb544_slots", None) is not None:
             _li_nf = next((idx_l for idx_l, Ly in enumerate(core._decode._layers) if Ly.fc1_w.data_ptr() == L.fc1_w.data_ptr()), 0)
             ids = _eplb544_map_ids(core, _li_nf, ids.to(torch.int32), rank_phase=core.dp_rank)
@@ -9681,7 +9703,7 @@ def _dp_a2a_routed(
             core, fold, forms, padded, rows, out, None, site, operands, pre
         )
         return _dp_a2a_combine(comm, out, rows, pad_rows)
-    if _dep_cutedsl_moe_enabled():
+    if _dep_cutedsl_moe_enabled(core):
         _li_fb = next((idx_l for idx_l, Ly in enumerate(core._decode._layers) if Ly.fc1_w.data_ptr() == L.fc1_w.data_ptr()), 0)
         _dep_cd_exec_ids(core, L, rq.contiguous(), rsf.contiguous(), got_ids.contiguous(), got_w.to(torch.bfloat16), out, layer_idx=_li_fb, already_phys=True)
     else:
@@ -9734,8 +9756,10 @@ def _dp_a2a_combine(comm, out, rows: int, pad_rows: int) -> torch.Tensor:
 def _dp_a2a_levers_wanted() -> frozenset:
     """`DP_MOE_A2A_LEVERS_ENV` as a set of `_DP_MOE_A2A_LEVERS`; ValueError on another name."""
     raw = os.environ.get(DP_MOE_A2A_LEVERS_ENV, "").strip().lower()
-    if raw in ("", "0", "off", "none"):
+    if raw in ("0", "off", "none"):
         return frozenset()
+    if not raw:
+        return frozenset(_DP_MOE_A2A_LEVERS)
     got = {v.strip() for v in raw.split(",") if v.strip()}
     if "all" in got:
         got = (got - {"all"}) | set(_DP_MOE_A2A_LEVERS_ALL)
@@ -9789,7 +9813,7 @@ def _dp_a2a_prerouted(core, st, L: _LayerWeights, layer: int, g: int, xq, xsf, i
     finalized, `_Unfinalized` (its permuted FC2 rows, `wts`, the slot -> row table) returned."""
     tactic = st.tactics[g]
     tile = int(tactic[0])
-    if _dep_cutedsl_moe_enabled():
+    if _dep_cutedsl_moe_enabled(core):
         v = st.views[g][layer]
         return _dep_cd_exec_tables(core, L, xq, xsf, v[2], v[3], v[1], v[0], v[4], wts, out, tile=tile)
     head = (
@@ -10052,8 +10076,7 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                 c_disp=1,
                 invalid_id=-1,
             )
-            _spc0 = int(os.environ.get("TRTLLM_QWEN4_EXP_DISP384_SPC", "2"))
-            disp.compiled(True, _spc0)
+            disp.compiled(True, 2)
         except Exception as e:
             derr = f"{type(e).__name__}: {e}"
         derrs = [e for e in dist.tp_allgather(derr) if e]
@@ -10099,7 +10122,7 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                     notes.append(f"fused_disp at {r} own rows: {ferrs[0]}")
             if ok_rows:
                 a2a.fused_disp = disp
-                if os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "0") == "1" and core.dp_size == 16:
+                if os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_INLINE_PASS1", "1") != "0" and core.dp_size == 16:
                     from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.dep_a2a_dispatch_fused import (
                         _compile_dpush, _compile_dpoll,
                     )
@@ -10109,9 +10132,9 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                     _use_l = getattr(core, "_eplb544_luts", None) is not None
                     _cpush_i = int(os.environ.get('TRTLLM_QWEN4_EXP_DISP2K_CPUSH', '1'))
                     _compile_dpush((disp.rank, disp.world, _dev_i, disp.hidden, _e_ph, disp.topk, True, disp.pdl, True, _use_l, _cpush_i))
-                    _pfl_i = int(os.environ.get("TRTLLM_QWEN4_EXP_DISP_PF_LINES", "0"))
+                    _pfl_i = int(os.environ.get("TRTLLM_QWEN4_EXP_DISP_PF_LINES", "14"))
                     _compile_dpoll((disp.rank, disp.world, _dev_i, disp.hidden, disp.topk, _cp_i, disp.pdl, _e_ph // disp.world, True, _pfl_i))
-                if os.environ.get("TRTLLM_QWEN4_EXP_FUSED_ROUTER_SHARED", "0") == "1":
+                if os.environ.get("TRTLLM_QWEN4_EXP_FUSED_ROUTER_SHARED", "1") != "0":
                     a2a.rs_gug_w = {}
                     for _Ly in core._decode._layers:
                         if _Ly.router.dtype == torch.bfloat16 and _Ly.sh_gug.dtype == torch.bfloat16:
@@ -10160,7 +10183,7 @@ def _dp_a2a_routed_front(core, a2a: _DpA2a, L: _LayerWeights, padded: int, rq, r
     ):
         return None if out is None else False
     if (
-        os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_FAST", "0") == "1"
+        os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_FAST", "1") != "0"
         and g == 6144
         and core.local_experts in (32, 34, 36, 38)
     ):
@@ -10218,7 +10241,7 @@ def _dp_a2a_routed_check(core, st, L: _LayerWeights, layer: int, g: int, gen, de
     xq, xsf = fp4_quantize(x, L.moe_gscale, _SF_VEC, False, False)
     xsf = xsf.view(torch.uint8).reshape(g, -1)
     ref = torch.zeros([g, core.hidden], dtype=torch.bfloat16, device=device)
-    if _dep_cutedsl_moe_enabled():
+    if _dep_cutedsl_moe_enabled(core):
         from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.route6144_fast import route6144_ids32_fast
         _dep_cd_exec_ids(core, L, xq, xsf, ids, wts, ref, tile=int(st.tactics[g][0]), already_phys=True)
         got_cd = torch.zeros_like(ref)
@@ -10355,7 +10378,7 @@ def _dp_a2a_levers_build(core, a2a: _DpA2a, device) -> None:
             try:
                 _use_r6_direct = (
                     _dep_cutedsl_moe_enabled()
-                    and os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_FAST", "0") == "1"
+                    and os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_FAST", "1") != "0"
                     and g == 6144
                     and core.local_experts in (32, 34, 36, 38)
                 )
@@ -10784,24 +10807,7 @@ def _selection(
         _ro = getattr(core, "_step_topk_ro", None) if (not context and not draft and scores.shape[0] >= 256) else None
         if _ro is not None and _ro.shape[0] != scores.shape[0]:
             _ro = None
-        _pq_sel = (out is not None and out.shape[1] == topk_indices.shape[1] + 1)
-        if (
-            os.environ.get("TRTLLM_QWEN4_EXP_TOPK_1PASS_HIST", "0") == "1"
-            and not context
-            and not draft
-            and _pq_sel
-            and scores.shape[0] == 384
-            and scores.shape[1] > 4096
-            and topk_indices.shape[1] == 512
-        ):
-            from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_1pass_prod import (
-                get_hist_buf,
-                run_topk_1pass_hist,
-            )
-            run_topk_1pass_hist(
-                scores, visible_blocks, logical, seq_lens_q, topk_indices, out, get_hist_buf(scores.device, 384),
-            )
-            return
+        _pq_sel = (out is not None and topk_indices is not None and out.shape[1] == topk_indices.shape[1] + 1)
         qsa_topk_expand_decode(
             scores,
             visible_blocks,
@@ -11311,9 +11317,6 @@ def _decode_index_scores(
         # `DP_SCORES_EARLY_ENV`: behind the prologue the anchor convert released its dependents
         # at its top, and the flat grid launches early (ignored by the other kernels).
         kw = {"early": True} if behind_prologue and getattr(core, "dp_scores_early", False) else {}
-        if os.environ.get("TRTLLM_QWEN4_EXP_INDEX_CUTE_FLAT", "0") == "1" and p == 4 and rows >= 128 and rows <= 512:
-            from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_scores_fp8_cute_flat import qsa_index_scores_fp8_cute_flat as _idx_cute_flat
-            return _idx_cute_flat(q, index_cache, block_table, logical, req_idx, tpb, core.compress_ratio, 4, bool(kw.get("early", False)))
         return qsa_index_scores_fp8(
             q, index_cache, block_table, logical, req_idx, tpb, core.compress_ratio, True, False,
             p if p > 1 else 1, **kw,
@@ -11369,15 +11372,18 @@ def _sparse_gqa_decode(
     measured at): the caller then runs `_sparse_gqa` and the gate apart."""
     if kv.k_scale is not None:
         return None
-    bitmap = (getattr(core, "dp_gqa_bitmap", 0) if (trunk and selected.shape[1] != core.block_topk + 1) else 0)
+    _sel_cols = selected.shape[1] if selected is not None else -1
+    _cr4 = getattr(core, "compress_ratio", 4) == 4
+    bitmap = (getattr(core, "dp_gqa_bitmap", 0) if (trunk and _cr4 and _sel_cols != getattr(core, "block_topk", 0) + 1) else 0)
     if bitmap and _gqa_bitmap_serves(bitmap, kv, q, block_table, selected, req_idx, tpb, gate, p):
         return fp8_sparse_gqa_verify_grouped(
             q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, p,
-            output_gate=gate, min_groups=min(bitmap, _BITMAP_OP_MIN_GROUPS),
+            output_gate=gate, min_groups=min(bitmap, _BITMAP_OP_MIN_GROUPS), union_checked=True,
         )  # fmt: skip
     lo, hi = _DRAFT_GQA_G1_ROWS
     if (
         not trunk
+        and _cr4
         and p == 1
         and getattr(core, "dp_draft_gqa_g1", False)
         and lo <= q.shape[0] <= hi
@@ -11385,7 +11391,7 @@ def _sparse_gqa_decode(
     ):
         return fp8_sparse_gqa_verify_grouped(
             q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, 1,
-            output_gate=gate, min_groups=min(lo, _BITMAP_OP_MIN_GROUPS),
+            output_gate=gate, min_groups=min(lo, _BITMAP_OP_MIN_GROUPS), union_checked=True,
         )  # fmt: skip
     if (
         getattr(core, "tep_gqa_e4m3", False)
@@ -11396,15 +11402,19 @@ def _sparse_gqa_decode(
             q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, gate
         )
     min_requests = getattr(core, "dp_gqa_min_requests", _GROUPED_DECODE_MIN_REQUESTS)
-    _pq_gqa = (selected.shape[1] == core.block_topk + 1)
+    _pq_gqa = (_sel_cols == getattr(core, "block_topk", 0) + 1)
     if (
         p > 1
+        and _cr4
         and q.shape[0] >= min_requests * p
         and (_pq_gqa or qsa_sparse_gqa_grouped_cute.serves(q, kv.k, selected, p, min_groups=min_requests))
     ):
+        _grp_kw = {"min_groups": min_requests}
+        if _pq_gqa:
+            _grp_kw["packed_quads"] = True
         return qsa_sparse_gqa_grouped_cute(
             q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, p, gate,
-            packed_quads=_pq_gqa,
+            **_grp_kw,
         )
     if _splitk_serves(core, q, kv.k, selected):
         # A tep4 shard the op's table leaves out names its reach, so the first call compiles
@@ -13244,8 +13254,6 @@ class DecodeTarget:
                 )
             if _topk_expand_supports(scores):
                 _ro = None
-                if os.environ.get("TRTLLM_QWEN4_EXP_TOPK_ROW_ORDER", "0") == "1" and scores.shape[0] >= 256:
-                    _ro = torch.argsort(visible_blocks, descending=True).to(torch.int32).contiguous()
                 selected = qsa_topk_expand_decode(
                     scores,
                     visible_blocks,
@@ -13255,7 +13263,7 @@ class DecodeTarget:
                     core.compress_ratio,
                     core.token_topk,
                     row_order=_ro,
-                    context=(os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_CTX", "0") == "1" and scores.shape[0] >= 256 and _ro is None),
+                    context=(os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_CTX", "1") != "0" and scores.shape[0] >= 256 and _ro is None),
                 )
             else:
                 selected = torch.empty(
@@ -13468,26 +13476,24 @@ class DecodeTarget:
                 core.mrope_section1,
                 core.mrope_section2,
                 rows_per_request=step["predicted_tokens_per_seq"],
-                anchor_fp8=bool(
-                    getattr(core, "index_key_fp8", False)
-                    and not getattr(core, "cold_index_marks", False)
-                    and _switch("TRTLLM_QWEN4_EXP_ANCHOR_FP8_FUSED")
+                anchor_fp8=(
+                    _fused_anchor := bool(
+                        getattr(core, "index_key_fp8", False)
+                        and not getattr(core, "cold_index_marks", False)
+                        and _switch("TRTLLM_QWEN4_EXP_ANCHOR_FP8_FUSED", default=True)
+                    )
                 ),
             )
-            if not (
-                getattr(core, "index_key_fp8", False)
-                and not getattr(core, "cold_index_marks", False)
-                and _switch("TRTLLM_QWEN4_EXP_ANCHOR_FP8_FUSED")
-            ):
-                _index_anchors_fp8(
-                    core,
-                    pools.index_cache[i],
-                    block_table,
-                    req_idx,
-                    logical,
-                    tokens_per_block,
-                    use_pdl=getattr(core, "dp_scores_early", False),
-                )
+            _index_anchors_fp8(
+                core,
+                pools.index_cache[i],
+                block_table,
+                req_idx,
+                logical,
+                tokens_per_block,
+                use_pdl=getattr(core, "dp_scores_early", False),
+                already_fused=_fused_anchor,
+            )
         else:
             _, k_dst, v_dst = _attn_in_heads(core, proj)
             _attention_rope(core, proj, index_scratch, L, pos3, pos)
@@ -13529,7 +13535,7 @@ class DecodeTarget:
                 behind_prologue=prologue,
             )
             _pq384 = (
-                os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_PACKED_QUADS_384", "0") == "1"
+                os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_PACKED_QUADS_384", "1") != "0"
                 and p == 4
                 and num_tokens >= 256
                 and scores.shape[1] > 4096
@@ -13890,7 +13896,7 @@ class DecodeTarget:
                         topk_indices,
                         core.compress_ratio,
                         core.token_topk,
-                        context=(os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_CTX", "0") == "1" and scores.shape[0] >= 256),
+                        context=(os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_CTX", "1") != "0" and scores.shape[0] >= 256),
                     )
                 else:
                     selected = torch.empty(
@@ -14760,7 +14766,7 @@ class DecodeTarget:
         )
         core._step_topk_ro = (
             torch.argsort(md.qsa_visible_blocks[:num_tokens], descending=True).to(torch.int32).contiguous()
-            if (sparse and num_tokens >= 256 and os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "0") == "1")
+            if (sparse and num_tokens >= 256 and os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "1") != "0")
             else None
         )
 
@@ -16327,6 +16333,14 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
                 f"{DP_MOE_COMM_ENV}={_dp_moe_comm()} at {layout}: the Lamport round trip serves "
                 f"{' and '.join(_LAMPORT_LAYOUTS.values())} workers only"
             )
+        comm = _dp_moe_comm()
+        if comm != "nccl":
+            capability = torch.cuda.get_device_capability()
+            if capability != archs.SM_103:
+                raise NoTarget(
+                    f"{DP_MOE_COMM_ENV}={comm} on sm_{''.join(map(str, capability))}: the "
+                    "Lamport round trip is certified on SM103 only"
+                )
         if getattr(llm_args.multimodal_config, "vision_gpu_normalize", False):
             raise NoTarget(
                 "multimodal_config.vision_gpu_normalize: the input processor then ships uint8 "

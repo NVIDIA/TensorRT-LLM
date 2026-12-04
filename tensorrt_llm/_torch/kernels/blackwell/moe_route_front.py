@@ -375,7 +375,7 @@ def _shape_error(
     # DEP16 at 96 requests: 12 pre-routed tokens per warp, 384 mask words per CTA.
     extended = (
         num_rows == 6144 and num_local == 32 and ids_in and cluster == ROUTE_CLUSTER_WIDE
-        and threads == ROUTE_THREADS and os.environ.get("TRTLLM_QWEN4_EXP_DEP16_ROUTE_6144") == "1"
+        and threads == ROUTE_THREADS and os.environ.get("TRTLLM_QWEN4_EXP_DEP16_ROUTE_6144", "1") != "0"
     )
     if extended:
         max_tpc = 384
@@ -564,7 +564,7 @@ class MoeRouteFrontKernel:
         self.smem_words = self.o_pick + self.tpc * top_k + 16
         self.word_prefix = (
             ids32 and route_only and num_rows == 6144 and num_local == 32
-            and os.environ.get("TRTLLM_QWEN4_EXP_DEP16_ROUTE_PREFIX") == "1"
+            and os.environ.get("TRTLLM_QWEN4_EXP_DEP16_ROUTE_PREFIX", "1") != "0"
         )
         self.o_word_prefix = self.smem_words
         if self.word_prefix:

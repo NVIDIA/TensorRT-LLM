@@ -28,7 +28,7 @@ def _core(dp=8, attn_tp=1, one_rank=False, mtp=True):
 @pytest.mark.parametrize(
     "value, core, expected, warns",
     [
-        (None, _core(), False, False),
+        (None, _core(), True, False),
         ("1", _core(), True, False),
         ("1", _core(dp=4), True, False),
         ("1", _core(dp=2), False, True),  # dep2: not measured

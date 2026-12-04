@@ -1306,7 +1306,7 @@ def _wide_config(rows: int, device, ordered: bool = False, context: bool = False
     takes the shortest windows: one CTA an SM up to two waves, two past them. A `context` call
     (`takes_context`) runs `CONTEXT_CTAS` CTAs of `CONTEXT_THREADS` an SM without the window
     cache, the bound from all lanes. The same selection every way."""
-    if os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "0") == "1" and rows > CONTEXT_MIN_ROWS:
+    if os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "1") != "0" and rows > CONTEXT_MIN_ROWS:
         return (768, 2, True, ordered, True)
     if context:
         return (CONTEXT_THREADS, CONTEXT_CTAS, True, False, True)
@@ -1363,7 +1363,7 @@ def launch(
     pdl = bool(pdl and get_env_enable_pdl())
     keys = scores.view(torch.int32)
     _w768 = (
-        os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "0") == "1"
+        os.environ.get("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "1") != "0"
         and width > MAX_WIDTH
         and rows > CONTEXT_MIN_ROWS
         and 768 >= block_topk

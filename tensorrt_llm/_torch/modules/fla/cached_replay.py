@@ -758,7 +758,7 @@ def commit_gdn_cached_replay_history_layers(
     assert commit_block_v <= V and commit_pipeline_stages > 0
 
     if (
-        os.environ.get("TRTLLM_QWEN4_EXP_GDN_COMMIT_TUNE", "0") == "1"
+        os.environ.get("TRTLLM_QWEN4_EXP_GDN_COMMIT_TUNE", "1") != "0"
         and K == 128
         and V == 128
         and ssm_states.dtype == torch.bfloat16

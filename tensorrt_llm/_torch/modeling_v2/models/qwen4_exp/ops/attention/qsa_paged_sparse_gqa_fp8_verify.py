@@ -116,11 +116,11 @@ def _atom_add_shared(saddr, v, *, loc=None, ip=None):
 
 
 def _use_block_bitmap() -> bool:
-    return os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_BLOCK_BITMAP", "0") == "1"
+    return os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_BLOCK_BITMAP", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 def _use_split_plan() -> bool:
-    return os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_SPLIT_PLAN", "0") == "1"
+    return os.environ.get("TRTLLM_QWEN4_EXP_DP_GQA_SPLIT_PLAN", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 HEAD_DIM = 256

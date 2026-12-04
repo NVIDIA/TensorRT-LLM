@@ -230,6 +230,8 @@ def test_build(monkeypatch, group, size, transport):
     monkeypatch.setenv(M.DP_HEAD_SHARD_ENV, "1")
     monkeypatch.setenv(M.DP_HEAD_SHARD_GROUP_ENV, group)
     created = _patch_build(monkeypatch, reports_bad=[8])
+    monkeypatch.setattr(M, "_DP_HEAD_SHARD_REQUESTS", {"verify": (1, 32), "draft": (1, 64)})
+    monkeypatch.setattr(M, "_DP_HEAD_SHARD_REQUESTS", {"verify": (1, 32), "draft": (1, 64)})
     shell = _build_shell()
     shard = M._dp_head_shard_build(shell, torch.device("cpu"))
     # verify: 4 rows a request at 1..32 requests; draft: 1..64 requests; 8 failed on a peer.
@@ -280,6 +282,8 @@ def test_build_declines(monkeypatch, case):
         shell.lm_head.output_dtype = torch.float32
     warned = []
     monkeypatch.setattr(M.logger, "warning", warned.append)
+    monkeypatch.setattr(M, "_DP_HEAD_SHARD_REQUESTS", {"verify": (1, 32), "draft": (1, 64)})
+    monkeypatch.setattr(M, "_DP_HEAD_SHARD_REQUESTS", {"verify": (1, 32), "draft": (1, 64)})
     assert M._dp_head_shard_build(shell, torch.device("cpu")) is None
     assert len(warned) == 1 and M.DP_HEAD_SHARD_ENV in warned[0]
     assert not created and not sent

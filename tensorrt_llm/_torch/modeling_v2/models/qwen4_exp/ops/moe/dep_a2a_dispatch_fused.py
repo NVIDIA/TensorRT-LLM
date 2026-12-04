@@ -921,7 +921,7 @@ class A2aDispatchFused:
     ):
         """Fused top-10 + NVFP4 quant + single-phase 16-src parallel dispatch."""
         import os as _os2k
-        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "0") == "1" and slots > 152:
+        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and slots > 152:
             if not hasattr(self, "_tmask_buf") or self._tmask_buf.shape[0] < slots:
                 self._tmask_buf = torch.empty((max(slots, 512),), dtype=torch.int32, device=x.device)
             _cp = int(_os2k.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPOLL", "1"))
@@ -971,7 +971,7 @@ class A2aDispatchFused:
     ):
         """Drop-in single-phase 16-src parallel dispatch over pre-quantized NVFP4 inputs."""
         import os as _os2k
-        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "0") == "1" and slots > 152:
+        if _os2k.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0" and slots > 152:
             if not hasattr(self, "_tmask_buf") or self._tmask_buf.shape[0] < slots:
                 self._tmask_buf = torch.empty((max(slots, 512),), dtype=torch.int32, device=xq.device)
             _cp = int(_os2k.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPOLL", "1"))
@@ -1583,7 +1583,7 @@ def run_disp_2k(disp, tmask_buf, fused_route, in0, in1, in2, in3, slots, rxq, rx
     epr = e_phys // disp.world
     import os as _os_cp
     c_push = int(_os_cp.environ.get("TRTLLM_QWEN4_EXP_DISP2K_CPUSH", "1"))
-    pf_lines = int(_os_cp.environ.get("TRTLLM_QWEN4_EXP_DISP_PF_LINES", "0")) if pf_ptr else 0
+    pf_lines = int(_os_cp.environ.get("TRTLLM_QWEN4_EXP_DISP_PF_LINES", "14")) if pf_ptr else 0
     fp = _compile_dpush((disp.rank, disp.world, dev_idx, disp.hidden, e_phys, disp.topk, bool(fused_route), disp.pdl, inline_p1, use_lut, c_push))
     fq = _compile_dpoll((disp.rank, disp.world, dev_idx, disp.hidden, disp.topk, int(c_poll), disp.pdl, epr, inline_p1, pf_lines))
     fp(

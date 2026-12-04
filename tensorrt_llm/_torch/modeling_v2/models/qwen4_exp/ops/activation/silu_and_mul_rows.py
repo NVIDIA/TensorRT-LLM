@@ -145,7 +145,7 @@ def _build_silu_v4():
 
 def _try_silu_mul_v4(x: torch.Tensor, inter: int):
     if (
-        _os_sm.environ.get("TRTLLM_QWEN4_EXP_SILU_MUL_V4", "0") != "1"
+        _os_sm.environ.get("TRTLLM_QWEN4_EXP_SILU_MUL_V4", "1") == "0"
         or x.dtype is not torch.bfloat16
         or inter != 640
         or x.stride(1) != 1

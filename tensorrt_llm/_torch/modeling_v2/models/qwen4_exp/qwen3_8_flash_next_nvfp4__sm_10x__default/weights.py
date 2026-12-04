@@ -454,11 +454,23 @@ def _group_interleave_perm(rows: int, group: int, device) -> torch.Tensor:
     return idx.transpose(0, 1).reshape(-1)
 
 
+def _use_cutedsl_weights(d) -> bool:
+    if d.trunk_moe_backend == "CUTEDSL":
+        return True
+    raw = os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "").strip()
+    if raw:
+        return raw == "1"
+    a2a = os.environ.get("TRTLLM_QWEN4_EXP_DP_MOE_A2A", "").strip().lower()
+    if a2a in ("0", "off", "false", "no"):
+        return False
+    return getattr(d, "dp_size", 1) == 16 and a2a in ("", "fp4")
+
+
 def _fc1_perm(rows: int, device, d) -> torch.Tensor:
     """The FC1 row gather of the trunk's routed backend. trtllm-gen: interleave then
     32-row block shuffle, composed into one gather. CuteDSL: the 64-row group
     interleave alone."""
-    if d.trunk_moe_backend == "CUTEDSL" or os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0") == "1":
+    if _use_cutedsl_weights(d):
         return _group_interleave_perm(rows, _CUTEDSL_GATE_UP_GROUP, device)
     return _interleave_perm(rows, device)[_block32_perm(rows, device)]
 
@@ -520,7 +532,7 @@ def _expert_fc1_s(t: tuple[torch.Tensor, ...], d) -> torch.Tensor:
 def _expert_fc2_w(t: torch.Tensor, d) -> torch.Tensor:
     """`down_proj` packed nibbles -> one expert's FC2 operand (no interleave): the
     32-row block shuffle on trtllm-gen, checkpoint row order on CuteDSL."""
-    if d.trunk_moe_backend == "CUTEDSL" or os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0") == "1":
+    if _use_cutedsl_weights(d):
         return t.contiguous()
     return torch.index_select(t, 0, _block32_perm(t.shape[0], t.device)).contiguous()
 
@@ -530,7 +542,7 @@ def _expert_fc2_s(t: torch.Tensor, d) -> torch.Tensor:
     order, then the swizzle."""
     s = t.view(torch.uint8)
     rows, cols = s.shape
-    if d.trunk_moe_backend != "CUTEDSL" and os.environ.get("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0") != "1":
+    if not _use_cutedsl_weights(d):
         s = torch.index_select(s, 0, _block32_perm(rows, s.device))
     return _swizzle(s).reshape(rows, cols)
 
