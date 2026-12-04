@@ -43,22 +43,21 @@ from .._utils import (global_mpi_rank, global_mpi_size, mpi_rank,
                       nvtx_range_debug)
 from ..bindings import executor as tllm
 from ..bindings.BuildInfo import check_cuda_architecture_supported
-from ..llmapi._load_balance_env import (LAUNCH_QUEUES_ENV,
-                                        configure_moe_launch_queues,
-                                        uses_collective_shutdown)
+from ..llmapi.engine_client.executor import GenerationExecutor
+from ..llmapi.engine_client.postproc_worker import PostprocWorker
+from ..llmapi.engine_client.result import GenerationResult
 from ..llmapi.llm_args import BaseLlmArgs, ExecutorMemoryType
-from ..llmapi.startup_checks import no_visible_gpu_error
 from ..llmapi.tokenizer import TokenizerBase
 from ..llmapi.tracer import global_tracer
 from ..llmapi.utils import _SyncQueue, configure_cpu_affinity, logger_debug
 from ..sampling_params import SamplingParams
-from .executor import GenerationExecutor
+from ._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
+                                uses_collective_shutdown)
 from .ipc import IpcQueue
 from .logprobs import (LogProbsResult, compute_prompt_logprobs,
                        prompt_logprobs_from_reduced, reduce_prompt_logprobs)
-from .postproc_worker import PostprocWorker
 from .request import GenerationRequest, LoRARequest, PostprocParams
-from .result import GenerationResult
+from .startup_checks import no_visible_gpu_error
 from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
                     RequestError, ResponseWrapper, bucket_responses_by_frontend,
                     context_length_exceeded_message, frontend_lane_index,
@@ -152,6 +151,8 @@ class BaseWorker(GenerationExecutor):
         # mapping: client_id -> GenerationResult
         # (None for a prefill-only request that needs no result, see submit)
         self._results: Dict[int, Optional[GenerationResult]] = {}
+        # True for proto requests (generated tokens only), False for native prompt echo.
+        self._wire_request_origins: dict[int, bool] = {}
         # mapping: client_id from Proxy -> request_id returned from runtime backend
         self._client_id_to_request_id: Dict[int, int] = {}
         self._results_lock = RLock()
@@ -460,7 +461,7 @@ class BaseWorker(GenerationExecutor):
         # If both forms exist, they are assumed to describe the same token ids;
         # in-place mutations of request.prompt_token_ids must clear the i32 buffer.
         i32_buf = getattr(request, "_prompt_token_ids_i32", None)
-        # Ids the frontend left out (executor/prompt_tail.py); the engine
+        # Ids the frontend left out (llmapi/engine_client/prompt_tail.py); the engine
         # restores a full-length prompt from the tail and this count.
         trimmed_prefix = request._prompt_trimmed_prefix
         if i32_buf is not None:
@@ -702,6 +703,12 @@ class BaseWorker(GenerationExecutor):
                 logprob_params=logprob_params)
 
         self._results[client_id] = result
+        origins = getattr(self, "_wire_request_origins", None)
+        if origins is not None:
+            if getattr(request, "_decoded_from_proto_wire", False):
+                origins[client_id] = True
+            elif not request.sampling_params.exclude_input_from_output:
+                origins[client_id] = False
 
         enqueued = False
         try:
@@ -710,6 +717,8 @@ class BaseWorker(GenerationExecutor):
         finally:
             if not enqueued:
                 self._results.pop(client_id, None)
+                if origins is not None:
+                    origins.pop(client_id, None)
         # request_id returned from backend is necessary for the abort_request method.
         self._client_id_to_request_id[client_id] = request_id
 
@@ -1534,6 +1543,8 @@ class BaseWorker(GenerationExecutor):
         with self._results_lock:
             result = self._results.pop(client_id, None)
             self._client_id_to_request_id.pop(client_id, None)
+            if origins := getattr(self, "_wire_request_origins", None):
+                origins.pop(client_id, None)
         return result
 
     def __enter__(self):
@@ -1558,6 +1569,11 @@ class AwaitResponseHelper:
         unknown = 0
         single_process_worker = 1
         ipc_batched = 2
+
+    # TLLM_SERVE_ENGINE_ZMQ mode of the result queues. worker_main sets it when
+    # it gives rank 0 the ZeroMQ IPC result queues; workers with other result
+    # queues (RPC, Ray) keep "off".
+    serve_engine_wire_mode = "off"
 
     def __init__(self, worker: "BaseWorker"):
         # TODO: make worker weakref
@@ -1796,6 +1812,14 @@ class AwaitResponseHelper:
 
     def handle_for_ipc_batched(self, responses: List[tllm.Response]) -> None:
         ''' Perform the IPC in batch explicitly. '''
+        if self.serve_engine_wire_mode != "off":
+            from .zmq_wire.worker_bridge import worker_publish_responses
+            if worker_publish_responses(
+                    self.worker,
+                    responses,
+                    mode=self.serve_engine_wire_mode,
+                    enable_postproc=self.enable_postprocprocess_parallel):
+                return
         postproc_batches = [
             []
             for _ in range(self.worker.postproc_config.num_postprocess_workers)

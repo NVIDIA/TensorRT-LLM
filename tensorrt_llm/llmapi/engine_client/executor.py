@@ -24,30 +24,30 @@ from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.logger import logger, set_level
 
-from .._errors import ConfigInputError
-from .._utils import mpi_world_size
-from ..conversation_params import ConversationParams
-from ..disaggregated_params import DisaggregatedParams
-from ..llmapi.llm_args import BaseLlmArgs, TorchLlmArgs
-from ..llmapi.llm_utils import KvCacheRetentionConfig
-from ..llmapi.mpi_session import (MpiSession, external_mpi_comm_available,
-                                  need_spawn_mpi_workers)
-from ..llmapi.tokenizer import TokenizerBase
-from ..llmapi.utils import (enable_llm_debug,
-                            enable_worker_single_process_for_tp1, logger_debug,
-                            print_colored)
-from ..sampling_params import LogprobParams, SamplingParams
-from ..scheduling_params import SchedulingParams
-from .request import (DEFAULT_REQUEST_PRIORITY, GenerationRequest, LoRARequest,
-                      PostprocParams, PromptAdapterRequest)
+from ..._errors import ConfigInputError
+from ..._utils import mpi_world_size
+from ...conversation_params import ConversationParams
+from ...disaggregated_params import DisaggregatedParams
+from ...executor.mpi_session import (MpiSession, external_mpi_comm_available,
+                                     need_spawn_mpi_workers)
+from ...executor.request import (DEFAULT_REQUEST_PRIORITY, GenerationRequest,
+                                 LoRARequest, PostprocParams,
+                                 PromptAdapterRequest)
+from ...executor.utils import (PostprocWorkerConfig, ProcessPoolExecutorSession,
+                               RequestError)
+from ...sampling_params import LogprobParams, SamplingParams
+from ...scheduling_params import SchedulingParams
+from ..llm_args import BaseLlmArgs, TorchLlmArgs
+from ..llm_utils import KvCacheRetentionConfig
+from ..tokenizer import TokenizerBase
+from ..utils import (enable_llm_debug, enable_worker_single_process_for_tp1,
+                     logger_debug, print_colored)
 from .result import GenerationResult, IterationResult
-from .utils import (PostprocWorkerConfig, ProcessPoolExecutorSession,
-                    RequestError)
 
 if TYPE_CHECKING:
-    from .._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
-    from ..llmapi.engine_client.proxy import GenerationExecutorProxy
-    from .worker import GenerationExecutorWorker
+    from ..._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
+    from ...executor.worker import GenerationExecutorWorker
+    from .proxy import GenerationExecutorProxy
 
 __all__ = [
     "GenerationExecutor",
@@ -513,7 +513,7 @@ class GenerationExecutor(ABC):
         tp_size: int,
     ):
         logger.warning(f"Orchestrator is creating Ray executor")
-        from .ray.executor import RayExecutor
+        from .ray_executor import RayExecutor
 
         return RayExecutor(worker_kwargs,
                            model_world_size=model_world_size,
@@ -556,11 +556,11 @@ class GenerationExecutor(ABC):
         """
         logger.warning(f"Orchestrator is creating IPC executor")
         if use_worker:
-            from .worker import GenerationExecutorWorker
+            from ...executor.worker import GenerationExecutorWorker
             return GenerationExecutorWorker(**worker_kwargs,
                                             is_llm_executor=is_llm_executor)
         else:
-            from ..llmapi.engine_client.proxy import GenerationExecutorProxy
+            from .proxy import GenerationExecutorProxy
             return GenerationExecutorProxy(
                 worker_kwargs,
                 model_world_size=model_world_size,
@@ -614,8 +614,7 @@ class GenerationExecutor(ABC):
                 raise ValueError(
                     "TLLM_EXECUTOR_ATTACH_INFO only supports the classic IPC "
                     f"executor path, got mode={attach_info.get('mode')!r}")
-            from ..llmapi.engine_client.proxy import \
-                GenerationExecutorFrontendProxy
+            from .proxy import GenerationExecutorFrontendProxy
             frontend_id_env = os.getenv("TLLM_EXECUTOR_FRONTEND_ID")
             if frontend_id_env is None:
                 raise ValueError(

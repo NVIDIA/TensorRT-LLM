@@ -1,0 +1,516 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// trtllm.engine.v1: the contract between a serving frontend (the trtllm-serve HTTP frontend
+// process, Dynamo, ...) and an engine host. This file holds the enums and small types shared by the
+// whole package.
+//
+// Package-wide conventions:
+//   1. Enum numeric values are part of the contract. Every engine implementation uses the same values,
+//      so values are forwarded as-is without translation tables.
+//   2. Every enum value carries its enum name as prefix (generated C++ puts all top-level enum values of
+//      a package in one scope).
+//   3. A proto3 `optional` field distinguishes "unset" from "set to the default value". A scalar without
+//      `optional` reads as the proto3 zero value when unset; each field documents what zero means.
+//   4. Request direction: the host rejects a request row that uses a field or enum value not defined in
+//      the minor version in effect for the session (ERROR_CODE_UNSUPPORTED, `field` = logical field
+//      name); it never silently ignores it. Response direction: the frontend ignores unknown fields and
+//      unknown row_flags bits, and treats an unknown finish value as "terminated with ERROR".
+//   5. Within one major version, fields and enum values are only appended. Field numbers are never
+//      reused; a removed field becomes `reserved`.
+//   6. Token ids are always sfixed32 (fixed width, so a reader can view a packed list as an int32 array).
+
+syntax = "proto3";
+
+package trtllm.engine.v1;
+
+// ============================================================================
+// Version
+// ============================================================================
+
+// Protocol version major.minor. This package is major 1.
+// The version in effect for a session requires equal majors and uses the smaller of the two minors.
+message ProtocolVersion {
+  // Major version; must be 1 to match the package name v1. A session with a different major is
+  // rejected with FAILED_PRECONDITION.
+  uint32 major = 1;
+  // Minor version; within one major only additions are made. The host advertises only capabilities
+  // the peer's minor understands, and sends only enum values and row_flags bits defined in the minor
+  // in effect.
+  uint32 minor = 2;
+}
+
+// ============================================================================
+// Output row enums (value domains of hot columns; the columns themselves are bytes, see output.proto)
+// ============================================================================
+
+// Why a sequence finished. The hot column `Frame.finish` stores this enum's value as one byte (u8) per
+// row. Values 0-5 equal the native C++ `tensorrt_llm::executor::FinishReason`; 6 and 7 are added by this
+// protocol. The frontend treats an unknown value as "terminated with ERROR".
+enum FinishReason {
+  // The sequence has not finished (ordinary incremental row).
+  FINISH_REASON_NOT_FINISHED = 0;
+  // `stop.end_id` was sampled. The end_id token itself is reported as the last token of this row and
+  // counts toward completion_tokens.
+  FINISH_REASON_END_ID = 1;
+  // One of `stop.sequences` matched. The matched tokens are not trimmed; `stop_index` gives the smallest
+  // matching index.
+  FINISH_REASON_STOP_SEQUENCE = 2;
+  // The effective max_tokens was reached.
+  FINISH_REASON_LENGTH = 3;
+  // Engine-side timeout.
+  FINISH_REASON_TIMED_OUT = 4;
+  // Cancelled (CancelBatch, host shutdown, or a ReleaseHandoffs tombstone). The terminal row still
+  // carries FinalInfo; FinalInfo.cancel_reason gives the source.
+  FINISH_REASON_CANCELLED = 5;
+  // Failed; the row extra always carries ErrorInfo.
+  FINISH_REASON_ERROR = 6;
+  // Disaggregated context leg finished: the row has no tokens and always carries a SignedHandoff and
+  // FinalInfo.prefill_usage.
+  FINISH_REASON_CONTEXT_DONE = 7;
+  // 8 is reserved for a future encoder-disaggregation ENCODE_DONE reason; it must not be sent.
+  reserved 8;
+}
+
+// Row flag bits. The hot column `Frame.row_flags` stores the bitwise OR of these values as two bytes
+// (u16, little-endian) per row. The low 4 bits are defined and the other 12 are reserved; the frontend
+// ignores unknown bits.
+enum RowFlag {
+  ROW_FLAG_NONE = 0;
+  // First row of this (handle, seq). The first row of a request (the FIRST_ROW row with seq = 0)
+  // carries PromptInfo.
+  ROW_FLAG_FIRST_ROW = 1;
+  // The sequence terminated (finish != NOT_FINISHED); the row carries FinalInfo. Sent exactly once per
+  // sequence.
+  ROW_FLAG_SEQ_FINAL = 2;
+  // The request terminated: last row of the request. Does not imply associated blobs have been
+  // released; handles remain unique for the lifetime of the session and are not reused.
+  ROW_FLAG_REQUEST_DONE = 4;
+  // The row has an extra: `Frame.extra_index[row]` points into `Frame.extras[]`.
+  ROW_FLAG_HAS_EXTRA = 8;
+}
+
+// ============================================================================
+// Request-direction enums
+// ============================================================================
+
+// Request phase. It must not be inferred from whether a handoff is present; unknown values are rejected.
+enum Phase {
+  // Aggregated serving (including native context_and_generation). Default.
+  PHASE_AGGREGATED = 0;
+  // Disaggregated context leg: prefill plus the first token only. Finishes with
+  // FINISH_REASON_CONTEXT_DONE, or with END_ID / STOP_SEQUENCE when a single-beam request stops at its
+  // first token.
+  PHASE_CONTEXT_ONLY = 1;
+  // Disaggregated generation leg: must carry `disagg.handoff`.
+  PHASE_GENERATION_ONLY = 2;
+  // 3 is reserved for a future encoder-disaggregation ENCODE_ONLY phase.
+  reserved 3;
+}
+
+// Disaggregated scheduling style. Required for CONTEXT_ONLY (UNSPECIFIED is rejected; it does not mean
+// CONTEXT_FIRST).
+enum ScheduleStyle {
+  SCHEDULE_STYLE_UNSPECIFIED = 0;
+  // Context leg first, then generation leg (normal path).
+  SCHEDULE_STYLE_CONTEXT_FIRST = 1;
+  // Generation leg first: it arrives early holding a RendezvousTicket.
+  SCHEDULE_STYLE_GENERATION_FIRST = 2;
+}
+
+// Cancellation reason. The reasons only differ for engine-side counters and logs; in every case the
+// engine still reports the terminal row and usage.
+enum CancelReason {
+  CANCEL_REASON_UNSPECIFIED = 0;
+  // The HTTP client disconnected, or the frontend gave up after hitting its buffering limit.
+  CANCEL_REASON_CLIENT_DISCONNECTED = 1;
+  // The frontend matched a stop string in the detokenized text.
+  CANCEL_REASON_STOP_STRING = 2;
+  // A frontend post-processing hook asked to terminate.
+  CANCEL_REASON_POSTPROC_TERMINATE = 3;
+  // A frontend-side deadline expired.
+  CANCEL_REASON_DEADLINE = 4;
+  // Shutdown: sent by a frontend that is shutting down, or used by the host when it writes CANCELLED
+  // terminal rows for requests left over after the drain timeout.
+  CANCEL_REASON_SHUTDOWN = 5;
+  // (Set by the host / engine.) ReleaseHandoffs left a tombstone for a context request that was still
+  // running, so the request finished as CANCELLED without creating a handoff
+  // (RELEASE_HANDOFF_STATUS_PENDING_CANCELLED). Frontends must not use it in CancelBatch.
+  CANCEL_REASON_HANDOFF_RELEASED = 6;
+  // 16-31 are reserved for engine-internal cancellation reasons (for example session closed, slow
+  // consumer, watchdog). They are never sent on the wire; reserving them keeps the value ranges disjoint.
+  reserved 16 to 31;
+}
+
+// Media modality.
+enum Modality {
+  MODALITY_UNSPECIFIED = 0;
+  MODALITY_IMAGE = 1;
+  MODALITY_VIDEO = 2;
+  MODALITY_AUDIO = 3;
+}
+
+// LoRA checkpoint format. UNSPECIFIED (0) means HF, matching the native lora_ckpt_source default "hf".
+enum LoraFormat {
+  LORA_FORMAT_UNSPECIFIED = 0;
+  LORA_FORMAT_HF = 1;
+  LORA_FORMAT_NEMO = 2;
+}
+
+// ============================================================================
+// Errors
+// ============================================================================
+
+// Error code. "Pre" = appears only in SubmitAck.rejected (before acceptance); "post" = appears only in
+// the ErrorInfo of a terminal row (after acceptance). The value in parentheses is the HTTP status the
+// frontend maps the code to.
+enum ErrorCode {
+  // Must not be sent; a receiver treats it as ERROR_CODE_INTERNAL.
+  ERROR_CODE_UNSPECIFIED = 0;
+  // Malformed or out-of-range field, or grammar compilation failure (pre; grammar may be post) (400).
+  ERROR_CODE_INVALID_ARGUMENT = 1;
+  // Field or value not declared in the capabilities, or a field / enum value not defined in the session
+  // minor (pre) (400). `field` is required.
+  ERROR_CODE_UNSUPPORTED = 2;
+  // Prompt too long (including max_num_tokens admission, compared as prompt_len / cp_size). Pre for
+  // text-only and preprocessed requests; post in media mode, where the length is known only after
+  // expansion (400).
+  ERROR_CODE_CONTEXT_TOO_LONG = 3;
+  // The handle duplicates a live request in the session, or repeats within the batch (pre) (500,
+  // frontend bug).
+  ERROR_CODE_DUPLICATE_HANDLE = 4;
+  // Over max_inflight_requests, the session is above its soft watermark, or the estimated output tensor
+  // size exceeds the blob quota (field = output.tensors) (pre). Exceeding the quota at run time is
+  // reported as a terminal ERROR(OVERLOADED) row (post) (503).
+  ERROR_CODE_OVERLOADED = 5;
+  // The host is draining and accepts no new requests (pre) (503).
+  ERROR_CODE_DRAINING = 6;
+  // A LoRA reference without a path names an adapter that is not preloaded (pre) (400).
+  ERROR_CODE_LORA_NOT_LOADED = 7;
+  // The same adapter_id was given with a different path (pre) (400).
+  ERROR_CODE_LORA_CONFLICT = 8;
+  // Loading an adapter by path on first use failed (post) (400).
+  ERROR_CODE_LORA_LOAD_FAILED = 9;
+  // The engine is dead (pre / post) (503). After acceptance the host synthesizes it for every in-flight
+  // request.
+  ERROR_CODE_ENGINE_DEAD = 10;
+  // The session was judged a slow consumer (post) (503). Only the frontend synthesizes it, for in-flight
+  // requests after the session is closed; the host never sends it.
+  ERROR_CODE_SLOW_CONSUMER = 11;
+  // A referenced input blob cannot be read (pre) (400).
+  ERROR_CODE_BLOB_UNAVAILABLE = 12;
+  // Internal error (post) (500). The host also rewrites to this code any enum value an adapter emits that
+  // is outside the session minor.
+  ERROR_CODE_INTERNAL = 13;
+  // The requested control operation conflicts with the current engine state (409).
+  ERROR_CODE_FAILED_PRECONDITION = 14;
+
+  // ---- Disaggregated serving codes use 100-149; 150-199 are reserved ----
+  // In parentheses: pre/post, the RetryScope the host sets, and the HTTP status.
+  // A disaggregated request reached an engine without KV transfer enabled (pre, NONE, 503).
+  ERROR_CODE_DISAGG_UNAVAILABLE = 100;
+  // The phase is not in Capabilities.disagg.phases (pre, NONE, 400).
+  ERROR_CODE_PHASE_NOT_SUPPORTED = 101;
+  // Handoff has missing fields, wrong types, mismatched ids, a mismatched digest, or a bad signature or
+  // ticket (pre, NONE, 400).
+  ERROR_CODE_HANDOFF_INVALID = 102;
+  // A combination not declared as supported under disaggregation: n > 1 (always rejected in v1), beam
+  // width above Capabilities.disagg.max_beam_width, logits, remote tail, multimodal, a handoff above
+  // max_handoff_bytes, or generation-first with beams but without first-token logprobs (pre, NONE, 400).
+  ERROR_CODE_UNSUPPORTED_IN_DISAGG = 103;
+  // disagg_request_id already exists on the same context instance (pre, NEW_DISAGG_ID, 409).
+  ERROR_CODE_ALREADY_EXISTS = 104;
+  // Transfer backend, KV layout, digest version, or effective max_tokens is incompatible with the peer
+  // (pre or post, NONE, 500).
+  ERROR_CODE_PEER_INCOMPATIBLE = 105;
+  // At rendezvous the context side no longer has the handoff (expired, released, or consumed) (post,
+  // FROM_PREFILL, 503).
+  ERROR_CODE_HANDOFF_NOT_FOUND = 106;
+  // The rendezvous endpoint could not be reached in time (post, FROM_PREFILL, 503).
+  ERROR_CODE_PEER_UNREACHABLE = 107;
+  // KV transfer failed (post, FROM_PREFILL, 503).
+  ERROR_CODE_KV_TRANSFER_FAILED = 108;
+  // KV transfer timed out, measured by the adapter from entering the transfer state, or caught by the
+  // host's gen_max_wait_ms watchdog (post, FROM_PREFILL, 504).
+  ERROR_CODE_KV_TRANSFER_TIMEOUT = 109;
+
+  // 150-199 are reserved for error codes of encoder disaggregation and disaggregated n > 1.
+  reserved 150 to 199;
+}
+
+// Retry advice. Phase-aware rules:
+//   1. Any error of an accepted GENERATION_ONLY request (including ENGINE_DEAD, INTERNAL, SLOW_CONSUMER,
+//      and a CANCELLED termination with cancel_reason = SHUTDOWN) is FROM_PREFILL, because the handoff
+//      may already have been claimed.
+//   2. Every retryable error of a CONTEXT_ONLY request is NEW_DISAGG_ID, never SAME_REQUEST.
+//   3. When the session breaks before the ack (frontend-synthesized error), treat the request as possibly
+//      accepted: generation legs use FROM_PREFILL; context legs use NEW_DISAGG_ID and call
+//      ReleaseHandoffs for the old id.
+enum RetryScope {
+  // Do not retry. Default.
+  RETRY_SCOPE_NONE = 0;
+  // Resend the same request unchanged (with a new handle).
+  RETRY_SCOPE_SAME_REQUEST = 1;
+  // Resend the context leg with a new disagg_request_id and release the old id.
+  RETRY_SCOPE_NEW_DISAGG_ID = 2;
+  // Restart the disaggregated request from the context leg.
+  RETRY_SCOPE_FROM_PREFILL = 3;
+}
+
+// Error structure shared by row-level errors and submission rejections.
+message ErrorInfo {
+  // Error code.
+  ErrorCode code = 1;
+  // Retry advice (see the phase rules on RetryScope).
+  RetryScope retry_scope = 2;
+  // Logical name of the offending request field (for example "sampling.top_k",
+  // "mm.io.video.num_frames"). Required for capability rejections (UNSUPPORTED).
+  optional string field = 3;
+  // Human-readable message; for logs and error echo only, frontends must not parse it.
+  string message = 4;
+  // The engine is unusable after this error (the host then enters its ENGINE_DEAD handling).
+  bool engine_fatal = 5;
+}
+
+// ============================================================================
+// Small containers
+// ============================================================================
+
+// Token sequence (one stop sequence, one bad-word sequence, ...).
+message TokenSeq {
+  repeated sfixed32 tokens = 1;
+}
+
+// u32 list with presence (logical optional<list<u32>>).
+message U32List {
+  repeated uint32 values = 1;
+}
+
+message I64List {
+  repeated int64 values = 1;
+}
+
+message F64List {
+  repeated double values = 1;
+}
+
+// Token usage as counted by the context leg.
+message PrefillUsage {
+  // Number of prompt tokens actually prefilled (after expansion in media mode).
+  uint32 prompt_tokens = 1;
+  // Number of prompt tokens served from the prefix cache.
+  uint32 cached_tokens = 2;
+}
+
+// Half-open interval [begin, end) of token positions; the user (OutputTensor.kind) defines the
+// coordinate system.
+message TokenRange {
+  uint32 begin = 1;
+  uint32 end = 2;
+}
+
+// LoRA adapter description.
+message LoraAdapterInfo {
+  // Numeric id assigned by the frontend or operator; the same id with a different path is
+  // LORA_CONFLICT.
+  uint64 adapter_id = 1;
+  // Human-readable name (logs, /v1/models).
+  string name = 2;
+  // Checkpoint path. Required for LoraLoad; in Request.lora, absent means the adapter must already be
+  // preloaded.
+  optional string path = 3;
+  LoraFormat format = 4;
+}
+
+// ============================================================================
+// Large objects
+// ============================================================================
+
+// Tensor element type.
+enum DType {
+  DTYPE_UNSPECIFIED = 0;
+  DTYPE_F32 = 1;
+  DTYPE_F16 = 2;
+  DTYPE_BF16 = 3;
+  DTYPE_FP8_E4M3 = 4;
+  DTYPE_I64 = 5;
+  DTYPE_I32 = 6;
+  // ROUTED_EXPERTS always uses I16; -1 means the position was not routed (its KV was reused).
+  DTYPE_I16 = 7;
+  DTYPE_I8 = 8;
+  DTYPE_U8 = 9;
+  // One byte per element, 0 or 1.
+  DTYPE_BOOL = 10;
+  DTYPE_F64 = 11;
+}
+
+// How a large object is delivered.
+enum TensorDelivery {
+  TENSOR_DELIVERY_UNSPECIFIED = 0;
+  // Bytes inlined in the message (at most max_inline_tensor_bytes).
+  TENSOR_DELIVERY_INLINE = 1;
+  // Same-machine shared-memory segment.
+  TENSOR_DELIVERY_SHM = 2;
+  // Same-machine CUDA IPC (the frontend consumes on GPU).
+  TENSOR_DELIVERY_CUDA_IPC = 3;
+  // Cross-machine: the frame carries only a blob_id and the frontend fetches it with
+  // BlobService.FetchBlob.
+  TENSOR_DELIVERY_BLOB_FETCH = 4;
+}
+
+// Shared-memory location (POSIX shm segment name plus a range inside it).
+message ShmLocation {
+  // Segment name as passed to shm_open, including the leading "/".
+  string name = 1;
+  // Start offset within the segment (bytes).
+  uint64 offset = 2;
+  // Data size (bytes).
+  uint64 size = 3;
+}
+
+// CUDA IPC location. Used only on the same machine and only when Capabilities.tensor.deliveries
+// declares CUDA_IPC.
+message CudaIpcLocation {
+  // CUDA device ordinal as seen by the producing process.
+  int32 device = 1;
+  // Raw cudaIpcMemHandle_t bytes (64 B).
+  bytes mem_handle = 2;
+  // Offset within the allocation (bytes).
+  uint64 offset = 3;
+  // Data size (bytes).
+  uint64 size = 4;
+  // Raw cudaIpcEventHandle_t bytes (64 B). When non-empty, the consumer must wait on the event first.
+  bytes event_handle = 5;
+}
+
+// Object in the host's blob store (fetched or uploaded across machines through BlobService). A blob_id
+// is valid only on the host that created it and is owned by the session that created or uploaded it.
+message BlobLocation {
+  // Assigned by the host; unique within the host process.
+  uint64 blob_id = 1;
+  // Size in bytes of the object (or of the range this reference covers).
+  uint64 size = 2;
+  // Optional content digest (SHA-256, 32 B) to verify after fetching.
+  bytes digest = 3;
+}
+
+// Tensor reference: `location` says where the data lives. Used for context / generation logits,
+// encoder and additional outputs, routed experts, preprocessed multimodal model inputs, and precomputed
+// embeddings.
+message TensorRef {
+  // Element type.
+  DType dtype = 1;
+  // Shape (elements per dimension). The byte size must equal product(shape) * sizeof(dtype).
+  repeated uint64 shape = 2;
+  // Data location; exactly one must be set.
+  oneof location {
+    // Inline bytes (little-endian, row-major, densely packed).
+    bytes inline_bytes = 3;
+    ShmLocation shm = 4;
+    CudaIpcLocation cuda_ipc = 5;
+    BlobLocation blob = 6;
+  }
+  // Device holding the data: unset = host memory; set = CUDA device ordinal.
+  optional int32 device = 7;
+}
+
+// Tensor that can only be inlined. Used inside KvHandoff (first-token logits and mRoPE tensors) because
+// a handoff travels between hosts and outlives the session, so blob_id / shm references cannot be
+// resolved by the peer.
+message InlineTensor {
+  DType dtype = 1;
+  repeated uint64 shape = 2;
+  // Little-endian, row-major, densely packed; byte size = product(shape) * sizeof(dtype).
+  bytes data = 3;
+}
+
+// ============================================================================
+// Lightweight control messages shared by the session and output frames
+// (kept here to avoid an output.proto <-> session.proto import cycle)
+// ============================================================================
+
+// One rejected request of a SubmitBatch.
+message RejectedRequest {
+  // Index in the corresponding SubmitBatch.requests[] (zero-based).
+  uint32 index = 1;
+  // Handle of the rejected request; equals SubmitBatch.requests[index].handle.
+  uint64 handle = 2;
+  // Rejection reason. A rejected handle never produces any output row.
+  ErrorInfo error = 3;
+}
+
+// Submission ack. Acks correspond one-to-one, in arrival order, to the SubmitBatch messages sent by the
+// frontend. An ack semantically precedes every output row of any handle in its batch. When a frame is
+// pending it is piggybacked in Frame.acks[]; otherwise it is sent alone as ServerMessage.submit_ack.
+message SubmitAck {
+  // Ordinal of the SubmitBatch in the session (starts at 1, increases by one each batch).
+  uint64 batch_seq = 1;
+  // Rejected requests. Every request not listed here was accepted (there is no partial acceptance).
+  repeated RejectedRequest rejected = 2;
+}
+
+// Incremental change of the loaded LoRA set at run time.
+// Not a barrier (does not block frame merging). Preferably piggybacked on Frame.lora_set_changed;
+// without a frame it may be sent as ServerMessage.lora_set_changed. Both explicit LoraLoad / LoraUnload
+// and load-by-path on first use emit only this delta, never a full CAPABILITIES_CHANGED barrier.
+message LoraSetChanged {
+  // Newly loaded LoRA adapters.
+  repeated LoraAdapterInfo added = 1;
+  // adapter_id of unloaded or evicted LoRA adapters.
+  repeated uint64 removed = 2;
+}
+
+// ============================================================================
+// Typed extensions
+// ============================================================================
+
+// Value type of a typed-extension key (used for key registration).
+enum TypedValueKind {
+  TYPED_VALUE_KIND_UNSPECIFIED = 0;
+  TYPED_VALUE_KIND_BOOL = 1;
+  TYPED_VALUE_KIND_I64 = 2;
+  TYPED_VALUE_KIND_F64 = 3;
+  TYPED_VALUE_KIND_STRING = 4;
+  TYPED_VALUE_KIND_BYTES = 5;
+  TYPED_VALUE_KIND_I64_LIST = 6;
+  TYPED_VALUE_KIND_F64_LIST = 7;
+  // Canonical JSON text (sorted keys, no extra whitespace) carrying a native nested value of type Any.
+  TYPED_VALUE_KIND_JSON = 8;
+}
+
+// Value of a typed extension. The oneof branch must match the kind registered in
+// Capabilities.ext; otherwise the row is rejected with UNSUPPORTED.
+message TypedValue {
+  oneof value {
+    bool bool_value = 1;
+    int64 i64_value = 2;
+    double f64_value = 3;
+    string string_value = 4;
+    bytes bytes_value = 5;
+    I64List i64_list = 6;
+    F64List f64_list = 7;
+    // Canonical JSON text; allowed only for keys registered with kind JSON.
+    string json = 8;
+  }
+}
+
+// Extension entry.
+message ExtensionEntry {
+  // Key. In the "mm.io" namespace keys have two levels, "<modality>.<kwarg>" (for example
+  // "video.num_frames").
+  string key = 1;
+  TypedValue value = 2;
+}
+
+// Typed extension. Only a closed list of namespaces exists: request direction "mm.io" (media I/O
+// options) and "mm.processor" (processor options); output direction "diag" (FinalInfo.diag,
+// GetInfoResponse.diag). Rules: an unregistered namespace, key, or type rejects the row with
+// UNSUPPORTED (field = "<namespace>.<key>"); there are no ignorable unknown keys. The frontend must not
+// depend on the semantics of "diag" values. The total extension bytes per request are bounded by
+// Capabilities.ext.max_bytes.
+message TypedExtension {
+  // Namespace (logical name `namespace`, renamed because it is a C++ keyword).
+  string ext_namespace = 1;
+  // Entries; a key must not repeat.
+  repeated ExtensionEntry entries = 2;
+}

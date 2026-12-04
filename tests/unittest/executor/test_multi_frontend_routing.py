@@ -217,7 +217,12 @@ class TestClassicFrontendProxyEndToEnd:
         proxy.dispatch_result_thread.join(timeout=10)
         assert not proxy.dispatch_result_thread.is_alive()
 
-    def test_submit_namespaces_and_shutdown_never_sends_sentinel(self):
+    def test_submit_namespaces_and_shutdown_never_sends_sentinel(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The fake worker speaks pickle; keep the proxy on the pickle path too.
+        monkeypatch.setenv("TLLM_SERVE_ENGINE_ZMQ", "off")
+
         from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
         from tensorrt_llm.sampling_params import SamplingParams
 
@@ -247,7 +252,12 @@ class TestClassicFrontendProxyEndToEnd:
             )
             self._stop_dispatch_thread(proxy, result_addrs, hmac_key)
 
-    def test_check_health_and_submit_reflect_fatal_error(self):
+    def test_check_health_and_submit_reflect_fatal_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The fake worker speaks pickle; keep the proxy on the pickle path too.
+        monkeypatch.setenv("TLLM_SERVE_ENGINE_ZMQ", "off")
+
         from tensorrt_llm.executor.request import GenerationRequest
         from tensorrt_llm.executor.utils import EngineDeadError
         from tensorrt_llm.sampling_params import SamplingParams
@@ -267,7 +277,10 @@ class TestClassicFrontendProxyEndToEnd:
             with pytest.raises(EngineDeadError):
                 proxy.submit(GenerationRequest([1], SamplingParams()))
 
-    def test_dispatch_routes_own_lane_responses(self):
+    def test_dispatch_routes_own_lane_responses(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The fake worker speaks pickle; keep the proxy on the pickle path too.
+        monkeypatch.setenv("TLLM_SERVE_ENGINE_ZMQ", "off")
+
         import zmq
 
         from tensorrt_llm.executor.ipc import FusedIpcQueue

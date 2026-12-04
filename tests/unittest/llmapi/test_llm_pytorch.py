@@ -457,3 +457,117 @@ def test_min_tokens_with_ignore_eos():
     assert all(t == _LAST_VOCAB_TOKEN_ID for t in token_ids), (
         f"Expected all tokens to be {_LAST_VOCAB_TOKEN_ID}, got {token_ids}. "
         f"logits[..., -1] may be incorrectly suppressing the last vocab token.")
+
+
+@force_ampere
+def test_serve_engine_zmq_strict_zero_fallback(monkeypatch: pytest.MonkeyPatch,
+                                               tmp_path: pathlib.Path) -> None:
+    """Verify the proxy<->rank0 serve_engine.v1 wire runs end-to-end in strict mode with 0 fallbacks."""
+    import json
+
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import \
+        reset_global_wire_stats
+
+    stats_path = tmp_path / "zmq_wire_stats.jsonl"
+    monkeypatch.setenv("TLLM_SERVE_ENGINE_ZMQ", "strict")
+    monkeypatch.setenv("TLLM_SERVE_ENGINE_ZMQ_STATS_PATH", str(stats_path))
+    reset_global_wire_stats()
+    try:
+        with LLM(
+                model=llama_model_path,
+                kv_cache_config=global_kvcache_config,
+        ) as llm:
+            # Non-streaming + prompt/gen logprobs + perf metrics + sparse embedding_bias
+            out = llm.generate(
+                "Hello, my name is",
+                sampling_params=SamplingParams(
+                    max_tokens=8,
+                    temperature=0.0,
+                    logprobs=2,
+                    prompt_logprobs=2,
+                    return_perf_metrics=True,
+                    embedding_bias=((42, -0.5), ),
+                ),
+            )
+            assert len(out.outputs[0].token_ids) > 0
+            assert out.outputs[0].logprobs is not None
+            assert out.outputs[0].prompt_logprobs is not None
+            assert out.outputs[0].request_perf_metrics is not None
+            assert out.outputs[0].request_perf_metrics.iter > 0
+
+            # Streaming + generation_logits + simple_format logprobs.
+            # GenerationResult.__next__ mutates and yields `self` in place, so inspect each
+            # chunk inside the loop rather than calling list(...).
+            non_final_chunks_with_logits = 0
+            total_chunks = 0
+            simple_out = None
+            for chunk in llm.generate_async(
+                    "The capital of France is",
+                    sampling_params=SamplingParams(
+                        max_tokens=4,
+                        temperature=0.0,
+                        logprobs=0,
+                        logprobs_simple_format=True,
+                        prompt_logprobs=0,
+                        prompt_logprobs_simple_format=True,
+                        return_generation_logits=True,
+                    ),
+                    streaming=True,
+            ):
+                total_chunks += 1
+                assert chunk.outputs[0].generation_logits is not None
+                if not chunk.finished:
+                    non_final_chunks_with_logits += 1
+                simple_out = chunk
+            assert total_chunks >= 2 and non_final_chunks_with_logits >= 1
+            assert simple_out is not None
+            assert len(simple_out.outputs[0].token_ids) > 0
+            assert simple_out.outputs[0].logprobs
+            assert len(simple_out.outputs[0].logprobs) == len(
+                simple_out.outputs[0].token_ids)
+            assert all(
+                isinstance(x, float) for x in simple_out.outputs[0].logprobs)
+            assert simple_out.outputs[0].prompt_logprobs
+            assert len(simple_out.outputs[0].prompt_logprobs) == len(
+                simple_out.prompt_token_ids)
+            assert all(
+                isinstance(x, float)
+                for x in simple_out.outputs[0].prompt_logprobs)
+
+            # Streaming + dict-format prompt_logprobs across multiple chunks must keep
+            # aligning the cached final prompt entry with the first generated token.
+            dict_stream_last = None
+            first_gen_tok = None
+            for chunk in llm.generate_async(
+                    "Once upon a time in a distant galaxy",
+                    sampling_params=SamplingParams(
+                        max_tokens=4,
+                        temperature=0.0,
+                        prompt_logprobs=2,
+                    ),
+                    streaming=True,
+            ):
+                if first_gen_tok is None and chunk.outputs[0].token_ids:
+                    first_gen_tok = chunk.outputs[0].token_ids[0]
+                dict_stream_last = chunk
+            assert dict_stream_last is not None and first_gen_tok is not None
+            plp_dict = dict_stream_last.outputs[0].prompt_logprobs
+            assert plp_dict and len(plp_dict) == len(
+                dict_stream_last.prompt_token_ids)
+            assert first_gen_tok in plp_dict[-1]
+            assert len(plp_dict[-1]) <= 3
+
+        # Proxy dumps stats on shutdown sentinel; assert proto frames flowed with zero pickle fallbacks.
+        assert stats_path.is_file(
+        ), "TLLM_SERVE_ENGINE_ZMQ_STATS_PATH was not written"
+        records = [
+            json.loads(line)
+            for line in stats_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert records, "No wire stats records emitted"
+        assert sum(int(r.get("proto_frames_sent", 0)) for r in records) > 0
+        assert sum(int(r.get("proto_frames_recv", 0)) for r in records) > 0
+        assert sum(int(r.get("pickle_fallbacks", 0)) for r in records) == 0
+    finally:
+        reset_global_wire_stats()

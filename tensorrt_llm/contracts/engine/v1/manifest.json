@@ -1,0 +1,21 @@
+{
+  "contract": "trtllm.engine.v1",
+  "files": {
+    "engine/v1/capabilities.proto": "54ceb10ff5f2e11e4792060dc1def2cae4617b0cf86eb0f7a90bdd63c832bb7b",
+    "engine/v1/common.proto": "3898a2d9092e0bc84486dd604b216740303fb7c2cfba7fd3dabd607478562243",
+    "engine/v1/control.proto": "1064a27dd1f08da4e5ae44520b583f604181ac4b12cf7e7353ee0e972a0b16d5",
+    "engine/v1/disagg.proto": "3349fafe49f3444ed27d0a20e01e8e331081c529f0b87cd485ed80b5dbb0e0ce",
+    "engine/v1/output.proto": "9290fc911233f6f6dfbc52a664754b3bc93de13ee0582aff53bc414493a1f2d4",
+    "engine/v1/request.proto": "4c18f1560752892d67e2b55fd40ca101e5bb8e827aed0c08106005b9db35d4ce",
+    "engine/v1/session.proto": "1f8d0adefb5c42cbb6d9afbf08917a80b63a3a05f03adb2ad15b4678c45e0c69",
+    "engine/v1/stats.proto": "866a299e2eace657967c524d7a143aa0ba42592dc5126d4cc3220d0250e2ddae"
+  },
+  "protocol_version": {
+    "major": 1,
+    "minor": 2
+  },
+  "runtime_floors": {
+    "protobuf": "6.33.6"
+  },
+  "tree_digest": "sha256-tree-v1:3434a44104a5d4662fd8bb3542fd787a686e5edff8cdbe5eb7b532667708a621"
+}

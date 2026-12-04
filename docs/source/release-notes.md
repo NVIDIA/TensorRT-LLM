@@ -69,7 +69,7 @@ All published functionality in the Release Notes has been fully tested and verif
   - `tensorrt_llm.serialization` (`tensorrt_llm.llmapi.serialization`)
   - `tensorrt_llm._ray_utils` (`tensorrt_llm.executor.ray.utils`)
   - `tensorrt_llm.ray_stub` (`from tensorrt_llm.executor.ray import stub as ray`, then use `ray.remote`; `from tensorrt_llm.executor.ray.stub import remote` raises `RuntimeError` when Python probes `__path__`)
-  - `tensorrt_llm.executor.ray_executor` (`tensorrt_llm.executor.ray.executor`)
+  - `tensorrt_llm.executor.ray_executor` (`tensorrt_llm.llmapi.engine_client.ray_executor`)
   - `tensorrt_llm.executor.ray_gpu_worker` (`tensorrt_llm.executor.ray.gpu_worker`)
   - `tensorrt_llm.lora_helper` (`LoraConfig`: `tensorrt_llm.llmapi` or `tensorrt_llm.llmapi.llm_args`, where `tensorrt_llm.llmapi.llm_args.LoraConfig` also resolves on 1.2 and 1.3; internal helpers `get_default_trtllm_modules_to_hf_modules` and `get_missing_qkv_modules_from_lora_modules`: `tensorrt_llm._torch.peft.lora.config`)
   - `tensorrt_llm.lora_manager` (`LoraConfig`: `tensorrt_llm.llmapi` or `tensorrt_llm.llmapi.llm_args`; `HfLoraLoader`, `NemoLoraLoader`: `tensorrt_llm._torch.peft.lora.loaders`; `LoraManager`, `LoraModelConfig`, `load_torch_lora`, `load_torch_nemo_lora`: `tensorrt_llm._torch.peft.lora.manager`)
