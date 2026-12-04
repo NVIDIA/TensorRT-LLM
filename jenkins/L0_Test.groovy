@@ -603,7 +603,7 @@ def uploadPhaseTimeline(String llmSrc, String timelineFile, String stageName, St
             "PHASE_TIMELINE_EXECUTION_MODE=${executionMode ?: ''}",
             "PHASE_TIMELINE_ATTEMPT_TAG=${postTag ?: ''}",
         ]) {
-            sh(label: "Upload phase timeline", script: '[ -f "$PHASE_TIMELINE_FILE" ] && [ -f "$PHASE_TIMELINE_SCRIPT" ] && python3 "$PHASE_TIMELINE_SCRIPT" upload || true')
+            sh(label: "Upload phase timeline", script: '[ -f "$PHASE_TIMELINE_FILE" ] && [ -f "$PHASE_TIMELINE_SCRIPT" ] && timeout 60 python3 "$PHASE_TIMELINE_SCRIPT" upload || true')
         }
     } catch (InterruptedException e) {
         throw e

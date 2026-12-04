@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import sys
+import time
 from typing import Any
 
 from open_search_db import (
@@ -43,6 +44,7 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 DEFAULT_BATCH_SIZE = 50
+DEFAULT_MAX_UPLOAD_SECONDS = 45.0
 
 _LOGIN_SUFFIX_RE = re.compile(r"-(?:login|vscode|head|fe)-\d+$")
 
@@ -227,6 +229,7 @@ def upload_phase_timeline(
     attempt_tag: str = "",
     project: str = PHASE_TIMELINE_PROJECT_NAME,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    max_duration_sec: float = DEFAULT_MAX_UPLOAD_SECONDS,
 ) -> int:
     """Post timeline records from ``timeline_path`` in batches. Never raises."""
     try:
@@ -244,11 +247,26 @@ def upload_phase_timeline(
         if not docs:
             return 0
         step = max(1, batch_size)
+        deadline = time.monotonic() + max(0.0, max_duration_sec)
         uploaded = 0
         for start in range(0, len(docs), step):
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "[PhaseTimeline] Upload budget (%.1fs) reached after %d/%d docs; stopping early",
+                    max_duration_sec,
+                    uploaded,
+                    len(docs),
+                )
+                break
             batch = docs[start : start + step]
-            if OpenSearchDB.postToOpenSearchDB(batch, project):
-                uploaded += len(batch)
+            if not OpenSearchDB.postToOpenSearchDB(batch, project):
+                logger.warning(
+                    "[PhaseTimeline] Batch post failed after %d/%d docs; aborting remaining batches",
+                    uploaded,
+                    len(docs),
+                )
+                break
+            uploaded += len(batch)
         logger.info(
             "[PhaseTimeline] Uploaded %d/%d docs (stage=%s cluster=%s job=%s project=%s)",
             uploaded,
@@ -290,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--attempt-tag", default=os.getenv("PHASE_TIMELINE_ATTEMPT_TAG", ""))
     up.add_argument("--project", default=_default_project())
     up.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+    up.add_argument("--max-duration-sec", type=float, default=DEFAULT_MAX_UPLOAD_SECONDS)
     args = parser.parse_args(argv)
     if args.command == "upload":
         upload_phase_timeline(
@@ -304,6 +323,7 @@ def main(argv: list[str] | None = None) -> int:
             attempt_tag=args.attempt_tag,
             project=args.project,
             batch_size=args.batch_size,
+            max_duration_sec=args.max_duration_sec,
         )
     return 0
 
