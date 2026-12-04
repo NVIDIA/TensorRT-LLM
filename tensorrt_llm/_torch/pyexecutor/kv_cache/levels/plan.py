@@ -69,6 +69,8 @@ MIN_GPU_LO_SHARE, MAX_GPU_LO_SHARE = 0.1, 0.9
 LOW_PAGE_PER_HIGH_PAGE = 0.5
 #: The slack the default gpu.lo share leaves above the longest request (a share of its tokens).
 _LONGEST_REQUEST_MARGIN = 0.02
+#: The allocation granule of a native pool (bytes).
+_POOL_GRANULE = 2 << 20
 
 
 @dataclass(frozen=True)
@@ -428,6 +430,8 @@ def share_left_by_the_longest_request(manager: object) -> Tuple[Optional[float],
     extra = int(getattr(manager, "_kv_alloc_extra_tokens", 0) or 0) + 2 * per_block
     padded = -(-(longest + int(longest * _LONGEST_REQUEST_MARGIN)) // per_block) * per_block
     needed = int(quota_for(padded + extra, utilisation))
+    # Every level-0 pool is a whole number of 2 MiB granules (one pool per buffer slot; at most four here).
+    needed += 4 * _POOL_GRANULE
     return max(0.0, 1.0 - needed / float(quota)), longest
 
 
@@ -833,7 +837,7 @@ def refine_after_build(manager: object, config: object, native: object) -> bool:
         skipped, unread = _unread_skips(native, plan)
     else:
         skipped = _marked_level_skips(native, plan)
-    gpu_share = _fitted_gpu_share(manager, native, plan)
+    gpu_share = None
     if skipped is None and gpu_share is None:
         return False
     count = len(_pool_groups(native, 0))
