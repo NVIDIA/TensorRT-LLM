@@ -89,7 +89,8 @@ from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .dwdp import DwdpManager
 from .engine.lora import make_lora_model_config
-from .engine.multimodal import (_set_mm_encoder_capacity, is_multimodal,
+from .engine.multimodal import (_mm_dummy_data, _mm_max_tokens_per_item,
+                                _set_mm_encoder_capacity, is_multimodal,
                                 use_mrope)
 from .engine.runners.common import get_speculative_model
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
@@ -1935,14 +1936,19 @@ class KvCacheCreator:
             return None
 
         try:
-            max_tokens_per_item = input_processor.get_mm_max_tokens_per_item(
+            max_tokens_per_item = _mm_max_tokens_per_item(
+                model,
+                input_processor,
                 max_num_encoder_tokens=encoder_max_num_tokens)
             token_cap, item_cap, counts = _mm_encoder_profile_capacity(
                 max_tokens_per_item, encoder_max_num_tokens,
                 self._model_engine.encoder_batch_size)
             if not counts:
                 return None
-            mm_data = input_processor.get_dummy_mm_data(
+            mm_data = _mm_dummy_data(
+                model,
+                input_processor,
+                next(iter(counts)),
                 max_num_encoder_tokens=encoder_max_num_tokens,
                 mm_counts=counts,
                 dtype=model.dtype,

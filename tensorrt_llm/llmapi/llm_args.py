@@ -9322,14 +9322,13 @@ class TorchLlmArgs(BaseLlmArgs):
     disable_mm_encoder: bool = Field(
         default=False,
         description=
-        "Skip instantiating and loading the multimodal (e.g. vision) encoder "
-        "of a multimodal checkpoint and serve it text-only. Saves the "
-        "encoder's GPU memory (enlarging the KV cache pool) for workloads "
-        "that never send image/video/audio inputs; such requests are "
-        "rejected. Only takes effect for model implementations that support "
-        "it (currently Mistral3 and the Qwen3-VL / Qwen3.5-VL family); a "
-        "no-op otherwise. "
-        "Defaults to False.",
+        "Run no multimodal (e.g. vision) encoder on this worker. Prefill "
+        "requests with raw image, video or audio input are rejected; "
+        "attached embeddings are accepted when the model supports them. "
+        "Many multimodal models also skip building and loading the encoder, "
+        "which saves its GPU memory for the KV cache pool. "
+        "TLLM_MULTIMODAL_DISAGGREGATED=1 sets this on every worker except "
+        "the encoder worker (mm_encoder_only). Defaults to False.",
         status="prototype")
 
     encode_only: bool = Field(
@@ -9651,6 +9650,12 @@ class TorchLlmArgs(BaseLlmArgs):
                 "disable_mm_encoder and mm_encoder_only are mutually "
                 "exclusive: one skips the multimodal encoder, the other runs "
                 "only the multimodal encoder.")
+        # Encoder/prefill disaggregation: only the encoder worker encodes media.
+        if (not self.mm_encoder_only and not self.disable_mm_encoder
+                and os.getenv("TLLM_MULTIMODAL_DISAGGREGATED", "0") == "1"):
+            logger.info("Setting disable_mm_encoder=True because "
+                        "TLLM_MULTIMODAL_DISAGGREGATED=1.")
+            self.disable_mm_encoder = True
         return self
 
     @model_validator(mode="after")

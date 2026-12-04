@@ -250,6 +250,7 @@ _PERF_PRESETS = {
         10,
     },
     'qwen38_flash_next_tep4': {
+        'disable_mm_encoder': True,
         'speculative_config.decoding_type': 'MTP',
         'speculative_config.max_draft_len': 3,
         'enable_chunked_prefill': True,

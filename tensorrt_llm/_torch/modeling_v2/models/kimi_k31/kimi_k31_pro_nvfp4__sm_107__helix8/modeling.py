@@ -20,7 +20,7 @@ One recipe and one layout, so the forward carries no recipe or layout branch:
   the prompt ids, whose media placeholders are ordinary in-vocabulary ids at ordinary positions,
   and its requests carry no media (the generation-only frontend does not resolve them). The
   checkpoint's vision tower and projector are expected leftovers of the load; admission refuses
-  media on a request that would need a context step (``validate_request``).
+  raw media on a request that would need a context step.
 
 Construction binds layout, role and recipe (module constants, closures, helper arguments); the
 forward dispatches only on per-step facts (row counts, whether a step has context rows). Every
@@ -4323,6 +4323,8 @@ class ModelingV2KimiK31ProNvfp4Sm107Helix8(
         )
         self.spec_worker.set_draft_model(self.draft_model)
         self.spec_worker.set_target_model(self)
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     @classmethod
     def get_model_defaults(cls, llm_args: Any) -> dict:
@@ -4351,19 +4353,6 @@ class ModelingV2KimiK31ProNvfp4Sm107Helix8(
     def get_preferred_transceiver_runtime(cls, pretrained_config: Any = None) -> Any:
         """Return the KV transceiver runtime the target needs: only Python NIXL moves KDA state."""
         return "PYTHON"
-
-    def validate_request(self, request: Any) -> None:
-        """Refuse, before it is scheduled, media on a request that is not generation-only: helix8
-        runs no vision tower and no context step. A generation-only request arrives with its
-        context server's KV, its images already encoded there; that request fails alone, where the
-        forward would fail the batch."""
-        if getattr(request, "py_multimodal_data", None) and not getattr(
-            request, "is_generation_only_request", False
-        ):
-            raise ValueError(
-                f"Image input is not supported: {_TARGET} runs no vision tower (a disaggregated "
-                "generation server: its context server encodes the images)"
-            )
 
     def forward(
         self,

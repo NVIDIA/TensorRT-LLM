@@ -117,6 +117,7 @@ from .cuda_graph_runner import ADPShapeAgreement, CUDAGraphRunner
 from .disagg_adapter import PyExecutorEffects, PyExecutorRequestRegistry
 from .dwdp import DwdpManager
 from .engine.model_setup import DYNAMO_RECOMPILE_LIMIT
+from .engine.multimodal import _validate_multimodal_input
 from .error_classification import ErrorBudget
 from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
                                      ExecutorRequestQueue,
@@ -699,6 +700,14 @@ def _request_flag(request, name: str) -> bool:
     if callable(value):
         value = value()
     return bool(value)
+
+
+def _queued_mm_encoder_data(item: RequestQueueItem) -> Optional[dict]:
+    """Only a queued request that runs prefill here can use the encoder."""
+    if getattr(item.request, "request_type",
+               None) == RequestType.REQUEST_TYPE_GENERATION_ONLY:
+        return None
+    return getattr(item.request, "py_multimodal_data", None)
 
 
 def _single_rank_adp_skips_padding(executor: "PyExecutor") -> bool:
@@ -6350,8 +6359,7 @@ class PyExecutor:
         Every rank sees the same new requests, so all ranks agree.
         """
         if any(
-                needs_multimodal_item_encoding(
-                    getattr(item.request, "py_multimodal_data", None))
+                needs_multimodal_item_encoding(_queued_mm_encoder_data(item))
                 for item in new_requests):
             self._mm_encoder_work_possible = True
 
@@ -9935,7 +9943,8 @@ class PyExecutor:
         # only this request; the same condition raised inside forward is
         # handled batch-wide.
         mm_data = getattr(request, 'py_multimodal_data', None)
-        if mm_data:
+        if mm_data and not _request_flag(request, "is_generation_only_request"):
+            _validate_multimodal_input(model, mm_data)
             validate_mm = getattr(model, 'validate_multimodal_request_data',
                                   None)
             if validate_mm is not None:
@@ -10709,7 +10718,7 @@ class PyExecutor:
             if blocked:
                 deferred.append(queue_item)
                 continue
-            mm_data = getattr(queue_item.request, "py_multimodal_data", None)
+            mm_data = _queued_mm_encoder_data(queue_item)
             try:
                 item_metadata = (get_multimodal_item_metadata(mm_data)
                                  if isinstance(mm_data, dict) else None)
@@ -11218,7 +11227,8 @@ class PyExecutor:
             """
             try:
                 self._validate_request(request)
-                if self._mm_encoder_item_scheduling_enabled:
+                if (self._mm_encoder_item_scheduling_enabled
+                        and not request.is_generation_only_request):
                     initialize_multimodal_encoder_request(
                         request,
                         max_num_tokens=self.model_engine.encoder_max_num_tokens,
