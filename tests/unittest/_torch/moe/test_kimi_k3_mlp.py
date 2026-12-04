@@ -124,9 +124,10 @@ def _set_k3_layer_path_state(runtime) -> None:
     (a config without ``dsa_config``) whose routed partial is not reduced by this module
     (``_reduce_routed_output`` False), for runtimes built with ``__new__``.
 
-    With these values the merged all-reduce, the sharded MoE front, the K3.1 routing
-    sort / DEP routing tail and the fused latent-MoE tail stay off, as they do for
-    such a layer (the packed MoE front stays off through its class default).
+    With these values the merged all-reduce, the sharded MoE front, the publishing
+    routed experts, the K3.1 routing sort / DEP routing tail and the fused latent-MoE
+    tail stay off, as they do for such a layer (the packed MoE front stays off through
+    its class default).
     """
     # No merged MoE all-reduce without the routed reduction.
     runtime._merge_moe_allreduce = False
@@ -137,6 +138,9 @@ def _set_k3_layer_path_state(runtime) -> None:
     runtime._k31f_weight = None
     runtime._k31f_shared = None
     runtime._k31f_shared_act = None
+    # Publishing routed experts: the front (off) is what hands them a routing.
+    runtime._k31_published_route = None
+    runtime._k31_published_step = False
     # KIMI_K31_ROUTER_SORT / KIMI_K31_ROUTER_TAIL_DEP apply to K3.1 configs only.
     runtime._k31_router_sort_wanted = False
     runtime._k31_router_tail_dep_wanted = False
