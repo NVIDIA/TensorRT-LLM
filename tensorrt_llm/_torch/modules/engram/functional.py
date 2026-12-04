@@ -14,6 +14,8 @@
 # limitations under the License.
 """Fused DeepSeek-V4.1 Engram gating, after the separate WKV GEMM, and decode history scatter."""
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -22,9 +24,15 @@ from triton.language.extra.cuda import libdevice
 from ...flashinfer_utils import get_env_enable_pdl
 
 
-def _engram_sm103_supported() -> bool:
+@functools.cache
+def _probe_engram_sm103_supported() -> bool:
     op = getattr(torch.ops.trtllm, "engram_sm103_supported", None)
     return bool(op is not None and op())
+
+
+def engram_sm103_supported() -> bool:
+    """Cached probe for whether SM103 Engram CUDA kernels are available on this process's GPU."""
+    return _probe_engram_sm103_supported()
 
 
 @triton.jit
@@ -184,7 +192,7 @@ def engram_gate(
         and kv.is_contiguous()
         and norm_weight_product.is_contiguous()
         and ((hidden_states.data_ptr() | kv.data_ptr() | output.data_ptr()) & 31) == 0
-        and _engram_sm103_supported()
+        and engram_sm103_supported()
     ):
         torch.ops.trtllm.engram_gate_sm103(
             hidden_states,
