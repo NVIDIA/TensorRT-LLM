@@ -15,8 +15,8 @@ it. The variants found build on the rank's worker processes (:func:`build_varian
 directory and under the file lock the package's own lookup uses, and the run goes on once they
 are built: its lookups load them. The plan, split-KV reduction and sparse top-k modules, and the
 k2q CSR extension the sparse prefill loads, need nothing from a call: they build with the
-variants of the first run in build mode. A variant, module or extension the package loads built
-ahead of time (``BUILD_MSA_AOT``, its ``_prebuilt``) is not built.
+variants of the first run in build mode. The builder skips artifacts served by a compatible
+packaged wheel or by ``BUILD_MSA_AOT``.
 """
 
 from __future__ import annotations
@@ -137,9 +137,10 @@ class _Package:
         self.jit = jit
         self.manager = jit._variant_manager
         self.variant_key = jit._variant_key_from_runtime
+        self.packaged_path = getattr(jit, "_aot_module_path", lambda kind: None)
         self.sparse_prefill_min_len = api._prefill_qlen_threshold(True)
         # Checked here so that a package without them is left alone.
-        for name in ("_compile_only", "_load_templates", "_loaded", "_ensure_all_module"):
+        for name in ("_compile_only", "_load_templates", "_ensure_all_module"):
             getattr(self.manager, name)
         for name in (
             "_built_dir",
@@ -173,7 +174,7 @@ class _Package:
         builds = [
             (name, BuildTask(f"{_HERE}:build_module", (name, library, compile_fn)), _CONFIG)
             for name, library, compile_fn in _MODULES
-            if self.jit._prebuilt(f"{name}/{library}") is None
+            if self.packaged_path(name) is None and self.jit._prebuilt(f"{name}/{library}") is None
         ]
         if self.jit._prebuilt(f"k2q/{_K2Q_CSR_EXTENSION}.so") is None:
             builds.append((_K2Q_CSR_MODULE, BuildTask(f"{_HERE}:import_k2q_csr"), _K2Q_CONFIG))
@@ -277,16 +278,18 @@ class _Package:
             name = self.variant_key(*args)[0]
         except ValueError:
             return self.variant_fn(*args)
-        missing = (
-            name not in self.manager._loaded
-            and not (self.jit._built_dir(name, f"{name}.so") / f"{name}.so").exists()
-        )
+        new_artifact = None
+        if self.packaged_path("variants") is None:
+            library = f"{name}.so"
+            artifact = self.jit._built_dir(name, library) / library
+            if not artifact.is_file():
+                new_artifact = artifact
         t0 = time.perf_counter()
         variant = self.variant_fn(*args)
         seconds = time.perf_counter() - t0
         self.looked_up.add(args)
-        # A variant loaded from the package's bundle or a finished build takes milliseconds.
-        if missing and seconds >= 1.0:
+        # Attribute a slow lookup to JIT only when it produced a cache artifact.
+        if new_artifact is not None and seconds >= 1.0 and new_artifact.is_file():
             KernelBuilder.get().op_compiled(_OP, name, seconds)
         return variant
 

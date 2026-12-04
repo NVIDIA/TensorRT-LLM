@@ -34,6 +34,7 @@ def package(monkeypatch, tmp_path):
     events = []
     fail = {"qo_len": None}
     prebuilt = set()
+    packaged = {}
     manager = types.SimpleNamespace(
         _compile_only=None,
         _load_templates=None,
@@ -52,6 +53,7 @@ def package(monkeypatch, tmp_path):
         _do_compile_reduction=None,
         _do_compile_sparse_topk=None,
         _prebuilt=lambda relative: tmp_path / "libs" / relative if relative in prebuilt else None,
+        _aot_module_path=packaged.get,
     )
     api = types.SimpleNamespace(
         _prefill_qlen_threshold=lambda sparse: 1024,
@@ -78,7 +80,12 @@ def package(monkeypatch, tmp_path):
     # Workers take builds; none is started here.
     monkeypatch.setattr(BuildPool, "accepting", lambda self: True)
     return types.SimpleNamespace(
-        module=module, builder=builder, events=events, fail=fail, prebuilt=prebuilt
+        module=module,
+        builder=builder,
+        events=events,
+        fail=fail,
+        prebuilt=prebuilt,
+        packaged=packaged,
     )
 
 
@@ -143,6 +150,43 @@ def test_a_run_in_build_mode_skips_what_the_package_has_built_ahead_of_time(pack
     modules = {key for key, task, _ in build_mode if task.function.endswith(":build_module")}
     assert modules == {"reduction", "sparse_topk"}
     assert msa_kernel_builds._K2Q_CSR_MODULE not in {key for key, _, _ in build_mode}
+
+
+@pytest.mark.cpu_only
+def test_packaged_helpers_are_not_built_in_warmup(package, build_mode, monkeypatch, tmp_path):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    package.packaged.update({name: tmp_path / name for name, _, _ in msa_kernel_builds._MODULES})
+
+    _call(package.module, 100)
+
+    assert _variants(build_mode) == {_SHORT, _LONG}
+    assert all(not task.function.endswith(":build_module") for _, task, _ in build_mode)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("writes_jit", [False, True])
+def test_slow_variant_lookup_reports_only_new_jit_artifacts(
+    package, monkeypatch, tmp_path, writes_jit
+):
+    routed = msa_kernel_builds._package
+    artifact = tmp_path / _SHORT / f"{_SHORT}.so"
+    elapsed = iter([0.0, 2.0])
+    monkeypatch.setattr(
+        msa_kernel_builds, "time", types.SimpleNamespace(perf_counter=elapsed.__next__)
+    )
+    recorded = []
+    monkeypatch.setattr(package.builder, "op_compiled", lambda *args: recorded.append(args))
+    variant = object()
+
+    def lookup(*args):
+        if writes_jit:
+            artifact.parent.mkdir()
+            artifact.touch()
+        return variant
+
+    monkeypatch.setattr(routed, "variant_fn", lookup)
+    assert routed.get_variant(64, False) is variant
+    assert recorded == ([(_OP, _SHORT, 2.0)] if writes_jit else [])
 
 
 def test_a_replay_that_raises_leaves_the_kernels_to_their_first_use(package, build_mode):
