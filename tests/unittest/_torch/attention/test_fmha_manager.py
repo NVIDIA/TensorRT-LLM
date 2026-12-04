@@ -1354,7 +1354,11 @@ def test_manager_resolves_prepended_library_priority(
     attn = FakeAttention()
     attn.prepended_fmha_lib_classes = (libraries["model"],)
 
-    manager = FmhaManager(attn, fmha_libs=fmha_libs, use_fmha_libs_env=use_env)
+    try:
+        manager = FmhaManager(attn, fmha_libs=fmha_libs, use_fmha_libs_env=use_env)
+    finally:
+        fmha_registry._step_planning_classes.cache_clear()
+        fmha_registry._global_fmha_lib_classes.cache_clear()
 
     assert [type(lib) for lib in manager.fmha_libs] == [libraries[name] for name in expected]
     assert checked == [(name, attn) for name in expected]
@@ -1380,7 +1384,11 @@ def test_manager_env_override_with_anonymous_prepend(
     attn = FakeAttention()
     attn.prepended_fmha_lib_classes = (anonymous,)
 
-    manager = FmhaManager(attn)
+    try:
+        manager = FmhaManager(attn)
+    finally:
+        fmha_registry._step_planning_classes.cache_clear()
+        fmha_registry._global_fmha_lib_classes.cache_clear()
 
     assert [type(lib).__name__ for lib in manager.fmha_libs] == expected
     assert checked == [(name, attn) for name in expected]
