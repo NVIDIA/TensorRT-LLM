@@ -222,17 +222,12 @@ def test_settlement_does_not_clear_publication() -> None:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("auxiliary", [False, True])
 @pytest.mark.parametrize("poll_early", [False, True])
 def test_sender_late_done_reports_physical_failure_only(
-    monkeypatch: pytest.MonkeyPatch, auxiliary: bool, poll_early: bool
+    monkeypatch: pytest.MonkeyPatch, poll_early: bool
 ) -> None:
     sender = _sender()
-    task = (
-        transfer_mod.AuxSendTask(_params(), slot=0)
-        if auxiliary
-        else transfer_mod.KVSendTask(_chunk(), _params(), slice_id=0)
-    )
+    task = transfer_mod.KVSendTask(_chunk(), _params(), slice_id=0)
     session = SimpleNamespace(
         kv_tasks=[task],
         aux_task=task,
@@ -243,8 +238,7 @@ def test_sender_late_done_reports_physical_failure_only(
         set_exception=lambda reason: task.fail(RuntimeError(reason)),
     )
     sender._sessions[401] = session
-    if not auxiliary:
-        task.expected_transfers = 1
+    task.expected_transfers = 1
     status = Mock(wait=Mock(return_value=False), is_completed=Mock(return_value=False))
     status.last_status_str.return_value = "ERROR"
     sender._agent = SimpleNamespace(
@@ -269,17 +263,14 @@ def test_sender_late_done_reports_physical_failure_only(
         slice_id=0,
         receiver_slice_id=3,
         is_last_slice=False,
-        meta_type=transfer_mod.WriteMetaType.AUX if auxiliary else transfer_mod.WriteMetaType.KV,
+        meta_type=transfer_mod.WriteMetaType.KV,
         kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
     )
     assert task.begin_physical_operation(7)
-    if auxiliary:
-        sender._deliver_aux_to_agent(meta)
-    else:
-        sender._deliver_kv_to_agent(meta)
+    sender._deliver_kv_to_agent(meta)
     original_error = task._exception
-    handle = None if auxiliary else TaskHandle(session, task, token_end=16)
-    if poll_early and handle is not None:
+    handle = TaskHandle(session, task, token_end=16)
+    if poll_early:
         assert isinstance(handle.poll(), Failed)
     assert not task.resources_drained
     sender._poll_in_doubt_transfers(0)
@@ -291,30 +282,22 @@ def test_sender_late_done_reports_physical_failure_only(
     assert task.resources_drained
     assert task.status is transfer_mod.TaskStatus.ERROR
     assert task._exception is original_error
-    if handle is not None:
-        assert isinstance(handle.poll(), Failed)
+    assert isinstance(handle.poll(), Failed)
     assert sender._ownership_poisoned is not None
     assert not sender._pending_settlements[0]
     assert dealer.send.call_count == 2
     messages = [call.args[0] for call in dealer.send.call_args_list]
-    if auxiliary:
-        assert all(message[4] == _KV_RESULT_REPORT_TOKEN for message in messages)
-        assert [message[3].decode() for message in messages] == ["IN_DOUBT", "FAILED_QUIESCED"]
-        assert task._transfer_count == 1
-        session._claim_aux_terminal_result.assert_called_once_with(7)
-    else:
-        decoded = [transfer_mod._KV_RESULT_FRAME.unpack(message[1]) for message in messages]
-        assert [transfer_mod._AGENT_RESULT_BY_CODE[item[4]] for item in decoded] == [
-            transfer_mod.AgentResult.IN_DOUBT,
-            transfer_mod.AgentResult.FAILED_QUIESCED,
-        ]
-        assert decoded[1][:3] == (7, 401, 3)
-        assert task.transferred_count == 1
+    decoded = [transfer_mod._KV_RESULT_FRAME.unpack(message[1]) for message in messages]
+    assert [transfer_mod._AGENT_RESULT_BY_CODE[item[4]] for item in decoded] == [
+        transfer_mod.AgentResult.IN_DOUBT,
+        transfer_mod.AgentResult.FAILED_QUIESCED,
+    ]
+    assert decoded[1][:3] == (7, 401, 3)
+    assert task.transferred_count == 1
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("auxiliary", [False, True])
-def test_receiver_late_settlement_retains_logical_failure_and_quarantine(auxiliary: bool) -> None:
+def test_receiver_late_settlement_retains_logical_failure_and_quarantine() -> None:
     receiver = object.__new__(transfer_mod.Receiver)
     receiver._enforce_physical_ownership = True
     receiver._sessions_lock, receiver._sessions = threading.Lock(), {}
@@ -329,21 +312,12 @@ def test_receiver_late_settlement_retains_logical_failure_and_quarantine(auxilia
     assert session.try_begin_transfer(task.slice_id, set(), writer_cohort={7})
     result = transfer_mod.AgentResult
     _publish_report_tokens(session)
-    if auxiliary:
-        session.process_kv_agent_result(
-            7, 0, True, result.FAILED, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
-        )
-    else:
-        session.process_aux_agent_result(7, result.FAILED, _KV_RESULT_REPORT_TOKEN)
+    session.process_aux_agent_result(7, result.FAILED, _KV_RESULT_REPORT_TOKEN)
 
     def report(status: transfer_mod.AgentResult) -> None:
-        if auxiliary:
-            session.process_aux_agent_result(7, status, _KV_RESULT_REPORT_TOKEN)
-        else:
-            _publish_report_tokens(session)
-            session.process_kv_agent_result(
-                7, 0, True, status, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
-            )
+        session.process_kv_agent_result(
+            7, 0, True, status, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
+        )
 
     report(result.IN_DOUBT)
     error = session.exception

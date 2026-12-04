@@ -59,10 +59,9 @@ if TYPE_CHECKING:
 _CASES = (
     "baseline",
     "cancel_before_publication",
-    "cancel_late_aux",
     "cancel_late_kv",
     "cancel_peer_first",
-    "timeout_late_aux",
+    "timeout_late_kv",
     "source_fatal",
     "destination_fatal",
 )
@@ -74,7 +73,7 @@ _CONTEXT_FIRST_CASES = (
     "destination_fatal",
 )
 _FATAL_ROLES = {"source_fatal": "ctx", "destination_fatal": "gen"}
-_EXPIRY_CASES = frozenset(("timeout_late_aux", *_FATAL_ROLES))
+_EXPIRY_CASES = frozenset(("timeout_late_kv", *_FATAL_ROLES))
 _PHASE_TIMEOUT_S = 30.0
 _TIMEOUT_S = 4 * _PHASE_TIMEOUT_S
 _EXPIRY_TIMEOUT_S = 60.0
@@ -131,7 +130,7 @@ def _assert_transition_budget(
     profile = "context_first" if context_first else "generation_first"
     print(f"transition: {profile=} {case=} {prep_slack_s=:.3f} {reserve_s=:.1f}", flush=True)
     assert prep_slack_s > reserve_s, (case, profile, prep_slack_s, reserve_s, clocks)
-    if case == "timeout_late_aux":
+    if case == "timeout_late_kv":
         settlement_window_s = min(
             clock["request_deadline"] + clock["timeout"] for clock in clocks
         ) - max(clock["request_deadline"] for clock in clocks)
@@ -704,11 +703,8 @@ def _worker(args: argparse.Namespace) -> None:
         """
         status = submit(transfer_request)
         submissions.append(status)
-        # Peer-first FP4 holds AUX after submission: cancelling an unsubmitted AUX
-        # would also send a failure report, obscuring which event GEN observed first.
-        if case not in ("baseline", "cancel_before_publication") and len(submissions) == (
-            1 if context_first or case == "cancel_late_kv" else 2
-        ):
+        # Only KV uses native writes. AUX is part of the control message.
+        if case not in ("baseline", "cancel_before_publication") and len(submissions) == 1:
             gate = _MaskedCompletion(status, directory)
             masked.append(gate)
             return gate
@@ -870,6 +866,7 @@ def _exercise_live_session(
     import torch
 
     from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus
+    from tensorrt_llm._torch.disaggregation.native.transfer import RxSession, TxSession
     from tensorrt_llm._torch.disaggregation.orchestration.cancellation import ReceiveCancellation
     from tensorrt_llm.bindings import LlmRequestState
 
@@ -878,10 +875,13 @@ def _exercise_live_session(
     fatal_role = _FATAL_ROLES.get(case)
     context_first = args.context_first
     peer_rank = transceiver._mapping.rank if context_first else 0
-    kv_masked = context_first or case == "cancel_late_kv"
     peer_first = case == "cancel_peer_first"
     expected_byte = 123 + peer_rank
     worker, manager = transceiver._transfer_worker, transceiver._kv_cache_manager
+    aux = worker._aux_buffer
+    assert aux is not None
+    free_aux = aux.free_slot
+    assert isinstance(free_aux, Mock)
     rid, slot = args.unique_id, session.aux_slot
     addresses = tuple((region.data_ptr(), region.numel()) for region in regions)
     cache = manager.kv_cache_map[request.py_request_id]
@@ -898,20 +898,25 @@ def _exercise_live_session(
     requests = transceiver._send_reqs if role == "ctx" else transceiver._recv_reqs
 
     def retained() -> None:
-        """Assert real KV/AUX/registration roots remain with no ordinary release."""
+        """KV and its native registration remain pinned until the write settles."""
         assert sessions[rid] is session and requests[rid] is request
         assert manager.kv_cache_map[request.py_request_id] is cache
         assert block_ids == tuple(
             tuple(blocks.tolist())
             for blocks in transceiver._create_chunk(request).block_ids_per_layer_groups
         )
-        assert slot in worker._aux_buffer._occupied_slots
-        assert worker._aux_buffer.free_slot.call_count == 0
+        if role == "gen" and session.aux_slot is None:
+            assert slot not in aux._occupied_slots
+            assert free_aux.call_count == 1
+        else:
+            assert slot in aux._occupied_slots
+            assert free_aux.call_count == 0
         assert not any(call.args[0] is request for call in manager.free_resources.call_args_list)
         assert worker._agent.deregister_memory.call_count == 0
         assert worker._registered_mem and not session.resources_drained()
         if role == "ctx" and masked:
-            task = session.kv_tasks[0] if kv_masked else session.aux_task
+            assert isinstance(session, TxSession)
+            task = session.kv_tasks[0]
             operation = task._physical_operations[peer_rank]
             assert operation.status is masked[0] and operation.request is not None
             assert masked[0].status is submissions[-1]
@@ -953,7 +958,7 @@ def _exercise_live_session(
             "real native submission and DONE",
         )
         if role == "ctx":
-            assert len(submissions) == (1 if kv_masked else 2)
+            assert len(submissions) == 1
             assert masked[0].observed_done.is_set()
         retained()
         assert all(bool(torch.all(region == expected_byte)) for region in regions)
@@ -996,7 +1001,7 @@ def _exercise_live_session(
                     retained()
             if previous_drain is not None:
                 assert retirement._drain_started == previous_drain
-        elif case == "timeout_late_aux":
+        elif case == "timeout_late_kv":
             # Do not poll the session before the independent request clock commits timeout.
             _wait(
                 lambda: session._retirement._drain_started is not None,
@@ -1056,15 +1061,16 @@ def _exercise_live_session(
             "supervisor commits software ambiguity injection",
         )
         if role == "ctx":
-            task = session.kv_tasks[0] if kv_masked else session.aux_task
+            assert isinstance(session, TxSession)
+            task = session.kv_tasks[0]
             _wait(
                 lambda: task._physical_operations[peer_rank].state.name == "IN_DOUBT",
                 "retained native handle enters IN_DOUBT",
             )
         else:
-            owner = (
-                session._kv_tasks[0]._physical_owner if kv_masked else session._aux_physical_owner
-            )
+            assert isinstance(session, RxSession)
+            owner = session._kv_tasks[0]._physical_owner
+            assert owner is not None
             _wait(
                 lambda: peer_rank in owner._in_doubt_writers,
                 "actual IN_DOUBT report reaches receiver",
@@ -1140,14 +1146,11 @@ def _exercise_live_session(
         terminal_before,
         session._retirement._reason,
     )
-    assert (
-        worker._aux_buffer.free_slot.call_count == 1
-        and slot not in worker._aux_buffer._occupied_slots
-    )
+    assert free_aux.call_count == 1 and slot not in aux._occupied_slots
     if case == "baseline":
         assert any(result[0] == [rid] for result in results)
         if role == "ctx":
-            assert len(submissions) == (1 if context_first else 2)
+            assert len(submissions) == 1
             assert all(status.is_completed() for status in submissions)
         elif not context_first:
             assert request.context_phase_params.first_gen_tokens
@@ -1185,15 +1188,10 @@ def _exercise_live_session(
     for region in replacement_regions:
         region.fill_(77)
     torch.cuda.synchronize()
-    aux = worker._aux_buffer
     replacement_slots = [aux.alloc_slot().id for _ in range(len(aux._free_slots))]
     assert slot in replacement_slots
     aux._first_tokens_buffer[slot].fill_(77)
-    report = (
-        (session.process_kv_agent_result if context_first else session.process_aux_agent_result)
-        if role == "gen"
-        else None
-    )
+    report = session.process_kv_agent_result if isinstance(session, RxSession) else None
     duplicate_result = report.call_args if report is not None else None
     for _ in range(3):
         assert session.close()
@@ -1203,9 +1201,10 @@ def _exercise_live_session(
             report(*duplicate_result.args, **duplicate_result.kwargs)
         elif masked:
             assert masked[0].is_completed()
-            task = session.kv_tasks[0] if kv_masked else session.aux_task
+            assert isinstance(session, TxSession)
+            task = session.kv_tasks[0]
             assert not task.poll_in_doubt_physical_operation(peer_rank)
-    assert worker._aux_buffer.free_slot.call_count == 1
+    assert free_aux.call_count == 1
     assert slot in aux._occupied_slots and bool(torch.all(aux._first_tokens_buffer[slot] == 77))
     assert sum(call.args[0] is request for call in manager.free_resources.call_args_list) == 1
     assert all(bool(torch.all(region == 77)) for region in replacement_regions)
@@ -1381,7 +1380,7 @@ def _run_transfer_lifecycle_gpu(
                     "both endpoints retain explicit IN_DOUBT ownership",
                 )
                 if fatal_role is None:
-                    if case == "timeout_late_aux":
+                    if case == "timeout_late_kv":
                         # This case starts each grace period at that endpoint's request deadline.
                         gate_slack_s = (
                             min(clock["request_deadline"] + clock["timeout"] for clock in clocks)

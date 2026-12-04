@@ -506,9 +506,9 @@ def test_adp_candidate_acks_do_not_replace_selected_writer_or_aux_evidence(
                 kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
             )
         assert task._get_physical_owner().all_writers_reported
-        assert not session.resources_drained(), "KV completion cannot retire outstanding AUX"
+        assert session.resources_drained()
     session.process_session_quiesced(2)
-    assert not session.resources_drained()
+    assert session.resources_drained() is actual_writer_results
     session.process_session_quiesced(3)
     session.process_session_quiesced(3)
     assert session.resources_drained()
