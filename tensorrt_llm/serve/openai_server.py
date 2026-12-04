@@ -2554,7 +2554,8 @@ class OpenAIServer(_VideoRoutesMixin):
             )
             add_thinking_bad_words(
                 sampling_params,
-                reasoning_parser=self.generator.args.reasoning_parser,
+                reasoning_parser=getattr(self.generator.args,
+                                         "reasoning_parser", None),
                 speculative_config=getattr(self.generator.args,
                                            "speculative_config", None),
             )
