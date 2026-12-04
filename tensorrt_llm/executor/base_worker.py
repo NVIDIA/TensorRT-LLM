@@ -1559,6 +1559,11 @@ class AwaitResponseHelper:
         single_process_worker = 1
         ipc_batched = 2
 
+    # TLLM_ENGINE_PROTO_MODE mode of the result queues. worker_main sets it when
+    # it gives rank 0 the ZeroMQ IPC result queues; workers with other result
+    # queues (RPC, Ray) keep "off".
+    serve_engine_wire_mode = "off"
+
     def __init__(self, worker: "BaseWorker"):
         # TODO: make worker weakref
         self.worker = worker
@@ -1796,6 +1801,14 @@ class AwaitResponseHelper:
 
     def handle_for_ipc_batched(self, responses: List[tllm.Response]) -> None:
         ''' Perform the IPC in batch explicitly. '''
+        if self.serve_engine_wire_mode != "off":
+            from .zmq_wire.worker_bridge import worker_publish_responses
+            if worker_publish_responses(
+                    self.worker,
+                    responses,
+                    mode=self.serve_engine_wire_mode,
+                    enable_postproc=self.enable_postprocprocess_parallel):
+                return
         postproc_batches = [
             []
             for _ in range(self.worker.postproc_config.num_postprocess_workers)
@@ -1973,6 +1986,8 @@ def _compute_pytorch_prompt_logprobs(
             logprob_params.prompt_logprobs_simple_format))
         if generation_result._streaming:
             generation_result._cached_prompt_logprobs = logprobs_result.prompt
+            generation_result._cached_prompt_logprobs_first_token = int(
+                first_generation_token[0])
         return logprobs_result
 
     logprobs_result = compute_prompt_logprobs(
@@ -1983,6 +1998,8 @@ def _compute_pytorch_prompt_logprobs(
     )
     if generation_result._streaming:
         generation_result._cached_prompt_logprobs = logprobs_result.prompt
+        generation_result._cached_prompt_logprobs_first_token = int(
+            first_generation_token[0])
 
     return logprobs_result
 
