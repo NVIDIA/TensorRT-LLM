@@ -197,6 +197,7 @@ def run_pytest(
     deferred_sigterm: list[int] = []
     proc = None
     timer = None
+    timer_started = False
 
     def _on_collection_timeout() -> None:
         with collection_lock:
@@ -210,18 +211,23 @@ def run_pytest(
         )
         _kill_process_tree(proc)
 
+    def _record_sigterm(signum: int, _frame: object) -> None:
+        deferred_sigterm.append(signum)
+
+    def _raise_sigterm(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
     prev_sigterm = None
     if threading.current_thread() is threading.main_thread():
-        current_handler = signal.getsignal(signal.SIGTERM)
-        if current_handler is not signal.SIG_IGN:
-
-            def _on_sigterm(signum: int, _frame: object) -> None:
-                raise SystemExit(128 + signum)
-
-            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+        if signal.getsignal(signal.SIGTERM) is not signal.SIG_IGN:
+            # Record SIGTERM without raising during startup so Popen and
+            # watchdog initialization cannot be interrupted mid-transition.
+            prev_sigterm = signal.signal(signal.SIGTERM, _record_sigterm)
 
     completed = False
     try:
+        if deferred_sigterm:
+            raise SystemExit(128 + deferred_sigterm[0])
         proc = subprocess.Popen(
             pytest_cmd,
             shell=True,
@@ -234,10 +240,22 @@ def run_pytest(
             env=env,
             start_new_session=True,
         )
+        if deferred_sigterm:
+            raise SystemExit(128 + deferred_sigterm[0])
         if collection_timeout is not None and collection_timeout > 0:
             timer = threading.Timer(collection_timeout, _on_collection_timeout)
             timer.daemon = True
+            if deferred_sigterm:
+                raise SystemExit(128 + deferred_sigterm[0])
             timer.start()
+            timer_started = True
+        if deferred_sigterm:
+            raise SystemExit(128 + deferred_sigterm[0])
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, _raise_sigterm)
+        # Re-check after switching handlers in case SIGTERM arrived just before.
+        if deferred_sigterm:
+            raise SystemExit(128 + deferred_sigterm[0])
         for line in proc.stdout:
             if not collection_done and _COLLECTION_DONE_RE.search(line):
                 with collection_lock:
@@ -257,19 +275,26 @@ def run_pytest(
             if prev_sigterm is not None:
                 # Record SIGTERM during teardown without aborting cleanup;
                 # propagate it afterward instead of masking cancellation as SetupError.
-                def _record_sigterm(signum: int, _frame: object) -> None:
-                    deferred_sigterm.append(signum)
-
                 signal.signal(signal.SIGTERM, _record_sigterm)
             with collection_lock:
                 collection_done = True
-            if timer is not None:
-                timer.cancel()
-                # Always join so cancelled timers never outlive run_pytest() and
-                # timed-out timers finish _kill_process_tree() before raising.
-                timer.join(timeout=20)
-            if proc is not None and not completed and not collection_timed_out.is_set():
-                _kill_process_tree(proc)
+            try:
+                if timer is not None:
+                    timer.cancel()
+                    can_join = (
+                        timer.ident is not None
+                        if isinstance(timer, threading.Thread)
+                        else timer_started
+                    )
+                    if can_join:
+                        # Always join started timers so they never outlive run_pytest()
+                        # and timed-out timers finish _kill_process_tree() before raising.
+                        timer.join(timeout=20)
+            finally:
+                if proc is not None and not completed and not collection_timed_out.is_set():
+                    _kill_process_tree(proc)
+                if proc is not None and proc.stdout is not None:
+                    proc.stdout.close()
         finally:
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
