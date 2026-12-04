@@ -1617,7 +1617,7 @@ def test_deep_gemm_seeded_cache_hit_without_headers(tmp_path):
     assert seed_res.returncode == 0, seed_res.stdout + seed_res.stderr
 
     # Build a shadow package tree omitting include/ without mutating the install.
-    shadow_site, shadow_pkg, fake_bin = stage_headerless_trtllm_package(
+    shadow_site, shadow_pkg, check_env = stage_headerless_trtllm_package(
         tmp_path)
 
     expected_missing = str(shadow_pkg / "include" / "deep_gemm")
@@ -1649,10 +1649,6 @@ def test_deep_gemm_seeded_cache_hit_without_headers(tmp_path):
         "else:\n"
         "    raise AssertionError('Expected RuntimeError on cold miss without headers')\n"
     )
-    check_env = os.environ.copy()
-    check_env["PATH"] = f"{fake_bin}{os.pathsep}{check_env.get('PATH', '')}"
-    check_env[
-        "PYTHONPATH"] = f"{shadow_site}{os.pathsep}{check_env.get('PYTHONPATH', '')}"
     check_env["TRTLLM_DG_JIT_USE_NVCC"] = "0"
     check_env["TRTLLM_DG_CACHE_DIR"] = str(cache_dir)
     check_res = subprocess.run(

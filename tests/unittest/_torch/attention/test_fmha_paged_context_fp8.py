@@ -403,7 +403,7 @@ def test_fmha_paged_context_fp8_stage256_runs_precompiled_kernel():
 )
 def test_fmha_paged_context_fp8_precompiled_without_jit_headers(tmp_path):
     """Precompiled FMHA runs without JIT headers or pip when JIT disk cache is off."""
-    shadow_site, shadow_pkg, fake_bin = stage_headerless_trtllm_package(tmp_path)
+    shadow_site, shadow_pkg, check_env = stage_headerless_trtllm_package(tmp_path)
     tests_unittest_dir = pathlib.Path(__file__).resolve().parents[2]
 
     expected_missing = str(shadow_pkg / "include" / "trtllm_gen_kernels" / "fmha")
@@ -440,11 +440,12 @@ def test_fmha_paged_context_fp8_precompiled_without_jit_headers(tmp_path):
         "else:\n"
         "    raise AssertionError('Expected RuntimeError on NVRTC path when FMHA headers are absent')\n"
     )
-    check_env = os.environ.copy()
-    check_env["PATH"] = f"{fake_bin}{os.pathsep}{check_env.get('PATH', '')}"
     py_paths = [str(shadow_site), str(tests_unittest_dir)]
-    if check_env.get("PYTHONPATH"):
-        py_paths.append(check_env["PYTHONPATH"])
+    existing_py_path = check_env.get("PYTHONPATH", "")
+    if existing_py_path:
+        py_paths.extend(
+            entry for entry in existing_py_path.split(os.pathsep) if entry and entry not in py_paths
+        )
     check_env["PYTHONPATH"] = os.pathsep.join(py_paths)
     check_env["TRTLLM_TG_JIT_CACHE_ENABLE"] = "0"
     check_res = subprocess.run(

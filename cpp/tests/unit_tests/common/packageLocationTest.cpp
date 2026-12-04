@@ -27,7 +27,7 @@
 #include <random>
 #include <string>
 
-#ifndef _WIN32
+#if !defined(_WIN32)
 #include <climits>
 #include <dlfcn.h>
 #include <memory>
@@ -64,7 +64,7 @@ private:
     fs::path mOriginalPath;
 };
 
-#ifndef _WIN32
+#if !defined(_WIN32)
 class ScopedEnvVar
 {
 public:
@@ -170,7 +170,9 @@ protected:
             std::error_code errorCode;
             if (fs::create_directories(candidate, errorCode) && !errorCode)
             {
-                mTempDir = candidate;
+                std::error_code canonicalErr;
+                auto const canonicalCandidate = fs::canonical(candidate, canonicalErr);
+                mTempDir = (!canonicalErr && !canonicalCandidate.empty()) ? canonicalCandidate : candidate;
                 break;
             }
         }
@@ -192,7 +194,7 @@ protected:
         return mTempDir;
     }
 
-#ifndef _WIN32
+#if !defined(_WIN32)
     [[nodiscard]] fs::path getProbeLibPath() const
     {
         auto const selfPath = getLoadedLibraryPath();
@@ -232,13 +234,13 @@ TEST_F(PackageLocationTest, FindsWheelInstallFromLibraryPath)
     EXPECT_EQ(result.parentDir, fs::canonical(sitePackages));
     EXPECT_FALSE(result.isEditable);
 
-    auto const deepGemmNvrtc = resolveDeepGemmIncludeDirs(result, false);
+    auto const deepGemmNvrtc = resolveDeepGemmIncludeDirs(result, /*useNvcc=*/false);
     ASSERT_TRUE(deepGemmNvrtc.found());
     ASSERT_EQ(deepGemmNvrtc.includeDirs.size(), 2U);
     EXPECT_EQ(deepGemmNvrtc.includeDirs[0], fs::canonical(pkgDir) / "include");
     EXPECT_EQ(deepGemmNvrtc.includeDirs[1], fs::canonical(pkgDir) / "include" / "cuda" / "include");
 
-    auto const deepGemmNvcc = resolveDeepGemmIncludeDirs(result, true);
+    auto const deepGemmNvcc = resolveDeepGemmIncludeDirs(result, /*useNvcc=*/true);
     ASSERT_TRUE(deepGemmNvcc.found());
     ASSERT_EQ(deepGemmNvcc.includeDirs.size(), 1U);
     EXPECT_EQ(deepGemmNvcc.includeDirs[0], fs::canonical(pkgDir) / "include");
@@ -328,7 +330,7 @@ TEST_F(PackageLocationTest, MissingIncludeDirReportsExactPathWithoutEscapingPack
     EXPECT_EQ(pkgResult.packageDir, fs::canonical(brokenPkg));
     EXPECT_FALSE(pkgResult.isEditable);
 
-    auto const deepGemm = resolveDeepGemmIncludeDirs(pkgResult, false);
+    auto const deepGemm = resolveDeepGemmIncludeDirs(pkgResult, /*useNvcc=*/false);
     EXPECT_FALSE(deepGemm.found());
     EXPECT_NE(
         deepGemm.errorDetail.find((fs::canonical(brokenPkg) / "include" / "deep_gemm").string()), std::string::npos);
@@ -349,7 +351,7 @@ TEST_F(PackageLocationTest, UnrelatedModulePathReportsLookupFailure)
     EXPECT_FALSE(pkgResult.found());
     EXPECT_NE(pkgResult.detail.find("not inside a tensorrt_llm package directory"), std::string::npos);
 
-    auto const deepGemm = resolveDeepGemmIncludeDirs(pkgResult, false);
+    auto const deepGemm = resolveDeepGemmIncludeDirs(pkgResult, /*useNvcc=*/false);
     EXPECT_FALSE(deepGemm.found());
     EXPECT_NE(deepGemm.errorDetail.find("Failed to locate TensorRT-LLM package directory"), std::string::npos);
 
@@ -423,7 +425,7 @@ TEST_F(PackageLocationTest, ResolvesFmhaExecPathPrecedenceSkipsIncompleteDirsAnd
     EXPECT_EQ(wheelResult.execPath, (pkgFmhaDir / "numb").string());
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32)
 TEST_F(PackageLocationTest, RealLoaderResolvesSymlinkBeforeDotDot)
 {
     auto const probeSource = getProbeLibPath();
@@ -433,9 +435,14 @@ TEST_F(PackageLocationTest, RealLoaderResolvesSymlinkBeforeDotDot)
     writeExecutableScript(fakeBin / "pip", "#!/bin/sh\nexit 1\n");
     ScopedEnvVar pathGuard("PATH", fakeBin.string());
 
-    // Set up two distinct installations: realBase/a/tensorrt_llm and decoyBase/tensorrt_llm.
-    // decoyBase/alias -> realBase/a/b, so decoyBase/alias/../tensorrt_llm/libs/libprobe.so
-    // resolves under POSIX semantics to realBase/a/tensorrt_llm/libs/libprobe.so.
+    // Set up two distinct installations whose libprobe.so entries both symlink to one
+    // external copy outside either package, so the canonical target cannot select realPkg
+    // and lexical `..` would select decoyPkg (same inode). Only POSIX symlink-before-`..`
+    // resolves decoyBase/alias/../tensorrt_llm/libs/libprobe.so to realBase/a/tensorrt_llm.
+    auto const externalLib = tempDir() / "external_shared" / "libdotdot_shared.so";
+    fs::create_directories(externalLib.parent_path());
+    fs::copy_file(probeSource, externalLib);
+
     auto const realBase = tempDir() / "real_base" / "a";
     auto const realTargetDir = realBase / "b";
     auto const realPkg = realBase / "tensorrt_llm";
@@ -443,14 +450,14 @@ TEST_F(PackageLocationTest, RealLoaderResolvesSymlinkBeforeDotDot)
     fs::create_directories(realTargetDir);
     fs::create_directories(realPkg / "include" / "deep_gemm");
     fs::create_directories(realLib.parent_path());
-    fs::copy_file(probeSource, realLib);
+    fs::create_symlink(externalLib, realLib);
 
     auto const decoyBase = tempDir() / "decoy_base";
     auto const decoyPkg = decoyBase / "tensorrt_llm";
     auto const decoyLib = decoyPkg / "libs" / "libprobe.so";
     fs::create_directories(decoyPkg / "include" / "deep_gemm");
     fs::create_directories(decoyLib.parent_path());
-    fs::copy_file(probeSource, decoyLib);
+    fs::create_symlink(externalLib, decoyLib);
     fs::create_symlink(realTargetDir, decoyBase / "alias");
 
     auto const loaderPath = decoyBase / "alias" / ".." / "tensorrt_llm" / "libs" / "libprobe.so";
@@ -740,46 +747,49 @@ TEST_F(PackageLocationTest, RealLoaderLongOriginDirectoryDoesNotOverflow)
         }
     };
 
-    ScopedCurrentPath restoreCwd(longRoot);
-    try
+    struct DeepTreeCleanupGuard
     {
-        for (int idx = 0; idx < kDepth; ++idx)
+        decltype(cleanupDeepTree)& cleanup;
+
+        ~DeepTreeCleanupGuard()
         {
-            ASSERT_EQ(mkdir(segment.c_str(), 0755), 0);
-            ASSERT_EQ(chdir(segment.c_str()), 0);
-            ++createdDepth;
+            cleanup();
         }
-        ASSERT_EQ(mkdir("tensorrt_llm", 0755), 0);
-        ASSERT_EQ(mkdir("tensorrt_llm/libs", 0755), 0);
-        ASSERT_EQ(symlink(realLib.c_str(), "tensorrt_llm/libs/liblong_origin_probe.so"), 0);
-        createdLibLink = true;
+    };
 
-        std::unique_ptr<char, decltype(&std::free)> cwdPtr(getcwd(nullptr, 0), &std::free);
-        ASSERT_NE(cwdPtr, nullptr);
-        std::string const deepCwd(cwdPtr.get());
-        ASSERT_GT(deepCwd.size(), static_cast<std::size_t>(PATH_MAX));
+    ScopedCurrentPath restoreCwd(longRoot);
+    DeepTreeCleanupGuard const cleanupGuard{cleanupDeepTree};
 
-        ScopedDlHandle handle(dlopen("tensorrt_llm/libs/liblong_origin_probe.so", RTLD_NOW | RTLD_LOCAL));
-        ASSERT_NE(handle.get(), nullptr) << dlerror();
-
-        // Leave the deep directory before querying the loaded path.
-        ASSERT_EQ(chdir(tempDir().c_str()), 0);
-
-        auto loadedPathFn = reinterpret_cast<ResolvePkgFn>(dlsym(handle.get(), "probeGetLoadedLibraryPath"));
-        ASSERT_NE(loadedPathFn, nullptr);
-
-        std::string const expectedPath = deepCwd + "/tensorrt_llm/libs/liblong_origin_probe.so";
-        std::vector<char> pathBuf(expectedPath.size() + 64U, '\0');
-        int const found = loadedPathFn(pathBuf.data(), pathBuf.size());
-        EXPECT_EQ(found, 1);
-        EXPECT_EQ(std::string(pathBuf.data()), expectedPath);
-    }
-    catch (...)
+    for (int idx = 0; idx < kDepth; ++idx)
     {
-        cleanupDeepTree();
-        throw;
+        ASSERT_EQ(mkdir(segment.c_str(), 0755), 0);
+        ASSERT_EQ(chdir(segment.c_str()), 0);
+        ++createdDepth;
     }
-    cleanupDeepTree();
+    ASSERT_EQ(mkdir("tensorrt_llm", 0755), 0);
+    ASSERT_EQ(mkdir("tensorrt_llm/libs", 0755), 0);
+    ASSERT_EQ(symlink(realLib.c_str(), "tensorrt_llm/libs/liblong_origin_probe.so"), 0);
+    createdLibLink = true;
+
+    std::unique_ptr<char, decltype(&std::free)> cwdPtr(getcwd(nullptr, 0), &std::free);
+    ASSERT_NE(cwdPtr, nullptr);
+    std::string const deepCwd(cwdPtr.get());
+    ASSERT_GT(deepCwd.size(), static_cast<std::size_t>(PATH_MAX));
+
+    ScopedDlHandle handle(dlopen("tensorrt_llm/libs/liblong_origin_probe.so", RTLD_NOW | RTLD_LOCAL));
+    ASSERT_NE(handle.get(), nullptr) << dlerror();
+
+    // Leave the deep directory before querying the loaded path.
+    ASSERT_EQ(chdir(tempDir().c_str()), 0);
+
+    auto loadedPathFn = reinterpret_cast<ResolvePkgFn>(dlsym(handle.get(), "probeGetLoadedLibraryPath"));
+    ASSERT_NE(loadedPathFn, nullptr);
+
+    std::string const expectedPath = deepCwd + "/tensorrt_llm/libs/liblong_origin_probe.so";
+    std::vector<char> pathBuf(expectedPath.size() + 64U, '\0');
+    int const found = loadedPathFn(pathBuf.data(), pathBuf.size());
+    EXPECT_EQ(found, 1);
+    EXPECT_EQ(std::string(pathBuf.data()), expectedPath);
 }
 
 TEST_F(PackageLocationTest, MainExecutableIgnoresSpoofedArgv0)
@@ -791,6 +801,12 @@ TEST_F(PackageLocationTest, MainExecutableIgnoresSpoofedArgv0)
         EXPECT_EQ(resolved.packageDir, fs::path(expectedPkgEnv));
         auto const deepGemm = resolveDeepGemmIncludeDirs(resolved, /*useNvcc=*/false);
         EXPECT_TRUE(deepGemm.found()) << deepGemm.errorDetail;
+        if (char const* sentinelEnv = std::getenv("TRTLLM_TEST_MAIN_EXE_SENTINEL"))
+        {
+            std::ofstream sentinelOut(sentinelEnv);
+            ASSERT_TRUE(sentinelOut.good());
+            sentinelOut << "ran";
+        }
         return;
     }
 
@@ -818,20 +834,27 @@ TEST_F(PackageLocationTest, MainExecutableIgnoresSpoofedArgv0)
         decoyOut << "decoy";
     }
 
+    auto const sentinelFile = tempDir() / "argv0_child_ran.sentinel";
+    auto const* testInfo = ::testing::UnitTest::GetInstance()->current_test_info();
+    ASSERT_NE(testInfo, nullptr);
+
     std::string const expectedPkgA = fs::canonical(pkgA).string();
     std::string const exeAStr = exeA.string();
-    std::string const decoyBStr = decoyFileB.string();
-    std::string const filterArg = "--gtest_filter=PackageLocationTest.MainExecutableIgnoresSpoofedArgv0";
+    std::string decoyBArg = decoyFileB.string();
+    std::string filterArg = std::string("--gtest_filter=") + testInfo->test_suite_name() + "." + testInfo->name();
 
     pid_t const childPid = fork();
     ASSERT_GE(childPid, 0);
     if (childPid == 0)
     {
+        unsetenv("GTEST_TOTAL_SHARDS");
+        unsetenv("GTEST_SHARD_INDEX");
         setenv("PATH", fakeBin.c_str(), 1);
         setenv("TRTLLM_TEST_EXPECT_MAIN_EXE_PKG", expectedPkgA.c_str(), 1);
+        setenv("TRTLLM_TEST_MAIN_EXE_SENTINEL", sentinelFile.c_str(), 1);
         char* const argv[] = {
-            const_cast<char*>(decoyBStr.c_str()),
-            const_cast<char*>(filterArg.c_str()),
+            decoyBArg.data(),
+            filterArg.data(),
             nullptr,
         };
         execv(exeAStr.c_str(), argv);
@@ -842,6 +865,30 @@ TEST_F(PackageLocationTest, MainExecutableIgnoresSpoofedArgv0)
     ASSERT_EQ(waitpid(childPid, &status, 0), childPid);
     ASSERT_TRUE(WIFEXITED(status)) << "Child terminated abnormally, status=" << status;
     EXPECT_EQ(WEXITSTATUS(status), 0);
+    EXPECT_TRUE(fs::exists(sentinelFile)) << "Child gtest process did not execute the target test";
+}
+
+TEST_F(PackageLocationTest, ReleaseImageLibSymlinkFallsBackToCanonicalWheelPackage)
+{
+    auto const wheelPkg = tempDir() / "site-packages" / "tensorrt_llm";
+    auto const wheelLib = wheelPkg / "libs" / "libtensorrt_llm.so";
+    touchFile(wheelLib);
+    fs::create_directories(wheelPkg / "include" / "deep_gemm");
+
+    // Mirror Docker release image layout: /app/tensorrt_llm/include (C++ headers only, no deep_gemm)
+    // and /app/tensorrt_llm/lib -> <site-packages>/tensorrt_llm/libs.
+    auto const appDir = tempDir() / "app" / "tensorrt_llm";
+    fs::create_directories(appDir / "include");
+    fs::create_symlink(wheelPkg / "libs", appDir / "lib");
+
+    auto const pkgResult = findPackageLocationFromModulePath(appDir / "lib" / "libtensorrt_llm.so");
+    ASSERT_TRUE(pkgResult.found()) << pkgResult.detail;
+    EXPECT_EQ(pkgResult.packageDir, fs::canonical(wheelPkg));
+    EXPECT_FALSE(pkgResult.isEditable);
+
+    auto const deepGemm = resolveDeepGemmIncludeDirs(pkgResult, /*useNvcc=*/false);
+    ASSERT_TRUE(deepGemm.found()) << deepGemm.errorDetail;
+    EXPECT_EQ(deepGemm.includeDirs.front(), fs::canonical(wheelPkg) / "include");
 }
 #endif
 
