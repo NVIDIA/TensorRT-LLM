@@ -225,7 +225,8 @@ def test_ranks_wait_for_late_rank_0():
 
     Every rank then ends with an error when the authority dies, so that the launcher ends the job.
     """
-    with Deployment(3) as ranks:
+    # Ranks 1 and 2 wait in the rendezvous while rank 0 imports TensorRT-LLM.
+    with Deployment(3, rendezvous_timeout_s=STARTUP_S) as ranks:
         ranks.start(1, load_s=1)
         ranks.start(2, load_s=1)
         ranks.wait_for_all("ENTERED", [1, 2])
@@ -243,7 +244,8 @@ def test_ranks_wait_for_late_rank_0():
 @pytest.mark.parametrize("failed_rank", [0, 1])
 def test_startup_failure_ends_every_process(failed_rank):
     """Abort as soon as the failed rank's connection closes, without waiting for a timeout."""
-    with Deployment(3) as ranks:
+    # A rendezvous timeout within PROMPT_EXIT_S would also end the other ranks with an error.
+    with Deployment(3, rendezvous_timeout_s=STARTUP_S) as ranks:
         for rank in range(3):
             ranks.start(rank)
         ranks.wait_for_all("STARTED", range(3))
