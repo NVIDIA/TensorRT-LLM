@@ -492,14 +492,17 @@ def get_current_process_gpu_memory(include_subprocess: bool = False) -> int:
 
 
 def stage_headerless_trtllm_package(
-    tmp_path: Path, ) -> tuple[Path, Path, Path]:
-    """Create a shadow tensorrt_llm package without include/ and a failing pip stub.
+    tmp_path: Path, ) -> tuple[Path, Path, dict[str, str]]:
+    """Create a shadow tensorrt_llm package without include/ and child env.
 
-    Returns (shadow_site, shadow_pkg, fake_bin).
+    Stages a shadow package tree, a failing pip stub, and a child environment
+    whose LD_LIBRARY_PATH, PATH, and PYTHONPATH prefer the shadow package over
+    the installed wheel. Returns (shadow_site, shadow_pkg, child_env).
     """
     import tensorrt_llm
 
     real_pkg = Path(tensorrt_llm.__file__).resolve().parent
+    real_libs = (real_pkg / "libs").resolve()
     shadow_site = tmp_path / "shadow_site"
     shadow_pkg = shadow_site / "tensorrt_llm"
     shadow_pkg.mkdir(parents=True)
@@ -531,4 +534,17 @@ def stage_headerless_trtllm_package(
     fake_pip = fake_bin / "pip"
     fake_pip.write_text("#!/bin/sh\nexit 1\n")
     fake_pip.chmod(0o755)
-    return shadow_site, shadow_pkg, fake_bin
+
+    child_env = os.environ.copy()
+    kept_ld_paths = [
+        entry
+        for entry in child_env.get("LD_LIBRARY_PATH", "").split(os.pathsep)
+        if entry and Path(entry).resolve() != real_libs
+    ]
+    child_env["LD_LIBRARY_PATH"] = os.pathsep.join(
+        [str(shadow_pkg / "libs"), *kept_ld_paths])
+    child_env["PATH"] = f"{fake_bin}{os.pathsep}{child_env.get('PATH', '')}"
+    child_env["PYTHONPATH"] = os.pathsep.join(
+        entry for entry in (str(shadow_site), child_env.get("PYTHONPATH"))
+        if entry)
+    return shadow_site, shadow_pkg, child_env

@@ -26,12 +26,12 @@
 #include <string_view>
 #include <system_error>
 
-#ifdef _WIN32
+#if defined(_WIN32)
 #include <windows.h>
 #else
 #include <dlfcn.h>
 #include <unistd.h>
-#ifdef __linux__
+#if defined(__linux__)
 #include <link.h>
 #endif
 #endif
@@ -146,10 +146,10 @@ std::optional<std::filesystem::path> getLoadedModulePathFromAddress(void const* 
         return std::nullopt;
     }
 
-#ifdef _WIN32
+#if defined(_WIN32)
     HMODULE moduleHandle = nullptr;
     if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCSTR>(symbolAddress), &moduleHandle)
+            static_cast<LPCSTR>(symbolAddress), &moduleHandle)
             == 0
         || moduleHandle == nullptr)
     {
@@ -272,15 +272,7 @@ std::optional<std::filesystem::path> const& getCapturedLoadedLibraryPath()
 // Capture the loaded module path synchronously during DSO initialization (before
 // dlopen returns or main starts) so relative loader paths remain anchored to the
 // load-time directory even if the process later calls chdir() into another checkout.
-struct LoadedModulePathCapturer
-{
-    LoadedModulePathCapturer()
-    {
-        (void) getCapturedLoadedLibraryPath();
-    }
-};
-
-LoadedModulePathCapturer const kLoadedModulePathCapturer{};
+[[maybe_unused]] bool const kLoadedModulePathCaptured = (static_cast<void>(getCapturedLoadedLibraryPath()), true);
 
 std::vector<std::filesystem::path> collectCandidateModulePaths(std::filesystem::path const& modulePath)
 {
@@ -313,7 +305,7 @@ std::vector<std::filesystem::path> collectCandidateModulePaths(std::filesystem::
 
 std::string runPipShowCommand()
 {
-#ifdef _WIN32
+#if defined(_WIN32)
     char const* cmd = "pip show tensorrt_llm 2>NUL";
     FILE* pipe = _popen(cmd, "r");
 #else
@@ -332,7 +324,7 @@ std::string runPipShowCommand()
         output += buffer.data();
     }
 
-#ifdef _WIN32
+#if defined(_WIN32)
     _pclose(pipe);
 #else
     pclose(pipe);
@@ -384,9 +376,10 @@ PackageLocationResult findPackageLocationFromModulePath(std::filesystem::path co
 
     for (auto const& candidate : candidates)
     {
-        for (auto dir = candidate.parent_path(); !dir.empty();)
+        auto const moduleDir = candidate.parent_path();
+        for (auto dir = moduleDir; !dir.empty();)
         {
-            if (isEnclosingPackageDir(dir))
+            if (isEnclosingPackageDir(dir) && (moduleDir == dir / "libs" || moduleDir == dir))
             {
                 result.packageDir = dir;
                 result.parentDir = dir.parent_path();
@@ -592,6 +585,7 @@ FmhaExecPathResult resolveFmhaExecPath(
     {
         if (isValidFmhaHeaderDir(candidate))
         {
+            // FmhaInterface expects a file-like execPath whose parent_path() is the header directory.
             result.execPath = (candidate / "numb").string();
             return result;
         }

@@ -168,17 +168,6 @@ inline std::vector<std::filesystem::path> const& getRequiredJitIncludeDirs()
     return sIncludeDirs;
 }
 
-inline std::vector<std::filesystem::path> getJitIncludeDirs()
-{
-    auto const result = tensorrt_llm::common::resolveDeepGemmIncludeDirs(
-        tensorrt_llm::common::resolveTensorrtLlmPackageLocation(), kJitUseNvcc);
-    if (!result.found())
-    {
-        TLLM_LOG_WARNING("%s", result.errorDetail.c_str());
-    }
-    return result.includeDirs;
-}
-
 std::string generateKernel(uint32_t const shape_n, uint32_t const shape_k, uint32_t const block_m,
     uint32_t const block_n, uint32_t const block_k, uint32_t const num_groups, uint32_t const num_stages,
     uint32_t const num_tma_multicast, deep_gemm::GemmType const gemm_type, bool swapAB = false)
@@ -268,11 +257,6 @@ public:
     {
         static Compiler instance;
         return instance;
-    }
-
-    [[nodiscard]] bool isValid() const
-    {
-        return !getJitIncludeDirs().empty();
     }
 
     // Build function

@@ -130,6 +130,8 @@ add_library(packageLocationProbeLib SHARED EXCLUDE_FROM_ALL
 target_link_libraries(packageLocationProbeLib PRIVATE tllm::common_error)
 target_compile_features(packageLocationProbeLib PRIVATE cxx_std_20)
 if(NOT WIN32)
+  # Bind probe helper calls to the probe DSO's own packageLocation copy rather
+  # than the test binary's.
   target_link_options(packageLocationProbeLib PRIVATE "LINKER:-Bsymbolic")
 endif()
 add_tllm_gtest(
