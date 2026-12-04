@@ -319,6 +319,10 @@ def test_commit_counts(cache):
 def test_plan_follows_the_open_spec(cache):
     spec = cache.test_spec
     cache.open(spec)
+    for num_tokens in (0, -6):
+        for size in (None, 6):
+            with pytest.raises(ValueError, match="do not split"):
+                cache.plan(num_tokens, size)
     plan = cache.plan(spec.max_staged_tokens, spec.max_staged_tokens // 4)
     assert (plan.num_tokens, plan.causal_block_size, plan.num_causal_blocks) == (
         spec.max_staged_tokens,
