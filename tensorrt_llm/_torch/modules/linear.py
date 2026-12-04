@@ -144,19 +144,23 @@ def _uses_marlin_nvfp4_backend(module) -> bool:
 
 
 def _validate_fp4_arch_support(quant_config: Optional[QuantConfig],
-                               marlin_available: bool) -> None:
+                               marlin_available: bool,
+                               marlin_requested: bool = False) -> None:
     """Reject an FP4 checkpoint this GPU has no kernel for, at layer
     construction rather than from the first forward pass.
 
     ``marlin_available`` is the same predicate ``get_quant_method`` reads, so
     an NVFP4 layer that would resolve to the Marlin weight-only method is not
-    turned away for lacking FP4 tensor cores.
+    turned away for lacking FP4 tensor cores. ``marlin_requested`` says the
+    layer already lists ``marlin`` among its allowed backends, so the error
+    does not ask for it again when Marlin is unavailable for another reason.
     """
     quant_algo = None if quant_config is None else quant_config.quant_algo
     sm = get_sm_version()
     if not is_fp4_supported(sm, quant_algo, marlin_available):
         raise ValueError(
-            get_fp4_support_error_message(sm, quant_algo, marlin_available))
+            get_fp4_support_error_message(sm, quant_algo, marlin_available,
+                                          marlin_requested))
 
 
 def _require_fp4_metadata(tensor: Optional[torch.Tensor], metadata_name: str,
@@ -4127,7 +4131,9 @@ class Linear(nn.Module):
 
         _validate_fp4_arch_support(
             self.quant_config,
-            marlin_available=_uses_marlin_nvfp4_backend(self))
+            marlin_available=_uses_marlin_nvfp4_backend(self),
+            marlin_requested="marlin" in getattr(self, "nvfp4_allowed_backends",
+                                                 ()))
         self.quant_method = self.get_quant_method(self.quant_config)
         self.quant_method.create_weights(self, self.in_features,
                                          self.out_features, self.has_bias,

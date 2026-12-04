@@ -509,12 +509,13 @@ class GroupwiseQuantAlgo:
 #: architectures that happen to have their own build would reject the rest.
 SM100_FAMILY_SM_VERSIONS: Tuple[int, ...] = tuple(range(100, 110))
 
-#: SM architectures each FP4 quantization algorithm ships kernels for, keyed by
-#: :class:`QuantAlgo`. Union of what the backends accept -- TRTLLM-Gen serves
-#: the whole SM100 family, Cutlass the architectures in its own
-#: ``_QUANT_SUPPORT_TABLE`` -- because any one of them running is enough for
-#: the layer to build. An algorithm that is absent has no architecture
-#: restriction to fail fast on.
+#: SM architectures the dense FP4 GEMMs behind ``Linear`` ship kernels for,
+#: keyed by :class:`QuantAlgo`. Where an algorithm has several dense backends
+#: this is the union of what they accept, because any one of them running is
+#: enough for the layer to build. MoE coverage is wider for some algorithms
+#: and does not count: an architecture listed here has to run the dense GEMM.
+#: An algorithm that is absent has no architecture restriction to fail fast
+#: on.
 #:
 #: ``W4A16_NVFP4`` is deliberately absent: its weights are dequantized to the
 #: activation dtype before the GEMM, so what finally runs is the
@@ -526,12 +527,14 @@ FP4_SUPPORTED_SM_VERSIONS: Dict[str, Tuple[int, ...]] = {
     SM100_FAMILY_SM_VERSIONS + (120, 121),
     QuantAlgo.NVFP4_ARC:
     SM100_FAMILY_SM_VERSIONS + (120, 121),
-    QuantAlgo.W4A8_NVFP4_FP8:
-    SM100_FAMILY_SM_VERSIONS + (120, 121),
+    # TRTLLM-Gen alone, whose NVFP4 x FP8 cubins are arch-specific sm_100a /
+    # sm_103a builds with no sm_100f one for the rest of the family to run.
+    QuantAlgo.W4A8_NVFP4_FP8: (100, 103),
     QuantAlgo.W4A8_MXFP4_FP8:
     SM100_FAMILY_SM_VERSIONS,
+    # The Cutlass MXFP8 x MXFP4 GEMM dispatches on the SM100 family only.
     QuantAlgo.W4A8_MXFP4_MXFP8:
-    SM100_FAMILY_SM_VERSIONS + (120, 121),
+    SM100_FAMILY_SM_VERSIONS,
     # Hopper through Cutlass and Triton, the SM100 family through TRTLLM-Gen.
     QuantAlgo.W4A16_MXFP4: (90, ) + SM100_FAMILY_SM_VERSIONS,
 }
@@ -617,15 +620,30 @@ def is_fp4_supported(sm: Optional[int],
 
 def get_fp4_support_error_message(sm: Optional[int],
                                   quant_algo: Optional[str],
-                                  marlin_available: bool = False) -> str:
-    """Why ``sm`` cannot run ``quant_algo``, naming what can run it instead."""
+                                  marlin_available: bool = False,
+                                  marlin_requested: bool = False) -> str:
+    """Why ``sm`` cannot run ``quant_algo``, naming what can run it instead.
+
+    ``marlin_requested`` says ``marlin`` is already among the allowed backends.
+    When Marlin is still unavailable, the message then names what the Marlin
+    kernels need instead of asking the caller to add it.
+    """
     sm_str = f"SM{sm}" if sm is not None and sm >= 0 else "unknown GPU"
     supported = get_fp4_supported_sm_versions(quant_algo, marlin_available)
     message = (f"{quant_algo} is not supported on {sm_str}. Supported "
                f"architectures: {_format_sm_versions(supported)}.")
     if not marlin_available and quant_algo in _MARLIN_CAPABLE_QUANT_ALGOS:
-        message += (
-            f" {_format_sm_versions(NVFP4_MARLIN_SM_VERSIONS)} can run it "
-            "through the weight-only Marlin kernels instead; add 'marlin' to "
-            "nvfp4_gemm_config.allowed_backends to enable them.")
+        marlin_sm_versions = _format_sm_versions(NVFP4_MARLIN_SM_VERSIONS)
+        if marlin_requested:
+            message += (
+                " 'marlin' is already in nvfp4_gemm_config.allowed_backends, "
+                "but the weight-only Marlin kernels cannot serve this layer: "
+                f"they need {marlin_sm_versions}, bfloat16 activations, no "
+                "fused GEMM-allreduce, and a build that includes the Marlin "
+                "ops.")
+        else:
+            message += (
+                f" {marlin_sm_versions} can run it through the weight-only "
+                "Marlin kernels instead; add 'marlin' to "
+                "nvfp4_gemm_config.allowed_backends to enable them.")
     return message

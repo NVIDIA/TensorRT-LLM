@@ -223,9 +223,13 @@ class TestQuantMode(unittest.TestCase):
         (100, QuantAlgo.NVFP4_ARC, False, True),
         # The W4A8 modes have no weight-only fallback at all.
         (90, QuantAlgo.W4A8_NVFP4_FP8, True, False),
+        # The dense NVFP4 x FP8 GEMM has sm_100a / sm_103a cubins and nothing
+        # the rest of the family or SM12x can run.
         (100, QuantAlgo.W4A8_NVFP4_FP8, False, True),
-        (107, QuantAlgo.W4A8_NVFP4_FP8, False, True),
-        (121, QuantAlgo.W4A8_NVFP4_FP8, False, True),
+        (103, QuantAlgo.W4A8_NVFP4_FP8, False, True),
+        (107, QuantAlgo.W4A8_NVFP4_FP8, False, False),
+        (120, QuantAlgo.W4A8_NVFP4_FP8, False, False),
+        (121, QuantAlgo.W4A8_NVFP4_FP8, False, False),
         (100, QuantAlgo.W4A8_MXFP4_FP8, False, True),
         (103, QuantAlgo.W4A8_MXFP4_FP8, False, True),
         (107, QuantAlgo.W4A8_MXFP4_FP8, False, True),
@@ -235,7 +239,10 @@ class TestQuantMode(unittest.TestCase):
         (120, QuantAlgo.W4A8_MXFP4_FP8, False, False),
         (100, QuantAlgo.W4A8_MXFP4_MXFP8, False, True),
         (107, QuantAlgo.W4A8_MXFP4_MXFP8, False, True),
-        (121, QuantAlgo.W4A8_MXFP4_MXFP8, False, True),
+        # MoE covers SM120/SM121, but the dense Cutlass MXFP8 x MXFP4 GEMM
+        # that Linear runs is SM100 family only.
+        (120, QuantAlgo.W4A8_MXFP4_MXFP8, False, False),
+        (121, QuantAlgo.W4A8_MXFP4_MXFP8, False, False),
         (90, QuantAlgo.W4A8_MXFP4_MXFP8, False, False),
         # W4A16_MXFP4 spans Hopper (Cutlass, Triton) and the SM100 family
         # (TRTLLM-Gen) -- gpt-oss runs it on both.
@@ -283,7 +290,6 @@ def test_marlin_only_widens_the_algorithms_it_can_serve():
     [
         QuantAlgo.NVFP4,
         QuantAlgo.NVFP4_AWQ,
-        QuantAlgo.W4A8_NVFP4_FP8,
         QuantAlgo.W4A8_MXFP4_FP8,
         QuantAlgo.W4A8_MXFP4_MXFP8,
         QuantAlgo.W4A16_MXFP4,
@@ -308,7 +314,10 @@ def test_every_blackwell_family_member_is_in_range(quant_algo):
         (120, QuantAlgo.W4A8_MXFP4_FP8, ["SM120", "SM100-SM109"]),
         # ... and false the other way for the mode that starts at Hopper.
         (89, QuantAlgo.W4A16_MXFP4, ["SM89", "SM90, SM100-SM109"]),
-        (90, QuantAlgo.W4A8_NVFP4_FP8, ["SM90", "SM100-SM109, SM120, SM121"]),
+        (90, QuantAlgo.NVFP4, ["SM90", "SM100-SM109, SM120, SM121"]),
+        (90, QuantAlgo.W4A8_NVFP4_FP8, ["SM90", "SM100, SM103."]),
+        (107, QuantAlgo.W4A8_NVFP4_FP8, ["SM107", "SM100, SM103."]),
+        (120, QuantAlgo.W4A8_MXFP4_MXFP8, ["SM120", "SM100-SM109."]),
     ],
 )
 def test_error_message_names_the_supported_architectures(sm, quant_algo, expected_fragments):
@@ -325,6 +334,14 @@ def test_nvfp4_error_message_points_at_the_marlin_opt_in():
     assert "marlin" in message
     # Nothing to suggest once the caller already allowed Marlin.
     assert "marlin" not in get_fp4_support_error_message(80, QuantAlgo.NVFP4, marlin_available=True)
+
+
+def test_nvfp4_error_message_does_not_ask_for_marlin_it_already_has():
+    """'marlin' can be listed and still unusable, e.g. for float16 activations."""
+    message = get_fp4_support_error_message(90, QuantAlgo.NVFP4, marlin_requested=True)
+    assert "add 'marlin'" not in message
+    assert "already in nvfp4_gemm_config.allowed_backends" in message
+    assert "bfloat16" in message
 
 
 def test_error_message_handles_an_unknown_architecture():

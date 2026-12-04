@@ -53,11 +53,11 @@ def running_on(sm_version):
 def deferred_linear(quant_algo, **kwargs):
     """A Linear whose weights are not created yet, so create_weights() -- the
     step the architecture check guards -- can be driven on its own."""
+    kwargs.setdefault("dtype", torch.bfloat16)
     return Linear(
         128,
         128,
         bias=False,
-        dtype=torch.bfloat16,
         quant_config=QuantConfig(quant_algo=quant_algo),
         reduce_output=False,
         skip_create_weights_in_init=True,
@@ -66,22 +66,28 @@ def deferred_linear(quant_algo, **kwargs):
 
 
 @pytest.mark.parametrize(
-    "quant_algo",
+    ("sm_version", "quant_algo"),
     [
-        QuantAlgo.NVFP4,
-        QuantAlgo.W4A8_NVFP4_FP8,
-        QuantAlgo.W4A8_MXFP4_FP8,
+        (90, QuantAlgo.NVFP4),
+        (90, QuantAlgo.W4A8_NVFP4_FP8),
+        (90, QuantAlgo.W4A8_MXFP4_FP8),
+        # The dense NVFP4 x FP8 GEMM has sm_100a / sm_103a cubins only.
+        (107, QuantAlgo.W4A8_NVFP4_FP8),
+        (120, QuantAlgo.W4A8_NVFP4_FP8),
+        # The dense MXFP8 x MXFP4 GEMM is SM100 family only, unlike MoE.
+        (120, QuantAlgo.W4A8_MXFP4_MXFP8),
+        (121, QuantAlgo.W4A8_MXFP4_MXFP8),
     ],
 )
-def test_unsupported_fp4_is_rejected_before_any_weight_is_created(quant_algo):
+def test_unsupported_fp4_is_rejected_before_any_weight_is_created(sm_version, quant_algo):
     """The whole point of the check: no quant method is chosen and no parameter
     is allocated once the architecture is known to be out of range."""
-    with running_on(90):
+    with running_on(sm_version):
         linear = deferred_linear(quant_algo)
 
         with (
             patch("tensorrt_llm._torch.modules.linear.get_quant_method") as get_quant_method,
-            pytest.raises(ValueError, match="SM90"),
+            pytest.raises(ValueError, match=f"SM{sm_version}"),
         ):
             linear.create_weights()
 
@@ -120,6 +126,19 @@ def test_nvfp4_rejection_on_hopper_points_at_the_marlin_opt_in():
         linear = deferred_linear(QuantAlgo.NVFP4)
         with pytest.raises(ValueError, match="marlin"):
             linear.create_weights()
+
+
+def test_nvfp4_rejection_does_not_ask_for_marlin_already_listed():
+    """Marlin serves bfloat16 activations only, so a float16 layer that lists
+    it is still rejected -- and the error must not ask it to add 'marlin'."""
+    with running_on(90):
+        linear = deferred_linear(
+            QuantAlgo.NVFP4, dtype=torch.float16, nvfp4_allowed_backends=["marlin"]
+        )
+        with pytest.raises(ValueError, match="already in") as excinfo:
+            linear.create_weights()
+
+    assert "add 'marlin'" not in str(excinfo.value)
 
 
 @pytest.mark.parametrize("sm_version", [100, 103, 107, 120, 121])
