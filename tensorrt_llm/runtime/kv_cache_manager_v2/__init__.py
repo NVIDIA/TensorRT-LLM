@@ -148,6 +148,7 @@ class _KVCacheManagerConfigFieldSpec:
     copy_stream_busy_skip: int = 0
     page_staging_mib: int = 64
     page_staging_depth: int = 1
+    reuse_match_alignment: int = 1
 
 
 KVCacheManagerConfig.__dataclass_fields__ = _KVCacheManagerConfigFieldSpec.__dataclass_fields__
@@ -165,6 +166,7 @@ RemoteMemError = _cpp.RemoteMemError
 RemoteCacheTierConfig = _cpp.RemoteCacheTierConfig
 RemoteTransferConfig = _cpp.RemoteTransferConfig
 RemoteTransport = _cpp.RemoteTransport
+ResourceBusyError = _cpp.ResourceBusyError
 PageIndexConverter = _cpp.PageIndexConverter
 PageIndexMode = _cpp.PageIndexMode
 PageStatus = _cpp.PageStatus
@@ -289,6 +291,7 @@ __all__ = [
     "RemoteCacheTierConfig",
     "RemoteTransferConfig",
     "RemoteTransport",
+    "ResourceBusyError",
     "PageIndexConverter",
     "PlannedDropHandle",
     "PoolGroupPeakBlockStats",
