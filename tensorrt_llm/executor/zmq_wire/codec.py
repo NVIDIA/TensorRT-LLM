@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Full bidirectional trtllm.engine.v1 (v1.2) codec for the ZeroMQ executor transport.
+"""Full bidirectional trtllm.engine.v1 codec for the ZeroMQ executor transport.
 
 Covers the feature families of aggregated serving:
   1. prompt_tokens, encoder_input_tokens, multimodal (MEDIA + PREPROCESSED + CAP-20 extensions
      + large tensors via INLINE / SHM / CUDA_IPC / BLOB_FETCH)
   2. SamplingParams (including beam search, sparse logit_bias, watermarking and decoder prefix)
-  3. StopParams (7 fields: max_tokens, min_tokens, end_id, pad_id, ignore_eos, sequences, bad_sequences)
+  3. StopParams (stop and bad-word sequences, global and beginning-only token suppression)
   4. OutputOptions (logprobs, logprob_rank, prompt_logprobs, prompt_logprob_rank, tensors, metrics,
      return_expanded_prompt)
   5. n / best_of / beam search (num_sequences, beam_width, num_return_beams, beam_width_array,
@@ -892,7 +892,7 @@ def _encode_sampling_params(
 def _encode_stop_params(
     sp: object, msg: Optional[pb.request_pb2.StopParams] = None
 ) -> pb.request_pb2.StopParams:
-    """Encode StopParams (all 7 fields) into request_pb2.StopParams."""
+    """Encode limits, stop sequences, and token suppression."""
     if msg is None:
         msg = pb.request_pb2.StopParams()
     max_tokens = getattr(sp, "max_tokens", None)
@@ -940,6 +940,7 @@ def _encode_stop_params(
             bad_seqs.append([int(t) for t in seq])
     for seq in bad_seqs:
         msg.bad_sequences.append(pb.common_pb2.TokenSeq(tokens=seq))
+    msg.begin_suppress_token_ids.extend(getattr(sp, "_begin_suppress_token_ids", ()))
     return msg
 
 
@@ -1091,7 +1092,9 @@ def _encode_guided_decoding(gd: object) -> Optional[ProtoMessage]:
     return None
 
 
-def _encode_processors(sp: object, req: object, *, strict: bool) -> list[str]:
+def _encode_processors(
+    sp: object, req: object, stop: pb.request_pb2.StopParams, *, strict: bool
+) -> list[str]:
     """Extract named logits_processors; reject arbitrary callables in strict mode.
 
     ``thinking_token_budget`` is enforced on the client layer and has no wire field.
@@ -1124,6 +1127,13 @@ def _encode_processors(sp: object, req: object, *, strict: bool) -> list[str]:
                 continue
             if isinstance(proc, str):
                 named_procs.append(proc)
+                continue
+            # Keep torch and the legacy callback out of the codec's import path.
+            from tensorrt_llm._whisper_logits import _WhisperSuppressTokensLogitsProcessor
+
+            if type(proc) is _WhisperSuppressTokensLogitsProcessor:
+                stop.suppress_token_ids.extend(proc.suppress_token_ids)
+                stop.begin_suppress_token_ids.extend(proc.begin_suppress_token_ids)
                 continue
             if strict:
                 raise UnsupportedCallableError(
@@ -2242,7 +2252,7 @@ def _encode_requests_into(
             pb_req.output.CopyFrom(out_msg)
 
         # Named logits processors (strict rejects arbitrary callables)
-        proc_names = _encode_processors(sp, req, strict=strict)
+        proc_names = _encode_processors(sp, req, pb_req.stop, strict=strict)
         if proc_names:
             pb_req.logits_processors.extend(proc_names)
 
@@ -2347,7 +2357,7 @@ def _decode_sampling_params(msg: pb.request_pb2.SamplingParams) -> dict[str, obj
     return out
 
 
-def _decode_stop_params(msg: ProtoMessage) -> dict[str, object]:
+def _decode_stop_params(msg: pb.request_pb2.StopParams) -> dict[str, object]:
     return {
         "max_tokens": int(msg.max_tokens) if msg.HasField("max_tokens") else None,
         "min_tokens": int(msg.min_tokens) if msg.HasField("min_tokens") else None,
@@ -2356,6 +2366,8 @@ def _decode_stop_params(msg: ProtoMessage) -> dict[str, object]:
         "ignore_eos": bool(msg.ignore_eos),
         "sequences": [list(s.tokens) for s in msg.sequences],
         "bad_sequences": [list(s.tokens) for s in msg.bad_sequences],
+        "begin_suppress_token_ids": list(msg.begin_suppress_token_ids),
+        "suppress_token_ids": list(msg.suppress_token_ids),
     }
 
 

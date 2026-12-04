@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU unit tests for the frozen trtllm.engine.v1 (v1.3) contract and columnar wire_codec."""
+"""CPU unit tests for the frozen trtllm.engine.v1 (v1.4) contract and columnar wire_codec."""
 
 from __future__ import annotations
 
@@ -46,9 +46,9 @@ _EXPECTED_PROTOS = (
 def test_manifest_and_proto_tree_digest_match() -> None:
     manifest = json.loads((_CONTRACT_DIR / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["contract"] == "trtllm.engine.v1"
-    assert manifest["protocol_version"] == {"major": 1, "minor": 3}
+    assert manifest["protocol_version"] == {"major": 1, "minor": 4}
     assert pb.PROTOCOL_MAJOR == 1
-    assert pb.PROTOCOL_MINOR == 3
+    assert pb.PROTOCOL_MINOR == 4
 
     per_file: dict[str, str] = {}
     h = hashlib.sha256()
@@ -62,6 +62,18 @@ def test_manifest_and_proto_tree_digest_match() -> None:
     assert manifest["files"] == per_file
     assert manifest["tree_digest"] == computed_digest
     assert pb.TREE_DIGEST == computed_digest
+
+
+def test_v1_4_whisper_suppression_and_runtime_metadata() -> None:
+    stop = pb.request_pb2.StopParams.DESCRIPTOR.fields_by_name
+    for name, number in (("begin_suppress_token_ids", 8), ("suppress_token_ids", 9)):
+        assert stop[name].number == number
+        assert stop[name].is_repeated
+
+    control_service = pb.control_pb2.DESCRIPTOR.services_by_name["ControlService"]
+    metadata = control_service.methods_by_name["GetRuntimeMetadata"]
+    assert metadata.input_type == pb.control_pb2.GetRuntimeMetadataRequest.DESCRIPTOR
+    assert metadata.output_type == pb.control_pb2.GetRuntimeMetadataResponse.DESCRIPTOR
 
 
 def test_v1_2_request_fields() -> None:

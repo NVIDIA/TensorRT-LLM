@@ -166,7 +166,7 @@ def test_control_round_trip(
 ) -> None:
     worker, _, _, client = live_control
     info = client.call(ControlMethod.GET_INFO, control_pb2.GetInfoRequest())
-    assert (info.server.version.major, info.server.version.minor) == (1, 3)
+    assert (info.server.version.major, info.server.version.minor) == (1, 4)
     assert info.server.host_build == info.capabilities.model.engine_build
     assert info.server.host_build
     assert info.capabilities.model.vocab_size == 256
@@ -483,7 +483,7 @@ def test_proxy_control_and_admin(
     proxy = _proxy("strict", key)
     proxy._connect_control(addr, key)
     try:
-        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 3
+        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 4
         assert proxy.get_kv_cache_capacity() == worker.get_kv_cache_capacity()
         load = proxy.get_kv_cache_load()
         assert load["timestampUnixNanos"] == 11101
@@ -923,7 +923,7 @@ def test_launcher_uses_frontend_postprocessing_when_strict(
     config = PostprocWorkerConfig(num_postprocess_workers=2)
     proxy = GenerationExecutorProxy({}, postproc_worker_config=config)
     try:
-        assert proxy.peer_protocol_minor == 3
+        assert proxy.peer_protocol_minor == 4
         assert proxy.postproc_config is config and proxy.num_postprocess_workers == 2
         assert proxy._frontend_postproc_pool is not None
         assert proxy._request_sender is not None
@@ -963,7 +963,7 @@ def test_attached_frontend_installs_pool_and_control(
     try:
         assert proxy._frontend_postproc_pool is not None
         assert proxy.num_postprocess_workers == 2
-        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 3
+        assert proxy.rpc_client is None and proxy.peer_protocol_minor == 4
         with ThreadPoolExecutor(max_workers=2) as calls:
             capacity = calls.submit(proxy.get_kv_cache_capacity)
             state = calls.submit(proxy.get_data_transceiver_state)

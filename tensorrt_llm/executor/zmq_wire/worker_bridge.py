@@ -705,6 +705,7 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> object:
         sp.n = orig_n
         sp.best_of = orig_best_of
     sp._decoder_output_token_prefix = tuple(s.get("decoder_output_token_prefix", ()))
+    sp._begin_suppress_token_ids = tuple(st.get("begin_suppress_token_ids", ()))
     # The contract carries stop and bad words as token sequences only. The rank-0 worker reads
     # them through _get_stop_words / _get_bad_words, which return _stop_word_ids / _bad_word_ids
     # only while ``stop`` / ``bad`` is set, so one non-empty placeholder string per sequence is
@@ -731,6 +732,28 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
     from tensorrt_llm.scheduling_params import SchedulingParams
 
     sp = _build_native_sampling_params(dreq)
+    suppress = dreq.stop.get("suppress_token_ids", ())
+    begin_suppress = sp._begin_suppress_token_ids
+    if suppress or begin_suppress:
+        from tensorrt_llm._whisper_logits import _WhisperSuppressTokensLogitsProcessor
+
+        vocab_size = _worker_vocab_size(worker)
+        for field, tokens in (
+            ("suppress_token_ids", suppress),
+            ("begin_suppress_token_ids", begin_suppress),
+        ):
+            for token in tokens:
+                if token < 0 or (vocab_size is not None and token >= vocab_size):
+                    raise ValueError(
+                        f"{field} contains invalid token ID {token} (vocab_size={vocab_size})"
+                    )
+        sp.logits_processor = [
+            _WhisperSuppressTokensLogitsProcessor(
+                suppress_token_ids=tuple(dict.fromkeys(suppress)),
+                begin_suppress_token_ids=tuple(dict.fromkeys(begin_suppress)),
+            )
+        ]
+        sp._begin_suppress_token_ids = ()
 
     # Reconstruct sparse logit_bias as the native EmbeddingBias tuple of (token_id, bias) pairs.
     # base_worker passes sparse tuples straight to PyExecutor._validate_embedding_bias, which
@@ -1257,6 +1280,21 @@ def worker_decode_raw_frame(
                     handles.append(ih)
         return [CancellingRequest(h) for h in handles]
     return []
+
+
+def _worker_vocab_size(worker: object) -> int | None:
+    engine = getattr(worker, "engine", None)
+    model = getattr(getattr(engine, "model_engine", None), "model", None)
+    for size in (
+        getattr(engine, "_num_embeddings", None),
+        getattr(model, "embedding_bias_vocab_size", None),
+        getattr(worker, "vocab_size", None),
+        getattr(engine, "vocab_size", None),
+        getattr(model, "vocab_size", None),
+    ):
+        if size is not None:
+            return size
+    return None
 
 
 def _decode_and_reconstruct_or_error(

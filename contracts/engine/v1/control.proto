@@ -188,6 +188,26 @@ message KvCapacityResponse {
   bool kv_events_enabled = 5;
 }
 
+// Select one worker metadata snapshot. Each query runs independently.
+enum RuntimeMetadataKind {
+  RUNTIME_METADATA_KIND_UNSPECIFIED = 0;
+  RUNTIME_METADATA_KIND_OPENENGINE_DISCOVERY = 1;
+  RUNTIME_METADATA_KIND_DISAGGREGATED_PARAMS = 2;
+  RUNTIME_METADATA_KIND_STARTUP_METRICS = 3;
+  RUNTIME_METADATA_KIND_ENGINE_CONFIG = 4;
+}
+
+message GetRuntimeMetadataRequest {
+  RuntimeMetadataKind kind = 1;
+}
+
+message GetRuntimeMetadataResponse {
+  // UTF-8 JSON object. Unset when the requested metadata is unavailable.
+  // Objects tagged with "$trtllm_type" carry bytes (base64), paths, enums
+  // (module, qualname, name and value), tuples, or mappings (key/value pairs).
+  optional bytes json = 1;
+}
+
 // ============================================================================
 // GetIterationStats, SubscribeKvEvents and GetKvEvents
 // ============================================================================
@@ -511,6 +531,8 @@ service ControlService {
   rpc Health(HealthRequest) returns (HealthResponse);
   // Typed load snapshot, including disaggregated handoff state machine counters.
   rpc GetLoad(GetLoadRequest) returns (LoadInfo);
+  // Worker runtime metadata.
+  rpc GetRuntimeMetadata(GetRuntimeMetadataRequest) returns (GetRuntimeMetadataResponse);
   // Runtime KV cache capacity.
   rpc GetKvCapacity(GetKvCapacityRequest) returns (KvCapacityResponse);
   // Pull typed iteration statistics.

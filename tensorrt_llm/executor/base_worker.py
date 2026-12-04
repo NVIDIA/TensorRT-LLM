@@ -41,6 +41,7 @@ from .._torch.pyexecutor.request_inputs import (ExecutorRequest,
                                                 PythonRequestInputs)
 from .._utils import (global_mpi_rank, global_mpi_size, mpi_rank,
                       nvtx_range_debug)
+from .._whisper_logits import _WhisperSuppressTokensLogitsProcessor
 from ..bindings import executor as tllm
 from ..bindings.BuildInfo import check_cuda_architecture_supported
 from ..llmapi.engine_client.executor import GenerationExecutor
@@ -429,6 +430,20 @@ class BaseWorker(GenerationExecutor):
         return isinstance(getattr(self.engine, "kv_cache_manager", None),
                           KVCacheManagerV2)
 
+    def _request_logits_processors(self,
+                                   sampling_params: SamplingParams) -> list:
+        processors = sampling_params.logits_processor
+        callbacks = processors if isinstance(
+            processors, list) else ([processors] if processors else [])
+        if begin_suppress := sampling_params._begin_suppress_token_ids:
+            return [
+                *callbacks,
+                _WhisperSuppressTokensLogitsProcessor(
+                    suppress_token_ids=(),
+                    begin_suppress_token_ids=begin_suppress)
+            ]
+        return callbacks
+
     def _enqueue_request(self,
                          request: GenerationRequest,
                          result_wait_queue=None) -> int:
@@ -610,7 +625,6 @@ class BaseWorker(GenerationExecutor):
             if request.multimodal_params is not None:
                 # Resolve worker-handoff handles before constructing the input envelope.
                 request.multimodal_params.to_tensor("multimodal_data")
-            processors = request.sampling_params.logits_processor
             executor_request = ExecutorRequest(
                 executor_request,
                 PythonRequestInputs(
@@ -633,9 +647,8 @@ class BaseWorker(GenerationExecutor):
                     multimodal_data=(request.multimodal_params.multimodal_data
                                      if request.multimodal_params is not None
                                      else None),
-                    logits_post_processors=(processors if isinstance(
-                        processors, list) else [processors])
-                    if processors else None,
+                    logits_post_processors=self._request_logits_processors(
+                        request.sampling_params) or None,
                     scheduling_params=request.scheduling_params,
                     conversation_params=request.conversation_params,
                     kv_hints=request.kv_hints,

@@ -100,12 +100,13 @@ class PostprocProcessor:
             # Left the result_handler determine the final output dtype.
             # NOTE: This will change the CompletionOutput._postprocess_result
             metrics_dict = record.metrics_dict
-            perf_metrics = None
-            disaggregated_params = None
-            if record.outputs:
-                perf_metrics = record.outputs[0].request_perf_metrics
-                disaggregated_params = record.outputs[0].disaggregated_params
-            if postproc_params := record.postproc_params:
+            postproc_params = record.postproc_params
+            seq_idx = 0 if postproc_params else getattr(result,
+                                                        "sequence_index", 0)
+            candidate = record._outputs[seq_idx]
+            perf_metrics = candidate.request_perf_metrics
+            disaggregated_params = candidate.disaggregated_params
+            if postproc_params:
                 # Internal streaming can deliver several steps for a single
                 # non-streaming result. Detokenize each step, then format once.
                 if not record._streaming and not record._done:
@@ -114,9 +115,9 @@ class PostprocProcessor:
                 args.tokenizer = self._tokenizer
                 out = result_handler(record, args)
             else:
-                # This should only be called in streaming mode, and each time it
-                # produces a single output.
-                out = record.outputs[0]
+                # Use the engine's sequence index even when outputs are ranked.
+                candidate.index = seq_idx
+                out = candidate
 
             # TODO: Keep only the diff token_ids and text in streaming mode when
             # result_handler is not set
@@ -165,11 +166,12 @@ class PostprocProcessor:
             if record is not None and record._done:
                 is_final = True
             should_abort = record._aborted if record else False
-            finish_reason = record.outputs[0].finish_reason if (
-                record and record.outputs
-            ) else None  # pass this through for _handle_response
-            num_generated_tokens = len(record.outputs[0].token_ids) if (
-                record and record.outputs) else None
+            seq_idx = (0 if record is None or record.postproc_params else
+                       getattr(response_result, "sequence_index", 0))
+            candidate = record._outputs[seq_idx] if record is not None else None
+            finish_reason = candidate.finish_reason if candidate is not None else None
+            num_generated_tokens = len(
+                candidate.token_ids) if candidate is not None else None
             output = PostprocWorker.Output(
                 client_id=client_id,
                 res=res,
