@@ -55,6 +55,7 @@ from ..model_config import ModelConfig
 from ..modules.linear import Linear, TensorParallelMode
 from ..modules.mlp import MLP
 from ..pyexecutor.config_utils import resolve_hf_torch_dtype
+from .kimi_k3_processor_utils import KimiK3TokenIdExpansionMixin
 from .modeling_kimi_k25 import (
     _MEDIA_PLACEHOLDER_TOKEN_ID,
     DISAGG,
@@ -421,7 +422,7 @@ class KimiK3VisionModel(KimiK25VisionModel):
 # ---------------------------------------------------------------------------
 
 
-class KimiK3InputProcessor(KimiK25InputProcessor):
+class KimiK3InputProcessor(KimiK3TokenIdExpansionMixin, KimiK25InputProcessor):
     """Image-only input processor for Kimi K3.
 
     Reuses the K2.5 processor: the K3 ``AutoProcessor`` (``KimiK3Processor``,
@@ -432,6 +433,9 @@ class KimiK3InputProcessor(KimiK25InputProcessor):
     below), which ``KimiK3Processor.update_raw_text`` expands into the
     ``<|media_pad|>`` (id 163605) run that ``call_with_text_prompt`` then
     duplicates to ``(h // merge_kh) * (w // merge_kw)`` tokens per image.
+    Pre-tokenized prompts may use either canonical single-token
+    ``<|media_pad|>`` placeholders or tokenized ``<|kimi_image_placeholder|>``
+    sequences via ``call_with_token_ids``.
     """
 
 

@@ -8,6 +8,7 @@ backend: pytorch
 cuda_graph_config: null
 context_servers:
   num_instances: 1
+  max_batch_size: 8
   enable_chunked_prefill: false
   kv_cache_config:
     enable_block_reuse: false
@@ -21,6 +22,7 @@ context_servers:
     transceiver_runtime: PYTHON
 generation_servers:
   num_instances: 1
+  max_batch_size: 8
   tensor_parallel_size: 1
   pipeline_parallel_size: 1
   context_parallel_size: 2
