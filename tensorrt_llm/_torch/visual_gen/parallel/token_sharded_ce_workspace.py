@@ -264,6 +264,19 @@ class CeWorkspace:
         return states
 
     @contextmanager
+    def graph_capture(self) -> Iterator[None]:
+        """Contain failures from capture setup through the first graph submission.
+
+        Warmup may enter eager host agreements, so this scope does not mark a replay
+        pending. A peer may capture or submit CE work even if local setup fails.
+        """
+        self.require_usable()
+        try:
+            yield
+        except BaseException as exc:
+            self._fail_group(f"CE graph capture or first submission failed: {exc!r}")
+
+    @contextmanager
     def graph_replay(self) -> Iterator[None]:
         """Track graph submission; any copy/submission failure requires worker exit.
 
@@ -360,7 +373,12 @@ class CeWorkspace:
                     )
                 self.drain()
         self._drop_views()
-        self.ce.close()
+        try:
+            self.ce.close()
+        except BaseException as exc:
+            # The pool clears its allocation even if its collective release fence fails.
+            # A retry cannot prove completion of that fence.
+            self._fail_group(f"CE workspace release failed: {exc!r}")
         self._needs_recovery = False
         self._interrupted_capture = False
         self._closed = True

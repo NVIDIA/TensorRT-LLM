@@ -1139,6 +1139,26 @@ class TokenShardedTP:
                 rs_state.transport.drain()
 
     @contextmanager
+    def graph_capture(self) -> Iterator[None]:
+        """Contain capture setup and first submission failures for both CE protocols."""
+        try:
+            yield
+        except BaseException as exc:
+            if self.gather_mode != "copy_engine" and self.reduce_scatter_mode != "copy_engine":
+                raise
+            from .token_sharded_ce_workspace import CeRestartRequiredError
+
+            # Warmup may create the workspaces, so resolve them when unwinding.
+            with ExitStack() as stack:
+                for state in (self._ce_state, self._rs_state):
+                    if state is not None and state.transport is not None:
+                        stack.enter_context(state.transport.graph_capture())
+                raise CeRestartRequiredError(
+                    f"CE graph capture or first submission failed: {exc!r}; "
+                    "restart the process group."
+                ) from exc
+
+    @contextmanager
     def graph_replay(self) -> Iterator[None]:
         """Contain failures while copying graph inputs or submitting recorded CE work."""
         with ExitStack() as stack:
@@ -1376,6 +1396,10 @@ class TokenShardedSequenceSharder(SequenceSharder):
     def close(self) -> None:
         """Release the TP helper's copy-engine states (:meth:`TokenShardedTP.close`)."""
         self._tp.close()
+
+    def graph_capture(self):
+        """Guard capture and first submission through the owning TP helper."""
+        return self._tp.graph_capture()
 
     def graph_replay(self):
         """Guard graph input copies and submission through the owning TP helper."""
