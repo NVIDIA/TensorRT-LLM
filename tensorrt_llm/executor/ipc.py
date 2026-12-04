@@ -55,7 +55,8 @@ class ZeroMqQueue:
                  is_server: bool,
                  is_async: bool = False,
                  name: Optional[str] = None,
-                 use_hmac_encryption: bool = True):
+                 use_hmac_encryption: bool = True,
+                 socket_options: Optional[dict[int, int]] = None):
         '''
         Parameters:
             address (tuple[str, Optional[bytes]], optional): The address (tcp-ip_port, hmac_auth_key) for the IPC. Defaults to None. If hmac_auth_key is None and use_hmac_encryption is False, the queue will not use HMAC encryption.
@@ -64,6 +65,7 @@ class ZeroMqQueue:
             is_async (bool): Whether to use asyncio for the socket. Defaults to False.
             name (str, optional): The name of the queue. Defaults to None.
             use_hmac_encryption (bool): Whether to use HMAC encryption for pickled data. Defaults to True.
+            socket_options (dict[int, int], optional): ZMQ socket options to apply before bind or connect. Defaults to None.
         '''
 
         if not use_hmac_encryption:
@@ -83,6 +85,9 @@ class ZeroMqQueue:
         self.name = name
         self.socket = self.context.socket(socket_type)
         self.socket.set_hwm(0)
+        if socket_options:
+            for option, value in socket_options.items():
+                self.socket.setsockopt(option, value)
 
         # For ROUTER sockets, track the last identity to enable replies. For now we assume there is only one client in our case.
         self._last_identity = None
