@@ -1038,6 +1038,15 @@ class BaseLLM:
             # Without a cache identity, equal placeholder tokens would match
             # KV computed for other media. A private salt keeps it unshared.
             cache_salt = secrets.token_hex(16)
+            # No later turn can match it, and per-conversation retention
+            # would keep a state for each new salt until shutdown.
+            conversation_params = None
+            # Parent KV cannot be reused either, and the attention-DP router
+            # would file this prompt under the parent's conversation.
+            if (scheduling_params is not None
+                    and scheduling_params.subagent_affinity_id):
+                scheduling_params = replace(scheduling_params,
+                                            subagent_affinity_id=None)
 
         if (not self.args.mm_encoder_only and disaggregated_params is not None
                 and disaggregated_params.multimodal_input_layout is not None):
@@ -1207,11 +1216,16 @@ class BaseLLM:
                 "Generation-only multimodal input requires portable "
                 "mRoPE position IDs and deltas from the context worker")
         if needs_identity:
+            # Under generation_first this worker processed the media itself.
+            source = ("for its media, which this worker could not compute"
+                      if disaggregated_params.schedule_style
+                      == DisaggScheduleStyle.GENERATION_FIRST else
+                      "from the context worker")
             raise ValueError(
                 "Generation-only multimodal input with KV reuse requires "
-                "cache identity from the context worker. To serve it without "
-                "one, set kv_cache_config.enable_block_reuse=False on the "
-                "generation worker.")
+                f"cache identity {source}. To serve it without one, set "
+                "kv_cache_config.enable_block_reuse=False on the generation "
+                "worker.")
 
     def _preprocess(
         self,
