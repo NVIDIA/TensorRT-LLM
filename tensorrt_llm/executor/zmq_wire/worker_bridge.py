@@ -47,6 +47,7 @@ from tensorrt_llm.logger import logger
 
 from ..ipc import RawServeEngineFrame
 from .codec import (
+    DENSE_BIAS_SIZE_SUB_TAG,
     DecodedRequest,
     capture_untracked_shm,
     decode_cancel_batch,
@@ -524,6 +525,9 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> object:
         if val is not None:
             sp_kwargs[dst_k] = val
 
+    if s.get("watermarking") is not None:
+        sp_kwargs["watermarking"] = s["watermarking"]
+
     bw = s.get("beam_width")
     nseq = s.get("num_sequences")
     bwa = s.get("beam_width_array")
@@ -698,6 +702,7 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> object:
         sp = SamplingParams(**base_filtered)
         sp.n = orig_n
         sp.best_of = orig_best_of
+    sp._decoder_output_token_prefix = tuple(s.get("decoder_output_token_prefix", ()))
     # The contract carries stop and bad words as token sequences only. The rank-0 worker reads
     # them through _get_stop_words / _get_bad_words, which return _stop_word_ids / _bad_word_ids
     # only while ``stop`` / ``bad`` is set, so one non-empty placeholder string per sequence is
@@ -718,7 +723,7 @@ _WIRE_WORD_PLACEHOLDER = "<serve_engine.v1 token sequence>"
 
 
 def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None) -> object:
-    """Rebuild a native GenerationRequest on rank0 from a protocol v1.1 DecodedRequest."""
+    """Rebuild a native GenerationRequest on rank0 from a decoded request."""
     from tensorrt_llm.conversation_params import ConversationParams
     from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
     from tensorrt_llm.scheduling_params import SchedulingParams
@@ -948,8 +953,9 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
             multimodal_data=nested_mm,
         )
 
+    omitted = dreq.prompt_tail_omitted_tokens
     req_kwargs: dict[str, object] = {
-        "prompt_token_ids": list(dreq.prompt_tokens),
+        "prompt_token_ids": [0] * omitted + dreq.prompt_tokens,
         "sampling_params": sp,
         "encoder_input_token_ids": (
             list(dreq.encoder_input_tokens) if dreq.encoder_input_tokens else None
@@ -972,6 +978,7 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
         req_kwargs["arrival_time"] = datetime.timedelta(microseconds=int(arrival_time_ns) / 1000.0)
     gen_req = GenerationRequest(**req_kwargs)
     gen_req.set_id(int(dreq.handle))
+    gen_req._decoded_from_proto_wire = True
     if dreq.trace:
         gen_req.trace_headers = dict(dreq.trace)
     if worker is not None:
@@ -980,7 +987,7 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
             _CLIENT_STREAM_STATE[(worker_key, int(dreq.handle))] = _ClientStreamState(
                 is_beam=bool(getattr(sp, "use_beam_search", False)),
                 is_streaming=bool(dreq.streaming),
-                prompt_len=len(dreq.prompt_tokens),
+                prompt_len=len(gen_req.prompt_token_ids),
             )
     return gen_req
 
@@ -1179,7 +1186,16 @@ def worker_decode_raw_frame(
         raise FrameFormatError(f"Malformed serve_engine ClientMessage protobuf: {exc}") from exc
     kind = cmsg.WhichOneof("payload")
     if kind == "submit_batch":
-        return [_decode_and_reconstruct_or_error(req, worker) for req in cmsg.submit_batch.requests]
+        requests = cmsg.submit_batch.requests
+        dense_size = None
+        if sub_tag & DENSE_BIAS_SIZE_SUB_TAG:
+            if len(requests) != 1:
+                raise StrictProtoWireError("Dense embedding_bias size requires a single request")
+            dense_size = sub_tag & (DENSE_BIAS_SIZE_SUB_TAG - 1)
+        return [
+            _decode_and_reconstruct_or_error(req, worker, dense_bias_size=dense_size)
+            for req in requests
+        ]
     if kind == "cancel_batch":
         cb = decode_cancel_batch(cmsg.cancel_batch)
         handles: list[int] = []
@@ -1207,7 +1223,12 @@ def worker_decode_raw_frame(
     return []
 
 
-def _decode_and_reconstruct_or_error(req_proto: ProtoMessage, worker: object) -> object:
+def _decode_and_reconstruct_or_error(
+    req_proto: pb.request_pb2.Request,
+    worker: object,
+    *,
+    dense_bias_size: int | None = None,
+) -> object:
     """Decode and rebuild one request, or return an ErrorResponse that fails only that request.
 
     The frame itself is already authenticated and parsed, so a per-request decode or
@@ -1224,6 +1245,34 @@ def _decode_and_reconstruct_or_error(req_proto: ProtoMessage, worker: object) ->
             with _GLOBAL_LOCK:
                 _clear_client_prompt_lp_state_locked(worker_key, handle)
     try:
+        omitted = req_proto.disagg.prompt_tail_omitted_tokens
+        if omitted:
+            if (
+                req_proto.phase != pb.common_pb2.PHASE_GENERATION_ONLY
+                or not req_proto.prompt_tokens
+            ):
+                raise ValueError(
+                    "Prompt-tail omission requires generation_only and a non-empty tail"
+                )
+            max_seq_len = (
+                getattr(worker, "max_seq_len", None)
+                or getattr(getattr(worker, "engine", None), "max_seq_len", None)
+                or (1 << 20)
+            )
+            if len(req_proto.prompt_tokens) + omitted > max_seq_len:
+                raise ValueError("Prompt length exceeds max_seq_len")
+        if dense_bias_size is not None:
+            engine = getattr(worker, "engine", None)
+            model = getattr(getattr(engine, "model_engine", None), "model", None)
+            vocab_size = (
+                getattr(engine, "_num_embeddings", None)
+                or getattr(model, "embedding_bias_vocab_size", None)
+                or getattr(worker, "vocab_size", None)
+            )
+            if vocab_size and dense_bias_size != vocab_size:
+                raise ValueError(
+                    f"embedding_bias length {dense_bias_size} must equal vocab_size {vocab_size}"
+                )
         dreq = decode_request_proto(req_proto, unlink_shm=True)
         return _reconstruct_generation_request(dreq, worker=worker)
     except (
@@ -1725,8 +1774,12 @@ def worker_publish_responses(
             return False
 
     if not strict:
+        origins = getattr(worker, "_wire_request_origins", {})
         for rsp in responses:
-            if _unsupported_response_reason(worker, rsp) is not None:
+            if (
+                origins.get(getattr(rsp, "client_id", None)) is False
+                or _unsupported_response_reason(worker, rsp) is not None
+            ):
                 _bump_stat("pickle_fallbacks")
                 return False
 
