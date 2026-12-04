@@ -231,6 +231,21 @@ def test_sm103_indexer_suite_fails_closed_when_unsupported(monkeypatch: pytest.M
         assert topk_dsl.sparse_logits_topk_blocks_supported(
             dummy_scores, dummy_blocks, 512, dummy_out
         )
+        # Verify the operator escape hatch disables all SM103 fast paths even when the op reports True.
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import (
+            DISABLE_SM103_INDEXER_ENV,
+        )
+
+        with monkeypatch.context() as env_patch:
+            env_patch.setenv(DISABLE_SM103_INDEXER_ENV, "1")
+            env_patch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 103)
+            assert not rs._sm103_reindex_available()
+            assert not topk_dsl._sm103_sparse_topk_available()
+            assert not decode_select._sm103_mapped_radix_available(dummy_scores, 512)
+            assert not topk_dsl.sparse_logits_topk_blocks_supported(
+                dummy_scores, dummy_blocks, 512, dummy_out
+            )
+            assert not fl.full_logits_covers(4, 2, 32, True)
 
 
 @skip_pre_blackwell

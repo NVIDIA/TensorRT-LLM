@@ -21,7 +21,7 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
     row_bytes,
     unpack_rows,
 )
-from tensorrt_llm._utils import is_sm_100f
+from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.math_utils import ceil_div, pad_up
 
 skip_pre_blackwell = pytest.mark.skipif(
@@ -2776,15 +2776,15 @@ def test_vectorized_quantize_scatter_writes_the_same_bytes(monkeypatch, which):
         assert torch.equal(plain, vectorized), f"output {index} differs"
 
 
+@skip_pre_blackwell
 @pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or not hasattr(torch.ops.trtllm, "csa2_indexer_sm103_supported")
-    or not torch.ops.trtllm.csa2_indexer_sm103_supported(),
+    not torch.cuda.is_available() or get_sm_version() != 103,
     reason="SM103 native CSA2 staging kernels require SM103",
 )
 @torch.inference_mode()
 def test_sm103_stage_block8_pow2_overflow_and_extent_validation(monkeypatch):
     """Verify SM103 Block-8 follower dedup, pow2 overflow-safe zero scaling, and buffer checks."""
+    assert torch.ops.trtllm.csa2_indexer_sm103_supported()
     from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import stage_selected_rows
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 

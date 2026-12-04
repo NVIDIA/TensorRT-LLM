@@ -33,10 +33,10 @@ namespace
 using namespace detail;
 
 // ============================================================================
-// 1. StageCompactDedup B7 (256-thread SM103 zero-spill parallel compaction & dedup)
-//    Directly replaces StageCompact + StageDedup in one launch with aligned-8
-//    anchor semantics, 1-cycle Block-8 fast probe, all_valid fast path, and
-//    4096-slot SMEM hash table.
+// 1. Fused Staging Compaction and Deduplication (SM103)
+//    256-thread zero-spill compaction & dedup replacing StageCompact +
+//    StageDedup in one launch with aligned-8 anchor semantics, Block-8 fast
+//    probe, all-valid fast path, and 4096-slot SMEM hash table.
 // ============================================================================
 
 struct StageCompactDedupArgs
@@ -778,10 +778,10 @@ __global__ __launch_bounds__(256, 4) void stageCompactDedupB7Kernel(StageCompact
 }
 
 // ============================================================================
-// 2. StageDequant SM103 (Single-launch W8 ILP=2 L2::128B.v8.u32 champion)
-//    100% dynamic-scale bitwise exact to upstream StageDequantKernel:
-//    supports pow2 F16 fast path + exact FP32 fallback, staging-group reuse
-//    with per-layer SWA slot revalidation & scale-change restaging, and q_fixup.
+// 2. Dynamic-Scale FP8 Stage Dequantization (SM103)
+//    Single-launch 8-warp ILP=2 dequantization with pow2 F16 fast path, exact
+//    FP32 fallback, staging-group reuse with per-layer SWA slot revalidation &
+//    scale-change restaging, and optional Q rescale fixup.
 // ============================================================================
 
 #if !defined(PLACEHOLDER_KERNELS)

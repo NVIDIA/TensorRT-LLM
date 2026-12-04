@@ -1022,9 +1022,10 @@ class CSA2Indexer(Indexer):
         page_mask: bool = False,
         emission_kwargs: dict[str, torch.Tensor | int] | None = None,
         block_max: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, bool]:
         # ``page_mask``: DeepGEMM writes -inf for the unallocated pages below each row's length (the
-        # flagged block table), as the mask launch would.
+        # flagged block table), as the mask launch would. Returns ``(logits, masked)`` so callers
+        # know explicitly whether the returned logits already incorporate page masking.
         # Existing native paged specializations support 32/64 heads. Zero
         # weighted padding extends smaller CSA2 index geometries exactly.
         use_dsl = self.options.use_cute_dsl_paged_mqa_logits and IS_CUTLASS_DSL_AVAILABLE
@@ -1034,16 +1035,19 @@ class CSA2Indexer(Indexer):
             weights = F.pad(weights, (0, padded_heads - self.n_heads))
             q_scale = F.pad(q_scale, (0, padded_heads - self.n_heads))
         if use_dsl:
-            return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
-                q_data.view(torch.uint8),
-                q_scale,
-                metadata.csa2_indexer_k_cache,
-                weights,
-                metadata.csa2_indexer_context_lengths.flatten(),
-                metadata.csa2_indexer_block_table,
-                metadata.csa2_indexer_scheduler_metadata,
-                metadata.csa2_indexer_max_seq_len,
-                **(emission_kwargs or {}),
+            return (
+                torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
+                    q_data.view(torch.uint8),
+                    q_scale,
+                    metadata.csa2_indexer_k_cache,
+                    weights,
+                    metadata.csa2_indexer_context_lengths.flatten(),
+                    metadata.csa2_indexer_block_table,
+                    metadata.csa2_indexer_scheduler_metadata,
+                    metadata.csa2_indexer_max_seq_len,
+                    **(emission_kwargs or {}),
+                ),
+                False,
             )
         # Queries of one request share its block table row.
         next_n = metadata.csa2_indexer_next_n
@@ -1051,41 +1055,47 @@ class CSA2Indexer(Indexer):
         if getattr(metadata, "csa2_indexer_split_heads", 0) == self.n_heads:
             # Two 32-head queries per 64-head row: one pass over each request's pages.
             rows = next_n * self.n_heads // 64
-            return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
-                q_data.view(torch.uint8).view(requests, rows, 64, -1),
-                q_scale.view(requests, rows, 64),
-                metadata.csa2_indexer_k_cache,
-                weights.view(requests * rows, 64),
-                metadata.csa2_indexer_request_context,
-                metadata.csa2_indexer_block_table.view(requests, next_n, -1)[:, 0],
-                metadata.csa2_indexer_scheduler_metadata,
-                metadata.csa2_indexer_max_seq_len,
-                row_heads=self.n_heads,
-                block_max32_out=block_max,
-                row_visible=(
-                    metadata.csa2_indexer_visible_lengths if block_max is not None else None
+            return (
+                torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
+                    q_data.view(torch.uint8).view(requests, rows, 64, -1),
+                    q_scale.view(requests, rows, 64),
+                    metadata.csa2_indexer_k_cache,
+                    weights.view(requests * rows, 64),
+                    metadata.csa2_indexer_request_context,
+                    metadata.csa2_indexer_block_table.view(requests, next_n, -1)[:, 0],
+                    metadata.csa2_indexer_scheduler_metadata,
+                    metadata.csa2_indexer_max_seq_len,
+                    row_heads=self.n_heads,
+                    block_max32_out=block_max,
+                    row_visible=(
+                        metadata.csa2_indexer_visible_lengths if block_max is not None else None
+                    ),
                 ),
+                False,
             )
         if not emission_kwargs and block_max is None and self.n_heads == 32:
             full_out = self._full_logits(metadata, q_data.squeeze(1), weights, q_scale)
             if full_out is not None:
-                metadata._csa2_last_logits_masked = True
-                return full_out
+                return full_out, True
         table = (
             metadata.csa2_indexer_masked_block_table
             if page_mask
             else metadata.csa2_indexer_block_table
         )
-        return self._call_paged_mqa_logits(
-            q_data.view(requests, next_n, *q_data.shape[2:]),
-            metadata.csa2_indexer_k_cache,
-            weights,
-            metadata.csa2_indexer_context_lengths.view(requests, next_n),
-            table.view(requests, next_n, -1)[:, 0],
-            metadata.csa2_indexer_scheduler_metadata,
-            metadata.csa2_indexer_max_seq_len,
-            q_scale.view(requests, next_n, -1),
-            page_mask=page_mask,
+        assert table is not None
+        return (
+            self._call_paged_mqa_logits(
+                q_data.view(requests, next_n, *q_data.shape[2:]),
+                metadata.csa2_indexer_k_cache,
+                weights,
+                metadata.csa2_indexer_context_lengths.view(requests, next_n),
+                table.view(requests, next_n, -1)[:, 0],
+                metadata.csa2_indexer_scheduler_metadata,
+                metadata.csa2_indexer_max_seq_len,
+                q_scale.view(requests, next_n, -1),
+                page_mask=page_mask,
+            ),
+            page_mask,
         )
 
     def _full_logits(
@@ -1101,6 +1111,7 @@ class CSA2Indexer(Indexer):
             full_logits_applies,
             full_logits_capture_ready,
             full_logits_covers,
+            full_logits_inputs_valid,
         )
 
         rows = q_data.shape[0]
@@ -1109,7 +1120,9 @@ class CSA2Indexer(Indexer):
             self.options.use_cute_dsl_paged_mqa_logits and IS_CUTLASS_DSL_AVAILABLE
         )
         width = metadata.csa2_indexer_max_seq_len
-        if width < 512 or not full_logits_covers(rows, next_n, self.n_heads, whole_batch):
+        if width < 512 or not full_logits_covers(
+            rows, next_n, self.n_heads, whole_batch, device=q_data.device
+        ):
             return None
         pages = metadata.csa2_indexer_k_cache
         q_c = q_data.contiguous()
@@ -1118,28 +1131,50 @@ class CSA2Indexer(Indexer):
         if self.head_dim != 128 or not full_logits_applies(q_c, sf_q, w_c, pages):
             return None
         num_reqs = rows // next_n
-        if torch.cuda.is_current_stream_capturing() and not full_logits_capture_ready(
-            q_c, pages, num_reqs=num_reqs, mask=True
-        ):
-            return None
-        logits = torch.empty(
-            (rows, -(-width // 256) * 256), dtype=torch.float32, device=q_c.device
-        )[:, :width]
         bt = (
             metadata.csa2_indexer_block_table[0]
             if num_reqs == 1
             else metadata.csa2_indexer_block_table.view(num_reqs, next_n, -1)[:, 0]
         )
+        ctx = metadata.csa2_indexer_context_lengths.reshape(-1)
+        if not ctx.is_contiguous():
+            ctx = ctx.contiguous()
+        visible = metadata.csa2_indexer_visible_lengths[:rows]
+        valid = metadata.csa2_indexer_valid_pages[:rows]
+        if not full_logits_inputs_valid(
+            bt, ctx, width, rows, num_reqs, q_c.device, visible=visible, valid=valid
+        ):
+            return None
+        if torch.cuda.is_current_stream_capturing() and not full_logits_capture_ready(
+            q_c, pages, num_reqs=num_reqs, mask=True
+        ):
+            fallback_key = (rows, num_reqs, width, q_c.device.index)
+            logged = self.__dict__.setdefault("_full_logits_capture_fallback_logged", set())
+            if fallback_key not in logged:
+                logged.add(fallback_key)
+                from tensorrt_llm.logger import logger
+
+                logger.warning(
+                    "CSA2 full logits skipped during CUDA graph capture for unwarmed shape "
+                    "(rows=%d, num_reqs=%d, width=%d); falling back to DeepGEMM.",
+                    rows,
+                    num_reqs,
+                    width,
+                )
+            return None
+        logits = torch.empty(
+            (rows, -(-width // 256) * 256), dtype=torch.float32, device=q_c.device
+        )[:, :width]
         full_logits_(
             q_c,
             sf_q,
             w_c,
             pages,
             bt,
-            metadata.csa2_indexer_context_lengths.reshape(-1),
+            ctx,
             logits,
-            visible=metadata.csa2_indexer_visible_lengths[:rows],
-            valid=metadata.csa2_indexer_valid_pages[:rows],
+            visible=visible,
+            valid=valid,
             num_reqs=num_reqs,
         )
         return logits
@@ -1844,8 +1879,7 @@ class CSA2Indexer(Indexer):
                 metadata.csa2_indexer_prior_capacity[self.layer_idx],
             )
         page_mask = not emission_kwargs and self._deepgemm_page_mask(metadata)
-        metadata._csa2_last_logits_masked = False
-        logits = self._paged_mqa_logits(
+        logits, page_mask = self._paged_mqa_logits(
             metadata,
             q_data[decode_start:].unsqueeze(1),
             weights[decode_start:],
@@ -1854,8 +1888,6 @@ class CSA2Indexer(Indexer):
             emission_kwargs=emission_kwargs,
             block_max=block_max,
         )
-        if getattr(metadata, "_csa2_last_logits_masked", False):
-            page_mask = True
         if logits.shape[1] == 0:
             output[decode_start:].fill_(-1)
             return

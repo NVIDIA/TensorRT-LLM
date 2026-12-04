@@ -7,7 +7,6 @@ from __future__ import annotations
 import functools
 import itertools
 import math
-import threading
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from itertools import accumulate, chain
@@ -69,7 +68,10 @@ def block_select_batch(rows: int, width: int, top_k: int, publish_k: int) -> boo
     )
 
 
-_PRE_MQA_FUSED_TLS = threading.local()
+# DeepGEMM SM100-family paged MQA logits schedule granularity: 64-row index pages
+# scheduled in 256-key (4-page / two 128-key MMA block) work units.
+_DEEPGEMM_SCHEDULE_BLOCK_KV = 64
+_DEEPGEMM_SCHEDULE_SPLIT_KV = 4 * _DEEPGEMM_SCHEDULE_BLOCK_KV
 
 
 def split_row_logits_heads(
@@ -3454,35 +3456,39 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             schedule_serials = scratch["schedule_serials"]
             assert isinstance(schedule_serials, dict)
             emit_sched = schedule_serials.get(schedule_key) != serial
-            fused_state = [
-                request_context if split_heads else None,
-                schedule if emit_sched else None,
-                int(next_n),
-                num_sms,
-                bool(split_heads),
-                int(native_page_size),
-                False,
-            ]
-            prev_pending = getattr(_PRE_MQA_FUSED_TLS, "state", None)
-            _PRE_MQA_FUSED_TLS.state = fused_state
-            try:
-                self._fill_indexer_descriptors(
-                    table,
-                    self.csa2_token_requests[decode_start:decode_end],
-                    self.csa2_visible_lengths[layer_idx][decode_start:decode_end],
-                    context_requests,
-                    pages_per_source_page,
-                    # The arena fits the largest owner; consumers of this owner
-                    # read at most max_positions columns.
-                    active_blocks[:, :owner_pages],
-                    active_context,
-                    active_visible,
-                    active_valid[:, :owner_pages],
-                    None if active_masked is None else active_masked[:, :owner_pages],
+            desc_args = (
+                table,
+                self.csa2_token_requests[decode_start:decode_end],
+                self.csa2_visible_lengths[layer_idx][decode_start:decode_end],
+                context_requests,
+                pages_per_source_page,
+                # The arena fits the largest owner; consumers of this owner
+                # read at most max_positions columns.
+                active_blocks[:, :owner_pages],
+                active_context,
+                active_visible,
+                active_valid[:, :owner_pages],
+                None if active_masked is None else active_masked[:, :owner_pages],
+            )
+            # Existing tests may monkeypatch _fill_indexer_descriptors on an instance with
+            # a positional-only (*args) wrapper; keep the 10-arg call when patched on self,
+            # and pass the optional fused-schedule fields as explicit kwargs otherwise.
+            if "_fill_indexer_descriptors" in self.__dict__:
+                self._fill_indexer_descriptors(*desc_args)
+                fused_done = False
+            else:
+                fused_done = bool(
+                    self._fill_indexer_descriptors(
+                        *desc_args,
+                        request_context=request_context if split_heads else None,
+                        schedule=schedule if emit_sched else None,
+                        next_n=int(next_n),
+                        num_sms=num_sms,
+                        split_heads=bool(split_heads),
+                        native_page_size=int(native_page_size),
+                    )
                 )
-            finally:
-                _PRE_MQA_FUSED_TLS.state = prev_pending
-            if fused_state[6]:
+            if fused_done:
                 if emit_sched:
                     schedule_serials[schedule_key] = serial
             else:
@@ -3654,7 +3660,14 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         active_visible,
         active_valid,
         active_masked=None,
-    ):
+        *,
+        request_context=None,
+        schedule=None,
+        next_n: int = 1,
+        num_sms: int = 0,
+        split_heads: bool = False,
+        native_page_size: int = _DEEPGEMM_SCHEDULE_BLOCK_KV,
+    ) -> bool:
         """Derive native block tables and page validity from the owner's page table.
 
         Every GLOBAL page is ``pages_per_source_page`` consecutive native index
@@ -3662,42 +3675,94 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         zero for unallocated source pages; ``active_valid`` marks the native
         pages backed by an allocated page, and readers bound it by the visible length.
         ``active_masked`` gets the table with admitted rows' unallocated pages flagged for DeepGEMM.
+
+        When optional ``request_context`` / ``schedule`` are supplied on SM103 and all
+        native preconditions hold, one fused kernel populates descriptors, request context,
+        and the DeepGEMM schedule and this method returns ``True``.
         """
+        from .sm103_support import sm103_indexer_supported
+
         request_count, source_pages = table.shape
         page_capacity = active_blocks.shape[1]
         count = active_blocks.shape[0]
         device = table.device
-        fused = getattr(_PRE_MQA_FUSED_TLS, "state", None)
-        request_context = fused[0] if fused is not None else None
-        schedule = fused[1] if fused is not None else None
-        next_n = fused[2] if fused is not None else 1
-        num_sms = fused[3] if fused is not None else 0
-        split_heads = fused[4] if fused is not None else False
-        native_page_size = fused[5] if fused is not None else 64
-        sm103_op = getattr(torch.ops.trtllm, "csa2_indexer_sm103_supported", None)
+        active_ctx_flat = active_context.view(-1)
         if (
-            sm103_op is not None
-            and bool(sm103_op())
-            and table.is_cuda
+            table.is_cuda
+            and sm103_indexer_supported(device)
             and request_count > 0
+            and pages_per_source_page >= 1
             and table.dtype == torch.int32
+            and table.dim() == 2
             and table.stride(1) == 1
-            and native_page_size == 64
+            and native_page_size == _DEEPGEMM_SCHEDULE_BLOCK_KV
             and count > 0
             and next_n >= 1
             and count % next_n == 0
             and (count // next_n) <= 256
+            and token_requests.is_cuda
+            and token_requests.device == device
+            and token_requests.numel() == count
+            and decode_visible.is_cuda
+            and decode_visible.device == device
+            and decode_visible.numel() == count
+            and active_blocks.is_cuda
+            and active_blocks.device == device
+            and active_blocks.dtype == torch.int32
+            and active_blocks.dim() == 2
+            and active_blocks.stride(1) == 1
+            and (count <= 1 or active_blocks.stride(0) >= page_capacity)
+            and active_ctx_flat.is_cuda
+            and active_ctx_flat.device == device
+            and active_ctx_flat.dtype == torch.int32
+            and active_ctx_flat.is_contiguous()
+            and active_ctx_flat.numel() == count
+            and active_visible.is_cuda
+            and active_visible.device == device
+            and active_visible.dtype == torch.int32
+            and active_visible.is_contiguous()
+            and active_visible.numel() == count
+            and active_valid.is_cuda
+            and active_valid.device == device
+            and active_valid.dtype in (torch.bool, torch.uint8)
+            and active_valid.dim() == 2
+            and active_valid.shape == active_blocks.shape
+            and active_valid.stride(1) == 1
+            and (count <= 1 or active_valid.stride(0) >= page_capacity)
+            and (
+                active_masked is None
+                or (
+                    active_masked.is_cuda
+                    and active_masked.device == device
+                    and active_masked.dtype == torch.int32
+                    and active_masked.dim() == 2
+                    and active_masked.shape == active_blocks.shape
+                    and active_masked.stride(1) == 1
+                    and (count <= 1 or active_masked.stride(0) >= page_capacity)
+                )
+            )
             and (
                 schedule is None
                 or (
                     0 < num_sms <= 255
                     and schedule.is_cuda
+                    and schedule.device == device
                     and schedule.dtype == torch.int32
                     and schedule.is_contiguous()
-                    and schedule.numel() == (num_sms + 1) * 2
+                    and schedule.numel() >= (num_sms + 1) * 2
                 )
             )
-            and (not split_heads or request_context is not None)
+            and (
+                not split_heads
+                or (
+                    request_context is not None
+                    and request_context.is_cuda
+                    and request_context.device == device
+                    and request_context.dtype == torch.int32
+                    and request_context.is_contiguous()
+                    and request_context.numel() == (count // next_n)
+                )
+            )
         ):
             from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
@@ -3722,7 +3787,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 int(context_requests),
                 int(pages_per_source_page),
                 active_blocks,
-                active_context.view(-1),
+                active_ctx_flat,
                 active_visible,
                 active_valid,
                 active_masked,
@@ -3730,13 +3795,11 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 schedule,
                 int(next_n),
                 int(num_sms),
-                256,
+                _DEEPGEMM_SCHEDULE_SPLIT_KV,
                 bool(split_heads),
                 bool(get_env_enable_pdl()),
             )
-            if fused is not None:
-                fused[6] = True
-            return
+            return True
         if table.is_cuda and request_count > 0:
             from . import kernel
 
@@ -3753,7 +3816,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     active_valid,
                     active_masked,
                 )
-                return
+                return False
         if request_count == 0:
             active_blocks.zero_()
             active_visible.zero_()
@@ -3761,7 +3824,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             active_context.fill_(1)
             if active_masked is not None:
                 active_masked.zero_()
-            return
+            return False
         native = table.long()[:, :, None] * pages_per_source_page + torch.arange(
             pages_per_source_page, device=device
         )
@@ -3791,6 +3854,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             active_masked.copy_(
                 torch.where(unbacked, active_blocks | DEEPGEMM_MASKED_PAGE, active_blocks)
             )
+        return False
 
     @staticmethod
     def context_workspace_bytes_per_token(model_config) -> int:

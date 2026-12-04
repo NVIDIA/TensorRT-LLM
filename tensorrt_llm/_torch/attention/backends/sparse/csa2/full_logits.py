@@ -725,7 +725,13 @@ def _kernel_class():
     return FullLogitsKernel
 
 
-def full_logits_covers(count: int, next_n: int, heads: int, whole_batch: bool) -> bool:
+def full_logits_covers(
+    count: int,
+    next_n: int,
+    heads: int,
+    whole_batch: bool,
+    device: torch.device | int | None = None,
+) -> bool:
     """Whether a decode batch of ``count`` rows (``next_n`` per request) uses this SM103 kernel."""
     if not (
         whole_batch
@@ -737,29 +743,35 @@ def full_logits_covers(count: int, next_n: int, heads: int, whole_batch: bool) -
         and heads == HEADS
     ):
         return False
-    from tensorrt_llm._utils import get_sm_version
+    from .sm103_support import is_sm103_device
 
-    return get_sm_version() == 103
+    return is_sm103_device(device)
 
 
 def full_logits_applies(
     q: torch.Tensor, q_scale: torch.Tensor, weights: torch.Tensor, pages: torch.Tensor
 ) -> bool:
     """Whether the input tensor layouts match the TMA MXFP4 paged-logits contract."""
+    from .sm103_support import is_sm103_device
+
     rows = q.shape[0]
     return bool(
         rows > 0
         and q.is_cuda
+        and is_sm103_device(q.device)
         and q.dim() == 3
         and q.shape[1:] == (HEADS, 64)
         and q.dtype in (torch.int8, torch.uint8, torch.float8_e4m3fn)
         and q.is_contiguous()
+        and q_scale.device == q.device
         and q_scale.dtype == torch.int32
         and q_scale.numel() == rows * HEADS
         and q_scale.is_contiguous()
+        and weights.device == q.device
         and weights.dtype == torch.float32
         and weights.shape == (rows, HEADS)
         and weights.is_contiguous()
+        and pages.device == q.device
         and pages.dim() == 4
         and pages.shape[0] > 0
         and pages.shape[1] == PAGE_ROWS
@@ -768,6 +780,51 @@ def full_logits_applies(
         and pages.data_ptr() % 16 == 0
         and pages.stride(0) % 16 == 0
     )
+
+
+def full_logits_inputs_valid(
+    table: torch.Tensor,
+    context: torch.Tensor,
+    out_width: int,
+    rows: int,
+    num_reqs: int,
+    device: torch.device,
+    visible: torch.Tensor | None = None,
+    valid: torch.Tensor | None = None,
+) -> bool:
+    """Whether table, context, and optional mask tensors satisfy ``full_logits_`` preconditions."""
+    if not (
+        context.is_cuda
+        and context.device == device
+        and context.dtype == torch.int32
+        and context.is_contiguous()
+        and context.numel() >= rows
+        and table.is_cuda
+        and table.device == device
+        and table.dtype == torch.int32
+    ):
+        return False
+    if num_reqs == 1:
+        if not table.is_contiguous():
+            return False
+    elif table.dim() != 2 or table.shape[0] != num_reqs or table.stride(1) != 1:
+        return False
+    if valid is not None and visible is not None:
+        return bool(
+            valid.is_cuda
+            and valid.device == device
+            and valid.dim() == 2
+            and valid.stride(1) == 1
+            and valid.dtype in (torch.bool, torch.uint8)
+            and valid.shape[0] >= rows
+            and valid.shape[1] >= -(-out_width // PAGE_ROWS)
+            and visible.is_cuda
+            and visible.device == device
+            and visible.dtype == torch.int32
+            and visible.is_contiguous()
+            and visible.numel() >= rows
+        )
+    return True
 
 
 def page_tensor_map(pages: torch.Tensor) -> torch.Tensor:

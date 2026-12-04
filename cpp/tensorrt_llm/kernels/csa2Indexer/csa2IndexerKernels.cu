@@ -34,8 +34,10 @@ namespace
 using namespace detail;
 
 // ============================================================================
-// 1. TMA SparseTopK V2 (S25 champion: TMA1 + L2::evict_first + DIRECT_OUT)
-//    Zero-spill (48 regs), 100% bitwise exact Top-512 over 16384 BF16 logits.
+// 1. TMA Block-Mapped Sparse Top-K (SM103)
+//    Two-level 8-bit radix select over group minima (2048 groups of 8 BF16
+//    logits), then over elements of the winning groups; ties resolved lowest
+//    column first. Zero spills (48 regs), 100% bitwise exact Top-512 over 16384.
 // ============================================================================
 
 struct SparseTopkArgs
@@ -606,8 +608,9 @@ __global__ __launch_bounds__(256, 5) void sparseTopkBlocksKernel(SparseTopkArgs 
 }
 
 // ============================================================================
-// 2. MappedRadixTopK SM103 (cl22 single-CTA 512-thread 2-level 8-group champion)
-//    Zero cluster barriers, ~5 KB SMEM, 0 B spills, 100% bitwise exact.
+// 2. Single-CTA Mapped Radix Top-K (SM103)
+//    512-thread two-level 8-group radix select over up to 16384 BF16 scores
+//    with lowest-index tie breaking. Zero cluster barriers, ~5 KB SMEM, 0 spills.
 // ============================================================================
 
 struct MappedTopkArgs
@@ -1311,6 +1314,9 @@ bool isSupported()
     bool supported = (common::getSMVersion() == 103);
     if (supported)
     {
+        // All six SM103 CSA2 kernels are compiled into the same csa2_indexer_sm103_src
+        // object library with the same sm_103a architecture target, so probing one kernel
+        // verifies SM103 binary availability for the whole suite.
         cudaFuncAttributes attributes{};
         if (cudaFuncGetAttributes(&attributes, sparseTopkBlocksKernel<false>) != cudaSuccess)
         {
