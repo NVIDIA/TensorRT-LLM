@@ -2546,6 +2546,10 @@ class KVCacheManagerV2(BaseResourceManager):
     # Context-MLA admission token cap attached by KvCacheCreator after capacity
     # estimation; None when uncapped or before final sizing.
     fp8_ctx_mla_kv_len_cap: Optional[int] = None
+    # Monotonic counter bumped whenever expand_from_estimation() grows this
+    # manager's pools in place, so FMHA libraries that cache get_buffers()
+    # views per manager invalidate estimation-sized views.
+    pool_generation: int = 0
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -3797,7 +3801,7 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         self._reserve_guard_page()
         if not self._guard_page_by_layer:
-            raise RuntimeError("Could not recreate the KV cache guard page after sleep")
+            raise RuntimeError("Could not recreate the KV cache guard page")
 
     def _reserve_guard_page(self) -> None:
         """Diagnostic: park masked-out page-table entries on a page nobody owns.
@@ -5297,6 +5301,18 @@ class KVCacheManagerV2(BaseResourceManager):
         Configurations whose final manager would alter pool topology, tier
         membership, event/stats wiring, or subclass-owned storage fall back to
         the standard teardown-and-rebuild path.
+
+        Args:
+            kv_cache_config: Reconstructed final serving KV cache configuration.
+            kv_connector_manager: Active KV connector manager, if any.
+            enable_stats: Whether serving enables KV cache iteration statistics.
+            kv_events_config: Serving KV cache event publisher configuration.
+            cold_page_codec_provider: Optional cold-page codec provider for compression.
+            remote_donor: Optional remote memory donor attached to the final manager.
+
+        Returns:
+            ``True`` if this manager can safely expand in place via
+            :meth:`expand_from_estimation`; ``False`` to fall back to rebuild.
         """
         if type(self) is not KVCacheManagerV2:
             return False
@@ -5354,20 +5370,35 @@ class KVCacheManagerV2(BaseResourceManager):
     ) -> None:
         """Expand an estimation-phase V2 manager in place for serving.
 
-        All profiling requests must already be closed. Re-sizes the existing GPU
-        (and optional host) VMM pools to the final capacity without rebuilding
-        the native manager, preserving every pool's virtual base address.
+        Collective across ``self.mapping`` when ``world_size > 1``. Flushes
+        deferred closes, releases any temporary guard page, verifies all
+        non-reserved profiling KV caches are closed across every rank, resets
+        reuse state, and resizes the existing GPU (and optional host) VMM pools
+        to the final capacity without rebuilding the native manager, preserving
+        every pool's virtual base address. On GPU or host resize failure, rolls
+        back the failed tier's quota, leaves ``is_estimating_kv_cache`` True,
+        and raises ``RuntimeError`` on every rank.
+
+        Args:
+            kv_cache_config: Final serving KV cache configuration.
+            max_seq_len: Target maximum sequence length for serving.
         """
         if not self.is_estimating_kv_cache:
             raise RuntimeError("expand_from_estimation requires an estimation-phase manager")
 
         self.enable_deferred_close(False)
         guard_released = self.release_guard_page_for_sleep()
-        if self.kv_cache_map:
-            raise RuntimeError(
+        open_ids = sorted(self.kv_cache_map.keys() - _RESERVED_REQUEST_IDS)
+        _raise_on_every_rank(
+            RuntimeError(
                 "expand_from_estimation requires all profiling KV caches to be released; "
-                f"still open: {sorted(self.kv_cache_map)}"
+                f"still open: {open_ids[:8]}"
             )
+            if open_ids
+            else None,
+            self.mapping,
+            "Expanding the KV cache in place",
+        )
 
         # Discard any blocks cached during profiling and scrub any NaNs/Infs
         # written to the small estimation pages before expanding the pool.
@@ -5376,27 +5407,40 @@ class KVCacheManagerV2(BaseResourceManager):
 
         gpu_quota = self._resolve_gpu_quota_from_config(kv_cache_config)
         logger.info(
-            f"KVCacheManagerV2: expanding in place from estimation; "
-            f"device quota set to {gpu_quota / (1 << 30):.2f}GiB"
+            f"KVCacheManagerV2: expanding in place from estimation to a device quota of "
+            f"{gpu_quota / (1 << 30):.2f}GiB"
         )
 
         # Resize GPU tier (collective status sync when world_size > 1 so ranks
         # fail together rather than diverging on a partial-rank resize error).
         previous_gpu_quota = int(self.impl.get_quota(GPU_LEVEL))
-        gpu_resized = self.impl.resize(GPU_LEVEL, gpu_quota)
+        local_gpu_resized = bool(self.impl.resize(GPU_LEVEL, gpu_quota))
+        gpu_resized = local_gpu_resized
         if self.mapping.world_size > 1:
             gpu_resized = bool(
                 Distributed.get(self.mapping).allreduce(int(gpu_resized), op=ReduceOp.MIN)
             )
         if not gpu_resized:
             self.impl.resize(GPU_LEVEL, previous_gpu_quota)
+            if not local_gpu_resized:
+                raise RuntimeError(
+                    "KVCacheManagerV2: failed to resize GPU KV cache tier on this rank to "
+                    f"{gpu_quota / (1 << 30):.2f}GiB"
+                )
             raise RuntimeError(
-                f"KVCacheManagerV2: failed to resize GPU KV cache tier to {gpu_quota} bytes"
+                "KVCacheManagerV2: resizing GPU KV cache tier to "
+                f"{gpu_quota / (1 << 30):.2f}GiB failed on another rank; see the other ranks' logs."
             )
+
+        final_gpu_quota = int(self.impl.get_quota(GPU_LEVEL))
+        logger.info(
+            f"KV cache manager v2 device quota set to {final_gpu_quota / (1 << 30)}GiB "
+            "(expanded in place from estimation)"
+        )
 
         tiers = list(self.kv_cache_manager_py_config.cache_tiers)
         tiers[0] = GpuCacheTierConfig(
-            quota=int(self.impl.get_quota(GPU_LEVEL)),
+            quota=final_gpu_quota,
             enable_locality_domains=getattr(tiers[0], "enable_locality_domains", False),
         )
 
@@ -5436,23 +5480,32 @@ class KVCacheManagerV2(BaseResourceManager):
             # GPU quota; keep the existing minimal estimation host tier since
             # resize() cannot remove an already-created tier.
             if target_host_quota > 0 and target_host_quota != current_host_quota:
-                host_resized = self.impl.resize(CACHE_LEVEL1, target_host_quota)
+                local_host_resized = bool(self.impl.resize(CACHE_LEVEL1, target_host_quota))
+                host_resized = local_host_resized
                 if self.mapping.world_size > 1:
                     host_resized = bool(
                         Distributed.get(self.mapping).allreduce(int(host_resized), op=ReduceOp.MIN)
                     )
                 if not host_resized:
                     self.impl.resize(CACHE_LEVEL1, current_host_quota)
+                    if not local_host_resized:
+                        raise RuntimeError(
+                            "KVCacheManagerV2: failed to resize host KV cache tier on this rank "
+                            f"to {target_host_quota / (1 << 30):.2f}GiB"
+                        )
                     raise RuntimeError(
-                        "KVCacheManagerV2: failed to resize host KV cache tier to "
-                        f"{target_host_quota} bytes"
+                        "KVCacheManagerV2: resizing host KV cache tier to "
+                        f"{target_host_quota / (1 << 30):.2f}GiB failed on another rank; "
+                        "see the other ranks' logs."
                     )
                 logger.info(
-                    "KVCacheManagerV2: resized host cache quota to "
-                    f"{self.impl.get_quota(CACHE_LEVEL1) / (1 << 30):.2f}GiB"
+                    "KV cache manager v2 host cache quota set to "
+                    f"{self.impl.get_quota(CACHE_LEVEL1) / (1 << 30):.2f}GiB "
+                    "(expanded in place from estimation)"
                 )
             tiers[1] = HostCacheTierConfig(quota=int(self.impl.get_quota(CACHE_LEVEL1)))
 
+        self.pool_generation += 1
         self.kv_cache_manager_py_config = replace(
             self.kv_cache_manager_py_config,
             cache_tiers=tiers,

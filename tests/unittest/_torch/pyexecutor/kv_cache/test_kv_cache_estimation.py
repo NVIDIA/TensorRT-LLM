@@ -3400,7 +3400,7 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
 
         mgr.kv_cache_manager_py_config = _FakeConfig(cache_tiers=tiers)
 
-        def _resize(level, quota):
+        def _resize(level: int, quota: int) -> bool:
             quotas[level] = int(quota)
             return True
 
@@ -3505,7 +3505,7 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
     orig_host_quota = fail_mgr.impl.get_quota(CACHE_LEVEL1)
     host_resize_calls: list[tuple[int, int]] = []
 
-    def _fail_host_grow(level, quota):
+    def _fail_host_grow(level: int, quota: int) -> bool:
         if level == CACHE_LEVEL1:
             host_resize_calls.append((level, int(quota)))
             return int(quota) == orig_host_quota
@@ -3581,7 +3581,7 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
     )
     pool_attempts = [0]
 
-    def _flaky_pools():
+    def _flaky_pools() -> bool:
         pool_attempts[0] += 1
         if pool_attempts[0] == 1:
             raise RuntimeError("pool teardown boom")
@@ -3605,12 +3605,30 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         kv_mgr2.shutdown.assert_called_once()
 
     # 4. KvCacheCreator.can_reuse_kv_cache_manager_after_estimation rejects
-    #    sleep_config (so final KV tensors are captured under KV_CACHE tag) and
-    #    expand_managers wires final max_seq_len and fp8 MLA cap.
+    #    sleep_config and disagg+PP+block_reuse, accepts plain non-disagg V2,
+    #    and expand_managers wires final max_seq_len, pool_generation, and fp8 MLA cap.
     creator = object.__new__(KvCacheCreator)
     creator._skip_est = False
     creator._is_kv_cache_manager_v2 = True
-    creator._llm_args = SimpleNamespace(sleep_config=object(), kv_cache_compression_config=None)
+    creator._is_disagg = False
+    creator._mapping = Mapping(world_size=2, pp_size=2)
+    creator._is_encoder_decoder = lambda: False
+    creator._should_create_separate_draft_kv_cache = lambda: False
+    creator._speculative_config = None
+    creator._pool_ratio_in = None
+    creator._avg_seq_len_in = None
+    creator._max_kv_tokens_in = None
+    creator._kv_connector_manager = None
+    creator._remote_donor = None
+    creator._enable_kv_cache_stats = lambda: False
+    creator._model_engine = SimpleNamespace(
+        model=SimpleNamespace(model_config=SimpleNamespace(pretrained_config=SimpleNamespace()))
+    )
+    creator._llm_args = SimpleNamespace(
+        sleep_config=object(),
+        kv_cache_compression_config=None,
+        kv_cache_config=SimpleNamespace(kv_events_config=None),
+    )
     creator._kv_cache_config = base_cfg
     creator._fp8_ctx_mla_kv_len_cap = 4096
     creator._max_seq_len = 256
@@ -3618,9 +3636,75 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
     mgr2 = _make_v2_stub(with_host_tier=False)
     resources = {ResourceManagerType.KV_CACHE_MANAGER: mgr2}
     assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is False
-    creator.expand_managers(resources, final_max_seq_len=1024)
+
+    # Disagg + PP>1 + block_reuse must fall back to rebuild (DisaggPPTerminationHandler
+    # leaves profiling caches open); non-disagg with same PP>1 passes the gate.
+    creator._llm_args.sleep_config = None
+    creator._is_disagg = True
+    assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is False
+    creator._is_disagg = False
+    with patch(
+        "tensorrt_llm._torch.pyexecutor._util._derive_v2_layer_type_attention_windows",
+        return_value=None,
+    ):
+        assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is True
+
+    # Pool generation bump invalidates cached FMHA pool views on the same manager object.
+    from tensorrt_llm._torch.attention.backends.fmha.beam_shared_prefix import BeamSharedPrefixFmha
+    from tensorrt_llm._torch.attention.backends.fmha.flash_attn4_generation import (
+        FlashAttn4GenerationFmha,
+    )
+    from tensorrt_llm._torch.attention.backends.fmha.sampling_shared_prefix import (
+        SamplingSharedPrefixFmha,
+    )
+
+    class _AttnStub(SimpleNamespace):
+        pass
+
+    attn_stub = _AttnStub(layer_idx=0)
+    page_count = [16]
+    mgr2.get_buffers = lambda _layer, kv_layout="HND": torch.empty(
+        (page_count[0], 2, 1, 32, 64), device="meta"
+    )
+    fmha_meta = SimpleNamespace(kv_cache_manager=mgr2)
+    bsp = object.__new__(BeamSharedPrefixFmha)
+    bsp._attn_ref = weakref.ref(attn_stub)
+    bsp._pool_views = {}
+    bsp._layout = None
+    bsp._pool_manager = None
+    bsp._pool_generation = -1
+    bsp._refresh_manager(fmha_meta)
+    assert bsp._pool_view(fmha_meta).size(0) == 16
+
+    fa4 = object.__new__(FlashAttn4GenerationFmha)
+    fa4._attn_ref = weakref.ref(attn_stub)
+    fa4._pool_views = {}
+    fa4._pool_manager = None
+    fa4._pool_generation = -1
+    assert fa4._pool_view(fmha_meta).size(0) == 16
+
+    ssp = object.__new__(SamplingSharedPrefixFmha)
+    ssp._pool_views = {}
+    ssp._layout = None
+    ssp._manager_ref = None
+    ssp._pool_generation = -1
+    ssp._bind_manager(fmha_meta)
+    ssp._pool_views[0] = mgr2.get_buffers(0)
+
+    # Clamping stub verifies max_seq_len and max_blocks_per_seq follow post-expansion capacity.
+    mgr2.impl.clamp_max_seq_len_for_mem = lambda _bs, upper: min(float(upper), 1500.0)
+    page_count[0] = 256
+    creator.expand_managers(resources, final_max_seq_len=2048)
     assert resources[ResourceManagerType.KV_CACHE_MANAGER] is mgr2
     assert mgr2.is_estimating_kv_cache is False
-    assert mgr2.max_seq_len == 1024
-    assert creator._max_seq_len == 1024
+    assert mgr2.pool_generation == 1
+    assert mgr2.max_seq_len == 1500 and isinstance(mgr2.max_seq_len, int)
+    assert mgr2.max_blocks_per_seq == 48
+    assert creator._max_seq_len == 1500
     assert mgr2.fp8_ctx_mla_kv_len_cap == 4096
+
+    bsp._refresh_manager(fmha_meta)
+    assert bsp._pool_view(fmha_meta).size(0) == 256
+    assert fa4._pool_view(fmha_meta).size(0) == 256
+    ssp._bind_manager(fmha_meta)
+    assert ssp._pool_views == {}
