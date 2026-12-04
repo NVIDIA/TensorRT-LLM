@@ -2210,13 +2210,13 @@ class Sender(SenderBase):
                 self._send_aux_failed(write_meta)
             return
         aux_task = write_meta.task
+        assert isinstance(aux_task, AuxSendTask)
         if session.aux_task is not aux_task:
             # A queued result may outlive its session and the wire ID may be reused.
             # Only settle the original task; the replacement owns its own publication.
             if owned:
                 aux_task.retire_unsubmitted_physical_operation(write_meta.peer_rank)
             return
-        assert isinstance(aux_task, AuxSendTask)
         if not owned:
             with session.lock:
                 peer = write_meta.peer_rank
@@ -4762,10 +4762,9 @@ class Receiver(ReceiverBase):
             if message[2:] == [b"FAILED"]:
                 # Failure intent is not proof that the published writers have retired.
                 session.record_recovery_failure(RuntimeError("CTX transfer agent unavailable"))
-            if session._enforce_physical_ownership:
-                session.cancel_local(by_peer=True)
-            else:
-                session.cancel(by_peer=True)
+            session.cancel_local(
+                by_peer=True, defer_notification=not session._enforce_physical_ownership
+            )
 
     def _process_kv_agent_result(self, _send_id: bytes, message: list[bytes]):
         if message[0] != MessageType.KV_AGENT_RESULT:
@@ -4921,6 +4920,7 @@ class RxSession(RxSessionBase):
         self._aux_cancel_tokens: dict[str, bytes] = {}
         self._cancelled_sender_endpoints: set[str] = set()
         self._cancel_notification_started = False
+        self._cancel_notification_pending = False
         # Serialize REQUEST_DATA publication with cancellation notification
         # without holding the session state lock across a potentially blocking
         # network send. The ordering is publication -> cancellation whenever
@@ -5410,6 +5410,8 @@ class RxSession(RxSessionBase):
                 logger.error(detail)
                 task.fail(RuntimeError(detail))
                 if self._need_aux and self._aux_buffer is not None:
+                    # Only the executor may send CANCEL on the REQUEST_DATA socket.
+                    self._cancel_notification_pending = True
                     self._aux_status = TaskStatus.ERROR
                     self._release_aux_slot_locked()
                 if self._terminal_status is None:  # Don't overwrite CANCELLED with ERROR
@@ -5423,10 +5425,6 @@ class RxSession(RxSessionBase):
                 and all(piece.status == TaskStatus.TRANSFERRED for piece in self._kv_tasks)
             ):
                 self._aux_wait_deadline = time.monotonic() + self._timeout_s
-        if status is AgentResult.FAILED and self._need_aux and self._aux_buffer is not None:
-            # Dropping the local AUX slot cannot fence a native KV write. Ask
-            # the peer for its quiescence proof before reclaiming KV pages.
-            self.notify_cancel(nonblocking=True)
 
     def _expire_aux_wait(self) -> None:
         with self.lock:
@@ -5622,8 +5620,8 @@ class RxSession(RxSessionBase):
     def committed_failure(self) -> bool:
         return self._logical_outcomes.failed
 
-    def cancel_local(self, by_peer: bool = False) -> bool:
-        """Commit cancellation under the same lock used for publication."""
+    def cancel_local(self, by_peer: bool = False, *, defer_notification: bool = False) -> bool:
+        """Commit cancellation and optionally leave peer notification to the executor."""
         retirement = getattr(self, "_retirement", None)
         if retirement is not None:
             retirement.request_drain("peer cancellation" if by_peer else "cancellation")
@@ -5632,6 +5630,8 @@ class RxSession(RxSessionBase):
             # The logical arbiter preserves whichever outcome already committed.
             if self._terminal_status == SessionStatus.CANCELLED:
                 return False
+            if defer_notification:
+                self._cancel_notification_pending = True
             already_completed = self.status == SessionStatus.TRANSFERRED
             self._logical_outcomes.cancel(by_peer)
             self._terminal_status = SessionStatus.CANCELLED
@@ -5650,38 +5650,44 @@ class RxSession(RxSessionBase):
                     task.fail(exc)
             return True
 
-    def capture_cancel_targets(self) -> set[str]:
-        with self.lock:
-            return set(self._sender_endpoints)
+    def progress_cancel_notification(self) -> None:
+        """Flush listener requests and retry unsent endpoints on the executor's socket owner."""
+        if self._cancel_notification_pending:
+            self.notify_cancel(nonblocking=True)
 
     def notify_cancel(
         self, sender_endpoints: Optional[set[str]] = None, *, nonblocking: bool = False
     ) -> None:
-        """Notify writers after publication, retaining unsent endpoints for retry.
+        """Send cancellation after request publication, once per endpoint that accepts it.
 
         Args:
             sender_endpoints: Explicit targets or the session's published writers.
-            nonblocking: Do not wait for publication serialization or socket capacity.
+            nonblocking: Defer on publication contention or socket backpressure.
         """
         if not self._publication_lock.acquire(blocking=not nonblocking):
+            with self.lock:
+                self._cancel_notification_pending = True
             return
         try:
-            if sender_endpoints is None:
-                sender_endpoints = self.capture_cancel_targets()
             with self.lock:
+                if self._closed:
+                    return
+                targets = self._sender_endpoints if sender_endpoints is None else sender_endpoints
+                remaining = targets - self._cancelled_sender_endpoints
                 self._cancel_notification_started = True
-            if self._enforce_physical_ownership:
-                sender_endpoints = sender_endpoints - self._cancelled_sender_endpoints
+                self._cancel_notification_pending = bool(remaining)
             if nonblocking:
                 sent = self._receiver.send_cancel_to_senders(
-                    self.disagg_request_id, sender_endpoints, nonblocking=True
+                    self.disagg_request_id, remaining, nonblocking=True
                 )
             else:
-                sent = self._receiver.send_cancel_to_senders(
-                    self.disagg_request_id, sender_endpoints
+                sent = self._receiver.send_cancel_to_senders(self.disagg_request_id, remaining)
+            with self.lock:
+                if sent:
+                    self._cancelled_sender_endpoints.update(sent)
+                self._cancel_notification_pending = bool(
+                    remaining - self._cancelled_sender_endpoints
                 )
-            if self._enforce_physical_ownership and sent:
-                self._cancelled_sender_endpoints.update(sent)
         finally:
             self._publication_lock.release()
 
