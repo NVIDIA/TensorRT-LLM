@@ -1299,10 +1299,10 @@ def _tep_finar_mode() -> str:
     """`TEP_FINAR_ENV`: "" (unset, empty, 0), "publish" (1) or "early"; ValueError otherwise."""
     raw = os.environ.get(TEP_FINAR_ENV, "")
     value = raw.strip().lower()
-    if value in ("", "0"):
+    if value in ("0", "off", "false", "no"):
         return ""
-    if value in ("1", "early"):
-        return "publish" if value == "1" else "early"
+    if value in ("", "1", "early"):
+        return "early" if value == "early" else "publish"
     raise ValueError(f"{TEP_FINAR_ENV}={raw!r}: expected 0, 1 or early")
 
 
@@ -1466,9 +1466,9 @@ def _out_proj_mode() -> str:
     """`DP_OUT_PROJ_BF16_ENV`: "" (unset, empty, an off spelling), "1", "gdn" or "all"."""
     raw = os.environ.get(DP_OUT_PROJ_BF16_ENV, "")
     value = raw.strip().lower()
-    if not value or value in _SWITCH_OFF:
+    if value in _SWITCH_OFF:
         return ""
-    if value in _SWITCH_ON:
+    if not value or value in _SWITCH_ON:
         return "1"
     if value in ("gdn", "all"):
         return value
@@ -1503,7 +1503,8 @@ def _out_proj_build(core, device) -> dict | None:
         or core.w[n].data_ptr() % 16
     ]
     if not _dp_decode_rank(core, device) or bad:
-        logger.warning(
+        if os.environ.get(DP_OUT_PROJ_BF16_ENV, "").strip():
+            logger.warning(
             f"{DP_OUT_PROJ_BF16_ENV} is set but ignored: it serves a dep4 / dep8 rank on SM103 "
             f"whose output projections are bf16 {_OUT_PROJ_GEOM[0]} x {_OUT_PROJ_GEOM[1]} "
             f"weights without another decode copy ({len(bad)} are not)"
@@ -4432,7 +4433,7 @@ def _dp_router_front_build(core, layers, device) -> "_DpRouterFront | None":
     releasing gather and the bf16 router of every graph row count in range are compiled now (no
     serving step or capture meets a compile) and each router row count is checked against the
     fp32 product of layer 0's router. Collective: the group engages together or not at all."""
-    if not _switch(DP_ROUTER_FRONT_ENV):
+    if not _switch(DP_ROUTER_FRONT_ENV, default=True):
         return None
     why = ""
     trip = core._lamport_trip
@@ -4445,7 +4446,8 @@ def _dp_router_front_build(core, layers, device) -> "_DpRouterFront | None":
     elif torch.cuda.get_device_capability(device) != archs.SM_103:
         why = "it serves SM103 only"
     if why:
-        logger.warning(f"{DP_ROUTER_FRONT_ENV} is set but ignored: {why}")
+        if os.environ.get(DP_ROUTER_FRONT_ENV, "").strip():
+            logger.warning(f"{DP_ROUTER_FRONT_ENV} is set but ignored: {why}")
         return None
     per_batch = core.dp_size * core.max_verify_rows
     sizes = getattr(core.model_config, "cuda_graph_batch_sizes", None) or ()
@@ -4479,7 +4481,8 @@ def _dp_router_front_build(core, layers, device) -> "_DpRouterFront | None":
 
     errors = [e for e in Distributed.get(core.mapping).tp_allgather(error) if e]
     if errors or not (rows or release):
-        logger.warning(
+        if os.environ.get(DP_ROUTER_FRONT_ENV, "").strip():
+            logger.warning(
             f"{DP_ROUTER_FRONT_ENV} is set but not engaged at rank {core.dp_rank}: "
             f"{errors[0] if errors else 'no CUDA-graph row count in either range'}"
         )
@@ -4577,7 +4580,7 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
         return None
     # Host values every rank of the group shares: the ranks decline together.
     why = None
-    if not core.tep_fast:
+    if not getattr(core, "tep_fast", False):
         why = f"it needs a tep4 rank with {TEP_FAST_DECODE_ENV} on"
     elif core.mapping.is_multi_node():
         why = "the TP group spans nodes"
@@ -4592,7 +4595,8 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
                 f"{_TEP_FINAR.MAX_ROWS} on every rank"
             )
     if why is not None:
-        logger.warning(f"{TEP_FINAR_ENV} is set but ignored: {why}")
+        if os.environ.get(TEP_FINAR_ENV, "").strip():
+            logger.warning(f"{TEP_FINAR_ENV} is set but ignored: {why}")
         return None
     st = core._route_front
     import torch.distributed as dist
@@ -5555,7 +5559,7 @@ def _sparse_gqa_decode(core, kv, q, block_table, selected, req_idx, tpb, gate, p
         # A tep4 shard the op's table leaves out names its reach, so the first call compiles
         # every plan up to it (`_TEP_SPLITK_MAX_ROWS`) and no later row count compiles one.
         cap = None
-        if core.tep_fast:
+        if getattr(core, "tep_fast", False):
             cap = _TEP_SPLITK_MAX_ROWS.get((q.shape[1], kv.k.shape[1], kv.k.dtype))
         return qsa_sparse_gqa_splitk_cute(
             q, kv.k, kv.v, block_table, selected, req_idx, tpb, core.softmax_scale, gate,
