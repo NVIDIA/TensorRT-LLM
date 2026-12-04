@@ -1424,6 +1424,8 @@ def test_mla_context_wrapper_reuses_plan_and_updates_chunk_offsets(
     kv_width = num_heads * (attn.qk_nope_head_dim + v_head_dim)
     v = torch.empty(9, kv_width, dtype=q.dtype)[:, num_heads * attn.qk_nope_head_dim :]
     qo_indptr = torch.tensor([0, 2, 5], dtype=torch.int32)
+    q_lens = torch.tensor([2, 3], dtype=torch.int32)
+    kv_lens = torch.tensor([4, 5], dtype=torch.int32)
     output = torch.empty(5, num_heads, v_head_dim, dtype=q.dtype)
     stats = torch.empty(5, num_heads, 2) if store_softmax_stats else None
     helix = store_softmax_stats
@@ -1431,6 +1433,8 @@ def test_mla_context_wrapper_reuses_plan_and_updates_chunk_offsets(
         helix_position_offsets=torch.empty(5, dtype=torch.int32) if helix else None,
         helix_context_local_slots=torch.empty(5, dtype=torch.int32) if helix else None,
         mla_prepare_ctx_cu_seqlens=lambda: qo_indptr,
+        seq_lens=q_lens,
+        kv_lens_runtime=kv_lens,
         max_seq_len=4096,
         kv_cache_block_offsets=torch.empty(2, 2, 64, dtype=torch.int32),
         host_kv_cache_pool_pointers=torch.empty(1),
@@ -1469,8 +1473,12 @@ def test_mla_context_wrapper_reuses_plan_and_updates_chunk_offsets(
     first_kv_offsets = wrapper.run.call_args.args[4].clone()
     params.sequence_lengths.copy_(torch.tensor([3, 6], dtype=torch.int32))
     qo_indptr.copy_(torch.tensor([0, 3, 5], dtype=torch.int32))
+    q_lens.copy_(torch.tensor([3, 2], dtype=torch.int32))
+    kv_lens.copy_(torch.tensor([3, 6], dtype=torch.int32))
     fmha.run_mla_context(params)
     assert factory.call_count == wrapper.plan.call_count == 1
+    causal = mask == PredefinedAttentionMask.CAUSAL
+    assert wrapper.plan.call_args.kwargs["has_q_offset"] is causal
     assert len(fmha._mla_context_plan_profiles) == 1
     profile = next(iter(fmha._mla_context_plan_profiles))
     recorded = asdict(profile)
