@@ -147,7 +147,7 @@ def _load(source: bytes, expected_hash: str) -> _LoadedCandidate:
     module.__file__ = filename
     sys.modules[name] = module
     try:
-        exec(code, vars(module))
+        exec(code, vars(module))  # nosec B102
         forward = _entry(module, "forward", required=True)
         prepare = _entry(module, "prepare")
         cleanup = _entry(module, "cleanup")
