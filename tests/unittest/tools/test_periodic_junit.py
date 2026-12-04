@@ -92,7 +92,7 @@ class _Item:
         self._marker = marker
 
     def get_closest_marker(self, name: str) -> _Marker | None:
-        return self._marker
+        return self._marker if name == "timeout" else None
 
 
 class _Report:
@@ -107,7 +107,7 @@ def _close(reporter: PeriodicJUnitXML) -> None:
     """Stop the watchdog and close the sidecar file."""
     # Timer.cancel() only stops a callback that has not started yet, so capture the
     # timer before _cancel_hang_timer() drops the reference and join it -- otherwise
-    # an in-flight _dump_hang() would write into the file closed below.
+    # an in-flight dump_hang() would write into the file closed below.
     timer = reporter._hang_timer
     reporter._cancel_hang_timer()
     if timer is not None:
@@ -171,7 +171,7 @@ def test_hang_dumps_traceback(
 
     content = _read(reporter._hang_traceback_path())
     assert "hang watchdog fired for pkg/test_x.py::test_y" in content
-    assert "_dump_hang" in content
+    assert "dump_hang" in content
     assert "test_hang_dumps_traceback" in content
     assert "hang watchdog fired" not in capfd.readouterr().err
 
@@ -232,10 +232,10 @@ def test_hang_dump_reaches_stderr_when_sidecar_fails(
     reporter = make_reporter()
     assert reporter._hang_file is not None
     reporter._hang_file.close()
-    reporter._dump_hang("pkg/test_x.py::test_y")
+    reporter.dump_hang("pkg/test_x.py::test_y")
     stderr = capfd.readouterr().err
     assert "hang watchdog fired for pkg/test_x.py::test_y" in stderr
-    assert "_dump_hang" in stderr
+    assert "dump_hang" in stderr
     assert 'File "' in stderr
 
 
@@ -324,6 +324,72 @@ def test_logstart_records_test_before_reports(
     assert (tmp_path / "unfinished_test.txt").read_text() == "test_example.py::test_setup\n"
     assert reporter.pending_reports == []
     assert not Path(reporter.xmlpath).exists()
+
+
+def test_logstart_keeps_records_from_other_processes(
+    unfinished_reporter: PeriodicJUnitXML, tmp_path: Path
+) -> None:
+    reporter = unfinished_reporter
+    unfinished = tmp_path / "unfinished_test.txt"
+    # The outer pytest records the wrapper test before starting the inner run.
+    unfinished.write_text("test_unittests.py::test_unittests_v2[unittest/x]\n")
+
+    reporter.pytest_runtest_logstart("test_example.py::test_inner", None)
+
+    assert unfinished.read_text().splitlines() == [
+        "test_unittests.py::test_unittests_v2[unittest/x]",
+        "test_example.py::test_inner",
+    ]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["unfinished_test.txt"]
+
+
+def test_logstart_creates_missing_unfinished_file_and_directory(
+    make_reporter: ReporterFactory, tmp_path: Path
+) -> None:
+    unfinished = tmp_path / "nested" / "unfinished_test.txt"
+    reporter = make_reporter(
+        dump_hang_traceback=False,
+        save_unfinished_test=True,
+        unfinished_test_path=str(unfinished),
+    )
+
+    reporter.pytest_runtest_logstart("test_example.py::test_first", None)
+
+    assert unfinished.read_text() == "test_example.py::test_first\n"
+
+
+def test_logstart_records_after_invalid_utf8(
+    unfinished_reporter: PeriodicJUnitXML, tmp_path: Path
+) -> None:
+    reporter = unfinished_reporter
+    unfinished = tmp_path / "unfinished_test.txt"
+    damaged = b"test_example.py::test_other\n\xe4\xb8"
+    unfinished.write_bytes(damaged)
+
+    reporter.pytest_runtest_logstart("test_example.py::test_next", None)
+
+    assert unfinished.read_bytes() == damaged + b"test_example.py::test_next\n"
+
+
+def test_logstart_write_failure_warns_and_keeps_file(
+    unfinished_reporter: PeriodicJUnitXML,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture,
+) -> None:
+    reporter = unfinished_reporter
+    unfinished = tmp_path / "unfinished_test.txt"
+    unfinished.write_text("test_example.py::test_other\n")
+
+    def fail_replace(src: str, dst: str) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    reporter.pytest_runtest_logstart("test_example.py::test_next", None)
+
+    assert unfinished.read_text() == "test_example.py::test_other\n"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["unfinished_test.txt"]
+    assert "Error writing unfinished test test_example.py::test_next" in capfd.readouterr().out
 
 
 def test_publication_clears_completed_but_preserves_active(

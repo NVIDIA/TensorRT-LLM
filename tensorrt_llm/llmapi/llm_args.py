@@ -4821,6 +4821,16 @@ class DSparkDecodingConfig(DecodingBaseConfig):
         "decode pass over context and block, on SM100/SM103/SM107. Which "
         "kernel each name selects: MLADSparkForCausalLM.")
 
+    # Checkpoint adapters own the model-specific draft metadata. These runtime
+    # attributes travel with the resolved config but are not public arguments.
+    _draft_model_config: Optional[dict] = PrivateAttr(default=None)
+    _draft_weights_in_target: bool = PrivateAttr(default=False)
+
+    @property
+    def needs_separate_draft_weights(self) -> bool:
+        # Weight ownership is independent of the worker and its KV-cache layout.
+        return not self._draft_weights_in_target
+
     @model_validator(mode="after")
     def validate_ancestral_draft_sampling(self) -> "DSparkDecodingConfig":
         """Ancestral drafting acts only on rejection-sampled drafts."""
@@ -5352,8 +5362,10 @@ class MemoryMonitorConfig(StrictBaseModel):
     mode: Literal["off", "oom", "full"] = Field(
         default="oom",
         description="'oom' reports out-of-memory errors that the executor's "
-        "own error handling sees, with component rows for a matching PyTorch snapshot; 'full' also "
-        "records startup, reports when it completes, compares later reports "
+        "own error handling sees (including matching PyTorch allocator "
+        "failures escaping startup), with component rows for a matching "
+        "PyTorch snapshot; 'full' also records startup tags and live-block "
+        "Python stacks, reports when startup completes, compares later reports "
         "with that point and reports out-of-memory errors seen anywhere in "
         "the process; 'off' produces no reports on its own. YAML's unquoted "
         "off and on (booleans) and 0 and 1 are read as 'off' and 'full'. "
@@ -5365,11 +5377,12 @@ class MemoryMonitorConfig(StrictBaseModel):
         "below the job's world size. Overridden by TLLM_MEM_MONITOR_RANKS.")
     record_stacks: bool = Field(
         default=False,
-        description="In 'full' mode, record the Python stack of every live "
-        "PyTorch allocation so that unattributed PyTorch memory is broken "
-        "down by the code that allocated it. Slows every PyTorch allocation; "
-        "meant for reproducing a problem. Overridden by "
-        "TLLM_MEM_MONITOR_STACKS.")
+        description="In 'full' mode, continue recording the Python stack of "
+        "every live PyTorch allocation while serving (live startup allocations "
+        "already carry Python stacks in full mode) so that unattributed "
+        "PyTorch memory is broken down by the code that allocated it. Slows "
+        "every PyTorch allocation while serving; meant for reproducing a "
+        "problem. Overridden by TLLM_MEM_MONITOR_STACKS.")
     periodic_report_interval_s: Optional[float] = Field(
         default=None,
         ge=_MEMORY_MONITOR_MIN_PERIODIC_INTERVAL_S,
@@ -10339,6 +10352,9 @@ class TorchLlmArgs(BaseLlmArgs):
                 if not spec_cfg.max_draft_len:
                     raise ValueError("DSpark max_draft_len must be > 0; got "
                                      f"{spec_cfg.max_draft_len}")
+                from .._torch.models.checkpoints.dspark_config import \
+                    resolve_dspark_checkpoint
+                resolve_dspark_checkpoint(spec_cfg, self.model)
                 # Same convention as MTP (see resolve_mtp_checkpoint_source):
                 # an unset speculative_model means "the draft lives in the
                 # target checkpoint". For DSpark that is the embedded
