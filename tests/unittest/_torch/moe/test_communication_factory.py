@@ -915,3 +915,25 @@ def test_deepep_low_latency_aligns_native_capacity(monkeypatch, ep_size, tokens,
     assert out_slots[tokens:].eq(ep_size).all()
     comm.combine(dispatched, all_rank_max_num_tokens=tokens)
     assert native.low_latency_combine.call_args.args[0].shape == received.shape
+
+
+def test_deepep_adapter_free_placeholders_cover_aligned_capacity():
+    from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep_low_latency import DeepEPLowLatency
+
+    comm = DeepEPLowLatency.__new__(DeepEPLowLatency)
+    comm.mapping = SimpleNamespace(moe_ep_size=2)
+    comm.deep_ep_max_num_tokens = 3
+    comm._adapter_free_placeholder_cache = {}
+    received = torch.ones(1, 8, 32, dtype=torch.bfloat16)
+    counts = torch.tensor([3], dtype=torch.int32)
+
+    hidden, scales, slots, final_scales = comm._modify_output_to_adapt_fused_moe(
+        received, None, counts, torch.float32, remove_adapter=True
+    )
+
+    assert hidden.shape == (8, 32)
+    assert scales is None
+    assert slots.shape == final_scales.shape == (8, 1)
+    assert slots.dtype == torch.int32
+    assert torch.all(slots == -1)
+    torch.testing.assert_close(final_scales, torch.ones(8, 1))
