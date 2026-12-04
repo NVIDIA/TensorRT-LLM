@@ -3185,7 +3185,8 @@ class PyExecutor:
             from tensorrt_llm._torch.custom_ops.torch_custom_ops import \
                 MoERunner
             MoERunner.clear_all_workspaces()
-        self._close_forward_hot_reload()
+        if getattr(self, "_forward_hot_reload", None) is not None:
+            self._close_forward_hot_reload()
         # Release CUDA graphs before resource managers free their GPU memory.
         # Resource managers (e.g. SuffixAutomatonManager) allocate GPU workspace
         # that is referenced by raw pointers inside captured CUDA graphs.  If
