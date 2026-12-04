@@ -338,6 +338,8 @@ class BreakableCUDAGraphCapture:
             _install_wait_stream_hook()
             stack.callback(_uninstall_wait_stream_hook)
             stack.enter_context(nccl_window_graph_owner(self._pool))
+            # Finalizing a dead CUDAGraph during capture invalidates it; enter before
+            # _begin_new_segment() so __exit__ restores GC only after _end_current_segment().
             stack.enter_context(defer_capture_gc())
             if self._stream is not None:
                 stack.enter_context(torch.cuda.stream(self._stream))

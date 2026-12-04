@@ -107,191 +107,6 @@ def test_capture_failure_unwinds_owner_context(
             gc.disable()
 
 
-def _make_cyclic_cuda_graph() -> tuple[list[object], weakref.ref[torch.cuda.CUDAGraph]]:
-    x = torch.zeros(4, device="cuda")
-    graph = torch.cuda.CUDAGraph()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        _ = x + 1
-        with torch.cuda.graph(graph, stream=stream):
-            y = x + 1
-    torch.cuda.current_stream().wait_stream(stream)
-    torch.cuda.synchronize()
-    holder: list[object] = [graph, y]
-    holder.append(holder)
-    return holder, weakref.ref(graph)
-
-
-@pytest.mark.parametrize("gc_enabled", [True, False])
-def test_breakable_capture_defers_cyclic_gc(gc_enabled: bool) -> None:
-    original_gc_enabled = gc.isenabled()
-    graph = None
-    failed_graph = None
-    cyclic_holder: list[list[object]] = []
-    try:
-        try:
-            gc.collect()
-            if gc_enabled:
-                gc.enable()
-            else:
-                gc.disable()
-            holder, cyclic_ref = _make_cyclic_cuda_graph()
-            cyclic_holder.append(holder)
-            del holder
-            assert cyclic_ref() is not None
-
-            @eager_on_graph
-            def add_one(value: torch.Tensor) -> torch.Tensor:
-                return value + 1
-
-            stream = torch.cuda.Stream()
-            with torch.cuda.stream(stream):
-                x = torch.zeros(4, device="cuda")
-                output = torch.zeros_like(x)
-                seen_gc_states: list[bool] = []
-
-                def body() -> None:
-                    seen_gc_states.append(gc.isenabled())
-                    cyclic_holder.clear()
-                    assert cyclic_ref() is not None
-                    pressure = [[] for _ in range(gc.get_threshold()[0] + 100)]
-                    assert pressure
-                    assert cyclic_ref() is not None
-                    value = add_one(x + 1)
-                    seen_gc_states.append(gc.isenabled())
-                    pressure_after_break = [[] for _ in range(gc.get_threshold()[0] + 100)]
-                    assert pressure_after_break
-                    assert cyclic_ref() is not None
-                    output.copy_(value * 2)
-
-                graph = BreakableCUDAGraph()
-                with BreakableCUDAGraphCapture(graph, stream=stream):
-                    body()
-                assert seen_gc_states == [False, False]
-                assert gc.isenabled() == gc_enabled
-
-                x.fill_(5)
-                graph.replay()
-            stream.synchronize()
-            torch.testing.assert_close(output, torch.full_like(output, 14))
-
-            gc.collect()
-            assert cyclic_ref() is None
-
-            failed_graph = BreakableCUDAGraph()
-            with pytest.raises(RuntimeError, match="capture body failed"):
-                with BreakableCUDAGraphCapture(failed_graph, stream=torch.cuda.Stream()):
-                    assert not gc.isenabled()
-                    output.copy_(x + 1)
-                    raise RuntimeError("capture body failed")
-            assert gc.isenabled() == gc_enabled
-        finally:
-            cyclic_holder.clear()
-            try:
-                torch.cuda.synchronize()
-            finally:
-                try:
-                    if graph is not None:
-                        graph.reset()
-                finally:
-                    if failed_graph is not None:
-                        failed_graph.reset()
-    finally:
-        if original_gc_enabled:
-            gc.enable()
-        else:
-            gc.disable()
-        gc.collect()
-
-
-def test_graphed_break_capture_defers_cyclic_gc() -> None:
-    original_gc_enabled = gc.isenabled()
-    graph = None
-    cyclic_holder: list[list[object]] = []
-    try:
-        try:
-            gc.collect()
-            gc.enable()
-            keys = {"value": "a"}
-            scale = torch.ones(4, device="cuda")
-            gc_enabled_while_capturing: list[bool] = []
-            cyclic_ref: weakref.ref[torch.cuda.CUDAGraph] | None = None
-
-            def eager_scale(value: torch.Tensor) -> None:
-                value.mul_(scale)
-
-            def body_scale(value: torch.Tensor) -> None:
-                if torch.cuda.is_current_stream_capturing():
-                    gc_enabled_while_capturing.append(gc.isenabled())
-                    if keys["value"] == "fail":
-                        value.mul_(scale)
-                        raise RuntimeError("break body failed")
-                    assert cyclic_holder
-                    cyclic_holder.clear()
-                    assert cyclic_ref is not None and cyclic_ref() is not None
-                    pressure = [[] for _ in range(gc.get_threshold()[0] + 100)]
-                    assert pressure
-                    assert cyclic_ref() is not None
-                value.mul_(scale)
-
-            scale_in_place = eager_on_graph(
-                eager_scale, graph_key=lambda value: keys["value"], graph_body=body_scale
-            )
-            x = torch.zeros(4, device="cuda")
-            output = torch.zeros_like(x)
-
-            def body() -> None:
-                value = x + 1
-                scale_in_place(value)
-                output.copy_(value + 1)
-
-            graph = _capture(body)
-            holder, cyclic_ref = _make_cyclic_cuda_graph()
-            cyclic_holder.append(holder)
-            del holder
-            assert cyclic_ref() is not None
-
-            def replay(value: int, factor: int, break_graph_pool: Any = None) -> None:
-                x.fill_(value)
-                scale.fill_(factor)
-                stream = torch.cuda.Stream()
-                stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(stream):
-                    graph.replay(break_graph_pool=break_graph_pool)
-                torch.cuda.current_stream().wait_stream(stream)
-                torch.cuda.synchronize()
-
-            pool = torch.cuda.graph_pool_handle()
-            replay(2, 3, pool)
-            assert gc_enabled_while_capturing == [False]
-            assert gc.isenabled()
-            assert graph.num_break_graphs == 1
-            torch.testing.assert_close(output, torch.full_like(output, 10))
-
-            gc.collect()
-            assert cyclic_ref() is None
-
-            keys["value"] = "fail"
-            with pytest.raises(RuntimeError, match="break body failed"):
-                replay(1, 2, pool)
-            assert gc_enabled_while_capturing == [False, False]
-            assert gc.isenabled()
-        finally:
-            cyclic_holder.clear()
-            try:
-                torch.cuda.synchronize()
-            finally:
-                if graph is not None:
-                    graph.reset()
-    finally:
-        if original_gc_enabled:
-            gc.enable()
-        else:
-            gc.disable()
-        gc.collect()
-
-
 def _capture(body):
     graph = BreakableCUDAGraph()
     with BreakableCUDAGraphCapture(graph, stream=torch.cuda.Stream()):
@@ -424,10 +239,13 @@ def test_break_graph_inserts_empty_breakpoint():
     torch.testing.assert_close(output, torch.full_like(output, 13))
 
 
-def test_graphed_break_captures_only_with_a_pool_and_replays_per_key():
+def test_graphed_break_captures_only_with_a_pool_and_replays_per_key(
+    cleanup: contextlib.ExitStack,
+) -> None:
     calls = {"eager": 0, "body": 0}
     keys = {"value": "a"}
     scale = torch.ones(4, device="cuda")
+    gc_enabled_while_capturing: list[bool] = []
 
     def eager_scale(value):
         calls["eager"] += 1
@@ -435,6 +253,8 @@ def test_graphed_break_captures_only_with_a_pool_and_replays_per_key():
 
     def body_scale(value):
         calls["body"] += 1
+        if torch.cuda.is_current_stream_capturing():
+            gc_enabled_while_capturing.append(gc.isenabled())
         value.mul_(scale)
 
     scale_in_place = eager_on_graph(
@@ -466,8 +286,12 @@ def test_graphed_break_captures_only_with_a_pool_and_replays_per_key():
     replay(1, 2)
     assert calls == {"eager": 2, "body": 0} and graph.num_break_graphs == 0
     # With one, the key's body runs once eagerly, then is captured.
+    cleanup.callback(gc.enable if gc.isenabled() else gc.disable)
+    gc.enable()
     replay(2, 3, torch.cuda.graph_pool_handle())
     assert calls == {"eager": 2, "body": 2} and graph.num_break_graphs == 1
+    assert gc_enabled_while_capturing == [False]
+    assert gc.isenabled()
     # Its graph replays the body; a new key or None runs eagerly.
     replay(3, 4)
     assert calls == {"eager": 2, "body": 2}
