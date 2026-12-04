@@ -1606,13 +1606,11 @@ def test_deepseek_v32_dsa_derivation_ignores_mistral_large4_keys(tmp_path):
     assert model_config.quant_config.kv_cache_quant_algo is None
 
 
-def test_hf_remote_code_lock_invalidates_import_caches_for_waiting_and_staggered_ranks(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-):
-    """Waiting and staggered ranks refresh stale import caches for remote modules."""
+@pytest.fixture
+def isolated_hf_remote_code_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Populate a temporary HF remote-code cache and simulate a stale negative import-cache entry."""
     import sys
 
-    import filelock
     import transformers.dynamic_module_utils as dyn_utils
     import transformers.utils as tf_utils
 
@@ -1626,19 +1624,12 @@ def test_hf_remote_code_lock_invalidates_import_caches_for_waiting_and_staggered
         encoding="utf-8",
     )
 
-    # Also place a competing populated HF cache later on sys.path to verify
-    # fixture isolation when another HF cache is already present.
-    other_cache = tmp_path / "other_hf_modules_cache"
-    (other_cache / "transformers_modules").mkdir(parents=True)
-    (other_cache / "transformers_modules" / "__init__.py").touch()
-
     cache_dir = tmp_path / "hf_modules_cache"
     cache_str = str(cache_dir)
     orig_hf_cache = str(tf_utils.HF_MODULES_CACHE)
     isolated_path = [
         cache_str,
-        str(other_cache),
-        *[entry for entry in sys.path if entry not in (cache_str, str(other_cache), orig_hf_cache)],
+        *[entry for entry in sys.path if entry not in (cache_str, orig_hf_cache)],
     ]
 
     monkeypatch.setattr(model_config_mod, "HF_MODULES_CACHE", cache_str)
@@ -1659,13 +1650,37 @@ def test_hf_remote_code_lock_invalidates_import_caches_for_waiting_and_staggered
                 sys.modules.pop(name, None)
 
     try:
-        # Pre-populate the cache as if another rank already copied the files.
+        # Pre-populate the cache as if another rank already copied the files, then
+        # clear sys.modules and poison sys.path_importer_cache for cache_str.
         dyn_utils.get_class_from_dynamic_module("entry_mod.DummyRemoteClass", str(model_dir))
         _clear_transformers_modules()
+        sys.path_importer_cache[cache_str] = None
+        yield cache_dir, model_dir
+    finally:
+        _clear_transformers_modules()
+        sys.modules.update(saved_modules)
 
-        # 1) Contended waiter path: hold an external filelock synchronously so
-        # _try_take_lock() hits real filelock.Timeout contention, then release
-        # the external lock right as the waiting branch enters blocking acquire().
+
+@pytest.mark.parametrize(
+    "lock_path",
+    ["contended_waiter", "free_lock_filled_cache", "no_usable_lock"],
+)
+def test_hf_remote_code_lock_invalidates_import_caches(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_hf_remote_code_cache: tuple[Path, Path],
+    lock_path: str,
+):
+    """Every hf_remote_code_lock path refreshes stale import caches for remote modules."""
+    import errno
+
+    import filelock
+    import transformers.dynamic_module_utils as dyn_utils
+
+    from tensorrt_llm._torch import model_config as model_config_mod
+
+    cache_dir, model_dir = isolated_hf_remote_code_cache
+
+    if lock_path == "contended_waiter":
         external_lock = filelock.FileLock(str(cache_dir / "hf_remote_code.lock"))
         external_lock.acquire(timeout=5)
         saw_contention = False
@@ -1692,7 +1707,6 @@ def test_hf_remote_code_lock_invalidates_import_caches_for_waiting_and_staggered
         monkeypatch.setattr(filelock.BaseFileLock, "acquire", _release_on_blocking_wait)
 
         try:
-            sys.path_importer_cache[cache_str] = None
             with model_config_mod.hf_remote_code_lock(timeout=5):
                 cls = dyn_utils.get_class_from_dynamic_module(
                     "entry_mod.DummyRemoteClass", str(model_dir)
@@ -1701,96 +1715,21 @@ def test_hf_remote_code_lock_invalidates_import_caches_for_waiting_and_staggered
         finally:
             if external_lock.is_locked:
                 external_lock.release()
-            monkeypatch.setattr(model_config_mod, "_try_take_lock", orig_try_take)
-            monkeypatch.setattr(filelock.BaseFileLock, "acquire", orig_acquire)
 
         assert saw_contention
         assert entered_blocking_wait
+        return
 
-        # 2) Staggered uncontended arrival path: lock is free, cache files
-        # already exist, and this rank still has a stale negative None entry.
-        _clear_transformers_modules()
-        sys.path_importer_cache[cache_str] = None
-        with model_config_mod.hf_remote_code_lock(timeout=5):
-            cls = dyn_utils.get_class_from_dynamic_module(
-                "entry_mod.DummyRemoteClass", str(model_dir)
-            )
-            assert cls.value == 42
-    finally:
-        _clear_transformers_modules()
-        sys.modules.update(saved_modules)
+    if lock_path == "no_usable_lock":
 
+        def _deny_all_locks(self, *args, **kwargs):
+            raise PermissionError(errno.EACCES, f"lock denied: {self.lock_file}")
 
-def test_hf_remote_code_lock_invalidates_import_caches_on_unusable_locks(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-):
-    """Fallback unserialized path still refreshes stale import caches when all locks fail."""
-    import errno
-    import sys
-
-    import filelock
-    import transformers.dynamic_module_utils as dyn_utils
-    import transformers.utils as tf_utils
-
-    from tensorrt_llm._torch import model_config as model_config_mod
-
-    model_dir = tmp_path / "dummy_fallback_model"
-    model_dir.mkdir()
-    (model_dir / "helper_mod.py").write_text("HELPER_VALUE = 19\n", encoding="utf-8")
-    (model_dir / "entry_mod.py").write_text(
-        "from .helper_mod import HELPER_VALUE\n"
-        "class DummyFallbackClass:\n"
-        "    value = HELPER_VALUE\n",
-        encoding="utf-8",
-    )
-
-    other_cache = tmp_path / "other_fallback_cache"
-    (other_cache / "transformers_modules").mkdir(parents=True)
-    (other_cache / "transformers_modules" / "__init__.py").touch()
-
-    cache_dir = tmp_path / "hf_fallback_modules_cache"
-    cache_str = str(cache_dir)
-    orig_hf_cache = str(tf_utils.HF_MODULES_CACHE)
-    isolated_path = [
-        cache_str,
-        str(other_cache),
-        *[entry for entry in sys.path if entry not in (cache_str, str(other_cache), orig_hf_cache)],
-    ]
-
-    monkeypatch.setattr(model_config_mod, "HF_MODULES_CACHE", cache_str)
-    monkeypatch.setattr(tf_utils, "HF_MODULES_CACHE", cache_str)
-    monkeypatch.setattr(dyn_utils, "HF_MODULES_CACHE", cache_str)
-    monkeypatch.setattr(sys, "path", isolated_path)
-    monkeypatch.setattr(sys, "path_importer_cache", {})
-
-    saved_modules = {
-        name: sys.modules.pop(name)
-        for name in list(sys.modules)
-        if name == "transformers_modules" or name.startswith("transformers_modules.")
-    }
-
-    def _clear_transformers_modules() -> None:
-        for name in list(sys.modules):
-            if name == "transformers_modules" or name.startswith("transformers_modules."):
-                sys.modules.pop(name, None)
-
-    def _deny_all_locks(self, *args, **kwargs):
-        raise PermissionError(errno.EACCES, f"lock denied: {self.lock_file}")
-
-    try:
-        dyn_utils.get_class_from_dynamic_module("entry_mod.DummyFallbackClass", str(model_dir))
-        _clear_transformers_modules()
-        sys.path_importer_cache[cache_str] = None
         monkeypatch.setattr(filelock.BaseFileLock, "acquire", _deny_all_locks)
 
-        with model_config_mod.hf_remote_code_lock(timeout=5):
-            cls = dyn_utils.get_class_from_dynamic_module(
-                "entry_mod.DummyFallbackClass", str(model_dir)
-            )
-            assert cls.value == 19
-    finally:
-        _clear_transformers_modules()
-        sys.modules.update(saved_modules)
+    with model_config_mod.hf_remote_code_lock(timeout=5):
+        cls = dyn_utils.get_class_from_dynamic_module("entry_mod.DummyRemoteClass", str(model_dir))
+        assert cls.value == 42
 
 
 def test_hf_remote_code_lock_and_worker_init_tolerate_cache_permission_denial(
@@ -1800,6 +1739,7 @@ def test_hf_remote_code_lock_and_worker_init_tolerate_cache_permission_denial(
     import errno
     import importlib
     import sys
+    import tempfile
 
     import filelock
     import transformers.dynamic_module_utils as dyn_utils
@@ -1819,6 +1759,10 @@ def test_hf_remote_code_lock_and_worker_init_tolerate_cache_permission_denial(
         "from .helper_mod import CACHED_VALUE\nVALUE = CACHED_VALUE\n",
         encoding="utf-8",
     )
+
+    fallback_tmp = tmp_path / "fallback_tmp"
+    fallback_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(fallback_tmp))
 
     cache_str = str(cache_dir)
     monkeypatch.setattr(model_config_mod, "HF_MODULES_CACHE", cache_str)
@@ -1849,6 +1793,7 @@ def test_hf_remote_code_lock_and_worker_init_tolerate_cache_permission_denial(
         assert not (cache_dir / "__init__.py").exists()
 
         with model_config_mod.hf_remote_code_lock(timeout=5):
+            assert (fallback_tmp / "hf_remote_code.lock").exists()
             mod = importlib.import_module("eacces_cached_pkg.entry_mod")
             assert mod.VALUE == 7
     finally:

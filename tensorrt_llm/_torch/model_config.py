@@ -186,33 +186,8 @@ def _try_take_lock(lock: "filelock.BaseFileLock") -> bool:
 
 
 @contextlib.contextmanager
-def hf_remote_code_lock(timeout: int = 10) -> Iterator[None]:
-    """
-    Serialize only the first load of HuggingFace ``trust_remote_code`` files.
-
-    ``transformers.dynamic_module_utils.get_cached_module_file`` publishes a
-    checkpoint's .py files into the shared ``HF_MODULES_CACHE`` with a plain
-    ``shutil.copy``, which truncates the destination before writing it. That
-    copy takes no lock at all, and the ``threading.Lock`` transformers holds
-    over the subsequent import does not span processes. So a rank can import a
-    file another rank is still writing and observe it as empty: the module
-    loads, but the class it should define is missing.
-
-    Only writes are dangerous. Once the cache is complete, transformers
-    compares each file against the checkpoint and copies nothing, so the
-    remaining ranks can load concurrently. This is therefore a two-step gate
-    rather than a queue: the first arrival fills the cache while holding the
-    lock, and everyone else waits for it, steps aside, then loads in parallel.
-    Cost is one fill plus one concurrent load, independent of the rank count.
-
-    Every caller must share this one lock instead of defining its own:
-    ``AutoTokenizer`` and ``AutoProcessor`` internally call
-    ``AutoConfig.from_pretrained``, so config and processor loads write
-    overlapping sets of files into the same directory.
-
-    Args:
-        timeout: Maximum time to wait for the filling rank, in seconds.
-    """
+def _serialize_first_hf_remote_code_load(timeout: int) -> Iterator[None]:
+    """Acquire or wait on the first-load HuggingFace remote-code lock."""
     # One lock file inside the cache directory it guards, so that every rank
     # sharing that cache contends on the same file.
     lock = filelock.FileLock(str(
@@ -235,14 +210,12 @@ def hf_remote_code_lock(timeout: int = 10) -> Iterator[None]:
                 "no usable HF remote-code lock, loading unserialized; a "
                 "concurrent rank may import a partially written module and "
                 "fail with AttributeError")
-            importlib.invalidate_caches()
             yield
             return
 
     if is_filler:
         # Guard only the body's exit so caller exceptions propagate.
         try:
-            importlib.invalidate_caches()
             yield
         finally:
             _release_lock_ignoring_infra_errors(lock)
@@ -268,11 +241,46 @@ def hf_remote_code_lock(timeout: int = 10) -> Iterator[None]:
             "unserialized")
     else:
         _release_lock_ignoring_infra_errors(lock)
-    # Refresh PathFinder/FileFinder caches for dynamic modules published by the
-    # filling rank; transformers only calls invalidate_caches() in the process
-    # that creates or copies the files.
-    importlib.invalidate_caches()
     yield
+
+
+@contextlib.contextmanager
+def hf_remote_code_lock(timeout: int = 10) -> Iterator[None]:
+    """
+    Serialize only the first load of HuggingFace ``trust_remote_code`` files.
+
+    ``transformers.dynamic_module_utils.get_cached_module_file`` publishes a
+    checkpoint's .py files into the shared ``HF_MODULES_CACHE`` with a plain
+    ``shutil.copy``, which truncates the destination before writing it. That
+    copy takes no lock at all, and the ``threading.Lock`` transformers holds
+    over the subsequent import does not span processes. So a rank can import a
+    file another rank is still writing and observe it as empty: the module
+    loads, but the class it should define is missing.
+
+    Only writes are dangerous. Once the cache is complete, transformers
+    compares each file against the checkpoint and copies nothing, so the
+    remaining ranks can load concurrently. This is therefore a two-step gate
+    rather than a queue: the first arrival fills the cache while holding the
+    lock, and everyone else waits for it, steps aside, then loads in parallel.
+    Cost is one fill plus one concurrent load, independent of the rank count.
+
+    Every caller must share this one lock instead of defining its own:
+    ``AutoTokenizer`` and ``AutoProcessor`` internally call
+    ``AutoConfig.from_pretrained``, so config and processor loads write
+    overlapping sets of files into the same directory.
+
+    Every path also refreshes Python's import caches before yielding:
+    ``transformers`` calls ``importlib.invalidate_caches()`` only in the
+    process that creates or copies the module files, so a rank loading files
+    another rank published can still hold a stale ``sys.path_importer_cache``
+    entry for ``HF_MODULES_CACHE``.
+
+    Args:
+        timeout: Maximum time to wait for the filling rank, in seconds.
+    """
+    with _serialize_first_hf_remote_code_load(timeout):
+        importlib.invalidate_caches()
+        yield
 
 
 @dataclass(frozen=True)
