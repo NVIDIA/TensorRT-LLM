@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Serving-boundary telemetry helpers."""
+"""Serving-boundary helpers for uvicorn servers: signal telemetry and startup failures."""
 
 import inspect
 import socket
@@ -82,3 +82,23 @@ def create_uvicorn_server(config: uvicorn.Config) -> uvicorn.Server:
     except _UvicornSignalCompatibilityError as exc:
         logger.warning(f"{exc}; continuing with standard Uvicorn without signal terminal telemetry")
         return uvicorn.Server(config)
+
+
+async def serve_uvicorn(
+    server: uvicorn.Server, sockets: list[socket.socket] | None, failure: str
+) -> None:
+    """Serve with ``server``; raise ``RuntimeError(failure)`` if it did not start.
+
+    After a failed startup, uvicorn 0.50 and later raise ``SystemExit`` from ``serve()``.
+    Earlier versions return with ``started`` false, or raise ``SystemExit`` when binding
+    failed. asyncio raises a ``SystemExit`` from a task straight out of the event loop,
+    past the code awaiting the task, so it becomes the ``RuntimeError`` here.
+    """
+    try:
+        await server.serve(sockets=sockets)
+    except SystemExit as e:
+        if server.started:
+            raise
+        raise RuntimeError(failure) from e
+    if not server.started:
+        raise RuntimeError(failure)
