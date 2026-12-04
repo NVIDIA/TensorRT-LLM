@@ -231,6 +231,7 @@ def test_update_resources_leaves_history_untouched_under_helix() -> None:
         _kv_reserve_draft_tokens=0,
         # No scheduler ran, so nothing recorded a generation allocation; the
         # rewind falls back to the reserve width.
+        _retained_generation_allocations={},
         _allocated_draft_lens={},
         _inflight_draft_lens={},
         kv_cache_map={7: kv},
@@ -479,6 +480,7 @@ def test_estimation_prepare_promotes_skip_est_for_v2() -> None:
 
     def creator(is_v2, cp_type=CpType.HELIX):
         return SimpleNamespace(
+            release_encoder_profile_output=lambda: None,
             _skip_est=False,
             _is_disagg=True,
             _is_agg_helix=False,
