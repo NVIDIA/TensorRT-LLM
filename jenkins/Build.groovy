@@ -569,6 +569,19 @@ def matchRetryableBuildFailure(pipeline, Throwable e)
     return classified instanceof InfraFailure ? evidence?.matchedQueryId : null
 }
 
+// Checks LLM_REPO out at env.gitlabCommit into LLM_ROOT, LFS content included. The
+// LFS objects are about ten thousand small files, mostly cubin archives, so the
+// pull is bound by per-request latency rather than bandwidth and gains from more
+// transfers in flight than git-lfs's default 8. GitSCM runs git-lfs in the jnlp
+// container, so the setting goes there.
+def checkoutSourceWithLfs()
+{
+    container("jnlp") {
+        sh "git config --global lfs.concurrenttransfers 32"
+    }
+    trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+}
+
 def runLLMBuild(
     pipeline, buildFlags, tarName, is_linux_x86_64, versionOverride, typeCheck=false, artifacts=null)
 {
@@ -578,7 +591,7 @@ def runLLMBuild(
     sh "ccache -sv"
     sh "rm -rf **/*.xml *.tar.gz"
 
-    trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+    checkoutSourceWithLfs()
     // Set the version before copying the source, so the packaged source gets every version record.
     if (versionOverride) {
         withEnv(["TRTLLM_VERSION_OVERRIDE=${versionOverride}"]) {
@@ -588,6 +601,9 @@ def runLLMBuild(
 
     sh "mkdir TensorRT-LLM"
     sh "cp -r ${LLM_ROOT}/ TensorRT-LLM/src/"
+    // The LFS object store repeats content the working tree already holds, and
+    // nothing that unpacks the tarball runs git-lfs, so leave it out.
+    sh "rm -rf TensorRT-LLM/src/.git/lfs"
 
     // Step 2: building wheels in container
     // Random sleep to avoid resource contention
@@ -661,11 +677,7 @@ def runLLMBuild(
     if (buildFlags[CPP_TEST_BUNDLE]) {
         def cppTestTarName = "cpp-tests-${tarName}"
         sh "cmake --install ${LLM_ROOT}/cpp/build --component cpp_test_bundle --prefix '${pwd()}/cpp-test-bundle/cpp/build'"
-        if (is_linux_x86_64) {
-            sh "tar --use-compress-program='pigz -k' -cf '${cppTestTarName}' -C cpp-test-bundle cpp"
-        } else {
-            sh "tar -czf '${cppTestTarName}' -C cpp-test-bundle cpp"
-        }
+        sh "tar --use-compress-program='pigz -k' -cf '${cppTestTarName}' -C cpp-test-bundle cpp"
     }
 
     // Step 4: packaging attribution files into tarfile when they exist
@@ -682,13 +694,9 @@ def runLLMBuild(
     sh "cp ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/KernelParams.h TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
     sh "cp ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/KernelParamsDecl.h TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
 
-    if (is_linux_x86_64) {
-        sh "rm -rf ${tarName}"
-        sh "pigz --version || true"
-        sh "bash -c 'tar --use-compress-program=\"pigz -k\" -cf ${tarName} TensorRT-LLM/'"
-    } else {
-        sh "tar -czvf ${tarName} TensorRT-LLM/"
-    }
+    sh "rm -rf ${tarName}"
+    sh "pigz --version || true"
+    sh "bash -c 'tar --use-compress-program=\"pigz -k\" -cf ${tarName} TensorRT-LLM/'"
 
     // BOLT consume (premerge): opt-in via BOLT_CONSUME_ENABLED. Pull the branch's
     // latest postmerge-promoted profile bundle and re-BOLT the just-packed
@@ -745,23 +753,7 @@ def applyLatestBolt(pipeline, tarName, is_linux_x86_64, artifacts=null)
     // Exported to apply_latest.sh, which passes it to artifactory.sh; also stamped
     // onto the published artifact so a consumer can verify what it received.
     def boltRef = BOLT_PINNED_REF
-    def llvmArch = is_linux_x86_64 ? "X64" : "ARM64"
     stage("BOLT consume") {
-        // Stage llvm-bolt before the credential is on the node.
-        sh """
-            set -e
-            export PATH="\$PWD/.bolt-llvm/bin:\$PATH"
-            if ! command -v llvm-bolt >/dev/null 2>&1; then
-                . ${LLM_ROOT}/scripts/bolt/internal/llvm_bolt_version.sh
-                echo "[bolt-consume] staging llvm-bolt \${LLVM_BOLT_VERSION}"
-                tb=LLVM-\${LLVM_BOLT_VERSION}-Linux-${llvmArch}.tar.xz
-                mkdir -p .bolt-llvm
-                curl -fSL --retry 10 --retry-all-errors --retry-delay 15 --connect-timeout 60 \
-                     -o /tmp/\$tb "https://github.com/llvm/llvm-project/releases/download/llvmorg-\${LLVM_BOLT_VERSION}/\$tb"
-                tar -xJf /tmp/\$tb -C .bolt-llvm --strip-components=1
-                rm -f /tmp/\$tb
-            fi
-        """
         // apply_latest.sh exit codes: 0 = applied, 2 = apply error, 3 = no promoted
         // bundle for branch/triple, 4 = the profile store could not be read. Capture
         // the code so a MISSING bundle (e.g. x86_64 before an x86 bundle is promoted)
@@ -773,9 +765,9 @@ def applyLatestBolt(pipeline, tarName, is_linux_x86_64, artifacts=null)
         // publishing credential for the aws location from a netrc. The script removes
         // the netrc once it has the bundle and before it applies it
         // (ARTIFACTORY_NETRC_REMOVE_AFTER_READ), so only the read runs while the
-        // credential is on the node. The unpacked LLVM release is not on PATH for
-        // the read: the script adds it after the netrc is gone. The removal below is
-        // for a script that ended before that.
+        // credential is on the node. The script downloads the LLVM release for
+        // llvm-bolt only after the netrc is gone, from GITHUB_MIRROR. The removal
+        // below is for a script that ended before removing the netrc.
         def netrcPath = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
         def rc = 0
         try {
@@ -881,7 +873,7 @@ def buildWheelInContainer(pipeline, libraries=[], triple=X86_64_TRIPLE, clean=fa
     sh "cat ${CCACHE_DIR}/ccache.conf"
 
     // Step 1: cloning tekit source code
-    trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+    checkoutSourceWithLfs()
     // Step 2: building libs in container
     sh "bash -c 'pip3 show tensorrt || true'"
 

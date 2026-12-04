@@ -588,10 +588,12 @@ def _apply(args: argparse.Namespace, workdir: Path) -> int:
         log("dry-run: skipping repack.")
         return 0
 
-    # Repack the tarball under the new name.
+    # Repack the tarball under the new name. pigz writes the same gzip format as
+    # tar's own -z, using every core.
     args.output.parent.mkdir(parents=True, exist_ok=True)
     log(f"Repacking -> {args.output}")
-    rc, out = run(["tar", "-C", str(extract), "-czf", str(args.output), tree.name])
+    compress = "--use-compress-program=pigz" if shutil.which("pigz") else "--gzip"
+    rc, out = run(["tar", "-C", str(extract), compress, "-cf", str(args.output), tree.name])
     if rc != 0:
         err(f"repack failed: {out}")
         return 2
