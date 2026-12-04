@@ -40,9 +40,9 @@ at their startup boundary. Native initialization is thread safe; probes remain
 inactive until initialization. Do not initialize from a collective, profiler
 callback, ABI entry point or shared-library static initializer.
 
-Native NCCL and nanobind metadata scopes are not yet instrumented in this
-layer. Their selector tokens are reserved; selecting them does not add native
-probes.
+`ENABLE_NCCL_PROFILING` and `ENABLE_NANOBIND_PROFILING` default to OFF.
+Runtime selection cannot enable instrumentation omitted at build time. Build
+capabilities are exposed by `tensorrt_llm.bindings.BuildInfo`.
 
 ## Capture prerequisites and output formats
 
@@ -135,3 +135,100 @@ The ATen-dependent implementation is owned once by the existing native shared
 library when `BUILD_PYT` is enabled; Torch ops and bindings reuse that owner.
 `BUILD_PYT=OFF` does not build it. Profiling adds scope, callback and active
 metadata encoding costs.
+
+## MPI operations
+
+`MPIDist` records `trtllm::mpi_<method>` scopes in the `mpi` category. `TorchDist`
+is not labeled as MPI. Coverage includes world broadcast/allgather/allreduce/barrier,
+TP and CP broadcast/allgather, TP allreduce/barrier/gather, PP
+broadcast/allgather/gather, and buffer/object send/isend/recv. Typed int64
+allgather/broadcast paths are also covered. Combined operations record their
+constituent communication steps, retaining CP-then-TP allgather and TP-then-CP
+broadcast ordering. TP/CP `small_payload` fast paths remain native object
+allgathers; chunked and typed-buffer protocols are unchanged. A nonblocking send
+scope covers submission, not request completion.
+
+`MPIDist` checks selection and the current profiler state before creating lazy
+metadata callbacks or profiling scopes. Disabled or inactive calls use a reusable
+no-op context. The same instance can emit scopes when profiling starts later.
+
+Every scope includes `mpi.operation`, `mpi.communicator` (`world`, `tp`, `pp` or
+`cp`), `mpi.kind` (`collective` or `p2p`), `mpi.rank`, and `mpi.group`. Rank and
+ordered comma-separated group members use the active parent `mpi_comm()` rank
+space, not necessarily `MPI.COMM_WORLD` or the mapping's world size/rank. This
+uses the emitting thread's communicator override when that thread is profiled. World membership is queried from
+that parent's actual size. Uninitialized subgroups use their ordered mapping
+members. Subgroups created by `MPIDist` cache those known members with the
+communicator and active parent identities. Externally supplied or replaced
+subgroups translate their actual group once into the parent's rank space;
+a changed communicator or parent invalidates that cached translation.
+Inspection is lazy and noncollective, frees temporary MPI groups, and never
+creates a communicator solely for profiling. Unmappable members or inspection
+failures omit metadata while preserving the named scope and operation outcome.
+
+`mpi.root` and `mpi.peer` are passed through in the operated communicator's
+local rank space, **not** the parent rank space: for TP/PP/CP, a root of `1`
+means the second member of `mpi.group`. World P2P peers and world roots are
+already parent-local. `mpi.direction` is `send` or `recv`; `mpi.tag` preserves
+the supplied tag, including MPI wildcard values. `mpi.reduce_op` is the numeric
+`ReduceOp` value and `mpi.chunk_bytes` is the configured chunk-size bound, not
+the measured transfer volume. Direct NumPy integers/floats/booleans and enums
+are converted to the shared literal types; nested values still obey the shared
+codec and are not recursively normalized by MPI helpers.
+
+An explicitly supplied payload, including `None`, adds `mpi.payload.type`.
+NumPy arrays of any shape/dtype add `shape`, `dtype`, `numel` and `bytes` under
+`mpi.payload`; tensors also add `stride` and `device`. These describe only the
+direct input: no values are read, no device copies/synchronizations or pickling
+are introduced, and nested tensors are not discovered. Scalars and unknown
+objects provide only their type. Strings/lists/tuples/dicts/sets provide their
+top-level `length`; bytes/bytearray/memoryview provide their byte size (not the
+memoryview's element count). Typed methods describe the input object before
+their existing int64 conversion, except combined typed broadcasts describe each
+step's existing buffer. Counts describe logical payload storage, not serialized
+wire bytes or receive results. Object receives have no input payload metadata.
+
+`record_mpi_function` supports an eager integer rank or a lazy rank callable;
+the callable, group factory and payload inspection run only inside the selected,
+active shared scope. Metadata is observational and capture-safe for direct
+shape/stride inspection, but it does not trace tensor contents or asynchronous
+communication completion. Profiling introduces scope and metadata overhead.
+
+Direct `_utils.mpi_*` helpers and background-thread calls without a profiler are
+not covered by `MPIDist` annotations. A missing scope cannot establish that no
+communication occurred.
+
+## Nanobind binding coverage and compatibility
+
+Build with `ENABLE_NANOBIND_PROFILING=ON`; no NCCL profiling dependency is
+required. `tensorrt_llm.bindings.BuildInfo.ENABLE_NANOBIND_PROFILING` is a Python
+bool in both configurations. OFF builds retain the upstream dispatch paths.
+ON scopes are named `trtllm::nanobind::<module>.<qualname>`. All four pinned
+function vectorcall paths are covered, including rejected arguments and
+exceptions. Bound methods and constructors delegate to those paths without
+adding a second scope. Native startup and probes use the existing native
+shared-core implementation, not a second embedded selector.
+
+Names are extracted only for active callbacks. Direct Tensor positional and
+keyword arguments are inspected only when callbacks request inputs; nested
+containers are not traversed. Metadata uses region `nanobind` and the fields
+`nanobind.tensor_count` (int64) and `nanobind.tensor.<index>.shape` (int64 list),
+`.stride` (int64 list for strided tensors), `.dtype` and `.device` (strings).
+Indices follow positional arguments then keyword values, including self when
+it is a Tensor. Tensor handles are copied without reading data or synchronizing
+devices; Python Tensor subclasses are recognized by their concrete C subtype.
+Symbolic shape/stride failures can omit the observational scope, never the call.
+
+The private Tensor adapter requires PyTorch 2.14 or newer and the full, GIL-enabled
+CPython API. The pinned nanobind version is recorded in
+[`3rdparty/fetch_content.json`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/3rdparty/fetch_content.json).
+Validation currently covers PyTorch 2.14; newer minors still need compatibility
+validation. Stable Python ABI and free-threaded Python are unsupported. Revalidate private headers and adapter/vectorcall
+behavior when updating either dependency. OFF builds do not include the private
+adapter. Source overrides must include the checked-in dispatcher patch; configure
+time checks reject incompatible overrides when profiling is enabled.
+
+Setup and cleanup preserve the current Python error type, value and traceback.
+Name extraction, metadata and profiler failures remain observational. The scopes
+cover host binding dispatch, not GPU execution or graph replay, and do not replace
+executor-thread profiler start/stop.
