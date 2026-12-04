@@ -830,9 +830,7 @@ _DSPARK_REFUSED = {
     ),
     "full-attention-layers": (
         dict(
-            config_kwargs=dict(
-                spec_config=_dspark(layer=dict(layer_types=["full_attention"] * 5))
-            )
+            config_kwargs=dict(spec_config=_dspark(layer=dict(layer_types=["full_attention"] * 5)))
         ),
         "one sliding window over all its layers",
     ),
@@ -842,17 +840,13 @@ _DSPARK_REFUSED = {
     ),
     "confidence-scheduling": (
         dict(
-            config_kwargs=dict(
-                spec_config=_dspark(changes=dict(enable_confidence_scheduling=True))
-            )
+            config_kwargs=dict(spec_config=_dspark(changes=dict(enable_confidence_scheduling=True)))
         ),
         "no DSpark confidence scheduling",
     ),
     "ancestral-draft-sampling": (
         dict(
-            config_kwargs=dict(
-                spec_config=_dspark(changes=dict(use_ancestral_draft_sampling=True))
-            )
+            config_kwargs=dict(spec_config=_dspark(changes=dict(use_ancestral_draft_sampling=True)))
         ),
         "no use_ancestral_draft_sampling",
     ),

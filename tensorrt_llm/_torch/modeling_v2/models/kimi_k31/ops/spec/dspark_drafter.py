@@ -671,7 +671,9 @@ class K31DSparkDraftModel(nn.Module):
             rotation = table.index_select(0, positions[start:stop])[:, None, None]
             keys = rms_norm_rope(kv[:, :, 0], norm_weight, self._k_norm_eps, rotation)
             rows[start:stop, :, 0, : heads * head_dim] = keys.reshape(stop - start, layers, -1)
-            rows[start:stop, :, 0, heads * head_dim :] = kv[:, :, 1].reshape(stop - start, layers, -1)
+            rows[start:stop, :, 0, heads * head_dim :] = kv[:, :, 1].reshape(
+                stop - start, layers, -1
+            )
         return rows, None
 
     def dflash_forward(
@@ -746,7 +748,9 @@ class K31DSparkDraftModel(nn.Module):
                 rotation,
             )
             block_rows = torch.cat((keys.reshape(num_tokens, -1), attn.v_proj(h)), dim=-1)
-            pool = ctx_kv_cache[layer_idx][:, 0, 0]  # [pages, page_size, 2 * num_kv_heads * head_dim]
+            pool = ctx_kv_cache[layer_idx][
+                :, 0, 0
+            ]  # [pages, page_size, 2 * num_kv_heads * head_dim]
             if helix is None:
                 pool[store_pages, store_offsets] = block_rows.to(pool.dtype)
                 attn_out = gqa_window_attention(
