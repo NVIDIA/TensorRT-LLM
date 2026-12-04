@@ -30,26 +30,36 @@ it is diagnosing is worse than a missing line.
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Event, RLock, local
+from typing import Protocol, TypeVar, runtime_checkable
 
 from tensorrt_llm.logger import logger
 
 from .. import pools
 from ..schema import GROUP_OF, Basis, Category, Entry, Placement, Source
 from .comm import IpcMemoryProvider, McastAllReduceProvider, NcclWindowProvider, SymmMemProvider
+from .components import ComponentProvider
 from .misc import (
     DeepEpProvider,
-    DwdpLocalWeightsProvider,
+    DwdpDenseWeightsProvider,
+    DwdpExpertWeightsProvider,
     DwdpPagePoolProvider,
+    DwdpUnreleasedPagesProvider,
     MemoryCountersProvider,
 )
 from .mnnvl import MnnvlProvider
 from .native import NativeMemoryProvider
 
 __all__ = [
+    "ComponentProvider",
     "DeepEpProvider",
-    "DwdpLocalWeightsProvider",
+    "DwdpDenseWeightsProvider",
+    "DwdpExpertWeightsProvider",
     "DwdpPagePoolProvider",
+    "DwdpUnreleasedPagesProvider",
     "ExecutorToken",
     "IpcMemoryProvider",
     "McastAllReduceProvider",
@@ -61,13 +71,15 @@ __all__ = [
     "NcclWindowProvider",
     "SymmMemProvider",
     "begin_executor",
+    "building_executor",
     "clear_registered_providers",
-    "current_executor",
     "collect_all",
+    "current_executor",
     "default_providers",
     "end_executor",
     "executor_monitored",
     "monitor_held",
+    "register_component",
     "register_provider",
     "unmonitored_executor_current",
     "unregister_providers_of",
@@ -85,16 +97,76 @@ class MonitorProvider(Protocol):
 
 
 @runtime_checkable
+class _OwnedProvider(Protocol):
+    def describes(self, component: object) -> bool: ...
+
+
+_ComponentT = TypeVar("_ComponentT")
+_registry_lock = RLock()
+
+
+def _prune_empty_component_groups() -> None:
+    """Remove empty ``ComponentProvider`` groups so standalone calls do not accumulate."""
+    _registered[:] = [
+        (owner, provider)
+        for owner, provider in _registered
+        if not (isinstance(provider, ComponentProvider) and not provider.available())
+    ]
+
+
+def register_component(
+    provider_type: type[ComponentProvider[_ComponentT]], component: _ComponentT, device_index: int
+) -> None:
+    """Register an instance with its executor's provider, without extending its lifetime.
+
+    Args:
+        provider_type: :class:`ComponentProvider` subclass grouping instances of
+            this kind for the active executor and device.
+        component: Component instance (or lightweight size record) to track. Must
+            support weak references; the caller keeps it alive.
+        device_index: CUDA device ordinal holding the memory. :func:`collect_all`
+            skips component groups registered on other devices.
+    """
+    with _registry_lock:
+        if unmonitored_executor_current():
+            return
+        current = current_executor()
+        if current is not None and current in _ending_executors:
+            return
+        _prune_empty_component_groups()
+        for owner, provider in _registered:
+            if (
+                owner is current
+                and type(provider) is provider_type
+                and provider.device_index == device_index
+            ):
+                try:
+                    provider.add(component)
+                except TypeError:
+                    logger.warning(
+                        f"memory monitor: {type(component).__name__} cannot be weakly "
+                        f"referenced by {provider_type.__name__}; skipping registration"
+                    )
+                return
+        group = provider_type(device_index)
+        try:
+            group.add(component)
+        except TypeError:
+            logger.warning(
+                f"memory monitor: {type(component).__name__} cannot be weakly "
+                f"referenced by {provider_type.__name__}; skipping registration"
+            )
+            return
+        _registered.append((current, group))
+
+
+@runtime_checkable
 class _PoolRowsProvider(Protocol):
     def collect_with_pool_rows(self) -> tuple[list[Entry], list[dict] | None]: ...
 
 
-#: Providers whose host object cannot be reached from here, with the
-#: executor that registered them. The KV cache manager lives in a
-#: ``ResourceManager`` owned by the executor and a
-#: ``SymmetricMemoryAllReduce`` is a model submodule; neither has a
-#: process-wide accessor, so the code that builds them registers them
-#: instead of this module guessing where to look.
+#: Providers registered by the components that allocate and own the memory,
+#: paired with the executor token under which they were registered.
 _registered: list[tuple[object | None, MonitorProvider]] = []
 
 #: Why an executor gets no monitoring: the monitor follows one executor per process.
@@ -114,19 +186,58 @@ class ExecutorToken:
     the first one's reports.
     """
 
-    __slots__ = ("monitored",)
+    __slots__ = ("monitored", "_ended", "_gen")
 
-    def __init__(self, monitored: bool) -> None:
+    def __init__(self, monitored: bool, *, _gen: int = 0) -> None:
         self.monitored = monitored
+        self._ended = False
+        self._gen = _gen
 
     def __repr__(self) -> str:
         return f"ExecutorToken(monitored={self.monitored})"
 
 
-#: The executor being built; registrations made meanwhile belong to it.
-_current_executor: ExecutorToken | None = None
 #: The executor the monitor follows, from its creation to its shutdown.
 _monitored: ExecutorToken | None = None
+#: Monotonic generation incremented by :func:`clear_registered_providers` so
+#: stale thread-local unmonitored tokens from prior test runs are ignored.
+_generation: int = 0
+#: Thread-local unmonitored token for the thread that called :func:`begin_executor`
+#: while another executor was already monitored; never clobbers ``_monitored``
+#: for other threads.
+_thread_state = local()
+#: Monitored tokens currently inside :func:`end_executor` mapped to their
+#: completion event (so concurrent ``end_executor(token)`` callers wait until
+#: teardown completes, and new registrations for ending tokens are ignored
+#: rather than falling through to ``owner=None``).
+_ending_executors: dict[ExecutorToken, Event] = {}
+
+
+_building: ContextVar[ExecutorToken | None] = ContextVar("monitor_building_executor", default=None)
+
+
+@contextmanager
+def building_executor(token: ExecutorToken) -> Iterator[None]:
+    """Keep registrations with this construction when other executors start concurrently."""
+    previous = _building.set(token)
+    try:
+        yield
+    finally:
+        _building.reset(previous)
+        if getattr(_thread_state, "unmonitored", None) is token:
+            _thread_state.unmonitored = None
+
+
+def _reregister_process_cached_components() -> None:
+    """Re-register live process-wide cached buffers for a newly monitored executor."""
+    import sys
+
+    megamoe_mod = sys.modules.get("tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op")
+    if megamoe_mod is None:
+        return
+    reregister = getattr(megamoe_mod, "reregister_megamoe_symm_caches", None)
+    if callable(reregister):
+        reregister()
 
 
 def begin_executor() -> ExecutorToken:
@@ -137,30 +248,45 @@ def begin_executor() -> ExecutorToken:
     Providers registered while it is being built belong to it. Pass the
     token to :func:`end_executor` at shutdown.
     """
-    global _current_executor, _monitored
-    token = ExecutorToken(monitored=_monitored is None)
-    if token.monitored:
-        _monitored = token
-    else:
+    global _monitored
+    with _registry_lock:
+        token = ExecutorToken(monitored=_monitored is None, _gen=_generation)
+        if token.monitored:
+            _monitored = token
+            _reregister_process_cached_components()
+        else:
+            _thread_state.unmonitored = token
+    if not token.monitored:
         logger.warning(
             "memory monitor: another executor in this process is monitored, so this "
             "executor is not: it gets no out-of-memory reports, startup record or "
             "memory report of its own"
         )
-    _current_executor = token
     return token
 
 
 def current_executor() -> ExecutorToken | None:
-    """The token of the executor being built, if any."""
-    return _current_executor
+    """The token of the executor being built on this thread, or the monitored executor."""
+    with _registry_lock:
+        building = _building.get()
+        if building is not None and not building._ended and building._gen == _generation:
+            return building
+        local_unmonitored = getattr(_thread_state, "unmonitored", None)
+        if (
+            local_unmonitored is not None
+            and not local_unmonitored._ended
+            and local_unmonitored._gen == _generation
+        ):
+            return local_unmonitored
+        return _monitored
 
 
 def executor_monitored(token: ExecutorToken | None = None) -> bool:
     """Whether the monitor follows ``token``'s executor (default: the one being built)."""
-    if token is None:
-        token = _current_executor
-    return token is not None and token is _monitored
+    with _registry_lock:
+        if token is None:
+            token = current_executor()
+        return token is not None and token is _monitored
 
 
 def unmonitored_executor_current() -> bool:
@@ -171,12 +297,15 @@ def unmonitored_executor_current() -> bool:
     when no executor was begun, so code run outside an executor is
     monitored as before.
     """
-    return _current_executor is not None and _current_executor is not _monitored
+    with _registry_lock:
+        current = current_executor()
+        return current is not None and current is not _monitored
 
 
 def monitor_held() -> bool:
     """Whether a monitored executor is alive in this process."""
-    return _monitored is not None
+    with _registry_lock:
+        return _monitored is not None
 
 
 def end_executor(token: ExecutorToken) -> None:
@@ -188,19 +317,41 @@ def end_executor(token: ExecutorToken) -> None:
     this process is then monitored. Safe to call more than once and for an
     executor that is not monitored.
     """
-    global _current_executor, _monitored
+    global _monitored
     # Imported here: both modules build on this package.
     from .. import tagging, triggers
 
-    if _current_executor is token:
-        _current_executor = None
-    if token is not _monitored:
+    done: Event | None = None
+    with _registry_lock:
+        if token is not _monitored:
+            token._ended = True
+            if getattr(_thread_state, "unmonitored", None) is token:
+                _thread_state.unmonitored = None
+            return
+        in_flight = _ending_executors.get(token)
+        if in_flight is None:
+            done = Event()
+            _ending_executors[token] = done
+    if in_flight is not None:
+        in_flight.wait()
         return
-    triggers.release_oom_reporter(owner=token)
-    tagging.forget_startup_of(token)
-    _registered[:] = [(owner, p) for owner, p in _registered if owner is not token]
-    _monitored = None
-    pools.forget_released_tags()
+    assert done is not None
+    try:
+        # Disarm first: a report still being built reads this executor's providers.
+        # Outside the lock: the report threads joined here take it in default_providers().
+        triggers.release_oom_reporter(owner=token)
+    finally:
+        try:
+            tagging.forget_startup_of(token)
+            pools.forget_released_tags()
+        finally:
+            with _registry_lock:
+                token._ended = True
+                _registered[:] = [(owner, p) for owner, p in _registered if owner is not token]
+                if _monitored is token:
+                    _monitored = None
+                _ending_executors.pop(token, None)
+            done.set()
 
 
 def register_provider(provider: MonitorProvider) -> None:
@@ -211,55 +362,66 @@ def register_provider(provider: MonitorProvider) -> None:
     cache manager supersedes the one it replaced. A provider registered
     while an executor that is not monitored is being built is dropped.
     """
-    if unmonitored_executor_current():
-        return
-    owner = _current_executor
-    _registered[:] = [
-        (o, p) for o, p in _registered if not (o is owner and p.name == provider.name)
-    ]
-    _registered.append((owner, provider))
+    with _registry_lock:
+        if unmonitored_executor_current():
+            return
+        owner = current_executor()
+        if owner is not None and owner in _ending_executors:
+            return
+        _registered[:] = [
+            (o, p) for o, p in _registered if not (o is owner and p.name == provider.name)
+        ]
+        _registered.append((owner, provider))
 
 
 def unregister_providers_of(component: object) -> None:
     """Drop every provider that reads ``component``, at its release.
 
     For a component released while its executor lives on, such as the KV
-    cache the sizing pass builds and tears down. A provider says what it
-    reads through ``describes(component)``; one without it is kept.
+    cache the sizing pass builds and tears down. Grouped providers forget
+    that member. A single-owner provider is removed when it describes it.
     """
-    _registered[:] = [
-        (o, p)
-        for o, p in _registered
-        if not (callable(getattr(p, "describes", None)) and p.describes(component))
-    ]
+    with _registry_lock:
+        for _, provider in _registered:
+            if isinstance(provider, ComponentProvider):
+                provider.discard(component)
+        _registered[:] = [
+            (o, p)
+            for o, p in _registered
+            if not (isinstance(p, _OwnedProvider) and p.describes(component))
+            and not (isinstance(p, ComponentProvider) and not p.available())
+        ]
 
 
 def clear_registered_providers() -> None:
     """Drop every registration and executor token, of every executor."""
-    global _current_executor, _monitored
-    _registered.clear()
-    _current_executor = None
-    _monitored = None
+    global _generation, _monitored
+    with _registry_lock:
+        _registered.clear()
+        _ending_executors.clear()
+        _generation += 1
+        _monitored = None
+        _thread_state.unmonitored = None
 
 
 def default_providers() -> list[MonitorProvider]:
-    """Providers that can find their host object without cooperation.
+    """Process-wide providers plus all executor-registered providers.
 
-    Includes anything handed to :func:`register_provider`, which is how
-    components that cannot be found from here get in.
+    Includes anything handed to :func:`register_provider` or
+    :func:`register_component` by components at allocation time.
     """
+    with _registry_lock:
+        _prune_empty_component_groups()
+        registered = [provider for _, provider in _registered]
     return [
         MnnvlProvider(),
         McastAllReduceProvider(),
-        SymmMemProvider(),
         IpcMemoryProvider(),
         NcclWindowProvider(),
         NativeMemoryProvider(),
-        DeepEpProvider(),
-        DwdpPagePoolProvider(),
-        DwdpLocalWeightsProvider(),
+        DwdpUnreleasedPagesProvider(),
         MemoryCountersProvider(),
-        *(p for _, p in _registered),
+        *registered,
     ]
 
 
@@ -282,6 +444,8 @@ def _failed_entry(provider: MonitorProvider, exc: Exception) -> Entry:
 def collect_all(
     providers: list[MonitorProvider] | None = None,
     pool_rows: dict[str, list[dict]] | None = None,
+    *,
+    device_index: int | None = None,
 ) -> list[Entry]:
     """Collect from every available provider, tolerating individual failures.
 
@@ -290,11 +454,19 @@ def collect_all(
 
     ``pool_rows``, when given, receives the KV pool-group rows each KV cache
     provider read for its entries, keyed by provider name, so a check on
-    them describes this collection and no other.
+    them describes this collection and no other. When ``device_index`` is
+    given, :class:`ComponentProvider` groups registered on other devices are
+    skipped.
     """
     entries: list[Entry] = []
     for provider in default_providers() if providers is None else providers:
         try:
+            if (
+                isinstance(provider, ComponentProvider)
+                and device_index is not None
+                and provider.device_index != device_index
+            ):
+                continue
             if not provider.available():
                 continue
             if pool_rows is not None and isinstance(provider, _PoolRowsProvider):

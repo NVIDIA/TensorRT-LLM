@@ -31,13 +31,17 @@ from ..compilation.backend import Backend
 from ..distributed import Distributed
 from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 from ..models.modeling_multimodal_mixin import MultimodalModelMixin
-from ..models.modeling_utils import DecoderModelForCausalLM, _is_builtin_model_class, timing_metric
+from ..models.modeling_utils import (
+    DecoderModelForCausalLM,
+    _is_builtin_model_class,
+    declares_recurrent_state,
+    timing_metric,
+)
 from ..moe.fused_moe.moe_comm_timeout_guard import set_moe_comm_warmup
 from ..moe.fused_moe.moe_load_balancer import BaseMoeLoadBalancer
 from ..route_capture import ROUTE_CAPTURE_ATTR, RouteCapture
 from ..speculative import SpecMetadata, update_spec_config_from_loaded_model
 from ..tensor_lru_cache import TensorLRUCache
-from .config_utils import is_hybrid_linear
 from .cuda_graph_runner import CUDAGraphRunner
 from .engine.cuda_graph import plan_cuda_graphs
 from .engine.lora import resolve_lora_owner
@@ -334,7 +338,7 @@ class ModelEngine:
                 self.llm_args.kv_cache_config,
                 self.max_beam_width,
             ),
-            is_hybrid=is_hybrid_linear(pretrained_config),
+            is_hybrid=declares_recurrent_state(pretrained_config),
             has_mrope_delta_cache=resolve_mrope_position_deltas_cache(self.model) is not None,
         )
         from .scheduler.gen_preemption import headroom_for_args
@@ -676,6 +680,10 @@ class ModelEngine:
         return isinstance(self._runner, DecoderRunner) and self._runner.steady_mtp_reads_output_rows
 
     @property
+    def _dspark_context_worker(self) -> bool:
+        return isinstance(self._runner, DecoderRunner) and self._runner._dspark_context_worker
+
+    @property
     def _dspark_confidence_enabled(self) -> bool:
         return isinstance(self._runner, DecoderRunner) and self._runner._dspark_confidence_enabled
 
@@ -919,6 +927,14 @@ class ModelEngine:
     def _validate_breakable_cuda_graph_compatibility(self) -> None:
         if self.llm_args.prefill_cuda_graph_backend != PrefillCudaGraphBackend.BREAKABLE:
             return
+
+        # Mixed batches require decode support even when capture uses only prefill.
+        model_config = getattr(self.model, "model_config", None)
+        if model_config is not None:
+            for layer_ref in model_config.extra_attrs.get("kda_layers", {}).values():
+                layer = layer_ref()
+                if layer is not None:
+                    layer.validate_breakable_cuda_graph()
 
         if keeps_text_prefill_body(self.model, self.llm_args.disable_mm_encoder):
             return

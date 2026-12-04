@@ -68,7 +68,7 @@ Each backend declares one of two scheduler kinds via the `scheduler_kind` class 
 | Kind | Scheduler class | Used by | Cross-rank EP exchange |
 |------|-----------------|---------|------------------------|
 | `EXTERNAL_COMM` | `ExternalCommMoEScheduler` | Cutlass, DeepGemm, CuteDSL, DenseGEMM, TRTLLMGen, Marlin | Host issues `Communication.dispatch` / `.combine` outside the MoE kernel; supports per-chunk EPLB hooks and multi-stream chunk overlap |
-| `FUSED_COMM` | `FusedCommMoEScheduler` | DeepgemmCudaW4a8Mxfp4Mxfp8Impl, TrtllmCutedslMegaMoeNvfp4Impl | Comm is fused into the backend kernel via SymmBuffer / NVSHMEM-equivalent peer-pointer mapping; no host comm; lockstep chunk launches; EPLB stats AllReduced internally |
+| `FUSED_COMM` | `FusedCommMoEScheduler` | DeepgemmCudaW4a8Mxfp4Mxfp8Impl, TrtllmCutedslMegaMoeNvfp4Impl | Comm is fused into the backend kernel via SymmBuffer / NVSHMEM-equivalent peer-pointer mapping; no host comm; lockstep chunk launches; EPLB stats AllReduced by the load balancer, joined before the kernel launch |
 
 The two paths have *deliberately opposite* invariants (`use_dp_padding` honored vs ignored, ADP padding kept vs stripped, empty-chunk substituted vs zero-token kernel launch, multi-stream overlap allowed vs forbidden). See `moe_scheduler.py` class docstrings and `MOE_SCHEDULER_DESIGN.md` for the full contract.
 
@@ -213,8 +213,14 @@ A model that runs other work on a side stream while the routed experts run (e.g.
 `FusedCommMoEScheduler._forward_chunk` runs per chunk:
 
 ```text
-[EPLB start_wait_gpu] → routing → [EPLB done_wait_gpu + update_statistic + route]
-  → backend.quantize_input → backend.run_moe (fused dispatch+GEMM+act+GEMM+combine)
+[EPLB start_wait_gpu]
+  → backend.set_adaptive_launch_tokens(max(all_rank_num_tokens), output_dtype=...)
+  → routing (or the fused route+quant, which writes the launch bucket)
+  → [EPLB done_wait_gpu + update_statistic + route]
+  → backend.quantize_input (skipped after the fused route+quant and under supports_fused_prepare)
+  → [EPLB wait_for_statistic_allreduce, for a backend without takes_before_launch]
+  → backend.run_moe (CuteDSL: staging → MoERunContext.before_launch: join the EPLB statistic AllReduce;
+                     → fused dispatch+GEMM+act+GEMM+combine)
   → [EPLB start_set_cpu + done_set_cpu]
 ```
 
@@ -231,6 +237,8 @@ isolate dispatch and combine inside the kernel. It is off by default and adds
 synchronization overhead when enabled. The dummy all-reduce always uses NCCL,
 whatever `allreduce_strategy` the model sets.
 
+Padding rows: the decoder runner writes how many of a forward's requests are real into a live-row word (`moe/live_rows.py`). Every MegaMoE CuteDSL path that stages a bucket reads it on the device and stages the rows after them as expert -1 with weight 0: the default one-launch staging (`trtllm::megamoe_stage_inputs`), the route staging of the copy path (`trtllm::megamoe_stage_routes`) and the DeepSeek-V4 fused route+quant (`dsv4_route_nvfp4_quant(live_row_word=...)`), for buckets whose kernel's top-k reduce masks such routes (`masks_invalid_combine_slots`, the SM100/SM103 kernel): the kernel neither routes nor computes those rows, a fused shared expert (`megamoe_fuse_shared_expert`) included, since it reads the same word, and writes them zero. The word holds only for a launch over the rank's whole forward, rows request-major with padding last. A launch over part of a forward runs inside `live_rows.part_of_the_forward()` (the scheduler does this for every chunk when a forward splits into several), and under Helix CP + attention DP, where each CP rank's MoE runs on a slice of the rows, the engine registers no word. EPLB statistics still count the dropped rows. For debugging, `TRTLLM_MEGAMOE_KEEP_PADDING_ROWS=1` (read when the engine is built) registers no word either, so every row is kept without a rebuild.
+
 The DeepGEMM kernel's in-kernel barriers trap when a peer is late; their timeout is relaxed during warmup, see [Communication timeouts](#communication-timeouts).
 
 ### Communication timeouts
@@ -240,6 +248,7 @@ Several MoE communication kernels wait for their peers inside the kernel and tra
 - `moe_comm_timeout_guard.py` owns the process-wide `MoECommTimeoutGuard`. It resolves two budgets, `TRTLLM_MOE_COMM_WARMUP_TIMEOUT_SEC` (default 1800 s) and `TRTLLM_MOE_COMM_TIMEOUT_SEC` (default: each library's native timeout), and on each transition pushes the current one to every registered `MoECommTimeoutProxy`. `CommunicationFactory.create_strategy` resolves the budgets before it tries any strategy, so an invalid value fails there instead of reading as an unavailable backend. The NVLinkOneSided-only names `TRTLLM_MOE_A2A_[WARMUP_]TIMEOUT_SEC` and `TRTLLM_NVLINK_ONE_SIDED_A2A_[WARMUP_]TIMEOUT_SEC` are deprecated aliases that now apply to every backend.
 - The model engine's outermost `warmup_scope()` calls `set_moe_comm_warmup` on entry and on exit. Captured graphs keep the timeouts that were current at capture, so every decode graph is captured with the serving timeouts: the decoder passes `moe_comm_serving_timeouts(quiet=True)` as `capture_scope` to `CUDAGraphRunner.capture()` (no scope by default), which enters it before each stream capture begins and leaves the eager forwards before it outside, and the two-pass capture also runs its whole capture pass inside `moe_comm_serving_timeouts()`. Switching while a CUDA graph is being captured raises.
 - With `TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1` the decoder captures in one pass: each shape's eager forward (its first in that executor) keeps the warmup timeouts, each capture switches to the serving ones (logged at DEBUG), and the ranks line up before each replay that follows a capture, since that replay waits for its peers under the serving timeouts.
+- One backend raises its bound locally inside the serving-timeout capture: per-layer dynamic EPLB with `planner: halo_r` under breakable prefill graphs. The breakable runner warms each bucket up eagerly (two forwards) before capturing it, inside the serving-timeout pass, and a peer's one-time work on that path (JIT compilation, module loading) can delay the first of them by minutes. So the first eager launch of each HALO-R layer at each routed-token count waits at least the warmup bound (`HaloRRelayEndpoint.submit_fused`, which takes the bound from `SchedulerSpinBound.warmup_cycles`). Captured launches, and so every replay, keep the serving bound, and launches outside a breakable region keep the guard's value. A change to the guard's capture pass or to the breakable runner's warmup must keep this exception in step.
 - Each backend with such a timeout registers a proxy when it is constructed. The guard holds proxies weakly, so the backend must keep its proxy alive:
 
 | Backend | Proxy applies the timeout through | Native serving timeout |
@@ -376,9 +385,10 @@ non-MoE consumers), the MoE files inside mixed directories (`marlin/`,
 
 ### Tests
 
-The Python tests live in `tests/unittest/_torch/moe/`, one file per layer of
-the architecture, so a change's test goes into the file of the layer it
-changes:
+The Python tests of `tensorrt_llm/_torch/moe/` live in
+`tests/unittest/_torch/moe/`, one file per layer of the architecture, so a
+change's test goes into the file of the layer it changes. ModelingV2 MoE tests
+follow the [ModelingV2 MoE test rules](#modelingv2-moe-test-rules) below.
 
 | Layer | File |
 |-------|------|
@@ -419,6 +429,35 @@ selection), `modeling_v2/test_modeling_v2_routing.py` (`moe_impls_honored`),
 and the tests of the models that re-point layers
 (`models/test_qwen3_next_moe_quant.py`,
 `modeling/test_musespark_open_moe_finalize_hook.py`).
+
+#### ModelingV2 MoE test rules
+
+Apply these rules when developing or reviewing ModelingV2 MoE code and tests,
+including model execution steps involving MoE, helpers and CI selection.
+All paths in these rules are relative to
+`tests/unittest/_torch/modeling_v2/`.
+
+Determine behavior and ownership from the call path and assertions, not
+filenames, imports or op registration alone.
+
+- **ST-MOE-01 — Mirror the source layout.** Model-owned tests belong under
+  `models/<family>/` or `models/<family>/<model_core>/`, mirroring the tested
+  component without requiring an extra `moe/`. Keep ModelCore-specific matrices
+  with the ModelCore, even when calling family-shared code.
+- **ST-MOE-02 — Reuse shared-op coverage.** Keep cross-family MoE op/wrapper
+  contracts in `moe/ops/`. Extend existing tests and parameters; test additional
+  wrapper behavior at its owning scope. Shared-op tests do not replace
+  model-specific usage tests.
+- **ST-MOE-03 — Place helpers and mixed tests by ownership.** Keep cross-family
+  MoE helpers and their CPU tests in `moe/` and family/ModelCore setup local;
+  determine ownership from consumers. Classify mixed files by case; independent
+  components retain their own test directories.
+- **ST-MOE-04 — Cover changed behavior.** MoE behavior changes need direct test
+  coverage. Existing tests may provide this coverage. Whole-model accuracy
+  alone is insufficient.
+- **ST-MOE-05 — Ensure CI execution.** Register new test directories in CI.
+  Ensure CI selects the intended tests and runs them with the required hardware,
+  device/rank count and execution mode. Avoid missed or duplicate runs.
 
 ## Implementation Families
 
@@ -746,7 +785,14 @@ alphas / norm const, pre-zeroed accumulated output, routing tile == MMA tile
 M), so
 `TrtllmCutedslFusedFc12Mxfp8Impl` dispatches by SM to
 `trtllm::cute_dsl_mxfp8_fused_fc12_moe_inplace_blackwell`
-(`Sm100Mxfp8FusedFc12MoeRunner`). Differences:
+(`Sm100Mxfp8FusedFc12MoeRunner`). The leaf's SM table
+(`TrtllmCutedslFusedFc12Mxfp8Impl.sm_specs`, built from the
+`MXFP8_FUSED_FC12_{RUBIN,BLACKWELL}_SM_VERSIONS` the runners check) gives
+each SM its full-GPU op, its CuTe DSL dependencies and whether the op fuses
+the input quantization; `sm_support`, `can_implement`, the full-GPU dispatch
+and the tests' `mxfp8_fused_fc12_skip_reason` gate all read it. The
+locality-domain split op has no row: it is Rubin-only, and
+`is_locality_domain_enabled()` is false off SM107. Differences:
 
 - The Rubin-only 128-datapath SFA descriptor is replaced by standard SM100
   block-scaled MMA with a shared-memory SFA repack; MXFP8 only.
@@ -766,7 +812,8 @@ M), so
   but the Blackwell kernel's workspace reset fuses neither: the op clears
   the output with a plain memset and quantizes raw input with
   `mxfp8_quantize` in separate launches. The leaf therefore keeps the native
-  quantizer on SM100/SM103 (`_fuses_input_quant` is SM107-only), and there is
+  quantizer on SM100/SM103 (`Mxfp8FusedFc12SmSpec.fuses_input_quant` is true
+  only on SM107), and there is
   no locality-domain variant.
 - **DSL build requirement.** `IS_CUTLASS_DSL_MXFP8_FUSED_FC12_BLACKWELL_AVAILABLE`
   (true when `cutlass.memory`, `cutlass.tensor_utils`,
@@ -1076,6 +1123,18 @@ legacy behavior, not a design to extend: the literals are planned for
 deprecation in favour of tactics, `MoEImplRequest.fallback` exists only for
 them and for auto, and new request kinds leave it empty, so that what is
 configured is what runs.
+
+The embedded MTP layers of a model make their own selection
+(`speculative_config.moe_tactic`, else `speculative_config.moe_backend`). With
+neither they inherit the target's literal, or resolve auto for their own
+weights when a tactic pins the target. For example, the MTP block of an NVFP4
+DeepSeek-V4 checkpoint keeps MXFP4 experts, which the NVFP4-only
+`MEGAMOE_CUTEDSL` kernel cannot serve. With the body on that kernel and the MTP
+layers on auto (a tactic on the target, or `moe_backend: AUTO` on the draft),
+which resolves to `TRTLLM` for DeepSeek-V4 on SM100-SM119, that layer runs on
+the TRTLLM-Gen leaf for its format while the other layers stay on MegaMoE.
+Under the `MEGAMOE_CUTEDSL` literal with no draft selection, the layer inherits
+the literal and degrades to the CUTLASS leaves.
 
 Tests that pin a tactic keep its promise and do not rely on a fallback
 (`tests/test_common/moe_tactics.py`):
@@ -1439,7 +1498,7 @@ set wrong has a test that catches it:
 ### Scheduler / EPLB Constraints
 
 - `FUSED_COMM` backends (`DeepgemmCudaW4a8Mxfp4Mxfp8Impl`, `TrtllmCutedslMegaMoeNvfp4Impl`) **must not** layer host-side `Communication.dispatch` / `.combine` on top of the fused kernel — `ConfigurableMoE._create_comm_strategy_auto` returns `None` for them.
-- `FusedCommMoEScheduler` calls `backend.quantize_input(...)` for every chunk including zero-token chunks (so peer ranks can cross the in-kernel NVLink barrier). Each fused-comm backend therefore MUST make `quantize_input` tolerate `x.shape[0] == 0` and return its own empty tensor layout; the scheduler does NOT synthesize backend-specific empty tensors.
+- `FusedCommMoEScheduler` calls `backend.quantize_input(...)` for every chunk, zero-token chunks included (so peer ranks can cross the in-kernel NVLink barrier), except after the fused route+quant and for a backend that `supports_fused_prepare` (it quantizes inside `run_moe`). Each fused-comm backend therefore MUST make `quantize_input` tolerate `x.shape[0] == 0` and return its own empty tensor layout; the scheduler does NOT synthesize backend-specific empty tensors.
 - Dynamic EPLB requires backend and quantization-method support; backends gate wrapper-level constraints in `validate_configurable_moe`. `MegaMoEDeepGemm` routes to slot IDs and migrates the transformed DG weights its quantization method registers (`num_slots % ep_size == 0`). `TrtllmCutedslMegaMoeNvfp4Impl` declares `supports_eplb=True`; its quantization method registers the MegaMoE-format derived params and `fc1_norm_const` with the load balancer alongside the raw NVFP4 family, so per-slot migration stays byte-consistent.
 - Online EPLB migrates an expert from a host copy, so an EPLB-supporting
   quantization method keeps one for every per-expert tensor its kernels read,
@@ -1450,8 +1509,9 @@ set wrong has a test that catches it:
   `register_all_parameter_slot_and_to_fix_weight_fns`. A tensor left out keeps
   the previous expert's values after a migration, with no error; extend
   `tests/unittest/_torch/moe/test_w4a16_nvfp4_eplb.py` for a new one.
-- `FUSED_COMM` backends use `ignore_allreduce=False` for EPLB statistic update because the fused kernel AllReduces routing stats internally.
+- `FUSED_COMM` backends call the EPLB statistic update with `ignore_allreduce=False`: the fused kernel has no side channel for an external statistics gather, so the load balancer runs its own EP-wide AllReduce, on its auxiliary stream under multi-stream (CUDA graph warm-up and capture) and inline otherwise. The fused kernel launch waits for it (`wait_for_statistic_allreduce`), in eager forwards and captured graphs alike, because the fused kernel fills the GPU and synchronizes across ranks inside the kernel: run alongside the AllReduce, which of the two kernels becomes resident first can differ between ranks and every rank hangs. For any backend `FusedCommMoEScheduler` waits right before `run_moe`, so routing overlaps the AllReduce, and so does quantization where the scheduler runs `quantize_input`. `MegaMoEDeepGemm` keeps that wait; under `supports_fused_prepare` its quantization moves into `run_moe` (`megamoe_prepare`, after the wait), so only routing overlaps. A backend that declares `takes_before_launch` (only `TrtllmCutedslMegaMoeNvfp4Impl`) gets the wait as `MoERunContext.before_launch` and issues it after its route and activation staging and before its first fused launch, bucket priming included: routing, the activation quantization (the scheduler's `quantize_input`, or the one-launch staging under `supports_fused_prepare`) and the staging all overlap the AllReduce.
 - Warmup expert placement (`MoeLoadBalancerConfig.warmup_placement`, standard mode only; `moe_warmup_placement.py`) learns the placement of the static balancer layers from the live rows of real requests: each round swaps at most `max_moved_fraction` of a layer's slots between heavy and light ranks and moves their per-slot tensors GPU to GPU in place (captured CUDA graphs stay valid); the placement freezes after `max_migrations` rounds. With extra slots (`num_slots > num_experts`) a layer keeps copies of experts, which hold the same bytes, so outputs are unchanged; each round also moves the copies towards hot experts (cold experts take the extra slots a layer does not need). A backend that `counts_routes` adds the picks in its routing launch; otherwise the schedulers issue a separate count launch. Only a backend that implements `on_expert_placement_changed` is re-placed: `TrtllmCutedslMegaMoeNvfp4Impl` applies a static placement itself (`maps_expert_slots`), so `FusedCommMoEScheduler` hands it expert ids and its route + quantize launch writes slots into the launch bucket. Layers on other backends keep their configured placement, and a model whose MoE layers all run other backends is rejected at load.
+- A MegaMoE CuteDSL launch stages its routes under the forward's live-row word (see [Fused-comm execution flow](#fused-comm-execution-flow-megamoe-style)): a new launch over part of a forward (another split, a model fast path) must enter `live_rows.part_of_the_forward()`, or it drops real rows.
 - Per-layer dynamic EPLB uses `MoeConfig.load_balancer.mode=per_layer_dynamic` with
   `num_slots` greater than the model expert count. Backend resolution selects
   `MEGAMOE_CUTEDSL` when no concrete backend is requested and rejects an
@@ -1474,17 +1534,68 @@ set wrong has a test that catches it:
   `SchedulerSpinBound` takes from the MoE communication timeout guard: the
   warmup timeout during warmup and AutoTuner profiling, the native bound
   otherwise.
-- `helper_slot_mode=shared_banks`, the default, has all layers alternate
+- `helper_slot_mode=shared_banks`, HALO-Q's default, has all layers alternate
   between two shared helper banks and copies every helper expert in every
-  forward pass. `helper_slot_mode=per_layer_resident` gives each layer its own
+  forward pass. `helper_slot_mode=per_layer_resident`, HALO-R's default
+  (`validate_planner_auxiliary_sms` resolves an unset value per planner),
+  gives each layer its own
   helper-slot set, and the copy keeps a per-layer table of the expert each
   helper slot holds so that it skips experts a whole team already holds. Any
   other writer of those helper rows would invalidate the table. Beyond EP8,
-  `per_layer_resident` needs a rank hierarchy that ends in rank pairs (EP16);
-  other sizes are rejected when the slot pool is built, because their pair and
-  team multicast objects exceed the binding budget
+  HALO-Q's `per_layer_resident` needs a rank hierarchy that ends in rank pairs
+  (EP16); other sizes are rejected when the slot pool is built, because their
+  pair and team multicast objects exceed the binding budget
   (`geometry.per_layer_helper_sets_supported`). So does a model with more MoE
   layers than `geometry.per_layer_helper_set_limit` (63 at EP8, 119 at EP16).
+  HALO-R's helper sets bind no multicast object, so neither limit applies to it.
+- `planner: halo_r` swaps HALO-Q and the TMA copy for HALO-R
+  (`per_layer_dynamic_eplb/halo_r_planner.py`). Its scheduler and unicast
+  relay copy run as one kernel on the `auxiliary_sms` CTAs
+  (`moeRebalanceHaloR.cu`; the planner is in `moeRebalanceHaloRPlanner.h`, the
+  relay device body in `moeRebalanceRelay.cuh`). It reuses the count exchange,
+  ordinal and route passes of `moeRebalanceHaloQKernel.cuh`, the plan field
+  layout and the `CudaPhysicalSlotScheduler` buffers. Its group subclasses
+  `RebalanceSlotSchedulerGroup`, so generations, the route hold, the deferred
+  route wait, the lent routes, the lease and `SchedulerSpinBound` are HALO-Q's;
+  `HaloRRelayEndpoint` replaces the TMA endpoint. `registry.py` maps each
+  `planner` value to its group builder and capabilities
+  (`PER_LAYER_DYNAMIC_PLANNERS`); the manager reads it, and `llm_args`
+  keeps the `planner` `Literal` and the `auxiliary_sms` bounds and imports
+  the map lazily.
+  HALO-R's helper sets get no multicast object (`helper_multicast=False` on
+  `SharedSlotArenaProvider`): the relay writes peers' helper rows through
+  `peer_helper_bases`, and the provider returns the layer's base
+  `LiveWeightArena`, whose helper planes have `mc_view=None` and no HALO
+  levels; the pool creates no pair or team objects for it and maps no peer's
+  helper chunk into the layer views. Only the record pages keep their
+  multicast objects: they hold the READY cells and the small fp32 scale
+  planes, whose views keep their `mc_view`. Contract tests in
+  `test_halo_r_contracts.py` pin the attributes HALO-R sets for HALO-Q's
+  methods and the methods it overrides. Each CTA checks every status word and
+  then raises the route counter; a failure traps before that, so MegaMoE never
+  reads routes of a failed launch. With `per_layer_resident`, a per-layer
+  residency table (updated by the last CTA before READY, reset on a weight
+  rebind) lets the relay skip receivers that hold their expert and keeps a
+  resident expert in its slot. Breakable prefill graphs capture HALO-R's layer
+  calls in the runner's own segments, not in HALO-Q's parent MoE graph: its
+  registry entry clears `uses_parent_moe_graph`, so its manager offers no
+  `validate_breakable_prefill_graph` and the runner keeps its own capture
+  stream. There the READY value and the route target a layer call hands the
+  device are constant
+  (its spin bound is too, except for the first-launch bound described under
+  [Communication timeouts](#communication-timeouts)): READY is 1, drained and
+  reset by the next launch before its count exchange; the route wait waits for
+  the launch's completion event (nominally, every CTA has begun), which makes it a graph
+  successor of the kernel so that no schedule runs it first, then for
+  `auxiliary_sms`, and resets the counter in one batched stream memory
+  operation; MAIN may change between layer calls behind a MAIN-to-MAIN fence;
+  and `finish` joins COPY into MAIN. The fence sees only host layer calls:
+  after a capture the host's MAIN stays the capture stream while replays run on
+  the execution stream, so an eager call on the capture stream after a replay
+  must be ordered after it by the caller, as the breakable runner's
+  `wait_stream` before each warmup does.
+  `forget_helper_residency` is an EP collective that raises when the ranks
+  differ in which layer they reset or how often.
 - HALO-Q and TMA follow the native-operator path under
   `cpp/tensorrt_llm/kernels/moe/loadBalance/dynamicEplb` and
   `cpp/tensorrt_llm/thop/moe/loadBalance`. The scheduler accepts the original
@@ -1535,8 +1646,9 @@ set wrong has a test that catches it:
   declares per-layer dynamic support, the final projection quantization and
   hardware (SM100 family) support that kernel, and `cuda_graph_config` is
   `null`. With per-layer dynamic EPLB, FC12 leaves the copy kernel its auxiliary
-  SMs.
-- DeepSeek-V4 NVFP4 on SM100/103 supports breakable prefill with an 8192-token
+  SMs. With `planner: halo_r` and `prefill_cuda_graph_backend: breakable`,
+  breakable prefill graphs capture the kernel with the rest of the MoE layer.
+- With HALO-Q, DeepSeek-V4 NVFP4 on SM100/103 supports breakable prefill with an 8192-token
   bucket and attention DP, in either helper slot mode. The parent segment
   captures the COPY producer, the route wait, and the MAIN consumers. Replay
   writes the current READY generation on MAIN, and the lease is released
@@ -1673,7 +1785,7 @@ their real class name.
 - **Do NOT substitute a backend without recording it** — A degradation must be visible in the `MoEResolutionReport`, not only in a log line
 - **Do NOT pick `scheduler_kind` opportunistically** — Use `EXTERNAL_COMM` (default) unless your backend's fused kernel genuinely owns cross-rank exchange via SymmBuffer / equivalent in-kernel collective; `FUSED_COMM` brings hard invariants (no host comm, lockstep launches, no multi-stream overlap)
 - **Schedulers MUST NOT write `moe.repeat_idx`** — `repeat_idx` is wrapper state advanced once per `forward_impl` regardless of chunk count
-- **Do NOT set a communication kernel's timeout directly or through environment variables at runtime** — A backend whose kernels wait for peers under a timeout registers a `MoECommTimeoutProxy` with the timeout guard when it is constructed and unregisters it before releasing what the proxy controls; only the guard decides the value (see [Communication timeouts](#communication-timeouts)). Writing environment variables at runtime races with NCCL threads that read them
+- **Do NOT set a communication kernel's timeout directly or through environment variables at runtime** — A backend whose kernels wait for peers under a timeout registers a `MoECommTimeoutProxy` with the timeout guard when it is constructed and unregisters it before releasing what the proxy controls; only the guard decides the value, apart from the documented first-launch bound of HALO-R under breakable prefill graphs (see [Communication timeouts](#communication-timeouts)). Writing environment variables at runtime races with NCCL threads that read them
 - **Do NOT allocate symmetric memory from `run_moe` in `FUSED_COMM` backends** — Symmetric-memory rendezvous is a build-time collective and is unsafe under PP / layer-skip or CUDA graph capture; allocate from `create_weights()` after `ConfigurableMoE` has synchronized EPLB-derived attributes. See `mega_moe/mega_moe_deepgemm.py` for the DG pattern and `mega_moe/mega_moe_cute_dsl.py:_alloc_symm_provider` for the NVSHMEM-equivalent provider.
 - **Do NOT add a new `FUSED_COMM` backend without a zero-token `quantize_input` regression test** — `FusedCommMoEScheduler` calls `quantize_input` for every chunk (including zero-token chunks) so each backend must return its own empty-tensor layout.
 - **Do NOT use a dataclass for an autotuner tactic without a tested `__repr__` round-trip** — `AutoTuner` serializes tactic values through `json.dumps`/`json.loads` and `eval(repr(tactic))`; a plain dataclass fails the `eval(repr(...))` check. Prefer a JSON-friendly **tuple of primitives or lists of primitives** (lists are JSON-friendly; tuples round-trip via `eval(repr(...))`). See the tactic-representation comment block in `tensorrt_llm/_torch/moe/custom_ops/cute_dsl_megamoe_custom_op.py` for the canonical 12-field tactic pattern (with legacy 11-, 10- and 8-field compatibility), including token-back READY granularity and combine dedup; `_unpack_tactic` is the single source of truth for field order and compatibility defaults. The fallback tactic is the token-aware `default_megamoe_tactic(num_tokens)` helper, selected by `Sm100MegaMoENvfp4Runner.forward(tactic=-1)`, not a separate `fallback_tactic()` method.

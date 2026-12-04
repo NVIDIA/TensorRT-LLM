@@ -449,9 +449,9 @@
 /jenkins/license_cpp.json @NVIDIA/trt-llm-infra-devs @NVIDIA/trt-llm-oss-compliance
 /scripts/check_cpp_licenses.py @NVIDIA/trt-llm-infra-devs @NVIDIA/trt-llm-oss-compliance
 /pyproject.toml @NVIDIA/trt-llm-oss-compliance
+/requirements-build-openengine.txt @NVIDIA/trt-llm-oss-compliance
 /requirements-dev.txt @NVIDIA/trt-llm-oss-compliance
 /requirements-grpc-smg.txt @NVIDIA/trt-llm-oss-compliance
-/requirements-openengine.txt @NVIDIA/trt-llm-oss-compliance
 /requirements.txt @NVIDIA/trt-llm-oss-compliance
 /scripts/vendor/ @NVIDIA/trt-llm-oss-compliance
 /setup.py @NVIDIA/trt-llm-oss-compliance
@@ -527,6 +527,11 @@
 /tensorrt_llm/_torch/modeling_v2/models/glm5_next @zhaoyangwang-nvidia @kaiyux
 /tests/unittest/_torch/modeling_v2/models/glm5_next @zhaoyangwang-nvidia @kaiyux
 /tests/integration/defs/accuracy/modeling_v2/glm5_next/ @zhaoyangwang-nvidia @kaiyux
+
+# Mistral Large 4
+/tensorrt_llm/_torch/modeling_v2/models/mistral_large4 @yizhang-nv @yt0428
+/tests/unittest/_torch/modeling_v2/models/mistral_large4 @yizhang-nv @yt0428
+/tests/integration/defs/accuracy/modeling_v2/mistral_large4 @yizhang-nv @yt0428
 
 # Uncomment only on release branches (e.g. release/0.19):
 # * @NVIDIA/trt-llm-release-branch-approval

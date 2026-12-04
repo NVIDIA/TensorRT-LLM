@@ -170,6 +170,7 @@ def test_decoder_runner_validates_compiled_body_at_initialization(
 ) -> None:
     model = object.__new__(DecoderModelForCausalLM)
     torch.nn.Module.__init__(model)
+    model.extra_attrs = {}
     wrapper, _, _ = _create_prefill_compiled_model()
     model.model = wrapper if has_wrapper else torch.nn.Identity()
     config = SimpleNamespace(
@@ -276,6 +277,7 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabl
         "_prewarm_csa2_sparse_indexer",
         "_prewarm_cute_dsl_indexer_q",
         "_prewarm_model_decode_kernels",
+        "_prewarm_fp8_low_m_gemms",
         "_ensure_dsa_attn_metadata_for_warmup",
         "_warmup_dg_paged_mqa_logits_metadata",
         "_warmup_cute_dsl_radix_topk",

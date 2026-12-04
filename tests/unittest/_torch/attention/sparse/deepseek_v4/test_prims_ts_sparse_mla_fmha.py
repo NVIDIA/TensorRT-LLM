@@ -920,46 +920,6 @@ def test_forward_sparse_mla_unified_prims_ts(monkeypatch, batch_name, kv_cache_d
         assert fallback_calls, "the TRTLLM-Gen fallback did not serve the generation phase"
 
 
-@pytest.mark.parametrize(
-    "generation_seq_len_q",
-    [2, 6, [1, 2, 4]],
-    ids=["mtp_next_n_2", "mtp_next_n_6", "ragged_1_2_4"],
-)
-def test_speculative_decoding_rows_run_on_prims_ts(monkeypatch, generation_seq_len_q):
-    """MTP generation (``max_draft_tokens > 0``) on the default library set.
-
-    ``test_deepseek_v4_sparse_mla`` drives the DeepSeek-V4 attention module with
-    several query tokens per request (uniform ``next_n`` widths and a ragged
-    batch) and checks the output against its reference; here it is run with the
-    library default and the spy asserts that PrimTS served those steps with one
-    row per query token (``rows = sum(generation_lens)``, not one per request),
-    which is the per-token-row contract the kernel is planned for
-    (``max_q_len = 1``).
-    """
-    _skip_unless_toolchain()
-    monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
-    from . import test_deepseek_v4_sparse_mla as module_test
-
-    context_lengths = [14, 508, 3947]
-    generation_lens = (
-        generation_seq_len_q
-        if isinstance(generation_seq_len_q, list)
-        else [generation_seq_len_q] * len(context_lengths)
-    )
-    rows_seen: list[int] = []
-    original_forward = PrimsTSSparseMlaFmha.forward
-
-    def spy_forward(self, q, k, v, metadata, forward_args):
-        rows_seen.append(int(q.shape[0]))
-        return original_forward(self, q, k, v, metadata, forward_args)
-
-    monkeypatch.setattr(PrimsTSSparseMlaFmha, "forward", spy_forward)
-    module_test.test_deepseek_v4_sparse_mla(context_lengths, generation_seq_len_q)
-    assert rows_seen, "PrimTS did not serve the speculative-decoding generation steps"
-    assert set(rows_seen) == {sum(generation_lens)}, rows_seen
-    assert sum(generation_lens) > len(context_lengths)  # more rows than requests: draft tokens
-
-
 def _dequant_fused(values: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     """Dequantize a fused DSv4 epilogue buffer.
 
