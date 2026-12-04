@@ -1624,6 +1624,90 @@ def test_gemma4_reasoning_parser_finish_unterminated_reasoning():
     assert result.reasoning_content == "<chan"
 
 
+G4_EOS, G4_EOT = "<eos>", "<turn|>"
+
+
+@pytest.mark.parametrize(
+    ("text", "content", "reasoning_content"),
+    [
+        # A non-tool response that stops on end_id keeps <eos> in the text,
+        # because the parser asks for skip_special_tokens=False.
+        (f"The answer is 4.{G4_EOS}", "The answer is 4.", ""),
+        # The same with the empty channel that enable_thinking=False leaves.
+        (f"{G4_OPEN}thought\n{G4_CLOSE}The answer is 4.{G4_EOS}",
+         "The answer is 4.", ""),
+        # With thinking.
+        (f"{G4_OPEN}thought\n2 + 2 = 4{G4_CLOSE}The answer is 4.{G4_EOS}",
+         "The answer is 4.", "2 + 2 = 4"),
+        # Reasoning that never closes before end_id.
+        (f"{G4_OPEN}thought\n2 + 2{G4_EOS}", "", "2 + 2"),
+        # The end-of-turn token, when it is decoded.
+        (f"The answer is 4.{G4_EOT}", "The answer is 4.", ""),
+        (f"The answer is 4.{G4_EOT}{G4_EOS}", "The answer is 4.", ""),
+    ],
+)
+def test_gemma4_reasoning_parser_drops_end_tokens(text: str, content: str,
+                                                  reasoning_content: str):
+    parser = ReasoningParserFactory.create_reasoning_parser("gemma4")
+    result = parser.parse(text)
+    assert result.content == content
+    assert result.reasoning_content == reasoning_content
+
+
+@pytest.mark.parametrize(
+    ("delta_texts", "content", "reasoning_content"),
+    [
+        # A non-tool response whose last delta is end_id.
+        (["The answer", " is 4.", G4_EOS], ["The answer", " is 4.", ""
+                                            ], ["", "", ""]),
+        # end_id decoded in the same delta as the last text.
+        (["The answer", " is 4." + G4_EOS], ["The answer", " is 4."], ["", ""]),
+        # end_id split across deltas is held back, then dropped.
+        (["The answer is 4.<e", "os>"], ["The answer is 4.", ""], ["", ""]),
+        # With thinking.
+        ([G4_OPEN, "thought\n2 + 2 = 4", G4_CLOSE, "The answer is 4.", G4_EOS],
+         ["", "", "", "The answer is 4.", ""], ["", "2 + 2 = 4", "", "", ""]),
+        # Reasoning that never closes before end_id.
+        ([G4_OPEN, "thought\n2 + 2", G4_EOS], ["", "", ""], ["", "2 + 2", ""]),
+        # The end-of-turn token, when it is decoded.
+        (["The answer is 4.", G4_EOT], ["The answer is 4.", ""], ["", ""]),
+    ],
+)
+def test_gemma4_reasoning_parser_stream_drops_end_tokens(
+        delta_texts: list, content: list, reasoning_content: list):
+    parser = ReasoningParserFactory.create_reasoning_parser("gemma4")
+    for i, delta in enumerate(delta_texts):
+        result = parser.parse_delta(delta)
+        assert result.content == content[i], (
+            f"Step {i}: delta={delta!r} expected content={content[i]!r} "
+            f"got {result.content!r}")
+        assert result.reasoning_content == reasoning_content[i], (
+            f"Step {i}: delta={delta!r} expected reasoning="
+            f"{reasoning_content[i]!r} got {result.reasoning_content!r}")
+    result = parser.finish()
+    assert result.content == ""
+    assert result.reasoning_content == ""
+
+
+@pytest.mark.parametrize("text", [
+    "a <e b",
+    "x < y and y > z",
+    "<eo",
+    "<turn",
+    "eos> turn|>",
+])
+def test_gemma4_reasoning_parser_keeps_text_without_end_tokens(text: str):
+    """Text that only resembles an end token is content, whole or streamed."""
+    parser = ReasoningParserFactory.create_reasoning_parser("gemma4")
+    assert parser.parse(text).content == text
+    assert parser.parse(text + G4_EOS).content == text
+
+    parser = ReasoningParserFactory.create_reasoning_parser("gemma4")
+    streamed = "".join(parser.parse_delta(ch).content
+                       for ch in text) + parser.finish().content
+    assert streamed == text
+
+
 # ---------------------------------------------------------------------------
 # Kimi K3 reasoning parser tests
 #

@@ -1147,6 +1147,11 @@ class Gemma4ReasoningParser(BaseReasoningParser):
     ``thought`` is the channel's name, not part of the reasoning: the chat
     template writes it back itself (``<|channel>thought\n`` + reasoning) when
     it replays a turn's reasoning, so it is left out of ``reasoning_content``.
+
+    Keeping special tokens also keeps the end-of-sequence ``<eos>`` that a
+    response stopping on ``end_id`` ends with, and the end-of-turn
+    ``<turn|>`` when it is decoded. Neither is part of the message, so both
+    are dropped.
     """
 
     needs_raw_special_tokens = True
@@ -1154,6 +1159,7 @@ class Gemma4ReasoningParser(BaseReasoningParser):
     CHANNEL_OPEN = "<|channel>"
     CHANNEL_CLOSE = "<channel|>"
     CHANNEL_LABEL = "thought\n"
+    END_TOKENS = ("<eos>", "<turn|>")
 
     def __init__(self,
                  *,
@@ -1169,7 +1175,13 @@ class Gemma4ReasoningParser(BaseReasoningParser):
             return body[len(self.CHANNEL_LABEL):]
         return body
 
+    def _drop_end_tokens(self, text: str) -> str:
+        for token in self.END_TOKENS:
+            text = text.replace(token, "")
+        return text
+
     def parse(self, text: str) -> ReasoningParserResult:
+        text = self._drop_end_tokens(text)
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         i = 0
@@ -1196,7 +1208,7 @@ class Gemma4ReasoningParser(BaseReasoningParser):
         )
 
     def parse_delta(self, delta_text: str) -> ReasoningParserResult:
-        self._buffer += delta_text
+        self._buffer = self._drop_end_tokens(self._buffer + delta_text)
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         while True:
@@ -1204,7 +1216,8 @@ class Gemma4ReasoningParser(BaseReasoningParser):
                 idx = self._buffer.find(self.CHANNEL_OPEN)
                 if idx == -1:
                     hold = _trailing_partial_marker(self._buffer,
-                                                    self.CHANNEL_OPEN)
+                                                    self.CHANNEL_OPEN,
+                                                    *self.END_TOKENS)
                     emit_len = len(self._buffer) - hold
                     content_parts.append(self._buffer[:emit_len])
                     self._buffer = self._buffer[emit_len:]
@@ -1224,7 +1237,8 @@ class Gemma4ReasoningParser(BaseReasoningParser):
                 idx = self._buffer.find(self.CHANNEL_CLOSE)
                 if idx == -1:
                     hold = _trailing_partial_marker(self._buffer,
-                                                    self.CHANNEL_CLOSE)
+                                                    self.CHANNEL_CLOSE,
+                                                    *self.END_TOKENS)
                     emit_len = len(self._buffer) - hold
                     reasoning_parts.append(self._buffer[:emit_len])
                     self._buffer = self._buffer[emit_len:]
