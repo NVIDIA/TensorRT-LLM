@@ -169,12 +169,22 @@ def test_v41_engram_gate_parity(monkeypatch: pytest.MonkeyPatch, add_residual: b
         gate_module.key_norm_weight.copy_(torch.randn_like(gate_module.key_norm_weight))
         gate_module.post_load_weights()
         launch = Mock(wraps=engram_functional._engram_gate_kernel.run)
+        sm103_warmup_calls: list[bool] = []
         with monkeypatch.context() as gate_patch:
             gate_patch.setattr(engram_functional._engram_gate_kernel, "run", launch)
+            if engram_functional.engram_sm103_supported():
+                orig_warmup_sm103 = torch.ops.trtllm.engram_gate_sm103
+
+                def _spy_warmup_sm103(*args, **kwargs):
+                    sm103_warmup_calls.append(bool(args[5]))
+                    return orig_warmup_sm103(*args, **kwargs)
+
+                gate_patch.setattr(torch.ops.trtllm, "engram_gate_sm103", _spy_warmup_sm103)
             gate_module.warmup_kernels()
         if engram_functional.engram_sm103_supported():
             # On SM103, the precomputed-weight call dispatches to engram_gate_sm103 instead of Triton.
             assert [call.kwargs["PRECOMPUTED_WEIGHT"] for call in launch.call_args_list] == [False]
+            assert sm103_warmup_calls == [True]
         else:
             assert [call.kwargs["PRECOMPUTED_WEIGHT"] for call in launch.call_args_list] == [
                 False,

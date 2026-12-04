@@ -212,6 +212,7 @@ class Ep2CtxP2pChannel:
         self.state = torch.zeros(2, dtype=torch.int32, device=self.device)
         self.host_epoch = 0
         self.wait_host_epoch = 0
+        self.rel_host_epoch = 0
         self.push_ctas = _DEFAULT_PUSH_CTAS
         self.spin_ns = _DEFAULT_SPIN_NS
         self.use_pdl = get_env_enable_pdl()
@@ -345,6 +346,8 @@ def ep2_engram_direct_wait(
         expected_epoch,
     )
     channel.wait_host_epoch = next_wait_epoch
+    if auto_ack:
+        channel.rel_host_epoch = next_wait_epoch
     if my_tokens == 0:
         return torch.empty((2, 0, row_bytes), dtype=torch.uint8, device=device)
     return _cuda_view(
@@ -360,7 +363,16 @@ def ep2_engram_direct_release(
     device: torch.device,
 ) -> None:
     """Release a consumed direct-P2P slot on the current stream after ``kv_proj`` reads it."""
-    channel = info[0]
+    channel, _, _, _, expected_epoch = info
+    next_rel_epoch = (channel.rel_host_epoch + 1) & 0xFFFFFFFF
+    if expected_epoch != next_rel_epoch:
+        raise RuntimeError(
+            f"EP=2 direct P2P release epoch mismatch on channel '{channel.name}' (rank={channel.rank}): "
+            f"expected release epoch {next_rel_epoch}, got {expected_epoch}."
+        )
+    # Commit rel_host_epoch before submitting the native release so an ambiguous post-launch
+    # CUDA error cannot cause an exception handler to enqueue a duplicate release.
+    channel.rel_host_epoch = next_rel_epoch
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     torch.ops.trtllm.ep2_p2p_release(
         channel.local_ptr,
@@ -368,6 +380,19 @@ def ep2_engram_direct_release(
         channel.slot_bytes,
         dev_idx,
     )
+
+
+def ep2_engram_direct_retire(
+    info: tuple[Ep2CtxP2pChannel, int, int, int, int],
+    device: torch.device,
+) -> None:
+    """Retire an unconsumed or partially consumed direct-P2P handle on an aborted forward so host
+    and device epoch/credit counters remain synchronized for subsequent forwards."""
+    channel, _, _, _, expected_epoch = info
+    if expected_epoch == ((channel.wait_host_epoch + 1) & 0xFFFFFFFF):
+        ep2_engram_direct_wait(info, device, auto_ack=True)
+    elif expected_epoch == ((channel.rel_host_epoch + 1) & 0xFFFFFFFF):
+        ep2_engram_direct_release(info, device)
 
 
 def ep2_allgather_dim0_p2p(
@@ -489,6 +514,7 @@ __all__ = [
     "ep2_allgather_dim0_p2p",
     "ep2_engram_direct_lookup_launch",
     "ep2_engram_direct_release",
+    "ep2_engram_direct_retire",
     "ep2_engram_direct_wait",
     "get_ep2_ctx_channel",
     "is_ep2_p2p_enabled",
