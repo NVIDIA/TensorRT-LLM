@@ -44,6 +44,7 @@ from disagg_test_utils import (ProcessWrapper, resolve_server_start_timeout,
                                run_ctx_worker, run_disagg_server,
                                run_gen_worker, terminate,
                                wait_for_disagg_server_ready)
+from test_common.disagg_timeout import configure_weight_loading
 from test_common.perf_metrics_utils import (get_timing_metrics,
                                             validate_timing_metrics,
                                             wait_for_perf_metrics_jsonl)
@@ -797,8 +798,9 @@ def setup_disagg_cluster(
         config_file: Path to disaggregated server config YAML
         model_name: Model path override (defaults to config's 'model' field)
         env: Environment variables to pass to subprocess (workers and disagg server)
-        server_start_timeout: Timeout in seconds for server to become ready;
-            None picks one from the config (see resolve_server_start_timeout)
+        server_start_timeout: Timeout in seconds for server to become ready.
+            With separate loading supervision, this starts after loading.
+            None picks one from the config (see resolve_server_start_timeout).
         schedule_style: Disagg schedule style ('context_first' or 'generation_first')
         disagg_cluster_overrides: Entries merged over
             get_default_disagg_cluster_config(), e.g. PRODUCTION_CLUSTER_TIMINGS
@@ -904,6 +906,16 @@ def setup_disagg_cluster(
                     gen_servers.get("pipeline_parallel_size", 1) *
                     gen_servers.get("context_parallel_size", 1))
 
+    context_environments = [(ctx_worker_env or os.environ).copy()
+                            for _ in range(num_ctx_instances)]
+    generation_environments = [(gen_worker_env or os.environ).copy()
+                               for _ in range(num_gen_instances)]
+    readiness = configure_weight_loading(
+        [(worker_env, gpus_per_ctx) for worker_env in context_environments] +
+        [(worker_env, gpus_per_gen) for worker_env in generation_environments])
+    safety_timeout = (readiness.safety_timeout
+                      if readiness is not None else server_start_timeout)
+
     internal_request_auth_key = config.get(
         "internal_request_auth_key") or secrets.token_hex(32)
 
@@ -964,8 +976,12 @@ def setup_disagg_cluster(
                                               server_port,
                                               report_addr=report_addr,
                                               **server_launch_kwargs)
+            address_timeout = server_start_timeout
+            if readiness is not None:
+                address_timeout = readiness.limit_address_timeout(
+                    address_timeout, time.monotonic())
             _, server_port = wait_for_reported_addr(report_addr,
-                                                    server_start_timeout,
+                                                    address_timeout,
                                                     disagg_server.process)
             disagg_server.port = server_port
             disagg_cluster = dict(
@@ -990,9 +1006,10 @@ def setup_disagg_cluster(
                                work_dir,
                                port=0,
                                device=device_ids,
-                               env=ctx_worker_env,
+                               env=context_environments[i],
                                save_log=save_log,
-                               worker_index=i)
+                               worker_index=i,
+                               startup_budget=readiness)
             ctx_workers.append(w)
             log_suffix = f", logging to {w.log_path}" if w.log_path else ""
             print(
@@ -1011,9 +1028,10 @@ def setup_disagg_cluster(
                                work_dir,
                                port=0,
                                device=device_ids,
-                               env=gen_worker_env,
+                               env=generation_environments[i],
                                save_log=save_log,
-                               worker_index=i)
+                               worker_index=i,
+                               startup_budget=readiness)
             gen_workers.append(w)
             log_suffix = f", logging to {w.log_path}" if w.log_path else ""
             print(
@@ -1046,13 +1064,20 @@ def setup_disagg_cluster(
                         startup_callback(now - start)
                         last_tick = now
 
+                    elapsed = int(now - start)
+                    remaining = server_start_timeout - elapsed
+                    if readiness is not None:
+                        remaining = readiness.remaining(start,
+                                                        server_start_timeout,
+                                                        now)
                     if now - last_status_log >= 10:
-                        elapsed = int(now - start)
-                        remaining = int(server_start_timeout - elapsed)
+                        status = (
+                            "waiting for weight loading"
+                            if remaining is None else
+                            f"{int(max(remaining, 0))}s left until timeout")
                         print(
                             f"[startup] {elapsed}s elapsed, "
-                            f"{max(remaining, 0)}s left until timeout "
-                            f"(timeout={server_start_timeout}s, "
+                            f"{status} (timeout={server_start_timeout}s, "
                             f"workers registered: {last_worker_count}/"
                             f"{num_ctx_instances + num_gen_instances})",
                             flush=True,
@@ -1096,10 +1121,10 @@ def setup_disagg_cluster(
             # asyncio.wait(FIRST_COMPLETED) means whichever finishes first
             # (success or exception) immediately cancels the other, so a dead
             # worker detected by _tick() doesn't leave wait_for_disagg_server_ready
-            # polling silently for up to server_start_timeout seconds.
+            # polling silently until its timeout.
             ready_task = asyncio.create_task(
                 wait_for_disagg_server_ready(server_port,
-                                             timeout=server_start_timeout))
+                                             timeout=safety_timeout))
             tick_task = asyncio.create_task(_tick())
 
             done, pending = await asyncio.wait(
@@ -1120,6 +1145,10 @@ def setup_disagg_cluster(
                 if t in done and not t.cancelled() and t.exception(
                 ) is not None:
                     raise t.exception()
+            if readiness is not None:
+                readiness.require_complete()
+                readiness.remaining(start, server_start_timeout,
+                                    time.monotonic())
 
         asyncio.run(_wait_with_ticker())
         print(
@@ -3312,6 +3341,7 @@ def _deepseek_v41_handoff(metrics_dir: str, transfer_dir: str,
 @skip_pre_blackwell
 @pytest.mark.skip_less_device(8)
 @pytest.mark.parametrize("model_path", ['DeepSeek-V4.1-Flash-NVFP4'])
+@pytest.mark.disagg_weight_loading(7200)
 def test_disaggregated_deepseek_v41_gsm8k_ctxtp4_gentp4(llm_venv, model_path,
                                                         tmp_path) -> None:
     """Check GSM8K accuracy, DSpark AL, and NIXL handoff on TP4/EP4 workers."""
@@ -3322,6 +3352,7 @@ def test_disaggregated_deepseek_v41_gsm8k_ctxtp4_gentp4(llm_venv, model_path,
 @skip_pre_blackwell
 @pytest.mark.skip_less_device(8)
 @pytest.mark.parametrize("model_path", ['DeepSeek-V4.1-Flash-NVFP4'])
+@pytest.mark.disagg_weight_loading(7200)
 def test_disaggregated_deepseek_v41_gsm8k_ctxdp4_gendp4(llm_venv, model_path,
                                                         tmp_path) -> None:
     """Check GSM8K accuracy, DSpark AL, and NIXL handoff on attention DP4/EP4 workers."""
