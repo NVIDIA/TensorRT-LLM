@@ -4124,8 +4124,12 @@ class PyExecutor:
                 if (self._latest_kv_iter_stats is not None and
                         self._latest_kv_iter_stats.disk_io_stats is not None):
                     target_disk = self._latest_kv_iter_stats.disk_io_stats
+                    cross_kv_cache_manager = (
+                        self.resource_manager.get_resource_manager(
+                            ResourceManagerType.CROSS_KV_CACHE_MANAGER)
+                        if self.resource_manager is not None else None)
                     for secondary in (self.draft_kv_cache_manager,
-                                      self.cross_kv_cache_manager):
+                                      cross_kv_cache_manager):
                         if not isinstance(secondary, KVCacheManagerV2):
                             continue
                         sec_stats = secondary.drain_secondary_disk_page_stats()
