@@ -900,6 +900,19 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
             _gdc_wait()
         if tidx < Int32(384):
             bias_s[tidx] = _ld_global_nc_f32(bias_ptr + Int64(tidx) * Int64(4))
+        live_n = num_rows
+        if const_expr(self.has_drop_rows):
+            word = _ld_global_nc_i32(live_word_ptr)
+            real = word & Int32(0xFFFF)
+            requests = (word >> Int32(16)) & Int32(0xFFFF)
+            divisor = cutlass.max(requests, Int32(1))
+            live_n = cutlass.select_(
+                num_rows % divisor == Int32(0),
+                num_rows // divisor * real,
+                num_rows,
+            )
+            live_n = cutlass.select_(real < requests, live_n, num_rows)
+            live_n = cutlass.select_(requests == Int32(0), Int32(0), live_n)
         if warp == 17:
             cute.arch.alloc_tmem(self.tmem_cols, storage.tmem_holding_buf, is_two_cta=True)
         cute.arch.sync_threads()
@@ -1328,17 +1341,6 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                                         )
                                 drop_row = Int32(0)
                                 if const_expr(self.has_drop_rows):
-                                    word = _ld_global_nc_i32(live_word_ptr)
-                                    real = word & Int32(0xFFFF)
-                                    requests = (word >> Int32(16)) & Int32(0xFFFF)
-                                    divisor = cutlass.max(requests, Int32(1))
-                                    live_n = cutlass.select_(
-                                        num_rows % divisor == Int32(0),
-                                        num_rows // divisor * real,
-                                        num_rows,
-                                    )
-                                    live_n = cutlass.select_(real < requests, live_n, num_rows)
-                                    live_n = cutlass.select_(requests == Int32(0), Int32(0), live_n)
                                     if g_row >= live_n:
                                         drop_row = Int32(1)
                                 if const_expr(self.staged):
