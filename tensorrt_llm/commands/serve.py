@@ -1859,6 +1859,13 @@ def serve(
             explicit_cli_keys=explicit_cli_keys)
 
         llm_args_extra_dict = dict(raw_llm_args_extra_dict)
+        set_top_level_fields = {
+            override.path[0]
+            for override in parsed_config_overrides if len(override.path) == 1
+        }
+        # Only resolve a path that will actually be used from the recipe.
+        if "beam_kv_cache_scale_file" not in set_top_level_fields:
+            resolve_beam_scale_path(llm_args_extra_dict, extra_llm_api_options)
         extra_allow_request_chat_template = _pop_bool_config_option(
             llm_args_extra_dict, "allow_request_chat_template")
         allow_request_chat_template = (allow_request_chat_template
@@ -1869,10 +1876,6 @@ def serve(
         # replace an invalid YAML value before nested config construction.
         llm_args_extra_dict = _apply_config_overrides(llm_args_extra_dict,
                                                       parsed_config_overrides)
-        set_top_level_fields = {
-            override.path[0]
-            for override in parsed_config_overrides if len(override.path) == 1
-        }
         merge_explicit_cli_keys = explicit_cli_keys - set_top_level_fields
         llm_args = update_llm_args_with_extra_dict(
             llm_args,
@@ -1881,7 +1884,6 @@ def serve(
         # Reapply to the effective mapping so --set remains the final source
         # even when an explicit convenience flag targets the same nested field.
         llm_args = _apply_config_overrides(llm_args, parsed_config_overrides)
-        resolve_beam_scale_path(llm_args, extra_llm_api_options)
         if enable_sleep_mode and llm_args.get("sleep_config") is None:
             llm_args = {**llm_args, "sleep_config": SleepConfig()}
 
