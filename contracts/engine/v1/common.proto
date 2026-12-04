@@ -212,6 +212,8 @@ enum ErrorCode {
   // Internal error (post) (500). The host also rewrites to this code any enum value an adapter emits that
   // is outside the session minor.
   ERROR_CODE_INTERNAL = 13;
+  // The requested control operation conflicts with the current engine state (409).
+  ERROR_CODE_FAILED_PRECONDITION = 14;
 
   // ---- Disaggregated serving codes use 100-149; 150-199 are reserved ----
   // In parentheses: pre/post, the RetryScope the host sets, and the HTTP status.
