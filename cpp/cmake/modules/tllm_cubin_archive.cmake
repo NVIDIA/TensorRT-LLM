@@ -46,6 +46,9 @@ set(_TLLM_CUBIN_ARCHIVE_INCLUDED TRUE)
 
 get_filename_component(_TLLM_CUBIN_REPO_ROOT
                        "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+# Resolved here: inside the function, CMAKE_CURRENT_LIST_DIR is the caller's.
+set(_TLLM_CUBIN_EXTRACT_SCRIPT
+    "${CMAKE_CURRENT_LIST_DIR}/tllm_extract_cubins.cmake")
 
 # `TRTLLM_ABI_NAMESPACE` is the project-wide cache variable defined in
 # cpp/CMakeLists.txt. Both the C++ macro (via config.h) and the cubin helper's
@@ -137,35 +140,15 @@ function(tllm_add_cubin_archive_sources TARGET ARCHIVE_DIR)
   set(AGGREGATOR_CPP
       "${CMAKE_CURRENT_BINARY_DIR}/${TARGET}_cubin_aggregator.cpp")
 
+  set(_ARCHIVE_PATHS "")
   set(_EXTRACTED_CUBINS "")
   set(_INCBIN_LINES "")
   foreach(_ARCHIVE ${_ARCHIVES})
     string(REGEX REPLACE "\\.cubin\\.tar\\.zst$" "" _STEM "${_ARCHIVE}")
     set(_CUBIN_FILE "${_STEM}.cubin")
-    set(_EXTRACTED "${EXTRACT_DIR}/${_CUBIN_FILE}")
-    set(_ARCHIVE_PATH "${ARCHIVE_DIR}/${_ARCHIVE}")
     set(_SYMBOL "${_ARG_SYMBOL_PREFIX}${_STEM}${_ARG_SYMBOL_SUFFIX}")
-
-    # `cmake -E tar` honors the entry mtimes inside the archive. Producers pin
-    # those to 1970-01-01 (so unchanged cubin bytes yield byte-identical
-    # tarballs that git/LFS can dedupe), which would otherwise leave every
-    # extracted cubin stuck at the epoch and break ninja's mtime tracking.
-    # `touch -r <tarball> <cubin>` propagates the tarball file's filesystem
-    # mtime onto the extracted cubin -- the tarball's mtime *does* advance
-    # whenever the archive was rewritten, so this is the correct dependency
-    # signal. ninja's `restat` then sees the cubin mtime change exactly when the
-    # tarball was actually replaced, neither over- nor under- firing the
-    # downstream .o rebuild. POSIX `touch -r` is universal on Linux, which is
-    # the only platform cubinIncbin.h supports anyway.
-    add_custom_command(
-      OUTPUT "${_EXTRACTED}"
-      COMMAND ${CMAKE_COMMAND} -E tar xf "${_ARCHIVE_PATH}"
-      COMMAND touch -r "${_ARCHIVE_PATH}" "${_EXTRACTED}"
-      WORKING_DIRECTORY "${EXTRACT_DIR}"
-      DEPENDS "${_ARCHIVE_PATH}"
-      COMMENT "Extracting cubin: ${_CUBIN_FILE}"
-      VERBATIM)
-    list(APPEND _EXTRACTED_CUBINS "${_EXTRACTED}")
+    list(APPEND _ARCHIVE_PATHS "${ARCHIVE_DIR}/${_ARCHIVE}")
+    list(APPEND _EXTRACTED_CUBINS "${EXTRACT_DIR}/${_CUBIN_FILE}")
 
     # Compute the three mangled linker names.
     string(LENGTH "${_SYMBOL}" _SYMLEN)
@@ -183,6 +166,30 @@ function(tllm_add_cubin_archive_sources TARGET ARCHIVE_DIR)
       "TLLM_INCBIN_NS(${_SYMBOL}, \"${_ASM_DATA}\", \"${_ASM_END}\", \"${_ASM_LEN}\", \"${_CUBIN_FILE}\");\n"
     )
   endforeach()
+
+  # One command extracts every archive of this target in a single CMake process
+  # (tllm_extract_cubins.cmake). Starting a process per cubin costs far more
+  # than the extraction itself: the trtllmGen FMHA set alone has ~8.8k cubins.
+  # The archive list lives in a file so the command line stays short;
+  # file(CONFIGURE) rewrites it only when the set of archives changes. When
+  # architecture filtering leaves no archives, there is nothing to extract and
+  # no command (an OUTPUT-less custom command is a configure error).
+  if(_ARCHIVE_PATHS)
+    set(_ARCHIVE_LIST
+        "${CMAKE_CURRENT_BINARY_DIR}/${TARGET}_cubin_archives.txt")
+    list(JOIN _ARCHIVE_PATHS "\n" _ARCHIVE_LIST_CONTENT)
+    file(CONFIGURE OUTPUT "${_ARCHIVE_LIST}" CONTENT
+         "${_ARCHIVE_LIST_CONTENT}\n" @ONLY)
+    list(LENGTH _ARCHIVE_PATHS _NUM_ARCHIVES)
+    add_custom_command(
+      OUTPUT ${_EXTRACTED_CUBINS}
+      COMMAND ${CMAKE_COMMAND} -DLIST_FILE=${_ARCHIVE_LIST}
+              -DDEST=${EXTRACT_DIR} -P ${_TLLM_CUBIN_EXTRACT_SCRIPT}
+      DEPENDS ${_ARCHIVE_PATHS} "${_ARCHIVE_LIST}"
+              "${_TLLM_CUBIN_EXTRACT_SCRIPT}"
+      COMMENT "Extracting ${_NUM_ARCHIVES} cubins for ${TARGET}"
+      VERBATIM)
+  endif()
 
   # Build the C++ namespace open/close lines. We emit plain `namespace` for
   # every segment -- inline-namespace semantics affect name lookup, not
@@ -228,9 +235,9 @@ function(tllm_add_cubin_archive_sources TARGET ARCHIVE_DIR)
   # Tie the aggregator .cpp's compilation to the extracted cubin files: the
   # assembler runs `.incbin "<stem>.cubin"` at compile time and resolves the
   # filename via the COMPILE_OPTIONS `-Wa,-I${EXTRACT_DIR}` we set below.
-  # OBJECT_DEPENDS makes ninja re-run the .o build whenever any extracted
-  # cubin's mtime changes (which only happens when its tarball changed content,
-  # since `cmake -E tar` preserves entry mtimes).
+  # OBJECT_DEPENDS makes ninja re-run the .o build whenever the extracted cubins
+  # are rewritten, which happens only when an archive or the archive list
+  # changed and the extraction command above ran again.
   set_source_files_properties(
     "${AGGREGATOR_CPP}"
     PROPERTIES OBJECT_DEPENDS "${_EXTRACTED_CUBINS}" GENERATED TRUE
