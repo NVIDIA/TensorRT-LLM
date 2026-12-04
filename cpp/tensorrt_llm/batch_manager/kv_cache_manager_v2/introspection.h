@@ -165,7 +165,8 @@ public:
         std::vector<int32_t> const& entryAge, int numLayers, int entriesPerLayer, std::vector<int32_t> const& selected,
         int selectionWidth, std::vector<int32_t> const& historyUnits, std::vector<int32_t> const& capacityUnits,
         int maxInFlightUnits, std::vector<int32_t> const& inactiveRows, int unitChunks = 1,
-        std::vector<int32_t> const& residentValid = {}, std::vector<int32_t> const& unitMask = {});
+        std::vector<int32_t> const& residentValid = {}, std::vector<int32_t> const& unitMask = {},
+        bool wideProbe = false);
 
     // Run the sparse unit copy over caller-supplied pools, so the address
     // arithmetic can be checked against a known byte pattern. Returns the destination pool

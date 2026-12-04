@@ -2046,6 +2046,34 @@ class TestSparseResolve(unittest.TestCase):
                     [resident.index(history + i) for i in range(in_flight)],
                 )
 
+    def test_long_ordinals_preserve_hits_misses_and_the_next_write(self) -> None:
+        limit = 1 << 20
+        # These two history units have identical low 18 bits and hash to the same position.
+        low, high = 7, (1 << 18) + 7
+        result = _introspection.sparse_resolve(
+            [low, high, limit, -1, -1, -1],
+            [],
+            1,
+            6,
+            [high, low, limit - 1, -1],
+            4,
+            limit,
+            limit + 1,
+            1,
+            wide_probe=True,
+        )
+        self.assertEqual(result.out_slot[:2], [1, 0])
+        self.assertEqual(result.out_slot[3], -1)
+        self.assertEqual(result.in_flight_slot, [2])
+        self.assertEqual(result.miss_count, [1])
+        self.assertEqual(result.miss_ordinal[0], limit - 1)
+        self.assertEqual(result.resident_ordinal[result.out_slot[2]], limit - 1)
+
+        prepared = _introspection.sparse_resolve(
+            [-1] * 4, [], 1, 4, [], 0, limit, limit + 1, 1, wide_probe=True
+        )
+        self.assertEqual(prepared.resident_ordinal[prepared.in_flight_slot[0]], limit)
+
     def test_colliding_selections_preserve_slots_and_eviction(self) -> None:
         """Sparse ordinals and padding preserve the same eviction contract."""
         for entries in (63, 257, 2080):

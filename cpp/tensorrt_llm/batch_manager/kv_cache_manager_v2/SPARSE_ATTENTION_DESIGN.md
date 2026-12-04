@@ -438,16 +438,20 @@ for (int32_t s = threadIdx.x; s < entries; s += kThreads) {   // the resident se
 
 Open addressing with linear probing, capacity `next_pow2(2 * required)` so the load factor
 stays at or below one half, which also guarantees an unsuccessful probe terminates on an
-empty entry. A position is a single 32-bit word holding both the ordinal and the entry that
-claimed it: a `__syncthreads()` separates build from match, so no thread reads a position
-mid-insert and the entry index needs no atomicity of its own. Packing them halves the
-shared-memory traffic of the publish pass, which walks the whole resident set and is where
-most of the kernel's time goes. The split is 14 bits of entry index against 18 of ordinal,
-and both bounds are checked rather than truncated into.
+empty entry. A position packs the ordinal and the cache slot into one word. By default
+the 32-bit word holds 14 bits for the slot and 18 for the ordinal. The compact
+word reduces shared-memory traffic as the publish pass scans resident entries. The all-ones word
+denotes an empty position and the all-ones slot denotes a key awaiting its resident
+slot. This gives the compact probe a maximum unit ordinal of 262,142.
 
-The largest unit ordinal is 262,142, exposed as `SparseCacheConfig.max_unit_ordinal`.
-Offload startup checks `max_seq_len // unit_tokens` against it for every fetched layer
-before sizing or allocating the pools. This includes the history watermark that names
+GLM-5.2 selects individual tokens. When its configured context exceeds 262,142
+tokens, its layers use 64-bit probe words and accept ordinals through 1,048,576,
+including the next write at that history watermark. Cache slots and persistent
+resident entries have the same layout in both modes. Batch construction accounts
+for the selected probe width when checking CUDA shared memory.
+
+Offload startup checks `max_seq_len // unit_tokens` against each fetched layer's
+`SparseCacheConfig.max_unit_ordinal` before sizing or allocating the pools. This includes the history watermark that names
 the next in-flight unit, not just the selected history ordinals. The check is synchronized
 across ranks, so a rank with an unsupported layer stops its peers before serving starts.
 
