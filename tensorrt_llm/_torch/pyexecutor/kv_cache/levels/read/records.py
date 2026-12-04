@@ -385,6 +385,22 @@ class CacheLevelsRecordCodecProvider:
 
     # ---- internals ----------------------------------------------------------------------------------------------
 
+    # The record format of the encoded regions (DeepSeek-V4 overrides them).
+    _row_dim = LATENT_DIM
+    _record_bytes = RECORD_BYTES
+
+    @staticmethod
+    def _record_regions(layout: RecordPageLayout) -> Sequence[object]:
+        return layout.key_regions
+
+    @staticmethod
+    def _encode(rows: torch.Tensor, tables: _Tables) -> torch.Tensor:
+        return encode_records(rows, tables)
+
+    @staticmethod
+    def _decode(records: torch.Tensor, tables: _Tables) -> torch.Tensor:
+        return decode_records(records, tables)
+
     def _convert(
         self,
         layout: RecordPageLayout,
@@ -402,7 +418,8 @@ class CacheLevelsRecordCodecProvider:
         dst, src = pairs[:, 0].astype(np.int64), pairs[:, 1].astype(np.int64)
         cold_pages, hot_slots = (dst, src) if encode else (src, dst)
         num_cold, num_hot = int(cold_pages.max()) + 1, int(hot_slots.max()) + 1
-        key_bytes_per_page = sum(region.hot_bytes for region in layout.key_regions)
+        regions = self._record_regions(layout)
+        key_bytes_per_page = sum(region.hot_bytes for region in regions)
         chunk_pages = max(1, self.chunk_bytes // key_bytes_per_page)
         with torch.cuda.stream(self._stream(stream)):
             # The cold base is a pool for a GPU or host level and a staging buffer for a disk level: not cached.
@@ -416,17 +433,19 @@ class CacheLevelsRecordCodecProvider:
                 cold_index = all_cold[start : start + chunk_pages]
                 hot_index = all_hot[start : start + chunk_pages]
                 count = cold_index.shape[0]
-                for region in layout.key_regions:
+                for region in regions:
                     hot_run = self._view(region.base, region.slot_bytes, num_hot)[
                         :, : region.hot_bytes
                     ]
                     cold_run = cold[:, region.cold_offset : region.cold_offset + region.cold_bytes]
                     if encode:
-                        records = encode_records(hot_run[hot_index].view(-1, LATENT_DIM), tables)
+                        records = self._encode(hot_run[hot_index].view(-1, self._row_dim), tables)
                         cold_run[cold_index] = records.view(count, -1)
                     else:
-                        latent = decode_records(cold_run[cold_index].view(-1, RECORD_BYTES), tables)
-                        hot_run[hot_index] = latent.view(count, -1)
+                        rows = self._decode(
+                            cold_run[cold_index].view(-1, self._record_bytes), tables
+                        )
+                        hot_run[hot_index] = rows.view(count, -1)
                 for region in layout.other_regions:
                     hot_run = self._view(region.base, region.slot_bytes, num_hot)[
                         :, : region.hot_bytes

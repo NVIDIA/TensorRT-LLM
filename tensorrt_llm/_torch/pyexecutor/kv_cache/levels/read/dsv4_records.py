@@ -4,12 +4,10 @@
 
 from __future__ import annotations
 
-import ctypes
 import weakref
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
-import numpy as np
 import torch
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
@@ -20,7 +18,6 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
     _round_to_e4m3,
     _Tables,
 )
-from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 from tensorrt_llm.logger import logger
 
 ROW_DIM = 512
@@ -262,61 +259,20 @@ class CacheLevelsDsv4RecordCodecProvider(CacheLevelsRecordCodecProvider):
             hot_buffers=tuple((layer_id, base, slot) for layer_id, _, base, slot, _ in compress),
         )
 
-    def _convert(
-        self,
-        layout: Dsv4RecordPageLayout,
-        cold_base: int,
-        page_indices: int,
-        num_pages: int,
-        stream: int,
-        encode: bool,
-    ) -> None:
-        if num_pages == 0:
-            return
-        # KV cache manager V2's host array is valid only during the call.
-        pairs = np.empty((num_pages, 2), dtype=np.int32)
-        ctypes.memmove(pairs.ctypes.data, page_indices, 8 * num_pages)
-        dst, src = pairs[:, 0].astype(np.int64), pairs[:, 1].astype(np.int64)
-        cold_pages, hot_slots = (dst, src) if encode else (src, dst)
-        num_cold, num_hot = int(cold_pages.max()) + 1, int(hot_slots.max()) + 1
-        row_bytes_per_page = sum(region.hot_bytes for region in layout.compress_regions)
-        chunk_pages = max(1, self.chunk_bytes // row_bytes_per_page)
-        with torch.cuda.stream(self._stream(stream)):
-            # The cold base is a pool for a GPU or host level and a staging buffer for a disk level: not cached.
-            cold = convert_to_torch_tensor(
-                TensorWrapper(cold_base, torch.uint8, [num_cold, layout.cold_page_bytes])
-            )
-            tables = self._tables_on(cold.device)
-            all_cold = torch.from_numpy(cold_pages).to(cold.device)
-            all_hot = torch.from_numpy(hot_slots).to(cold.device)
-            for start in range(0, num_pages, chunk_pages):
-                cold_index = all_cold[start : start + chunk_pages]
-                hot_index = all_hot[start : start + chunk_pages]
-                count = cold_index.shape[0]
-                for region in layout.compress_regions:
-                    hot_run = self._view(region.base, region.slot_bytes, num_hot)[
-                        :, : region.hot_bytes
-                    ]
-                    cold_run = cold[:, region.cold_offset : region.cold_offset + region.cold_bytes]
-                    if encode:
-                        records = encode_dsv4_records(hot_run[hot_index].view(-1, ROW_DIM), tables)
-                        cold_run[cold_index] = records.view(count, -1)
-                    else:
-                        rows = decode_dsv4_records(
-                            cold_run[cold_index].view(-1, RECORD_BYTES), tables
-                        )
-                        hot_run[hot_index] = rows.view(count, -1)
-                for region in layout.other_regions:
-                    hot_run = self._view(region.base, region.slot_bytes, num_hot)[
-                        :, : region.hot_bytes
-                    ]
-                    cold_run = cold[:, region.cold_offset : region.cold_offset + region.cold_bytes]
-                    if encode:
-                        cold_run[cold_index] = hot_run[hot_index]
-                    else:
-                        hot_run[hot_index] = cold_run[cold_index]
-                if encode and layout.used_bytes < layout.cold_page_bytes:
-                    cold[:, layout.used_bytes :][cold_index] = 0
+    _row_dim = ROW_DIM
+    _record_bytes = RECORD_BYTES
+
+    @staticmethod
+    def _record_regions(layout: Dsv4RecordPageLayout) -> Sequence[object]:
+        return layout.compress_regions
+
+    @staticmethod
+    def _encode(rows: torch.Tensor, tables: _Tables) -> torch.Tensor:
+        return encode_dsv4_records(rows, tables)
+
+    @staticmethod
+    def _decode(records: torch.Tensor, tables: _Tables) -> torch.Tensor:
+        return decode_dsv4_records(records, tables)
 
 
 def dsv4_provider_of(
