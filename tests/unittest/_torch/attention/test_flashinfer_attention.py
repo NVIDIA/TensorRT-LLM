@@ -1370,6 +1370,39 @@ class TestFlashInferAttention(unittest.TestCase):
                 self.assertEqual(
                     fp8_ctx_only_prefill.call_args.kwargs["v"].dtype, v.dtype)
 
+                # Without a custom mask (use_triton_prefill=False), trtllm-gen +
+                # FP8 KV must still cast Q to FP8 for both prefill and decode.
+                with (
+                        mock.patch.object(flashinfer_attn, "flashinfer_backend",
+                                          "trtllm-gen"),
+                        mock.patch.object(flashinfer_attn, "has_fp8_kv_cache",
+                                          True),
+                        mock.patch.object(kv_cache_manager,
+                                          "get_buffers",
+                                          return_value=fp8_kv_cache),
+                        mock.patch.object(flashinfer_backend,
+                                          "_append_paged_kv_cache"),
+                        mock.patch.object(attn_metadata,
+                                          "plan") as fp8_no_mask_plan,
+                        mock.patch.object(attn_metadata,
+                                          "get_prefill_wrapper") as get_prefill,
+                        mock.patch.object(attn_metadata, "get_decode_wrapper")
+                        as get_decode_no_mask,
+                ):
+                    flashinfer_attn.forward(q,
+                                            k,
+                                            v,
+                                            attn_metadata,
+                                            attention_window_size=window)
+                self.assertEqual(fp8_no_mask_plan.call_args.kwargs["q_dtype"],
+                                 torch.float8_e4m3fn)
+                self.assertEqual(
+                    get_prefill.return_value.run.call_args.args[0].dtype,
+                    torch.float8_e4m3fn)
+                self.assertEqual(
+                    get_decode_no_mask.return_value.run.call_args.args[0].dtype,
+                    torch.float8_e4m3fn)
+
                 # The same cached-prefix mixed batch must work in NHD as well.
                 nhd_reference = flashinfer_attn.forward(
                     q, k, v, nhd_metadata, attention_window_size=window)
