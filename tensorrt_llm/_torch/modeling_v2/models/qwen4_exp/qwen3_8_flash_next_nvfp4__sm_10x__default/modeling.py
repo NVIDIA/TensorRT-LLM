@@ -926,7 +926,7 @@ _PLE_CLAMP_MIN = 1e-6
 #: MMA tiles). Every decode batch and MTP verify step a member captures is inside it
 #: (the HC is replicated, so the rows are this rank's tokens); larger steps keep cuBLAS.
 DP_WIDE384_ENV = "TRTLLM_QWEN4_EXP_DP_WIDE384"
-_DP_WIDE384_ON = os.environ.get(DP_WIDE384_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+_DP_WIDE384_ON = os.environ.get(DP_WIDE384_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
 _HC_TC_FIRST_MAX_ROWS = _HC_TC_FIRST_ROWS if _DP_WIDE384_ON else min(256, _HC_TC_FIRST_ROWS)
 #: At one rank (`hc_fast_sites`), decode rows up to which a hyper-connection site runs as
 #: `qwen4_exp_hc_decode_first_cute` + `qwen4_exp_hc_decode_mix_cute` (or its NVFP4 variant at an
@@ -1802,10 +1802,11 @@ def _topk_lean_build(core, device) -> bool:
     """`TOPK_LEAN_ENV`, read once at build, where the coalesced write is on (`core.topk_cowrite`):
     True when the lean kernel's build check passes on this rank; set where it cannot apply, or a
     failing check: one warning, False."""
-    if not _switch(TOPK_LEAN_ENV):
+    if not _switch(TOPK_LEAN_ENV, default=True):
         return False
     if not getattr(core, "topk_cowrite", False):
-        logger.warning(
+        if os.environ.get(TOPK_LEAN_ENV, "").strip():
+            logger.warning(
             f"{TOPK_LEAN_ENV} is set but ignored: it serves the coalesced cluster top-k "
             f"({DP_TOPK_NARROW_ENV} / {TEP_TOPK_NARROW_ENV}), which is off on this rank"
         )
@@ -1815,7 +1816,8 @@ def _topk_lean_build(core, device) -> bool:
     except Exception as e:  # noqa: BLE001 -- this rank alone declines; no collective follows
         bad = f"the check raised {type(e).__name__}: {e}"
     if bad:
-        logger.warning(f"{TOPK_LEAN_ENV} is set but ignored at rank {core.mapping.tp_rank}: {bad}")
+        if os.environ.get(TOPK_LEAN_ENV, "").strip():
+            logger.warning(f"{TOPK_LEAN_ENV} is set but ignored at rank {core.mapping.tp_rank}: {bad}")
         return False
     logger.info(
         f"cluster top-k in its lean form ({TOPK_LEAN_ENV}=1): rank {core.mapping.tp_rank} of "
@@ -2943,15 +2945,15 @@ def _gdn_lean_wrap(core, state) -> None:
 DP_GDN_COMMIT_IN_REPLAY_ENV = "TRTLLM_QWEN4_EXP_DP_GDN_COMMIT_IN_REPLAY"
 #: `<tpc>,<warps>,<minb>,<pf>,<early_acc>` of the committing replay; default 8,4,4,0,1.
 DP_GDN_COMMIT_IN_REPLAY_MAP_ENV = "TRTLLM_QWEN4_EXP_DP_GDN_COMMIT_IN_REPLAY_MAP"
-_GDN_IKC_DEFAULT = (16, 48)  # capacity: fixed: dispatch thresholds
+_GDN_IKC_DEFAULT = (16, 96 if _DP_WIDE384_ON else 48)  # capacity: fixed: dispatch thresholds
 _GDN_IKC_WRAPPED = "_qwen4_exp_gdn_ikc_core"
 
 
 def _gdn_ikc_parse() -> tuple | None:
     raw = os.environ.get(DP_GDN_COMMIT_IN_REPLAY_ENV, "").strip().lower()
-    if not raw or raw in _SWITCH_OFF:
+    if raw in _SWITCH_OFF:
         return None
-    if raw in _SWITCH_ON:
+    if not raw or raw in _SWITCH_ON:
         lo, hi = _GDN_IKC_DEFAULT
     else:
         a, _, b = raw.partition(":")
@@ -4534,7 +4536,7 @@ def _dp_pack_build(core, device) -> "_DpPack | None":
     else:
         raise ValueError(f"{DP_MOE_PACK_ROUTER_ENV}={raw_mode!r}: expected unset, 0/off or mid")
     why = ""
-    pack_sizes = (4, 8) if _switch(DP_MOE_PACK_DEP4_ENV) else (8,)
+    pack_sizes = (4, 8) if _switch(DP_MOE_PACK_DEP4_ENV, default=True) else (8,)
     if core.dp_size not in pack_sizes or trip is None or trip.steps is None or not _dp_decode_rank(core, device):
         why = (
             f"it serves a dep8 rank on SM103 on the host-index Lamport transport "

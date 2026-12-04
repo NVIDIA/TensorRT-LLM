@@ -26,12 +26,12 @@ _MAP = dict(tpc=8, warps=4, pf=0, minb=4, early_acc=True)
 @pytest.mark.parametrize(
     "env, spec, expected",
     [
-        (None, None, None),
+        (None, None, (16, 96, _MAP)),
         ("0", None, None),
-        ("1", None, (16, 48, _MAP)),
+        ("1", None, (16, 96, _MAP)),
         ("20:32", None, (20, 32, _MAP)),
         ("24", None, (24, 24, _MAP)),
-        ("1", "8,4,5,1,0", (16, 48, dict(tpc=8, warps=4, pf=1, minb=5, early_acc=False))),
+        ("1", "8,4,5,1,0", (16, 96, dict(tpc=8, warps=4, pf=1, minb=5, early_acc=False))),
     ],
 )
 def test_parse(monkeypatch, env, spec, expected):
@@ -147,7 +147,7 @@ def test_bind_compiles_the_committing_replay_and_wraps_once(monkeypatch):
 
 @pytest.mark.cpu_only
 def test_bind_off_touches_nothing(monkeypatch):
-    monkeypatch.delenv(M.DP_GDN_COMMIT_IN_REPLAY_ENV, raising=False)
+    monkeypatch.setenv(M.DP_GDN_COMMIT_IN_REPLAY_ENV, "0")
     core, state = _core(ikc=None), _State()
     compiled = _bind(monkeypatch, core, state)
     assert core._gdn_ikc is None and not compiled

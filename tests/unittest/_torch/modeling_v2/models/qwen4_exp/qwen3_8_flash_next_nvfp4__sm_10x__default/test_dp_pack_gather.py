@@ -295,7 +295,8 @@ def test_build_off_ignored_and_agreed(monkeypatch):
     core = SimpleNamespace(
         dp_size=4, _lamport_trip=SimpleNamespace(steps=object(), world=8), _route_front=st
     )
-    assert M._dp_pack_build(core, "cuda") is None  # dep4: ignored, nothing exchanged
+    monkeypatch.setenv(M.DP_MOE_PACK_DEP4_ENV, "0")
+    assert M._dp_pack_build(core, "cuda") is None  # dep4: ignored when opt-out, nothing exchanged
     core = SimpleNamespace(
         dp_size=8,
         dp_rank=0,

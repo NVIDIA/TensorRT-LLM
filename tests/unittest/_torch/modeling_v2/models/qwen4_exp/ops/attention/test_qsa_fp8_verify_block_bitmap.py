@@ -29,7 +29,7 @@ def _requires_sm103():
 @pytest.mark.cpu_only
 def test_split_plan_wave_bands(monkeypatch):
     # Default off: TWO_WAVE_SPLITS = 2 for units in (76..152] on 152 SMs
-    monkeypatch.delenv("TRTLLM_QWEN4_EXP_DP_GQA_SPLIT_PLAN", raising=False)
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_GQA_SPLIT_PLAN", "0")
     assert mod.plan_splits(40, 2, WIDTH, 152) == 2
     assert mod.plan_splits(48, 2, WIDTH, 152) == 2
     assert mod.plan_splits(64, 2, WIDTH, 152) == 2
@@ -88,8 +88,8 @@ def test_block_bitmap_bitwise_parity(monkeypatch, conc):
     q = torch.randn(rows, HQ, D, generator=g, device=dev, dtype=torch.bfloat16)
     gate = torch.randn(rows, HQ * D, generator=g, device=dev, dtype=torch.bfloat16)
 
-    monkeypatch.delenv("TRTLLM_QWEN4_EXP_DP_GQA_BLOCK_BITMAP", raising=False)
-    monkeypatch.delenv("TRTLLM_QWEN4_EXP_DP_GQA_SPLIT_PLAN", raising=False)
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_GQA_BLOCK_BITMAP", "0")
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_GQA_SPLIT_PLAN", "0")
     o_ref = mod.fp8_sparse_gqa_verify_grouped(
         q, pool[:, 0], pool[:, 1], bt, sel, req, TPB, D ** -0.5, 4,
         output_gate=gate, pdl=True, splits=None, min_groups=2, union_checked=True,
