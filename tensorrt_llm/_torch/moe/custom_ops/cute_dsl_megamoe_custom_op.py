@@ -1528,6 +1528,15 @@ def _shared_live_row_word_tensor(
     return word
 
 
+def _is_all_rows_live_word(word: Optional[torch.Tensor]) -> bool:
+    """Return True when ``word`` guarantees every row is live (never drops padding rows)."""
+    if word is None:
+        return True
+    from tensorrt_llm._torch.moe import live_rows
+
+    return any(entry._tensor is word for entry in live_rows._ALL_ROWS_WORDS.values())
+
+
 def _megamoe_tmp_buffer_span(kernel: Any) -> Tuple[int, int]:
     """Return (offset, bytes) of the kernel's tmp buffer behind its local workspace state."""
     if not hasattr(kernel, "get_tmp_buffer_bytes"):
@@ -3907,6 +3916,11 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 and not getattr(kernel, "internode", False)
                 and not getattr(kernel, "topk_reduce_persistent", False)
                 and not getattr(kernel, "combine_dedup", False)
+                and not (
+                    getattr(kernel, "fuse_shared", False)
+                    and getattr(kernel, "shared_live_rows", False)
+                    and not _is_all_rows_live_word(self._shared_live_row_word)
+                )
                 and int(combine_output.shape[0]) > 0
             )
             if (
