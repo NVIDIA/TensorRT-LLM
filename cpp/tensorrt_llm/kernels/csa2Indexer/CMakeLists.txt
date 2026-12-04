@@ -19,10 +19,11 @@ add_library(
   csa2_indexer_sm103_src OBJECT csa2IndexerKernels.cu
                                 csa2IndexerReindexSelect.cu csa2IndexerStage.cu)
 
-# These kernels use SM103-specific PTX (tcgen05 block-scaled MXFP4 MMA, cluster
+# These kernels use SM100-family PTX (tcgen05 block-scaled MXFP4 MMA, cluster
 # DSMEM histograms, TMA bulk copy with L2::evict_first, and 256-bit v8.u32
-# L2::128B loads). Build exclusively for sm_103a when requested; otherwise
-# compile trapping placeholders and isSupported() returns false.
+# L2::128B loads) and are currently tuned and validated exclusively for SM103
+# (GB300). Build for sm_103a when requested; otherwise compile trapping
+# placeholders and isSupported() returns false.
 set_cuda_architectures(csa2_indexer_sm103_src 103)
 
 set_property(TARGET csa2_indexer_sm103_src PROPERTY POSITION_INDEPENDENT_CODE

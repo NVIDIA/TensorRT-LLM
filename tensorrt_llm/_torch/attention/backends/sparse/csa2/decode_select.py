@@ -724,6 +724,56 @@ def _consumer_kernel_class():
     return MappedRadixTopKKernel
 
 
+def sm103_sparse_topk_blocks_supported(
+    logits: torch.Tensor, sparse_blocks: torch.Tensor, top_k: int, output: torch.Tensor
+) -> bool:
+    """Whether the SM103 TMA block-mapped Top-K handles this geometry bit-for-bit."""
+    if not (logits.is_cuda and logits.dtype == torch.bfloat16 and logits.dim() == 2):
+        return False
+    from .sm103_support import sm103_indexer_supported
+
+    if not sm103_indexer_supported(logits.device):
+        return False
+    return bool(
+        logits.shape[1] == 16384
+        and top_k == 512
+        and logits.stride(1) == 1
+        and logits.stride(0) % 16 == 0
+        and logits.data_ptr() % 32 == 0
+        and sparse_blocks.is_cuda
+        and sparse_blocks.device == logits.device
+        and sparse_blocks.dtype == torch.int32
+        and sparse_blocks.dim() == 2
+        and sparse_blocks.shape[0] == logits.shape[0]
+        and sparse_blocks.shape[1] >= 2048
+        and sparse_blocks.stride(1) == 1
+        and output.is_cuda
+        and output.device == logits.device
+        and output.dtype == torch.int32
+        and output.dim() == 2
+        and output.shape == (logits.shape[0], 512)
+        and output.stride(1) == 1
+        and output.stride(0) % 4 == 0
+        and (logits.shape[0] <= 1 or output.stride(0) >= 512)
+        and output.data_ptr() % 16 == 0
+    )
+
+
+def sm103_sparse_topk_blocks_(
+    logits: torch.Tensor,
+    counts: torch.Tensor,
+    sparse_blocks: torch.Tensor,
+    output: torch.Tensor,
+    pdl: bool = False,
+) -> torch.Tensor:
+    """Run SM103 native TMA block-mapped Top-512 over 16384 BF16 logits into ``output``."""
+    counts_c = counts if counts.is_contiguous() else counts.contiguous()
+    torch.ops.trtllm.csa2_sparse_topk_blocks_sm103(
+        logits, counts_c, sparse_blocks, output, bool(pdl)
+    )
+    return output
+
+
 def _sm103_mapped_radix_available(scores: torch.Tensor, top_k: int) -> bool:
     if not (scores.is_cuda and scores.dim() == 2 and scores.dtype == torch.bfloat16):
         return False

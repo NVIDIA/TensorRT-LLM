@@ -2742,10 +2742,12 @@ def test_batched_candidate_prefill_matches_per_request(monkeypatch, random, budg
 @torch.inference_mode()
 def test_sm103_sparse_topk_v2_pre_mqa_and_full_logits_bitwise_exact(monkeypatch):
     """Verify SM103 TMA SparseTopK V2, fused Pre-MQA metadata, and 2D FullLogits are bitwise exact."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.decode_select import (
+        sm103_sparse_topk_blocks_,
+    )
     from tensorrt_llm._torch.attention.backends.sparse.csa2.full_logits import full_logits_
     from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.sparse_logits_topk_dsl import (
         sparse_logits_topk_,
-        sparse_logits_topk_blocks_,
     )
     from tensorrt_llm.deep_gemm import fp8_fp4_paged_mqa_logits, get_paged_mqa_logits_metadata
 
@@ -2780,8 +2782,7 @@ def test_sm103_sparse_topk_v2_pre_mqa_and_full_logits_bitwise_exact(monkeypatch)
     ).reshape(rows, 16384)
     out_sm103 = torch.empty((rows, 512), device="cuda", dtype=torch.int32)
     out_dsl = torch.empty_like(out_sm103)
-    out_fallback = torch.empty_like(out_sm103)
-    sparse_logits_topk_blocks_(logits, counts, sparse_blocks, out_sm103, pdl=True)
+    sm103_sparse_topk_blocks_(logits, counts, sparse_blocks, out_sm103, pdl=True)
     sparse_logits_topk_(logits, counts, positions, out_dsl, pdl=False)
     assert torch.equal(out_sm103, out_dsl)
     # Overlapping output rows must be rejected before launch.
@@ -2789,15 +2790,6 @@ def test_sm103_sparse_topk_v2_pre_mqa_and_full_logits_bitwise_exact(monkeypatch)
         torch.ops.trtllm.csa2_sparse_topk_blocks_sm103(
             logits, counts, sparse_blocks, out_sm103[:1].expand(rows, 512), True
         )
-    # Exercise the non-SM103 Python fallback expansion in sparse_logits_topk_blocks_.
-    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits import (
-        sparse_logits_topk_dsl as topk_dsl_mod,
-    )
-
-    with monkeypatch.context() as patch:
-        patch.setattr(topk_dsl_mod, "sparse_logits_topk_blocks_supported", lambda *a, **kw: False)
-        sparse_logits_topk_blocks_(logits, counts, sparse_blocks, out_fallback, pdl=False)
-    assert torch.equal(out_fallback, out_dsl)
 
     # 2. Pre-MQA 4->1 metadata vs _fill_indexer_descriptors + get_paged_mqa_logits_metadata
     #    (both masked and unmasked, both split_heads=False and True, shrinking lengths).
@@ -2924,6 +2916,74 @@ def test_sm103_sparse_topk_v2_pre_mqa_and_full_logits_bitwise_exact(monkeypatch)
             masked_bt,
             sched,
             width,
+            page_mask=True,
+        )
+        for r in range(fl_rows):
+            vlen = int(vis[r].item())
+            assert torch.equal(out_fl[r, :vlen], out_dg[r, :vlen])
+
+    # 3b. Skewed & multi-tile FullLogits (exercises dynamic SM balancing, kv_empty/acc_empty waits,
+    #     16-tile table/valid refresh, and diverse (num_reqs, next_n) shapes).
+    skew_pages = 80  # 5120 keys -> 40 tiles; with num_ctas=8 long req runs >16 tiles per CTA.
+    skew_width = skew_pages * 64
+    skew_pool = _index_pages_from_rows(
+        pack_rows(
+            torch.randn(skew_pages * 2 * 64, 128, device="cuda", dtype=torch.bfloat16), "index"
+        )
+    )
+    for num_reqs, fl_next_n, req_lens, test_ctas in (
+        (4, 2, [skew_width - 7, 128, 64, 192], 8),
+        (4, 2, [128, skew_width - 13, 64, 192], 8),
+        (3, 6, [skew_width - 3, 256, 1024], 12),
+        (1, 1, [skew_width - 5], 4),
+    ):
+        fl_rows = num_reqs * fl_next_n
+        q_raw = torch.randn(fl_rows, 32, 128, device="cuda", dtype=torch.bfloat16)
+        packed_q = pack_rows(q_raw.view(-1, 128), "index").view(fl_rows, 32, 68)
+        q_data = packed_q[:, :, :64].contiguous().view(torch.int8)
+        sf_q = packed_q[:, :, 64:].contiguous().view(torch.int32).reshape(fl_rows, 32)
+        w = torch.randn(fl_rows, 32, device="cuda", dtype=torch.float32)
+        bt = torch.randint(
+            0, skew_pool.shape[0], (num_reqs, skew_pages), device="cuda", dtype=torch.int32
+        )
+        valid_pages = torch.ones((fl_rows, skew_pages), device="cuda", dtype=torch.bool)
+        # Hole on page 35 tests post-16-tile valid refresh.
+        valid_pages[:fl_next_n, 35] = False
+        masked_bt = bt.clone()
+        masked_bt[0, 35] = 1 << 30
+        vis = torch.tensor(
+            [
+                max(1, req_lens[r] - (fl_next_n - 1 - t))
+                for r in range(num_reqs)
+                for t in range(fl_next_n)
+            ],
+            device="cuda",
+            dtype=torch.int32,
+        )
+        ctx = vis.clamp_min(1)
+        out_fl = torch.empty((fl_rows, skew_width), device="cuda", dtype=torch.float32)
+        full_logits_(
+            q_data,
+            sf_q,
+            w,
+            skew_pool,
+            bt[0] if num_reqs == 1 else bt,
+            ctx,
+            out_fl,
+            visible=vis,
+            valid=valid_pages,
+            num_ctas=test_ctas,
+            num_reqs=num_reqs,
+        )
+        sched = get_paged_mqa_logits_metadata(ctx.view(num_reqs, fl_next_n), 64, num_sms)
+        out_dg = fp8_fp4_paged_mqa_logits(
+            (q_data.view(num_reqs, fl_next_n, 32, 64), sf_q.view(num_reqs, fl_next_n, 32)),
+            skew_pool,
+            w,
+            ctx.view(num_reqs, fl_next_n),
+            masked_bt,
+            sched,
+            skew_width,
             page_mask=True,
         )
         for r in range(fl_rows):
@@ -3125,7 +3185,6 @@ def test_sm103_sparse_topk_v2_pre_mqa_and_full_logits_bitwise_exact(monkeypatch)
 
     with monkeypatch.context() as patch:
         patch.setattr(fl_mod, "_TENSOR_MAPS", {})
-        patch.setattr(fl_mod, "_COMPILED", {})
         patch.setattr(indexer_g, "_full_logits", spy_fl_cold)
         metadata._csa2_forward_serial = 103
         graph_cold = torch.cuda.CUDAGraph()

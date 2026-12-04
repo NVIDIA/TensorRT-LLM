@@ -670,9 +670,9 @@ __global__ void __launch_bounds__(kThreads, kMinCsm)
         cpAsync4(smemAddr(sm.u.p1.sSfb) + lane * 16u, a.sfqPtr + static_cast<int64_t>(rowIdx) * kHeads + lane);
         cpAsyncArriveNoinc(&sm.qBar);
 
-        mbarWaitAcquire(&sm.qBar, 0u);
+        mbarWaitAcquire(&sm.qBar, 0U);
         fenceProxyAsyncSmem();
-        if (electOne())
+        if (ntiles > 0 && electOne())
         {
             tcgen05CpSf(tmemBase + kSfbBase, smemAddr(sm.u.p1.sSfb));
         }

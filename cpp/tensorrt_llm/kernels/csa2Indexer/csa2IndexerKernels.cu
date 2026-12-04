@@ -660,7 +660,7 @@ __device__ __forceinline__ int32_t blockScanPacked(int32_t tidx, int32_t val, in
     return before + inc - val;
 }
 
-__global__ void __launch_bounds__(512, 2) mappedRadixTopkCl22Kernel(MappedTopkArgs const __grid_constant__ a)
+__global__ void __launch_bounds__(512, 2) mappedRadixTopkKernel(MappedTopkArgs const __grid_constant__ a)
 {
 #if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1030
     static_cast<void>(a);
@@ -1353,11 +1353,13 @@ void runSparseTopkBlocks(SparseTopkBlocksParams const& params, cudaStream_t stre
     dim3 const grid(static_cast<unsigned int>(params.rows), 1, 1);
     if (params.enablePdl)
     {
-        launchWithPdl(sparseTopkBlocksKernel<true>, grid, dim3(256), 0, stream, true, args);
+        common::launchWithPdl(
+            "csa2_sparse_topk_blocks", true, sparseTopkBlocksKernel<true>, grid, dim3(256), 0, stream, args);
     }
     else
     {
-        launchWithPdl(sparseTopkBlocksKernel<false>, grid, dim3(256), 0, stream, false, args);
+        common::launchWithPdl(
+            "csa2_sparse_topk_blocks", false, sparseTopkBlocksKernel<false>, grid, dim3(256), 0, stream, args);
     }
 }
 
@@ -1380,7 +1382,8 @@ void runMappedRadixTopk(MappedRadixTopkParams const& params, cudaStream_t stream
     args.usePdl = params.enablePdl ? 1 : 0;
 
     dim3 const grid(static_cast<unsigned int>(params.rows), 1, 1);
-    launchWithPdl(mappedRadixTopkCl22Kernel, grid, dim3(512), 0, stream, params.enablePdl, args);
+    common::launchWithPdl(
+        "csa2_mapped_radix_topk", params.enablePdl, mappedRadixTopkKernel, grid, dim3(512), 0, stream, args);
 }
 
 void runPreMqaMetadata(PreMqaMetadataParams const& params, cudaStream_t stream)
@@ -1424,22 +1427,26 @@ void runPreMqaMetadata(PreMqaMetadataParams const& params, cudaStream_t stream)
     {
         if (params.enablePdl)
         {
-            launchWithPdl(preMqaMetadataFusedKernel<true, true>, grid, dim3(256), 0, stream, true, args);
+            common::launchWithPdl(
+                "csa2_pre_mqa_metadata", true, preMqaMetadataFusedKernel<true, true>, grid, dim3(256), 0, stream, args);
         }
         else
         {
-            launchWithPdl(preMqaMetadataFusedKernel<true, false>, grid, dim3(256), 0, stream, false, args);
+            common::launchWithPdl("csa2_pre_mqa_metadata", false, preMqaMetadataFusedKernel<true, false>, grid,
+                dim3(256), 0, stream, args);
         }
     }
     else
     {
         if (params.enablePdl)
         {
-            launchWithPdl(preMqaMetadataFusedKernel<false, true>, grid, dim3(256), 0, stream, true, args);
+            common::launchWithPdl("csa2_pre_mqa_metadata", true, preMqaMetadataFusedKernel<false, true>, grid,
+                dim3(256), 0, stream, args);
         }
         else
         {
-            launchWithPdl(preMqaMetadataFusedKernel<false, false>, grid, dim3(256), 0, stream, false, args);
+            common::launchWithPdl("csa2_pre_mqa_metadata", false, preMqaMetadataFusedKernel<false, false>, grid,
+                dim3(256), 0, stream, args);
         }
     }
 }

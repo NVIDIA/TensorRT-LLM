@@ -39,30 +39,27 @@ def _resolve_device_index(device: torch.device | int | None) -> int | None:
 
 def is_sm103_device(device: torch.device | int | None = None) -> bool:
     """Whether ``device`` is an SM103 GPU (cached per device index) and SM103 paths are enabled."""
-    if sm103_indexer_disabled():
-        return False
     if device is None:
         from tensorrt_llm._utils import get_sm_version
 
-        return get_sm_version() == 103
+        if get_sm_version() != 103:
+            return False
+        return not sm103_indexer_disabled()
     dev_idx = _resolve_device_index(device)
     if dev_idx is None:
         return False
     cached = _SM103_DEVICE_CACHE.get(dev_idx)
-    if cached is not None:
-        return cached
-    try:
-        ok = torch.cuda.get_device_capability(dev_idx) == (10, 3)
-    except (RuntimeError, AssertionError):
-        ok = False
-    _SM103_DEVICE_CACHE[dev_idx] = ok
-    return ok
+    if cached is None:
+        try:
+            cached = torch.cuda.get_device_capability(dev_idx) == (10, 3)
+        except (RuntimeError, AssertionError):
+            cached = False
+        _SM103_DEVICE_CACHE[dev_idx] = cached
+    return cached and not sm103_indexer_disabled()
 
 
 def sm103_indexer_supported(device: torch.device | int | None = None) -> bool:
     """Whether native SM103 CSA2 Torch ops are compiled and supported on ``device``."""
-    if sm103_indexer_disabled():
-        return False
     op = getattr(torch.ops.trtllm, "csa2_indexer_sm103_supported", None)
     if op is None:
         return False
@@ -71,11 +68,12 @@ def sm103_indexer_supported(device: torch.device | int | None = None) -> bool:
         return False
     entry = _NATIVE_SUPPORT_CACHE.get(dev_idx)
     if entry is not None and entry[0] is op:
-        return entry[1]
-    try:
-        with torch.cuda.device(dev_idx):
-            ok = bool(op())
-    except (RuntimeError, AssertionError):
-        ok = False
-    _NATIVE_SUPPORT_CACHE[dev_idx] = (op, ok)
-    return ok
+        ok = entry[1]
+    else:
+        try:
+            with torch.cuda.device(dev_idx):
+                ok = bool(op())
+        except (RuntimeError, AssertionError):
+            ok = False
+        _NATIVE_SUPPORT_CACHE[dev_idx] = (op, ok)
+    return ok and not sm103_indexer_disabled()

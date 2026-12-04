@@ -201,9 +201,6 @@ def test_indexer_consumer_fused_equals_two_launches(monkeypatch):
 def test_sm103_indexer_suite_fails_closed_when_unsupported(monkeypatch: pytest.MonkeyPatch) -> None:
     """All SM103 fast-path gates fail closed cleanly on non-SM103 GPUs or builds."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import full_logits as fl
-    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits import (
-        sparse_logits_topk_dsl as topk_dsl,
-    )
 
     monkeypatch.setattr(
         torch.ops.trtllm, "csa2_indexer_sm103_supported", lambda: False, raising=False
@@ -212,7 +209,6 @@ def test_sm103_indexer_suite_fails_closed_when_unsupported(monkeypatch: pytest.M
 
     assert not rs._sm103_reindex_available()
     assert rs.fused_select_max_rows() == rs._FUSED_SELECT_MAX_ROWS
-    assert not topk_dsl._sm103_sparse_topk_available()
     assert not fl.full_logits_covers(4, 2, 32, True)
 
     if torch.cuda.is_available():
@@ -220,7 +216,7 @@ def test_sm103_indexer_suite_fails_closed_when_unsupported(monkeypatch: pytest.M
         dummy_blocks = torch.empty((4, 2048), dtype=torch.int32, device="cuda")
         dummy_out = torch.empty((4, 512), dtype=torch.int32, device="cuda")
         assert not decode_select._sm103_mapped_radix_available(dummy_scores, 512)
-        assert not topk_dsl.sparse_logits_topk_blocks_supported(
+        assert not decode_select.sm103_sparse_topk_blocks_supported(
             dummy_scores, dummy_blocks, 512, dummy_out
         )
         # Verify the op gate alone controlled the rejection on valid CUDA inputs.
@@ -228,7 +224,7 @@ def test_sm103_indexer_suite_fails_closed_when_unsupported(monkeypatch: pytest.M
             torch.ops.trtllm, "csa2_indexer_sm103_supported", lambda: True, raising=False
         )
         assert decode_select._sm103_mapped_radix_available(dummy_scores, 512)
-        assert topk_dsl.sparse_logits_topk_blocks_supported(
+        assert decode_select.sm103_sparse_topk_blocks_supported(
             dummy_scores, dummy_blocks, 512, dummy_out
         )
         # Verify the operator escape hatch disables all SM103 fast paths even when the op reports True.
@@ -240,9 +236,9 @@ def test_sm103_indexer_suite_fails_closed_when_unsupported(monkeypatch: pytest.M
             env_patch.setenv(DISABLE_SM103_INDEXER_ENV, "1")
             env_patch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 103)
             assert not rs._sm103_reindex_available()
-            assert not topk_dsl._sm103_sparse_topk_available()
+            assert rs.fused_select_max_rows() == rs._FUSED_SELECT_MAX_ROWS
             assert not decode_select._sm103_mapped_radix_available(dummy_scores, 512)
-            assert not topk_dsl.sparse_logits_topk_blocks_supported(
+            assert not decode_select.sm103_sparse_topk_blocks_supported(
                 dummy_scores, dummy_blocks, 512, dummy_out
             )
             assert not fl.full_logits_covers(4, 2, 32, True)
@@ -398,8 +394,40 @@ def test_sm103_reindex_select_and_mapped_radix_cl22_bitwise_exact(monkeypatch, r
                 direct_out,
                 True,
             )
+        # Capture and replay native 24-row ReindexSelect with mutated page table & visible lengths.
+        cap_native_calls: list[bool] = []
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                torch.ops.trtllm,
+                "csa2_reindex_select_sm103",
+                lambda *a, **kw: cap_native_calls.append(True) or orig_native(*a, **kw),
+            )
+            metadata._csa2_forward_serial = 3
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                source(state, 0, rows)
+                captured = consumer(state, 0, rows)
+        assert len(cap_native_calls) == 1
+        # Mutate page table and shrink visible lengths (including short <=512 and partial-CTA rows).
+        table.copy_(table.flip(1))
+        visible.copy_(
+            torch.tensor(
+                [300 if i % 3 == 0 else (4000 if i % 3 == 1 else 12000) for i in range(rows)],
+                device="cuda",
+                dtype=torch.int32,
+            )
+        )
+        graph.replay()
+        replayed = captured.clone()
+        with monkeypatch.context() as patch:
+            patch.setattr(rs, "_FUSED_SELECT_MAX_ROWS", 0)
+            patch.setattr(decode_select, "_sm103_mapped_radix_available", lambda *a: False)
+            metadata._csa2_forward_serial = 4
+            source(state, 0, rows)
+            ref_replayed = consumer(state, 0, rows).clone()
+        assert torch.equal(replayed, ref_replayed)
 
-    # Also test MappedRadixTopK cl22 directly with ties, +/-0.0, and partial counts (<= 512 and > 512).
+    # Also test MappedRadixTopK directly with ties, +/-0.0, partial counts, and non-identity positions.
     scores = torch.randn(rows, 16384, device="cuda", dtype=torch.bfloat16)
     scores[0, :2048] = 0.0
     scores[0, 2048:4096] = -0.0
@@ -408,9 +436,10 @@ def test_sm103_reindex_select_and_mapped_radix_cl22_bitwise_exact(monkeypatch, r
     counts[0] = 512
     counts[1] = 257
     counts[2] = 9001
+    perm_pos = torch.randperm(16384, device="cuda", dtype=torch.int32)
     positions = (
-        torch.arange(16384, device="cuda", dtype=torch.int32)[None, :].expand(rows, -1).contiguous()
-    )
+        perm_pos[None, :] + torch.arange(rows, device="cuda", dtype=torch.int32)[:, None] * 17
+    ).contiguous()
     out_cl22 = torch.empty((rows, TOP_K), device="cuda", dtype=torch.int32)
     out_ref = torch.empty_like(out_cl22)
     decode_select.select_mapped_consumer_topk_(scores, counts, positions, out_cl22)
