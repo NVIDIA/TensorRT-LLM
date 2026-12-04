@@ -60,6 +60,8 @@ private:
     }
 
 public:
+    static int64_t getCublasLtVersion();
+
     CublasMMWrapper(std::shared_ptr<cublasHandle_t> cublasHandle, std::shared_ptr<cublasLtHandle_t> cublasLtHandle,
         cudaStream_t stream, void* workspace);
 

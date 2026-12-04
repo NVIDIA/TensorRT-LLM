@@ -30,6 +30,11 @@ TRTLLM_NAMESPACE_BEGIN
 namespace common
 {
 
+int64_t CublasMMWrapper::getCublasLtVersion()
+{
+    return static_cast<int64_t>(cublasLtGetVersion());
+}
+
 CublasMMWrapper::CublasMMWrapper(std::shared_ptr<cublasHandle_t> cublasHandle,
     std::shared_ptr<cublasLtHandle_t> cublasltHandle, cudaStream_t stream, void* workspace)
     : mCublasHandle(cublasHandle)

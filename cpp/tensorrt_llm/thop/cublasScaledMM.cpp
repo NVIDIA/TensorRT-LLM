@@ -554,6 +554,7 @@ TRTLLM_NAMESPACE_END
 
 TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
+    m.def("cublaslt_get_version() -> int", &tensorrt_llm::common::CublasMMWrapper::getCublasLtVersion);
     m.def(
         "cublas_scaled_mm(Tensor mat_a, Tensor mat_b, Tensor scale_a, Tensor scale_b, Tensor? bias,"
         " ScalarType? out_dtype, int output_buffer_kind=0, int[]? group=None, int epilogue=0,"
