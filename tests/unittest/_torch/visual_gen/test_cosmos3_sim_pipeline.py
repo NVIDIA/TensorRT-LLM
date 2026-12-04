@@ -292,7 +292,10 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
     )
     checkpoint_dir = str(tmp_path)
 
+    built = []
+
     def generic_init(self, pipeline_config):
+        built.append(pipeline_config)
         torch.nn.Module.__init__(self)
         self.pipeline_config = pipeline_config
         self.vae = None
@@ -315,6 +318,8 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
         quant_config=None, force_dynamic_quantization=False, dynamic_weight_quant=False
     )
 
+    serving = SimpleNamespace(mapping=None)
+
     def load(skip_components=None, **pipeline_config):
         args = VisualGenArgs(model=checkpoint_dir, pipeline_config=pipeline_config)
         settings = PipelineLoader(args, device="cpu")._resolve_pipeline_config(checkpoint_dir)
@@ -322,6 +327,7 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
             extra_attrs=settings,
             parallel=SimpleNamespace(parallel_vae_size=1),
             model_configs={"transformer": transformer_config},
+            visual_gen_mapping=serving.mapping,
         )
         pipe = Cosmos3SimPipeline(config)
         pipe.load_standard_components(checkpoint_dir, torch.device("cuda:0"), skip_components)
@@ -359,13 +365,25 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="Unknown pipeline_config keys"):
         load(kv_cache_fraction=0.5)
 
+    # The prompt tower's MLPs all-reduce under tensor parallelism, and the rollout
+    # writes the prompt's K/V on each rank alone. Refused before the model is built.
+    serving.mapping = SimpleNamespace(tp_size=1)
+    assert load().sim is not None
+    serving.mapping = SimpleNamespace(tp_size=2)
+    built.clear()
+    with pytest.raises(ValueError, match=r"does not support tensor parallelism \(tp_size=2\)"):
+        load()
+    assert not built
+    serving.mapping = None
+
     # A statically quantized FP8 checkpoint keeps Q, K and V as separate projections,
-    # which the chunk forward does not read.
+    # which the chunk forward does not read. Refused before the model is built.
     transformer_config.quant_config = SimpleNamespace(
         layer_quant_mode=SimpleNamespace(has_fp8_qdq=lambda: True)
     )
     with pytest.raises(ValueError, match="does not support static FP8"):
         load()
+    assert not built
     transformer_config.force_dynamic_quantization = True
     assert load().sim is not None
 
@@ -626,6 +644,36 @@ def test_warmup_request_is_a_served_request(monkeypatch):
     assert request["action"].shape == (12, 59) and not request["action"].any()
     assert request["action_chunk_size"] == 12 and request["use_guardrails"] is False
     assert not {"height", "width", "num_frames", "seed"} & set(request)
+
+
+def test_every_warmup_request_ends_with_the_rank_status_exchange(monkeypatch):
+    """A rank's warmup request reports its outcome to the other ranks whether it failed
+    or not: a rank whose request succeeded takes part too, so it stops with the rank
+    that holds a failure instead of waiting for it at the next barrier."""
+    exchanged = []
+    exchange = pipeline_sim.synchronize_media_prepare_status
+
+    def record(error):
+        exchanged.append(error)
+        exchange(error)
+
+    monkeypatch.setattr(pipeline_sim, "synchronize_media_prepare_status", record)
+    pipe = _envelope_pipe()
+    pipe.sim = sim_settings(CHECKPOINT_BLOCK)
+
+    monkeypatch.setattr(Cosmos3SimPipeline, "forward", lambda self, **kwargs: None)
+    pipe._run_warmup(480, 832, 13, 4)
+    assert exchanged == [None]
+
+    failure = RuntimeError("chunk decode failed")
+
+    def fail(self, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(Cosmos3SimPipeline, "forward", fail)
+    with pytest.raises(RuntimeError, match="chunk decode failed"):
+        pipe._run_warmup(480, 832, 13, 4)
+    assert exchanged == [None, failure]
 
 
 def test_warmup_sizes_the_pool_from_the_measured_peak(monkeypatch):

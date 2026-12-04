@@ -321,7 +321,25 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         """The loaded generator transformer."""
         return cast(Cosmos3VFMTransformer, self.transformer)
 
+    @staticmethod
+    def _check_serving_config(pipeline_config) -> None:
+        """Refuse a serving config the rollout cannot run."""
+        if uses_static_fp8(pipeline_config.model_configs["transformer"]):
+            raise ValueError(
+                "Cosmos3 Sim does not support static FP8 checkpoints: the chunk forward reads "
+                "one fused QKV projection and static FP8 keeps Q, K and V separate. Use the "
+                "BF16 checkpoint."
+            )
+        mapping = getattr(pipeline_config, "visual_gen_mapping", None)
+        if mapping is not None and mapping.tp_size > 1:
+            raise ValueError(
+                f"Cosmos3 Sim does not support tensor parallelism (tp_size={mapping.tp_size}): "
+                "the prompt tower must run without collectives. Use Ulysses parallelism."
+            )
+
     def __init__(self, pipeline_config):
+        # Before the model is built: nothing is allocated or read for a refused config.
+        self._check_serving_config(pipeline_config)
         super().__init__(pipeline_config)
         # The page pool's size; what it holds in frames depends on each request's frame
         # geometry. Until it is settled (by warmup from the memory left after the
@@ -476,18 +494,6 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
 
     def load_standard_components(self, checkpoint_dir, device, skip_components=None):
         super().load_standard_components(checkpoint_dir, device, skip_components)
-        if uses_static_fp8(self.pipeline_config.model_configs["transformer"]):
-            raise ValueError(
-                "Cosmos3 Sim does not support static FP8 checkpoints: the chunk forward reads "
-                "one fused QKV projection and static FP8 keeps Q, K and V separate. Use the "
-                "BF16 checkpoint."
-            )
-        mapping = getattr(self.pipeline_config, "visual_gen_mapping", None)
-        if mapping is not None and mapping.tp_size > 1:
-            raise ValueError(
-                f"Cosmos3 Sim does not support tensor parallelism (tp_size={mapping.tp_size}): "
-                "the prompt tower must run without collectives. Use Ulysses parallelism."
-            )
         self.sim = self.resolver.config().require_rollout().with_window(*self._window)
         if self.sim.history_frames is None:
             logger.info("Cosmos3 Sim: full history, the K/V cache is sized from free memory.")
