@@ -5653,7 +5653,10 @@ class RxSession(RxSessionBase):
     def progress_cancel_notification(self) -> None:
         """Flush listener requests and retry unsent endpoints on the executor's socket owner."""
         if self._cancel_notification_pending:
-            self.notify_cancel(nonblocking=True)
+            try:
+                self.notify_cancel(nonblocking=True)
+            except RuntimeError as error:
+                logger.warning(f"Receive {self.disagg_request_id} cancellation will retry: {error}")
 
     def notify_cancel(
         self, sender_endpoints: Optional[set[str]] = None, *, nonblocking: bool = False
