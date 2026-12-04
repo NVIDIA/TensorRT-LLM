@@ -52,7 +52,7 @@ def _assert_v2_on_every_rank(monkeypatch, request):
         "use_v2", True
     ):
         return
-    from tensorrt_llm.executor.proxy import GenerationExecutorProxy
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 
     original_init = GenerationExecutorProxy.__init__
 

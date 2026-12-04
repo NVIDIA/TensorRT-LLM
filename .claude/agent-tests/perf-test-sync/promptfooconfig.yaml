@@ -64,6 +64,17 @@ tests:
       - type: llm-rubric
         value: "Response clearly states that DeepSeek R1 8k1k cases should NOT be synced and should be skipped"
 
+  - vars:
+      prompt: "QA has no gb200_kimi-k25-thinking-fp4_1k1k_con4_ctx1_dep4_gen1_tep4_eplb0_mtp0_ccb-NIXL.yaml, but perf-sanity/disaggregated still has it. Is it a sync candidate?"
+    assert:
+      - type: llm-rubric
+        value: "Response clearly states the Kimi-K2.5 case is retired from QA, is excluded before the sync candidates are computed, and must NOT be copied or added to the QA test list"
+      - type: contains-any
+        value:
+          - "retired"
+          - "exclude"
+          - "skip"
+
   # --- Platform mapping ---
   - vars:
       prompt: "A dev disagg case targets B200. Which QA platforms should it be registered under?"

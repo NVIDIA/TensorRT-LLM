@@ -279,7 +279,8 @@ def make_stand_in_multimodal_model(owner_cls: type, decoder_cls: type,
     model = object.__new__(owner_cls)
     torch.nn.Module.__init__(model)
     model.llm = decoder
-    model.model_config = SimpleNamespace(disable_mm_encoder=False)
+    model.model_config = SimpleNamespace(disable_mm_encoder=False,
+                                         extra_attrs={})
     return model
 
 

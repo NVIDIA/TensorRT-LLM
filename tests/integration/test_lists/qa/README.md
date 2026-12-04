@@ -96,8 +96,8 @@ and any job defaults must use `qa/functional/llm_function_multinode.yml`, relati
 to `tests/integration/test_lists/`. Coordinate that consumer update with this
 layout change. Consumers of the former text list must also parse the YAML launch
 parameters and generate temporary single-case text lists before invoking the runner.
-Do not pass this case list to `trt-test-db`; performance selectors continue to use
-`qa/llm_perf_multinode.yml` and the `qa/` database directory.
+Do not pass this case list to `trt-test-db`; multi-node performance cases are listed in
+`qa/llm_perf_multinode.txt`.
 
 ### Performance Test Files
 - `llm_perf_full.yml` - Main performance test configuration

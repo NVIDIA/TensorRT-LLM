@@ -25,13 +25,13 @@ from typing import NamedTuple, Optional, Type
 import torch
 
 from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import AttentionConfig, BaseQuantAttentionConfig
 
 from .interface import AttentionBackend
 
 
 def get_quant_algorithm(
-    quant_attention_config: Optional[QuantAttentionConfig],
+    quant_attention_config: Optional[BaseQuantAttentionConfig],
 ) -> Optional[str]:
     """
     Get the algorithm of a quantized attention config.
@@ -40,17 +40,12 @@ def get_quant_algorithm(
         quant_attention_config: The quantized attention config, if any.
 
     Returns:
-        "deco_attention" or "vc_attention" for a recipe that sets that field; None without
-        a config and for the other recipes, which the config gives by their dtypes and
-        block sizes alone
+        The ``algorithm`` of the config, "default" for a QuantAttentionConfig recipe; None
+        without a config
     """
     if quant_attention_config is None:
         return None
-    if quant_attention_config.deco_attention:
-        return "deco_attention"
-    if quant_attention_config.vc_attention:
-        return "vc_attention"
-    return None
+    return quant_attention_config.algorithm
 
 
 def get_visual_gen_attention_backend(
@@ -83,7 +78,7 @@ def get_visual_gen_attention_backend(
         - "FA4": Flash Attention 4; provides higher speedup on Blackwell GPUs (sm100)
                  Requires flash-attn package with cute interface
         - "CUTEDSL": CuTe DSL kernels: dense/SkipSoftmax FMHA, VSA or SOL depending on
-                     ``sparse_algorithm``. quant_attention_config with ``deco_attention``
+                     ``sparse_algorithm``. A DeCoQuantAttentionConfig as quant_attention_config
                      selects DeCo-Attention (NVFP4 Q/K, FP8 or NVFP4 PV).
         - "CUDNN": cuDNN fused SDPA. Unquantized by default; quant_attention_config
                    selects per-tensor FP8 or block-scaled MXFP8 (Blackwell).
@@ -194,7 +189,7 @@ def get_padding_support(attention_config: AttentionConfig) -> PaddingSupport:
     return PaddingSupport(supports_mask, supports_length, requires_trailing)
 
 
-def is_quant_excluded(recipe: QuantAttentionConfig, module_name: Optional[str]) -> bool:
+def is_quant_excluded(recipe: BaseQuantAttentionConfig, module_name: Optional[str]) -> bool:
     """Match attention quantization exclusions against qualified and relative layer paths."""
     if not recipe.ignore:
         return False
