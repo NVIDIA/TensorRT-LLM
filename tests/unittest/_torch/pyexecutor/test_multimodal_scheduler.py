@@ -1573,6 +1573,8 @@ def _make_v2_multimodal_scheduler(
     manager._has_cp_helix = False
     manager.max_beam_width = 1
     manager.kv_cache_map = {}
+    # No deferred KV cache closes to flush: an allocation that does not fit preempts.
+    manager.flush_deferred_closes.return_value = False
 
     def prepare_context(request):
         manager.kv_cache_map.setdefault(request.py_request_id, Mock())

@@ -101,7 +101,7 @@ pytestmark = pytest.mark.cpu_only
 def _forward_step_executor(
     engine: Mock, *, enable_spec_decode: bool = False, runtime_draft_len: int = 0
 ) -> types.SimpleNamespace:
-    return types.SimpleNamespace(
+    executor = types.SimpleNamespace(
         model_engine=engine,
         enable_attention_dp=False,
         kv_connector_manager=None,
@@ -124,8 +124,12 @@ def _forward_step_executor(
         _stream_ordering_events=(Mock(), Mock()),
         _handle_errors=Mock(),
         _finish_inforward_snapshots=False,
+        _kv_host_helper=None,
         kv_cache_manager=Mock(),
     )
+    # _forward_step() runs the step through _forward_step_impl(), around the KV cache host helper.
+    executor._forward_step_impl = types.MethodType(PyExecutor._forward_step_impl, executor)
+    return executor
 
 
 def _run_forward_step(executor, batch, new_tensors=None):
@@ -890,6 +894,7 @@ def _make_admission_executor(model, requests):
         waiting_queue=object(),
         active_requests=[],
         _mm_encoder_item_scheduling_enabled=False,
+        _kv_host_helper=None,
         _fetch_new_requests=Mock(return_value=requests),
         _configure_csa2_remote_tail=Mock(),
         _validate_token_id_range=Mock(),
