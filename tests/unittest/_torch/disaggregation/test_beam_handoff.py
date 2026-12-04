@@ -323,6 +323,69 @@ def test_target_only_receive_keeps_its_draft_history_private():
     assert worker._untrusted_disagg_contexts == {11}
 
 
+@pytest.mark.parametrize("first_has_cursor", [False, True], ids=["private", "verified"])
+def test_beam_warm_receiver_checks_draft_pages_across_requests(first_has_cursor):
+    import numpy as np
+
+    from tensorrt_llm._torch.disaggregation.base import CacheKind
+    from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+    from tensorrt_llm._torch.speculative.utils import get_disagg_handoff_kwargs
+
+    worker = object.__new__(DFlashWorker)
+    worker._pending_disagg_imports, worker._untrusted_disagg_contexts = {}, set()
+    model = _bare_model(worker)
+    manager = types.SimpleNamespace(holds_draft_layers=True, kv_cache_map={})
+    config = types.SimpleNamespace(backend="NIXL", transceiver_runtime="PYTHON")
+    hooks = get_disagg_handoff_kwargs(types.SimpleNamespace(model=model), manager, config)
+    rx = object.__new__(KvCacheTransceiverV2)
+    rx._verify_draft_page_reuse = hooks.get("verify_draft_page_reuse", False)
+    rx._context_state_validator = hooks["context_state_validator"]
+    rx._transfer_handoff_aux = True
+    rx._kv_cache_manager = manager
+    rx._draft_reuse_groups = frozenset({1})
+    rx._page_table = types.SimpleNamespace(
+        layer_groups=[types.SimpleNamespace(kind=CacheKind.PAGED)] * 2
+    )
+    adapter = Mock(tokens_per_block=32)
+    adapter.get_block_ordinals.return_value = np.array([7, 8, 9, 10])
+    rx._reuse_adapter = adapter
+    session = Mock()
+    session.kv_write_verified.return_value = True
+    cursor = {"draft_ctx_len": 112, "next_position": 112}
+
+    def receive(rid, draft, cached_tokens, cache):
+        record = _record(transfer_id=rid, prompt_len=112, draft=draft)
+        request = _generation_request(record)
+        request.py_request_id = request.context_phase_params.req_id = rid
+        request.prompt_len = 112
+        request.is_generation_only_request = True
+        manager.kv_cache_map[rid] = cache
+        adapter.get_cached_token_count_per_layer_group.return_value = [cached_tokens] * 2
+        extent = rx._describe_local(request)
+        assert rx._accept_context_state(session, request)
+        model.prepare_disagg_generation_request(request)
+        return extent.block_ids_per_layer_groups[0].tolist()
+
+    first_cache = Mock()
+    first_cache._accept_received_draft_pages.return_value = True
+    assert receive(11, cursor if first_has_cursor else None, 0, first_cache) == [7, 8, 9, 10]
+    if first_has_cursor:
+        first_cache._accept_received_draft_pages.assert_called_once_with(1, 0, 112)
+    else:
+        first_cache._accept_received_draft_pages.assert_not_called()
+
+    # The next sender has a full cursor. GEN reuses three target pages either way.
+    second_cache = Mock()
+    second_cache._accept_received_draft_pages.return_value = (
+        first_cache._accept_received_draft_pages.called
+    )
+    assert receive(12, cursor, 96, second_cache) == [-1, -1, -1, 10]
+    second_cache._accept_received_draft_pages.assert_called_once_with(1, 3, 112)
+    assert worker._pending_disagg_imports.get(12) == ((112, 112) if first_has_cursor else None)
+    assert (12 in worker._untrusted_disagg_contexts) == (not first_has_cursor)
+
+
 def test_the_exported_record_validates_after_the_aux_encoding():
     worker = _StubWorker(export={"draft_ctx_len": PROMPT, "next_position": PROMPT})
     model = _bare_model(worker)
