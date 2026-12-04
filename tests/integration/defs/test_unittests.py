@@ -215,6 +215,26 @@ def _unittest_case_filename(case: str) -> str:
     return f"{prefix}-{digest}"
 
 
+# pytest.ExitCode.NO_TESTS_COLLECTED, without importing pytest at module scope.
+_PYTEST_NO_TESTS_COLLECTED = 5
+
+
+def _read_no_xdist_tests(path: str) -> list[str]:
+    """Read and remove the node IDs a parallel phase left for the serial phase.
+
+    The parallel phase of a worker run deselects tests marked ``no_xdist`` and
+    lists them in this file. Removing it keeps a later run of the same case from
+    reading a stale list.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            nodeids = [line.strip() for line in f if line.strip()]
+    except FileNotFoundError:
+        return []
+    os.remove(path)
+    return nodeids
+
+
 def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     import pandas as pd
     import pynvml
@@ -426,6 +446,7 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 cwd=test_root,
                 env=env,
             )
+            return 0
         except CalledProcessError as e:
             print(f"\n{'='*60}")
             print(f"UNITTEST FAILED with exit code: {e.returncode}")
@@ -439,7 +460,7 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                     f"STDERR:\n{e.stderr.decode() if isinstance(e.stderr, bytes) else e.stderr}"
                 )
             print(f"{'='*60}\n")
-            return False
+            return e.returncode
         finally:
             if s3_output_module is not None:
                 try:
@@ -452,29 +473,40 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 else:
                     if not drained:
                         print("Some pending S3 test logs could not be drained")
-        return True
 
     if num_workers == 1:
         # Do not bother with pytest-xdist at all if we don't need parallel execution
         command += ["-p", "no:xdist", f"--periodic-junit-xmlpath={output_xml}"]
-        passed = run_command(command)
+        passed = run_command(command) == 0
     else:
+        # Tests marked no_xdist need the GPU to themselves. The parallel phase
+        # deselects them and lists them here; a serial phase runs them after it.
+        no_xdist_tests_file = os.path.join(output_dir,
+                                           f'no-xdist-tests-{case_fn}.txt')
+        _read_no_xdist_tests(no_xdist_tests_file)  # Drop a stale list.
         # Avoid .xml extension to prevent CI from reading failures from it
         parallel_output_xml = os.path.join(
             output_dir,
             f'parallel-sub-results-unittests-{case_fn}.xml.intermediate')
         parallel_command = command + [
-            "-n", f"{num_workers}",
+            "-n", f"{num_workers}", "--xdist-phase=parallel",
+            f"--xdist-serial-tests={no_xdist_tests_file}",
             f"--periodic-junit-xmlpath={parallel_output_xml}"
         ]
-        passed = run_command(parallel_command, num_workers)
+        exit_code = run_command(parallel_command, num_workers)
+        passed = exit_code == 0
+        no_xdist_tests = _read_no_xdist_tests(no_xdist_tests_file)
 
         if not os.path.exists(parallel_output_xml):
-            _fail_unittests(
-                "no report generated, fatal failure in unittests (parallel phase)",
-                parallel_output_xml, output_dir, case, unfinished_test_path)
-
-        if dry_run or passed:
+            if exit_code == _PYTEST_NO_TESTS_COLLECTED and no_xdist_tests:
+                # Every selected test is marked no_xdist: the serial phase
+                # below runs and reports all of them.
+                passed = True
+            else:
+                _fail_unittests(
+                    "no report generated, fatal failure in unittests (parallel phase)",
+                    parallel_output_xml, output_dir, case, unfinished_test_path)
+        elif dry_run or passed:
             os.rename(parallel_output_xml, output_xml)
         else:
             # Avoid .xml extension to prevent CI from reading failures from it
@@ -483,10 +515,10 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 f'retry-sub-results-unittests-{case_fn}.xml.intermediate')
             # Run failed case sequentially.
             retry_command = command + [
-                "-p", "no:xdist", '--lf',
+                "-p", "no:xdist", "--xdist-phase=parallel", '--lf',
                 f"--periodic-junit-xmlpath={retry_output_xml}"
             ]
-            passed = run_command(retry_command)
+            passed = run_command(retry_command) == 0
 
             if os.path.exists(retry_output_xml):
                 merge_report(parallel_output_xml, retry_output_xml, output_xml,
@@ -496,6 +528,28 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 _fail_unittests(
                     "no report generated, fatal failure in unittests (retry phase)",
                     output_xml, output_dir, case, unfinished_test_path)
+
+        if no_xdist_tests:
+            print(f"Running {len(no_xdist_tests)} no_xdist test(s) serially "
+                  "after the parallel phase")
+            # Avoid .xml extension to prevent CI from reading failures from it
+            serial_output_xml = os.path.join(
+                output_dir,
+                f'serial-sub-results-unittests-{case_fn}.xml.intermediate')
+            serial_command = command + [
+                "-p", "no:xdist", "--xdist-phase=serial",
+                f"--periodic-junit-xmlpath={serial_output_xml}"
+            ]
+            serial_passed = run_command(serial_command) == 0
+            if not os.path.exists(serial_output_xml):
+                _fail_unittests(
+                    "no report generated, fatal failure in unittests (no_xdist phase)",
+                    output_xml, output_dir, case, unfinished_test_path)
+            if os.path.exists(output_xml):
+                merge_report(output_xml, serial_output_xml, output_xml)
+            else:
+                os.rename(serial_output_xml, output_xml)
+            passed = passed and serial_passed
 
     if not passed:
         _fail_unittests("failure reported in unittests", output_xml, output_dir,

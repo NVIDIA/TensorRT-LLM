@@ -64,6 +64,7 @@ _junit_all_tests_skipped = _TEST_UNITTESTS._junit_all_tests_skipped
 _junit_culprits = _TEST_UNITTESTS._junit_culprits
 _fail_unittests = _TEST_UNITTESTS._fail_unittests
 _parallel_config_key = _TEST_UNITTESTS._parallel_config_key
+_read_no_xdist_tests = _TEST_UNITTESTS._read_no_xdist_tests
 _unittest_case_filename = _TEST_UNITTESTS._unittest_case_filename
 
 
@@ -337,6 +338,26 @@ def test_fail_unittests_prioritizes_and_deduplicates_in_flight_culprits(
 )
 def test_parallel_config_key_strips_only_ignore_arguments(case: str, expected: str) -> None:
     assert _parallel_config_key(case) == expected
+
+
+def test_read_no_xdist_tests_consumes_the_list(tmp_path: Path) -> None:
+    listed = tmp_path / "no-xdist-tests.txt"
+    listed.write_text("CPU/unittest/a.py::test_alone\n\nCPU/unittest/b.py::TestB::test_x\n")
+
+    assert _read_no_xdist_tests(str(listed)) == [
+        "CPU/unittest/a.py::test_alone",
+        "CPU/unittest/b.py::TestB::test_x",
+    ]
+    assert not listed.exists()
+    assert _read_no_xdist_tests(str(listed)) == []
+
+
+def test_read_no_xdist_tests_empty_list_means_no_serial_phase(tmp_path: Path) -> None:
+    listed = tmp_path / "no-xdist-tests.txt"
+    listed.write_text("")
+
+    assert _read_no_xdist_tests(str(listed)) == []
+    assert not listed.exists()
 
 
 def test_unittests_exposes_only_generic_runner() -> None:

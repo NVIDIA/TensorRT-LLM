@@ -52,6 +52,7 @@ from integration.defs.utils import periodic_junit
 # is harmless.
 from test_common import s3_output
 from test_common import session_prefetcher_hooks as _prefetch_hooks
+from test_common import xdist_phase
 
 
 def dump_threads(signum, frame):
@@ -287,6 +288,7 @@ def pytest_addoption(parser):
                      default=None,
                      help="output directory for test logs")
     s3_output.add_options(parser)
+    xdist_phase.add_options(parser)
 
 
 def _is_cpu_only_markexpr(config) -> bool:
@@ -399,6 +401,9 @@ def pytest_collection_modifyitems(session, config, items):
         for item in items:
             if "ray" in item.keywords:
                 item.add_marker(skip_marker)
+
+    # Last, so a waived no_xdist test is still reported as skipped by the serial phase.
+    xdist_phase.split_items(config, items)
 
 
 def pytest_sessionstart(session):
