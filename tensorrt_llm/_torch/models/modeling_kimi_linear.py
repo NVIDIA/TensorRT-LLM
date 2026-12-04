@@ -231,7 +231,9 @@ _K31_PACKED_MOE_FRONT_MIN_M = 193
 _K31_PACKED_MOE_FRONT_TACTICS = ((8, 18), (32, 21), (64, 23), (128, 24), (512, 24))
 # Sharded MoE front (K3.1 TEP gen; BF16 router / latent_down, routed experts on the
 # TRTLLM-Gen MXFP4 x MXFP8 runner): MoE forwards of 1 .. TRTLLM_KIMI_K31_SHARDED_MOE_FRONT_MAX_M (default and at most
-# 32) rows run the front as one kernel per 16 rows (moe/kernels/blackwell/k31_moe_front.py) over the routed
+# 32; at most 48 with TRTLLM_KIMI_K31_SHARDED_MOE_FRONT_WIDE=1, which also lets a 17..32-row forward run as one
+# launch where the kernel's two token halves fit the GPU on whole weight tiles, e.g. at TP8) rows run the front as
+# one kernel per 16 or 32 rows (moe/kernels/blackwell/k31_moe_front.py) over the routed
 # all-reduce's TP group (GB300 TEP16 microbench per MoE layer, front + routing: 21.3 -> 9.1 us at 8 rows, 22.5 ->
 # 9.5 at 16, 26.4 -> 17.1 at 32):
 # every rank computes its 3584 / W latent_down columns and 896 / W router logits (FP32 accumulation, BF16 weights),
@@ -243,7 +245,9 @@ _K31_PACKED_MOE_FRONT_TACTICS = ((8, 18), (32, 21), (64, 23), (128, 24), (512, 2
 # the last bit.
 _K31_SHARDED_MOE_FRONT = False
 _K31_SHARDED_MOE_FRONT_MAX_M = int(os.environ.get("TRTLLM_KIMI_K31_SHARDED_MOE_FRONT_MAX_M", "32"))
-# Shared-expert part of the sharded MoE front (K3.1 TEP gen, forwards of at most 16 rows): the sharded front also
+# Shared-expert part of the sharded MoE front (K3.1 TEP gen, forwards of at most 16 rows; with
+# TRTLLM_KIMI_K31_SHARDED_MOE_FRONT_WIDE=1 every forward of the front where a 17..32-row launch fits the GPU with the
+# shared tiles, k31_moe_front.shared_max_rows): the sharded front also
 # computes this rank's shared-expert gate_up rows and their SiTU (its GEMV clusters stream the TP shard of the BF16
 # gate_up weight beside the head), so only the shared down projection runs on the shared-expert stream. Without it the
 # shared gate_up GEMM, its split-K reduction and the SiTU kernel run there while FC1 holds the SMs, and the MoE tail
@@ -2495,6 +2499,7 @@ class KimiK3MoERuntime(nn.Module):
         self._k31f_ws = None
         self._k31f_weight = None
         self._k31f_shared = None
+        self._k31f_shared_max_m = _K31_SHARDED_MOE_FRONT_SHARED_MAX_M
         self._k31f_shared_act = None
         # Publishing routed experts: the SiTU soft-caps, and the routing the front wrote for this forward.
         self._k31_situ_caps = (float(situ_beta), float(situ_linear_beta))
@@ -2878,6 +2883,11 @@ class KimiK3MoERuntime(nn.Module):
         ws = self._k31f_ws
         shared = self._k31_sharded_front_shared_operands()
         self._k31f_shared = shared
+        self._k31f_shared_max_m = _K31_SHARDED_MOE_FRONT_SHARED_MAX_M
+        if shared is not None:
+            self._k31f_shared_max_m = k31_moe_front.shared_max_rows(
+                ws["world"], shared[1], self.hidden_size, self.gate.weight.device
+            )
         with torch.no_grad():
             self._k31f_weight = k31_moe_front.front_weight(
                 k31_moe_front.head_weight(
@@ -2888,12 +2898,12 @@ class KimiK3MoERuntime(nn.Module):
         if shared is not None:
             logger.info_once(
                 f"Kimi K3.1 sharded MoE front (shared expert): the front computes the shared expert's gate_up + SiTU "
-                f"({shared[1]} columns per rank) up to {_K31_SHARDED_MOE_FRONT_SHARED_MAX_M} rows",
+                f"({shared[1]} columns per rank) up to {self._k31f_shared_max_m} rows",
                 key="k31_sharded_front_shared_on",
             )
         logger.info_once(
             f"Kimi K3.1 sharded MoE front: sharded MoE front over {ws['world']} ranks up to "
-            f"{min(_K31_SHARDED_MOE_FRONT_MAX_M, k31_moe_front.MAX_ROWS)} rows",
+            f"{min(_K31_SHARDED_MOE_FRONT_MAX_M, k31_moe_front.max_rows())} rows",
             key="k31_sharded_front_on",
         )
         return True
@@ -2941,7 +2951,7 @@ class KimiK3MoERuntime(nn.Module):
         """Shared columns the front computes for a ``num_tokens``-row forward (0: the shared expert runs its own
         gate_up)."""
         shared = getattr(self, "_k31f_shared", None)
-        if shared is None or num_tokens > _K31_SHARDED_MOE_FRONT_SHARED_MAX_M:
+        if shared is None or num_tokens > self._k31f_shared_max_m:
             return 0
         return shared[1]
 
@@ -2952,7 +2962,7 @@ class KimiK3MoERuntime(nn.Module):
             return None
         from ..moe.kernels.blackwell import k31_moe_front
 
-        if not 1 <= num_tokens <= min(_K31_SHARDED_MOE_FRONT_MAX_M, k31_moe_front.MAX_ROWS):
+        if not 1 <= num_tokens <= min(_K31_SHARDED_MOE_FRONT_MAX_M, k31_moe_front.max_rows()):
             return None
         if self._k31_sharded_front_shared_cols(num_tokens):
             return self._k31f_weight
@@ -3056,7 +3066,7 @@ class KimiK3MoERuntime(nn.Module):
         if (
             hidden_states.dim() != 2
             or hidden_states.dtype != torch.bfloat16
-            or not 1 <= m <= min(_K31_SHARDED_MOE_FRONT_MAX_M, k31_moe_front.MAX_ROWS)
+            or not 1 <= m <= min(_K31_SHARDED_MOE_FRONT_MAX_M, k31_moe_front.max_rows())
         ):
             return False
         ws = self._k31f_ws
