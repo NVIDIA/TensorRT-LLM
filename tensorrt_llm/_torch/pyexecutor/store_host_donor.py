@@ -689,7 +689,7 @@ class _Registration:
     own_client: bool = True
 
 
-def _default_store_factory():
+def _default_store_factory() -> Any:
     try:
         from mooncake.store import MooncakeDistributedStore
     except ImportError as error:
