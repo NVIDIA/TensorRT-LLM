@@ -984,16 +984,23 @@ class Cosmos3CrossAttention(Attention):
         freqs_sin: torch.Tensor,
         *,
         kv: ForwardPlan,
+        null_action_rows: Optional[Tuple[FramePacking, int]] = None,
     ) -> torch.Tensor:
         """Attention over the K/V cache: the prompt and the history are read from it,
         the chunk's own K/V are written to it. ``hidden_states`` is ``[1, S_rows, D]``,
         this rank's shard with padding under sequence parallelism; ``kv`` carries the
-        chunk's real token count and its causal blocks. Returns the attention output
-        before the output projection."""
+        chunk's real token count and its causal blocks. ``null_action_rows``, the
+        chunk's packing and the chunk token ``hidden_states`` starts at, says the
+        chunk's action rows are the null action: they keep their keys and attend, and
+        their values are zero, for this attention and in the cache. Returns the
+        attention output before the output projection."""
         batch_size, rows = hidden_states.shape[:2]
         qkv = self.qkv_proj(hidden_states)  # [1, rows, (H + 2 H_kv) * D]
         # One kernel: per-head RMSNorm of Q and K and rotate-half RoPE, in place.
         self.apply_packed_qk_norm_rope(qkv, freqs_cos, freqs_sin)
+        if null_action_rows is not None:
+            packing, first = null_action_rows
+            packing.zero_action_rows(qkv, first, slice(qkv.shape[-1] - self.local_kv_dim, None))
         if self._attn_is_trtllm:
             heads = self.local_num_attention_heads + 2 * self.local_num_key_value_heads
             out = self.attn.forward(
@@ -1025,9 +1032,14 @@ class Cosmos3CrossAttention(Attention):
         freqs_sin: torch.Tensor,
         *,
         kv: ForwardPlan,
+        null_action_rows: Optional[Tuple[FramePacking, int]] = None,
     ) -> torch.Tensor:
         """``attend_causal`` through the output projection."""
-        return self.to_out[0](self.attend_causal(hidden_states, freqs_cos, freqs_sin, kv=kv))
+        return self.to_out[0](
+            self.attend_causal(
+                hidden_states, freqs_cos, freqs_sin, kv=kv, null_action_rows=null_action_rows
+            )
+        )
 
 
 def _build_cosmos3_mlp(
@@ -1201,13 +1213,16 @@ class Cosmos3GenDecoderLayer(nn.Module):
         freqs: Tuple[torch.Tensor, torch.Tensor],
         *,
         kv: ForwardPlan,
+        null_action_rows: Optional[Tuple[FramePacking, int]] = None,
     ) -> torch.Tensor:
         """``hidden_states`` is the layer's input already normalised by
         ``input_layernorm``; ``residual`` is the residual stream, updated in place.
-        Returns the MLP output, not yet added: the caller fuses that add with the
-        next norm."""
+        ``null_action_rows`` as in ``Cosmos3CrossAttention.attend_causal``. Returns the
+        MLP output, not yet added: the caller fuses that add with the next norm."""
         cos, sin = freqs
-        attn = self.cross_attention.forward_causal(hidden_states, cos, sin, kv=kv)
+        attn = self.cross_attention.forward_causal(
+            hidden_states, cos, sin, kv=kv, null_action_rows=null_action_rows
+        )
         B, S, D = attn.shape
         torch.ops.trtllm.flashinfer_fused_add_rmsnorm(
             attn.view(-1, D),
@@ -1223,12 +1238,15 @@ class Cosmos3GenDecoderLayer(nn.Module):
         freqs: Tuple[torch.Tensor, torch.Tensor],
         *,
         kv: ForwardPlan,
+        null_action_rows: Optional[Tuple[FramePacking, int]] = None,
     ) -> None:
         """Write this layer's K/V of the chunk into the cache, for a forward whose
         layer output nothing reads: no output projection, no MLP, no residual update.
-        ``hidden_states`` as in ``forward_causal``."""
+        ``hidden_states`` and ``null_action_rows`` as in ``forward_causal``."""
         cos, sin = freqs
-        self.cross_attention.attend_causal(hidden_states, cos, sin, kv=kv)
+        self.cross_attention.attend_causal(
+            hidden_states, cos, sin, kv=kv, null_action_rows=null_action_rows
+        )
 
 
 def _compute_default_rope_parameters(
@@ -1999,6 +2017,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         text_len: int,
         action_hidden: torch.Tensor,
         clean_pass: bool = False,
+        null_actions: bool = False,
         fps: float | None = None,
         action_fps: float | None = None,
         offload_context: Callable[[str], ContextManager] = _noop_offload_context,
@@ -2017,9 +2036,13 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         runs the finished chunk without a time embedding (``raw_timestep`` is
         ``None``) as one causal block per frame, so each frame's stored K/V saw only
         frames up to itself, and returns ``None``: only the K/V it leaves in the
-        cache matter. A clean pass that starts at frame 0 stores that frame's action
-        rows with zero values, whatever ``action_hidden`` holds for them: frame 0 has
-        no action before it. The caller commits the chunk afterwards.
+        cache matter. The caller commits the chunk afterwards.
+
+        ``null_actions`` says the chunk's action rows are the null action: frame 0,
+        which has no action before it, or any frame of a request without an action
+        stream. In every layer such rows keep their keys and attend, and their values
+        are zero, both for the chunk's own attention and in the cache, whatever
+        ``action_hidden`` holds for them.
         """
         if hidden_states.shape[0] != 1:
             raise ValueError("Cosmos3 Sim runs one video at a time.")
@@ -2064,18 +2087,10 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             kv=kv,
             packing=packing,
             clean_pass=clean_pass,
+            null_actions=null_actions,
             offload_context=offload_context,
         )
         if out is None:
-            if first_frame == 0:
-                # Frame 0 carries the null action: its rows keep their keys, so later
-                # frames attend as in training, and lose their values, so they
-                # contribute nothing (the reference zeroes V). The slots follow the
-                # prompt's length, so this runs here and not in the captured core.
-                action_slots, _ = packing.frame_slices(0)
-                start = kv_cache.staging_offset + action_slots.start
-                for layer_idx in range(len(self.gen_layers)):
-                    kv_cache.zero_values(layer_idx, start, packing.action_tokens)
             return None
         return TransformerOutput(video=out, image=out)
 
@@ -2090,12 +2105,14 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         kv: ForwardPlan,
         packing: FramePacking,
         clean_pass: bool,
+        null_actions: bool = False,
         offload_context: Callable[[str], ContextManager] = _noop_offload_context,
     ) -> Optional[torch.Tensor]:
         """The device work of ``forward_causal``: everything after validation and the
         rotary tables. Tensors in, the video velocity out (``None`` for the clean
         pass), no host reads, so the pipeline can run it under a CUDA graph keyed on
-        the tensor shapes, the packing, the pass and ``kv.graph_key``."""
+        the tensor shapes, the packing, the pass, ``null_actions`` and
+        ``kv.graph_key``."""
         T, H, W = hidden_states.shape[2:]
         hidden_vis = self.vae2llm(self.patchify(hidden_states, T, H, W))
         if not clean_pass:
@@ -2112,6 +2129,8 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         cos = self.sharder.shard(cos, dim=1, pad_to_multiple=True)
         sin = self.sharder.shard(sin, dim=1, pad_to_multiple=True)
         assert local is not None
+        # This rank's rows are the chunk's tokens from ``rank * rows`` on.
+        null_action_rows = (packing, self.sharder.rank * local.shape[1]) if null_actions else None
 
         # The residual stream lives in ``residual``; ``x`` is the normalised input of
         # the next sub-block. Each layer's output add and the following norm are one
@@ -2129,9 +2148,11 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 if clean_pass and i == last:
                     # Nothing reads the last layer's output on a clean pass; the cache
                     # still needs its K/V.
-                    layer.stage_kv_causal(x, (cos, sin), kv=kv)
+                    layer.stage_kv_causal(x, (cos, sin), kv=kv, null_action_rows=null_action_rows)
                     return None
-                x = layer.forward_causal(x, residual, (cos, sin), kv=kv)
+                x = layer.forward_causal(
+                    x, residual, (cos, sin), kv=kv, null_action_rows=null_action_rows
+                )
                 next_norm = (
                     self.gen_layers[i + 1].input_layernorm if i < last else self.norm_moe_gen
                 )

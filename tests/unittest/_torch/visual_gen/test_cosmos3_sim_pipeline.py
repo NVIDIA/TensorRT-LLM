@@ -1278,7 +1278,10 @@ def test_rollout_refuses_audio_and_a_prompt_longer_than_the_text_cache():
     pipe.offloader = SimpleNamespace(context_if_requested=None)
     pipe._steps = FixedStochasticSchedule((), (), ())
     prepared = SimpleNamespace(
-        video_latents=torch.empty(1, 16, 6, 30, 52), velocity_mask=None, condition_latents=None
+        video_latents=torch.empty(1, 16, 6, 30, 52),
+        velocity_mask=None,
+        condition_latents=None,
+        action_latents=None,
     )
 
     def begin(prompt_tokens, enable_audio=False, **request):
@@ -1302,6 +1305,7 @@ def test_rollout_refuses_audio_and_a_prompt_longer_than_the_text_cache():
 
     rollout = begin(512)
     assert rollout.text_len == 512 and rollout.first_frame is None
+    assert rollout.null_actions, "no action stream: every frame's action rows are null"
     assert cache.open.call_args.kwargs == {"pin_tokens": 512}
     # the prompt's length, and the positions the tower runs over: the whole text cache
     assert pipe.transformer.write_prompt_kv.call_args.args[2:] == (512, 512)

@@ -299,6 +299,9 @@ class _SimRollout:
     latent_shape: tuple[int, int, int]
     steps: FixedStochasticSchedule
     offload: Any
+    null_actions: bool
+    """The request has no action stream: every frame's action rows are the null action.
+    With a stream only frame 0's are."""
 
 
 @register_pipeline(
@@ -848,7 +851,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
 
     def _run_warmup(self, height: int, width: int, num_frames: int, steps: int) -> None:
         """One request as it is served: a first frame of ``height`` x ``width``,
-        ``num_frames - 1`` null action rows of the checkpoint's default embodiment,
+        ``num_frames - 1`` all-zero action rows of the checkpoint's default embodiment,
         forward dynamics, and a prompt that fills the text cache. The request path
         resolves the canvas, the length and the schedule."""
         sim = self.sim
@@ -1085,9 +1088,10 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
     def _setup_cuda_graphs(self) -> None:
         """Run the chunk forward under CUDA graphs. The bidirectional forward is not
         wrapped: the rollout never calls it. Keys: the tensor shapes, the packing,
-        the pass and the forward plan's ``graph_key`` (cache, rollout spec, token
-        count, causal block size). Commits rewrite the cache's device tensors in
-        place, so one graph replays for every chunk of the same shape."""
+        the pass, whether the chunk's action rows are null and the forward plan's
+        ``graph_key`` (cache, rollout spec, token count, causal block size). Commits
+        rewrite the cache's device tensors in place, so one graph replays for every
+        chunk of the same shape."""
         if not self.pipeline_config.cuda_graph.enable:
             return
         if self.offloader.stages():
@@ -1097,6 +1101,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             )
         runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
         runner.register_extra_key_fn("clean_pass", lambda *a, **k: bool(k.get("clean_pass")))
+        runner.register_extra_key_fn("null_actions", lambda *a, **k: bool(k.get("null_actions")))
         runner.register_extra_key_fn("packing", lambda *a, **k: k.get("packing"))
         runner.register_extra_key_fn("kv", lambda *a, kv=None, **k: kv.graph_key if kv else None)
         tf = self._tf
@@ -1221,6 +1226,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             latent_shape=(C, H, W),
             steps=steps,
             offload=offload,
+            null_actions=prepared.action_latents is None,
         )
 
     def _rollout_chunk(
@@ -1244,6 +1250,8 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             first_frame=f0,
             text_len=ro.text_len,
             action_hidden=action_hidden,
+            # Frame 0, a chunk of its own, has no action before it.
+            null_actions=f0 == 0 or ro.null_actions,
             fps=request.frame_rate,
             action_fps=request.action_fps,
             offload_context=ro.offload,
