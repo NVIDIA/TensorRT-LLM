@@ -1897,12 +1897,9 @@ def _create_py_executor(
             # Preserve profiling metrics across execution-state reinitialization.
             initial_model_engine_metrics = dict(py_executor.metrics)
             reuse_kv_cache_manager = bool(
-                getattr(
-                    kv_cache_creator,
-                    "can_reuse_kv_cache_manager_after_estimation",
-                    lambda *_args, **_kwargs: False,
-                )(resources, model_engine_max_seq_len))
-            if getattr(mapping, "world_size", 1) > 1:
+                kv_cache_creator.can_reuse_kv_cache_manager_after_estimation(
+                    resources, model_engine_max_seq_len))
+            if mapping.world_size > 1:
                 # Synchronize reuse eligibility across all ranks with logical AND
                 # (e.g. PP ranks can disagree on local VSWA windows) so every rank
                 # enters the same collective sequence.
@@ -1917,7 +1914,8 @@ def _create_py_executor(
                     kv_cache_creator.configure_kv_cache_capacity(py_executor)
 
             with _startup_timer.phase("profiling_resource_teardown"):
-                # Profiling has released graphs, registrations and manager resources.
+                # Profiling has released graphs, registrations and non-KV
+                # resource managers (plus KV managers unless expanded in place).
                 if not reuse_kv_cache_manager:
                     kv_cache_creator.teardown_managers(resources)
                 gc.collect()
@@ -1972,8 +1970,7 @@ def _create_py_executor(
             # Also past the final build, whose target manager's shutdown would withdraw the donation unmarked.
             kv_cache_creator.close_remote_donor(error)
             try:
-                if (reuse_kv_cache_manager
-                        and getattr(py_executor, "_resources_released", False)):
+                if reuse_kv_cache_manager and py_executor._resources_released:
                     kv_cache_creator.teardown_managers(resources)
             finally:
                 py_executor.shutdown()

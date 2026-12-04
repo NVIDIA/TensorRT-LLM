@@ -2325,10 +2325,15 @@ class KvCacheCreator:
         *,
         preserve_kv_cache_managers: bool = False,
     ) -> None:
-        """Perform KV cache capacity estimation.
+        """Perform KV cache capacity estimation and update ``kv_cache_config``.
+
         NOTE: for VSWA case, we calculate and set kv cache memory instead of using max_tokens in kv_cache_config.
 
-        This updates `kv_cache_config`.
+        Args:
+            py_executor: Profiling executor used for memory estimation, if any.
+            preserve_kv_cache_managers: When True, keep KV cache managers alive
+                during ``py_executor.release_resources()`` so the caller can
+                expand them in place instead of rebuilding.
         """
         mapping = self._mapping
 
@@ -4634,9 +4639,9 @@ class KvCacheCreator:
                         budget_attr, self_kv_cache_config,
                         draft_kv_cache_config))
 
-        # Estimation managers are throwaway probes; the real build that
-        # follows runs the check against the same engine and scheduler
-        # settings.
+        # Estimation managers are throwaway probes; the real build or in-place
+        # expansion that follows runs the check against the same engine and
+        # scheduler settings.
         if not estimating_kv_cache:
             self._warn_if_admitted_concurrency_outruns_graph_capture()
 
@@ -4774,6 +4779,13 @@ class KvCacheCreator:
         When True, profiling can keep the existing VMM-backed KVCacheManagerV2
         alive and resize its pools to the final capacity instead of tearing down
         and constructing a second manager.
+
+        Args:
+            resources: Mapping from ``ResourceManagerType`` to estimation-phase managers.
+            final_max_seq_len: Final serving maximum sequence length.
+
+        Returns:
+            ``True`` when the estimation manager can safely be expanded in place.
         """
         if self._skip_est or not self._is_kv_cache_manager_v2:
             return False
@@ -4782,6 +4794,12 @@ class KvCacheCreator:
             # ("_no_capture_init_kv_cache"), so any auxiliary torch tensors
             # allocated during estimation construction would not be tagged under
             # ExecutorMemoryType.KV_CACHE. Keep the final build under KV_CACHE.
+            return False
+        if (self._is_disagg and self._mapping.pp_size > 1
+                and self._kv_cache_config.enable_block_reuse):
+            # Disagg PP with block reuse uses DisaggPPTerminationHandler, whose
+            # termination ring frees the final profiling requests one round late;
+            # those caches remain open at profiling shutdown, so keep rebuild.
             return False
         if self._is_encoder_decoder(
         ) or self._should_create_separate_draft_kv_cache():
@@ -4829,7 +4847,12 @@ class KvCacheCreator:
         )
 
     def expand_managers(self, resources: Dict, final_max_seq_len: int) -> None:
-        """Expand the preserved estimation-phase KVCacheManagerV2 in place."""
+        """Expand the preserved estimation-phase KVCacheManagerV2 in place.
+
+        Args:
+            resources: Resource dictionary holding the preserved ``KV_CACHE_MANAGER``.
+            final_max_seq_len: Final serving maximum sequence length.
+        """
         kv_cache_manager = resources[ResourceManagerType.KV_CACHE_MANAGER]
         assert isinstance(kv_cache_manager, KVCacheManagerV2)
         self._max_seq_len = final_max_seq_len
