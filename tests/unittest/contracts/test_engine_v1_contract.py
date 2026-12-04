@@ -1407,7 +1407,7 @@ def test_setup_maybe_generate_validates_runtime_protobuf_floor(
 def test_setup_extract_from_precompiled_retains_backup_when_restore_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
     """If replacing _generated fails and restoring the backup also fails, keep the backup on disk."""
     extract_fn = _load_setup_extract_from_precompiled()
@@ -1461,4 +1461,4 @@ def test_setup_extract_from_precompiled_retains_backup_when_restore_fails(
     for fname, expected in rev_a_files.items():
         assert (backups[0] / fname).read_text(encoding="utf-8") == expected
     assert not list(dst_gen.parent.glob("._generated_stage_*"))
-    assert "Backup retained on disk" in capsys.readouterr().err
+    assert "Backup retained on disk" in capfd.readouterr().err

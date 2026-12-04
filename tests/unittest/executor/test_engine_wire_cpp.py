@@ -4748,6 +4748,7 @@ def test_decode_frame_rejects_duplicate_and_unreferenced_extra_index(
 
 
 def test_encode_step_responses_suppress_ctx_chunks_capability_and_type_error(
+    native: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Capability probe skips legacy native modules and propagates runtime TypeErrors."""
@@ -4796,7 +4797,10 @@ def test_encode_step_responses_suppress_ctx_chunks_capability_and_type_error(
         )
         return b"should-not-be-called"
 
-    legacy_native = types.SimpleNamespace(encode_step_fast=_legacy_encode_step_fast)
+    legacy_native = types.SimpleNamespace(
+        encode_step_fast=_legacy_encode_step_fast,
+        encode_frame=native.encode_frame,
+    )
     monkeypatch.setattr(_native, "resolve", lambda backend=None: legacy_native)
 
     got_bytes = codec.encode_step_responses_bytes(

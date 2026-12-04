@@ -2622,23 +2622,27 @@ def test_strict_queue_kv_transfer_mode_shm_cleanup_timing_and_state_reset(
         _pop_result=popped_ids.append,
         _results={708: object()},
     )
-    with pytest.raises(RuntimeError, match="send failed"):
-        worker_publish_responses(
-            failing_w,
-            [
-                ZmqStepResponse(
-                    client_id=708,
-                    request_id=708,
-                    result=ZmqStepResult(
-                        is_final=True,
-                        is_request_done=True,
-                        output_token_ids=[[5]],
-                        finish_reasons=[ZmqFinishReason.END_ID],
-                    ),
-                )
-            ],
-            mode="strict",
-        )
+    with monkeypatch.context() as mp:
+        mp.setattr(worker_bridge_mod, "_PUBLISH_HELPERS", None)
+        mp.setattr(base_worker, "_maybe_wrap_response", lambda _w, r: r)
+        with pytest.raises(RuntimeError, match="send failed"):
+            worker_publish_responses(
+                failing_w,
+                [
+                    ZmqStepResponse(
+                        client_id=708,
+                        request_id=708,
+                        result=ZmqStepResult(
+                            is_final=True,
+                            is_request_done=True,
+                            output_token_ids=[[5]],
+                            finish_reasons=[ZmqFinishReason.END_ID],
+                        ),
+                    )
+                ],
+                mode="strict",
+            )
+    worker_bridge_mod._PUBLISH_HELPERS = None
     assert popped_ids == []
     assert 708 in failing_w._results
 
@@ -8982,7 +8986,7 @@ def test_worker_publish_recovers_from_shm_oserror_in_auto_and_strict(
             )
         assert published_strict is True
         assert len(cap_strict.sent) == 1
-        decoded = proxy_decode_raw_frame(cap_strict.sent[0], key, prefer_torch=False)
+        decoded = proxy_decode_raw_frame(cap_strict.sent[0], key)
         assert decoded is not None and len(decoded) == 2
         by_cid = {r.client_id: r for r in decoded}
         assert isinstance(by_cid[1962], ZmqStepResponse)
