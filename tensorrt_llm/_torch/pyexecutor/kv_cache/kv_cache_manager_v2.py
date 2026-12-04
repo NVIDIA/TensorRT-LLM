@@ -4343,7 +4343,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # does not index a tensor per request (see get_batch_cache_indices*).
         self._index_scale_ints: List[int] = self.index_scales.tolist()
 
-        # Keep unused block offsets as safe block index 0, pinned on the GPU's local NUMA node.
+        # Keep unused block offsets as safe block index 0, best-effort pinned on the GPU's NUMA node.
         self.host_kv_cache_block_offsets = numa_pinned_zeros(
             self.num_pools,
             index_mapper_capacity * self.max_beam_width,

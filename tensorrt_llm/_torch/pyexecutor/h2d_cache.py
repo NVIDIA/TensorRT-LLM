@@ -60,7 +60,7 @@ class H2DSkipCache:
 
     @property
     def generation(self) -> int:
-        """Monotonic counter bumped on every :meth:`clear`, so external shadows can invalidate."""
+        """Monotonic counter bumped on every full-cache :meth:`clear` (not per-buffer :meth:`forget`)."""
         return self._generation
 
     def clear(self) -> None:

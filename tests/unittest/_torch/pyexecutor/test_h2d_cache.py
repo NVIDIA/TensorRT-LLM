@@ -462,21 +462,18 @@ def test_generation_starts_at_zero_and_increments_only_on_clear() -> None:
 
 
 @pytest.mark.cpu_only
-def test_current_tracks_active_cache_and_generation() -> None:
+def test_current_tracks_active_cache() -> None:
     cache_a = H2DSkipCache()
     cache_b = H2DSkipCache()
 
     assert h2d_cache.current() is None
     with h2d_cache.active(cache_a):
         assert h2d_cache.current() is cache_a
-        assert cache_a.generation == 0
         cache_a.clear()
         assert h2d_cache.current() is cache_a
-        assert cache_a.generation == 1
 
         with h2d_cache.active(cache_b):
             assert h2d_cache.current() is cache_b
-            assert cache_b.generation == 0
 
             with h2d_cache.active(None):
                 assert h2d_cache.current() is None
@@ -484,6 +481,5 @@ def test_current_tracks_active_cache_and_generation() -> None:
             assert h2d_cache.current() is cache_b
 
         assert h2d_cache.current() is cache_a
-        assert cache_a.generation == 1
 
     assert h2d_cache.current() is None
