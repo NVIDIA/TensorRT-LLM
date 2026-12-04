@@ -461,7 +461,7 @@ class PagedRolloutKVCache(RolloutKVCacheInterface):
         count of causal blocks."""
         self._require_open()
         size = num_tokens if causal_block_size is None else int(causal_block_size)
-        if size <= 0 or num_tokens % size:
+        if num_tokens <= 0 or size <= 0 or num_tokens % size:
             raise ValueError(
                 f"{num_tokens} tokens do not split into causal blocks of {causal_block_size}"
             )
