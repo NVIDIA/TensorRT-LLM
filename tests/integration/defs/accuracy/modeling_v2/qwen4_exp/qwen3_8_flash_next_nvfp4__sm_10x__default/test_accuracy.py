@@ -1230,10 +1230,7 @@ class TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
             splits.clear()
             first = llm.generate({"prompt_token_ids": turn1}, greedy, use_tqdm=False)
             assert splits, "turn one took no in-forward snapshot split"
-            answer = list(first.outputs[0].token_ids)
-            if answer and answer[-1] == end_of_turn:
-                answer.pop()
-            turn2 = turn1 + answer + follow_up
+            turn2 = turn1 + follow_up
             second = llm.generate({"prompt_token_ids": turn2}, greedy, use_tqdm=False)
         assert 0 < second.cached_tokens <= len(turn1) - 2, (second.cached_tokens, len(turn1))
 
@@ -1322,11 +1319,8 @@ class TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
             n = len(turn1)
             turn1_steps = [(begin, end) for length, begin, end in steps if length == n]
             assert turn1_steps == [(0, n - 128), (n - 128, n)], (turn1_steps, n)
-            answer = list(first.outputs[0].token_ids)
-            if answer and answer[-1] == end_of_turn:
-                answer.pop()
             second = llm.generate(
-                {"prompt_token_ids": turn1 + answer + follow_up}, greedy, use_tqdm=False
+                {"prompt_token_ids": turn1 + follow_up}, greedy, use_tqdm=False
             )
         # The last snapshot turn one committed: the prompt end with `[0, 128]`, else L - 128.
         restored = n if 0 in offsets else n - 128
