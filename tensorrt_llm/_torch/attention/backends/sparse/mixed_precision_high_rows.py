@@ -214,7 +214,8 @@ def store_mixed_precision_high_rows(
             flattens to one dimension; a context token's position is its KV position.
         is_generation: Whether to store the generation tokens instead of the context tokens.
     """
-    # The generation store below rotates k_pe itself.
+    # The generation store below rotates k_pe without the mixing, so the high pool would hold rows
+    # in two bases. The model loader refuses this cache first; this guards other callers.
     reject_mla_rope_hadamard("the high pool of a mixed-precision KV cache")
     num_ctx = metadata.num_ctx_tokens
     num_rows = latent_cache.shape[0] if is_generation else num_ctx

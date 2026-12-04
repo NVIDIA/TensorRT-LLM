@@ -326,18 +326,17 @@ struct VecType<__nv_fp8_e4m3>
     using GPTJEltType = __nv_fp8x2_e4m3;
 };
 
-// TRTLLM_MLA_ROPE_HADAMARD=1 stores the RoPE part of the MLA keys and queries in a mixed basis (see
-// `mixMlaRopeAcrossLanes`). The setting is read once per process. It changes what the KV cache holds,
-// so every reader of a KV cache, such as the generation server of a disaggregated deployment, must use
-// the setting of its writer. The MLA RoPE kernels that do not implement the mixing reject it.
-inline bool mlaRopeHadamardEnabled()
+// The environment variable behind `mlaRopeHadamardEnabled`.
+constexpr char const* kMlaRopeHadamardEnv = "TRTLLM_MLA_ROPE_HADAMARD";
+
+bool mlaRopeHadamardEnabled()
 {
     static bool const enabled = []
     {
-        bool const value = getBoolEnv("TRTLLM_MLA_ROPE_HADAMARD");
+        bool const value = getBoolEnv(kMlaRopeHadamardEnv);
         if (value)
         {
-            TLLM_LOG_INFO("MLA RoPE mixing is on (TRTLLM_MLA_ROPE_HADAMARD=1)");
+            TLLM_LOG_INFO("MLA RoPE mixing is on (%s=1)", kMlaRopeHadamardEnv);
         }
         return value;
     }();
@@ -355,16 +354,16 @@ bool mlaRopeMixEnabledFor()
 {
     bool const enabled = mlaRopeHadamardEnabled();
     TLLM_CHECK_WITH_INFO(
-        !enabled || kMlaRopeMixSupported<T>, "TRTLLM_MLA_ROPE_HADAMARD=1 needs BF16 or FP16 MLA inputs");
+        !enabled || kMlaRopeMixSupported<T>, "%s=1 needs BF16 or FP16 MLA inputs", kMlaRopeHadamardEnv);
     return enabled;
 }
 
 // Orthogonal mixing of the rotated RoPE coordinates of one head. The eight lanes of a head hold
 // consecutive 16-byte vectors of its 64 coordinates, vector v in the lane whose low three bits of
 // threadIdx.x are v; coordinates {j, j + 8, ..., j + 56} are combined with an 8 x 8 Hadamard matrix
-// scaled by 1 / sqrt(8). Q and K take the same matrix, so their dot product is unchanged, while the
-// energy of the low-frequency pairs is spread over the head before the values are rounded to E4M3.
-// Every lane of the warp has to call it.
+// scaled by 1 / sqrt(8). Q and K take the same matrix, so in exact arithmetic their dot product is
+// unchanged (the mixed values are rounded back to T), while the energy of the low-frequency pairs is
+// spread over the head before the values are rounded to E4M3. Every lane of the warp has to call it.
 template <typename T>
 inline __device__ void mixMlaRopeAcrossLanes(typename VecType<T>::Type& vec)
 {
@@ -397,6 +396,20 @@ inline __device__ void mixMlaRopeAcrossLanes(typename VecType<T>::Type& vec)
     for (int j = 0; j < kEltsPerVec; ++j)
     {
         elts[j] = static_cast<T>(vals[j] * kScale);
+    }
+}
+
+// `mixMlaRopeAcrossLanes` when `mix` is set and `T` is a type the mixing covers. `mix` has to be the
+// same for every lane of the warp.
+template <typename T>
+inline __device__ void mixMlaRopeIf(bool mix, typename VecType<T>::Type& vec)
+{
+    if constexpr (kMlaRopeMixSupported<T>)
+    {
+        if (mix)
+        {
+            mixMlaRopeAcrossLanes<T>(vec);
+        }
     }
 }
 
@@ -653,14 +666,9 @@ __global__ void applyMLARopeAndAssignQKVKernelOptContext(T* q_ptr, T* q_pe, T* k
             }
             // do sync
             __syncwarp();
-            if constexpr (kMlaRopeMixSupported<T>)
-            {
-                if (rope_mix)
-                {
-                    mixMlaRopeAcrossLanes<T>(q);
-                    mixMlaRopeAcrossLanes<T>(k);
-                }
-            }
+            mixMlaRopeIf<T>(rope_mix, q);
+            // In absorption mode only the first head's block stores K, and no block writes k_ptr.
+            mixMlaRopeIf<T>(rope_mix && (!absorption_mode || head_idx == 0), k);
             if (valid_token)
             {
                 if (head_idx == 0)
@@ -877,13 +885,7 @@ __global__ void applyMLARopeAndAssignQKVKernelGeneration(T* qkv_output, T* q_pe,
             }
 
             __syncwarp();
-            if constexpr (kMlaRopeMixSupported<T>)
-            {
-                if (rope_mix)
-                {
-                    mixMlaRopeAcrossLanes<T>(data);
-                }
-            }
+            mixMlaRopeIf<T>(rope_mix, data);
 
             if (valid_token)
             {
@@ -1467,13 +1469,7 @@ __global__ void applyMLARopeAppendPagedKVAssignQKernel(KVBlockArray kv_cache, KV
             }
             // do sync
             __syncwarp();
-            if constexpr (kMlaRopeMixSupported<T>)
-            {
-                if (rope_mix)
-                {
-                    mixMlaRopeAcrossLanes<T>(data);
-                }
-            }
+            mixMlaRopeIf<T>(rope_mix, data);
             if (valid_token)
             {
                 if (head_idx == head_num)
@@ -1896,7 +1892,7 @@ void invokeMLARopeContext(MlaParams<T>& params, KVCacheBuffer kv_cache_buffer, c
     // The mixed RoPE basis is written by the kernels that rotate both Q and K.
     bool const ropeMix = mlaRopeMixEnabledFor<T>();
     TLLM_CHECK_WITH_INFO(!ropeMix || (params.meta.rope_append && !params.q_rope_applied),
-        "TRTLLM_MLA_ROPE_HADAMARD=1 needs a 512 + 64 MLA latent whose context RoPE kernel rotates both Q and K");
+        "%s=1 needs a 512 + 64 MLA latent whose context RoPE kernel rotates both Q and K", kMlaRopeHadamardEnv);
     if (params.meta.rope_append)
     {
         if (useFusedFp8Q)
@@ -2163,7 +2159,7 @@ void invokeMLARopeGeneration(MlaParams<T>& params, KVCacheBuffer kv_cache_buffer
     // The mixed RoPE basis is written by the kernels that rotate both Q and K.
     bool const ropeMix = mlaRopeMixEnabledFor<T>();
     TLLM_CHECK_WITH_INFO(!ropeMix || (params.meta.rope_append && !params.q_rope_applied),
-        "TRTLLM_MLA_ROPE_HADAMARD=1 needs a 512 + 64 MLA latent whose generation RoPE kernel rotates both Q and K");
+        "%s=1 needs a 512 + 64 MLA latent whose generation RoPE kernel rotates both Q and K", kMlaRopeHadamardEnv);
 
     auto* kernel_instance = &applyMLARopeAndAssignQKVKernelGeneration<T, 256, 512, 64, KVCacheBuffer>;
     if (!params.meta.rope_append)
@@ -2201,7 +2197,7 @@ void invokeMLAKvNormRopeQuantGeneration(MlaParams<T>& params, KVCacheBuffer kv_c
     TLLM_CHECK_WITH_INFO(params.cache_type != KvCacheDataType::NVFP4,
         "Fused generation kv-norm does not yet support writing an NVFP4 MLA cache.");
     TLLM_CHECK_WITH_INFO(
-        !mlaRopeHadamardEnabled(), "TRTLLM_MLA_ROPE_HADAMARD=1 is not supported by the fused kv-norm MLA kernels");
+        !mlaRopeHadamardEnabled(), "%s=1 is not supported by the fused kv-norm MLA kernels", kMlaRopeHadamardEnv);
     // DSv4 layout only: the kernel describes the latent row with its K_DIM/ROPE_DIM
     // template constants, so kv_lora_rank must actually match.
     TLLM_CHECK_WITH_INFO(!params.meta.rope_append && params.meta.kv_lora_rank == 448,
@@ -2321,7 +2317,7 @@ void invokeMLARopeAppendPagedKVAssignQ(KVBlockArray& kv_cache, KVBlockArray& kv_
     TLLM_CHECK_WITH_INFO(lora_size == 512 || lora_size == 448, "lora_size should be equal to %d or %d", 512, 448);
     TLLM_CHECK_WITH_INFO(rope_size == 64, "rope_size should be equal to %d", 64);
     bool const ropeMix = mlaRopeMixEnabledFor<T>();
-    TLLM_CHECK_WITH_INFO(!ropeMix || lora_size == 512, "TRTLLM_MLA_ROPE_HADAMARD=1 needs a 512 + 64 MLA latent");
+    TLLM_CHECK_WITH_INFO(!ropeMix || lora_size == 512, "%s=1 needs a 512 + 64 MLA latent", kMlaRopeHadamardEnv);
     if (lora_size == 512)
     {
         applyMLARopeAppendPagedKVAssignQKernel<T, TCache, 256, 512, 64><<<grid, 256, 0, stream>>>(kv_cache,
@@ -2468,7 +2464,7 @@ void invokeMLARoPEInplace(T* data, int32_t const* position_ids, float const* cos
 {
     TLLM_CHECK_WITH_INFO(rope_dim % 4 == 0, "rope_dim must be divisible by 4");
     TLLM_CHECK_WITH_INFO(
-        !mlaRopeHadamardEnabled(), "TRTLLM_MLA_ROPE_HADAMARD=1 is not supported by the in-place MLA RoPE kernel");
+        !mlaRopeHadamardEnabled(), "%s=1 is not supported by the in-place MLA RoPE kernel", kMlaRopeHadamardEnv);
     constexpr int BYTES_PER_LOAD = 16;
     int const elt_size = static_cast<int>(sizeof(T));
 

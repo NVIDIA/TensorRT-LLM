@@ -1385,6 +1385,11 @@ class AttentionBackend(Generic[TMetadata]):
     def support_fused_rope(cls) -> bool:
         return False
 
+    def supports_mla_rope_mixing(self) -> bool:
+        """Whether this layer's MLA RoPE kernels mix the RoPE part of Q and K under
+        ``TRTLLM_MLA_ROPE_HADAMARD=1`` (``attention/mla_rope_hadamard.py``)."""
+        return False
+
     @classmethod
     def support_fused_qkv(cls) -> bool:
         return False

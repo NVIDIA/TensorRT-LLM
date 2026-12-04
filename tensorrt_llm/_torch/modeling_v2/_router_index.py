@@ -380,28 +380,33 @@ def _check_eplb_mode(target: type, config: "ModelConfig") -> None:
 
 
 def _check_mla_rope_hadamard(target: type, config: "ModelConfig") -> None:
-    """Raise ``NoTarget`` for an MLA model under ``TRTLLM_MLA_ROPE_HADAMARD=1`` unless ``target`` implements it.
+    """Raise ``NoTarget`` under ``TRTLLM_MLA_ROPE_HADAMARD=1`` when the model's MLA latent has a RoPE part.
 
     The switch changes what the built-in MLA RoPE kernels store for the RoPE part of the keys and
     queries (``tensorrt_llm._torch.attention.mla_rope_hadamard``), and every kernel that writes or
-    reads that part has to agree. A target whose own kernels apply the RoPE claims an MLA deployment
-    under the switch only when its class attribute ``MLA_ROPE_HADAMARD`` is true.
+    reads that part has to agree; a target applies the RoPE with kernels of its own, which do not mix
+    it. A latent without a RoPE part has nothing to mix.
     """
     from tensorrt_llm._torch.attention.mla_rope_hadamard import (
         MLA_ROPE_HADAMARD_ENV,
         mla_rope_hadamard_enabled,
     )
+    from tensorrt_llm._torch.pyexecutor.config_utils import is_mla
 
-    if not mla_rope_hadamard_enabled() or getattr(target, "MLA_ROPE_HADAMARD", False):
-        return
     pretrained_config = config.pretrained_config
-    text_config = getattr(pretrained_config, "text_config", None)
-    if getattr(pretrained_config, "kv_lora_rank", None) or getattr(
-        text_config, "kv_lora_rank", None
-    ):
+    if not (is_mla(pretrained_config) or is_mla(getattr(pretrained_config, "text_config", None))):
+        return
+    enabled = mla_rope_hadamard_enabled()
+    if enabled != (os.environ.get(MLA_ROPE_HADAMARD_ENV) == "1"):
+        logger.warning_once(
+            f"{MLA_ROPE_HADAMARD_ENV} changed after this process first read it; the MLA RoPE "
+            f"mixing stays {'on' if enabled else 'off'} for the life of the process",
+            key="mla_rope_hadamard_changed",
+        )
+    if enabled:
         raise NoTarget(
             f"{MLA_ROPE_HADAMARD_ENV}=1 mixes the RoPE part of the MLA keys and queries, and "
-            f"{target.__name__} does not implement the mixing"
+            f"{target.__name__} applies the MLA RoPE with kernels of its own"
         )
 
 
