@@ -208,6 +208,8 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
     # A model that implements the in-forward snapshot split opts in per instance
     # (inforward_snapshot_min_main).
     _supports_inforward_snapshot = False
+    # The longest tail the model's split runs (inforward_snapshot_max_tail); 0: no limit.
+    _inforward_max_tail_request = 0
     # Whether the model's GDN layers verify drafts with the fused kernels, which
     # commit in-layer at every batch size.
     gdn_fused_verify = False
@@ -259,6 +261,7 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         gdn_fused_verify: bool | None = None,
         gdn_mtp_replay: bool | None = None,
         inforward_snapshot_min_main: int | None = None,
+        inforward_snapshot_max_tail: int | None = None,
         model_config: ModelConfig | None = None,
         model: torch.nn.Module | None = None,
         **pool_args,
@@ -275,12 +278,19 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
             # state and no in-forward snapshot split of it.
             if not is_qwen4_exp(model_config.pretrained_config):
                 sparse_attention_config = None
-            elif inforward_snapshot_min_main is None and model is not None:
-                inforward_snapshot_min_main = int(
-                    getattr(model, "inforward_snapshot_min_main", 0) or 0
-                )
+            elif model is not None:
+                if inforward_snapshot_min_main is None:
+                    inforward_snapshot_min_main = int(
+                        getattr(model, "inforward_snapshot_min_main", 0) or 0
+                    )
+                if inforward_snapshot_max_tail is None:
+                    inforward_snapshot_max_tail = int(
+                        getattr(model, "inforward_snapshot_max_tail", 0) or 0
+                    )
         if inforward_snapshot_min_main is None:
             inforward_snapshot_min_main = 0
+        if inforward_snapshot_max_tail is None:
+            inforward_snapshot_max_tail = 0
         self._requested_replay = use_replay_state_update
         self.gdn_fused_verify = gdn_fused_verify
         self.gdn_mtp_replay = gdn_mtp_replay
@@ -291,6 +301,9 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         # by naming its fewest chunk tokens before P; 0 leaves the path off.
         self._supports_inforward_snapshot = inforward_snapshot_min_main > 0
         self._inforward_min_main_request = inforward_snapshot_min_main
+        # The longest tail the model's split runs (0: no limit). Snapshots with a longer tail keep
+        # the two-iteration path: the chunk ends at P and the tail runs as a step of its own.
+        self._inforward_max_tail_request = inforward_snapshot_max_tail
         self._inforward_snapshots = InforwardSnapshots()
         self._inforward_stage_ple: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._ple_params = qwen4_exp_ple_cache_params
@@ -803,6 +816,13 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         rows = snapshots.rows
         if rows == 0:
             return
+        cap = self._inforward_max_tail_request
+        if 0 < cap < snapshots.max_tail:
+            logger.info(
+                f"In-forward Mamba snapshots: tails of up to {cap} tokens run in the forward; "
+                f"a longer one (up to {snapshots.max_tail}) runs as a context step of its own"
+            )
+            snapshots.max_tail = cap
         min_main = max(snapshots.min_main, self._inforward_min_main_request)
         device = self.all_ssm_states[0].device
         for layer_id in self._ple_layer_ids:
