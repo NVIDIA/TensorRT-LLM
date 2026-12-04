@@ -30,6 +30,7 @@ exporting `MOONCAKE_CONFIG_PATH` for the ranks the LLM constructor spawns.
 
 import contextlib
 import json
+import math
 import os
 import shlex
 import shutil
@@ -541,6 +542,8 @@ def effective_eviction_ratio(eviction_ratio: float, args: Sequence[str]) -> floa
         if name == "eviction_ratio" and sep:
             try:
                 eviction_ratio = float(value)
+                if not math.isfinite(eviction_ratio):
+                    raise ValueError(value)
             except ValueError:
                 raise ValueError(
                     f"mooncake_master flag {arg!r}: the eviction ratio must be a decimal "

@@ -8453,6 +8453,7 @@
         "late_size_per_node": {
           "anyOf": [
             {
+              "minimum": 0,
               "type": "integer"
             },
             {
@@ -8470,6 +8471,7 @@
         "local_buffer_size": {
           "anyOf": [
             {
+              "minimum": 1,
               "type": "integer"
             },
             {
@@ -8566,6 +8568,7 @@
         "startup_size_per_node": {
           "anyOf": [
             {
+              "minimum": 0,
               "type": "integer"
             },
             {
@@ -8591,6 +8594,7 @@
         "granularity": {
           "anyOf": [
             {
+              "minimum": 1,
               "type": "integer"
             },
             {
@@ -8609,8 +8613,10 @@
           "anyOf": [
             {
               "items": {
+                "pattern": "\\S",
                 "type": "string"
               },
+              "minItems": 1,
               "type": "array"
             },
             {
@@ -8628,6 +8634,7 @@
         "head_process_peak_per_gpu": {
           "anyOf": [
             {
+              "minimum": 0,
               "type": "integer"
             },
             {
@@ -8644,6 +8651,7 @@
         "host_budget_per_gpu": {
           "anyOf": [
             {
+              "minimum": 1,
               "type": "integer"
             },
             {
@@ -8660,6 +8668,7 @@
         "job_memory_limit": {
           "anyOf": [
             {
+              "minimum": 1,
               "type": "integer"
             },
             {
@@ -8680,6 +8689,7 @@
         "margin_per_gpu": {
           "anyOf": [
             {
+              "minimum": 0,
               "type": "integer"
             },
             {
@@ -8697,6 +8707,7 @@
         "process_peak_per_gpu": {
           "anyOf": [
             {
+              "minimum": 0,
               "type": "integer"
             },
             {
@@ -8713,6 +8724,7 @@
         "store_per_gpu": {
           "anyOf": [
             {
+              "minimum": 0,
               "type": "integer"
             },
             {

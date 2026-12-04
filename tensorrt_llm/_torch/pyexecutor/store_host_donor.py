@@ -138,6 +138,11 @@ _DEFAULT_LOCK = object()
 #: Seconds `close` waits for a registration still in flight, and the longest
 #: one holder may keep the node lock before a waiter gives up.
 JOIN_TIMEOUT_S = 900.0
+#: Seconds `wait_startup` waits for the startup registrations by default. A
+#: native setup that never returns then fails this rank, and the vote fails
+#: the others, instead of holding every rank in the collective.
+STARTUP_TIMEOUT_S = 3600.0
+IB_SYSFS_ROOT = "/sys/class/infiniband"
 _LOCK_POLL_S = 0.2
 _LOCK_LOG_S = 30.0
 
@@ -706,6 +711,16 @@ class _Registration:
     own_client: bool = True
 
 
+def ib_device_numa_node(device: str, sysfs_root: str = IB_SYSFS_ROOT) -> Optional[int]:
+    """The NUMA node of an RDMA device, or None when sysfs does not say."""
+    try:
+        with open(os.path.join(sysfs_root, device, "device", "numa_node")) as handle:
+            node = int(handle.read().strip())
+    except (OSError, ValueError):
+        return None
+    return node if node >= 0 else None
+
+
 def _default_store_factory() -> Any:
     try:
         from mooncake.store import MooncakeDistributedStore
@@ -749,6 +764,7 @@ class StoreHostDonor:
         store_factory: Callable[[], Any] = _default_store_factory,
         bind_thread: Callable[[int], None] = _bind_current_thread,
         meminfo: Callable[[int], Dict[str, int]] = node_meminfo,
+        device_numa_node: Callable[[str], Optional[int]] = ib_device_numa_node,
     ) -> None:
         if late_mode not in ("auto", "same_client", "new_client"):
             raise ValueError(f"{LOG_TAG}: unknown late_mode {late_mode!r}")
@@ -786,6 +802,7 @@ class StoreHostDonor:
         self._store_factory = store_factory
         self._bind_thread = bind_thread
         self._meminfo = meminfo
+        self._device_numa_node = device_numa_node
         self._lock = threading.Lock()
         self._registrations: List[_Registration] = []
         self._startup_thread: Optional[threading.Thread] = None
@@ -885,6 +902,25 @@ class StoreHostDonor:
         finally:
             if fd is not None:
                 os.close(fd)  # closing releases the flock
+
+    def _client_devices(self, node: int) -> str:
+        """The RDMA devices a new client on ``node`` is set up with.
+
+        Mooncake splits a client's segment over the NUMA nodes of its devices
+        when they span more than one, overriding the thread's binding. Giving
+        the client devices of a single node keeps the segment where the
+        binding (and the room check) put it: ``node``'s own devices if it has
+        any, else those of one other node.
+        """
+        groups: Dict[Optional[int], List[str]] = {}
+        for device in filter(None, (d.strip() for d in self.device_name.split(","))):
+            groups.setdefault(self._device_numa_node(device), []).append(device)
+        if len(groups) <= 1:
+            return self.device_name
+        if node in groups:
+            return ",".join(groups[node])
+        first = min(groups, key=lambda n: (n is None, n if n is not None else 0))
+        return ",".join(groups[first])
 
     def _check_headroom(self, node: int, size: int, client: bool = False) -> Dict[str, int]:
         """Refuse an allocation the NUMA node or the job cgroup cannot take.
@@ -1042,6 +1078,7 @@ class StoreHostDonor:
         node = reg.share.numa_node
         before = self._check_headroom(node, reg.bytes, client=True)
         hostname = self._hostname()
+        devices = self._client_devices(node)
         started = time.monotonic()
 
         def work():
@@ -1053,7 +1090,7 @@ class StoreHostDonor:
                     reg.bytes,
                     self.local_buffer_size,
                     self.protocol,
-                    self.device_name,
+                    devices,
                     self.master,
                 )
                 if status != 0:
@@ -1124,12 +1161,19 @@ class StoreHostDonor:
 
     def _retire(self, reg: _Registration) -> bool:
         status: Any = 0
+        segment_ids = list(reg.segment_ids)
         try:
             if reg.own_client:
                 if reg.store is not None:
                     status = reg.store.close()
             else:
-                status = reg.store.unmount_and_free_segment(reg.segment_ids, 0)
+                # One call per segment: a batch can free some and still fail,
+                # and a retry must not name the ones already gone.
+                for segment_id in list(reg.segment_ids):
+                    status = reg.store.unmount_and_free_segment([segment_id], 0)
+                    if status not in (0, None):
+                        break
+                    reg.segment_ids.remove(segment_id)
         except Exception as error:  # noqa: BLE001 - reported, memory retained
             status = f"{type(error).__name__}: {error}"
         ok = status in (0, None)
@@ -1142,7 +1186,8 @@ class StoreHostDonor:
             "numa_node": reg.share.numa_node,
             "bytes": reg.bytes,
             "segment": reg.segment_name,
-            "segment_ids": reg.segment_ids,
+            "segment_ids": segment_ids,
+            "pending_segment_ids": reg.segment_ids,
             "status": str(status),
             "ok": ok,
         }
@@ -1247,13 +1292,19 @@ class StoreHostDonor:
         )
         self._startup_thread.start()
 
-    def wait_startup(self, timeout: Optional[float] = None) -> None:
-        """Join the startup thread and raise its error, if any."""
+    def wait_startup(self, timeout: Optional[float] = STARTUP_TIMEOUT_S) -> None:
+        """Join the startup thread and raise its error, if any.
+
+        Raises TimeoutError if it is still running after ``timeout`` seconds;
+        the donor then stays open, since the registration can still finish.
+        """
         thread = self._startup_thread
         if thread is not None:
             thread.join(timeout)
             if thread.is_alive():
-                raise TimeoutError(f"{LOG_TAG}: startup registration still running")
+                raise TimeoutError(
+                    f"{LOG_TAG}: startup registration still running after {timeout} s"
+                )
         if self._startup_error is not None:
             raise RuntimeError(f"{LOG_TAG}: startup registration failed") from self._startup_error
 
@@ -1578,6 +1629,9 @@ def start_store_host_donor(
         donor.check_job_bound()
         donor.check_bindable()
         donor.start_startup()
+        with _ACTIVE_LOCK:
+            if _ACTIVE is not donor:
+                raise RuntimeError(f"{LOG_TAG}: the donor was closed while it started")
     except BaseException:
         # Nothing was registered yet; an unstarted donor must not hold the slot,
         # or every later start and close_active_donor() would fail on it.

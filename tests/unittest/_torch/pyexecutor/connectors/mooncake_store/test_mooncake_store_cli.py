@@ -273,6 +273,22 @@ def test_the_master_options_reach_the_binary_after_the_environment(master):
     ]
 
 
+@pytest.mark.parametrize(
+    "option",
+    [
+        ("--eviction_high_watermark_ratio", "0"),
+        ("--eviction_high_watermark_ratio", "1.5"),
+        ("--eviction_high_watermark_ratio", "nan"),
+        ("--default_kv_lease_ttl", "0"),
+        ("--allocation_strategy", "unknown"),
+    ],
+)
+def test_an_invalid_master_option_starts_no_master(master, option):
+    with pytest.raises(click.UsageError):
+        master.run(*option)
+    assert master.resource.taken_with is None
+
+
 def test_the_launched_master_gets_the_environment_flags_then_the_given_ones(monkeypatch, tmp_path):
     launched = []
 
@@ -313,7 +329,7 @@ def test_a_pass_through_flag_cannot_move_a_published_port_or_be_bare(monkeypatch
         master_module.master_extra_args([flag])
 
 
-def test_the_published_eviction_ratio_is_the_one_the_master_runs_with(monkeypatch):
+def test_the_published_eviction_ratio_is_the_one_the_master_runs_with(monkeypatch, tmp_path):
     """The master takes the last --eviction_ratio, so the manifest must too."""
     monkeypatch.setenv(master_module.MASTER_ARGS_ENV, "--eviction_ratio=0.2")
     args = master_module.master_extra_args(["--default_kv_lease_ttl=60000"])
@@ -322,8 +338,23 @@ def test_the_published_eviction_ratio_is_the_one_the_master_runs_with(monkeypatc
     assert master_module.effective_eviction_ratio(0.05, args) == 0.1
     assert master_module.effective_eviction_ratio(0.05, []) == 0.05
     # A ratio the manifest cannot state is refused (before any launch).
-    with pytest.raises(ValueError, match="decimal number"):
-        master_module.effective_eviction_ratio(0.05, ["--eviction_ratio=0x1p-4"])
+    for ratio in ("0x1p-4", "nan", "inf", "1e309"):
+        with pytest.raises(ValueError, match="decimal number"):
+            master_module.effective_eviction_ratio(0.05, [f"--eviction_ratio={ratio}"])
+    # The manifest the running master publishes states that ratio.
+    monkeypatch.setattr(
+        master_module,
+        "_launch_master",
+        lambda _run_dir, **_kwargs: SimpleNamespace(address="10.0.0.7:50051", stop=lambda: None),
+    )
+    pool = tmp_path / "pool.json"
+    with master_module.running_master(
+        str(tmp_path / "run"),
+        pool_file=str(pool),
+        eviction_ratio=0.05,
+        extra_args=["--eviction_ratio=0.1"],
+    ):
+        assert json.loads(pool.read_text())["eviction_ratio"] == 0.1
 
 
 def test_a_signal_right_after_publication_still_removes_the_ready_file(monkeypatch, tmp_path):
@@ -445,6 +476,12 @@ def test_the_donor_lends_a_segment_to_the_pool_its_manifest_names(
     tmp_path, monkeypatch, pool_manifest, mooncake_binding, ample_host_memory
 ):
     ready = tmp_path / "donor.ready"
+    # Left by a killed donor: gone before this one waits for the master.
+    ready.write_text("10.0.0.9 1\n")
+    seen = []
+    monkeypatch.setattr(
+        donor_module, "wait_for_master", lambda *_a, **_k: seen.append(ready.exists()) or 0.0
+    )
     run_dir = tmp_path / "run" / "donor-gen0"
     held = []
     run_donor(
@@ -475,6 +512,7 @@ def test_the_donor_lends_a_segment_to_the_pool_its_manifest_names(
         "10.0.0.7:50051",
     )
     # Announced while mounted, and neither left behind once stopped.
+    assert seen == [False]
     assert held == [(f"10.0.0.9 {2 * 1024**3}\n", False)]
     assert store.closed
     assert not ready.exists()
@@ -679,6 +717,15 @@ def test_the_tightest_cgroup_room_wins(tmp_path):
     assert validation_module._cgroup_room(str(proc), str(root)) == 20 * gib
     (root / "job" / "memory.max").write_text("max\n")
     assert validation_module._cgroup_room(str(proc), str(root)) == 480 * gib
+    # Without memory.stat no page cache is counted as reclaimable.
+    step = root / "job" / "step"
+    (step / "memory.stat").write_text(f"file {5 * gib}\nshmem 0\n")
+    assert validation_module._cgroup_room(str(proc), str(root)) == 485 * gib
+    (step / "memory.stat").unlink()
+    assert validation_module._cgroup_room(str(proc), str(root)) == 480 * gib
+    # A limit with unreadable usage still counts, as no room.
+    (step / "memory.current").unlink()
+    assert validation_module._cgroup_room(str(proc), str(root)) == 0
     assert validation_module._cgroup_room(str(tmp_path / "missing"), str(root)) is None
 
 

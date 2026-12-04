@@ -453,6 +453,11 @@ def mooncake_donor(
         pool = pool_file
     else:
         pool = f"{POOL_FILE_SCHEME}{pool_file}"
+    if ready_file:
+        # A file left by a donor that was killed would announce capacity
+        # before this one has mounted any.
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(ready_file)
 
     with (
         _signal_handoff(),

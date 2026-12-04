@@ -3784,10 +3784,13 @@ class StoreHostDonorLateAutoConfig(StrictBaseModel):
     @field_validator("head_hosts", mode="after")
     @classmethod
     def _check_head_hosts(cls, value):
-        if value is not None and (not value or not all(value)):
+        if value is None:
+            return value
+        hosts = [host.strip() for host in value]
+        if not hosts or not all(hosts):
             raise ValueError("store_host_donor.late_auto.head_hosts must be a "
                              f"nonempty list of names, got {value}")
-        return value
+        return hosts
 
 
 class StoreHostDonorConfig(StrictBaseModel):

@@ -19,6 +19,7 @@ client, the thread memory binding and the NUMA meminfo are injected.
 """
 
 import contextlib
+import inspect
 import json
 import tempfile
 import threading
@@ -135,7 +136,7 @@ def make_donor(shares, *, factory=None, bound=None, meminfo=plenty, **kwargs):
         rank=kwargs.pop("rank", 0),
         local_rank=0,
         local_size=4,
-        device_name="mlx5_0",
+        device_name=kwargs.pop("device_name", "mlx5_0"),
         local_hostname="10.0.0.2",
         store_factory=factory or FakeStore,
         bind_thread=bind,
@@ -320,22 +321,23 @@ def test_startup_then_late_same_client_then_retire(logs):
 def test_failed_late_unmount_keeps_parent_client_until_retry(logs):
     donor = make_donor([shd.DonorShare(0, 8 * GIB, 2 * GIB)])
     donor.start_startup()
-    donor.register_late()
+    donor.wait_startup()
     (store,) = FakeStore.instances
-    results = iter([-1, 0])
-    store.unmount_and_free_segment = lambda ids, grace: (
-        store.calls.append(("unmount", list(ids))),
-        next(results),
-    )[1]
+    store.mount_result = {"ret": 0, "allocated_size": 2 * GIB, "segment_ids": ["a", "b"]}
+    donor.register_late()
+    results = iter([0, -1, 0])
+    unmounted = []
+    store.unmount_and_free_segment = lambda ids, grace: (unmounted.append(ids), next(results))[1]
     assert not donor.close()
-    # The late segment failed to unmount, so the client carrying it stays open.
+    # Segment b failed to unmount, so the client carrying it stays open.
     assert not store.closed
     assert donor.summary()["registered_bytes"] == 10 * GIB
-    assert [r["phase"] for r in records(logs, "RETIRE_FAILED")] == ["late"]
-    # A later close retries the segment, then closes the client.
+    (failed,) = records(logs, "RETIRE_FAILED")
+    assert failed["phase"] == "late" and failed["pending_segment_ids"] == ["b"]
+    # A later close retries only b, then closes the client.
     assert donor.close()
+    assert unmounted == [["a"], ["b"], ["b"]]
     assert store.closed and donor.summary()["registered_bytes"] == 0
-    assert [c[0] for c in store.calls[-3:]] == ["unmount", "unmount", "close"]
 
 
 def test_rank_without_share_does_nothing():
@@ -344,6 +346,48 @@ def test_rank_without_share_does_nothing():
     donor.register_late()
     donor.schedule_late()
     assert FakeStore.instances == [] and donor.close()
+
+
+@pytest.mark.parametrize(
+    "node, devices", [(1, "mlx5_2,mlx5_3"), (2, "mlx5_0,mlx5_1")], ids=["own", "none_local"]
+)
+def test_new_client_gets_devices_of_one_numa_node(node, devices):
+    # Devices on two nodes would make Mooncake split the segment over both.
+    numa = {"mlx5_0": 0, "mlx5_1": 0, "mlx5_2": 1, "mlx5_3": 1}
+    donor = make_donor(
+        [shd.DonorShare(node, GIB, 0)],
+        device_name="mlx5_0,mlx5_1,mlx5_2,mlx5_3",
+        device_numa_node=numa.get,
+    )
+    donor.start_startup()
+    donor.wait_startup()
+    assert FakeStore.instances[0].setup_args[5] == devices
+    assert donor.close()
+
+
+def test_stalled_startup_times_out_and_stays_open():
+    release = threading.Event()
+
+    class Stalled(FakeStore):
+        def setup(self, *args):
+            release.wait(30)
+            return super().setup(*args)
+
+    assert (
+        inspect.signature(shd.StoreHostDonor.wait_startup).parameters["timeout"].default
+        == shd.STARTUP_TIMEOUT_S
+    )
+    donor = make_donor([shd.DonorShare(0, GIB, 0)], factory=Stalled)
+    donor.start_startup()
+    try:
+        with pytest.raises(TimeoutError, match="still running"):
+            donor.wait_startup(0.05)
+        # Not released: the registration can still finish.
+        assert not donor._closed
+    finally:
+        release.set()
+        donor.wait_startup(30)
+        assert donor.close() and FakeStore.instances[0].closed
 
 
 def test_setup_failure_surfaces_at_wait(logs):
@@ -486,13 +530,14 @@ def test_bind_failure_never_reaches_mooncake():
 
 def test_delayed_late_registers_in_background():
     donor = make_donor([shd.DonorShare(0, GIB, GIB)], late_delay_seconds=0.05)
-    donor.start_startup()
-    donor.schedule_late()
-    deadline = time.monotonic() + 5
-    while donor.summary()["registered_bytes"] < 2 * GIB and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert donor.summary()["registered_bytes"] == 2 * GIB
-    assert donor.close()
+    try:
+        donor.start_startup()
+        donor.schedule_late()
+        donor._late_thread.join(30)
+        assert not donor._late_thread.is_alive()
+        assert donor.summary()["registered_bytes"] == 2 * GIB
+    finally:
+        assert donor.close()
 
 
 def test_failed_late_launch_keeps_startup_releasable(monkeypatch):
@@ -513,8 +558,18 @@ def test_failed_late_launch_keeps_startup_releasable(monkeypatch):
 
 def test_close_during_delay_skips_late():
     donor = make_donor([shd.DonorShare(0, GIB, GIB)], late_delay_seconds=30)
+    waiting = threading.Event()
+
+    class SignallingStop(threading.Event):
+        def wait(self, timeout=None):
+            waiting.set()
+            return super().wait(timeout)
+
+    donor._stop = SignallingStop()
     donor.start_startup()
     donor.schedule_late()
+    # Close only once the late worker is inside its delay.
+    assert waiting.wait(30)
     started = time.monotonic()
     assert donor.close()
     assert time.monotonic() - started < 5
@@ -597,6 +652,29 @@ def test_start_refuses_unbindable_threads_and_device_discovery(monkeypatch):
     donor.wait_startup()
     assert FakeStore.instances[0].setup_args[4:6] == ("rdma", "mlx5_0")
     assert shd.close_active_donor()
+
+
+def test_close_while_starting_fails_the_start(monkeypatch):
+    start = shd.StoreHostDonor.start_startup
+
+    def closed_meanwhile(self):
+        # A concurrent close joins the running startup and retires what it registered.
+        start(self)
+        assert shd.close_active_donor()
+
+    monkeypatch.setattr(shd.StoreHostDonor, "start_startup", closed_meanwhile)
+    with pytest.raises(RuntimeError, match="closed while it started"):
+        shd.start_store_host_donor(
+            config(master="h:1"),
+            rank=0,
+            local_rank=0,
+            local_size=1,
+            numa_nodes=[0],
+            store_factory=FakeStore,
+            bind_thread=lambda node: None,
+            meminfo=plenty,
+        )
+    assert shd._ACTIVE is None and all(store.closed for store in FakeStore.instances)
 
 
 def test_failed_start_releases_the_slot(monkeypatch):
@@ -1011,6 +1089,18 @@ def test_llm_args_config():
     ):
         with pytest.raises(ValueError):
             StoreHostDonorConfig(**bad)
+    auto = dict(startup_size_per_node="1GiB", late_size_per_node="auto")
+    budget = dict(
+        host_budget_per_gpu="256GiB",
+        store_per_gpu="192GiB",
+        process_peak_per_gpu="24GiB",
+        head_process_peak_per_gpu="61GiB",
+    )
+    padded = StoreHostDonorConfig(**auto, late_auto=dict(budget, head_hosts=[" head-a "]))
+    assert padded.late_auto.head_hosts == ["head-a"]
+    for hosts in ([], [" "]):
+        with pytest.raises(ValueError, match="head_hosts"):
+            StoreHostDonorConfig(**auto, late_auto=dict(budget, head_hosts=hosts))
 
 
 def test_torch_llm_args_field():
@@ -1261,8 +1351,7 @@ def test_failed_construction_keeps_another_executors_donor(monkeypatch):
     assert closed == [True] and shd.active_donor() is None
 
 
-@pytest.mark.parametrize("retired", [True, False])
-def test_executor_shutdown_retires_donor_after_worker_join(monkeypatch, retired):
+def test_executor_shutdown_retires_donor_after_worker_join(monkeypatch):
     from tensorrt_llm._torch.pyexecutor import py_executor as pe
 
     order = []
@@ -1295,9 +1384,15 @@ def test_executor_shutdown_retires_donor_after_worker_join(monkeypatch, retired)
         _release_memory_monitor=lambda: None,
         _shutdown_resource_managers=lambda managers: None,
     )
-    monkeypatch.setattr(shd, "close_active_donor", lambda: order.append("donor") or retired)
+    executor._retire_store_host_donor = lambda: pe.PyExecutor._retire_store_host_donor(executor)
+    results = iter([False, True])
+    monkeypatch.setattr(shd, "close_active_donor", lambda: order.append("donor") or next(results))
     monkeypatch.setattr(pe.torch.cuda, "is_available", lambda: False)
     assert pe.PyExecutor._release_execution_resources(executor)
     assert order == ["join", "donor"]
     # A donor that could not be retired stays referenced, still registered.
-    assert executor.store_host_donor is (None if retired else donor)
+    assert executor.store_host_donor is donor
+    # A later cleanup call, after the runtime shut down, retries it.
+    executor._shutdown_runtime_complete = True
+    assert pe.PyExecutor._release_execution_resources(executor)
+    assert order == ["join", "donor", "donor"] and executor.store_host_donor is None
