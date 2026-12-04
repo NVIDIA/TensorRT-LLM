@@ -865,17 +865,9 @@ def test_guard_refuses_slots_that_disagree_on_validity() -> None:
             op(*args, is_neox=False, compiled=_compiled(False, False))
 
 
-def _strided_keys(args):
-    """Mistral Large 4's keys as the projection leaves them: the first 128 columns of `[T, 160]`."""
-    kw = torch.zeros(args[0].shape[0], HEAD_DIM + 32, dtype=torch.bfloat16, device="cuda")
-    kw[:, :HEAD_DIM] = args[0]
-    args[0] = kw[:, :HEAD_DIM]
-
-
 @pytest.mark.parametrize(
     "mutate, message",
     [
-        (_strided_keys, r"Mismatched indexer_k\.strides\[0\]"),
         (lambda a: a.__setitem__(1, a[1].to(torch.bfloat16)), r"argument #1 .*dtype=float32"),
         (lambda a: a.__setitem__(2, a[2].to(torch.bfloat16)), r"argument #2 .*dtype=float32"),
         (lambda a: a.__setitem__(4, a[4].to(torch.bfloat16)), r"argument #4 .*dtype=float32"),
@@ -886,7 +878,6 @@ def _strided_keys(args):
         (lambda a: a.__setitem__(6, a[6][:4]), r"Mismatched slot_mapping_fp8\.shape"),
     ],
     ids=[
-        "strided keys",
         "bf16 norm weight",
         "bf16 norm bias",
         "bf16 table",
@@ -909,3 +900,30 @@ def test_the_launcher_refuses_what_it_was_not_compiled_for(mutate, message) -> N
         op(*args, is_neox=False, compiled=_compiled(False, False), validate=False)
     torch.cuda.synchronize()
     assert torch.equal(pool, before), "a refused call wrote the pool"
+
+
+def test_row_stride_and_column_stride_guard() -> None:
+    """A wider row view (`kw[:, :128]`, stride 160) writes bitwise identical cache bytes to
+    contiguous keys, whereas a column-strided view is refused before launch."""
+    args, pool, _ = _small()
+    ref_args, ref_pool, _ = _small()
+    compiled = _compiled(False, False)
+    kw = torch.zeros(args[0].shape[0], HEAD_DIM + 32, dtype=torch.bfloat16, device="cuda")
+    kw[:, :HEAD_DIM] = args[0]
+    args[0] = kw[:, :HEAD_DIM]
+    with validating(op):
+        op(*args, is_neox=False, compiled=compiled, validate=True)
+    op(*ref_args, is_neox=False, compiled=compiled, validate=True)
+    assert torch.equal(pool, ref_pool)
+
+    bad_args, bad_pool, _ = _small()
+    before = bad_pool.clone()
+    col_strided = torch.zeros(
+        bad_args[0].shape[0], HEAD_DIM, 2, dtype=torch.bfloat16, device="cuda"
+    )
+    col_strided[..., 0] = bad_args[0]
+    bad_args[0] = col_strided[..., 0]
+    with pytest.raises(ValueError, match="contiguous, non-overlapping rows"):
+        op(*bad_args, is_neox=False, compiled=compiled, validate=True)
+    torch.cuda.synchronize()
+    assert torch.equal(bad_pool, before), "a refused call wrote the pool"

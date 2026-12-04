@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""TP4 and TP8 all-reduce fused with the residual add and RMSNorm that consume it."""
+# FORKED_FROM: tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/ops/comm/cute_dsl_allreduce_add_rmsnorm.py@9d50cf3c65  # noqa: E501
+"""TP4, TP8 and TP16 all-reduce fused with the residual add and RMSNorm that consume it, plus
+one-shot fused MoE-tail variants (`allreduce_add_rmsnorm_nvfp4` and `allreduce_add2_rmsnorm`)."""
 
 from __future__ import annotations
 
@@ -9,6 +11,7 @@ from collections.abc import Sequence
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport import (
     TWOSHOT_ABOVE,
     LamportWorkspace,
@@ -22,6 +25,12 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport impo
     build_workspace as build_workspace,
 )
 
+#: The most rows the one-shot fused variants take; `cute_dsl_allreduce_add_rmsnorm` runs two-shot above it.
+ONE_SHOT_ROWS = TWOSHOT_ABOVE
+#: NVFP4: two e2m1 codes per byte, one e4m3 scale per 16 columns.
+_E2M1_PER_BYTE = 2
+_SF_VEC = 16
+
 # Mistral Large 4's configuration: TP4, hidden 6144, rms eps 1e-5; the workspace holds
 # max_num_tokens, 9216 rows.
 _ML4 = dict(world_size=4, hidden=6144, eps=1e-5, max_rows=9216)
@@ -33,6 +42,25 @@ _ML4_32 = dict(world_size=4, hidden=6144, eps=1e-5, max_rows=32768)
 # starts them. Both targets make the same two calls per layer at the same rows; the second
 # sums tep8's expert-window partials, tp8's expert width-slice partials.
 _ML4_32_TEP8 = dict(world_size=8, nodes=2, hidden=6144, eps=1e-5, max_rows=32768)
+# Mistral Large 4 NVFP4 at tp16 on SM107: 16 ranks over four nodes of 4 on one NVL72
+# segment (MNNVL), same hidden, eps and 32768-row workspace.
+_ML4_32_TP16 = dict(world_size=16, nodes=4, hidden=6144, eps=1e-5, max_rows=32768)
+
+
+def _allreduce_add_rmsnorm_ref(
+    partials: Sequence[torch.Tensor],
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    acc = torch.zeros(residual.shape, dtype=torch.float32, device=residual.device)
+    for p in partials:
+        acc += p.float()
+    new_residual = (acc + residual.float()).to(torch.bfloat16)
+    x = new_residual.double()
+    inv_rms = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+    norm = (x * inv_rms * weight.double()).to(torch.bfloat16)
+    return norm, new_residual
 
 
 class CuteDslAllreduceAddRmsnorm(OpWrapper):
@@ -57,7 +85,7 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
     `fused` is the one-shot launcher, `fused_twoshot` the two-shot one.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # Mistral Large 4 FP8 and NVFP4: both closing collectives of each of their 72 layers
     # (o_proj into the post-attention norm; the MoE or dense MLP into the next layer's input
@@ -195,6 +223,18 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
             why="NVFP4 tep8 max_num_tokens, 32768 rows: the whole 32768-row workspace over 8 ranks",
             spec=dict(_ML4_32_TEP8, rows=32768),
         ),
+        Cell(
+            why="NVFP4 tp16 decode batch 4, 16 ranks on 4 nodes: parallel-wave one-shot, captured",
+            spec=dict(_ML4_32_TP16, rows=4, graph=True),
+        ),
+        Cell(
+            why="NVFP4 tp16 prefill at the first two-shot row count, 3073: 64-row groups",
+            spec=dict(_ML4_32_TP16, rows=3073),
+        ),
+        Cell(
+            why="NVFP4 tp16 max_num_tokens, 32768 rows: Int64 mode-0 stride over 16 ranks",
+            spec=dict(_ML4_32_TP16, rows=32768),
+        ),
     )
 
     note = """
@@ -234,7 +274,11 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
     - Under MPI, every rank must bring the group up the same way:
       `ensure_process_group` takes the rendezvous address from the
       environment when `MASTER_ADDR`, `MASTER_PORT`, `RANK` and `WORLD_SIZE`
-      are all set, and broadcasts rank 0's otherwise. The two-node session
+      are all set and `RANK` / `WORLD_SIZE` are this rank and the group's
+      size, and broadcasts rank 0's over the engine's MPI communicator
+      otherwise. The measurement below predates the size and rank test,
+      which sends the per-node values it describes to the broadcast on every
+      rank. The two-node session
       the world-8 cells ran on sets all four in each node's environment (on
       the first node: `MASTER_ADDR` that node, `MASTER_PORT` 64710, `RANK`
       0, `WORLD_SIZE` 2). Measured: with them removed on the first node
@@ -306,11 +350,9 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
                           element 3,221,225,472, past 2^31) passes its gate,
                           and a two-shot launch clears slot 2 to element
                           4,831,838,207: passed.
-      workspace numel     max_rows x hidden, the compiled Int32 extent:
-                          passes 2^31 at 349,526 rows at 6144, not probed
-      buffer mode-0       world x max_rows x hidden: passes 2^31 at 87,382
-      stride              rows at world 4, 43,691 at world 8 (hidden 6144),
-                          computed, not probed
+      workspace numel     max_rows x hidden, compiled Int64 extent so buffer
+      & buffer mode-0     mode-0 stride (world x max_rows x hidden) exceeds
+      stride              2^31 cleanly (3,221,225,472 at world 16, 32768 rows)
       rows x hidden       input offsets and the vector counts in Int32: pass
                           2^31 at 349,526 rows, not probed (rows <= max_rows)
       rows > max_rows     `is_valid` refuses: the kernel would write past every
@@ -345,14 +387,7 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
         computed in fp64 from that bf16 residual with `workspace.eps` and
         rounded once. `out` is ignored.
         """
-        acc = torch.zeros(residual.shape, dtype=torch.float32, device=residual.device)
-        for p in partials:
-            acc += p.float()
-        new_residual = (acc + residual.float()).to(torch.bfloat16)
-        x = new_residual.double()
-        inv_rms = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + workspace.eps)
-        norm = (x * inv_rms * weight.double()).to(torch.bfloat16)
-        return norm, new_residual
+        return _allreduce_add_rmsnorm_ref(partials, residual, weight, workspace.eps)
 
     def is_valid(
         self,
@@ -365,4 +400,215 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
         check_rows(int(partial.shape[0]), workspace)
 
 
+class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
+    """Post-attention one-shot Lamport all-reduce + residual add + RMSNorm + NVFP4 quantization.
+
+    Updates `residual += sum over ranks of partial` in place and returns `(norm, codes, scales)`:
+    - `norm`: `rmsnorm(residual) * weight`, bf16 `[rows, hidden]`
+    - `codes`: packed e2m1 uint8 `[rows, hidden / 2]`
+    - `scales`: linear-layout float8_e4m3fn `[rows * hidden / 16]` under `global_scale` (`[1]` fp32)
+
+    One-shot only (`rows <= ONE_SHOT_ROWS`), sharing slots and signal state with
+    `cute_dsl_allreduce_add_rmsnorm` through `workspace.fused_quant`.
+    """
+
+    ARCHS = frozenset({Arch.SM_107})
+
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="world=4 decode batch 4 (captured): post-attention fused AR+RMSNorm+NVFP4 quant",
+            spec=dict(_ML4_32, rows=4, graph=True),
+        ),
+        Cell(
+            why="world=4 large one-shot (1024 rows): multi-wave fused NVFP4 output",
+            spec=dict(_ML4_32, rows=1024),
+        ),
+        Cell(
+            why="world=8 decode batch 16 (captured): parallel-wave peer polling with NVFP4 output",
+            spec=dict(_ML4_32_TEP8, rows=16, graph=True),
+        ),
+        Cell(
+            why="world=4 >ONE_SHOT_ROWS (4096 rows): two-shot AR+RMSNorm + fp4_quantize fallback",
+            spec=dict(_ML4_32, rows=4096),
+        ),
+    )
+
+    note = """
+    Fused post-attention all-reduce + residual add + RMSNorm + linear-scale NVFP4 quantization
+    (`workspace.fused_quant`) feeding the routed MoE runner directly for `rows <= ONE_SHOT_ROWS`,
+    with shape-boundary fallback to `cute_dsl_allreduce_add_rmsnorm` + `fp4_quantize` above it.
+    """
+
+    def __call__(
+        self,
+        partial: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        global_scale: torch.Tensor,
+        workspace: LamportWorkspace,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        rows = int(partial.shape[0])
+        check_rows(rows, workspace)
+        norm = torch.empty_like(partial)
+        if rows <= ONE_SHOT_ROWS:
+            hidden = partial.shape[1]
+            codes = torch.empty(
+                (rows, hidden // _E2M1_PER_BYTE), dtype=torch.int8, device=partial.device
+            )
+            scales = torch.empty((rows, hidden // _SF_VEC), dtype=torch.int8, device=partial.device)
+            workspace.fused_quant(
+                partial, residual, weight, global_scale, norm, codes, scales, residual,
+                *tail(workspace, fused=True),
+            )  # fmt: skip
+            return norm, codes.view(torch.uint8), scales.view(torch.float8_e4m3fn).view(-1)
+        # MV2-EXCEPTION(op): shape-boundary fallback past ONE_SHOT_ROWS uses two-shot
+        # cute_dsl_allreduce_add_rmsnorm followed by fp4_quantize.
+        cute_dsl_allreduce_add_rmsnorm(partial, residual, weight, norm, workspace)
+        codes, scales = fp4_quantize(norm, global_scale, _SF_VEC, False, False)
+        return norm, codes, scales.view(torch.float8_e4m3fn).view(-1)
+
+    def reference(
+        self,
+        partials: Sequence[torch.Tensor],
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        global_scale: torch.Tensor,
+        workspace: LamportWorkspace,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Collective reference returning `(norm, codes, scales, new_residual)`.
+
+        `partials` is the group's partials in rank order. `residual` is not modified.
+        Computes `(norm, new_residual)` in fp32/fp64 then quantizes `norm` via
+        `fp4_quantize.reference(..., is_sf_swizzled_layout=False)`.
+        """
+        norm, new_residual = _allreduce_add_rmsnorm_ref(partials, residual, weight, workspace.eps)
+        codes, scales = fp4_quantize.reference(
+            norm,
+            global_scale,
+            _SF_VEC,
+            sf_use_ue8m0=False,
+            is_sf_swizzled_layout=False,
+        )
+        return norm, codes, scales.view(torch.float8_e4m3fn), new_residual
+
+    def is_valid(
+        self,
+        partial: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        global_scale: torch.Tensor,
+        workspace: LamportWorkspace,
+    ) -> None:
+        rows = int(partial.shape[0])
+        check_rows(rows, workspace)
+        assert global_scale.numel() == 1 and global_scale.dtype == torch.float32, (
+            "global_scale must be a 1-element fp32 tensor"
+        )
+        assert partial.shape == residual.shape and partial.shape[1] == workspace.hidden, (
+            f"partial and residual must be [rows, {workspace.hidden}]"
+        )
+
+
+class CuteDslAllreduceAdd2Rmsnorm(OpWrapper):
+    """Post-MoE Lamport all-reduce over two partials + residual add + RMSNorm.
+
+    Computes `residual += sum over ranks of bf16(partial + partial2)` in place and writes
+    `out = rmsnorm(residual) * weight`, returning `out`. Uses single-launch `workspace.fused_add2`
+    for `rows <= ONE_SHOT_ROWS` and `torch.add` + two-shot `cute_dsl_allreduce_add_rmsnorm` above.
+    """
+
+    ARCHS = frozenset({Arch.SM_107})
+
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="world=4 decode batch 4 (captured): post-MoE routed+shared fused AR+RMSNorm",
+            spec=dict(_ML4_32, rows=4, graph=True),
+        ),
+        Cell(
+            why="world=4 large one-shot (1024 rows): multi-wave two-input fused AR+RMSNorm",
+            spec=dict(_ML4_32, rows=1024),
+        ),
+        Cell(
+            why="world=8 decode batch 16 (captured): parallel-wave peer polling over two inputs",
+            spec=dict(_ML4_32_TEP8, rows=16, graph=True),
+        ),
+        Cell(
+            why="world=4 >ONE_SHOT_ROWS (4096 rows): add + two-shot AR+RMSNorm fallback",
+            spec=dict(_ML4_32, rows=4096),
+        ),
+    )
+
+    note = """
+    Fused post-MoE all-reduce over `bf16(partial + partial2)` (routed + shared expert partials)
+    with residual add and RMSNorm (`workspace.fused_add2`) for `rows <= ONE_SHOT_ROWS`, with
+    shape-boundary fallback to `torch.add` + `cute_dsl_allreduce_add_rmsnorm` above it.
+    """
+
+    def __call__(
+        self,
+        partial: torch.Tensor,
+        partial2: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        out: torch.Tensor,
+        workspace: LamportWorkspace,
+    ) -> torch.Tensor:
+        rows = int(partial.shape[0])
+        check_rows(rows, workspace)
+        if rows <= ONE_SHOT_ROWS:
+            assert workspace.fused_add2 is not None, (
+                "the workspace was built without add_second_input"
+            )
+            workspace.fused_add2(
+                partial, partial2, residual, weight, out, residual, *tail(workspace, fused=True)
+            )
+            return out
+        # MV2-EXCEPTION(op): shape-boundary fallback past ONE_SHOT_ROWS sums partials then runs
+        # two-shot cute_dsl_allreduce_add_rmsnorm.
+        return cute_dsl_allreduce_add_rmsnorm(
+            torch.add(partial, partial2), residual, weight, out, workspace
+        )
+
+    def reference(
+        self,
+        partials: Sequence[torch.Tensor],
+        partials2: Sequence[torch.Tensor],
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        out: torch.Tensor,
+        workspace: LamportWorkspace,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Collective reference returning `(norm, new_residual)`.
+
+        `partials` and `partials2` are the group's two inputs in rank order; each rank's pair
+        sums in fp32 and rounds once to bf16 (matching `torch.add`), before rank-order fp32
+        reduction and fp64 RMSNorm. `residual` and `out` are not modified.
+        """
+        summed = [
+            (p1.float() + p2.float()).to(torch.bfloat16) for p1, p2 in zip(partials, partials2)
+        ]
+        return _allreduce_add_rmsnorm_ref(summed, residual, weight, workspace.eps)
+
+    def is_valid(
+        self,
+        partial: torch.Tensor,
+        partial2: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        out: torch.Tensor,
+        workspace: LamportWorkspace,
+    ) -> None:
+        rows = int(partial.shape[0])
+        check_rows(rows, workspace)
+        if rows <= ONE_SHOT_ROWS:
+            assert workspace.fused_add2 is not None, (
+                "the workspace was built without add_second_input"
+            )
+        assert partial.shape == partial2.shape == residual.shape == out.shape, (
+            "partial, partial2, residual and out must have matching shapes"
+        )
+
+
 cute_dsl_allreduce_add_rmsnorm = CuteDslAllreduceAddRmsnorm()
+allreduce_add_rmsnorm_nvfp4 = CuteDslAllreduceAddRmsnormNvfp4()
+allreduce_add2_rmsnorm = CuteDslAllreduceAdd2Rmsnorm()

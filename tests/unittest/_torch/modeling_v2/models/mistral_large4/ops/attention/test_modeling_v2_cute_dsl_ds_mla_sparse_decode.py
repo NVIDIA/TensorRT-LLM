@@ -39,6 +39,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_ds
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_ds_mla_sparse_decode import (  # noqa: E501
     cute_dsl_ds_mla_sparse_decode as op,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_ds_mla_sparse_decode import (  # noqa: E501
+    cute_dsl_ds_mla_sparse_decode_vup as vup_op,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_mla_sparse_decode import (  # noqa: E501
     flash_mla_sparse_decode as flash_op,
 )
@@ -639,3 +642,70 @@ def test_low_row_wrapper_padded_query_and_graph(heads: int, rows: int) -> None:
             SCALE,
         )
         assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("cell", vup_op.CELLS, ids=[c.why[:52] for c in vup_op.CELLS])
+def test_vup_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("cute_dsl_ds_mla_sparse_decode_vup requires SM107")
+    spec = cell.spec
+    seed = zlib.crc32(cell.why.encode())
+    rows, heads, page, owners = spec["rows"], spec["heads"], spec["page_size"], spec["owners"]
+    kv_len, topk = spec["kv_len"], spec["topk"]
+    compiled = _compiled(heads)
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    v_b = (
+        (torch.randn(heads, 128, 512, generator=g, device="cuda") * 0.05)
+        .to(torch.bfloat16)
+        .contiguous()
+    )
+    out = torch.full((rows, heads, 128), float("nan"), dtype=torch.bfloat16, device="cuda")
+
+    if spec.get("direct"):
+        blocks = math.ceil(spec["pages"] / owners) + 1
+        kv = _draw_rows(blocks * owners * page, g, nope=False).view(blocks * owners, page, 1, 656)
+        per_seq = math.ceil(kv_len / page)
+        block_table = torch.randint(
+            0, blocks, (rows, per_seq), generator=g, device="cuda", dtype=torch.int32
+        )
+        req_id = torch.arange(rows, dtype=torch.int32, device="cuda")
+        idx = torch.full((rows, topk), -1, dtype=torch.int32, device="cuda")
+        for r in range(rows):
+            pos = torch.randperm(kv_len, generator=g, device="cuda")[: min(kv_len, topk)].int()
+            if spec.get("holes"):
+                pos[torch.rand(pos.shape, generator=g, device="cuda") < 0.2] = -1
+            idx[r, : pos.numel()] = pos
+        q = torch.randn(rows, spec.get("h_q", heads), 576, generator=g, device="cuda").to(
+            torch.bfloat16
+        )
+        kw = dict(
+            req_id=req_id,
+            block_table=block_table,
+            block_size=page,
+            stride_factor=owners * page,
+            layer_id=1,
+        )
+    else:
+        q, kv, idx, _ = _build(spec, seed)
+        kw = {}
+
+    certifying(vup_op)
+    for _ in range(spec["layers"]):
+        got = vup_op(q, kv, idx, v_b, SCALE, out, compiled=compiled, **kw)
+        assert got is out
+    _gate(out, vup_op.reference(q, kv, idx, v_b, SCALE, out, **kw))
+
+    if spec.get("captured"):
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            vup_op(q, kv, idx, v_b, SCALE, out, compiled=compiled, **kw)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            vup_op(q, kv, idx, v_b, SCALE, out, compiled=compiled, **kw)
+        q.copy_(torch.randn(q.shape, generator=g, device="cuda").to(torch.bfloat16))
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        _gate(out, vup_op.reference(q, kv, idx, v_b, SCALE, out, **kw))

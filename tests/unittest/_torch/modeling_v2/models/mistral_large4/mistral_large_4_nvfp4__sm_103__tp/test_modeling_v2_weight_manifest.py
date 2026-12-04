@@ -1115,7 +1115,7 @@ def test_tiny_load_without_draft_tensors(world):
 
 
 def _load_raises(ck: dict, match: str, world: int, rank: int = 0) -> None:
-    with pytest.raises(AssertionError, match=match):
+    with pytest.raises(ValueError, match=match):
         W.MODEL_WEIGHTS.load(_Shell(_TINY[world], world, rank, "cpu"), ck)
 
 
@@ -1215,7 +1215,7 @@ def test_shared_scalar_refuses_copies_that_differ():
     """The row transform asserts on its own copies too, whatever ran before it."""
     one = torch.tensor(0.5)
     assert WT.shared_scalar((one, one.clone(), one.clone()), None) is one
-    with pytest.raises(AssertionError, match="1 of 3 copies"):
+    with pytest.raises(ValueError, match="1 of 3 copies"):
         WT.shared_scalar((one, one.clone(), torch.tensor(0.25)), None)
 
 
@@ -1240,7 +1240,7 @@ def test_ue8m0_assert(value, exact):
     if exact:
         WT._assert_ue8m0(s)
     else:
-        with pytest.raises(AssertionError, match="1 of 6"):
+        with pytest.raises(ValueError, match="1 of 6"):
             WT._assert_ue8m0(s)
 
 

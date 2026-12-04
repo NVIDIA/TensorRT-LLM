@@ -42,75 +42,17 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-#: Per-rank query heads at tep4: the MLA's 64 split four ways, the indexer's 32 replicated.
-#: At dep4 (attention data parallel) every rank holds all MLA_PARAM_HEADS of the MLA; at
-#: tep8 and tp8 each of the eight ranks holds MLA_TEP8_HEADS of them.
+#: Per-rank query heads at tep4/tp4 (16), tep8/tp8 (8), dep (64), and indexer (32).
 MLA_HEADS = 16
 MLA_TEP8_HEADS = 8
-TEP8_RANKS = 8
 MLA_PARAM_HEADS = 64
 INDEXER_HEADS = 32
 HEAD_DIM = 128
 
-#: max_seq_len, which bounds every position: the NVFP4 targets serve 32768 (max_num_tokens
-#: 32768 per rank, no chunked prefill, so one context step holds a whole 32768-token
-#: prompt); the FP8 target's 9216 cells are kept as they were.
+#: max_seq_len bounds for 32K and 1M chunked-prefill configs.
 MAX_SEQ_LEN = 32768
-FP8_MAX_SEQ_LEN = 9216
-
-#: The checkpoint's own context (max_position_embeddings), which the tep4, tp4, dep4 and tep8
-#: deployments serve with chunked prefill: a step still carries at most MAX_NUM_TOKENS rows per
-#: rank, a chunk's rows sit at positions cached .. cached + n - 1 behind its request's cached
-#: prefix, and decode rows reach position LONG_MAX_SEQ_LEN - 1, where log(pos + 1) is 13.86
-#: and a bf16 step of it is 0.0625.
 LONG_MAX_SEQ_LEN = 1048576
 MAX_NUM_TOKENS = 32768
-
-#: MLA layer 0's s and b on tp4 rank 1 (heads 16..31 of 64), as the NVFP4 checkpoint stores
-#: them (bf16, read on disk). Every s is negative, and two heads' factors cross zero below
-#: LONG_MAX_SEQ_LEN, the only two of the checkpoint's 72 x 64 MLA heads that do: local head 4
-#: (head 20, s -0.0693359, b 0.914063) near position 531308 and local head 10 (head 26,
-#: s -0.078125, b 0.90625) near 109097. No indexer head crosses below 1048576.
-NVFP4_MLA_LAYER0_RANK1 = (
-    (
-        -0.0135498046875, -0.036865234375, -0.0289306640625, -0.05322265625,
-        -0.0693359375, -0.039306640625, -0.0106201171875, -0.026123046875,
-        -0.025390625, -0.052490234375, -0.078125, -0.04052734375,
-        -0.0400390625, -0.0322265625, -0.0301513671875, -0.05810546875,
-    ),
-    (
-        0.9609375, 0.9453125, 0.9453125, 0.93359375, 0.9140625, 0.9453125, 0.96875, 0.96875,
-        0.94921875, 0.921875, 0.90625, 0.9609375, 0.953125, 0.95703125, 0.9453125, 0.92578125,
-    ),
-)  # fmt: skip
-
-#: MLA layer 0's s and b on tep8 ranks 2 and 3 (heads 16..23 and 24..31 of 64, the two halves
-#: of NVFP4_MLA_LAYER0_RANK1), as the NVFP4 checkpoint stores them (bf16, read on disk). Every
-#: s is negative, and two heads' factors cross zero below LONG_MAX_SEQ_LEN, the only two of
-#: the checkpoint's 72 x 64 MLA heads that do, one on each slice: rank 2's local head 4 (head
-#: 20, s -0.0693359, b 0.914063) near position 531308 and rank 3's local head 2 (head 26,
-#: s -0.078125, b 0.90625) near 109097. No indexer head crosses below 1048576.
-NVFP4_MLA_LAYER0_TEP8_RANK2 = (
-    (
-        -0.0135498046875, -0.036865234375, -0.0289306640625, -0.05322265625,
-        -0.0693359375, -0.039306640625, -0.0106201171875, -0.026123046875,
-    ),
-    (0.9609375, 0.9453125, 0.9453125, 0.93359375, 0.9140625, 0.9453125, 0.96875, 0.96875),
-)  # fmt: skip
-NVFP4_MLA_LAYER0_TEP8_RANK3 = (
-    (
-        -0.025390625, -0.052490234375, -0.078125, -0.04052734375,
-        -0.0400390625, -0.0322265625, -0.0301513671875, -0.05810546875,
-    ),
-    (0.94921875, 0.921875, 0.90625, 0.9609375, 0.953125, 0.95703125, 0.9453125, 0.92578125),
-)  # fmt: skip
-
-#: Decode batches a CUDA graph is captured at: the gates' padded 1/2/4/8/16, then the LLM
-#: API default's unpadded batches between them (the engine cuts its 1..32 to 1..16 at
-#: max_batch_size 16). On the MLA at tep4, each batch drives one rank's slice of the 64
-#: heads; at dep4, a rank's own batch drives all 64.
-GRAPH_BATCHES_PADDED = ((1, 0), (2, 1), (4, 2), (8, 3), (16, 3))
-GRAPH_BATCHES_UNPADDED = tuple((n, n % 4) for n in (3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15))
 
 #: The draw ranges hold both Mistral Large 4 checkpoints' s and b over every layer that carries
 #: them. NVFP4 (read on disk, bf16): MLA (72 layers x 64 heads) s in [-0.078125, 0.574219],
@@ -137,20 +79,10 @@ _INDEXER = dict(
     s_range=(-0.05, 0.075),
     b_range=(0.97, 1.06),
 )
-#: The MLA at dep4: rank 0 of a 64-head draw holding all 64, so s and b are the whole
-#: parameter, with the four corners on heads 0..3.
 _MLA_DEP4 = dict(
     _MLA, heads=MLA_PARAM_HEADS, rank=0, max_seq_len=MAX_SEQ_LEN, corners=True, graph=False
 )
-#: The MLA at tep8 and tp8: rank r's 8 heads, 8 r .. 8 r + 7 of a 64-head draw, so s and b are views
-#: at offset 8 r into the parameter, with the four corners on four of the slice's heads.
-_MLA_TEP8 = dict(_MLA, heads=MLA_TEP8_HEADS, max_seq_len=MAX_SEQ_LEN, corners=True)
-#: dep4 at the checkpoint's own context: the MLA's 64 heads as above, and the indexer's 32
-#: (replicated, the same at every parallel layout), with the corners, at max_seq_len 1048576.
-_MLA_DEP4_1M = dict(_MLA_DEP4, max_seq_len=LONG_MAX_SEQ_LEN)
-_INDEXER_1M = dict(_INDEXER, max_seq_len=LONG_MAX_SEQ_LEN, corners=True, graph=False)
-#: The same tep8 slices at the checkpoint's own context, max_seq_len 1048576.
-_MLA_TEP8_1M = dict(_MLA_TEP8, max_seq_len=LONG_MAX_SEQ_LEN)
+_MLA_TEP8_1M = dict(_MLA, heads=MLA_TEP8_HEADS, max_seq_len=LONG_MAX_SEQ_LEN, corners=True)
 
 
 class SSMaxScaling(OpWrapper):

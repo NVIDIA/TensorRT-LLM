@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# FORKED_FROM: tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/ops/attention/cute_dsl_indexer_k_cache_update.py@9d50cf3c65  # noqa: E501
 """Norm, rope, fp8-pack and append the DSA indexer keys to the paged K cache, in one launch."""
 
 from __future__ import annotations
@@ -183,7 +184,8 @@ _ML4_1M_DEP4_BOOT = dict(
 class CuteDslIndexerKCacheUpdate(OpWrapper):
     """Turn this step's pre-norm indexer keys into indexer K cache entries, in place.
 
-    For each of the first `num_tokens` rows of `indexer_k` (`[T, 128]` bf16):
+    For each of the first `num_tokens` rows of `indexer_k` (`[T, 128]` bf16, its
+    rows at any stride, each row contiguous):
 
     1. LayerNorm over the row (`eps = 1e-6`, fp32 `norm_weight` / `norm_bias`),
        rounded to bf16;
@@ -307,12 +309,22 @@ class CuteDslIndexerKCacheUpdate(OpWrapper):
             "last row",
             spec=dict(_ML4_1M_V2_TP4, tokens=1, graph=True, top_position=True, layer=43),
         ),
+        Cell(
+            why="strided indexer_k rows (row_stride=192, leading 128 cols of wk|weights_proj): "
+            "8-byte aligned vectorized path, captured on V2 view",
+            spec=dict(_ML4_1M_V2, blocks=1100, tokens=64, graph=True, row_stride=192, layer=20),
+        ),
+        Cell(
+            why="strided indexer_k rows (row_stride=130): 4-byte aligned rows taking scalar-load path",
+            spec=dict(_ML4_1M_V2, blocks=1100, tokens=33, row_stride=130),
+        ),
     )
 
     note = """
     Fused CuTe DSL indexer K-side LayerNorm + RoPE + FP8 quantization + paged cache scatter.
-    Covers 2-row vs 8-row CTA launchers (1024/1025), unaligned scalar path, padding slots (-1),
-    NoPE identity table, 32K V2 manager, and 1M mixed steps.
+    Supports runtime `indexer_k` row stride (e.g. reading `kw[:, :128]` in place from a 192-wide
+    projection output). Covers 2-row vs 8-row CTA launchers (1024/1025), aligned vector vs scalar
+    load paths, padding slots (-1), NoPE identity table, 32K V2 manager, and 1M mixed steps.
     """
 
     def __call__(
@@ -441,6 +453,15 @@ class CuteDslIndexerKCacheUpdate(OpWrapper):
         # addressing on a strided per-layer view writes into other layers.
         assert compiled.is_neox == bool(is_neox), (
             f"compiled for is_neox={compiled.is_neox}, called with is_neox={is_neox}"
+        )
+        assert (
+            indexer_k.ndim == 2
+            and indexer_k.shape[1] == _HEAD_DIM
+            and indexer_k.stride(1) == 1
+            and indexer_k.stride(0) >= _HEAD_DIM
+        ), (
+            f"indexer_k must be 2-D [T, {_HEAD_DIM}] with contiguous, non-overlapping rows; "
+            f"got shape {tuple(indexer_k.shape)} and strides {tuple(indexer_k.stride())}"
         )
         assert not compiled.cache_contiguous or k_cache.is_contiguous(), (
             "compiled with contiguous cache addressing but k_cache is a strided view "

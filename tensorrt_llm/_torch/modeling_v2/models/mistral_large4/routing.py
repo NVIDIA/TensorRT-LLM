@@ -2,10 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Where a MistralLarge4ForCausalLM config lands. Read this file and you know.
 
-``route`` is one forward-reading decision: the facts that fix which code runs, compared
-against the deployments the targets below were written for. When none fits it raises
-``NoTarget`` stating those facts. There is no built-in implementation of this architecture,
-so ``auto`` then has nothing to fall back to and ``require`` raises the same message.
+``route`` screens the family-wide checkpoint identity (vision tower geometry, trunk/MLA/MoE
+shape, per-layer NoPE/KV-sharing/indexer pattern, forward math switches, ModelOpt
+MIXED_PRECISION quantization map, and native DSpark drafter), selects the ModelCore by GPU
+architecture and parallel layout, and invokes that ModelCore's ``check_deployment`` before
+returning it. When none fits it raises ``NoTarget`` stating the facts. There is no built-in
+implementation of this architecture, so ``auto`` has nothing to fall back to and ``require``
+raises the same message.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import math
 from typing import TYPE_CHECKING, Any, Tuple
 
 from ..._router_index import NoTarget, routes
+from .deployment import native_dspark
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -55,32 +59,23 @@ _MIXED_PRECISION_LAYERS = {
     **{f"layers.0.feed_forward.w{j}": _FP8_PB_WO for j in (1, 2, 3)},
 }
 
-
-def _native_dspark(spec: Any) -> bool:
-    """The checkpoint's trained DSpark block and the runtime this target implements."""
-    if spec is None:
-        return True
-    native = getattr(spec, "_draft_model_config", None) or {}
-    head = native.get("dspark") or {}
-    return (
-        spec.spec_dec_mode.name == "DSPARK"
-        and spec.max_draft_len == spec.block_size == 3
-        and spec.target_layer_ids == [1, 18, 36, 54, 71]
-        and spec.mask_token_id == _SHAPE[-1]
-        and spec.markov_rank == 512
-        and spec.markov_head_type == "rnn"
-        and spec.attention_backend in ("AUTO", "VANILLA")
-        and spec.draft_len_schedule is None
-        and not spec._use_shared_kv_cache
-        and spec._allow_separate_draft_kv_cache
-        and native.get("n_layers") == 3
-        and native.get("depth") == 3
-        and native.get("ragged_attention") == "2048,2048,2048"
-        and native.get("norm_strategy") == "eagle"
-        and head.get("draft_input") == "position_specific"
-        and head.get("head_type") == "rnn"
-        and head.get("markov_rank") == 512
-    )
+_EXPECTED_VISION = {
+    "num_hidden_layers": 30,
+    "hidden_size": 2048,
+    "num_attention_heads": 16,
+    "intermediate_size": 6144,
+    "num_channels": 3,
+    "image_size": 1540,
+    "patch_size": 14,
+    "rope_theta": 10000.0,
+    "spatial_merge_size": 2,
+    "mm_projector_id": "patch_merge",
+    "adapter_bias": False,
+    "add_pre_mm_projector_layer_norm": True,
+    "image_token_id": 10,
+    "image_break_token_id": 12,
+    "image_end_token_id": 13,
+}
 
 
 def _yarn_mscale(factor: float, mscale: float) -> float:
@@ -143,37 +138,19 @@ def route(
 ) -> type:
     """Return the target class for this deployment, or raise ``NoTarget`` saying why none fits.
 
-    The target is imported where it is returned, so declining costs no import of modeling code.
+    Each target is imported only on its own branch and verified via ``check_deployment`` before
+    being returned, so declining on family-wide facts costs no import of modeling code.
     """
     cfg = model_config.pretrained_config
     mapping = model_config.mapping
     spec_config = model_config.spec_config
-    # The targets encode images with exactly this vision tower.
     vision = cfg.vision_config if serves_images(cfg) else None
     if vision is not None:
-        expected_vision = {
-            "num_hidden_layers": 30,
-            "hidden_size": 2048,
-            "num_attention_heads": 16,
-            "intermediate_size": 6144,
-            "num_channels": 3,
-            "image_size": 1540,
-            "patch_size": 14,
-            "rope_theta": 10000.0,
-            "spatial_merge_size": 2,
-            "mm_projector_id": "patch_merge",
-            "adapter_bias": False,
-            "add_pre_mm_projector_layer_norm": True,
-            "image_token_id": 10,
-            "image_break_token_id": 12,
-            "image_end_token_id": 13,
-        }
-        if any(getattr(vision, key, None) != value for key, value in expected_vision.items()):
+        if any(getattr(vision, key, None) != value for key, value in _EXPECTED_VISION.items()):
             raise NoTarget("unsupported Mistral-Large-4 vision encoder or projector geometry")
         if getattr(vision, "rms_norm_eps", 1e-5) != 1e-5:
             raise NoTarget("Mistral-Large-4 vision RMSNorm requires eps=1e-5")
-    # The checkpoint is recognized by its config shape: the trunk, the MLA head split, the
-    # MoE geometry and the indexer, every width the declared weights are written against.
+
     shape = (
         cfg.num_hidden_layers,
         cfg.hidden_size,
@@ -194,15 +171,8 @@ def route(
         getattr(cfg, "index_topk", None),
         cfg.vocab_size,
     )
-    # The targets serve 4 ranks on one node or 8 ranks over two nodes of four: every per-rank
-    # width -- heads, expert windows, shard widths -- is read off the mapping, so the two sizes
-    # are one weight layout and one forward.
     nvfp4_world = mapping.world_size in (4, 8)
-    # tep: the attention heads, the dense and shared MLPs and lm_head sharded over every rank,
-    # the routed experts too, by expert (32 per rank at 4 ranks, 16 at 8). Attention DP would
-    # replicate attention: another weight layout. At 4 ranks this is the tep4 deployment, at 8
-    # the tep8 one; tensor_parallel_size 8 alone shards every expert eight ways instead (moe_tp
-    # 8, moe_ep 1), the tp branch's layout.
+    sm107_tp16_world = compute_capability == (10, 7) and mapping.world_size == 16
     tep = (
         mapping.tp_size == mapping.world_size
         and mapping.pp_size == 1
@@ -210,12 +180,6 @@ def route(
         and mapping.moe_tp_size == 1
         and not mapping.enable_attention_dp
     )
-    # dep: attention data parallel over the ranks -- every rank holds the whole attention, the
-    # dense and shared MLPs and the full-vocabulary lm_head and serves its own requests -- and
-    # the routed experts split by expert over every rank (32 per rank at 4 ranks, 16 at 8),
-    # gathered over the ranks' tokens. lm_head tensor parallelism under attention DP would make
-    # the shell's lm_head vocab-parallel: another weight layout. At 4 ranks this is the dep4
-    # deployment, at 8 the dep8 one.
     dep = (
         mapping.tp_size == mapping.world_size
         and mapping.pp_size == 1
@@ -224,14 +188,6 @@ def route(
         and mapping.enable_attention_dp
         and not mapping.enable_lm_head_tp_in_adp
     )
-    # tp: tensor parallel throughout -- the attention heads, the dense and shared MLPs and
-    # lm_head sharded over every rank as at tep -- and the routed experts tensor parallel too:
-    # every rank holds all 128 experts, each cut to its 1/world_size of the intermediate width
-    # (1536 at 4 ranks, 768 at 8), and the ranks' partial sums close on the same all-reduce. At 4
-    # ranks this is the tp4 deployment; at 8 the tp8 one, and what tensor_parallel_size 8 alone
-    # resolves to.
-    # Expert parallelism, or a mixed split of the experts, would be another weight layout;
-    # attention DP another attention.
     tp = (
         mapping.tp_size == mapping.world_size
         and mapping.pp_size == 1
@@ -242,19 +198,17 @@ def route(
     layers = _per_layer_structure(cfg)
     math_ok = _math_switches(cfg)
     nvfp4 = _nvfp4_mixed_precision(cfg)
-    draft = _native_dspark(spec_config)
-    # The NVFP4 checkpoint carries a BF16 DSpark block; the target and draft
-    # follow the same parallel topology, on 4 ranks or 8 over two nodes.
-    if (
+    draft = native_dspark(spec_config)
+    family_ok = (
         compute_capability in ((10, 3), (10, 7))
         and shape == _SHAPE
-        and nvfp4_world
-        and tep
         and draft
         and layers
         and math_ok
         and nvfp4
-    ):
+    )
+
+    if family_ok and nvfp4_world and tep:
         if compute_capability == (10, 7):
             # fmt: off
             # isort: off
@@ -262,6 +216,9 @@ def route(
             # isort: on
             # fmt: on
 
+            ModelingV2MistralLarge4Nvfp4Sm107Tep.check_deployment(
+                model_config, llm_args, compute_capability
+            )
             return ModelingV2MistralLarge4Nvfp4Sm107Tep
 
         # One line on purpose: the claims suite reads the routed targets off
@@ -272,19 +229,12 @@ def route(
         # isort: on
         # fmt: on
 
+        ModelingV2MistralLarge4Nvfp4Sm103Tep.check_deployment(
+            model_config, llm_args, compute_capability
+        )
         return ModelingV2MistralLarge4Nvfp4Sm103Tep
 
-    # DEP replicates the attention and dense draft for each rank's requests.
-    if (
-        compute_capability in ((10, 3), (10, 7))
-        and shape == _SHAPE
-        and nvfp4_world
-        and dep
-        and draft
-        and layers
-        and math_ok
-        and nvfp4
-    ):
+    if family_ok and nvfp4_world and dep:
         if compute_capability == (10, 7):
             # fmt: off
             # isort: off
@@ -292,6 +242,9 @@ def route(
             # isort: on
             # fmt: on
 
+            ModelingV2MistralLarge4Nvfp4Sm107Dep.check_deployment(
+                model_config, llm_args, compute_capability
+            )
             return ModelingV2MistralLarge4Nvfp4Sm107Dep
 
         # One line on purpose: the claims suite reads the routed targets off
@@ -302,19 +255,12 @@ def route(
         # isort: on
         # fmt: on
 
+        ModelingV2MistralLarge4Nvfp4Sm103Dep.check_deployment(
+            model_config, llm_args, compute_capability
+        )
         return ModelingV2MistralLarge4Nvfp4Sm103Dep
 
-    # TP shards the draft attention and dense MLP like the target's dense layer.
-    if (
-        compute_capability in ((10, 3), (10, 7))
-        and shape == _SHAPE
-        and nvfp4_world
-        and tp
-        and draft
-        and layers
-        and math_ok
-        and nvfp4
-    ):
+    if family_ok and (nvfp4_world or sm107_tp16_world) and tp:
         if compute_capability == (10, 7):
             # fmt: off
             # isort: off
@@ -322,6 +268,9 @@ def route(
             # isort: on
             # fmt: on
 
+            ModelingV2MistralLarge4Nvfp4Sm107Tp.check_deployment(
+                model_config, llm_args, compute_capability
+            )
             return ModelingV2MistralLarge4Nvfp4Sm107Tp
 
         # One line on purpose: the claims suite reads the routed targets off
@@ -332,12 +281,12 @@ def route(
         # isort: on
         # fmt: on
 
+        ModelingV2MistralLarge4Nvfp4Sm103Tp.check_deployment(
+            model_config, llm_args, compute_capability
+        )
         return ModelingV2MistralLarge4Nvfp4Sm103Tp
 
-    if nvfp4:
-        quant = "ModelOpt MIXED_PRECISION (NVFP4 experts, FP8_PB_WO linears)"
-    else:
-        quant = "differs"
+    quant = "ModelOpt MIXED_PRECISION (NVFP4 experts, FP8_PB_WO linears)" if nvfp4 else "differs"
     spec = "off" if spec_config is None else spec_config.spec_dec_mode.name
     raise NoTarget(
         f"compute capability {compute_capability}, config shape {shape}, "
@@ -352,13 +301,15 @@ def route(
         "targets are Mistral-Large-4-1T-A52B-NVFP4 (ModelOpt MIXED_PRECISION: NVFP4 routed "
         "experts, FP8_PB_WO linears, group 16, its 475-module map) on sm103 or sm107 in the tep, "
         "dep and tp layouts; each target serves 4 ranks on one node or 8 ranks over two nodes of "
-        "four (world_size=tp=4 or 8, pp=1); tep is tensor-parallel attention, expert-parallel "
+        "four (world_size=tp=4 or 8, pp=1), and on sm107 tp also serves 16 ranks over four nodes "
+        "of four (world_size=tp=16, pp=1); tep is tensor-parallel attention, expert-parallel "
         "MoE, attention DP off (world_size=4 tp=4 pp=1 moe_ep=4 moe_tp=1, or world_size=8 tp=8 "
         "pp=1 moe_ep=8 moe_tp=1: tep8); dep is attention data parallel with lm_head TP off, "
         "expert-parallel MoE (world_size=4 tp=4 pp=1 moe_ep=4 moe_tp=1, or world_size=8 tp=8 "
         "pp=1 moe_ep=8 moe_tp=1: dep8); tp is tensor-parallel attention, tensor-parallel MoE "
         "(every expert on every rank, cut by width), attention DP off (world_size=4 tp=4 pp=1 "
-        "moe_ep=1 moe_tp=4, or world_size=8 tp=8 pp=1 moe_ep=1 moe_tp=8: tp8). "
+        "moe_ep=1 moe_tp=4, or world_size=8 tp=8 pp=1 moe_ep=1 moe_tp=8: tp8, or on sm107 "
+        "world_size=16 tp=16 pp=1 moe_ep=1 moe_tp=16: tp16). "
         "Speculative decoding is off or native DSpark: fixed block/depth 3, layers "
         "1,18,36,54,71, three dense draft layers, window 2048, eagle norm, "
         "position-specific masks and rank-512 RNN, AUTO/VANILLA attention with "

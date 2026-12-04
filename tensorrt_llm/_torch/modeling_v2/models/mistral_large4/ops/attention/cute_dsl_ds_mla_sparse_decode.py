@@ -1,16 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Sparse MQA of one query row per sequence over an fp8_ds_mla pool, 8 or 16 query heads
-unpadded: a CuTe DSL kernel that computes FlashMLA's sm100f sparse fp8 decode."""
+"""Sparse MQA of one query row per sequence over an fp8_ds_mla pool, 4, 8 or 16 query heads
+unpadded: CuTe DSL kernels computing FlashMLA's sm100f sparse fp8 decode, plus a separate
+fused combine+V-up op (`cute_dsl_ds_mla_sparse_decode_vup`) for SM107 low-row decode."""
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
     _ds_mla_sparse_decode_kernel as _kernel,
 )
@@ -24,11 +27,15 @@ TILE = 128
 HEADS = _kernel.SUPPORTED_HEADS
 #: The split-K counts (CTAs per row) a batch can select.
 SPLITS = _kernel.SUPPORTED_SPLITS
-#: Global-workspace variants, separate from the cluster functions in `compiled.fns`.
-GLOBAL_SPLITS = (16,)
-#: The most rows the global variant runs. A CTA holds a whole SM, so a call also needs its
-#: rows x GLOBAL_SPLITS CTAs to fit in one wave; past it the cluster split is faster.
+#: Low-row split-K counts supported on SM107 (`GLOBAL_SPLITS[0]` is 2-launch global16).
+GLOBAL_SPLITS = (16, 32)
+#: The most rows the low-row high-split variants run. A CTA holds a whole SM, so a call also
+#: needs its rows x splits CTAs to fit in one wave; past it the cluster split is faster.
 GLOBAL_MAX_ROWS = 8
+#: Optimal V-block parallelism for fused combine+V-up on SM107.
+VUP_BLOCKS = _kernel.VUP_BLOCKS
+#: Default number of pre-allocated per-stream FP32 partial workspace slots.
+_WS_SLOTS = 8
 
 #: The tp4 / tep4 (16 heads) and tp8 / tep8 (8 heads) targets at their 1M config (max_seq_len
 #: 1048576, chunked prefill, 16 sequences): top-2048 selections over keys up to 1048576 in the
@@ -38,6 +45,50 @@ _1M = dict(topk=2048, kv_len=1048576, page_size=32, owners=63)
 #: rank's boot measured), the far end 107917 (the far cells of the 1M attention entries), and
 #: the 147456-block bound (a 1M tep8 rank held 114326). Every one puts slots past 2**31 bytes.
 _BOOT_BLOCKS, _FAR_BLOCKS, _BOUND_BLOCKS = 74183, 107917, 147456
+
+
+class _WorkspacePool:
+    """Pre-allocated FP32 partial workspace slots keyed by CUDA stream handle.
+
+    Avoids tensor allocation during CUDA-graph capture while keeping concurrent streams isolated.
+    """
+
+    def __init__(
+        self,
+        device_index: int,
+        *,
+        max_rows: int,
+        num_heads: int,
+        num_slots: int = _WS_SLOTS,
+    ) -> None:
+        self._device = torch.device("cuda", device_index)
+        self._partials_len = max_rows * max(GLOBAL_SPLITS) * num_heads * 516
+        self._lock = threading.Lock()
+        self._slots: list[torch.Tensor] = [self._alloc_slot() for _ in range(num_slots)]
+        self._stream_to_slot: dict[int, int] = {}
+        self._next_free = 0
+
+    def _alloc_slot(self) -> torch.Tensor:
+        return torch.empty(self._partials_len, dtype=torch.float32, device=self._device)
+
+    def for_current_stream(self) -> torch.Tensor | None:
+        sid = int(torch.cuda.current_stream(self._device).cuda_stream)
+        with self._lock:
+            idx = self._stream_to_slot.get(sid)
+            if idx is not None:
+                return self._slots[idx]
+            if self._next_free < len(self._slots):
+                idx = self._next_free
+                self._next_free += 1
+                self._stream_to_slot[sid] = idx
+                return self._slots[idx]
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            idx = len(self._slots)
+            self._slots.append(self._alloc_slot())
+            self._next_free = idx + 1
+            self._stream_to_slot[sid] = idx
+            return self._slots[idx]
 
 
 @dataclass(frozen=True)
@@ -50,32 +101,206 @@ class CompiledDsMlaSparseDecode:
     num_sms: int
     fns: Mapping[int, Callable]
     global_fns: tuple[Callable, Callable] | None = None
+    global_direct_fns: Mapping[int, tuple[Callable, Callable]] | None = None
+    combine_vup_fns: Mapping[int, Callable] | None = None
+    direct_fns: Mapping[int, Callable] | None = None
+    workspaces: _WorkspacePool | None = None
 
 
 def build(device_id: int, *, num_heads: int) -> CompiledDsMlaSparseDecode:
-    """Compile the cluster variants and the supported low-row global variant.
+    """Compile the cluster variants, direct req-index variants, and SM107 low-row
+    direct/combine+V-up variants.
 
-    The compiled object owns code only; invocation scratch belongs to PyTorch's
-    allocator and CUDA graph pools.
+    The compiled object owns code and pre-allocated FP32 partial workspace slots; caller outputs
+    belong to PyTorch's allocator and CUDA graph pools.
     """
     with torch.cuda.device(device_id):
         fns = {ns: _kernel.compile_variant(num_heads, ns, device_id) for ns in SPLITS}
+        direct_fns = {ns: _kernel.compile_direct_variant(num_heads, ns, device_id) for ns in SPLITS}
         num_sms = torch.cuda.get_device_properties(device_id).multi_processor_count
         global_fns = None
+        global_direct_fns: dict[int, tuple[Callable, Callable]] | None = None
+        combine_vup_fns: dict[int, Callable] | None = None
+        workspaces: _WorkspacePool | None = None
         if torch.cuda.get_device_capability(device_id) == (10, 7):
             global_fns = _kernel._compile_global_variant(num_heads, GLOBAL_SPLITS[0], device_id)
+            global_direct_fns = {
+                ns: _kernel.compile_global_direct_variant(num_heads, ns, device_id)
+                for ns in GLOBAL_SPLITS
+            }
+            combine_vup_fns = {
+                ns: _kernel.compile_combine_vup_variant(num_heads, ns, VUP_BLOCKS, device_id)
+                for ns in GLOBAL_SPLITS
+            }
+            workspaces = _WorkspacePool(device_id, max_rows=GLOBAL_MAX_ROWS, num_heads=num_heads)
     return CompiledDsMlaSparseDecode(
-        device_index=device_id, num_heads=num_heads, num_sms=num_sms, fns=fns, global_fns=global_fns
+        device_index=device_id,
+        num_heads=num_heads,
+        num_sms=num_sms,
+        fns=fns,
+        global_fns=global_fns,
+        global_direct_fns=global_direct_fns,
+        combine_vup_fns=combine_vup_fns,
+        direct_fns=direct_fns,
+        workspaces=workspaces,
     )
 
 
+def supports_fused_vup(rows: int, compiled: CompiledDsMlaSparseDecode) -> bool:
+    """Whether fused combine+V-up serves `rows` on this compiled SparseMLA bundle."""
+    return (
+        getattr(compiled, "combine_vup_fns", None) is not None
+        and 1 <= rows <= GLOBAL_MAX_ROWS
+        and rows * 16 <= compiled.num_sms
+    )
+
+
+def _pick_low_row_direct_splits(rows: int, compiled: CompiledDsMlaSparseDecode) -> int | None:
+    """Choose split-K count (32 when `rows * 32 <= num_sms`, else 16) for SM107 low-row decode."""
+    if not (1 <= rows <= GLOBAL_MAX_ROWS) or not compiled.global_direct_fns:
+        return None
+    for ns in (32, 16):
+        if ns in compiled.global_direct_fns and rows * ns <= compiled.num_sms:
+            return ns
+    return None
+
+
 def _runs_global(rows: int, compiled: CompiledDsMlaSparseDecode) -> bool:
-    """Whether a call with `rows` rows runs the global variant."""
+    """Whether a call with `rows` rows runs the SM107 2-launch global-index variant."""
     return (
         compiled.global_fns is not None
         and 1 <= rows <= GLOBAL_MAX_ROWS
         and rows * GLOBAL_SPLITS[0] <= compiled.num_sms
     )
+
+
+def _acquire_workspace(
+    rows: int, num_splits: int, compiled: CompiledDsMlaSparseDecode, device: torch.device
+) -> torch.Tensor:
+    ws = compiled.workspaces.for_current_stream() if compiled.workspaces is not None else None
+    need = rows * num_splits * compiled.num_heads * 516
+    if ws is not None and ws.numel() >= need:
+        return ws[:need].view(rows, num_splits, compiled.num_heads, 516)
+    return torch.empty(
+        (rows, num_splits, compiled.num_heads, 516), dtype=torch.float32, device=device
+    )
+
+
+def _resolve_req_indices(
+    indices: torch.Tensor,
+    req_id: torch.Tensor | None,
+    block_table: torch.Tensor | None,
+    block_size: int,
+    stride_factor: int,
+    layer_id: int,
+) -> torch.Tensor:
+    if req_id is None or block_table is None:
+        return indices
+    tok = indices.long()
+    max_blocks = block_table.shape[1]
+    block = torch.div(tok, block_size, rounding_mode="floor")
+    in_block = tok - block * block_size + layer_id * block_size
+    valid = (tok >= 0) & (block < max_blocks)
+    rows_idx = req_id.long().unsqueeze(1).expand_as(tok)
+    if max_blocks > 0:
+        base = block_table.long()[rows_idx, block.clamp(0, max_blocks - 1)]
+        valid &= base >= 0
+        return torch.where(valid, base * stride_factor + in_block, torch.full_like(tok, -1)).to(
+            torch.int32
+        )
+    return torch.full_like(indices, -1)
+
+
+def _decode_latent_reference(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    indices: torch.Tensor,
+    softmax_scale: float,
+    h_out: int,
+    *,
+    req_id: torch.Tensor | None = None,
+    block_table: torch.Tensor | None = None,
+    block_size: int = 0,
+    stride_factor: int = 0,
+    layer_id: int = 0,
+) -> torch.Tensor:
+    indices = _resolve_req_indices(
+        indices, req_id, block_table, block_size, stride_factor, layer_id
+    )
+    flat = kv_cache.view(torch.uint8).reshape(-1, ROW_BYTES)
+    res = torch.zeros((q.shape[0], h_out, D_NOPE), dtype=torch.float32, device=q.device)
+    with true_fp32_matmul():
+        for r in range(q.shape[0]):
+            idx = indices[r]
+            idx = idx[idx >= 0].long()
+            if idx.numel() == 0:
+                continue
+            rows = flat[idx]
+            codes = rows[:, :D_NOPE].contiguous().view(torch.float8_e4m3fn).float()
+            scale = rows[:, D_NOPE : D_NOPE + 16].contiguous().view(torch.float32)
+            nope = (codes.view(-1, D_NOPE // TILE, TILE) * scale.unsqueeze(-1)).view(-1, D_NOPE)
+            rope = rows[:, D_NOPE + 16 :].contiguous().view(torch.bfloat16).float()
+            k = torch.cat([nope, rope], 1)
+            s = (q[r, :h_out].float() @ k.T) * softmax_scale
+            res[r] = torch.softmax(s, -1) @ nope
+    return res
+
+
+def _validate_common_decode_inputs(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    indices: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    compiled: CompiledDsMlaSparseDecode,
+    expected_out_dim: int,
+    req_id: torch.Tensor | None,
+    block_table: torch.Tensor | None,
+    block_size: int,
+    stride_factor: int,
+    layer_id: int,
+) -> int:
+    heads = out.shape[1]
+    if heads not in HEADS or heads != compiled.num_heads:
+        raise ValueError(
+            f"{heads} heads: the kernel runs {HEADS}, compiled for {compiled.num_heads}"
+        )
+    if q.dim() != 3 or q.shape[1] < heads or q.shape[2] != D_QK:
+        raise ValueError(f"q must be [rows, h_q >= {heads}, {D_QK}]")
+    if out.shape[0] != q.shape[0] or out.shape[2] != expected_out_dim:
+        raise ValueError(f"out must be [rows, heads, {expected_out_dim}]")
+    if indices.shape != (q.shape[0], TOPK) or indices.dtype != torch.int32:
+        raise ValueError(f"indices must be int32 [rows, {TOPK}] slots")
+    if kv_cache.shape[-1] != ROW_BYTES or kv_cache.dim() != 4 or kv_cache.shape[2] != 1:
+        raise ValueError("kv_cache must be [pages, page_size, 1, 656]")
+    if q.dtype != torch.bfloat16 or out.dtype != torch.bfloat16:
+        raise ValueError("q and out must be bf16")
+    for name, t in (("q", q), ("kv_cache", kv_cache), ("indices", indices), ("out", out)):
+        if not t.is_contiguous() or t.data_ptr() % 16:
+            raise ValueError(f"{name} must be contiguous and 16-byte aligned")
+        if t.device.index != compiled.device_index:
+            raise ValueError(f"{name} is not on the compiled device")
+    if (req_id is None) != (block_table is None):
+        raise ValueError("req_id and block_table must be passed together")
+    if req_id is not None and block_table is not None:
+        if (
+            req_id.shape != (q.shape[0],)
+            or req_id.dtype != torch.int32
+            or not req_id.is_contiguous()
+        ):
+            raise ValueError(f"req_id must be contiguous int32 [{q.shape[0]}]")
+        if block_table.dim() != 2 or block_table.dtype != torch.int32 or block_table.stride(1) != 1:
+            raise ValueError("block_table must be 2D int32 with unit last-dim stride")
+        if block_size <= 0 or stride_factor <= 0 or layer_id < 0:
+            raise ValueError("block_size, stride_factor must be > 0 and layer_id >= 0")
+        if (layer_id + 1) * block_size > stride_factor:
+            raise ValueError("layer_id exceeds page stride_factor")
+        if (
+            req_id.device.index != compiled.device_index
+            or block_table.device.index != compiled.device_index
+        ):
+            raise ValueError("req_id and block_table must be on the compiled device")
+    return heads
 
 
 def splits_for(rows: int, compiled: CompiledDsMlaSparseDecode) -> int:
@@ -93,14 +318,14 @@ class CuteDslDsMlaSparseDecode(OpWrapper):
         out[r, h] = sum_j p[j] * K[j][:512]
 
     `kv_cache`: uint8 `[pages, page_size, 1, 656]`, contiguous; a slot is
-    `page * page_size + offset`. `indices`: int32 `[rows, 2048]` slots, -1 padded,
-    contiguous. `q`: bf16 `[rows, h_q, 576]`, contiguous, the real heads first: h_q is the
-    caller's scratch width (the heads themselves, or a padded scratch another kernel shares)
-    and `out` (bf16 `[rows, heads, 512]`, contiguous) names how many heads are real, 8 or 16.
+    `page * page_size + offset`. `indices`: int32 `[rows, 2048]` slots (or request-local token
+    indices when `req_id` and `block_table` are passed), -1 padded, contiguous. `q`: bf16
+    `[rows, h_q, 576]`, contiguous, the real heads first: h_q is the caller's scratch width
+    and `out` (bf16 `[rows, heads, 512]`, contiguous) names how many heads are real, 4, 8 or 16.
     `compiled`: `build(device, num_heads=heads)`. Writes `out` and returns it.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # spec: `rows` sequences of one query row, `heads` real heads read from a `h_q`-head
     # query, `topk` slots over `kv_len`-token sequences in a pool of `pages` pages of
@@ -465,6 +690,54 @@ class CuteDslDsMlaSparseDecode(OpWrapper):
         for h in (8, 16)
     )
 
+    CELLS += (
+        Cell(
+            why="tp16 decode batch 4: 4 heads, graph replay, 3 layers",
+            spec=dict(
+                rows=4,
+                heads=4,
+                h_q=4,
+                topk=2048,
+                kv_len=32768,
+                page_size=32,
+                owners=63,
+                pages=339,
+                layers=3,
+                captured=True,
+            ),
+        ),
+        Cell(
+            why="tp16 decode batch 16: 4 heads with direct req-index lookup",
+            spec=dict(
+                rows=16,
+                heads=4,
+                h_q=4,
+                topk=2048,
+                kv_len=32768,
+                page_size=32,
+                owners=63,
+                pages=1164,
+                layers=2,
+                direct=True,
+            ),
+        ),
+        Cell(
+            why="tp4 low-row decode batch 4: 16 heads with SM107 direct req-index global split",
+            spec=dict(
+                rows=4,
+                heads=16,
+                h_q=16,
+                topk=2048,
+                kv_len=32768,
+                page_size=32,
+                owners=63,
+                pages=339,
+                layers=2,
+                direct=True,
+            ),
+        ),
+    )
+
     note = """
     Call sites: the mistral_large4 NVFP4 tp4 and tep4 deployments (also run at world 8 as tp8
     and tep8), the generation rows of every layer, decode and mixed steps. Kernel (sm_103):
@@ -558,17 +831,61 @@ class CuteDslDsMlaSparseDecode(OpWrapper):
         out: torch.Tensor,
         *,
         compiled: CompiledDsMlaSparseDecode,
+        req_id: torch.Tensor | None = None,
+        block_table: torch.Tensor | None = None,
+        block_size: int = 0,
+        stride_factor: int = 0,
+        layer_id: int = 0,
     ) -> torch.Tensor:
-        if _runs_global(q.shape[0], compiled):
-            workspace = torch.empty(
-                (q.shape[0], GLOBAL_SPLITS[0], compiled.num_heads, 516),
-                dtype=torch.float32,
-                device=q.device,
+        # MV2-EXCEPTION(op): companion split-K partial and combine kernels for SM107 low-row decode
+        direct = req_id is not None and block_table is not None
+        rows = q.shape[0]
+        if direct:
+            low_ns = _pick_low_row_direct_splits(rows, compiled)
+            if (
+                low_ns is not None
+                and compiled.global_direct_fns is not None
+                and low_ns in compiled.global_direct_fns
+            ):
+                workspace = _acquire_workspace(rows, low_ns, compiled, q.device)
+                return _kernel.launch_global_direct(
+                    compiled.global_direct_fns[low_ns],
+                    q,
+                    kv_cache,
+                    indices,
+                    out,
+                    softmax_scale,
+                    workspace,
+                    req_id=req_id,
+                    block_table=block_table,
+                    block_size=block_size,
+                    stride_factor=stride_factor,
+                    layer_id=layer_id,
+                )
+            ns = _kernel.pick_splits(rows, compiled.num_sms)
+            if compiled.direct_fns is None or ns not in compiled.direct_fns:
+                raise ValueError(
+                    f"direct req-index variant not compiled for splits={ns}, heads={compiled.num_heads}"
+                )
+            return _kernel.launch_direct(
+                compiled.direct_fns[ns],
+                q,
+                kv_cache,
+                indices,
+                out,
+                softmax_scale,
+                req_id=req_id,
+                block_table=block_table,
+                block_size=block_size,
+                stride_factor=stride_factor,
+                layer_id=layer_id,
             )
+        if _runs_global(rows, compiled):
+            workspace = _acquire_workspace(rows, GLOBAL_SPLITS[0], compiled, q.device)
             return _kernel._launch_global(
                 compiled.global_fns, q, kv_cache, indices, out, softmax_scale, workspace
             )
-        fn = compiled.fns[_kernel.pick_splits(q.shape[0], compiled.num_sms)]
+        fn = compiled.fns[_kernel.pick_splits(rows, compiled.num_sms)]
         return _kernel.launch(fn, q, kv_cache, indices, out, softmax_scale)
 
     def reference(
@@ -578,26 +895,28 @@ class CuteDslDsMlaSparseDecode(OpWrapper):
         indices: torch.Tensor,
         softmax_scale: float,
         out: torch.Tensor,
+        *,
+        compiled: CompiledDsMlaSparseDecode | None = None,
+        req_id: torch.Tensor | None = None,
+        block_table: torch.Tensor | None = None,
+        block_size: int = 0,
+        stride_factor: int = 0,
+        layer_id: int = 0,
     ) -> torch.Tensor:
         """fp32, exact dequantization, softmax over the valid slots; a new tensor shaped
-        like `out`, rounded to bf16 once."""
-        h_out = out.shape[1]
-        flat = kv_cache.view(torch.uint8).reshape(-1, ROW_BYTES)
-        res = torch.zeros(out.shape, dtype=torch.float32, device=q.device)
-        with true_fp32_matmul():
-            for r in range(q.shape[0]):
-                idx = indices[r]
-                idx = idx[idx >= 0].long()
-                if idx.numel() == 0:
-                    continue
-                rows = flat[idx]
-                codes = rows[:, :D_NOPE].contiguous().view(torch.float8_e4m3fn).float()
-                scale = rows[:, D_NOPE : D_NOPE + 16].contiguous().view(torch.float32)
-                nope = (codes.view(-1, D_NOPE // TILE, TILE) * scale.unsqueeze(-1)).view(-1, D_NOPE)
-                rope = rows[:, D_NOPE + 16 :].contiguous().view(torch.bfloat16).float()
-                k = torch.cat([nope, rope], 1)
-                s = (q[r, :h_out].float() @ k.T) * softmax_scale
-                res[r] = torch.softmax(s, -1) @ nope
+        like `out`, rounded to bf16 once. `compiled` is not read."""
+        res = _decode_latent_reference(
+            q,
+            kv_cache,
+            indices,
+            softmax_scale,
+            out.shape[1],
+            req_id=req_id,
+            block_table=block_table,
+            block_size=block_size,
+            stride_factor=stride_factor,
+            layer_id=layer_id,
+        )
         return res.to(out.dtype)
 
     def is_valid(
@@ -609,26 +928,292 @@ class CuteDslDsMlaSparseDecode(OpWrapper):
         out: torch.Tensor,
         *,
         compiled: CompiledDsMlaSparseDecode,
+        req_id: torch.Tensor | None = None,
+        block_table: torch.Tensor | None = None,
+        block_size: int = 0,
+        stride_factor: int = 0,
+        layer_id: int = 0,
     ) -> None:
-        heads = out.shape[1]
-        if heads not in HEADS or heads != compiled.num_heads:
-            raise ValueError(f"{heads} heads: the kernel runs {HEADS}, compiled for "
-                             f"{compiled.num_heads}")  # fmt: skip
-        if q.dim() != 3 or q.shape[1] < heads or q.shape[2] != D_QK:
-            raise ValueError(f"q must be [rows, h_q >= {heads}, {D_QK}]")
-        if out.shape[0] != q.shape[0] or out.shape[2] != D_NOPE:
-            raise ValueError(f"out must be [rows, heads, {D_NOPE}]")
-        if indices.shape != (q.shape[0], TOPK) or indices.dtype != torch.int32:
-            raise ValueError(f"indices must be int32 [rows, {TOPK}] slots")
-        if kv_cache.shape[-1] != ROW_BYTES or kv_cache.dim() != 4 or kv_cache.shape[2] != 1:
-            raise ValueError("kv_cache must be [pages, page_size, 1, 656]")
-        if q.dtype != torch.bfloat16 or out.dtype != torch.bfloat16:
-            raise ValueError("q and out must be bf16")
-        for name, t in (("q", q), ("kv_cache", kv_cache), ("indices", indices), ("out", out)):
-            if not t.is_contiguous() or t.data_ptr() % 16:
-                raise ValueError(f"{name} must be contiguous and 16-byte aligned")
-            if t.device.index != compiled.device_index:
-                raise ValueError(f"{name} is not on the compiled device")
+        _validate_common_decode_inputs(
+            q,
+            kv_cache,
+            indices,
+            out,
+            compiled=compiled,
+            expected_out_dim=D_NOPE,
+            req_id=req_id,
+            block_table=block_table,
+            block_size=block_size,
+            stride_factor=stride_factor,
+            layer_id=layer_id,
+        )
+
+
+class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
+    """Sparse MLA decode fused with combine+V-up projection on SM107 low-row batches::
+
+        lat[r, h] = sparse_mla_decode(q[r, h], kv_cache, indices[r], softmax_scale)  # [rows, H, 512]
+        out[r, h] = bf16(lat[r, h]) @ v_b[h]^T                                       # [rows, H, 128]
+
+    `v_b` must be pre-prepared at weight load as contiguous, 16-byte aligned bf16
+    `[heads, 128, 512]` (i.e. `wkv_b`'s V half before transposing to `v_b_t`), so `__call__`
+    launches zero layout copies on the hot path. Serves `1 <= rows <= GLOBAL_MAX_ROWS` on SM107
+    via the 2-launch split-K partial + fused combine+V-up kernel (`_global_combine_vup_kernel`).
+    Writes `out` (`[rows, heads, 128]` bf16, contiguous) and returns it.
+    """
+
+    ARCHS = frozenset({Arch.SM_107})
+
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="SM107 tp4 batch 1 (16 heads, 32 splits, direct req-index) fused combine+V-up",
+            spec=dict(
+                rows=1,
+                heads=16,
+                h_q=16,
+                topk=2048,
+                kv_len=32768,
+                page_size=32,
+                owners=63,
+                pages=128,
+                layers=2,
+                direct=True,
+                captured=True,
+            ),
+        ),
+        Cell(
+            why="SM107 tp4 batch 4 (16 heads, 32 splits, global slots) fused combine+V-up",
+            spec=dict(
+                rows=4,
+                heads=16,
+                h_q=16,
+                topk=2048,
+                kv_len=32768,
+                page_size=32,
+                owners=63,
+                pages=339,
+                layers=2,
+                direct=False,
+                captured=True,
+            ),
+        ),
+        Cell(
+            why="SM107 tp8 batch 8 (8 heads, 16 splits, direct req-index) max low-row V-up",
+            spec=dict(
+                rows=8,
+                heads=8,
+                h_q=8,
+                topk=2048,
+                kv_len=32768,
+                page_size=32,
+                owners=63,
+                pages=614,
+                layers=2,
+                direct=True,
+                captured=True,
+            ),
+        ),
+        Cell(
+            why="SM107 tp16 batch 4 (4 heads, direct req-index, holes) fused combine+V-up",
+            spec=dict(
+                rows=4,
+                heads=4,
+                h_q=4,
+                topk=2048,
+                kv_len=700,
+                page_size=32,
+                owners=63,
+                pages=128,
+                layers=1,
+                direct=True,
+                holes=True,
+            ),
+        ),
+        Cell(
+            why="SM107 tp8 batch 16 (8 heads, >GLOBAL_MAX_ROWS fallback to decode + bmm_out)",
+            spec=dict(
+                rows=16,
+                heads=8,
+                h_q=8,
+                topk=2048,
+                kv_len=32768,
+                page_size=32,
+                owners=63,
+                pages=614,
+                layers=1,
+                direct=True,
+                captured=True,
+            ),
+        ),
+    )
+
+    note = """
+    SM107 SparseMLA decode with fused combine+V-up epilogue for low rows (1..8) and automatic
+    shape-boundary fallback to `cute_dsl_ds_mla_sparse_decode` + `bmm_out` above `GLOBAL_MAX_ROWS`.
+    `v_b` is prepared once at load as contiguous `[heads, 128, 512]` with no hot-path copy.
+    """
+
+    def __call__(
+        self,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        indices: torch.Tensor,
+        v_b: torch.Tensor,
+        softmax_scale: float,
+        out: torch.Tensor,
+        *,
+        compiled: CompiledDsMlaSparseDecode,
+        req_id: torch.Tensor | None = None,
+        block_table: torch.Tensor | None = None,
+        block_size: int = 0,
+        stride_factor: int = 0,
+        layer_id: int = 0,
+        lat_out: torch.Tensor | None = None,
+        v_b_t: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # MV2-EXCEPTION(op): companion split-K partial + fused combine+V-up kernels for rows <= 8,
+        # and shape-boundary fallback to cute_dsl_ds_mla_sparse_decode + bmm_out for rows > 8.
+        direct = req_id is not None and block_table is not None
+        rows = q.shape[0]
+        if not supports_fused_vup(rows, compiled):
+            lat = (
+                lat_out if lat_out is not None else q.new_empty((rows, compiled.num_heads, D_NOPE))
+            )
+            cute_dsl_ds_mla_sparse_decode(
+                q,
+                kv_cache,
+                indices,
+                softmax_scale,
+                lat,
+                compiled=compiled,
+                req_id=req_id,
+                block_table=block_table,
+                block_size=block_size,
+                stride_factor=stride_factor,
+                layer_id=layer_id,
+            )
+            vb_t = v_b_t if v_b_t is not None else torch.transpose(v_b, 1, 2)
+            bmm_out(torch.transpose(lat, 0, 1), vb_t, torch.transpose(out, 0, 1))
+            return out
+        if not v_b.is_contiguous():
+            raise ValueError("v_b must be pre-prepared contiguous bf16 [heads, 128, 512]")
+        v_b_2d = v_b.view(compiled.num_heads * 128, D_NOPE)
+        ns = (
+            _pick_low_row_direct_splits(rows, compiled) or GLOBAL_SPLITS[0]
+            if direct
+            else GLOBAL_SPLITS[0]
+        )
+        combine_vup_fn = compiled.combine_vup_fns[ns]
+        workspace = _acquire_workspace(rows, ns, compiled, q.device)
+        if direct and compiled.global_direct_fns is not None and ns in compiled.global_direct_fns:
+            return _kernel.launch_global_direct_vup(
+                compiled.global_direct_fns[ns][0],
+                combine_vup_fn,
+                q,
+                kv_cache,
+                indices,
+                v_b_2d,
+                out,
+                softmax_scale,
+                workspace,
+                req_id=req_id,
+                block_table=block_table,
+                block_size=block_size,
+                stride_factor=stride_factor,
+                layer_id=layer_id,
+            )
+        return _kernel.launch_global_vup(
+            compiled.global_fns[0],
+            combine_vup_fn,
+            q,
+            kv_cache,
+            indices,
+            v_b_2d,
+            out,
+            softmax_scale,
+            workspace,
+        )
+
+    def reference(
+        self,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        indices: torch.Tensor,
+        v_b: torch.Tensor,
+        softmax_scale: float,
+        out: torch.Tensor,
+        *,
+        compiled: CompiledDsMlaSparseDecode | None = None,
+        req_id: torch.Tensor | None = None,
+        block_table: torch.Tensor | None = None,
+        block_size: int = 0,
+        stride_factor: int = 0,
+        layer_id: int = 0,
+    ) -> torch.Tensor:
+        """fp32 sparse MLA decode rounded once to bf16, projected by `v_b` (`[heads, 128, 512]`).
+        `compiled` is not read."""
+        res = _decode_latent_reference(
+            q,
+            kv_cache,
+            indices,
+            softmax_scale,
+            v_b.shape[0],
+            req_id=req_id,
+            block_table=block_table,
+            block_size=block_size,
+            stride_factor=stride_factor,
+            layer_id=layer_id,
+        )
+        with true_fp32_matmul():
+            lat_bf16 = res.to(torch.bfloat16).float()
+            vup = torch.einsum("mhk,hvk->mhv", lat_bf16, v_b.float())
+        return vup.to(out.dtype).reshape(out.shape)
+
+    def is_valid(
+        self,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        indices: torch.Tensor,
+        v_b: torch.Tensor,
+        softmax_scale: float,
+        out: torch.Tensor,
+        *,
+        compiled: CompiledDsMlaSparseDecode,
+        req_id: torch.Tensor | None = None,
+        block_table: torch.Tensor | None = None,
+        block_size: int = 0,
+        stride_factor: int = 0,
+        layer_id: int = 0,
+        lat_out: torch.Tensor | None = None,
+        v_b_t: torch.Tensor | None = None,
+    ) -> None:
+        del lat_out, v_b_t
+        heads = _validate_common_decode_inputs(
+            q,
+            kv_cache,
+            indices,
+            out,
+            compiled=compiled,
+            expected_out_dim=128,
+            req_id=req_id,
+            block_table=block_table,
+            block_size=block_size,
+            stride_factor=stride_factor,
+            layer_id=layer_id,
+        )
+        if (
+            v_b.dim() != 3
+            or tuple(v_b.shape) != (heads, 128, D_NOPE)
+            or v_b.dtype != torch.bfloat16
+        ):
+            raise ValueError(f"v_b must be bf16 [{heads}, 128, {D_NOPE}]")
+        if supports_fused_vup(q.shape[0], compiled) and (
+            not v_b.is_contiguous() or v_b.data_ptr() % 16
+        ):
+            raise ValueError("v_b must be contiguous and 16-byte aligned")
+        if v_b.device.index != compiled.device_index:
+            raise ValueError("v_b is not on the compiled device")
 
 
 cute_dsl_ds_mla_sparse_decode = CuteDslDsMlaSparseDecode()
+cute_dsl_ds_mla_sparse_decode_vup = CuteDslDsMlaSparseDecodeVUp()

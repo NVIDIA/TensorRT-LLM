@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The Mistral Large 4 DSA indexer's q side after its projection, SSMax included, in one Triton
-launch: ``ssmax_scaling`` followed by ``cute_dsl_indexer_q_side_fused`` (interleaved rope), bit
-for bit, reading the head weights straight out of the bf16 ``wk | weights_proj`` output."""
+launch: ``ssmax_scaling`` followed by interleaved RoPE + UE8M0 FP8 quantization + head-weight
+folding, bit for bit, reading the head weights straight out of the bf16 ``wk | weights_proj``
+output."""
 
 from __future__ import annotations
 
@@ -13,9 +14,6 @@ from triton.language.extra import libdevice
 from triton.language.extra.cuda import gdc_wait
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_indexer_q_side_fused import (  # noqa: E501
-    cute_dsl_indexer_q_side_fused,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_scaling import (
     ssmax_scaling,
 )
@@ -23,6 +21,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_s
 HEADS = 32
 HEAD_DIM = 128
 ROPE_DIM = 64
+_HALF = ROPE_DIM // 2
+_E4M3_MAX = 448.0
+_MIN_AMAX = 1.0e-12
 
 #: max_seq_len of the NVFP4 targets' 32K config: every position, and the rope table's rows.
 MAX_SEQ_LEN = 32768
@@ -146,10 +147,10 @@ class SSMaxIndexerQSideFused(OpWrapper):
     """SSMax-scale the indexer query, rope it, pack it to e4m3, fold its scale into the head
     weights.
 
-    Computes ``cute_dsl_indexer_q_side_fused(ssmax_scaling(q, positions, s, b), positions,
-    cos_sin, wq.float(), weight_scale, q_fp8_out, weights_out, is_neox=False)``: `q` is the
-    unscaled, unrotated ``[T, 32, 128]`` bf16 indexer query, each head ``[pe(64) |
-    nope(64)]``; `s` and `b` the layer's ``[32]`` SSMax parameters; `cos_sin` the fp32
+    Applies `ssmax_scaling(q, positions, s, b)`, interleaved RoPE over `cos_sin`, UE8M0 row-scale
+    FP8 E4M3 quantization into `q_fp8_out`, and folds the row scale into `wq.float() * weight_scale`
+    in `weights_out`: `q` is the unscaled, unrotated ``[T, 32, 128]`` bf16 indexer query, each head
+    ``[pe(64) | nope(64)]``; `s` and `b` the layer's ``[32]`` SSMax parameters; `cos_sin` the fp32
     ``[positions, 64]`` ``[cos(32) | sin(32)]`` table, rotating interleaved pairs (dims
     ``2i``, ``2i + 1`` by column ``i``; an identity table on a NoPE indexer layer); `wq` the
     ``[T, 32]`` head weights, bf16 or fp32, any row stride (the targets pass the last 32
@@ -301,9 +302,8 @@ class SSMaxIndexerQSideFused(OpWrapper):
 
     note = """
     Call sites: the mistral_large4 NVFP4 targets (tp4, tep4, dep4), every full-indexer layer
-    (44 per step), decode and prefill, right after the `wq_b` GEMM. Replaces `ssmax_scaling`
-    (seven torch launches), the head weights' fp32 copy (one) and
-    `cute_dsl_indexer_q_side_fused` (one) with one launch.
+    (44 per step), decode and prefill, right after the `wq_b` GEMM. Fuses `ssmax_scaling`,
+    the head weights' fp32 widening, interleaved RoPE, and UE8M0 FP8 quantization into one launch.
 
     Numerics: the same operations as the composition it replaces, in the same order, at the
     same types, rounded at the same points; codes and weights are bitwise that composition's
@@ -383,14 +383,39 @@ class SSMaxIndexerQSideFused(OpWrapper):
         q_fp8_out: torch.Tensor,
         weights_out: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fresh ``(q_fp8, weights)``: `ssmax_scaling`'s reference chain, then
-        `cute_dsl_indexer_q_side_fused`'s reference (interleaved) on its bf16 output and the
-        fp32 head weights; `q_fp8_out` and `weights_out` are not read."""
+        """Fresh ``(q_fp8, weights)``: `ssmax_scaling`'s reference chain, then interleaved RoPE,
+        UE8M0 FP8 quantization and head-weight folding; `q_fp8_out` and `weights_out` are not
+        read."""
         scaled = ssmax_scaling.reference(q, positions, s, b)
-        return cute_dsl_indexer_q_side_fused.reference(
-            scaled, positions, cos_sin, wq.float(), weight_scale, q_fp8_out, weights_out,
-            is_neox=False, compiled=None,
-        )  # fmt: skip
+        tokens = scaled.shape[0]
+        pe_bf16 = scaled[..., :ROPE_DIM]
+        x = pe_bf16.float()
+        bits = pe_bf16.contiguous().view(torch.int16)
+        subnormal = (bits & 0x7F80) == 0
+        x = torch.where(subnormal, torch.copysign(torch.zeros_like(x), x), x)
+        nope = scaled[..., ROPE_DIM:].float()
+
+        table = cos_sin[positions.long()]  # [T, 64]
+        cos, sin = table[:, :_HALF], table[:, _HALF:]
+        pairs = x.reshape(tokens, HEADS, _HALF, 2)
+        partner = pairs.flip(-1).reshape(tokens, HEADS, ROPE_DIM)
+        cos_e = cos.repeat_interleave(2, dim=-1)[:, None, :]
+        sin_e = sin.repeat_interleave(2, dim=-1)[:, None, :]
+        sign = torch.tensor([-1.0, 1.0], device=scaled.device, dtype=torch.float32).repeat(_HALF)
+        partner_term = (partner * sin_e) * sign
+        rotated = (x.double() * cos_e.double() + partner_term.double()).float()
+        rotated = rotated.to(torch.bfloat16).float()
+
+        row = torch.cat([rotated, nope], dim=-1)
+        amax = row.abs().amax(dim=-1)
+        floor = torch.tensor(_MIN_AMAX, dtype=torch.float32, device=scaled.device)
+        inv_max = torch.tensor(1.0 / _E4M3_MAX, dtype=torch.float32, device=scaled.device)
+        raw_scale = torch.maximum(amax, floor) * inv_max
+        scale, inv_scale = _ue8m0_round_up(raw_scale)
+        q_fp8 = (row * inv_scale[..., None]).to(torch.float8_e4m3fn)
+        c = torch.tensor(weight_scale, dtype=torch.float32, device=scaled.device)
+        weights = (wq.float() * scale) * c
+        return q_fp8, weights
 
     def is_valid(
         self,
@@ -446,6 +471,15 @@ class SSMaxIndexerQSideFused(OpWrapper):
                     f"{name}: position_ids span [{lo}, {hi}] but the rope table has "
                     f"{cos_sin.shape[0]} rows; the kernel reads past it"
                 )
+
+
+def _ue8m0_round_up(scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """`(2**ceil(log2 scale), 2**-ceil(log2 scale))` by exponent arithmetic, as the kernel does."""
+    bits = scale.contiguous().view(torch.int32)
+    exp_bits = bits & 0x7F800000
+    exp_bits = torch.where((bits & 0x007FFFFF) != 0, exp_bits + 0x00800000, exp_bits)
+    inv_bits = 0x7F000000 - exp_bits
+    return exp_bits.view(torch.float32), inv_bits.view(torch.float32)
 
 
 ssmax_indexer_q_side_fused = SSMaxIndexerQSideFused()

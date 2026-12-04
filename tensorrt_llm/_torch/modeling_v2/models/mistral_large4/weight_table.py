@@ -203,10 +203,14 @@ def _assert_ue8m0(s: torch.Tensor) -> None:
     bits = s.view(torch.int32)
     exp = (bits >> 23) & 0xFF
     exact = ((bits & 0x807FFFFF) == 0) & (exp > 0) & (exp < 255)
-    assert bool(exact.all()), (
-        f"weight_scale: {int((~exact).sum())} of {s.numel()} block scales are not a positive "
-        "normal power of two (UE8M0); the scale layouts below would change their values"
-    )
+    # MV2-EXCEPTION(routing): FP8 block scale values are known only after reading the checkpoint
+    # tensors; V2 requires exact UE8M0 power-of-two scales (unlike V1 resmoothing), so decline here
+    # with an explicit ValueError.
+    if not bool(exact.all()):
+        raise ValueError(
+            f"weight_scale: {int((~exact).sum())} of {s.numel()} block scales are not a positive "
+            "normal power of two (UE8M0); the scale layouts below would change their values"
+        )
 
 
 def _deepgemm_sf(s: torch.Tensor, core) -> torch.Tensor:
@@ -226,22 +230,22 @@ def _deepgemm_sf(s: torch.Tensor, core) -> torch.Tensor:
 def block_sf(s: torch.Tensor, core) -> torch.Tensor:
     """An FP8 linear's block scales as stored, fp32 `[N/128, 1, K/128, 1]`: squeezed to the
     `[N/128, K/128]` grid, then in DeepGEMM's packed UE8M0 operand."""
-    assert s.dim() == 4 and s.shape[1] == 1 and s.shape[3] == 1, (
-        f"FP8 block scale stored as {tuple(s.shape)}, not [N/128, 1, K/128, 1]"
-    )
+    if not (s.dim() == 4 and s.shape[1] == 1 and s.shape[3] == 1):
+        raise ValueError(f"FP8 block scale stored as {tuple(s.shape)}, not [N/128, 1, K/128, 1]")
     return _deepgemm_sf(s.reshape(s.shape[0], s.shape[2]), core)
 
 
 def shared_scalar(t: tuple[torch.Tensor, ...], core) -> torch.Tensor:
     """One per-tensor scalar the checkpoint stores several times (`w1`'s and `w3`'s, or every
-    expert's of the window): asserted the same value everywhere, then that value."""
+    expert's of the window): verified equal everywhere, then that value."""
     first = t[0]
     if not first.is_meta:
         values = torch.stack(t)
-        assert bool((values == first).all()), (
-            f"{int((values != first).sum())} of {len(t)} copies of one shared scale differ from "
-            f"the first, {first.item()!r}"
-        )
+        if not bool((values == first).all()):
+            raise ValueError(
+                f"{int((values != first).sum())} of {len(t)} copies of one shared scale differ "
+                f"from the first, {first.item()!r}"
+            )
     return first
 
 
@@ -502,24 +506,30 @@ def _check_expert_scalars(scalars: dict[str, torch.Tensor], d) -> None:
         }
         for (proj, s), t in v.items():
             bad = (~(torch.isfinite(t) & (t > 0))).nonzero().flatten()
-            assert bad.numel() == 0, (
-                f"layers.{i}: {proj}.{s} of expert {int(bad[0])} is {t[bad[0]].item()!r}, "
-                "not a positive finite scale"
-            )
+            if bad.numel() != 0:
+                raise ValueError(
+                    f"layers.{i}: {proj}.{s} of expert {int(bad[0])} is {t[bad[0]].item()!r}, "
+                    "not a positive finite scale"
+                )
+        # MV2-EXCEPTION(routing): w1/w3 scalar equality and layer-wide input_scale uniformity
+        # required by the fused NVFP4 MoE runner are known only after reading the checkpoint
+        # scalars; decline an incompatible checkpoint here with an explicit ValueError.
         for s in EXPERT_SCALARS:
             bad = (v["w1", s] != v["w3", s]).nonzero().flatten()
-            assert bad.numel() == 0, (
-                f"layers.{i}: w1 and w3 {s} differ on {bad.numel()} of {len(experts)} experts, "
-                f"first expert {int(bad[0])}: {v['w1', s][bad[0]].item()!r} vs "
-                f"{v['w3', s][bad[0]].item()!r}"
-            )
+            if bad.numel() != 0:
+                raise ValueError(
+                    f"layers.{i}: w1 and w3 {s} differ on {bad.numel()} of {len(experts)} experts, "
+                    f"first expert {int(bad[0])}: {v['w1', s][bad[0]].item()!r} vs "
+                    f"{v['w3', s][bad[0]].item()!r}"
+                )
         for proj in ("w1", "w2"):
             isc = v[proj, "input_scale"]
             bad = (isc != isc[0]).nonzero().flatten()
-            assert bad.numel() == 0, (
-                f"layers.{i}: {proj}.input_scale is not one value over the experts: expert "
-                f"{int(bad[0])} stores {isc[bad[0]].item()!r}, expert 0 {isc[0].item()!r}"
-            )
+            if bad.numel() != 0:
+                raise ValueError(
+                    f"layers.{i}: {proj}.input_scale is not one value over the experts: expert "
+                    f"{int(bad[0])} stores {isc[bad[0]].item()!r}, expert 0 {isc[0].item()!r}"
+                )
 
 
 def _read_scalars(keys: list[str], weights, shards) -> dict[str, torch.Tensor]:
@@ -831,8 +841,15 @@ class MistralLarge4Weights(ABC):
                 if transform is not None:
                     # A column shard is a strided view: make it dense before a transform reads it.
                     src = transform(src.to(dst.device, non_blocking=True).contiguous(), core)
-            assert tuple(dst.shape) == tuple(src.shape), (ckpt, tuple(dst.shape), tuple(src.shape))
-            assert src.dtype == dst.dtype, (ckpt, src.dtype, dst.dtype)
+            if tuple(dst.shape) != tuple(src.shape):
+                raise ValueError(
+                    f"checkpoint tensor {ckpt!r} has shape {tuple(src.shape)}, "
+                    f"expected {tuple(dst.shape)}"
+                )
+            if src.dtype != dst.dtype:
+                raise ValueError(
+                    f"checkpoint tensor {ckpt!r} has dtype {src.dtype}, expected {dst.dtype}"
+                )
             dst.copy_(src, non_blocking=True)
             consumed.update(_keys(ckpt))
 
@@ -849,7 +866,8 @@ class MistralLarge4Weights(ABC):
         plan.append((model.lm_head.weight, "output.weight", None, None, self.lm_head_shard(d)))
         scalar_keys = _expert_scalar_keys(d)
         for key in (*(k for row in plan for k in _keys(row[1])), *scalar_keys):
-            assert key in weights, f"checkpoint key missing: {key}"
+            if key not in weights:
+                raise ValueError(f"checkpoint key missing: {key}")
         if shards is None:
             shards = _shard_files(core, weights)
         scalars = _read_scalars(scalar_keys, weights, shards)
@@ -895,10 +913,12 @@ class MistralLarge4Weights(ABC):
             torch.cuda.synchronize()
         leftover = set(weights.keys()) - consumed
         expected = self.expected_unconsumed(core, weights)
-        assert leftover == set(expected), (
-            "checkpoint coverage: unexpected "
-            f"{sorted(leftover - set(expected))[:8]}, missed {sorted(set(expected) - leftover)[:8]}"
-        )
+        if leftover != set(expected):
+            raise ValueError(
+                "checkpoint coverage: unexpected "
+                f"{sorted(leftover - set(expected))[:8]}, "
+                f"missed {sorted(set(expected) - leftover)[:8]}"
+            )
         not_loaded = collections.Counter(expected.values())
         logger.info(
             f"modeling_v2 weights: {len(consumed)} checkpoint tensors loaded "
