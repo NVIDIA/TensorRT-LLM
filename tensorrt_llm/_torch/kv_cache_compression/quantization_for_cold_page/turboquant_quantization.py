@@ -39,6 +39,11 @@ _INSTANCE_WIDTH = 256
 _BIT_PLANES = {1: (1, 0), 2: (2, 0), 3: (2, 1), 4: (4, 0)}
 _SUPPORTED_BITS = (2, 3, 4)
 _LUT_STRIDE = 16  # fp32 entries per codebook in the kernels' centroid table (LUT_STRIDE)
+#: Version of the encoded page layout this codec writes, its `cold_page_format_version`. Bump it
+#: with any change that makes a page encoded before it decode differently (the bit planes, the
+#: norms, the rotation or codebooks derived from the seed), so a store that outlives a server never
+#: mixes the two.
+_COLD_PAGE_FORMAT_VERSION = 1
 # A 64-bit stand-in for the KVCM addresses when kernels are compiled ahead of use.
 _ADDRESS = 1 << 40
 
@@ -292,6 +297,9 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
     _FORMAT_NAME = "TurboQuant"
     _RANGE_ALIGNMENT = 16
     _RANGE_ALIGNMENT_UNIT = "TurboQuant rotation pieces"
+    # The rotation is drawn on the CPU from `turboquant_seed` and the codebooks follow from the
+    # bits, so the config names the encoding with no runtime state to add.
+    cold_page_format_version = _COLD_PAGE_FORMAT_VERSION
 
     def __init__(
         self,
