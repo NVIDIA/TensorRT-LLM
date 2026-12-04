@@ -84,6 +84,51 @@ def test_lora_config_uses_restricted_serialization():
     assert restored == config
 
 
+@pytest.mark.parametrize(
+    "old_module, new_module, name",
+    [
+        (
+            "tensorrt_llm.executor.postproc_worker",
+            "tensorrt_llm.llmapi.engine_client.postproc_worker",
+            "PostprocWorker.Input",
+        ),
+        (
+            "tensorrt_llm.executor.result",
+            "tensorrt_llm.llmapi.engine_client.result",
+            "GenerationResult",
+        ),
+        (
+            "tensorrt_llm.llmapi.mpi_session",
+            "tensorrt_llm.executor.mpi_session",
+            "RemoteTask",
+        ),
+    ],
+)
+def test_moved_classes_use_restricted_serialization(old_module: str,
+                                                    new_module: str,
+                                                    name: str) -> None:
+    from importlib import import_module
+    from operator import attrgetter
+
+    expected = attrgetter(name)(import_module(new_module))
+    approved = serialization.BASE_EXAMPLE_CLASSES
+
+    # Protocol 4 GLOBAL references can contain a qualified class name.
+    legacy_global = b"\x80\x04c" + f"{old_module}\n{name}\n.".encode("ascii")
+    assert serialization.loads(legacy_global,
+                               approved_imports=approved) is expected
+    assert serialization.loads(serialization.dumps(expected),
+                               approved_imports=approved) is expected
+
+    with pytest.raises(ValueError, match="is not allowed"):
+        serialization.loads(legacy_global,
+                            approved_imports={new_module: [name]})
+    with pytest.raises(ValueError, match="is not allowed"):
+        serialization.loads(legacy_global,
+                            approved_imports=approved,
+                            disallowed_imports={new_module: [name]})
+
+
 def test_serialization_disallowed_class():
     obj = TestClass("test")
     a = serialization.dumps(obj)
