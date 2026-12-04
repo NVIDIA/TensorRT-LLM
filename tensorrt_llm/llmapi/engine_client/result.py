@@ -18,28 +18,29 @@ import torch
 
 from tensorrt_llm.llmapi import tracing
 
-from .._utils import nvtx_range_debug
-from ..bindings import executor as tllm
-from ..disaggregated_params import DisaggregatedParams
-from ..llmapi.tracer import global_tracer
-from ..llmapi.utils import AsyncQueue, print_traceback_on_error
-from ..logger import logger
-from ..metrics import MetricNames, RequestEventTiming
-from ..metrics.perf import (FINISH_REASON_LABEL, PerfMetricsCollector,
-                            PerfMetricsRecord)
-from ..metrics.perf_utils import \
+from ..._utils import nvtx_range_debug
+from ...bindings import executor as tllm
+from ...disaggregated_params import DisaggregatedParams
+from ...executor.logprobs import (Logprob, LogProbsResult, SimpleTokenLogprobs,
+                                  TokenLogprobs, compute_prompt_logprobs,
+                                  prompt_logprobs_from_reduced,
+                                  reduce_prompt_logprobs)
+from ...executor.utils import (EngineDeadError, ErrorResponse, ResponseWrapper,
+                               _build_perf_metrics_dict, get_metrics_dict,
+                               has_event_loop, is_llm_response)
+from ...logger import logger
+from ...metrics import MetricNames, RequestEventTiming
+from ...metrics.perf import (FINISH_REASON_LABEL, PerfMetricsCollector,
+                             PerfMetricsRecord)
+from ...metrics.perf_utils import \
     process_req_perf_metrics as _process_req_perf_metrics
-from ..sampling_params import LogprobParams, SamplingParams
-from .logprobs import (Logprob, LogProbsResult, SimpleTokenLogprobs,
-                       TokenLogprobs, compute_prompt_logprobs,
-                       prompt_logprobs_from_reduced, reduce_prompt_logprobs)
+from ...sampling_params import LogprobParams, SamplingParams
+from ..tracer import global_tracer
+from ..utils import AsyncQueue, print_traceback_on_error
 from .postprocessor_hook import (PostProcessorHook, apply_post_processor_hook,
                                  end_post_processor_hook)
-from .utils import (EngineDeadError, ErrorResponse, ResponseWrapper,
-                    _build_perf_metrics_dict, get_metrics_dict, has_event_loop,
-                    is_llm_response)
 
-# Re-exported for callers that import these extracted definitions from executor.result.
+# Re-export the shared logprob types from the result module.
 _REEXPORTS = (
     LogProbsResult,
     compute_prompt_logprobs,
@@ -49,9 +50,9 @@ _REEXPORTS = (
 )
 
 if TYPE_CHECKING:
+    from ...executor.request import GenerationRequest, PostprocParams
     from .executor import GenerationExecutor
     from .postproc_worker import PostprocWorker
-    from .request import GenerationRequest, PostprocParams
 
 __all__ = [
     "CompletionOutput",
@@ -1370,7 +1371,7 @@ class GenerationResult(GenerationResultBase):
                 The timeout is a total budget across all streaming steps, not per-step.
 
         Returns:
-            tensorrt_llm.executor.result.GenerationResult: generation result.
+            tensorrt_llm.llmapi.engine_client.result.GenerationResult: generation result.
 
         Raises:
             TimeoutError: If the request does not complete within `timeout` seconds. Bounding the
@@ -1394,7 +1395,7 @@ class GenerationResult(GenerationResultBase):
         """Wait for the completion of the request, and return the result.
 
         Returns:
-            tensorrt_llm.executor.result.GenerationResult: generation result.
+            tensorrt_llm.llmapi.engine_client.result.GenerationResult: generation result.
         """
         if self._terminal_error is not None:
             raise self._terminal_error
