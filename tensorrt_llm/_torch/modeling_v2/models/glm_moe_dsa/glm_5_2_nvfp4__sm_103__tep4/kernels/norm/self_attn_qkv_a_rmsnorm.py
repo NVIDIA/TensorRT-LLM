@@ -262,6 +262,13 @@ def _qkv_a_rmsnorm_kernel(
             cute.arch.griddepcontrol_launch_dependents()
 
 
+_qkv_a_rmsnorm_kernel.set_name_prefix(
+    _qkv_a_rmsnorm_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def _launch_qkv_a_rmsnorm(
     q_input: cute.Tensor,
@@ -475,6 +482,13 @@ def _qkv_a_rmsnorm_kernel_q8(
             cute.arch.griddepcontrol_launch_dependents()
 
 
+_qkv_a_rmsnorm_kernel_q8.set_name_prefix(
+    _qkv_a_rmsnorm_kernel_q8.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def _launch_qkv_a_rmsnorm_q8(
     q_input: cute.Tensor,
@@ -676,6 +690,13 @@ def _qkv_a_rmsnorm_kernel_warp_row(
             cute.arch.griddepcontrol_launch_dependents()
 
 
+_qkv_a_rmsnorm_kernel_warp_row.set_name_prefix(
+    _qkv_a_rmsnorm_kernel_warp_row.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def _launch_qkv_a_rmsnorm_warp_row(
     q_input: cute.Tensor,
@@ -805,6 +826,13 @@ def _qkv_a_rmsnorm_kernel_warp_row_q8(
     if cutlass.const_expr(use_pdl):
         if tidx == 0:
             cute.arch.griddepcontrol_launch_dependents()
+
+
+_qkv_a_rmsnorm_kernel_warp_row_q8.set_name_prefix(
+    _qkv_a_rmsnorm_kernel_warp_row_q8.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.jit
@@ -1245,6 +1273,13 @@ def _qkv_a_rmsnorm_kernel_warp_row_q8_ctx(
             cute.arch.griddepcontrol_launch_dependents()
 
 
+_qkv_a_rmsnorm_kernel_warp_row_q8_ctx.set_name_prefix(
+    _qkv_a_rmsnorm_kernel_warp_row_q8_ctx.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def _launch_qkv_a_rmsnorm_warp_row_q8_ctx(
     q_input: cute.Tensor,
@@ -1635,6 +1670,13 @@ def _qkv_a_rmsnorm_kernel_warp_row_q8_ctx_ilp(
     if cutlass.const_expr(use_pdl):
         if tidx == 0:
             cute.arch.griddepcontrol_launch_dependents()
+
+
+_qkv_a_rmsnorm_kernel_warp_row_q8_ctx_ilp.set_name_prefix(
+    _qkv_a_rmsnorm_kernel_warp_row_q8_ctx_ilp.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.jit

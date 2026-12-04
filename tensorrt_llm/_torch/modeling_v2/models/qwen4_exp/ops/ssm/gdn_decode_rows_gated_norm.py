@@ -666,6 +666,13 @@ class _GdnRowsKernel:
         _st_bf16(out_base + (cutlass.Int64(row) * s_out + hv * self.v + v0 + jl) * 2, own, y)
 
 
+_GdnRowsKernel.kernel.set_name_prefix(
+    _GdnRowsKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 _COMPILED: dict = {}
 
 

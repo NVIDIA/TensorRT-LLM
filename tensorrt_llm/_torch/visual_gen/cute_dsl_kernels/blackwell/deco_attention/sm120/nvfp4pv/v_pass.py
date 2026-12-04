@@ -27,6 +27,8 @@ from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass.cute.typing import Float8E4M3FN
 from cutlass.utils import SmemAllocator
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ...common.dsl import FPRoundingMode, SaturationMode, cvt_f32x2_to_f8x2
 from ...common.expmath import RN, bf16x2, pow2_ceil, u2f
 from ...common.mem import gptr, load_vector, sptr, store_vector
@@ -314,6 +316,9 @@ def basis_kernel(
     )
 
 
+set_attention_kernel_name(basis_kernel, family="DecoAttention", variant="sm120_nvfp4pv")
+
+
 @cute.kernel
 def v_kernel(
     v_p: Int64,
@@ -384,3 +389,6 @@ def v_kernel(
             s2 = load_vector(sptr(Uint32, sfs + tid * 8, 8), 2)
             store_vector(gptr(Uint32, img + v_scale_off(tid), 8), s2, cop="cs")
         cute.arch.sync_threads()
+
+
+set_attention_kernel_name(v_kernel, family="DecoAttention", variant="sm120_nvfp4pv")

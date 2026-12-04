@@ -459,6 +459,13 @@ class VcKvPass1(_Shape):
         )
 
 
+VcKvPass1.kernel.set_name_prefix(
+    VcKvPass1.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 class VcKvPass2(_Shape):
     @cute.kernel
     def kernel(
@@ -690,6 +697,13 @@ class VcKvPass2(_Shape):
             smem=_THREADS * _ROWS_PER_THREAD * 4,
             stream=stream,
         )
+
+
+VcKvPass2.kernel.set_name_prefix(
+    VcKvPass2.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 class VcQKPass(_Shape):
@@ -936,6 +950,13 @@ class VcQKPass(_Shape):
         )
 
 
+VcQKPass.kernel.set_name_prefix(
+    VcQKPass.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 class VcSelectPass(_Shape):
     """The ``repair_tokens`` tokens of largest residual energy per sequence.
 
@@ -1076,6 +1097,13 @@ class VcSelectPass(_Shape):
         )
 
 
+VcSelectPass.kernel.set_name_prefix(
+    VcSelectPass.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 class VcRepairRowsPass(_Shape):
     """The repair tiles and the padding after the shifted tail.
 
@@ -1198,6 +1226,13 @@ class VcRepairRowsPass(_Shape):
             smem=0,
             stream=stream,
         )
+
+
+VcRepairRowsPass.kernel.set_name_prefix(
+    VcRepairRowsPass.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 def _fake1d(dtype, align=32):

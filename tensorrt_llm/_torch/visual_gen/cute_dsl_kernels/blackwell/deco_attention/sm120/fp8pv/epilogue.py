@@ -28,6 +28,8 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import BFloat16, Float32, Int32, Int64
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ...common.expmath import RN
 from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
 from ..valid_len import valid_len
@@ -204,3 +206,6 @@ def merge_partial_kernel(
             _merge_rows(
                 part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, split, S, H, nv
             )
+
+
+set_attention_kernel_name(merge_partial_kernel, family="DecoAttention")

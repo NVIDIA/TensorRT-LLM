@@ -21,6 +21,8 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.utils import SmemAllocator
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ...common.expmath import e4m3x4, f2u, pow2_ceil_448, u2f, warp_max
 from ...common.mem import gptr, load_vector, sptr, store_vector
 from .basis import bf16_f32
@@ -112,3 +114,6 @@ def encode_kernel(
         else:
             ktile = ksf_p + Int64(li // TILE_CHUNKS) * tile_pitch
             store_vector(gptr(Uint32, ktile + (li % TILE_CHUNKS) * 8, 8), (lo, hi))
+
+
+set_attention_kernel_name(encode_kernel, family="DecoAttention", variant="sm120_prep")

@@ -208,6 +208,13 @@ class _RowBitsKernel:
                 mBits[row, w] = words[w]
 
 
+_RowBitsKernel.kernel.set_name_prefix(
+    f"{_RowBitsKernel.kernel.__qualname__.replace('.', '_')}_prefill",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 _ROW_BITS: dict = {}
 
 

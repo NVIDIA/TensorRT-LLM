@@ -463,6 +463,13 @@ def plan_4x_kernel(
         mPlan_i[tables + cutlass.Int32(4) * task_capacity + task_idx] = cutlass.Int32(0)
 
 
+plan_4x_kernel.set_name_prefix(
+    plan_4x_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 def ctm_bool(value):
     """cutlass.Boolean from a dynamic comparison (keeps the kernel body readable)."""
     return cutlass.Boolean(value)

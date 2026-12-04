@@ -1058,6 +1058,13 @@ class KdaConv:
         )
 
 
+KdaConv.kernel.set_name_prefix(
+    f"{KdaConv.kernel.__qualname__.replace('.', '_')}_kimi_k31_sm107",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 MAX_GRID_YZ = 65535  # grid.y/z launch limit; the kernel grid-strides past it
 FORCE_L = 32
 FORCE_D = 8

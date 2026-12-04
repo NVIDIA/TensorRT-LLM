@@ -38,6 +38,8 @@ from cutlass.cutlass_dsl import T as dsl_types
 from cutlass.cutlass_dsl import T as mlir_types
 from cutlass.cutlass_dsl import dsl_user_op
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from . import gvr_topk_decode_self_sampling as gvr
 from .gvr_topk_decode_self_sampling_host import PCW_VECTOR_ELEMENTS
 
@@ -1773,6 +1775,9 @@ class GvrPackedClampWindowKernel:
                 smem=shared_bytes,
                 min_blocks_per_mp=self.minb,
             )
+
+
+set_attention_kernel_name(GvrPackedClampWindowKernel.kern)
 
 
 __all__ = [

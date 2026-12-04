@@ -2645,6 +2645,13 @@ class GvrMainKernel:
         ).launch(grid=(R, b, 1), block=(self.blk, 1, 1), stream=stream, min_blocks_per_mp=self.minb)
 
 
+GvrMainKernel.kern.set_name_prefix(
+    f"{GvrMainKernel.kern.__qualname__.replace('.', '_')}_glm_sm107_balanced",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 _COMPILE_CACHE = {}
 
 

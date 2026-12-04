@@ -5,6 +5,7 @@ indices into one logical G256 stream.  Per-column additive masks are built once
 in shared memory and reused by the approximate and exact score paths.
 """
 
+import inspect
 import math
 import cuda.bindings.driver as cuda
 import cutlass
@@ -1545,6 +1546,15 @@ def _sol_attn_sm100_bf16_kernel(
 
     cute.arch.barrier()
     tmem.free(tmem_ptr)
+
+
+# CuTe DSL 4.5 accepts only a name prefix.
+if "keep_mangled_name" in inspect.signature(_sol_attn_sm100_bf16_kernel.set_name_prefix).parameters:
+    _sol_attn_sm100_bf16_kernel.set_name_prefix(
+        _sol_attn_sm100_bf16_kernel.__name__,
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
 
 @cute.jit

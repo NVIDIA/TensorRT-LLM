@@ -558,6 +558,13 @@ def glm52_self_attn_prefill_mla_rope_append_fp8q_kernel(
                 )
 
 
+glm52_self_attn_prefill_mla_rope_append_fp8q_kernel.set_name_prefix(
+    glm52_self_attn_prefill_mla_rope_append_fp8q_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def _launch(
     fused_q: cute.Tensor,
@@ -812,6 +819,13 @@ def glm52_self_attn_prefill_mla_rope_append_fp8q_par_kernel(
                     cutlass.Float32(c_vec[6]),
                     cutlass.Float32(c_vec[7]),
                 )
+
+
+glm52_self_attn_prefill_mla_rope_append_fp8q_par_kernel.set_name_prefix(
+    glm52_self_attn_prefill_mla_rope_append_fp8q_par_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.jit

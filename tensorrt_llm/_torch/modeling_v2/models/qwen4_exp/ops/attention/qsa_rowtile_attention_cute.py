@@ -1246,6 +1246,13 @@ class _RowtileAttentionKernel:
             item = self.read_item(n, sch_full, sch_val)
 
 
+_RowtileAttentionKernel.kernel.set_name_prefix(
+    _RowtileAttentionKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @functools.lru_cache(maxsize=None)
 def _compiled(group_size: int, rows_per_tile: int, tokens_per_block: int, use_pdl: bool):
     kernel = _RowtileAttentionKernel(

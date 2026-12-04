@@ -678,6 +678,13 @@ def _mla_rope_generation_kernel(
         prims.griddepcontrol(prims.GridDepAction.WAIT)
 
 
+_mla_rope_generation_kernel.set_name_prefix(
+    _mla_rope_generation_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def _launch_mla_rope_generation(
     fused_q: cute.Tensor,

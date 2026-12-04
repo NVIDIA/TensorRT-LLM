@@ -54,6 +54,7 @@ from cutlass.experimental.task_scheduling.schedule_builder import domain_loop, s
 from cutlass.experimental.task_scheduling.task import Task
 from cutlass.experimental.task_scheduling.task_manager import TaskManager
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
 from tensorrt_llm._torch.attention.backends.prims_ts.kernels.placeholder_helpers import (
     _placeholder_smem_array,
 )
@@ -978,6 +979,9 @@ def qsa_index_scores_kernel(
     _run(task_manager, warp_idx, tmem_ptr_i32, tmem_cols(rows_per_tile))
 
 
+set_attention_kernel_name(qsa_index_scores_kernel)
+
+
 META_THREADS = 128
 
 
@@ -1046,6 +1050,9 @@ def qsa_index_tiles_kernel(
             if idx < num_requests:
                 tile_meta[num_requests + idx] = value + carry
             carry = carry + total
+
+
+set_attention_kernel_name(qsa_index_tiles_kernel)
 
 
 @cute.jit

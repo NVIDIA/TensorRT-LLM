@@ -239,6 +239,13 @@ class K31DraftMlaCtxNormRoPEKernel:
                 )
 
 
+K31DraftMlaCtxNormRoPEKernel.kernel.set_name_prefix(
+    K31DraftMlaCtxNormRoPEKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 class K31DraftMlaCtxNormRoPEStoreKernel(K31DraftMlaCtxNormRoPEKernel):
     """:class:`K31DraftMlaCtxNormRoPEKernel` storing straight into the paged latent pool: row ``r`` of the
     work (layer ``r // N``, token ``r % N``) goes to ``pool[layer, rows[token]]`` (``page * page_size +
@@ -330,6 +337,13 @@ class K31DraftMlaCtxNormRoPEStoreKernel(K31DraftMlaCtxNormRoPEKernel):
                 self._put(
                     pool, layer, dest, self.norm_dim + pair * 2 + 1, imag * cos + real * sin, kept
                 )
+
+
+K31DraftMlaCtxNormRoPEStoreKernel.kernel.set_name_prefix(
+    K31DraftMlaCtxNormRoPEStoreKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 class K31DraftMlaBlockRoPEKernel:
@@ -471,6 +485,13 @@ class K31DraftMlaBlockRoPEKernel:
                 self._store(
                     pool, page, offset, self.norm_dim + pair * 2 + 1, imag * cos + real * sin
                 )
+
+
+K31DraftMlaBlockRoPEKernel.kernel.set_name_prefix(
+    K31DraftMlaBlockRoPEKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 #: Largest finite FP8 E4M3 value: the drafter's FP8 latents saturate there.

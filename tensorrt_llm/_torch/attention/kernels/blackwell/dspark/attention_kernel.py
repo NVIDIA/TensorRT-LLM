@@ -42,6 +42,8 @@ from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
 from cutlass.cutlass_dsl import BaseDSL
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 try:
     from cutlass import memory as cutlass_memory
 except ImportError:
@@ -2709,3 +2711,6 @@ class DSparkAttentionKernel:
     ):
         """Build scheduler state supplied by the concrete attention specialization."""
         raise NotImplementedError
+
+
+set_attention_kernel_name(DSparkAttentionKernel.kernel)

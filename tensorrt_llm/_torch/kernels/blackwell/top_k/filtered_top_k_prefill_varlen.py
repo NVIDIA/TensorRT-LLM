@@ -21,6 +21,7 @@ import cutlass.utils as utils
 import torch
 from cutlass.torch import dtype as torch_dtype
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
 from tensorrt_llm._torch.kernels.blackwell.utils import (
     TRTLLM_ENABLE_PDL,
     griddepcontrol_launch_dependents,
@@ -242,6 +243,9 @@ class FilteredTopKKernelVarlenPrefill(FilteredTopKKernelVarlen):
             use_pdl=TRTLLM_ENABLE_PDL,
             min_blocks_per_mp=min_blocks_per_mp,
         )
+
+
+set_attention_kernel_name(FilteredTopKKernelVarlenPrefill.filtered_topk_kernel)
 
 
 def _next_positive_power_of_2(x: int) -> int:

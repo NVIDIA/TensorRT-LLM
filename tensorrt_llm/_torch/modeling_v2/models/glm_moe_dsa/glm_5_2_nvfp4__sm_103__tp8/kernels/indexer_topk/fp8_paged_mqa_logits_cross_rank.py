@@ -1804,3 +1804,10 @@ class FP8MQALogitsCPKernel:
 
         else:
             cute.arch.warpgroup_reg_dealloc(24)
+
+
+FP8MQALogitsCPKernel.kernel.set_name_prefix(
+    FP8MQALogitsCPKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

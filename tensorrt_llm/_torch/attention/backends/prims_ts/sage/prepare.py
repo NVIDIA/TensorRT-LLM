@@ -340,4 +340,11 @@ class _PrepareSageScales:
                 )
 
 
+_PrepareSageScales.kernel.set_name_prefix(
+    _PrepareSageScales.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 __all__ = ["_PrepareSageScales"]

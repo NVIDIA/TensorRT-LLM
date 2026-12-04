@@ -123,6 +123,8 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import BaseDSL, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from .mqa_logits_util import atom_token_offset, atom_tokens_after, is_uneven_split
 
 # CuTe DSL CUDA 13 validates rounding modes as string literals. The string
@@ -2771,6 +2773,9 @@ class FP8MQALogitsKernel:
 
         else:
             cute.arch.warpgroup_reg_dealloc(24)
+
+
+set_attention_kernel_name(FP8MQALogitsKernel.kernel)
 
 
 class FP8MQALogitsFusedWeightScaleKernel(FP8MQALogitsKernel):

@@ -67,6 +67,13 @@ class ShortDomainSetup:
             queue[queue.shape[0] - 1] = 0
 
 
+ShortDomainSetup.kernel.set_name_prefix(
+    ShortDomainSetup.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 class ShortDomainFP8(ShortDomainSetup):
     @cute.jit
     def __call__(self, k, scales, q, weights, logits, starts, ends,

@@ -321,6 +321,13 @@ class _InspectBlockSparseBsr:
         self._launch(block_indptr, block_indices, seq_lens_kv, summary, stream)
 
 
+_InspectBlockSparseBsr.kernel.set_name_prefix(
+    _InspectBlockSparseBsr.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 class _InspectPagedKvMetadata:
     """Validate live lengths and page-table rows with one warp per request."""
 
@@ -420,6 +427,13 @@ class _InspectPagedKvMetadata:
                 sem="relaxed",
                 scope="gpu",
             )
+
+
+_InspectPagedKvMetadata.kernel.set_name_prefix(
+    _InspectPagedKvMetadata.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 class _InspectPagedBlockSparseMetadata:

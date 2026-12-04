@@ -8,6 +8,8 @@ from typing import Optional
 import cutlass
 import cutlass.cute as cute
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 try:
     from cuda.bindings import driver as cuda
 except ImportError:
@@ -259,6 +261,9 @@ class DSparkRMSNormRoPEKernel:
             dst[real_dim + 1] = (imag * cos + real * sin).to(dst.element_type)
 
 
+set_attention_kernel_name(DSparkRMSNormRoPEKernel.kernel)
+
+
 class DSparkRMSNormRoPECacheWriteKernel(DSparkRMSNormRoPEKernel):
     """Apply RMSNorm/RoPE and scatter each row into the rolling KV cache."""
 
@@ -318,6 +323,9 @@ class DSparkRMSNormRoPECacheWriteKernel(DSparkRMSNormRoPEKernel):
             cache_seqs[row] = cache_seq
 
 
+set_attention_kernel_name(DSparkRMSNormRoPECacheWriteKernel.kernel)
+
+
 class DSparkRMSNormRoPEDraftBlockKernel(DSparkRMSNormRoPEKernel):
     """Apply RMSNorm/RoPE and materialize a fixed-size zero-padded draft block."""
 
@@ -368,6 +376,9 @@ class DSparkRMSNormRoPEDraftBlockKernel(DSparkRMSNormRoPEKernel):
                 for item in cutlass.range_constexpr(self.elements_per_thread):
                     dim = tidx + item * self.num_threads
                     output[batch, pad_row, dim] = cutlass.BFloat16(0.0)
+
+
+set_attention_kernel_name(DSparkRMSNormRoPEDraftBlockKernel.kernel)
 
 
 class DSparkBackfillKernel(DSparkRMSNormRoPEKernel):
@@ -423,6 +434,9 @@ class DSparkBackfillKernel(DSparkRMSNormRoPEKernel):
                 position,
                 windows[slot, stage, position % self.window_size, None],
             )
+
+
+set_attention_kernel_name(DSparkBackfillKernel.kernel)
 
 
 class DSparkRMSNormFP8QuantKernel:
@@ -517,6 +531,9 @@ class DSparkRMSNormFP8QuantKernel:
                     )
                     for replica in cutlass.range_constexpr(4):
                         output_scale[scale_offset + replica] = scale_byte
+
+
+set_attention_kernel_name(DSparkRMSNormFP8QuantKernel.kernel)
 
 
 class DSparkConcatFP8QuantKernel:
@@ -617,6 +634,9 @@ class DSparkConcatFP8QuantKernel:
                     output_scale[scale_offset + replica] = scale_byte
 
 
+set_attention_kernel_name(DSparkConcatFP8QuantKernel.kernel)
+
+
 class DSparkPagedBackfillKernel(DSparkRMSNormRoPEKernel):
     """Normalize and rotate accepted tokens directly into each stage's managed pages."""
 
@@ -684,6 +704,9 @@ class DSparkPagedBackfillKernel(DSparkRMSNormRoPEKernel):
                         )
 
 
+set_attention_kernel_name(DSparkPagedBackfillKernel.kernel)
+
+
 class DSparkRMSNormRoPEPageWriteKernel(DSparkRMSNormRoPEKernel):
     """Apply RMSNorm/RoPE and write each valid row directly into its managed page."""
 
@@ -740,3 +763,6 @@ class DSparkRMSNormRoPEPageWriteKernel(DSparkRMSNormRoPEKernel):
             self.store_normalized_row(
                 x, row, weight, freqs, row, kv_cache[cutlass.Int64(page), cache_pos, None]
             )
+
+
+set_attention_kernel_name(DSparkRMSNormRoPEPageWriteKernel.kernel)

@@ -1395,6 +1395,13 @@ def kda_decode_mtp_v2_kernel(
         cute.arch.cp_async_bulk_wait_group(0, read=True)
 
 
+kda_decode_mtp_v2_kernel.set_name_prefix(
+    f"{kda_decode_mtp_v2_kernel.__name__}_kimi_k31",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 # ---------------------------------------------------------------------------------------------
 # Host side
 # ---------------------------------------------------------------------------------------------

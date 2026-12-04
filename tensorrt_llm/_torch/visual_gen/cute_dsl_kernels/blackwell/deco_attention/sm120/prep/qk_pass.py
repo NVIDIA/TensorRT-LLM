@@ -32,6 +32,8 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass.utils import SmemAllocator
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ...common.expmath import bf16x2, f2u, round_m3, warp_max
 from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
 from ...constants import E2M1_MAX, QK_CHANNELS, QK_SCALE_ATOMS, QPRE
@@ -464,3 +466,6 @@ def qk_kernel(
                 mv, cute.arch.load(sptr(Float32, red + (wi * 8 + tid) * 4), Float32)
             )
         cute.arch.store(gptr(Float32, gmax_p + (Int64(cta) * 8 + Int64(tid)) * 4), mv)
+
+
+set_attention_kernel_name(qk_kernel, family="DecoAttention", variant="sm120_prep")

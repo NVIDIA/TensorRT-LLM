@@ -64,6 +64,7 @@ from cutlass.cute.nvgpu.tcgen05 import find_tmem_tensor_col_offset
 from cutlass.cutlass_dsl import BaseDSL, T, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
 from tensorrt_llm._torch.kernels.blackwell.utils import (
     TRTLLM_ENABLE_PDL,
     griddepcontrol_launch_dependents,
@@ -4468,6 +4469,9 @@ class FP4MQALogitsKernel:
 
         else:
             cute.arch.warpgroup_reg_dealloc(24)
+
+
+set_attention_kernel_name(FP4MQALogitsKernel.kernel)
 
 
 # ---- FP4 quantization helpers ----------------------------------------------

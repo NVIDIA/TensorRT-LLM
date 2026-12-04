@@ -62,7 +62,7 @@ attribute; like the fused k entry it relies on kernel completion to release the 
 dependent (no explicit ``launch_dependents``).  The default builds the plain kernel.
 
 Kernel name:
-``glm_self_attn_indexer_q_side_fused_<neox|interleave>_rpb<N>_pdl<0|1>``.
+``indexer_q_side_fused_kernel_<neox|interleave>_rpb<N>_pdl<0|1>``.
 """
 
 from __future__ import annotations
@@ -95,7 +95,6 @@ _ALLOWED_ROWS_PER_BLOCK = (4, 8, 16, 32, 64)
 # What the GLM-5.2 forward passes (``modeling.py``: ``indexer_is_neox = not
 # indexer_rope_interleave``; the checkpoint sets ``indexer_rope_interleave: true``).
 CHECKPOINT_IS_NEOX = False
-KERNEL_NAME_PREFIX = "glm_self_attn_indexer_q_side_fused"
 
 
 @dataclass(frozen=True)
@@ -123,7 +122,7 @@ class QSideFusedConfig:
     @property
     def kernel_name(self) -> str:
         mode = "neox" if self.is_neox else "interleave"
-        name = f"{KERNEL_NAME_PREFIX}_{mode}_rpb{self.rows_per_block}_pdl{int(self.use_pdl)}"
+        name = f"{indexer_q_side_fused_kernel.__name__}_{mode}_rpb{self.rows_per_block}_pdl{int(self.use_pdl)}"
         return name if self.wq_pitch == _NUM_HEADS else f"{name}_wq{self.wq_pitch}"
 
 
@@ -542,7 +541,9 @@ def compile_indexer_q_side_fused(
     fake_weights = make_fake_compact_tensor(
         cutlass.Float32, (sym_tokens, _NUM_HEADS), stride_order=(1, 0), assumed_align=4
     )
-    indexer_q_side_fused_kernel.set_name_prefix(config.kernel_name, remove_cutlass_symbol=True)
+    indexer_q_side_fused_kernel.set_name_prefix(
+        config.kernel_name, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
     compiled = cute.compile(
         _launch_indexer_q_side_fused,
         fake_q,

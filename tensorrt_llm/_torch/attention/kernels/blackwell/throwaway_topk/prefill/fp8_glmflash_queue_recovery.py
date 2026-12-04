@@ -45,6 +45,7 @@
 
 Persistent CTAs share Q across KV tiles. TMA uses true operand extents,
 zero-filling ragged tiles; per-row visible bounds mask output stores."""
+
 from .. import memory as indexer_memory
 from .. import tensor_utils as indexer_tensor_utils
 from ..packed import fma_packed_f32x2 as indexer_fma_packed_f32x2
@@ -1907,6 +1908,13 @@ class FP8PrefillMQALogitsKernel:
 
         subset_barrier(barrier_id=14,number_of_threads=384)
         subset_barrier(barrier_id=14,number_of_threads=384)
+
+
+FP8PrefillMQALogitsKernel.kernel.set_name_prefix(
+    FP8PrefillMQALogitsKernel.kernel.__qualname__.replace(".", "_") + "_glmflash_queue_recovery",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 from .recovery_selection import finish_recovery, select_or_prepare_retry as select_candidates
 

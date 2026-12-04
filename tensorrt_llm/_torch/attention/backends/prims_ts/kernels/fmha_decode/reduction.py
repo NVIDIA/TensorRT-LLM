@@ -358,6 +358,13 @@ def decode_gen_separate_reduction_kernel(
     )
 
 
+decode_gen_separate_reduction_kernel.set_name_prefix(
+    f"PrimsTS_{decode_gen_separate_reduction_kernel.__name__}",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def _attention_sink_log2_lse(
     cfg: cutlass.Constexpr[FmhaDecodeConfig],
@@ -957,6 +964,13 @@ def decode_gen_parallel_separate_reduction_kernel(
     # Keep every peer CTA alive until rank zero has finished its DSMEM reads.
     prims.barrier_cluster_arrive_relaxed()
     prims.barrier_cluster_wait()
+
+
+decode_gen_parallel_separate_reduction_kernel.set_name_prefix(
+    f"PrimsTS_{decode_gen_parallel_separate_reduction_kernel.__name__}",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.jit

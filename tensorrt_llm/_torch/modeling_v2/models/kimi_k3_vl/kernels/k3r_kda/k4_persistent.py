@@ -1344,6 +1344,13 @@ def k4_persistent_kernel(
         o_store_prod.tail()
 
 
+k4_persistent_kernel.set_name_prefix(
+    k4_persistent_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 def make_host_fn(num_sm=148, has_snapshot=False):
     """Create one K4 host function for all runtime context batch sizes.
 

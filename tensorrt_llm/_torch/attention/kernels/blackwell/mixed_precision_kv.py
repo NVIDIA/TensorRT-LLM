@@ -18,6 +18,7 @@ from flashinfer.quantization.quantization_cute_dsl_utils import (
     process_nvfp4_block_half,
 )
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
 from tensorrt_llm.bindings import DataType
 
 
@@ -193,6 +194,9 @@ class _PagedMixedPrecisionKV:
                         group,
                         view_tile,
                     )
+
+
+set_attention_kernel_name(_PagedMixedPrecisionKV.convert_paged_kv)
 
 
 _LOW_PRECISION_CODECS = {DataType.NVFP4: _NVFP4Codec}

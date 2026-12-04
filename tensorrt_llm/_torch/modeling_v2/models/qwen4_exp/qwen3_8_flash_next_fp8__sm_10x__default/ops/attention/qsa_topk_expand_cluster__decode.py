@@ -461,6 +461,13 @@ class _TopkExpandClusterKernel:
                     mSel[row, col] = val
 
 
+_TopkExpandClusterKernel.kernel.set_name_prefix(
+    _TopkExpandClusterKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 #: Compiled launches; the row count is a runtime argument.
 _COMPILED: dict = {}
 _INDEX_TYPES = {torch.int32: cutlass.Int32, torch.int64: cutlass.Int64}

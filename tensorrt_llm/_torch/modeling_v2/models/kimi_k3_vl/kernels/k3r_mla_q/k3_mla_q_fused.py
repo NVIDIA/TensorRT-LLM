@@ -1437,6 +1437,13 @@ class K3MlaQFusedKernel:
             _stg_v4(out + Int64(16), *packed[4:])
 
 
+K3MlaQFusedKernel.kernel.set_name_prefix(
+    K3MlaQFusedKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 class K3MlaLatentRowKernel:
     """The latent row of the MLA KV half: ``out[t] = [rmsnorm(c_kv[t], w, eps) | k_pe[t]]`` for a
     512-wide ``c_kv`` and 64-wide ``k_pe`` (BF16), one warp per token, with the arithmetic of
@@ -1514,6 +1521,13 @@ class K3MlaLatentRowKernel:
                 _stg_v4(out + Int64(Int32(256 * b) + col) * 2, *y)
             if lane < Int32(ROPE_DIM // 8):
                 _stg_v4(out + Int64(Int32(KV_LORA_RANK) + col) * 2, *kpe)
+
+
+K3MlaLatentRowKernel.kernel.set_name_prefix(
+    K3MlaLatentRowKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # ---------------------------------------------------------------------------

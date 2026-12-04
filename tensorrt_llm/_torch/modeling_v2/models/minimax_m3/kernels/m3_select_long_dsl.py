@@ -318,6 +318,13 @@ class _SelectLongDslKernel:
         )
 
 
+_SelectLongDslKernel.kernel.set_name_prefix(
+    f"{_SelectLongDslKernel.kernel.__qualname__.replace('.', '_')}_m3",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 # The select reads its row's valid-block count before its grid wait instead of after it, which takes one dependent
 # global load off the post-wait path; the selection is unchanged bit for bit. Exact because the count
 # (MsaMetadata.msa_n_valid_blocks) is written only before the step's first layer, behind a plain launch

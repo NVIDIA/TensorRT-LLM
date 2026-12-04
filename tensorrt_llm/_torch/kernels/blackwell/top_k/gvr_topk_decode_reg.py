@@ -71,6 +71,8 @@ from cutlass.cute import runtime as _crt
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.utils.smem_allocator import SmemAllocator
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from .gvr_topk_decode_tp import (
     FLT_MAX,
     INF,
@@ -820,6 +822,9 @@ class GvrRegKernel(GvrTpKernel):
             stream=stream,
             min_blocks_per_mp=1,
         )
+
+
+set_attention_kernel_name(GvrRegKernel.gvr_reg_kernel)
 
 
 # ---------------------------------------------------------------------------

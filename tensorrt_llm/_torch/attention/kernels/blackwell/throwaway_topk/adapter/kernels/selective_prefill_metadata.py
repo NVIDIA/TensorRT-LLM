@@ -168,3 +168,15 @@ class SelectivePrefillMetadata:
             score_ends[row] = bound if bound - start > self.top_k else start
         if block == 0 and lane == 0:
             error[0] = error[0] | (bad * 16)
+
+
+SelectivePrefillMetadata.validate.set_name_prefix(
+    SelectivePrefillMetadata.validate.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+SelectivePrefillMetadata.publish.set_name_prefix(
+    SelectivePrefillMetadata.publish.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

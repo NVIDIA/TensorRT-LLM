@@ -852,6 +852,13 @@ class SharedQueryClusterKernel:
         _stamp(self.debug_ts, a_ts, bid, tid, 6)
 
 
+SharedQueryClusterKernel.kernel.set_name_prefix(
+    SharedQueryClusterKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 _COMPILED = {}
 
 

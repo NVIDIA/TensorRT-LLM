@@ -9,6 +9,8 @@ from cutlass.cute.nvgpu import warp
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cute.typing import AddressSpace
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 DIM = 128
 VEC = 8
 WVEC = VEC // 4
@@ -526,6 +528,9 @@ def _combined_kernel(
                     hv3 = hv0 + hvl3
                     eg = gGt[hv3, W - 1]
                     gGt[hv3, gj] = gGt[hv3, W + gj] - eg
+
+
+set_attention_kernel_name(_combined_kernel, family="GdnMtpCommit")
 
 
 @cute.jit

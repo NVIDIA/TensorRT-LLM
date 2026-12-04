@@ -2676,6 +2676,13 @@ class FP8MQALogitsKernel:
             cute.arch.warpgroup_reg_dealloc(24)
 
 
+FP8MQALogitsKernel.kernel.set_name_prefix(
+    f"{FP8MQALogitsKernel.kernel.__qualname__.replace('.', '_')}_kimi_k31_sm107",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 # ---- Runner and launchers (from cute_dsl_custom_ops.py; no torch op) ----------------------------------------
 
 

@@ -280,6 +280,13 @@ def glm52_prefill_act_quant_mxf8_kernel(
             (sf.iterator + off).store(cutlass.Uint8(sf_code))
 
 
+glm52_prefill_act_quant_mxf8_kernel.set_name_prefix(
+    glm52_prefill_act_quant_mxf8_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.kernel
 def glm52_prefill_act_quant_mxf8_rows_kernel(
     x: cute.Tensor,
@@ -328,6 +335,13 @@ def glm52_prefill_act_quant_mxf8_rows_kernel(
         (k_tile * grid_x + row_tile) * _THREADS + tidx,
         grid_x * grid_y * _THREADS,
     )
+
+
+glm52_prefill_act_quant_mxf8_rows_kernel.set_name_prefix(
+    glm52_prefill_act_quant_mxf8_rows_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.jit

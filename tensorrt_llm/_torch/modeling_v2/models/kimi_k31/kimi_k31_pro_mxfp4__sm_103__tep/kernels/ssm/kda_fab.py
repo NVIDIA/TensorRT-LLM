@@ -1019,6 +1019,13 @@ class K3KdaFabKernel(_FabTail):
                         )
 
 
+K3KdaFabKernel.kernel.set_name_prefix(
+    K3KdaFabKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 # ---------------------------------------------------------------------------
 # Host side
 # ---------------------------------------------------------------------------

@@ -2137,3 +2137,10 @@ def kda_decode_mtp_kernel(
             _, grid_n3, _ = cute.arch.grid_dim()
             tb3 = ((vh * HV + i_hv) * grid_n3 + i_n) * 64
             stage_timing[tb3 + 17] = t_exit - t_stage0
+
+
+kda_decode_mtp_kernel.set_name_prefix(
+    f"{kda_decode_mtp_kernel.__name__}_kimi_k3_vl",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

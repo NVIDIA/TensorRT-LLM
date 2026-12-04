@@ -47,6 +47,7 @@ import functools
 
 import torch
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._utils import is_blackwell_datacenter
 from tensorrt_llm.math_utils import ceil_div, pad_up
@@ -2563,6 +2564,8 @@ def _kernel_type():
                 x = fma_rn(c, a, -mul_rn(sn, b))
                 y = fma_rn(sn, a, mul_rn(c, b))
                 st_shared_b32(addr, bf16_pair(x, y))
+
+    set_attention_kernel_name(DirectSparseDecode.kernel)
 
     return DirectSparseDecode
 

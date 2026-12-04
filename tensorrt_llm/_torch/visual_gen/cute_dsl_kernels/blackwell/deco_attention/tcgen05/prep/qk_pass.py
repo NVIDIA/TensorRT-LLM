@@ -57,6 +57,8 @@ import cutlass.utils as utils
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass.cute.nvgpu import cpasync
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ... import target
 from ...common.dsl import Tcgen05Fence, tcgen05_fence
 from ...common.expmath import f2u, warp_max
@@ -816,3 +818,6 @@ def qk_kernel(
         RANK,
         lens if LENS else None,
     )
+
+
+set_attention_kernel_name(qk_kernel, family="DecoAttention", variant="tcgen05_prep")

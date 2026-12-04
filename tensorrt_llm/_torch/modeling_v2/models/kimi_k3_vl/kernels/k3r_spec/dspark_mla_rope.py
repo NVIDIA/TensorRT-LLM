@@ -139,6 +139,13 @@ class DSparkMlaCtxNormRoPEKernel:
                 )
 
 
+DSparkMlaCtxNormRoPEKernel.kernel.set_name_prefix(
+    DSparkMlaCtxNormRoPEKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 class DSparkMlaBlockRoPEKernel:
     """One drafter layer's block RoPE work in one launch, all loads up front.
 
@@ -281,3 +288,10 @@ class DSparkMlaBlockRoPEKernel:
                 pool[page, offset, self.norm_dim + pair * 2 + 1] = (imag * cos + real * sin).to(
                     pool.element_type
                 )
+
+
+DSparkMlaBlockRoPEKernel.kernel.set_name_prefix(
+    DSparkMlaBlockRoPEKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

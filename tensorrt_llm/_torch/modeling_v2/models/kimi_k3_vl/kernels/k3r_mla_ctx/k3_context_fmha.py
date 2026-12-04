@@ -3675,3 +3675,10 @@ class RubinFusedMultiHeadAttentionForward:
         except testing.CantImplementError:
             return False
         return True
+
+
+RubinFusedMultiHeadAttentionForward.kernel.set_name_prefix(
+    RubinFusedMultiHeadAttentionForward.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

@@ -1,9 +1,9 @@
 schema_version: 1
 vendors:
   flashinfer-kda-bt16:
-    url: https://github.com/flashinfer-ai/flashinfer.git
-    branch: main
-    commit: b8e81a7dae6c2aa5c9aa19c06e81e9a729271493
+    url: https://github.com/yuxianq/flashinfer.git
+    branch: attention-profiler-symbols-kda
+    commit: 44b96ad3e73bc8d501afbb292ef0b9b2308b0df7
     source: flashinfer/kda_kernels
     destination: tensorrt_llm/_torch/attention/kernels/blackwell/kimi_k3_kda
     include:
@@ -11,18 +11,18 @@ vendors:
     - kda_chunked_bt16_small_bh.py
     patch: 3rdparty/vendor_patches/flashinfer-kda-bt16.patch
     patch_digest: sha256:77729d1f7c3d29682d232e6128be8b1bfcb548cdcf54dd16995685d620a6eeea
-    digest: sha256-tree-v1:b5e8540bfd32251213a13d0aec255124a75606eb78cd1a9de5256a0062c9a9a9
+    digest: sha256-tree-v1:73ffe19181b3e01c0fa93ec5f0a58414e2e4ad292708fc5834d845bf2165eba7
   flashinfer-prims-ts:
-    url: https://github.com/bastianhagedorn/flashinfer.git
-    branch: trtllm-prims-ts-decode-corr-cluster-acquire-20261124b
-    commit: 9497c8892c3484fb4cc51badc41cc2b3ba58d39d
+    url: https://github.com/yuxianq/flashinfer.git
+    branch: attention-profiler-symbols-prims
+    commit: d0223c1e0214c34e28ad003d42fb26fd3b9e2975
     source: flashinfer/attention/prims_ts
     destination: tensorrt_llm/_torch/attention/backends/prims_ts
     include:
     - '**/*.py'
     patch: 3rdparty/vendor_patches/flashinfer-prims-ts.patch
     patch_digest: sha256:18c46484646256b4a77339187d2db1b43a836c622e6148e31275165b2c165eb2
-    digest: sha256-tree-v1:e00309733431b672a37363e0008db704a9e30f46b0a6f52a6e453910422625f9
+    digest: sha256-tree-v1:b4ab5ae5a3abaf6f77efae03794d5faff9cda3420da3b6c0cbc5a7bfae6ad934
   openengine-proto:
     url: https://github.com/ai-dynamo/openengine.git
     tag: v0.2.0
@@ -33,9 +33,9 @@ vendors:
     - '*.proto'
     digest: sha256-tree-v1:c6093919c372399915634b7d96b94d569162f6c24b9d7ceccd0a17073440409a
   sana-sol-attn:
-    url: https://github.com/NVlabs/Sana.git
-    branch: sol-engine
-    commit: 5fe5febdf0f59fee1c0b44a5ce6665df0dabd247
+    url: https://github.com/yuxianq/Sana.git
+    branch: attention-profiler-symbols-sol
+    commit: 06b97b088b0f608974e67b607013e481119e8802
     source: techniques/sparse_backends
     destination: tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell
     include:
@@ -47,4 +47,4 @@ vendors:
     - sol_attn/sm100/*
     patch: 3rdparty/vendor_patches/sana-sol-attn.patch
     patch_digest: sha256:0d66669021683773aff34533abaf8f200abd09e3af93d19eed0e2a2e04f2f980
-    digest: sha256-tree-v1:383f6085ca1bc2438e8d7d4796036af3a816dbfd396313704f7f4be2c06ac55b
+    digest: sha256-tree-v1:60294a770be2acd6123e99c29a26dbf9a5f89cedd428939568e8f4d2e44d17df

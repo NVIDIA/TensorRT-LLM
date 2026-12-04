@@ -27,6 +27,8 @@ import cutlass.cute as cute
 import cutlass.utils as utils
 from cutlass import Float32, Int32, Int64, Uint32
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ...common.expmath import bf16x2, e4m3x4, f2u, pow2_ceil_448, u2f, warp_max
 from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
 from ...constants import KEY_TILE, V_MEAN_HEADROOM
@@ -227,6 +229,9 @@ def v_scan_kernel(
     _v_scan_body(v, v_mean, gmax, S, H, VP, NB, nunits, lens if LENS else None)
 
 
+set_attention_kernel_name(v_scan_kernel, family="DecoAttention")
+
+
 @cute.kernel
 def v_encode_kernel(
     v: cute.Tensor,
@@ -243,3 +248,6 @@ def v_encode_kernel(
 ):
     """The encode (_v_encode_body); with LENS the call has valid prefix lengths, int32 [B] at the address lens."""
     _v_encode_body(v, v8, v_mean, gmax, S, H, VP, NB, nunits, lens if LENS else None)
+
+
+set_attention_kernel_name(v_encode_kernel, family="DecoAttention")

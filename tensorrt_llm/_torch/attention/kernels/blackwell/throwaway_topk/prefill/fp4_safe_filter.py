@@ -2409,6 +2409,13 @@ class FP4PrefillMQALogitsKernel:
                 cute.arch.warpgroup_reg_dealloc(self.store_registers)
 
 
+FP4PrefillMQALogitsKernel.kernel.set_name_prefix(
+    FP4PrefillMQALogitsKernel.kernel.__qualname__.replace(".", "_") + "_safe_filter",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 
 
 from .selection import finish_recovery, select_or_prepare_retry as select_candidates

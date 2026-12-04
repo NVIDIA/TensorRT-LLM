@@ -46,6 +46,8 @@ from cutlass.cute.typing import Int8, Int32, Int64, Float32
 from cutlass.base_dsl.arch import Arch
 from cutlass.cutlass_dsl import BaseDSL
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ...helpers import fmha_helpers as fmha_utils
 
 """
@@ -3243,3 +3245,6 @@ class BlackwellFusedMultiHeadAttentionForward:
         except NotImplementedError:
             return False
         return True
+
+
+set_attention_kernel_name(BlackwellFusedMultiHeadAttentionForward.kernel)

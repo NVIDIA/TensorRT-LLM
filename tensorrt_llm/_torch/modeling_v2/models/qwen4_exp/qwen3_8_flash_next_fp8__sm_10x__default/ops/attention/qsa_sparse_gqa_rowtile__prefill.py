@@ -550,6 +550,13 @@ class _GroupPlanKernel:
                              _ld_shared_b64(s_pack + i * 8))  # fmt: skip
 
 
+_GroupPlanKernel.kernel.set_name_prefix(
+    _GroupPlanKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 def _word_pages(tpb: int) -> int:
     """Pages an aligned 64-token word spans at most."""
     if 64 % tpb == 0:
@@ -1199,6 +1206,13 @@ class _BlockPlanKernel:
                 if r0 + t < rows:
                     _stg_i64(packed_base + (cutlass.Int64(r0 + t) * pw + k) * 8,
                              _ld_shared_b64(s_pack + (t * pw + k) * 8))  # fmt: skip
+
+
+_BlockPlanKernel.kernel.set_name_prefix(
+    _BlockPlanKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 _BLOCK_PLAN: dict = {}

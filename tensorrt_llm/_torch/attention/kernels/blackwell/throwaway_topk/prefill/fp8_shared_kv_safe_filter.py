@@ -2010,6 +2010,13 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
                 cute.arch.warpgroup_reg_dealloc(self.store_registers)
 
 
+FP8PrefillMQALogitsKernel.kernel.set_name_prefix(
+    FP8PrefillMQALogitsKernel.kernel.__qualname__.replace(".", "_") + "_shared_kv_safe_filter",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 def compile_shared_filter(k, capacity, sms, signature, pdl):
     """Compile against the existing flat FP8 K2 argument layout."""
     from ..api import DTYPES

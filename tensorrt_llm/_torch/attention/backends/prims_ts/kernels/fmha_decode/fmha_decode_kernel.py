@@ -3464,6 +3464,13 @@ def decode_gen_kernel(
         _signal_padded_pdl_producer(cfg)
 
 
+decode_gen_kernel.set_name_prefix(
+    f"PrimsTS_{decode_gen_kernel.__name__}",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def fmha_decode_launch(
     problem_shape: tuple[Int32, Int32, Int32, Int32, Int32],

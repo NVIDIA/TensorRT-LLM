@@ -947,6 +947,13 @@ def _fmha_sparse_mla_wide_kernel(
         prims.barrier_cluster_wait()
 
 
+_fmha_sparse_mla_wide_kernel.set_name_prefix(
+    _fmha_sparse_mla_wide_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def _launch_fmha_sparse_mla_wide(
     q_storage: cute.Tensor,

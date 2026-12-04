@@ -30,7 +30,7 @@ cache_stride_1, cache_stride_2, cache_stride_3, stream)``; each tensor as its ke
 ``[max_pos, 2, 32]`` are two views of one table), ``indexer_k`` 8-byte aligned and the slot
 mappings ``num_tokens`` long.
 
-Kernel name: ``glm_self_attn_indexer_q_side_k_cache_<neox|interleave>_<contig|strided>``.
+Kernel name: ``indexer_q_side_k_cache_kernel_<neox|interleave>_<contig|strided>``.
 """
 
 from __future__ import annotations
@@ -53,7 +53,6 @@ K_ROWS_PER_BLOCK = THREADS // _k._FUSED_CAT_THREADS_PER_ROW
 _NUM_HEADS = _q._NUM_HEADS
 _HEAD_DIM = _q._HEAD_DIM
 _PE_DIM = _q._PE_DIM
-KERNEL_NAME_PREFIX = "glm_self_attn_indexer_q_side_k_cache"
 
 _COMPILE_CACHE: dict[tuple[int, bool, bool], Callable] = {}
 
@@ -260,7 +259,9 @@ def compile_indexer_q_side_k_cache(
     mode = "neox" if is_neox else "interleave"
     addressing = "contig" if cache_contiguous else "strided"
     indexer_q_side_k_cache_kernel.set_name_prefix(
-        f"{KERNEL_NAME_PREFIX}_{mode}_{addressing}", remove_cutlass_symbol=True
+        f"{indexer_q_side_k_cache_kernel.__name__}_{mode}_{addressing}",
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
     )
     compiled = cute.compile(
         _launch_indexer_q_side_k_cache,

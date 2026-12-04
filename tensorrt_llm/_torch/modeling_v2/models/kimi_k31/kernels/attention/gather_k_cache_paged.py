@@ -224,6 +224,13 @@ class GatherKCachePagedKernel:
             _copy_bytes(src_s, dst_s, SCALE_BYTES, Int32(1))
 
 
+GatherKCachePagedKernel.kernel.set_name_prefix(
+    GatherKCachePagedKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @functools.cache
 def _compile(head_dim: int, page_bytes: int, use_pdl: bool):
     cache_fake = cute.runtime.make_fake_tensor(

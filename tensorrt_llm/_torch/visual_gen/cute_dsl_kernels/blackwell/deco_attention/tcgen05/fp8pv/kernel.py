@@ -53,6 +53,8 @@ from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.cutlass_dsl import min as dsl_min
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ... import target
 from ...common.dsl import Tcgen05Fence, tcgen05_fence
 from ...common.mem import load_invariant
@@ -1092,3 +1094,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
     def valid_keys(self, work_tile):
         """Return the valid prefix length of the batch element of a work item of a launch with lengths."""
         return work_tile.tile_idx[SPLIT_VALID_LEN if self.split else VALID_LEN]
+
+
+set_attention_kernel_name(PingPongAttention.kernel)

@@ -17,6 +17,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.memory import SmemAllocator
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
 from tensorrt_llm._torch.kernels.blackwell.utils import (
     griddepcontrol_launch_dependents,
     griddepcontrol_wait,
@@ -356,6 +357,9 @@ class SparseLogitsTopKKernel:
                     slot = slot + 1
         if cutlass.const_expr(self.pdl):
             griddepcontrol_launch_dependents()
+
+
+set_attention_kernel_name(SparseLogitsTopKKernel.kernel)
 
 
 _COMPILED: dict = {}

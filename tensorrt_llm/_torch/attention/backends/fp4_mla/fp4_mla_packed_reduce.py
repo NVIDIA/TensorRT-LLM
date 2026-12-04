@@ -308,6 +308,13 @@ def packed_split_reduce_kernel(
                         mStatsSum_r[row] = row_sum
 
 
+packed_split_reduce_kernel.set_name_prefix(
+    packed_split_reduce_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def packed_split_reduce_host(
     partial_ptr: cute.Pointer,
@@ -746,6 +753,13 @@ def packed_plan_kernel(
         mPlan_i[tables + task_idx] = num_requests - cutlass.Int32(1)
         mPlan_i[tables + task_capacity + task_idx] = cutlass.Int32(1 << 15)
         mPlan_i[tables + task_capacity + task_capacity + task_idx] = cutlass.Int32(1 << 15)
+
+
+packed_plan_kernel.set_name_prefix(
+    packed_plan_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.jit

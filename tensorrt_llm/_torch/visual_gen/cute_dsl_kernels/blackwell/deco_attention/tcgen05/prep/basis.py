@@ -34,6 +34,8 @@ import cutlass.cute as cute
 import cutlass.utils as utils
 from cutlass import Float32, Int32, Int64, Uint32
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ...common.dsl import Tcgen05Fence, tcgen05_fence
 from ...common.expmath import RN, f2u, hash01, rcp_or_zero, u2f, warp_sum
 from ...common.mem import (
@@ -68,6 +70,9 @@ def clear_kernel(gmax: cute.Tensor):
     if tidx < GMAX_WORDS:
         cute.arch.store(gptr(Uint32, Int64(gmax.iterator.toint()) + Int64(tidx * 4)), Uint32(0))
     cute.arch.griddepcontrol_launch_dependents()
+
+
+set_attention_kernel_name(clear_kernel, family="DecoAttention")
 
 
 # ---------------------------------------------------------------- Gram matrices
@@ -1393,3 +1398,6 @@ def eig_kernel(
     [NQK], and with mapped rows _gram maps them from the padded sequence into each valid prefix."""
     lens_arg = (lens, LENS[0], LENS[1]) if LENS else None
     _eig_body(qtens, ktens, rows, hadamard, uT, S, H, QP, KP, NQK, NCQ, RANK, lens_arg)
+
+
+set_attention_kernel_name(eig_kernel, family="DecoAttention")

@@ -429,6 +429,13 @@ class _TopkExpandKernel:
                     mSel[row, col] = val
 
 
+_TopkExpandKernel.kernel.set_name_prefix(
+    _TopkExpandKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 def _cache_slabs(width: int, threads: int, ctas: int) -> int:
     """Slabs of the wide kernel's window cache: as many of the table's as the shared memory
     left after the fixed state and the candidate list hold with `ctas` CTAs an SM (11 of
@@ -1140,6 +1147,13 @@ class _TopkExpandWideKernel:
                             if tail_start + off < seqlen:
                                 val = tail_start + off
                     mSel[row, col] = val
+
+
+_TopkExpandWideKernel.kernel.set_name_prefix(
+    _TopkExpandWideKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 #: One compiled launch per score-table geometry, k, compress ratio, token budget, index

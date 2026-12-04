@@ -5202,6 +5202,14 @@ def kernel(
     )
 
 
+FUSED_KERNEL_NAME = f"Fp4MlaMufu16FusedVTranspose_{kernel.__name__}"
+kernel.set_name_prefix(
+    FUSED_KERNEL_NAME,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 def _make_fused_ptrs(
     q_data_ptr: int,
     k_data_ptr: int,

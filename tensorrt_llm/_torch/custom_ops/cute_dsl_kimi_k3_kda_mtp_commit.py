@@ -23,6 +23,8 @@ from cuda.bindings import driver as _drv
 from cutlass.cute.nvgpu import warp
 from cutlass.cute.typing import AddressSpace
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 DIM = 128  # K = V = 128 (fixed by the definition)
 VEC = 8  # bf16 elements per 128-bit access
 NCH = DIM // VEC  # 16 vector chunks per 128-wide row
@@ -422,6 +424,9 @@ def _commit_kernel(
                                 rs[jj],
                             )
         cute.arch.barrier()
+
+
+set_attention_kernel_name(_commit_kernel)
 
 
 @cute.jit

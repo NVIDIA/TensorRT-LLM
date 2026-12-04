@@ -23,6 +23,8 @@ import cutlass.utils as utils
 import torch
 from cutlass.torch import dtype as torch_dtype
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ....kernels.blackwell.utils import (
     TRTLLM_ENABLE_PDL,
     griddepcontrol_launch_dependents,
@@ -157,6 +159,9 @@ class ComputeDynamicCTAOffsets:
             block=(self.NUM_THREADS, 1, 1),
             stream=stream,
         )
+
+
+set_attention_kernel_name(ComputeDynamicCTAOffsets.compute_offsets_kernel)
 
 
 class FilteredTopKKernelVarlenDecode(FilteredTopKKernelVarlen):
@@ -539,6 +544,9 @@ class FilteredTopKKernelVarlenDecode(FilteredTopKKernelVarlen):
             min_blocks_per_mp=min_blocks_per_mp,
         )
         return
+
+
+set_attention_kernel_name(FilteredTopKKernelVarlenDecode.filtered_topk_kernel)
 
 
 def _next_positive_power_of_2(x: int) -> int:

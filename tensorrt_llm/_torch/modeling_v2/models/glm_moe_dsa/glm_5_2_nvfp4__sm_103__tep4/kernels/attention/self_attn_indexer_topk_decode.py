@@ -295,6 +295,12 @@ def _make_decode_histogram_topk_class():
                 use_pdl=self.pdl,
             )
 
+    IndexerTopKDecodeHistogram.histogram_topk_decode_kernel.set_name_prefix(
+        f"{IndexerTopKDecodeHistogram.__name__}_{IndexerTopKDecodeHistogram.histogram_topk_decode_kernel.__name__}",
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     return IndexerTopKDecodeHistogram
 
 
@@ -1437,6 +1443,12 @@ def _make_decode_cluster_topk_class():
                 stream=stream,
                 use_pdl=self.pdl,
             )
+
+    IndexerTopKDecodeCluster.histogram_topk_decode_cluster_kernel.set_name_prefix(
+        f"{IndexerTopKDecodeCluster.__name__}_{IndexerTopKDecodeCluster.histogram_topk_decode_cluster_kernel.__name__}",
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
 
     return IndexerTopKDecodeCluster
 

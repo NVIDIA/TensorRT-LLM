@@ -19,6 +19,8 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import from_dlpack, make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 
 @dsl_user_op
 def _sqrt_approx_ftz(value: cutlass.Float32, *, loc=None, ip=None) -> cutlass.Float32:
@@ -1240,6 +1242,9 @@ class _TriAttentionScoreKernel:
         cute.arch.barrier()
         if warp_idx == 0:
             cute.arch.dealloc_tmem(tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=False)
+
+
+set_attention_kernel_name(_TriAttentionScoreKernel.kernel)
 
 
 _COMPILED_KERNELS: dict[tuple, object] = {}

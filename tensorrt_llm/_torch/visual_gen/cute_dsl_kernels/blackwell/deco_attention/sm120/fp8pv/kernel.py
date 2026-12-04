@@ -56,6 +56,8 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import Float32, Int32, Int64
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ...common.dsl import BarrierRedux, barrier_cta_red, barrier_cta_sync
 from ...common.mem import load_invariant, mbar_wait, sptr
 from ...common.state import State
@@ -665,3 +667,6 @@ def attn_kernel(
     tiles = (tma_atom_k, tma_k, tma_atom_v, tma_v, tma_atom_s, tma_s, tma_atom_m, tma_m)
     ops = (q_ptr, qsf_ptr, ss_ptr, flags_ptr, tiles)
     unit_body(ops, lens_ptr, vs_ptr, o_ptr, part_ptr, S, H, split, n_full, Int32(bid_))
+
+
+set_attention_kernel_name(attn_kernel, family="DecoAttention", variant="sm120_fp8pv")

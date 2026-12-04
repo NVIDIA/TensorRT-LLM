@@ -113,6 +113,8 @@ from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.utils.gemm import sm100 as gemm_sm100
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from .clc_tile_scheduler import (
     ClcDynamicPersistentTileScheduler,
     ClcDynamicPersistentTileSchedulerParams,
@@ -1844,6 +1846,9 @@ class CuteBlockScaledGemmFusedRMSNormRopeQuant:
                     position = context_len + local_token
                 seg_start = seg_end
         return position
+
+
+set_attention_kernel_name(CuteBlockScaledGemmFusedRMSNormRopeQuant.kernel)
 
 
 class _CompiledHandle:

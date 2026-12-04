@@ -41,6 +41,8 @@ from cutlass import Uint32 as U32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from . import gvr_topk_decode_self_sampling as gvr
 
 # ---- near-K complement repair ----
@@ -1027,6 +1029,9 @@ class GvrCodeRadixCounterKernel:
             smem=smem,
             min_blocks_per_mp=self.minb,
         )
+
+
+set_attention_kernel_name(GvrCodeRadixCounterKernel.kern_cr)
 
 
 # ---- cluster counter emit (kern_crc) ----

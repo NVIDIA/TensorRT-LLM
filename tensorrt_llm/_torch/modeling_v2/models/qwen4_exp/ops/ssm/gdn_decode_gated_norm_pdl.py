@@ -279,6 +279,13 @@ class _GdnKernel:
             mOut[n, hv * vdim + v0 + lane] = y.to(cutlass.BFloat16)
 
 
+_GdnKernel.kernel.set_name_prefix(
+    _GdnKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 def _dl(t: torch.Tensor, align: int = 4):
     return from_dlpack(t, assumed_align=align)
 
