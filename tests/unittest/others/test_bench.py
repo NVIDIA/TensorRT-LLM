@@ -331,6 +331,17 @@ def test_empty_stream_raises_dataset_format_error():
         create_dataset_from_stream(tokenizer, empty_stream)
 
 
+def test_dataset_stream_stops_reading_at_num_requests():
+    lines = [json.dumps({"task_id": i, "prompt": "a b", "output_tokens": 8}) + "\n" for i in (0, 1)]
+    stream = io.StringIO("".join(lines))
+
+    metadata, requests = create_dataset_from_stream(_FakeTokenizer(), stream, num_requests=1)
+
+    assert metadata.num_requests == 1
+    assert [request.task_id for request in requests] == [0]
+    assert stream.readline() == lines[1]
+
+
 def test_initialize_tokenizer_routes_through_transformers_tokenizer():
     """``initialize_tokenizer`` must call ``TransformersTokenizer.from_pretrained``.
 

@@ -130,6 +130,8 @@ def create_dataset_from_stream(
     # For each line in the standard input, parse out the JSON string we expect
     # to see.
     # Note the := walrus -- we're assigning and checking the condition.
+    # The request limit is checked first so that no line past the limit is
+    # read, which would consume an unneeded record or block on an open pipe.
     all_osl = []
     prompts = []
     media_paths = []
@@ -139,7 +141,7 @@ def create_dataset_from_stream(
     all_turns = []
     all_categories = []
     all_question_ids = []
-    while (line := stream.readline()) and len(task_ids) < max_requests:
+    while len(task_ids) < max_requests and (line := stream.readline()):
         # We support two JSONL formats:
         #
         # 1. Standard single-turn format:
