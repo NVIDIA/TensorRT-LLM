@@ -1782,6 +1782,17 @@ class DeepseekV41Model(DeepseekV4Model):
                     pool=pool,
                 )
 
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        """Compile the mHC boundary kernels eager forwards choose by their row count, which a
+        request would otherwise build at the first size that reaches one. ``verify_batches``
+        changes nothing: eager verify batches take the same BF16, non-deferred boundaries."""
+        return sum(
+            hc.prewarm_boundary(max_num_tokens)
+            for layer in self.layers
+            for hc in (getattr(layer, "hc_attn", None), getattr(layer, "hc_ffn", None))
+            if isinstance(hc, mHC)
+        )
+
     def _precompute_engram_kv(
         self, layer_idx: int, embeddings: dict[int, torch.Tensor]
     ) -> dict[int, object]:
@@ -3630,28 +3641,6 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
         )
 
 
-def _candidate_prefilter_is_wired(model_config: ModelConfig[PretrainedConfig]) -> bool:
-    """Whether this build actually runs both prefilter levels for this config.
-
-    Inspect the lowered ``CSA2Params.layout`` rather than the checkpoint
-    config, because that is the ownership and candidate plan CSA2Indexer reads:
-    the two can disagree, and the interesting direction is a checkpoint that
-    carries the three fields against a ``to_sparse_params`` that does not forward
-    them. Reading the config directly would call the feature wired and drop the
-    length refusal while the runtime silently skipped level one.
-    """
-    sparse_config = model_config.sparse_attention_config
-    if sparse_config is None:
-        return False
-    params = sparse_config.to_sparse_params(pretrained_config=model_config.pretrained_config)
-    layout = params.layout
-    return (
-        layout.candidate_source_layer_id is not None
-        and layout.candidate_topk_blocks > 0
-        and layout.candidate_block_size > 0
-    )
-
-
 def _candidate_inert_up_to_positions(topk_blocks: int, block_size: int, ratio: int = 1) -> int:
     return topk_blocks * block_size * max(1, ratio)
 
@@ -3672,8 +3661,8 @@ def _candidate_source_ratio(text: PretrainedConfig, candidate_source: int) -> in
     return max(1, int(ratios[candidate_source]))
 
 
-def _assert_candidate_prefilter_inert(model_config: ModelConfig[PretrainedConfig]) -> None:
-    """Refuse a sequence length at which the missing candidate prefilter would matter.
+def _validate_candidate_prefilter(model_config: ModelConfig[PretrainedConfig]) -> None:
+    """Check candidate-consumer support and enforce the context limit without prefiltering.
 
     V4.1 runs a two-level selection: layer ``candidate_source_layer_id`` (20 in the
     release) publishes the top ``candidate_topk_blocks`` blocks of
@@ -3694,18 +3683,29 @@ def _assert_candidate_prefilter_inert(model_config: ModelConfig[PretrainedConfig
     ``max_position_embeddings`` (1 Mi) is far past the threshold, so that is
     refused too rather than assumed short.
     """
-    if _candidate_prefilter_is_wired(model_config):
-        # Both levels run, so the length ceiling this function exists to enforce
-        # no longer binds. Kept as a function rather than deleted: the refusal is
-        # still the correct behaviour for any configuration where the wiring is
-        # off, and "is it wired" is a property of the build, not of the request.
+    sparse_config = model_config.sparse_attention_config
+    if sparse_config is None:
         return
 
-    sparse_config = model_config.sparse_attention_config
     pretrained = model_config.pretrained_config
+    # The lowered layout is the candidate plan the indexer actually uses.
+    layout = sparse_config.to_sparse_params(pretrained_config=pretrained).layout
+    if layout.candidate_source_layer_id is not None:
+        if any(layout.layer(i).consumes_candidates for i in layout.index_source_layer_ids):
+            from ..attention.backends.sparse.csa2.indexer import candidate_consumer_requirement
+
+            missing = candidate_consumer_requirement(
+                layout.index_heads, layout.index_head_dim, layout.candidate_block_size
+            )
+            if missing is not None:
+                raise ValueError(
+                    f"DeepSeek-V4.1 checkpoints with CSA2 candidate-consumer layers require {missing}."
+                )
+        return
+
     text = getattr(pretrained, "text_config", pretrained)
     candidate_source = getattr(text, "candidate_source_layer_id", None)
-    if candidate_source is None or sparse_config is None:
+    if candidate_source is None:
         return
 
     blocks = int(getattr(text, "candidate_topk_blocks", 0) or 0)
@@ -4026,7 +4026,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             raise ValueError(
                 "Context decoder skipping requires speculative decoding to be disabled"
             )
-        _assert_candidate_prefilter_inert(model_config)
+        _validate_candidate_prefilter(model_config)
         super().__init__(model_config)
 
     def prepare_adp_inputs(

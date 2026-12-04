@@ -118,6 +118,7 @@ class DWDPWeightManager:
     """
 
     __slots__ = (
+        "__weakref__",
         "_weight_buffer",
         "_peer_views",
         "_peer_ranges",
@@ -307,6 +308,12 @@ class DWDPWeightManager:
             f"gather={self._use_gather}, "
             f"tma={self._use_tma}, "
             f"batched={self._use_batched_prefetch}"
+        )
+
+        from tensorrt_llm._torch.memory.monitor import providers
+
+        providers.register_component(
+            providers.DwdpExpertWeightsProvider, self, weight_buffer.device_id
         )
 
     @property
