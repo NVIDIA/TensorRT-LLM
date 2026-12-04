@@ -4777,6 +4777,12 @@ class KvCacheCreator:
         """
         if self._skip_est or not self._is_kv_cache_manager_v2:
             return False
+        if self._llm_args.sleep_config is not None:
+            # Under sleep mode, INIT_KV_CACHE runs outside virtual_memory_scope
+            # ("_no_capture_init_kv_cache"), so any auxiliary torch tensors
+            # allocated during estimation construction would not be tagged under
+            # ExecutorMemoryType.KV_CACHE. Keep the final build under KV_CACHE.
+            return False
         if self._is_encoder_decoder(
         ) or self._should_create_separate_draft_kv_cache():
             return False

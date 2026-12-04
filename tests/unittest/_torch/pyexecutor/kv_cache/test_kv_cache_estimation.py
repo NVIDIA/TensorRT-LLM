@@ -3653,14 +3653,20 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         other_mgr2.shutdown.assert_called_once()
         kv_mgr2.shutdown.assert_called_once()
 
-    # 4. KvCacheCreator.expand_managers wires final max_seq_len and fp8 MLA cap.
+    # 4. KvCacheCreator.can_reuse_kv_cache_manager_after_estimation rejects
+    #    sleep_config (so final KV tensors are captured under KV_CACHE tag) and
+    #    expand_managers wires final max_seq_len and fp8 MLA cap.
     creator = object.__new__(KvCacheCreator)
+    creator._skip_est = False
+    creator._is_kv_cache_manager_v2 = True
+    creator._llm_args = SimpleNamespace(sleep_config=object(), kv_cache_compression_config=None)
     creator._kv_cache_config = base_cfg
     creator._fp8_ctx_mla_kv_len_cap = 4096
     creator._max_seq_len = 256
     creator._warn_if_admitted_concurrency_outruns_graph_capture = Mock()
     mgr2 = _make_v2_stub(with_host_tier=False)
     resources = {ResourceManagerType.KV_CACHE_MANAGER: mgr2}
+    assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is False
     creator.expand_managers(resources, final_max_seq_len=1024)
     assert resources[ResourceManagerType.KV_CACHE_MANAGER] is mgr2
     assert mgr2.is_estimating_kv_cache is False
