@@ -656,6 +656,8 @@ def _host_tier_preempt_scheduler(
 ) -> SimpleNamespace:
     """Agg helix scheduler with a host tier, where every request is *active* or
     every request is suspended."""
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
     sched = SimpleNamespace(
         has_cp_helix=True,
         enable_recompute_pause=True,
@@ -666,6 +668,9 @@ def _host_tier_preempt_scheduler(
         ),
     )
     sched._short_manager = sched.kv_cache_manager
+    sched._short_pool_may_free_gpu = types.MethodType(
+        KVCacheV2Scheduler._short_pool_may_free_gpu, sched
+    )
     sched._is_recompute_pause_candidate = lambda req, inflight_request_ids: True
     sched._preempt_or_defer = lambda victim, recompute_paused: preempted.append(victim) or True
     return sched

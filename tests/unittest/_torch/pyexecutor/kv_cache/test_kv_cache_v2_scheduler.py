@@ -2734,6 +2734,24 @@ class TestContextPreemption:
 
         assert ids(out.recompute_paused_requests) == [99]
 
+    def test_helix_context_fallback_takes_a_suspended_request_without_a_host_tier(self):
+        """Under Helix without a tier below GPU, a suspended chunk behind the
+        blocked one still holds its pages on GPU, so it is the victim."""
+        mgr = make_kv_cache_manager(
+            enable_joint_kv_cache_reuse=True,
+            resize_context_fn=lambda req, n: False,
+            has_cache_tier_below_gpu=False,
+        )
+        mgr._has_cp_helix = True
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        blocked = make_ctx_request(0, 100, is_first_context_chunk=False)
+        victim = make_ctx_request(99, 100, is_first_context_chunk=False)
+        mgr.kv_cache_map[victim.py_request_id].is_active = False
+
+        out = sched.schedule_request([blocked, victim], set())
+
+        assert ids(out.recompute_paused_requests) == [99]
+
     def test_helix_context_fallback_skips_a_decode_suspended_earlier_in_the_pass(self):
         """Under Helix with a host tier, a decode that could not grow suspends
         itself; the context request behind it in this pass must not take it again."""

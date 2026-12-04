@@ -123,8 +123,8 @@ def _assert_drafter_reads_reused_prefix(
     assert reused == [0, expected], f"reused blocks (cold, warm) {reused}, expected [0, {expected}]"
     assert cold_al > 1.0, f"cold AL {cold_al:.3f}: the drafter accepted nothing"
     assert warm_al > 1.0, f"warm AL {warm_al:.3f}: the drafter accepted nothing"
-    assert warm_al >= cold_al - 0.2, (
-        f"warm AL {warm_al:.3f} < cold AL {cold_al:.3f} - 0.2: the drafter does not "
+    assert warm_al >= 0.9 * cold_al, (
+        f"warm AL {warm_al:.3f} < 0.9 x cold AL {cold_al:.3f}: the drafter does not "
         "read the reused prefix's K/V"
     )
 
@@ -909,8 +909,10 @@ class TestKimiK3DSpark(LlmapiAccuracyTestHarness):
             dtype="fp8",
             enable_block_reuse=False,
             free_gpu_memory_fraction=0.20,
-            # Fits one 3072-token request; eight 1456-token ones fill it to
-            # within the per-step draft reservations, so the burst suspends.
+            # Fits one 3072-token request. Eight bursts of 1200 + 512 tokens
+            # need 14 ledger blocks each and the pool holds 96, so every
+            # request outgrows its share near 12 blocks, long before any can
+            # finish and give pages back: the burst suspends.
             max_tokens=12288,
             avg_seq_len=1024,
             tokens_per_block=HELIX_TOKENS_PER_BLOCK,
@@ -942,12 +944,15 @@ class TestKimiK3DSpark(LlmapiAccuracyTestHarness):
             assert llm.args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
             rng = random.Random(17645)
             burst = [[rng.randrange(1000, 100000) for _ in range(1200)] for _ in range(8)]
-            burst_params = SamplingParams(max_tokens=256, temperature=0, ignore_eos=True)
+            burst_params = SamplingParams(max_tokens=512, temperature=0, ignore_eos=True)
             outputs = llm.generate(burst, sampling_params=burst_params, use_tqdm=False)
-            assert all(len(o.outputs[0].token_ids) == 256 for o in outputs)
+            assert all(len(o.outputs[0].token_ids) == burst_params.max_tokens for o in outputs)
             burst_stats = llm.get_stats(timeout=2)
             burst_suspended = sum(s.get("iterSuspendedRequests", 0) for s in burst_stats)
             burst_resumed = sum(s.get("iterResumedRequests", 0) for s in burst_stats)
+            print(f"[kv_pressure] burst suspended = {burst_suspended}, resumed = {burst_resumed}")
+            assert burst_suspended > 0, "the burst suspended no request"
+            assert burst_resumed > 0, f"{burst_suspended} burst requests suspended, none resumed"
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm)
             # A separate drain, so the AL gate scores GSM8K only.
@@ -956,12 +961,9 @@ class TestKimiK3DSpark(LlmapiAccuracyTestHarness):
             resumed = sum(s.get("iterResumedRequests", 0) for s in stats)
             acceptance_length = acceptance_length_from_iteration_stats(stats)
             print(
-                f"[kv_pressure] burst suspended = {burst_suspended}, resumed = {burst_resumed}, "
-                "GSM8K "
-                f"suspended = {suspended}, resumed = {resumed}, "
+                f"[kv_pressure] GSM8K suspended = {suspended}, resumed = {resumed}, "
                 f"acceptance_length = {acceptance_length:.6f}"
             )
-            assert burst_suspended > 0 and burst_resumed > 0
             assert_acceptance_length(
                 "TestKimiK3DSpark::test_gsm8k_nvfp4_helix_fp8kv_kv_pressure",
                 acceptance_length,

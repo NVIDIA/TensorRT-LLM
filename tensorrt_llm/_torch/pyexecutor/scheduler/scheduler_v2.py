@@ -2760,24 +2760,18 @@ class KVCacheV2Scheduler(RequestScheduler):
             and self._is_recompute_pause_candidate(victim, inflight_request_ids)
         ]
         # An active request holds its pages on GPU, so preempting it always
-        # frees GPU memory. A suspended request's pages move to the lower tier
-        # whenever that tier has room, so it is worth preempting only once the
-        # tier is full and its pages are stuck on GPU; take one only when no
-        # active request is left to give and some GPU page of the pool that
-        # refused is still evictable. Otherwise, with a tier below GPU, every
-        # suspended page already sits below it, and a teardown would cost a
-        # re-prefill without freeing anything here.
+        # frees GPU memory. Take a suspended request only when no active one is
+        # left, only under Helix, where every candidate is behind the requester,
+        # and only when a teardown may free GPU pages in the pool that refused
+        # (see `_short_pool_may_free_gpu`, which the generation ladder also
+        # asks). Without Helix the candidates include older requests, which
+        # would retake the pages and preempt the requester in turn.
         active = [
             victim
             for victim in candidates
             if self.kv_cache_manager.is_request_active(victim.py_request_id)
         ]
-        short_manager = self._short_manager
-        if (
-            active
-            or not short_manager.has_cache_tier_below_gpu
-            or not short_manager.has_evictable_gpu_pages()
-        ):
+        if active or not (self.has_cp_helix and self._short_pool_may_free_gpu()):
             candidates = active
         for victim in candidates:
             if not self._preempt_or_defer(victim, recompute_paused):
