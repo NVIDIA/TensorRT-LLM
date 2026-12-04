@@ -12536,6 +12536,11 @@
       "description": "NVFP4 GEMM backend config.",
       "status": "beta"
     },
+    "offload_generation_frontend": {
+      "default": false,
+      "title": "Offload Generation Frontend",
+      "type": "boolean"
+    },
     "orchestrator_type": {
       "anyOf": [
         {

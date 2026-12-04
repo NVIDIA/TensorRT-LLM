@@ -478,6 +478,85 @@ def test_get_global_disagg_request_id_range_validation():
     assert get_global_disagg_request_id(0, 0) >= MIN_GLOBAL_ID
 
 
+def test_offload_generation_frontend_config_and_url_rewrite(
+        tmp_path, monkeypatch):
+    import json
+
+    import torch
+
+    from tensorrt_llm.commands import serve as serve_mod
+    from tensorrt_llm.commands.serve import (_maybe_rewrite_offloaded_gen_urls,
+                                             _run_offload_attached_frontend)
+
+    base_cfg = get_yaml_config()
+    cfg = extract_disagg_cfg(**base_cfg)
+    assert cfg.offload_generation_frontend is False
+
+    # Reject offload when GEN lacks num_serve_frontends > 1 or num_postprocess_workers > 0.
+    with pytest.raises(ValueError, match="num_serve_frontends"):
+        extract_disagg_cfg(**get_yaml_config(),
+                           offload_generation_frontend=True)
+
+    no_ppw = get_yaml_config()
+    no_ppw["generation_servers"]["num_serve_frontends"] = 2
+    with pytest.raises(ValueError, match="num_postprocess_workers"):
+        extract_disagg_cfg(**no_ppw, offload_generation_frontend=True)
+
+    # Reject offload when disagg_cluster dynamic discovery leaves server_configs empty (R-24).
+    with pytest.raises(ValueError, match="dynamic disagg_cluster"):
+        extract_disagg_cfg(**get_yaml_config_with_disagg_cluster(),
+                           offload_generation_frontend=True)
+
+    # Valid multi-GEN offload (2 distinct GEN instances) rewrites to 19677 and 19678 (R-25).
+    valid = get_yaml_config()
+    valid["generation_servers"]["num_instances"] = 2
+    valid["generation_servers"]["urls"] = ["host3:8003", "host4:8004"]
+    valid["generation_servers"]["num_serve_frontends"] = 2
+    valid["generation_servers"]["num_postprocess_workers"] = 2
+    cfg_on = extract_disagg_cfg(**valid, offload_generation_frontend=True)
+    assert cfg_on.offload_generation_frontend is True
+    _maybe_rewrite_offloaded_gen_urls(cfg_on, local_port=19677)
+    gen_cfgs = [sc for sc in cfg_on.server_configs if sc.type != "ctx"]
+    ctx_cfgs = [sc for sc in cfg_on.server_configs if sc.type == "ctx"]
+    assert [(sc.hostname, sc.port) for sc in gen_cfgs] == [("127.0.0.1", 19677),
+                                                           ("127.0.0.1", 19678)]
+    assert all(sc.hostname != "127.0.0.1" for sc in ctx_cfgs)
+
+    with pytest.raises(ValueError):
+        extract_disagg_cfg(**valid, offload_generation_frontend="yes")
+
+    # R-14: _run_offload_attached_frontend injects manifest gpus_per_node before building
+    # llm_args so CPU-only frontends with CUDA_VISIBLE_DEVICES="" never call device_count().
+    cfg_yaml = tmp_path / "disagg.yaml"
+    cfg_yaml.write_text(yaml.safe_dump(valid), encoding="utf-8")
+    captured_launch: dict = {}
+
+    def _fake_launch_server(host, port, llm_args, **kwargs):
+        captured_launch["model"] = llm_args.get("model")
+        captured_launch["host"] = host
+        captured_launch["port"] = port
+        captured_launch["gpus_per_node"] = llm_args.get("gpus_per_node")
+
+    monkeypatch.setattr(
+        torch.cuda, "device_count", lambda:
+        (_ for _ in ()).throw(AssertionError("must not query CUDA")))
+    monkeypatch.setattr(serve_mod, "launch_server", _fake_launch_server)
+    monkeypatch.setenv(
+        "TLLM_OFFLOAD_FE_SPEC",
+        json.dumps({
+            "disagg_config_file": str(cfg_yaml),
+            "instance_idx": 2,
+            "model": "/dummy/model",
+            "host": "127.0.0.1",
+            "port": 19677,
+            "gpus_per_node": 4,
+        }),
+    )
+    _run_offload_attached_frontend()
+    assert captured_launch["gpus_per_node"] == 4
+    assert captured_launch["port"] == 19677
+
+
 def test_worker_local_process_id_range_validation(monkeypatch):
     process_id_space = disagg_process_id_space()
     monkeypatch.setenv("TRTLLM_DISAGG_WORKER_PROCESS_ID",

@@ -425,6 +425,49 @@ class TestIpcBasics:
         """A LINGER chosen by the caller is not replaced by the close default."""
         assert self._close_within(self._orphaned_sender(linger_ms=0), timeout=10) < 0.5
 
+    def test_hmac_frame_rejection_short_and_forged(self):
+        """Signed ZeroMqQueue accepts valid frames and raises HmacVerificationError on short/forged frames."""
+        from tensorrt_llm.executor.ipc import HmacVerificationError
+
+        receiver = ZeroMqQueue(
+            socket_type=zmq.PAIR,
+            is_server=True,
+            is_async=False,
+            name="test_hmac_rx",
+            use_hmac_encryption=True,
+        )
+        sender = ZeroMqQueue(
+            address=receiver.address,
+            socket_type=zmq.PAIR,
+            is_server=False,
+            is_async=False,
+            name="test_hmac_tx",
+            use_hmac_encryption=True,
+        )
+        try:
+            receiver.setup_lazily()
+            sender.setup_lazily()
+            assert sender.socket is not None
+
+            # 1. Valid signed frame succeeds (control).
+            sender.put({"ok": 1})
+            assert receiver.get(timeout=2.0) == {"ok": 1}
+
+            # 2. Raw frame shorter than 32-byte HMAC tag raises HmacVerificationError.
+            sender.socket.send(b"short")
+            with pytest.raises(HmacVerificationError, match="HMAC verification failed"):
+                receiver.get(timeout=2.0)
+
+            # 3. Full-length frame with invalid HMAC tag raises HmacVerificationError.
+            sender.socket.send(b"payload" + b"\x00" * 32)
+            with pytest.raises(HmacVerificationError, match="HMAC verification failed"):
+                receiver.get(timeout=2.0)
+        finally:
+            for queue in (sender, receiver):
+                if queue.socket is not None:
+                    queue.socket.setsockopt(zmq.LINGER, 0)
+                queue.close()
+
 
 class TestIpcAsyncBasics:
     """Test asynchronous IPC operations."""

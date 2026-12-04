@@ -300,6 +300,10 @@ class DisaggServerConfig():
     ctx_frontend_affinity: Optional[Tuple[int, int]] = None
     # Generation priority from the predicted output length; None: off.
     output_length_prediction: Optional[OutputLengthPredictionConfig] = None
+    # Relocate generation frontends and PostprocWorkers onto the disaggregated
+    # coordinator node and push decode responses directly from each ADP rank to
+    # those PostprocWorkers over TCP, bypassing Rank-0 tp_gather.
+    offload_generation_frontend: bool = False
 
 
 class MetadataServerConfig(StrictBaseModel):
@@ -439,6 +443,7 @@ def extract_disagg_cfg(
         conversation_affinity_header_for_subagents: Optional[str] = None,
         subagent_affinity_scope: Literal['context', 'both'] = 'context',
         output_length_prediction: Optional[OutputLengthPredictionConfig] = None,
+        offload_generation_frontend: bool = False,
         **kwargs: Any) -> DisaggServerConfig:
     context_servers = context_servers or {}
     generation_servers = generation_servers or {}
@@ -549,11 +554,35 @@ def extract_disagg_cfg(
             f"{subagent_affinity_scope!r}")
     config.subagent_affinity_scope = subagent_affinity_scope
     config.ctx_frontend_affinity = ctx_frontend_affinity
+    config.output_length_prediction = None
     if output_length_prediction is not None:
         config.output_length_prediction = (
             OutputLengthPredictionConfig.model_validate(
                 output_length_prediction))
         check_output_length_prediction_schedule(config)
+    config.offload_generation_frontend = validate_config_bool(
+        offload_generation_frontend, "offload_generation_frontend")
+    if config.offload_generation_frontend:
+        gen_cfgs = [sc for sc in config.server_configs if sc.type != "ctx"]
+        if not gen_cfgs:
+            raise ValueError(
+                "offload_generation_frontend requires static generation "
+                "server_configs (dynamic disagg_cluster discovery is not "
+                "supported with offload_generation_frontend).")
+        for idx, sc in enumerate(gen_cfgs):
+            other = sc.other_args or {}
+            num_fe = other.get("num_serve_frontends", 1)
+            num_ppw = other.get("num_postprocess_workers", 0)
+            if not isinstance(num_fe, int) or isinstance(num_fe,
+                                                         bool) or num_fe <= 1:
+                raise ValueError(
+                    f"offload_generation_frontend requires num_serve_frontends > 1 "
+                    f"on generation server {idx}, got {num_fe!r}.")
+            if not isinstance(num_ppw, int) or isinstance(num_ppw,
+                                                          bool) or num_ppw <= 0:
+                raise ValueError(
+                    f"offload_generation_frontend requires num_postprocess_workers > 0 "
+                    f"on generation server {idx}, got {num_ppw!r}.")
     _warn_if_subagent_affinity_inactive(config)
     return config
 

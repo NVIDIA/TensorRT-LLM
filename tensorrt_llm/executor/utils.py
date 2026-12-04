@@ -18,6 +18,7 @@ import concurrent.futures
 import ctypes
 import os
 import re
+import socket
 import sys
 import threading
 import traceback
@@ -53,6 +54,63 @@ class LlmLauncherEnvs(StrEnum):
 
 _SPAWN_PROXY_PROCESS_IPC_HMAC_KEY: bytes | None = None
 _SPAWN_PROXY_PROCESS_IPC_HMAC_KEY_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _resolve_offload_ip(*, allow_loopback: bool = True) -> str:
+    """Resolve a non-loopback IPv4 address for off-node cluster peers."""
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+        for info in infos:
+            ip = info[4][0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    for probe_ip in ("10.0.0.1", "172.16.0.1", "192.168.0.1", "1.1.1.1"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect((probe_ip, 80))
+                ip = sock.getsockname()[0]
+                if ip and not ip.startswith("127."):
+                    return ip
+        except OSError:
+            continue
+    if not allow_loopback:
+        raise RuntimeError(
+            "Unable to resolve a non-loopback IPv4 address for offloaded "
+            "generation frontend communication.")
+    logger.warning(
+        "Unable to resolve a non-loopback IPv4 address for offloaded "
+        "generation frontend; falling back to 127.0.0.1 (single-node only).")
+    return "127.0.0.1"
+
+
+def _write_private_json(path: str, payload: Any) -> None:
+    """Atomically write ``payload`` as owner-only (0600) JSON to ``path``."""
+    import json
+    import secrets
+
+    tmp_path = f"{path}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd_owned = True
+    try:
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        fd_owned = False
+        with handle:
+            os.fchmod(handle.fileno(), 0o600)
+            json.dump(payload, handle)
+        os.replace(tmp_path, path)
+    except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _scrub_process_env_value(key_name: str, value: str) -> None:
@@ -425,6 +483,12 @@ class WorkerCommIpcAddrs(NamedTuple):
     # these lanes; result_queue_addr then aliases lane 0 (the launcher).
     frontend_result_queue_addrs: Optional[list[tuple[str,
                                                      Optional[bytes]]]] = None
+    # Offloaded generation frontend: path where Rank 0 writes its bound TCP
+    # endpoints (request/rpc/ppw) instead of spawning local PostprocWorkers.
+    offload_endpoints_path: Optional[str] = None
+    # Direct per-ADP-rank PostprocWorker push: shared JSON file listing the
+    # offloaded PostprocWorkers' TCP PULL endpoints.
+    direct_ppw_endpoints_file: Optional[str] = None
     # Worker -> proxy ack channel for synchronous control requests
     # (currently: StartProfileRequest, StopProfileRequest). Lets the
     # HTTP /start_profile and /stop_profile handlers wait for the worker

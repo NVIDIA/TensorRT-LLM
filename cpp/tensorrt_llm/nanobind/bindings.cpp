@@ -44,9 +44,11 @@
 #include "tensorrt_llm/nanobind/batch_manager/kvCacheManagerV2Utils.h"
 #include "tensorrt_llm/nanobind/common/tllmExceptions.h"
 #include "tensorrt_llm/nanobind/executor/bindings.h"
+#include "tensorrt_llm/nanobind/executor/r0HostAccel.h"
 #include "tensorrt_llm/nanobind/kvCacheCompression/bindings.h"
 #include "tensorrt_llm/nanobind/process_group/bindings.h"
 #include "tensorrt_llm/nanobind/runtime/bindings.h"
+#include "tensorrt_llm/nanobind/specHost/specHost.h"
 #include "tensorrt_llm/nanobind/suffixAutomaton/bindings.h"
 #include "tensorrt_llm/nanobind/testing/kvCacheManagerTestUtilBinding.h"
 #include "tensorrt_llm/nanobind/thop/bindings.h"
@@ -531,6 +533,12 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 
     auto mSuffixAutomaton = mInternal.def_submodule("suffix_automaton", "Suffix automaton internal bindings");
     tensorrt_llm::nanobind::suffix_automaton::initBindings(mSuffixAutomaton);
+
+    auto mSpecHost = mInternal.def_submodule("spec_host", "Speculative sampler host acceleration internal bindings");
+    tensorrt_llm::nanobind::spec_host::initBindings(mSpecHost);
+
+    auto mR0Nogil = mInternal.def_submodule("r0_nogil", "Rank-0 SHM relay and host acceleration internal bindings");
+    tensorrt_llm::nanobind::r0_nogil::initBindings(mR0Nogil);
 
     // NVLS allocators
     nb::class_<tr::IpcNvlsHandle>(m, "IpcNvlsHandle")

@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import atexit
+import collections
 import dataclasses
 import datetime
 import itertools
 import json
 import math
 import os
+import pickle  # nosec B403
 import sys
 import threading
 import time
@@ -794,6 +796,197 @@ class _ExecutorExecutionConfig:
     defer_generation_only_release: bool = False
 
 
+_R0_NOGIL_SENTINEL = object()
+_R0_NOGIL_MOD = _R0_NOGIL_SENTINEL
+
+
+def _get_r0_nogil():
+    global _R0_NOGIL_MOD
+    if _R0_NOGIL_MOD is _R0_NOGIL_SENTINEL:
+        try:
+            from tensorrt_llm.bindings.internal import r0_nogil as mod
+            _R0_NOGIL_MOD = mod
+        except ImportError:
+            _R0_NOGIL_MOD = None
+    return _R0_NOGIL_MOD
+
+
+class _DirectPostprocSender:
+    """Daemon ZMQ PUSH sender delivering per-ADP-rank responses directly to offloaded PostprocWorkers."""
+
+    _DEFAULT_SEND_TIMEOUT_MS = 5000
+    _DEFAULT_SNDHWM = 4096
+
+    def __init__(
+            self,
+            endpoints_file: str,
+            rank: int,
+            world_size: int,
+            wait_timeout_s: float = 60.0,
+            send_timeout_ms: int = _DEFAULT_SEND_TIMEOUT_MS,
+            sndhwm: int = _DEFAULT_SNDHWM,
+            on_error: Optional[Callable[[Exception], None]] = None) -> None:
+        import zmq
+
+        from tensorrt_llm.executor.ipc import CLOSE_LINGER_MS, IpcQueue
+        from tensorrt_llm.executor.postproc_worker import PackedPostprocDelivery
+        from tensorrt_llm.executor.utils import ErrorResponse
+
+        deadline = time.monotonic() + wait_timeout_s
+        ep = None
+        while time.monotonic() < deadline:
+            if os.path.isfile(endpoints_file):
+                try:
+                    with open(endpoints_file, "r", encoding="utf-8") as handle:
+                        ep = json.load(handle)
+                    break
+                except (OSError, ValueError):
+                    pass
+            time.sleep(0.05)
+        if ep is None:
+            raise RuntimeError(
+                f"DirectPostprocSender timed out waiting for {endpoints_file}")
+
+        addrs = [(a, bytes.fromhex(h)) for a, h in ep["ppw_direct_addrs"]]
+        self._num_ppw = len(addrs)
+        self._rank = rank
+        self._queue: collections.deque = collections.deque()
+        self._cv = threading.Condition()
+        self._stop = False
+        self._error: Optional[Exception] = None
+        self._on_error = on_error
+        self._ppd_cls = PackedPostprocDelivery
+        self._err_cls = ErrorResponse
+
+        def _record_error(exc: Exception) -> None:
+            with self._cv:
+                if self._error is None:
+                    self._error = exc
+                self._queue.clear()
+                self._cv.notify_all()
+            logger.error(
+                f"[RANK {rank}] DirectPostprocSender delivery failed: {exc}")
+            if self._on_error is not None:
+                try:
+                    self._on_error(exc)
+                except Exception:
+                    pass
+
+        def _sender_loop():
+            socks = []
+            try:
+                try:
+                    socks = [
+                        IpcQueue(
+                            addr,
+                            is_server=False,
+                            socket_type=zmq.PUSH,
+                            name=f"adp_r{rank}_ppw_{i}",
+                        ) for i, addr in enumerate(addrs)
+                    ]
+                    for sock in socks:
+                        sock.setup_lazily()
+                        if sock.socket is not None:
+                            sock.socket.setsockopt(zmq.LINGER, CLOSE_LINGER_MS)
+                            sock.socket.setsockopt(zmq.SNDHWM, sndhwm)
+                            sock.socket.setsockopt(zmq.SNDTIMEO,
+                                                   send_timeout_ms)
+                except Exception as exc:
+                    _record_error(
+                        RuntimeError(
+                            f"DirectPostprocSender setup failed: {exc}"))
+                    return
+                while True:
+                    with self._cv:
+                        while not self._queue and not self._stop:
+                            self._cv.wait()
+                        if not self._queue and self._stop:
+                            return
+                        items = list(self._queue)
+                        self._queue.clear()
+                    for wid, payload in items:
+                        try:
+                            socks[wid].put(payload)
+                        except zmq.Again:
+                            _record_error(
+                                RuntimeError(
+                                    f"DirectPostprocSender timed out sending to "
+                                    f"PostprocWorker {wid} after {send_timeout_ms}ms"
+                                ))
+                            return
+                        except Exception as exc:
+                            _record_error(
+                                RuntimeError(
+                                    f"DirectPostprocSender failed sending to "
+                                    f"PostprocWorker {wid}: {exc}"))
+                            return
+            finally:
+                for sock in socks:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+
+        self._thread = threading.Thread(
+            target=_sender_loop,
+            name=f"adp_direct_ppw_r{rank}",
+            daemon=True,
+        )
+        self._thread.start()
+        if rank in (0, world_size - 1):
+            logger.info(
+                f"[RANK {rank}] Direct per-ADP PostprocWorker push active -> "
+                f"{self._num_ppw} offloaded PPW endpoints (tp_gather bypassed)")
+
+    def send_responses(self, responses: List[Tuple[int, LlmResponse]]) -> None:
+        with self._cv:
+            if self._error is not None:
+                raise self._error
+            if self._stop:
+                raise RuntimeError("DirectPostprocSender is closed")
+        real = [
+            pair for pair in responses
+            if getattr(pair[1], "client_id", None) is not None
+        ]
+        if not real:
+            return
+        num_ppw = self._num_ppw
+        buckets: List[List[LlmResponse]] = [[] for _ in range(num_ppw)]
+        errs: List[Tuple[int, object]] = []
+        for rid, rsp in real:
+            cid = rsp.client_id
+            wid = cid % num_ppw
+            if getattr(rsp, "error_msg", None) is not None:
+                errs.append((wid,
+                             self._err_cls(cid, rsp.error_msg,
+                                           getattr(rsp, "request_id", rid))))
+            else:
+                buckets[wid].append(rsp)
+        out_items = []
+        for wid in range(num_ppw):
+            if buckets[wid]:
+                blob = pickle.dumps(buckets[wid],
+                                    protocol=pickle.HIGHEST_PROTOCOL)
+                out_items.append((wid, [self._ppd_cls(blob, None)]))
+        for wid, err in errs:
+            out_items.append((wid, [err]))
+        if out_items:
+            with self._cv:
+                if self._error is not None:
+                    raise self._error
+                if self._stop:
+                    raise RuntimeError("DirectPostprocSender is closed")
+                self._queue.extend(out_items)
+                self._cv.notify()
+
+    def close(self) -> None:
+        with self._cv:
+            self._stop = True
+            self._cv.notify_all()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+
 def _without_batch_idx_first(requests: List[LlmRequest]) -> List[LlmRequest]:
     """A new list of ``requests``, those without a batch index first, stably."""
     without_batch_idx = [req for req in requests if req.py_batch_idx is None]
@@ -1270,6 +1463,9 @@ class PyExecutor:
                 rank=getattr(self.dist, "rank", 0) if self.dist else 0)
 
         self._response_channel = ResponseChannel()
+        self._direct_postproc_endpoints_file: Optional[str] = None
+        self._direct_postproc_sender: Optional[_DirectPostprocSender] = None
+        self._direct_postproc_closed: bool = False
         # If the event-loop thread (PyExecutor._event_loop_wrapper) raises
         # an exception (e.g. KV cache OOM), it is stashed here so the
         # response paths can surface it instead of hanging:
@@ -3044,6 +3240,25 @@ class PyExecutor:
             self.executed_batch_response_queue = None
         self._resources_released = True
 
+    def set_direct_postproc_endpoints_file(self, path: Optional[str]) -> None:
+        """Configure direct per-ADP-rank PostprocWorker push using ``path``."""
+        self._direct_postproc_endpoints_file = path
+
+    @property
+    def uses_direct_postproc(self) -> bool:
+        """True when responses bypass Rank-0 tp_gather and push directly to PostprocWorkers."""
+        return bool(self.enable_attention_dp and self.dist.world_size != 1
+                    and not self.gather_all_responses
+                    and getattr(self, "_direct_postproc_endpoints_file",
+                                None) is not None)
+
+    def _close_direct_postproc_sender(self) -> None:
+        self._direct_postproc_closed = True
+        direct_sender = getattr(self, "_direct_postproc_sender", None)
+        if direct_sender is not None:
+            direct_sender.close()
+            self._direct_postproc_sender = None
+
     def shutdown(self) -> None:
         """Finally close the executor; closed executors cannot be rebound."""
         if self._closed:
@@ -3061,6 +3276,7 @@ class PyExecutor:
                     release_model_owned_graphs=True):
                 return
         else:
+            self._close_direct_postproc_sender()
             for engine in self._terminal_model_engines:
                 engine.release_executor_resources(
                     release_model_owned_graphs=True)
@@ -3123,6 +3339,9 @@ class PyExecutor:
                 return False
             if self.worker_started:
                 self.worker_thread.join()
+            # Tear down the direct sender only after the executor thread has
+            # stopped enqueueing responses so trailing responses drain cleanly.
+            self._close_direct_postproc_sender()
             if self.kv_connector_manager is not None and not self._kv_connector_failed:
                 self.kv_connector_manager.shutdown()
             if self.dist.pp_size > 1 and self.worker_started:
@@ -13561,8 +13780,12 @@ class PyExecutor:
         requests = sample_state.requests
         if not requests:
             return
-        # Per-request hot loop: bound-type attribute reads are hoisted.
+        # Per-request hot loop: use C++17 nanobind accelerator when available.
         max_draft_len = self.max_draft_len
+        r0_ext = _get_r0_nogil()
+        if r0_ext is not None:
+            r0_ext.fast_accumulate_spec_stats(requests, max_draft_len)
+            return
         for request in requests:
             drafted_step = request.py_num_draft_tokens_verified
             if drafted_step <= 0:
@@ -14544,6 +14767,31 @@ class PyExecutor:
         for request in merged[1]:
             self._terminate_request(request)
 
+    def _push_responses_direct_to_postproc(self,
+                                           responses: List[Tuple[int,
+                                                                 LlmResponse]],
+                                           endpoints_file: str) -> None:
+        if not responses:
+            return
+        if (getattr(self, "_direct_postproc_closed", False)
+                or getattr(self, "_closed", False)):
+            return
+        sender = getattr(self, "_direct_postproc_sender", None)
+        if sender is None:
+
+            def _on_direct_error(exc: Exception) -> None:
+                if getattr(self, "_event_loop_error", None) is None:
+                    self._event_loop_error = exc
+
+            sender = _DirectPostprocSender(
+                endpoints_file=endpoints_file,
+                rank=self.dist.rank,
+                world_size=self.dist.world_size,
+                on_error=_on_direct_error,
+            )
+            self._direct_postproc_sender = sender
+        sender.send_responses(responses)
+
     def _gather_and_publish_responses(self,
                                       responses: Iterable[Tuple[int,
                                                                 LlmResponse]]):
@@ -14556,6 +14804,13 @@ class PyExecutor:
         # reaches the transport as `[]` (the CUDA object path's empty-list
         # sentinel is type-exact); inert for the lists callers pass today.
         responses = list(responses)
+
+        if self.uses_direct_postproc:
+            direct_ppw_file = self._direct_postproc_endpoints_file
+            assert direct_ppw_file is not None
+            self._push_responses_direct_to_postproc(responses, direct_ppw_file)
+            self._maybe_record_hang_diagnostic_phase("responses_enqueued")
+            return
 
         if self.enable_attention_dp and self.dist.world_size != 1:
             if not self.gather_all_responses:
@@ -14768,7 +15023,24 @@ class PyExecutor:
         check_preemption = self._has_pending_preemption()
         perf_metrics_enabled = self.perf_manager.enabled
 
-        for request in self.active_requests:
+        iter_active_requests = self.active_requests
+        if (not check_preemption and not perf_metrics_enabled
+                and getattr(self, "guided_decoder", None) is None
+                and type(iter_active_requests) is list
+                and iter_active_requests):
+            r0_ext = _get_r0_nogil()
+            if r0_ext is not None:
+                new_active_requests, iter_active_requests = (
+                    r0_ext.fast_filter_in_prog_responses(
+                        iter_active_requests,
+                        LlmRequestState.GENERATION_IN_PROGRESS.value,
+                        getattr(self, "stream_interval", 1),
+                        getattr(self, "first_content_emit_iters", 1),
+                    ))
+                for request in new_active_requests:
+                    publish_execution_metadata(request)
+
+        for request in iter_active_requests:
             req_id = request.py_request_id
             # no responses for dummy request, and finish it
             if request.is_attention_dp_dummy:

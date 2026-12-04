@@ -37,6 +37,10 @@ from ..llmapi.utils import (ManagedThread, enable_llm_debug, logger_debug,
 CLOSE_LINGER_MS = 1000
 
 
+class HmacVerificationError(RuntimeError):
+    """Raised when an incoming ZeroMqQueue frame fails HMAC authentication."""
+
+
 class ZeroMqQueue:
     ''' A Queue-like container for IPC using ZeroMQ. '''
 
@@ -213,8 +217,9 @@ class ZeroMqQueue:
                 data = self._prepare_data(obj)
                 self._send_data(data, routing_id=routing_id)
             else:
-                # Standard socket without encryption - use pyobj directly
-                self.socket.send_pyobj(obj)
+                # Standard socket without encryption - use highest pickle protocol
+                assert self.socket is not None
+                self.socket.send_pyobj(obj, protocol=pickle.HIGHEST_PROTOCOL)
 
     def put_nowait(self, obj: Any, routing_id: Optional[bytes] = None):
         """Send an object without waiting for a writable peer.
@@ -229,7 +234,10 @@ class ZeroMqQueue:
                 data = self._prepare_data(obj)
                 self._send_data(data, flags=zmq.NOBLOCK, routing_id=routing_id)
             else:
-                self.socket.send_pyobj(obj, flags=zmq.NOBLOCK)
+                assert self.socket is not None
+                self.socket.send_pyobj(obj,
+                                       flags=zmq.NOBLOCK,
+                                       protocol=pickle.HIGHEST_PROTOCOL)
 
     def put_noblock(self,
                     obj: Any,
@@ -435,7 +443,7 @@ class ZeroMqQueue:
 
     def _prepare_data(self, obj: Any) -> bytes:
         """Serialize object and optionally add HMAC signature."""
-        data = pickle.dumps(obj)  # nosec B301
+        data = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)  # nosec B301
         if self.use_hmac_encryption:
             return self._sign_data(data)
         return data
@@ -443,13 +451,15 @@ class ZeroMqQueue:
     def _parse_data(self, data: bytes) -> Any:
         """Parse data and optionally verify HMAC signature."""
         if self.use_hmac_encryption:
+            if len(data) < 32:
+                raise HmacVerificationError("HMAC verification failed")
             # Split data and HMAC
             message_data = data[:-32]
             actual_hmac = data[-32:]
 
             # Verify HMAC
             if not self._verify_hmac(message_data, actual_hmac):
-                raise RuntimeError("HMAC verification failed")
+                raise HmacVerificationError("HMAC verification failed")
 
             return pickle.loads(message_data)  # nosec B301
         else:
