@@ -340,16 +340,19 @@ def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls
         assert not kernel_calls
 
 
-@pytest.mark.parametrize("v_dtype", [None, *V_DTYPES], ids=["native", *V_DTYPES])
-def test_deco_recipe_uses_the_requested_or_native_pv(
-    require_deco_kernels, kernel_inputs: list, v_dtype: str | None
+@pytest.mark.parametrize(
+    "pv_options",
+    [{}, {"v_dtype": None}, {"v_dtype": "fp8"}, {"v_dtype": "nvfp4"}],
+    ids=["omitted", "null", *V_DTYPES],
+)
+def test_deco_recipe_uses_the_requested_or_default_pv(
+    require_deco_kernels, kernel_inputs: list, pv_options: dict[str, str | None]
 ) -> None:
     """An algorithm-only YAML recipe and explicit PV overrides reach the expected kernel
     with separate bases and the modality-weighted Grams of valid tokens."""
-    device = require_deco_kernels(v_dtype or "fp8")
-    recipe = {"algorithm": "deco_attention"}
-    if v_dtype is not None:
-        recipe["v_dtype"] = v_dtype
+    expected_pv = pv_options.get("v_dtype") or "fp8"
+    device = require_deco_kernels(expected_pv)
+    recipe = {"algorithm": "deco_attention", **pv_options}
     config = AttentionConfig.model_validate(
         {"backend": "CUTEDSL", "quant_attention_config": recipe}
     )
@@ -359,9 +362,6 @@ def test_deco_recipe_uses_the_requested_or_native_pv(
     assert isinstance(attn, DeCoAttention)
     seq_len = MIN_SEQ_LEN
     q, k, v = _random_qkv(1, seq_len, 2, device, q_scale=4.0)
-    expected_pv = v_dtype or (
-        "nvfp4" if torch.cuda.get_device_capability(device) == (12, 0) else "fp8"
-    )
     tags = torch.zeros(seq_len, dtype=torch.int32, device=device)
     tags[-1100:-500] = 1
     tags[-500:] = 2
@@ -370,7 +370,9 @@ def test_deco_recipe_uses_the_requested_or_native_pv(
     actual = attn.forward(q, k, v, token_tags=tags, key_padding_mask=mask)
     rows, lengths, grams = kernel_inputs[-1]
     assert rows is None and lengths.tolist() == [valid]
-    expected_grams = deco_attention.modality_grams(q, k, tags, mask, q_rows=1024, k_rows=1024)
+    expected_grams = deco_attention.modality_grams(
+        q, k, tags, mask, q_rows=1024, k_rows=1024, visual_weight=0.7
+    )
     torch.testing.assert_close(grams, expected_grams, rtol=0, atol=0)
     expected = _kernels(
         q, k, v, expected_pv, grams=expected_grams, bases="separate", valid_seq_lens=lengths
@@ -426,8 +428,10 @@ def test_deco_mask_holes_follow_the_valid_prefix(require_deco_kernels, kernel_in
     tags[-16:] = 2
     if tagged:
         # The standalone Gram reads the actual mask bits, including the disjoint audio rows.
-        raw_grams = deco_attention.modality_grams(q, k, tags, holes, q_rows=seq_len, k_rows=seq_len)
-        reference = _all_rows_modality_grams(q, k, tags, holes)
+        raw_grams = deco_attention.modality_grams(
+            q, k, tags, holes, q_rows=seq_len, k_rows=seq_len, visual_weight=0.7
+        )
+        reference = _all_rows_modality_grams(q, k, tags, holes, visual_weight=0.7)
         torch.testing.assert_close(raw_grams.double(), reference, rtol=2e-5, atol=2e-6)
     for x in (q, k, v):
         x.masked_fill_(~prefix[:, :, None, None], float("nan"))
@@ -667,7 +671,11 @@ def test_deco_sample_rates_and_minimum_set_the_basis_rows(
     attn = _backend(
         num_heads,
         deco_recipe(
-            v_dtype, q_sample_rate=1 / 128, k_sample_rate=1 / 16, min_sample_rows=num_q_rows
+            v_dtype,
+            q_sample_rate=1 / 128,
+            k_sample_rate=1 / 16,
+            min_sample_rows=num_q_rows,
+            visual_weight=0.25,
         ),
     )
     out = attn.forward(q, k, v)
@@ -694,7 +702,7 @@ def test_deco_sample_rates_and_minimum_set_the_basis_rows(
     rows, valid_seq_lens, grams = kernel_inputs[-1]
     assert rows is None and valid_seq_lens.tolist() == lengths.tolist()
     expected_grams = deco_attention.modality_grams(
-        q, k, token_tags, key_padding_mask, q_rows=num_q_rows, k_rows=num_k_rows
+        q, k, token_tags, key_padding_mask, q_rows=num_q_rows, k_rows=num_k_rows, visual_weight=0.25
     )
     torch.testing.assert_close(grams, expected_grams, rtol=0, atol=0)
     assert not out[~key_padding_mask].any() and torch.isfinite(out).all()
@@ -1312,21 +1320,30 @@ def test_deco_batch_stride_past_2_to_the_24_tokens(require_deco_kernels) -> None
 
 
 def test_deco_sm120_fp8_takes_at_least_one_key_tile(require_deco_kernels) -> None:
-    """FP8 PV on SM120 has no kernel for a sequence shorter than one key tile: the kernel API
-    names the limit and rejects a shorter sequence, while NVFP4 PV takes any length."""
+    """Default FP8 rejects a sub-tile sequence on SM120. Explicit NVFP4 accepts it and offers
+    the extra rescale thresholds."""
     device = require_deco_kernels()
     if deco_attention.target.kernel_family() != "sm120":
         pytest.skip("The limit is that of the SM120 FP8-PV kernel.")
-    assert deco_attention.min_seq_len("fp8") == 128
+    assert deco_attention.min_seq_len() == deco_attention.min_seq_len("fp8") == 128
     assert deco_attention.min_seq_len("nvfp4") == 1
+    assert (
+        deco_attention.rescale_thresholds() == deco_attention.rescale_thresholds("fp8") == (4, 0, 2)
+    )
+    assert deco_attention.rescale_thresholds("nvfp4") == (4, 0, 2, 6, 8)
     num_heads = 2
     q, k, v = _random_qkv(1, 127, num_heads, device)
     with pytest.raises(ValueError, match="at least 128 tokens"):
         deco_attention.workspace_size(1, 127, num_heads, device, "fp8")
-    num_bytes = deco_attention.workspace_size(1, 128, num_heads, device, "fp8")
+    num_bytes = deco_attention.workspace_size(1, 127, num_heads, device, "nvfp4")
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=device)
     with pytest.raises(ValueError, match="at least 128 tokens"):
-        deco_attention.prepare(q, k, v, workspace, "fp8")
+        deco_attention.prepare(q, k, v, workspace)
+    operands = deco_attention.prepare(q, k, v, workspace, "nvfp4")
+    assert operands.pv == "nvfp4"
+    assert torch.isfinite(
+        deco_attention.attention(operands, torch.empty_like(q), rescale_threshold=6)
+    ).all()
 
 
 def test_deco_sm120_nvfp4_split_units_merge_a_padded_half(require_deco_kernels) -> None:
@@ -1429,7 +1446,12 @@ def test_deco_key_padding_mask_attends_the_tokens(
 
 
 def _all_rows_modality_grams(
-    q: torch.Tensor, k: torch.Tensor, tags: torch.Tensor, mask: torch.Tensor
+    q: torch.Tensor,
+    k: torch.Tensor,
+    tags: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    visual_weight: float,
 ) -> torch.Tensor:
     """FP64 reference when the visual budget includes every valid visual row."""
     grams = []
@@ -1437,7 +1459,11 @@ def _all_rows_modality_grams(
         samples = []
         for tokens, valid in zip(x.double(), mask):
             groups = [tokens[valid & group].transpose(0, 1) for group in (tags == 0, tags > 0)]
-            weights = (0.7, 0.3) if all(group.size(1) for group in groups) else (1.0, 1.0)
+            weights = (
+                (visual_weight, 1 - visual_weight)
+                if all(group.size(1) for group in groups)
+                else (1.0, 1.0)
+            )
             gram = tokens.new_zeros((tokens.size(1), HEAD_DIM, HEAD_DIM))
             for group, weight in zip(groups, weights):
                 if group.size(1):
@@ -1468,7 +1494,9 @@ def test_deco_h3_visual_sampling_boundary(require_deco_kernels) -> None:
     k = q.transpose(1, 2).contiguous().transpose(1, 2)
     mask = torch.ones((2, seq_len), device=device, dtype=torch.bool)
     mask[1, last_q] = False
-    grams = deco_attention.modality_grams(q, k, tags, mask, q_rows=budget, k_rows=budget + 1)
+    grams = deco_attention.modality_grams(
+        q, k, tags, mask, q_rows=budget, k_rows=budget + 1, visual_weight=0.7
+    )
     # In sample 1 the hole moves Q's last pick to last_k, and K's to next_visual.
     expected = torch.zeros((2, 2, HEAD_DIM, HEAD_DIM), device=device)
     expected[0, 0, 0, 0] = 0.7 * 16**2 / budget
@@ -1479,17 +1507,25 @@ def test_deco_h3_visual_sampling_boundary(require_deco_kernels) -> None:
     torch.testing.assert_close(grams, torch.stack((expected, 4 * expected), dim=2))
 
 
-@pytest.mark.parametrize("bases", ["separate", "shared"])
-def test_deco_tagged_bases_against_fp64_grams(require_deco_kernels, kernel_inputs, bases) -> None:
-    """Packed text and audio contribute a fixed 30% of each Gram. Prefixes with one modality
-    use its whole Gram, and an empty sample produces zero. The native solver's directions
-    capture the same leading eigenspaces as FP64 after rotation and trace normalization."""
+@pytest.mark.parametrize(
+    "bases, visual_weight",
+    [("separate", 0.0), ("shared", 1.0), ("separate", 0.25), ("shared", 0.7)],
+)
+def test_deco_tagged_bases_against_fp64_grams(
+    require_deco_kernels, kernel_inputs, bases: str, visual_weight: float
+) -> None:
+    """Check the configured visual weight, single-group fallback and empty samples against
+    independent FP64 Grams and their leading eigenspaces."""
     device = require_deco_kernels()
     batch_size, seq_len, num_heads = 3, 384, 2
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device)
     rank = (16, 32)
     config = DeCoQuantAttentionConfig(
-        v_dtype="fp8", q_channels=rank[0], k_channels=rank[1], basis=bases
+        v_dtype="fp8",
+        q_channels=rank[0],
+        k_channels=rank[1],
+        basis=bases,
+        visual_weight=visual_weight,
     )
     attn = _backend(num_heads, config)
     lengths = torch.tensor([seq_len - 8, 64, 0], device=device)
@@ -1511,7 +1547,7 @@ def test_deco_tagged_bases_against_fp64_grams(require_deco_kernels, kernel_input
         out = attn.forward(q, k, v, token_tags=modalities, key_padding_mask=mask)
         rows, valid_lengths, grams = kernel_inputs[-1]
         assert rows is None and valid_lengths.tolist() == lengths.tolist()
-        expected = _all_rows_modality_grams(q, k, modalities, mask)
+        expected = _all_rows_modality_grams(q, k, modalities, mask, visual_weight=visual_weight)
         torch.testing.assert_close(grams.double(), expected, rtol=2e-5, atol=2e-6)
         assert not out[~mask].any() and torch.isfinite(out).all()
 
@@ -1555,7 +1591,10 @@ def test_deco_prepare_rejects_invalid_grams(require_deco_kernels, invalid: str) 
 @pytest.mark.parametrize("v_dtype", V_DTYPES)
 @pytest.mark.parametrize(
     "sampling",
-    [dict(), dict(q_sample_rate=1 / 8, k_sample_rate=1 / 16, min_sample_rows=16)],
+    [
+        dict(),
+        dict(q_sample_rate=1 / 8, k_sample_rate=1 / 16, min_sample_rows=16, visual_weight=0.25),
+    ],
     ids=["default_sampling", "different_visual_budgets"],
 )
 def test_deco_cuda_graph_with_a_key_padding_mask(
@@ -1604,7 +1643,7 @@ def test_deco_cuda_graph_with_a_key_padding_mask(
         assert torch.equal(captured_grams, kernel_inputs[-1][2])
 
 
-@pytest.mark.parametrize("v_dtype", [None, *V_DTYPES], ids=["native", *V_DTYPES])
+@pytest.mark.parametrize("v_dtype", [None, *V_DTYPES], ids=["default", *V_DTYPES])
 def test_deco_cuda_graph(require_deco_kernels, v_dtype: str | None) -> None:
     """A forward is captured after an eager forward of its shape and replays onto new inputs,
     also after eager forwards of other shapes and other token tags. A sequence length first met

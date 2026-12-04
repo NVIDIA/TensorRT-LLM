@@ -480,7 +480,7 @@
           }
         }
       ],
-      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nNVFP4 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores. The compensation terms use shared or separate bases\nestimated from sampled Q/K rows. In tagged sequences, each Gram matrix uses up to its\nsample budget of valid visual rows and all valid text and audio rows. It averages row\nouter products within each group, then weights the visual average by 0.7 and the combined\ntext/audio average by 0.3. If only one group has valid rows, it carries the full weight.\nV is smoothed over blocks of keys. Its default format is NVFP4 on SM120 and FP8 on the\nother supported GPUs.",
+      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nNVFP4 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores. The compensation terms use shared or separate bases\nestimated from sampled Q/K rows. In tagged sequences, each Gram matrix uses up to its\nsample budget of valid visual rows and all valid text and audio rows. It averages row\nouter products within each group. The visual average receives ``visual_weight`` and the\ncombined text/audio average receives the remaining weight. If only one group has valid\nrows, it carries the full weight. V is smoothed over blocks of keys and defaults to FP8\non every supported GPU. SM120 also supports explicit NVFP4 V.",
       "properties": {
         "algorithm": {
           "const": "deco_attention",
@@ -606,10 +606,19 @@
               "type": "null"
             }
           ],
-          "default": null,
-          "description": "V quantization format. If unset, the backend selects nvfp4 on SM120 and fp8 on SM100, SM103 and SM107. Explicit nvfp4 requires SM120.",
+          "default": "fp8",
+          "description": "V quantization format. The default is fp8 on every supported GPU. An explicit null also selects fp8. Explicit nvfp4 requires SM120.",
           "status": "prototype",
           "title": "V Dtype"
+        },
+        "visual_weight": {
+          "default": 0.7,
+          "description": "Weight of the visual mean in each tagged Q and K Gram matrix. The combined text and audio group receives the remaining weight. A sole valid group receives weight 1.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Visual Weight",
+          "type": "number"
         }
       },
       "title": "DeCoQuantAttentionConfig",

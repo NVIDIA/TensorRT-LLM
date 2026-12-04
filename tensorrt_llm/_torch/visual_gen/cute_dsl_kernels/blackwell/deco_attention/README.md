@@ -13,9 +13,9 @@ The kernels of a GPU family differ in the PV, selected by `pv`:
 
 | GPU family | `pv` | P and V | Row sum | r_q + r_k |
 |---|---|---|---|---|
-| `tcgen05`: B200, GB300, Rubin | `"fp8"` | E4M3, V smoothed over 128 keys | ones column of the PV MMA | up to 64; up to 128 on Rubin |
-| `sm120`: RTX PRO 6000 | `"nvfp4"` (default) | NVFP4, V smoothed over 16 keys | in the softmax | up to 64 |
-| `sm120`: RTX PRO 6000 | `"fp8"` | E4M3, V smoothed over 128 keys | in the softmax | up to 64 |
+| `tcgen05`: B200, GB300, Rubin | `"fp8"` (default) | E4M3, V smoothed over 128 keys | ones column of the PV MMA | up to 64 on Blackwell, 128 on Rubin |
+| `sm120`: RTX PRO 6000 | `"fp8"` (default) | E4M3, V smoothed over 128 keys | in the softmax | up to 64 |
+| `sm120`: RTX PRO 6000 | `"nvfp4"` | NVFP4, V smoothed over 16 keys | in the softmax | up to 64 |
 
 The family is fixed per process: that of CUDA device 0, or of `CUTE_DSL_ARCH` when it is set.
 
@@ -31,7 +31,7 @@ import torch
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention import attention, prepare, workspace_size
 
 q, k, v = (torch.randn(1, 4096, 8, 128, dtype=torch.bfloat16, device="cuda") for _ in range(3))
-size = workspace_size(batch=1, seq_len=4096, heads=8)       # pv=None, rank=None: the defaults of the GPU
+size = workspace_size(batch=1, seq_len=4096, heads=8)       # FP8 PV, half the GPU's compensation channels per term
 workspace = torch.empty(size, dtype=torch.uint8, device="cuda")
 out = torch.empty_like(q)
 
@@ -44,12 +44,12 @@ attention(operands, out)                   # BF16 [B, S, H, 128] out
 | `pv_formats()` | The PV formats of the current GPU; `NotImplementedError` on a GPU without kernels. |
 | `max_comp_channels()` | The most compensation channels r_q + r_k of the current GPU: 64, or 128 with the 256-channel QK. |
 | `rescale_thresholds(pv)` | The rescale thresholds that the attention of a PV format offers on the current GPU, the default first. |
-| `min_seq_len(pv)` | The shortest sequence of the kernel: one token, or 128 for `"fp8"` on `sm120`. |
+| `min_seq_len(pv)` | On SM120 the default FP8 kernel requires 128 tokens. Explicit NVFP4 on SM120 and FP8 on the other supported GPUs take as few as one token. |
 | `workspace_size(batch, seq_len, heads, device, pv, rank, *, bases)` | The bytes of workspace of a call, a small multiple of the bytes of `q`. |
 | `prepare(q, k, v, workspace, pv, rank, rows, valid_seq_lens, *, bases, grams, basis)` | The operands of the attention, views into the workspace that hold until it is written again. |
 | `attention(operands, out, *, rescale_threshold)` | `out`, written by the attention kernel. |
 | `sample_rows(seq_len, device, token_tags, rank, tokens, *, rate, min_rows)` | Basis rows for `prepare`: the default draw, or a draw of another rate or minimum, of tagged tokens or within given tokens. |
-| `modality_grams(q, k, token_tags, tokens, *, q_rows, k_rows)` | FP32 Q and K Gram matrices with fixed modality weights, ready for `prepare(..., grams=...)`. |
+| `modality_grams(q, k, token_tags, tokens, *, q_rows, k_rows, visual_weight)` | FP32 Q and K Gram matrices with the caller's modality weights, ready for `prepare(..., grams=...)`. |
 
 `workspace_size` and `prepare` raise `ValueError` for a PV format or a rank that the GPU does not offer, for an
 unknown `bases` and for a sequence shorter than `min_seq_len(pv)`. Caller-supplied `grams` is mutually exclusive
@@ -65,7 +65,7 @@ with `rows` and `basis`. A pair (`rank`, `rows`, `basis`) is a tuple or a list o
   fits, in any order.
 - **Compilation.** Kernels compile on first use and are cached per device and key. A key holds what changes the
   generated code: arguments of the call (the rank, the bases kind, the rescale threshold, valid lengths and the
-  form of their rows, a passed basis) and what a family derives from the shape and the SM count. The Gram weight,
+  form of their rows, a passed basis) and what a family derives from the shape and the SM count. The visual weight,
   the row counts and the values of a passed basis are run-time values. Every compilation is logged with its key
   and time (logger `tensorrt_llm.logger`), and each family lists the parts of a key beside it.
 - **Reproducibility.** A call returns the same bits for the same inputs on one GPU, whatever the workspace held.
@@ -119,10 +119,11 @@ attention(operands, out, rescale_threshold=2.0)
   so each call samples them again. A draw may hold fewer rows than the default. An empty one is rejected. A
   Gram matrix is summed in parts (`GRAM_PART_ROWS` rows, per family), so that a basis of many rows, up to every
   token, is as accurate as one of few.
-- **Packed modalities.** VisualGen computes `grams = modality_grams(q, k, token_tags, tokens, q_rows=..., k_rows=...)`
-  and passes it to `prepare`. For each operand, sampled visual rows contribute 70% of its Gram matrix and all
-  valid text and audio rows together contribute 30%. Each contribution is the mean of the outer products in that
-  group. With one valid group its weight is one. Each empty sample produces zero Grams. The returned tensor is
+- **Packed modalities.** Pass the result of `modality_grams` to `prepare(..., grams=...)`. Supply
+  `visual_weight` in `[0, 1]` along with the visual row budgets `q_rows` and `k_rows`. When both groups are
+  present, each Gram is `visual_weight` times the mean outer product of the sampled visual rows plus
+  `1 - visual_weight` times the mean over all valid text and audio rows. A sample with one valid group
+  uses its mean at full weight. An empty sample produces zero Grams. The returned tensor is
   contiguous FP32 with shape `[2, B, H, 128, 128]`, Q first and K second. The eigensolver applies its usual trace
   normalization to those matrices.
 - **Caller basis.** `prepare` returns the basis it used as `operands.basis`: FP32 `[B, H, directions, 128]` in the
@@ -189,7 +190,7 @@ the cast and adds them back weighted by the block sums of P.
 tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/deco_attention/
   api.py          workspace_size, prepare, attention and the queries of the GPU: argument checks, defaults,
                   dispatch to the family
-  inputs.py       the rank argument, the sampled tokens of the compensation bases and the Hadamard rotation
+  inputs.py       compensation ranks, sampled rows, weighted modality Grams and the Hadamard rotation
   constants.py    head dimension, QK channels and blocks, bases, rescale threshold, score prescale
   target.py       compile target and the hardware capabilities the kernels branch on
   runtime.py      the buffers of a call in the workspace, pointers, the current stream, the compile cache

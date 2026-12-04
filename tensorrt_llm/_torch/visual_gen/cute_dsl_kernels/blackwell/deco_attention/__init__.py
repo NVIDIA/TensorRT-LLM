@@ -26,8 +26,7 @@ from .api import (
     token_rows,
     workspace_size,
 )
-from .inputs import sample_rows
-from .modality import modality_grams
+from .inputs import modality_grams, sample_rows
 
 __all__ = [
     "TENSOR_ALIGNMENT",

@@ -20,8 +20,8 @@
     basis(buffers, pv, bases)                             # the compensation basis of the call
 
 Kernels, one per PV format; a kernel package holds its attention, its V pass and the chain of its preparation:
-    * "nvfp4" (nvfp4pv/): NVFP4 QK and NVFP4 PV; the default.
-    * "fp8" (fp8pv/): NVFP4 QK and FP8 PV with V smoothing.
+    * The default "fp8" (fp8pv/) uses NVFP4 QK and FP8 PV with V smoothing.
+    * "nvfp4" (nvfp4pv/) uses NVFP4 QK and NVFP4 PV.
 Shared by the kernels:
     * ptx/: the inline PTX that the family alone issues; one module for what both kernels or the preparation use, one
       per kernel.
@@ -67,7 +67,7 @@ __all__ = [
 
 # PV format -> the package of its kernel
 _KERNELS = {"fp8": fp8pv, "nvfp4": nvfp4pv}
-DEFAULT_PV = "nvfp4"
+DEFAULT_PV = "fp8"
 
 
 def pv_formats() -> tuple[str, ...]:

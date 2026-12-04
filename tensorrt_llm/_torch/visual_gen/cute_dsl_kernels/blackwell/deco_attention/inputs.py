@@ -12,8 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Inputs of the DeCo preparation besides q, k and v, the same for every kernel family: rank_pair, sample_rows,
-hadamard and the record of the compensation of a call that the host API hands to a family (Compensation). What the
+"""Inputs of the DeCo preparation shared by all kernel families: rank_pair, sample_rows, modality_grams, hadamard
+and the record of the compensation of a call that the host API hands to a family (Compensation). What the
 functions need is built on first use and kept: the default rows per sequence length, row count and device,
 the priorities of the drawn tokens and the rotation per device. Building them is not capturable, so a first use under
 CUDA graph capture raises (the rule of a capture: api.py). The last two draws of given tokens are kept as well, for
@@ -23,6 +23,8 @@ import functools
 from typing import NamedTuple
 
 import torch
+import triton
+import triton.language as tl
 
 from . import target
 from .constants import HEAD_DIM, MIN_SAMPLE_ROWS, QK_BLOCK, SAMPLE_FRAC
@@ -136,6 +138,26 @@ def _version(tensor: torch.Tensor | None) -> int | None:
     return None if tensor is None or tensor.is_inference() else tensor._version
 
 
+def _on_current_stream(cached: tuple[torch.Tensor, torch.cuda.Event | None]) -> torch.Tensor:
+    """Wait for a cached tensor on its consumer stream. An eager call warms it before capture."""
+    tensor, ready = cached
+    if ready is not None and not torch.cuda.is_current_stream_capturing():
+        torch.cuda.current_stream(tensor.device).wait_event(ready)
+    return tensor
+
+
+def _tags_and_priorities(
+    token_tags: torch.Tensor, s: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the flat modality tags and the same seeded priority per position for both kinds of draw."""
+    if token_tags.numel() != s:
+        raise ValueError(f"token_tags must hold {s} tags, got {tuple(token_tags.shape)}")
+    tags = token_tags.to(device).reshape(-1)
+    capacity = max(_MIN_PRIORITIES, 1 << (s - 1).bit_length())
+    priority = _on_current_stream(_priorities(device, capacity))
+    return tags, priority[:s]
+
+
 def sample_rows(
     s: int,
     device: torch.device | str = "cuda",
@@ -172,11 +194,7 @@ def sample_rows(
     device = _indexed(device)
     m = sample_count(s, rank, rate, min_rows)
     if token_tags is None and tokens is None:
-        rows, drawn = _sample_rows(s, device, m)
-        # A capture cannot wait on an outside event; the eager call before it did.
-        if not torch.cuda.is_current_stream_capturing():
-            torch.cuda.current_stream(device).wait_event(drawn)
-        return rows
+        return _on_current_stream(_sample_rows(s, device, m))
     capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
     tag_version, token_version = _version(token_tags), _version(tokens)
     cache_draw = (
@@ -205,21 +223,12 @@ def sample_rows(
     k = min(m, s)
     slot = torch.arange(m, device=device)
     if token_tags is None:
-        priority, ready = _permutation_ranks(s, device)
-    else:
-        capacity = max(_MIN_PRIORITIES, 1 << (s - 1).bit_length())
-        priority, ready = _priorities(device, capacity)
-        priority = priority[:s]
-    if ready is not None and not capturing:
-        torch.cuda.current_stream(device).wait_event(ready)
-    if token_tags is None:
+        priority = _on_current_stream(_permutation_ranks(s, device))
         drawn_rows = torch.where(tokens, priority, s).topk(k, largest=False).indices
         num_drawn = token_counts.clamp(max=m)
         index = slot % num_drawn.clamp(min=1)
     else:
-        tags = token_tags.to(device).reshape(-1)
-        if tags.numel() != s:
-            raise ValueError(f"token_tags must hold {s} tags, got {tuple(token_tags.shape)}")
+        tags, priority = _tags_and_priorities(token_tags, s, device)
         if tokens is not None:
             tags = torch.where(tokens, tags, -1)
         # Video tokens and the others, one group per leading index.
@@ -307,3 +316,169 @@ def hadamard(device: torch.device | str) -> torch.Tensor:
     )
     signs = signs * 2 - 1
     return (signs[:, None] * h).to(device=device, dtype=torch.bfloat16)
+
+
+def _ordered_rows(
+    tags: torch.Tensor, tokens: torch.Tensor | None, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack all valid text/audio in sequence order, then valid visuals in the tagged sampler's order."""
+    seq_len = tags.numel()
+    tags, priority = _tags_and_priorities(tags, seq_len, device)
+    keys = torch.where(tags == 0, priority, _NOT_DRAWN).masked_fill(tags > 0, -1)[None]
+    if tokens is not None:
+        keys = torch.where(tokens.to(device), keys, _NOT_DRAWN)
+    # A stable sort keeps all keys of -1 (text/audio) in sequence order. The unused suffix
+    # has key _NOT_DRAWN. Counts and the row order are recomputed when a CUDA graph replays.
+    rows = torch.argsort(keys, dim=-1, stable=True)
+    non_visual = (keys < 0).sum(-1, dtype=torch.int32)
+    valid = (keys < _NOT_DRAWN).sum(-1, dtype=torch.int32)
+    return rows, non_visual, valid
+
+
+@triton.jit
+def _sum_outer_products(
+    x,
+    rows,
+    count,
+    left_channels,
+    right_channels,
+    stride_s: tl.constexpr,
+    stride_d: tl.constexpr,
+    tile: tl.constexpr,
+    block_rows: tl.constexpr,
+):
+    gram = tl.full((tile, tile), 0, tl.float32)
+    for block in range(tl.cdiv(count, block_rows)):
+        slot = block * block_rows + tl.arange(0, block_rows)
+        token = tl.load(rows + slot, mask=slot < count, other=0).to(tl.int64)
+        row = x + token[:, None] * stride_s
+        left = tl.load(row + left_channels[None, :] * stride_d, mask=slot[:, None] < count, other=0)
+        right = tl.load(
+            row + right_channels[None, :] * stride_d, mask=slot[:, None] < count, other=0
+        )
+        gram = tl.dot(tl.trans(left), right, gram)
+    return gram
+
+
+@triton.jit(do_not_specialize=["visual_weight", "other_weight"])
+def _modality_gram_kernel(
+    x,
+    row_indices,
+    non_visual_counts,
+    valid_counts,
+    out,
+    budget,
+    seq_len: tl.constexpr,
+    heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    stride_b: tl.constexpr,
+    stride_s: tl.constexpr,
+    stride_h: tl.constexpr,
+    stride_d: tl.constexpr,
+    per_sample: tl.constexpr,
+    visual_weight,
+    other_weight,
+    tile: tl.constexpr,
+    block_rows: tl.constexpr,
+):
+    bh = tl.program_id(0).to(tl.int64)
+    batch, head = bh // heads, bh % heads
+    sample = batch if per_sample else 0
+    non_visual_count = tl.load(non_visual_counts + sample)
+    visual_count = tl.minimum(tl.load(valid_counts + sample) - non_visual_count, budget)
+    rows = row_indices + sample * seq_len
+    x += batch * stride_b + head * stride_h
+    block = tl.program_id(1)
+    left = (block // (head_dim // tile)) * tile + tl.arange(0, tile)
+    right = (block % (head_dim // tile)) * tile + tl.arange(0, tile)
+    # A single available group receives full weight, even at a configured endpoint.
+    visual_scale = tl.where(non_visual_count > 0, visual_weight, 1.0)
+    other_scale = tl.where(visual_count > 0, other_weight, 1.0)
+    visual = _sum_outer_products(
+        x,
+        rows + non_visual_count,
+        tl.where(visual_scale == 0.0, 0, visual_count),
+        left,
+        right,
+        stride_s,
+        stride_d,
+        tile,
+        block_rows,
+    )
+    other = _sum_outer_products(
+        x,
+        rows,
+        tl.where(other_scale == 0.0, 0, non_visual_count),
+        left,
+        right,
+        stride_s,
+        stride_d,
+        tile,
+        block_rows,
+    )
+    gram = visual * (visual_scale / tl.maximum(visual_count, 1))
+    gram += other * (other_scale / tl.maximum(non_visual_count, 1))
+    tl.store(out + bh * head_dim * head_dim + left[:, None] * head_dim + right[None, :], gram)
+
+
+def modality_grams(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    token_tags: torch.Tensor,
+    tokens: torch.Tensor | None,
+    *,
+    q_rows: int,
+    k_rows: int,
+    visual_weight: float,
+) -> torch.Tensor:
+    """Return raw FP32 Q and K Grams in input coordinates, contiguous [2,B,H,128,128].
+
+    For each operand and sample, take up to its row budget of valid visual tokens (tag 0)
+    and every valid text/audio token (positive tags). Their mean outer products have weights
+    visual_weight and 1 - visual_weight. A sole group has weight 1 and an empty sample yields
+    zero. Negative tags and false mask entries are excluded. Q and K share the visual draw.
+    """
+    if type(visual_weight) not in (int, float) or not 0.0 <= visual_weight <= 1.0:
+        raise ValueError(f"visual_weight must be a number between 0 and 1, got {visual_weight!r}")
+    if q.ndim != 4 or q.shape[-1] != HEAD_DIM or q.shape != k.shape:
+        raise ValueError(f"q and k must both have shape [B,S,H,{HEAD_DIM}]")
+    if not q.is_cuda or k.device != q.device or q.dtype != torch.bfloat16 or k.dtype != q.dtype:
+        raise ValueError("q and k must be bfloat16 tensors on the same CUDA device")
+    batch, seq_len, heads, dim = q.shape
+    if token_tags.numel() != seq_len:
+        raise ValueError(f"token_tags must hold {seq_len} tags, got {tuple(token_tags.shape)}")
+    if tokens is not None and (tokens.dtype != torch.bool or tokens.shape != (batch, seq_len)):
+        raise ValueError(f"tokens must be a bool tensor of shape {(batch, seq_len)}")
+    if any(type(budget) is not int or budget < 0 for budget in (q_rows, k_rows)):
+        raise ValueError("q_rows and k_rows must be nonnegative integer visual row budgets")
+    shape = (2, batch, heads, dim, dim)
+    if not q.numel():
+        return torch.zeros(shape, dtype=torch.float32, device=q.device)
+
+    # Form the complement before narrowing the two kernel arguments to FP32.
+    visual_weight = float(visual_weight)
+    other_weight = 1.0 - visual_weight
+    with torch.cuda.device(q.device):
+        rows, non_visual, valid = _ordered_rows(token_tags, tokens, q.device)
+        out = torch.empty(shape, dtype=torch.float32, device=q.device)
+        tile = 64
+        grid = (batch * heads, (dim // tile) ** 2)
+        for x, budget, gram in ((q, q_rows, out[0]), (k, k_rows, out[1])):
+            _modality_gram_kernel[grid](
+                x,
+                rows,
+                non_visual,
+                valid,
+                gram,
+                min(budget, seq_len),
+                seq_len,
+                heads,
+                dim,
+                *x.stride(),
+                tokens is not None,
+                visual_weight,
+                other_weight,
+                tile,
+                32,
+            )
+        return out

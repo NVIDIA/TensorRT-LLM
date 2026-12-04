@@ -773,6 +773,14 @@ def test_config_validation(
         ({"non_visual_weight": 0.3}, False),
         ({"non_visual_weight": 0.5}, False),
         ({"basis": "shared", "non_visual_weight": None}, False),
+        ({"visual_weight": 0}, True),
+        ({"visual_weight": 1, "v_dtype": "nvfp4"}, True),
+        ({"visual_weight": 0.25, "basis": "shared"}, True),
+        ({"visual_weight": -0.1}, False),
+        ({"visual_weight": 1.1}, False),
+        ({"visual_weight": None}, False),
+        ({"visual_weight": True}, False),
+        ({"visual_weight": "0.7"}, False),
         ({"basis": None}, False),
         ({"v_dtype": None, "min_sample_rows": None}, True),
         ({"v_dtype": "fp8", "min_sample_rows": 64}, True),
@@ -813,8 +821,9 @@ def test_visual_gen_deco_schema_defaults(schemas: dict[str, dict]) -> None:
     assert "non_visual_weight" not in definition["properties"]
     runtime = DeCoQuantAttentionConfig()
     for field, expected in {
-        "v_dtype": None,
+        "v_dtype": "fp8",
         "basis": "separate",
+        "visual_weight": 0.7,
         "q_sample_rate": 1 / 64,
         "k_sample_rate": 1 / 64,
         "min_sample_rows": 1024,

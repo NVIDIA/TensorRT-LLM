@@ -25,8 +25,8 @@ Workspace:
 
 Kernels:
     * Family of the current GPU (target.kernel_family()): "tcgen05" on B200, GB300 and Rubin, "sm120" on RTX PRO 6000.
-    * pv, one of pv_formats(): "fp8" (NVFP4 QK, FP8 PV) or "nvfp4" (NVFP4 QK, NVFP4 PV; on sm120, where it is the
-      default); None is the family's default.
+    * pv: None or "fp8" selects NVFP4 QK and FP8 PV on all supported families.
+      On sm120, "nvfp4" selects NVFP4 for both products.
     * Sequences of at least min_seq_len(pv) tokens: one token, or one key tile of 128 for "fp8" on sm120.
     * A family package deco_attention/<family> exports DEFAULT_PV, pv_formats, max_comp_channels, min_seq_len,
       workspace_size, prepare, attention and basis; the functions here check the caller's arguments (ValueError),

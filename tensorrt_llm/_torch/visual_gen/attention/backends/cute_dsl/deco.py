@@ -18,9 +18,10 @@ The CuTe DSL kernels take BF16 Q/K/V in [B, S, H, 128] layout. VisualGen routes
 cross-attention layers to VANILLA. Here, matching Q/K/V shapes denote self-attention.
 Both paths interpret a key padding mask as one valid prefix per sample.
 
-Tagged Q/K Grams combine the mean outer products of sampled visual rows (70%) and
-all valid text/audio rows (30%). A single valid group gets full weight. Untagged
-inputs use uniform sampling. Warm up each kernel configuration before CUDA graph capture.
+Tagged Q/K Grams weight the mean outer products of sampled visual rows by visual_weight
+and those of all valid text/audio rows by the remaining weight. A single valid group gets
+full weight. Untagged inputs use uniform sampling. Warm up each kernel configuration before
+CUDA graph capture.
 """
 
 from typing import Any
@@ -124,12 +125,6 @@ class DeCoAttention(AttentionBackend):
         self.dtype = dtype
         self.quant_attention_config = quant_attention_config
         self._rank = _compensation_rank(quant_attention_config, deco_attention.max_comp_channels())
-        q_rate, k_rate = quant_attention_config.q_sample_rate, quant_attention_config.k_sample_rate
-        self._sample_rates = (q_rate, k_rate)
-        self._use_kernel_sampling = (
-            q_rate == k_rate == 1 / deco_attention.constants.SAMPLE_FRAC
-            and quant_attention_config.min_sample_rows is None
-        )
 
         kernel_head_dim = deco_attention.constants.HEAD_DIM
         self._has_kernel_geometry = head_dim == kernel_head_dim and num_kv_heads == num_heads
@@ -222,16 +217,24 @@ class DeCoAttention(AttentionBackend):
         """Return sampled rows or modality Grams. With native sampling, prepare draws its own
         rows and maps them into each valid prefix.
         """
-        if self._rank == (0, 0) or (token_tags is None and self._use_kernel_sampling):
+        if self._rank == (0, 0):
             return None, None
 
         kernels = deco_attention
         assert kernels is not None
+        config = self.quant_attention_config
+        q_rate, k_rate = config.q_sample_rate, config.k_sample_rate
+        min_rows = config.min_sample_rows
+        if (
+            token_tags is None
+            and min_rows is None
+            and q_rate == k_rate == 1 / kernels.constants.SAMPLE_FRAC
+        ):
+            return None, None
+
         seq_len = q.shape[1]
-        min_rows = self.quant_attention_config.min_sample_rows
         if min_rows is not None:
             min_rows = min(min_rows, seq_len)
-        q_rate, k_rate = self._sample_rates
 
         def budget(rate: float) -> int:
             return min(seq_len, kernels.inputs.sample_count(seq_len, self._rank, rate, min_rows))
@@ -241,7 +244,13 @@ class DeCoAttention(AttentionBackend):
         if token_tags is not None:
             valid = _valid_prefix(valid_lengths, seq_len) if valid_lengths is not None else None
             grams = kernels.modality_grams(
-                q, k, token_tags, valid, q_rows=q_budget, k_rows=k_budget
+                q,
+                k,
+                token_tags,
+                valid,
+                q_rows=q_budget,
+                k_rows=k_budget,
+                visual_weight=config.visual_weight,
             )
             return None, grams
 

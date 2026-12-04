@@ -268,10 +268,10 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
     quantization error of the scores. The compensation terms use shared or separate bases
     estimated from sampled Q/K rows. In tagged sequences, each Gram matrix uses up to its
     sample budget of valid visual rows and all valid text and audio rows. It averages row
-    outer products within each group, then weights the visual average by 0.7 and the combined
-    text/audio average by 0.3. If only one group has valid rows, it carries the full weight.
-    V is smoothed over blocks of keys. Its default format is NVFP4 on SM120 and FP8 on the
-    other supported GPUs.
+    outer products within each group. The visual average receives ``visual_weight`` and the
+    combined text/audio average receives the remaining weight. If only one group has valid
+    rows, it carries the full weight. V is smoothed over blocks of keys and defaults to FP8
+    on every supported GPU. SM120 also supports explicit NVFP4 V.
     """
 
     algorithm: Literal["deco_attention"] = Field(
@@ -285,11 +285,11 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         description="Q/K quantization format. nvfp4 is a block-scaled format.",
     )
     v_dtype: Optional[Literal["fp8", "nvfp4"]] = Field(
-        None,
+        "fp8",
         status="prototype",
         description=(
-            "V quantization format. If unset, the backend selects nvfp4 on SM120 and fp8 "
-            "on SM100, SM103 and SM107. Explicit nvfp4 requires SM120."
+            "V quantization format. The default is fp8 on every supported GPU. "
+            "An explicit null also selects fp8. Explicit nvfp4 requires SM120."
         ),
     )
     q_channels: Optional[int] = Field(
@@ -322,6 +322,18 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
             "eigenvectors of the sum of the trace-normalized Q and K Gram matrices. "
             "separate takes the basis of the Q-residual term from the leading eigenvectors "
             "of the K Gram matrix and that of the K-residual term from the Q Gram matrix."
+        ),
+    )
+    visual_weight: float = Field(
+        0.7,
+        ge=0.0,
+        le=1.0,
+        strict=True,
+        allow_inf_nan=False,
+        status="prototype",
+        description=(
+            "Weight of the visual mean in each tagged Q and K Gram matrix. The combined text "
+            "and audio group receives the remaining weight. A sole valid group receives weight 1."
         ),
     )
     q_sample_rate: float = Field(
