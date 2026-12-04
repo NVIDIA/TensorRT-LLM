@@ -265,7 +265,9 @@ class _ReceiveCase:
         if self.session._enforce_physical_ownership:
             notifications = self.receiver.send_cancel_to_senders.call_args_list
             assert notifications[0] == call(_OLD_REQUEST, {"ctx"})
-            assert all(item == call(_OLD_REQUEST, set()) for item in notifications[1:])
+            # Both cancellation and nonblocking polling may revisit the request.
+            # Neither may send a second cancellation to an acknowledged endpoint.
+            assert all(item.args == (_OLD_REQUEST, set()) for item in notifications[1:])
         self.assert_cancelled()
 
     def complete(self, resource: Literal["kv", "aux"]) -> None:
