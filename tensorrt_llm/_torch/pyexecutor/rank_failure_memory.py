@@ -75,12 +75,19 @@ class StartupMemory(NamedTuple):
     kv_cache_quota: int
 
     def free_to_keep(self, kv_cache_manager: KVCacheManagerV2, spare_slot_bytes: int) -> int:
-        """Return the free device memory less the pool's shortfall from its quota.
+        """Return the free device memory plus the PyTorch caching allocator's reserve, less the
+        pool's shortfall from its quota.
 
-        The quota is the startup quota less ``spare_slot_bytes``, the backed spare slots' size.
+        PyTorch allocations move memory only between the two, so the sum falls for memory held
+        outside the caching allocator, as workspace rows that an excluded process still maps, and
+        not for an attention workspace that a recompute grew. Emptying the cache first leaves the
+        pool's growth the memory that PyTorch held unused. The quota is the startup quota less
+        ``spare_slot_bytes``, the backed spare slots' size.
         """
-        return _free_device_memory() - (
-            self.kv_cache_quota - spare_slot_bytes - kv_cache_manager.gpu_quota
+        return (
+            _free_device_memory()
+            + torch.cuda.memory_reserved()
+            - (self.kv_cache_quota - spare_slot_bytes - kv_cache_manager.gpu_quota)
         )
 
     def fit_kv_cache(
@@ -94,8 +101,8 @@ class StartupMemory(NamedTuple):
 
         The quota is the startup quota less ``spare_slot_bytes`` and ``needed``, derived afresh at
         every change so that repeated failures do not ratchet it down. The pool grows only into
-        memory free beyond ``free_to_keep``, and never shrinks for want of it. If the device cannot
-        back the growth, the pool keeps its pages.
+        memory beyond ``free_to_keep``, as :meth:`free_to_keep` measures it, and never shrinks for
+        want of it. If the device cannot back the growth, the pool keeps its pages.
         """
         quota = self.kv_cache_quota - spare_slot_bytes - needed
         if quota <= kv_cache_manager.gpu_quota:
