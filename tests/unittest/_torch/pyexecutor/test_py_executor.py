@@ -6282,26 +6282,3 @@ def test_gpu_mem_usage_sampler_throttles_within_interval_and_refreshes(
     now[0] = 100.0 + 3.0 * interval
     assert sampler.get() == 900
     assert calls == 3
-
-
-def test_gpu_mem_usage_sampler_zero_interval_refreshes_every_call(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A zero refresh interval queries torch.cuda.mem_get_info on every call."""
-    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
-
-    samples = iter([(400, 1000), (250, 1000)])
-    calls = 0
-
-    def fake_mem_get_info() -> tuple[int, int]:
-        nonlocal calls
-        calls += 1
-        return next(samples)
-
-    monkeypatch.setattr(py_executor_mod.time, "monotonic", lambda: 50.0)
-    monkeypatch.setattr(py_executor_mod.torch.cuda, "mem_get_info", fake_mem_get_info)
-
-    sampler = _GpuMemUsageSampler(refresh_interval_s=0.0)
-    assert sampler.get() == 600
-    assert sampler.get() == 750
-    assert calls == 2

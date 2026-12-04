@@ -258,10 +258,12 @@ def _build_fake_self(
     fake.active_requests = list(active_requests)
     fake.canceled_req_ids = list(canceled_ids)
     fake.inflight_req_ids = set(inflight_ids)
-    # Bind the real dummy-request predicate: a bare MagicMock auto-generates a
-    # child Mock for attribute access (always truthy when called), which would
-    # classify every request as dummy and zero out all per-request aggregates.
+    # Bind the real dummy-request predicate and GPU memory sampler: a bare MagicMock
+    # auto-generates child Mocks for attribute access.
+    from tensorrt_llm._torch.pyexecutor.py_executor import _GpuMemUsageSampler
+
     fake._is_stats_dummy_request = PyExecutor._is_stats_dummy_request
+    fake._gpu_mem_usage_sampler = _GpuMemUsageSampler()
     return fake
 
 
@@ -2081,7 +2083,7 @@ def test_update_iter_stats_uses_gpu_mem_usage_sampler(monkeypatch: pytest.Monkey
     monkeypatch.setattr(py_executor_mod.torch.cuda, "mem_get_info", fake_mem_get_info)
 
     fake_self = _build_fake_self(queued_items=[], model_engine_iter_states={"num_ctx_tokens": 0})
-    fake_self._gpu_mem_usage = _GpuMemUsageSampler(refresh_interval_s=2.0)
+    fake_self._gpu_mem_usage_sampler = _GpuMemUsageSampler(refresh_interval_s=2.0)
 
     def _run(iteration: int) -> IterationStats:
         stats = IterationStats()

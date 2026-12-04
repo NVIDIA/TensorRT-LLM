@@ -533,7 +533,9 @@ KV_POOL_REBALANCE_CHECK_INTERVAL = 10
 # are enabled (see PyExecutor._plan_idle_heartbeat_wait).
 IDLE_HEARTBEAT_PERIOD_S = 1.0
 
-# Longest time IterationStats.gpu_mem_usage may lag the device.
+# Longest time IterationStats.gpu_mem_usage may lag the device. Chosen longer
+# than IDLE_HEARTBEAT_PERIOD_S so even idle heartbeats avoid querying the CUDA
+# driver lock on every beat while keeping Prometheus/metrics readings fresh.
 _GPU_MEM_USAGE_REFRESH_INTERVAL_S = 2.0
 
 
@@ -545,8 +547,10 @@ class _GpuMemUsageSampler:
     loop and every rank waiting at the next collective whenever they do.
     """
 
-    def __init__(self,
-                 refresh_interval_s: float = _GPU_MEM_USAGE_REFRESH_INTERVAL_S):
+    def __init__(
+        self,
+        refresh_interval_s: float = _GPU_MEM_USAGE_REFRESH_INTERVAL_S,
+    ) -> None:
         self._refresh_interval_s = refresh_interval_s
         self._used_bytes = 0
         self._next_refresh_time = -math.inf
@@ -1788,7 +1792,7 @@ class PyExecutor:
 
         self.stats_lock = threading.Lock()
         self.stats = []
-        self._gpu_mem_usage = _GpuMemUsageSampler()
+        self._gpu_mem_usage_sampler = _GpuMemUsageSampler()
         self._pending_rank_observations: Dict[int, dict] = {}
         self._latest_kv_iter_stats = None
         self._last_kv_iter_stats_fetch_iter = None
@@ -4101,12 +4105,7 @@ class PyExecutor:
         stats.num_completed_requests = num_completed_requests
         stats.max_num_active_requests = self.max_num_active_requests
 
-        gpu_mem_sampler = getattr(self, "_gpu_mem_usage", None)
-        if isinstance(gpu_mem_sampler, _GpuMemUsageSampler):
-            stats.gpu_mem_usage = gpu_mem_sampler.get()
-        else:
-            end, total_gpu_memory = torch.cuda.mem_get_info()
-            stats.gpu_mem_usage = total_gpu_memory - end
+        stats.gpu_mem_usage = self._gpu_mem_usage_sampler.get()
         stats.cpu_mem_usage = 0
         stats.pinned_mem_usage = 0
 
