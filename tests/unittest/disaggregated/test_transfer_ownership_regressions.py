@@ -3628,6 +3628,55 @@ def test_sync_recovery_failure_retires_after_delayed_aux_result(
 
 
 @pytest.mark.cpu_only
+def test_sync_receive_retries_cancel_on_the_request_dealer_owner():
+    rid = 133
+    aux = transfer_mod.AuxBuffer(1, 1, 0)
+    receiver, session, gen, _ = _two_writer_receive_failed_by_one(
+        rid, first_result=False, aux_buffer=aux
+    )
+    session._sender_endpoints.update({"ctx-3", "ctx-4"})
+    session._aux_cancel_tokens = dict.fromkeys(session._sender_endpoints, _KV_RESULT_REPORT_TOKEN)
+    owner = threading.get_ident()
+    calls = []
+    attempts = iter([False, True])
+
+    def record(message, accepted=True):
+        calls.append((threading.get_ident(), message[0]))
+        return accepted
+
+    slow, ready = Mock(), Mock()
+    slow.send.side_effect = record
+    slow.try_send.side_effect = lambda message: record(message, next(attempts))
+    ready.try_send.side_effect = record
+    receiver._dealers = {"ctx-3": slow, "ctx-4": ready}
+    receiver._request_sender_data("ctx-3", b"another request", b"another token")
+
+    listener = threading.Thread(
+        target=session.process_kv_agent_result,
+        args=(3, 0, True, AgentResult.FAILED, _KV_RESULT_REPORT_TOKEN),
+    )
+    listener.start()
+    listener.join(timeout=5)
+    assert not listener.is_alive()
+    assert calls == [(owner, MessageType.REQUEST_DATA)]
+    assert session.has_failed()
+    assert aux.alloc_slot().id == 0
+    session.process_kv_agent_result(4, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
+    for _ in range(3):
+        assert not gen.reap_sync_receives()
+    assert calls == [(owner, MessageType.REQUEST_DATA)] + [(owner, MessageType.CANCEL_SESSION)] * 3
+    assert slow.try_send.call_count == 2
+    ready.try_send.assert_called_once()
+    assert slow.try_send.call_args.args[0][-1] == _KV_RESULT_REPORT_TOKEN
+    session.process_session_quiesced(3, b"wrong token")
+    assert not gen.reap_sync_receives()
+    _report_session_quiesced(receiver, rid, 3)
+    assert gen.reap_sync_receives()
+    _report_session_quiesced(receiver, rid, 3)
+    assert not gen.reap_sync_receives()
+
+
+@pytest.mark.cpu_only
 def test_cancelled_receive_drains_after_no_session_reply_and_sibling_result(monkeypatch) -> None:
     monkeypatch.setattr(transfer_mod.tensorrt_llm.bindings, "global_steady_clock_now", lambda: 0)
     rid = 131
