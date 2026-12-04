@@ -1878,10 +1878,13 @@ def test_peer_notification_error_does_not_delay_logical_cancellation(executor: P
     assert len(executor._response_channel.responses[1]) == 1
     executor.resource_manager.free_resources.assert_not_called()
     notify.reset_mock()
-    notify.side_effect = lambda _rid, endpoints: set(endpoints)
+    notify.side_effect = lambda _rid, endpoints, *, nonblocking: set(endpoints)
     executor.disagg.poll_gen_transfers()
     executor.disagg.poll_gen_transfers()
-    assert [call.args for call in notify.call_args_list if call.args[1]] == [(1, {"ctx"})]
+    accepted = [call for call in notify.call_args_list if call.args[1]]
+    assert len(accepted) == 1
+    assert accepted[0].args == (1, {"ctx"})
+    assert accepted[0].kwargs == {"nonblocking": True}
     assert len(executor._response_channel.responses[1]) == 1
     executor.resource_manager.free_resources.assert_not_called()
     session.process_kv_agent_result(0, 0, True, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
