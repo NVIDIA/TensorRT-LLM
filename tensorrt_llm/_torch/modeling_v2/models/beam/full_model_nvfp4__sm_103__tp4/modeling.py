@@ -484,24 +484,25 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
             raise RuntimeError("the target's embedding and head are shared after its load")
         mapping = self.model_config.mapping
         vocab, hidden = self.model.vocab_size, self.model.hidden
-        modules = (
-            Embedding(
-                vocab,
-                hidden,
-                dtype=torch.bfloat16,
-                mapping=mapping,
-                tensor_parallel_mode=TensorParallelMode.COLUMN,
-                gather_output=False,
-            ),
-            LMHead(
-                vocab,
-                hidden,
-                dtype=torch.bfloat16,
-                mapping=mapping,
-                tensor_parallel_mode=TensorParallelMode.COLUMN,
-                gather_output=False,
-            ),
-        )
+        with torch.device("meta"):
+            modules = (
+                Embedding(
+                    vocab,
+                    hidden,
+                    dtype=torch.bfloat16,
+                    mapping=mapping,
+                    tensor_parallel_mode=TensorParallelMode.COLUMN,
+                    gather_output=False,
+                ),
+                LMHead(
+                    vocab,
+                    hidden,
+                    dtype=torch.bfloat16,
+                    mapping=mapping,
+                    tensor_parallel_mode=TensorParallelMode.COLUMN,
+                    gather_output=False,
+                ),
+            )
         lo, hi = self.model.vocab_interval
         for module, name in zip(modules, (EMBED, HEAD)):
             weight = self.model.tensor(name)

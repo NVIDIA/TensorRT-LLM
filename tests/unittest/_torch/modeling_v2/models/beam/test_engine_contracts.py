@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
+import torch
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
@@ -250,3 +251,53 @@ def test_route_checks_paged_context_page_size(route_setup, page_size, chunked, r
     else:
         assert routing.route(config, args, (10, 3)) is Target
         assert reads == [None]
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_shared_vocabulary_modules_reuse_target_weights(
+    rank: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from torch.nn.modules.module import register_module_parameter_registration_hook
+
+    from tensorrt_llm._torch.distributed import ops
+    from tensorrt_llm._torch.modules import linear
+    from tensorrt_llm.mapping import Mapping
+
+    # Keep the native wrappers and sharding logic; only GPU resources are simulated.
+    workspace = torch.empty(1, dtype=torch.int64)
+    monkeypatch.setattr(ops, "get_allreduce_workspace", lambda mapping: workspace)
+    monkeypatch.setattr(ops.MNNVLAllReduce, "is_mnnvl", lambda *args, **kwargs: False)
+    monkeypatch.setattr(linear, "get_sm_version", lambda: 103)
+
+    rows, hidden = 37984, 8
+    interval = (rank * rows, (rank + 1) * rows)
+    shards = {
+        name: torch.nn.Parameter(torch.empty(rows, hidden, dtype=torch.bfloat16))
+        for name in (nvfp4_layout.EMBED, nvfp4_layout.HEAD)
+    }
+    target = NS(
+        model=NS(
+            usable=True,
+            vocab_size=4 * rows,
+            hidden=hidden,
+            vocab_interval=interval,
+            tensor=shards.__getitem__,
+        ),
+        model_config=NS(mapping=Mapping(world_size=4, tp_size=4, rank=rank)),
+    )
+    placeholder_devices = {}
+
+    def record_weight(module, name, param):
+        if name == "weight" and param is not None and all(param is not w for w in shards.values()):
+            placeholder_devices.setdefault(module, []).append(param.device.type)
+
+    with register_module_parameter_registration_hook(record_weight):
+        embed, head = Target.shared_vocabulary_modules(target)
+
+    assert (embed.vocab_start_index, embed.vocab_end_index) == interval
+    for module, name in ((embed, nvfp4_layout.EMBED), (head, nvfp4_layout.HEAD)):
+        assert set(placeholder_devices[module]) == {"meta"}
+        assert module.weight is shards[name]
+        assert module.tp_sharding == interval
+        assert module.all_reduce.workspace is workspace
+        assert all(not t.is_meta for t in (*module.parameters(), *module.buffers()))
