@@ -352,10 +352,14 @@ def _generate(spec: Mapping[str, Any], config: Mapping[str, Any], feature: str, 
     }
 
 
-def _benchmark(spec: Mapping[str, Any], name: str, test: Test) -> dict:
+def _benchmark(
+    spec: Mapping[str, Any], name: str, test: Test, *, model_name: str | None = None
+) -> dict:
     """A benchmark dataset: its ``accuracy_core`` task, under the spec's protocol as ``test`` changes it."""
     accuracy = spec.get("accuracy") or {}
     kwargs = check_config.evaluator_kwargs(spec, test.evaluator_kwargs)
+    if accuracy.get("dataset_path") and "dataset_path" not in kwargs:
+        kwargs["dataset_path"] = str(accuracy["dataset_path"])
     disc = resolve_discriminators(accuracy, test.feature) or {}
     extra_spec = disc.get("extra_acc_spec")
     dataset = {
@@ -372,7 +376,9 @@ def _benchmark(spec: Mapping[str, Any], name: str, test: Test) -> dict:
             dataset["reference_yaml"] = path.relative_to(repo).as_posix()
         else:
             # CI may have no mount for an external table. Keep its complete scoring row.
-            dataset["reference_entry"] = lookup_reference_row(spec, test.feature, name).entry
+            dataset["reference_entry"] = lookup_reference_row(
+                spec, test.feature, name, model_key=model_name
+            ).entry
     return dataset
 
 
@@ -459,7 +465,7 @@ def build_case(
             bench = test.benchmarks[0] if test.benchmarks else DEFAULT_BENCHMARK
             datasets.append(_acceptance(spec, config, feature, features, root, benchmark=bench))
         else:
-            datasets.append(_benchmark(spec, name, test))
+            datasets.append(_benchmark(spec, name, test, model_name=model_name))
     _, size = parse_parallel_segment(member)
     case = {
         "id": case_id(feature, test.name, member),

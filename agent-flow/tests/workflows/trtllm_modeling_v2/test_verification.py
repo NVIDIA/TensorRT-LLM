@@ -2256,3 +2256,134 @@ def test_variant_dry_run_renders_options_without_writing(tmp_path: Path) -> None
     assert compact_cases["tep4"]["llm"]["max_batch_size"] == 12
     assert compact_cases["dep4"]["llm"]["max_batch_size"] == 3
     assert compact_cases["dep4"]["llm"]["speculative_config"]["max_draft_len"] == 2
+
+
+def test_build_case_forwards_model_name_to_external_reference_lookup_and_dataset_path(
+    tmp_path: Path,
+) -> None:
+    external = tmp_path / "external_refs.yaml"
+    external.write_text(
+        yaml.safe_dump(
+            {
+                "org/override-model": [{"accuracy": 91.2, "num_samples": 100}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec = _spec(tmp_path, members=["tp1"])
+    spec["accuracy"]["reference_yaml"] = str(external)
+    spec["accuracy"]["dataset_path"] = f"{spec['environment']['env']['LLM_MODELS_ROOT']}/local/mmlu"
+    spec["verification"] = {
+        "core": {
+            "e2e": {"datasets": ["mmlu"]},
+            "explicit": {
+                "purpose": "explicit evaluator_kwargs dataset_path overrides accuracy.dataset_path",
+                "datasets": ["mmlu"],
+                "evaluator_kwargs": {"dataset_path": "/custom/mmlu"},
+            },
+        }
+    }
+    data = _load(tmp_path, spec)
+    case = e2e.build_case(
+        _environment(),
+        data,
+        _test(data, "core", "e2e"),
+        "tp1",
+        [],
+        model_name="org/override-model",
+    )
+    bench = case["datasets"][0]
+    assert bench["reference_entry"] == {"accuracy": 91.2, "num_samples": 100}
+    assert bench["evaluator_kwargs"]["dataset_path"] == "${LLM_MODELS_ROOT}/local/mmlu"
+
+    explicit = e2e.build_case(
+        _environment(),
+        data,
+        _test(data, "core", "explicit"),
+        "tp1",
+        [],
+        model_name="org/override-model",
+    )
+    assert explicit["datasets"][0]["evaluator_kwargs"]["dataset_path"] == "/custom/mmlu"
+
+
+def test_named_serve_tests_use_unique_workdirs_and_apply_test_env(tmp_path: Path) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.checks import gate_cli
+    from agent_flow.workflows.trtllm_modeling_v2.checks.harness import serve_driver, workload_io
+    from agent_flow.workflows.trtllm_modeling_v2.infra.compute.commands import CommandResult
+
+    spec = _spec(tmp_path, members=["tp1"])
+    spec["verification"] = {
+        "core": {
+            "serve_a": {
+                "purpose": "first serve check",
+                "datasets": ["generate"],
+                "serve": True,
+                "prompt": "Prompt A",
+                "env": {"SERVE_TEST_VAR": "alpha"},
+            },
+            "serve_b": {
+                "purpose": "second serve check",
+                "datasets": ["generate"],
+                "serve": True,
+                "prompt": "Prompt B",
+                "env": {"SERVE_TEST_VAR": "beta"},
+            },
+        }
+    }
+    data = _load(tmp_path, spec)
+    answer = {"index": 0, "status": 200, "text": "ok"}
+    stdout = (
+        f"{workload_io.RECORD_MARKER} {json.dumps(answer)}\n"
+        f"{serve_driver.SERVER_MARKER} {json.dumps({'healthy': True, 'boot_s': 1.0})}\n"
+    )
+    commands: list[str] = []
+
+    def runner(command: str, _env, _timeout: int) -> CommandResult:
+        commands.append(command)
+        return CommandResult(returncode=0, stdout=stdout)
+
+    workdir = tmp_path / "gates" / "core"
+    for name in ("serve_a", "serve_b"):
+        res = gate_cli.dispatch_test(
+            _environment(),
+            test=_test(data, "core", name),
+            spec=data,
+            member="tp1",
+            features=[],
+            workdir=workdir,
+            runner=runner,
+            family=FAMILY,
+            target_rel=TARGET,
+        )
+        assert res.passed, res.detail
+
+    spec_paths = sorted(workdir.rglob("serve.core.tp1.json"))
+    assert len(spec_paths) == 2
+    assert spec_paths[0].parent != spec_paths[1].parent
+    assert str(spec_paths[0]) in commands[0] or str(spec_paths[0]) in commands[1]
+    assert str(spec_paths[1]) in commands[0] or str(spec_paths[1]) in commands[1]
+    prompts = {
+        json.loads(p.read_text(encoding="utf-8"))["requests"][0]["body"]["prompt"]
+        for p in spec_paths
+    }
+    assert prompts == {"Prompt A", "Prompt B"}
+    assert "SERVE_TEST_VAR=alpha" in commands[0]
+    assert "SERVE_TEST_VAR=beta" in commands[1]
+
+
+@pytest.mark.parametrize("dataset", ["passkey_retrieval_64k", "passkey_retrieval_128k"])
+def test_unimplemented_passkey_datasets_are_rejected_in_validation(
+    tmp_path: Path, dataset: str
+) -> None:
+    spec = _spec(tmp_path, members=["tp1"])
+    spec["verification"] = {
+        "core": {
+            "long_ctx": {
+                "purpose": "attempt passkey dataset",
+                "datasets": [dataset],
+            }
+        }
+    }
+    with pytest.raises(task_schema.TaskSchemaError, match="not in the catalog"):
+        _load(tmp_path, spec)

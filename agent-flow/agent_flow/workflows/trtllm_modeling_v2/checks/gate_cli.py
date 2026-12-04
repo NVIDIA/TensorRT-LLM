@@ -51,7 +51,7 @@ from ..spec.task_schema import (
     widest_world_size,
 )
 from . import boot as boot_checks
-from . import check_config, check_runtime, e2e, user_tests
+from . import check_config, check_runtime, e2e, pytest_node, user_tests
 from . import verdict as check_result
 from .accuracy import DEFAULT_BENCHMARK
 
@@ -439,6 +439,7 @@ def dispatch_test(
         serve_spec = serve.ServeSpec.from_test(test)
         if timeout:
             serve_spec = replace(serve_spec, timeout=timeout)
+        serve_dir = Path(workdir) / f"serve.{unit}.{test.name}.{member}.{pytest_node.run_token()}"
         result = serve.run_serve_gate(
             environment,
             task_data=spec,
@@ -446,7 +447,7 @@ def dispatch_test(
             unit=unit,
             member=member,
             features=list(features),
-            workdir=workdir,
+            workdir=serve_dir,
             boot=boot_checks.resolve_boot_spec(spec, unit, features),
             spec=serve_spec,
         )
