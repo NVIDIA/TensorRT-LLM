@@ -3462,7 +3462,8 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         mgr.num_extra_kv_tokens = 0
         mgr._kv_reserve_draft_tokens = 0
         mgr.max_draft_len = 0
-        mgr._get_max_blocks_per_seq = lambda seq_len: (seq_len + 31) // 32
+        mgr._generation_kv_capacity_headroom = 1
+        mgr._ledger_tokens_per_block = 32
         mgr._prepare_page_table_tensor = Mock()
         mgr.check_invalid_values_in_kv_cache = Mock(return_value=False)
         mgr.enable_deferred_close = Mock()
@@ -3516,7 +3517,7 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
 
     assert mgr.is_estimating_kv_cache is False
     assert mgr.max_seq_len == 2048
-    assert mgr.max_blocks_per_seq == 64
+    assert mgr.max_blocks_per_seq == 68
     assert mgr._gpu_max_tokens is None
     mgr.impl.clear_reusable_blocks.assert_called_once()
     mgr.impl.resize.assert_any_call(GPU_LEVEL, 512 << 20)
@@ -3525,12 +3526,68 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
     mgr.check_invalid_values_in_kv_cache.assert_called_once_with(fill_with_zero=True)
     mgr.shutdown.assert_not_called()
 
+    # 2b. Integrated GPU auto host tier sizing does not double-charge gpu_quota
+    #     and credits back the resident host allocation before sizing.
+    igpu_mgr = _make_v2_stub(with_host_tier=True)
+    igpu_cfg = KvCacheConfig(
+        use_kv_cache_manager_v2=True,
+        max_gpu_total_bytes=60 << 30,
+        host_cache_size=None,
+    )
+    with (
+        patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.get_host_memory_limits",
+            return_value=(1, 32 << 30, float("inf")),
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.is_device_integrated",
+            return_value=True,
+        ),
+    ):
+        igpu_mgr.expand_from_estimation(igpu_cfg, max_seq_len=2048)
+    expected_igpu_host = int(((32 << 30) + (64 << 20)) * 0.5)
+    igpu_mgr.impl.resize.assert_any_call(CACHE_LEVEL1, expected_igpu_host)
+
+    # 2c. Host-resize failure after successful GPU growth restores the previous
+    #     host quota, keeps estimation mode enabled, and does not publish final max_seq_len.
+    fail_mgr = _make_v2_stub(with_host_tier=True)
+    orig_host_quota = fail_mgr.impl.get_quota(CACHE_LEVEL1)
+    host_resize_calls: list[tuple[int, int]] = []
+
+    def _fail_host_grow(level, quota):
+        if level == CACHE_LEVEL1:
+            host_resize_calls.append((level, int(quota)))
+            return int(quota) == orig_host_quota
+        return True
+
+    fail_mgr.impl.resize = Mock(side_effect=_fail_host_grow)
+    with (
+        patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.get_host_memory_limits",
+            return_value=(1, 16 << 30, 16 << 30),
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.is_device_integrated",
+            return_value=False,
+        ),
+        pytest.raises(RuntimeError, match="failed to resize host KV cache tier"),
+    ):
+        fail_mgr.expand_from_estimation(base_cfg, max_seq_len=2048)
+    assert host_resize_calls == [(CACHE_LEVEL1, 512 << 20), (CACHE_LEVEL1, orig_host_quota)]
+    assert fail_mgr.is_estimating_kv_cache is True
+    assert fail_mgr.max_seq_len == 256
+
     # 3. PyExecutor._release_execution_resources preserves KV cache managers
-    #    while still shutting down non-KV resource managers.
+    #    while still shutting down non-KV resource managers; if pool release
+    #    raises before _resources_released is set, a subsequent non-preserved
+    #    shutdown still tears down the preserved managers exactly once.
     other_mgr = SimpleNamespace(shutdown=Mock())
     kv_mgr = SimpleNamespace(shutdown=Mock())
     ex = object.__new__(PyExecutor)
     ex._shutdown_runtime_complete = False
+    ex._kv_cache_managers_preserved = False
+    ex._resources_released = False
+    ex._closed = False
     ex._openengine_node_server = None
     ex.worker_started = False
     ex.enable_attention_dp = False
@@ -3542,6 +3599,7 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
     ex._shutdown_sleep_wakeup_listeners = Mock()
     ex._release_memory_monitor = Mock()
     ex.encoder_launch_executor = None
+    ex.sampler = None
     ex._shutdown_sampler_complete = True
     ex.model_engine = None
     ex.draft_model_engine = None
@@ -3559,6 +3617,41 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         assert ex._release_execution_resources(preserve_kv_cache_managers=True) is True
     other_mgr.shutdown.assert_called_once()
     kv_mgr.shutdown.assert_not_called()
+
+    # Simulate _release_execution_pools failing after a preserved release:
+    # retrying via shutdown() must shut down kv_mgr once without double-stopping other_mgr.
+    other_mgr2 = SimpleNamespace(shutdown=Mock())
+    kv_mgr2 = SimpleNamespace(shutdown=Mock())
+    ex.resource_manager = SimpleNamespace(
+        resource_managers={
+            ResourceManagerType.SEQ_SLOT_MANAGER: other_mgr2,
+            ResourceManagerType.KV_CACHE_MANAGER: kv_mgr2,
+        }
+    )
+    pool_attempts = [0]
+
+    def _flaky_pools():
+        pool_attempts[0] += 1
+        if pool_attempts[0] == 1:
+            raise RuntimeError("pool teardown boom")
+        ex._kv_cache_managers_preserved = False
+        ex._shutdown_runtime_complete = False
+        ex._shutdown_sampler_complete = False
+        return True
+
+    with (
+        patch("torch.cuda.is_available", return_value=False),
+        patch.object(ex, "_release_execution_pools", side_effect=_flaky_pools),
+    ):
+        with pytest.raises(RuntimeError, match="pool teardown boom"):
+            ex._release_execution_resources(preserve_kv_cache_managers=True)
+        assert ex._shutdown_runtime_complete is True
+        assert ex._kv_cache_managers_preserved is True
+        other_mgr2.shutdown.assert_called_once()
+        kv_mgr2.shutdown.assert_not_called()
+        assert ex._release_execution_resources(release_model_owned_graphs=True) is True
+        other_mgr2.shutdown.assert_called_once()
+        kv_mgr2.shutdown.assert_called_once()
 
     # 4. KvCacheCreator.expand_managers wires final max_seq_len and fp8 MLA cap.
     creator = object.__new__(KvCacheCreator)

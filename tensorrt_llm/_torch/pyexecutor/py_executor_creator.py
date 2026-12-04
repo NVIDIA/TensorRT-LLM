@@ -58,6 +58,7 @@ from ..attention.backends.fp4_mla.config import FP4_MLA_TOKENS_PER_BLOCK
 from ..attention.backends.interface import AttentionRuntimeFeatures
 from ..attention.backends.utils import get_attention_backend
 from ..distributed import Distributed
+from ..distributed.communicator import ReduceOp
 from ..memory.monitor import pools as monitor_pools
 from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import settings as monitor_settings
@@ -1901,6 +1902,13 @@ def _create_py_executor(
                     "can_reuse_kv_cache_manager_after_estimation",
                     lambda *_args, **_kwargs: False,
                 )(resources, model_engine_max_seq_len))
+            if getattr(mapping, "world_size", 1) > 1:
+                # Synchronize reuse eligibility across all ranks with logical AND
+                # (e.g. PP ranks can disagree on local VSWA windows) so every rank
+                # enters the same collective sequence.
+                reuse_kv_cache_manager = bool(
+                    dist.allreduce(int(reuse_kv_cache_manager),
+                                   op=ReduceOp.MIN))
             with allocation_scope(ExecutorMemoryType.MODEL_EXTRA):
                 if reuse_kv_cache_manager:
                     kv_cache_creator.configure_kv_cache_capacity(

@@ -1177,26 +1177,39 @@ def test_decode_only_worker_skips_kv_cache_estimation(monkeypatch, decode_only):
     assert skip_est_args == [decode_only]
 
 
-@pytest.mark.parametrize("failure_stage", ["profiling", "allocation", "rebind"])
+@pytest.mark.parametrize("failure_stage", ["profiling", "allocation", "rebind", "expand_preserved"])
 def test_failed_resource_transition_closes_executor(monkeypatch, failure_stage):
     executors = []
+    torn_down = []
+    preserved_resources_ref = []
 
     class FailingCacheCreator(_DummyKvCacheCreator):
         def try_prepare_estimation(self, encoder_profile_scope=None):
             return True
 
-        def configure_kv_cache_capacity(self, executor):
+        def can_reuse_kv_cache_manager_after_estimation(self, resources, final_max_seq_len):
+            return failure_stage == "expand_preserved"
+
+        def configure_kv_cache_capacity(self, executor, *, preserve_kv_cache_managers=False):
             executors.append(executor)
             if failure_stage == "profiling":
                 raise RuntimeError("startup failure")
+            if preserve_kv_cache_managers:
+                executor._resources_released = True
 
         def teardown_managers(self, resources):
-            resources.pop(ResourceManagerType.KV_CACHE_MANAGER)
+            torn_down.append(ResourceManagerType.KV_CACHE_MANAGER in resources)
+            resources.pop(ResourceManagerType.KV_CACHE_MANAGER, None)
 
         def build_managers(self, resources, estimating_kv_cache):
             if not estimating_kv_cache and failure_stage == "allocation":
                 raise RuntimeError("startup failure")
             super().build_managers(resources, estimating_kv_cache)
+            if estimating_kv_cache:
+                preserved_resources_ref.append(resources)
+
+        def expand_managers(self, resources, final_max_seq_len):
+            raise RuntimeError("startup failure")
 
     if failure_stage == "rebind":
 
@@ -1215,3 +1228,6 @@ def test_failed_resource_transition_closes_executor(monkeypatch, failure_stage):
     assert len(executors) == 1
     assert executors[0].closed
     assert not executors[0].started
+    if failure_stage == "expand_preserved":
+        assert torn_down == [True]
+        assert ResourceManagerType.KV_CACHE_MANAGER not in preserved_resources_ref[0]

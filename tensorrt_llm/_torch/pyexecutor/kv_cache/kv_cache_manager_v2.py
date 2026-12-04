@@ -2644,6 +2644,9 @@ class KVCacheManagerV2(BaseResourceManager):
     _offload_sizing_config: Optional[KVCacheManagerConfigPy] = None
     # On the class for instances built without running __init__.
     _keep_growth_block = False
+    # Context-MLA admission token cap attached by KvCacheCreator after capacity
+    # estimation; None when uncapped or before final sizing.
+    fp8_ctx_mla_kv_len_cap: Optional[int] = None
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -5484,12 +5487,14 @@ class KVCacheManagerV2(BaseResourceManager):
 
         # Resize GPU tier (collective status sync when world_size > 1 so ranks
         # fail together rather than diverging on a partial-rank resize error).
+        previous_gpu_quota = int(self.impl.get_quota(GPU_LEVEL))
         gpu_resized = self.impl.resize(GPU_LEVEL, gpu_quota)
         if self.mapping.world_size > 1:
             gpu_resized = bool(
                 Distributed.get(self.mapping).allreduce(int(gpu_resized), op=ReduceOp.MIN)
             )
         if not gpu_resized:
+            self.impl.resize(GPU_LEVEL, previous_gpu_quota)
             raise RuntimeError(
                 f"KVCacheManagerV2: failed to resize GPU KV cache tier to {gpu_quota} bytes"
             )
@@ -5502,20 +5507,39 @@ class KVCacheManagerV2(BaseResourceManager):
 
         # Resize existing host tier to match final config / GPU quota if present.
         if len(tiers) > 1 and isinstance(tiers[1], HostCacheTierConfig):
+            current_host_quota = int(self.impl.get_quota(CACHE_LEVEL1))
             if kv_cache_config.host_cache_size is not None and kv_cache_config.host_cache_size > 0:
                 target_host_quota = int(kv_cache_config.host_cache_size)
             else:
                 local_ranks, mem_available, memlock_limit = get_host_memory_limits(self.mapping)
+                # Both the already-grown GPU pool (on integrated GPUs) and the
+                # resident estimation host tier are already excluded from
+                # mem_available. Add back the local ranks' resident host tier so
+                # the target represents a total quota; on integrated GPUs, add
+                # back the GPU quota as well before letting
+                # _compute_auto_host_tier_quota charge it once (so a zero result
+                # still returns 0 instead of falling back to gpu_quota).
+                shares_device = is_device_integrated()
+                effective_mem_available = mem_available
+                if effective_mem_available != float("inf"):
+                    effective_mem_available += local_ranks * current_host_quota
+                    if shares_device:
+                        # Compensate for the single ``quota`` subtraction inside
+                        # _compute_auto_host_tier_quota because the GPU pool is
+                        # already resized in mem_available.
+                        effective_mem_available += gpu_quota
                 target_host_quota = _compute_auto_host_tier_quota(
                     gpu_quota,
                     local_ranks,
-                    mem_available,
+                    effective_mem_available,
                     memlock_limit,
-                    shares_device_memory=is_device_integrated(),
+                    shares_device_memory=shares_device,
                     pins_offloaded_history=False,
                 )
                 target_host_quota = _sync_host_tier_quota(target_host_quota, self.mapping)
-            current_host_quota = int(self.impl.get_quota(CACHE_LEVEL1))
+            # On integrated GPUs a 0 target means no headroom remains beyond the
+            # GPU quota; keep the existing minimal estimation host tier since
+            # resize() cannot remove an already-created tier.
             if target_host_quota > 0 and target_host_quota != current_host_quota:
                 host_resized = self.impl.resize(CACHE_LEVEL1, target_host_quota)
                 if self.mapping.world_size > 1:
@@ -5551,6 +5575,7 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             self.max_seq_len = int(max_num_tokens)
 
+        self._windowed_layer_group_sizes = None
         new_max_blocks_per_seq = self._get_max_blocks_per_seq(self.max_seq_len)
         if new_max_blocks_per_seq != self.max_blocks_per_seq:
             self.max_blocks_per_seq = new_max_blocks_per_seq
