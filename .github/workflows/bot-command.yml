@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# A workflow to display bot command help information
+# Handle bot help, skip and reuse commands without starting Jenkins.
 name: Bot-Command
 on:
   issue_comment:
@@ -69,10 +69,10 @@ jobs:
             "Kill all running builds associated with pull request.\n\n" +
             "### skip\n\n" +
             "`skip --comment COMMENT [--ok-to-test-commit FULL_SHA]`\n\n" +
-            "Skip testing for latest commit on pull request. `--comment \"Reason for skipping build/test\"` is required. IMPORTANT NOTE: This is dangerous since lack of user care and validation can cause top of tree to break. `--ok-to-test-commit FULL_SHA` is required for pull requests from outside the NVIDIA GitHub organization.\n\n" +
+            "Skip Jenkins checks for the latest commit without starting a Jenkins job. `--comment \"Reason for skipping build/test\"` is required. GitHub Actions checks run independently. `--ok-to-test-commit FULL_SHA` is required for pull requests from outside the NVIDIA GitHub organization.\n\n" +
             "### reuse-pipeline\n\n" +
             "`reuse-pipeline [--ok-to-test-commit FULL_SHA]`\n\n" +
-            "Reuse a previous pipeline to validate current commit. This action will also kill all currently running builds associated with the pull request. IMPORTANT NOTE: This is dangerous since lack of user care and validation can cause top of tree to break. `--ok-to-test-commit FULL_SHA` is required for pull requests from outside the NVIDIA GitHub organization.\n\n" +
+            "Reuse only the latest tensorrt-cicd CI result comment when it reports full SUCCESS and has never been edited. Partial results and older successes behind a newer failure are rejected. No Jenkins job is started; existing Jenkins runs are not stopped. `--ok-to-test-commit FULL_SHA` is required for pull requests from outside the NVIDIA GitHub organization.\n\n" +
             "</details>";
 
             await github.rest.issues.createComment({
@@ -81,6 +81,33 @@ jobs:
               repo: context.repo.repo,
               body: helpMessage
             });
+
+  Bot-command-ci:
+    name: Skip or reuse Jenkins checks
+    if: |
+      github.repository == 'NVIDIA/TensorRT-LLM' &&
+      github.event.issue.pull_request != null &&
+      github.event.sender.type != 'Bot' &&
+      (startsWith(github.event.comment.body, '/bot skip --comment') ||
+       startsWith(github.event.comment.body, '/bot reuse-pipeline'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Handle skip or reuse command
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const { handleCommand } = require('./.github/scripts/bot_commands.js');
+            await handleCommand({ github, context, core });
 
   Bot-command-leading-whitespace:
     name: Bot command leading whitespace warning

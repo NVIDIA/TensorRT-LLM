@@ -59,12 +59,23 @@ python3 scripts/check_cpp_licenses.py --files cpp/include/tensorrt_llm/executor/
 ```
 
 The workflow runs on pull requests and supports manual runs against a specified
-ref. A license failure fails the same job as a pre-commit failure. Before replacing
-the Jenkins skip checks with GHA alone, make **Pre-commit Check** and **Check Test
-List** required checks in the repository ruleset, and ensure the Check Test List
-workflow has landed. The bot implementation in `trtllm-github-ci` must be updated
-separately to stop triggering Jenkins ReleaseCheck_PR; changing the Release Checks
-workflow does not change the bot's skip behavior.
+ref. A license failure fails the same job as a pre-commit failure. Keep
+**Pre-commit Check** and **Check Test List** required in the repository ruleset.
+
+`/bot skip --comment "reason"` is handled by the **Bot-Command** GitHub Actions
+workflow without starting Jenkins. It uses the Blossom actor allowlist and marks
+`blossom-ci` as skipped successfully for the current PR head; the required GHA
+checks still run independently. PRs authored by non-members also require
+`--ok-to-test-commit <full PR head SHA>`. Existing Jenkins runs are not stopped.
+`/bot reuse-pipeline` is also handled entirely by GHA. It uses the latest actual
+CI result comment from `tensorrt-cicd`, requiring both the bot job and its L0
+pipeline to report `SUCCESS`, with no `(Partly Tested)` marker or resource
+maintenance warning that test coverage was reduced. That comment must never
+have been edited; GitHub's `lastEditedAt` metadata is checked before
+reuse. A newer failed, aborted, partial or edited result prevents falling back
+to an older PASS. A successful reuse marks `blossom-ci` successful on the current
+PR head and links to the original result comment; it does not start or stop
+Jenkins jobs. Authorization and reviewed-SHA checks are the same as for skip.
 
 ## Test definitions
 
