@@ -101,9 +101,9 @@ def _recording_coordinator(calls: list) -> DisaggTransferCoordinator:
         calls.append(("align_gen_admission_across_cp", admitted))
         return admitted
 
-    def agree_pp_handoff_stops(cancel, timeout, ready):
-        calls.append(("agree_pp_handoff_stops", cancel, timeout, ready))
-        return cancel, timeout, ready
+    def agree_pp_handoff_stops(cancel, timeout, ready, failed):
+        calls.append(("agree_pp_handoff_stops", cancel, timeout, ready, failed))
+        return cancel, timeout, ready, failed
 
     coordinator.agree_pp_handoff_stops = agree_pp_handoff_stops
     coordinator.admit = admit
@@ -257,7 +257,7 @@ _SHUTDOWN_PASS = [("handle_errors_synced",), ("flush_pending_transfer_responses"
 _PP_HANDOFF = [
     ("check_transfer_timeouts",),
     ("inflight_cancel_active",),
-    ("agree_pp_handoff_stops", set(), set(), set()),
+    ("agree_pp_handoff_stops", set(), set(), set(), set()),
     ("fail_timed_out", []),
 ]
 _PP_SHUTDOWN_PASS = [("handle_errors_synced",)]

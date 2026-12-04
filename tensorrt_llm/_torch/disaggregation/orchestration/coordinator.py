@@ -676,14 +676,14 @@ class DisaggTransferCoordinator:
         )
 
     def agree_pp_handoff_stops(
-        self, cancellations: Set[int], timeouts: Set[int], ready: Set[int]
-    ) -> Tuple[Set[int], Set[int], Set[int]]:
+        self, cancellations: Set[int], timeouts: Set[int], ready: Set[int], failed: Set[int]
+    ) -> Tuple[Set[int], Set[int], Set[int], Set[int]]:
         """Agree on stop reasons and intersect retirement votes across a PP replica.
 
         Called before scheduling even by stages with no local deadline or abort.
         Attention-DP lanes own independent requests.
         """
-        vote = (cancellations, timeouts, ready)
+        vote = (cancellations, timeouts, ready, failed)
         if self._enable_attention_dp:
             local = self._dist.cp_allgather(vote) if self._dist.cp_size > 1 else [vote]
             votes = [v for stage in self._dist.pp_allgather(local) for v in stage]
@@ -695,7 +695,9 @@ class DisaggTransferCoordinator:
         # A timeout vote does not certify the connector checks for a client abort.
         # Let any such stage retry with the agreed stop reason.
         drained -= aborted - set.intersection(*(v[0] for v in votes))
-        return aborted, expired, drained
+        # A failed shard determines the outcome, but all shards must still drain.
+        committed_failures = set().union(*(v[3] for v in votes))
+        return aborted, expired, drained, committed_failures
 
     def align_gen_cancellation(
         self, ready: List[LlmRequest], active: List[LlmRequest], cancel_ids: List[int]
@@ -1994,11 +1996,13 @@ class DisaggTransferCoordinator:
             any_needs_flush = int(local_needs_flush)
         if not any_needs_flush:
             return
-        self._fail_transfer_requests(
-            "Error in kv cache transfer for generation requests", error_requests
-        )
+        self.fail_gen_transfer_requests(error_requests)
 
     # -- transfer errors -----------------------------------------------------
+
+    def fail_gen_transfer_requests(self, requests: List[LlmRequest]) -> None:
+        """Deliver a generation transfer error after owners agree on retirement."""
+        self._fail_transfer_requests("Error in kv cache transfer for generation requests", requests)
 
     def _fail_transfer_requests(self, message: str, requests: List[LlmRequest]) -> None:
         if self._transfer_outcomes is not None:
@@ -2125,9 +2129,9 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
         return False
 
     def agree_pp_handoff_stops(
-        self, cancellations: Set[int], timeouts: Set[int], ready: Set[int]
-    ) -> Tuple[Set[int], Set[int], Set[int]]:
-        return cancellations, timeouts, ready
+        self, cancellations: Set[int], timeouts: Set[int], ready: Set[int], failed: Set[int]
+    ) -> Tuple[Set[int], Set[int], Set[int], Set[int]]:
+        return cancellations, timeouts, ready, failed
 
     def align_gen_cancellation(
         self, ready: List[LlmRequest], active: List[LlmRequest], cancel_ids: List[int]
@@ -2216,6 +2220,9 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
 
     def fail_timed_out(self, requests: List[LlmRequest]) -> None:
         # Without a transceiver no request can time out on a KV transfer.
+        return None
+
+    def fail_gen_transfer_requests(self, requests: List[LlmRequest]) -> None:
         return None
 
     def handle_timeouts_synced(self) -> None:
