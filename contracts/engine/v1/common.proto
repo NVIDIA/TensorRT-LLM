@@ -73,7 +73,7 @@ enum FinishReason {
 }
 
 // Row flag bits. The hot column `Frame.row_flags` stores the bitwise OR of these values as two bytes
-// (u16, little-endian) per row. The low 6 bits are defined and the other 10 are reserved; the frontend
+// (u16, little-endian) per row. The low 7 bits are defined and the other 9 are reserved; the frontend
 // ignores unknown bits.
 enum RowFlag {
   ROW_FLAG_NONE = 0;
@@ -95,6 +95,9 @@ enum RowFlag {
   // entry: slot 0 of this row's logprob slice is padding and must be omitted when reconstructing per-token
   // logprobs (leaving len(logprobs) == len(tokens) - 1). Meaningful only when ROW_FLAG_HAS_LOGPROBS is set.
   ROW_FLAG_OMIT_FIRST_LOGPROB = 32;
+  // The row carries a cum_logprob value in `Frame.cum_logprob[row]`. Distinguishes a genuine NaN
+  // cum_logprob from an absent value padded with NaN in the same frame.
+  ROW_FLAG_HAS_CUM_LOGPROB = 64;
 }
 
 // ============================================================================

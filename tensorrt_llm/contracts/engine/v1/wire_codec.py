@@ -8,7 +8,9 @@ Pure-Python + stdlib/array/memoryview helpers shared by both gRPC and ZMQ transp
 from __future__ import annotations
 
 import array
+import contextlib
 import dataclasses
+import errno
 import hashlib
 import hmac
 import json
@@ -20,7 +22,9 @@ import stat
 import struct
 import sys
 import tempfile
+import threading
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Mapping, Sequence, TypeVar
 
@@ -35,6 +39,8 @@ from . import bindings as pb
 _MsgT = TypeVar("_MsgT", bound=ProtoMessage)
 
 _SHM_SAFE_BASENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SHM_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_SHM_PREFIX_LOCAL = threading.local()
 _CUDA_IPC_HANDLE_BYTES = 64
 
 # RowFlag bit constants matching common.proto RowFlag
@@ -45,6 +51,7 @@ ROW_FLAG_REQUEST_DONE = 4
 ROW_FLAG_HAS_EXTRA = 8
 ROW_FLAG_HAS_LOGPROBS = 16
 ROW_FLAG_OMIT_FIRST_LOGPROB = 32
+ROW_FLAG_HAS_CUM_LOGPROB = 64
 
 NO_STOP_INDEX = -1
 NO_REPLACE_FROM = 0xFFFFFFFF
@@ -286,6 +293,10 @@ def _encode_frame_python(
             flags |= ROW_FLAG_HAS_LOGPROBS
         else:
             flags &= ~ROW_FLAG_HAS_LOGPROBS
+        if r.cum_logprob is not None:
+            flags |= ROW_FLAG_HAS_CUM_LOGPROB
+        else:
+            flags &= ~ROW_FLAG_HAS_CUM_LOGPROB
         row_flags.append(flags)
         stop_indices.append(r.stop_index)
         replace_froms.append(r.replace_from)
@@ -490,11 +501,12 @@ def _decode_frame_python(frame: ProtoMessage) -> list[FrameRow]:
             seen_extra_indices.add(eidx)
             extra_obj = frame.extras[eidx]
 
+        has_cum_logprob = bool(flags & ROW_FLAG_HAS_CUM_LOGPROB)
         clp = None
-        if cum_logprobs is not None:
-            v = cum_logprobs[i]
-            if not math.isnan(v):
-                clp = v
+        if has_cum_logprob:
+            if cum_logprobs is None:
+                raise ValueError(f"Row {i} sets HAS_CUM_LOGPROB but cum_logprob column is absent")
+            clp = cum_logprobs[i]
 
         avg_dec = None
         if avg_decoded_tokens_per_iters is not None:
@@ -931,11 +943,33 @@ def _shm_path_for_name(name: str) -> Path:
     return candidate
 
 
+def _validate_shm_token(token: str) -> str:
+    if not isinstance(token, str) or not _SHM_TOKEN_RE.fullmatch(token):
+        raise ValueError(f"Invalid SHM token (must match [A-Za-z0-9_-]{{8,64}}): {token!r}")
+    return token
+
+
+@contextlib.contextmanager
+def use_shm_token(token: str | None) -> Iterator[None]:
+    """Bind a thread-local per-engine SHM token prefix for default-prefix write_shm_bytes calls."""
+    validated = _validate_shm_token(token) if token is not None else None
+    prev = getattr(_SHM_PREFIX_LOCAL, "token", None)
+    _SHM_PREFIX_LOCAL.token = validated
+    try:
+        yield
+    finally:
+        _SHM_PREFIX_LOCAL.token = prev
+
+
 def write_shm_bytes(
     raw: bytes | bytearray | memoryview, *, prefix: str = "trtllm_se_"
 ) -> ProtoMessage:
     """Write raw bytes-like buffer to a shared-memory file and return common_pb2.ShmLocation."""
-    name = f"/{prefix}{os.getpid()}_{uuid.uuid4().hex}"
+    active_token = getattr(_SHM_PREFIX_LOCAL, "token", None)
+    if prefix == "trtllm_se_" and active_token:
+        name = f"/{prefix}{active_token}_{uuid.uuid4().hex}"
+    else:
+        name = f"/{prefix}{os.getpid()}_{uuid.uuid4().hex}"
     path = _shm_path_for_name(name)
     flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
     if hasattr(os, "O_NOFOLLOW"):
@@ -945,8 +979,20 @@ def write_shm_bytes(
     fd = os.open(str(path), flags, 0o600)
     completed = False
     try:
-        if size:
-            os.ftruncate(fd, size)
+        if size > 0:
+            if hasattr(os, "posix_fallocate"):
+                try:
+                    os.posix_fallocate(fd, 0, size)
+                except OSError as exc:
+                    if exc.errno in (
+                        errno.EOPNOTSUPP,
+                        getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+                    ):
+                        os.ftruncate(fd, size)
+                    else:
+                        raise
+            else:
+                os.ftruncate(fd, size)
             with mmap.mmap(fd, size, access=mmap.ACCESS_WRITE) as mm:
                 mm[:] = mv
         completed = True
@@ -958,6 +1004,34 @@ def write_shm_bytes(
             except OSError:
                 pass
     return pb.common_pb2.ShmLocation(name=name, offset=0, size=size)
+
+
+def sweep_shm_token(token: str) -> int:
+    """Unlink all regular, same-UID SHM segments matching a per-engine token; return unlink count."""
+    validated = _validate_shm_token(token)
+    segment_prefix = f"trtllm_se_{validated}_"
+    try:
+        entries = list(_shm_root_dir().iterdir())
+    except OSError:
+        return 0
+    removed = 0
+    for entry in entries:
+        if not entry.name.startswith(segment_prefix):
+            continue
+        loc = pb.common_pb2.ShmLocation(name="/" + entry.name, offset=0, size=0)
+        try:
+            st = os.lstat(entry)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            continue
+        try:
+            unlink_shm(loc)
+        except (OSError, ValueError, PermissionError):
+            continue
+        if not entry.exists():
+            removed += 1
+    return removed
 
 
 def _read_shm_into_bytearray(loc: ProtoMessage, *, unlink: bool = False) -> bytearray:

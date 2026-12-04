@@ -1215,33 +1215,57 @@ def test_raw_socket_wrapper_auto_mode_rejects_malformed_magic_frames() -> None:
     assert w_srv.pickle_fallbacks == 0
 
 
-def test_send_shutdown_sentinel_failure_raises_in_direct_and_sender_paths(
+def test_send_shutdown_sentinel_warning_on_false_and_raises_on_transport_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Failed request-queue shutdown sentinel delivery raises in direct and background sender."""
+    """send_shutdown_sentinel returning False logs a warning; transport exceptions still propagate."""
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client import proxy as proxy_mod
     from tensorrt_llm.llmapi.engine_client.proxy import _send_shutdown_sentinel
 
-    monkeypatch.setattr(worker_bridge, "send_shutdown_sentinel", lambda *_a, **_kw: False)
+    warnings_seen: list[str] = []
+    monkeypatch.setattr(
+        proxy_mod.logger, "warning", lambda msg, *_a, **_kw: warnings_seen.append(str(msg))
+    )
 
-    # 1. Direct path raises RuntimeError.
-    with pytest.raises(RuntimeError, match="Failed to deliver serve_engine.v1 shutdown sentinel"):
+    # 1. Undelivered sentinel (returns False, e.g. peer already gone) logs warning and does not raise.
+    with monkeypatch.context() as mp:
+        mp.setattr(worker_bridge, "send_shutdown_sentinel", lambda *_a, **_kw: False)
         _send_shutdown_sentinel(_RecordingQueue(), "strict")
+        assert len(warnings_seen) == 1
+        assert "shutdown sentinel" in warnings_seen[0]
 
-    # 2. Background _RequestSender path records the failure on error_queue.
-    err_q: queue.Queue[Exception] = queue.Queue()
-    sender = _RequestSender(_RecordingQueue(), err_q, serve_engine_wire_mode="strict")
-    sender.send(b"payload")
-    sender.close(timeout=5.0, send_sentinel=True)
-    err = err_q.get_nowait()
-    assert isinstance(err, RuntimeError)
-    assert "shutdown sentinel" in str(err)
+        err_q_false: queue.Queue[Exception] = queue.Queue()
+        sender_false = _RequestSender(
+            _RecordingQueue(), err_q_false, serve_engine_wire_mode="strict"
+        )
+        sender_false.send(b"payload")
+        sender_false.close(timeout=5.0, send_sentinel=True)
+        assert err_q_false.empty()
+        assert len(warnings_seen) == 2
+
+    # 2. Transport exception raised by send_shutdown_sentinel propagates in direct & sender paths.
+    def _raise_transport(*_a: object, **_kw: object) -> bool:
+        raise RuntimeError("zmq transport error")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(worker_bridge, "send_shutdown_sentinel", _raise_transport)
+        with pytest.raises(RuntimeError, match="zmq transport error"):
+            _send_shutdown_sentinel(_RecordingQueue(), "strict")
+
+        err_q_exc: queue.Queue[Exception] = queue.Queue()
+        sender_exc = _RequestSender(_RecordingQueue(), err_q_exc, serve_engine_wire_mode="strict")
+        sender_exc.send(b"payload")
+        sender_exc.close(timeout=5.0, send_sentinel=True)
+        err = err_q_exc.get_nowait()
+        assert isinstance(err, RuntimeError)
+        assert "zmq transport error" in str(err)
 
 
-def test_proxy_submit_raises_engine_dead_error_when_sender_rejects_request(
+def test_proxy_submit_raises_runtime_or_engine_dead_error_when_sender_rejects_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """submit() removes the pending result and raises EngineDeadError if _send_request returns False."""
+    """submit() raises RuntimeError on orderly shutdown and EngineDeadError when engine is dead."""
     import types
 
     from tensorrt_llm.executor.request import GenerationRequest
@@ -1260,91 +1284,161 @@ def test_proxy_submit_raises_engine_dead_error_when_sender_rejects_request(
     proxy._handle_background_error = types.MethodType(lambda _self: None, proxy)
     monkeypatch.setattr(proxy, "_send_request", lambda _req: False)
 
+    # 1. Orderly shutdown (_engine_dead=False, _fatal_error=None): raises RuntimeError, NOT EngineDeadError.
     req = GenerationRequest([1, 2, 3], SamplingParams(max_tokens=4))
-    with pytest.raises(EngineDeadError, match="rejected submission during shutdown"):
+    with pytest.raises(RuntimeError, match="rejected submission during shutdown") as exc_info:
         proxy.submit(req)
+    assert not isinstance(exc_info.value, EngineDeadError)
+    assert proxy._results == {}
+
+    # 2. _engine_dead=True: raises EngineDeadError.
+    proxy._engine_dead = True
+    req_dead = GenerationRequest([1, 2, 3], SamplingParams(max_tokens=4))
+    with pytest.raises(EngineDeadError):
+        proxy.submit(req_dead)
+    assert proxy._results == {}
+
+    # 3. _fatal_error set (even if _engine_dead flips during _send_request): raises EngineDeadError.
+    proxy._engine_dead = False
+    proxy._fatal_error = None
+
+    def _reject_and_mark_fatal(_req: object) -> bool:
+        proxy._fatal_error = RuntimeError("worker crashed")
+        return False
+
+    monkeypatch.setattr(proxy, "_send_request", _reject_and_mark_fatal)
+    req_fatal = GenerationRequest([1, 2, 3], SamplingParams(max_tokens=4))
+    with pytest.raises(EngineDeadError, match="worker crashed"):
+        proxy.submit(req_fatal)
     assert proxy._results == {}
 
 
-def test_proxy_shutdown_sentinel_failure_completes_teardown_before_raising(
+def test_proxy_shutdown_sentinel_false_logs_warning_and_exception_completes_teardown_before_raising(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """shutdown() closes queues, removes ipc dir, resets wire state, then raises sentinel error."""
+    """shutdown() warns cleanly on False sentinel and completes full teardown before raising send errors."""
     import os
     import tempfile
 
     from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client import proxy as proxy_mod
     from tensorrt_llm.llmapi.engine_client import zmq_wire
 
-    monkeypatch.setattr(worker_bridge, "send_shutdown_sentinel", lambda *_a, **_kw: False)
-
-    closed_events: list[str] = []
-
     class _Closable:
-        def __init__(self, label: str) -> None:
+        def __init__(self, label: str, log: list[str]) -> None:
             self._label = label
+            self._log = log
 
         def close(self) -> None:
-            closed_events.append(self._label)
+            self._log.append(self._label)
 
         def shutdown(self) -> None:
-            closed_events.append(self._label)
+            self._log.append(self._label)
 
         def abandon(self) -> None:
-            closed_events.append(f"{self._label}:abandon")
+            self._log.append(f"{self._label}:abandon")
 
-    ipc_dir = tempfile.mkdtemp(prefix="trtllm_test_sentinel_teardown_")
-    session_key = object()
-    try:
+    def _make_teardown_proxy(
+        session_key: object, ipc_dir: str, closed_events: list[str], *, engine_dead: bool = False
+    ) -> GenerationExecutorProxy:
         proxy = _bare_proxy()
         proxy.workers_started = True
         proxy.doing_shutdown = False
-        proxy._engine_dead = False
-        proxy._fatal_error = None
+        proxy._engine_dead = engine_dead
+        proxy._fatal_error = RuntimeError("rank 0 exited while idle") if engine_dead else None
         proxy._serve_engine_wire_mode = "strict"
         proxy._frontend_id = 0
         proxy._wire_session_key = session_key
         proxy._multi_frontend_ipc_dir = ipc_dir
         proxy._shutdown_event = threading.Event()
-        proxy._worker_process_monitor = _Closable("monitor")
+        proxy._worker_process_monitor = _Closable("monitor", closed_events)
         proxy._results = {}
         proxy.mpi_futures = []
         proxy.dispatch_result_thread = None
-        proxy.rpc_client = _Closable("rpc_client")
-        proxy.request_queue = _Closable("request_queue")
-        proxy.worker_init_status_queue = _Closable("worker_init_status_queue")
-        proxy.result_queue = _Closable("result_queue")
-        proxy._resource_governor_queue = _Closable("resource_governor_queue")
-        proxy.profile_ack_queue = _Closable("profile_ack_queue")
+        proxy.rpc_client = _Closable("rpc_client", closed_events)
+        proxy.request_queue = _Closable("request_queue", closed_events)
+        proxy.worker_init_status_queue = _Closable("worker_init_status_queue", closed_events)
+        proxy.result_queue = _Closable("result_queue", closed_events)
+        proxy._resource_governor_queue = _Closable("resource_governor_queue", closed_events)
+        proxy.profile_ack_queue = _Closable("profile_ack_queue", closed_events)
         proxy._owns_mpi_session = True
-        proxy.mpi_session = _Closable("mpi_session")
+        proxy.mpi_session = _Closable("mpi_session", closed_events)
         proxy._error_queue = queue.Queue()
         proxy._request_sender = None
         proxy._shutdown_sentinel_error = None
+        return proxy
 
+    warnings_seen: list[str] = []
+    monkeypatch.setattr(
+        proxy_mod.logger, "warning", lambda msg, *_a, **_kw: warnings_seen.append(str(msg))
+    )
+
+    # 1. send_shutdown_sentinel returning False (normal & dead-while-idle): warns and finishes cleanly.
+    for engine_dead in (False, True):
+        closed_events: list[str] = []
+        ipc_dir = tempfile.mkdtemp(prefix="trtllm_test_sentinel_false_")
+        session_key = object()
+        warnings_seen.clear()
+        try:
+            proxy = _make_teardown_proxy(
+                session_key, ipc_dir, closed_events, engine_dead=engine_dead
+            )
+            with zmq_wire._PROXY_SEQ_LOCK:
+                zmq_wire._PROXY_CONSUMED_SEQ[(session_key, 0)] = 99
+            with monkeypatch.context() as mp:
+                mp.setattr(worker_bridge, "send_shutdown_sentinel", lambda *_a, **_kw: False)
+                proxy.shutdown()
+            assert len(warnings_seen) == 1
+            assert "shutdown sentinel" in warnings_seen[0]
+            assert "request_queue" in closed_events
+            assert "worker_init_status_queue" in closed_events
+            assert "result_queue" in closed_events
+            assert "profile_ack_queue" in closed_events
+            assert ("mpi_session:abandon" if engine_dead else "mpi_session") in closed_events
+            assert not os.path.exists(ipc_dir)
+            assert proxy._multi_frontend_ipc_dir is None
+            assert proxy.workers_started is False
+            assert proxy._shutdown_sentinel_error is None
+            with zmq_wire._PROXY_SEQ_LOCK:
+                assert (session_key, 0) not in zmq_wire._PROXY_CONSUMED_SEQ
+        finally:
+            if os.path.exists(ipc_dir):
+                os.rmdir(ipc_dir)
+            zmq_wire.reset_proxy_wire_state(0, session_key=session_key)
+
+    # 2. send_shutdown_sentinel raising RuntimeError: completes full teardown, clears deferred error,
+    #    then re-raises the transport exception at the end of shutdown().
+    closed_exc: list[str] = []
+    ipc_dir_exc = tempfile.mkdtemp(prefix="trtllm_test_sentinel_teardown_")
+    session_key_exc = object()
+    try:
+        proxy_exc = _make_teardown_proxy(session_key_exc, ipc_dir_exc, closed_exc)
         with zmq_wire._PROXY_SEQ_LOCK:
-            zmq_wire._PROXY_CONSUMED_SEQ[(session_key, 0)] = 99
+            zmq_wire._PROXY_CONSUMED_SEQ[(session_key_exc, 0)] = 99
 
-        with pytest.raises(
-            RuntimeError, match="Failed to deliver serve_engine.v1 shutdown sentinel"
-        ):
-            proxy.shutdown()
+        def _raise_transport(*_a: object, **_kw: object) -> bool:
+            raise RuntimeError("zmq transport error")
 
-        assert "request_queue" in closed_events
-        assert "worker_init_status_queue" in closed_events
-        assert "result_queue" in closed_events
-        assert "profile_ack_queue" in closed_events
-        assert "mpi_session" in closed_events
-        assert not os.path.exists(ipc_dir)
-        assert proxy._multi_frontend_ipc_dir is None
-        assert proxy.workers_started is False
-        assert proxy._shutdown_sentinel_error is None
+        with monkeypatch.context() as mp:
+            mp.setattr(worker_bridge, "send_shutdown_sentinel", _raise_transport)
+            with pytest.raises(RuntimeError, match="zmq transport error"):
+                proxy_exc.shutdown()
+
+        assert "request_queue" in closed_exc
+        assert "worker_init_status_queue" in closed_exc
+        assert "result_queue" in closed_exc
+        assert "profile_ack_queue" in closed_exc
+        assert "mpi_session" in closed_exc
+        assert not os.path.exists(ipc_dir_exc)
+        assert proxy_exc._multi_frontend_ipc_dir is None
+        assert proxy_exc.workers_started is False
+        assert proxy_exc._shutdown_sentinel_error is None
         with zmq_wire._PROXY_SEQ_LOCK:
-            assert (session_key, 0) not in zmq_wire._PROXY_CONSUMED_SEQ
+            assert (session_key_exc, 0) not in zmq_wire._PROXY_CONSUMED_SEQ
     finally:
-        if os.path.exists(ipc_dir):
-            os.rmdir(ipc_dir)
-        zmq_wire.reset_proxy_wire_state(0, session_key=session_key)
+        if os.path.exists(ipc_dir_exc):
+            os.rmdir(ipc_dir_exc)
+        zmq_wire.reset_proxy_wire_state(0, session_key=session_key_exc)
 
 
 def test_proxy_pending_shm_reclaimed_on_reset_and_cleared_on_response(
@@ -1969,6 +2063,169 @@ def test_attached_frontend_shutdown_keeps_shm_readable_for_live_worker_and_unlin
     finally:
         proxy_wire.reset_proxy_wire_state(1, session_key=session_live)
         proxy_wire.reset_proxy_wire_state(2, session_key=session_dead)
+        for path in created_paths:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def test_request_sender_survives_merge_raw_submit_frames_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_RequestSender falls back to sending individual raw frames when merge_raw_submit_frames raises."""
+    import os
+
+    from tensorrt_llm.executor.ipc import RawServeEngineFrame
+    from tensorrt_llm.llmapi.engine_client import proxy as proxy_mod
+    from tensorrt_llm.llmapi.engine_client import zmq_wire as proxy_wire
+
+    key = os.urandom(32)
+
+    class _BlockingRawQueue:
+        def __init__(self) -> None:
+            self.hmac_key = key
+            self.sent_raw: list[bytes] = []
+            self.first_started = threading.Event()
+            self.release_first = threading.Event()
+
+        def send_raw(self, raw: bytes) -> None:
+            if not self.sent_raw:
+                self.first_started.set()
+                self.release_first.wait(timeout=10.0)
+            self.sent_raw.append(raw)
+
+    def _boom_merge(_frames: object, _hmac_key: object) -> None:
+        raise RuntimeError("simulated merge failure")
+
+    warnings_seen: list[str] = []
+    monkeypatch.setattr(proxy_wire, "merge_raw_submit_frames", _boom_merge)
+    monkeypatch.setattr(
+        proxy_mod.logger, "warning", lambda msg, *_a, **_kw: warnings_seen.append(str(msg))
+    )
+
+    q = _BlockingRawQueue()
+    err_q: queue.Queue[Exception] = queue.Queue()
+    sender = _RequestSender(q, err_q, serve_engine_wire_mode="strict")
+    try:
+        # First frame blocks the sender thread so frames 2 and 3 coalesce into a single batch.
+        assert sender.send(RawServeEngineFrame(b"frame-0")) is True
+        assert q.first_started.wait(timeout=5.0)
+        assert sender.send(RawServeEngineFrame(b"frame-1")) is True
+        assert sender.send(RawServeEngineFrame(b"frame-2")) is True
+        q.release_first.set()
+        sender.close(timeout=5.0)
+    finally:
+        q.release_first.set()
+
+    assert err_q.empty()
+    assert q.sent_raw == [b"frame-0", b"frame-1", b"frame-2"]
+    assert any("sending individually" in w for w in warnings_seen)
+
+
+def test_pending_shm_stores_detached_copies_and_clears_on_pickled_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_PROXY_PENDING_SHM stores detached ShmLocation copies and clears on pickled response dispatch."""
+    import os
+    import struct
+
+    from tensorrt_llm.contracts.engine.v1 import bindings as pb
+    from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire.codec import RawTensor
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+    from tensorrt_llm.llmapi.engine_client import zmq_wire as proxy_wire
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    key = os.urandom(32)
+    orig_encode = proxy_wire.encode_generation_requests
+    captured_cmsgs: list[object] = []
+
+    def _force_shm_encode(*args: object, **kwargs: object) -> object:
+        kwargs["delivery_pref"] = (pb.common_pb2.TENSOR_DELIVERY_SHM,)
+        kwargs["max_inline_bytes"] = 0
+        cmsg = orig_encode(*args, **kwargs)
+        captured_cmsgs.append(cmsg)
+        return cmsg
+
+    monkeypatch.setattr(proxy_wire, "encode_generation_requests", _force_shm_encode)
+
+    class _RawCapQueue:
+        def __init__(self) -> None:
+            self.hmac_key = key
+            self.sent: list[bytes] = []
+
+        def send_raw(self, raw: bytes) -> None:
+            self.sent.append(raw)
+
+    class _PickledResultQueue:
+        def __init__(self, items: list[object]) -> None:
+            self._items = list(items)
+
+        def get(self) -> object:
+            return self._items.pop(0)
+
+    session_key = object()
+    created_paths: list[Path] = []
+    try:
+        n_floats = 16
+        raw_t = RawTensor(
+            dtype=pb.common_pb2.DTYPE_F32,
+            shape=(n_floats,),
+            data=struct.pack("<f", 1.5) * n_floats,
+        )
+        req = GenerationRequest(
+            [1, 2, 3],
+            sampling_params=SamplingParams(max_tokens=4),
+            multimodal_params=MultimodalParams(multimodal_data={"image": {"pixel_values": raw_t}}),
+        ).set_id(8201)
+
+        req_q = _RawCapQueue()
+        assert proxy_wire.proxy_send_request(
+            req_q, req, mode="auto", frontend_id=0, session_key=session_key
+        )
+        assert len(captured_cmsgs) == 1
+        orig_locs = proxy_wire.shm_locations_in(captured_cmsgs[0])
+        assert len(orig_locs) == 1
+        with proxy_wire._PROXY_SEQ_LOCK:
+            tracked = list(proxy_wire._PROXY_PENDING_SHM[(session_key, 0)][8201])
+        assert len(tracked) == 1
+        # Detached copy: distinct object from the protobuf submessage inside cmsg, same metadata.
+        assert tracked[0] is not orig_locs[0]
+        assert tracked[0].name == orig_locs[0].name
+        assert tracked[0].offset == orig_locs[0].offset
+        assert tracked[0].size == orig_locs[0].size
+
+        shm_path = wc._shm_path_for_name(tracked[0].name)
+        created_paths.append(shm_path)
+        assert shm_path.exists()
+
+        # Simulate a pickled response delivered through dispatch_result_task in auto mode:
+        # pending SHM handle is cleared without unlinking the file.
+        delivered_q: queue.Queue[object] = queue.Queue()
+        pickled_rsp = SimpleNamespace(
+            client_id=8201,
+            request_id=8201,
+            has_error=lambda: False,
+            result=SimpleNamespace(is_final=True),
+        )
+        proxy = _bare_proxy()
+        proxy._serve_engine_wire_mode = "auto"
+        proxy._frontend_id = 0
+        proxy._wire_session_key = session_key
+        proxy._wire_decode_logged_handles = set()
+        proxy._results = {8201: SimpleNamespace(queue=delivered_q)}
+        proxy.result_queue = _PickledResultQueue([pickled_rsp])
+
+        assert proxy.dispatch_result_task() is True
+        assert delivered_q.get_nowait() is pickled_rsp
+        assert 8201 not in proxy._results
+        with proxy_wire._PROXY_SEQ_LOCK:
+            assert (session_key, 0) not in proxy_wire._PROXY_PENDING_SHM
+        assert shm_path.exists()
+    finally:
+        proxy_wire.reset_proxy_wire_state(0, session_key=session_key)
         for path in created_paths:
             try:
                 path.unlink(missing_ok=True)

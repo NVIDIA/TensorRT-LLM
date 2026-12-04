@@ -35,6 +35,7 @@ from tensorrt_llm.executor.request import (
 )
 from tensorrt_llm.executor.utils import ErrorResponse, ResponseWrapper
 from tensorrt_llm.executor.zmq_wire.codec import (
+    ZmqFinishReason,
     ZmqStepResponse,
     ZmqStepResult,
     capture_encode_rollback,
@@ -61,6 +62,7 @@ from tensorrt_llm.executor.zmq_wire.worker_bridge import (
     encode_profile_control_payload,
     send_raw_proto,
 )
+from tensorrt_llm.logger import logger
 
 # Highest frame_seq each frontend lane (optionally scoped by proxy session_key) has consumed;
 # reported back in every ClientMessage.
@@ -70,6 +72,8 @@ _PROXY_CONSUMED_SEQ: dict[int | tuple[object, int], int] = {}
 # request carrying SHM tensors is sent and removed when any response for that handle arrives
 # (proving the worker read the frame and unlinked its SHM), or unlinked on engine death / reset.
 _PROXY_PENDING_SHM: dict[int | tuple[object, int], dict[int, list[ProtoMessage]]] = {}
+# Deduplication keys (exc_type_name, code_field) for auto-mode pickle fallback warnings.
+_AUTO_FALLBACK_LOGGED: set[tuple[str, str]] = set()
 
 
 def _seq_state_key(frontend_id: int, session_key: object = None) -> int | tuple[object, int]:
@@ -120,8 +124,13 @@ def _track_pending_shm(
 ) -> None:
     if not shm_locs:
         return
+    # Store detached ShmLocation copies so the parent protobuf ClientMessage arena can be GC'd.
+    detached_locs = [
+        pb.common_pb2.ShmLocation(name=loc.name, offset=loc.offset, size=loc.size)
+        for loc in shm_locs
+    ]
     with _PROXY_SEQ_LOCK:
-        _PROXY_PENDING_SHM.setdefault(state_key, {})[handle] = list(shm_locs)
+        _PROXY_PENDING_SHM.setdefault(state_key, {})[handle] = detached_locs
 
 
 def _clear_pending_shm_handle(
@@ -134,6 +143,16 @@ def _clear_pending_shm_handle(
             by_handle.pop(handle, None)
             if not by_handle:
                 _PROXY_PENDING_SHM.pop(state_key, None)
+
+
+def clear_proxy_pending_shm_handle(
+    frontend_id: int,
+    handle: int,
+    *,
+    session_key: object = None,
+) -> None:
+    """Clear a tracked request-side SHM record without unlinking once any response arrives."""
+    _clear_pending_shm_handle(_seq_state_key(frontend_id, session_key), int(handle))
 
 
 def cleanup_proxy_pending_shm(
@@ -178,6 +197,7 @@ def reset_proxy_wire_state(
                 _PROXY_CONSUMED_SEQ.pop((session_key, frontend_id), None)
         elif frontend_id is None:
             _PROXY_CONSUMED_SEQ.clear()
+            _AUTO_FALLBACK_LOGGED.clear()
         else:
             _PROXY_CONSUMED_SEQ.pop(frontend_id, None)
         stale_locs = _pop_pending_shm_locked(frontend_id, session_key=session_key)
@@ -240,6 +260,23 @@ def merge_raw_submit_frames(
     )
 
 
+def _auto_fallback_code_field(request: object, exc: BaseException) -> str:
+    """Derive a bounded deduplication key from request type and wire traceback frame only."""
+    req_name = type(request).__name__
+    innermost_wire_fn = ""
+    innermost_fn = ""
+    tb = exc.__traceback__
+    while tb is not None:
+        code = tb.tb_frame.f_code
+        fname = code.co_filename
+        innermost_fn = code.co_name
+        if "zmq_wire" in fname or "wire_codec" in fname:
+            innermost_wire_fn = code.co_name
+        tb = tb.tb_next
+    fn_name = innermost_wire_fn or innermost_fn or "unknown"
+    return f"{req_name}.{fn_name}"
+
+
 def proxy_send_request(
     request_queue: object,
     request: object,
@@ -288,18 +325,6 @@ def proxy_send_request(
         consumed_seq = _PROXY_CONSUMED_SEQ.get(state_key, 0)
     try:
         if isinstance(request, GenerationRequest):
-            sp = getattr(request, "sampling_params", None)
-            if (
-                getattr(request, "arrival_time", None) is None
-                and sp is not None
-                and getattr(sp, "return_perf_metrics", False)
-            ):
-                try:
-                    from tensorrt_llm.bindings import steady_clock_now
-
-                    request.arrival_time = steady_clock_now()
-                except ImportError:
-                    pass
             with capture_encode_rollback() as rb_journal:
                 cmsg = encode_generation_requests(
                     [request], consumed_frame_seq=consumed_seq, strict=strict
@@ -402,11 +427,44 @@ def proxy_send_request(
             raise
         _bump_stat("pickle_fallbacks")
         return False
-    except (AttributeError, KeyError, OverflowError, TypeError, ValueError, struct.error) as exc:
+    except (
+        AttributeError,
+        KeyError,
+        OSError,
+        OverflowError,
+        TypeError,
+        ValueError,
+        struct.error,
+    ) as exc:
         if strict:
+            if isinstance(exc, OSError):
+                logger.error(
+                    "Failed to encode %s over strict serve_engine ZMQ wire: %s",
+                    type(request).__name__,
+                    exc,
+                )
+                raise StrictProtoWireError(
+                    f"Failed to encode {type(request).__name__} over strict serve_engine ZMQ wire "
+                    "(shared memory or I/O error)"
+                ) from exc
             raise StrictProtoWireError(
                 f"Failed to encode {type(request).__name__} over strict serve_engine ZMQ wire: {exc}"
             ) from exc
+        code_field = _auto_fallback_code_field(request, exc)
+        warn_key = (type(exc).__name__, code_field)
+        should_warn = False
+        with _PROXY_SEQ_LOCK:
+            if warn_key not in _AUTO_FALLBACK_LOGGED:
+                _AUTO_FALLBACK_LOGGED.add(warn_key)
+                should_warn = True
+        if should_warn:
+            logger.warning(
+                "serve_engine.v1 auto mode falling back to pickle for %s (%s at %s): %s",
+                type(request).__name__,
+                type(exc).__name__,
+                code_field,
+                exc,
+            )
         _bump_stat("pickle_fallbacks")
         return False
 
@@ -579,6 +637,74 @@ def _coalesce_beam_group(rows: Sequence[ZmqStepResponse]) -> ZmqStepResponse:
     )
 
 
+def _is_not_finished_reason(fr: object) -> bool:
+    """Return True when ``fr`` represents NOT_FINISHED (native binding enum or ZmqFinishReason)."""
+    if fr == ZmqFinishReason.NOT_FINISHED:
+        return True
+    if getattr(fr, "name", None) == "NOT_FINISHED":
+        return True
+    return getattr(fr, "value", None) == int(ZmqFinishReason.NOT_FINISHED)
+
+
+def _apply_empty_additional_outputs(
+    sr: ZmqStepResponse, sp: object, gen_res: object = None
+) -> None:
+    """Preserve empty ``{}`` dicts when additional outputs were requested but no tensors arrived."""
+    res = sr.result
+    if res is None or sp is None:
+        return
+    req_add_model = bool(getattr(sp, "additional_model_outputs", None))
+    req_add_ctx = req_add_model or bool(getattr(sp, "additional_context_outputs", None))
+    req_add_gen = req_add_model or bool(getattr(sp, "additional_generation_outputs", None))
+    need_ctx = req_add_ctx and res.additional_context_outputs is None
+    need_gen = req_add_gen and res.additional_generation_outputs is None
+    if not (need_ctx or need_gen):
+        return
+    existing_outputs = getattr(gen_res, "_outputs", None)
+    if isinstance(existing_outputs, Sequence) and existing_outputs:
+        if getattr(sp, "use_beam_search", False):
+            target_outputs = existing_outputs
+        else:
+            seq_idx = int(getattr(res, "sequence_index", 0) or 0)
+            target_outputs = (
+                (existing_outputs[seq_idx],) if 0 <= seq_idx < len(existing_outputs) else ()
+            )
+        if need_ctx and any(
+            getattr(out, "additional_context_outputs", None) is not None for out in target_outputs
+        ):
+            need_ctx = False
+        if need_gen and any(
+            getattr(out, "additional_generation_outputs", None) is not None
+            for out in target_outputs
+        ):
+            need_gen = False
+    if not (need_ctx or need_gen):
+        return
+    if not isinstance(res, ZmqStepResult):
+        # _FastZmqStepResult stores cold fields as read-only class defaults; promote to
+        # ZmqStepResult only when a request explicitly asked for additional outputs.
+        res = ZmqStepResult(
+            is_final=res.is_final,
+            is_request_done=res.is_request_done,
+            sequence_index=res.sequence_index,
+            output_token_ids=res.output_token_ids,
+            cum_log_probs=res.cum_log_probs,
+            log_probs=res.log_probs,
+            finish_reasons=res.finish_reasons,
+            stop_index=res.stop_index,
+            replace_from=res.replace_from,
+            row_flags=res.row_flags,
+            cached_tokens=res.cached_tokens,
+            decoding_iter=res.decoding_iter,
+            avg_decoded_tokens_per_iter=res.avg_decoded_tokens_per_iter,
+        )
+        sr.result = res
+    if need_ctx:
+        res.additional_context_outputs = {}
+    if need_gen:
+        res.additional_generation_outputs = {}
+
+
 def proxy_decode_raw_frame(
     raw_bytes: bytes,
     hmac_key: bytes,
@@ -587,12 +713,15 @@ def proxy_decode_raw_frame(
     results_map: Mapping[int, object] | None = None,
     session_key: object = None,
     verify_hmac: bool = True,
+    failed_handles_out: list[tuple[int, Exception]] | None = None,
 ) -> Sequence[ZmqStepResponse | ErrorResponse | ResponseWrapper] | None:
     """Decode one verified raw serve_engine.v1 ServerMessage ZMQ frame on the proxy.
 
     Returns a sequence of ZmqStepResponse / ErrorResponse / ResponseWrapper, or None on
     SHUTDOWN_SENTINEL. Pass ``verify_hmac=False`` only when the receiving ``ZeroMqQueue``
-    already authenticated the frame.
+    already authenticated the frame. When ``failed_handles_out`` is supplied, per-row decode
+    or post-processing failures are appended as ``(handle, exc)`` pairs instead of failing the
+    entire frame.
     """
     tag, _sub_tag, payload = unpack_raw_frame(raw_bytes, hmac_key, verify_hmac=verify_hmac)
     _bump_stat("proto_frames_recv")
@@ -601,10 +730,14 @@ def proxy_decode_raw_frame(
     if tag != ChannelTag.SERVER_MESSAGE:
         raise StrictProtoWireError(f"Proxy expected SERVER_MESSAGE frame, got {tag!r}")
 
+    row_errors: list[tuple[int, Exception]] = (
+        failed_handles_out if failed_handles_out is not None else []
+    )
     fseq, step_rsps, pre_finalized = decode_step_server_message_bytes(
         payload,
         results_map=results_map,
         unlink_shm=True,
+        failed_handles_out=row_errors,
     )
     if fseq is None:
         return []
@@ -620,6 +753,35 @@ def proxy_decode_raw_frame(
             if not by_handle:
                 _PROXY_PENDING_SHM.pop(state_key, None)
     if pre_finalized or not step_rsps:
+        if step_rsps and results_map is not None:
+            pre_out: list[ZmqStepResponse | ErrorResponse | ResponseWrapper] = []
+            for sr in step_rsps:
+                if sr.has_error() or sr.result is None:
+                    pre_out.append(sr)
+                    continue
+                try:
+                    gen_res = results_map.get(sr.client_id)
+                    sp = getattr(gen_res, "sampling_params", None)
+                    if sp is not None:
+                        _apply_empty_additional_outputs(sr, sp, gen_res)
+                    pre_out.append(sr)
+                except (
+                    OSError,
+                    ValueError,
+                    TypeError,
+                    OverflowError,
+                    KeyError,
+                    RuntimeError,
+                ) as pre_exc:
+                    row_errors.append((sr.client_id, pre_exc))
+                    pre_out.append(
+                        ErrorResponse(
+                            sr.client_id,
+                            "Failed to decode response payload",
+                            sr.request_id,
+                        )
+                    )
+            return pre_out
         return step_rsps
 
     # Coalesce multi-beam rows belonging to the same request into one multi-beam
@@ -650,7 +812,24 @@ def proxy_decode_raw_frame(
         slot = beam_group_slots.pop(key, None)
         beam_group_seen_seqs.pop(key, None)
         if rows_in_group is not None and slot is not None and len(rows_in_group) > 1:
-            grouped[slot] = _coalesce_beam_group(rows_in_group)
+            try:
+                grouped[slot] = _coalesce_beam_group(rows_in_group)
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                OverflowError,
+                KeyError,
+                RuntimeError,
+            ) as coal_exc:
+                row_errors.append((key, coal_exc))
+                grouped[slot] = ZmqStepResponse(
+                    client_id=key,
+                    request_id=rows_in_group[0].request_id,
+                    result=None,
+                    error_msg="Failed to decode response payload",
+                    frame_seq=rows_in_group[0].frame_seq,
+                )
 
     for sr in step_rsps:
         if sr.has_error():
@@ -685,92 +864,141 @@ def proxy_decode_raw_frame(
         if sr.has_error():
             out.append(ErrorResponse(sr.client_id, sr.error_msg, sr.request_id))
             continue
-        res = sr.result
-        lp_res = None
-        perf_dict = None
-        if res is not None:
-            sp = None
-            if results_map is not None:
-                gen_res = results_map.get(sr.client_id)
-                sp = getattr(gen_res, "sampling_params", None)
-            # GenerationResult._handle_response sets self._done = response_result.is_final and
-            # proxy.py pops self._results[cid] on res.result.is_final. Always reflect
-            # whole-request completion (ROW_FLAG_REQUEST_DONE) in res.is_final so an
-            # early-finishing sequence or beam does not prematurely finalize the request.
-            res.is_final = bool(res.is_request_done)
-            if (
-                sp is not None
-                and getattr(sp, "logprobs_simple_format", False)
-                and res.log_probs is not None
-            ):
-                res.log_probs = [
-                    None
-                    if seq_lps is None
-                    else _collapse_logprobs_to_simple(
-                        seq_lps,
-                        seq_toks[-len(seq_lps) :]
-                        if seq_lps and len(seq_lps) < len(seq_toks)
-                        else seq_toks,
-                    )
-                    for seq_lps, seq_toks in zip(res.log_probs, res.output_token_ids)
-                ]
-            if isinstance(res.prompt_logprobs, dict) and "entries" in res.prompt_logprobs:
-                prompt_entries = res.prompt_logprobs["entries"]
-                if sp is not None and getattr(sp, "prompt_logprobs_simple_format", False):
-                    prompt_entries = _collapse_logprobs_to_simple(
-                        prompt_entries, res.prompt_logprobs.get("ids")
-                    )
-                lp_res = LogProbsResult(prompt=prompt_entries)
-            base_s = 0.0
-            if isinstance(res.request_perf_metrics, dict):
-                timing_dict = res.request_perf_metrics
-                base_s = float(timing_dict.get("host_accept_ns", 0)) * 1e-9
-                if sp is not None and not getattr(sp, "return_perf_metrics", False):
-                    # The client did not request RequestPerfMetrics; timing_dict was only
-                    # emitted because worker-side time_breakdown/decoding_stats enabled perf
-                    # collection (providing base_s to anchor time_breakdown_metrics).
-                    res.request_perf_metrics = None
-                else:
-                    # A synthetic timing anchor carrying only host_accept_ns (no timing fields)
-                    # may be emitted solely for time_breakdown_metrics; avoid synthesizing a
-                    # bogus RequestPerfMetrics when no actual timing fields are present.
-                    has_explicit_milestone = any(
-                        timing_dict.get(k) is not None
-                        for k in (
-                            "first_scheduled_us",
-                            "first_token_us",
-                            "last_token_us",
-                            "kv_transfer_start_us",
-                            "kv_transfer_end_us",
-                            "kv_transfer_bytes",
+        try:
+            res = sr.result
+            lp_res = None
+            perf_dict = None
+            if res is not None:
+                gen_res = None
+                sp = None
+                if results_map is not None:
+                    gen_res = results_map.get(sr.client_id)
+                    sp = getattr(gen_res, "sampling_params", None)
+                # GenerationResult._handle_response sets self._done = response_result.is_final and
+                # proxy.py pops self._results[cid] on res.result.is_final. Always reflect
+                # whole-request completion (ROW_FLAG_REQUEST_DONE) in res.is_final so an
+                # early-finishing sequence or beam does not prematurely finalize the request.
+                res.is_final = bool(res.is_request_done)
+                is_context_done = (
+                    res.context_phase_params is not None
+                    and bool(res.is_request_done)
+                    and bool(res.finish_reasons)
+                    and all(_is_not_finished_reason(fr) for fr in res.finish_reasons)
+                )
+                if is_context_done and sp is not None:
+                    if getattr(sp, "logprobs", None) is None:
+                        res.log_probs = None
+                    if getattr(sp, "use_beam_search", False):
+                        n_keep = int(getattr(sp, "n", 1) or 1)
+                        if n_keep > 0:
+                            if len(res.output_token_ids) == 1 and len(res.output_token_ids[0]) > 1:
+                                kept_toks = res.output_token_ids[0][:n_keep]
+                                res.output_token_ids = [[tok] for tok in kept_toks]
+                                if len(res.finish_reasons) == 1 and len(kept_toks) > 1:
+                                    res.finish_reasons = [res.finish_reasons[0]] * len(kept_toks)
+                                if (
+                                    res.log_probs is not None
+                                    and len(res.log_probs) == 1
+                                    and res.log_probs[0] is not None
+                                    and len(res.log_probs[0]) >= len(kept_toks)
+                                ):
+                                    res.log_probs = [
+                                        [lp] for lp in res.log_probs[0][: len(kept_toks)]
+                                    ]
+                            elif len(res.output_token_ids) > n_keep:
+                                res.output_token_ids = list(res.output_token_ids[:n_keep])
+                                if len(res.finish_reasons) > n_keep:
+                                    res.finish_reasons = list(res.finish_reasons[:n_keep])
+                                if res.log_probs is not None and len(res.log_probs) > n_keep:
+                                    res.log_probs = list(res.log_probs[:n_keep])
+                                if (
+                                    res.cum_log_probs is not None
+                                    and len(res.cum_log_probs) > n_keep
+                                ):
+                                    res.cum_log_probs = list(res.cum_log_probs[:n_keep])
+                if sp is not None:
+                    _apply_empty_additional_outputs(sr, sp, gen_res)
+                    res = sr.result
+                if (
+                    sp is not None
+                    and getattr(sp, "logprobs_simple_format", False)
+                    and res.log_probs is not None
+                ):
+                    res.log_probs = [
+                        None
+                        if seq_lps is None
+                        else _collapse_logprobs_to_simple(
+                            seq_lps,
+                            seq_toks[-len(seq_lps) :]
+                            if seq_lps and len(seq_lps) < len(seq_toks)
+                            else seq_toks,
                         )
-                    )
-                    has_perf = (
-                        bool(getattr(sp, "return_perf_metrics", False))
-                        or has_explicit_milestone
-                        or any(
-                            timing_dict.get(k)
+                        for seq_lps, seq_toks in zip(res.log_probs, res.output_token_ids)
+                    ]
+                if isinstance(res.prompt_logprobs, dict) and "entries" in res.prompt_logprobs:
+                    prompt_entries = res.prompt_logprobs["entries"]
+                    if sp is not None and getattr(sp, "prompt_logprobs_simple_format", False):
+                        prompt_entries = _collapse_logprobs_to_simple(
+                            prompt_entries, res.prompt_logprobs.get("ids")
+                        )
+                    lp_res = LogProbsResult(prompt=prompt_entries)
+                base_s = 0.0
+                if isinstance(res.request_perf_metrics, dict):
+                    timing_dict = res.request_perf_metrics
+                    base_s = float(timing_dict.get("host_accept_ns", 0)) * 1e-9
+                    if sp is not None and not getattr(sp, "return_perf_metrics", False):
+                        # The client did not request RequestPerfMetrics; timing_dict was only
+                        # emitted because worker-side time_breakdown/decoding_stats enabled perf
+                        # collection (providing base_s to anchor time_breakdown_metrics).
+                        res.request_perf_metrics = None
+                    else:
+                        # A synthetic timing anchor carrying only host_accept_ns (no timing fields)
+                        # may be emitted solely for time_breakdown_metrics; avoid synthesizing a
+                        # bogus RequestPerfMetrics when no actual timing fields are present.
+                        has_explicit_milestone = any(
+                            timing_dict.get(k) is not None
                             for k in (
-                                "kv_cache_hit_rate",
-                                "first_iter",
-                                "last_iter",
-                                "kv_blocks",
+                                "first_scheduled_us",
+                                "first_token_us",
+                                "last_token_us",
+                                "kv_transfer_start_us",
+                                "kv_transfer_end_us",
+                                "kv_transfer_bytes",
+                                "kv_transfer_local_bytes",
+                                "kv_transfer_local_duration_s",
                             )
                         )
+                        has_perf = (
+                            bool(getattr(sp, "return_perf_metrics", False))
+                            or has_explicit_milestone
+                            or any(
+                                timing_dict.get(k)
+                                for k in (
+                                    "kv_cache_hit_rate",
+                                    "first_iter",
+                                    "last_iter",
+                                    "kv_blocks",
+                                )
+                            )
+                        )
+                        if has_perf or res.time_breakdown_metrics is None:
+                            perf_dict = _timing_dict_to_event_metrics(timing_dict)
+                            res.request_perf_metrics = _build_native_perf_metrics(timing_dict)
+                        else:
+                            res.request_perf_metrics = None
+                if isinstance(res.time_breakdown_metrics, dict):
+                    res.time_breakdown_metrics = _build_native_time_breakdown(
+                        res.time_breakdown_metrics, base_s=base_s
                     )
-                    if has_perf or res.time_breakdown_metrics is None:
-                        perf_dict = _timing_dict_to_event_metrics(timing_dict)
-                        res.request_perf_metrics = _build_native_perf_metrics(timing_dict)
-                    else:
-                        res.request_perf_metrics = None
-            if isinstance(res.time_breakdown_metrics, dict):
-                res.time_breakdown_metrics = _build_native_time_breakdown(
-                    res.time_breakdown_metrics, base_s=base_s
-                )
-        if lp_res is not None or perf_dict:
-            out.append(ResponseWrapper(sr, lp_res, perf_dict))
-        else:
-            out.append(sr)
+            if lp_res is not None or perf_dict:
+                out.append(ResponseWrapper(sr, lp_res, perf_dict))
+            else:
+                out.append(sr)
+        except (OSError, ValueError, TypeError, OverflowError, KeyError, RuntimeError) as post_exc:
+            row_errors.append((sr.client_id, post_exc))
+            out.append(
+                ErrorResponse(sr.client_id, "Failed to decode response payload", sr.request_id)
+            )
     return out
 
 
@@ -853,8 +1081,8 @@ def _extract_milestone(timing: Mapping[str, object], key: str) -> tuple[int, boo
 
 def _timing_dict_to_event_metrics(
     timing: Mapping[str, object], *, is_final: bool = False
-) -> dict[object, float]:
-    """Convert decoded RequestTiming dict into native RequestEventTiming -> float seconds dict."""
+) -> dict[object, float | int]:
+    """Convert decoded RequestTiming dict into native RequestEventTiming -> numeric metrics dict."""
     from tensorrt_llm.metrics.enums import RequestEventTiming
 
     del is_final
@@ -862,7 +1090,7 @@ def _timing_dict_to_event_metrics(
     sched_us, sched_reached = _extract_milestone(timing, "first_scheduled_us")
     ft_us, ft_reached = _extract_milestone(timing, "first_token_us")
     lt_us, lt_reached = _extract_milestone(timing, "last_token_us")
-    out: dict[object, float] = {
+    out: dict[object, float | int] = {
         RequestEventTiming.ARRIVAL_TIME: base_s,
         RequestEventTiming.FIRST_SCHEDULED_TIME: _milestone_seconds(
             base_s, sched_us, reached=sched_reached
@@ -880,6 +1108,14 @@ def _timing_dict_to_event_metrics(
         )
     if timing.get("kv_transfer_bytes") is not None:
         out[RequestEventTiming.KV_CACHE_SIZE] = float(timing["kv_transfer_bytes"])
+    if timing.get("kv_transfer_local_bytes") is not None:
+        out[RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_SIZE] = int(
+            timing["kv_transfer_local_bytes"]
+        )
+    if timing.get("kv_transfer_local_duration_s") is not None:
+        out[RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_DURATION] = float(
+            timing["kv_transfer_local_duration_s"]
+        )
     return out
 
 
@@ -915,6 +1151,12 @@ def _build_native_perf_metrics(timing: Mapping[str, object], *, is_final: bool =
         )
     if timing.get("kv_transfer_bytes") is not None:
         rpm.timing_metrics.kv_cache_size = int(timing["kv_transfer_bytes"])
+    if timing.get("kv_transfer_local_bytes") is not None:
+        rpm.timing_metrics.kv_cache_transfer_local_size = int(timing["kv_transfer_local_bytes"])
+    if timing.get("kv_transfer_local_duration_s") is not None:
+        rpm.timing_metrics.kv_cache_transfer_local_duration = float(
+            timing["kv_transfer_local_duration_s"]
+        )
     rpm.first_iter = first_iter
     rpm.last_iter = last_iter if lt_reached else 0
     rpm.iter = last_iter

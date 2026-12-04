@@ -34,6 +34,7 @@ import struct
 import threading
 import time
 import types
+import uuid
 from pathlib import Path
 from typing import Callable, Literal, Mapping, Optional, Sequence
 
@@ -41,6 +42,7 @@ from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
 from tensorrt_llm.logger import logger
 
 from ..ipc import RawServeEngineFrame
@@ -75,6 +77,10 @@ _GLOBAL_STATS = WireStats()
 _WORKER_FRAME_SEQ: dict[int, int] = {}
 _WORKER_ITER_COUNTER = 0
 _NEXT_WORKER_STATE_KEY = 0
+_WORKER_RESPONSE_SHM_TOKEN: Optional[str] = None
+
+# Maximum inline frame size used when strict mode retries after a response SHM OSError.
+_STRICT_INLINE_RETRY_MAX_BYTES = 128 * 1024 * 1024
 
 
 @dataclasses.dataclass(slots=True)
@@ -317,14 +323,38 @@ def _read_ctx_chunk_stats_no_deserialize(res: object) -> tuple[int, int, int] | 
     return None
 
 
+def init_worker_response_shm_token() -> str:
+    """Create and bind a fresh per-engine SHM token for rank-0 response segments."""
+    global _WORKER_RESPONSE_SHM_TOKEN
+    token = uuid.uuid4().hex[:16]
+    with _GLOBAL_LOCK:
+        _WORKER_RESPONSE_SHM_TOKEN = token
+    return token
+
+
+def get_worker_response_shm_token() -> Optional[str]:
+    """Return the active rank-0 response SHM token, or None when unset."""
+    with _GLOBAL_LOCK:
+        return _WORKER_RESPONSE_SHM_TOKEN
+
+
+def sweep_worker_response_shm(token: Optional[str] = None) -> int:
+    """Sweep orphaned response SHM segments for ``token`` (or the active worker token)."""
+    tok = token if token is not None else get_worker_response_shm_token()
+    if not tok:
+        return 0
+    return wc.sweep_shm_token(tok)
+
+
 def reset_worker_wire_state(worker: object | None = None) -> None:
     """Reset per-session worker sequence and first-token caches (e.g. on worker init/shutdown)."""
-    global _WORKER_ITER_COUNTER
+    global _WORKER_ITER_COUNTER, _WORKER_RESPONSE_SHM_TOKEN
     worker_key = _worker_state_key(worker, create=False) if worker is not None else None
     with _GLOBAL_LOCK:
         if worker_key is None:
             _WORKER_FRAME_SEQ.clear()
             _WORKER_ITER_COUNTER = 0
+            _WORKER_RESPONSE_SHM_TOKEN = None
             _CLIENT_FIRST_GEN_TOKEN.clear()
             _CLIENT_PROMPT_LP_SENT.clear()
             _CLIENT_CTX_CHUNKS_SENT.clear()
@@ -501,11 +531,12 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> object:
     if explicit_beam or (bw is not None and bw > 1) or bool(bwa):
         sp_kwargs["use_beam_search"] = True
         bw_int = int(bw) if (bw is not None and bw > 0) else 0
-        if bwa:
-            max_bwa = max(int(x) for x in bwa)
-            eff_bw = max(bw_int, max_bwa)
+        if bw_int > 0:
+            eff_bw = bw_int
+        elif bwa:
+            eff_bw = max(int(x) for x in bwa)
         else:
-            eff_bw = bw_int or 1
+            eff_bw = 1
         sp_kwargs["best_of"] = eff_bw
         sp_kwargs["n"] = s.get("num_return_beams") or eff_bw
     elif nseq is not None:
@@ -939,13 +970,6 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
     arrival_time_ns = getattr(dreq, "arrival_time_ns", None)
     if arrival_time_ns is not None:
         req_kwargs["arrival_time"] = datetime.timedelta(microseconds=int(arrival_time_ns) / 1000.0)
-    elif sp.return_perf_metrics or (
-        worker is not None
-        and getattr(getattr(worker, "llm_args", None), "return_perf_metrics", False)
-    ):
-        from tensorrt_llm.bindings import steady_clock_now
-
-        req_kwargs["arrival_time"] = steady_clock_now()
     gen_req = GenerationRequest(**req_kwargs)
     gen_req.set_id(int(dreq.handle))
     if dreq.trace:
@@ -1217,6 +1241,8 @@ def _decode_and_reconstruct_or_error(req_proto: ProtoMessage, worker: object) ->
         # decode failed (already-unlinked segments raise FileNotFoundError and are ignored).
         unlink_untracked_shm(shm_locations_in(req_proto))
         logger.error("Failed to decode/rebuild serve_engine.v1 request %s: %s", handle, exc)
+        if isinstance(exc, OSError):
+            return ErrorResponse(handle, "Invalid request: shared memory or I/O error", handle)
         return ErrorResponse(handle, f"Invalid request: {exc}", handle)
     except BaseException:
         unlink_untracked_shm(shm_locations_in(req_proto))
@@ -1386,12 +1412,20 @@ def _get_or_init_stream_state(
             is_beam = bool(getattr(sp, "use_beam_search", False))
         is_streaming = bool(getattr(gen_res, "_streaming", False))
         gen_req = getattr(gen_res, "_generation_request", None)
-        p_ids = getattr(gen_req, "prompt_token_ids", None) if gen_req is not None else None
-        if p_ids is not None:
-            try:
-                prompt_len = len(p_ids)
-            except TypeError:
-                prompt_len = 0
+        if gen_req is not None:
+            p_len = getattr(gen_req, "prompt_len", None)
+            if isinstance(p_len, int) and not isinstance(p_len, bool):
+                prompt_len = p_len
+            else:
+                try:
+                    p_ids = getattr(gen_req, "prompt_token_ids", None)
+                except RuntimeError:
+                    p_ids = None
+                if p_ids is not None:
+                    try:
+                        prompt_len = len(p_ids)
+                    except TypeError:
+                        prompt_len = 0
     state = _ClientStreamState(
         is_beam=is_beam,
         is_streaming=is_streaming,
@@ -1504,9 +1538,14 @@ def _encode_lane_bytes(
     streaming_cids: Optional[set[int]],
     prompt_len_by_client: Optional[Mapping[int, int]],
     prior_token_counts: Optional[Mapping[tuple[int, int], int]],
+    max_inline_bytes: Optional[int] = None,
 ) -> tuple[bytes, list[ProtoMessage]]:
     """Encode one lane into ServerMessage bytes, returning ``(bytes, written_shm_locs)``."""
-    with capture_untracked_shm() as captured_shm:
+    extra_kwargs: dict[str, object] = {}
+    if max_inline_bytes is not None:
+        extra_kwargs["max_inline_bytes"] = max_inline_bytes
+    shm_token = get_worker_response_shm_token()
+    with wc.use_shm_token(shm_token), capture_untracked_shm() as captured_shm:
         smsg_bytes = encode_step_responses_bytes(
             lane_rsps,
             frame_seq=frame_seq,
@@ -1520,6 +1559,7 @@ def _encode_lane_bytes(
             streaming_cids=streaming_cids or None,
             prompt_len_by_client=prompt_len_by_client or None,
             prior_token_counts=prior_token_counts or None,
+            **extra_kwargs,
         )
         return smsg_bytes, list(captured_shm)
 
@@ -1849,13 +1889,13 @@ def worker_publish_responses(
                 if has_wrapper_prompt_lp:
                     if gen_res is not None and cid not in prompt_token_ids_by_client:
                         gen_req = getattr(gen_res, "_generation_request", None)
-                        p_ids = (
-                            getattr(gen_req, "prompt_token_ids", None)
-                            if gen_req is not None
-                            else None
-                        )
-                        if p_ids is not None:
-                            prompt_token_ids_by_client[cid] = p_ids
+                        if gen_req is not None:
+                            try:
+                                p_ids = getattr(gen_req, "prompt_token_ids", None)
+                            except RuntimeError:
+                                p_ids = None
+                            if p_ids is not None:
+                                prompt_token_ids_by_client[cid] = p_ids
                     if is_streaming:
                         # Record the exact first generated token used by
                         # _compute_pytorch_prompt_logprobs when caching streaming prompt_logprobs
@@ -2096,16 +2136,13 @@ def worker_publish_responses(
                         fallback_responses_out.extend(prepared_in_order)
                     return False
 
-                # Strict mode: isolate the failing response(s) in this lane and fail only
-                # those requests with ErrorResponse so healthy siblings in the same batch
-                # are still published.
-                lane_orig_rsps = orig_by_lane[fid]
-                repaired_rsps: list[object] = []
-                isolated_bad_cids: set[int] = set()
-                for wrapped_item, orig_item in zip(lane_rsps, lane_orig_rsps):
+                # Strict mode: on OSError (e.g. /dev/shm ENOSPC), try once to inline the whole
+                # lane under the bounded frame size cap before isolating individual responses.
+                inline_retried = False
+                if isinstance(enc_exc, OSError):
                     try:
-                        _probe_bytes, probe_shm = _encode_lane_bytes(
-                            [wrapped_item],
+                        retry_bytes, retry_shm = _encode_lane_bytes(
+                            lane_rsps,
                             frame_seq=seq,
                             iter_num=iter_num,
                             emit_time_ns=emit_ts,
@@ -2116,13 +2153,54 @@ def worker_publish_responses(
                             streaming_cids=lane_streaming,
                             prompt_len_by_client=lane_prompt_len,
                             prior_token_counts=lane_prior,
+                            max_inline_bytes=_STRICT_INLINE_RETRY_MAX_BYTES,
                         )
-                        if probe_shm:
-                            unlink_untracked_shm(probe_shm)
-                        repaired_rsps.append(wrapped_item)
-                    except _RECOVERABLE_ENCODE_ERRORS as item_exc:
-                        err_rsp = _refuse_unsupported_response(worker, orig_item, str(item_exc))
-                        repaired_rsps.append(err_rsp)
+                        if len(retry_bytes) > _STRICT_INLINE_RETRY_MAX_BYTES:
+                            if retry_shm:
+                                unlink_untracked_shm(retry_shm)
+                            raise ValueError(
+                                "Strict serve_engine inline retry exceeded frame size cap"
+                            )
+                        smsg_bytes, written_shm = retry_bytes, retry_shm
+                        inline_retried = True
+                        logger.warning(
+                            "serve_engine.v1 strict mode fell back to inline encoding on lane %d "
+                            "after SHM/I/O error (%d bytes): %s",
+                            fid,
+                            len(smsg_bytes),
+                            enc_exc,
+                        )
+                    except _RECOVERABLE_ENCODE_ERRORS as retry_exc:
+                        logger.error(
+                            "serve_engine.v1 strict mode inline retry failed on lane %d "
+                            "(initial error: %s; retry error: %s)",
+                            fid,
+                            enc_exc,
+                            retry_exc,
+                        )
+
+                if not inline_retried:
+                    # Strict mode: isolate the failing response(s) in this lane and fail only
+                    # those requests with ErrorResponse so healthy siblings in the same batch
+                    # are still published.
+                    def _purge_isolated_lane_tracking(bad_cids: set[int]) -> None:
+                        if fid in prompt_lp_sent_by_lane:
+                            prompt_lp_sent_by_lane[fid] = [
+                                k for k in prompt_lp_sent_by_lane[fid] if k[0] not in bad_cids
+                            ]
+                        if fid in ctx_chunks_sent_by_lane:
+                            ctx_chunks_sent_by_lane[fid] = [
+                                k for k in ctx_chunks_sent_by_lane[fid] if k[0] not in bad_cids
+                            ]
+                        if fid in token_updates_by_lane:
+                            token_updates_by_lane[fid] = [
+                                k for k in token_updates_by_lane[fid] if k[0] not in bad_cids
+                            ]
+                        if fid in deferred_tok_cids_by_lane:
+                            deferred_tok_cids_by_lane[fid].difference_update(bad_cids)
+
+                    def _isolate_item(orig_item: object, reason: str) -> object:
+                        err_rsp = _refuse_unsupported_response(worker, orig_item, reason)
                         err_cid = getattr(err_rsp, "client_id", None)
                         if err_cid is not None:
                             err_cid_i = int(err_cid)
@@ -2130,35 +2208,220 @@ def worker_publish_responses(
                             done_cids = done_cids_by_lane.setdefault(fid, [])
                             if err_cid_i not in done_cids:
                                 done_cids.append(err_cid_i)
-                if not isolated_bad_cids:
-                    raise
-                if fid in prompt_lp_sent_by_lane:
-                    prompt_lp_sent_by_lane[fid] = [
-                        k for k in prompt_lp_sent_by_lane[fid] if k[0] not in isolated_bad_cids
-                    ]
-                if fid in ctx_chunks_sent_by_lane:
-                    ctx_chunks_sent_by_lane[fid] = [
-                        k for k in ctx_chunks_sent_by_lane[fid] if k[0] not in isolated_bad_cids
-                    ]
-                if fid in token_updates_by_lane:
-                    token_updates_by_lane[fid] = [
-                        k for k in token_updates_by_lane[fid] if k[0] not in isolated_bad_cids
-                    ]
-                if fid in deferred_tok_cids_by_lane:
-                    deferred_tok_cids_by_lane[fid].difference_update(isolated_bad_cids)
-                smsg_bytes, written_shm = _encode_lane_bytes(
-                    repaired_rsps,
-                    frame_seq=seq,
-                    iter_num=iter_num,
-                    emit_time_ns=emit_ts,
-                    prompt_token_ids_by_client=prompt_token_ids_by_client or None,
-                    first_gen_token_by_client=first_gen_token_by_client or None,
-                    suppress_ctx_chunks_cids=lane_suppress,
-                    beam_cids=lane_beam,
-                    streaming_cids=lane_streaming,
-                    prompt_len_by_client=lane_prompt_len,
-                    prior_token_counts=lane_prior,
-                )
+                        return err_rsp
+
+                    lane_orig_rsps = orig_by_lane[fid]
+                    repaired_rsps: list[object] = []
+                    repaired_probe_sizes: list[int] = []
+                    isolated_bad_cids: set[int] = set()
+                    is_os_error = isinstance(enc_exc, OSError)
+                    probe_inline_cap = _STRICT_INLINE_RETRY_MAX_BYTES if is_os_error else None
+                    for wrapped_item, orig_item in zip(lane_rsps, lane_orig_rsps):
+                        try:
+                            probe_bytes, probe_shm = _encode_lane_bytes(
+                                [wrapped_item],
+                                frame_seq=seq,
+                                iter_num=iter_num,
+                                emit_time_ns=emit_ts,
+                                prompt_token_ids_by_client=prompt_token_ids_by_client or None,
+                                first_gen_token_by_client=first_gen_token_by_client or None,
+                                suppress_ctx_chunks_cids=lane_suppress,
+                                beam_cids=lane_beam,
+                                streaming_cids=lane_streaming,
+                                prompt_len_by_client=lane_prompt_len,
+                                prior_token_counts=lane_prior,
+                                max_inline_bytes=probe_inline_cap,
+                            )
+                            if probe_shm:
+                                unlink_untracked_shm(probe_shm)
+                            if (
+                                probe_inline_cap is not None
+                                and len(probe_bytes) > _STRICT_INLINE_RETRY_MAX_BYTES
+                            ):
+                                raise ValueError("frame size limit exceeded")
+                            repaired_rsps.append(wrapped_item)
+                            repaired_probe_sizes.append(len(probe_bytes))
+                        except _RECOVERABLE_ENCODE_ERRORS as item_exc:
+                            if isinstance(item_exc, OSError):
+                                logger.error(
+                                    "Strict serve_engine ZMQ response encode OSError for "
+                                    "request %s: %s",
+                                    getattr(orig_item, "client_id", None),
+                                    item_exc,
+                                )
+                                reason = "shared memory or I/O error"
+                            else:
+                                reason = str(item_exc)
+                            repaired_rsps.append(_isolate_item(orig_item, reason))
+                            repaired_probe_sizes.append(0)
+
+                    def _dedup_isolated_rows(
+                        items: list[object], bad_cids: set[int]
+                    ) -> list[object]:
+                        """Drop earlier non-error rows for any client_id isolated in this lane."""
+                        if not bad_cids:
+                            return items
+                        kept: list[object] = []
+                        seen_err_cids: set[int] = set()
+                        for cur_item in items:
+                            cur_cid = getattr(cur_item, "client_id", None)
+                            if cur_cid is None:
+                                kept.append(cur_item)
+                                continue
+                            cur_cid_i = int(cur_cid)
+                            if cur_cid_i not in bad_cids:
+                                kept.append(cur_item)
+                            elif isinstance(cur_item, ErrorResponse):
+                                if cur_cid_i not in seen_err_cids:
+                                    seen_err_cids.add(cur_cid_i)
+                                    kept.append(cur_item)
+                        return kept
+
+                    if not isolated_bad_cids and not is_os_error:
+                        raise
+
+                    if is_os_error:
+                        # On OSError, avoid re-attempting the failing SHM path and instead fit
+                        # the repaired lane under _STRICT_INLINE_RETRY_MAX_BYTES, isolating only
+                        # the largest non-error responses until healthy siblings fit inline.
+                        while True:
+                            candidate_rsps = _dedup_isolated_rows(repaired_rsps, isolated_bad_cids)
+                            _purge_isolated_lane_tracking(isolated_bad_cids)
+                            try:
+                                retry_bytes, retry_shm = _encode_lane_bytes(
+                                    candidate_rsps,
+                                    frame_seq=seq,
+                                    iter_num=iter_num,
+                                    emit_time_ns=emit_ts,
+                                    prompt_token_ids_by_client=prompt_token_ids_by_client or None,
+                                    first_gen_token_by_client=first_gen_token_by_client or None,
+                                    suppress_ctx_chunks_cids=lane_suppress,
+                                    beam_cids=lane_beam,
+                                    streaming_cids=lane_streaming,
+                                    prompt_len_by_client=lane_prompt_len,
+                                    prior_token_counts=lane_prior,
+                                    max_inline_bytes=_STRICT_INLINE_RETRY_MAX_BYTES,
+                                )
+                                if len(retry_bytes) <= _STRICT_INLINE_RETRY_MAX_BYTES:
+                                    smsg_bytes, written_shm = retry_bytes, retry_shm
+                                    break
+                                if retry_shm:
+                                    unlink_untracked_shm(retry_shm)
+                            except _RECOVERABLE_ENCODE_ERRORS as retry_exc:
+                                logger.warning(
+                                    "serve_engine.v1 strict mode repaired inline encode failed "
+                                    "on lane %d: %s",
+                                    fid,
+                                    retry_exc,
+                                )
+                            # Pick the largest remaining non-error item (preferring later index on
+                            # ties) to isolate so smaller healthy siblings stay deliverable.
+                            victim_idx = -1
+                            victim_size = -1
+                            for idx, cur_item in enumerate(repaired_rsps):
+                                if isinstance(cur_item, ErrorResponse):
+                                    continue
+                                item_size = repaired_probe_sizes[idx]
+                                if item_size >= victim_size:
+                                    victim_size = item_size
+                                    victim_idx = idx
+                            if victim_idx < 0:
+                                smsg_bytes, written_shm = _encode_lane_bytes(
+                                    candidate_rsps,
+                                    frame_seq=seq,
+                                    iter_num=iter_num,
+                                    emit_time_ns=emit_ts,
+                                    prompt_token_ids_by_client=prompt_token_ids_by_client or None,
+                                    first_gen_token_by_client=first_gen_token_by_client or None,
+                                    suppress_ctx_chunks_cids=lane_suppress,
+                                    beam_cids=lane_beam,
+                                    streaming_cids=lane_streaming,
+                                    prompt_len_by_client=lane_prompt_len,
+                                    prior_token_counts=lane_prior,
+                                )
+                                break
+                            repaired_rsps[victim_idx] = _isolate_item(
+                                lane_orig_rsps[victim_idx],
+                                "shared memory or frame size limit exceeded",
+                            )
+                            repaired_probe_sizes[victim_idx] = 0
+                    else:
+                        repaired_rsps = _dedup_isolated_rows(repaired_rsps, isolated_bad_cids)
+                        _purge_isolated_lane_tracking(isolated_bad_cids)
+                        try:
+                            smsg_bytes, written_shm = _encode_lane_bytes(
+                                repaired_rsps,
+                                frame_seq=seq,
+                                iter_num=iter_num,
+                                emit_time_ns=emit_ts,
+                                prompt_token_ids_by_client=prompt_token_ids_by_client or None,
+                                first_gen_token_by_client=first_gen_token_by_client or None,
+                                suppress_ctx_chunks_cids=lane_suppress,
+                                beam_cids=lane_beam,
+                                streaming_cids=lane_streaming,
+                                prompt_len_by_client=lane_prompt_len,
+                                prior_token_counts=lane_prior,
+                            )
+                        except OSError as repaired_os_exc:
+                            logger.warning(
+                                "serve_engine.v1 strict mode retrying repaired lane %d inline after "
+                                "SHM/I/O error: %s",
+                                fid,
+                                repaired_os_exc,
+                            )
+                            try:
+                                retry_bytes, retry_shm = _encode_lane_bytes(
+                                    repaired_rsps,
+                                    frame_seq=seq,
+                                    iter_num=iter_num,
+                                    emit_time_ns=emit_ts,
+                                    prompt_token_ids_by_client=prompt_token_ids_by_client or None,
+                                    first_gen_token_by_client=first_gen_token_by_client or None,
+                                    suppress_ctx_chunks_cids=lane_suppress,
+                                    beam_cids=lane_beam,
+                                    streaming_cids=lane_streaming,
+                                    prompt_len_by_client=lane_prompt_len,
+                                    prior_token_counts=lane_prior,
+                                    max_inline_bytes=_STRICT_INLINE_RETRY_MAX_BYTES,
+                                )
+                                if len(retry_bytes) > _STRICT_INLINE_RETRY_MAX_BYTES:
+                                    if retry_shm:
+                                        unlink_untracked_shm(retry_shm)
+                                    raise ValueError("frame size limit exceeded")
+                                smsg_bytes, written_shm = retry_bytes, retry_shm
+                            except _RECOVERABLE_ENCODE_ERRORS as final_exc:
+                                logger.error(
+                                    "serve_engine.v1 strict mode isolating remaining responses on "
+                                    "lane %d after repaired inline retry failed: %s",
+                                    fid,
+                                    final_exc,
+                                )
+                                all_err_rsps: list[object] = []
+                                for cur_item in repaired_rsps:
+                                    if isinstance(cur_item, ErrorResponse):
+                                        all_err_rsps.append(cur_item)
+                                    else:
+                                        all_err_rsps.append(
+                                            _isolate_item(
+                                                cur_item,
+                                                "shared memory or frame size limit exceeded",
+                                            )
+                                        )
+                                all_err_rsps = _dedup_isolated_rows(all_err_rsps, isolated_bad_cids)
+                                _purge_isolated_lane_tracking(isolated_bad_cids)
+                                smsg_bytes, written_shm = _encode_lane_bytes(
+                                    all_err_rsps,
+                                    frame_seq=seq,
+                                    iter_num=iter_num,
+                                    emit_time_ns=emit_ts,
+                                    prompt_token_ids_by_client=prompt_token_ids_by_client or None,
+                                    first_gen_token_by_client=first_gen_token_by_client or None,
+                                    suppress_ctx_chunks_cids=lane_suppress,
+                                    beam_cids=lane_beam,
+                                    streaming_cids=lane_streaming,
+                                    prompt_len_by_client=lane_prompt_len,
+                                    prior_token_counts=lane_prior,
+                                )
             deferred_cids = deferred_tok_cids_by_lane.get(fid)
             if deferred_cids:
                 deferred_updates = _extract_frame_token_updates(

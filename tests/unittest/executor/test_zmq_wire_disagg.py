@@ -2065,158 +2065,136 @@ def test_mixed_logprobs_simple_format_roundtrips_via_independent_prompt_logprob_
         assert len(batch.requests) == 1
 
 
-def test_local_kv_transfer_perf_metrics_unsupported_without_deserializing() -> None:
-    """kv_cache_transfer_local_* triggers unsupported_result_reason without mutating _result."""
-    from tensorrt_llm.metrics.enums import RequestEventTiming
+def test_local_kv_transfer_perf_metrics_roundtrip_and_parity() -> None:
+    """kv_cache_transfer_local_* round-trips in strict mode with pickle-path perf parity."""
+    import datetime
 
-    # 1. timing_metrics object attributes (native RequestPerfMetrics shape).
-    res_size = ZmqStepResult(
-        output_token_ids=[[1]],
-        request_perf_metrics=types.SimpleNamespace(
+    from tensorrt_llm.executor.utils import _build_perf_metrics_dict
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+        get_global_wire_stats,
+        reset_global_wire_stats,
+        reset_worker_wire_state,
+        worker_publish_responses,
+    )
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
+    from tensorrt_llm.metrics.enums import MetricNames, RequestEventTiming
+    from tensorrt_llm.metrics.perf_utils import process_req_perf_metrics
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    # 1. unsupported_result_reason returns None for nonzero and present-0 local KV transfer metrics,
+    #    including across timing_metrics objects, Mapping keys, and serialized C++ LlmResults.
+    for perf_obj in (
+        types.SimpleNamespace(
             timing_metrics=types.SimpleNamespace(
                 kv_cache_transfer_local_size=4096,
                 kv_cache_transfer_local_duration=0.0,
             )
         ),
-    )
-    reason = unsupported_result_reason(res_size)
-    assert reason is not None
-    assert "kv_cache_transfer_local_" in reason
-
-    res_dur = ZmqStepResult(
-        output_token_ids=[[1]],
-        request_perf_metrics=types.SimpleNamespace(
+        types.SimpleNamespace(
             timing_metrics=types.SimpleNamespace(
                 kv_cache_transfer_local_size=0,
                 kv_cache_transfer_local_duration=0.0025,
             )
         ),
-    )
-    reason_dur = unsupported_result_reason(res_dur)
-    assert reason_dur is not None
-    assert "kv_cache_transfer_local_" in reason_dur
-
-    # Zero/None values are allowed.
-    res_zero = ZmqStepResult(
-        output_token_ids=[[1]],
-        request_perf_metrics=types.SimpleNamespace(
+        types.SimpleNamespace(
             timing_metrics=types.SimpleNamespace(
                 kv_cache_transfer_local_size=0,
-                kv_cache_transfer_local_duration=None,
+                kv_cache_transfer_local_duration=0.0,
             )
         ),
-    )
-    assert unsupported_result_reason(res_zero) is None
-
-    # 2. Mapping keys (RequestEventTiming enum and string keys).
-    for perf_map in (
         {RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_SIZE: 1024},
         {RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_DURATION: 0.01},
+        {RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_SIZE: 0},
+        {RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_DURATION: 0.0},
         {"kv_cache_transfer_local_size": 2048},
         {"kv_cache_transfer_local_duration": 0.02},
     ):
-        res_map = ZmqStepResult(output_token_ids=[[1]], request_perf_metrics=perf_map)
-        map_reason = unsupported_result_reason(res_map)
-        assert map_reason is not None
-        assert "kv_cache_transfer_local_" in map_reason
+        assert (
+            unsupported_result_reason(
+                ZmqStepResult(output_token_ids=[[1]], request_perf_metrics=perf_obj)
+            )
+            is None
+        )
 
-    # 3. Serialized LlmResult with bytes _result inspects get_result() only when
-    # return_perf_metrics=True or is_final=True, never mutates _result, and skips
-    # get_result() on non-final chunks with return_perf_metrics=False.
-    class _SerializedLlmResult:
-        def __init__(
-            self,
-            perf: object = None,
-            *,
-            is_final: bool = False,
-            return_perf_metrics: bool = False,
-            cpp_perf: object = None,
-            cpp_ctx_params: object = None,
-        ) -> None:
-            self._result: object = b"serialized-bytes"
-            self.is_final = is_final
-            self.return_perf_metrics = return_perf_metrics
-            self._cpp_perf = cpp_perf
-            self._cpp_ctx_params = cpp_ctx_params
-            self.get_result_calls = 0
-            if perf is not None:
-                self.request_perf_metrics = perf
+    # 2. Strict worker_publish_responses -> proxy_decode_raw_frame round-trip and parity with
+    #    pickle path (_build_perf_metrics_dict -> process_req_perf_metrics) for both fractional
+    #    nonzero local duration and present-0 local duration / size.
+    cases = (
+        # (cid, local_size, local_duration_s, expect_transfer_time_present, expect_bytes_present)
+        (2061, 8192, 0.0025, True, True),
+        (2062, 0, 0.0, False, False),
+    )
 
-        def deserialize(self) -> None:
-            raise AssertionError("deserialize() must not be called")
+    reset_worker_wire_state()
+    reset_global_wire_stats()
+    try:
+        for cid, local_size, local_dur, expect_time, expect_bytes in cases:
+            key = os.urandom(32)
+            lane = _CapQueue(key)
+            worker = _fake_worker(result_queue=lane)
+            native_perf = types.SimpleNamespace(
+                timing_metrics=types.SimpleNamespace(
+                    arrival_time=datetime.timedelta(seconds=10.0),
+                    first_scheduled_time=datetime.timedelta(seconds=10.01),
+                    first_token_time=datetime.timedelta(seconds=10.05),
+                    last_token_time=datetime.timedelta(seconds=10.09),
+                    kv_cache_transfer_start=datetime.timedelta(seconds=10.015),
+                    kv_cache_transfer_end=datetime.timedelta(seconds=10.045),
+                    kv_cache_size=65536,
+                    kv_cache_transfer_local_size=local_size,
+                    kv_cache_transfer_local_duration=local_dur,
+                ),
+                kv_cache_metrics=None,
+                first_iter=1,
+                last_iter=2,
+            )
+            gen_res_obj = ZmqStepResult(
+                is_final=True,
+                is_request_done=True,
+                output_token_ids=[[44, 45]],
+                finish_reasons=[1],
+                request_perf_metrics=native_perf,
+            )
+            published = worker_publish_responses(
+                worker, [_EngineResponse(cid, cid, gen_res_obj)], mode="strict"
+            )
+            assert published is True
+            assert len(lane.sent) == 1
+            assert get_global_wire_stats()["pickle_fallbacks"] == 0
 
-        def get_result(self) -> object:
-            self.get_result_calls += 1
-            return types.SimpleNamespace(
-                request_perf_metrics=self._cpp_perf,
-                context_phase_params=self._cpp_ctx_params,
+            results_map = {
+                cid: types.SimpleNamespace(
+                    sampling_params=SamplingParams(max_tokens=4, return_perf_metrics=True)
+                )
+            }
+            (decoded,) = proxy_decode_raw_frame(lane.sent[0], key, results_map=results_map)
+            wire_perf_dict = getattr(decoded, "request_perf_metrics", None)
+            assert isinstance(wire_perf_dict, dict)
+            assert wire_perf_dict[RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_SIZE] == local_size
+            assert wire_perf_dict[RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_DURATION] == (
+                pytest.approx(local_dur)
             )
 
-    non_final_no_metrics = _SerializedLlmResult(
-        is_final=False,
-        return_perf_metrics=False,
-        cpp_perf=types.SimpleNamespace(
-            timing_metrics=types.SimpleNamespace(kv_cache_transfer_local_size=1024)
-        ),
-    )
-    assert unsupported_result_reason(non_final_no_metrics) is None
-    assert non_final_no_metrics.get_result_calls == 0
-    assert isinstance(non_final_no_metrics._result, bytes)
+            pickle_perf_dict = _build_perf_metrics_dict(native_perf)
+            wire_metrics = process_req_perf_metrics(wire_perf_dict, output_length=2)
+            pickle_metrics = process_req_perf_metrics(pickle_perf_dict, output_length=2)
+            assert set(wire_metrics.keys()) == set(pickle_metrics.keys())
+            for metric_key, expected_val in pickle_metrics.items():
+                assert wire_metrics[metric_key] == pytest.approx(expected_val, rel=1e-6, abs=1e-6)
 
-    direct_perf = _SerializedLlmResult({"kv_cache_transfer_local_size": 512})
-    ser_reason = unsupported_result_reason(direct_perf)
-    assert ser_reason is not None
-    assert "kv_cache_transfer_local_" in ser_reason
-    assert direct_perf.get_result_calls == 0
-
-    non_final_with_metrics = _SerializedLlmResult(
-        is_final=False,
-        return_perf_metrics=True,
-        cpp_perf=types.SimpleNamespace(
-            timing_metrics=types.SimpleNamespace(
-                kv_cache_transfer_local_size=2048,
-                kv_cache_transfer_local_duration=0.0,
-            )
-        ),
-    )
-    reason_nf_metrics = unsupported_result_reason(non_final_with_metrics)
-    assert reason_nf_metrics is not None
-    assert "kv_cache_transfer_local_" in reason_nf_metrics
-    assert non_final_with_metrics.get_result_calls == 1
-    assert isinstance(non_final_with_metrics._result, bytes)
-
-    final_with_duration = _SerializedLlmResult(
-        is_final=True,
-        return_perf_metrics=False,
-        cpp_perf=types.SimpleNamespace(
-            timing_metrics=types.SimpleNamespace(
-                kv_cache_transfer_local_size=0,
-                kv_cache_transfer_local_duration=0.005,
-            )
-        ),
-    )
-    reason_final_dur = unsupported_result_reason(final_with_duration)
-    assert reason_final_dur is not None
-    assert "kv_cache_transfer_local_" in reason_final_dur
-    assert final_with_duration.get_result_calls == 1
-    assert isinstance(final_with_duration._result, bytes)
-
-    # Clean final serialized result inspects both perf metrics and context_phase_params
-    # with at most one get_result() call and without mutating _result.
-    final_clean = _SerializedLlmResult(
-        is_final=True,
-        return_perf_metrics=True,
-        cpp_perf=types.SimpleNamespace(
-            timing_metrics=types.SimpleNamespace(
-                kv_cache_transfer_local_size=0,
-                kv_cache_transfer_local_duration=0.0,
-            )
-        ),
-        cpp_ctx_params=ZmqContextPhaseParams(first_gen_tokens=[44], req_id=123),
-    )
-    assert unsupported_result_reason(final_clean) is None
-    assert final_clean.get_result_calls == 1
-    assert isinstance(final_clean._result, bytes)
+            if expect_time:
+                assert wire_metrics[MetricNames.KV_CACHE_TRANSFER_TIME] == pytest.approx(local_dur)
+            else:
+                # Present-0 local duration suppresses fallback to transfer_end - transfer_start.
+                assert MetricNames.KV_CACHE_TRANSFER_TIME not in wire_metrics
+            if expect_bytes:
+                assert wire_metrics[MetricNames.KV_CACHE_TRANSFER_BYTES] == local_size
+            else:
+                # Present-0 local size suppresses fallback to kv_cache_size.
+                assert MetricNames.KV_CACHE_TRANSFER_BYTES not in wire_metrics
+    finally:
+        reset_worker_wire_state()
+        reset_global_wire_stats()
 
 
 def test_apply_result_handoff_prefers_ctx_engine_request_id() -> None:
@@ -3644,3 +3622,147 @@ def test_decode_first_token_logprobs_out_of_topk_sampled_token_is_first_key() ->
     assert d[500].logprob == pytest.approx(-3.5) and d[500].rank == 7
     assert d[10].logprob == pytest.approx(-0.2) and d[10].rank == 1
     assert d[20].logprob == pytest.approx(-0.6) and d[20].rank == 2
+
+
+def test_length_finished_multibeam_context_preserves_first_gen_logprobs_without_synthesizing_logprobs() -> (
+    None
+):
+    """LENGTH-finished multi-beam context result keeps first_gen_log_probs and leaves log_probs None."""
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.executor.result import GenerationResultBase
+    from tensorrt_llm.executor.zmq_wire import ChannelTag, ZmqFinishReason, pack_raw_frame
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    cpp = ZmqContextPhaseParams(
+        first_gen_tokens=[11, 22],
+        req_id=31001,
+        opaque_state=b"nixl-length-beam",
+        ctx_dp_rank=0,
+        disagg_info_endpoint="tcp://10.0.0.1:19000",
+    )
+    first_lps = [
+        {11: ZmqLogprob(-0.2, 1), 12: ZmqLogprob(-1.1, 2)},
+        {22: ZmqLogprob(-0.5, 1), 23: ZmqLogprob(-1.4, 2)},
+    ]
+    res = _context_result(
+        context_phase_params=cpp,
+        output_token_ids=[[11], [22]],
+        finish_reasons=[ZmqFinishReason.LENGTH, ZmqFinishReason.LENGTH],
+        log_probs=None,
+        first_gen_log_probs=first_lps,
+        replace_from=0,
+    )
+    smsg = encode_step_responses([ZmqStepResponse(1120, 1120, result=res)], frame_seq=1)
+    key = os.urandom(32)
+    raw = pack_raw_frame(ChannelTag.SERVER_MESSAGE, 0, smsg.SerializeToString(), key)
+    sp = SamplingParams(max_tokens=1, use_beam_search=True, n=2, best_of=2, logprobs=None)
+    results_map = {1120: types.SimpleNamespace(sampling_params=sp)}
+    (decoded,) = proxy_decode_raw_frame(raw, key, results_map=results_map)
+    assert decoded.result is not None
+    assert decoded.result.output_token_ids == [[11], [22]]
+    assert decoded.result.log_probs is None
+    assert decoded.result.first_gen_log_probs is not None
+    assert len(decoded.result.first_gen_log_probs) == 2
+    assert decoded.result.first_gen_log_probs[0][11].logprob == pytest.approx(-0.2)
+    assert decoded.result.first_gen_log_probs[1][22].logprob == pytest.approx(-0.5)
+
+    # Feeding into GenerationResultBase._handle_response must not raise IndexError.
+    gen_res = GenerationResultBase(1120, sp)
+    gen_res._disaggregated_params = DisaggregatedParams(
+        request_type="context_only", disagg_request_id=31001
+    )
+    gen_res._handle_response(decoded)
+    assert [out.token_ids for out in gen_res._outputs] == [[11], [22]]
+    assert [out.logprobs for out in gen_res._outputs] == [[], []]
+    assert gen_res.disaggregated_params is not None
+    assert gen_res.disaggregated_params.first_gen_log_probs is not None
+    assert len(gen_res.disaggregated_params.first_gen_log_probs) == 2
+
+
+def test_single_row_context_done_beam_slices_tokens_and_gates_logprobs_on_sampling_params() -> None:
+    """Single-row CONTEXT_DONE beam result slices to sp.n and drops log_probs when sp.logprobs is None."""
+    from tensorrt_llm.executor.zmq_wire import ChannelTag, pack_raw_frame
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    cpp = ZmqContextPhaseParams(
+        first_gen_tokens=[101, 102, 103, 104],
+        req_id=31002,
+        opaque_state=b"nixl-single-row-beam",
+        ctx_dp_rank=0,
+        disagg_info_endpoint="tcp://10.0.0.1:19000",
+    )
+    first_lps = [
+        {101: ZmqLogprob(-0.1, 1)},
+        {102: ZmqLogprob(-0.2, 1)},
+        {103: ZmqLogprob(-0.3, 1)},
+        {104: ZmqLogprob(-0.4, 1)},
+    ]
+    # Single-row CONTEXT_DONE without replace_from: row 0 carries handoff with all 4
+    # first_gen_tokens and 4 first_gen_log_probs.
+    res = _context_result(
+        context_phase_params=cpp,
+        output_token_ids=[[101]],
+        finish_reasons=[0],
+        log_probs=None,
+        first_gen_log_probs=first_lps,
+        replace_from=wc.NO_REPLACE_FROM,
+    )
+    smsg = encode_step_responses([ZmqStepResponse(1121, 1121, result=res)], frame_seq=1)
+    key = os.urandom(32)
+    raw = pack_raw_frame(ChannelTag.SERVER_MESSAGE, 0, smsg.SerializeToString(), key)
+
+    # 1. sp.logprobs=None: slices output_token_ids to [[101]] and drops synthesized log_probs.
+    sp_no_lp = SamplingParams(max_tokens=4, use_beam_search=True, n=1, best_of=4, logprobs=None)
+    (dec_no_lp,) = proxy_decode_raw_frame(
+        raw, key, results_map={1121: types.SimpleNamespace(sampling_params=sp_no_lp)}
+    )
+    assert dec_no_lp.result is not None
+    assert dec_no_lp.result.output_token_ids == [[101]]
+    assert dec_no_lp.result.log_probs is None
+    assert dec_no_lp.result.first_gen_log_probs is not None
+    assert len(dec_no_lp.result.first_gen_log_probs) == 4
+
+    # 2. sp.logprobs=1: slices both output_token_ids to [[101]] and log_probs to [[lp0]].
+    sp_with_lp = SamplingParams(max_tokens=4, use_beam_search=True, n=1, best_of=4, logprobs=1)
+    (dec_with_lp,) = proxy_decode_raw_frame(
+        raw, key, results_map={1121: types.SimpleNamespace(sampling_params=sp_with_lp)}
+    )
+    assert dec_with_lp.result is not None
+    assert dec_with_lp.result.output_token_ids == [[101]]
+    assert dec_with_lp.result.log_probs is not None
+    assert len(dec_with_lp.result.log_probs) == 1
+    assert len(dec_with_lp.result.log_probs[0]) == 1
+    assert dec_with_lp.result.log_probs[0][0][101].logprob == pytest.approx(-0.1)
+
+    # 3. sp.logprobs=0: also slices both output_token_ids to [[101]] and log_probs to [[lp0]].
+    sp_lp0 = SamplingParams(max_tokens=4, use_beam_search=True, n=1, best_of=4, logprobs=0)
+    (dec_lp0,) = proxy_decode_raw_frame(
+        raw, key, results_map={1121: types.SimpleNamespace(sampling_params=sp_lp0)}
+    )
+    assert dec_lp0.result is not None
+    assert dec_lp0.result.output_token_ids == [[101]]
+    assert dec_lp0.result.log_probs is not None
+    assert len(dec_lp0.result.log_probs) == 1
+    assert len(dec_lp0.result.log_probs[0]) == 1
+    assert dec_lp0.result.log_probs[0][0][101].logprob == pytest.approx(-0.1)
+
+    # 4. sp.n=2 (< best_of=4) with logprobs=1: splits into per-beam shape [[101], [102]]
+    #    with matching finish_reasons and per-beam log_probs while preserving all 4
+    #    first_gen_tokens / first_gen_log_probs for the downstream generation leg.
+    sp_n2 = SamplingParams(max_tokens=4, use_beam_search=True, n=2, best_of=4, logprobs=1)
+    (dec_n2,) = proxy_decode_raw_frame(
+        raw, key, results_map={1121: types.SimpleNamespace(sampling_params=sp_n2)}
+    )
+    assert dec_n2.result is not None
+    assert dec_n2.result.output_token_ids == [[101], [102]]
+    assert len(dec_n2.result.finish_reasons) == 2
+    assert dec_n2.result.log_probs is not None
+    assert len(dec_n2.result.log_probs) == 2
+    assert dec_n2.result.log_probs[0][0][101].logprob == pytest.approx(-0.1)
+    assert dec_n2.result.log_probs[1][0][102].logprob == pytest.approx(-0.2)
+    assert dec_n2.result.context_phase_params is not None
+    assert dec_n2.result.context_phase_params.first_gen_tokens == [101, 102, 103, 104]
+    assert dec_n2.result.first_gen_log_probs is not None
+    assert len(dec_n2.result.first_gen_log_probs) == 4

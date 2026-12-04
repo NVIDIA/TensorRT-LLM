@@ -150,13 +150,15 @@ def test_v1_1_additions_and_reserved_fields() -> None:
     fi_fields = pb.output_pb2.FinalInfo.DESCRIPTOR.fields_by_name
     assert "ctx_chunks" in fi_fields and fi_fields["ctx_chunks"].number == 10
 
-    # P1: RowFlag adds ROW_FLAG_HAS_LOGPROBS (16) and ROW_FLAG_OMIT_FIRST_LOGPROB (32),
-    # retiring the qNaN sentinel.
+    # RowFlag defines ROW_FLAG_HAS_LOGPROBS (16), ROW_FLAG_OMIT_FIRST_LOGPROB (32),
+    # and ROW_FLAG_HAS_CUM_LOGPROB (64).
     rf_values = pb.common_pb2.RowFlag.DESCRIPTOR.values_by_name
     assert rf_values["ROW_FLAG_HAS_LOGPROBS"].number == 16
     assert rf_values["ROW_FLAG_OMIT_FIRST_LOGPROB"].number == 32
+    assert rf_values["ROW_FLAG_HAS_CUM_LOGPROB"].number == 64
     assert wc.ROW_FLAG_HAS_LOGPROBS == 16
     assert wc.ROW_FLAG_OMIT_FIRST_LOGPROB == 32
+    assert wc.ROW_FLAG_HAS_CUM_LOGPROB == 64
     assert not hasattr(wc, "DISAGG_OMITTED_FIRST_LP_NAN_BITS")
     assert not hasattr(wc, "DISAGG_OMITTED_FIRST_LP_NAN")
     assert not hasattr(wc, "is_disagg_omitted_first_lp_nan")
@@ -171,11 +173,14 @@ def test_v1_1_additions_and_reserved_fields() -> None:
     assert oo_msg.HasField("logprob_rank") and oo_msg.logprob_rank is True
     assert oo_msg.HasField("prompt_logprob_rank") and oo_msg.prompt_logprob_rank is False
 
-    # P3: RequestTiming first_scheduled_us (3), first_token_us (4), last_token_us (5) are optional.
+    # RequestTiming first_scheduled_us (3), first_token_us (4), last_token_us (5),
+    # kv_transfer_local_bytes (13), and kv_transfer_local_duration_s (14) are optional.
     for fname, fnum in (
         ("first_scheduled_us", 3),
         ("first_token_us", 4),
         ("last_token_us", 5),
+        ("kv_transfer_local_bytes", 13),
+        ("kv_transfer_local_duration_s", 14),
     ):
         assert fname in rt_fields
         assert rt_fields[fname].number == fnum
@@ -184,10 +189,23 @@ def test_v1_1_additions_and_reserved_fields() -> None:
     assert not rt_unset.HasField("first_scheduled_us")
     assert not rt_unset.HasField("first_token_us")
     assert not rt_unset.HasField("last_token_us")
-    rt_zero = pb.output_pb2.RequestTiming(first_scheduled_us=0, first_token_us=0, last_token_us=0)
+    assert not rt_unset.HasField("kv_transfer_local_bytes")
+    assert not rt_unset.HasField("kv_transfer_local_duration_s")
+    rt_zero = pb.output_pb2.RequestTiming(
+        first_scheduled_us=0,
+        first_token_us=0,
+        last_token_us=0,
+        kv_transfer_local_bytes=0,
+        kv_transfer_local_duration_s=0.0,
+    )
     assert rt_zero.HasField("first_scheduled_us") and rt_zero.first_scheduled_us == 0
     assert rt_zero.HasField("first_token_us") and rt_zero.first_token_us == 0
     assert rt_zero.HasField("last_token_us") and rt_zero.last_token_us == 0
+    assert rt_zero.HasField("kv_transfer_local_bytes") and rt_zero.kv_transfer_local_bytes == 0
+    assert (
+        rt_zero.HasField("kv_transfer_local_duration_s")
+        and rt_zero.kv_transfer_local_duration_s == 0.0
+    )
 
     # P4: Request.handle (1) has explicit presence and Request.arrival_time_ns (8) is optional.
     req_fields = req_desc.fields_by_name
@@ -301,7 +319,10 @@ def test_columnar_frame_encode_decode_roundtrip() -> None:
     assert r0.tokens == [10, 11]
     assert r0.finish == pb.common_pb2.FINISH_REASON_NOT_FINISHED
     assert r0.row_flags == (
-        wc.ROW_FLAG_FIRST_ROW | wc.ROW_FLAG_HAS_EXTRA | wc.ROW_FLAG_HAS_LOGPROBS
+        wc.ROW_FLAG_FIRST_ROW
+        | wc.ROW_FLAG_HAS_EXTRA
+        | wc.ROW_FLAG_HAS_LOGPROBS
+        | wc.ROW_FLAG_HAS_CUM_LOGPROB
     )
     assert math.isclose(r0.cum_logprob, -1.25, rel_tol=1e-6)
     assert r0.decoding_iter == 1
@@ -578,17 +599,40 @@ def test_write_shm_bytes_unlinks_on_write_failure(monkeypatch: pytest.MonkeyPatc
 
     shm_root = wc._shm_root_dir()
 
-    prefix_ftruncate = f"trtllm_test_ftrunc_{uuid.uuid4().hex[:8]}_"
+    prefix_falloc = f"trtllm_test_falloc_{uuid.uuid4().hex[:8]}_"
 
-    def _fail_ftruncate(_fd: int, _length: int) -> None:
+    def _fail_fallocate(_fd: int, _offset: int, _length: int) -> None:
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(os, "ftruncate", _fail_ftruncate)
+    if hasattr(os, "posix_fallocate"):
+        monkeypatch.setattr(os, "posix_fallocate", _fail_fallocate)
+    else:
+
+        def _fail_ftruncate(_fd: int, _length: int) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(os, "ftruncate", _fail_ftruncate)
     with pytest.raises(OSError, match="No space left on device"):
-        wc.write_shm_bytes(b"payload-bytes", prefix=prefix_ftruncate)
-    assert [p for p in shm_root.iterdir() if p.name.startswith(prefix_ftruncate)] == []
+        wc.write_shm_bytes(b"payload-bytes", prefix=prefix_falloc)
+    assert [p for p in shm_root.iterdir() if p.name.startswith(prefix_falloc)] == []
 
     monkeypatch.undo()
+
+    if hasattr(os, "posix_fallocate"):
+        prefix_fallback = f"trtllm_test_eopnotsupp_{uuid.uuid4().hex[:8]}_"
+
+        def _eopnotsupp_fallocate(_fd: int, _offset: int, _length: int) -> None:
+            raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+        monkeypatch.setattr(os, "posix_fallocate", _eopnotsupp_fallocate)
+        loc = wc.write_shm_bytes(b"fallback-bytes", prefix=prefix_fallback)
+        try:
+            assert wc.read_shm_bytes(loc, unlink=True) == b"fallback-bytes"
+        finally:
+            wc.unlink_shm(loc)
+        assert [p for p in shm_root.iterdir() if p.name.startswith(prefix_fallback)] == []
+
+        monkeypatch.undo()
 
     prefix_mmap = f"trtllm_test_mmap_{uuid.uuid4().hex[:8]}_"
 
@@ -599,6 +643,57 @@ def test_write_shm_bytes_unlinks_on_write_failure(monkeypatch: pytest.MonkeyPatc
     with pytest.raises(OSError, match="Cannot allocate memory"):
         wc.write_shm_bytes(b"payload-bytes", prefix=prefix_mmap)
     assert [p for p in shm_root.iterdir() if p.name.startswith(prefix_mmap)] == []
+
+
+def test_use_shm_token_and_sweep_shm_token() -> None:
+    import uuid
+
+    token_a = f"tokA_{uuid.uuid4().hex[:12]}"
+    token_b = f"tokB_{uuid.uuid4().hex[:12]}"
+
+    locs_a: list[object] = []
+    loc_b = None
+    loc_default = None
+    try:
+        with wc.use_shm_token(token_a):
+            locs_a.append(wc.write_shm_bytes(b"payload-a1"))
+            locs_a.append(wc.write_shm_bytes(b"payload-a2"))
+            # Explicit custom prefix bypasses token scoping.
+            loc_custom = wc.write_shm_bytes(b"custom", prefix="trtllm_test_custom_")
+            assert f"trtllm_se_{token_a}_" not in loc_custom.name
+            wc.unlink_shm(loc_custom)
+        with wc.use_shm_token(token_b):
+            loc_b = wc.write_shm_bytes(b"payload-b1")
+        # Outside use_shm_token, default PID prefix is restored.
+        loc_default = wc.write_shm_bytes(b"payload-default")
+
+        for loc in locs_a:
+            assert loc.name.startswith(f"/trtllm_se_{token_a}_")
+        assert loc_b.name.startswith(f"/trtllm_se_{token_b}_")
+        assert loc_default.name.startswith(f"/trtllm_se_{os.getpid()}_")
+
+        assert wc.sweep_shm_token(token_a) == 2
+        assert wc.sweep_shm_token(token_a) == 0
+
+        # Unrelated token and default-prefix segments remain intact.
+        assert wc.read_shm_bytes(loc_b) == b"payload-b1"
+        assert wc.read_shm_bytes(loc_default) == b"payload-default"
+
+        assert wc.sweep_shm_token(token_b) == 1
+    finally:
+        for loc in locs_a:
+            wc.unlink_shm(loc)
+        if loc_b is not None:
+            wc.unlink_shm(loc_b)
+        if loc_default is not None:
+            wc.unlink_shm(loc_default)
+
+    for bad_token in ("", "short", "../escape123", "bad/slash123", "bad*glob1234", "a" * 65):
+        with pytest.raises(ValueError, match="Invalid SHM token"):
+            with wc.use_shm_token(bad_token):
+                pass
+        with pytest.raises(ValueError, match="Invalid SHM token"):
+            wc.sweep_shm_token(bad_token)
 
 
 @pytest.mark.parametrize(
@@ -684,6 +779,57 @@ def test_columnar_frame_row_flag_has_logprobs_and_nan_preservation(backend: str)
     missing_lp.lp_sampled = b""
     with pytest.raises(ValueError):
         wc.decode_frame(missing_lp, backend=backend)
+
+
+@pytest.mark.parametrize("backend", ["python", "auto"])
+def test_columnar_frame_row_flag_has_cum_logprob_and_nan_preservation(backend: str) -> None:
+    rows = [
+        wc.FrameRow(
+            handle=1,
+            tokens=[10],
+            finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+            row_flags=wc.ROW_FLAG_NONE,
+            cum_logprob=float("nan"),
+        ),
+        wc.FrameRow(
+            handle=2,
+            tokens=[20],
+            finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+            row_flags=wc.ROW_FLAG_HAS_CUM_LOGPROB,
+            cum_logprob=None,
+        ),
+        wc.FrameRow(
+            handle=3,
+            tokens=[30],
+            finish=pb.common_pb2.FINISH_REASON_END_ID,
+            row_flags=wc.ROW_FLAG_SEQ_FINAL | wc.ROW_FLAG_REQUEST_DONE,
+            cum_logprob=-1.5,
+        ),
+    ]
+
+    frame = wc.encode_frame(rows, frame_seq=1, iter_first=1, backend=backend)
+    decoded = wc.decode_frame(frame, backend=backend)
+    assert len(decoded) == 3
+    r0, r1, r2 = decoded
+
+    # Genuine NaN cum_logprob retains ROW_FLAG_HAS_CUM_LOGPROB and decodes as NaN.
+    assert (r0.row_flags & wc.ROW_FLAG_HAS_CUM_LOGPROB) != 0
+    assert r0.cum_logprob is not None and math.isnan(r0.cum_logprob)
+
+    # Absent cum_logprob clears ROW_FLAG_HAS_CUM_LOGPROB and decodes as None despite NaN padding.
+    assert (r1.row_flags & wc.ROW_FLAG_HAS_CUM_LOGPROB) == 0
+    assert r1.cum_logprob is None
+
+    # Finite cum_logprob decodes intact.
+    assert (r2.row_flags & wc.ROW_FLAG_HAS_CUM_LOGPROB) != 0
+    assert r2.cum_logprob is not None and math.isclose(r2.cum_logprob, -1.5, rel_tol=1e-6)
+
+    # ROW_FLAG_HAS_CUM_LOGPROB with absent cum_logprob column must raise ValueError.
+    missing_clp = pb.output_pb2.Frame()
+    missing_clp.CopyFrom(frame)
+    missing_clp.cum_logprob = b""
+    with pytest.raises(ValueError, match="HAS_CUM_LOGPROB"):
+        wc.decode_frame(missing_clp, backend=backend)
 
 
 @pytest.mark.parametrize("backend", ["python", "auto"])

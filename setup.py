@@ -983,13 +983,22 @@ def _maybe_generate_engine_v1_contract_bindings() -> None:
     scripts/build_wheel.py populates `_generated/` from CMake's `engine_wire_proto`
     target before invoking setuptools (and in out-of-tree staging does not copy `contracts/`
     or `scripts/`). When installing directly from a source checkout (e.g.
-    `TRTLLM_USE_PRECOMPILED=1 pip install -e .`), reuse pre-populated `_generated/` only
-    when all expected files are present, `.contracts-generated` matches the live SHA-256
-    tree digest of `contracts/engine/v1/*.proto`, and the generated `*_pb2.py` files match
-    the checkout's declared Protobuf runtime floor; otherwise regenerate from source.
+    `TRTLLM_USE_PRECOMPILED=1 pip install -e .`), reuse a pre-populated `_generated`
+    directory (including a symlinked directory or symlinked files inside it) when all
+    expected files are present, `.contracts-generated` matches the live SHA-256 tree
+    digest of `contracts/engine/v1/*.proto`, and the generated `*_pb2.py` files match
+    the checkout's declared Protobuf runtime floor.
+
+    When regeneration is required, unowned regular directories holding unknown files are
+    left untouched for the generator's ownership check to reject; otherwise any prior
+    `_generated` directory or symlink is moved aside to a sibling backup before invoking
+    the generator and restored if generation fails.
     """
     import hashlib
     import json
+    import os
+    import shutil
+    import tempfile
 
     repo_root = Path(__file__).resolve().parent
     gen_dir = (repo_root / "tensorrt_llm" / "contracts" / "engine" / "v1" /
@@ -1064,9 +1073,8 @@ def _maybe_generate_engine_v1_contract_bindings() -> None:
     )
     marker = gen_dir / ".contracts-generated"
     marker_lines: list[str] | None = None
-    if (not gen_dir.is_symlink() and all(
-        (gen_dir / name).is_file() and not (gen_dir / name).is_symlink()
-            for name in expected_files)):
+    if gen_dir.is_dir() and all(
+        (gen_dir / name).is_file() for name in expected_files):
         try:
             marker_lines = marker.read_text(encoding="utf-8").splitlines()
         except (OSError, UnicodeDecodeError):
@@ -1076,37 +1084,62 @@ def _maybe_generate_engine_v1_contract_bindings() -> None:
             _matches_runtime_protobuf_floor(_read_runtime_protobuf_floor())):
         return
 
-    if gen_dir.is_symlink():
-        gen_dir.unlink()
-    elif gen_dir.is_dir():
-        import shutil
-
-        owned = marker.is_file() and not marker.is_symlink()
-        non_cache_entries = [
-            entry for entry in gen_dir.iterdir() if entry.name != "__pycache__"
-        ]
-        known_files = set(expected_files)
-        if not owned and all(entry.is_symlink() or
-                             (entry.is_file() and entry.name in known_files)
-                             for entry in non_cache_entries):
-            # All entries are symlinks or known generated binding files (e.g.
-            # extracted from an older precompiled wheel lacking .contracts-generated),
-            # so clearing gen_dir cannot remove hand-authored user files.
-            shutil.rmtree(gen_dir)
-        elif owned:
-            # Clear individual file symlinks (e.g. mixed precompiled link-mode
-            # entries) while preserving the marker so write_artifacts() replaces cleanly.
-            for entry in non_cache_entries:
-                if entry.is_symlink():
-                    entry.unlink()
-    subprocess.check_call([
+    cmd = [
         sys.executable,
         str(generator),
         "--proto-root",
         str(repo_root / "contracts"),
         "--out-dir",
         str(gen_dir),
-    ])
+    ]
+
+    if not gen_dir.is_symlink() and gen_dir.is_dir():
+        owned = marker.is_file() and not marker.is_symlink()
+        non_cache_entries = [
+            entry for entry in gen_dir.iterdir() if entry.name != "__pycache__"
+        ]
+        known_files = set(expected_files)
+        if not owned and not all(entry.is_symlink() or
+                                 (entry.is_file() and entry.name in known_files)
+                                 for entry in non_cache_entries):
+            # Preserve unowned directories holding unknown hand-authored files
+            # and delegate directly so the generator emits its standard error.
+            subprocess.check_call(cmd)
+            return
+
+    backup_path: Path | None = None
+    if gen_dir.is_symlink() or gen_dir.exists():
+        backup_path = Path(
+            tempfile.mkdtemp(prefix="._generated_old_", dir=gen_dir.parent))
+        backup_path.rmdir()
+        os.replace(gen_dir, backup_path)
+
+    try:
+        subprocess.check_call(cmd)
+    except BaseException:
+        if backup_path is not None:
+            if gen_dir.is_symlink():
+                gen_dir.unlink()
+            elif gen_dir.is_dir():
+                shutil.rmtree(gen_dir, ignore_errors=True)
+            elif gen_dir.exists():
+                gen_dir.unlink(missing_ok=True)
+            try:
+                os.replace(backup_path, gen_dir)
+            except OSError as restore_err:
+                print(
+                    f"WARNING: Failed to restore backup {backup_path} to "
+                    f"{gen_dir} after generation failure: {restore_err}. "
+                    "Backup retained on disk.",
+                    file=sys.stderr,
+                )
+        raise
+    else:
+        if backup_path is not None:
+            if backup_path.is_dir() and not backup_path.is_symlink():
+                shutil.rmtree(backup_path, ignore_errors=True)
+            else:
+                backup_path.unlink(missing_ok=True)
 
 
 if use_precompiled:

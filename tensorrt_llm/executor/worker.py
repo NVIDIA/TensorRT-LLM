@@ -411,7 +411,7 @@ def _incoming_requests(
             yield msg
 
 
-_AWAIT_RESPONSE_STOP_TIMEOUT_S = 5.0
+_AWAIT_RESPONSE_STOP_TIMEOUT_S = 60.0
 
 
 @print_traceback_on_error
@@ -594,9 +594,12 @@ def worker_main(
 
     worker: Optional[GenerationExecutorWorker] = None
     notified_proxy_threads = False
+    response_shm_token: Optional[str] = None
+    worker_publisher_stopped = False
+    all_result_lanes_failed = False
 
     def notify_proxy_threads_to_quit(raise_on_failure: bool = True) -> None:
-        nonlocal notified_proxy_threads
+        nonlocal notified_proxy_threads, worker_publisher_stopped, all_result_lanes_failed
         if notified_proxy_threads:
             return
         notified_proxy_threads = True
@@ -620,6 +623,7 @@ def worker_main(
                             f"Failed to stop await_response_thread cleanly "
                             f"before notifying proxy threads: {stop_err}")
                     publisher_stopped = not resp_thread.is_alive()
+            worker_publisher_stopped = publisher_stopped
             from .zmq_wire.worker_bridge import (dump_wire_stats_if_configured,
                                                  reset_worker_wire_state,
                                                  send_shutdown_sentinel)
@@ -681,6 +685,7 @@ def worker_main(
                                         and len(frontend_result_queues) > 0
                                         and len(failed_lanes)
                                         < len(frontend_result_queues))
+                all_result_lanes_failed = not is_partial_multilane
                 if is_partial_multilane:
                     logger.warning(
                         f"{msg} (some multi-frontend lanes were unreachable or "
@@ -804,116 +809,154 @@ def worker_main(
             import torch._dynamo.config
             torch._dynamo.config.run_gc_after_compile = False
 
-    with worker:
-        try:
-            worker.block_subordinates()
+    try:
+        with worker:
+            try:
+                worker.block_subordinates()
 
-            if is_leader:
-                if postproc_worker_config.enabled:
-                    worker.set_postproc_queues(result_queues)
-                    if serve_engine_wire_mode == "strict":
-                        # Strict mode rejects postprocess workers when publishing.
+                if is_leader:
+                    if postproc_worker_config.enabled:
+                        worker.set_postproc_queues(result_queues)
+                        if serve_engine_wire_mode == "strict":
+                            # Strict mode rejects postprocess workers when publishing.
+                            worker._await_response_helper.serve_engine_wire_mode = (
+                                "strict")
+                        elif serve_engine_wire_mode == "auto":
+                            # Postprocess workers read pickled batches over paired
+                            # IPC queues; keep the helper off the proto wire and
+                            # record one fallback instead of retrying on every step.
+                            from .zmq_wire.worker_bridge import _bump_stat
+                            _bump_stat("pickle_fallbacks")
+                    elif frontend_result_queues is not None:
+                        if serve_engine_wire_mode != "off":
+                            from .zmq_wire.worker_bridge import \
+                                init_worker_response_shm_token
+                            response_shm_token = init_worker_response_shm_token(
+                            )
+                        worker.set_frontend_result_queues(
+                            frontend_result_queues)
+                        # Only these ZeroMQ IPC result queues carry serve_engine.v1 frames.
                         worker._await_response_helper.serve_engine_wire_mode = (
-                            "strict")
-                    elif serve_engine_wire_mode == "auto":
-                        # Postprocess workers read pickled batches over paired
-                        # IPC queues; keep the helper off the proto wire and
-                        # record one fallback instead of retrying on every step.
-                        from .zmq_wire.worker_bridge import _bump_stat
-                        _bump_stat("pickle_fallbacks")
-                elif frontend_result_queues is not None:
-                    worker.set_frontend_result_queues(frontend_result_queues)
-                    # Only these ZeroMQ IPC result queues carry serve_engine.v1 frames.
-                    worker._await_response_helper.serve_engine_wire_mode = (
-                        serve_engine_wire_mode)
-                else:
-                    worker.set_result_queue(result_queue)
-                    worker.proxy_holds_results = True
-                    # Only these ZeroMQ IPC result queues carry serve_engine.v1 frames.
-                    worker._await_response_helper.serve_engine_wire_mode = (
-                        serve_engine_wire_mode)
-
-                # Send ready signal with confirmation
-                ready_msg = (ready_signal, None, worker_process_identities)
-                if not worker_init_status_queue.notify_with_retry(ready_msg):
-                    logger.warning(
-                        "Failed to deliver ready signal to proxy, continuing anyway"
-                    )
-                if resource_governor_queue is not None:
-                    # Swap rank 0 to the proxy IPC queue after construction.
-                    # The resource-governor flag is already enabled on all
-                    # ranks.
-                    worker.engine.set_resource_governor_queue(
-                        resource_governor_queue)
-                if (isinstance(llm_args, TorchLlmArgs)
-                        and llm_args.enable_client_io_during_gpu_wait):
-                    # Parse each received request while the executor waits on the GPU.
-                    request_queue.parse_gate = worker.engine.wait_for_intake_window
-
-                for req in _incoming_requests(
-                        request_queue,
-                        worker=worker,
-                        serve_engine_wire_mode=serve_engine_wire_mode):
-                    if isinstance(req, CancellingRequest):
-                        worker.abort_request(req.id)
-                    elif isinstance(req, StartProfileRequest):
-                        # ``PyExecutor.start_profile`` raises
-                        # ``RequestError`` on the double-start path.
-                        # Capture it and propagate back to the proxy via
-                        # ``profile_ack_queue`` so the HTTP /start_profile
-                        # handler can return 409 in the IPC-proxy
-                        # deployment too.
-                        ack_err: Optional[str] = None
-                        try:
-                            worker.start_profile(output_dir=req.output_dir,
-                                                 num_steps=req.num_steps,
-                                                 start_step=req.start_step,
-                                                 activities=req.activities)
-                        except RequestError as e:
-                            logger.warning(f"start_profile rejected: {e}")
-                            ack_err = str(e)
-                        send_profile_ack("start", ack_err, req)
-                    elif isinstance(req, StopProfileRequest):
-                        # ``worker.stop_profile`` blocks until
-                        # ``PyExecutor.stop_profile`` has actually fired
-                        # the in-loop stop and exported the chrome trace
-                        # (or its 30s timeout elapsed). Acking only after
-                        # that return is what gives the proxy its
-                        # synchronous "trace is on disk" guarantee.
-                        ack_err = None
-                        try:
-                            worker.stop_profile()
-                        except RequestError as e:
-                            logger.warning(f"stop_profile rejected: {e}")
-                            ack_err = str(e)
-                        send_profile_ack("stop", ack_err, req)
-                    elif isinstance(req, ErrorResponse):
-                        # A serve_engine.v1 request that could not be rebuilt:
-                        # only that client gets the error. Ensure the response
-                        # thread is running even if this is the very first request.
-                        worker.start()
-                        worker._await_response_helper.temp_error_responses.put(
-                            req)
-                    elif isinstance(req, GenerationRequest):
-                        try:
-                            worker.submit(req)
-                        except RequestError as e:
-                            logger.error(f"submit request failed: {e}")
-                            logger.error(traceback.format_exc())
-                            worker._await_response_helper.temp_error_responses.put(
-                                ErrorResponse(req.id, e, req.id))
+                            serve_engine_wire_mode)
                     else:
-                        raise ValueError(f"Unknown request type: {type(req)}")
+                        if serve_engine_wire_mode != "off":
+                            from .zmq_wire.worker_bridge import \
+                                init_worker_response_shm_token
+                            response_shm_token = init_worker_response_shm_token(
+                            )
+                        worker.set_result_queue(result_queue)
+                        worker.proxy_holds_results = True
+                        # Only these ZeroMQ IPC result queues carry serve_engine.v1 frames.
+                        worker._await_response_helper.serve_engine_wire_mode = (
+                            serve_engine_wire_mode)
 
-                notify_proxy_threads_to_quit()
+                    # Send ready signal with confirmation
+                    if response_shm_token is not None:
+                        ready_msg = (ready_signal, None,
+                                     worker_process_identities,
+                                     response_shm_token)
+                    else:
+                        ready_msg = (ready_signal, None,
+                                     worker_process_identities)
+                    if not worker_init_status_queue.notify_with_retry(
+                            ready_msg):
+                        logger.warning(
+                            "Failed to deliver ready signal to proxy, continuing anyway"
+                        )
+                    if resource_governor_queue is not None:
+                        # Swap rank 0 to the proxy IPC queue after construction.
+                        # The resource-governor flag is already enabled on all
+                        # ranks.
+                        worker.engine.set_resource_governor_queue(
+                            resource_governor_queue)
+                    if (isinstance(llm_args, TorchLlmArgs)
+                            and llm_args.enable_client_io_during_gpu_wait):
+                        # Parse each received request while the executor waits on the GPU.
+                        request_queue.parse_gate = worker.engine.wait_for_intake_window
 
-        except GenerationExecutorWorker.WorkerExit as e:
-            # This will capture by the with-statement and exit normally.
-            raise e
+                    for req in _incoming_requests(
+                            request_queue,
+                            worker=worker,
+                            serve_engine_wire_mode=serve_engine_wire_mode):
+                        if isinstance(req, CancellingRequest):
+                            worker.abort_request(req.id)
+                        elif isinstance(req, StartProfileRequest):
+                            # ``PyExecutor.start_profile`` raises
+                            # ``RequestError`` on the double-start path.
+                            # Capture it and propagate back to the proxy via
+                            # ``profile_ack_queue`` so the HTTP /start_profile
+                            # handler can return 409 in the IPC-proxy
+                            # deployment too.
+                            ack_err: Optional[str] = None
+                            try:
+                                worker.start_profile(output_dir=req.output_dir,
+                                                     num_steps=req.num_steps,
+                                                     start_step=req.start_step,
+                                                     activities=req.activities)
+                            except RequestError as e:
+                                logger.warning(f"start_profile rejected: {e}")
+                                ack_err = str(e)
+                            send_profile_ack("start", ack_err, req)
+                        elif isinstance(req, StopProfileRequest):
+                            # ``worker.stop_profile`` blocks until
+                            # ``PyExecutor.stop_profile`` has actually fired
+                            # the in-loop stop and exported the chrome trace
+                            # (or its 30s timeout elapsed). Acking only after
+                            # that return is what gives the proxy its
+                            # synchronous "trace is on disk" guarantee.
+                            ack_err = None
+                            try:
+                                worker.stop_profile()
+                            except RequestError as e:
+                                logger.warning(f"stop_profile rejected: {e}")
+                                ack_err = str(e)
+                            send_profile_ack("stop", ack_err, req)
+                        elif isinstance(req, ErrorResponse):
+                            # A serve_engine.v1 request that could not be rebuilt:
+                            # only that client gets the error. Ensure the response
+                            # thread is running even if this is the very first request.
+                            worker.start()
+                            worker._await_response_helper.temp_error_responses.put(
+                                req)
+                        elif isinstance(req, GenerationRequest):
+                            try:
+                                worker.submit(req)
+                            except RequestError as e:
+                                logger.error(f"submit request failed: {e}")
+                                logger.error(traceback.format_exc())
+                                worker._await_response_helper.temp_error_responses.put(
+                                    ErrorResponse(req.id, e, req.id))
+                        else:
+                            raise ValueError(
+                                f"Unknown request type: {type(req)}")
 
-        except Exception as e:  # other critical errors
-            if is_leader:
-                notify_proxy_threads_to_quit(raise_on_failure=False)
-            logger.error(traceback.format_exc())
-            # This will be captured by mpi4py and handled by future.done_callback
-            raise e
+                    notify_proxy_threads_to_quit()
+
+            except GenerationExecutorWorker.WorkerExit as e:
+                # This will capture by the with-statement and exit normally.
+                raise e
+
+            except Exception as e:  # other critical errors
+                if is_leader:
+                    notify_proxy_threads_to_quit(raise_on_failure=False)
+                logger.error(traceback.format_exc())
+                # This will be captured by mpi4py and handled by future.done_callback
+                raise e
+    finally:
+        if is_leader and response_shm_token is not None:
+            resp_thread = getattr(worker, "await_response_thread", None)
+            publisher_stopped = worker_publisher_stopped or (
+                resp_thread is None or not resp_thread.is_alive())
+            if publisher_stopped:
+                # Sweep rank 0's response SHM token only when no proxy consumer
+                # can still be draining buffered frames (all result lanes failed
+                # or worker exited before notifying proxy threads). Under normal
+                # TLLM_SPAWN_PROXY_PROCESS=1 shutdown the proxy may still be
+                # reading tail frames before the sentinel arrives.
+                if all_result_lanes_failed or not notified_proxy_threads:
+                    from .zmq_wire.worker_bridge import \
+                        sweep_worker_response_shm
+                    sweep_worker_response_shm(response_shm_token)
+                if not notified_proxy_threads:
+                    from .zmq_wire.worker_bridge import reset_worker_wire_state
+                    reset_worker_wire_state()

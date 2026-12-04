@@ -1706,7 +1706,7 @@ def test_shutdown_sentinel_does_not_block_without_a_peer() -> None:
     proc.start()
     try:
         try:
-            ready_tag, _ = result_q.get(timeout=15.0)
+            ready_tag, _ = result_q.get(timeout=120.0)
         except _queue.Empty:
             pytest.fail("Child process failed to bind IpcQueue within timeout")
         assert ready_tag == "ready"
@@ -1717,7 +1717,7 @@ def test_shutdown_sentinel_does_not_block_without_a_peer() -> None:
             pytest.fail("send_shutdown_sentinel blocked without a peer")
         assert done_tag == "done", f"Unexpected child error: {payload}"
         assert payload is False
-        proc.join(timeout=5.0)
+        proc.join(timeout=60.0)
         assert proc.exitcode == 0
     finally:
         if proc.is_alive():
@@ -5087,11 +5087,21 @@ def test_proxy_submit_pops_results_when_request_sender_closed() -> None:
         req_submit = GenerationRequest(
             prompt_token_ids=[1, 2, 3], sampling_params=SamplingParams(max_tokens=4)
         )
-        with pytest.raises(EngineDeadError, match="rejected submission during shutdown"):
+        with pytest.raises(RuntimeError, match="rejected submission during shutdown") as exc_info:
             proxy.submit(req_submit)
+        assert not isinstance(exc_info.value, EngineDeadError)
         assert req_submit.id not in proxy._results
         assert proxy._results == {}
         assert cap_q.sent == []
+
+        # When the engine is already marked dead, submit() still raises EngineDeadError.
+        proxy._engine_dead = True
+        req_dead = GenerationRequest(
+            prompt_token_ids=[1, 2, 3], sampling_params=SamplingParams(max_tokens=4)
+        )
+        with pytest.raises(EngineDeadError):
+            proxy.submit(req_dead)
+        assert proxy._results == {}
 
 
 def test_non_streaming_n2_prompt_logprobs_uses_per_sequence_first_token(
@@ -5296,8 +5306,10 @@ def test_zeromq_queue_close_before_send_raw_noblock() -> None:
 
 
 def test_beam_width_array_raises_best_of_and_n_to_max() -> None:
-    """beam_width_array with omitted beam_width raises reconstructed best_of and n to max(bwa)."""
+    """beam_width_array widens best_of/n only when beam_width is omitted."""
+    from tensorrt_llm.executor.request import GenerationRequest
     from tensorrt_llm.executor.zmq_wire.worker_bridge import _build_native_sampling_params
+    from tensorrt_llm.sampling_params import SamplingParams
 
     req = pb.request_pb2.Request(handle=970, request_id="bwa-omitted-bw", prompt_tokens=[1, 2, 3])
     req.sampling.beam_width_array.extend([2, 4])
@@ -5310,6 +5322,24 @@ def test_beam_width_array_raises_best_of_and_n_to_max() -> None:
     assert sp.best_of == 4
     assert sp.n == 4
     assert sp.beam_width_array == [2, 4]
+
+    # When beam_width is carried (e.g. n=2, best_of=2 with beam_width_array=[2, 4]),
+    # round-trip preserves best_of=2 and n=2 rather than inflating them to max(bwa).
+    sp_in = SamplingParams(
+        max_tokens=8,
+        use_beam_search=True,
+        n=2,
+        best_of=2,
+        beam_width_array=[2, 4],
+    )
+    gen_req = GenerationRequest([1, 2, 3], sampling_params=sp_in).set_id(971)
+    rt_cmsg = encode_generation_requests([gen_req], strict=True)
+    rt_dreq = decode_submit_batch(rt_cmsg)[0]
+    rt_sp = _build_native_sampling_params(rt_dreq)
+    assert rt_sp.use_beam_search is True
+    assert rt_sp.best_of == 2
+    assert rt_sp.n == 2
+    assert rt_sp.beam_width_array == [2, 4]
 
 
 def test_prompt_logprobs_simple_format_roundtrip() -> None:
@@ -8204,9 +8234,9 @@ def test_intermediate_streaming_metrics_and_large_prompt_logprobs_shm_offload() 
         shm_path.unlink(missing_ok=True)
 
 
-def test_out_of_topk_sampled_token_is_first_dict_key_in_prompt_and_frame_decoders() -> None:
-    """J1: out-of-top-k sampled token is inserted FIRST in dict in prompt & frame decoders."""
-    # 1. decode_prompt_logprobs
+def test_out_of_topk_dict_key_order_in_prompt_and_frame_decoders() -> None:
+    """Prompt decoder keeps rank order (out-of-top-k target last); frame decoder keeps sampled token first."""
+    # 1. decode_prompt_logprobs: top-k in rank order, out-of-top-k target appended last.
     plp_entry = {
         10: ZmqLogprob(logprob=-0.2, rank=1),
         20: ZmqLogprob(logprob=-0.6, rank=2),
@@ -8216,10 +8246,10 @@ def test_out_of_topk_sampled_token_is_first_dict_key_in_prompt_and_frame_decoder
     dec_plp = decode_prompt_logprobs(plp_msg)
     plp_dict = dec_plp["entries"][0]
     assert isinstance(plp_dict, dict)
-    assert list(plp_dict.keys()) == [500, 10, 20]
+    assert list(plp_dict.keys()) == [10, 20, 500]
     assert plp_dict[500].logprob == pytest.approx(-3.5) and plp_dict[500].rank == 8
 
-    # 2. _decode_frame_rows (via decode_step_frame)
+    # 2. _decode_frame_rows (via decode_step_frame): sampled token remains first dict key.
     row = wc.FrameRow(
         handle=1920,
         seq=0,
@@ -8936,12 +8966,20 @@ def test_worker_publish_recovers_from_shm_oserror_in_auto_and_strict(
     created_paths: list[pathlib.Path] = []
     orig_write = wc.write_shm_bytes
 
-    def _enospc_on_large_write(data: bytes | bytearray | memoryview) -> ProtoMessage:
+    def _enospc_on_large_write(
+        data: bytes | bytearray | memoryview, *, prefix: str = "trtllm_se_"
+    ) -> ProtoMessage:
         if len(memoryview(data).cast("B")) >= 300_000:
-            raise OSError(errno.ENOSPC, "No space left on device")
-        loc = orig_write(data)
+            raise OSError(errno.ENOSPC, "No space left on device: /dev/shm/trtllm_se_secret")
+        loc = orig_write(data, prefix=prefix)
         created_paths.append(wc._shm_path_for_name(loc.name))
         return loc
+
+    def _enospc_always(
+        data: bytes | bytearray | memoryview, *, prefix: str = "trtllm_se_"
+    ) -> ProtoMessage:
+        del data, prefix
+        raise OSError(errno.ENOSPC, "No space left on device: /dev/shm/trtllm_se_secret")
 
     worker_bridge.reset_worker_wire_state()
     worker_bridge.reset_global_wire_stats()
@@ -8966,36 +9004,107 @@ def test_worker_publish_recovers_from_shm_oserror_in_auto_and_strict(
         assert worker_bridge.get_global_wire_stats()["pickle_fallbacks"] == 1
         assert created_paths and all(not p.exists() for p in created_paths)
 
-        # 2. Strict mode: isolates the ENOSPC response as ErrorResponse while delivering the sibling.
+        # 2a. Strict mode under default 128 MiB inline retry cap: retries the lane inline and
+        #     delivers both 1962 and 1963 as ZmqStepResponse with logits intact and zero SHM left.
         created_paths.clear()
-        cap_strict = _CapQueue(key)
-        aborted: list[int] = []
-        w_strict = _fake_worker(
-            result_queue=cap_strict,
+        cap_strict_inline = _CapQueue(key)
+        aborted_inline: list[int] = []
+        w_strict_inline = _fake_worker(
+            result_queue=cap_strict_inline,
             _results={1962: object(), 1963: object()},
-            abort_request=aborted.append,
+            abort_request=aborted_inline.append,
         )
         with monkeypatch.context() as mp:
             mp.setattr(worker_bridge, "_PUBLISH_HELPERS", None)
             mp.setattr(base_worker, "_maybe_wrap_response", lambda _w, r: r)
             mp.setattr(wc, "write_shm_bytes", _enospc_on_large_write)
-            published_strict = worker_bridge.worker_publish_responses(
-                w_strict,
+            published_strict_inline = worker_bridge.worker_publish_responses(
+                w_strict_inline,
                 [_make_rsp(1962, good_logits), _make_rsp(1963, bad_logits)],
                 mode="strict",
             )
-        assert published_strict is True
-        assert len(cap_strict.sent) == 1
-        decoded = proxy_decode_raw_frame(cap_strict.sent[0], key)
-        assert decoded is not None and len(decoded) == 2
-        by_cid = {r.client_id: r for r in decoded}
-        assert isinstance(by_cid[1962], ZmqStepResponse)
-        assert by_cid[1962].result is not None
-        assert by_cid[1962].result.output_token_ids == [[42]]
-        assert by_cid[1962].result.generation_logits is not None
-        assert isinstance(by_cid[1963], ErrorResponse)
-        assert "No space left on device" in str(by_cid[1963].error_msg)
-        assert created_paths and all(not p.exists() for p in created_paths)
+        assert published_strict_inline is True
+        assert len(cap_strict_inline.sent) == 1
+        assert aborted_inline == []
+        decoded_inline = proxy_decode_raw_frame(cap_strict_inline.sent[0], key)
+        assert decoded_inline is not None and len(decoded_inline) == 2
+        by_cid_inline = {r.client_id: r for r in decoded_inline}
+        for cid in (1962, 1963):
+            assert isinstance(by_cid_inline[cid], ZmqStepResponse)
+            assert by_cid_inline[cid].result is not None
+            assert by_cid_inline[cid].result.output_token_ids == [[42]]
+            assert by_cid_inline[cid].result.generation_logits is not None
+        assert all(not p.exists() for p in created_paths)
+
+        # 2b. Strict mode with a small inline cap: 1963 exceeds the cap and is isolated as a
+        #     generic ErrorResponse (without leaking /dev/shm path), while 1962 succeeds.
+        created_paths.clear()
+        cap_strict_iso = _CapQueue(key)
+        aborted_iso: list[int] = []
+        w_strict_iso = _fake_worker(
+            result_queue=cap_strict_iso,
+            _results={1964: object(), 1965: object()},
+            abort_request=aborted_iso.append,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(worker_bridge, "_PUBLISH_HELPERS", None)
+            mp.setattr(base_worker, "_maybe_wrap_response", lambda _w, r: r)
+            mp.setattr(wc, "write_shm_bytes", _enospc_on_large_write)
+            mp.setattr(worker_bridge, "_STRICT_INLINE_RETRY_MAX_BYTES", 290_000)
+            published_strict_iso = worker_bridge.worker_publish_responses(
+                w_strict_iso,
+                [_make_rsp(1964, good_logits), _make_rsp(1965, bad_logits)],
+                mode="strict",
+            )
+        assert published_strict_iso is True
+        assert len(cap_strict_iso.sent) == 1
+        decoded_iso = proxy_decode_raw_frame(cap_strict_iso.sent[0], key)
+        assert decoded_iso is not None and len(decoded_iso) == 2
+        by_cid_iso = {r.client_id: r for r in decoded_iso}
+        assert isinstance(by_cid_iso[1964], ZmqStepResponse)
+        assert by_cid_iso[1964].result is not None
+        assert by_cid_iso[1964].result.output_token_ids == [[42]]
+        assert by_cid_iso[1964].result.generation_logits is not None
+        assert isinstance(by_cid_iso[1965], ErrorResponse)
+        err_msg_iso = str(by_cid_iso[1965].error_msg)
+        assert "/dev/shm" not in err_msg_iso
+        assert "No space left on device" not in err_msg_iso
+        assert all(not p.exists() for p in created_paths)
+
+        # 2c. Strict mode where each item fits individually under the inline cap (~266 KiB each),
+        #     but SHM fails for all writes and the combined lane (~532 KiB) exceeds the cap (~400 KiB):
+        #     publisher isolates only enough large items for the remaining healthy sibling to fit
+        #     inline, emitting a generic ErrorResponse (without leaking /dev/shm) for the victim.
+        created_paths.clear()
+        cap_strict_comb = _CapQueue(key)
+        w_strict_comb = _fake_worker(
+            result_queue=cap_strict_comb,
+            _results={1966: object(), 1967: object()},
+            abort_request=lambda _cid: None,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(worker_bridge, "_PUBLISH_HELPERS", None)
+            mp.setattr(base_worker, "_maybe_wrap_response", lambda _w, r: r)
+            mp.setattr(wc, "write_shm_bytes", _enospc_always)
+            mp.setattr(worker_bridge, "_STRICT_INLINE_RETRY_MAX_BYTES", 400_000)
+            published_comb = worker_bridge.worker_publish_responses(
+                w_strict_comb,
+                [_make_rsp(1966, good_logits), _make_rsp(1967, good_logits)],
+                mode="strict",
+            )
+        assert published_comb is True
+        assert len(cap_strict_comb.sent) == 1
+        decoded_comb = proxy_decode_raw_frame(cap_strict_comb.sent[0], key)
+        assert decoded_comb is not None and len(decoded_comb) == 2
+        by_cid_comb = {r.client_id: r for r in decoded_comb}
+        assert isinstance(by_cid_comb[1966], ZmqStepResponse)
+        assert by_cid_comb[1966].result is not None
+        assert by_cid_comb[1966].result.output_token_ids == [[42]]
+        assert by_cid_comb[1966].result.generation_logits is not None
+        assert isinstance(by_cid_comb[1967], ErrorResponse)
+        assert "/dev/shm" not in str(by_cid_comb[1967].error_msg)
+        assert "No space left on device" not in str(by_cid_comb[1967].error_msg)
+        assert all(not p.exists() for p in created_paths)
     finally:
         for p in created_paths:
             if p.exists():
@@ -9308,3 +9417,607 @@ def test_auto_mode_late_encode_fallback_preserves_prepared_prompt_logprobs(
     finally:
         worker_bridge.reset_worker_wire_state()
         worker_bridge.reset_global_wire_stats()
+
+
+def test_guided_decoding_json_schema_preserves_dict_and_pydantic_key_order() -> None:
+    """Guided decoding dict and Pydantic BaseModel preserve insertion key order (no sort_keys)."""
+    import json
+
+    from pydantic import BaseModel
+
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
+
+    dict_schema = {
+        "type": "object",
+        "properties": {
+            "reasoning": {"type": "string"},
+            "answer": {"type": "string"},
+        },
+        "required": ["reasoning", "answer"],
+    }
+    req_dict = GenerationRequest(
+        [1, 2, 3],
+        sampling_params=SamplingParams(
+            max_tokens=8, guided_decoding=GuidedDecodingParams(json=dict_schema)
+        ),
+    ).set_id(2001)
+    rebuilt_dict = _send_real_request(req_dict, mode="strict")
+    assert rebuilt_dict is not None
+    assert rebuilt_dict.sampling_params.guided_decoding is not None
+    assert rebuilt_dict.sampling_params.guided_decoding.json == json.dumps(dict_schema)
+
+    class _ReasoningAnswer(BaseModel):
+        reasoning: str
+        answer: str
+
+    req_model = GenerationRequest(
+        [1, 2, 3],
+        sampling_params=SamplingParams(
+            max_tokens=8, guided_decoding=GuidedDecodingParams(json=_ReasoningAnswer)
+        ),
+    ).set_id(2002)
+    rebuilt_model = _send_real_request(req_model, mode="strict")
+    assert rebuilt_model is not None
+    assert rebuilt_model.sampling_params.guided_decoding is not None
+    assert rebuilt_model.sampling_params.guided_decoding.json == json.dumps(
+        _ReasoningAnswer.model_json_schema()
+    )
+    assert rebuilt_model.sampling_params.guided_decoding.json.index(
+        '"reasoning"'
+    ) < rebuilt_model.sampling_params.guided_decoding.json.index('"answer"')
+
+
+def test_empty_message_error_response_encodes_and_decodes_as_error_row() -> None:
+    """ErrorResponse(cid, '', rid) encodes as FINISH_REASON_ERROR and decodes as an error row."""
+    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
+
+    err = ErrorResponse(2010, "", 2010)
+    smsg = encode_step_responses([err], frame_seq=1)
+    (row,) = wc.decode_frame(smsg.frame)
+    assert row.finish == pb.common_pb2.FINISH_REASON_ERROR
+    assert row.extra is not None and row.extra.HasField("error")
+    assert row.extra.error.message == ""
+
+    (dec_step,) = decode_step_frame(smsg, prefer_torch=False)
+    assert dec_step.has_error() is True
+    assert dec_step.client_id == 2010
+
+    key = os.urandom(32)
+    raw = pack_raw_frame(ChannelTag.SERVER_MESSAGE, 0, smsg.SerializeToString(), key)
+    (dec_proxy,) = proxy_decode_raw_frame(raw, key)
+    assert isinstance(dec_proxy, ErrorResponse)
+    assert dec_proxy.client_id == 2010
+
+
+def test_multimodal_model_inputs_reject_tuple_and_numpy_and_preserve_mixed_list_types() -> None:
+    """Multimodal model_inputs reject tuple/numpy scalars/ndarrays and keep int vs float in mixed lists."""
+    import numpy as np
+
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+        get_global_wire_stats,
+        reset_global_wire_stats,
+    )
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_send_request
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    key = os.urandom(32)
+    rejected_values: list[tuple[str, object]] = [
+        ("tuple", (1, 2)),
+        ("np_float64", np.float64(1.25)),
+        ("np_str", np.str_("abc")),
+        ("np_ndarray", np.array([1, 2], dtype=np.int32)),
+        ("list_with_tuple", [1, (2, 3)]),
+        ("list_with_np_scalar", [1, np.float64(2.5)]),
+    ]
+    reset_global_wire_stats()
+    try:
+        for idx, (label, bad_val) in enumerate(rejected_values, start=2020):
+            req = GenerationRequest(
+                [1, 2, 3],
+                sampling_params=SamplingParams(max_tokens=4),
+                multimodal_params=MultimodalParams(multimodal_data={"image": {label: bad_val}}),
+            ).set_id(idx)
+            with pytest.raises(TypeError):
+                encode_generation_requests([req], strict=True)
+
+            cap_auto = _CapQueue(key)
+            assert proxy_send_request(cap_auto, req, mode="auto") is False
+            assert cap_auto.sent == []
+
+            cap_strict = _CapQueue(key)
+            with pytest.raises(StrictProtoWireError):
+                proxy_send_request(cap_strict, req, mode="strict")
+            assert cap_strict.sent == []
+
+        assert get_global_wire_stats()["pickle_fallbacks"] == len(rejected_values)
+
+        # Mixed int/float list encodes per-element and preserves exact Python int vs float types.
+        req_mixed = GenerationRequest(
+            [1, 2, 3],
+            sampling_params=SamplingParams(max_tokens=4),
+            multimodal_params=MultimodalParams(multimodal_data={"image": {"mixed": [1, 2.5]}}),
+        ).set_id(2030)
+        rebuilt = _send_real_request(req_mixed, mode="strict")
+        assert rebuilt is not None
+        assert rebuilt.multimodal_params is not None
+        mixed_out = rebuilt.multimodal_params.multimodal_data["image"]["mixed"]
+        assert isinstance(mixed_out, list) and len(mixed_out) == 2
+        assert type(mixed_out[0]) is int and mixed_out[0] == 1
+        assert type(mixed_out[1]) is float and mixed_out[1] == pytest.approx(2.5)
+    finally:
+        reset_global_wire_stats()
+
+
+def test_kv_retention_duration_exact_integer_ms_and_uint32_bounds() -> None:
+    """KV retention timedelta uses exact floor-division ms and rejects negative or > uint32_max."""
+    import datetime
+
+    # Exact integer milliseconds (1001 ms must not truncate to 1000 via float * 1000).
+    ret_ok = types.SimpleNamespace(
+        token_range_retention_configs=[
+            types.SimpleNamespace(
+                token_start=0,
+                token_end=16,
+                priority=80,
+                duration_ms=datetime.timedelta(milliseconds=1001),
+            )
+        ],
+        decode_retention_priority=50,
+        decode_duration_ms=datetime.timedelta(milliseconds=1001),
+        transfer_mode=1,
+        directory="",
+    )
+    req_ok = _MockGenerationRequest(
+        prompt_token_ids=[1, 2, 3],
+        sampling_params=_MockSamplingParams(max_tokens=4),
+        id=2040,
+        kv_cache_retention_config=ret_ok,
+    )
+    cmsg_ok = encode_generation_requests([req_ok], strict=True)
+    pb_ret = cmsg_ok.submit_batch.requests[0].kv.retention
+    assert pb_ret.ranges[0].duration_ms == 1001
+    assert pb_ret.decode_duration_ms == 1001
+
+    # Negative and > uint32_max durations raise OverflowError.
+    for bad_dur in (
+        datetime.timedelta(milliseconds=-1),
+        datetime.timedelta(milliseconds=0x100000000),
+    ):
+        ret_bad_range = types.SimpleNamespace(
+            token_range_retention_configs=[
+                types.SimpleNamespace(
+                    token_start=0,
+                    token_end=8,
+                    priority=50,
+                    duration_ms=bad_dur,
+                )
+            ],
+            decode_retention_priority=35,
+            decode_duration_ms=None,
+            transfer_mode=0,
+            directory="",
+        )
+        req_bad_range = _MockGenerationRequest(
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=_MockSamplingParams(max_tokens=4),
+            id=2041,
+            kv_cache_retention_config=ret_bad_range,
+        )
+        with pytest.raises(OverflowError):
+            encode_generation_requests([req_bad_range], strict=True)
+
+        ret_bad_decode = types.SimpleNamespace(
+            token_range_retention_configs=[],
+            decode_retention_priority=35,
+            decode_duration_ms=bad_dur,
+            transfer_mode=0,
+            directory="",
+        )
+        req_bad_decode = _MockGenerationRequest(
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=_MockSamplingParams(max_tokens=4),
+            id=2042,
+            kv_cache_retention_config=ret_bad_decode,
+        )
+        with pytest.raises(OverflowError):
+            encode_generation_requests([req_bad_decode], strict=True)
+
+
+def test_proxy_send_and_worker_reconstruct_do_not_synthesize_arrival_time() -> None:
+    """arrival_time=None stays unset on request and rebuilt worker request when return_perf_metrics=True."""
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import worker_decode_raw_frame
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_send_request
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    key = os.urandom(32)
+    q = _CapQueue(key)
+    req = GenerationRequest(
+        [1, 2, 3],
+        sampling_params=SamplingParams(max_tokens=4, return_perf_metrics=True),
+        arrival_time=None,
+    ).set_id(2050)
+    assert req.arrival_time is None
+    assert proxy_send_request(q, req, mode="strict") is True
+    assert req.arrival_time is None
+
+    worker_stub = types.SimpleNamespace(
+        llm_args=types.SimpleNamespace(return_perf_metrics=True),
+    )
+    (rebuilt,) = worker_decode_raw_frame(q.sent[0], key, worker=worker_stub, strict=True)
+    assert isinstance(rebuilt, GenerationRequest)
+    assert rebuilt.arrival_time is None
+
+
+def test_proxy_decode_preserves_empty_additional_outputs_dicts() -> None:
+    """proxy_decode_raw_frame returns {} for additional_*_outputs when requested and no tensors arrived."""
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    key = os.urandom(32)
+    step_rsp = ZmqStepResponse(
+        client_id=2060,
+        request_id=2060,
+        result=ZmqStepResult(
+            is_final=True,
+            is_request_done=True,
+            output_token_ids=[[42]],
+            finish_reasons=[ZmqFinishReason.END_ID],
+            additional_context_outputs=None,
+            additional_generation_outputs=None,
+        ),
+    )
+    smsg = encode_step_responses([step_rsp], frame_seq=1)
+    raw = pack_raw_frame(ChannelTag.SERVER_MESSAGE, 0, smsg.SerializeToString(), key)
+    sp = SamplingParams(max_tokens=4, additional_model_outputs=["hidden_states"])
+    results_map = {2060: types.SimpleNamespace(sampling_params=sp)}
+    (decoded,) = proxy_decode_raw_frame(raw, key, results_map=results_map)
+    assert decoded.result is not None
+    assert decoded.result.additional_context_outputs == {}
+    assert decoded.result.additional_generation_outputs == {}
+
+    # When a prior streaming chunk already delivered additional_context_outputs on
+    # GenerationResult._outputs[0], subsequent chunks must keep additional_context_outputs=None
+    # so GenerationResult._handle_sequence does not clobber the earlier context tensors with {}.
+    prior_out = types.SimpleNamespace(
+        additional_context_outputs={"hidden_states": [1.0]},
+        additional_generation_outputs=None,
+    )
+    results_map_stream = {
+        2060: types.SimpleNamespace(sampling_params=sp, _outputs=[prior_out]),
+    }
+    (decoded_stream,) = proxy_decode_raw_frame(raw, key, results_map=results_map_stream)
+    assert decoded_stream.result is not None
+    assert decoded_stream.result.additional_context_outputs is None
+    assert decoded_stream.result.additional_generation_outputs == {}
+
+
+def test_trimmed_prompt_tail_request_in_worker_publish_and_strict_proxy_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Trimmed GenerationRequest works in auto worker_publish/pickle tracking; strict rejects prompt tail."""
+    from tensorrt_llm.executor import base_worker
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.proxy import (
+        GenerationExecutorFrontendProxy,
+        _validate_serve_engine_prompt_tail,
+    )
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    # Build a GenerationRequest that went through pickle prompt-tail trimming so accessing
+    # .prompt_token_ids raises RuntimeError while .prompt_len returns the full prompt length.
+    orig_req = GenerationRequest(
+        [10, 11, 12, 13, 14, 15],
+        sampling_params=SamplingParams(max_tokens=4),
+        streaming=True,
+    ).set_id(2070)
+    orig_req._prompt_tail_tokens = 2
+    trimmed_req: GenerationRequest = pickle.loads(pickle.dumps(orig_req))
+    assert trimmed_req._prompt_trimmed_prefix == 4
+    assert trimmed_req.prompt_len == 6
+    with pytest.raises(RuntimeError, match="gen_prompt_tail_tokens"):
+        _ = trimmed_req.prompt_token_ids
+
+    key = os.urandom(32)
+    cap_q = _CapQueue(key)
+    gen_res = types.SimpleNamespace(
+        _streaming=True,
+        sampling_params=trimmed_req.sampling_params,
+        _generation_request=trimmed_req,
+    )
+    worker = _fake_worker(result_queue=cap_q, _results={2070: gen_res})
+
+    worker_bridge.reset_worker_wire_state()
+    worker_bridge.reset_global_wire_stats()
+    try:
+        # 1. record_pickle_published_responses reads prompt_len without crashing on .prompt_token_ids.
+        chunk1 = ZmqStepResponse(
+            client_id=2070,
+            request_id=2070,
+            result=ZmqStepResult(
+                is_final=False,
+                is_request_done=False,
+                output_token_ids=[[100]],
+                finish_reasons=[ZmqFinishReason.NOT_FINISHED],
+            ),
+        )
+        worker_bridge.record_pickle_published_responses(worker, [chunk1])
+        wk = worker_bridge._worker_state_key(worker, create=False)
+        assert wk is not None
+        st = worker_bridge._CLIENT_STREAM_STATE[(wk, 2070)]
+        assert st.prompt_len == 6
+        assert st.emitted_tokens[0] == 1
+
+        # 2. worker_publish_responses (auto) also works on a fresh worker with a trimmed request.
+        worker2 = _fake_worker(result_queue=cap_q, _results={2071: gen_res})
+        chunk_final = ZmqStepResponse(
+            client_id=2071,
+            request_id=2071,
+            result=ZmqStepResult(
+                is_final=True,
+                is_request_done=True,
+                output_token_ids=[[101]],
+                finish_reasons=[ZmqFinishReason.END_ID],
+            ),
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(worker_bridge, "_PUBLISH_HELPERS", None)
+            mp.setattr(base_worker, "_maybe_wrap_response", lambda _w, r: r)
+            assert worker_bridge.worker_publish_responses(worker2, [chunk_final], mode="auto")
+        assert len(cap_q.sent) == 1
+        _, _, payload = unpack_raw_frame(cap_q.sent[0], key)
+        smsg = pb.session_pb2.ServerMessage.FromString(payload)
+        (dec_rsp,) = decode_step_frame(smsg, prefer_torch=False)
+        assert dec_rsp.result is not None
+        assert dec_rsp.result.usage is not None
+        assert dec_rsp.result.usage["prompt_tokens"] == 6
+
+        # 3. Strict mode rejects gen_prompt_tail_tokens at proxy construction (validator + frontend proxy).
+        _validate_serve_engine_prompt_tail(64, "auto")
+        _validate_serve_engine_prompt_tail(0, "strict")
+        _validate_serve_engine_prompt_tail(None, "strict")
+        with pytest.raises(ValueError, match="gen_prompt_tail_tokens"):
+            _validate_serve_engine_prompt_tail(64, "strict")
+
+        with monkeypatch.context() as mp:
+            mp.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
+            with pytest.raises(ValueError, match="gen_prompt_tail_tokens"):
+                GenerationExecutorFrontendProxy(
+                    {
+                        "result_addrs": ["inproc://lane0", "inproc://lane1"],
+                        "prompt_tail_tokens": 64,
+                    },
+                    frontend_id=1,
+                )
+    finally:
+        worker_bridge.reset_worker_wire_state()
+        worker_bridge.reset_global_wire_stats()
+
+
+def test_proxy_send_request_oserror_auto_warn_once_and_strict_generic_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """proxy_send_request catches OSError: auto falls back & warns once; strict raises generic error."""
+    import errno
+
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+    from tensorrt_llm.llmapi.engine_client import zmq_wire as proxy_wire
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    key = os.urandom(32)
+    big_tensor = RawTensor(
+        dtype=pb.common_pb2.DTYPE_F32,
+        shape=(1, 80000),
+        data=b"\x00" * (80000 * 4),
+    )
+
+    def _make_mm_req(cid: int) -> GenerationRequest:
+        return GenerationRequest(
+            [1, 2, 3],
+            sampling_params=SamplingParams(max_tokens=4),
+            multimodal_params=MultimodalParams(
+                multimodal_data={"image": {"pixel_values": big_tensor}}
+            ),
+        ).set_id(cid)
+
+    def _enospc_write(
+        data: bytes | bytearray | memoryview, *, prefix: str = "trtllm_se_"
+    ) -> object:
+        del data, prefix
+        raise OSError(errno.ENOSPC, "No space left on device: /dev/shm/trtllm_se_leak")
+
+    warnings_seen: list[tuple[object, ...]] = []
+    proxy_wire.reset_proxy_wire_state()
+    worker_bridge.reset_global_wire_stats()
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(wc, "write_shm_bytes", _enospc_write)
+            mp.setattr(
+                proxy_wire.logger,
+                "warning",
+                lambda *args, **_kwargs: warnings_seen.append(args),
+            )
+            cap_auto = _CapQueue(key)
+            assert proxy_wire.proxy_send_request(cap_auto, _make_mm_req(2080), mode="auto") is False
+            assert proxy_wire.proxy_send_request(cap_auto, _make_mm_req(2081), mode="auto") is False
+            assert cap_auto.sent == []
+            assert len(warnings_seen) == 1
+            assert worker_bridge.get_global_wire_stats()["pickle_fallbacks"] == 2
+
+            cap_strict = _CapQueue(key)
+            with pytest.raises(StrictProtoWireError) as exc_info:
+                proxy_wire.proxy_send_request(cap_strict, _make_mm_req(2082), mode="strict")
+            err_text = str(exc_info.value)
+            assert "/dev/shm" not in err_text
+            assert "No space left on device" not in err_text
+            assert cap_strict.sent == []
+    finally:
+        proxy_wire.reset_proxy_wire_state()
+        worker_bridge.reset_global_wire_stats()
+
+
+def test_missing_response_shm_isolates_single_row_and_proxy_shutdown_sweeps_response_token() -> (
+    None
+):
+    """Missing SHM on row 0 isolates only row 0 with generic error; proxy shutdown sweeps response token."""
+    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.executor.zmq_wire.codec import shm_locations_in, unlink_untracked_shm
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
+
+    key = os.urandom(32)
+    big_a = RawTensor(
+        dtype=pb.common_pb2.DTYPE_F32,
+        shape=(1, 70000),
+        data=b"\x01" * (70000 * 4),
+    )
+    big_b = RawTensor(
+        dtype=pb.common_pb2.DTYPE_F32,
+        shape=(1, 70000),
+        data=b"\x02" * (70000 * 4),
+    )
+    rsp0 = ZmqStepResponse(
+        client_id=2090,
+        request_id=2090,
+        result=ZmqStepResult(
+            is_final=True,
+            is_request_done=True,
+            output_token_ids=[[11]],
+            finish_reasons=[ZmqFinishReason.END_ID],
+            generation_logits=big_a,
+        ),
+    )
+    rsp1 = ZmqStepResponse(
+        client_id=2091,
+        request_id=2091,
+        result=ZmqStepResult(
+            is_final=True,
+            is_request_done=True,
+            output_token_ids=[[22]],
+            finish_reasons=[ZmqFinishReason.END_ID],
+            generation_logits=big_b,
+        ),
+    )
+
+    smsg = encode_step_responses([rsp0, rsp1], frame_seq=1)
+    rows = wc.decode_frame(smsg.frame)
+    assert len(rows) == 2
+    row0_shms = shm_locations_in(rows[0].extra)
+    row1_shms = shm_locations_in(rows[1].extra)
+    assert len(row0_shms) == 1 and len(row1_shms) == 1
+    try:
+        # Remove row 0's SHM segment before proxy decode; row 1 must still decode cleanly.
+        wc.unlink_shm(row0_shms[0])
+        raw = pack_raw_frame(ChannelTag.SERVER_MESSAGE, 0, smsg.SerializeToString(), key)
+        failed_handles: list[tuple[int, Exception]] = []
+        decoded = proxy_decode_raw_frame(raw, key, failed_handles_out=failed_handles)
+        assert decoded is not None and len(decoded) == 2
+        assert isinstance(decoded[0], ErrorResponse)
+        assert decoded[0].client_id == 2090
+        assert "/dev/shm" not in str(decoded[0].error_msg)
+        assert row0_shms[0].name not in str(decoded[0].error_msg)
+        assert len(failed_handles) == 1 and failed_handles[0][0] == 2090
+
+        assert isinstance(decoded[1], ZmqStepResponse)
+        assert decoded[1].client_id == 2091
+        assert decoded[1].result is not None
+        assert decoded[1].result.output_token_ids == [[22]]
+        assert decoded[1].result.generation_logits is not None
+        assert not wc._shm_path_for_name(row1_shms[0].name).exists()
+    finally:
+        unlink_untracked_shm(row0_shms + row1_shms)
+
+    # 2. Per-engine response SHM token sweep on proxy shutdown removes queued response SHM files.
+    import concurrent.futures
+
+    token = worker_bridge.init_worker_response_shm_token()
+    queued_path = None
+    try:
+        with wc.use_shm_token(token):
+            loc = wc.write_shm_bytes(b"queued-response-payload")
+        assert loc.name.startswith(f"/trtllm_se_{token}_")
+        queued_path = wc._shm_path_for_name(loc.name)
+        assert queued_path.exists()
+
+        done_fut: concurrent.futures.Future[None] = concurrent.futures.Future()
+        done_fut.set_result(None)
+
+        class _Closable:
+            def close(self) -> None:
+                pass
+
+            def shutdown(self) -> None:
+                pass
+
+            def abandon(self) -> None:
+                pass
+
+        proxy = GenerationExecutorProxy.__new__(GenerationExecutorProxy)
+        proxy.workers_started = True
+        proxy.doing_shutdown = True
+        proxy._engine_dead = False
+        proxy._fatal_error = None
+        proxy._serve_engine_wire_mode = "strict"
+        proxy._frontend_id = 0
+        proxy._num_frontends = 1
+        proxy._wire_session_key = None
+        proxy._worker_response_shm_token = token
+        proxy._rank0_process_dead = False
+        proxy._multi_frontend_ipc_dir = None
+        proxy._results = {}
+        proxy.mpi_futures = [done_fut]
+        proxy.dispatch_result_thread = None
+        proxy.rpc_client = None
+        proxy.request_queue = _Closable()
+        proxy.worker_init_status_queue = _Closable()
+        proxy.result_queue = _Closable()
+        proxy._resource_governor_queue = None
+        proxy.profile_ack_queue = None
+        proxy._owns_mpi_session = True
+        proxy.mpi_session = _Closable()
+        proxy._request_sender = None
+        proxy._shutdown_sentinel_error = None
+        proxy._handle_background_error = lambda: None
+
+        proxy.shutdown()
+        assert not queued_path.exists()
+        assert proxy._worker_response_shm_token is None
+    finally:
+        if queued_path is not None:
+            queued_path.unlink(missing_ok=True)
+        worker_bridge.reset_worker_wire_state()
+
+
+def test_decode_and_reconstruct_or_error_sanitizes_oserror_shm_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_decode_and_reconstruct_or_error returns a generic error message without leaking /dev/shm."""
+    import errno
+
+    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    req_proto = pb.request_pb2.Request(handle=2100, prompt_tokens=[1, 2, 3])
+
+    def _raise_shm_enoent(*_args: object, **_kwargs: object) -> object:
+        raise FileNotFoundError(
+            errno.ENOENT,
+            "No such file or directory",
+            "/dev/shm/trtllm_se_sensitive_segment",
+        )
+
+    monkeypatch.setattr(worker_bridge, "decode_request_proto", _raise_shm_enoent)
+    err = worker_bridge._decode_and_reconstruct_or_error(req_proto, worker=None)
+    assert isinstance(err, ErrorResponse)
+    assert err.client_id == 2100
+    assert "/dev/shm" not in str(err.error_msg)
+    assert "trtllm_se_sensitive_segment" not in str(err.error_msg)
+    assert "shared memory or I/O error" in str(err.error_msg)

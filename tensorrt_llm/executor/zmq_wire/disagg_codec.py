@@ -244,63 +244,6 @@ def _read_result_logprob_field(res: object, field_name: str) -> object:
     return getattr(res, field_name, None)
 
 
-def _is_nonzero_metric(value: object) -> bool:
-    if value is None:
-        return False
-    if hasattr(value, "total_seconds"):
-        return bool(value.total_seconds())
-    return bool(value)
-
-
-def _local_kv_transfer_unsupported_reason(
-    res: object,
-    res_dict: object,
-    get_tmp_cpp_result: Optional[Callable[[], object]] = None,
-) -> Optional[str]:
-    """Return a reason when ``request_perf_metrics`` carries local KV transfer fields."""
-    if isinstance(res_dict, dict) and isinstance(res_dict.get("_result"), bytes):
-        perf = res_dict.get("request_perf_metrics")
-        if perf is None and (
-            bool(res_dict.get("return_perf_metrics", False))
-            or bool(res_dict.get("is_final", False))
-        ):
-            tmp_res = (
-                get_tmp_cpp_result()
-                if get_tmp_cpp_result is not None
-                else _inspect_serialized_cpp_result(res)
-            )
-            perf = getattr(tmp_res, "request_perf_metrics", None) if tmp_res is not None else None
-    else:
-        perf = getattr(res, "request_perf_metrics", None)
-    if perf is None:
-        return None
-    if isinstance(perf, Mapping):
-        for key in ("kv_cache_transfer_local_size", "kv_cache_transfer_local_duration"):
-            if _is_nonzero_metric(perf.get(key)):
-                return "its request_perf_metrics.kv_cache_transfer_local_* has no serve_engine.v1 field"
-        try:
-            from tensorrt_llm.metrics.enums import RequestEventTiming
-
-            for enum_key in (
-                RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_SIZE,
-                RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_DURATION,
-            ):
-                if _is_nonzero_metric(perf.get(enum_key)):
-                    return (
-                        "its request_perf_metrics.kv_cache_transfer_local_* "
-                        "has no serve_engine.v1 field"
-                    )
-        except (ImportError, AttributeError):
-            pass
-        return None
-    tm = getattr(perf, "timing_metrics", None)
-    if tm is not None:
-        for attr in ("kv_cache_transfer_local_size", "kv_cache_transfer_local_duration"):
-            if _is_nonzero_metric(getattr(tm, attr, None)):
-                return "its request_perf_metrics.kv_cache_transfer_local_* has no serve_engine.v1 field"
-    return None
-
-
 def unsupported_result_reason(
     res: object,
     *,
@@ -323,9 +266,6 @@ def unsupported_result_reason(
             tmp_cpp_result = _inspect_serialized_cpp_result(res)
         return tmp_cpp_result
 
-    local_kv_reason = _local_kv_transfer_unsupported_reason(res, res_dict, _get_tmp_cpp_result)
-    if local_kv_reason is not None:
-        return local_kv_reason
     signed_handoff = (
         res_dict.get("signed_handoff")
         if isinstance(res_dict, dict) and isinstance(res_dict.get("_result"), bytes)
@@ -923,11 +863,9 @@ def apply_result_handoff(res: object, signed: ProtoMessage, *, prefer_torch: boo
         disagg_info_endpoint=ho["ctx_endpoint"],
     )
     res.remote_tail_start = ho["remote_tail_start"]
-    if ho["first_gen_logprobs"]:
-        first_lps = list(ho["first_gen_logprobs"])
+    first_lps = list(ho["first_gen_logprobs"]) if ho["first_gen_logprobs"] else None
+    if first_lps is not None:
         res.first_gen_log_probs = first_lps
-        if getattr(res, "log_probs", None) is None:
-            res.log_probs = [first_lps]
     if ho["first_gen_logits"]:
         res.first_gen_logits = ho["first_gen_logits"]
     if ho["multimodal"] is not None:
@@ -936,3 +874,5 @@ def apply_result_handoff(res: object, signed: ProtoMessage, *, prefer_torch: boo
     tokens = res.output_token_ids
     if tokens and not tokens[0] and ho["first_gen_tokens"]:
         res.output_token_ids = [list(ho["first_gen_tokens"])]
+        if first_lps is not None and getattr(res, "log_probs", None) is None:
+            res.log_probs = [first_lps]

@@ -277,7 +277,7 @@ def test_edge_rows(native: ModuleType) -> None:
         wc.FrameRow(
             handle=2**64 - 1, tokens=[], row_flags=wc.ROW_FLAG_HAS_EXTRA | wc.ROW_FLAG_SEQ_FINAL
         ),
-        # An explicit NaN cum_logprob still emits the column and decodes as None.
+        # An explicit NaN cum_logprob sets ROW_FLAG_HAS_CUM_LOGPROB and decodes as NaN.
         wc.FrameRow(
             handle=1, tokens=[1, 2], cum_logprob=float("nan"), lp_sampled=[float("nan")] * 2
         ),
@@ -306,7 +306,10 @@ def test_edge_rows(native: ModuleType) -> None:
         decoded = wc.decode_frame_bytes(py, backend=backend)
         assert decoded.rows[0].row_flags == wc.ROW_FLAG_SEQ_FINAL
         assert (decoded.rows[0].row_flags & wc.ROW_FLAG_HAS_EXTRA) == 0
-        assert decoded.rows[1].cum_logprob is None
+        assert decoded.rows[1].cum_logprob is not None and math.isnan(decoded.rows[1].cum_logprob)
+        assert (decoded.rows[1].row_flags & wc.ROW_FLAG_HAS_CUM_LOGPROB) != 0
+        assert (decoded.rows[3].row_flags & wc.ROW_FLAG_HAS_CUM_LOGPROB) == 0
+        assert decoded.rows[3].cum_logprob is None
 
     # Only logprob lists with no tokens: no logprob column is written.
     rows = [wc.FrameRow(handle=1, tokens=[], lp_sampled=[], lp_topk=[])]
@@ -461,6 +464,10 @@ def _corrupt_frames() -> dict[str, bytes]:
         "row_flags_odd": lambda f: setattr(f, "row_flags", b"\x00"),
         "stop_index_short": lambda f: setattr(f, "stop_index", b"\x00\x00"),
         "cum_logprob_short": lambda f: setattr(f, "cum_logprob", b"\x00" * 8),
+        "has_cum_logprob_missing_col": lambda f: (
+            setattr(f, "row_flags", struct.pack("<2H", wc.ROW_FLAG_HAS_CUM_LOGPROB, 0)),
+            f.ClearField("cum_logprob"),
+        ),
         "extra_index_absent": lambda f: f.ClearField("extra_index"),
         "extra_index_out_of_range": lambda f: setattr(f, "extra_index", u32(wc.NO_EXTRA_INDEX, 5)),
         "lp_sampled_short": lambda f: setattr(f, "lp_sampled", f.lp_sampled[:-4]),
@@ -934,33 +941,65 @@ def test_step_fast_path_encode_decode_parity(native: ModuleType) -> None:
     assert fseq_f == 1 and pre_fin_f is False and len(dec_f) == 1
     assert dec_f[0].result.is_final is True and dec_f[0].result.is_request_done is True
 
-    # 4. Real PyResult empty additional output dicts must NOT disable encode_step_fast,
-    #    whereas non-empty additional outputs or routed_experts MUST trigger fallback (return None).
-    empty_add_py_res = types.SimpleNamespace(
+    # 4. Any non-None _additional_*_outputs on PyResult (even empty {} or {"hidden": []}) or
+    #    routed_experts MUST trigger fallback (return None) so Python preserves empty dicts,
+    #    whereas both set to None keeps encode_step_fast active.
+    none_add_py_res = types.SimpleNamespace(
         _log_probs=lp_storage,
-        _additional_context_outputs={"hidden": []},
-        _additional_generation_outputs={"hidden": []},
+        _additional_context_outputs=None,
+        _additional_generation_outputs=None,
     )
-    empty_add_llm_res = types.SimpleNamespace(
+    none_add_llm_res = types.SimpleNamespace(
         _result=raw_res_bytes,
-        _py_result=empty_add_py_res,
+        _py_result=none_add_py_res,
         is_final=False,
         cached_tokens=8,
         routed_experts=None,
     )
-    empty_add_rsp = types.SimpleNamespace(
+    none_add_rsp = types.SimpleNamespace(
         client_id=202,
         request_id=202,
-        result=empty_add_llm_res,
+        result=none_add_llm_res,
         error_msg=None,
         has_error=lambda: False,
     )
     assert (
         native.encode_step_fast(
-            [empty_add_rsp], frame_seq=13, iter_first=3, iter_last=3, emit_time_ns=999
+            [none_add_rsp], frame_seq=13, iter_first=3, iter_last=3, emit_time_ns=999
         )
         is not None
     )
+
+    for empty_ctx, empty_gen in (
+        ({"hidden": []}, {"hidden": []}),
+        ({}, None),
+        (None, {}),
+    ):
+        empty_add_py_res = types.SimpleNamespace(
+            _log_probs=lp_storage,
+            _additional_context_outputs=empty_ctx,
+            _additional_generation_outputs=empty_gen,
+        )
+        empty_add_llm_res = types.SimpleNamespace(
+            _result=raw_res_bytes,
+            _py_result=empty_add_py_res,
+            is_final=False,
+            cached_tokens=8,
+            routed_experts=None,
+        )
+        empty_add_rsp = types.SimpleNamespace(
+            client_id=202,
+            request_id=202,
+            result=empty_add_llm_res,
+            error_msg=None,
+            has_error=lambda: False,
+        )
+        assert (
+            native.encode_step_fast(
+                [empty_add_rsp], frame_seq=13, iter_first=3, iter_last=3, emit_time_ns=999
+            )
+            is None
+        )
 
     non_empty_py_res = types.SimpleNamespace(
         _log_probs=lp_storage,
@@ -989,7 +1028,7 @@ def test_step_fast_path_encode_decode_parity(native: ModuleType) -> None:
 
     routed_llm_res = types.SimpleNamespace(
         _result=raw_res_bytes,
-        _py_result=empty_add_py_res,
+        _py_result=none_add_py_res,
         is_final=False,
         cached_tokens=8,
         routed_experts=[1, 2],
@@ -5023,3 +5062,112 @@ def test_streaming_beam_tensor_range_starts_at_replace_from() -> None:
         for kind, name, trange, _ in decoded_append[0].result.streaming_tensor_ranges
     }
     assert ranges_append[(pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS, "")] == (2, 5)
+
+
+def test_step_fast_encode_decode_preserves_genuine_nan_cum_logprob(native: ModuleType) -> None:
+    """Genuine NaN cum_logprob is preserved vs absent cum_logprob in C++ fast path and Python."""
+    from tensorrt_llm.executor.zmq_wire.codec import (
+        ZmqFinishReason,
+        ZmqLogprob,
+        ZmqStepResponse,
+        ZmqStepResult,
+        decode_step_server_message_bytes,
+        encode_step_responses_bytes,
+    )
+
+    rsps = [
+        ZmqStepResponse(
+            client_id=1040,
+            request_id=1040,
+            result=ZmqStepResult(
+                is_final=False,
+                is_request_done=False,
+                sequence_index=0,
+                output_token_ids=[[11]],
+                cum_log_probs=[float("nan")],
+                finish_reasons=[ZmqFinishReason.NOT_FINISHED],
+                decoding_iter=1,
+            ),
+        ),
+        ZmqStepResponse(
+            client_id=1041,
+            request_id=1041,
+            result=ZmqStepResult(
+                is_final=False,
+                is_request_done=False,
+                sequence_index=0,
+                output_token_ids=[[22]],
+                cum_log_probs=None,
+                finish_reasons=[ZmqFinishReason.NOT_FINISHED],
+                decoding_iter=1,
+            ),
+        ),
+        ZmqStepResponse(
+            client_id=1042,
+            request_id=1042,
+            result=ZmqStepResult(
+                is_final=False,
+                is_request_done=False,
+                sequence_index=0,
+                output_token_ids=[[33]],
+                cum_log_probs=[-1.75],
+                finish_reasons=[ZmqFinishReason.NOT_FINISHED],
+                decoding_iter=1,
+            ),
+        ),
+    ]
+
+    fast_bytes = native.encode_step_fast(
+        rsps,
+        frame_seq=350,
+        iter_first=1,
+        iter_last=1,
+        emit_time_ns=5000,
+        server_message=True,
+    )
+    assert isinstance(fast_bytes, bytes)
+
+    cpp_bytes = encode_step_responses_bytes(
+        rsps, frame_seq=350, iter_first=1, iter_last=1, emit_time_ns=5000, backend="cpp"
+    )
+    py_bytes = encode_step_responses_bytes(
+        rsps, frame_seq=350, iter_first=1, iter_last=1, emit_time_ns=5000, backend="python"
+    )
+    assert fast_bytes == cpp_bytes == py_bytes
+
+    fast_decoded = native.decode_step_server_message_fast(
+        cpp_bytes,
+        None,
+        response_type=ZmqStepResponse,
+        result_type=ZmqStepResult,
+        finish_reasons=(ZmqFinishReason.NOT_FINISHED,),
+        logprob_type=ZmqLogprob,
+    )
+    assert fast_decoded is not None
+    fseq_fast, dec_fast = fast_decoded
+    assert fseq_fast == 350 and len(dec_fast) == 3
+
+    for backend, expected_pre_fin in (("cpp", True), ("python", False)):
+        fseq, dec, pre_fin = decode_step_server_message_bytes(cpp_bytes, backend=backend)
+        assert fseq == 350
+        assert pre_fin is expected_pre_fin
+        assert len(dec) == 3
+
+        assert dec[0].result.cum_log_probs is not None
+        assert len(dec[0].result.cum_log_probs) == 1
+        assert math.isnan(dec[0].result.cum_log_probs[0])
+        assert (dec[0].result.row_flags & wc.ROW_FLAG_HAS_CUM_LOGPROB) != 0
+
+        assert dec[1].result.cum_log_probs is None
+        assert (dec[1].result.row_flags & wc.ROW_FLAG_HAS_CUM_LOGPROB) == 0
+
+        assert dec[2].result.cum_log_probs is not None
+        assert len(dec[2].result.cum_log_probs) == 1
+        assert math.isclose(dec[2].result.cum_log_probs[0], -1.75, rel_tol=1e-6)
+        assert (dec[2].result.row_flags & wc.ROW_FLAG_HAS_CUM_LOGPROB) != 0
+
+    assert dec_fast[0].result.cum_log_probs is not None
+    assert math.isnan(dec_fast[0].result.cum_log_probs[0])
+    assert dec_fast[1].result.cum_log_probs is None
+    assert dec_fast[2].result.cum_log_probs is not None
+    assert math.isclose(dec_fast[2].result.cum_log_probs[0], -1.75, rel_tol=1e-6)

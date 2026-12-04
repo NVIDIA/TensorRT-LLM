@@ -71,6 +71,7 @@ constexpr uint32_t kRowFlagRequestDone = 4;
 constexpr uint32_t kRowFlagHasExtra = 8;
 constexpr uint32_t kRowFlagHasLogprobs = 16;
 constexpr uint32_t kRowFlagOmitFirstLogprob = 32;
+constexpr uint32_t kRowFlagHasCumLogprob = 64;
 constexpr int32_t kNoStopIndex = -1;
 constexpr uint32_t kNoReplaceFrom = 0xFFFFFFFFU;
 constexpr uint32_t kNoExtraIndex = 0xFFFFFFFFU;
@@ -642,10 +643,12 @@ void readRow(EncodeInput& in, PyObject* row, Names const& names)
     Ref cum = getAttr(row, names.cumLogprob);
     if (cum.get() == Py_None)
     {
+        flags &= ~static_cast<int64_t>(kRowFlagHasCumLogprob);
         in.cumLogprob.push_back(std::numeric_limits<double>::quiet_NaN());
     }
     else
     {
+        flags |= kRowFlagHasCumLogprob;
         in.needCumLogprob = true;
         in.cumLogprob.push_back(toPyFloat(cum.get()));
     }
@@ -1170,6 +1173,10 @@ void unpackFrame(pbv1::Frame const& frame, DecodedFrame& out)
             ++seenExtrasCount;
             out.rowExtras[i] = frame.extras(static_cast<int>(index)).SerializeAsString();
         }
+        if ((out.rowFlags[i] & kRowFlagHasCumLogprob) != 0 && !out.hasCumLogprob)
+        {
+            throw WireError("Row " + std::to_string(i) + " sets HAS_CUM_LOGPROB but cum_logprob column is absent");
+        }
         uint32_t const t0 = out.tokenOffsets[i];
         uint32_t const t1 = out.tokenOffsets[i + 1];
         if ((out.rowFlags[i] & kRowFlagHasLogprobs) != 0 && t1 > t0 && !out.hasLpSampled)
@@ -1259,7 +1266,7 @@ void buildRowFields(DecodedFrame const& d, size_t i, Ref (&fields)[kRowFields])
     fields[4] = Ref(newLong(d.seq[i]));
     fields[5] = Ref(newLong(d.stopIndex[i]));
     fields[6] = Ref(newLong(d.replaceFrom[i]));
-    if (d.hasCumLogprob && !std::isnan(d.cumLogprob[i]))
+    if ((d.rowFlags[i] & kRowFlagHasCumLogprob) != 0)
     {
         fields[7] = Ref(newFloat(d.cumLogprob[i]));
     }
@@ -2312,32 +2319,6 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
         PyObject* v = dictGetBorrowed(dict, attr);
         return v != nullptr && v != Py_None && (v == Py_True || (v != Py_False && pyTruthy(v)));
     };
-    auto mappingHasNonEmptyValues = [](PyObject* obj) -> bool
-    {
-        if (obj == nullptr || obj == Py_None)
-        {
-            return false;
-        }
-        if (!PyDict_Check(obj))
-        {
-            return pyTruthy(obj);
-        }
-        if (PyDict_Size(obj) == 0)
-        {
-            return false;
-        }
-        PyObject* k = nullptr;
-        PyObject* v = nullptr;
-        Py_ssize_t pos = 0;
-        while (PyDict_Next(obj, &pos, &k, &v))
-        {
-            if (v != nullptr && v != Py_None && pyTruthy(v))
-            {
-                return true;
-            }
-        }
-        return false;
-    };
     auto hasCtxChunkStats = [&sn](PyObject* res, PyObject* resDict) -> bool
     {
         auto readAttr = [res, resDict](PyObject* attr, Ref& owned) -> PyObject*
@@ -2753,8 +2734,8 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
                     || dictHasNonNone(pyResDict, sn.privateMmEmbeddings)
                     || dictHasNonNone(pyResDict, sn.privateMropePosIds)
                     || dictHasNonNone(pyResDict, sn.privateMropePosDeltas)
-                    || mappingHasNonEmptyValues(dictGetBorrowed(pyResDict, sn.privateAddCtxOutputs))
-                    || mappingHasNonEmptyValues(dictGetBorrowed(pyResDict, sn.privateAddGenOutputs))
+                    || dictHasNonNone(pyResDict, sn.privateAddCtxOutputs)
+                    || dictHasNonNone(pyResDict, sn.privateAddGenOutputs)
                     || dictHasNonNone(pyResDict, sn.privateEncoderOutput)
                     || dictHasNonNone(pyResDict, sn.ctxPromptLogprobRows)
                     || dictHasNonNone(pyResDict, sn.ctxPromptLastLogprobs))
@@ -2764,13 +2745,11 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
             }
             else
             {
-                Ref addCtx = getAttrOpt(pyRes, sn.privateAddCtxOutputs);
-                Ref addGen = getAttrOpt(pyRes, sn.privateAddGenOutputs);
                 if (hasNonNoneAttr(pyRes, sn.privateContextLogits) || hasNonNoneAttr(pyRes, sn.privateGenerationLogits)
                     || hasNonNoneAttr(pyRes, sn.privateFirstGenLogProbs)
                     || hasNonNoneAttr(pyRes, sn.privateMmEmbeddings) || hasNonNoneAttr(pyRes, sn.privateMropePosIds)
-                    || hasNonNoneAttr(pyRes, sn.privateMropePosDeltas) || mappingHasNonEmptyValues(addCtx.get())
-                    || mappingHasNonEmptyValues(addGen.get()) || hasNonNoneAttr(pyRes, sn.privateEncoderOutput)
+                    || hasNonNoneAttr(pyRes, sn.privateMropePosDeltas) || hasNonNoneAttr(pyRes, sn.privateAddCtxOutputs)
+                    || hasNonNoneAttr(pyRes, sn.privateAddGenOutputs) || hasNonNoneAttr(pyRes, sn.privateEncoderOutput)
                     || hasNonNoneAttr(pyRes, sn.ctxPromptLogprobRows)
                     || hasNonNoneAttr(pyRes, sn.ctxPromptLastLogprobs))
                 {
@@ -3051,11 +3030,13 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
                 in.avgDecodedTokensPerIter.push_back(std::numeric_limits<float>::quiet_NaN());
             }
 
+            bool rowHasClp = false;
             if (clpFast.get() != nullptr && static_cast<Py_ssize_t>(sIdx) < clpBeams)
             {
                 PyObject* clpItem = PyTuple_GET_ITEM(clpFast.get(), static_cast<Py_ssize_t>(sIdx));
                 if (clpItem != Py_None)
                 {
+                    rowHasClp = true;
                     in.needCumLogprob = true;
                     in.cumLogprob.push_back(toPyFloat(clpItem));
                 }
@@ -3069,7 +3050,12 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
                 in.cumLogprob.push_back(std::numeric_limits<double>::quiet_NaN());
             }
 
-            uint16_t rowFlagsVal = static_cast<uint16_t>(explicitFlags & ~static_cast<uint16_t>(kRowFlagHasLogprobs));
+            uint16_t rowFlagsVal = static_cast<uint16_t>(
+                explicitFlags & ~static_cast<uint16_t>(kRowFlagHasLogprobs | kRowFlagHasCumLogprob));
+            if (rowHasClp)
+            {
+                rowFlagsVal |= static_cast<uint16_t>(kRowFlagHasCumLogprob);
+            }
             bool rowHasSampled = false;
             bool rowHasRank = false;
             bool rowHasTopk = false;
@@ -3458,7 +3444,7 @@ nb::object decodeStepServerMessageFast(nb::handle data, nb::handle resultsMap, n
         Ref rowToks(newList(d.tokens.data() + t0, t1 - t0, asLong));
         PyObject* frObj = finishReasons[d.finish[i]].ptr();
         bool const reqDone = (d.rowFlags[i] & kRowFlagRequestDone) != 0;
-        bool const hasClp = d.hasCumLogprob && !std::isnan(d.cumLogprob[i]);
+        bool const hasClp = (d.rowFlags[i] & kRowFlagHasCumLogprob) != 0;
         bool const hasAvgDecoded = d.hasAvgDecodedTokensPerIter && !std::isnan(d.avgDecodedTokensPerIter[i]);
         Ref rowLp(buildRowLogprobs(i, simpleLp));
         bool const hasLp = rowLp.get() != nullptr;

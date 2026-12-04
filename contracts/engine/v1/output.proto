@@ -68,8 +68,11 @@ message Frame {
   // Beam rows: output position from which this row's tokens overwrite; 0xFFFFFFFF = append (non-beam
   // rows). u32 x n_rows. Omittable: empty = all 0xFFFFFFFF.
   bytes replace_from = 17;
-  // Cumulative logprob of the sequence up to this row; set when the request asked for logprobs, has
-  // num_sequences > 1, or uses beams; NaN otherwise. f64 x n_rows. Omittable: empty = all NaN.
+  // Cumulative logprob of the sequence up to this row; present on rows with ROW_FLAG_HAS_CUM_LOGPROB
+  // (set when the request asked for logprobs, has num_sequences > 1, or uses beams). Absent rows are
+  // padded with NaN when another row in the same frame populates the column; a row with
+  // ROW_FLAG_HAS_CUM_LOGPROB set and value NaN represents a genuine NaN cum_logprob. f64 x n_rows.
+  // Omittable: empty = no row carries cum_logprob.
   bytes cum_logprob = 18;
   // Decoding iterations used so far by the request (fewer than tokens with speculation); set on rows of
   // requests with output.metrics.decoding_stats, 0 otherwise. u32 x n_rows. Omittable: empty = not
@@ -327,6 +330,10 @@ message RequestTiming {
   uint64 first_iter = 11;
   // Last engine iteration the request took part in.
   uint64 last_iter = 12;
+  // Bytes transferred locally by the KV cache transceiver; unset when not reported.
+  optional uint64 kv_transfer_local_bytes = 13;
+  // Duration of the local KV cache transfer in seconds; unset when not reported.
+  optional double kv_transfer_local_duration_s = 14;
 
   reserved 2;
   reserved "queue_us";

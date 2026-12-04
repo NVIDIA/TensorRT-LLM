@@ -33,6 +33,7 @@ from __future__ import annotations
 import array
 import contextlib
 import dataclasses
+import datetime
 import enum
 import inspect
 import json
@@ -438,7 +439,7 @@ def shm_locations_in(message: ProtoMessage) -> list[ProtoMessage]:
         for field, value in msg.ListFields():
             if field.message_type is None:
                 continue
-            if field.label == field.LABEL_REPEATED:
+            if field.is_repeated:
                 if field.message_type.GetOptions().map_entry:
                     stack.extend(v for v in value.values() if hasattr(v, "ListFields"))
                 else:
@@ -1020,9 +1021,9 @@ def _encode_guided_decoding(gd: object) -> Optional[ProtoMessage]:
         if isinstance(json_schema, str):
             msg.json_schema = json_schema
         elif hasattr(json_schema, "model_json_schema"):
-            msg.json_schema = json.dumps(json_schema.model_json_schema(), sort_keys=True)
+            msg.json_schema = json.dumps(json_schema.model_json_schema())
         else:
-            msg.json_schema = json.dumps(json_schema, sort_keys=True)
+            msg.json_schema = json.dumps(json_schema)
         return msg
     if json_obj:
         msg.json_object = True
@@ -1174,6 +1175,23 @@ _VALID_KV_TRANSFER_MODES: frozenset[int] = frozenset(
 )
 
 
+def _timedelta_or_int_to_u32_ms(dur: object, field_name: str) -> int:
+    """Convert a ``datetime.timedelta`` or integer milliseconds value to uint32 ms."""
+    if isinstance(dur, bool):
+        raise TypeError(f"{field_name} cannot be bool: {dur!r}")
+    if isinstance(dur, datetime.timedelta):
+        ms = dur // datetime.timedelta(milliseconds=1)
+    elif hasattr(dur, "total_seconds"):
+        ms = datetime.timedelta(seconds=float(dur.total_seconds())) // datetime.timedelta(
+            milliseconds=1
+        )
+    else:
+        ms = int(dur)
+    if ms < 0 or ms > 0xFFFFFFFF:
+        raise OverflowError(f"{field_name} {ms} out of uint32 range")
+    return ms
+
+
 def _encode_kv_params(req: object) -> Optional[ProtoMessage]:
     salt = getattr(req, "cache_salt", None)
     ret = getattr(req, "kv_cache_retention_config", None)
@@ -1200,11 +1218,9 @@ def _encode_kv_params(req: object) -> Optional[ProtoMessage]:
                     tr.token_end = int(te)
                 dur = getattr(r, "duration_ms", None)
                 if dur is not None:
-                    # Handle datetime.timedelta or int ms
-                    if hasattr(dur, "total_seconds"):
-                        tr.duration_ms = int(dur.total_seconds() * 1000)
-                    else:
-                        tr.duration_ms = int(dur)
+                    tr.duration_ms = _timedelta_or_int_to_u32_ms(
+                        dur, "retention.ranges[].duration_ms"
+                    )
                 msg.retention.ranges.append(tr)
             dec_prio = getattr(ret, "decode_retention_priority", None)
             if dec_prio is None:
@@ -1212,10 +1228,9 @@ def _encode_kv_params(req: object) -> Optional[ProtoMessage]:
             msg.retention.decode_priority = int(dec_prio if dec_prio is not None else 35)
             dec_dur = getattr(ret, "decode_duration_ms", None)
             if dec_dur is not None:
-                if hasattr(dec_dur, "total_seconds"):
-                    msg.retention.decode_duration_ms = int(dec_dur.total_seconds() * 1000)
-                else:
-                    msg.retention.decode_duration_ms = int(dec_dur)
+                msg.retention.decode_duration_ms = _timedelta_or_int_to_u32_ms(
+                    dec_dur, "retention.decode_duration_ms"
+                )
             tmode = getattr(ret, "transfer_mode", 0)
             if tmode is not None:
                 if isinstance(tmode, bool):
@@ -1580,9 +1595,22 @@ def _encode_multimodal(
                 else:
                     _validate_model_input_value(path, v)
 
+    def _is_numpy_value(val: object) -> bool:
+        np_mod = sys.modules.get("numpy")
+        return np_mod is not None and isinstance(val, (np_mod.generic, np_mod.ndarray))
+
     def _validate_model_input_value(path: str, val: object) -> None:
         if val is None:
             raise TypeError(f"model_input {path!r} holds NoneType, which the contract cannot carry")
+        if isinstance(val, tuple):
+            raise TypeError(
+                f"model_input {path!r} holds tuple, which would decode as list on serve_engine.v1 wire"
+            )
+        if _is_numpy_value(val):
+            raise TypeError(
+                f"model_input {path!r} holds numpy value ({type(val).__name__}), which cannot "
+                "round-trip losslessly on serve_engine.v1 wire"
+            )
         if isinstance(val, (bool, int, float, str)):
             return
         if _is_shared_tensor_dict(val):
@@ -1590,12 +1618,14 @@ def _encode_multimodal(
             return
         if isinstance(val, (RawTensor, pb.common_pb2.TensorRef)) or hasattr(val, "shape"):
             return
-        if isinstance(val, (list, tuple)):
+        if isinstance(val, list):
             if len(val) == 0:
                 return
+            if any(isinstance(x, tuple) or _is_numpy_value(x) for x in val):
+                raise TypeError(f"Unsupported model_input list element type at {path!r}: {val!r}")
             if all(isinstance(x, int) and not isinstance(x, bool) for x in val):
                 return
-            if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in val):
+            if all(isinstance(x, float) for x in val):
                 return
             if all(
                 isinstance(x, (RawTensor, pb.common_pb2.TensorRef, bool, int, float, str))
@@ -1637,6 +1667,15 @@ def _encode_multimodal(
     def _append_model_input(path: str, val: object) -> None:
         if val is None:
             raise TypeError(f"model_input {path!r} holds NoneType, which the contract cannot carry")
+        if isinstance(val, tuple):
+            raise TypeError(
+                f"model_input {path!r} holds tuple, which would decode as list on serve_engine.v1 wire"
+            )
+        if _is_numpy_value(val):
+            raise TypeError(
+                f"model_input {path!r} holds numpy value ({type(val).__name__}), which cannot "
+                "round-trip losslessly on serve_engine.v1 wire"
+            )
         if isinstance(val, bool):
             msg.model_inputs.append(pb.request_pb2.ModelInput(path=path, bool_value=val))
             return
@@ -1661,18 +1700,20 @@ def _encode_multimodal(
                 handle=handle,
             )
             msg.model_inputs.append(pb.request_pb2.ModelInput(path=path, tensor=ref))
-        elif isinstance(val, (list, tuple)):
+        elif isinstance(val, list):
             if len(val) == 0:
                 msg.model_inputs.append(
                     pb.request_pb2.ModelInput(path=path, i64_list=pb.common_pb2.I64List(values=[]))
                 )
+            elif any(isinstance(x, tuple) or _is_numpy_value(x) for x in val):
+                raise TypeError(f"Unsupported model_input list element type at {path!r}: {val!r}")
             elif all(isinstance(x, int) and not isinstance(x, bool) for x in val):
                 msg.model_inputs.append(
                     pb.request_pb2.ModelInput(
                         path=path, i64_list=pb.common_pb2.I64List(values=[int(x) for x in val])
                     )
                 )
-            elif all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in val):
+            elif all(isinstance(x, float) for x in val):
                 msg.model_inputs.append(
                     pb.request_pb2.ModelInput(
                         path=path, f64_list=pb.common_pb2.F64List(values=[float(x) for x in val])
@@ -2018,7 +2059,7 @@ def _encode_requests_into(
 def _decode_sampling_params(msg: ProtoMessage) -> dict[str, object]:
     out: dict[str, object] = {
         "num_sequences": int(msg.num_sequences) if msg.num_sequences else 1,
-        "beam_width": int(msg.beam_width) if msg.beam_width else 1,
+        "beam_width": int(msg.beam_width) if msg.beam_width else 0,
         "num_return_beams": int(msg.num_return_beams) if msg.HasField("num_return_beams") else None,
         "beam_width_array": list(msg.beam_width_array) if msg.beam_width_array else None,
         "logprobs_mode": _PROTO_TO_LOGPROBS_MODE_STR.get(msg.logprobs_mode, "raw"),
@@ -2741,17 +2782,19 @@ def decode_prompt_logprobs(
                 entries.append(float(sampled[i]))
                 continue
             tid = ids[i]
-            target_lp = sampled[i]
-            for ci in range(c0, c1):
-                if t_ids[ci] == tid:
-                    target_lp = t_lps[ci]
-            # Preserve native sampler invariant: target token is always the first dict key.
-            d: dict[int, ZmqLogprob] = {tid: ZmqLogprob(logprob=target_lp, rank=ranks[i] or None)}
+            # Preserve native prompt_logprobs order (executor/logprobs.py): top-k candidates
+            # in rank order, with an out-of-top-k target token appended at the end.
+            d: dict[int, ZmqLogprob] = {}
+            target_in_topk = False
             for r_idx, ci in enumerate(range(c0, c1), 1):
                 cid = t_ids[ci]
                 if cid == tid:
-                    continue
-                d[cid] = ZmqLogprob(logprob=t_lps[ci], rank=r_idx)
+                    target_in_topk = True
+                    d[cid] = ZmqLogprob(logprob=t_lps[ci], rank=ranks[i] or None)
+                else:
+                    d[cid] = ZmqLogprob(logprob=t_lps[ci], rank=r_idx)
+            if not target_in_topk:
+                d[tid] = ZmqLogprob(logprob=sampled[i], rank=ranks[i] or None)
             entries.append(d)
     else:
         entries = [
@@ -2964,6 +3007,14 @@ def _encode_timing(timing: object) -> ProtoMessage:
         kv_sz = getattr(tm, "kv_cache_size", 0)
         if kv_sz:
             msg.kv_transfer_bytes = int(kv_sz)
+        local_sz = getattr(tm, "kv_cache_transfer_local_size", None)
+        if local_sz is not None:
+            msg.kv_transfer_local_bytes = int(local_sz)
+        local_dur = getattr(tm, "kv_cache_transfer_local_duration", None)
+        if local_dur is not None:
+            msg.kv_transfer_local_duration_s = float(
+                local_dur.total_seconds() if hasattr(local_dur, "total_seconds") else local_dur
+            )
         kvm = getattr(timing, "kv_cache_metrics", None)
         if kvm is not None:
             reused = int(getattr(kvm, "num_reused_blocks", 0) or 0)
@@ -3007,6 +3058,16 @@ def _encode_timing(timing: object) -> ProtoMessage:
                 kv_sz = timing.get(RequestEventTiming.KV_CACHE_SIZE, 0)
                 if kv_sz:
                     msg.kv_transfer_bytes = int(kv_sz)
+                local_sz = timing.get(RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_SIZE)
+                if local_sz is not None:
+                    msg.kv_transfer_local_bytes = int(local_sz)
+                local_dur = timing.get(RequestEventTiming.KV_CACHE_TRANSFER_LOCAL_DURATION)
+                if local_dur is not None:
+                    msg.kv_transfer_local_duration_s = float(
+                        local_dur.total_seconds()
+                        if hasattr(local_dur, "total_seconds")
+                        else local_dur
+                    )
                 return msg
         except (ImportError, AttributeError, KeyError, TypeError, ValueError):
             pass
@@ -3030,10 +3091,22 @@ def _encode_timing(timing: object) -> ProtoMessage:
         "kv_transfer_start_us",
         "kv_transfer_end_us",
         "kv_transfer_bytes",
+        "kv_transfer_local_bytes",
     ):
         v = get_f(opt_k)
         if v is not None:
             setattr(msg, opt_k, int(v))
+    if not msg.HasField("kv_transfer_local_bytes"):
+        local_sz_fallback = get_f("kv_cache_transfer_local_size")
+        if local_sz_fallback is not None:
+            msg.kv_transfer_local_bytes = int(local_sz_fallback)
+    local_dur_v = get_f("kv_transfer_local_duration_s")
+    if local_dur_v is None:
+        local_dur_v = get_f("kv_cache_transfer_local_duration")
+    if local_dur_v is not None:
+        msg.kv_transfer_local_duration_s = float(
+            local_dur_v.total_seconds() if hasattr(local_dur_v, "total_seconds") else local_dur_v
+        )
     kvb = get_f("kv_blocks")
     if kvb is not None:
         if isinstance(kvb, Mapping):
@@ -3526,6 +3599,8 @@ def _build_frame_rows(
     prompt_len_by_client: Optional[Mapping[int, int]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
 ) -> list[wc.FrameRow]:
+    from tensorrt_llm.executor.utils import ErrorResponse
+
     from . import disagg_codec
 
     frame_rows: list[wc.FrameRow] = []
@@ -3554,17 +3629,22 @@ def _build_frame_rows(
             rsp = rsp._response
 
         # Error response path
-        has_err = (
-            rsp.has_error()
-            if callable(getattr(rsp, "has_error", None))
-            else bool(getattr(rsp, "error_msg", None))
-        )
+        if isinstance(rsp, ErrorResponse):
+            has_err = True
+        elif callable(getattr(rsp, "has_error", None)):
+            has_err = bool(rsp.has_error())
+        else:
+            has_err = getattr(rsp, "error_msg", None) is not None
         raw_handle = getattr(rsp, "client_id", None)
         if raw_handle is None:
             raw_handle = getattr(rsp, "handle", None)
         handle = 0 if raw_handle is None else int(raw_handle)
         if has_err:
-            err_msg = str(getattr(rsp, "error_msg", "unknown error"))
+            raw_err = getattr(rsp, "error_msg", None)
+            if raw_err is None:
+                err_msg = "" if isinstance(rsp, ErrorResponse) else "unknown error"
+            else:
+                err_msg = str(raw_err)
             err_meta = getattr(rsp, "error_info", None) or {}
             extra = pb.output_pb2.RowExtra(
                 error=pb.common_pb2.ErrorInfo(
@@ -4446,9 +4526,12 @@ def _decode_timing(msg: ProtoMessage) -> dict[str, object]:
         "kv_transfer_start_us",
         "kv_transfer_end_us",
         "kv_transfer_bytes",
+        "kv_transfer_local_bytes",
     ):
         if msg.HasField(opt_k):
             out[opt_k] = int(getattr(msg, opt_k))
+    if msg.HasField("kv_transfer_local_duration_s"):
+        out["kv_transfer_local_duration_s"] = float(msg.kv_transfer_local_duration_s)
     if msg.HasField("kv_blocks"):
         out["kv_blocks"] = {
             "allocated": int(msg.kv_blocks.allocated),
@@ -4533,6 +4616,216 @@ def _decode_time_breakdown(
     return out
 
 
+def _decode_single_non_error_row(
+    row: wc.FrameRow,
+    fseq: int,
+    fr_map: Mapping[int, object],
+    *,
+    blob_store: Optional[_BlobStoreProtocol],
+    session_id: int,
+    unlink_shm: bool,
+    prefer_torch: bool,
+) -> ZmqStepResponse:
+    """Decode one validated non-error ``FrameRow`` into a ``ZmqStepResponse``."""
+    from . import disagg_codec
+
+    extra = row.extra
+
+    # Reconstruct per-token logprobs
+    log_probs_out: Optional[list[list[float | dict[int, ZmqLogprob]]]] = None
+    if row.lp_sampled is not None:
+        per_tok: list[float | dict[int, ZmqLogprob]] = []
+        for ti, tok_id in enumerate(row.tokens):
+            sampled_lp = row.lp_sampled[ti]
+            rk = row.lp_rank[ti] if row.lp_rank is not None else 0
+            cands = row.lp_topk[ti] if row.lp_topk is not None else []
+            if cands or rk != 0:
+                target_lp = sampled_lp
+                for cid, clp in cands:
+                    if cid == tok_id:
+                        target_lp = clp
+                # Preserve native sampler invariant: sampled token is always the first dict key.
+                d: dict[int, ZmqLogprob] = {tok_id: ZmqLogprob(logprob=target_lp, rank=rk or None)}
+                for r_idx, (cid, clp) in enumerate(cands, 1):
+                    if cid == tok_id:
+                        continue
+                    d[cid] = ZmqLogprob(logprob=clp, rank=r_idx)
+                per_tok.append(d)
+            else:
+                per_tok.append(sampled_lp)
+        # Strip slot 0 padding inserted by _extract_row_logprobs when disaggregated
+        # generation_only omits logprobs for token 0 (len(lp_seq) == len(tokens) - 1).
+        if bool(row.row_flags & wc.ROW_FLAG_OMIT_FIRST_LOGPROB) and len(per_tok) >= 1:
+            per_tok = per_tok[1:]
+        log_probs_out = [per_tok]
+
+    fr_enum = fr_map[row.finish]
+    res = ZmqStepResult(
+        is_final=bool(row.row_flags & wc.ROW_FLAG_SEQ_FINAL),
+        is_request_done=bool(row.row_flags & wc.ROW_FLAG_REQUEST_DONE),
+        sequence_index=row.seq,
+        output_token_ids=[row.tokens if isinstance(row.tokens, list) else list(row.tokens)],
+        cum_log_probs=[row.cum_logprob] if row.cum_logprob is not None else None,
+        log_probs=log_probs_out,
+        finish_reasons=[fr_enum],
+        stop_index=row.stop_index,
+        replace_from=row.replace_from,
+        row_flags=row.row_flags,
+        cached_tokens=row.cached_tokens,
+        decoding_iter=row.decoding_iter,
+        avg_decoded_tokens_per_iter=row.avg_decoded_tokens_per_iter,
+    )
+
+    req_id = row.handle
+    if extra is not None:
+        if extra.HasField("prompt_info"):
+            pi = extra.prompt_info
+            req_id = int(pi.engine_request_id) or row.handle
+            res.prompt_len = int(pi.prompt_len)
+            res.effective_max_tokens = int(pi.max_tokens)
+            res.max_tokens_clamped = bool(pi.max_tokens_clamped)
+            if pi.expanded_prompt_tokens:
+                res.expanded_prompt_tokens = list(pi.expanded_prompt_tokens)
+            if pi.HasField("prompt_logprobs"):
+                res.prompt_logprobs = decode_prompt_logprobs(
+                    pi.prompt_logprobs,
+                    blob_store=blob_store,
+                    session_id=session_id,
+                    unlink_shm=unlink_shm,
+                )
+            if pi.HasField("prefill_usage"):
+                res.ctx_usage = disagg_codec.decode_prefill_usage(pi.prefill_usage)
+            if pi.HasField("ctx_chunks"):
+                _restore_ctx_chunk_stats(res, pi.ctx_chunks)
+            for out_tensor in pi.tensors:
+                t = decode_tensor_ref(
+                    out_tensor.ref,
+                    blob_store=blob_store,
+                    session_id=session_id,
+                    unlink_shm=unlink_shm,
+                    prefer_torch=prefer_torch,
+                )
+                if out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_CONTEXT_LOGITS:
+                    res.context_logits = t
+                elif out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ENCODER_OUTPUT:
+                    res.encoder_output = t
+                elif out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_CONTEXT:
+                    if res.additional_context_outputs is None:
+                        res.additional_context_outputs = {}
+                    res.additional_context_outputs[out_tensor.name] = t
+
+        if extra.HasField("handoff"):
+            disagg_codec.apply_result_handoff(res, extra.handoff, prefer_torch=prefer_torch)
+
+        # Streaming append-only OutputTensor segments
+        for out_tensor in extra.tensors:
+            decoded_t = (
+                decode_tensor_ref(
+                    out_tensor.ref,
+                    blob_store=blob_store,
+                    session_id=session_id,
+                    unlink_shm=unlink_shm,
+                    prefer_torch=prefer_torch,
+                )
+                if out_tensor.HasField("ref")
+                else None
+            )
+            trange = (int(out_tensor.token_range.begin), int(out_tensor.token_range.end))
+            name = out_tensor.name if out_tensor.HasField("name") else ""
+            res.streaming_tensor_ranges.append((int(out_tensor.kind), name, trange, decoded_t))
+            if decoded_t is not None:
+                if out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS:
+                    res.generation_logits = decoded_t
+                elif out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ROUTED_EXPERTS:
+                    res.routed_experts = decoded_t
+                    if res.additional_generation_outputs is None:
+                        res.additional_generation_outputs = {}
+                    res.additional_generation_outputs["routed_experts"] = decoded_t
+                elif out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION:
+                    if res.additional_generation_outputs is None:
+                        res.additional_generation_outputs = {}
+                    res.additional_generation_outputs[name] = decoded_t
+
+        if extra.HasField("step_metrics"):
+            sm = extra.step_metrics
+            if sm.HasField("timing"):
+                res.request_perf_metrics = _decode_timing(sm.timing)
+            if sm.HasField("spec"):
+                res.per_pos_drafted = list(sm.spec.drafted_per_pos)
+                res.per_pos_accepted = list(sm.spec.accepted_per_pos)
+                res.spec_dec_totals = (
+                    int(sm.spec.total_accepted),
+                    int(sm.spec.total_drafted),
+                )
+
+        if extra.HasField("final_info"):
+            fi = extra.final_info
+            if fi.HasField("usage"):
+                res.usage = {
+                    "prompt_tokens": int(fi.usage.prompt_tokens),
+                    "completion_tokens": int(fi.usage.completion_tokens),
+                    "cached_tokens": int(fi.usage.cached_tokens),
+                }
+                if res.cached_tokens == 0:
+                    res.cached_tokens = int(fi.usage.cached_tokens)
+            if fi.HasField("prefill_usage"):
+                res.ctx_usage = disagg_codec.decode_prefill_usage(fi.prefill_usage)
+            if fi.HasField("ctx_chunks"):
+                _restore_ctx_chunk_stats(res, fi.ctx_chunks)
+            if fi.HasField("decoding"):
+                if fi.decoding.decoding_iter:
+                    res.decoding_iter = int(fi.decoding.decoding_iter)
+                if (
+                    fi.decoding.avg_decoded_tokens_per_iter
+                    or res.avg_decoded_tokens_per_iter is None
+                ):
+                    res.avg_decoded_tokens_per_iter = float(fi.decoding.avg_decoded_tokens_per_iter)
+            if fi.HasField("spec"):
+                res.per_pos_drafted = list(fi.spec.drafted_per_pos)
+                res.per_pos_accepted = list(fi.spec.accepted_per_pos)
+                res.spec_dec_totals = (
+                    int(fi.spec.total_accepted),
+                    int(fi.spec.total_drafted),
+                )
+            if fi.HasField("timing"):
+                res.request_perf_metrics = _decode_timing(fi.timing)
+            if fi.HasField("time_breakdown"):
+                res.time_breakdown_metrics = _decode_time_breakdown(
+                    fi.time_breakdown,
+                    blob_store=blob_store,
+                    session_id=session_id,
+                    unlink_shm=unlink_shm,
+                )
+            if fi.cancel_reason:
+                res.cancel_reason = int(fi.cancel_reason)
+            for out_tensor in fi.tensors:
+                t = decode_tensor_ref(
+                    out_tensor.ref,
+                    blob_store=blob_store,
+                    session_id=session_id,
+                    unlink_shm=unlink_shm,
+                    prefer_torch=prefer_torch,
+                )
+                if out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS:
+                    res.generation_logits = t
+                elif out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ROUTED_EXPERTS:
+                    res.routed_experts = t
+                    if res.additional_generation_outputs is None:
+                        res.additional_generation_outputs = {}
+                    res.additional_generation_outputs["routed_experts"] = t
+                elif out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION:
+                    if res.additional_generation_outputs is None:
+                        res.additional_generation_outputs = {}
+                    res.additional_generation_outputs[out_tensor.name] = t
+
+    return ZmqStepResponse(
+        client_id=row.handle,
+        request_id=req_id,
+        result=res,
+        frame_seq=fseq,
+    )
+
+
 def _decode_frame_rows(
     rows: Sequence[wc.FrameRow],
     fseq: int,
@@ -4541,10 +4834,9 @@ def _decode_frame_rows(
     session_id: int = 0,
     unlink_shm: bool = False,
     prefer_torch: bool = True,
+    failed_handles_out: Optional[list[tuple[int, Exception]]] = None,
 ) -> list[ZmqStepResponse]:
     """Decode validated ``FrameRow`` objects into ``ZmqStepResponse`` objects."""
-    from . import disagg_codec
-
     responses: list[ZmqStepResponse] = []
     ctx_done_rows_by_handle: dict[int, list[ZmqStepResponse]] = {}
     fr_map = _get_finish_reason_map()
@@ -4586,203 +4878,58 @@ def _decode_frame_rows(
             )
             continue
 
-        # Reconstruct per-token logprobs
-        log_probs_out: Optional[list[list[float | dict[int, ZmqLogprob]]]] = None
-        if row.lp_sampled is not None:
-            per_tok: list[float | dict[int, ZmqLogprob]] = []
-            for ti, tok_id in enumerate(row.tokens):
-                sampled_lp = row.lp_sampled[ti]
-                rk = row.lp_rank[ti] if row.lp_rank is not None else 0
-                cands = row.lp_topk[ti] if row.lp_topk is not None else []
-                if cands or rk != 0:
-                    target_lp = sampled_lp
-                    for cid, clp in cands:
-                        if cid == tok_id:
-                            target_lp = clp
-                    # Preserve native sampler invariant: sampled token is always the first dict key.
-                    d: dict[int, ZmqLogprob] = {
-                        tok_id: ZmqLogprob(logprob=target_lp, rank=rk or None)
-                    }
-                    for r_idx, (cid, clp) in enumerate(cands, 1):
-                        if cid == tok_id:
-                            continue
-                        d[cid] = ZmqLogprob(logprob=clp, rank=r_idx)
-                    per_tok.append(d)
-                else:
-                    per_tok.append(sampled_lp)
-            # Strip slot 0 padding inserted by _extract_row_logprobs when disaggregated
-            # generation_only omits logprobs for token 0 (len(lp_seq) == len(tokens) - 1).
-            if bool(row.row_flags & wc.ROW_FLAG_OMIT_FIRST_LOGPROB) and len(per_tok) >= 1:
-                per_tok = per_tok[1:]
-            log_probs_out = [per_tok]
-
-        fr_enum = fr_map[row.finish]
-        res = ZmqStepResult(
-            is_final=bool(row.row_flags & wc.ROW_FLAG_SEQ_FINAL),
-            is_request_done=bool(row.row_flags & wc.ROW_FLAG_REQUEST_DONE),
-            sequence_index=row.seq,
-            output_token_ids=[row.tokens if isinstance(row.tokens, list) else list(row.tokens)],
-            cum_log_probs=[row.cum_logprob] if row.cum_logprob is not None else None,
-            log_probs=log_probs_out,
-            finish_reasons=[fr_enum],
-            stop_index=row.stop_index,
-            replace_from=row.replace_from,
-            row_flags=row.row_flags,
-            cached_tokens=row.cached_tokens,
-            decoding_iter=row.decoding_iter,
-            avg_decoded_tokens_per_iter=row.avg_decoded_tokens_per_iter,
-        )
-
-        req_id = row.handle
-        if extra is not None:
-            if extra.HasField("prompt_info"):
-                pi = extra.prompt_info
-                req_id = int(pi.engine_request_id) or row.handle
-                res.prompt_len = int(pi.prompt_len)
-                res.effective_max_tokens = int(pi.max_tokens)
-                res.max_tokens_clamped = bool(pi.max_tokens_clamped)
-                if pi.expanded_prompt_tokens:
-                    res.expanded_prompt_tokens = list(pi.expanded_prompt_tokens)
-                if pi.HasField("prompt_logprobs"):
-                    res.prompt_logprobs = decode_prompt_logprobs(
-                        pi.prompt_logprobs,
-                        blob_store=blob_store,
-                        session_id=session_id,
-                        unlink_shm=unlink_shm,
-                    )
-                if pi.HasField("prefill_usage"):
-                    res.ctx_usage = disagg_codec.decode_prefill_usage(pi.prefill_usage)
-                if pi.HasField("ctx_chunks"):
-                    _restore_ctx_chunk_stats(res, pi.ctx_chunks)
-                for out_tensor in pi.tensors:
-                    t = decode_tensor_ref(
-                        out_tensor.ref,
-                        blob_store=blob_store,
-                        session_id=session_id,
-                        unlink_shm=unlink_shm,
-                        prefer_torch=prefer_torch,
-                    )
-                    if out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_CONTEXT_LOGITS:
-                        res.context_logits = t
-                    elif out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ENCODER_OUTPUT:
-                        res.encoder_output = t
-                    elif out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_CONTEXT:
-                        if res.additional_context_outputs is None:
-                            res.additional_context_outputs = {}
-                        res.additional_context_outputs[out_tensor.name] = t
-
-            if extra.HasField("handoff"):
-                disagg_codec.apply_result_handoff(res, extra.handoff, prefer_torch=prefer_torch)
-
-            # Streaming append-only OutputTensor segments
-            for out_tensor in extra.tensors:
-                decoded_t = (
-                    decode_tensor_ref(
-                        out_tensor.ref,
-                        blob_store=blob_store,
-                        session_id=session_id,
-                        unlink_shm=unlink_shm,
-                        prefer_torch=prefer_torch,
-                    )
-                    if out_tensor.HasField("ref")
-                    else None
+        if unlink_shm:
+            try:
+                step_rsp = _decode_single_non_error_row(
+                    row,
+                    fseq,
+                    fr_map,
+                    blob_store=blob_store,
+                    session_id=session_id,
+                    unlink_shm=True,
+                    prefer_torch=prefer_torch,
                 )
-                trange = (int(out_tensor.token_range.begin), int(out_tensor.token_range.end))
-                name = out_tensor.name if out_tensor.HasField("name") else ""
-                res.streaming_tensor_ranges.append((int(out_tensor.kind), name, trange, decoded_t))
-                if decoded_t is not None:
-                    if out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS:
-                        res.generation_logits = decoded_t
-                    elif out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ROUTED_EXPERTS:
-                        res.routed_experts = decoded_t
-                        if res.additional_generation_outputs is None:
-                            res.additional_generation_outputs = {}
-                        res.additional_generation_outputs["routed_experts"] = decoded_t
-                    elif out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION:
-                        if res.additional_generation_outputs is None:
-                            res.additional_generation_outputs = {}
-                        res.additional_generation_outputs[name] = decoded_t
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                OverflowError,
+                struct.error,
+                RuntimeError,
+                DecodeError,
+            ) as row_exc:
+                if extra is not None:
+                    unlink_untracked_shm(shm_locations_in(extra))
+                if failed_handles_out is not None:
+                    failed_handles_out.append((row.handle, row_exc))
+                generic_msg = "Failed to decode response payload"
+                responses.append(
+                    ZmqStepResponse(
+                        client_id=row.handle,
+                        request_id=row.handle,
+                        result=None,
+                        error_msg=generic_msg,
+                        error_info={
+                            "code": int(pb.common_pb2.ERROR_CODE_INTERNAL),
+                            "retry_scope": int(pb.common_pb2.RETRY_SCOPE_NONE),
+                            "message": generic_msg,
+                            "engine_fatal": False,
+                        },
+                        frame_seq=fseq,
+                    )
+                )
+                continue
+        else:
+            step_rsp = _decode_single_non_error_row(
+                row,
+                fseq,
+                fr_map,
+                blob_store=blob_store,
+                session_id=session_id,
+                unlink_shm=False,
+                prefer_torch=prefer_torch,
+            )
 
-            if extra.HasField("step_metrics"):
-                sm = extra.step_metrics
-                if sm.HasField("timing"):
-                    res.request_perf_metrics = _decode_timing(sm.timing)
-                if sm.HasField("spec"):
-                    res.per_pos_drafted = list(sm.spec.drafted_per_pos)
-                    res.per_pos_accepted = list(sm.spec.accepted_per_pos)
-                    res.spec_dec_totals = (
-                        int(sm.spec.total_accepted),
-                        int(sm.spec.total_drafted),
-                    )
-
-            if extra.HasField("final_info"):
-                fi = extra.final_info
-                if fi.HasField("usage"):
-                    res.usage = {
-                        "prompt_tokens": int(fi.usage.prompt_tokens),
-                        "completion_tokens": int(fi.usage.completion_tokens),
-                        "cached_tokens": int(fi.usage.cached_tokens),
-                    }
-                    if res.cached_tokens == 0:
-                        res.cached_tokens = int(fi.usage.cached_tokens)
-                if fi.HasField("prefill_usage"):
-                    res.ctx_usage = disagg_codec.decode_prefill_usage(fi.prefill_usage)
-                if fi.HasField("ctx_chunks"):
-                    _restore_ctx_chunk_stats(res, fi.ctx_chunks)
-                if fi.HasField("decoding"):
-                    if fi.decoding.decoding_iter:
-                        res.decoding_iter = int(fi.decoding.decoding_iter)
-                    if (
-                        fi.decoding.avg_decoded_tokens_per_iter
-                        or res.avg_decoded_tokens_per_iter is None
-                    ):
-                        res.avg_decoded_tokens_per_iter = float(
-                            fi.decoding.avg_decoded_tokens_per_iter
-                        )
-                if fi.HasField("spec"):
-                    res.per_pos_drafted = list(fi.spec.drafted_per_pos)
-                    res.per_pos_accepted = list(fi.spec.accepted_per_pos)
-                    res.spec_dec_totals = (
-                        int(fi.spec.total_accepted),
-                        int(fi.spec.total_drafted),
-                    )
-                if fi.HasField("timing"):
-                    res.request_perf_metrics = _decode_timing(fi.timing)
-                if fi.HasField("time_breakdown"):
-                    res.time_breakdown_metrics = _decode_time_breakdown(
-                        fi.time_breakdown,
-                        blob_store=blob_store,
-                        session_id=session_id,
-                        unlink_shm=unlink_shm,
-                    )
-                if fi.cancel_reason:
-                    res.cancel_reason = int(fi.cancel_reason)
-                for out_tensor in fi.tensors:
-                    t = decode_tensor_ref(
-                        out_tensor.ref,
-                        blob_store=blob_store,
-                        session_id=session_id,
-                        unlink_shm=unlink_shm,
-                        prefer_torch=prefer_torch,
-                    )
-                    if out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS:
-                        res.generation_logits = t
-                    elif out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ROUTED_EXPERTS:
-                        res.routed_experts = t
-                        if res.additional_generation_outputs is None:
-                            res.additional_generation_outputs = {}
-                        res.additional_generation_outputs["routed_experts"] = t
-                    elif out_tensor.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION:
-                        if res.additional_generation_outputs is None:
-                            res.additional_generation_outputs = {}
-                        res.additional_generation_outputs[out_tensor.name] = t
-
-        step_rsp = ZmqStepResponse(
-            client_id=row.handle,
-            request_id=req_id,
-            result=res,
-            frame_seq=fseq,
-        )
         responses.append(step_rsp)
         if row.finish == pb.common_pb2.FINISH_REASON_CONTEXT_DONE:
             ctx_done_rows_by_handle.setdefault(row.handle, []).append(step_rsp)
@@ -4848,6 +4995,7 @@ def decode_step_server_message_bytes(
     prefer_torch: bool = True,
     backend: str | None = None,
     frame_metadata_out: Optional[dict[str, object]] = None,
+    failed_handles_out: Optional[list[tuple[int, Exception]]] = None,
 ) -> tuple[Optional[int], list[ZmqStepResponse], bool]:
     """Decode serialized ``ServerMessage`` bytes directly without protobuf round-trips.
 
@@ -4876,21 +5024,39 @@ def decode_step_server_message_bytes(
                 frame_metadata_out["lora_set_changed"] = []
             return int(fseq), rsps, True
 
-    kind, decoded = wc.parse_server_message(payload, backend=backend)
+    try:
+        kind, decoded = wc.parse_server_message(payload, backend=backend)
+    except Exception:
+        if unlink_shm:
+            try:
+                fallback_msg = pb.session_pb2.ServerMessage()
+                fallback_msg.ParseFromString(payload)
+                unlink_untracked_shm(shm_locations_in(fallback_msg))
+            except (DecodeError, OSError, ValueError, TypeError, RuntimeError):
+                pass
+        raise
     if kind != "frame" or not isinstance(decoded, wc.DecodedFrame):
         return None, [], False
     if frame_metadata_out is not None:
         frame_metadata_out["acks"] = decoded.acks
         frame_metadata_out["iteration_stats"] = decoded.iteration_stats
         frame_metadata_out["lora_set_changed"] = decoded.lora_set_changed
-    rsps = _decode_frame_rows(
-        decoded.rows,
-        int(decoded.frame_seq),
-        blob_store=blob_store,
-        session_id=session_id,
-        unlink_shm=unlink_shm,
-        prefer_torch=prefer_torch,
-    )
+    try:
+        rsps = _decode_frame_rows(
+            decoded.rows,
+            int(decoded.frame_seq),
+            blob_store=blob_store,
+            session_id=session_id,
+            unlink_shm=unlink_shm,
+            prefer_torch=prefer_torch,
+            failed_handles_out=failed_handles_out,
+        )
+    except Exception:
+        if unlink_shm:
+            for row in decoded.rows:
+                if row.extra is not None:
+                    unlink_untracked_shm(shm_locations_in(row.extra))
+        raise
     return int(decoded.frame_seq), rsps, False
 
 
@@ -4901,6 +5067,7 @@ def decode_step_frame(
     session_id: int = 0,
     unlink_shm: bool = False,
     prefer_torch: bool = True,
+    failed_handles_out: Optional[list[tuple[int, Exception]]] = None,
 ) -> list[ZmqStepResponse]:
     """Decode output_pb2.Frame (or ServerMessage) into GenerationResult-compatible ZmqStepResponse objects.
 
@@ -4912,15 +5079,28 @@ def decode_step_frame(
             raise ValueError(f"Expected frame ServerMessage, got {frame.WhichOneof('payload')!r}")
         frame = frame.frame
 
-    rows = wc.decode_frame(frame)
-    return _decode_frame_rows(
-        rows,
-        int(frame.frame_seq),
-        blob_store=blob_store,
-        session_id=session_id,
-        unlink_shm=unlink_shm,
-        prefer_torch=prefer_torch,
-    )
+    try:
+        rows = wc.decode_frame(frame)
+    except Exception:
+        if unlink_shm:
+            unlink_untracked_shm(shm_locations_in(frame))
+        raise
+    try:
+        return _decode_frame_rows(
+            rows,
+            int(frame.frame_seq),
+            blob_store=blob_store,
+            session_id=session_id,
+            unlink_shm=unlink_shm,
+            prefer_torch=prefer_torch,
+            failed_handles_out=failed_handles_out,
+        )
+    except Exception:
+        if unlink_shm:
+            for row in rows:
+                if row.extra is not None:
+                    unlink_untracked_shm(shm_locations_in(row.extra))
+        raise
 
 
 __all__ = [

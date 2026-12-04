@@ -393,10 +393,10 @@ def test_precompiled_extraction_detaches_linked_engine_v1_generated_tree(
 
 
 @pytest.mark.parametrize("symlink_kind", ["symlink_dir", "symlink_file"])
-def test_engine_v1_contract_bindings_does_not_early_return_on_matching_digest_symlinks(
+def test_engine_v1_contract_bindings_early_returns_on_matching_digest_symlinks(
     tmp_path: Path, symlink_kind: str
 ) -> None:
-    """Matching tree_digest inside a symlinked _generated dir or file still detaches and regenerates."""
+    """Matching tree_digest inside a symlinked _generated dir or file hits cache and stays in place."""
     import hashlib
 
     staging = tmp_path / "package"
@@ -462,6 +462,77 @@ def test_engine_v1_contract_bindings_does_not_early_return_on_matching_digest_sy
         timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    assert not invocations_log.exists()
+    if symlink_kind == "symlink_dir":
+        assert gen_dir.is_symlink()
+        assert Path(os.readlink(gen_dir)) == external_dir
+    else:
+        assert gen_dir.is_dir() and not gen_dir.is_symlink()
+        assert (gen_dir / "common_pb2.py").is_symlink()
+        assert Path(os.readlink(gen_dir / "common_pb2.py")) == external_dir / "common_pb2.py"
+    assert (gen_dir / "common_pb2.py").read_text(
+        encoding="utf-8"
+    ) == "# external matching-digest target\n"
+    assert (external_dir / "common_pb2.py").read_text(
+        encoding="utf-8"
+    ) == "# external matching-digest target\n"
+    assert list(gen_dir.parent.glob("._generated_old_*")) == []
+
+
+def test_engine_v1_contract_bindings_regenerates_stale_symlink_dir(tmp_path: Path) -> None:
+    """A stale symlinked _generated dir is replaced cleanly while keeping external target untouched."""
+    staging = tmp_path / "package"
+    _stage_minimal_package(staging, include_engine_v1_generated=False)
+
+    proto_dir = staging / "contracts" / "engine" / "v1"
+    proto_dir.mkdir(parents=True)
+    for proto in _ENGINE_V1_PROTO_NAMES:
+        (proto_dir / f"{proto}.proto").write_text(
+            f'syntax = "proto3"; package trtllm.engine.v1; // {proto}\n',
+            encoding="utf-8",
+        )
+
+    invocations_log = tmp_path / "generator_invocations.log"
+    stub_generator = staging / "scripts" / "generate_contract_protos.py"
+    stub_generator.parent.mkdir(parents=True)
+    stub_generator.write_text(
+        _STUB_CONTRACT_GENERATOR.format(
+            real_generator=str(_REPO_ROOT / "scripts" / "generate_contract_protos.py"),
+            invocations_log=str(invocations_log),
+        ),
+        encoding="utf-8",
+    )
+
+    external_dir = tmp_path / "external_build"
+    external_dir.mkdir()
+    expected_files = [
+        "__init__.py",
+        ".contracts-generated",
+        *(f"{proto}_pb2.py" for proto in _ENGINE_V1_PROTO_NAMES),
+        *(f"{proto}_pb2.pyi" for proto in _ENGINE_V1_PROTO_NAMES),
+    ]
+    for filename in expected_files:
+        content = (
+            "tree_digest=sha256-tree-v1:stale\n"
+            if filename == ".contracts-generated"
+            else "# external stale target\n"
+        )
+        (external_dir / filename).write_text(content, encoding="utf-8")
+
+    gen_dir = staging / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated"
+    gen_dir.parent.mkdir(parents=True, exist_ok=True)
+    gen_dir.symlink_to(external_dir)
+
+    env = _clean_packaging_env()
+    result = subprocess.run(
+        [sys.executable, "setup.py", "--version"],
+        cwd=staging,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
     assert len(invocations_log.read_text(encoding="utf-8").splitlines()) == 1
     assert gen_dir.is_dir() and not gen_dir.is_symlink()
     for filename in expected_files:
@@ -470,10 +541,80 @@ def test_engine_v1_contract_bindings_does_not_early_return_on_matching_digest_sy
     assert (gen_dir / "common_pb2.py").read_text(encoding="utf-8") == "# regenerated\n"
     assert (external_dir / "common_pb2.py").read_text(
         encoding="utf-8"
-    ) == "# external matching-digest target\n"
+    ) == "# external stale target\n"
+    assert (external_dir / ".contracts-generated").read_text(
+        encoding="utf-8"
+    ) == "tree_digest=sha256-tree-v1:stale\n"
+    assert list(gen_dir.parent.glob("._generated_old_*")) == []
 
-    # Once detached and regenerated as regular files, a second run hits the early-return cache.
-    second = subprocess.run(
+
+@pytest.mark.parametrize("prior_kind", ["regular_dir", "symlink_dir"])
+def test_engine_v1_contract_bindings_restores_prior_on_generator_failure(
+    tmp_path: Path, prior_kind: str
+) -> None:
+    """When regeneration fails, the prior _generated dir or symlink is restored with no leftover backup."""
+    staging = tmp_path / "package"
+    _stage_minimal_package(staging, include_engine_v1_generated=False)
+
+    proto_dir = staging / "contracts" / "engine" / "v1"
+    proto_dir.mkdir(parents=True)
+    for proto in _ENGINE_V1_PROTO_NAMES:
+        (proto_dir / f"{proto}.proto").write_text(
+            f'syntax = "proto3"; package trtllm.engine.v1; // {proto}\n',
+            encoding="utf-8",
+        )
+
+    invocations_log = tmp_path / "failing_generator_invocations.log"
+    stub_generator = staging / "scripts" / "generate_contract_protos.py"
+    stub_generator.parent.mkdir(parents=True)
+    stub_generator.write_text(
+        "import argparse\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "parser = argparse.ArgumentParser()\n"
+        "parser.add_argument('--proto-root', type=Path, required=True)\n"
+        "parser.add_argument('--out-dir', type=Path, required=True)\n"
+        "args = parser.parse_args()\n"
+        f"with open({str(invocations_log)!r}, 'a', encoding='utf-8') as log_fh:\n"
+        "    log_fh.write('invoked\\n')\n"
+        "args.out_dir.mkdir(parents=True, exist_ok=True)\n"
+        "(args.out_dir / 'partial_pb2.py').write_text('# partial\\n', encoding='utf-8')\n"
+        "sys.exit('simulated protoc failure')\n",
+        encoding="utf-8",
+    )
+
+    expected_files = [
+        "__init__.py",
+        ".contracts-generated",
+        *(f"{proto}_pb2.py" for proto in _ENGINE_V1_PROTO_NAMES),
+        *(f"{proto}_pb2.pyi" for proto in _ENGINE_V1_PROTO_NAMES),
+    ]
+    gen_dir = staging / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated"
+    gen_dir.parent.mkdir(parents=True, exist_ok=True)
+    external_dir = tmp_path / "external_build"
+
+    if prior_kind == "symlink_dir":
+        external_dir.mkdir()
+        for filename in expected_files:
+            content = (
+                "tree_digest=sha256-tree-v1:stale\n"
+                if filename == ".contracts-generated"
+                else "# prior external binding\n"
+            )
+            (external_dir / filename).write_text(content, encoding="utf-8")
+        gen_dir.symlink_to(external_dir)
+    else:
+        gen_dir.mkdir()
+        for filename in expected_files:
+            content = (
+                "tree_digest=sha256-tree-v1:stale\n"
+                if filename == ".contracts-generated"
+                else "# prior regular binding\n"
+            )
+            (gen_dir / filename).write_text(content, encoding="utf-8")
+
+    env = _clean_packaging_env()
+    result = subprocess.run(
         [sys.executable, "setup.py", "--version"],
         cwd=staging,
         env=env,
@@ -481,8 +622,29 @@ def test_engine_v1_contract_bindings_does_not_early_return_on_matching_digest_sy
         text=True,
         timeout=60,
     )
-    assert second.returncode == 0, second.stdout + second.stderr
+    assert result.returncode != 0
+    assert "simulated protoc failure" in result.stderr
     assert len(invocations_log.read_text(encoding="utf-8").splitlines()) == 1
+    assert list(gen_dir.parent.glob("._generated_old_*")) == []
+    assert not (gen_dir / "partial_pb2.py").exists()
+
+    if prior_kind == "symlink_dir":
+        assert gen_dir.is_symlink()
+        assert Path(os.readlink(gen_dir)) == external_dir
+        assert (gen_dir / "common_pb2.py").read_text(
+            encoding="utf-8"
+        ) == "# prior external binding\n"
+        assert (external_dir / "common_pb2.py").read_text(
+            encoding="utf-8"
+        ) == "# prior external binding\n"
+    else:
+        assert gen_dir.is_dir() and not gen_dir.is_symlink()
+        assert (gen_dir / "common_pb2.py").read_text(
+            encoding="utf-8"
+        ) == "# prior regular binding\n"
+        assert (gen_dir / ".contracts-generated").read_text(
+            encoding="utf-8"
+        ) == "tree_digest=sha256-tree-v1:stale\n"
 
 
 def test_precompiled_link_mode_copies_engine_v1_generated_and_skips_protoc(
