@@ -178,7 +178,7 @@ Before running Phase 1–5:
 4. Evaluate:
    - `disagg_delta = DEV_KEYS - QA_DISAGG_KEYS` — dev-only keys to sync
    - `agg_delta = QA_AGG_FROM_DISAGG_KEYS - QA_AGG_KEYS` — ctx configs not yet covered in agg
-5. **If `disagg_delta` is empty AND `agg_delta` is empty:** report **"No changes required — dev and QA are in sync (disagg: N cases matched, agg: M ctx configs covered)"**, skip Phases 3 / 4 / 5 entirely, and DO NOT touch any file (not the test list, not the YAMLs, not the GPU-hours HTML). Exit successfully.
+5. **If `disagg_delta` is empty AND `agg_delta` is empty:** report **"No changes required — dev and QA are in sync (disagg: N cases matched, agg: M ctx configs covered)"**, skip Phase 3 entirely, and DO NOT touch the test list or any YAML. Still run Phases 4 and 5: both HTML reports are regenerated on every run, and the "Skipped cases" table must still list every excluded DeepSeek R1 and retired-from-QA match. Then exit successfully.
 6. Otherwise, proceed to Phase 1 and only act on `disagg_delta` ∪ `agg_delta`. Every item in Phase 3A's copy list MUST be a member of `disagg_delta`; every item in Phase 3B's generate list MUST be a member of `agg_delta`. If you are about to write a file whose identity key is already in `QA_DISAGG_KEYS` or `QA_AGG_KEYS`, **stop and re-check the key computation** — that is the bug this section exists to prevent.
 
 ## Performance & Efficiency
