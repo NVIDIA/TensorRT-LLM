@@ -256,9 +256,8 @@ def prepare_dummy_topk_and_hook(
         return topk_weights, topk_ids
 
     def make_selected_dummy_topk(
-            num_tokens: int, device: torch.device,
-            logits: Optional[torch.Tensor]
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+            num_tokens: int,
+            device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
         if is_balanced:
             return make_balanced_dummy_topk(num_tokens, device)
         # Random regime: `is_local` decides whether the dummy topk
@@ -266,8 +265,7 @@ def prepare_dummy_topk_and_hook(
         # The local path bypasses `routing_method.apply` and does a plain
         # `torch.topk` on per-rank logits, since the model's routing
         # method emits global indices and would have to be re-projected.
-        return make_routing_dummy_topk(num_tokens, device,
-                                       None if is_local else logits)
+        return make_routing_dummy_topk(num_tokens, device)
 
     def make_routing_method():
 
@@ -309,10 +307,8 @@ def prepare_dummy_topk_and_hook(
             top_k=top_k, **routing_cls_kwargs)
 
     def make_routing_dummy_topk(
-        num_tokens: int,
-        device: torch.device,
-        logits: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+            num_tokens: int,
+            device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
         """Random topk dummy.
 
         `is_local` selects between two MoE deployment regimes (see the
@@ -339,12 +335,10 @@ def prepare_dummy_topk_and_hook(
         """
         if is_local:
             k_fill = min(top_k, local_num_experts)
-            if (logits is None or logits.shape[0] != num_tokens
-                    or logits.shape[-1] != local_num_experts):
-                logits = torch.randn(num_tokens,
-                                     local_num_experts,
-                                     dtype=torch.bfloat16,
-                                     device=device)
+            logits = torch.randn(num_tokens,
+                                 local_num_experts,
+                                 dtype=torch.bfloat16,
+                                 device=device)
             # Plain topk over local logits — bypasses the model's
             # routing_method on purpose (see docstring caveat re:
             # grouped routings like DeepSeekV3 / Llama4). If the shard has
@@ -359,11 +353,10 @@ def prepare_dummy_topk_and_hook(
                                       device=device)
             return topk_weights, topk_ids
         routing_method = make_routing_method()
-        if logits is None or logits.shape[0] != num_tokens:
-            logits = torch.randn(num_tokens,
-                                 num_experts,
-                                 dtype=torch.bfloat16,
-                                 device=device)
+        logits = torch.randn(num_tokens,
+                             num_experts,
+                             dtype=torch.bfloat16,
+                             device=device)
         topk_ids, topk_weights = routing_method.apply(logits)
         return topk_weights.to(torch.bfloat16), topk_ids
 
@@ -374,7 +367,7 @@ def prepare_dummy_topk_and_hook(
     if need_dummy_topk:
         # Attention DP: topk is pre-computed, no routing needed
         topk_weights_for_tuner, topk_ids_for_tuner = make_selected_dummy_topk(
-            hidden_states.shape[0], hidden_states.device, None)
+            hidden_states.shape[0], hidden_states.device)
         # Don't pass routing_logits to avoid C++ warning about all three being provided
         routing_logits_for_tuner = None
     else:
@@ -391,10 +384,13 @@ def prepare_dummy_topk_and_hook(
         assert topk_weights_for_tuner is None
         assert topk_ids_for_tuner is None
 
-    # Define hook to recreate dummy tensors for every profiled bucket
     def recreate_dummy_topk_if_needed(
             inputs: List[torch.Tensor]) -> List[torch.Tensor]:
-        """Reuse matching dummy routing and generate fresh pairs for resized profiles."""
+        """Restore the original pair after AutoTuner prepares profile inputs.
+
+        Matching profiles need the saved pair because AutoTuner refills weights.
+        Resized profiles receive fresh dummy routing.
+        """
         current_num_tokens = inputs[hidden_states_index].shape[0]
 
         # Only recreate if we originally created dummies
@@ -405,8 +401,7 @@ def prepare_dummy_topk_and_hook(
                                               topk_ids_for_tuner)
                 else:
                     inputs[-2], inputs[-1] = make_selected_dummy_topk(
-                        current_num_tokens, inputs[hidden_states_index].device,
-                        None)
+                        current_num_tokens, inputs[hidden_states_index].device)
             # Note: routing_logits is None in attention DP, no need to adjust
             assert inputs[0] is None
         # Recreate routing logits if token count changed
