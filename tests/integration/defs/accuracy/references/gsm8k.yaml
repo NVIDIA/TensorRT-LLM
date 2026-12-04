@@ -719,6 +719,17 @@ zai-org/GLM-5.3-Flash:
     kv_cache_quant_algo: FP8
     spec_dec_algo: MTP
     accuracy: 92.87
+Amazon-FMR/Ergo:
+  # Chat protocol with the thinking span, 8192 output tokens, all 1319 samples, flexible
+  # extraction, from CUDA graphs. GB300: TEP4 95.00, DEP4 94.24, TEP8 on two trays 95.00,
+  # DEP8 on two trays 94.92, DEP16 on four trays 94.84. B300: TEP4 94.69.
+  - quant_algo: W4A8_MXFP4_MXFP8
+    accuracy: 95.0
+  # With DSpark at eight draft tokens over an FP8 KV cache: 94.77.
+  - quant_algo: W4A8_MXFP4_MXFP8
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: DSpark
+    accuracy: 94.77
 mistralai/Mistral-Large-4-1T-A52B:
   # The ModelOpt MIXED_PRECISION export (NVFP4 routed experts, FP8 128x128 block linears), FP8
   # latent KV cache, set on an earlier NVFP4 checkpoint than the released one. Measured on an

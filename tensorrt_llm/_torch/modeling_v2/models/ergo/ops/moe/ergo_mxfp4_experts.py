@@ -1,0 +1,452 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Ergo's MXFP4 routed experts on FlashInfer's trtllm-gen fused MoE (MXFP8 activations, ReLU2).
+
+One rank's experts `[offset, offset + E)` over every token of the step. Per token and chosen
+expert `e` with weight `w`:
+
+    x^   = mxfp8(x)                              per token, one UE8M0 scale per 32 values
+    y_e  = (relu(x^ @ up_e^T))^2 @ down_e^T      the kernel requantizes the square to MXFP8
+    out += w * scale_e * y_e / rms(y_e)          (eps), fp32
+
+An expert's output is normalized on its own, with its own per-channel `scale`, before the
+routes are summed. The kernel is therefore called with `do_finalize=False`: it returns each
+route's `y_e` (`routed_rows`), and a second kernel normalizes and sums a token's routes: one
+program a token reads its local routes' rows, so the per-route fp32 rows are never
+materialized. The result is this rank's partial sum; a collective over the EP group completes
+it. The sums are rounded to the dtype the collective carries, and the kernel can write another
+`[T, H]` block behind them, which makes its output the whole message when the shared expert's
+partial output travels in the same all-reduce.
+
+Weights are the checkpoint's MXFP4 tensors: E2M1 values packed two per byte (value `2j` in the
+low nibble of byte `j`) and one UE8M0 scale per 32 values along K. In the layout the kernel
+reads (`kernel_weights`, `kernel_scales`):
+
+* `fc1_w` `[E, I, H / 2]`, `fc2_w` `[E, H, I / 2]`: the checkpoint's `up_proj` and `down_proj`
+  with FlashInfer's row shuffle (`shuffle_matrix_a`, epilogue tile 128). The experts are not
+  gated, so FC1 has `I` rows and no up/gate interleave.
+* `fc1_s` `[E, I, H / 32]`, `fc2_s` `[E, H, I / 32]`: the scales through
+  `shuffle_matrix_sf_a`, read by the kernel as one byte per scale.
+"""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+
+# Warps per program. One program holds one output row of the model's width.
+_COMBINE_WARPS = 16
+
+#: FlashInfer's epilogue tile for the trtllm-gen MoE weight layout.
+EPILOGUE_TILE_M = 128
+
+_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+
+
+def kernel_weights(packed: torch.Tensor) -> torch.Tensor:
+    """`[E, rows, K / 2]` uint8 checkpoint weights -> the kernel's row order, same shape.
+
+    FlashInfer's `shuffle_matrix_a` permutes the rows of one expert and the permutation depends
+    only on the row count, so it is read off an index column once and applied to the whole stack.
+    """
+    from flashinfer import shuffle_matrix_a
+
+    rows = packed.shape[1]
+    index = torch.arange(rows, dtype=torch.int32, device=packed.device).view(rows, 1)
+    order = shuffle_matrix_a(index, EPILOGUE_TILE_M).view(-1).long()
+    return packed[:, order].contiguous()
+
+
+def kernel_scales(scales: torch.Tensor) -> torch.Tensor:
+    """`[E, rows, K / 32]` uint8 checkpoint scales -> the kernel's layout, uint8, same shape."""
+    from flashinfer import shuffle_matrix_sf_a
+
+    out = torch.stack(
+        [
+            shuffle_matrix_sf_a(scales[i].contiguous(), EPILOGUE_TILE_M).view(torch.uint8)
+            for i in range(scales.shape[0])
+        ]
+    )
+    return out.reshape(scales.shape[0], scales.shape[1], -1).contiguous()
+
+
+def dequantize_mxfp4(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Checkpoint-layout MXFP4 `[.., K / 2]` uint8 and `[.., K / 32]` uint8 -> fp32 `[.., K]`."""
+    table = torch.tensor(_E2M1, dtype=torch.float32, device=packed.device)
+    p = packed.long()
+    values = torch.stack((table[p & 0xF], table[p >> 4]), dim=-1).reshape(
+        *packed.shape[:-1], -1, 32
+    )
+    return (values * torch.exp2(scales.float() - 127.0).unsqueeze(-1)).reshape(
+        *packed.shape[:-1], -1
+    )
+
+
+def routed_rows(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    fc1_w: torch.Tensor,
+    fc1_s: torch.Tensor,
+    fc2_w: torch.Tensor,
+    fc2_s: torch.Tensor,
+    scale_ones: torch.Tensor,
+    *,
+    num_experts: int,
+    top_k: int,
+    intermediate_size: int,
+    local_expert_offset: int,
+    local_num_experts: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The MoE kernel without its finalize: `(rows, expanded_to_permuted)`.
+
+    `rows` `[num_rows, >= H]` holds one output row per local route, and
+    `expanded_to_permuted[t * top_k + j]` is the row of token t's j-th route, or -1 when that
+    expert is not this rank's.
+    """
+    import flashinfer
+    from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
+    from flashinfer.tllm_enums import ActivationType, SfLayout
+
+    x_q, x_sf = flashinfer.mxfp8_quantize(x, False)
+    rows, _, expanded_to_permuted = trtllm_fp4_block_scale_routed_moe(
+        topk_ids=(topk_ids, topk_weights),
+        routing_bias=None,
+        hidden_states=x_q,
+        hidden_states_scale=x_sf,
+        gemm1_weights=fc1_w,
+        gemm1_weights_scale=fc1_s.view(torch.float8_e4m3fn),
+        gemm1_bias=None,
+        gemm1_alpha=None,
+        gemm1_beta=None,
+        gemm1_clamp_limit=None,
+        gemm2_weights=fc2_w,
+        gemm2_weights_scale=fc2_s.view(torch.float8_e4m3fn),
+        gemm2_bias=None,
+        output1_scale_scalar=scale_ones,
+        output1_scale_gate_scalar=scale_ones,
+        output2_scale_scalar=scale_ones,
+        num_experts=num_experts,
+        top_k=top_k,
+        n_group=None,
+        topk_group=None,
+        intermediate_size=intermediate_size,
+        local_expert_offset=local_expert_offset,
+        local_num_experts=local_num_experts,
+        routed_scaling_factor=None,
+        do_finalize=False,
+        activation_type=int(ActivationType.Relu2),
+        hidden_states_scale_layout=SfLayout.layout_linear,
+    )
+    return rows, expanded_to_permuted
+
+
+@triton.jit
+def _expert_norm_combine_kernel(
+    out_ptr,  # [2 * num_tokens or num_tokens, HIDDEN]: the routed partial sums, then the copied rows
+    rows_ptr,  # [num_rows, >= HIDDEN]: the MoE kernel's per-route outputs
+    index_ptr,  # [num_tokens * TOP_K] int32: a route's row in `rows`, or -1 when its expert is not local
+    ids_ptr,  # [num_tokens * TOP_K] int32: a route's global expert id
+    weights_ptr,  # [num_tokens * TOP_K] fp32
+    norm_ptr,  # [LOCAL_EXPERTS, HIDDEN] fp32: each local expert's output norm weight
+    copy_ptr,  # [num_tokens, HIDDEN]: rows copied behind the sums; read only with APPEND
+    rows_stride,
+    num_rows,
+    num_tokens,
+    eps,
+    LOCAL_OFFSET: tl.constexpr,
+    LOCAL_EXPERTS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    APPEND: tl.constexpr,
+):
+    """One program per output row. A row below `num_tokens` is that token's partial routed
+    sum: each local route's output normalized on its own, times its expert's norm weight and
+    its routing weight, summed in fp32 and rounded to the output dtype. With `APPEND`, row
+    `num_tokens + t` is a copy of row `t` of `copy_ptr`, which makes the output the message of
+    one collective.
+
+    A route whose index is negative or past the end of `rows` is never read: the MoE kernel
+    leaves those rows unwritten, and a NaN there must not reach the sum.
+    """
+    pid = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < HIDDEN
+    if pid >= num_tokens:
+        if APPEND:
+            copied = tl.load(copy_ptr + (pid - num_tokens) * HIDDEN + offs, mask=mask, other=0.0)
+            tl.store(out_ptr + pid * HIDDEN + offs, copied, mask=mask)
+    else:
+        acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+        for k in tl.static_range(TOP_K):
+            slot = pid * TOP_K + k
+            index = tl.load(index_ptr + slot)
+            # Most of a token's routes belong to other ranks: skip them outright.
+            if (index >= 0) & (index < num_rows):
+                expert = tl.load(ids_ptr + slot) - LOCAL_OFFSET
+                expert = tl.minimum(tl.maximum(expert, 0), LOCAL_EXPERTS - 1).to(tl.int64)
+                weight = tl.load(weights_ptr + slot).to(tl.float32)
+                row = tl.load(
+                    rows_ptr + index.to(tl.int64) * rows_stride + offs, mask=mask, other=0.0
+                )
+                row = row.to(tl.float32)
+                mean_square = tl.sum(row * row, axis=0) / HIDDEN
+                norm = tl.load(norm_ptr + expert * HIDDEN + offs, mask=mask, other=0.0)
+                acc += row * tl.rsqrt(mean_square + eps) * norm * weight
+        tl.store(out_ptr + pid * HIDDEN + offs, acc, mask=mask)
+
+
+def combine_routes(
+    rows: torch.Tensor,
+    expanded_to_permuted: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    expert_norm_scale: torch.Tensor,
+    eps: float,
+    *,
+    num_tokens: int,
+    hidden: int,
+    local_expert_offset: int,
+    out_dtype: torch.dtype,
+    append: torch.Tensor | None,
+) -> torch.Tensor:
+    """The per-route output norm and the weighted sum of a rank's routes, as one kernel, on what
+    `routed_rows` returns. `[num_tokens, hidden]` in `out_dtype`, or with `append`
+    `[num_tokens, hidden]` (same dtype) `[2 * num_tokens, hidden]`: the sums, then `append`'s rows.
+    """
+    top_k = topk_ids.shape[-1]
+    out_rows = num_tokens if append is None else 2 * num_tokens
+    out = torch.empty((out_rows, hidden), dtype=out_dtype, device=rows.device)
+    _expert_norm_combine_kernel[(out_rows,)](
+        out,
+        rows,
+        expanded_to_permuted.reshape(-1),
+        topk_ids.reshape(-1),
+        topk_weights.reshape(-1),
+        expert_norm_scale,
+        out if append is None else append,  # unread without APPEND; a pointer needs a tensor
+        rows.stride(0),
+        rows.shape[0],
+        num_tokens,
+        eps,
+        LOCAL_OFFSET=local_expert_offset,
+        LOCAL_EXPERTS=expert_norm_scale.shape[0],
+        TOP_K=top_k,
+        HIDDEN=hidden,
+        BLOCK_H=triton.next_power_of_2(hidden),
+        APPEND=append is not None,
+        num_warps=_COMBINE_WARPS,
+    )
+    return out
+
+
+class ErgoMxfp4Experts(OpWrapper):
+    """`x` `[T, H]` bf16, `topk_ids` `[T, top_k]` int32 (global expert ids), `topk_weights`
+    `[T, top_k]` fp32, this rank's kernel-layout experts -> this rank's partial routed sum,
+    `[T, H]` in `out_dtype`; with `append` `[T, H]`, `[2 T, H]`: the sums, then `append`'s
+    rows."""
+
+    ARCHS = frozenset({Arch.SM_103})
+
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="a prefill chunk at the model's shape: one EP4 rank's 64 experts of 256",
+            spec=dict(tokens=257, hidden=8192, intermediate=4096, experts=256, local=64, top_k=8),
+        ),
+        Cell(
+            why="one decode token, which can route to no local expert at all",
+            spec=dict(tokens=1, hidden=8192, intermediate=4096, experts=256, local=64, top_k=8),
+        ),
+        Cell(
+            why="one EP8 rank's 32 experts of 256, a prefill chunk",
+            spec=dict(tokens=257, hidden=8192, intermediate=4096, experts=256, local=32, top_k=8),
+        ),
+        Cell(
+            why="one EP8 rank's 32 experts, one decode token",
+            spec=dict(tokens=1, hidden=8192, intermediate=4096, experts=256, local=32, top_k=8),
+        ),
+        Cell(
+            why="one EP16 rank's 16 experts of 256, a prefill chunk",
+            spec=dict(tokens=257, hidden=8192, intermediate=4096, experts=256, local=16, top_k=8),
+        ),
+        Cell(
+            why="one EP16 rank's 16 experts, a decode step under attention DP: one row from "
+            "each of the 16 ranks",
+            spec=dict(tokens=16, hidden=8192, intermediate=4096, experts=256, local=16, top_k=8),
+        ),
+    )
+
+    note = """
+    The kernel requantizes FC1's activation to MXFP8 before FC2, which `reference` does not
+    model: measured on the checkpoint's layer 1, a route's output is 1.4% (relative L2) from
+    the fp32 product of the dequantized weights, cosine 0.9997 or better.
+
+    Rows of the kernel's output that no local route maps to are not initialized. The combine
+    reads a row only through a route that maps to it, since a NaN there would survive a zero
+    weight.
+
+    A row count decides which GEMM tile the kernel picks and how much of it is padding: 64
+    rows an expert fill half of a 128-row tile. A ModelCore therefore calls this with as many
+    tokens at once as its memory allows, not in small slices.
+
+    `scale_ones` is `[local_num_experts]` fp32 ones: the kernel's three output-scale operands,
+    which MXFP4 weights with MXFP8 activations leave at 1.
+    """
+
+    def __call__(
+        self,
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        fc1_w: torch.Tensor,
+        fc1_s: torch.Tensor,
+        fc2_w: torch.Tensor,
+        fc2_s: torch.Tensor,
+        scale_ones: torch.Tensor,
+        expert_norm_scale: torch.Tensor,
+        num_experts: int,
+        top_k: int,
+        intermediate_size: int,
+        local_expert_offset: int,
+        local_num_experts: int,
+        eps: float,
+        out_dtype: torch.dtype,
+        append: torch.Tensor | None,
+    ) -> torch.Tensor:
+        num_tokens, hidden = x.shape
+        rows, expanded_to_permuted = routed_rows(
+            x,
+            topk_ids,
+            topk_weights,
+            fc1_w,
+            fc1_s,
+            fc2_w,
+            fc2_s,
+            scale_ones,
+            num_experts=num_experts,
+            top_k=top_k,
+            intermediate_size=intermediate_size,
+            local_expert_offset=local_expert_offset,
+            local_num_experts=local_num_experts,
+        )
+        # `expanded_to_permuted[t * top_k + j]` is the row of `rows` that holds token t's j-th
+        # route, or -1 when that expert is not this rank's.
+        return combine_routes(
+            rows,
+            expanded_to_permuted,
+            topk_ids,
+            topk_weights,
+            expert_norm_scale,
+            eps,
+            num_tokens=num_tokens,
+            hidden=hidden,
+            local_expert_offset=local_expert_offset,
+            out_dtype=out_dtype,
+            append=append,
+        )
+
+    def reference(
+        self,
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        fc1_w: torch.Tensor,
+        fc1_s: torch.Tensor,
+        fc2_w: torch.Tensor,
+        fc2_s: torch.Tensor,
+        scale_ones: torch.Tensor,
+        expert_norm_scale: torch.Tensor,
+        num_experts: int,
+        top_k: int,
+        intermediate_size: int,
+        local_expert_offset: int,
+        local_num_experts: int,
+        eps: float,
+        out_dtype: torch.dtype,
+        append: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """fp32 products of the dequantized weights on the MXFP8-rounded input, rounded to
+        `out_dtype`, with `append`'s rows behind them.
+
+        Takes `fc1_w`, `fc1_s`, `fc2_w`, `fc2_s` in the **checkpoint** layout (before
+        `kernel_weights` / `kernel_scales`), which is what the dequantization reads; the test
+        passes the kernel-layout copies to `__call__`. `scale_ones`, `num_experts` and
+        `intermediate_size` are not read.
+        """
+        import flashinfer
+
+        num_tokens, hidden = x.shape
+        x_q, x_sf = flashinfer.mxfp8_quantize(x, False)
+        sf = x_sf.reshape(num_tokens, -1)[:, : hidden // 32].view(torch.uint8).float()
+        x_dq = (
+            x_q.float().reshape(num_tokens, hidden // 32, 32) * torch.exp2(sf - 127.0).unsqueeze(-1)
+        ).reshape(num_tokens, hidden)
+        out = torch.zeros(num_tokens, hidden, dtype=torch.float32, device=x.device)
+        ids = topk_ids.long()
+        with true_fp32_matmul():
+            for e in torch.unique(ids).tolist():
+                local = e - local_expert_offset
+                if not 0 <= local < local_num_experts:
+                    continue
+                t, j = (ids == e).nonzero(as_tuple=True)
+                w1 = dequantize_mxfp4(fc1_w[local], fc1_s[local])
+                w2 = dequantize_mxfp4(fc2_w[local], fc2_s[local])
+                y = torch.relu(x_dq[t] @ w1.t()).square() @ w2.t()
+                y = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps)
+                y = y * expert_norm_scale[local].float() * topk_weights[t, j, None].float()
+                out.index_add_(0, t, y)
+        out = out.to(out_dtype)
+        return out if append is None else torch.cat([out, append], 0)
+
+    def is_valid(
+        self,
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        fc1_w: torch.Tensor,
+        fc1_s: torch.Tensor,
+        fc2_w: torch.Tensor,
+        fc2_s: torch.Tensor,
+        scale_ones: torch.Tensor,
+        expert_norm_scale: torch.Tensor,
+        num_experts: int,
+        top_k: int,
+        intermediate_size: int,
+        local_expert_offset: int,
+        local_num_experts: int,
+        eps: float,
+        out_dtype: torch.dtype,
+        append: torch.Tensor | None,
+    ) -> None:
+        hidden = x.shape[1]
+        assert x.dtype == torch.bfloat16, "x is bf16; the op quantizes it to MXFP8 itself"
+        assert topk_ids.dtype == torch.int32 and topk_weights.dtype == torch.float32
+        assert fc1_w.shape == (local_num_experts, intermediate_size, hidden // 2), (
+            "fc1_w is [E, I, H / 2]: ungated experts have I rows, not 2 I"
+        )
+        assert fc2_w.shape == (local_num_experts, hidden, intermediate_size // 2)
+        assert fc1_s.dtype == torch.uint8 and fc2_s.dtype == torch.uint8, (
+            "scales are kernel-layout uint8 (kernel_scales)"
+        )
+        assert expert_norm_scale.shape == (local_num_experts, hidden), (
+            "expert_norm_scale is this rank's window of the per-expert scales"
+        )
+        assert scale_ones.shape == (local_num_experts,) and scale_ones.dtype == torch.float32
+        assert expert_norm_scale.dtype == torch.float32 and expert_norm_scale.is_contiguous(), (
+            "the combine reads the per-expert scales as contiguous fp32 rows"
+        )
+        assert topk_ids.is_contiguous() and topk_weights.is_contiguous(), (
+            "the combine reads a token's routes as top_k consecutive values"
+        )
+        if append is not None:
+            assert append.shape == x.shape and append.dtype == out_dtype, (
+                "append is [T, H] in the output dtype: it is copied behind the sums as is"
+            )
+            assert append.is_contiguous(), "append is a contiguous [T, H]"
+
+
+ergo_mxfp4_experts = ErgoMxfp4Experts()

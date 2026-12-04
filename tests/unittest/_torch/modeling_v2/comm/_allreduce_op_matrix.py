@@ -56,10 +56,66 @@ GROUP_ARGS: dict = {}
 RANK = 0
 WORLD = 1
 HOST_GROUP: Any = None
+# The entry's own cells, then each target's (`_target_cells`).
+CELLS: tuple = ()
 
 # Decode graph batch sizes a served default engine captures, sampled: the
 # smallest, a power of two, a size that is not one, and the cap.
 GRAPH_BATCH_SIZES = (1, 8, 13, 128)
+
+
+def _target_cells() -> dict:
+    """`TARGET_CELLS`: the shapes each shipped target calls this entry with, by
+    target directory under `models/`. The entry's own `CELLS` are the op's
+    whoever calls it.
+
+    A function the rank body calls: `Cell` lives in tensorrt_llm, which the
+    launcher must not import.
+    """
+    from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
+    from tensorrt_llm.functional import AllReduceFusionOp
+
+    # Ergo under attention TP inside one node: four ranks of a GB300 tray or
+    # of a B300 node, or eight of a B300 node. A plain sum (`op=NONE`, no
+    # residual, no norm weight) of bf16 partial sums at hidden 8192, twice per
+    # layer: `T` rows after the attention output projection or the dense
+    # block, and `2 T` rows after a MoE layer, the routed partial sums and
+    # then the shared expert's. The row counts span what AUTO picks at this
+    # width: the one-shot kernel for a decode step, the two-shot kernel for a
+    # prefill chunk, and NCCL for a message past the 64 MiB workspace.
+    ergo = dict(
+        hidden=8192,
+        dtype=torch.bfloat16,
+        eps=0.0,
+        op=int(AllReduceFusionOp.NONE),
+        strategy=entry.AUTO,
+    )
+    ergo_messages = (
+        (1, "attention output, one decode token"),
+        (2, "MoE layer, one decode token: routed and shared partial sums"),
+        (18, "MoE layer, a DSpark verify step of one request: 2 x 9 rows"),
+        (144, "MoE layer, a DSpark verify step of 8 requests: 2 x 72 rows"),
+        (2048, "attention output, a 2048-token prefill chunk"),
+        (4096, "MoE layer, a 2048-token prefill chunk: a 64 MiB message"),
+        (32768, "MoE layer, a max_num_tokens prefill chunk: 2 x 16384 rows"),
+    )
+    return {
+        "ergo/ergo_mxfp4__sm_103__default": tuple(
+            Cell(
+                why=f"ergo plain sum, {message}, tp{world}"
+                + (" in one node" if world == 8 else ""),
+                spec=dict(world=world, rows=rows, **ergo),
+            )
+            for world in (4, 8)
+            for rows, message in ergo_messages
+        ),
+    }
+
+
+def _outputs(out) -> tuple:
+    """The op's outputs as a tuple: the fused form returns `(norm_out,
+    residual_out)`, a plain sum one tensor."""
+    return out if isinstance(out, tuple) else (out,)
 
 
 def _compare(out, ref) -> None:
@@ -91,13 +147,16 @@ def _compare(out, ref) -> None:
     trays every message takes the path whose error grows with the rank
     count, so a cross-tray cell needs a new measurement
     (`comm/mnnvl_allreduce` is the entry for that topology).
+
+    The Ergo cells are a plain sum (`op=NONE`, hidden 8192): one output, the
+    sum the fused form adds the residual to. They run under the same band;
+    their error was not recorded.
     """
     # Imported here, not at module scope: _validating imports tensorrt_llm,
     # which the launcher must not, and the rank body puts it on sys.path.
     from _validating import assert_within_ulp
 
-    outs = out if isinstance(out, tuple) else (out,)
-    refs = ref if isinstance(ref, tuple) else (ref,)
+    outs, refs = _outputs(out), _outputs(ref)
     assert len(outs) == len(refs), (len(outs), len(refs))
     for o, r in zip(outs, refs):
         assert_within_ulp(o, r, element_ulp=5.0, rms_ulp=1.25)
@@ -130,6 +189,14 @@ def _residual_and_weight(rows: int, hidden: int, seed: int):
     return residual, weight
 
 
+def _operands(rows: int, hidden: int, seed: int, op: int):
+    """The residual and norm weight a call passes: the fusion's own, or None
+    and None for a plain sum, which reads neither."""
+    if op != entry.RESIDUAL_RMS_NORM:
+        return None, None
+    return _residual_and_weight(rows, hidden, seed)
+
+
 def _call(x, residual, weight, eps, op):
     return allreduce(
         x,
@@ -149,7 +216,23 @@ def _reference(rows, hidden, seed, residual, weight, eps, op):
 
 
 def _cells():
-    return [c for c in entry.allreduce.CELLS if c.spec["world"] == WORLD]
+    """`entry.allreduce.CELLS` and the targets' cells, at this world size."""
+    return [c for c in CELLS if c.spec["world"] == WORLD]
+
+
+def _each_mode(check):
+    """Run `check` once per fusion mode certified at this world size, on the
+    spec of that mode's first cell."""
+
+    @functools.wraps(check)
+    def run() -> None:
+        modes: dict = {}
+        for cell in _cells():
+            modes.setdefault(cell.spec["op"], cell.spec)
+        for spec in modes.values():
+            check(spec)
+
+    return run
 
 
 def check_certified_cells() -> None:
@@ -161,7 +244,7 @@ def check_certified_cells() -> None:
         spec = cell.spec
         seed = 4000 + 17 * i
         x = _payload(RANK, spec["rows"], spec["hidden"], seed)
-        residual, weight = _residual_and_weight(spec["rows"], spec["hidden"], seed)
+        residual, weight = _operands(spec["rows"], spec["hidden"], seed, spec["op"])
         with validating(entry.allreduce):
             out = _call(x, residual, weight, spec["eps"], spec["op"])
         ref = _reference(
@@ -174,33 +257,35 @@ def check_certified_cells() -> None:
         dist.barrier()
 
 
-def check_inputs_are_untouched() -> None:
-    """The fused form returns fresh tensors and writes neither argument --
-    the opposite contract from flashinfer_fused_add_rmsnorm, which a target
-    swaps this entry in for."""
-    spec = _cells()[0].spec
+@_each_mode
+def check_inputs_are_untouched(spec) -> None:
+    """The op returns fresh tensors and writes none of its arguments. For the
+    fused form that is the opposite contract from flashinfer_fused_add_rmsnorm,
+    which a target swaps this entry in for."""
     x = _payload(RANK, 32, spec["hidden"], 61)
-    residual, weight = _residual_and_weight(32, spec["hidden"], 61)
-    x0, r0 = x.clone(), residual.clone()
-    norm_out, residual_out = _call(x, residual, weight, spec["eps"], spec["op"])
+    residual, weight = _operands(32, spec["hidden"], 61, spec["op"])
+    inputs = {"input": x} if residual is None else {"input": x, "residual": residual}
+    before = {name: t.clone() for name, t in inputs.items()}
+    outs = _outputs(_call(x, residual, weight, spec["eps"], spec["op"]))
     torch.cuda.synchronize()
-    assert torch.equal(x, x0), "input was written"
-    assert torch.equal(residual, r0), "residual was written"
-    for out in (norm_out, residual_out):
-        assert out.data_ptr() not in (x.data_ptr(), residual.data_ptr()), "output aliases an input"
+    for name, t in inputs.items():
+        assert torch.equal(t, before[name]), f"{name} was written"
+    pointers = [t.data_ptr() for t in inputs.values()]
+    for out in outs:
+        assert out.data_ptr() not in pointers, "output aliases an input"
     dist.barrier()
 
 
-def check_cuda_graph_replay_at_engine_batch_sizes() -> None:
+@_each_mode
+def check_cuda_graph_replay_at_engine_batch_sizes(spec) -> None:
     """One graph per decode batch size, sharing a pool, replayed after the
     input buffers are refilled: the engine's decode path."""
-    spec = _cells()[0].spec
     hidden, eps, op = spec["hidden"], spec["eps"], spec["op"]
     pool = None
     graphs = {}
     for rows in GRAPH_BATCH_SIZES:
         x = _payload(RANK, rows, hidden, 700 + rows)
-        residual, weight = _residual_and_weight(rows, hidden, 700 + rows)
+        residual, weight = _operands(rows, hidden, 700 + rows, op)
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
@@ -212,7 +297,7 @@ def check_cuda_graph_replay_at_engine_batch_sizes() -> None:
         graph = torch.cuda.CUDAGraph()
         ctx = torch.cuda.graph(graph) if pool is None else torch.cuda.graph(graph, pool=pool)
         with ctx:
-            outs = _call(x, residual, weight, eps, op)
+            outs = _outputs(_call(x, residual, weight, eps, op))
         persistent = tuple(o.clone() for o in outs)
         if pool is None:
             pool = graph.pool()
@@ -223,8 +308,9 @@ def check_cuda_graph_replay_at_engine_batch_sizes() -> None:
         graph, x, residual, weight, outs, _ = graphs[rows]
         seed = 900 + step
         x.copy_(_payload(RANK, rows, hidden, seed))
-        new_residual, _ = _residual_and_weight(rows, hidden, seed)
-        residual.copy_(new_residual)
+        if residual is not None:
+            new_residual, _ = _residual_and_weight(rows, hidden, seed)
+            residual.copy_(new_residual)
         graph.replay()
         torch.cuda.synchronize()
         ref = _reference(rows, hidden, seed, residual, weight, eps, op)
@@ -235,13 +321,13 @@ def check_cuda_graph_replay_at_engine_batch_sizes() -> None:
         dist.barrier()
 
 
-def check_the_gate_discriminates_a_wrong_reduction() -> None:
+@_each_mode
+def check_the_gate_discriminates_a_wrong_reduction(spec) -> None:
     """A reference that drops one rank's contribution must fail the band;
     otherwise the band passes anything."""
-    spec = _cells()[0].spec
     rows, hidden = 64, spec["hidden"]
     x = _payload(RANK, rows, hidden, 81)
-    residual, weight = _residual_and_weight(rows, hidden, 81)
+    residual, weight = _operands(rows, hidden, 81, spec["op"])
     out = _call(x, residual, weight, spec["eps"], spec["op"])
     short = [_payload(r, rows, hidden, 81) for r in range(WORLD - 1)]
     wrong = entry.allreduce.reference(short, residual, weight, spec["eps"], spec["op"])
@@ -303,7 +389,7 @@ CHECKS = (
 def _run_one_rank() -> int:
     """Body of one spawned rank: run every check; a failing rank exits nonzero
     and the launcher kills its siblings."""
-    global RANK, WORLD, HOST_GROUP, GROUP_ARGS, allreduce, entry, validating
+    global RANK, WORLD, HOST_GROUP, GROUP_ARGS, CELLS, allreduce, entry, validating
     os.environ.setdefault("TLLM_DISABLE_MPI", "1")
     rank = int(os.environ["RANK"])
     world = int(os.environ["WORLD_SIZE"])
@@ -338,9 +424,11 @@ def _run_one_rank() -> int:
 
     # Spawned worker, not a pytest module: reach the sibling helper directly.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from _cells import certified_cells
     from _validating import validating as _validating_cm
 
     validating = _validating_cm
+    CELLS = certified_cells(entry.allreduce, _target_cells())
 
     for check in CHECKS:
         try:

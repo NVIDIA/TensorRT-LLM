@@ -97,6 +97,51 @@ SUBGROUPS: Dict[Tuple[int, ...], Any] = {}
 RANK = 0
 WORLD = 1
 GROUP: List[int] = [0]
+# The entry's own cells, then each target's (`_target_cells`).
+CELLS: Tuple[Any, ...] = ()
+
+
+def _target_cells() -> Dict[str, Tuple[Any, ...]]:
+    """`TARGET_CELLS`: the shapes each shipped target calls this entry with, by
+    target directory under `models/`. The entry's own `CELLS` are the op's
+    whoever calls it.
+
+    A function the rank body calls: `Cell` lives in tensorrt_llm, which the
+    launcher must not import.
+    """
+    from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
+
+    # Ergo under attention DP: every rank ran its own experts over the
+    # gathered rows, and the reduce-scatter sums the contributions and hands
+    # each rank its own rows back. bf16 at hidden 8192, `sizes=None`: the
+    # input is the rank count times a slice. The group is every rank: 4 or 8
+    # in one node, 8 over two GB300 trays, 16 over four. A run certifies the
+    # group size it is launched at.
+    ergo = dict(trailing=(8192,), dtype=torch.bfloat16, sizes=None)
+    return {
+        "ergo/ergo_mxfp4__sm_103__default": (
+            Cell(
+                why="ergo attention DP, decode: one row per rank after the split, hidden 8192",
+                spec=dict(rows_per_rank=1, **ergo),
+            ),
+            Cell(
+                why="ergo attention DP, a DSpark verify step of one request per rank: 9 rows",
+                spec=dict(rows_per_rank=9, **ergo),
+            ),
+            Cell(
+                why="ergo attention DP, a DSpark verify step of 8 requests per rank: 72 rows",
+                spec=dict(rows_per_rank=72, **ergo),
+            ),
+            Cell(
+                why="ergo attention DP, a 2048-row prefill chunk per rank",
+                spec=dict(rows_per_rank=2048, **ergo),
+            ),
+            Cell(
+                why="ergo attention DP, a max_num_tokens prefill chunk per rank: 16384 rows",
+                spec=dict(rows_per_rank=16384, **ergo),
+            ),
+        ),
+    }
 
 
 def _block(
@@ -422,14 +467,14 @@ def check_cuda_graph_captures_a_cold_first_call() -> None:
 
 
 def check_certified_cells() -> None:
-    """Drive the entry's own cell list, inside `validating`.
+    """Drive `entry.reducescatter.CELLS` and the targets' cells, inside `validating`.
 
     The rest of this file says things no cell can -- CUDA graph behaviour, call
     order, which stream the call lands on. This one says the plain thing: for
     every configuration the entry claims, the slice is the sum, bitwise, and the
     guard admits the input a shipped target passes.
     """
-    for i, cell in enumerate(entry.reducescatter.CELLS):
+    for i, cell in enumerate(CELLS):
         spec = cell.spec
         rows, trailing, dtype = spec["rows_per_rank"], spec["trailing"], spec["dtype"]
         seed = 9000 + 13 * i
@@ -1340,7 +1385,7 @@ CHECKS = (
 def _run_one_rank(device: Optional[int] = None) -> int:
     """Body of one spawned rank: run every test; a failing rank exits nonzero
     and the launcher kills its siblings."""
-    global RANK, WORLD, GROUP, PG_BOXED, SUBGROUPS, reducescatter, validating, entry
+    global RANK, WORLD, GROUP, PG_BOXED, SUBGROUPS, CELLS, reducescatter, validating, entry
     os.environ.setdefault("TLLM_DISABLE_MPI", "1")
     rank = int(os.environ["RANK"])
     world = int(os.environ["WORLD_SIZE"])
@@ -1362,7 +1407,7 @@ def _run_one_rank(device: Optional[int] = None) -> int:
     # the certified shape, and the wrapper hands the boxed group to the _pg
     # symbol -- the same routing the product's non-MPI mode does in
     # _torch/distributed/ops.py. The partial is only the call surface: the
-    # guard is armed on the entry itself, and `reference` and
+    # guard is armed on the entry itself, and `reference` and the entry's own
     # `CELLS` are read off `entry.reducescatter` directly.
     reducescatter = functools.partial(entry.reducescatter, process_group=PG_BOXED)
 
@@ -1370,9 +1415,11 @@ def _run_one_rank(device: Optional[int] = None) -> int:
     # `__extra_import_path__` mechanism is not in play. The mutation is confined
     # to these rank processes.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from _cells import certified_cells
     from _validating import validating as _validating_cm
 
     validating = _validating_cm
+    CELLS = certified_cells(entry.reducescatter, _target_cells())
     RANK = rank
     WORLD = world
     GROUP = list(range(WORLD))

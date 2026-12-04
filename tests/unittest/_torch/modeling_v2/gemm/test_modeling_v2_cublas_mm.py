@@ -113,6 +113,96 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             spec=dict(m=16, k=256, n=7168, dtype=torch.bfloat16, bias=False, out_dtype=None),
         ),
     ),
+    # Hidden 8192, no bias. One rank's projections at attention TP4 (16 q / 2 kv heads of 128),
+    # at attention TP8 (8 / 1) and whole under attention DP (64 / 8). A step of at most 16 rows
+    # captured into a CUDA graph projects with another kernel, so the few-row cells are eager
+    # steps. The router runs here from 16 rows up.
+    "ergo/ergo_mxfp4__sm_103__default": (
+        Cell(
+            why="ergo tp4 qkv, one eager decode row: hidden 8192 -> (16 + 2 + 2) heads x 128",
+            spec=dict(m=1, k=8192, n=2560, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo tp4 qkv, a max_num_tokens prefill chunk: 16384 rows",
+            spec=dict(m=16384, k=8192, n=2560, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo tp4 attention output and shared expert down, a DSpark verify step of 8 "
+            "requests: 2048 -> hidden 8192, 72 rows",
+            spec=dict(m=72, k=2048, n=8192, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo tp4 dense block up and down, a 2048-row prefill chunk: 8192 -> 8192",
+            spec=dict(m=2048, k=8192, n=8192, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo tp4 shared expert up, a DSpark verify step of one request run eager: "
+            "hidden 8192 -> 2048 units, 9 rows",
+            spec=dict(m=9, k=8192, n=2048, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo router, a DSpark verify step of 8 requests: bf16 in, fp32 logits out, "
+            "256 experts, 72 rows",
+            spec=dict(
+                m=72, k=8192, n=256, dtype=torch.bfloat16, bias=False, out_dtype=torch.float32
+            ),
+        ),
+        Cell(
+            why="ergo router, a max_num_tokens prefill chunk: fp32 logits, 16384 rows",
+            spec=dict(
+                m=16384, k=8192, n=256, dtype=torch.bfloat16, bias=False, out_dtype=torch.float32
+            ),
+        ),
+        Cell(
+            why="ergo router under attention DP, the chunks of four ranks gathered: fp32 "
+            "logits, 65536 rows",
+            spec=dict(
+                m=65536, k=8192, n=256, dtype=torch.bfloat16, bias=False, out_dtype=torch.float32
+            ),
+        ),
+        Cell(
+            why="ergo tp8 qkv, a DSpark verify step of one request run eager: hidden 8192 -> "
+            "(8 + 1 + 1) heads x 128, 9 rows",
+            spec=dict(m=9, k=8192, n=1280, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo tp8 attention output and shared expert down, a 2048-row prefill chunk: "
+            "1024 -> hidden 8192",
+            spec=dict(m=2048, k=1024, n=8192, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo tp8 dense block up: hidden 8192 -> 4096 units, 72 rows",
+            spec=dict(m=72, k=8192, n=4096, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo tp8 dense block down, a max_num_tokens prefill chunk: 4096 units -> "
+            "hidden 8192, 16384 rows",
+            spec=dict(m=16384, k=4096, n=8192, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo tp8 shared expert up, one eager decode row: hidden 8192 -> 1024 units",
+            spec=dict(m=1, k=8192, n=1024, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo attention DP qkv, a 2048-row prefill chunk: hidden 8192 -> "
+            "(64 + 8 + 8) heads x 128",
+            spec=dict(m=2048, k=8192, n=10240, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo attention DP attention output and shared expert, a max_num_tokens "
+            "prefill chunk: 8192 -> 8192, 16384 rows",
+            spec=dict(m=16384, k=8192, n=8192, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo attention DP dense block up: hidden 8192 -> 32768 units, 72 rows",
+            spec=dict(m=72, k=8192, n=32768, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="ergo attention DP dense block down, a max_num_tokens prefill chunk: 32768 "
+            "units -> hidden 8192, 16384 rows",
+            spec=dict(m=16384, k=32768, n=8192, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+    ),
     "gpt_oss/gpt_oss_120b__sm_10x__default": (
         Cell(
             why="gpt-oss qkv with fused bias: hidden 2880 -> (64 + 8 + 8) * 64",

@@ -18,6 +18,7 @@ The following is a table of supported models for the PyTorch backend:
 | `DeepseekV4ForCausalLM` [^11]        | DeepSeek-V4                        | `deepseek-ai/DeepSeek-V4-Pro`                |
 | `DeepseekV41ForCausalLM` [^24]      | DeepSeek-V4.1 (text decoder)       | —                                          |
 | `DeepseekV41ForConditionalGeneration` [^24] | DeepSeek-V4.1              | —                                          |
+| `ErgoForCausalLM` [^34]              | Amazon Ergo                        | `Amazon-FMR/Ergo`                            |
 | `Exaone4ForCausalLM`                 | EXAONE 4.0                         | `LGAI-EXAONE/EXAONE-4.0-32B`                 |
 | `ExaoneMoeForCausalLM`               | K-EXAONE, K-EXAONE 2.0             | `LGAI-EXAONE/K-EXAONE-236B-A23B`, `LGAI-EXAONE/K-EXAONE-2.0-750B-A37B` |
 | `Gemma3ForCausalLM`                  | Gemma 3                            | `google/gemma-3-1b-it`                       |
@@ -112,6 +113,7 @@ statuses for the same architecture in the two matrices.
 | `GptOssForCausalLM`              | Yes               | Yes        | Yes                        | Yes                   | Yes             | EAGLE-3 (Linear), DFlash   | Yes           | Yes            | N/A                      | Yes                   | Yes             |
 | `KimiK3ForConditionalGeneration` [^15] [^17] | Yes               | Yes        | Yes                        | Yes                   | Yes             | DSpark                     | Yes           | Yes            | N/A                      | Yes                   | Yes             |
 | `KimiK31ForConditionalGeneration` [^28] | Yes               | Yes        | Yes                        | Yes                   | Yes             | DFlash                     | Yes           | Yes            | N/A                      | Yes                   | Yes [^29]       |
+| `ErgoForCausalLM` [^34]          | Yes               | Yes        | Yes                        | Untested              | Yes             | DSpark                     | Yes           | Yes            | Yes                      | Untested              | Untested        |
 | `MuseSparkForConditionalGeneration` [^25] | Yes               | Yes        | Untested                   | Yes                   | Yes             | DFlash                     | Yes           | Yes            | Yes                      | Untested              | Yes             |
 | `NemotronHForCausalLM`           | Yes               | Yes        | Yes                        | Yes                   | Yes             | MTP                        | Yes           | Yes            | N/A                      | Yes                   | Yes             |
 | `Gemma4ForConditionalGeneration` | Yes                | Yes        | Yes                        | No                    | Yes             | MTP                        | Yes           | No             | Yes                      | Yes                   | Yes             |
@@ -147,6 +149,7 @@ statuses for the same architecture in the two matrices.
 [^29]: Validated with `guided_decoding_backend: xgrammar` for tool calls constrained with structural tags (`tool_choice` `required`, named, or `auto` with `strict` tools) and for `response_format` JSON output (`json_object`, and `json_schema` strict or not).
 [^32]: Mistral Large 4 runs only on NVIDIA GB300 (`SM103`) from the NVFP4 checkpoint in the Mistral format (`checkpoint_format: mistral`); the FP8 checkpoint and the Hugging Face format are not supported. The architecture name is the one TensorRT LLM assigns when it reads the checkpoint's `params.json`. It is served by three modeling_v2 targets, tensor-parallel attention with expert-parallel experts, attention data parallelism with expert-parallel experts, and tensor parallelism, each on 4 GPUs or on 8 GPUs over two nodes, with contexts of up to 1,048,576 tokens. Speculative decoding uses the DSpark draft in the checkpoint (3 draft tokens). See the [Mistral Large 4 deployment guide](../deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm.md).
 [^33]: Validated for one TEP4 context server and one TEP4 generation server at a 32K-token context, without speculative decoding.
+[^34]: Amazon Ergo runs only through modeling_v2 (`modeling_v2: auto` or `require`); it has no built-in implementation to fall back to. It is supported on NVIDIA Blackwell `SM103` (GB300, B300) with the MXFP4 checkpoint `Amazon-FMR/Ergo`, a BF16 or FP8 KV cache, and DSpark with the `Amazon-FMR/Ergo-dspark` drafter. A prefill CUDA graph is not supported. Chat serving uses the `ergo` reasoning and tool parsers, which `auto` selects.
 
 # Encoder-Decoder Feature Support Matrix (PyTorch Backend)
 

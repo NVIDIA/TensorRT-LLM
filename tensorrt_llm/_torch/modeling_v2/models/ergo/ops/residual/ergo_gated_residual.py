@@ -1,0 +1,404 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Ergo's residual stream: the pre-norm a sublayer reads and the gated join it ends with.
+
+Each sublayer (attention, feed-forward) ends the same way, on an fp32 residual stream:
+
+    n   = weight * branch / rms(branch)                    (eps)
+    out = sigmoid(s) * n + g(s) * residual
+
+where `s` is the sublayer's learned per-channel `scale` and `g(s) = sqrt(1 - sigmoid(s)^2)`, so the
+two coefficients keep the stream's variance. `g` is evaluated as
+`sigmoid(s) * sqrt(2 exp(-s) + exp(-2 s))` for `s >= 1`, where `1 - sigmoid(s)^2` cancels.
+
+The coefficients depend on the weights only, so a ModelCore computes them once
+(`gate_coefficients`) and passes them at every call.
+
+The next sublayer reads `rmsnorm(out)` rounded to the activation dtype, so the join and that
+pre-norm are one kernel: a program holds one row of the model's width, reads it once and writes
+both. Three entries share it:
+
+* `ergo_prenorm`: the pre-norm alone, for the first sublayer's input;
+* `ergo_gated_residual`: a join and the pre-norm after it;
+* `ergo_feed_forward_join`: the same for a MoE layer, whose branch is the routed experts' sum
+  plus the normalized shared expert, `routed + rmsnorm(shared)`, rounded to the activation dtype.
+
+Every kernel does its arithmetic in fp32 and rounds where the composition of torch ops rounds, so
+it differs from that composition only in the order a reduction sums its terms and in the fused
+multiply-adds the compiler forms.
+"""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+
+# Warps per program. One program holds one row of the model's width.
+_ROW_WARPS = 16
+
+
+def gate_coefficients(scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """`(sigmoid(s), g(s))` for a sublayer's `scale` `[H]`, both fp32."""
+    scale = scale.float()
+    s = torch.sigmoid(scale)
+    g = torch.where(
+        scale < 1.0,
+        torch.sqrt(1.0 - s * s),
+        s * torch.sqrt(2.0 * torch.exp(-scale) + torch.exp(-2.0 * scale)),
+    )
+    return s, g
+
+
+def _rmsnorm_fp64(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    x = x.double()
+    return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * weight.double()
+
+
+@triton.jit
+def _prenorm_kernel(
+    out_ptr,  # [T, HIDDEN] activation dtype
+    x_ptr,  # [T, HIDDEN] fp32
+    weight_ptr,  # [HIDDEN] fp32
+    eps,
+    HIDDEN: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """`weight * x / rms(x)` of one row, rounded to the output dtype."""
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < HIDDEN
+    x = tl.load(x_ptr + row * HIDDEN + offs, mask=mask, other=0.0).to(tl.float32)
+    mean_square = tl.sum(x * x, axis=0) / HIDDEN
+    weight = tl.load(weight_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + row * HIDDEN + offs, x * tl.rsqrt(mean_square + eps) * weight, mask=mask)
+
+
+@triton.jit
+def _gated_residual_kernel(
+    out_ptr,  # [T, HIDDEN] fp32: the next residual stream
+    next_ptr,  # [T, HIDDEN] activation dtype: the next sublayer's normalized input
+    branch_ptr,  # [T, HIDDEN]: the sublayer's output (or its routed part with HAS_SHARED)
+    shared_ptr,  # [T, HIDDEN] activation dtype; read only with HAS_SHARED
+    residual_ptr,  # [T, HIDDEN] fp32
+    shared_weight_ptr,  # [HIDDEN] fp32; read only with HAS_SHARED
+    norm_weight_ptr,  # [HIDDEN] fp32: the post-norm
+    branch_coeff_ptr,  # [HIDDEN] fp32
+    residual_coeff_ptr,  # [HIDDEN] fp32
+    next_weight_ptr,  # [HIDDEN] fp32: the next pre-norm
+    eps,
+    HIDDEN: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    HAS_SHARED: tl.constexpr,
+):
+    """One residual join and the pre-norm that follows it, for one row.
+
+    `out = branch_coeff * rmsnorm(branch) + residual_coeff * residual` in fp32, and
+    `next = rmsnorm(out)` rounded to the activation dtype. With `HAS_SHARED` the branch is
+    the feed-forward output `routed + rmsnorm(shared)`, rounded to the activation dtype first,
+    as the composition rounds it.
+    """
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < HIDDEN
+    base = row * HIDDEN + offs
+
+    raw = tl.load(branch_ptr + base, mask=mask, other=0.0)
+    branch = raw.to(tl.float32)
+    if HAS_SHARED:
+        shared = tl.load(shared_ptr + base, mask=mask, other=0.0).to(tl.float32)
+        shared_ms = tl.sum(shared * shared, axis=0) / HIDDEN
+        shared_weight = tl.load(shared_weight_ptr + offs, mask=mask, other=0.0)
+        shared = shared * tl.rsqrt(shared_ms + eps) * shared_weight
+        branch = (branch + shared).to(raw.dtype).to(tl.float32)
+
+    branch_ms = tl.sum(branch * branch, axis=0) / HIDDEN
+    norm_weight = tl.load(norm_weight_ptr + offs, mask=mask, other=0.0)
+    normed = branch * tl.rsqrt(branch_ms + eps) * norm_weight
+    residual = tl.load(residual_ptr + base, mask=mask, other=0.0)
+    branch_coeff = tl.load(branch_coeff_ptr + offs, mask=mask, other=0.0)
+    residual_coeff = tl.load(residual_coeff_ptr + offs, mask=mask, other=0.0)
+    updated = branch_coeff * normed + residual_coeff * residual
+    tl.store(out_ptr + base, updated, mask=mask)
+
+    updated_ms = tl.sum(updated * updated, axis=0) / HIDDEN
+    next_weight = tl.load(next_weight_ptr + offs, mask=mask, other=0.0)
+    tl.store(next_ptr + base, updated * tl.rsqrt(updated_ms + eps) * next_weight, mask=mask)
+
+
+class ErgoPrenorm(OpWrapper):
+    """`x` `[T, H]` fp32, `weight` `[H]` fp32 -> `weight * x / rms(x)` rounded to `out_dtype`,
+    `[T, H]`: the residual stream as a sublayer reads it."""
+
+    ARCHS = frozenset({Arch.SM_103})
+
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="a prefill step: the model's width, rows of very different scales",
+            spec=dict(tokens=257, hidden=8192, out_dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="one decode token",
+            spec=dict(tokens=1, hidden=8192, out_dtype=torch.bfloat16),
+        ),
+    )
+
+    note = """
+    One Triton program a row. The first sublayer of a step reads the embedding through this;
+    every later pre-norm comes out of the join before it (`ergo_gated_residual`).
+    """
+
+    def __call__(
+        self, x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype
+    ) -> torch.Tensor:
+        hidden = x.shape[-1]
+        out = torch.empty(x.shape, dtype=out_dtype, device=x.device)
+        _prenorm_kernel[(x.shape[0],)](
+            out,
+            x,
+            weight,
+            eps,
+            HIDDEN=hidden,
+            BLOCK_H=triton.next_power_of_2(hidden),
+            num_warps=_ROW_WARPS,
+        )
+        return out
+
+    def reference(
+        self, x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype
+    ) -> torch.Tensor:
+        """fp64 throughout, rounded once to `out_dtype`."""
+        return _rmsnorm_fp64(x, weight, eps).to(out_dtype)
+
+    def is_valid(
+        self, x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype
+    ) -> None:
+        assert x.dtype == torch.float32 and x.dim() == 2 and x.is_contiguous(), (
+            "the residual stream is a contiguous fp32 [T, H]: the kernel reads fp32 rows"
+        )
+        assert weight.dtype == torch.float32 and weight.shape == (x.shape[1],), (
+            "the norm weight is fp32 [H] in the checkpoint"
+        )
+
+
+class ErgoGatedResidual(OpWrapper):
+    """`branch` `[T, H]` (bf16 or fp32), `residual` `[T, H]` fp32, `norm_weight`,
+    `branch_coeff`, `residual_coeff`, `next_weight` `[H]` fp32 ->
+    `(stream [T, H] fp32, next [T, H] next_dtype)`: the next residual stream and its pre-norm
+    with `next_weight`, the input of the sublayer that follows."""
+
+    ARCHS = frozenset({Arch.SM_103})
+
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="a prefill step: the model's width, enough rows to cover both tails of the gate",
+            spec=dict(tokens=257, hidden=8192, branch_dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="one decode token, the attention sublayer's join",
+            spec=dict(tokens=1, hidden=8192, branch_dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="an fp32 branch, which the kernel reads without a cast",
+            spec=dict(tokens=9, hidden=8192, branch_dtype=torch.float32),
+        ),
+    )
+
+    note = """
+    One Triton program a row, fp32 arithmetic. The residual stream must stay fp32: rounding it
+    to bf16 between sublayers changes the model's output. `next` is the pre-norm of the stream
+    the kernel just wrote, so the sublayer after a join costs no extra pass over the row.
+    """
+
+    def __call__(
+        self,
+        branch: torch.Tensor,
+        residual: torch.Tensor,
+        norm_weight: torch.Tensor,
+        branch_coeff: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
+        eps: float,
+        next_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden = residual.shape[-1]
+        out = torch.empty_like(residual)
+        nxt = torch.empty(residual.shape, dtype=next_dtype, device=residual.device)
+        _gated_residual_kernel[(residual.shape[0],)](
+            out,
+            nxt,
+            branch,
+            branch,  # unread without HAS_SHARED; a pointer argument still needs a tensor
+            residual,
+            norm_weight,
+            norm_weight,
+            branch_coeff,
+            residual_coeff,
+            next_weight,
+            eps,
+            HIDDEN=hidden,
+            BLOCK_H=triton.next_power_of_2(hidden),
+            HAS_SHARED=False,
+            num_warps=_ROW_WARPS,
+        )
+        return out, nxt
+
+    def reference(
+        self,
+        branch: torch.Tensor,
+        residual: torch.Tensor,
+        norm_weight: torch.Tensor,
+        branch_coeff: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
+        eps: float,
+        next_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """fp64 throughout: the stream rounded once to fp32, and the pre-norm of that fp32
+        stream rounded once to `next_dtype`."""
+        n = _rmsnorm_fp64(branch, norm_weight, eps)
+        stream = (branch_coeff.double() * n + residual_coeff.double() * residual.double()).float()
+        return stream, _rmsnorm_fp64(stream, next_weight, eps).to(next_dtype)
+
+    def is_valid(
+        self,
+        branch: torch.Tensor,
+        residual: torch.Tensor,
+        norm_weight: torch.Tensor,
+        branch_coeff: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
+        eps: float,
+        next_dtype: torch.dtype,
+    ) -> None:
+        assert residual.dtype == torch.float32, "the residual stream is fp32"
+        assert branch.shape == residual.shape and branch.is_contiguous(), (
+            "branch is a contiguous [T, H]: the kernel indexes it by row"
+        )
+        assert residual.is_contiguous(), "residual is a contiguous [T, H]"
+        assert norm_weight.dtype == torch.float32 and next_weight.dtype == torch.float32, (
+            "the norm weights are fp32 in the checkpoint"
+        )
+        assert branch_coeff.dtype == torch.float32 and residual_coeff.dtype == torch.float32, (
+            "the gate coefficients are fp32 (gate_coefficients)"
+        )
+
+
+class ErgoFeedForwardJoin(OpWrapper):
+    """A MoE layer's tail. `routed`, `shared` `[T, H]` in the activation dtype, `shared_weight`
+    `[H]` fp32, then `ergo_gated_residual`'s operands ->
+    `(stream [T, H] fp32, next [T, H] activation dtype)` for the branch
+    `(routed + rmsnorm(shared, shared_weight)).to(activation dtype)`."""
+
+    ARCHS = frozenset({Arch.SM_103})
+
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="a prefill step at the model's width",
+            spec=dict(tokens=257, hidden=8192, dtype=torch.bfloat16),
+        ),
+        Cell(
+            why="one decode token",
+            spec=dict(tokens=1, hidden=8192, dtype=torch.bfloat16),
+        ),
+    )
+
+    note = """
+    `routed` and `shared` are the two row ranges of one all-reduced message, so neither is
+    copied before the kernel reads it. The branch is rounded to the activation dtype before its
+    norm, as the feed-forward's output is; a sum that sits on a rounding boundary can land one
+    unit away from the composition's, which moves that element of the stream by the same unit
+    times its coefficient.
+    """
+
+    def __call__(
+        self,
+        routed: torch.Tensor,
+        shared: torch.Tensor,
+        shared_weight: torch.Tensor,
+        residual: torch.Tensor,
+        norm_weight: torch.Tensor,
+        branch_coeff: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden = residual.shape[-1]
+        out = torch.empty_like(residual)
+        nxt = torch.empty(residual.shape, dtype=routed.dtype, device=residual.device)
+        _gated_residual_kernel[(residual.shape[0],)](
+            out,
+            nxt,
+            routed,
+            shared,
+            residual,
+            shared_weight,
+            norm_weight,
+            branch_coeff,
+            residual_coeff,
+            next_weight,
+            eps,
+            HIDDEN=hidden,
+            BLOCK_H=triton.next_power_of_2(hidden),
+            HAS_SHARED=True,
+            num_warps=_ROW_WARPS,
+        )
+        return out, nxt
+
+    def reference(
+        self,
+        routed: torch.Tensor,
+        shared: torch.Tensor,
+        shared_weight: torch.Tensor,
+        residual: torch.Tensor,
+        norm_weight: torch.Tensor,
+        branch_coeff: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """fp64 throughout, rounded at the composition's three rounding points: the branch to
+        the activation dtype, the stream to fp32, the pre-norm to the activation dtype."""
+        branch = (routed.double() + _rmsnorm_fp64(shared, shared_weight, eps)).to(routed.dtype)
+        n = _rmsnorm_fp64(branch, norm_weight, eps)
+        stream = (branch_coeff.double() * n + residual_coeff.double() * residual.double()).float()
+        return stream, _rmsnorm_fp64(stream, next_weight, eps).to(routed.dtype)
+
+    def is_valid(
+        self,
+        routed: torch.Tensor,
+        shared: torch.Tensor,
+        shared_weight: torch.Tensor,
+        residual: torch.Tensor,
+        norm_weight: torch.Tensor,
+        branch_coeff: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
+        eps: float,
+    ) -> None:
+        assert residual.dtype == torch.float32 and residual.is_contiguous(), (
+            "the residual stream is a contiguous fp32 [T, H]"
+        )
+        assert routed.dtype == shared.dtype and routed.dtype != torch.float32, (
+            "routed and shared arrive in the activation dtype: the kernel rounds their sum to "
+            "the dtype it reads `routed` in"
+        )
+        assert routed.shape == residual.shape and shared.shape == residual.shape
+        assert routed.is_contiguous() and shared.is_contiguous(), (
+            "each is a contiguous row range: the kernel indexes it by row"
+        )
+        for name, weight in (
+            ("shared_weight", shared_weight),
+            ("norm_weight", norm_weight),
+            ("next_weight", next_weight),
+            ("branch_coeff", branch_coeff),
+            ("residual_coeff", residual_coeff),
+        ):
+            assert weight.dtype == torch.float32, f"{name} is fp32"
+
+
+ergo_prenorm = ErgoPrenorm()
+ergo_gated_residual = ErgoGatedResidual()
+ergo_feed_forward_join = ErgoFeedForwardJoin()

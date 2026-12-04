@@ -23,8 +23,8 @@ class Allgather(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
 
-    # deepseek-r1 at dep4 and the gpt-oss default target under attention DP
-    # are the callers, and both always pass `sizes=None`: each pads every rank
+    # deepseek-r1 at dep4, the gpt-oss default target and the ergo default
+    # target under attention DP are the callers, and all pass `sizes=None`: each pads every rank
     # to a common height first, so the ragged form the op also supports is
     # not something a shipped target reaches. Row counts span what an
     # attention-DP rank feeds its expert-parallel MoE call, from one decode
