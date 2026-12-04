@@ -36,14 +36,14 @@ def _entry():
     return _mod().k3_mla_decode_fp8
 
 
-def _inputs(spec, gen):
+def _inputs(spec, gen, *, bounds=None):
     """The call's arguments, laid out as ``mla.fp8_mla_decode`` hands them over: views of one FP8
     query buffer ``[B, S_q, H, 576]``, of one page pool ``[pages, 128, 576]`` and of the BF16
     output ``[B, S_q, H, 512]``; the page table a transposed ``[B, max_pages]`` view."""
     mod = _mod()
     heads, batch, s_q = spec["heads"], spec["requests"], spec["seq_len_q"]
     kv_lens = spec["kv_lens"]
-    assert len(kv_lens) == batch and min(kv_lens) >= s_q
+    assert len(kv_lens) == batch and min(kv_lens) >= (1 if bounds is not None else s_q)
     dev = "cuda"
     pages_per_req = [-(-n // PAGE) for n in kv_lens]
     num_pages = sum(pages_per_req) + 3
@@ -62,9 +62,10 @@ def _inputs(spec, gen):
     cache_seqs = torch.tensor(kv_lens, dtype=torch.int32, device=dev)
     kv_bounds = stats = None
     if spec["helix"]:
-        # Per-token rank-local bounds of a verify group, inside the kernel's admitted range
-        # [max(0, K - S_q), K] (``mla_decode_fp8.py``'s own check): causal, every odd token one shorter.
-        bounds = [n - (s_q - 1 - t) - (t % 2) for n in kv_lens for t in range(s_q)]
+        if bounds is None:
+            # Per-token rank-local bounds of a verify group, inside the kernel's admitted range
+            # [max(0, K - S_q), K] (``mla_decode_fp8.py``'s own check): causal, every odd token one shorter.
+            bounds = [n - (s_q - 1 - t) - (t % 2) for n in kv_lens for t in range(s_q)]
         kv_bounds = torch.tensor(bounds, dtype=torch.int32, device=dev)
         stats = torch.full((batch * s_q, heads, 2), float("nan"), device=dev)
     plan = None
@@ -133,3 +134,47 @@ def test_certified_cells(cell, certifying):  # noqa: F811 — fixture by name
         lse = stats[..., 0] + torch.log(stats[..., 1])
         ref_lse = ref_stats[..., 0] + torch.log(ref_stats[..., 1])
         torch.testing.assert_close(lse, ref_lse, rtol=0.0, atol=2.0**-4)
+
+
+def test_helix_mixed_zero_and_positive_kv_bounds(certifying):  # noqa: F811 — fixture by name
+    """A Helix verify group crossing a CP page boundary can carry zero local KV for early tokens
+    and positive local KV for later ones: the reference emits the neutral contribution (zero output
+    and ``(-inf, 0)`` stats) on empty rows, and sanitizing those rows matches the reference."""
+    op = _entry()
+    certifying(op)
+    spec = {"heads": 96, "requests": 1, "seq_len_q": 8, "kv_lens": [4], "helix": True, "plan": True}
+    bounds = [0, 0, 0, 0, 1, 2, 3, 4]
+    gen = torch.Generator(device="cuda").manual_seed(0x4B30F8)
+    args, out, stats = _inputs(spec, gen, bounds=bounds)
+    op(*args)
+    torch.cuda.synchronize()
+    ref_o, ref_stats = op.reference(*args)
+
+    assert stats is not None and ref_stats is not None
+    empty = torch.tensor([b == 0 for b in bounds], device=out.device)
+    live = ~empty
+
+    ref_bsh = ref_o.permute(3, 2, 0, 1).reshape(-1, spec["heads"], LATENT)
+    out_bsh = out.view(-1, spec["heads"], LATENT)
+
+    assert (ref_bsh[empty] == 0).all()
+    assert torch.isneginf(ref_stats[empty, :, 0]).all()
+    assert (ref_stats[empty, :, 1] == 0).all()
+    assert torch.isneginf(stats[empty, :, 0]).all()
+    assert (stats[empty, :, 1] == 0).all()
+
+    sanitized_out = out_bsh.masked_fill(empty[:, None, None], 0.0)
+    assert torch.isfinite(sanitized_out).all()
+    assert_within_ulp(
+        sanitized_out.reshape(-1, LATENT),
+        ref_bsh.reshape(-1, LATENT),
+        element_ulp=2,
+        rms_ulp=1,
+        ulp=2.0**-4,
+    )
+
+    assert torch.isfinite(stats[live]).all()
+    assert (stats[live, :, 1] > 0).all()
+    lse = stats[live, :, 0] + torch.log(stats[live, :, 1])
+    ref_lse = ref_stats[live, :, 0] + torch.log(ref_stats[live, :, 1])
+    torch.testing.assert_close(lse, ref_lse, rtol=0.0, atol=2.0**-4)
