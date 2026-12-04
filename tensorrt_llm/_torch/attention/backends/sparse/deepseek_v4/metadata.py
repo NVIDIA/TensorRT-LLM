@@ -11,6 +11,7 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import get_cache_levels_reader
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsa import cache_levels_of
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsv4 import (
     Dsv4CacheLevelsBatch,
     Dsv4CacheLevelsRead,
@@ -815,7 +816,7 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
 
         # For block offsets
         self.prepare_for_block_tables()
-        cache_levels = getattr(self, "cache_levels", None)
+        cache_levels = cache_levels_of(self)
         if cache_levels is not None:
             # Cache levels: the page table of the blocks that are in the read-in-place level.
             cache_levels.prepare(self, kv_lens)
