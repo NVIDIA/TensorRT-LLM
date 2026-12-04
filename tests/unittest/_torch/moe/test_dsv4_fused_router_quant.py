@@ -786,6 +786,20 @@ def test_fused_router_quant_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch
             sentinel_sf,
             count_flag=torch.ones(1, dtype=torch.int32, device="cuda"),
         )
+    with pytest.raises(ValueError, match="live_row_word"):
+        frq.fused_router_gemm_quant_route(
+            x_lg,
+            weight_lg,
+            bias_lg,
+            gs_lg,
+            TOP_K,
+            ROUTED_SCALING_FACTOR,
+            sentinel_ids,
+            sentinel_w,
+            sentinel_fp4,
+            sentinel_sf,
+            live_row_word=torch.ones(1, dtype=torch.int32, device="cuda"),
+        )
 
     # Resident cluster query honors sm_reserve() and fails closed on capture miss.
     from tensorrt_llm._torch.cute_dsl_utils import set_sm_reserve, sm_reserve
@@ -913,3 +927,50 @@ def test_deepseek_v4_gate_defers_to_fused_router_quant(monkeypatch: pytest.Monke
         torch.float32,
     )
     assert calls == [True]
+
+    # live_row_word drops padding-request rows in staged_ids/weights while keeping returned ids.
+    from tensorrt_llm._torch.moe import live_rows
+
+    bucket_rows = num_tokens + 512
+    staged_ids = torch.empty((bucket_rows, TOP_K), dtype=torch.int64, device="cuda")
+    staged_w = torch.empty((bucket_rows, TOP_K), dtype=torch.float32, device="cuda")
+    staged_fp4 = torch.empty((bucket_rows, HIDDEN_SIZE // 2), dtype=torch.uint8, device="cuda")
+    staged_sf = torch.empty((bucket_rows, HIDDEN_SIZE // 16), dtype=torch.uint8, device="cuda")
+    word = torch.tensor([live_rows.encode(2, 4)], dtype=torch.int32, device="cuda")
+    calls.clear()
+    got_ids, got_w, _, _, _ = dsv4_route_nvfp4_quant(
+        deferred,
+        gate.e_score_correction_bias,
+        x,
+        global_scale,
+        TOP_K,
+        ROUTED_SCALING_FACTOR,
+        torch.float32,
+        staged=(staged_ids, staged_w, staged_fp4, staged_sf),
+        live_row_word=word,
+    )
+    assert calls == [True]
+    live_n = num_tokens // 2
+    assert (got_ids[live_n:] >= 0).all()
+    assert (staged_ids[:live_n] == got_ids[:live_n].to(torch.int64)).all()
+    assert (staged_ids[live_n:] == -1).all()
+    assert (got_w[live_n:] == 0.0).all()
+    assert (staged_w[live_n:] == 0.0).all()
+
+    word.fill_(live_rows.NO_ROWS)
+    calls.clear()
+    got_ids_zero, got_w_zero, _, _, _ = dsv4_route_nvfp4_quant(
+        deferred,
+        gate.e_score_correction_bias,
+        x,
+        global_scale,
+        TOP_K,
+        ROUTED_SCALING_FACTOR,
+        torch.float32,
+        staged=(staged_ids, staged_w, staged_fp4, staged_sf),
+        live_row_word=word,
+    )
+    assert calls == [True]
+    assert (got_ids_zero >= 0).all()
+    assert (staged_ids == -1).all()
+    assert (got_w_zero == 0.0).all()

@@ -636,6 +636,7 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
         has_count: bool = False,
         has_count_mask: bool = False,
         has_unrouted: bool = False,
+        has_drop_rows: bool = False,
         use_pdl: bool = True,
     ) -> None:
         self.hidden_size = hidden_size
@@ -652,6 +653,7 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
         self.has_count = has_count
         self.has_count_mask = has_count_mask
         self.has_unrouted = has_unrouted
+        self.has_drop_rows = has_drop_rows
         self.use_pdl = use_pdl
         self.k_tiles = hidden_size // self.BK
         assert self.k_tiles % (2 * self.STAGES) == 0, (
@@ -685,6 +687,7 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
         count_rows_len: Int32,
         count_row_offset: Int32,
         unrouted_ptr: Int64,
+        live_word_ptr: Int64,
         num_rows: Int32,
         bucket_rows: Int32,
         max_clusters: Int32,
@@ -782,6 +785,7 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
             count_rows_len,
             count_row_offset,
             unrouted_ptr,
+            live_word_ptr,
             num_rows,
             bucket_rows,
             num_cl,
@@ -829,6 +833,7 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
         count_rows_len: Int32,
         count_row_offset: Int32,
         unrouted_ptr: Int64,
+        live_word_ptr: Int64,
         num_rows: Int32,
         bucket_rows: Int32,
         num_cl: Int32,
@@ -1321,6 +1326,21 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                                         _atomic_add_global_i32(
                                             count_hist_ptr + Int64(my_expert) * Int64(4), Int32(1)
                                         )
+                                drop_row = Int32(0)
+                                if const_expr(self.has_drop_rows):
+                                    word = _ld_global_nc_i32(live_word_ptr)
+                                    real = word & Int32(0xFFFF)
+                                    requests = (word >> Int32(16)) & Int32(0xFFFF)
+                                    divisor = cutlass.max(requests, Int32(1))
+                                    live_n = cutlass.select_(
+                                        num_rows % divisor == Int32(0),
+                                        num_rows // divisor * real,
+                                        num_rows,
+                                    )
+                                    live_n = cutlass.select_(real < requests, live_n, num_rows)
+                                    live_n = cutlass.select_(requests == Int32(0), Int32(0), live_n)
+                                    if g_row >= live_n:
+                                        drop_row = Int32(1)
                                 if const_expr(self.staged):
                                     bucket_id = my_expert
                                     if const_expr(self.replicas):
@@ -1343,6 +1363,9 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                                         bucket_id = _ld_global_nc_i32(
                                             slot_table_ptr + Int64(my_expert) * Int64(4)
                                         )
+                                    if const_expr(self.has_drop_rows):
+                                        if drop_row != Int32(0):
+                                            bucket_id = Int32(-1)
                                     if const_expr(self.staged_i64):
                                         _st_global_i64(
                                             staged_ids_ptr + off_el * Int64(8), Int64(bucket_id)
@@ -1357,6 +1380,9 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                                     rounding=cute.math.RoundingMode.NEAREST_EVEN,
                                 )
                                 wt = _mul_rn_f32(wt, Float32(self.routed_scaling_factor))
+                                if const_expr(self.has_drop_rows):
+                                    if drop_row != Int32(0):
+                                        wt = Float32(0.0)
                                 if const_expr(self.weights_bf16):
                                     _st_global_bf16(weights_ptr + off_el * Int64(2), wt)
                                 else:
@@ -1512,6 +1538,7 @@ def _get_v4_compiled(
     has_count: bool,
     has_count_mask: bool,
     has_unrouted: bool,
+    has_drop_rows: bool,
     use_pdl: bool,
     *,
     device: Optional[torch.device] = None,
@@ -1531,6 +1558,7 @@ def _get_v4_compiled(
         has_count,
         has_count_mask,
         has_unrouted,
+        has_drop_rows,
         use_pdl,
     )
     fn = _V4_COMPILED_CACHE.get(key)
@@ -1552,6 +1580,7 @@ def _get_v4_compiled(
             has_count=has_count,
             has_count_mask=has_count_mask,
             has_unrouted=has_unrouted,
+            has_drop_rows=has_drop_rows,
             use_pdl=use_pdl,
         )
         fp = cute.runtime.make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16)
@@ -1576,6 +1605,7 @@ def _get_v4_compiled(
             Int64(0),
             Int32(0),
             Int32(0),
+            Int64(0),
             Int64(0),
             Int32(256),
             Int32(256),
@@ -1616,6 +1646,7 @@ def prewarm(
     has_count: bool = False,
     has_count_mask: bool = False,
     has_unrouted: bool = False,
+    has_drop_rows: bool = False,
     use_pdl: bool = True,
     device: Optional[torch.device] = None,
 ) -> bool:
@@ -1640,6 +1671,7 @@ def prewarm(
             has_count,
             has_count_mask,
             has_unrouted,
+            has_drop_rows,
             use_pdl,
             device=device,
         )
@@ -1671,6 +1703,7 @@ def fused_router_gemm_quant_route(
     unrouted_u8: Optional[torch.Tensor] = None,
     use_pdl: bool = True,
     shared_nvfp4_sf: Optional[torch.Tensor] = None,
+    live_row_word: Optional[torch.Tensor] = None,
     *,
     min_rows: int = FUSED_ROUTER_MIN_ROWS,
 ) -> bool:
@@ -1701,6 +1734,9 @@ def fused_router_gemm_quant_route(
         use_pdl: Launch with CUDA programmatic dependent launch (PDL) wait/release.
         shared_nvfp4_sf: Optional 1B-element CUDA 128x4 swizzled NVFP4 scales (mutually exclusive
             with MXFP8 outputs).
+        live_row_word: Optional 1-element int32 CUDA live-row word (``moe/live_rows.py``, requires
+            ``staged_ids``); padding-request rows past live rows get staged id ``-1`` and weight
+            ``0.0`` while returned ``ids`` keep their picks.
         min_rows: Minimum ``M`` threshold to launch the fused kernel.
 
     Returns:
@@ -1715,6 +1751,8 @@ def fused_router_gemm_quant_route(
         raise ValueError("shared_nvfp4_sf cannot be combined with MXFP8 outputs (x_fp8_u8 / x_sf8)")
     if (slot_of_expert is not None or replicas) and staged_ids is None:
         raise ValueError("slot_of_expert / replicas requires staged_ids")
+    if live_row_word is not None and staged_ids is None:
+        raise ValueError("live_row_word requires staged_ids")
     if (
         count_flag is not None or count_bound is not None or count_rows is not None
     ) and count_hist is None:
@@ -1845,6 +1883,14 @@ def fused_router_gemm_quant_route(
         or not unrouted_u8.is_contiguous()
     ):
         return False
+    has_drop_rows = staged and (live_row_word is not None)
+    if has_drop_rows and (
+        live_row_word.device != dev
+        or live_row_word.dtype != torch.int32
+        or live_row_word.numel() != 1
+        or not live_row_word.is_contiguous()
+    ):
+        return False
     max_clusters = _max_clusters_for_device(dev)
     if max_clusters <= 0:
         return False
@@ -1864,6 +1910,7 @@ def fused_router_gemm_quant_route(
         has_count,
         has_count_mask,
         has_unrouted,
+        has_drop_rows,
         use_pdl,
         device=dev,
     )
@@ -1893,6 +1940,7 @@ def fused_router_gemm_quant_route(
         Int32(0 if not has_count_mask else int(count_rows.shape[0])),
         Int32(int(count_row_offset)),
         Int64(0 if not has_unrouted else unrouted_u8.data_ptr()),
+        Int64(0 if not has_drop_rows else live_row_word.data_ptr()),
         Int32(m),
         Int32(bucket_rows),
         Int32(max_clusters),

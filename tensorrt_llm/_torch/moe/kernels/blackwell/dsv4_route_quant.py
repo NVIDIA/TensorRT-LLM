@@ -1476,6 +1476,7 @@ def dsv4_route_nvfp4_quant(
                 count_rows=count_rows,
                 count_row_offset=int(count_row_offset),
                 use_pdl=bool(TRTLLM_ENABLE_PDL),
+                live_row_word=None if live_row_word is None else live_row_word.view(1),
             )
         ):
             if staged is not None:
