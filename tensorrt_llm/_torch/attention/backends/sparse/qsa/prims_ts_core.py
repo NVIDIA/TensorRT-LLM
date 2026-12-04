@@ -228,10 +228,14 @@ def _run_abi(run_args) -> tuple:
 
 
 class _Plan:
-    __slots__ = ("wrapper", "abi")
+    __slots__ = ("wrapper", "workspace", "abi")
 
-    def __init__(self, wrapper) -> None:
+    def __init__(self, wrapper, workspace: torch.Tensor) -> None:
         self.wrapper = wrapper
+        # The wrapper owns this storage: its split-KV partials, statistics and
+        # completion counters are laid out for this plan's geometry, and CUDA
+        # graphs captured with it replay against these addresses.
+        self.workspace = workspace
         # Run ABI of the last validated launch; None until one succeeds.
         self.abi: tuple | None = None
 
@@ -239,24 +243,10 @@ class _Plan:
 class _PrimsTSSparseCore:
     def __init__(self) -> None:
         self._plans: dict[tuple, _Plan] = {}
-        self._workspace: torch.Tensor | None = None
-        # Graphs captured before a growth keep the old buffer's address.
-        self._retired_workspaces: list[torch.Tensor] = []
         self._qo_indptr: dict[tuple, torch.Tensor] = {}
         self._qo_indptr_key: tuple | None = None
         self._qo_indptr_buffer_key: tuple | None = None
         self._lock = threading.Lock()
-
-    def _workspace_for(self, nbytes: int, device: torch.device) -> torch.Tensor:
-        ws = self._workspace
-        if ws is None or ws.device != device or ws.numel() < nbytes:
-            # Plans bind typed views into the workspace; growth invalidates them.
-            self._plans.clear()
-            if ws is not None:
-                self._retired_workspaces.append(ws)
-            ws = torch.zeros(nbytes, dtype=torch.uint8, device=device)
-            self._workspace = ws
-        return ws
 
     def _route_offsets(
         self,
@@ -417,7 +407,10 @@ class _PrimsTSSparseCore:
                     kv_block_size=_KV_BLOCK_SIZE,
                     split_kv=split_kv,
                 )
-                workspace = self._workspace_for(nbytes, q.device)
+                # One workspace per plan. A shared buffer lets plans of different
+                # split layouts (one per captured batch size) overwrite each other's
+                # split-KV counters and partials between graph replays.
+                workspace = torch.zeros(nbytes, dtype=torch.uint8, device=q.device)
                 wrapper = wrapper_cls()
                 wrapper.plan(
                     num_routes,
@@ -437,7 +430,7 @@ class _PrimsTSSparseCore:
                     kv_dtype=k_cache.dtype,
                     out_dtype=out_dtype,
                 )
-                plan = self._plans[key] = _Plan(wrapper)
+                plan = self._plans[key] = _Plan(wrapper, workspace)
             wrapper = plan.wrapper
             run_out = out.view_as(route_q) if is_decode else out
             run_args = (

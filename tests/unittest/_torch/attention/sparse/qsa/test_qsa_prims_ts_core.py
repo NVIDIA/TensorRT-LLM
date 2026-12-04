@@ -315,7 +315,7 @@ def test_repeat_runs_skip_wrapper_validation() -> None:
         page_size=PAGE_SIZE, max_seq_len_kv=CONTEXT, softmax_scale=HEAD_DIM**-0.5, is_decode=False
     )
     cases = [_make_case([36, 92], seed=60 + i) for i in range(2)]
-    # 192 rows need a larger workspace, which drops every plan.
+    # 192 rows are another plan with its own workspace; the first plan stays.
     larger = _make_case([40, 100], seed=70)
     # One K/V cache for every call, so the cases share a plan key.
     k_cache, v_cache, block_table = cases[0][1], cases[0][2], cases[0][3]
@@ -377,10 +377,10 @@ def test_repeat_runs_skip_wrapper_validation() -> None:
     finally:
         wrapper_cls.run = original
     torch.cuda.synchronize()
-    # Validate once per plan and ABI: a repeat skips, a new plan key, a plan
-    # rebuilt after workspace growth, a changed ABI, a rejected binding and a
-    # failed launch each validate again.
-    assert validated == [True, False, True, True, True, False, True, True, True, False]
+    # Validate once per plan and ABI: a repeat skips, also after another plan ran;
+    # a new plan key, a changed ABI, a rejected binding and a failed launch each
+    # validate again.
+    assert validated == [True, False, True, False, True, False, True, True, True, False]
 
 
 def test_auto_gates_small_decode_batches() -> None:
@@ -537,6 +537,68 @@ def test_decode_graph_capture_replay(kv_dtype) -> None:
     assert torch.equal(out, eager)
 
 
+def test_decode_graph_replay_after_other_batch_plans(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A captured decode graph stays exact after plans for other batch sizes run.
+
+    Decode plans of different row counts may choose different split-KV layouts, as
+    the CUDA-graph batches of a server do. Each plan owns its workspace, so a later
+    plan cannot overwrite the split counters and partials a captured graph replays
+    against.
+    """
+    _requires_prims_ts()
+    core = prims_ts_core._PrimsTSSparseCore()
+    monkeypatch.setattr(prims_ts_core, "_CORE", core)
+    q, k_cache, v_cache, block_table, block_ids, request_indices, positions, _, _ = _make_case(
+        [1] * 8, seed=23
+    )
+    kwargs = dict(
+        page_size=PAGE_SIZE, max_seq_len_kv=CONTEXT, softmax_scale=HEAD_DIM**-0.5, is_decode=True
+    )
+    out = torch.empty_like(q)
+    _sparse_gqa(
+        q, k_cache, v_cache, block_table, block_ids, request_indices, positions, out=out, **kwargs
+    )
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _sparse_gqa(
+            q,
+            k_cache,
+            v_cache,
+            block_table,
+            block_ids,
+            request_indices,
+            positions,
+            out=out,
+            **kwargs,
+        )
+    for rows in (2, 3, 4, 5, 6, 7):
+        _sparse_gqa(
+            q[:rows],
+            k_cache,
+            v_cache,
+            block_table[:rows],
+            block_ids[:rows],
+            request_indices[:rows],
+            positions[:rows],
+            **kwargs,
+        )
+    assert len(core._plans) == 7
+    # Each plan owns its workspace: a shared buffer let a plan with larger partials
+    # overwrite another plan's split counters between graph replays.
+    workspaces = {plan.workspace.data_ptr() for plan in core._plans.values()}
+    assert len(workspaces) == len(core._plans)
+    q.copy_(torch.randn_like(q, dtype=torch.float32).to(q.dtype))
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    eager = _sparse_gqa(
+        q, k_cache, v_cache, block_table, block_ids, request_indices, positions, **kwargs
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out, eager)
+
+
 def test_decode_rows_get_exact_plans(monkeypatch: pytest.MonkeyPatch) -> None:
     _requires_prims_ts()
     core = prims_ts_core._PrimsTSSparseCore()
@@ -548,7 +610,6 @@ def test_decode_rows_get_exact_plans(monkeypatch: pytest.MonkeyPatch) -> None:
     q, k_cache, v_cache, block_table, block_ids, request_indices, positions, selected, metadata = (
         _make_case([1] * 5, seed=7)
     )
-    # Run the larger decode first: workspace growth clears the active plan cache.
     out = _sparse_gqa(
         q, k_cache, v_cache, block_table, block_ids, request_indices, positions, **kwargs
     )
