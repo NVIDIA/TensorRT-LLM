@@ -22,7 +22,7 @@ import time
 import traceback
 import uuid
 import weakref
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Lock, RLock
@@ -1805,13 +1805,19 @@ class AwaitResponseHelper:
 
     def handle_for_ipc_batched(self, responses: List[tllm.Response]) -> None:
         ''' Perform the IPC in batch explicitly. '''
+        prepared_fallback: list[object] = []
+        record_pickle_published: Optional[Callable[[object, Sequence[object]],
+                                                   None]] = None
         if self.serve_engine_wire_mode != "off":
-            from .zmq_wire.worker_bridge import worker_publish_responses
+            from .zmq_wire.worker_bridge import (
+                record_pickle_published_responses, worker_publish_responses)
+            record_pickle_published = record_pickle_published_responses
             if worker_publish_responses(
                     self.worker,
                     responses,
                     mode=self.serve_engine_wire_mode,
-                    enable_postproc=self.enable_postprocprocess_parallel):
+                    enable_postproc=self.enable_postprocprocess_parallel,
+                    fallback_responses_out=prepared_fallback):
                 return
         postproc_batches = [
             []
@@ -1828,31 +1834,39 @@ class AwaitResponseHelper:
         # requests, which the proxy drops once it has seen the final.
         packed = []
 
-        for response in responses:
+        if prepared_fallback:
+            for prepared_rsp in prepared_fallback:
+                _send_rsp(self.worker,
+                          prepared_rsp,
+                          postproc_batches=postproc_batches,
+                          rsp_batch=rsp_batch)
+        else:
+            for response in responses:
 
-            if isinstance(response, PackedResponses):
-                packed.append(response)
-                continue
+                if isinstance(response, PackedResponses):
+                    packed.append(response)
+                    continue
 
-            if isinstance(response, ErrorResponse):
-                pass  # send ErrorResponse directly
-            elif _drop_refused_response(self.worker, response):
-                continue
-            elif self.worker._has_background_error():
-                release_undelivered_response(response)
-                response = self.worker._create_error_response(response)
-            elif response.has_error():
-                # Convert to ErrorResponse, because tllm.Response cannot be
-                # serialized when it has error.
-                response = ErrorResponse(response.client_id, response.error_msg,
-                                         response.request_id)
-            else:
-                response = _maybe_wrap_response(self.worker, response)
+                if isinstance(response, ErrorResponse):
+                    pass  # send ErrorResponse directly
+                elif _drop_refused_response(self.worker, response):
+                    continue
+                elif self.worker._has_background_error():
+                    release_undelivered_response(response)
+                    response = self.worker._create_error_response(response)
+                elif response.has_error():
+                    # Convert to ErrorResponse, because tllm.Response cannot be
+                    # serialized when it has error.
+                    response = ErrorResponse(response.client_id,
+                                             response.error_msg,
+                                             response.request_id)
+                else:
+                    response = _maybe_wrap_response(self.worker, response)
 
-            _send_rsp(self.worker,
-                      response,
-                      postproc_batches=postproc_batches,
-                      rsp_batch=rsp_batch)
+                _send_rsp(self.worker,
+                          response,
+                          postproc_batches=postproc_batches,
+                          rsp_batch=rsp_batch)
 
         for response in packed:
             # A packed batch has no client_id to shard by: the other ranks pack
@@ -1886,8 +1900,12 @@ class AwaitResponseHelper:
                         bucket_responses_by_frontend(rsp_batch, len(lanes))):
                     if sub_batch:
                         lanes[frontend_id].put(sub_batch)
+                        if record_pickle_published is not None:
+                            record_pickle_published(self.worker, sub_batch)
             else:
                 self.worker.result_queue.put(rsp_batch)
+                if record_pickle_published is not None:
+                    record_pickle_published(self.worker, rsp_batch)
 
 
 def pack_final_responses(
@@ -1990,8 +2008,8 @@ def _compute_pytorch_prompt_logprobs(
             logprob_params.prompt_logprobs_simple_format))
         if generation_result._streaming:
             generation_result._cached_prompt_logprobs = logprobs_result.prompt
-            generation_result._cached_prompt_logprobs_first_token = int(
-                first_generation_token[0])
+            setattr(generation_result, "_cached_prompt_logprobs_first_token",
+                    int(first_generation_token[0]))
         return logprobs_result
 
     logprobs_result = compute_prompt_logprobs(
@@ -2002,8 +2020,8 @@ def _compute_pytorch_prompt_logprobs(
     )
     if generation_result._streaming:
         generation_result._cached_prompt_logprobs = logprobs_result.prompt
-        generation_result._cached_prompt_logprobs_first_token = int(
-            first_generation_token[0])
+        setattr(generation_result, "_cached_prompt_logprobs_first_token",
+                int(first_generation_token[0]))
 
     return logprobs_result
 

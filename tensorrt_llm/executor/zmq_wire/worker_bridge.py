@@ -22,6 +22,7 @@ Process-wide counters (``get_global_wire_stats``) are appended as one JSON line 
 from __future__ import annotations
 
 import atexit
+import contextlib
 import dataclasses
 import datetime
 import fcntl
@@ -99,6 +100,7 @@ _RECOVERABLE_ENCODE_ERRORS = (
     StrictProtoWireError,
     OverflowError,
     struct.error,
+    OSError,
 )
 
 
@@ -109,7 +111,7 @@ class _PublishHelpers:
     base_worker_mod: types.ModuleType
     error_response_cls: Callable[[int, str, int], object]
     packed_responses_cls: type[object]
-    response_wrapper_cls: type[object]
+    response_wrapper_cls: Callable[[object, object, object], object]
     frontend_lane_index: Callable[[int, int], int]
 
 
@@ -231,17 +233,38 @@ def clear_client_wire_state(worker: object, cid: int) -> None:
         _clear_client_prompt_lp_state_locked(worker_key, int(cid))
 
 
-def _is_single_sequence_request(worker_results: object, cid: int) -> bool:
-    """Return True when ``cid`` is known to be a single-sequence or beam-search request."""
+# Sentinel returned by _lookup_worker_result when cid is absent from worker._results,
+# distinguishing an untracked client ID from a tracked prefill-only entry stored as None.
+_UNTRACKED = object()
+
+
+def _lookup_worker_result(worker: object, cid: int) -> object:
+    """Return ``worker._results[cid]`` under ``worker._results_lock``, or ``_UNTRACKED``."""
+    worker_results = getattr(worker, "_results", None)
     if not isinstance(worker_results, Mapping):
+        return _UNTRACKED
+    results_lock = getattr(worker, "_results_lock", None)
+    if isinstance(results_lock, contextlib.AbstractContextManager):
+        with results_lock:
+            return worker_results.get(cid, _UNTRACKED)
+    return worker_results.get(cid, _UNTRACKED)
+
+
+def _is_single_sequence_result(gen_res: object) -> bool:
+    """Return True when a tracked result belongs to a single-sequence or beam-search request."""
+    if gen_res is _UNTRACKED or gen_res is None:
         return False
-    gen_res = worker_results.get(cid)
-    sp = getattr(gen_res, "sampling_params", None) if gen_res is not None else None
+    sp = getattr(gen_res, "sampling_params", None)
     if sp is None:
         return False
     return bool(getattr(sp, "use_beam_search", False)) or (
         int(getattr(sp, "n", 1) or 1) <= 1 and int(getattr(sp, "best_of", 1) or 1) <= 1
     )
+
+
+def _is_single_sequence_request(worker: object, cid: int) -> bool:
+    """Return True when ``cid`` is known to be a single-sequence or beam-search request."""
+    return _is_single_sequence_result(_lookup_worker_result(worker, cid))
 
 
 def _inspect_result_no_mutate(res: object) -> object:
@@ -1144,7 +1167,7 @@ def worker_decode_raw_frame(
                 handles.append(ih)
         if cb.all and worker is not None:
             results_lock = getattr(worker, "_results_lock", None)
-            if results_lock is not None:
+            if isinstance(results_lock, contextlib.AbstractContextManager):
                 with results_lock:
                     active_results = list(getattr(worker, "_results", None) or ())
                     active_req_ids = list(getattr(worker, "_client_id_to_request_id", None) or ())
@@ -1183,11 +1206,8 @@ def _decode_and_reconstruct_or_error(req_proto: ProtoMessage, worker: object) ->
         RequestError,
         StrictProtoWireError,
         DecodeError,
-        AttributeError,
         ValueError,
         TypeError,
-        KeyError,
-        IndexError,
         OverflowError,
         struct.error,
         OSError,
@@ -1198,6 +1218,9 @@ def _decode_and_reconstruct_or_error(req_proto: ProtoMessage, worker: object) ->
         unlink_untracked_shm(shm_locations_in(req_proto))
         logger.error("Failed to decode/rebuild serve_engine.v1 request %s: %s", handle, exc)
         return ErrorResponse(handle, f"Invalid request: {exc}", handle)
+    except BaseException:
+        unlink_untracked_shm(shm_locations_in(req_proto))
+        raise
 
 
 def _unsupported_response_reason(worker: object, response: object) -> Optional[str]:
@@ -1218,21 +1241,31 @@ def _unsupported_response_reason(worker: object, response: object) -> Optional[s
     if worker._has_background_error():
         return None
     res = getattr(response, "result", None)
-    worker_results = getattr(worker, "_results", None)
     raw_cid = getattr(response, "client_id", None)
     cid = 0 if raw_cid is None else int(raw_cid)
     res_dict = getattr(res, "__dict__", None)
     is_ser_cpp = isinstance(res_dict, dict) and isinstance(res_dict.get("_result"), bytes)
-    if is_ser_cpp and not _is_single_sequence_request(worker_results, cid):
-        # Skip deserializing non-final serialized C++ results unless the request is disaggregated:
-        # only context-phase disaggregated requests can produce context_phase_params on a
-        # non-final sequence chunk.
-        gen_res = worker_results.get(cid) if worker_results is not None else None
-        gen_req = getattr(gen_res, "_generation_request", None) if gen_res is not None else None
-        may_carry_disagg_cpp = (
-            gen_req is None or getattr(gen_req, "disaggregated_params", None) is not None
-        )
-        reason = unsupported_result_reason(res, allow_non_final_serialized_cpp=may_carry_disagg_cpp)
+    if is_ser_cpp:
+        gen_res = _lookup_worker_result(worker, cid)
+        if not _is_single_sequence_result(gen_res):
+            # Skip deserializing non-final serialized C++ results unless the request may be
+            # disaggregated: only context-phase disaggregated requests can produce
+            # context_phase_params on a non-final sequence chunk. Tracked prefill-only requests
+            # stored as None have no GenerationResult and stay on the zero-deserialize fast path.
+            if gen_res is _UNTRACKED:
+                may_carry_disagg_cpp = True
+            elif gen_res is None:
+                may_carry_disagg_cpp = False
+            else:
+                gen_req = getattr(gen_res, "_generation_request", None)
+                may_carry_disagg_cpp = (
+                    gen_req is None or getattr(gen_req, "disaggregated_params", None) is not None
+                )
+            reason = unsupported_result_reason(
+                res, allow_non_final_serialized_cpp=may_carry_disagg_cpp
+            )
+        else:
+            reason = unsupported_result_reason(res)
     else:
         reason = unsupported_result_reason(res)
     if reason is not None:
@@ -1279,7 +1312,7 @@ def _strip_direct_prompt_logprobs_view(
     wrapped: object,
     inner_rsp: object,
     inner_res: object,
-    response_wrapper_cls: type[object],
+    response_wrapper_cls: Callable[[object, object, object], object],
 ) -> object:
     """Return a non-mutating view of ``wrapped`` with ``inner_res.prompt_logprobs`` masked to None."""
     if inner_res is None:
@@ -1335,7 +1368,7 @@ def _has_direct_prompt_logprobs(res: object) -> bool:
 def _get_or_init_stream_state(
     worker_key: int,
     cid: int,
-    worker_results: object,
+    worker: object,
 ) -> _ClientStreamState:
     """Fetch or lazily populate per-request publishing metadata for ``(worker_key, cid)``."""
     with _GLOBAL_LOCK:
@@ -1346,8 +1379,8 @@ def _get_or_init_stream_state(
     is_beam = False
     is_streaming = False
     prompt_len = 0
-    gen_res = worker_results.get(cid) if isinstance(worker_results, Mapping) else None
-    if gen_res is not None:
+    gen_res = _lookup_worker_result(worker, cid)
+    if gen_res is not _UNTRACKED and gen_res is not None:
         sp = getattr(gen_res, "sampling_params", None)
         if sp is not None:
             is_beam = bool(getattr(sp, "use_beam_search", False))
@@ -1504,22 +1537,122 @@ def _rollback_encode_counters_locked(lane_seqs: Mapping[int, int], iter_num: int
         _WORKER_ITER_COUNTER = iter_num - 1
 
 
+def record_pickle_published_responses(
+    worker: object,
+    responses: Sequence[object],
+) -> None:
+    """Advance streaming token counts after a pickle-fallback batch is published.
+
+    In ``auto`` mode a streaming request can publish earlier chunks over protobuf, fall back to
+    pickle on a middle chunk, and resume protobuf on a later chunk. Advancing
+    ``_ClientStreamState.emitted_tokens`` for delivered non-final streaming chunks keeps
+    subsequent ``token_range`` offsets and ``FinalInfo.usage.completion_tokens`` accurate.
+    """
+    if not responses:
+        return
+    helpers = _get_publish_helpers()
+    ErrorResponse = helpers.error_response_cls
+    PackedResponses = helpers.packed_responses_cls
+
+    # Pre-scan terminal responses so clients retired in this batch (whose wire state was
+    # cleared by _pop_result) do not have stale stream state recreated.
+    done_cids: set[int] = set()
+    active_items: list[tuple[int, object, bool]] = []
+    for rsp in responses:
+        if isinstance(rsp, PackedResponses):
+            continue
+        raw_cid = getattr(rsp, "client_id", None)
+        if raw_cid is None:
+            continue
+        cid = int(raw_cid)
+        if isinstance(rsp, ErrorResponse):
+            done_cids.add(cid)
+            continue
+        inner_rsp = getattr(rsp, "_response", rsp)
+        has_error_fn = getattr(inner_rsp, "has_error", None)
+        if callable(has_error_fn) and bool(has_error_fn()):
+            done_cids.add(cid)
+            continue
+        inner_res = getattr(inner_rsp, "result", None)
+        if inner_res is None:
+            continue
+        res_dict = getattr(inner_res, "__dict__", None)
+        is_serialized_cpp = isinstance(res_dict, dict) and isinstance(
+            res_dict.get("_result"), bytes
+        )
+        if type(inner_res) is helpers.llm_result_cls or is_serialized_cpp:
+            assert isinstance(res_dict, dict)
+            is_final_flag = bool(res_dict.get("is_final", False))
+            is_req_done = bool(res_dict.get("is_request_done", is_final_flag))
+        else:
+            is_final_flag = bool(getattr(inner_res, "is_final", False))
+            is_req_done = bool(getattr(inner_res, "is_request_done", is_final_flag))
+        if is_final_flag or is_req_done:
+            done_cids.add(cid)
+            continue
+        active_items.append((cid, inner_res, is_serialized_cpp))
+
+    if not active_items:
+        return
+
+    for cid, inner_res, is_serialized_cpp in active_items:
+        if cid in done_cids:
+            continue
+        existing_key = _worker_state_key(worker, create=False)
+        with _GLOBAL_LOCK:
+            stream_state = _CLIENT_STREAM_STATE.get((existing_key, cid))
+        if stream_state is None:
+            gen_res = _lookup_worker_result(worker, cid)
+            if gen_res is _UNTRACKED or gen_res is None:
+                continue
+            if not bool(getattr(gen_res, "_streaming", False)):
+                continue
+            worker_key = _worker_state_key(worker)
+            stream_state = _get_or_init_stream_state(worker_key, cid, worker)
+        else:
+            worker_key = existing_key
+        if not stream_state.is_streaming:
+            continue
+        if _is_context_done_response(inner_res):
+            continue
+        tok_counts = _extract_response_token_counts(inner_res)
+        if not tok_counts and is_serialized_cpp:
+            inspected = _inspect_result_no_mutate(inner_res)
+            if _is_context_done_response(inspected):
+                continue
+            tok_counts = _extract_response_token_counts(inspected)
+        if not tok_counts:
+            continue
+        with _GLOBAL_LOCK:
+            st = _CLIENT_STREAM_STATE.get((worker_key, cid))
+            if st is not None:
+                for seq_num, n_toks in tok_counts:
+                    if st.is_beam:
+                        st.emitted_tokens[seq_num] = n_toks
+                    else:
+                        st.emitted_tokens[seq_num] = st.emitted_tokens.get(seq_num, 0) + n_toks
+
+
 def worker_publish_responses(
     worker: object,
     responses: Sequence[object],
     *,
     mode: str,
     enable_postproc: bool = False,
+    fallback_responses_out: list[object] | None = None,
 ) -> bool:
     """Publish one batch of rank-0 responses as columnar ServerMessage frames, one per lane.
 
-    Returns False, before touching any state, when the batch must take the pickle path instead:
-    ``mode`` is ``off``; ``auto`` with postprocess workers; ``auto`` with a ``PackedResponses``
-    batch or a response whose disaggregated-serving state or tensor dtype has no serve_engine.v1
-    representation; or a queue without an HMAC key in ``auto``. In ``strict`` mode postprocess
-    workers and ``PackedResponses`` raise StrictProtoWireError, a response with unsupported state
-    fails only its own request (an error response, and the request is aborted), and a queue
-    without an HMAC key raises.
+    Returns False when the batch must take the pickle path instead: ``mode`` is ``off``; ``auto``
+    with postprocess workers; ``auto`` with a ``PackedResponses`` batch or a response whose
+    disaggregated-serving state or tensor dtype has no serve_engine.v1 representation; a queue
+    without an HMAC key in ``auto``; or a recoverable encode error in ``auto``. When falling back
+    after response preparation (``_maybe_wrap_response``), any already-prepared responses are
+    appended to ``fallback_responses_out`` (if supplied) so the caller can send them over pickle
+    without re-wrapping or losing one-shot prompt logprobs. In ``strict`` mode postprocess workers
+    and ``PackedResponses`` raise StrictProtoWireError, a response with unsupported state fails
+    only its own request (an error response, and the request is aborted), and a queue without an
+    HMAC key raises.
     """
     global _WORKER_ITER_COUNTER
     if mode == "off":
@@ -1610,6 +1743,7 @@ def worker_publish_responses(
                     return False
 
     worker_key = _worker_state_key(worker)
+    prepared_in_order: list[object] = []
     by_lane: dict[int, list[object]] = {}
     orig_by_lane: dict[int, list[object]] = {}
     done_cids_by_lane: dict[int, list[int]] = {}
@@ -1627,7 +1761,6 @@ def worker_publish_responses(
     token_updates_by_lane: dict[int, list[tuple[int, int, int]]] = {}
     deferred_tok_cids_by_lane: dict[int, set[int]] = {}
     batch_emitted_tokens: dict[tuple[int, int], int] = {}
-    worker_results = getattr(worker, "_results", None)
     for rsp in responses:
         if isinstance(rsp, ErrorResponse):
             wrapped = rsp
@@ -1646,6 +1779,7 @@ def worker_publish_responses(
             wrapped = ErrorResponse(rsp.client_id, rsp.error_msg, rsp.request_id)
         else:
             wrapped = _maybe_wrap_response(worker, rsp)
+        prepared_in_order.append(wrapped)
 
         raw_cid = getattr(wrapped, "client_id", None)
         cid = 0 if raw_cid is None else int(raw_cid)
@@ -1666,7 +1800,7 @@ def worker_publish_responses(
         else:
             fid = 0
 
-        stream_state = _get_or_init_stream_state(worker_key, cid, worker_results)
+        stream_state = _get_or_init_stream_state(worker_key, cid, worker)
         if stream_state.is_beam:
             beam_cids_by_lane.setdefault(fid, set()).add(cid)
         if stream_state.is_streaming:
@@ -1675,13 +1809,14 @@ def worker_publish_responses(
             prompt_len_by_lane.setdefault(fid, {})[cid] = stream_state.prompt_len
 
         if has_wrapper_prompt_lp or has_direct_prompt_lp:
-            gen_res = worker_results.get(cid) if worker_results is not None else None
+            looked_up = _lookup_worker_result(worker, cid)
+            gen_res = None if looked_up is _UNTRACKED else looked_up
             is_streaming = stream_state.is_streaming or bool(getattr(gen_res, "_streaming", False))
             inspected_res: object = None
             # For single-sequence (n <= 1, best_of <= 1) or beam search, sequence_index is always 0,
             # so avoid deserializing LlmResult._result bytes on streaming chunks 2+ to keep C++
             # encodeStepFast on its zero-deserialize fast path.
-            single_seq = _is_single_sequence_request(worker_results, cid)
+            single_seq = _is_single_sequence_result(looked_up)
             if single_seq:
                 seq_idx = 0
             else:
@@ -1883,9 +2018,7 @@ def worker_publish_responses(
             # early-finishing sequence has is_final=False in __dict__ while is_sequence_final=True
             # in _result; only apply zero-deserialize ctx_chunks suppression to serialized results
             # when the request is known to be single-sequence or beam search.
-            may_be_seq_final = is_serialized_cpp and not _is_single_sequence_request(
-                worker_results, cid
-            )
+            may_be_seq_final = is_serialized_cpp and not _is_single_sequence_request(worker, cid)
             is_non_final = (
                 not is_final_flag
                 and not is_seq_final_flag
@@ -1959,6 +2092,8 @@ def worker_publish_responses(
                         if enc_shm:
                             unlink_untracked_shm(enc_shm)
                     _bump_stat("pickle_fallbacks")
+                    if fallback_responses_out is not None:
+                        fallback_responses_out.extend(prepared_in_order)
                     return False
 
                 # Strict mode: isolate the failing response(s) in this lane and fail only
@@ -2044,11 +2179,6 @@ def worker_publish_responses(
         for _fid, _smsg_bytes, written_shm in encoded_lanes:
             if written_shm:
                 unlink_untracked_shm(written_shm)
-        pop_result = getattr(worker, "_pop_result", None)
-        if callable(pop_result):
-            for done_cids in done_cids_by_lane.values():
-                for cid in done_cids:
-                    pop_result(cid)
         raise
 
     any_lane_sent = False
@@ -2079,11 +2209,6 @@ def worker_publish_responses(
             for _rem_fid, _rem_bytes, rem_shm in encoded_lanes[idx + 1 :]:
                 if rem_shm:
                     unlink_untracked_shm(rem_shm)
-            pop_result = getattr(worker, "_pop_result", None)
-            if callable(pop_result):
-                for rem_fid, _rem_bytes, _rem_shm in unsent_lanes:
-                    for cid in done_cids_by_lane.get(rem_fid, ()):
-                        pop_result(cid)
             raise
         if sent == 0:
             done_cids = done_cids_by_lane.get(fid, ())

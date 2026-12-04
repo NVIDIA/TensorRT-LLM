@@ -61,6 +61,8 @@ class ZeroMqQueue:
         zmq.DEALER: "DEALER",
     }
 
+    _zmq_debug_enabled: bool = False
+    _zmq_thread_id: Optional[int] = None
     _serve_engine_wire_enabled = False
     _serve_engine_wire_strict = False
 
@@ -217,6 +219,15 @@ class ZeroMqQueue:
                 f"Socket created on thread {self._zmq_thread_id}, "
                 f"but accessed from thread {current_thread_id}. "
                 f"ZMQ sockets are not thread-safe!")
+
+    def transfer_thread_ownership(self) -> None:
+        """Clear the recorded owning thread after a full memory barrier (e.g. thread join).
+
+        libzmq permits migrating a socket across threads when synchronized by a
+        full barrier such as ``Thread.join()``. Call this only after the prior
+        owning thread has exited and will no longer touch the socket.
+        """
+        self._zmq_thread_id = None
 
     def poll(self, timeout: int) -> bool:
         """
@@ -463,7 +474,18 @@ class ZeroMqQueue:
                                   hashlib.sha256).digest()
         return data_before_encoding + hmac_signature
 
+    def abandon_on_del(self) -> None:
+        """Suppress socket/context teardown in ``__del__``.
+
+        Use only when another live thread is still blocked on the underlying
+        ZMQ socket past shutdown timeout so GC finalization cannot trigger a
+        cross-thread ``close()``/``term()`` on libzmq.
+        """
+        self._skip_del_close = True
+
     def __del__(self):
+        if getattr(self, "_skip_del_close", False):
+            return
         self.close()
 
     def _prepare_data(self, obj: Any) -> bytes:
@@ -540,6 +562,7 @@ class ZeroMqQueue:
     def send_raw(self, data: bytes) -> None:
         """Send pre-serialized bytes, such as a signed serve_engine.v1 frame."""
         self.setup_lazily()
+        self._check_thread_safety()
         self._send_data(data)
 
     def send_raw_noblock(self,
@@ -571,6 +594,7 @@ class ZeroMqQueue:
             logger.warning(
                 f"Failed to send {len(data)} raw bytes on {self.name}: {exc}")
             return False
+        self._check_thread_safety()
         if timeout_ms is not None:
             if timeout_ms < 0:
                 raise ValueError(f"timeout_ms must be >= 0, got {timeout_ms}")
@@ -591,8 +615,7 @@ class ZeroMqQueue:
                         if remaining_s <= 0:
                             break
                         remaining_ms = max(1, math.ceil(remaining_s * 1000))
-                        events = sock.poll(timeout=remaining_ms,
-                                           flags=zmq.POLLOUT)
+                        events = sock.poll(remaining_ms, zmq.POLLOUT)
                 except AttributeError:
                     logger.warning(
                         f"Failed to send {len(data)} raw bytes on {self.name}: socket is closed"
@@ -800,14 +823,25 @@ class FusedIpcQueue:
             batch = obj if isinstance(obj, list) else [obj]
             self.queue.put(batch)
 
-    def get(self) -> Any:
-        return self.queue.get()
+    def get(self, timeout: Optional[float] = None) -> object:
+        if timeout is None:
+            return self.queue.get()
+        return self.queue.get(timeout=timeout)
 
     @property
     def address(self) -> tuple[str, Optional[bytes]]:
         return self.queue.address
 
+    def abandon_on_del(self) -> None:
+        """Suppress queue teardown in ``__del__`` when a live thread still uses the socket."""
+        self._skip_del_close = True
+        abandon = getattr(self.queue, "abandon_on_del", None)
+        if callable(abandon):
+            abandon()
+
     def __del__(self):
+        if getattr(self, "_skip_del_close", False):
+            return
         self.close()
 
     def print_fuse_stats(self):

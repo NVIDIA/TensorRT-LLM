@@ -34,14 +34,15 @@ import array
 import contextlib
 import dataclasses
 import enum
+import inspect
 import json
-import math
 import struct
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Callable, Collection
-from typing import Iterator, Mapping, Optional, Protocol, Sequence
+from typing import TYPE_CHECKING, Iterator, Mapping, Optional, Protocol, Sequence
 
 from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
@@ -2463,12 +2464,13 @@ class _FallbackLogprob:
     rank: Optional[int] = None
 
 
-try:
-    from tensorrt_llm.executor.logprobs import Logprob as _NativeLogprob
-
-    ZmqLogprob: type[object] = _NativeLogprob
-except ImportError:
-    ZmqLogprob = _FallbackLogprob
+if TYPE_CHECKING:
+    from tensorrt_llm.executor.logprobs import Logprob as ZmqLogprob
+else:
+    try:
+        from tensorrt_llm.executor.logprobs import Logprob as ZmqLogprob
+    except ImportError:
+        ZmqLogprob = _FallbackLogprob
 
 
 def _pick_out_of_topk_fallback(
@@ -2509,16 +2511,18 @@ def _split_logprob_entry(
     """
     chosen_lp = float("nan")
     chosen_rank = 0
+    found_target = False
     raw_items: list[tuple[int, float, int]] = []
     for cid, lp_obj in entry.items():
         cid_i = int(cid)
         lp_val = float(getattr(lp_obj, "logprob", lp_obj))
         rk_val = int(getattr(lp_obj, "rank", 0) or 0)
         if cid_i == target_tid:
+            found_target = True
             chosen_lp = lp_val
             chosen_rank = rk_val
         raw_items.append((cid_i, lp_val, rk_val))
-    if math.isnan(chosen_lp) and raw_items:
+    if not found_target and raw_items:
         fallback = _pick_out_of_topk_fallback(raw_items)
         target_tid = fallback[0]
         chosen_lp = fallback[1]
@@ -3888,7 +3892,9 @@ def _build_frame_rows(
                 (is_streaming_handle or is_non_final_row) and not stream_segs and s_idx == 0
             )
             if emit_extra_gen_tensors:
-                seg_begin = prior_cnt
+                seg_begin = (
+                    row_replace_from if row_replace_from != wc.NO_REPLACE_FROM else prior_cnt
+                )
                 seg_end = seg_begin + len(toks)
                 stream_gen_logits = getattr(res, "generation_logits", None)
                 if stream_gen_logits is not None:
@@ -4188,6 +4194,47 @@ def _build_frame_rows(
     return frame_rows
 
 
+_SUPPRESS_CTX_CHUNKS_SUPPORT_CACHE: weakref.WeakKeyDictionary[object, tuple[object, bool]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _native_supports_suppress_ctx_chunks(native: object, fn: object) -> bool:
+    """Return whether ``native.encode_step_fast`` accepts ``suppress_ctx_chunks_cids``.
+
+    Checks an explicit ``SUPPORTS_SUPPRESS_CTX_CHUNKS`` capability flag first and falls back to
+    ``inspect.signature(fn)`` for mock modules or older builds without the flag. Results are
+    cached weakly by ``native`` (keyed against ``fn`` identity) so capability detection runs once
+    per native module without catching runtime ``TypeError`` from inside ``encode_step_fast``.
+    """
+    flag = getattr(native, "SUPPORTS_SUPPRESS_CTX_CHUNKS", None)
+    if isinstance(flag, bool):
+        return flag
+
+    try:
+        cached = _SUPPRESS_CTX_CHUNKS_SUPPORT_CACHE.get(native)
+    except TypeError:
+        cached = None
+    if cached is not None and cached[0] is fn:
+        return cached[1]
+
+    supported = False
+    if callable(fn):
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None:
+            param = sig.parameters.get("suppress_ctx_chunks_cids")
+            supported = (
+                param is not None and param.kind != inspect.Parameter.POSITIONAL_ONLY
+            ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+    with contextlib.suppress(TypeError):
+        _SUPPRESS_CTX_CHUNKS_SUPPORT_CACHE[native] = (fn, supported)
+    return supported
+
+
 def encode_step_responses_bytes(
     responses: Sequence[object],
     *,
@@ -4224,10 +4271,12 @@ def encode_step_responses_bytes(
     ts = emit_time_ns or time.monotonic_ns()
     if not acks and not iteration_stats and not lora_set_changed and not beam_cids:
         native = _native.resolve(backend)
-        if native is not None and hasattr(native, "encode_step_fast"):
+        encode_step_fast = getattr(native, "encode_step_fast", None) if native is not None else None
+        if callable(encode_step_fast):
+            fast_bytes: Optional[bytes] = None
             if suppress_ctx_chunks_cids is not None:
-                try:
-                    fast_bytes = native.encode_step_fast(
+                if _native_supports_suppress_ctx_chunks(native, encode_step_fast):
+                    fast_bytes = encode_step_fast(
                         responses,
                         frame_seq=frame_seq,
                         iter_first=iter_first,
@@ -4236,10 +4285,8 @@ def encode_step_responses_bytes(
                         server_message=True,
                         suppress_ctx_chunks_cids=suppress_ctx_chunks_cids,
                     )
-                except TypeError:
-                    fast_bytes = None
             else:
-                fast_bytes = native.encode_step_fast(
+                fast_bytes = encode_step_fast(
                     responses,
                     frame_seq=frame_seq,
                     iter_first=iter_first,

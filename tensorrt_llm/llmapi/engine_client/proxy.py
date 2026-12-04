@@ -332,6 +332,9 @@ class GenerationExecutorProxy(GenerationExecutor):
     # Bound wait for the result dispatcher thread during normal teardown so a
     # worker exiting before delivering a shutdown sentinel cannot deadlock.
     _DISPATCH_SHUTDOWN_TIMEOUT_S = 10.0
+    # Poll slice for result_queue.get() so dispatch_result_thread observes
+    # stop_event promptly when a worker exits without sending a sentinel.
+    _DISPATCH_RESULT_POLL_TIMEOUT_S = 0.2
     # Set from gen_prompt_tail_tokens; None sends full prompts.
     _prompt_tail: Optional[PromptTailPolicy] = None
     # TLLM_ENGINE_PROTO_MODE mode, read once in __init__.
@@ -1023,10 +1026,29 @@ class GenerationExecutorProxy(GenerationExecutor):
         self._submit_profile_control("stop", StopProfileRequest(),
                                      self._STOP_PROFILE_ACK_TIMEOUT_S)
 
+    def _get_result_queue_item(self) -> tuple[bool, object]:
+        """Receive one item from ``result_queue`` with a bounded poll when supported.
+
+        Returns ``(has_item, item)``. Returning ``(False, None)`` on poll timeout
+        lets ``ManagedThread`` re-check ``stop_event`` and exit before teardown
+        closes ``result_queue``.
+        """
+        result_queue = self.result_queue
+        if isinstance(result_queue, (FusedIpcQueue, IpcQueue)):
+            try:
+                return True, result_queue.get(
+                    timeout=self._DISPATCH_RESULT_POLL_TIMEOUT_S)
+            except Empty:
+                return False, None
+        return True, result_queue.get()
+
     def dispatch_result_task(self) -> bool:
         # TODO[chunweiy]: convert the dispatch_result_task to async, that should
         # benefit from zmq.asyncio.Context
-        if (res := self.result_queue.get()) is None:
+        has_item, res = self._get_result_queue_item()
+        if not has_item:
+            return True
+        if res is None:
             return False  # shutdown the thread
         if isinstance(res, RawServeEngineFrame):
             from .zmq_wire import proxy_decode_raw_frame
@@ -1468,7 +1490,9 @@ class GenerationExecutorProxy(GenerationExecutor):
                 cleanup_proxy_pending_shm(getattr(self, "_frontend_id", 0),
                                           session_key=session_key)
 
-    def _reset_proxy_wire_state(self) -> None:
+    def _reset_proxy_wire_state(self,
+                                *,
+                                unlink_pending_shm: bool = True) -> None:
         if self._serve_engine_wire_mode != "off":
             session_key = getattr(self, "_wire_session_key", None)
             if session_key is not None:
@@ -1476,7 +1500,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                     return
                 from .zmq_wire import reset_proxy_wire_state
                 reset_proxy_wire_state(getattr(self, "_frontend_id", 0),
-                                       session_key=session_key)
+                                       session_key=session_key,
+                                       unlink_pending_shm=unlink_pending_shm)
 
     def shutdown(self):
         if not getattr(self, "workers_started", False):
@@ -1540,6 +1565,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                 threading.current_thread() is not self._error_monitor_thread):
             self._error_monitor_thread.join(timeout=5)
 
+        dispatcher_still_alive = False
         if self.dispatch_result_thread is not None and self.dispatch_result_thread.is_alive(
         ):
             self.dispatch_result_thread.stop()
@@ -1550,9 +1576,11 @@ class GenerationExecutorProxy(GenerationExecutor):
                                 self._DISPATCH_SHUTDOWN_TIMEOUT_S)
             self.dispatch_result_thread.join(timeout=dispatch_timeout)
             if self.dispatch_result_thread.is_alive():
+                dispatcher_still_alive = True
                 logger.warning(
                     "Proxy result dispatcher thread did not exit within "
-                    f"{dispatch_timeout:.1f}s; continuing teardown")
+                    f"{dispatch_timeout:.1f}s; skipping result_queue.close() "
+                    "to avoid closing a ZMQ socket from another thread")
 
         # Drain the profile-control executor before closing its sockets.
         # ``shutdown(wait=True)`` blocks until any in-flight
@@ -1574,7 +1602,12 @@ class GenerationExecutorProxy(GenerationExecutor):
         # close all the sockets
         self.request_queue.close()
         self.worker_init_status_queue.close()
-        self.result_queue.close()
+        if not dispatcher_still_alive:
+            self.result_queue.close()
+        else:
+            abandon = getattr(self.result_queue, "abandon_on_del", None)
+            if callable(abandon):
+                abandon()
         if self._resource_governor_queue is not None:
             self._resource_governor_queue.close()
         self._cleanup_multi_frontend_ipc_dir()
@@ -2072,7 +2105,18 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
             self.rpc_client = None
         if self._worker_process_monitor is not None:
             self._worker_process_monitor.close()
-        self._reset_proxy_wire_state()
+        # Drain any queued background errors before checking engine liveness so
+        # callers shutting down without an intervening check_health() still
+        # reclaim orphaned request SHM when the worker has died.
+        drain_errors = getattr(self, "_drain_error_queue", None)
+        if callable(drain_errors):
+            drain_errors()
+        # Keep queued request SHM segments readable while the worker process is
+        # still alive; only unlink orphaned segments when the engine is known dead.
+        engine_dead = bool(
+            getattr(self, "_engine_dead", False)
+            or getattr(self, "_fatal_error", None) is not None)
+        self._reset_proxy_wire_state(unlink_pending_shm=engine_dead)
         if close_err is not None:
             raise close_err
         # The dispatch thread blocks on result_queue.get(); it is a daemon

@@ -1941,6 +1941,43 @@ def test_prompt_and_gen_logprobs_out_of_topk_rank_and_native_type() -> None:
     assert isinstance(g0[777], Logprob)
     assert g0[50].rank == 1 and g0[60].rank == 2 and g0[777].rank == 1500
 
+    # Known target token with NaN logprob must keep its target_tid and rank instead of triggering
+    # the missing-target fallback onto a finite-score candidate.
+    nan_prompt_entries = [{10: Logprob(float("nan"), 1), 20: Logprob(-0.5, 2)}]
+    nan_gen_entries = [[{10: Logprob(float("nan"), 1), 20: Logprob(-0.5, 2)}]]
+    nan_rsp = ResponseWrapper(
+        ZmqStepResponse(
+            client_id=307,
+            request_id=307,
+            result=ZmqStepResult(
+                is_final=True,
+                is_request_done=True,
+                output_token_ids=[[10]],
+                log_probs=nan_gen_entries,
+                finish_reasons=[ZmqFinishReason.END_ID],
+                row_flags=wc.ROW_FLAG_FIRST_ROW | wc.ROW_FLAG_SEQ_FINAL | wc.ROW_FLAG_REQUEST_DONE,
+            ),
+        ),
+        LogProbsResult(prompt=nan_prompt_entries),
+        None,
+    )
+    nan_smsg = encode_step_responses(
+        [nan_rsp],
+        frame_seq=4,
+        prompt_token_ids_by_client={307: [1]},
+        first_gen_token_by_client={307: 10},
+    )
+    nan_dec = decode_step_frame(nan_smsg)[0]
+    nan_p0 = nan_dec.result.prompt_logprobs["entries"][0]
+    assert list(nan_p0.keys())[0] == 10
+    assert nan_dec.result.prompt_logprobs["ids"] == [10]
+    assert math.isnan(nan_p0[10].logprob) and nan_p0[10].rank == 1
+    assert nan_p0[20].rank == 2
+    nan_g0 = nan_dec.result.log_probs[0][0]
+    assert list(nan_g0.keys())[0] == 10
+    assert math.isnan(nan_g0[10].logprob) and nan_g0[10].rank == 1
+    assert nan_g0[20].rank == 2
+
     # Streaming chunk 2+ cached prompt_logprobs, out-of-top-k rank == k+1, and tied top-k ranks.
     stream_plp_entries = [
         {10: Logprob(-0.1, 1), 20: Logprob(-0.4, 2), 99: Logprob(-0.9, 3)},  # rank == k+1
@@ -2568,7 +2605,7 @@ def test_strict_queue_kv_transfer_mode_shm_cleanup_timing_and_state_reset(
     worker_bridge_mod._PUBLISH_HELPERS = None
     reset_worker_wire_state()
 
-    # 8. worker_publish_responses cleans up done clients from worker._results on send failure.
+    # 8. worker_publish_responses preserves worker._results for unsent clients on send failure.
     popped_ids: list[int] = []
 
     class _FailingQueue:
@@ -2583,7 +2620,7 @@ def test_strict_queue_kv_transfer_mode_shm_cleanup_timing_and_state_reset(
         _refused_client_ids=set(),
         _has_background_error=lambda: False,
         _pop_result=popped_ids.append,
-        _results={},
+        _results={708: object()},
     )
     with pytest.raises(RuntimeError, match="send failed"):
         worker_publish_responses(
@@ -2602,7 +2639,8 @@ def test_strict_queue_kv_transfer_mode_shm_cleanup_timing_and_state_reset(
             ],
             mode="strict",
         )
-    assert popped_ids == [708]
+    assert popped_ids == []
+    assert 708 in failing_w._results
 
 
 def test_worker_bridge_and_codec_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4909,7 +4947,11 @@ def test_worker_publish_responses_rolls_back_frame_seq_on_mid_batch_encode_error
         assert _last_frame_header(q0) == (1, 1)
         assert _last_frame_header(q1) == (1, 1)
 
-        # Second publish fails when encoding lane 1 (after lane 0 encoded): must roll back both.
+        # Second publish fails when encoding lane 1 (after lane 0 encoded): must roll back both
+        # and leave unsent client records intact in worker._results.
+        cid_l0_fail = (0 << FRONTEND_ID_SHIFT) | 2
+        cid_l1_fail = (1 << FRONTEND_ID_SHIFT) | 2
+        worker._results = {cid_l0_fail: object(), cid_l1_fail: object()}
         orig_encode = worker_bridge.encode_step_responses_bytes
         calls = 0
 
@@ -4931,6 +4973,9 @@ def test_worker_publish_responses_rolls_back_frame_seq_on_mid_batch_encode_error
         assert len(q1.sent) == 1
         assert worker_bridge._WORKER_FRAME_SEQ == {0: 1, 1: 1}
         assert worker_bridge._WORKER_ITER_COUNTER == 1
+        assert cid_l0_fail not in worker.popped
+        assert cid_l1_fail not in worker.popped
+        assert cid_l0_fail in worker._results and cid_l1_fail in worker._results
 
         # Next successful publish yields consecutive frame_seq=2 and iter=2 with no gap.
         assert (
@@ -6230,11 +6275,11 @@ def test_worker_publish_responses_clears_wire_caches_on_send_failure(
                 )
 
         # Lane 0 succeeded and was cleaned up + popped.
-        # Lanes 1 (failed) and 2 (unsent) must also clear wire caches and pop done_cids from
-        # worker._results because abandoned terminal responses will never be retried.
+        # Lanes 1 (failed) and 2 (unsent) clear wire caches, while keeping worker._results
+        # intact because their terminal frames were never sent.
         assert cid_l0 in worker.popped
-        assert cid_l1_err in worker.popped
-        assert cid_l2_fin in worker.popped
+        assert cid_l1_err not in worker.popped
+        assert cid_l2_fin not in worker.popped
         for cid in (cid_l0, cid_l1_err, cid_l2_fin):
             assert (wkey, cid) not in worker_bridge._CLIENT_FIRST_GEN_TOKEN
             assert (wkey, cid, 0) not in worker_bridge._CLIENT_PROMPT_LP_SENT
@@ -7131,7 +7176,7 @@ def test_build_native_sampling_params_preserves_mixed_stop_and_bad_sequence_orde
 def test_worker_publish_abandoned_lane_pops_done_cids_and_clears_caches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Abandoning lane 1 via send error or sent == 0 clears wire caches and pops done_cids."""
+    """Send error keeps unsent worker._results intact while sent == 0 cleans up dropped lanes."""
     from tensorrt_llm.executor import base_worker
     from tensorrt_llm.executor.zmq_wire import worker_bridge
 
@@ -7194,8 +7239,8 @@ def test_worker_publish_abandoned_lane_pops_done_cids_and_clears_caches(
                     worker_err, [_done_rsp(0, 101), _done_rsp(1, 102)], mode="strict"
                 )
 
-        assert cid0 in worker_err.popped and cid1 in worker_err.popped
-        assert worker_err._results == {}
+        assert cid0 in worker_err.popped and cid1 not in worker_err.popped
+        assert cid0 not in worker_err._results and cid1 in worker_err._results
         for cid in (cid0, cid1):
             assert (wkey_err, cid) not in worker_bridge._CLIENT_FIRST_GEN_TOKEN
             assert (wkey_err, cid, 0) not in worker_bridge._CLIENT_PROMPT_LP_SENT
@@ -8407,8 +8452,10 @@ def test_streaming_beam_replace_from_gen_logits_ranges_cumulative_usage_and_unkn
     assert row_2.extra.final_info.usage.completion_tokens == 3
     assert row_2.extra.final_info.usage.cached_tokens == 3
 
-    # 1b. Streaming beam rows emit full sequence from position 0 -> replace_from=0 and
-    #     completion_tokens == len(toks) (full beam length, not double-counted with prior_cnt).
+    # 1b. Streaming beam rows emit full sequence from position 0 -> replace_from=0,
+    #     completion_tokens == len(toks), and beam RowExtra.tensors token_range starts at
+    #     replace_from (0) rather than prior_cnt (2).
+    beam_gen_logits = _make_f32_tensor((1, 3, 4), [float(i) for i in range(12)])
     rsp_beam = ZmqStepResponse(
         client_id=1945,
         request_id=1945,
@@ -8417,6 +8464,7 @@ def test_streaming_beam_replace_from_gen_logits_ranges_cumulative_usage_and_unkn
             is_request_done=True,
             output_token_ids=[[10, 11, 12], [20, 21, 22]],
             finish_reasons=[ZmqFinishReason.END_ID, ZmqFinishReason.END_ID],
+            generation_logits=beam_gen_logits,
             cached_tokens=2,
         ),
     )
@@ -8435,6 +8483,11 @@ def test_streaming_beam_replace_from_gen_logits_ranges_cumulative_usage_and_unkn
     assert len(beam_rows) == 2
     assert all(r.replace_from == 0 for r in beam_rows)
     assert beam_rows[0].extra is not None
+    assert len(beam_rows[0].extra.tensors) == 1
+    assert (
+        beam_rows[0].extra.tensors[0].token_range.begin,
+        beam_rows[0].extra.tensors[0].token_range.end,
+    ) == (0, 3)
     assert beam_rows[0].extra.final_info.usage.prompt_tokens == 5
     assert beam_rows[0].extra.final_info.usage.completion_tokens == 3
     assert beam_rows[0].extra.final_info.usage.cached_tokens == 2
@@ -8481,3 +8534,773 @@ def test_extract_tokens_list_handles_array_and_numpy_int32() -> None:
     out_np = _extract_tokens_list(np_i32)
     assert out_np == [40, 50, 60]
     assert all(type(x) is int for x in out_np)
+
+
+def test_worker_lookup_uses_results_lock_and_distinguishes_prefill_none_from_untracked() -> None:
+    """_lookup_worker_result acquires _results_lock and separates prefill-only None from untracked."""
+    from tensorrt_llm.executor.logprobs import Logprob
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    class _TrackingLock:
+        def __init__(self) -> None:
+            self.enters = 0
+            self.exits = 0
+
+        def __enter__(self) -> "_TrackingLock":
+            self.enters += 1
+            return self
+
+        def __exit__(self, _exc_type: object, _exc_val: object, _exc_tb: object) -> None:
+            self.exits += 1
+
+    class _SerializedNonFinalCppResult:
+        def __init__(self, cid: int) -> None:
+            self._result: bytes | object = b"serialized-cpp-bytes"
+            self.is_final = False
+            self.is_request_done = False
+            self.first_gen_log_probs = [[{42: Logprob(-0.2, 1)}]]
+            self.get_result_calls = 0
+            self._payload = types.SimpleNamespace(
+                output_token_ids=[[42]],
+                finish_reasons=[ZmqFinishReason.END_ID],
+                sequence_index=0,
+                is_sequence_final=True,
+                context_phase_params=types.SimpleNamespace(
+                    first_gen_tokens=[42],
+                    req_id=cid,
+                    opaque_state=b"\x01",
+                ),
+                request_perf_metrics=None,
+            )
+
+        def get_result(self) -> object:
+            self.get_result_calls += 1
+            return self._payload
+
+    @dataclasses.dataclass
+    class _SerializedRsp:
+        client_id: int
+        request_id: int
+        result: _SerializedNonFinalCppResult
+        error_msg: Optional[str] = None
+
+        def has_error(self) -> bool:
+            return self.error_msg is not None
+
+    cid_prefill = 1950
+    cid_untracked = 1951
+    cid_non_disagg = 1952
+    cid_disagg = 1953
+
+    lock = _TrackingLock()
+    worker = _fake_worker(
+        _results_lock=lock,
+        _results={
+            cid_prefill: None,
+            cid_non_disagg: types.SimpleNamespace(
+                _streaming=True,
+                sampling_params=_MockSamplingParams(n=2),
+                _generation_request=types.SimpleNamespace(
+                    prompt_token_ids=[1, 2], disaggregated_params=None
+                ),
+            ),
+            cid_disagg: types.SimpleNamespace(
+                _streaming=True,
+                sampling_params=_MockSamplingParams(n=2),
+                _generation_request=types.SimpleNamespace(
+                    prompt_token_ids=[1, 2], disaggregated_params=object()
+                ),
+            ),
+        },
+    )
+
+    worker_bridge.reset_worker_wire_state()
+    try:
+        # 1. Tracked prefill-only request stored as None stays on the zero-deserialize fast path.
+        res_prefill = _SerializedNonFinalCppResult(cid_prefill)
+        rsp_prefill = _SerializedRsp(cid_prefill, cid_prefill, res_prefill)
+        assert worker_bridge._unsupported_response_reason(worker, rsp_prefill) is None
+        assert res_prefill.get_result_calls == 0
+        assert lock.enters >= 1 and lock.enters == lock.exits
+
+        # 2. Untracked client ID falls back conservatively and inspects serialized C++ state.
+        enters_before = lock.enters
+        res_untracked = _SerializedNonFinalCppResult(cid_untracked)
+        rsp_untracked = _SerializedRsp(cid_untracked, cid_untracked, res_untracked)
+        reason_untracked = worker_bridge._unsupported_response_reason(worker, rsp_untracked)
+        assert reason_untracked is not None and "nested per-beam" in reason_untracked
+        assert res_untracked.get_result_calls == 1
+        assert lock.enters > enters_before and lock.enters == lock.exits
+
+        # 3. Tracked non-disaggregated multi-seq request stays on the zero-deserialize fast path.
+        enters_before = lock.enters
+        res_non_disagg = _SerializedNonFinalCppResult(cid_non_disagg)
+        rsp_non_disagg = _SerializedRsp(cid_non_disagg, cid_non_disagg, res_non_disagg)
+        assert worker_bridge._unsupported_response_reason(worker, rsp_non_disagg) is None
+        assert res_non_disagg.get_result_calls == 0
+        assert lock.enters > enters_before and lock.enters == lock.exits
+
+        # 4. Tracked disaggregated multi-seq request inspects and detects unsupported state.
+        enters_before = lock.enters
+        res_disagg = _SerializedNonFinalCppResult(cid_disagg)
+        rsp_disagg = _SerializedRsp(cid_disagg, cid_disagg, res_disagg)
+        reason_disagg = worker_bridge._unsupported_response_reason(worker, rsp_disagg)
+        assert reason_disagg is not None and "nested per-beam" in reason_disagg
+        assert res_disagg.get_result_calls == 1
+        assert lock.enters > enters_before and lock.enters == lock.exits
+
+        # 5. _is_single_sequence_request and _get_or_init_stream_state also acquire _results_lock.
+        enters_before = lock.enters
+        assert worker_bridge._is_single_sequence_request(worker, cid_prefill) is False
+        assert lock.enters == enters_before + 1 and lock.enters == lock.exits
+        wkey = worker_bridge._worker_state_key(worker)
+        st = worker_bridge._get_or_init_stream_state(wkey, cid_non_disagg, worker)
+        assert st.is_streaming is True and st.prompt_len == 2
+        assert lock.enters == enters_before + 2 and lock.enters == lock.exits
+    finally:
+        worker_bridge.reset_worker_wire_state()
+
+
+@pytest.mark.parametrize("exc_cls", [AttributeError, KeyError, IndexError])
+def test_decode_and_reconstruct_propagates_internal_bug_exceptions_and_unlinks_shm(
+    monkeypatch: pytest.MonkeyPatch,
+    exc_cls: type[Exception],
+) -> None:
+    """AttributeError/KeyError/IndexError propagate loudly instead of turning into ErrorResponse."""
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    live_loc = wc.write_shm_bytes(b"\x00" * 16)
+    live_path = wc._shm_path_for_name(live_loc.name)
+    req_proto = pb.request_pb2.Request(handle=1955, request_id="bug-exc", prompt_tokens=[1, 2])
+    req_proto.stop.max_tokens = 4
+    req_proto.mm.mode = pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED
+    mi = req_proto.mm.model_inputs.add(path="image.tensor")
+    mi.tensor.dtype = pb.common_pb2.DTYPE_F32
+    mi.tensor.shape.extend([4])
+    mi.tensor.shm.CopyFrom(live_loc)
+
+    def _raise_internal_bug(_req: object, *, unlink_shm: bool = True) -> object:
+        del _req, unlink_shm
+        raise exc_cls("simulated internal bug")
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(worker_bridge, "decode_request_proto", _raise_internal_bug)
+            with pytest.raises(exc_cls, match="simulated internal bug"):
+                worker_bridge._decode_and_reconstruct_or_error(req_proto, worker=None)
+        assert not live_path.exists()
+    finally:
+        if live_path.exists():
+            live_path.unlink()
+
+
+def test_worker_main_skips_shutdown_sentinel_and_reset_when_publisher_join_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When await_response_thread outlives the join timeout, skip sentinel and wire reset."""
+    import queue as _queue
+    import threading
+
+    from tensorrt_llm.executor import base_worker
+    from tensorrt_llm.executor import worker as worker_mod
+    from tensorrt_llm.executor.ipc import RawServeEngineFrame
+    from tensorrt_llm.executor.utils import WorkerCommIpcAddrs
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.utils import ManagedThread
+
+    key = os.urandom(32)
+    sentinel_raw = RawServeEngineFrame(pack_raw_frame(ChannelTag.SHUTDOWN_SENTINEL, 0, b"", key))
+
+    def _run_case(
+        *, wire_mode: str, trigger_item: object
+    ) -> tuple[list[BaseException], int, int, int]:
+        in_flight_entered = threading.Event()
+        release_in_flight = threading.Event()
+        req_inbox: _queue.Queue[object] = _queue.Queue()
+        sentinel_calls = 0
+        teardown_reset_calls = 0
+        dump_calls = 0
+        startup_resets_seen = 0
+
+        class _OrderedIpcQueue:
+            def __init__(self, *args: object, name: str = "", **kwargs: object) -> None:
+                del args, kwargs
+                self.name = name
+                self.hmac_key = key
+                self.parse_gate: object = None
+                self.queue = self
+
+            def get(self) -> object:
+                return req_inbox.get(timeout=5.0)
+
+            def send_raw(self, _data: bytes) -> None:
+                return None
+
+            def send_raw_noblock(self, _data: bytes, **_kwargs: object) -> bool:
+                return True
+
+            def notify_with_retry(self, _msg: object) -> bool:
+                return True
+
+        class _BlockingStubEngine:
+            def can_enqueue_requests(self) -> bool:
+                return True
+
+            def await_responses(self, timeout: object = None) -> list[object]:
+                del timeout
+                in_flight_entered.set()
+                release_in_flight.wait(timeout=5.0)
+                return []
+
+        class _StubWorker:
+            def __init__(self, **_kwargs: object) -> None:
+                self.engine = _BlockingStubEngine()
+                self.result_queue: object = None
+                self.postproc_queues: object = None
+                self.frontend_result_queues: object = None
+                self.proxy_holds_results = False
+                self.enable_postprocess_parallel = False
+                self._refused_client_ids: set[int] = set()
+                self._results: dict[int, object] = {}
+                self._error_queue: _queue.Queue[Exception] = _queue.Queue()
+                self._await_response_helper = base_worker.AwaitResponseHelper(self)
+                self.await_response_thread = ManagedThread(
+                    self._await_response_helper,
+                    error_queue=self._error_queue,
+                    name="test_hung_await_response_thread",
+                )
+
+            def _has_background_error(self) -> bool:
+                return False
+
+            def _pop_result(self, _cid: int) -> None:
+                return None
+
+            def set_result_queue(self, q: object) -> None:
+                self.result_queue = q
+                self.await_response_thread.start()
+
+            def block_subordinates(self) -> None:
+                return None
+
+            def __enter__(self) -> "_StubWorker":
+                return self
+
+            def __exit__(self, _exc_type: object, _exc_val: object, _exc_tb: object) -> bool:
+                release_in_flight.set()
+                if self.await_response_thread.is_alive():
+                    self.await_response_thread.stop()
+                    self.await_response_thread.join(timeout=5.0)
+                return False
+
+        class _StubComm:
+            def barrier(self) -> None:
+                return None
+
+            def allgather(self, value: object) -> list[object]:
+                return [value]
+
+        orig_reset = worker_bridge.reset_worker_wire_state
+
+        def _observed_reset(worker: object | None = None) -> None:
+            nonlocal startup_resets_seen, teardown_reset_calls
+            startup_resets_seen += 1
+            if startup_resets_seen > 1:
+                teardown_reset_calls += 1
+            orig_reset(worker)
+
+        def _observed_sentinel(*_args: object, **_kwargs: object) -> bool:
+            nonlocal sentinel_calls
+            sentinel_calls += 1
+            return True
+
+        def _observed_dump() -> None:
+            nonlocal dump_calls
+            dump_calls += 1
+
+        addrs = WorkerCommIpcAddrs(
+            request_queue_addr=("inproc://req-hung-pub", key),
+            worker_init_status_queue_addr=("inproc://status-hung-pub", key),
+            result_queue_addr=("inproc://res-hung-pub", key),
+        )
+        worker_errors: list[BaseException] = []
+        worker_bridge.reset_worker_wire_state()
+        try:
+            with monkeypatch.context() as mp:
+                mp.setenv("TLLM_ENGINE_PROTO_MODE", wire_mode)
+                mp.setattr(worker_mod, "_AWAIT_RESPONSE_STOP_TIMEOUT_S", 0.05)
+                mp.setattr(worker_mod, "mpi_comm", lambda: _StubComm())
+                mp.setattr(worker_mod, "mpi_rank", lambda: 0)
+                mp.setattr(worker_mod, "set_mpi_session_cpp", lambda _comm: None)
+                mp.setattr(worker_mod, "IpcQueue", _OrderedIpcQueue)
+                mp.setattr(worker_mod, "FusedIpcQueue", _OrderedIpcQueue)
+                mp.setattr(worker_bridge, "reset_worker_wire_state", _observed_reset)
+                mp.setattr(worker_bridge, "send_shutdown_sentinel", _observed_sentinel)
+                mp.setattr(worker_bridge, "dump_wire_stats_if_configured", _observed_dump)
+
+                def _run_worker() -> None:
+                    try:
+                        worker_mod.worker_main(
+                            worker_queues=addrs,
+                            log_level="error",
+                            worker_cls=_StubWorker,
+                            ready_signal="READY",
+                        )
+                    except BaseException as exc:
+                        worker_errors.append(exc)
+
+                wt = threading.Thread(target=_run_worker, daemon=True)
+                wt.start()
+                try:
+                    assert in_flight_entered.wait(timeout=5.0)
+                    req_inbox.put(trigger_item)
+                    wt.join(timeout=5.0)
+                finally:
+                    release_in_flight.set()
+                    if wt.is_alive():
+                        req_inbox.put(sentinel_raw)
+                        wt.join(timeout=5.0)
+            assert not wt.is_alive()
+        finally:
+            worker_bridge.reset_worker_wire_state()
+        return worker_errors, sentinel_calls, teardown_reset_calls, dump_calls
+
+    # 1. Normal shutdown (raise_on_failure=True): raises RuntimeError without touching ZMQ sockets.
+    errs_normal, sentinels_normal, resets_normal, dumps_normal = _run_case(
+        wire_mode="strict", trigger_item=sentinel_raw
+    )
+    assert len(errs_normal) == 1
+    assert isinstance(errs_normal[0], RuntimeError)
+    assert "await_response_thread" in str(errs_normal[0])
+    assert sentinels_normal == 0
+    assert resets_normal == 0
+    assert dumps_normal == 1
+
+    # 2. Exception teardown (raise_on_failure=False): preserves original error and skips unsafe calls.
+    errs_exc, sentinels_exc, resets_exc, dumps_exc = _run_case(
+        wire_mode="auto", trigger_item="unexpected-request-item"
+    )
+    assert len(errs_exc) == 1
+    assert isinstance(errs_exc[0], ValueError)
+    assert "Unknown request type" in str(errs_exc[0])
+    assert sentinels_exc == 0
+    assert resets_exc == 0
+    assert dumps_exc == 1
+
+
+def test_worker_publish_recovers_from_shm_oserror_in_auto_and_strict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OSError (e.g. ENOSPC) during SHM write falls back cleanly in auto and isolates in strict."""
+    import errno
+    import pathlib
+
+    from google.protobuf.message import Message as ProtoMessage
+
+    from tensorrt_llm.executor import base_worker
+    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
+
+    key = os.urandom(32)
+    # Both tensors exceed the 256 KiB inline threshold so both hit write_shm_bytes;
+    # the larger tensor triggers simulated ENOSPC deterministically.
+    good_logits = RawTensor(
+        dtype=pb.common_pb2.DTYPE_F32,
+        shape=(1, 66560),
+        data=b"\x00" * (66560 * 4),
+    )
+    bad_logits = RawTensor(
+        dtype=pb.common_pb2.DTYPE_F32,
+        shape=(1, 80000),
+        data=b"\x00" * (80000 * 4),
+    )
+
+    def _make_rsp(cid: int, logits: RawTensor) -> ZmqStepResponse:
+        return ZmqStepResponse(
+            client_id=cid,
+            request_id=cid,
+            result=ZmqStepResult(
+                is_final=True,
+                is_request_done=True,
+                output_token_ids=[[42]],
+                finish_reasons=[ZmqFinishReason.END_ID],
+                generation_logits=logits,
+            ),
+        )
+
+    created_paths: list[pathlib.Path] = []
+    orig_write = wc.write_shm_bytes
+
+    def _enospc_on_large_write(data: bytes | bytearray | memoryview) -> ProtoMessage:
+        if len(memoryview(data).cast("B")) >= 300_000:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        loc = orig_write(data)
+        created_paths.append(wc._shm_path_for_name(loc.name))
+        return loc
+
+    worker_bridge.reset_worker_wire_state()
+    worker_bridge.reset_global_wire_stats()
+    try:
+        # 1. Auto mode: falls back cleanly without sending frames, leaking SHM, or popping results.
+        cap_auto = _CapQueue(key)
+        w_auto = _fake_worker(result_queue=cap_auto, _results={1960: object(), 1961: object()})
+        with monkeypatch.context() as mp:
+            mp.setattr(worker_bridge, "_PUBLISH_HELPERS", None)
+            mp.setattr(base_worker, "_maybe_wrap_response", lambda _w, r: r)
+            mp.setattr(wc, "write_shm_bytes", _enospc_on_large_write)
+            published_auto = worker_bridge.worker_publish_responses(
+                w_auto,
+                [_make_rsp(1960, good_logits), _make_rsp(1961, bad_logits)],
+                mode="auto",
+            )
+        assert published_auto is False
+        assert cap_auto.sent == []
+        assert w_auto.popped == []
+        assert worker_bridge._WORKER_FRAME_SEQ == {}
+        assert worker_bridge._WORKER_ITER_COUNTER == 0
+        assert worker_bridge.get_global_wire_stats()["pickle_fallbacks"] == 1
+        assert created_paths and all(not p.exists() for p in created_paths)
+
+        # 2. Strict mode: isolates the ENOSPC response as ErrorResponse while delivering the sibling.
+        created_paths.clear()
+        cap_strict = _CapQueue(key)
+        aborted: list[int] = []
+        w_strict = _fake_worker(
+            result_queue=cap_strict,
+            _results={1962: object(), 1963: object()},
+            abort_request=aborted.append,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(worker_bridge, "_PUBLISH_HELPERS", None)
+            mp.setattr(base_worker, "_maybe_wrap_response", lambda _w, r: r)
+            mp.setattr(wc, "write_shm_bytes", _enospc_on_large_write)
+            published_strict = worker_bridge.worker_publish_responses(
+                w_strict,
+                [_make_rsp(1962, good_logits), _make_rsp(1963, bad_logits)],
+                mode="strict",
+            )
+        assert published_strict is True
+        assert len(cap_strict.sent) == 1
+        decoded = proxy_decode_raw_frame(cap_strict.sent[0], key, prefer_torch=False)
+        assert decoded is not None and len(decoded) == 2
+        by_cid = {r.client_id: r for r in decoded}
+        assert isinstance(by_cid[1962], ZmqStepResponse)
+        assert by_cid[1962].result is not None
+        assert by_cid[1962].result.output_token_ids == [[42]]
+        assert by_cid[1962].result.generation_logits is not None
+        assert isinstance(by_cid[1963], ErrorResponse)
+        assert "No space left on device" in str(by_cid[1963].error_msg)
+        assert created_paths and all(not p.exists() for p in created_paths)
+    finally:
+        for p in created_paths:
+            if p.exists():
+                p.unlink()
+        worker_bridge.reset_worker_wire_state()
+        worker_bridge.reset_global_wire_stats()
+
+
+def test_streaming_auto_pickle_fallback_advances_emitted_tokens_for_resumed_proto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chunk 1 proto -> chunk 2 pickle fallback -> chunk 3 proto keeps completion_tokens & token_range."""
+    import threading
+
+    from tensorrt_llm.executor import base_worker
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    class _DualQueue:
+        def __init__(self, hmac_key: bytes) -> None:
+            self.hmac_key = hmac_key
+            self.sent: list[bytes] = []
+            self.pickled: list[object] = []
+
+        def send_raw(self, raw: bytes) -> None:
+            self.sent.append(raw)
+
+        def put(self, batch: object) -> None:
+            self.pickled.append(batch)
+
+    key = os.urandom(32)
+    q = _DualQueue(key)
+    cid = 1970
+    cid_sibling = 1971
+    gen_res = types.SimpleNamespace(
+        _streaming=True,
+        sampling_params=_MockSamplingParams(n=1),
+        _generation_request=types.SimpleNamespace(prompt_token_ids=[1, 2, 3, 4, 5]),
+    )
+    worker = _fake_worker(
+        result_queue=q,
+        postproc_queues=None,
+        frontend_result_queues=None,
+        enable_postprocess_parallel=False,
+        _results_lock=threading.RLock(),
+        _results={cid: gen_res, cid_sibling: object()},
+    )
+    orig_pop = worker._pop_result
+
+    def _pop_and_clear(pop_cid: int) -> None:
+        worker._results.pop(pop_cid, None)
+        orig_pop(pop_cid)
+        worker_bridge.clear_client_wire_state(worker, pop_cid)
+
+    worker._pop_result = _pop_and_clear
+
+    helper = base_worker.AwaitResponseHelper(worker)
+    helper.serve_engine_wire_mode = "auto"
+
+    chunk1 = ZmqStepResponse(
+        client_id=cid,
+        request_id=cid,
+        result=ZmqStepResult(
+            is_final=False,
+            is_request_done=False,
+            output_token_ids=[[10]],
+            finish_reasons=[ZmqFinishReason.NOT_FINISHED],
+        ),
+    )
+    chunk2 = ZmqStepResponse(
+        client_id=cid,
+        request_id=cid,
+        result=ZmqStepResult(
+            is_final=False,
+            is_request_done=False,
+            output_token_ids=[[11]],
+            finish_reasons=[ZmqFinishReason.NOT_FINISHED],
+        ),
+    )
+    unsupported_sibling = ZmqStepResponse(
+        client_id=cid_sibling,
+        request_id=cid_sibling,
+        result=ZmqStepResult(
+            is_final=True,
+            is_request_done=True,
+            output_token_ids=[[99]],
+            finish_reasons=[ZmqFinishReason.END_ID],
+            generation_logits=types.SimpleNamespace(dtype="torch.complex64"),
+        ),
+    )
+    chunk3_final = ZmqStepResponse(
+        client_id=cid,
+        request_id=cid,
+        result=ZmqStepResult(
+            is_final=True,
+            is_request_done=True,
+            output_token_ids=[[12]],
+            finish_reasons=[ZmqFinishReason.END_ID],
+            generation_logits=_make_f32_tensor((1, 1, 4), [0.1, 0.2, 0.3, 0.4]),
+        ),
+    )
+
+    worker_bridge.reset_worker_wire_state()
+    worker_bridge.reset_global_wire_stats()
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(worker_bridge, "_PUBLISH_HELPERS", None)
+            mp.setattr(base_worker, "_maybe_wrap_response", lambda _w, r: r)
+
+            # Chunk 1 goes over protobuf.
+            helper.handle_for_ipc_batched([chunk1])
+            assert len(q.sent) == 1 and q.pickled == []
+
+            # Chunk 2 falls back to pickle due to the unsupported sibling in the same batch.
+            helper.handle_for_ipc_batched([chunk2, unsupported_sibling])
+            assert len(q.sent) == 1 and len(q.pickled) == 1
+
+            # Chunk 3 resumes protobuf with final generation_logits and no explicit usage.
+            helper.handle_for_ipc_batched([chunk3_final])
+            assert len(q.sent) == 2
+
+        _, _, payload = unpack_raw_frame(q.sent[1], key)
+        smsg = pb.session_pb2.ServerMessage()
+        smsg.ParseFromString(payload)
+        (row,) = wc.decode_frame(smsg.frame, backend="python")
+        assert row.extra is not None
+        assert row.extra.final_info.usage.prompt_tokens == 5
+        assert row.extra.final_info.usage.completion_tokens == 3
+        assert len(row.extra.tensors) == 1
+        assert (row.extra.tensors[0].token_range.begin, row.extra.tensors[0].token_range.end) == (
+            2,
+            3,
+        )
+
+        # Serialized C++ streaming chunk delivered via pickle advances emitted_tokens without
+        # mutating _result bytes.
+        cid_ser = 1972
+        worker._results[cid_ser] = types.SimpleNamespace(
+            _streaming=True,
+            sampling_params=_MockSamplingParams(n=1),
+            _generation_request=types.SimpleNamespace(prompt_token_ids=[1, 2]),
+        )
+
+        class _SerChunkResult:
+            def __init__(self) -> None:
+                self._result: bytes | object = b"serialized-bytes"
+                self.is_final = False
+                self.is_request_done = False
+                self._payload = types.SimpleNamespace(
+                    output_token_ids=[[21, 22]],
+                    sequence_index=0,
+                    context_phase_params=None,
+                )
+
+            def get_result(self) -> object:
+                return self._payload
+
+        ser_rsp = types.SimpleNamespace(
+            client_id=cid_ser,
+            request_id=cid_ser,
+            result=_SerChunkResult(),
+            has_error=lambda: False,
+        )
+        worker_bridge.record_pickle_published_responses(worker, [ser_rsp])
+        assert isinstance(ser_rsp.result._result, bytes)
+        wkey = worker_bridge._worker_state_key(worker, create=False)
+        st = worker_bridge._CLIENT_STREAM_STATE[(wkey, cid_ser)]
+        assert st.emitted_tokens == {0: 2}
+    finally:
+        worker_bridge.reset_worker_wire_state()
+        worker_bridge.reset_global_wire_stats()
+
+
+def test_auto_mode_late_encode_fallback_preserves_prepared_prompt_logprobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Late auto-mode encode fallback preserves one-shot prompt_logprobs computed in _maybe_wrap_response."""
+    import threading
+
+    import torch
+
+    from tensorrt_llm.executor import base_worker
+    from tensorrt_llm.executor.utils import ResponseWrapper
+    from tensorrt_llm.executor.zmq_wire import worker_bridge
+
+    class _DualQueue:
+        def __init__(self, hmac_key: bytes) -> None:
+            self.hmac_key = hmac_key
+            self.sent: list[bytes] = []
+            self.pickled: list[object] = []
+
+        def send_raw(self, raw: bytes) -> None:
+            self.sent.append(raw)
+
+        def put(self, batch: object) -> None:
+            self.pickled.append(batch)
+
+    class _FakeGenResult:
+        def __init__(self) -> None:
+            self._streaming = False
+            self.sampling_params = _MockSamplingParams(n=1, return_perf_metrics=False)
+            self._generation_request = types.SimpleNamespace(prompt_token_ids=[1, 2, 3])
+            self._logprob_params: object = types.SimpleNamespace(
+                prompt_logprobs=1,
+                prompt_logprobs_simple_format=False,
+                drop_context_logits=True,
+            )
+
+        def clear_logprob_params(self) -> None:
+            self._logprob_params = None
+
+    class _PromptLogitsResult:
+        def __init__(self) -> None:
+            self.is_final = True
+            self.is_request_done = True
+            self.is_sequence_final = True
+            self.output_token_ids = [[4]]
+            self.finish_reasons = [ZmqFinishReason.END_ID]
+            self.context_logits: Optional[torch.Tensor] = torch.zeros((3, 8), dtype=torch.float32)
+            self.context_prompt_logprob_rows = None
+            self.context_phase_params = None
+
+        def get_result(self) -> "_PromptLogitsResult":
+            return self
+
+    class _PromptLogitsResponse:
+        def __init__(self, cid: int) -> None:
+            self.client_id = cid
+            self.request_id = cid
+            self.result = _PromptLogitsResult()
+
+        def has_error(self) -> bool:
+            return False
+
+        def clear_context_logits(self) -> None:
+            self.result.context_logits = None
+
+    key = os.urandom(32)
+    q0 = _DualQueue(key)
+    q1 = _DualQueue(key)
+    cid0 = (0 << FRONTEND_ID_SHIFT) | 1980
+    cid1 = (1 << FRONTEND_ID_SHIFT) | 1981
+    gen_res0 = _FakeGenResult()
+    gen_res1 = types.SimpleNamespace(
+        _streaming=False,
+        sampling_params=_MockSamplingParams(n=1, return_perf_metrics=False),
+        _logprob_params=None,
+        clear_logprob_params=lambda: None,
+    )
+    worker = _fake_worker(
+        result_queue=None,
+        postproc_queues=None,
+        frontend_result_queues=[q0, q1],
+        enable_postprocess_parallel=False,
+        _results_lock=threading.RLock(),
+        _results={cid0: gen_res0, cid1: gen_res1},
+    )
+    orig_pop = worker._pop_result
+
+    def _pop_and_remove(pop_cid: int) -> None:
+        worker._results.pop(pop_cid, None)
+        orig_pop(pop_cid)
+
+    worker._pop_result = _pop_and_remove
+
+    helper = base_worker.AwaitResponseHelper(worker)
+    helper.serve_engine_wire_mode = "auto"
+
+    rsp0 = _PromptLogitsResponse(cid0)
+    # Lane 1 passes pre-checks and raises ValueError during encode (log_probs length mismatch).
+    rsp1 = ZmqStepResponse(
+        client_id=cid1,
+        request_id=cid1,
+        result=ZmqStepResult(
+            is_final=True,
+            is_request_done=True,
+            output_token_ids=[[1, 2, 3, 4]],
+            log_probs=[[-0.1, -0.2]],
+            finish_reasons=[ZmqFinishReason.END_ID],
+        ),
+    )
+
+    worker_bridge.reset_worker_wire_state()
+    worker_bridge.reset_global_wire_stats()
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(worker_bridge, "_PUBLISH_HELPERS", None)
+            helper.handle_for_ipc_batched([rsp0, rsp1])
+
+        # One-shot preparation ran during the proto attempt, clearing _logprob_params & context_logits.
+        assert gen_res0._logprob_params is None
+        assert rsp0.result.context_logits is None
+        assert q0.sent == [] and q1.sent == []
+        assert worker_bridge.get_global_wire_stats()["pickle_fallbacks"] == 1
+
+        # Pickle fallback must deliver the already-prepared ResponseWrapper with prompt_logprobs intact.
+        assert len(q0.pickled) == 1
+        lane0_batch = q0.pickled[0]
+        assert isinstance(lane0_batch, list) and len(lane0_batch) == 1
+        delivered0 = lane0_batch[0]
+        assert isinstance(delivered0, ResponseWrapper)
+        assert delivered0.logprobs is not None
+        assert delivered0.logprobs.prompt is not None
+        assert len(delivered0.logprobs.prompt) == 3
+
+        assert len(q1.pickled) == 1
+        lane1_batch = q1.pickled[0]
+        assert isinstance(lane1_batch, list) and len(lane1_batch) == 1
+        assert lane1_batch[0].client_id == cid1
+        assert cid0 in worker.popped and cid1 in worker.popped
+    finally:
+        worker_bridge.reset_worker_wire_state()
+        worker_bridge.reset_global_wire_stats()

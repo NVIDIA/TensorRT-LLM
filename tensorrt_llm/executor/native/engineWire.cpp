@@ -3672,6 +3672,7 @@ nb::object decodeStepServerMessageFast(nb::handle data, nb::handle resultsMap, n
 void initBindings(nb::module_& m)
 {
     m.attr("PROTOBUF_VERSION") = PROTOBUF_VERSION;
+    m.attr("SUPPORTS_SUPPRESS_CTX_CHUNKS") = true;
 
     m.def("encode_frame", &encodeFrame, nb::arg("rows"), nb::kw_only(), nb::arg("frame_seq"), nb::arg("iter_first") = 0,
         nb::arg("iter_last") = 0, nb::arg("emit_time_ns") = 0, nb::arg("acks") = nb::none(),

@@ -459,31 +459,149 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
     import fnmatch
     import shutil
     import tarfile
+    import tempfile
     import zipfile
+    from pathlib import PurePosixPath
     from urllib.request import urlretrieve
 
     from setuptools.errors import SetupError
 
-    # The packages of MSA_VLLM_PACKAGES, listed here so this function stays
-    # self-contained (tests run it outside this module).
+    # The packages of MSA_VLLM_PACKAGES and engine.v1 proto names, listed here
+    # so this function stays self-contained (tests run it outside this module).
     msa_vllm_packages = ("fmha_sm100_q8kv8", "fmha_sm100_prefill_bf16x")
-    engine_v1_gen_dir = "tensorrt_llm/contracts/engine/v1/_generated"
+    engine_v1_proto_names = (
+        "capabilities",
+        "common",
+        "control",
+        "disagg",
+        "output",
+        "request",
+        "session",
+        "stats",
+    )
+    engine_v1_gen_parts = (
+        "tensorrt_llm",
+        "contracts",
+        "engine",
+        "v1",
+        "_generated",
+    )
+    engine_v1_gen_dir = "/".join(engine_v1_gen_parts)
     engine_v1_gen_prefix = f"{engine_v1_gen_dir}/"
+    engine_v1_expected_files = frozenset((
+        "__init__.py",
+        ".contracts-generated",
+        *(f"{name}_pb2.py" for name in engine_v1_proto_names),
+        *(f"{name}_pb2.pyi" for name in engine_v1_proto_names),
+    ))
 
-    def _is_engine_v1_generated_path(dst_file: str) -> bool:
-        return dst_file.replace("\\", "/").startswith(engine_v1_gen_prefix)
+    def _validate_archive_member_path(member_name: str) -> PurePosixPath:
+        if not member_name or "\\" in member_name or "\x00" in member_name:
+            raise SetupError(
+                f"Invalid path in precompiled wheel: {member_name!r}")
+        raw_parts = member_name.rstrip("/").split("/")
+        if member_name.startswith("/") or any(part in ("", ".", "..")
+                                              for part in raw_parts):
+            raise SetupError(
+                f"Unsafe path traversal in precompiled wheel: {member_name!r}")
+        pure = PurePosixPath(member_name)
+        if pure.is_absolute() or (pure.parts and ":" in pure.parts[0]):
+            raise SetupError(
+                f"Invalid path in precompiled wheel: {member_name!r}")
+        return pure
 
-    def _detach_engine_v1_generated_tree() -> None:
-        # Unlink a symlinked `_generated` directory (e.g. from a prior
-        # `build_wheel.py --linking_install_binary` run) without traversing it.
-        if os.path.islink(engine_v1_gen_dir):
-            os.unlink(engine_v1_gen_dir)
+    def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
+        import stat
 
-    def _unlink_if_engine_v1_generated(dst_file: str) -> None:
-        # Unlink an existing symlink or hard-linked file before writing so
-        # extraction creates a fresh inode instead of mutating a shared build tree.
-        if _is_engine_v1_generated_path(dst_file) and os.path.lexists(dst_file):
-            os.unlink(dst_file)
+        return stat.S_ISLNK(info.external_attr >> 16)
+
+    def _is_engine_v1_generated_path(path_str: str) -> bool:
+        normalized = path_str.replace("\\", "/")
+        return (normalized == engine_v1_gen_dir
+                or normalized.startswith(engine_v1_gen_prefix))
+
+    def _extract_engine_v1_generated_filename(path_str: str,
+                                              *,
+                                              strict: bool = False
+                                              ) -> str | None:
+        if not path_str or "\x00" in path_str:
+            if strict:
+                raise SetupError(
+                    f"Invalid path in precompiled source: {path_str!r}")
+            return None
+        if strict and "\\" in path_str:
+            raise SetupError(
+                f"Invalid backslash path in precompiled wheel: {path_str!r}")
+        normalized = path_str.replace("\\", "/")
+        raw_parts = normalized.rstrip("/").split("/")
+        if normalized.startswith("/") or any(part in ("", ".", "..")
+                                             for part in raw_parts):
+            if strict:
+                raise SetupError(
+                    f"Unsafe path traversal in precompiled wheel: {path_str!r}")
+            return None
+        pure = PurePosixPath(normalized)
+        if pure.is_absolute() or (pure.parts and ":" in pure.parts[0]):
+            if strict:
+                raise SetupError(
+                    f"Invalid path in precompiled wheel: {path_str!r}")
+            return None
+        if pure.parts == (*engine_v1_gen_parts, pure.name):
+            if pure.name in engine_v1_expected_files:
+                return pure.name
+        return None
+
+    def _commit_staged_engine_v1_generated(staging_dir: Path) -> None:
+        # Atomically replace destination `_generated/` only when the incoming
+        # staged set contains every expected binding file as a regular file.
+        if not all((staging_dir /
+                    name).is_file() and not (staging_dir / name).is_symlink()
+                   for name in engine_v1_expected_files):
+            return
+        dst_gen = Path(engine_v1_gen_dir)
+        dst_gen.parent.mkdir(parents=True, exist_ok=True)
+        # Materialize the complete set in a umask-respecting subdirectory inside
+        # a sibling temp directory under the destination parent so replacement
+        # does not leave partial files, preserve 0o700 mkdtemp permissions, or
+        # write through a symlinked/hard-linked destination tree.
+        sibling_tmp = Path(
+            tempfile.mkdtemp(prefix="._generated_stage_", dir=dst_gen.parent))
+        staged_dir = sibling_tmp / "generated"
+        staged_dir.mkdir()
+        backup_path: Path | None = None
+        try:
+            for name in sorted(engine_v1_expected_files):
+                shutil.copy2(staging_dir / name, staged_dir / name)
+            if dst_gen.is_symlink():
+                orig_target = os.readlink(dst_gen)
+                dst_gen.unlink()
+                try:
+                    os.replace(staged_dir, dst_gen)
+                except BaseException:
+                    os.symlink(orig_target, dst_gen)
+                    raise
+            elif dst_gen.exists():
+                backup_path = Path(
+                    tempfile.mkdtemp(prefix="._generated_old_",
+                                     dir=dst_gen.parent))
+                backup_path.rmdir()
+                os.replace(dst_gen, backup_path)
+                try:
+                    os.replace(staged_dir, dst_gen)
+                except BaseException:
+                    os.replace(backup_path, dst_gen)
+                    backup_path = None
+                    raise
+            else:
+                os.replace(staged_dir, dst_gen)
+        finally:
+            if sibling_tmp.exists():
+                shutil.rmtree(sibling_tmp, ignore_errors=True)
+            if backup_path is not None:
+                if backup_path.is_dir() and not backup_path.is_symlink():
+                    shutil.rmtree(backup_path, ignore_errors=True)
+                elif backup_path.exists() or backup_path.is_symlink():
+                    backup_path.unlink(missing_ok=True)
 
     # Only a local directory can be linked; a wheel or a URL has no build tree
     # to point at.
@@ -516,84 +634,96 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
                 f"Directory {precompiled_location} does not contain a tensorrt_llm folder."
             )
 
-        _detach_engine_v1_generated_tree()
+        with tempfile.TemporaryDirectory(prefix="engine_v1_gen_stage_",
+                                         dir=workspace) as gen_stage_str:
+            gen_stage_dir = Path(gen_stage_str)
 
-        def _stage_local_file(src_file: str, rel_path: str) -> None:
-            dst_file = rel_path
+            def _stage_local_file(src_file: str, rel_path: str) -> None:
+                dst_file = rel_path
 
-            # Skip yaml files
-            if dst_file.endswith(".yaml"):
-                return
-
-            # Keep source-owned package data local so Python-only schema edits
-            # layer over precompiled wheels.
-            if should_skip_precompiled_package_data(dst_file):
-                return
-
-            # Skip .py files EXCEPT for build-generated extension wrappers and
-            # contract bindings (generated during CMake build, verified against
-            # the local proto tree_digest afterwards).
-            if dst_file.endswith(".py"):
-                allowed_dirs = (
-                    "tensorrt_llm/deep_gemm/",
-                    "tensorrt_llm/deep_ep/",
-                    "tensorrt_llm/flash_mla/",
-                    "tensorrt_llm/contracts/engine/v1/_generated/",
-                )
-                if not any(dst_file.startswith(d) for d in allowed_dirs):
+                # Skip yaml files
+                if dst_file.endswith(".yaml"):
                     return
 
-            # Check if file matches any pattern using fnmatch (same as wheel extraction)
-            for filename_pattern in package_data:
-                if fnmatch.fnmatchcase(rel_path,
-                                       f"tensorrt_llm/{filename_pattern}"):
-                    break
-            else:
-                return
+                # Keep source-owned package data local so Python-only schema edits
+                # layer over precompiled wheels.
+                if should_skip_precompiled_package_data(dst_file):
+                    return
 
-            dst_dir = os.path.dirname(dst_file)
-            if dst_dir:
-                os.makedirs(dst_dir, exist_ok=True)
-            # `_maybe_generate_engine_v1_contract_bindings()` requires local
-            # regular files so precompiled builds do not require `protoc` or
-            # mutate a shared precompiled tree; always copy them locally.
-            if link_artifacts and not _is_engine_v1_generated_path(dst_file):
-                if os.path.lexists(dst_file):
-                    os.unlink(dst_file)
-                print(f"Linking {rel_path} from local directory.")
-                os.symlink(os.path.abspath(src_file), dst_file)
-            else:
-                print(f"Copying {rel_path} from local directory.")
-                # Drop a stale symlink (or hard-linked generated binding) so
-                # copy2 writes a fresh local file instead of mutating a
-                # shared build tree.
-                if os.path.islink(dst_file):
-                    os.unlink(dst_file)
+                # Stage incoming engine.v1 generated bindings into an isolated
+                # staging directory; only commit them if the complete set arrives.
+                if _is_engine_v1_generated_path(dst_file):
+                    fname = _extract_engine_v1_generated_filename(dst_file)
+                    if fname is None:
+                        return
+                    for filename_pattern in package_data:
+                        if fnmatch.fnmatchcase(
+                                rel_path, f"tensorrt_llm/{filename_pattern}"):
+                            break
+                    else:
+                        return
+                    if os.path.islink(src_file) or not os.path.isfile(src_file):
+                        return
+                    print(f"Staging {rel_path} from local directory.")
+                    shutil.copy2(src_file, gen_stage_dir / fname)
+                    return
+
+                # Skip .py files EXCEPT for build-generated extension wrappers.
+                if dst_file.endswith(".py"):
+                    allowed_dirs = (
+                        "tensorrt_llm/deep_gemm/",
+                        "tensorrt_llm/deep_ep/",
+                        "tensorrt_llm/flash_mla/",
+                    )
+                    if not any(dst_file.startswith(d) for d in allowed_dirs):
+                        return
+
+                # Check if file matches any pattern using fnmatch (same as wheel extraction)
+                for filename_pattern in package_data:
+                    if fnmatch.fnmatchcase(rel_path,
+                                           f"tensorrt_llm/{filename_pattern}"):
+                        break
                 else:
-                    _unlink_if_engine_v1_generated(dst_file)
-                shutil.copy2(src_file, dst_file)
+                    return
 
-        # Walk through all files and match using fnmatch (consistent with wheel extraction)
-        for root, dirs, files in os.walk(source_tensorrt_llm):
-            for filename in files:
-                src_file = os.path.join(root, filename)
-                # Get path relative to precompiled_location (e.g., "tensorrt_llm/libs/libtensorrt_llm.so")
-                rel_path = os.path.relpath(src_file, precompiled_location)
-                _stage_local_file(src_file, rel_path)
+                dst_dir = os.path.dirname(dst_file)
+                if dst_dir:
+                    os.makedirs(dst_dir, exist_ok=True)
+                if link_artifacts:
+                    if os.path.lexists(dst_file):
+                        os.unlink(dst_file)
+                    print(f"Linking {rel_path} from local directory.")
+                    os.symlink(os.path.abspath(src_file), dst_file)
+                else:
+                    print(f"Copying {rel_path} from local directory.")
+                    if os.path.islink(dst_file):
+                        os.unlink(dst_file)
+                    shutil.copy2(src_file, dst_file)
 
-        # `os.walk` does not traverse directory symlinks, so when
-        # `build_wheel.py --linking_install_binary` leaves
-        # `tensorrt_llm/contracts/engine/v1/_generated` as a symlink to the
-        # CMake build tree, stage its generated files explicitly without
-        # enabling `followlinks=True` on the whole walk.
-        source_gen_dir = os.path.join(source_tensorrt_llm, "contracts",
-                                      "engine", "v1", "_generated")
-        if os.path.islink(source_gen_dir) and os.path.isdir(source_gen_dir):
-            for entry in sorted(os.listdir(source_gen_dir)):
-                src_file = os.path.join(source_gen_dir, entry)
-                if not os.path.isfile(src_file):
-                    continue
-                _stage_local_file(src_file, f"{engine_v1_gen_prefix}{entry}")
+            # Walk through all files and match using fnmatch (consistent with wheel extraction)
+            for root, dirs, files in os.walk(source_tensorrt_llm):
+                for filename in files:
+                    src_file = os.path.join(root, filename)
+                    # Get path relative to precompiled_location (e.g., "tensorrt_llm/libs/libtensorrt_llm.so")
+                    rel_path = os.path.relpath(src_file, precompiled_location)
+                    _stage_local_file(src_file, rel_path)
+
+            # `os.walk` does not traverse directory symlinks, so when
+            # `build_wheel.py --linking_install_binary` leaves
+            # `tensorrt_llm/contracts/engine/v1/_generated` as a symlink to the
+            # CMake build tree, stage its generated files explicitly without
+            # enabling `followlinks=True` on the whole walk.
+            source_gen_dir = os.path.join(source_tensorrt_llm, "contracts",
+                                          "engine", "v1", "_generated")
+            if os.path.islink(source_gen_dir) and os.path.isdir(source_gen_dir):
+                for entry in sorted(os.listdir(source_gen_dir)):
+                    src_file = os.path.join(source_gen_dir, entry)
+                    if os.path.islink(src_file) or not os.path.isfile(src_file):
+                        continue
+                    _stage_local_file(src_file,
+                                      f"{engine_v1_gen_prefix}{entry}")
+
+            _commit_staged_engine_v1_generated(gen_stage_dir)
 
         source_fmha = os.path.join(precompiled_location, "3rdparty",
                                    "fmha_sm100")
@@ -716,9 +846,15 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
         wheel_path = precompiled_path
 
     with zipfile.ZipFile(wheel_path) as wheel:
+        # Reject any archive member with unsafe traversal/absolute paths up front
+        # before modifying any destination directories on disk.
+        validated_members: list[tuple[zipfile.ZipInfo, PurePosixPath]] = [
+            (file, _validate_archive_member_path(file.filename))
+            for file in wheel.filelist
+        ]
         dst_fmha = os.path.join("3rdparty", "fmha_sm100")
-        wheel_has_fmha = any(
-            file.filename.startswith("fmha_sm100/") for file in wheel.filelist)
+        wheel_has_fmha = any(pure.parts[:1] == ("fmha_sm100", )
+                             for _file, pure in validated_members)
         if not wheel_has_fmha:
             raise SetupError(
                 f"Precompiled wheel {wheel_path} predates MSA packaging and "
@@ -739,61 +875,86 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
             os.unlink(dst_nccl_extensions)
         elif os.path.isdir(dst_nccl_extensions):
             shutil.rmtree(dst_nccl_extensions)
-        _detach_engine_v1_generated_tree()
-        for file in wheel.filelist:
-            # Skip yaml files
-            if file.filename.endswith(".yaml"):
-                continue
-
-            # Keep source-owned package data local so Python-only schema edits
-            # layer over precompiled wheels.
-            if should_skip_precompiled_package_data(file.filename):
-                continue
-
-            # Top-level MSA package in the wheel; stage under 3rdparty for
-            # setuptools package_dir, matching scripts/build_wheel.py.
-            if file.filename.startswith(
-                    tuple(f"{name}/"
-                          for name in ("fmha_sm100", *msa_vllm_packages))):
-                print(
-                    f"Extracting and including {file.filename} from precompiled wheel."
-                )
-                wheel.extract(file, path="3rdparty")
-                continue
-
-            # NCCL-EP is a top-level namespace package in the wheel. Stage it
-            # beneath 3rdparty for package_dir, matching build_wheel.py.
-            if file.filename.startswith(("nccl/ep/", "nccl/_extensions/")):
-                print(
-                    f"Extracting and including {file.filename} from precompiled wheel."
-                )
-                wheel.extract(file, path=dst_nccl_extensions)
-                continue
-
-            # Skip .py files EXCEPT for build-generated extension wrappers and
-            # contract bindings (generated during CMake build, verified against
-            # the local proto tree_digest afterwards).
-            if file.filename.endswith(".py"):
-                allowed_dirs = (
-                    "tensorrt_llm/deep_gemm/",
-                    "tensorrt_llm/deep_ep/",
-                    "tensorrt_llm/flash_mla/",
-                    "tensorrt_llm/contracts/engine/v1/_generated/",
-                )
-                if not any(file.filename.startswith(d) for d in allowed_dirs):
+        with tempfile.TemporaryDirectory(prefix="engine_v1_gen_stage_",
+                                         dir=workspace) as gen_stage_str:
+            gen_stage_dir = Path(gen_stage_str)
+            for file, pure in validated_members:
+                # Skip yaml files
+                if file.filename.endswith(".yaml"):
                     continue
 
-            for filename_pattern in package_data:
-                if fnmatch.fnmatchcase(file.filename,
-                                       f"tensorrt_llm/{filename_pattern}"):
-                    break
-            else:
-                continue
-            print(
-                f"Extracting and including {file.filename} from precompiled wheel."
-            )
-            _unlink_if_engine_v1_generated(file.filename)
-            wheel.extract(file)
+                # Keep source-owned package data local so Python-only schema edits
+                # layer over precompiled wheels.
+                if should_skip_precompiled_package_data(file.filename):
+                    continue
+
+                # Top-level MSA package in the wheel; stage under 3rdparty for
+                # setuptools package_dir, matching scripts/build_wheel.py.
+                if file.filename.startswith(
+                        tuple(f"{name}/"
+                              for name in ("fmha_sm100", *msa_vllm_packages))):
+                    print(
+                        f"Extracting and including {file.filename} from precompiled wheel."
+                    )
+                    wheel.extract(file, path="3rdparty")
+                    continue
+
+                # NCCL-EP is a top-level namespace package in the wheel. Stage it
+                # beneath 3rdparty for package_dir, matching build_wheel.py.
+                if file.filename.startswith(("nccl/ep/", "nccl/_extensions/")):
+                    print(
+                        f"Extracting and including {file.filename} from precompiled wheel."
+                    )
+                    wheel.extract(file, path=dst_nccl_extensions)
+                    continue
+
+                # Stage engine.v1 generated bindings into a temporary directory
+                # via validated filenames and only commit if the full set arrives.
+                if _is_engine_v1_generated_path(file.filename):
+                    if file.is_dir() or _is_zip_symlink(file):
+                        continue
+                    fname = _extract_engine_v1_generated_filename(file.filename,
+                                                                  strict=True)
+                    if fname is None:
+                        continue
+                    if pure.parts != (*engine_v1_gen_parts, fname):
+                        continue
+                    for filename_pattern in package_data:
+                        if fnmatch.fnmatchcase(
+                                file.filename,
+                                f"tensorrt_llm/{filename_pattern}"):
+                            break
+                    else:
+                        continue
+                    print(f"Staging {file.filename} from precompiled wheel.")
+                    with wheel.open(
+                            file, "r") as src_fh, (gen_stage_dir /
+                                                   fname).open("wb") as dst_fh:
+                        shutil.copyfileobj(src_fh, dst_fh)
+                    continue
+
+                # Skip .py files EXCEPT for build-generated extension wrappers.
+                if file.filename.endswith(".py"):
+                    allowed_dirs = (
+                        "tensorrt_llm/deep_gemm/",
+                        "tensorrt_llm/deep_ep/",
+                        "tensorrt_llm/flash_mla/",
+                    )
+                    if not any(
+                            file.filename.startswith(d) for d in allowed_dirs):
+                        continue
+
+                for filename_pattern in package_data:
+                    if fnmatch.fnmatchcase(file.filename,
+                                           f"tensorrt_llm/{filename_pattern}"):
+                        break
+                else:
+                    continue
+                print(
+                    f"Extracting and including {file.filename} from precompiled wheel."
+                )
+                wheel.extract(file)
+            _commit_staged_engine_v1_generated(gen_stage_dir)
         stage_visual_gen_native_libs(zipfile.Path(wheel, "tensorrt_llm/libs/"),
                                      Path("tensorrt_llm/libs"))
 

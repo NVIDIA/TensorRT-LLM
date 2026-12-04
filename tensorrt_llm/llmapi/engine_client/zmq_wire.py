@@ -156,8 +156,14 @@ def reset_proxy_wire_state(
     frontend_id: int | None = None,
     *,
     session_key: object = None,
+    unlink_pending_shm: bool = True,
 ) -> None:
-    """Reset per-session proxy frame sequence tracking and unlink any orphaned request SHM."""
+    """Reset per-session proxy frame sequence tracking and pending request SHM records.
+
+    When ``unlink_pending_shm`` is True (default), also unlinks any outstanding request-side SHM
+    segments tracked for this scope. Pass ``unlink_pending_shm=False`` when an attached frontend
+    exits while the worker process stays alive so queued frames remain readable by the worker.
+    """
     with _PROXY_SEQ_LOCK:
         if session_key is not None:
             if frontend_id is None:
@@ -175,7 +181,7 @@ def reset_proxy_wire_state(
         else:
             _PROXY_CONSUMED_SEQ.pop(frontend_id, None)
         stale_locs = _pop_pending_shm_locked(frontend_id, session_key=session_key)
-    if stale_locs:
+    if unlink_pending_shm and stale_locs:
         unlink_untracked_shm(stale_locs)
 
 

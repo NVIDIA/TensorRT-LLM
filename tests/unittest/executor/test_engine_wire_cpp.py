@@ -4745,3 +4745,277 @@ def test_decode_frame_rejects_duplicate_and_unreferenced_extra_index(
     for backend in ("python", "cpp"):
         with pytest.raises(ValueError):
             wc.decode_frame_bytes(raw_empty_orphan, backend=backend)
+
+
+def test_encode_step_responses_suppress_ctx_chunks_capability_and_type_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Capability probe skips legacy native modules and propagates runtime TypeErrors."""
+    import types
+
+    from tensorrt_llm.executor.zmq_wire import codec
+
+    rsp = codec.ZmqStepResponse(
+        client_id=1030,
+        request_id=1030,
+        result=codec.ZmqStepResult(
+            is_final=False,
+            is_request_done=False,
+            output_token_ids=[[42]],
+            finish_reasons=[codec.ZmqFinishReason.NOT_FINISHED],
+            ctx_computed_tokens=64,
+            ctx_first_begin=0,
+            ctx_num_chunks=1,
+        ),
+    )
+    expected_py = codec.encode_step_responses_bytes(
+        [rsp],
+        frame_seq=340,
+        iter_first=1,
+        iter_last=1,
+        emit_time_ns=1234,
+        suppress_ctx_chunks_cids={1030},
+        backend="python",
+    )
+
+    # 1. Mock native module whose encode_step_fast lacks suppress_ctx_chunks_cids:
+    #    must not be invoked with an unsupported kwarg and must fall back cleanly to Python.
+    legacy_calls: list[object] = []
+
+    def _legacy_encode_step_fast(
+        responses: object,
+        *,
+        frame_seq: int,
+        iter_first: int = 0,
+        iter_last: int = 0,
+        emit_time_ns: int = 0,
+        server_message: bool = True,
+    ) -> bytes | None:
+        legacy_calls.append(
+            (responses, frame_seq, iter_first, iter_last, emit_time_ns, server_message)
+        )
+        return b"should-not-be-called"
+
+    legacy_native = types.SimpleNamespace(encode_step_fast=_legacy_encode_step_fast)
+    monkeypatch.setattr(_native, "resolve", lambda backend=None: legacy_native)
+
+    got_bytes = codec.encode_step_responses_bytes(
+        [rsp],
+        frame_seq=340,
+        iter_first=1,
+        iter_last=1,
+        emit_time_ns=1234,
+        suppress_ctx_chunks_cids={1030},
+        backend="cpp",
+    )
+    assert legacy_calls == []
+    assert got_bytes == expected_py
+
+    # 2. Native module supporting suppress_ctx_chunks_cids (both via signature and via flag)
+    #    must propagate a runtime TypeError raised inside encode_step_fast rather than swallowing it.
+    def _raising_encode_step_fast(
+        responses: object,
+        *,
+        frame_seq: int,
+        iter_first: int = 0,
+        iter_last: int = 0,
+        emit_time_ns: int = 0,
+        server_message: bool = True,
+        suppress_ctx_chunks_cids: object = None,
+    ) -> bytes | None:
+        del responses, frame_seq, iter_first, iter_last, emit_time_ns, server_message
+        del suppress_ctx_chunks_cids
+        raise TypeError("internal runtime type error")
+
+    sig_native = types.SimpleNamespace(encode_step_fast=_raising_encode_step_fast)
+    monkeypatch.setattr(_native, "resolve", lambda backend=None: sig_native)
+    with pytest.raises(TypeError, match="internal runtime type error"):
+        codec.encode_step_responses_bytes(
+            [rsp],
+            frame_seq=340,
+            iter_first=1,
+            iter_last=1,
+            emit_time_ns=1234,
+            suppress_ctx_chunks_cids={1030},
+            backend="cpp",
+        )
+
+    flagged_native = types.SimpleNamespace(
+        SUPPORTS_SUPPRESS_CTX_CHUNKS=True,
+        encode_step_fast=_raising_encode_step_fast,
+    )
+    monkeypatch.setattr(_native, "resolve", lambda backend=None: flagged_native)
+    with pytest.raises(TypeError, match="internal runtime type error"):
+        codec.encode_step_responses_bytes(
+            [rsp],
+            frame_seq=340,
+            iter_first=1,
+            iter_last=1,
+            emit_time_ns=1234,
+            suppress_ctx_chunks_cids={1030},
+            backend="cpp",
+        )
+
+
+def test_step_fast_encode_nan_target_logprob_parity(native: ModuleType) -> None:
+    """Target token present with NaN logprob keeps its identity in both Python and C++ encoders."""
+    from tensorrt_llm.executor.zmq_wire.codec import (
+        ZmqFinishReason,
+        ZmqLogprob,
+        ZmqStepResponse,
+        ZmqStepResult,
+        _split_logprob_entry,
+        decode_step_server_message_bytes,
+        encode_step_responses_bytes,
+    )
+
+    assert getattr(native, "SUPPORTS_SUPPRESS_CTX_CHUNKS", False) is True
+
+    # Direct unit test of _split_logprob_entry: target_tid=10 is present with NaN logprob.
+    entry = {10: ZmqLogprob(logprob=float("nan"), rank=1), 20: ZmqLogprob(logprob=-0.5, rank=2)}
+    resolved_tid, chosen_lp, chosen_rank, cands = _split_logprob_entry(entry, 10)
+    assert resolved_tid == 10
+    assert math.isnan(chosen_lp)
+    assert chosen_rank == 1
+    assert len(cands) == 2
+    assert cands[0][0] == 10 and math.isnan(cands[0][1])
+    assert cands[1][0] == 20 and math.isclose(cands[1][1], -0.5, rel_tol=1e-5)
+
+    # Full encode/decode parity between Python and C++ fast path.
+    rsp = ZmqStepResponse(
+        client_id=1031,
+        request_id=1031,
+        result=ZmqStepResult(
+            is_final=False,
+            is_request_done=False,
+            output_token_ids=[[10]],
+            log_probs=[[entry]],
+            finish_reasons=[ZmqFinishReason.NOT_FINISHED],
+            decoding_iter=1,
+        ),
+    )
+    py_bytes = encode_step_responses_bytes(
+        [rsp], frame_seq=341, iter_first=1, iter_last=1, emit_time_ns=2000, backend="python"
+    )
+    cpp_bytes = encode_step_responses_bytes(
+        [rsp], frame_seq=341, iter_first=1, iter_last=1, emit_time_ns=2000, backend="cpp"
+    )
+    assert cpp_bytes == py_bytes
+
+    for backend in ("python", "cpp"):
+        fseq, decoded, _ = decode_step_server_message_bytes(cpp_bytes, backend=backend)
+        assert fseq == 341
+        lp_dict = decoded[0].result.log_probs[0][0]
+        assert list(lp_dict.keys()) == [10, 20]
+        assert math.isnan(lp_dict[10].logprob)
+        assert lp_dict[10].rank == 1
+        assert math.isclose(lp_dict[20].logprob, -0.5, rel_tol=1e-5)
+        assert lp_dict[20].rank == 2
+
+
+def test_streaming_beam_tensor_range_starts_at_replace_from() -> None:
+    """Streaming beam rows anchor output-aligned tensor ranges at row_replace_from, not prior_cnt."""
+    from tensorrt_llm.executor.zmq_wire.codec import (
+        RawTensor,
+        ZmqFinishReason,
+        ZmqStepResponse,
+        ZmqStepResult,
+        decode_step_frame,
+        encode_step_responses,
+    )
+
+    gen_logits = RawTensor(
+        dtype=pb.common_pb2.DTYPE_F32,
+        shape=(3, 2),
+        data=struct.pack("<6f", 0.1, 0.2, 0.3, 0.4, 0.5, 0.6),
+    )
+    extra_gen = RawTensor(
+        dtype=pb.common_pb2.DTYPE_F32,
+        shape=(3, 1),
+        data=struct.pack("<3f", 1.0, 2.0, 3.0),
+    )
+
+    # Case 1: beam_cids with default replace_from -> row_replace_from=0, prior_cnt=2, len(toks)=3
+    #         -> token_range must be [0, 3), not [2, 5).
+    beam_rsp = ZmqStepResponse(
+        client_id=1032,
+        request_id=1032,
+        result=ZmqStepResult(
+            is_final=False,
+            is_request_done=False,
+            output_token_ids=[[11, 12, 13]],
+            finish_reasons=[ZmqFinishReason.NOT_FINISHED],
+            generation_logits=gen_logits,
+            additional_generation_outputs={"aux": extra_gen},
+        ),
+    )
+    msg = encode_step_responses(
+        [beam_rsp],
+        frame_seq=342,
+        beam_cids={1032},
+        streaming_cids={1032},
+        prior_token_counts={(1032, 0): 2},
+    )
+    decoded = decode_step_frame(msg)
+    assert len(decoded) == 1
+    ranges_by_kind = {
+        (kind, name): trange for kind, name, trange, _ in decoded[0].result.streaming_tensor_ranges
+    }
+    assert ranges_by_kind[(pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS, "")] == (0, 3)
+    assert ranges_by_kind[(pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION, "aux")] == (0, 3)
+
+    # Case 2: explicit non-zero replace_from=1 with prior_cnt=4, len(toks)=3 -> [1, 4).
+    beam_rsp_offset = ZmqStepResponse(
+        client_id=1033,
+        request_id=1033,
+        result=ZmqStepResult(
+            is_final=False,
+            is_request_done=False,
+            output_token_ids=[[21, 22, 23]],
+            finish_reasons=[ZmqFinishReason.NOT_FINISHED],
+            replace_from=1,
+            generation_logits=gen_logits,
+            additional_generation_outputs={"aux": extra_gen},
+        ),
+    )
+    msg_offset = encode_step_responses(
+        [beam_rsp_offset],
+        frame_seq=343,
+        beam_cids={1033},
+        streaming_cids={1033},
+        prior_token_counts={(1033, 0): 4},
+    )
+    decoded_offset = decode_step_frame(msg_offset)
+    assert len(decoded_offset) == 1
+    ranges_offset = {
+        (kind, name): trange
+        for kind, name, trange, _ in decoded_offset[0].result.streaming_tensor_ranges
+    }
+    assert ranges_offset[(pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS, "")] == (1, 4)
+    assert ranges_offset[(pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION, "aux")] == (1, 4)
+
+    # Case 3: non-beam append-only streaming row keeps seg_begin = prior_cnt ([2, 5)).
+    append_rsp = ZmqStepResponse(
+        client_id=1034,
+        request_id=1034,
+        result=ZmqStepResult(
+            is_final=False,
+            is_request_done=False,
+            output_token_ids=[[31, 32, 33]],
+            finish_reasons=[ZmqFinishReason.NOT_FINISHED],
+            generation_logits=gen_logits,
+        ),
+    )
+    msg_append = encode_step_responses(
+        [append_rsp],
+        frame_seq=344,
+        streaming_cids={1034},
+        prior_token_counts={(1034, 0): 2},
+    )
+    decoded_append = decode_step_frame(msg_append)
+    assert len(decoded_append) == 1
+    ranges_append = {
+        (kind, name): trange
+        for kind, name, trange, _ in decoded_append[0].result.streaming_tensor_ranges
+    }
+    assert ranges_append[(pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS, "")] == (2, 5)

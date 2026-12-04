@@ -411,6 +411,9 @@ def _incoming_requests(
             yield msg
 
 
+_AWAIT_RESPONSE_STOP_TIMEOUT_S = 5.0
+
+
 @print_traceback_on_error
 def worker_main(
     worker_queues: WorkerCommIpcAddrs,
@@ -603,24 +606,51 @@ def worker_main(
             # Stop the response thread before sending the shutdown sentinel or
             # resetting wire state so no in-flight publish can race with frame_seq
             # teardown or trail the sentinel on a result queue.
+            publisher_stopped = True
+            stop_err_detail: Optional[str] = None
             if worker is not None:
                 resp_thread = getattr(worker, "await_response_thread", None)
                 if resp_thread is not None and resp_thread.is_alive():
                     try:
                         resp_thread.stop()
-                        resp_thread.join(timeout=5.0)
+                        resp_thread.join(timeout=_AWAIT_RESPONSE_STOP_TIMEOUT_S)
                     except Exception as stop_err:
+                        stop_err_detail = str(stop_err)
                         logger.warning(
                             f"Failed to stop await_response_thread cleanly "
                             f"before notifying proxy threads: {stop_err}")
+                    publisher_stopped = not resp_thread.is_alive()
             from .zmq_wire.worker_bridge import (dump_wire_stats_if_configured,
                                                  reset_worker_wire_state,
                                                  send_shutdown_sentinel)
+            if not publisher_stopped:
+                dump_wire_stats_if_configured()
+                msg = (
+                    "await_response_thread did not stop within the shutdown "
+                    "timeout; skipping serve_engine shutdown sentinel and wire "
+                    "state reset to avoid concurrent ZMQ socket access")
+                if stop_err_detail:
+                    msg = f"{msg} ({stop_err_detail})"
+                logger.error(msg)
+                if raise_on_failure:
+                    raise RuntimeError(msg)
+                return
             strict = serve_engine_wire_mode == "strict"
             failed_lanes: list[str] = []
+
+            # await_response_thread has exited and been joined above, forming
+            # the full memory barrier required by libzmq before migrating the
+            # result sockets back to the worker_main thread for sentinel send.
+            def _handoff_socket_owner(q_obj: object) -> None:
+                zmq_q = getattr(q_obj, "queue", q_obj)
+                transfer = getattr(zmq_q, "transfer_thread_ownership", None)
+                if callable(transfer):
+                    transfer()
+
             try:
                 if result_queue is not None:
                     try:
+                        _handoff_socket_owner(result_queue)
                         if not send_shutdown_sentinel(result_queue,
                                                       strict=strict):
                             failed_lanes.append("result_queue")
@@ -629,6 +659,7 @@ def worker_main(
                 else:
                     for frontend_id, q in enumerate(frontend_result_queues):
                         try:
+                            _handoff_socket_owner(q)
                             if not send_shutdown_sentinel(
                                     q, sub_tag=frontend_id, strict=strict):
                                 failed_lanes.append(f"lane {frontend_id}")

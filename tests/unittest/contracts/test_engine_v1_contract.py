@@ -11,10 +11,13 @@ import math
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
 import types
+import zipfile
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -1025,13 +1028,7 @@ def test_validate_generated_dir_floor(tmp_path: Path) -> None:
         gen.validate_generated_dir_floor(gen_dir, "6.33.6")
 
 
-@pytest.mark.parametrize("link", [False, True])
-def test_setup_extract_from_precompiled_stages_symlinked_generated_dir(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    link: bool,
-) -> None:
-    """Local precompiled extraction stages _generated when it is a directory symlink."""
+def _load_setup_extract_from_precompiled() -> Callable[[str, list[str], str], None]:
     setup_py = _REPO_ROOT / "setup.py"
     wanted_names = (
         "is_visual_gen_native_artifact",
@@ -1051,16 +1048,33 @@ def test_setup_extract_from_precompiled_stages_symlinked_generated_dir(
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(setup_py), "exec"), namespace)
     extract_fn = namespace["extract_from_precompiled"]
     assert callable(extract_fn)
+    return extract_fn
+
+
+def _make_complete_generated_files(tag: str) -> dict[str, str]:
+    files: dict[str, str] = {
+        "__init__.py": f"# generated init ({tag})\n",
+        ".contracts-generated": f"tree_digest=sha256-tree-v1:{tag}\n",
+    }
+    for proto in _EXPECTED_PROTOS:
+        files[f"{proto}_pb2.py"] = f"# Protobuf Python Version: 6.33.6 ({tag} {proto})\n"
+        files[f"{proto}_pb2.pyi"] = f"# stub ({tag} {proto})\n"
+    return files
+
+
+@pytest.mark.parametrize("link", [False, True])
+def test_setup_extract_from_precompiled_stages_symlinked_generated_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    link: bool,
+) -> None:
+    """Local precompiled extraction stages _generated when it is a directory symlink."""
+    extract_fn = _load_setup_extract_from_precompiled()
 
     # CMake-style generated directory targeted by a symlink in the precompiled checkout.
     cmake_gen = tmp_path / "cmake_build" / "generated_py"
     cmake_gen.mkdir(parents=True)
-    expected_files = {
-        "__init__.py": "# generated init\n",
-        "common_pb2.py": "# Protobuf Python Version: 6.33.6\n",
-        "common_pb2.pyi": "# stub\n",
-        ".contracts-generated": "tree_digest=sha256-tree-v1:test\n",
-    }
+    expected_files = _make_complete_generated_files("cmake-rev")
     for fname, content in expected_files.items():
         (cmake_gen / fname).write_text(content, encoding="utf-8")
     (cmake_gen / "stray.txt").write_text("ignored\n", encoding="utf-8")
@@ -1118,6 +1132,149 @@ def test_setup_extract_from_precompiled_stages_symlinked_generated_dir(
     # Native libs still honor copy vs link mode.
     dst_so = checkout / "tensorrt_llm" / "libs" / "libtensorrt_llm.so"
     assert dst_so.is_symlink() is link
+
+
+@pytest.mark.parametrize("source_kind", ["directory", "wheel"])
+def test_setup_extract_from_precompiled_reuses_generated_only_as_complete_set(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source_kind: str,
+) -> None:
+    """Incomplete precompiled _generated does not mix revisions; complete sets replace cleanly."""
+    extract_fn = _load_setup_extract_from_precompiled()
+
+    rev_a_files = _make_complete_generated_files("rev-a")
+    rev_b_files = _make_complete_generated_files("rev-b")
+    incomplete_rev_b = {k: v for k, v in rev_b_files.items() if k != "request_pb2.py"}
+
+    checkout = tmp_path / "checkout"
+    dst_gen = checkout / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated"
+    dst_gen.mkdir(parents=True)
+    for fname, content in rev_a_files.items():
+        (dst_gen / fname).write_text(content, encoding="utf-8")
+
+    package_data = [
+        "contracts/engine/v1/_generated/*.py",
+        "contracts/engine/v1/_generated/*.pyi",
+        "contracts/engine/v1/_generated/.contracts-generated",
+    ]
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    def _build_source(name: str, files: dict[str, str], *, symlink_entry: str | None = None) -> str:
+        if source_kind == "directory":
+            src_root = tmp_path / name
+            src_gen = src_root / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated"
+            src_gen.mkdir(parents=True)
+            for fname, content in files.items():
+                if fname == symlink_entry:
+                    target = tmp_path / f"{name}_symlink_target.py"
+                    target.write_text(content, encoding="utf-8")
+                    (src_gen / fname).symlink_to(target)
+                else:
+                    (src_gen / fname).write_text(content, encoding="utf-8")
+            (src_root / "3rdparty" / "fmha_sm100").mkdir(parents=True)
+            (src_root / "3rdparty" / "fmha_sm100" / "__init__.py").write_text("", encoding="utf-8")
+            return str(src_root)
+        wheel_path = tmp_path / f"{name}.whl"
+        with zipfile.ZipFile(wheel_path, "w") as whl:
+            whl.writestr("fmha_sm100/__init__.py", "")
+            for fname, content in files.items():
+                member_name = f"tensorrt_llm/contracts/engine/v1/_generated/{fname}"
+                if fname == symlink_entry:
+                    info = zipfile.ZipInfo(member_name)
+                    info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                    whl.writestr(info, content)
+                else:
+                    whl.writestr(member_name, content)
+        return str(wheel_path)
+
+    monkeypatch.delenv("TRTLLM_PRECOMPILED_LINK", raising=False)
+    monkeypatch.chdir(checkout)
+
+    # Incomplete rev-B source (missing request_pb2.py) must leave rev-A intact with no mixing.
+    incomplete_src = _build_source("incomplete_rev_b", incomplete_rev_b)
+    extract_fn(incomplete_src, package_data, str(workspace))
+    assert dst_gen.is_dir() and not dst_gen.is_symlink()
+    for fname, expected in rev_a_files.items():
+        assert (dst_gen / fname).read_text(encoding="utf-8") == expected
+
+    # Incoming set where one expected entry is a symlink must also be rejected as incomplete.
+    symlinked_src = _build_source("symlink_rev_b", rev_b_files, symlink_entry="request_pb2.py")
+    extract_fn(symlinked_src, package_data, str(workspace))
+    for fname, expected in rev_a_files.items():
+        assert (dst_gen / fname).read_text(encoding="utf-8") == expected
+
+    # Complete rev-B source cleanly replaces all files in destination _generated (removing stale files).
+    (dst_gen / "stale_rev_a_only.py").write_text("# stale\n", encoding="utf-8")
+    complete_src = _build_source("complete_rev_b", rev_b_files)
+    extract_fn(complete_src, package_data, str(workspace))
+    assert dst_gen.is_dir() and not dst_gen.is_symlink()
+    assert not (dst_gen / "stale_rev_a_only.py").exists()
+    for fname, expected in rev_b_files.items():
+        dst_file = dst_gen / fname
+        assert dst_file.is_file() and not dst_file.is_symlink()
+        assert dst_file.read_text(encoding="utf-8") == expected
+
+
+@pytest.mark.parametrize(
+    "malicious_member",
+    [
+        "tensorrt_llm/contracts/engine/v1/_generated/../../victim.py",
+        "../outside.py",
+        "tensorrt_llm/contracts/engine/v1/_generated\\..\\..\\victim.py",
+        "/tmp/absolute_victim.py",
+    ],
+    ids=["generated_dotdot", "leading_dotdot", "backslash_traversal", "absolute_path"],
+)
+def test_setup_extract_from_precompiled_rejects_wheel_path_traversal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    malicious_member: str,
+) -> None:
+    """Malicious wheel member paths are rejected without deleting or overwriting outside files."""
+    from setuptools.errors import SetupError
+
+    extract_fn = _load_setup_extract_from_precompiled()
+
+    checkout = tmp_path / "checkout"
+    victim_inner = checkout / "tensorrt_llm" / "contracts" / "victim.py"
+    victim_inner.parent.mkdir(parents=True)
+    victim_inner.write_text("# intact inner\n", encoding="utf-8")
+    victim_outer = tmp_path / "outside.py"
+    victim_outer.write_text("# intact outer\n", encoding="utf-8")
+
+    # Seed valid rev-A _generated so we also confirm a rejected wheel leaves it untouched.
+    rev_a_files = _make_complete_generated_files("rev-a")
+    dst_gen = checkout / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated"
+    dst_gen.mkdir(parents=True)
+    for fname, content in rev_a_files.items():
+        (dst_gen / fname).write_text(content, encoding="utf-8")
+
+    wheel_path = tmp_path / "malicious.whl"
+    with zipfile.ZipFile(wheel_path, "w") as whl:
+        whl.writestr("fmha_sm100/__init__.py", "")
+        whl.writestr(malicious_member, "# pwned\n")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    package_data = [
+        "contracts/engine/v1/_generated/*.py",
+        "contracts/engine/v1/_generated/*.pyi",
+        "contracts/engine/v1/_generated/.contracts-generated",
+    ]
+    monkeypatch.delenv("TRTLLM_PRECOMPILED_LINK", raising=False)
+    monkeypatch.chdir(checkout)
+
+    with pytest.raises(SetupError):
+        extract_fn(str(wheel_path), package_data, str(workspace))
+
+    assert victim_inner.is_file()
+    assert victim_inner.read_text(encoding="utf-8") == "# intact inner\n"
+    assert victim_outer.is_file()
+    assert victim_outer.read_text(encoding="utf-8") == "# intact outer\n"
+    for fname, expected in rev_a_files.items():
+        assert (dst_gen / fname).read_text(encoding="utf-8") == expected
 
 
 @pytest.mark.parametrize("floor_source", ["requirements", "manifest"])

@@ -322,11 +322,13 @@ def test_precompiled_extraction_detaches_linked_engine_v1_generated_tree(
     # Original build tree whose generated bindings must stay untouched.
     orig_build = tmp_path / "orig_cmake_build" / "_generated"
     orig_build.mkdir(parents=True)
-    orig_files = {
+    orig_files: dict[str, str] = {
         "__init__.py": "# original build init\n",
-        "common_pb2.py": "# original build common\n",
         ".contracts-generated": "tree_digest=sha256-tree-v1:orig\n",
     }
+    for proto in _ENGINE_V1_PROTO_NAMES:
+        orig_files[f"{proto}_pb2.py"] = f"# original build {proto}\n"
+        orig_files[f"{proto}_pb2.pyi"] = f"# original build {proto} stub\n"
     for fname, content in orig_files.items():
         (orig_build / fname).write_text(content, encoding="utf-8")
 
@@ -342,12 +344,14 @@ def test_precompiled_extraction_detaches_linked_engine_v1_generated_tree(
         for fname in orig_files:
             os.link(orig_build / fname, dst_gen / fname)
 
-    # New precompiled source with distinct generated bindings.
-    new_files = {
+    # New precompiled source with a complete set of distinct generated bindings.
+    new_files: dict[str, str] = {
         "__init__.py": "# new precompiled init\n",
-        "common_pb2.py": "# new precompiled common\n",
         ".contracts-generated": "tree_digest=sha256-tree-v1:new\n",
     }
+    for proto in _ENGINE_V1_PROTO_NAMES:
+        new_files[f"{proto}_pb2.py"] = f"# new precompiled {proto}\n"
+        new_files[f"{proto}_pb2.pyi"] = f"# new precompiled {proto} stub\n"
     if source_kind == "directory":
         precompiled_src = tmp_path / "precompiled_dir"
         src_gen = precompiled_src / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated"
@@ -371,6 +375,7 @@ def test_precompiled_extraction_detaches_linked_engine_v1_generated_tree(
     workspace.mkdir()
     package_data = [
         "contracts/engine/v1/_generated/*.py",
+        "contracts/engine/v1/_generated/*.pyi",
         "contracts/engine/v1/_generated/.contracts-generated",
     ]
     monkeypatch.delenv("TRTLLM_PRECOMPILED_LINK", raising=False)

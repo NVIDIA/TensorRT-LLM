@@ -1529,3 +1529,363 @@ def test_request_sender_merges_consecutive_raw_submit_batch_frames() -> None:
     decoded_merged = worker_decode_raw_frame(raw_q.raw_frames[1], key, strict=True)
     assert [r.id for r in decoded_merged] == [7002, 7003, 7004]
     assert [list(r.prompt_token_ids) for r in decoded_merged] == [[3, 4], [5, 6], [7, 8]]
+
+
+def test_proxy_shutdown_stops_dispatcher_before_closing_result_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing shutdown sentinel still stops dispatch_result_thread cleanly before closing result_queue."""
+    import zmq
+
+    from tensorrt_llm.executor.ipc import FusedIpcQueue
+    from tensorrt_llm.llmapi.utils import ManagedThread
+
+    monkeypatch.setattr(GenerationExecutorProxy, "_DISPATCH_RESULT_POLL_TIMEOUT_S", 0.05)
+
+    class _Closable:
+        def __init__(self) -> None:
+            self.closed = False
+            self.abandoned = False
+
+        def abandon_on_del(self) -> None:
+            self.abandoned = True
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _TrackedFusedIpcQueue(FusedIpcQueue):
+        def __init__(self) -> None:
+            super().__init__(
+                is_server=True,
+                fuse_message=False,
+                socket_type=zmq.PAIR,
+                name="test_missing_sentinel_result_queue",
+            )
+            self.get_entered = threading.Event()
+            self.close_saw_dispatcher_alive: bool | None = None
+            self.close_called = False
+            self._dispatcher_ref: ManagedThread | None = None
+
+        def get(self, timeout: float | None = None) -> object:
+            self.get_entered.set()
+            return super().get(timeout=timeout)
+
+        def close(self) -> None:
+            self.close_called = True
+            if self._dispatcher_ref is not None:
+                self.close_saw_dispatcher_alive = self._dispatcher_ref.is_alive()
+            super().close()
+
+    # 1. Real FusedIpcQueue with no peer / no sentinel: bounded poll lets stop_event exit the
+    #    dispatcher thread before result_queue.close() runs.
+    result_queue = _TrackedFusedIpcQueue()
+    try:
+        proxy = _bare_proxy()
+        proxy.workers_started = True
+        proxy.doing_shutdown = True
+        proxy._engine_dead = False
+        proxy._fatal_error = None
+        proxy._results = {}
+        proxy.mpi_futures = []
+        proxy._error_monitor_thread = threading.Thread()
+        proxy._profile_control_executor = None
+        proxy.rpc_client = None
+        proxy.request_queue = _Closable()
+        proxy.worker_init_status_queue = _Closable()
+        proxy.result_queue = result_queue
+        proxy._resource_governor_queue = None
+        proxy._multi_frontend_ipc_dir = None
+        proxy.profile_ack_queue = None
+        proxy._serve_engine_wire_mode = "off"
+        proxy._wire_session_key = None
+        proxy._owns_mpi_session = False
+        proxy._error_queue = queue.Queue()
+        proxy._handle_background_error = lambda: None
+
+        dispatcher = ManagedThread(
+            proxy.dispatch_result_task,
+            error_queue=proxy._error_queue,
+            name="test_proxy_dispatch_result_thread",
+        )
+        result_queue._dispatcher_ref = dispatcher
+        proxy.dispatch_result_thread = dispatcher
+        dispatcher.start()
+        assert result_queue.get_entered.wait(timeout=5.0)
+
+        proxy.shutdown()
+
+        assert not dispatcher.is_alive()
+        assert result_queue.close_called is True
+        assert result_queue.close_saw_dispatcher_alive is False
+        assert proxy._error_queue.empty()
+    finally:
+        if not result_queue.close_called:
+            result_queue.close()
+
+    # 2. If a non-interruptible custom dispatcher stays alive past join timeout, shutdown()
+    #    skips result_queue.close() instead of closing the socket from another thread.
+    monkeypatch.setattr(GenerationExecutorProxy, "_DISPATCH_SHUTDOWN_TIMEOUT_S", 0.05)
+
+    class _StuckThread:
+        def __init__(self) -> None:
+            self.stopped = False
+
+        def is_alive(self) -> bool:
+            return True
+
+        def stop(self) -> None:
+            self.stopped = True
+
+        def join(self, timeout: float | None = None) -> None:
+            del timeout
+
+    stuck_thread = _StuckThread()
+    stuck_result_q = _Closable()
+    proxy_stuck = _bare_proxy()
+    proxy_stuck.workers_started = True
+    proxy_stuck.doing_shutdown = True
+    proxy_stuck._engine_dead = False
+    proxy_stuck._fatal_error = None
+    proxy_stuck.mpi_futures = []
+    proxy_stuck._error_monitor_thread = threading.Thread()
+    proxy_stuck.dispatch_result_thread = stuck_thread
+    proxy_stuck._profile_control_executor = None
+    proxy_stuck.rpc_client = None
+    proxy_stuck.request_queue = _Closable()
+    proxy_stuck.worker_init_status_queue = _Closable()
+    proxy_stuck.result_queue = stuck_result_q
+    proxy_stuck._resource_governor_queue = None
+    proxy_stuck._multi_frontend_ipc_dir = None
+    proxy_stuck.profile_ack_queue = None
+    proxy_stuck._serve_engine_wire_mode = "off"
+    proxy_stuck._wire_session_key = None
+    proxy_stuck._owns_mpi_session = False
+    proxy_stuck._handle_background_error = lambda: None
+
+    proxy_stuck.shutdown()
+    assert stuck_thread.stopped is True
+    assert stuck_result_q.closed is False
+    assert stuck_result_q.abandoned is True
+
+
+def test_send_raw_and_send_raw_noblock_enforce_zmq_thread_safety() -> None:
+    """ZeroMqQueue.send_raw and send_raw_noblock check thread affinity under TLLM_LLMAPI_ZMQ_DEBUG."""
+    import zmq
+
+    from tensorrt_llm.executor import ipc
+
+    class _DummySocket:
+        def __init__(self) -> None:
+            self.sent: list[bytes] = []
+
+        def send(self, data: bytes, flags: int = 0) -> None:
+            del flags
+            self.sent.append(data)
+
+        def poll(self, timeout: int, flags: int = 0) -> int:
+            del timeout, flags
+            return zmq.POLLOUT
+
+        def getsockopt(self, opt: int) -> int:
+            del opt
+            return 0
+
+        def close(self) -> None:
+            return None
+
+    def _make_debug_queue() -> ipc.ZeroMqQueue:
+        q = ipc.ZeroMqQueue.__new__(ipc.ZeroMqQueue)
+        q._setup_done = True
+        q._zmq_debug_enabled = True
+        q._zmq_thread_id = None
+        q.socket = _DummySocket()
+        q.context = None
+        q.socket_type = zmq.PUSH
+        q.name = "test_raw_thread_safety"
+        return q
+
+    # 1. send_raw records the owning thread and raises on cross-thread access.
+    q_raw = _make_debug_queue()
+    q_raw.send_raw(b"first")
+    assert q_raw._zmq_thread_id == threading.get_ident()
+
+    raw_errors: list[BaseException] = []
+
+    def _call_send_raw() -> None:
+        try:
+            q_raw.send_raw(b"second")
+        except BaseException as exc:
+            raw_errors.append(exc)
+
+    t1 = threading.Thread(target=_call_send_raw)
+    t1.start()
+    t1.join(timeout=5.0)
+    assert len(raw_errors) == 1
+    assert isinstance(raw_errors[0], RuntimeError)
+    assert "thread safety violation" in str(raw_errors[0])
+
+    # 2. send_raw_noblock records the owning thread and raises on cross-thread access.
+    q_nb = _make_debug_queue()
+    assert q_nb.send_raw_noblock(b"first", timeout_ms=10) is True
+    assert q_nb._zmq_thread_id == threading.get_ident()
+
+    nb_errors: list[BaseException] = []
+
+    def _call_send_raw_noblock() -> None:
+        try:
+            q_nb.send_raw_noblock(b"second", timeout_ms=10)
+        except BaseException as exc:
+            nb_errors.append(exc)
+
+    t2 = threading.Thread(target=_call_send_raw_noblock)
+    t2.start()
+    t2.join(timeout=5.0)
+    assert len(nb_errors) == 1
+    assert isinstance(nb_errors[0], RuntimeError)
+    assert "thread safety violation" in str(nb_errors[0])
+
+    # 3. After an explicit ownership transfer (e.g. post-join handoff on shutdown), a new thread
+    #    can legally claim the socket and send without a false-positive violation.
+    q_nb.transfer_thread_ownership()
+    assert q_nb._zmq_thread_id is None
+    handoff_results: list[bool] = []
+
+    def _call_after_transfer() -> None:
+        handoff_results.append(q_nb.send_raw_noblock(b"after-transfer", timeout_ms=10))
+
+    t3 = threading.Thread(target=_call_after_transfer)
+    t3.start()
+    t3.join(timeout=5.0)
+    assert handoff_results == [True]
+    assert q_nb._zmq_thread_id == t3.ident
+
+
+def test_attached_frontend_shutdown_keeps_shm_readable_for_live_worker_and_unlinks_when_dead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Attached frontend shutdown preserves queued SHM for a live worker and unlinks if engine is dead."""
+    import os
+    import struct
+
+    from tensorrt_llm.contracts.engine.v1 import bindings as pb
+    from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire.codec import RawTensor
+    from tensorrt_llm.executor.zmq_wire.worker_bridge import worker_decode_raw_frame
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+    from tensorrt_llm.llmapi.engine_client import zmq_wire as proxy_wire
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorFrontendProxy
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    key = os.urandom(32)
+    orig_encode = proxy_wire.encode_generation_requests
+
+    def _force_shm_encode(*args: object, **kwargs: object) -> object:
+        kwargs["delivery_pref"] = (pb.common_pb2.TENSOR_DELIVERY_SHM,)
+        kwargs["max_inline_bytes"] = 0
+        return orig_encode(*args, **kwargs)
+
+    monkeypatch.setattr(proxy_wire, "encode_generation_requests", _force_shm_encode)
+
+    class _RecordingRawQueue:
+        def __init__(self, hmac_key: bytes) -> None:
+            self.hmac_key = hmac_key
+            self.sent: list[bytes] = []
+
+        def send_raw(self, raw: bytes) -> None:
+            self.sent.append(raw)
+
+    def _make_shm_request(req_id: int) -> GenerationRequest:
+        n_floats = 16
+        raw_t = RawTensor(
+            dtype=pb.common_pb2.DTYPE_F32,
+            shape=(n_floats,),
+            data=struct.pack("<f", 2.5) * n_floats,
+        )
+        return GenerationRequest(
+            [1, 2, 3],
+            sampling_params=SamplingParams(max_tokens=4),
+            multimodal_params=MultimodalParams(multimodal_data={"image": {"pixel_values": raw_t}}),
+        ).set_id(req_id)
+
+    def _make_attached_frontend(
+        frontend_id: int,
+        session_key: object,
+        raw_q: _RecordingRawQueue,
+        *,
+        engine_dead: bool,
+    ) -> GenerationExecutorFrontendProxy:
+        frontend = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+        frontend.workers_started = False
+        frontend.doing_shutdown = False
+        frontend._results = {}
+        frontend._request_sender = None
+        frontend.rpc_client = None
+        frontend._worker_process_monitor = None
+        frontend._frontend_id = frontend_id
+        frontend._serve_engine_wire_mode = "strict"
+        frontend._wire_session_key = session_key
+        frontend._engine_dead = engine_dead
+        frontend._fatal_error = RuntimeError("worker died") if engine_dead else None
+        frontend.request_queue = raw_q
+        return frontend
+
+    session_live = object()
+    session_dead = object()
+    created_paths: list[Path] = []
+    try:
+        # 1. Live worker: attached frontend exits before worker reads the queued SHM request frame.
+        #    Local tracking is released, SHM stays readable on disk, and worker decodes + unlinks it.
+        q_live = _RecordingRawQueue(key)
+        frontend_live = _make_attached_frontend(1, session_live, q_live, engine_dead=False)
+        req_live = _make_shm_request(8101)
+        assert frontend_live._send_request(req_live) is True
+        assert len(q_live.sent) == 1
+        with proxy_wire._PROXY_SEQ_LOCK:
+            tracked_live = list(proxy_wire._PROXY_PENDING_SHM[(session_live, 1)][8101])
+        assert len(tracked_live) == 1
+        path_live = wc._shm_path_for_name(tracked_live[0].name)
+        created_paths.append(path_live)
+        assert path_live.exists()
+
+        frontend_live.shutdown()
+
+        with proxy_wire._PROXY_SEQ_LOCK:
+            assert (session_live, 1) not in proxy_wire._PROXY_PENDING_SHM
+            assert (session_live, 1) not in proxy_wire._PROXY_CONSUMED_SEQ
+        assert path_live.exists()
+
+        decoded = worker_decode_raw_frame(q_live.sent[0], key, strict=True)
+        assert len(decoded) == 1
+        assert isinstance(decoded[0], GenerationRequest)
+        assert decoded[0].id == 8101
+        assert decoded[0].multimodal_params is not None
+        assert "image" in decoded[0].multimodal_params.multimodal_data
+        assert not path_live.exists()
+
+        # 2. Dead worker: attached frontend shutdown unlinks orphaned request SHM immediately.
+        q_dead = _RecordingRawQueue(key)
+        frontend_dead = _make_attached_frontend(2, session_dead, q_dead, engine_dead=True)
+        req_dead = _make_shm_request(8102)
+        assert frontend_dead._send_request(req_dead) is True
+        with proxy_wire._PROXY_SEQ_LOCK:
+            tracked_dead = list(proxy_wire._PROXY_PENDING_SHM[(session_dead, 2)][8102])
+        assert len(tracked_dead) == 1
+        path_dead = wc._shm_path_for_name(tracked_dead[0].name)
+        created_paths.append(path_dead)
+        assert path_dead.exists()
+
+        frontend_dead.shutdown()
+
+        with proxy_wire._PROXY_SEQ_LOCK:
+            assert (session_dead, 2) not in proxy_wire._PROXY_PENDING_SHM
+            assert (session_dead, 2) not in proxy_wire._PROXY_CONSUMED_SEQ
+        assert not path_dead.exists()
+    finally:
+        proxy_wire.reset_proxy_wire_state(1, session_key=session_live)
+        proxy_wire.reset_proxy_wire_state(2, session_key=session_dead)
+        for path in created_paths:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
