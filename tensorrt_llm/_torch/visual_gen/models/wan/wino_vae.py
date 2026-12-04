@@ -118,7 +118,9 @@ class WinoVaeOptions:
     # Whether cuDNN picks the conv algorithms of the encoder and of image decodes by timing
     # them at first use. The winner can differ from one process to the next, and the low
     # bits of the output with it; False keeps cuDNN's heuristics, whose choice is the same
-    # in every process.
+    # in every process. This covers the convs torch runs. The convs on the cuDNN frontend
+    # take the plan remembered in the user's plan cache file and time the plans when it
+    # holds none, whatever this option says.
     conv_autotuning: bool = True
 
     def __post_init__(self) -> None:
@@ -2032,7 +2034,8 @@ class WinoVae(WanVAE):
     def _benchmark_convs(self, *, frames: int, encoder: bool) -> bool:
         """cuDNN autotuning for the encoder and image decodes, unless the options turn it off, and
         not on a spatial shard, where the heuristics' choice is the same in every process
-        (autotuning could pick different engines per rank)."""
+        (autotuning could pick different engines per rank). The setting reaches the convs
+        torch runs, not those on the cuDNN frontend."""
         return (
             self.options.conv_autotuning
             and self.shard is None
@@ -2395,8 +2398,8 @@ class WinoVae(WanVAE):
                 "channels, height, width and device of the clip's first step"
             )
         prev_benchmark = torch.backends.cudnn.benchmark
-        # The clip's length is unknown here, so every step keeps cuDNN's heuristics, as the
-        # chunks of a video decode do.
+        # The clip's length is unknown here, so every step keeps cuDNN's heuristics for the
+        # convs torch runs, as the chunks of a video decode do.
         torch.backends.cudnn.benchmark = False
         # A step that stops part way leaves some convs with this chunk's history and the rest
         # with the previous chunk's, so the clip is open again only once the step completes.

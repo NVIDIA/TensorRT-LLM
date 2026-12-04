@@ -194,9 +194,15 @@ def _setup_failure_worker(rank, world_size, where):
             assert where == "prompt commit"
             patches.enter_context(fail_cache("commit", after=True))
         try:
-            with pytest.raises(MemoryError) as raised:
+            # Checked without pytest.raises: a rank reports an AssertionError to the test,
+            # and not the BaseException pytest raises when nothing was raised.
+            try:
                 helpers.run_request(pipe, 5, seed=21, generic_preparation=preparation)
-            message = str(raised.value)
+            except MemoryError as error:
+                message = str(error)
+            else:
+                raise AssertionError(f"rank {rank}: the request did not fail")
+            assert failures == ([where] if rank == 1 else []), failures
             assert (
                 message == "injected out of memory"
                 if rank == 1
