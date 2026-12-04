@@ -72,3 +72,27 @@ class FramePacking:
             slice(start, start + self.action_tokens),
             slice(start + self.action_tokens, start + self.tokens_per_frame),
         )
+
+    def zero_action_rows(self, rows: torch.Tensor, first: int, columns: slice) -> None:
+        """Zero ``columns`` of every action row in ``rows`` ``[B, S, D]``, in place.
+        ``rows`` holds the chunk's tokens from token ``first`` on: the packed chunk
+        (``first = 0``) or one rank's shard of it, which may end in padding past the
+        chunk's last token."""
+        per, a = self.tokens_per_frame, self.action_tokens
+        stop = min(first + rows.shape[1], self.num_tokens)
+        if stop <= first:
+            return
+        whole_start = -(-first // per)  # the first frame that starts inside the rows
+        whole_stop = stop // per  # one past the last frame that ends inside them
+        cut = first % per
+        if 0 < cut < a:
+            # The rows start inside a frame's action rows.
+            rows[:, : min(a - cut, stop - first), columns].zero_()
+        if whole_stop > whole_start:
+            # One strided write covers every frame the rows hold whole.
+            block = rows[:, whole_start * per - first : whole_stop * per - first]
+            block.unflatten(1, (whole_stop - whole_start, per))[:, :, :a, columns].zero_()
+        if stop % per and whole_stop >= whole_start:
+            # The rows end inside a frame that starts in them.
+            tail = whole_stop * per - first
+            rows[:, tail : min(tail + a, stop - first), columns].zero_()

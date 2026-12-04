@@ -52,6 +52,24 @@ def test_interleave_packs_frame_major_and_vision_unpacks():
         packing.interleave(vision[:, :-1], action)
 
 
+@pytest.mark.parametrize("num_frames", [1, 2, 3])
+def test_zero_action_rows_clears_the_columns_of_the_action_rows_only(num_frames):
+    """Every span of a small chunk's tokens, as a rank's shard may hold it: starting
+    and ending anywhere in a frame, with and without padding past the chunk. The
+    chosen columns of the span's action rows are zeroed and nothing else is written."""
+    packing = FramePacking(num_frames=num_frames, action_tokens=3, vision_tokens=4)
+    dim, columns = 6, slice(4, None)
+    token = torch.arange(packing.num_tokens + 2)  # two rows of padding past the chunk
+    is_action = (token % packing.tokens_per_frame < 3) & (token < packing.num_tokens)
+    for first in range(packing.num_tokens + 1):
+        for stop in range(first + 1, packing.num_tokens + 3):
+            rows = torch.ones(2, stop - first, dim)
+            packing.zero_action_rows(rows, first, columns)
+            expected = torch.ones(2, stop - first, dim)
+            expected[:, is_action[first:stop], columns] = 0
+            assert torch.equal(rows, expected), f"tokens [{first}, {stop})"
+
+
 @pytest.mark.parametrize("first_frame, num_frames", [(0, 1), (1, 4), (5, 4), (237, 4)])
 @pytest.mark.parametrize("fps", [24.0, 16.0])
 def test_positions_follow_the_spec(first_frame, num_frames, fps):

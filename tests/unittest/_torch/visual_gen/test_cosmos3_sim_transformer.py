@@ -41,6 +41,7 @@ from tensorrt_llm._torch.visual_gen.config import (
     create_attention_metadata_state,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3 import pipeline_sim
+from tensorrt_llm._torch.visual_gen.models.cosmos3.frame_packing import FramePacking
 from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import SIM_CONFIG_KEY
 from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import (
     _COSMOS3_DEFAULT_OFFLOAD_STAGES,
@@ -266,9 +267,8 @@ def first_chunk(model, cache, first_frame=0):
 def test_first_chunk_matches_the_bidirectional_forward():
     """A first chunk sees the prompt and itself, which is what the bidirectional
     forward sees over the same frames when its action rows carry the same
-    positions. One thing the bidirectional model cannot express: frame 0's rows
-    are the null action, placed at frame 0's own time with their values dropped
-    from the cache. The video velocity, the causal forward's one output, is compared.
+    positions and none of them is a null action, whose values the bidirectional
+    model cannot drop. The video velocity, the causal forward's one output, is compared.
     cuDNN serves both paths (the bidirectional one cannot run on trtllm-gen); a
     chunk placed one frame later is the negative control. A cached frame would
     not be a valid comparison at all: bidirectional keys of a conditioned frame
@@ -323,9 +323,10 @@ def test_trtllm_gen_matches_cudnn_on_the_causal_path():
     assert_same_model_output(outputs[1], outputs[0], label="video")
 
 
-def two_pass_rollout(model, chunking, first, second):
+def two_pass_rollout(model, chunking, first, second, action_stream=True):
     """Clean passes over ``first`` (5 frames) cut as ``chunking``, then one denoising
-    forward of ``second``; returns its video velocity."""
+    forward of ``second``; returns its video velocity. Frame 0's action rows are the
+    null action, and without ``action_stream`` every frame's are."""
     tokens_per_frame = A + (H // 2) * (W // 2)
     cache = make_cache(model)
     try:
@@ -340,6 +341,7 @@ def two_pass_rollout(model, chunking, first, second):
                     text_len=TEXT_LEN,
                     action_hidden=action_tokens(model, first[1][:, f0 * A : f1 * A], 1),
                     clean_pass=True,
+                    null_actions=f0 == 0 or not action_stream,
                     fps=24.0,
                 )
                 cache.commit((f1 - f0) * tokens_per_frame)
@@ -350,6 +352,7 @@ def two_pass_rollout(model, chunking, first, second):
                 first_frame=5,
                 text_len=TEXT_LEN,
                 action_hidden=action_tokens(model, second[1], 1),
+                null_actions=not action_stream,
                 fps=24.0,
             )
         torch.cuda.synchronize()
@@ -365,8 +368,8 @@ def test_rollout_is_independent_of_the_chunking(model):
     sees the same history and predicts the same velocity. Covers the clean pass's
     per-frame causal blocks, commit, history reads and a chunk shorter than four
     frames. Frame 0 is alone in both, as the checkpoint's partition has it: its
-    null-action values are zeroed once it is history, so a chunk holding it
-    together with later frames would not be the same rollout.
+    action rows are the null action, which a chunk holding it together with later
+    frames could not mark.
 
     Two passes compound bf16 rounding, so the tolerance's noise floor is measured:
     the same rollout on the other kernel backend."""
@@ -410,8 +413,8 @@ def test_clean_pass_writes_the_last_layers_kv_and_computes_nothing_else(model):
             hook.remove()
     assert sorted(calls) == ["mlp", "to_out"], "two clean passes, then one denoising forward"
 
-    def whole_layer(hidden_states, freqs, *, kv):
-        last.forward_causal(hidden_states, torch.zeros_like(hidden_states), freqs, kv=kv)
+    def whole_layer(hidden_states, freqs, **kwargs):
+        last.forward_causal(hidden_states, torch.zeros_like(hidden_states), freqs, **kwargs)
 
     last.stage_kv_causal = whole_layer
     try:
@@ -465,32 +468,114 @@ def test_prompt_tower_has_one_shape_for_every_prompt(model):
         cache.shutdown()
 
 
-def test_frame_zero_action_values_are_zeroed_after_its_clean_pass(model):
-    """The null-action rows of frame 0 keep their keys and lose their values in the
-    cache, as the reference stores them."""
-    cache = make_cache(model)
+@contextmanager
+def action_values_zeroed_at_the_projection(model, num_frames):
+    """Inside the block every layer's Q/K/V projection of a ``num_frames`` chunk leaves
+    zero values in the action rows: the null action written out, without the forward's
+    own ``null_actions``."""
+    tokens_per_frame = A + (H // 2) * (W // 2)
+    rows = torch.arange(num_frames * tokens_per_frame, device=DEVICE)
+    rows = rows[rows % tokens_per_frame < A]
+
+    def zero_values(attention):
+        def hook(module, args, qkv):
+            qkv[:, rows, qkv.shape[-1] - attention.local_kv_dim :] = 0
+
+        return hook
+
+    hooks = [
+        layer.cross_attention.qkv_proj.register_forward_hook(zero_values(layer.cross_attention))
+        for layer in model.gen_layers
+    ]
     try:
-        open_with_prompt(model, cache)
-        latents, actions = frames(1, seed=5, channels=model.latent_channel_size)
+        yield
+    finally:
+        for hook in hooks:
+            hook.remove()
+
+
+def chunk_kv(cache, model, num_frames):
+    """Per layer, the K and the V the cache holds for a chunk staged after the prompt."""
+    tokens_per_frame = A + (H // 2) * (W // 2)
+    stop = TEXT_LEN + num_frames * tokens_per_frame
+    return [cached_kv(cache, layer, TEXT_LEN, stop) for layer in range(len(model.gen_layers))]
+
+
+@pytest.mark.parametrize(
+    "first_frame, num_frames",
+    [(0, 1), (5, CHUNK_FRAMES)],
+    ids=["frame 0", "a chunk without an action stream"],
+)
+def test_null_action_rows_have_zero_values_in_every_layer(model, first_frame, num_frames):
+    """A chunk whose action rows are the null action attends them with zero values in
+    every layer, in the denoising forward and in the clean pass, and stores them so:
+    the velocity and the cached K/V are, bit for bit, those of a forward whose Q/K/V
+    projections are written out with those values zeroed. The rows keep their keys.
+    A chunk with real actions writes no zero and keeps its action values."""
+    tokens_per_frame = A + (H // 2) * (W // 2)
+    layers = len(model.gen_layers)
+    latents, actions = frames(num_frames, seed=5, channels=model.latent_channel_size)
+    t = torch.tensor([625.0], device=DEVICE)
+    cache = make_cache(model)
+    zero_writes = []
+    zero_action_rows = FramePacking.zero_action_rows
+
+    def counted(self, rows, first, columns):
+        zero_writes.append(first)
+        zero_action_rows(self, rows, first, columns)
+
+    def forward(timestep, **kwargs):
         with torch.inference_mode():
-            model.forward_causal(
+            out = model.forward_causal(
                 latents,
-                None,
+                timestep,
                 kv_cache=cache,
-                first_frame=0,
+                first_frame=first_frame,
                 text_len=TEXT_LEN,
                 action_hidden=action_tokens(model, actions),
-                clean_pass=True,
                 fps=24.0,
+                **kwargs,
             )
         torch.cuda.synchronize()
-        for layer in range(len(model.gen_layers)):
-            buf = cache.kv_buffer(layer)
-            table = cache.table.long()
-            pos = torch.arange(TEXT_LEN, TEXT_LEN + A, device=DEVICE)
-            page, slot = table[pos // cache.tokens_per_page], pos % cache.tokens_per_page
-            assert buf[page, 1, :, slot].abs().max().item() == 0.0, f"layer {layer}: V not zeroed"
-            assert buf[page, 0, :, slot].abs().max().item() > 0.0, f"layer {layer}: K lost"
+        return None if out is None else out.video.clone()
+
+    def clean_pass(**kwargs):
+        """The chunk's K/V as a clean pass after the prompt leaves them."""
+        model.reset_cache()
+        open_with_prompt(model, cache)
+        forward(None, clean_pass=True, **kwargs)
+        staged = chunk_kv(cache, model, num_frames)
+        cache.close()
+        return staged
+
+    try:
+        open_with_prompt(model, cache)
+        with patch.object(FramePacking, "zero_action_rows", counted):
+            null = forward(t, null_actions=True)
+            assert zero_writes == [0] * layers, "one write per layer, over the whole chunk"
+            real = forward(t)
+            assert len(zero_writes) == layers, "a chunk with real actions writes no zero"
+        with action_values_zeroed_at_the_projection(model, num_frames):
+            written_out = forward(t)
+        assert torch.equal(null, written_out), "velocity of the denoising forward"
+        assert not torch.equal(null, real), "the null rows' values reached the attention"
+        cache.close()
+
+        stored = clean_pass(null_actions=True)
+        with action_values_zeroed_at_the_projection(model, num_frames):
+            stored_written_out = clean_pass()
+        stored_real = clean_pass()
+        action = torch.arange(num_frames * tokens_per_frame, device=DEVICE) % tokens_per_frame < A
+        for layer in range(layers):
+            where = f"layer {layer}"
+            (k, v), (ref_k, ref_v) = stored[layer], stored_written_out[layer]
+            assert torch.equal(k, ref_k) and torch.equal(v, ref_v), f"{where}: cached K/V"
+            assert v[action].abs().max().item() == 0.0, f"{where}: null V not zeroed"
+            assert k[action].abs().max().item() > 0.0, f"{where}: null K lost"
+            assert v[~action].abs().max().item() > 0.0, f"{where}: vision V lost"
+            assert stored_real[layer][1][action].abs().max().item() > 0.0, (
+                f"{where}: real action V lost"
+            )
     finally:
         cache.shutdown()
 
@@ -624,19 +709,20 @@ def chunk_noise(model, seed, f0, f1):
     return generator, randn_tensor(shape, generator=generator, device=DEVICE, dtype=DTYPE)
 
 
-def request_case(pipe, num_latent_frames, seed, conditioned_first_frame=False):
+def request_case(pipe, num_latent_frames, seed, conditioned_first_frame=False, action_stream=True):
     """A request as the Sim preparation receives it, without decoding inputs: the
-    resolved request, the generic preparation's result (the latents, the action rows and,
-    with ``conditioned_first_frame``, the given frame) and the seeded generator. Also
-    returns the latents the request arrives with."""
+    resolved request, the generic preparation's result (the latents, the action rows
+    unless ``action_stream`` is off and, with ``conditioned_first_frame``, the given
+    frame) and the seeded generator. Also returns the latents the request arrives
+    with."""
     model = pipe.transformer
     generator, latents, actions = request_inputs(model, num_latent_frames, seed)
     prepared = _PreparedLatents(
         # A decode after the rollout reads this buffer, so the rollout must then have
         # written every frame of it: NaN shows one it left out.
         video_latents=torch.full_like(latents, float("nan")),
-        action_latents=actions,
-        action_domain_id=REQUEST_DOMAIN,
+        action_latents=actions if action_stream else None,
+        action_domain_id=REQUEST_DOMAIN if action_stream else None,
     )
     if conditioned_first_frame:
         # As the Sim request preparation returns them: the given frame's latent and a
@@ -675,6 +761,7 @@ def run_request(
     conditioned_first_frame=False,
     text_len=TEXT_LEN,
     generic_preparation=None,
+    action_stream=True,
 ):
     """One request through the Sim request preparation and the chunk loop of ``pipe``;
     the K/V pool stays resident for the next one. The generic preparation is replaced
@@ -685,7 +772,7 @@ def run_request(
     decodes when it has a VAE."""
     model = pipe.transformer
     request, built, generator, latents = request_case(
-        pipe, num_latent_frames, seed, conditioned_first_frame
+        pipe, num_latent_frames, seed, conditioned_first_frame, action_stream
     )
     handover = generic_preparation or (lambda prepared: prepared)
     with patch.object(
@@ -758,6 +845,7 @@ def rollout(
     cuda_graphs: bool = False,
     pipe=None,
     text_len=TEXT_LEN,
+    action_stream=True,
     **window,
 ):
     """One request through ``pipe``, or through a new pipeline without a VAE, and the
@@ -766,7 +854,14 @@ def rollout(
         pipe = make_sim_pipeline(model, cuda_graphs=cuda_graphs, **window)
     pipe._setup_cuda_graphs()
     try:
-        return run_request(pipe, num_latent_frames, seed, conditioned_first_frame, text_len)
+        return run_request(
+            pipe,
+            num_latent_frames,
+            seed,
+            conditioned_first_frame,
+            text_len,
+            action_stream=action_stream,
+        )
     finally:
         release_pool(pipe)
 
@@ -852,10 +947,13 @@ def test_chunk_loop_matches_the_sampler_written_out(model):
     tokens_per_frame = A + (H // 2) * (W // 2)
 
     forwards = []  # per forward: first frame, clean pass, timestep (None on a clean pass)
+    null_chunks = set()  # first frames of the chunks whose action rows are null
 
-    def record(raw_timestep, first_frame, clean_pass=False, **_):
+    def record(raw_timestep, first_frame, clean_pass=False, null_actions=False, **_):
         timestep = None if raw_timestep is None else raw_timestep.item()
         forwards.append((first_frame, clean_pass, timestep))
+        if null_actions:
+            null_chunks.add(first_frame)
 
     with hooked_forward_causal(model, record):
         out, _, _ = rollout(model, num_frames, seed=seed)
@@ -865,6 +963,7 @@ def test_chunk_loop_matches_the_sampler_written_out(model):
         if f1 < num_frames:
             expected.append((f0, True, None))
     assert [f[:2] for f in forwards] == [e[:2] for e in expected]
+    assert null_chunks == {0}, "with an action stream only frame 0 has the null action"
     for (_, clean_pass, timestep), (_, _, level) in zip(forwards, expected):
         assert (timestep is None) if clean_pass else timestep == pytest.approx(level)
 
@@ -882,6 +981,7 @@ def test_chunk_loop_matches_the_sampler_written_out(model):
                     first_frame=f0,
                     text_len=TEXT_LEN,
                     action_hidden=action_tokens(model, rows[:, f0 * A : f1 * A], REQUEST_DOMAIN),
+                    null_actions=f0 == 0,
                     fps=24.0,
                 )
                 for level, next_level in zip(levels, levels[1:] + [0.0]):
@@ -1060,11 +1160,12 @@ def test_sink_frames_stay_visible_after_the_window_slides(model):
     )
 
 
-def test_frame_zero_values_are_zeroed_for_every_prompt_under_cuda_graphs(model):
-    """The cache slots of frame 0's null-action rows follow the prompt's length,
-    while the clean pass of every first chunk replays one captured graph. A second,
-    longer prompt gets its own rows zeroed and keeps its prompt tokens, including
-    those stored where the first prompt's rows were."""
+def test_null_action_values_are_zeroed_for_every_prompt_under_cuda_graphs(model):
+    """The clean pass of every first chunk replays one captured graph, which zeroes the
+    values of frame 0's null-action rows whatever the prompt's length: a second, longer
+    prompt gets its own rows zeroed and keeps its prompt tokens, including those stored
+    where the first prompt's rows were. The same chunk with real actions runs a graph
+    of its own, which zeroes nothing."""
     pipe = make_sim_pipeline(model, cuda_graphs=True)
     pipe._setup_cuda_graphs()
     runner = pipe._cuda_graph_runners["transformer.forward_causal"]
@@ -1072,23 +1173,28 @@ def test_frame_zero_values_are_zeroed_for_every_prompt_under_cuda_graphs(model):
     tokens_per_frame = A + (H // 2) * (W // 2)
     layers = range(len(model.gen_layers))
     latents, actions = frames(1, seed=5, channels=model.latent_channel_size)
+
+    def clean_pass(text_len, null_actions):
+        with torch.inference_mode():
+            model.forward_causal(
+                latents,
+                None,
+                kv_cache=cache,
+                first_frame=0,
+                text_len=text_len,
+                action_hidden=action_tokens(model, actions, 3),
+                clean_pass=True,
+                null_actions=null_actions,
+                fps=24.0,
+            )
+        torch.cuda.synchronize()
+
     try:
         for text_len in (TEXT_LEN, TEXT_LEN + 3 * A):
             model.reset_cache()
             open_with_prompt(model, cache, text_len)
             prompt_kv = [cached_kv(cache, layer, 0, text_len) for layer in layers]
-            with torch.inference_mode():
-                model.forward_causal(
-                    latents,
-                    None,
-                    kv_cache=cache,
-                    first_frame=0,
-                    text_len=text_len,
-                    action_hidden=action_tokens(model, actions, 3),
-                    clean_pass=True,
-                    fps=24.0,
-                )
-            torch.cuda.synchronize()
+            clean_pass(text_len, null_actions=True)
             for layer in layers:
                 where = f"prompt of {text_len} tokens, layer {layer}"
                 k, v = cached_kv(cache, layer, text_len, text_len + A)
@@ -1102,10 +1208,34 @@ def test_frame_zero_values_are_zeroed_for_every_prompt_under_cuda_graphs(model):
                 assert torch.equal(v, prompt_kv[layer][1]), f"{where}: prompt V changed"
             cache.close()
         assert len(runner.graphs) == 1, "both prompts must run the same captured graph"
+        model.reset_cache()
+        open_with_prompt(model, cache)
+        clean_pass(TEXT_LEN, null_actions=False)
+        assert len(runner.graphs) == 2, "real actions must not replay the null-action graph"
+        for layer in layers:
+            _, v = cached_kv(cache, layer, TEXT_LEN, TEXT_LEN + A)
+            assert v.abs().max().item() > 0.0, f"layer {layer}: real action V lost"
     finally:
         runner.clear()
         cache.shutdown()
         del model._forward_causal_core  # the runner's wrapper around the method
+
+
+@pytest.mark.parametrize("model", ["TRTLLM"], indirect=True)
+def test_request_without_an_action_stream_runs_every_chunk_with_null_actions(model):
+    """A request with a prompt alone has no action before any frame: every forward of
+    every chunk gets ``null_actions``, and the rollout under CUDA graphs, where those
+    chunks run graphs of their own, is the eager one."""
+    flags = []  # per forward: whether the chunk's action rows are null
+
+    def record(null_actions=False, **_):
+        flags.append(null_actions)
+
+    with hooked_forward_causal(model, record):
+        eager, _, _ = rollout(model, 6, seed=91, action_stream=False)
+    assert flags and all(flags)
+    graphed, _, _ = rollout(model, 6, seed=91, action_stream=False, cuda_graphs=True)
+    assert_same_model_output(graphed, eager, label="no action stream under CUDA graphs")
 
 
 # The action rows and their projection do not depend on the attention backend.

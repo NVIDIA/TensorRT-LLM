@@ -78,24 +78,68 @@ def _ulysses_mapping(rank, world_size):
     return VisualGenMapping(world_size=world_size, rank=rank, ulysses_size=world_size)
 
 
-def _rollouts(helpers, model):
+def _rollouts(helpers, model, action_stream):
     first = helpers.frames(5, seed=3)
     second = helpers.frames(2, seed=4)
-    chunking = [(0, 1), (1, 3), (3, 5)]
-    return helpers.two_pass_rollout(model, chunking, first, second)
+    chunking = [(0, 1), (1, 3), (3, 5)] if action_stream else [(0, 1), (1, 4), (4, 5)]
+    return helpers.two_pass_rollout(model, chunking, first, second, action_stream)
 
 
-def _rollout_worker(rank, world_size):
+def _null_action_values(helpers, model, num_frames):
+    """Per layer, whether a clean pass of ``num_frames`` frames with null actions left
+    zero V in every action row of the cache and V in the other rows."""
+    tokens_per_frame = helpers.A + (helpers.H // 2) * (helpers.W // 2)
+    latents, actions = helpers.frames(num_frames, seed=5)
+    cache = helpers.make_cache(model)
+    try:
+        helpers.open_with_prompt(model, cache)
+        with torch.inference_mode():
+            model.forward_causal(
+                latents,
+                None,
+                kv_cache=cache,
+                first_frame=1,
+                text_len=helpers.TEXT_LEN,
+                action_hidden=helpers.action_tokens(model, actions),
+                clean_pass=True,
+                null_actions=True,
+                fps=24.0,
+            )
+        torch.cuda.synchronize()
+        action = torch.arange(num_frames * tokens_per_frame, device=latents.device)
+        action = action % tokens_per_frame < helpers.A
+        return [
+            (v[action].abs().max().item() == 0.0, v[~action].abs().max().item() > 0.0)
+            for _, v in helpers.chunk_kv(cache, model, num_frames)
+        ]
+    finally:
+        cache.shutdown()
+
+
+def _rollout_worker(rank, world_size, action_stream):
     helpers = _sim_helpers()
-    reference = _rollouts(helpers, helpers.build_model("TRTLLM"))
+    reference = _rollouts(helpers, helpers.build_model("TRTLLM"), action_stream)
     sharded_model = helpers.build_model("TRTLLM", mapping=_ulysses_mapping(rank, world_size))
-    out = _rollouts(helpers, sharded_model)
+    out = _rollouts(helpers, sharded_model, action_stream)
     assert out.shape == reference.shape, f"rank {rank} video shape"
     helpers.assert_same_model_output(out, reference, label=f"rank {rank} video")
+    if not action_stream:
+        # Two frames: one whole frame on each rank. Three: the second frame's action
+        # rows are on rank 0 and its vision tokens are split between the ranks.
+        for num_frames in (2, 3):
+            zeroed = _null_action_values(helpers, sharded_model, num_frames)
+            assert all(null and kept for null, kept in zeroed), (
+                f"rank {rank}, {num_frames} frames: (null V zeroed, other V kept) per layer "
+                f"{zeroed}"
+            )
 
 
-def test_sim_rollout_under_ulysses_matches_one_rank():
-    run_distributed(WORLD, _rollout_worker, preload=("tensorrt_llm",))
+@pytest.mark.parametrize("action_stream", [True, False], ids=["actions", "no_action_stream"])
+def test_sim_rollout_under_ulysses_matches_one_rank(action_stream):
+    """Without an action stream every chunk's action rows are null, on whichever rank
+    holds them: the cache of each rank, which takes its heads of every row from both
+    ranks, has zero V in exactly those rows."""
+    run_distributed(WORLD, _rollout_worker, action_stream, preload=("tensorrt_llm",))
 
 
 SETUP_FAILURES = [
