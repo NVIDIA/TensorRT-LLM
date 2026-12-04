@@ -5138,8 +5138,13 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                                v: Optional[torch.Tensor],
                                metadata: TrtllmAttentionMetadata,
                                fwd: AttentionForwardArgs) -> bool:
-        """Whether a call is a fused-QKV context-only call without an optional input that a plan does not cover."""
-        return (k is None and v is None and fwd.output is not None
+        """Whether a call is a fused-QKV context-only call without an optional input that a plan does not cover.
+
+        A call without output qualifies when it does not quantize its output: the plan allocates it.
+        """
+        return (metadata.num_generations == 0 and metadata.num_contexts > 0
+                and k is None and v is None and not metadata.is_cross
+                and (fwd.output is not None or fwd.out_scale is None)
                 and fwd.output_sf is None and fwd.out_scale_sf is None and
                 fwd.attention_input_type != AttentionInputType.generation_only
                 and fwd.attention_mask == PredefinedAttentionMask.CAUSAL
@@ -5156,8 +5161,6 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                 and not fwd.v_fp8_per_tensor and fwd.kv_append is None
                 and fwd.sparse_backend_args is None
                 and not fwd.skip_mla_rope_generation
-                and metadata.num_generations == 0 and metadata.num_contexts > 0
-                and not metadata.is_cross
                 and q.shape[0] == metadata.num_ctx_tokens and q.size(-1)
                 == (self.num_heads + 2 * self.num_kv_heads) * self.head_dim)
 
@@ -5206,14 +5209,15 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             return plan
         from .fmha.flashinfer_trtllm_gen import FlashInferTrtllmGenFmha
         fmha = self._fmha_manager.select(self, q, None, None, metadata, fwd)
-        if not isinstance(fmha, FlashInferTrtllmGenFmha):
+        if not isinstance(fmha, (FlashInferTrtllmGenFmha, TrtllmGenFmha)):
             return plan
         # PhasedFmha.forward, context part (seq_offset 0, every sequence a context request)
         n = plan.num_contexts
         fmha.prepare_workspace(q, None, None, metadata, fwd, plan.workspace)
         plan.counter_rows = (metadata.max_num_sequences
                              or metadata.max_num_requests)
-        plan.total_num_blocks = fmha._get_total_num_blocks(metadata)
+        plan.total_num_blocks = (fmha._get_total_num_blocks(metadata)
+                                 if fmha.NEEDS_BLOCK_EXTENT else 0)
         plan.max_q_len = int(plan.prompt_lens[0:n].max())
         plan.max_kv_len = int(plan.kv_lens[0:n].max())
         plan.fmha_cls = type(fmha)
@@ -5241,11 +5245,19 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                           metadata: TrtllmAttentionMetadata,
                           fwd: AttentionForwardArgs) -> bool:
         """Run a context-only call on the forward's plan; False: take the regular path."""
-        # A locality-domain split runs on the regular path, which partitions it.
         if (not self._is_plain_context_call(q, k, v, metadata, fwd)
                 or metadata.kv_lens_runtime is None
-                or metadata.prompt_lens_cpu_runtime is None
-                or _locality_domain_attention_enabled(self, metadata, fwd)):
+                or metadata.prompt_lens_cpu_runtime is None):
+            return False
+        if fwd.output is None:
+            # forward() keeps this output if the plan declines the call.
+            fwd.output = self.create_output(q,
+                                            is_quantize_output=False,
+                                            metadata=metadata,
+                                            attention_mask=fwd.attention_mask,
+                                            is_gen_only=False)[0]
+        # A locality-domain split runs on the regular path, which partitions it.
+        if _locality_domain_attention_enabled(self, metadata, fwd):
             return False
         # forward(): fused QKV input that also updates the KV cache, rope table,
         # layer index, window and KV scale defaults
@@ -5279,7 +5291,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         fmha = self._context_plan_fmha_for(plan)
         if fmha is None:
             return False
-        total_num_blocks = fmha._get_total_num_blocks(metadata)
+        total_num_blocks = (fmha._get_total_num_blocks(metadata)
+                            if fmha.NEEDS_BLOCK_EXTENT else 0)
         if total_num_blocks != plan.total_num_blocks:
             # The selection also depends on the KV-pool bound of the layer.
             plan = self._build_context_plan(q, metadata, fwd, sig)
