@@ -10,11 +10,13 @@ from typing import TYPE_CHECKING, Dict, Optional, Set, Tuple
 import torch
 
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import get_cache_levels_reader
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsa import cache_levels_of
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsv4 import (
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
+    CacheLevelsRead,
+    get_cache_levels_reader,
+)
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import (
     Dsv4CacheLevelsBatch,
-    Dsv4CacheLevelsRead,
+    cache_levels_of,
 )
 from tensorrt_llm._torch.utils import maybe_compile
 from tensorrt_llm._utils import prefer_pinned
@@ -390,10 +392,10 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
         return
 
     def _init_dsv4_cache_levels(self) -> None:
-        """Cache levels: the two-level read state (`levels/read/sparse_dsv4.py`), when the cache manager keeps part
+        """Cache levels: the two-level read state (`levels/read/sparse.py`), when the cache manager keeps part
         of the compressed history in a read-in-place GPU level; `self.cache_levels` stays None everywhere else."""
         reader = get_cache_levels_reader(self.kv_cache_manager)
-        if isinstance(reader, Dsv4CacheLevelsRead):
+        if isinstance(reader, CacheLevelsRead):
             self.cache_levels = Dsv4CacheLevelsBatch(self, reader)
 
     def _init_sparse_offload_state(self) -> None:

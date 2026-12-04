@@ -26,7 +26,7 @@ from tensorrt_llm._torch.modules.multi_stream_utils import (
     maybe_execute_in_parallel,
 )
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsa import cache_levels_of
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import cache_levels_of
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor, maybe_compile
 from tensorrt_llm._utils import (
     get_sm_version,

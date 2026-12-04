@@ -4,15 +4,13 @@
 
 from __future__ import annotations
 
-import ctypes
-import os
-from dataclasses import dataclass, field
-from types import SimpleNamespace
+from dataclasses import dataclass
 from typing import Mapping, Optional, Sequence
 
 import numpy as np
 import torch
 
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import ColdPageCodecProvider
 from tensorrt_llm._utils import TensorWrapper, binding_to_torch_dtype, convert_to_torch_tensor
 from tensorrt_llm.logger import logger
 
@@ -32,8 +30,6 @@ __all__ = [
 NVFP4_ROWS = "nvfp4_rows"
 KEY_ROLE = "key"
 VALUE_ROLE = "value"
-#: Hot bytes converted per kernel launch group; bounds the transient GPU memory of one codec call.
-CHUNK_MB_ENV = "TRTLLM_KV_CACHE_LEVELS_CODEC_CHUNK_MB"
 #: The conversion kernel reads a pool through a view whose base it takes as 16-byte aligned.
 ROW_ALIGNMENT = 16
 #: A kernel launch takes one grid row per page.
@@ -115,33 +111,12 @@ class _RowCodecState:
     plans: tuple[
         tuple[tuple[tuple[RowLayerLayout, tuple[_HotBuffer, ...]], ...], tuple[_CopyRun, ...]], ...
     ] = ()
-    #: Pages converted so far (encode, decode), for tests and logs.
-    pages: list[int] = field(default_factory=lambda: [0, 0])
 
 
-class CacheLevelsRowCodecProvider:
+class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
     """Cold-page provider (``native.create_python_cold_page_codec``) of the ``nvfp4_rows`` low format."""
 
     low_format = NVFP4_ROWS
-    provides_cold_page_codec = True
-    uses_iteration_lifecycle = False
-    #: No first-N / last-N high-precision layers: the level a page lives in is its precision.
-    mixed_precision_high_window = None
-    #: KVCacheManagerV2 reads ``config.algorithm`` to tell that cold pages are lossy.
-    config = SimpleNamespace(
-        algorithm="quantization_for_cold_page", changes_physical_kv_length=False
-    )
-
-    def __init__(self, chunk_bytes: Optional[int] = None) -> None:
-        if chunk_bytes is None:
-            chunk_bytes = int(os.environ.get(CHUNK_MB_ENV, "8")) << 20
-        self.chunk_bytes = max(int(chunk_bytes), 1)
-        #: One entry per codec created, newest last.
-        self.states: list[_RowCodecState] = []
-        self._views: dict[tuple[int, int], torch.Tensor] = {}
-        self._streams: dict[int, torch.cuda.Stream] = {}
-
-    # ---- KV cache manager V2 side -------------------------------------------------------------------------------
 
     def create_cold_page_codec(
         self,
@@ -213,40 +188,31 @@ class CacheLevelsRowCodecProvider:
                 "pages keep the lossless default."
             )
             return None
-        from tensorrt_llm.bindings.internal import kv_cache_compression as native
-
-        state = _RowCodecState(
-            layer_ids=tuple(layer_ids),
-            tokens_per_block=tokens_per_block,
-            dtype=dtype,
-            geometry={layer_id: geometry[layer_id] for layer_id in layer_ids},
-        )
-        self.states.append(state)
-        return native.create_python_cold_page_codec(self, state)
-
-    def configure(self, codec_state: _RowCodecState, lifecycles: Sequence[object]) -> list:
-        """Lay out the page of each life cycle and publish its size."""
-        from tensorrt_llm.bindings.internal import kv_cache_compression as native
-
-        built = [self.build_layout(lifecycle, codec_state) for lifecycle in lifecycles]
-        codec_state.layouts = tuple(layout for layout, _ in built)
-        codec_state.plans = tuple(plan for _, plan in built)
-        properties = []
-        for layout in codec_state.layouts:
-            lifecycle_properties = native.ColdPageLifecycleProperties()
-            lifecycle_properties.cold_page_bytes = layout.cold_page_bytes
-            lifecycle_properties.page_index_location = native.ColdPageIndexLocation.HOST
-            properties.append(lifecycle_properties)
-            hot_bytes = sum(
-                layer.kv_factor * layer.rows * layer.head_dim * layer.element_bytes
-                for layer in layout.layers
-            ) + sum(nbytes for *_, nbytes in layout.other_buffers)
-            logger.info(
-                f"Cache levels row codec: life cycle {layout.life_cycle_id}: {len(layout.layers)} layers as NVFP4 "
-                f"rows, {len(layout.other_buffers)} buffers copied unchanged, page {layout.cold_page_bytes} B "
-                f"for {hot_bytes} B at level 0"
+        return self._create(
+            _RowCodecState(
+                layer_ids=tuple(layer_ids),
+                tokens_per_block=tokens_per_block,
+                dtype=dtype,
+                geometry={layer_id: geometry[layer_id] for layer_id in layer_ids},
             )
-        return properties
+        )
+
+    def _lay_out(self, codec_state: _RowCodecState, lifecycles: Sequence[object]) -> tuple:
+        built = [self.build_layout(lifecycle, codec_state) for lifecycle in lifecycles]
+        codec_state.plans = tuple(plan for _, plan in built)
+        return tuple(layout for layout, _ in built)
+
+    @staticmethod
+    def _describe(layout: RowPageLayout) -> str:
+        hot_bytes = sum(
+            layer.kv_factor * layer.rows * layer.head_dim * layer.element_bytes
+            for layer in layout.layers
+        ) + sum(nbytes for *_, nbytes in layout.other_buffers)
+        return (
+            f"Cache levels row codec: life cycle {layout.life_cycle_id}: {len(layout.layers)} layers as NVFP4 "
+            f"rows, {len(layout.other_buffers)} buffers copied unchanged, page {layout.cold_page_bytes} B "
+            f"for {hot_bytes} B at level 0"
+        )
 
     @staticmethod
     def build_layout(lifecycle: object, codec_state: _RowCodecState) -> tuple[RowPageLayout, tuple]:
@@ -324,34 +290,6 @@ class CacheLevelsRowCodecProvider:
         )
         return layout, (tuple(converted), tuple(runs))
 
-    def encode_cold_pages(
-        self,
-        codec_state: _RowCodecState,
-        lifecycle_index: int,
-        cold_base: int,
-        page_indices: int,
-        num_pages: int,
-        stream: int,
-    ) -> None:
-        """Level-0 pages -> row pages. Each pair is ``{int32 dst cold page, int32 src hot slot}``."""
-        self._convert(
-            codec_state, lifecycle_index, cold_base, page_indices, num_pages, stream, True
-        )
-
-    def decode_cold_pages(
-        self,
-        codec_state: _RowCodecState,
-        lifecycle_index: int,
-        cold_base: int,
-        page_indices: int,
-        num_pages: int,
-        stream: int,
-    ) -> None:
-        """Row pages -> level-0 pages. Each pair is ``{int32 dst hot slot, int32 src cold page}``."""
-        self._convert(
-            codec_state, lifecycle_index, cold_base, page_indices, num_pages, stream, False
-        )
-
     # ---- internals ----------------------------------------------------------------------------------------------
 
     def _convert(
@@ -359,13 +297,10 @@ class CacheLevelsRowCodecProvider:
         codec_state: _RowCodecState,
         lifecycle_index: int,
         cold_base: int,
-        page_indices: int,
-        num_pages: int,
-        stream: int,
+        cold_pages: np.ndarray,
+        hot_slots: np.ndarray,
         encode: bool,
     ) -> None:
-        if num_pages == 0:
-            return
         from tensorrt_llm._torch.attention.kernels.blackwell.mixed_precision_kv import (
             convert_mixed_precision_kv,
         )
@@ -373,101 +308,77 @@ class CacheLevelsRowCodecProvider:
 
         layout = codec_state.layouts[lifecycle_index]
         converted, runs = codec_state.plans[lifecycle_index]
-        # KV cache manager V2's host array is valid only during the call.
-        pairs = np.empty((num_pages, 2), dtype=np.int32)
-        ctypes.memmove(pairs.ctypes.data, page_indices, 8 * num_pages)
-        dst, src = pairs[:, 0].astype(np.int64), pairs[:, 1].astype(np.int64)
-        cold_pages, hot_slots = (dst, src) if encode else (src, dst)
+        num_pages = len(cold_pages)
         num_cold, num_hot = int(cold_pages.max()) + 1, int(hot_slots.max()) + 1
         page_bytes = layout.cold_page_bytes
-        with torch.cuda.stream(self._stream(stream)):
-            # The cold base is a pool for a GPU or host level and a staging buffer for a disk level: not cached.
-            cold_bytes = convert_to_torch_tensor(
-                TensorWrapper(cold_base, torch.uint8, [num_cold * page_bytes])
-            )
-            cold = cold_bytes.view(num_cold, page_bytes)
-            device = cold.device
-            all_cold = torch.from_numpy(cold_pages).to(device)
-            all_hot = torch.from_numpy(hot_slots).to(device)
-            for layer, buffers in converted:
-                hot_bytes = layer.rows * layer.head_dim * layer.element_bytes
-                chunk = max(1, min(self.chunk_bytes // hot_bytes, _MAX_PAGES_PER_LAUNCH))
-                for buffer in buffers:
-                    hot_run = self._view(buffer.base, buffer.slot_bytes, num_hot)[:, :hot_bytes]
-                    # The buffer's rows in every cold page: [page, 1, row, 1, row bytes], strided by the page.
-                    low = torch.as_strided(
-                        cold_bytes,
-                        (num_cold, 1, layer.rows, 1, layer.row_bytes),
-                        (
-                            page_bytes,
-                            layer.rows * layer.row_bytes,
-                            layer.row_bytes,
-                            layer.row_bytes,
-                            1,
-                        ),
-                        buffer.offset,
+        # The cold base is a pool for a GPU or host level and a staging buffer for a disk level: not cached.
+        cold_bytes = convert_to_torch_tensor(
+            TensorWrapper(cold_base, torch.uint8, [num_cold * page_bytes])
+        )
+        cold = cold_bytes.view(num_cold, page_bytes)
+        device = cold.device
+        all_cold = torch.from_numpy(cold_pages).to(device)
+        all_hot = torch.from_numpy(hot_slots).to(device)
+        for layer, buffers in converted:
+            hot_bytes = layer.rows * layer.head_dim * layer.element_bytes
+            chunk = max(1, min(self.chunk_bytes // hot_bytes, _MAX_PAGES_PER_LAUNCH))
+            for buffer in buffers:
+                hot_run = self._view(buffer.base, buffer.slot_bytes, num_hot)[:, :hot_bytes]
+                # The buffer's rows in every cold page: [page, 1, row, 1, row bytes], strided by the page.
+                low = torch.as_strided(
+                    cold_bytes,
+                    (num_cold, 1, layer.rows, 1, layer.row_bytes),
+                    (
+                        page_bytes,
+                        layer.rows * layer.row_bytes,
+                        layer.row_bytes,
+                        layer.row_bytes,
+                        1,
+                    ),
+                    buffer.offset,
+                )
+                for start in range(0, num_pages, chunk):
+                    cold_index = all_cold[start : start + chunk]
+                    hot_index = all_hot[start : start + chunk]
+                    count = int(cold_index.shape[0])
+                    # One "request" of one page per pair: the kernel's page tables name the cold page, its
+                    # staging side is a contiguous copy of the level-0 rows.
+                    tables = torch.full((2, count, 1), -1, dtype=torch.int32, device=device)
+                    tables[0, :, 0] = cold_index
+                    lengths = torch.zeros((2, count), dtype=torch.int32, device=device)
+                    rows = torch.empty(
+                        (count, 1, layer.rows, 1, layer.head_dim),
+                        dtype=codec_state.dtype,
+                        device=device,
                     )
-                    for start in range(0, num_pages, chunk):
-                        cold_index = all_cold[start : start + chunk]
-                        hot_index = all_hot[start : start + chunk]
-                        count = int(cold_index.shape[0])
-                        # One "request" of one page per pair: the kernel's page tables name the cold page, its
-                        # staging side is a contiguous copy of the level-0 rows.
-                        tables = torch.full((2, count, 1), -1, dtype=torch.int32, device=device)
-                        tables[0, :, 0] = cold_index
-                        lengths = torch.zeros((2, count), dtype=torch.int32, device=device)
-                        rows = torch.empty(
-                            (count, 1, layer.rows, 1, layer.head_dim),
-                            dtype=codec_state.dtype,
-                            device=device,
-                        )
-                        if encode:
-                            rows.view(torch.uint8).view(count, hot_bytes).copy_(hot_run[hot_index])
-                            if layer.row_bytes * 16 != layer.head_dim * 9:
-                                # The record's padding bytes are not written by the kernel.
-                                low[cold_index] = 0
-                            lengths[1].fill_(layer.rows)
-                        else:
-                            lengths.fill_(layer.rows)
-                        convert_mixed_precision_kv(
-                            encode,
-                            layer.rows,
-                            rows,
-                            low,
-                            rows,  # the high pool: no block has a page there (table row 1 is -1)
-                            tables,
-                            lengths,
-                            "NHD",
-                            low_dtype=DataType.NVFP4,
-                        )
-                        if not encode:
-                            hot_run[hot_index] = rows.view(torch.uint8).view(count, hot_bytes)
-            for run in runs:
-                hot_run = self._view(run.base, run.slot_bytes, num_hot)[:, : run.nbytes]
-                cold_run = cold[:, run.cold_offset : run.cold_offset + run.nbytes]
-                if encode:
-                    cold_run[all_cold] = hot_run[all_hot]
-                else:
-                    hot_run[all_hot] = cold_run[all_cold]
-        codec_state.pages[0 if encode else 1] += num_pages
-
-    def _view(self, base: int, slot_bytes: int, num_slots: int) -> torch.Tensor:
-        """``[slots, slot_bytes]`` uint8 view of a level-0 pool from ``base`` on, covering at least ``num_slots``."""
-        view = self._views.get((base, slot_bytes))
-        if view is None or view.shape[0] < num_slots:
-            view = convert_to_torch_tensor(
-                TensorWrapper(base, torch.uint8, [num_slots, slot_bytes])
-            )
-            self._views[(base, slot_bytes)] = view
-        return view
-
-    def _stream(self, stream: int) -> torch.cuda.Stream:
-        if not stream:
-            return torch.cuda.default_stream()
-        external = self._streams.get(stream)
-        if external is None:
-            external = self._streams[stream] = torch.cuda.ExternalStream(stream)
-        return external
+                    if encode:
+                        rows.view(torch.uint8).view(count, hot_bytes).copy_(hot_run[hot_index])
+                        if layer.row_bytes * 16 != layer.head_dim * 9:
+                            # The record's padding bytes are not written by the kernel.
+                            low[cold_index] = 0
+                        lengths[1].fill_(layer.rows)
+                    else:
+                        lengths.fill_(layer.rows)
+                    convert_mixed_precision_kv(
+                        encode,
+                        layer.rows,
+                        rows,
+                        low,
+                        rows,  # the high pool: no block has a page there (table row 1 is -1)
+                        tables,
+                        lengths,
+                        "NHD",
+                        low_dtype=DataType.NVFP4,
+                    )
+                    if not encode:
+                        hot_run[hot_index] = rows.view(torch.uint8).view(count, hot_bytes)
+        for run in runs:
+            hot_run = self._view(run.base, run.slot_bytes, num_hot)[:, : run.nbytes]
+            cold_run = cold[:, run.cold_offset : run.cold_offset + run.nbytes]
+            if encode:
+                cold_run[all_cold] = hot_run[all_hot]
+            else:
+                hot_run[all_hot] = cold_run[all_cold]
 
 
 # ---- what a reader needs ----------------------------------------------------------------------------------------

@@ -28,7 +28,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     merge_attention_forward_args,
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsa import cache_levels_of
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import cache_levels_of
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantMode

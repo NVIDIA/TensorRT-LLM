@@ -394,11 +394,11 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         )
 
     def attach_cache_levels_reader(self, codec_provider: object) -> Optional[object]:
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsv4 import (
-            attach_dsv4_cache_levels_read,
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
+            attach_cache_levels_read,
         )
 
-        return attach_dsv4_cache_levels_read(self, codec_provider)
+        return attach_cache_levels_read(self, codec_provider)
 
     def _get_typical_seq_len(self, kv_cache_config: KvCacheConfig) -> int:
         """Retain DeepSeek-V4's max-length pool-sizing model by default."""

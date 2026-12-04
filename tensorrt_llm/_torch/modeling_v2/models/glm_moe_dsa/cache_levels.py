@@ -40,7 +40,7 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import DSACacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import KIND_GATHER
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsa import cache_levels_of
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import cache_levels_of
 from tensorrt_llm.logger import logger
 
 #: The name of the declaration (read from the class's own body by the cache-levels resolution; not inherited).

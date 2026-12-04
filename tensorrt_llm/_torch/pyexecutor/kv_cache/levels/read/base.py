@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
-    RECORD_BYTES,
+    E2M1_VALUES,
     RECORD_RESIDUAL_DIM,
     RecordPageLayout,
 )
@@ -62,8 +62,6 @@ def span_view(base: int, nbytes: int, device: Optional[torch.device] = None) -> 
 def nvfp4_decode_table(device: torch.device) -> torch.Tensor:
     """``[16 * 256]`` uint8: the E4M3 byte of (E2M1 nibble) x (E4M3 scale byte), at ``nibble * 256 + scale`` (a NaN
     scale reads as 0)."""
-    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import E2M1_VALUES
-
     e2m1 = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=device)
     scale = (
         torch.arange(256, dtype=torch.uint8, device=device)
@@ -85,7 +83,7 @@ class LayerGroupPages:
 
 
 class _OneLayerGroup:
-    """``groups`` of a layout that reads ONE layer group at gpu.lo (the two record formats)."""
+    """``groups`` of a layout that reads ONE layer group at gpu.lo (the record formats)."""
 
     @property
     def groups(self) -> Mapping[int, LayerGroupPages]:
@@ -100,29 +98,28 @@ class _OneLayerGroup:
 
 @dataclass(frozen=True)
 class CacheLevelsReadLayout(_OneLayerGroup):
-    """Where a reader finds things in the read-in-place level. Fixed for the life of a manager."""
+    """Where a reader finds the records in the read-in-place level. Fixed for the life of a manager."""
 
     level: int  # cache level that is read in place
-    layer_group_id: int  # the layer group (life cycle) of the latent layers
+    layer_group_id: int  # the layer group (life cycle) of the record layers
     tokens_per_block: int
     pool_base: int  # address of slot 0 of the level's pool
     page_bytes: int  # bytes from one slot to the next (one page of the codec)
     num_slots: int
-    #: Records per page: the page stride of the NVFP4 MLA gather ops, in rows of 352 bytes.
+    record_bytes: int
+    #: Records per page: the page stride, in records, of a reader that counts records from the pool base.
     rows_per_page: int
-    #: Manager layer id -> row, inside a page, of the layer's token 0 (layer position * tokens_per_block).
-    key_row_offsets: Mapping[int, int]
+    #: Manager layer id -> record, inside a page, of the layer's first row.
+    row_offsets: Mapping[int, int]
+    #: Manager layer id -> rows of one block (``tokens_per_block``; DeepSeek-V4: divided by the compression ratio).
+    rows_per_block: Mapping[int, int]
     #: (manager layer id, role) -> (byte offset inside a page, bytes) of a buffer the codec copies unchanged.
     buffer_offsets: Mapping[tuple[int, str], tuple[int, int]]
 
     @property
     def num_pool_rows(self) -> int:
-        """Record rows from the pool base to its end: the ``num_pool_tokens`` bound of the gather ops."""
+        """Records from the pool base to its end: the ``num_pool_tokens`` bound of the gather ops."""
         return self.num_slots * self.rows_per_page
-
-    def key_row(self, slot: int, layer_id: int, token: int = 0) -> int:
-        """Record row, counted from the pool base, of ``token`` of ``layer_id`` in level-1 slot ``slot``."""
-        return slot * self.rows_per_page + self.key_row_offsets[int(layer_id)] + token
 
 
 def build_read_layout(
@@ -135,11 +132,13 @@ def build_read_layout(
     if level is None:
         raise ValueError("Cache levels read: the KV cache manager has no read-in-place cache level")
     level = int(level)
-    key_layers = record_layout.key_layer_ids
-    groups = {int(native_manager.get_layer_group_id(layer_id)) for layer_id in key_layers}
+    record_bytes = record_layout.format.record_bytes
+    groups = {
+        int(native_manager.get_layer_group_id(layer_id)) for layer_id in record_layout.layer_ids
+    }
     if len(groups) != 1:
         raise ValueError(
-            f"Cache levels read: the latent layers are in several layer groups {sorted(groups)}"
+            f"Cache levels read: the record layers are in several layer groups {sorted(groups)}"
         )
     layer_group_id = groups.pop()
     page_bytes = int(native_manager.get_in_place_page_bytes(layer_group_id))
@@ -149,19 +148,25 @@ def build_read_layout(
             f"writes {record_layout.cold_page_bytes} bytes for layer group {layer_group_id}"
         )
     pool_base = int(native_manager.get_in_place_pool_base_address(layer_group_id))
-    # The gather reads 16-byte vectors from a record, and a row index must reach every record of the pool.
-    if page_bytes % RECORD_BYTES or page_bytes % 16 or pool_base % 16:
+    # A reader loads 16-byte vectors from a record, and a row index must reach every record of the pool.
+    if page_bytes % record_bytes or page_bytes % 16 or pool_base % 16:
         raise ValueError(
             f"Cache levels read: page of {page_bytes} bytes at {pool_base:#x} is not a whole number of "
-            f"{RECORD_BYTES}-byte records on a 16-byte boundary"
+            f"{record_bytes}-byte records on a 16-byte boundary"
         )
     pool_group = native_manager.get_life_cycle_pool_group_indices(CacheLevel(level))[layer_group_id]
     num_slots = int(native_manager.get_storage_statistics(CacheLevel(level))[pool_group].total)
-    rows_per_page = page_bytes // RECORD_BYTES
+    rows_per_page = page_bytes // record_bytes
     if num_slots * rows_per_page >= 2**31 - 1:
         raise ValueError(
             f"Cache levels read: {num_slots} pages of {rows_per_page} rows do not fit a 32-bit row index"
         )
+    row_offsets, rows_per_block = {}, {}
+    for layer_id, rows, offset in record_layout.record_layers:
+        row_offsets[int(layer_id)] = offset // record_bytes
+        rows_per_block[int(layer_id)] = int(rows)
+        # The gathers name a layer's first record in whole blocks of its rows.
+        assert row_offsets[int(layer_id)] % rows == 0, (layer_id, offset, rows)
     return CacheLevelsReadLayout(
         level=level,
         layer_group_id=layer_group_id,
@@ -169,10 +174,10 @@ def build_read_layout(
         pool_base=pool_base,
         page_bytes=page_bytes,
         num_slots=num_slots,
+        record_bytes=record_bytes,
         rows_per_page=rows_per_page,
-        key_row_offsets={
-            int(layer_id): record_layout.layer_row_offset(layer_id) for layer_id in key_layers
-        },
+        row_offsets=row_offsets,
+        rows_per_block=rows_per_block,
         buffer_offsets={
             (int(layer_id), str(role)): (int(offset), int(nbytes))
             for layer_id, role, offset, nbytes in record_layout.other_buffers
@@ -280,7 +285,17 @@ class CacheLevelsReader:
         return next(iter(self.layer_group_ids))
 
     def manager_layer_ids(self, layer_idx: int) -> Tuple[int, ...]:
-        """The manager's layer ids of a (model) layer; empty for a layer the manager does not hold."""
+        """The manager's layer ids of a (model) layer (DeepSeek-V4: one per attention type); empty for a layer the
+        manager does not hold."""
+        by_attention = getattr(self.manager, "_layer_attn_to_layer_id", None)
+        if by_attention:
+            return tuple(
+                sorted(
+                    int(layer_id)
+                    for (layer, _attn), layer_id in by_attention.items()
+                    if int(layer) == int(layer_idx)
+                )
+            )
         local_layer = getattr(self.manager, "layer_offsets", {}).get(layer_idx)
         return () if local_layer is None else (int(local_layer),)
 
@@ -352,7 +367,8 @@ class CacheLevelsReader:
 
 
 class CacheLevelsRead(CacheLevelsReader):
-    """The reader of the DSA family (GLM-5.2): 352-byte ``fp8rope`` records of the latent KV at gpu.lo."""
+    """The reader of the record formats (GLM-5.2's DSA family, DeepSeek-V4): NVFP4 records of FP8 rows at gpu.lo,
+    gathered after top-k (``levels/read/sparse.py``)."""
 
     kind = KIND_GATHER
 
@@ -364,7 +380,9 @@ class CacheLevelsRead(CacheLevelsReader):
     ) -> None:
         super().__init__(layout, kv_cache_of, manager)
         self._pool_pointers: Optional[tuple[torch.Tensor, torch.Tensor]] = None
-        self._views: dict[tuple[int, str, int], torch.Tensor] = {}
+        #: Views of the pools by key (the gathers keep the level-0 rows of a layer here too).
+        self.views: dict[tuple, torch.Tensor] = {}
+        self._decode_tables: dict[torch.device, torch.Tensor] = {}
 
     def key_pool_pointers(self) -> tuple[torch.Tensor, torch.Tensor]:
         """``host_pool_pointers`` ``[1, 2, 2]`` and ``host_pool_mapping`` ``[1, 2]`` for the NVFP4 MLA gather ops."""
@@ -374,52 +392,70 @@ class CacheLevelsRead(CacheLevelsReader):
         return self._pool_pointers
 
     def buffer_view(self, layer_id: int, role: str, row_bytes: int) -> torch.Tensor:
-        """A buffer the codec copies unchanged, seen in place: ``[slots, tokens_per_block, 1, row_bytes]`` uint8."""
+        """A buffer the codec copies unchanged, seen in place: ``[slots, rows per block, 1, row_bytes]`` uint8."""
         key = (int(layer_id), str(role), int(row_bytes))
-        view = self._views.get(key)
+        view = self.views.get(key)
         if view is None:
             layout = self.layout
             offset, nbytes = layout.buffer_offsets[key[:2]]
-            if nbytes != layout.tokens_per_block * row_bytes:
+            if nbytes % row_bytes:
                 raise ValueError(
-                    f"Cache levels read: buffer {role!r} of layer {layer_id} holds {nbytes} bytes per page, "
-                    f"not {layout.tokens_per_block} rows of {row_bytes} bytes"
+                    f"Cache levels read: buffer {role!r} of layer {layer_id} holds {nbytes} bytes per page, not "
+                    f"whole rows of {row_bytes} bytes"
                 )
-            view = self._views[key] = torch.as_strided(
+            view = self.views[key] = torch.as_strided(
                 self.pool_bytes(),
-                (layout.num_slots, layout.tokens_per_block, 1, row_bytes),
+                (layout.num_slots, nbytes // row_bytes, 1, row_bytes),
                 (layout.page_bytes, row_bytes, row_bytes, 1),
                 offset,
             )
         return view
 
+    def decode_table(self, device: torch.device) -> torch.Tensor:
+        """:func:`nvfp4_decode_table` on ``device``, made once."""
+        table = self._decode_tables.get(device)
+        if table is None:
+            table = self._decode_tables[device] = nvfp4_decode_table(device)
+        return table
+
     def release(self) -> None:
-        """Drop the views of the pool; call before the manager frees it."""
+        """Drop the views of the pools; call before the manager frees them."""
         super().release()
-        self._views.clear()
+        self.views.clear()
 
 
 def attach_cache_levels_read(manager: object, codec_provider: object) -> Optional[CacheLevelsRead]:
-    """Give a KV cache manager V2 its :class:`CacheLevelsRead`, when it has a read-in-place level."""
+    """Give a KV cache manager V2 of a record format its :class:`CacheLevelsRead`, when it has a read-in-place
+    level."""
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import PageIndexMode
+
     native = manager.impl
     if getattr(native, "read_in_place_level", None) is None:
         return None
-    states = getattr(codec_provider, "states", None)
-    if not states:
-        return None
-    # The provider keeps one state per codec it created; the manager's is the one whose page has its size.
-    matches = []
-    for state in states:
-        for record_layout in state.layouts:
-            group = int(native.get_layer_group_id(record_layout.key_layer_ids[0]))
-            if int(native.get_in_place_page_bytes(group)) == record_layout.cold_page_bytes:
-                matches.append(record_layout)
+    # The provider keeps one state per codec it created; the manager's layout is one whose page has the size of the
+    # manager's gpu.lo page, and the newest whose level-0 buffers are the manager's when there is one.
+    by_size, by_address = [], []
+    for state in getattr(codec_provider, "states", None) or ():
+        for layout in state.layouts:
+            try:
+                layer_id, hot_base, _ = layout.hot_buffers[0]
+                group = int(native.get_layer_group_id(layer_id))
+                if int(native.get_in_place_page_bytes(group)) != layout.cold_page_bytes:
+                    continue
+                by_size.append(layout)
+                address = native.get_mem_pool_base_address(
+                    layer_id, layout.format.role, PageIndexMode.SHARED
+                )
+                if hot_base == int(address):
+                    by_address.append(layout)
+            except (RuntimeError, ValueError, IndexError, KeyError):  # another manager's layers
+                continue
+    matches = by_address or by_size
     if not matches:
         raise ValueError(
             "Cache levels read: the record codec provider holds no page layout for this manager's "
             "read-in-place level"
         )
-    # A manager's latent layers are one life cycle; a later codec of the same provider wins.
     reader = CacheLevelsRead(build_read_layout(native, matches[-1]), manager=manager)
     reader.attach(manager)
     return reader
@@ -436,7 +472,7 @@ def get_cache_levels_reader(manager: object) -> Optional[CacheLevelsReader]:
         raise RuntimeError(
             f"Cache levels read: {type(manager).__name__} has a read-in-place level (cache level {level}) but no "
             "reader is attached (manager.attach_cache_levels_reader(codec_provider), called once by the cache-levels "
-            "runtime; for the DSA family: attach_cache_levels_read): attention would read the blocks of that "
+            "runtime; for the record formats: attach_cache_levels_read): attention would read the blocks of that "
             "level as level-0 blocks"
         )
     return None

@@ -36,7 +36,7 @@ from cache_levels_helpers import (
 
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import DSAtrtllmAttentionMetadata
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read import records as codec
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read import sparse_dsa
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read import sparse
 
 pytestmark = needs_sm100
 
@@ -91,8 +91,8 @@ def _generation_metadata(manager, request_ids, kv_len, rows_per_request):
         list(request_ids), int(num_blocks.max()), read_group(manager)
     )
     table = torch.from_numpy(lv0).clamp(min=0)
-    metadata.cache_levels = sparse_dsa.CacheLevelsBatch(metadata, manager.cache_levels_reader)
-    metadata.cache_levels.prepare(metadata, table, num_blocks)
+    metadata.cache_levels = sparse.CacheLevelsBatch(metadata, manager.cache_levels_reader)
+    metadata.cache_levels.prepare(metadata, kv_lens, table)
     metadata.block_table[:, : table.shape[1]].copy_(table)
     return metadata
 
@@ -173,3 +173,104 @@ def test_selected_rows_come_from_the_level_of_their_block(layer):
         assert min(seen) > 50, seen  # rows of both levels were read
         for one in requests:
             finish(b, one)
+
+
+@pytest.mark.parametrize("generation", [True, False])
+def test_dsv4_selected_rows_come_from_the_level_of_their_block(generation):
+    """DeepSeek-V4: a selected compressed row's scratch row holds the level-0 bytes of a gpu.hi block and the record
+    codec's decode of a gpu.lo block; in a prefill, query rows that select the same row share one scratch row."""
+    from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
+    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import (
+        DeepseekV4AttentionType,
+    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import nvfp4_decode_table
+
+    generator = torch.Generator().manual_seed(20261204)
+    rows, ratio, blocks, layer_idx, layer_id = (
+        32,
+        4,
+        4,
+        3,
+        7,
+    )  # rows per block; blocks 1 and 2 are in gpu.lo
+    width, row_dim, record_bytes = 2 * rows, codec.DSV4_ROW_DIM, codec.DSV4_RECORD_BYTES
+    # gpu.lo pages hold another layer's records first, then this layer's.
+    rows_per_page, row_offset, num_slots = 3 * rows, rows, 2 * 2
+    level0 = random_fp8((2 * blocks * rows, row_dim), generator)
+    pool = torch.zeros(num_slots * rows_per_page * record_bytes, dtype=torch.uint8, device="cuda")
+    table0 = torch.arange(2 * blocks, dtype=torch.int32).view(2, blocks)
+    table1 = torch.full((2, blocks), -1, dtype=torch.int32)
+    expected = {}
+    for request_index in range(2):
+        for block in range(blocks):
+            page = int(table0[request_index, block])
+            expected[request_index, block] = level0[page * rows : (page + 1) * rows]
+            if block in (1, 2):
+                slot = 2 * request_index + block - 1
+                table0[request_index, block], table1[request_index, block] = -1, slot
+                record = codec.encode_dsv4_records(random_fp8((rows, row_dim), generator))
+                start = (slot * rows_per_page + row_offset) * record_bytes
+                pool[start : start + rows * record_bytes] = record.view(-1)
+                expected[request_index, block] = codec.decode_dsv4_records(record)
+    layout = SimpleNamespace(
+        rows_per_page=rows_per_page,
+        row_offsets={layer_id: row_offset},
+        rows_per_block={layer_id: rows},
+    )
+    batch = object.__new__(sparse.Dsv4CacheLevelsBatch)
+    batch.reader = SimpleNamespace(
+        layout=layout, views={}, pool_bytes=lambda: pool, decode_table=nvfp4_decode_table
+    )
+    batch.block_table, batch.pair_ids = table1.cuda(), {}
+    batch.gen_has_level1 = batch.ctx_has_level1 = True
+    raw_tokens = 2 * blocks * rows * ratio
+    metadata = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(
+            _layer_attn_to_layer_id={(layer_idx, DeepseekV4AttentionType.COMPRESS): layer_id},
+            compressed_block_sizes={layer_idx: rows},
+            get_buffers=lambda _layer, _kind: level0,
+        ),
+        compress_block_tables={ratio: table0.cuda()},
+        compressed_kv_lens_cuda={ratio: torch.full((2,), blocks * rows, device="cuda")},
+        host_total_kv_lens=torch.tensor([0, raw_tokens] if generation else [raw_tokens, 0]),
+        num_contexts=0 if generation else 2,
+        num_seqs=2,
+        nvfp4_compress_fp8_scratch=None,
+    )
+    rng = np.random.default_rng(int(generation))
+    local = np.full((6, width), -1, dtype=np.int32)
+    for query in range(6):
+        count = width - 5 * (query % 3)
+        local[query, :count] = rng.choice(blocks * rows, size=count, replace=False)
+    requests = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.int32, device="cuda")
+    global_indices = torch.full((6, width + 8), -5, dtype=torch.int32, device="cuda")
+    forward_args = SimpleNamespace(
+        attention_input_type=AttentionInputType.generation_only
+        if generation
+        else AttentionInputType.context_only,
+        sparse_runtime_params=SimpleNamespace(aux_kv_cache_pool_ptr=None),
+    )
+    attention = SimpleNamespace(layer_idx=layer_idx, compress_ratio=ratio)
+    out = batch.gather_rows(
+        attention, metadata, torch.from_numpy(local).cuda(), requests, global_indices, forward_args
+    ).cpu()
+    scratch = metadata.nvfp4_compress_fp8_scratch
+    assert forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr == scratch.data_ptr()
+    assert (out[:, :-width] == -5).all()
+    compact = out[:, -width:].numpy()
+    scratch_rows = scratch.view(torch.uint8).view(-1, row_dim).cpu().numpy()
+    seen, sharing = [0, 0], {}
+    for query in range(6):
+        request_index = query // 3
+        for position, scratch_row in zip(local[query], compact[query]):
+            if position < 0:
+                assert scratch_row == -1
+                continue
+            block, row = divmod(int(position), rows)
+            want = expected[request_index, block][row].cpu().numpy()
+            assert np.array_equal(scratch_rows[scratch_row], want), (query, int(position))
+            seen[block in (1, 2)] += 1
+            sharing.setdefault((request_index, int(position)), set()).add(int(scratch_row))
+    assert min(seen) > 50, seen  # rows of both levels were read
+    shared = [rows_of for rows_of in sharing.values() if len(rows_of) > 1]
+    assert (not shared) if not generation else len(shared) > 0

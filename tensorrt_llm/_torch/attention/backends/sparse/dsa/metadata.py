@@ -20,7 +20,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
     CacheLevelsRead,
     get_cache_levels_reader,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsa import (
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse import (
     CacheLevelsBatch,
     cache_levels_of,
 )
@@ -1934,7 +1934,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         cache_levels = cache_levels_of(self)
         if cache_levels is not None:
             # A block in the read-in-place level leaves this table (-1) and enters the level's own.
-            cache_levels.prepare(self, host_block_table, num_blocks_per_seq)
+            cache_levels.prepare(self, kv_lens, host_block_table)
         # Copy to GPU
         self.block_table[: self.num_seqs, :max_blocks_used].copy_(
             host_block_table, non_blocking=True
