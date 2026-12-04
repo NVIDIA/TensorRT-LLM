@@ -252,36 +252,6 @@ def _uses_dense_fp4_mla(mla: "MLA") -> bool:
     )
 
 
-def _expand_mla_context_kv(
-    mla: "MLA",
-    compressed_kv: torch.Tensor,
-    k_pe: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Up-project compressed KV to per-head K and V with one wide GEMM.
-
-    Returns K as [tokens, heads * qk_head_dim], the projected K without RoPE
-    followed by ``k_pe`` repeated for every head, and V as
-    [tokens, heads * v_head_dim], a view of the projection's output. The FP4
-    chunked prefill expands its partitions this way; ``MLA._expand_context_kv``
-    is the expansion of the FP8/BF16 paths.
-    """
-    kv = mla._project_context_kv(compressed_kv)
-    k_nope, v = kv.split(
-        [
-            mla.num_context_heads * mla.qk_nope_head_dim,
-            mla.num_context_heads * mla.v_head_dim,
-        ],
-        -1,
-    )
-    k_nope = k_nope.view(-1, mla.num_context_heads, mla.qk_nope_head_dim)
-    k_pe = k_pe.view(-1, 1, mla.qk_rope_head_dim)
-    k = maybe_compiled_cat(
-        (k_nope, k_pe.expand(-1, mla.num_context_heads, -1)),
-        dim=-1,
-    )
-    return k.view(-1, mla.num_context_heads * mla.qk_head_dim), v
-
-
 def _run_mla_chunked_prefill_partitions(
     mla: "MLA",
     trtllm_attention: "TrtllmAttention",
@@ -1609,7 +1579,7 @@ class MLA(nn.Module):
             attn_metadata,
             output,
             run_partition=run_fp4_partition,
-            expand_kv=functools.partial(_expand_mla_context_kv, self),
+            expand_kv=self._expand_context_kv,
         )
 
     def forward_context_with_chunked_prefill(
