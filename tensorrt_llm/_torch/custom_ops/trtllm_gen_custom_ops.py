@@ -1889,6 +1889,10 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
         """``run_moe``'s output, or ``run_moe_ext``'s list when un-finalized or
         given ``routing_tables`` ([tiles, 5, width] int32 of local experts)."""
         assert isinstance(tactic, list)
+        # The table layout presents the local experts as the entire problem.
+        # The native runner requires num_experts > top_k.
+        if self.local_num_experts <= self.top_k:
+            routing_tables = None
 
         args = MxE4m3MxE2m1BlockScaleMoEInputs(*inputs)
 
@@ -2370,7 +2374,7 @@ def _(routing_logits,
         hidden_states.new_empty((num_tokens, top_k), dtype=torch.bfloat16),
         hidden_states.new_empty((num_tokens, top_k), dtype=torch.int32),
     ]
-    if routing_tables is not None and routing_tiles:
+    if routing_tables is not None and routing_tiles and local_num_experts > top_k:
         # As the FP4 op's: [num_tokens, top_k], or an empty [0, tile] when the
         # tactic's tile ran on a routing table.
         outputs[2] = outputs[2].new_empty(

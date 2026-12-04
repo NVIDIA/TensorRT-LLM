@@ -73,6 +73,90 @@ def test_split_head_requires_agreed_group_counts_within_capacity(rows, counts, s
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "strategy, peer_access, expect_table",
+    [("NCCL", [True, True], False), ("AUTO", [True, False], False), ("AUTO", [True, True], True)],
+)
+def test_stage0_table_requires_each_stages_fused_allreduce(
+    monkeypatch, strategy, peer_access, expect_table
+):
+    from tensorrt_llm import _ipc_utils
+    from tensorrt_llm._torch.distributed import ops
+    from tensorrt_llm._torch.models import dspark_stage0_table
+    from tensorrt_llm._torch.models.modeling_dspark_v41 import DSv41DSparkBlock
+    from tensorrt_llm._torch.modules import low_m_gemm
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    workspace = object()
+    monkeypatch.setattr(mhc_lowm, "_device_supported", lambda: True)
+    monkeypatch.setattr(mhc_lowm, "LamportAllReduce", lambda *args: workspace)
+    monkeypatch.setattr(_ipc_utils, "can_access_peer", Mock(side_effect=peer_access))
+    monkeypatch.setattr(ops, "get_allreduce_workspace", lambda mapping: workspace)
+    monkeypatch.setattr(low_m_gemm, "lowm_fp8_supported", lambda: True)
+    monkeypatch.setattr(low_m_gemm, "mxfp8_linear_scale", lambda linear: torch.ones(1))
+    monkeypatch.setattr(modeling_dspark, "IS_CUTLASS_DSL_AVAILABLE", True)
+    monkeypatch.setattr(modeling_dspark, "get_sm_version", lambda: 100)
+    monkeypatch.setenv(modeling_dspark._STAGE0_TABLE_ENV, "1")
+    table = object()
+    allocate_table = Mock(return_value=table)
+    monkeypatch.setattr(dspark_stage0_table, "Stage0Table", allocate_table)
+
+    model = DSv41DSparkDraftModel.__new__(DSv41DSparkDraftModel)
+    nn.Module.__init__(model)
+    mapping = SimpleNamespace(
+        enable_attention_dp=False, tp_size=4, tp_rank=0, is_multi_node=lambda: False
+    )
+    model.model_config = SimpleNamespace(
+        mapping=mapping, allreduce_strategy=getattr(ops.AllReduceStrategy, strategy)
+    )
+    model.config = SimpleNamespace(vocab_size=64)
+    model._attn_params = dict(head_dim=512, rope_head_dim=64, window_size=128)
+    model.block_size = 5
+    model.hc_mult = 4
+    model.captures_cuda_graphs = True
+    model.embed_tokens = SimpleNamespace(tp_size=1)
+    model._stage0_table = model._stage0_ready = None
+    model._stage0_disabled_for_refit = False
+    fp8 = torch.empty((1, 128, 128), dtype=torch.float8_e4m3fn)
+    linear = SimpleNamespace(weight=fp8, all_reduce=workspace)
+    attention = SimpleNamespace(
+        _fused_qkv_weight=fp8,
+        o_a_proj=fp8,
+        o_a_proj_scale=torch.ones(1),
+        _o_a_fp8_block128=True,
+        wq_a=linear,
+        wq_b=linear,
+        wkv=linear,
+        o_b_proj=linear,
+        qk_head_dim=512,
+        qk_rope_head_dim=64,
+        num_heads_tp=16,
+    )
+    model.mtp_layers = []
+    for _ in range(2):
+        stage = SimpleNamespace(
+            self_attn=attention,
+            input_layernorm=SimpleNamespace(weight=torch.empty(1)),
+            mapping=mapping,
+            model_config=model.model_config,
+            _mhc_coeff_stream=object(),
+            _mhc_lamport_resolved=False,
+            _mhc_split=lambda rows: True,
+            markov_head=None,
+        )
+        stage._mhc_fused_allreduce = MethodType(DSv41DSparkBlock._mhc_fused_allreduce, stage)
+        model.mtp_layers.append(stage)
+
+    model._prepare_tp_attention()
+
+    assert model._tp_attention_ready
+    assert allocate_table.call_count == int(expect_table)
+    if expect_table:
+        model._stage0_ready = True
+    assert model._stage0_table_for(1, model.block_size) is (table if expect_table else None)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("arch", ["sm_100", "sm_103", "sm_107"])
 def test_paged_warmup_prepares_only_the_tp_pdl_variant(monkeypatch, arch):
     from contextlib import nullcontext

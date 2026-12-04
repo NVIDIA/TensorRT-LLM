@@ -2643,6 +2643,7 @@ class DSv4DSparkDraftModel(nn.Module):
         if mapping.enable_attention_dp or mapping.tp_size < 2:
             return
         params = self._attn_params
+        has_fused_allreduce = True
         for stage in self.mtp_layers:
             attn = stage.self_attn
             fused_weight = getattr(attn, "_fused_qkv_weight", None)
@@ -2675,13 +2676,14 @@ class DSv4DSparkDraftModel(nn.Module):
                 if attn._o_a_fp8_block128
                 else unswizzle_sf(attn.o_a_proj_scale, o_rank, group_k, 32)
             )
-            stage._mhc_fused_allreduce()
+            has_fused_allreduce &= stage._mhc_fused_allreduce() is not None
         device = self.mtp_layers[0].input_layernorm.weight.device
         self._tp_row_positions = torch.arange(_TP_ATTN_ROW_LIMIT, dtype=torch.int32, device=device)
         self._tp_attention_ready = True
         if (
             self._stage0_table is None
             and not self._stage0_disabled_for_refit
+            and has_fused_allreduce
             and os.environ.get(_STAGE0_TABLE_ENV, "1") == "1"
             and get_sm_version() in (100, 103)
             # It serves only captured steps, whose stage 0 needs the coefficient stream.
