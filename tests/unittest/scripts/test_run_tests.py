@@ -37,16 +37,25 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 # subsequent tests in the same pytest process do not resolve `cbts` to the
 # outer jenkins/scripts/cbts directory.
 _SCRIPTS_DIR = str(REPO_ROOT / "jenkins" / "scripts")
+
+
+def _import_runner_modules():
+    orig_sys_path = list(sys.path)
+    sys.path.insert(0, _SCRIPTS_DIR)
+    try:
+        return (
+            importlib.import_module("run_tests"),
+            importlib.import_module("ci_test_runner.commands"),
+            importlib.import_module("ci_test_runner.execution"),
+            importlib.import_module("ci_test_runner.render"),
+            importlib.import_module("ci_test_runner.results"),
+        )
+    finally:
+        sys.path[:] = orig_sys_path
+
+
 _orig_sys_path = list(sys.path)
-sys.path.insert(0, _SCRIPTS_DIR)
-try:
-    run_tests = importlib.import_module("run_tests")
-    commands = importlib.import_module("ci_test_runner.commands")
-    execution = importlib.import_module("ci_test_runner.execution")
-    render = importlib.import_module("ci_test_runner.render")
-    results = importlib.import_module("ci_test_runner.results")
-finally:
-    sys.path[:] = _orig_sys_path
+run_tests, commands, execution, render, results = _import_runner_modules()
 RunOutcome = execution.RunOutcome
 
 ATTENTION_DIR = (
@@ -682,10 +691,111 @@ class RunPytestTest(unittest.TestCase):
             if runner.stdout is not None:
                 runner.stdout.close()
 
+    def test_sigterm_during_watchdog_cleanup_exits_143_not_setup_error(self) -> None:
+        import threading
+
+        for send_sigterm in (True, False):
+            with self.subTest(send_sigterm=send_sigterm):
+                output_dir = _tmp_dir(self)
+                prev_handler = signal.getsignal(signal.SIGTERM)
+                timers: list = []
+
+                class _JoinSignalTimer:
+                    def __init__(self, interval, fn):
+                        del interval
+                        self.fn = fn
+                        self.daemon = False
+                        self._thread = None
+
+                    def start(self):
+                        pass
+
+                    def trigger(self):
+                        self._thread = threading.Thread(target=self.fn, daemon=True)
+                        self._thread.start()
+
+                    def cancel(self):
+                        pass
+
+                    def join(self, timeout=None):
+                        if send_sigterm:
+                            os.kill(os.getpid(), signal.SIGTERM)
+                        if self._thread is not None:
+                            self._thread.join(timeout=timeout)
+
+                def _make_timer(interval, fn):
+                    t = _JoinSignalTimer(interval, fn)
+                    timers.append(t)
+                    return t
+
+                fired = False
+
+                class _TriggerOnReady(io.StringIO):
+                    def write(self, s):
+                        nonlocal fired
+                        n = super().write(s)
+                        if not fired and s.strip() == "READY_FOR_TIMEOUT" and timers:
+                            fired = True
+                            timers[0].trigger()
+                        return n
+
+                script = "import time; print('READY_' + 'FOR_TIMEOUT', flush=True); time.sleep(30)"
+                cmd = f"{sys.executable} -c {shlex.quote(script)}"
+                with (
+                    mock.patch.object(execution.sys, "stdout", _TriggerOnReady()),
+                    mock.patch.object(execution.threading, "Timer", side_effect=_make_timer),
+                ):
+                    if send_sigterm:
+                        with self.assertRaises(SystemExit) as ctx:
+                            execution.run_pytest(cmd, str(output_dir), collection_timeout=10.0)
+                        self.assertEqual(ctx.exception.code, 128 + signal.SIGTERM)
+                    else:
+                        with self.assertRaisesRegex(run_tests.SetupError, "collection timed out"):
+                            execution.run_pytest(cmd, str(output_dir), collection_timeout=10.0)
+                self.assertEqual(signal.getsignal(signal.SIGTERM), prev_handler)
+
+    def test_sigterm_during_startup_terminates_spawned_process_and_restores_handler(self) -> None:
+        output_dir = _tmp_dir(self)
+        prev_handler = signal.getsignal(signal.SIGTERM)
+        real_popen = execution.subprocess.Popen
+        spawned: list[subprocess.Popen] = []
+
+        def _track_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            spawned.append(proc)
+            return proc
+
+        def _sigterm_on_timer_init(*_args, **_kwargs):
+            # Deliver SIGTERM right after Popen returns, before timer.start()
+            # or the stdout loop begins.
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        cmd = f"{sys.executable} -c 'import time; time.sleep(30)'"
+        with (
+            mock.patch.object(execution.sys, "stdout", io.StringIO()),
+            mock.patch.object(execution.subprocess, "Popen", side_effect=_track_popen),
+            mock.patch.object(execution.threading, "Timer", side_effect=_sigterm_on_timer_init),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                execution.run_pytest(cmd, str(output_dir), collection_timeout=10.0)
+        self.assertEqual(ctx.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(len(spawned), 1)
+        self._assert_pid_not_live(spawned[0].pid)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), prev_handler)
+
 
 class AppendTargetFilesTest(unittest.TestCase):
-    def test_module_import_does_not_leak_jenkins_scripts_onto_sys_path(self) -> None:
-        self.assertNotIn(_SCRIPTS_DIR, sys.path)
+    def test_module_import_restores_sys_path_whether_initially_present_or_absent(self) -> None:
+        # Verify the module-level import restored the original sys.path.
+        self.assertEqual(sys.path, _orig_sys_path)
+        for initially_present in (False, True):
+            with self.subTest(initially_present=initially_present):
+                baseline = [p for p in sys.path if p != _SCRIPTS_DIR]
+                if initially_present:
+                    baseline.append(_SCRIPTS_DIR)
+                with mock.patch.object(sys, "path", list(baseline)):
+                    _import_runner_modules()
+                    self.assertEqual(sys.path, baseline)
 
     def test_extract_target_files_deduplicates_maps_unittests_and_falls_back(self) -> None:
         work = _tmp_dir(self)
