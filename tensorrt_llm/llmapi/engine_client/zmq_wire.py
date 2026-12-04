@@ -231,6 +231,8 @@ def proxy_send_request(
     mode: str,
     frontend_id: int = 0,
     request_sender: object = None,
+    peer_protocol_minor: int | None = None,
+    original_request: GenerationRequest | None = None,
 ) -> bool:
     """Send ``request`` as a serve_engine.v1 frame.
 
@@ -243,7 +245,23 @@ def proxy_send_request(
     strict = mode == "strict"
 
     if isinstance(request, GenerationRequest):
-        request._wire_generated_only = False
+        original_request = original_request if original_request is not None else request
+        original_request._wire_generated_only = False
+        if peer_protocol_minor is not None and peer_protocol_minor < 2:
+            sp = request.sampling_params
+            if (
+                (sp.use_beam_search and (sp.best_of or 1) <= 1)
+                or sp.watermarking is not None
+                or sp._decoder_output_token_prefix
+                or request._prompt_tail_tokens > 0
+            ):
+                if strict:
+                    raise StrictProtoWireError(
+                        f"Request {request.id} uses features that require protocol v1.2 "
+                        f"(engine supports v1.{peer_protocol_minor})"
+                    )
+                _bump_stat("pickle_fallbacks")
+                return False
         reason = unsupported_request_reason(request)
         if reason is not None:
             if strict:
@@ -266,7 +284,10 @@ def proxy_send_request(
                 sub_tag = (
                     frontend_id if dense_size is None else DENSE_BIAS_SIZE_SUB_TAG | dense_size
                 )
-                request._wire_generated_only = True
+                # The response can arrive as soon as the request is sent, and a
+                # mixed batch can use pickle even for this protobuf submission.
+                assert original_request is not None
+                original_request._wire_generated_only = True
                 sent = send_raw_proto(
                     request_queue,
                     ChannelTag.CLIENT_MESSAGE,
@@ -280,7 +301,7 @@ def proxy_send_request(
                 # sent leaves them to us. A frame dropped by a closed request sender, or one the
                 # worker never reads because it exits first, still leaves them in /dev/shm.
                 if sent == 0:
-                    request._wire_generated_only = False
+                    original_request._wire_generated_only = False
                     unlink_untracked_shm(shm_locations_in(cmsg))
             if sent == 0:
                 _bump_stat("pickle_fallbacks")

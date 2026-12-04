@@ -272,6 +272,7 @@ class GenerationRequest:
     # AttributeError raise. A property has identical lazy-materialize behavior with
     # zero blast radius on any other attribute.
     _I32 = "\x00i32be"
+    _wire_generated_only: bool = False
 
     # Prompt-tail transport (llmapi/engine_client/prompt_tail.py): a frontend sets
     # ``_prompt_tail_tokens`` on an eligible request so that ``__getstate__``
@@ -334,6 +335,13 @@ class GenerationRequest:
             return (GenerationRequest._I32,
                     np.asarray(v, dtype=np.int32).tobytes())
         return v
+
+    def __copy__(self) -> "GenerationRequest":
+        # Copying locally must retain the full prompt and wire hints. The
+        # serialization hooks deliberately trim and encode the prompt.
+        request = object.__new__(type(self))
+        request.__dict__ = self.__dict__.copy()
+        return request
 
     def __getstate__(self):
         state = self.__dict__.copy()

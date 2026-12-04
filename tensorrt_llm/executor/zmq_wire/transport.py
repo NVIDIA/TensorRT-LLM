@@ -61,6 +61,7 @@ class ChannelTag(enum.IntEnum):
     CONTROL_REQUEST = 0x03
     CONTROL_RESPONSE = 0x04
     SHUTDOWN_SENTINEL = 0x05
+    CONTROL_MESSAGE = 0x06
 
 
 _VALID_CHANNEL_TAGS = frozenset(int(t) for t in ChannelTag)
@@ -91,10 +92,8 @@ def get_zmq_wire_mode(override: Optional[str] = None) -> str:
 
     Defaults to ``auto``: sends a request or result as a serve_engine.v1 frame when the contract
     carries all of its fields and pickles it otherwise. ``strict`` never pickles: a request the
-    contract cannot carry raises in the client, a result it cannot carry fails only that request,
-    and the executor proxy rejects ``num_postprocess_workers > 0`` (postprocess workers send
-    pickled results). ``off`` / ``0`` forces the legacy pickle path. Only the rank-0 worker's
-    ZeroMQ IPC result queues use the wire; RPC and Ray workers do not.
+    contract cannot carry raises in the client and a result it cannot carry fails only that request.
+    ``off`` / ``0`` forces the legacy pickle path. The classic ZeroMQ proxy uses this wire mode.
     """
     raw = os.environ.get(_ZMQ_WIRE_MODE_ENV_VAR, "auto") if override is None else override
     key = str(raw).strip().lower()

@@ -1467,17 +1467,23 @@ def test_auto_pickles_a_python_logits_processor_and_strict_rejects_it() -> None:
     reset_global_wire_stats()
 
 
-def test_strict_rejects_postprocess_workers() -> None:
+@pytest.mark.parametrize("mode", ["off", "auto", "strict"])
+def test_frontend_postprocess_worker_config(mode: str) -> None:
     from tensorrt_llm.executor.utils import PostprocWorkerConfig
     from tensorrt_llm.llmapi.engine_client.proxy import _serve_engine_postproc_config
 
-    config = PostprocWorkerConfig(num_postprocess_workers=2)
-    assert _serve_engine_postproc_config(config, "auto") is config
-    assert (
-        _serve_engine_postproc_config(PostprocWorkerConfig(), "strict").num_postprocess_workers == 0
-    )
-    with pytest.raises(ValueError, match="num_postprocess_workers"):
-        _serve_engine_postproc_config(config, "strict")
+    config = PostprocWorkerConfig(num_postprocess_workers=2, post_processor_hook="my.Hook")
+    frontend, worker = _serve_engine_postproc_config(config, mode)
+    assert frontend is config
+    assert frontend.num_postprocess_workers == 2
+    assert frontend.post_processor_hook == "my.Hook"
+    if mode == "off":
+        assert worker is config
+    else:
+        assert worker.num_postprocess_workers == 0
+
+    disabled = PostprocWorkerConfig()
+    assert _serve_engine_postproc_config(disabled, mode) == (disabled, disabled)
 
 
 def test_await_response_helper_ignores_the_env_without_ipc_queues(
@@ -1662,6 +1668,7 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle() -> None
         _prompt_tail = None
         _engine_dead = False
         _fatal_error = None
+        doing_shutdown = False
         submit = GenerationExecutorProxy.submit
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
 
