@@ -128,9 +128,10 @@ def test_latent_stream_quant_gate(
     assert mkl.KimiK3MoERuntime._k31_latent_stream_quant_applies(stub, latent) is expected
 
 
-def _l2pf_model(front_weight, shared_cols=0):
+def _l2pf_model(front_weight, shared_cols=0, shared_max_m=16):
     """A one-layer stand-in of the model for ``_k3_l2pf_tensors``: an MoE layer whose sharded front (if any) has
-    ``front_weight`` (head rows first: 384 at TP16) and computes ``shared_cols`` shared gate_up columns."""
+    ``front_weight`` (head rows first: 384 at TP16) and computes ``shared_cols`` shared gate_up columns for forwards
+    of up to ``shared_max_m`` rows."""
     gate = torch.empty(4, 8)
     down = SimpleNamespace(weight=torch.empty(16, 8))
     shared = SimpleNamespace(
@@ -145,6 +146,7 @@ def _l2pf_model(front_weight, shared_cols=0):
         _k31f_weight=front_weight,
         _k31f_ws={"world": 16},
         _k31f_shared=(None, shared_cols, 4.0, 25.0) if shared_cols else None,
+        _k31f_shared_max_m=shared_max_m,
     )
     runtime = mkl.KimiK3MoERuntime
     moe._k31_sharded_front_shared_cols = lambda n: runtime._k31_sharded_front_shared_cols(moe, n)
@@ -162,27 +164,28 @@ def _same(a, b):
     ]
 
 
-@pytest.mark.parametrize("front", ["off", "head", "shared"])
+@pytest.mark.parametrize("front", ["off", "head", "shared", "shared_wide"])
 @pytest.mark.parametrize("num_tokens", [8, 16, 32, 64])
 def test_l2pf_front_follows_the_sharded_front(monkeypatch, front, num_tokens):
     """TRTLLM_K3_L2PF_V2 prefetches the weight the MoE front reads: where the sharded front serves the rows (up to
     TRTLLM_KIMI_K31_SHARDED_MOE_FRONT_MAX_M) its head rows, plus its shared gate_up rows where it computes them (up to
-    16 rows; the shared gate_up projection is then not prefetched), else the router and latent_down."""
+    16 rows, or every row of a wide front; the shared gate_up projection is then not prefetched), else the router and
+    latent_down."""
     monkeypatch.setattr(mkl, "_K3_MOE_L2_PREFETCH", "")
     monkeypatch.setattr(
         mkl, "_k3_l2pf_linear_tensors", lambda m: [m.weight] if m is not None else []
     )
-    weight = None if front == "off" else torch.empty(384 + (768 if front == "shared" else 0), 8)
-    model, moe = _l2pf_model(weight, 384 if front == "shared" else 0)
+    shared = front.startswith("shared")
+    shared_max_m = 32 if front == "shared_wide" else mkl._K31_SHARDED_MOE_FRONT_SHARED_MAX_M
+    weight = None if front == "off" else torch.empty(384 + (768 if shared else 0), 8)
+    model, moe = _l2pf_model(weight, 384 if shared else 0, shared_max_m)
     ref = lambda: model  # noqa: E731
     shared_gate_up, shared_down = (
         moe.shared_experts.gate_up_proj.weight,
         moe.shared_experts.down_proj.weight,
     )
     serves = front != "off" and num_tokens <= mkl._K31_SHARDED_MOE_FRONT_MAX_M
-    with_shared = (
-        serves and front == "shared" and num_tokens <= mkl._K31_SHARDED_MOE_FRONT_SHARED_MAX_M
-    )
+    with_shared = serves and shared and num_tokens <= shared_max_m
     got = mkl._k3_l2pf_tensors(ref, "oproj_down", 1, num_tokens)
     if serves:
         assert _same(got, [weight if with_shared else weight[:384]])

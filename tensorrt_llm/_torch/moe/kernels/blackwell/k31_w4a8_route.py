@@ -1,25 +1,31 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-License-Identifier: Apache-2.0
-# The numbering of the tiles (the first picks ranked by a ballot per warp and the warp counts) is
-# adapted from vLLM (Apache-2.0), with TensorRT-LLM changes: ExpertsKernel.route in
+# The numbering of the tiles (the first picks ranked by a ballot per warp and the warp counts) and,
+# in the variants for more than 8 rows, an expert's tiles of 8 rows from its row masks are adapted
+# from vLLM (Apache-2.0), with TensorRT-LLM changes: ExpertsKernel.route and ExpertsKernel.group in
 # https://github.com/vllm-project/vllm/blob/dc2137cd398462c0b1bc5367aeb8d0c56c7ef007/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/experts.py
 """Kimi K3.1 routed experts: the routing tables of the W4A8 expert GEMMs (``k31_w4a8_moe_gemm``) for a
-decode step of up to 8 rows, from the top-16 expert ids, in one small launch.
+decode step of up to 8 rows (up to 64 with the wider variants), from the top-16 expert ids, in one small
+launch.
 
-One CTA, one thread per pick (row ``t``, slot ``k``; 128 threads = 4 warps). A pick of one of this
-rank's local experts ``[local_offset, local_offset + local_num)`` gets a permuted row: the experts
-become tiles of 8 rows in the order of their first pick, and an expert's rows follow the row order (a
-row picks an expert at most once). Outputs (int32): ``e2p [rows * 16]`` (pick -> permuted row, -1 for
-another rank's expert), ``p2t`` (permuted row -> row; only the rows below a tile's limit are written),
-``tile_expert`` / ``tile_limit`` (tile -> local expert / exclusive permuted-row end) and ``num_tiles
-[1]``; tiles past ``num_tiles`` are not written. The tile order differs from the TRTLLM-Gen runner's
-(ascending experts), which only changes where a pick's row lives.
+One CTA, one thread per pick (row ``t``, slot ``k``; 128 threads = 4 warps for up to 8 rows). A pick of
+one of this rank's local experts ``[local_offset, local_offset + local_num)`` gets a permuted row: the
+experts become tiles of 8 rows in the order of their first pick, and an expert's rows follow the row
+order (a row picks an expert at most once). The variants for more rows (at most 16, 32 or 64: 2, 4 or 8
+times the threads, two mask words per expert above 32 rows) keep tiles of 8 rows: an expert that more
+than 8 rows picked has a tile per 8 of them (its 1st, 9th, 17th .. pick opens one; the tiles are numbered
+in the order of the picks that open them, so an expert's tiles need not be neighbours). Outputs (int32):
+``e2p [rows * 16]`` (pick -> permuted row, -1 for another rank's expert), ``p2t`` (permuted row -> row;
+only the rows below a tile's limit are written), ``tile_expert`` / ``tile_limit`` (tile -> local expert /
+exclusive permuted-row end) and ``num_tiles [1]``; tiles past ``num_tiles`` are not written. The tile
+order differs from the TRTLLM-Gen runner's (ascending experts), which only changes where a pick's row
+lives.
 
 Every thread does a constant amount of work: the picks OR their row's bit into a per-expert mask in
-shared memory (which rows picked the expert: the rows before a pick give its place in the tile, the
-lowest row is the first pick), a ballot per warp and the four warp counts give a first pick its tile,
-and a per-expert table hands that tile to the expert's other picks.
+shared memory (which rows picked the expert: the rows before a pick give its tile of the expert and
+its place in that tile), a ballot per warp and the warp counts give a pick that opens a tile its
+number, and a per-expert table hands that number to the tile's other picks.
 
 Programmatic dependent launch: the grid clears its masks, waits for the previous grid (the MoE front,
 which writes the ids) and releases its dependents right after that wait; they must wait for this grid
@@ -39,13 +45,13 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-#: Experts per row, rows per tile, the most rows of a call and the most local experts.
+#: Experts per row, rows per tile and the most rows of the smallest variant, and the most local experts.
 TOP_K = 16
 TILE = 8
 MAX_ROWS = 8
 MAX_LOCAL = 512
-_PICKS = MAX_ROWS * TOP_K
-_WARPS = _PICKS // 32
+#: The most rows of each variant; the widest fills a 1024-thread CTA.
+VARIANT_ROWS = (MAX_ROWS, 16, 32, 64)
 
 
 def _asm(res, operands, text, constraints, *, loc=None, ip=None):
@@ -92,7 +98,17 @@ def _or_shared(addr, value, *, loc=None, ip=None):
 
 
 class RouteTablesKernel:
-    """The routing tables of one rank for ``rows <= 8`` rows (see the module docstring)."""
+    """The routing tables of one rank for ``rows <= max_rows`` rows (see the module docstring)."""
+
+    def __init__(self, max_rows: int = MAX_ROWS):
+        if max_rows not in VARIANT_ROWS:
+            raise ValueError(f"route tables: {max_rows} rows, variants {VARIANT_ROWS}")
+        self.picks = max_rows * TOP_K
+        self.warps = self.picks // 32
+        #: 32-bit row-mask words per local expert, and the tiles one expert can have.
+        self.words = (max_rows + 31) // 32
+        self.expert_tiles = max_rows // TILE
+        assert (self.words * MAX_LOCAL) % self.picks == 0
 
     @cute.jit
     def __call__(
@@ -112,8 +128,8 @@ class RouteTablesKernel:
             ids, e2p, p2t, tile_expert, tile_limit, num_tiles, rows, local_offset, local_num
         ).launch(
             grid=(1, 1, 1),
-            block=(_PICKS, 1, 1),
-            smem=4 * (2 * MAX_LOCAL + _WARPS) + 64,
+            block=(self.picks, 1, 1),
+            smem=4 * ((self.words + self.expert_tiles) * MAX_LOCAL + self.warps) + 64,
             stream=stream,
             use_pdl=True,
         )
@@ -135,13 +151,16 @@ class RouteTablesKernel:
         lane = i % 32
         warp = i // 32
         row_of = i // TOP_K
-        # Shared memory: per local expert the rows that picked it [0, MAX_LOCAL) and its tile
-        # [MAX_LOCAL, 2 MAX_LOCAL); then the first picks of each warp.
+        # Shared memory: per local expert the rows that picked it (``words`` mask words each, [0, words
+        # MAX_LOCAL)) and its tiles (``groups`` each, from words MAX_LOCAL); then per warp its picks that
+        # open a tile.
+        words, warps, groups = self.words, self.warps, self.expert_tiles
+        tiles_at, firsts_at = words * MAX_LOCAL, (words + groups) * MAX_LOCAL
         table = cutlass.utils.SmemAllocator().allocate_tensor(
-            Int32, cute.make_layout(2 * MAX_LOCAL + _WARPS), 16
+            Int32, cute.make_layout(firsts_at + warps), 16
         )
-        for q in cutlass.range_constexpr(MAX_LOCAL // _PICKS):
-            table[(MAX_LOCAL // _PICKS) * i + q] = Int32(0)
+        for q in cutlass.range_constexpr(tiles_at // self.picks):
+            table[(tiles_at // self.picks) * i + q] = Int32(0)
         cute.arch.sync_threads()
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
@@ -151,43 +170,64 @@ class RouteTablesKernel:
             expert = Int32(ids[i]) - local_offset
             if (expert < 0) | (expert >= local_num):
                 expert = Int32(-1)
+        word_of = row_of // 32
+        bit_of = row_of % 32
         if expert >= 0:
-            _or_shared(Int32((table.iterator + expert).toint()), Int32(1) << row_of)
+            _or_shared(
+                Int32((table.iterator + expert * words + word_of).toint()), Int32(1) << bit_of
+            )
         cute.arch.sync_threads()
-        mask = Int32(0)
-        if expert >= 0:
-            mask = table[expert]
         # The rows before this one that picked the expert, and all of them.
-        before = _popc(mask & ((Int32(1) << row_of) - 1))
-        count = _popc(mask)
+        before = Int32(0)
+        count = Int32(0)
+        for w in cutlass.range_constexpr(words):
+            mask = Int32(0)
+            if expert >= 0:
+                mask = table[expert * words + w]
+            count += _popc(mask)
+            if cutlass.const_expr(words == 1):
+                before += _popc(mask & ((Int32(1) << bit_of) - 1))
+            else:
+                if w < word_of:
+                    before += _popc(mask)
+                if w == word_of:
+                    before += _popc(mask & ((Int32(1) << bit_of) - 1))
+        # The expert's tile of this pick and the pick's place in it: a pick in place 0 opens the tile.
+        if cutlass.const_expr(groups == 1):
+            group, place = 0, before
+        else:
+            group, place = before // TILE, before % TILE
         flag = Int32(0)
-        if (expert >= 0) & (before == 0):
+        if (expert >= 0) & (place == 0):
             flag = Int32(1)
         firsts = _ballot(flag)
         tile = _popc(firsts & ((Int32(1) << lane) - 1))
         if lane == 0:
-            table[2 * MAX_LOCAL + warp] = _popc(firsts)
+            table[firsts_at + warp] = _popc(firsts)
         cute.arch.sync_threads()
         total = Int32(0)
-        for w in cutlass.range_constexpr(_WARPS):
-            in_warp = table[2 * MAX_LOCAL + w]
+        for w in cutlass.range_constexpr(warps):
+            in_warp = table[firsts_at + w]
             total += in_warp
             if w < warp:
                 tile += in_warp
         if flag == 1:
-            table[MAX_LOCAL + expert] = tile
+            table[tiles_at + expert * groups + group] = tile
         cute.arch.sync_threads()
         if i < picks:
             if expert >= 0:
-                tile = table[MAX_LOCAL + expert]
-                row = tile * TILE + before
+                tile = table[tiles_at + expert * groups + group]
+                row = tile * TILE + place
                 e2p[i] = row
                 p2t[row] = row_of
             else:
                 e2p[i] = Int32(-1)
         if flag == 1:
             tile_expert[tile] = expert
-            tile_limit[tile] = tile * TILE + count
+            if cutlass.const_expr(groups == 1):
+                tile_limit[tile] = tile * TILE + count
+            else:
+                tile_limit[tile] = tile * TILE + cutlass.min(count - before, Int32(TILE))
         if i == 0:
             num_tiles[0] = total
 
@@ -197,11 +237,11 @@ def _i32_arg(t: torch.Tensor):
 
 
 @functools.cache
-def _compiled():
+def _compiled(max_rows: int = MAX_ROWS):
     dev = torch.device("cuda")
     i32 = torch.zeros(64, dtype=torch.int32, device=dev)
     return cute.compile(
-        RouteTablesKernel(),
+        RouteTablesKernel(max_rows),
         *(_i32_arg(i32) for _ in range(5)),
         _i32_arg(i32[:1]),
         Int32(1),
@@ -211,25 +251,53 @@ def _compiled():
     )
 
 
-def route_tables(topk_ids: torch.Tensor, local_offset: int, local_num: int):
-    """``(e2p, p2t, tile_expert, tile_limit, num_tiles)`` of ``topk_ids`` int32 ``[rows <= 8, 16]`` for the
-    local experts ``[local_offset, local_offset + local_num)``, launched on the current stream. The tables
-    hold ``rows * 16`` tiles of 8 rows (the bound of ``k31_w4a8_moe_gemm.run_w4a8_moe``'s ``max_tiles``)."""
+def variant_rows(rows: int, max_rows: int = MAX_ROWS) -> int:
+    """The kernel variant (its most rows) of a ``rows``-row call where calls take up to ``max_rows`` rows: the
+    smallest that holds the rows."""
+    if not 1 <= rows <= max_rows <= VARIANT_ROWS[-1]:
+        raise ValueError(f"route_tables: {rows} rows, at most {min(max_rows, VARIANT_ROWS[-1])}")
+    return next(v for v in VARIANT_ROWS if rows <= v)
+
+
+def max_tiles(rows: int, local_num: int) -> int:
+    """Tiles the tables of a ``rows``-row call hold: every pick's expert may be another one; above 8 rows
+    there are at most ``local_num`` experts, and the picks beyond one per expert fill a tile per 8."""
+    picks = rows * TOP_K
+    if rows <= MAX_ROWS or picks <= local_num:
+        return picks
+    return local_num + -(-(picks - local_num) // TILE)
+
+
+def buffer_tiles(max_rows: int, local_num: int) -> int:
+    """Tiles the tables of any call of up to ``max_rows`` rows hold at most (what the callers' buffers are sized
+    for): the tables of an 8-row call hold a tile per pick, which is more than a longer call's where there are
+    fewer than 128 local experts."""
+    return max(max_tiles(rows, local_num) for rows in (min(max_rows, MAX_ROWS), max_rows))
+
+
+def route_tables(
+    topk_ids: torch.Tensor, local_offset: int, local_num: int, max_rows: int = MAX_ROWS
+):
+    """``(e2p, p2t, tile_expert, tile_limit, num_tiles)`` of ``topk_ids`` int32 ``[rows <= max_rows, 16]`` for
+    the local experts ``[local_offset, local_offset + local_num)``, launched on the current stream. The tables
+    hold :func:`max_tiles` tiles of 8 rows (``rows * 16`` for up to 8 rows: the bound of
+    ``k31_w4a8_moe_gemm.run_w4a8_moe``'s ``max_tiles``)."""
     rows = topk_ids.shape[0]
-    if not 1 <= rows <= MAX_ROWS or topk_ids.shape[1] != TOP_K or topk_ids.dtype != torch.int32:
+    if not 1 <= rows <= max_rows or topk_ids.shape[1] != TOP_K or topk_ids.dtype != torch.int32:
         raise ValueError(f"route_tables: ids {tuple(topk_ids.shape)} {topk_ids.dtype}")
     if not 1 <= local_num <= MAX_LOCAL:
         raise ValueError(f"route_tables: {local_num} local experts, at most {MAX_LOCAL}")
     if not topk_ids.is_contiguous():
         topk_ids = topk_ids.contiguous()
-    tiles = rows * TOP_K
+    variant = variant_rows(rows, max_rows)
+    tiles = max_tiles(rows, local_num)
     i32 = dict(dtype=torch.int32, device=topk_ids.device)
-    e2p = torch.empty(tiles, **i32)
+    e2p = torch.empty(rows * TOP_K, **i32)
     p2t = torch.empty(tiles * TILE, **i32)
     tile_expert = torch.empty(tiles, **i32)
     tile_limit = torch.empty(tiles, **i32)
     num_tiles = torch.empty(1, **i32)
-    _compiled()(
+    _compiled(variant)(
         _i32_arg(topk_ids.view(-1)),
         _i32_arg(e2p),
         _i32_arg(p2t),
@@ -244,4 +312,15 @@ def route_tables(topk_ids: torch.Tensor, local_offset: int, local_num: int):
     return e2p, p2t, tile_expert, tile_limit, num_tiles
 
 
-__all__ = ["MAX_LOCAL", "MAX_ROWS", "TILE", "TOP_K", "RouteTablesKernel", "route_tables"]
+__all__ = [
+    "MAX_LOCAL",
+    "MAX_ROWS",
+    "TILE",
+    "TOP_K",
+    "VARIANT_ROWS",
+    "RouteTablesKernel",
+    "buffer_tiles",
+    "max_tiles",
+    "route_tables",
+    "variant_rows",
+]

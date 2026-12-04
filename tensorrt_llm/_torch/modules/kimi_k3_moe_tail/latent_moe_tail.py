@@ -88,9 +88,11 @@ SUPPORTED_TP_SIZES = (8, 16, 32)
 SUPPORTED_SHAPE = (7168, 3584)  # (hidden, latent)
 # The one-kernel tail (``wave_tail``) is written for 8 ranks and up to 8 tokens
 # (one 8-token MMA group); more tokens measured no faster than the collective
-# and the up-projection.
+# and the up-projection, except behind routed experts that publish (up to
+# _WAVE_PUBLISHED_MAX_NUM_TOKENS, opt-in).
 _WAVE_TP_SIZE = 8
 _WAVE_MAX_NUM_TOKENS = 8
+_WAVE_PUBLISHED_MAX_NUM_TOKENS = 32
 _REGION_ALIGN = 4096
 
 
@@ -144,6 +146,16 @@ def fused_tail_published_requested() -> bool:
     """Whether the one-kernel tail is also built for routed experts that do the top-16 sum and
     multicast the latent fragment themselves (``KIMI_K3_FUSED_MOE_TAIL_PUBLISHED=1``, default off)."""
     return os.environ.get("KIMI_K3_FUSED_MOE_TAIL_PUBLISHED", "0") == "1"
+
+
+def fused_tail_published_max_tokens() -> int:
+    """Tokens up to which the one-kernel tail is built for such routed experts: 0 without
+    ``KIMI_K3_FUSED_MOE_TAIL_PUBLISHED=1``, else 8, or ``KIMI_K3_FUSED_MOE_TAIL_PUBLISHED_MAX_M`` (8 to 32:
+    launches of several 8-token MMA groups; the tail's regions then hold that many tokens per slot)."""
+    if not fused_tail_published_requested():
+        return 0
+    requested = int(os.environ.get("KIMI_K3_FUSED_MOE_TAIL_PUBLISHED_MAX_M", _WAVE_MAX_NUM_TOKENS))
+    return max(_WAVE_MAX_NUM_TOKENS, min(requested, _WAVE_PUBLISHED_MAX_NUM_TOKENS))
 
 
 def fused_tail_dispatch_max_tokens(tp_size: int) -> int:
@@ -262,7 +274,9 @@ class KimiK3LatentMoETail:
             from .wave_tail import WaveTail, region_bytes
 
             wave_tokens = min(_WAVE_MAX_NUM_TOKENS, max_m)
-            wave_bytes = region_bytes()
+            wave_published = min(fused_tail_published_max_tokens(), max_m)
+            wave_capacity = max(_WAVE_MAX_NUM_TOKENS, wave_published)
+            wave_bytes = region_bytes(wave_capacity)
             wave_lat_off = twoshot_end
             wave_rs_off = _align(wave_lat_off + wave_bytes["latent"])
             total_bytes = _align(wave_rs_off + wave_bytes["rs"])
@@ -513,9 +527,8 @@ class KimiK3LatentMoETail:
                 wave = WaveTail(
                     rank=rank,
                     token_counts=range(1, wave_tokens + 1),
-                    published_counts=(
-                        range(1, wave_tokens + 1) if fused_tail_published_requested() else ()
-                    ),
+                    published_counts=range(1, wave_published + 1),
+                    capacity=wave_capacity,
                     latent=self._wave_latent,
                     rs=self._wave_rs,
                     latent_mc=wave_latent_mc,
@@ -535,6 +548,8 @@ class KimiK3LatentMoETail:
                     "keeping the collective and the up-projection"
                 )
         one_kernel = f", one kernel <= {wave_tokens}" if wave_tokens else ""
+        if wave_tokens and wave_published > wave_tokens:
+            one_kernel += f" (published <= {wave_published})"
         logger.info_once(
             f"Kimi K3 fused latent-MoE tail ready: tp={tp}, tokens <= {self.dispatch_max_tokens} "
             f"(capacity {max_m}, one-shot <= {oneshot_max}{one_kernel}), "
@@ -612,7 +627,12 @@ class KimiK3LatentMoETail:
         published = unfinalized and routed_partial.published
         if published and (stages < 2 or self.publish_target(m) is None):
             raise ValueError("published routed output needs the one-kernel tail built for it")
-        if unfinalized and stages >= 2 and self._wave is not None and self._wave.supports(m):
+        if (
+            unfinalized
+            and stages >= 2
+            and self._wave is not None
+            and self._wave.supports(m, published)
+        ):
             # One kernel: finalize, both collectives, RMSNorm, up-projection + shared add and
             # the all-gather store into the mailbox.
             self._wave(

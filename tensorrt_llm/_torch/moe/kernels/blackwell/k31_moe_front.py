@@ -72,6 +72,8 @@ SORT_MAX_LOCAL = 256
 SORT_MAX_TOKENS = 32
 SORT_ENTRIES_PER_THREAD = -(-SORT_MAX_TOKENS * TOP_K // (HIDDEN_SIZE // 8))
 MAX_ROWS = SORT_MAX_TOKENS
+# Rows of a call with wide launches (`wide_launches`): a launch of M_CHUNK rows, then one of the rest.
+WIDE_MAX_ROWS = 48
 
 CTA_M = 128
 HALF_M = 64  # a head half-tile's rows (one round, e.g. TP16: every head k-tile of the CTA on chip before the wait)
@@ -87,6 +89,10 @@ assert SPLIT == _ag.FRONT_SPLIT  # the router partials region is sized by the al
 OWNERS = 4  # ranks owning 32-row slices of a tile (epilogue warps 4-7 hold TMEM lanes 32 w ..)
 ROWS_PER_WARP = 32
 MAX_ROUNDS = 3
+# A wide launch (`wide_launches`: two token halves share the GPU's clusters) may take a fourth round, with a weight
+# ring of at most WIDE_RING stages: the fourth round's mailbox takes the shared memory of one stage.
+WIDE_MAX_ROUNDS = 4
+WIDE_RING = 3
 ROLE_CLUSTERS = 2  # role clusters of an 8-slot launch
 
 
@@ -167,6 +173,40 @@ def half_geometry(
         and my_tiles <= MAX_HALF_TILES
     )
     return (hh, st, hh + st) if fits else None
+
+
+def wide_launches() -> bool:
+    """``TRTLLM_KIMI_K31_SHARDED_MOE_FRONT_WIDE=1`` (default off): a 17..32-row launch may run its two token halves
+    on whole 128-row tiles (:func:`two_half_clusters`; without it such a call is two 16-row launches wherever the head
+    does not fit as half-tiles, e.g. at TP8), and a call takes up to ``WIDE_MAX_ROWS`` rows."""
+    return os.environ.get("TRTLLM_KIMI_K31_SHARDED_MOE_FRONT_WIDE", "0") == "1"
+
+
+def max_rows() -> int:
+    """Rows of one :func:`run_k31_moe_front` call at most."""
+    return WIDE_MAX_ROWS if wide_launches() else MAX_ROWS
+
+
+def two_half_clusters(world: int, shared_cols: int, max_clusters: int) -> int:
+    """GEMV clusters per token half of a 17..32-row launch on whole 128-row tiles, or 0 where such a launch does not
+    fit: both halves' clusters and the role clusters of 32 rows are on the GPU at once, and the tiles must fit the
+    ``WIDE_MAX_ROUNDS`` rounds of one half's clusters (TP8 with 768 shared columns: 17 tiles on 5 clusters)."""
+    tiles = head_tiles(world) + shared_cols // 64
+    clusters = min(tiles, (max_clusters - role_clusters_of(2 * 16)) // 2)
+    return clusters if clusters >= 1 and tiles <= WIDE_MAX_ROUNDS * clusters else 0
+
+
+def shared_max_rows(
+    world: int, shared_cols: int, k_in: int, device: torch.device, ring: int = 0
+) -> int:
+    """Rows up to which a call can carry ``shared_cols`` shared columns: 16 (one launch of 16 token slots), or with
+    wide launches every row of a call where a 17..32-row launch fits the GPU with the shared tiles."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    wide = (
+        wide_launches()
+        and _chunk_rows(world, shared_cols, k_in, ring or DEFAULT_RING, index, True) == M_CHUNK
+    )
+    return max_rows() if wide else 16
 
 
 def _weight_rows(world: int, n_head_tiles: int, n_tiles: int, head_half: bool) -> int:
@@ -413,11 +453,12 @@ def k31_moe_front_kernel(
     mma_done = cutlass.Array(cutlass.Int64, nbar, space=cutlass.AddressSpace.smem, alignment=8)
     act_full = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem, alignment=8)
     flags_ready = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem, alignment=8)
+    round_bars = max(MAX_ROUNDS, rounds_max)
     acc_done = cutlass.Array(
-        cutlass.Int64, MAX_ROUNDS, space=cutlass.AddressSpace.smem, alignment=8
+        cutlass.Int64, round_bars, space=cutlass.AddressSpace.smem, alignment=8
     )
     mail_full = cutlass.Array(
-        cutlass.Int64, MAX_ROUNDS, space=cutlass.AddressSpace.smem, alignment=8
+        cutlass.Int64, round_bars, space=cutlass.AddressSpace.smem, alignment=8
     )
     tmem_ptr_i32 = cutlass.Array(cutlass.Int32, 1, space=cutlass.AddressSpace.smem)
     # [round][source rank][row of the owned slice][token] fp32 partials.
@@ -477,7 +518,7 @@ def k31_moe_front_kernel(
                     prims.mbarrier_init(mma_done.subview(s), 1)
                 prims.mbarrier_init(act_full, 1)
                 prims.mbarrier_init(flags_ready, 1)
-                for r in cutlass.range_constexpr(MAX_ROUNDS):
+                for r in cutlass.range_constexpr(round_bars):
                     prims.mbarrier_init(acc_done.subview(r), 1)
                     # Owner ranks (< 4): the other 7 ranks' partials of the owned 32 rows x 8 tokens arrive by
                     # st.async; the phase completes on their bytes (expected here, before the cluster forms).
@@ -1409,7 +1450,7 @@ def can_run(
 ) -> bool:
     return (
         x.dim() == 2
-        and 0 < x.shape[0] <= MAX_ROWS
+        and 0 < x.shape[0] <= max_rows()
         and x.dtype == torch.bfloat16
         and w_front.dtype == torch.bfloat16
         and x.shape[1] == w_front.shape[1]
@@ -1469,6 +1510,11 @@ def _launch_config(
     half = half_geometry(world, shared_cols, capacity, k_in, ring, mma_n, halves)
     head_half = half is not None
     ht, st, clusters = half if head_half else geometry(world, shared_cols, capacity, mma_n)
+    if halves == 2 and not head_half:
+        # A wide launch (`_chunk_rows`): each token half has its own GEMV clusters on whole tiles.
+        clusters = two_half_clusters(world, shared_cols, capacity)
+        if ht + st > MAX_ROUNDS * clusters:
+            ring = min(ring, WIDE_RING)
     use_pdl = os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
     return (
         world,
@@ -1486,12 +1532,15 @@ def _launch_config(
 
 
 @functools.lru_cache(maxsize=None)
-def _chunk_rows(world: int, shared_cols: int, k_in: int, ring: int, device_index: int) -> int:
+def _chunk_rows(
+    world: int, shared_cols: int, k_in: int, ring: int, device_index: int, wide: bool = False
+) -> int:
     """Rows of one launch: 32 where two token halves of GEMV clusters and the role clusters of 32 rows fit on the GPU
-    at once (head half-tiles), else 16."""
+    at once (head half-tiles, or with ``wide`` whole tiles), else 16."""
     capacity = _max_clusters_of(device_index)
-    two = half_geometry(world, shared_cols, capacity, k_in, ring, 16, 2)
-    return M_CHUNK if two is not None else 16
+    if half_geometry(world, shared_cols, capacity, k_in, ring, 16, 2) is not None:
+        return M_CHUNK
+    return M_CHUNK if wide and two_half_clusters(world, shared_cols, capacity) else 16
 
 
 def _chunks(num_tokens: int, rows: int = M_CHUNK):
@@ -1504,7 +1553,9 @@ def is_compiled(num_tokens: int, k_in: int, world: int, shared_cols: int, device
                 do_sort: bool = False) -> bool:  # fmt: skip
     """Whether every kernel variant a :func:`run_k31_moe_front` call on ``num_tokens`` rows launches is compiled."""
     index = device.index if device.index is not None else torch.cuda.current_device()
-    chunks = _chunks(num_tokens, _chunk_rows(world, shared_cols, k_in, ring, index))
+    chunks = _chunks(
+        num_tokens, _chunk_rows(world, shared_cols, k_in, ring, index, wide_launches())
+    )
     need = [(r1 - r0, do_sort and i == len(chunks) - 1) for i, (r0, r1) in enumerate(chunks)]
     return all(
         (
@@ -1542,7 +1593,7 @@ def run_k31_moe_front(
 ) -> Tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[list]
 ]:
-    """``x`` BF16 ``[M <= 32, 7168]`` (the MoE input, the same on every rank of the group), ``w_front`` from
+    """``x`` BF16 ``[M <= max_rows(), 7168]`` (the MoE input, the same on every rank of the group), ``w_front`` from
     :func:`front_weight`, ``bias`` the routing bias FP32 ``[896]``, ``ws`` from :func:`head_workspace`. Returns
     ``(topk_ids int32 [M, 16], topk_weights bf16 [M, 16], quantized e4m3 [M, 3584], scales uint8 [M, 112],
     shared bf16 [M, shared_cols] or None)``: the top-16 and routing weights of the gathered router logits and the
@@ -1552,7 +1603,7 @@ def run_k31_moe_front(
     permuted_idx_to_token_idx, total_num_padded_tokens, cta_idx_xy_to_batch_idx, cta_idx_xy_to_mn_limit,
     num_non_exiting_ctas]``, ``k3_route_tail.run_k3_route_runner``'s layout and sizes), else ``None``. One launch
     per 32 rows (8 or 16 MMA token slots, one or two token halves of GEMV clusters; 16 rows per launch where two
-    halves do not fit the GPU); the last one also writes the routing. The kernel compiles
+    halves do not fit the GPU, see :func:`wide_launches`); the last one also writes the routing. The kernel compiles
     on the first call for each configuration, which must not be under graph capture."""
     world = ws["world"]
     if not can_run(x, w_front, world, shared_cols, ring):
@@ -1593,7 +1644,8 @@ def run_k31_moe_front(
             torch.empty((1,), **i32),
         ]
     index = device.index if device.index is not None else torch.cuda.current_device()
-    for r0, r1 in _chunks(num_tokens, _chunk_rows(world, shared_cols, x.shape[1], ring, index)):
+    rows = _chunk_rows(world, shared_cols, x.shape[1], ring, index, wide_launches())
+    for r0, r1 in _chunks(num_tokens, rows):
         last = r1 == num_tokens
         _launch(
             x[r0:r1], w_front, bias, routed_scaling_factor, ws, shared_cols, gate_cap, linear_cap, ring,
@@ -1648,7 +1700,7 @@ def _launch(x, w_front, bias, routed_scaling_factor, ws, shared_cols, gate_cap, 
         *(arg(t.reshape(-1)) for t in sort_args),
     )
     cfg = _launch_config(num_tokens, k_in, world, shared_cols, ring, device)
-    _, _, ht, n_tiles, clusters, _, _, use_pdl, head_half, mma_n, halves = cfg
+    _, _, ht, n_tiles, clusters, _, ring, use_pdl, head_half, mma_n, halves = cfg
     stream = cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
     do_sort = sort is not None
     key = (cfg, float(gate_cap), float(linear_cap), do_sort)

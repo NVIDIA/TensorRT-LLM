@@ -231,7 +231,9 @@ _K31_PACKED_MOE_FRONT_MIN_M = 193
 _K31_PACKED_MOE_FRONT_TACTICS = ((8, 18), (32, 21), (64, 23), (128, 24), (512, 24))
 # Sharded MoE front (K3.1 TEP gen; BF16 router / latent_down, routed experts on the
 # TRTLLM-Gen MXFP4 x MXFP8 runner): MoE forwards of 1 .. TRTLLM_KIMI_K31_SHARDED_MOE_FRONT_MAX_M (default and at most
-# 32) rows run the front as one kernel per 16 rows (moe/kernels/blackwell/k31_moe_front.py) over the routed
+# 32; at most 48 with TRTLLM_KIMI_K31_SHARDED_MOE_FRONT_WIDE=1, which also lets a 17..32-row forward run as one
+# launch where the kernel's two token halves fit the GPU on whole weight tiles, e.g. at TP8) rows run the front as
+# one kernel per 16 or 32 rows (moe/kernels/blackwell/k31_moe_front.py) over the routed
 # all-reduce's TP group (GB300 TEP16 microbench per MoE layer, front + routing: 21.3 -> 9.1 us at 8 rows, 22.5 ->
 # 9.5 at 16, 26.4 -> 17.1 at 32):
 # every rank computes its 3584 / W latent_down columns and 896 / W router logits (FP32 accumulation, BF16 weights),
@@ -243,7 +245,9 @@ _K31_PACKED_MOE_FRONT_TACTICS = ((8, 18), (32, 21), (64, 23), (128, 24), (512, 2
 # the last bit.
 _K31_SHARDED_MOE_FRONT = False
 _K31_SHARDED_MOE_FRONT_MAX_M = int(os.environ.get("TRTLLM_KIMI_K31_SHARDED_MOE_FRONT_MAX_M", "32"))
-# Shared-expert part of the sharded MoE front (K3.1 TEP gen, forwards of at most 16 rows): the sharded front also
+# Shared-expert part of the sharded MoE front (K3.1 TEP gen, forwards of at most 16 rows; with
+# TRTLLM_KIMI_K31_SHARDED_MOE_FRONT_WIDE=1 every forward of the front where a 17..32-row launch fits the GPU with the
+# shared tiles, k31_moe_front.shared_max_rows): the sharded front also
 # computes this rank's shared-expert gate_up rows and their SiTU (its GEMV clusters stream the TP shard of the BF16
 # gate_up weight beside the head), so only the shared down projection runs on the shared-expert stream. Without it the
 # shared gate_up GEMM, its split-K reduction and the SiTU kernel run there while FC1 holds the SMs, and the MoE tail
@@ -257,38 +261,41 @@ _K31_SHARDED_MOE_FRONT_SHARED_MAX_M = 16
 # it); TEP32 gains from it.
 _K31_SHARDED_MOE_FRONT_SORT = False
 # Routed experts that publish (K3.1 TEP gen at TP 8 behind the sharded MoE front; forwards of 1 ..
-# TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_MAX_M rows, at most 8; default 0: off). The CuTe DSL W4A8 expert GEMMs
+# TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_MAX_M rows, at most 32; default 0: off). The CuTe DSL W4A8 expert GEMMs
 # (moe/kernels/blackwell/k31_w4a8_moe_gemm: the TRTLLM-Gen runner's arithmetic on its own weights) replace the
 # runner for those rows: a small launch writes their routing from the front's top-16 (k31_w4a8_route; the front's
 # own routing sort holds at most 256 local experts), FC2 does the top-16 sum and multicasts
 # this rank's latent fragment while the grid still runs, and the one-kernel MoE tail neither waits for the experts
-# nor sums their rows (KIMI_K3_FUSED_MOE_TAIL_PUBLISHED=1 builds that tail). The step's
-# output is the same bits as with these GEMMs followed by the tail's own sum, except that a -0 expert output is
-# stored as +0.
+# nor sums their rows (KIMI_K3_FUSED_MOE_TAIL_PUBLISHED=1 builds that tail for up to 8 rows,
+# KIMI_K3_FUSED_MOE_TAIL_PUBLISHED_MAX_M for more: a step the tail is not built for stays on the runner). The
+# step's output is the same bits as with these GEMMs followed by the tail's own sum, except that a -0 expert
+# output is stored as +0. Steps of more than 8 rows keep routing tiles of 8 rows (an expert that more than 8 rows
+# picked has several).
 _K31_PUBLISHED_EXPERTS_MAX_M = min(
-    8, int(os.environ.get("TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_MAX_M", "0"))
+    32, int(os.environ.get("TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_MAX_M", "0"))
 )
 _K31_PUBLISHED_TILE = 8
 # Pipeline stages of the expert kernels (their shared memory per CTA): all that fit. With 6 stages the two GEMMs
 # of a 6-row step take 5 us longer on GB300.
 _K31_PUBLISHED_STAGES = 16
 # Per device: the experts' intermediate rows and their output rows (which hold the tail's empty marker between
-# launches), shared by every layer; ``ready`` once the kernels are compiled (a first eager forward).
-_K31_PUBLISHED: dict = {"ready": False, "buffers": {}}
+# launches), shared by every layer; ``ready``: the routing-kernel variants (rows) whose launches are compiled (a
+# first eager forward).
+_K31_PUBLISHED: dict = {"ready": set(), "buffers": {}}
 
 
-def _k31_published_buffers(device: torch.device, inter: int, hidden: int) -> Optional[dict]:
-    """Buffers of the publishing routed experts on ``device`` (``None`` while a CUDA graph is being captured and
-    they do not exist yet)."""
-    key = (device.index, inter, hidden)
+def _k31_published_buffers(
+    device: torch.device, inter: int, hidden: int, tiles: int = 8 * 16
+) -> Optional[dict]:
+    """Buffers of the publishing routed experts on ``device`` for up to ``tiles`` routing tiles of 8 rows (8 rows
+    x 16 experts: at most 128); ``None`` while a CUDA graph is being captured and they do not exist yet."""
+    key = (device.index, inter, hidden, tiles)
     buffers = _K31_PUBLISHED["buffers"].get(key)
     if buffers is None:
         if torch.cuda.is_current_stream_capturing():
             return None
         from ..moe.kernels.blackwell import k31_w4a8_moe_gemm
 
-        # 8 rows x 16 experts: at most 128 tiles of 8 rows.
-        tiles = 8 * 16
         rows = tiles * _K31_PUBLISHED_TILE
         y = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
         y.view(torch.int32).fill_(-0x80000000)
@@ -2495,6 +2502,7 @@ class KimiK3MoERuntime(nn.Module):
         self._k31f_ws = None
         self._k31f_weight = None
         self._k31f_shared = None
+        self._k31f_shared_max_m = _K31_SHARDED_MOE_FRONT_SHARED_MAX_M
         self._k31f_shared_act = None
         # Publishing routed experts: the SiTU soft-caps, and the routing the front wrote for this forward.
         self._k31_situ_caps = (float(situ_beta), float(situ_linear_beta))
@@ -2878,6 +2886,11 @@ class KimiK3MoERuntime(nn.Module):
         ws = self._k31f_ws
         shared = self._k31_sharded_front_shared_operands()
         self._k31f_shared = shared
+        self._k31f_shared_max_m = _K31_SHARDED_MOE_FRONT_SHARED_MAX_M
+        if shared is not None:
+            self._k31f_shared_max_m = k31_moe_front.shared_max_rows(
+                ws["world"], shared[1], self.hidden_size, self.gate.weight.device
+            )
         with torch.no_grad():
             self._k31f_weight = k31_moe_front.front_weight(
                 k31_moe_front.head_weight(
@@ -2888,12 +2901,12 @@ class KimiK3MoERuntime(nn.Module):
         if shared is not None:
             logger.info_once(
                 f"Kimi K3.1 sharded MoE front (shared expert): the front computes the shared expert's gate_up + SiTU "
-                f"({shared[1]} columns per rank) up to {_K31_SHARDED_MOE_FRONT_SHARED_MAX_M} rows",
+                f"({shared[1]} columns per rank) up to {self._k31f_shared_max_m} rows",
                 key="k31_sharded_front_shared_on",
             )
         logger.info_once(
             f"Kimi K3.1 sharded MoE front: sharded MoE front over {ws['world']} ranks up to "
-            f"{min(_K31_SHARDED_MOE_FRONT_MAX_M, k31_moe_front.MAX_ROWS)} rows",
+            f"{min(_K31_SHARDED_MOE_FRONT_MAX_M, k31_moe_front.max_rows())} rows",
             key="k31_sharded_front_on",
         )
         return True
@@ -2941,7 +2954,7 @@ class KimiK3MoERuntime(nn.Module):
         """Shared columns the front computes for a ``num_tokens``-row forward (0: the shared expert runs its own
         gate_up)."""
         shared = getattr(self, "_k31f_shared", None)
-        if shared is None or num_tokens > _K31_SHARDED_MOE_FRONT_SHARED_MAX_M:
+        if shared is None or num_tokens > self._k31f_shared_max_m:
             return 0
         return shared[1]
 
@@ -2952,7 +2965,7 @@ class KimiK3MoERuntime(nn.Module):
             return None
         from ..moe.kernels.blackwell import k31_moe_front
 
-        if not 1 <= num_tokens <= min(_K31_SHARDED_MOE_FRONT_MAX_M, k31_moe_front.MAX_ROWS):
+        if not 1 <= num_tokens <= min(_K31_SHARDED_MOE_FRONT_MAX_M, k31_moe_front.max_rows()):
             return None
         if self._k31_sharded_front_shared_cols(num_tokens):
             return self._k31f_weight
@@ -2992,8 +3005,17 @@ class KimiK3MoERuntime(nn.Module):
             return False
         if torch.cuda.is_current_stream_capturing():
             # Everything the path launches must be compiled, and its buffers allocated, before a capture.
-            return tail is not None and _K31_PUBLISHED["ready"]
+            return tail is not None and self._k31_published_variant(m) in _K31_PUBLISHED["ready"]
         return True
+
+    @staticmethod
+    def _k31_published_variant(m: int) -> int:
+        """The routing-kernel variant (its most rows) of an ``m``-row published step."""
+        from ..moe.kernels.blackwell import k31_w4a8_route
+
+        return k31_w4a8_route.variant_rows(
+            m, max(k31_w4a8_route.MAX_ROWS, _K31_PUBLISHED_EXPERTS_MAX_M)
+        )
 
     def _k31_published_experts(
         self, routed_in, route, fused_tail
@@ -3011,11 +3033,18 @@ class KimiK3MoERuntime(nn.Module):
 
         backend = self.routed_experts.backend
         inter = backend.w3_w1_weight.shape[1] // 2
-        buffers = _k31_published_buffers(routed_in.fp8_tensor.device, inter, self.moe_hidden_size)
+        local_num = backend.expert_size_per_partition
+        max_rows = max(k31_w4a8_route.MAX_ROWS, _K31_PUBLISHED_EXPERTS_MAX_M)
+        buffers = _k31_published_buffers(
+            routed_in.fp8_tensor.device,
+            inter,
+            self.moe_hidden_size,
+            k31_w4a8_route.buffer_tiles(max_rows, local_num),
+        )
         if buffers is None:
             return None
         e2p, p2t, t2e, t2l, num_tiles = k31_w4a8_route.route_tables(
-            topk_ids, backend.slot_start, backend.expert_size_per_partition
+            topk_ids, backend.slot_start, local_num, max_rows
         )
         gate_cap, linear_cap = self._k31_situ_caps
         common = dict(
@@ -3038,7 +3067,7 @@ class KimiK3MoERuntime(nn.Module):
         )  # fmt: skip
         # The top-16 the front handed to the routing method is consumed here.
         self.routed_experts.routing_method.precomputed = None
-        _K31_PUBLISHED["ready"] = True
+        _K31_PUBLISHED["ready"].add(self._k31_published_variant(m))
         captured = torch.cuda.is_current_stream_capturing()
         logger.info_once(
             f"Kimi K3.1 publishing routed experts: {m} rows ({'captured' if captured else 'eager'})",
@@ -3056,7 +3085,7 @@ class KimiK3MoERuntime(nn.Module):
         if (
             hidden_states.dim() != 2
             or hidden_states.dtype != torch.bfloat16
-            or not 1 <= m <= min(_K31_SHARDED_MOE_FRONT_MAX_M, k31_moe_front.MAX_ROWS)
+            or not 1 <= m <= min(_K31_SHARDED_MOE_FRONT_MAX_M, k31_moe_front.max_rows())
         ):
             return False
         ws = self._k31f_ws

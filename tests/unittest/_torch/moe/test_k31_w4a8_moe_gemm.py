@@ -3,7 +3,8 @@
 """Kimi K3.1 routed experts in CuTe DSL on one GPU.
 
 * ``k31_w4a8_route.route_tables``: every pick of a local expert gets its own row in that expert's
-  tile, picks of other ranks' experts get none.
+  tile, picks of other ranks' experts get none (tiles of 8 rows; in the variants for more than 8 rows
+  an expert that more than 8 rows picked has a tile per 8 of them).
 * ``k31_w4a8_moe_gemm.run_w4a8_moe`` (FC1 then FC2, without ``publish``): the BF16 expert rows
   against plain torch on the dequantized operands, with the tables of the routing kernel and with
   tables in the order of the TRTLLM-Gen runner's sort (ascending experts). The two table orders
@@ -12,6 +13,8 @@
 The publishing FC2 and the one-kernel tail behind it need 8 ranks:
 ``multi_gpu/test_k31_published_experts.py``.
 """
+
+import collections
 
 import pytest
 import torch
@@ -160,23 +163,28 @@ def _runner_order_tables(ids, offset, local):
     tiles = 0
     for e in sorted(set(loc[own].tolist())):
         tok, slot = (loc == e).nonzero(as_tuple=True)
-        for j in range(len(tok)):  # a row picks an expert at most once: up to 8 rows, one tile
+        # A row picks an expert at most once; the expert's rows fill neighbouring tiles of 8.
+        for j in range(len(tok)):
             e2p[int(tok[j]) * TOP_K + int(slot[j])] = tiles * TILE + j
             p2t[tiles * TILE + j] = int(tok[j])
-        tile_expert[tiles] = e
-        tile_limit[tiles] = tiles * TILE + len(tok)
-        tiles += 1
+        for first in range(0, len(tok), TILE):
+            tile_expert[tiles] = e
+            tile_limit[tiles] = tiles * TILE + min(TILE, len(tok) - first)
+            tiles += 1
     return e2p, p2t, tile_expert, tile_limit, torch.tensor([tiles], dtype=torch.int32), max_tiles
 
 
 def _check_tables(ids, offset, local, e2p, p2t, tile_expert, tile_limit, num_tiles):
-    """Every local pick has its own row in its expert's tile; other picks have none."""
+    """Every local pick has its own row in a tile of its expert; other picks have none. An expert has a
+    tile per 8 of its rows."""
     m = ids.shape[0]
     loc = ids.cpu().long() - offset
     own = (loc >= 0) & (loc < local)
     e2p, p2t, tile_expert, tile_limit = (t.cpu() for t in (e2p, p2t, tile_expert, tile_limit))
     tiles = int(num_tiles.cpu()[0])
-    assert tiles == len(set(loc[own].tolist()))
+    counts = collections.Counter(loc[own].tolist())
+    assert tiles == sum(-(-rows // TILE) for rows in counts.values())
+    assert tiles <= tile_expert.shape[0]
     seen = set()
     for t in range(m):
         for k in range(TOP_K):
@@ -188,26 +196,47 @@ def _check_tables(ids, offset, local, e2p, p2t, tile_expert, tile_limit, num_til
             assert 0 <= tile < tiles and int(tile_expert[tile]) == int(loc[t, k]), (t, k, row)
             assert row < int(tile_limit[tile]) and int(p2t[row]) == t and row not in seen, (t, k)
             seen.add(row)
+    held = collections.Counter()
     for tile in range(tiles):
         rows = int(tile_limit[tile]) - tile * TILE
-        assert rows == int((loc == int(tile_expert[tile])).sum()), tile
+        assert 1 <= rows <= TILE, tile
+        held[int(tile_expert[tile])] += rows
+    assert held == counts
 
 
 # ------------------------------------------------------------------ tests
 # (number of experts, local offset, local experts): the two TP4 x EP2 ranks of Kimi K3.1 (896
-# experts), the most local experts the kernel takes, and a rank that owns every one of a few
-# experts (several rows per tile, up to full tiles).
+# experts), a rank of EP8 (112 local experts), the most local experts the kernel takes, and a rank
+# that owns every one of a few experts (several rows per tile, up to full tiles; with 16 experts
+# every row picks each of them).
 @pytest.mark.parametrize(
-    "num_experts, offset, local", [(896, 0, 448), (896, 448, 448), (896, 0, 512), (24, 0, 24)]
+    "num_experts, offset, local",
+    [(896, 0, 448), (896, 448, 448), (896, 112, 112), (896, 0, 512), (24, 0, 24), (16, 0, 16)],
 )
-@pytest.mark.parametrize("m", [1, 2, 3, 5, 6, 8])
+@pytest.mark.parametrize("m", [1, 2, 3, 5, 6, 8, 9, 12, 16, 17, 24, 32, 33, 48, 64])
 def test_route_tables_match_the_ids(m, num_experts, offset, local):
     _, route = _modules()
+    # More than 8 rows: the variants for more rows (a call says how many rows its calls take at most).
+    max_rows = route.MAX_ROWS if m <= route.MAX_ROWS else route.VARIANT_ROWS[-1]
+    variant = route.variant_rows(m, max_rows)
+    assert variant == (8 if m <= 8 else 16 if m <= 16 else 32 if m <= 32 else 64)
     for seed in range(3):
         ids = _ids(m, num_experts, 100 * m + seed).cuda()
-        tables = route.route_tables(ids, offset, local)
+        tables = route.route_tables(ids, offset, local, max_rows)
         torch.cuda.synchronize()
+        assert tables[2].shape[0] == route.max_tiles(m, local)
+        assert tables[1].shape[0] == route.max_tiles(m, local) * TILE
         _check_tables(ids, offset, local, *tables)
+
+
+@pytest.mark.parametrize("local", [16, 112, 127, 128, 448, 512])
+def test_buffer_tiles_hold_the_tables_of_every_call(local):
+    _, route = _modules()
+    assert route.buffer_tiles(route.MAX_ROWS, local) == route.MAX_ROWS * TOP_K
+    for limit in range(1, route.VARIANT_ROWS[-1] + 1):
+        # Also where the tables of an 8-row call are the widest (fewer than 128 local experts).
+        calls = [route.max_tiles(rows, local) for rows in range(1, limit + 1)]
+        assert route.buffer_tiles(limit, local) == max(calls), limit
 
 
 def test_route_tables_reject_unsupported_calls():
@@ -216,17 +245,31 @@ def test_route_tables_reject_unsupported_calls():
     with pytest.raises(ValueError):
         route.route_tables(_ids(9, 896, 0).cuda(), 0, 448)  # more than 8 rows
     with pytest.raises(ValueError):
+        route.route_tables(_ids(17, 896, 0).cuda(), 0, 448, 16)  # more rows than the call's limit
+    with pytest.raises(ValueError):
+        route.route_tables(_ids(65, 896, 0).cuda(), 0, 448, 65)  # more than the widest variant
+    with pytest.raises(ValueError):
         route.route_tables(ids.long(), 0, 448)  # not int32
     with pytest.raises(ValueError):
         route.route_tables(ids, 0, 513)  # more local experts than the kernel's masks hold
 
 
+# (rows, number of experts, local offset, local experts, most rows of the calls). 32 local experts of
+# 64: one tile per expert up to 24 rows, mostly two at 48 rows.
+_EXPERT_CASES = [
+    (m, 64, offset, 32, 8 if m <= 8 else 64) for m in (1, 6, 8, 12, 24, 48) for offset in (0, 32)
+]
+# Every row picks each of 16 local experts: 2, 3 and 4 tiles per expert.
+_EXPERT_CASES += [(m, 16, 0, 16, 32) for m in (9, 24, 32)]
+# 112 local experts (MoE EP 8) where calls take up to 9 or 14 rows: the tables of an 8-row call are
+# the widest.
+_EXPERT_CASES += [(8, 896, 112, 112, 9), (8, 896, 112, 112, 14), (14, 896, 112, 112, 14)]
+
+
 @torch.inference_mode()
-@pytest.mark.parametrize("offset", [0, 32])
-@pytest.mark.parametrize("m", [1, 6, 8])
-def test_experts_match_plain_torch(m, offset):
+@pytest.mark.parametrize("m, num_experts, offset, local, limit", _EXPERT_CASES)
+def test_experts_match_plain_torch(m, num_experts, offset, local, limit):
     gemm, route = _modules()
-    num_experts, local = 64, 32
     dev = torch.device("cuda")
     g = torch.Generator(device=dev).manual_seed(77 + offset)
 
@@ -242,16 +285,16 @@ def test_experts_match_plain_torch(m, offset):
     x = torch.randn(m, LATENT, generator=torch.Generator().manual_seed(m)) * 2
     xq, xsf = _mxfp8_quant(x.cuda())
 
-    max_rows = m * TOP_K * TILE
-    h = torch.empty(max_rows, INTER, dtype=torch.float8_e4m3fn, device=dev)
-    h_sf = torch.empty(max_rows, INTER // 32, dtype=torch.uint8, device=dev)
-    workspace = torch.zeros(
-        gemm.workspace_bytes(m * TOP_K, INTER, LATENT, TILE), dtype=torch.uint8, device=dev
-    )
-
-    def experts(e2p, p2t, tile_expert, tile_limit, num_tiles, max_tiles, early):
+    def experts(e2p, p2t, tile_expert, tile_limit, num_tiles, max_tiles, early, buffer_tiles):
         """``early``: FC1 releases FC2 early and FC2 loads its weights before its wait, as the model
-        launches them (the same bits as the plain launches)."""
+        launches them (the same bits as the plain launches). The buffers hold ``buffer_tiles``
+        tiles."""
+        max_rows = buffer_tiles * TILE
+        h = torch.empty(max_rows, INTER, dtype=torch.float8_e4m3fn, device=dev)
+        h_sf = torch.empty(max_rows, INTER // 32, dtype=torch.uint8, device=dev)
+        workspace = torch.zeros(
+            gemm.workspace_bytes(buffer_tiles, INTER, LATENT, TILE), dtype=torch.uint8, device=dev
+        )
         y = torch.zeros(max_rows, LATENT, dtype=torch.bfloat16, device=dev)
         tables = (tile_expert, tile_limit, p2t, num_tiles, workspace)
         common = dict(n_tile=TILE, max_tiles=max_tiles, gate_cap=GATE_CAP, linear_cap=LINEAR_CAP)
@@ -265,12 +308,15 @@ def test_experts_match_plain_torch(m, offset):
         # The rows by pick: [M, 16, LATENT] (the rows of other ranks' picks are not compared).
         return y[e2p.view(m, TOP_K).clamp(min=0).long()]
 
-    kernel_tables = route.route_tables(ids, offset, local)
+    kernel_tables = route.route_tables(ids, offset, local, limit)
     torch.cuda.synchronize()
     _check_tables(ids, offset, local, *kernel_tables)
-    got = experts(*kernel_tables, kernel_tables[2].shape[0], True)
+    # As the model does: buffers for the tables of any call of up to ``limit`` rows.
+    got = experts(*kernel_tables, kernel_tables[2].shape[0], True, route.buffer_tiles(limit, local))
     runner_tables = _runner_order_tables(ids.cpu(), offset, local)
-    got_runner_order = experts(*(t.cuda() for t in runner_tables[:5]), runner_tables[5], False)
+    got_runner_order = experts(
+        *(t.cuda() for t in runner_tables[:5]), runner_tables[5], False, runner_tables[5]
+    )
 
     ref, own = _reference_rows(xq, xsf, ids, offset, local, w1, w1_sf, w2, w2_sf)
     assert bool(own.any())

@@ -36,7 +36,7 @@ write): tiles of ``n_tile`` permuted rows, ``tile_expert[t]`` (local expert),
 one CTA per SM (``num_tiles`` read on the device, so the launch is CUDA-graph safe; see
 :class:`W4A8MoeKernel`).
 
-``publish`` (FC2, up to 8 tokens): the grid also does the top-16 weighted sum of its rows and
+``publish`` (FC2): the grid also does the top-16 weighted sum of its rows and
 multicasts this rank's latent fragment into the one-kernel MoE tail's mailbox
 (``kimi_k3_moe_tail.wave_tail``), so the tail needs neither a wait on this grid nor the rows. The
 output buffer holds the Lamport marker (0x80000000 words) between launches and the epilogue never
@@ -46,7 +46,9 @@ the grid has a warp for every line), polls one word of each of the token's local
 grid they are computed, then loads the line's words, puts the marker back, sums them in slot order
 (the arithmetic of ``finalize_top16_bf16``) and multicasts the 64 values. Only the epilogue warps
 release the dependents, after they published: they waited for the FC1 grid, so every grid before
-this one is complete when a dependent starts, even one that does not wait for this grid.
+this one is complete when a dependent starts, even one that does not wait for this grid. A mailbox
+of more tokens than the grid has warps for (``capacity * 56`` lines) is served in passes: a warp then
+takes the lines ``4 * CTA + warp + pass * 4 * CTAs`` one after another.
 
 Warp roles (224 threads): warps 0-3 epilogue (one TMEM lane each), warp 4 MMA + TMEM allocation,
 warp 5 weight TMA (U4 -> U8 unpack into shared memory, as the f8f6f4 MMA reads 4-bit operands),
@@ -484,8 +486,9 @@ class W4A8MoeKernel:
         early_weights: FC2: read the routing and start streaming the first weights before the grid
             dependency (the routing was written before the previous launch's dependency resolved, so
             it is complete once this grid runs).
-        publish: (an ``early_weights`` FC2) ``(rank, ranks, capacity, buffers)``: the one-kernel MoE tail's
-            latent mailbox ``[buffers, ranks, capacity, hidden]`` (see the module docstring).
+        publish: (an ``early_weights`` FC2) ``(rank, ranks, capacity, buffers, passes)``: the one-kernel
+            MoE tail's latent mailbox ``[buffers, ranks, capacity, hidden]`` and the lines an epilogue warp
+            takes at most (see the module docstring).
         early_release: (a launch that waits at its start, without ``early_weights``) release the
             dependents right after the grid dependency instead of at the end, so that an
             early-weights FC2 behind it streams its weights while this grid runs (every grid before
@@ -522,7 +525,7 @@ class W4A8MoeKernel:
         self.early_release = early_release and not self.early_weights
         self.publish = publish if self.early_weights else None
         if self.publish is not None:
-            assert hidden % _PUB_LINE == 0 and len(self.publish) == 4
+            assert hidden % _PUB_LINE == 0 and len(self.publish) == 5 and self.publish[4] >= 1
         self.mt = (2 * inter if fc1 else hidden) // MMA_M
         self.kt = (hidden if fc1 else inter) // KBLK
         self.mma_tiler = (MMA_M, n_tile, KBLK)
@@ -742,17 +745,29 @@ class W4A8MoeKernel:
             if cutlass.const_expr(self.early_weights):
                 _griddepcontrol_wait()
             if cutlass.const_expr(self.publish is not None):
-                # This warp's line of the top-16 sum: its routing is loaded before the units.
+                # This warp's (first) line of the top-16 sum: its routing is loaded before the units.
                 pub_index = cute.make_rmem_tensor((_PUB_TOP_K,), Int32)
                 pub_weight = cute.make_rmem_tensor((_PUB_TOP_K // 2,), Int32)
+                pub_line = bid * _EPI_WARPS + tidx // 32
                 pub_slot = self._publish_routing(
-                    pub_e2p, pub_weights, pub_state, pub_rows, bid, tidx, pub_index, pub_weight
+                    pub_e2p, pub_weights, pub_state, pub_rows, pub_line, pub_index, pub_weight
                 )
             self._epilogue(
                 st, tiled_mma, tile_limit, h_addr, h_sf_addr, y_addr, nt, bid, nctas, tidx
             )
             if cutlass.const_expr(self.publish is not None):
-                self._publish(y_addr, pub_mc, pub_rows, bid, tidx, pub_index, pub_weight, pub_slot)
+                self._publish(
+                    y_addr, pub_mc, pub_rows, pub_line, tidx, pub_index, pub_weight, pub_slot
+                )
+                for i in cutlass.range_constexpr(1, self.publish[4]):
+                    # A further line of this warp (more lines than the grid has epilogue warps).
+                    more = pub_line + i * nctas * _EPI_WARPS
+                    self._publish_routing(
+                        pub_e2p, pub_weights, pub_state, pub_rows, more, pub_index, pub_weight
+                    )
+                    self._publish(
+                        y_addr, pub_mc, pub_rows, more, tidx, pub_index, pub_weight, pub_slot
+                    )
                 # Only these warps release the dependents (the tail, which does not wait for this grid):
                 # they waited for the FC1 grid, so every grid before this one is complete by now.
                 _griddepcontrol_launch_dependents()
@@ -1110,15 +1125,14 @@ class W4A8MoeKernel:
         _bar_sync(_EPI_BAR, 128)
 
     @cute.jit
-    def _publish_routing(self, e2p_addr: Int64, w_addr: Int64, state_addr: Int64, rows: Int32, bid: Int32,
-                         tidx, index, weight) -> Int32:  # fmt: skip
-        """Load the routing of this warp's line (``4 * CTA + warp``, a 64-column line of one token) into
+    def _publish_routing(self, e2p_addr: Int64, w_addr: Int64, state_addr: Int64, rows: Int32, line: Int32,
+                         index, weight) -> Int32:  # fmt: skip
+        """Load the routing of this warp's line ``line`` (a 64-column line of one token) into
         ``index`` (the token's 16 permuted rows) and ``weight`` (its 16 BF16 routing weights in 8 words);
         returns the tail's mailbox buffer of this step. The routing and the previous step's rotation are
         complete (this warp waited for the FC1 grid), and the tail of this step advances the rotation only
         after it has every fragment."""
         lines = self.hidden // _PUB_LINE
-        line = bid * _EPI_WARPS + tidx // 32
         slot = Int32(0)
         if line < rows * lines:
             token = line // lines
@@ -1134,14 +1148,13 @@ class W4A8MoeKernel:
         return slot
 
     @cute.jit
-    def _publish(self, y_addr: Int64, mc_addr: Int64, rows: Int32, bid: Int32, tidx, index, weight,
+    def _publish(self, y_addr: Int64, mc_addr: Int64, rows: Int32, line: Int32, tidx, index, weight,
                  slot: Int32):  # fmt: skip
-        """This warp's line of the top-16 sum (see the module docstring). Lane ``l`` owns the BF16 pair
-        ``2 l`` of the line; lanes 0..7 multicast the eight 16-byte chunks."""
-        rank, ranks, capacity, _ = self.publish
+        """This warp's line ``line`` of the top-16 sum (see the module docstring). Lane ``l`` owns the BF16
+        pair ``2 l`` of the line; lanes 0..7 multicast the eight 16-byte chunks."""
+        rank, ranks, capacity, _, _ = self.publish
         lines = self.hidden // _PUB_LINE
         lane = tidx % 32
-        line = bid * _EPI_WARPS + tidx // 32
         if line < rows * lines:
             token = line // lines
             col = (line - token * lines) * _PUB_LINE
@@ -1293,6 +1306,12 @@ def workspace_bytes(
     return workspace_layout(max_tiles, inter, hidden, n_tile, grid or num_sms())["bytes"]
 
 
+def publish_passes(capacity: int, hidden: int = HIDDEN) -> int:
+    """Lines an epilogue warp of a publishing FC2 takes at most for a mailbox of ``capacity`` tokens: the grid
+    has one epilogue warp per line for up to 8 tokens."""
+    return max(1, -(-int(capacity) * (int(hidden) // _PUB_LINE) // (num_sms() * _EPI_WARPS)))
+
+
 def run_w4a8_moe(
     w1: Optional[torch.Tensor],
     w1_sf: Optional[torch.Tensor],
@@ -1342,11 +1361,15 @@ def run_w4a8_moe(
                          bool(early_weights), int(max_stages), bool(early_release),
                          None if publish is None else (int(publish['rank']), int(publish['ranks']),
                                                        int(publish['capacity']),
-                                                       int(publish['buffers'])))  # fmt: skip
+                                                       int(publish['buffers']),
+                                                       publish_passes(publish['capacity'], hidden)))  # fmt: skip
     pub = publish or {}
     if pub:
-        # one epilogue warp per 64-column line of a token
-        assert int(pub["rows"]) * (int(hidden) // _PUB_LINE) <= num_sms() * _EPI_WARPS
+        # every 64-column line of a token has an epilogue warp and a pass
+        assert int(pub["rows"]) <= int(pub["capacity"])
+        assert int(pub["rows"]) * (int(hidden) // _PUB_LINE) <= (
+            num_sms() * _EPI_WARPS * publish_passes(pub["capacity"], hidden)
+        )
     grid = num_sms()
     lay = workspace_layout(int(max_tiles), int(inter), int(hidden), int(n_tile), grid)
     assert workspace.numel() * workspace.element_size() >= lay["bytes"]
@@ -1380,6 +1403,7 @@ __all__ = [
     "SUPPORTED_N_TILES",
     "W4A8MoeKernel",
     "num_sms",
+    "publish_passes",
     "run_w4a8_moe",
     "workspace_bytes",
     "workspace_layout",
