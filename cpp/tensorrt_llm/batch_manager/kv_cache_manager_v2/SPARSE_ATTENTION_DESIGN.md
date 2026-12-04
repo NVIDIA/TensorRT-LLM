@@ -1100,12 +1100,10 @@ default to one.
 The Python managers size `N` from `SparseKvCacheOffloadConfig.gpu_cache_factor`, in
 selections per query token. Single-query decode defaults to two selections. Multi-query decode
 defaults to one selection per query, which reserves the worst-case row. An explicit factor
-applies to every query. For multi-query decode the result is capped at the largest whole-page
-cache the probe can name (16,256 token units at 128 per page) and the resolve can hold in the
-device's shared memory beside the row (`sparse_resolve_max_cache_entries`), but never below
-`S * k + H`; a configuration whose floor is above that cap is refused at startup. At GLM-5.2
-MTP4 on SM100, for example, the shared memory holds fewer than the 16,256 entries the probe
-can name. A step therefore never meets a row it cannot resolve, which would stop the process.
+applies to every query. The device caps retention at the entries the probe can name and
+hold in shared memory. For factors of at least one, the floor is `S * k + H`. An MTP
+factor below one budgets for overlap and has a floor of `k + H`. In that mode a row
+whose distinct units and pinned writes exceed the physical reservation stops the worker.
 
 The batch reserves `max_batch_size` leases of `N` units per buffer. For measured demand,
 see [Measuring how full the cache gets](#measuring-how-full-the-cache-gets).

@@ -251,6 +251,29 @@ def _launch_rules() -> list[dict]:
         *_dwdp_launch_rules(),
         *_encoder_parallel_launch_rules(),
         {
+            "if": _is_set_to(
+                "sparse_attention_config",
+                {
+                    "type": "object",
+                    **_is_set_to(
+                        "kv_cache_offload_config",
+                        _is_set_to("gpu_cache_factor", {"type": "number", "exclusiveMaximum": 1}),
+                    ),
+                },
+            ),
+            # A worker can inherit speculative_config from the disaggregated launch.
+            "then": {
+                "properties": {
+                    "speculative_config": {
+                        "type": "object",
+                        "properties": {"decoding_type": {"enum": ["MTP", "AUTO"]}},
+                        "if": _is_set_to("decoding_type", {"const": "MTP"}),
+                        "then": {"properties": {"max_draft_len": {"minimum": 1}}},
+                    }
+                }
+            },
+        },
+        {
             "if": {
                 "allOf": [
                     _is_set_to(
@@ -274,11 +297,15 @@ def _launch_rules() -> list[dict]:
                     "speculative_config": {
                         "properties": {
                             "decoding_type": {"const": "MTP"},
-                            "num_nextn_predict_layers": {"enum": [1, None]},
                             "use_mtp_vanilla": {"const": False},
                             "use_dynamic_tree": {"const": False},
                             "draft_len_schedule": {"type": "null"},
                         },
+                        # The deprecated launch key supplies the draft length only when
+                        # max_draft_len is absent. The checkpoint supplies the head count.
+                        "if": {"required": ["max_draft_len"]},
+                        "then": {"properties": {"max_draft_len": {"minimum": 1}}},
+                        "else": {"properties": {"num_nextn_predict_layers": {"minimum": 1}}},
                         "not": {
                             "type": "object",
                             "allOf": [
@@ -621,6 +648,7 @@ def _serve_schema() -> dict:
             "then": {
                 "properties": {
                     "implementation": {"const": "msa"},
+                    "kv_cache_offload_config": {"properties": {"gpu_cache_factor": {"minimum": 1}}},
                     "sparse_disable_index_value": {"const": True},
                     "sparse_block_size": {"const": 128},
                     "sparse_topk_blocks": {"const": 16},

@@ -1055,14 +1055,18 @@ class SparseKvCacheOffloadConfig(StrictBaseModel):
     """
     gpu_cache_factor: Optional[float] = Field(
         default=None,
-        ge=1.0,
+        gt=0.0,
+        allow_inf_nan=False,
         status="prototype",
         description=
         "GPU cache size per request in multiples of the units selected by all query "
         "tokens in one decode step. A factor of 1 holds their selections and the units "
-        "being written, rounded up to whole pages. Larger values retain more history "
-        "between steps. When unset, single-query decode retains two selections and "
-        "multi-query decode retains one per query token. Multi-query decode caps "
+        "being written, rounded up to whole pages. With MTP, a factor below 1 budgets "
+        "for overlap across queries, with room for at least one full query. If distinct "
+        "selections exceed available cache entries, the generation worker stops. "
+        "Larger values retain more history between steps. When unset, single-query "
+        "decode retains two selections and multi-query decode retains one per query "
+        "token. Multi-query decode caps "
         "retention at the device resolve limit.")
     host_history_size: Optional[NonNegativeInt] = Field(
         default=None,
@@ -1407,6 +1411,11 @@ class MiniMaxM3SparseAttentionConfig(_SparseKvCacheOffloadConfigMixin,
     @model_validator(mode="after")
     def _validate_msa_configuration(self):
         if self.enable_kv_cache_offload:
+            factor = self.kv_cache_offload_config.gpu_cache_factor
+            if factor is not None and factor < 1:
+                raise ValueError(
+                    "gpu_cache_factor below 1 requires MTP with draft length >= 1."
+                )
             if self.implementation != "msa":
                 raise ValueError(
                     "MiniMax-M3 KV cache offload requires implementation='msa'."
@@ -10179,8 +10188,15 @@ class TorchLlmArgs(BaseLlmArgs):
 
     @model_validator(mode="after")
     def validate_speculative_config(self):
+        sparse = self.sparse_attention_config
+        if isinstance(sparse, _SparseKvCacheOffloadConfigMixin
+                      ) and self.speculative_config is None:
+            factor = sparse.kv_cache_offload_config.gpu_cache_factor
+            if factor is not None and factor < 1:
+                raise ValueError(
+                    "gpu_cache_factor below 1 requires MTP with draft length >= 1."
+                )
         if self.speculative_config:
-            sparse = self.sparse_attention_config
             # AUTO resolves after the checkpoint is loaded. The cache manager validates
             # that resolved mode before allocating any offload buffers.
             if (isinstance(sparse, _SparseKvCacheOffloadConfigMixin)

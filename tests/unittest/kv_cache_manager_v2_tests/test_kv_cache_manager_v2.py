@@ -1187,12 +1187,12 @@ class TestSparseCacheReservation(unittest.TestCase):
             self._manager(16256, num_selected_blocks=16255, unit_tokens=1)
 
     def test_manager_rejects_a_row_too_wide_for_resolve_shared_memory(self) -> None:
-        # The probe index and the miss list follow the row a fetch takes, not the cache, so
-        # the queries per request widen them on their own. Eight selections of 2048 units
-        # need 256 KiB for the probe index alone, against a cache one selection wide.
+        # Even a one-query cache must probe a fully disjoint row without running out
+        # of hash slots. Fifteen queries need a 128 KiB table and a 60 KiB miss list.
+        # The widest encodable cache adds another 80 KiB to the same block.
         with self.assertRaisesRegex(RuntimeError, "above this device's limit"):
             self._manager(
-                2049, num_selected_blocks=2048, unit_tokens=1, sparse_queries_per_request=8
+                16256, num_selected_blocks=2048, unit_tokens=1, sparse_queries_per_request=15
             )
         # Sixteen selections plus the in-flight unit exceed the probe table's row limit.
         with self.assertRaisesRegex(RuntimeError, "probe table can index"):
@@ -1252,7 +1252,17 @@ class TestSparseCacheReservation(unittest.TestCase):
         self._manager(widest, **config).shutdown()
         with self.assertRaisesRegex(RuntimeError, "above this device's limit"):
             self._manager(widest + 128, **config)
-        # A wider row leaves less room for the cache.
+        # Eight GLM queries cross the power-of-two boundary for the full-width table.
+        # A cache budgeted for overlap can still resolve that row on this device.
+        wide = sparse_resolve_max_cache_entries(8 * 2048, 22) // 128 * 128
+        self.assertGreaterEqual(wide, 6 * 2048 + 22)
+        self._manager(
+            wide,
+            num_selected_blocks=2048,
+            unit_tokens=1,
+            sparse_queries_per_request=8,
+            sparse_max_in_flight_tokens=22,
+        ).shutdown()
         self.assertLess(sparse_resolve_max_cache_entries(6 * 2048, in_flight), entries)
 
     def test_a_row_too_wide_to_index_fits_no_cache(self) -> None:
@@ -4541,6 +4551,7 @@ class TestSparseMultiQueryFetch(unittest.TestCase):
         output = result.stdout + result.stderr
         self.assertRegex(result.stdout, rf"(?s){_FETCH_STOPPED}: .*(?:{_DEVICE_STOP})", output)
         self.assertNotIn(_FETCH_RETURNED, result.stdout, output)
+        self.assertIn("Increase gpu_cache_factor", output)
 
 
 _FETCH_STOPPED = "SPARSE_FETCH_STOPPED"

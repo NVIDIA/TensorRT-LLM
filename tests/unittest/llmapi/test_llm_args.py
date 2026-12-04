@@ -6678,7 +6678,8 @@ class TestDeepSeekV4SparseAttentionConfig:
         ) == SparseKvCacheOffloadConfig(gpu_cache_factor=3.0,
                                         host_history_size=1 << 30)
 
-    @pytest.mark.parametrize("field, value", [("gpu_cache_factor", 0.5),
+    @pytest.mark.parametrize("field, value", [("gpu_cache_factor", 0.0),
+                                              ("gpu_cache_factor", -0.5),
                                               ("host_history_size", -1)])
     def test_kv_cache_offload_sizes_reject_out_of_range(self, field, value):
         with pytest.raises(ValidationError, match=field):

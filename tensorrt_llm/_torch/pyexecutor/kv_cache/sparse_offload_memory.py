@@ -628,8 +628,8 @@ def sparse_cache_cells(
         units_per_cell: Units in one cell, i.e. in one page.
         max_in_flight_units: Units a request can have in flight.
     """
-    if cache_factor < 1:
-        raise ValueError(f"cache_factor must be at least 1, got {cache_factor}")
+    if not math.isfinite(cache_factor) or cache_factor < 1:
+        raise ValueError(f"cache_factor must be finite and at least 1, got {cache_factor}")
     if num_selected_units <= 0 or units_per_cell <= 0 or max_in_flight_units <= 0:
         raise ValueError(
             "num_selected_units, units_per_cell and max_in_flight_units must be positive, got "
@@ -665,7 +665,8 @@ def sparse_cache_config(
         unit_tokens: Tokens one unit covers, or None when a unit is a whole page.
             Must divide ``tokens_per_block``.
         tokens_per_block: Tokens per page.
-        gpu_cache_factor: Selections retained per query token, at least 1. None keeps two
+        gpu_cache_factor: Selections retained per query token. With multiple queries a
+            positive fraction budgets for overlap, down to one full query. None keeps two
             selections for single-query decode and one per query for multi-query decode.
         max_in_flight_tokens: Tokens a request may hold between its history and its
             capacity. Must be the ``sparse_max_in_flight_tokens`` of the manager
@@ -678,8 +679,8 @@ def sparse_cache_config(
             itself; a layer that names nothing never shares.
         queries_per_request: Query tokens a request feeds a step, each with its own
             selection. The cache is capped at the entries the resolve can name and,
-            with ``max_resolvable_entries``, hold, but never below the selections of
-            every query beside the units in flight.
+            with ``max_resolvable_entries``, hold. The minimum covers all queries for a factor of at least one, or one
+            full query for an explicitly fractional factor, beside the units in flight.
         max_resolvable_entries: Returns the most entries a cache may hold for its
             resolve to fit the device, given the width of a request's selection row and
             the units in flight; ``sparse_resolve_max_cache_entries`` asks the current
@@ -700,19 +701,21 @@ def sparse_cache_config(
     in_flight_units = sparse_max_in_flight_units(max_in_flight_tokens, resolved_unit_tokens)
     if gpu_cache_factor is None:
         gpu_cache_factor = 2.0 if queries_per_request == 1 else 1.0
-    cells = sparse_cache_cells(
-        gpu_cache_factor, queries_per_request * num_selected_units, units_per_page, in_flight_units
-    )
+    if not math.isfinite(gpu_cache_factor) or gpu_cache_factor <= 0:
+        raise ValueError(f"gpu_cache_factor must be finite and positive, got {gpu_cache_factor}")
+    if queries_per_request == 1 and gpu_cache_factor < 1:
+        raise ValueError("gpu_cache_factor below 1 requires MTP with draft length >= 1")
+    # Even complete overlap between the queries leaves one full top-k to fetch.
+    selections = max(1.0, gpu_cache_factor * queries_per_request)
+    cells = sparse_cache_cells(selections, num_selected_units, units_per_page, in_flight_units)
     if queries_per_request > 1:
-        # Capped where the resolve can no longer name an entry or hold the cache in
-        # shared memory. Every query's selection beside the units in flight must still
-        # fit, or a step could be unresolvable.
         width = queries_per_request * num_selected_units
         max_entries = SPARSE_MAX_CACHE_ENTRIES
         if max_resolvable_entries is not None:
             max_entries = min(max_entries, max_resolvable_entries(width, in_flight_units))
         max_cells = max_entries // units_per_page
-        min_cells = ceil_div(width + in_flight_units, units_per_page)
+        min_history = num_selected_units if gpu_cache_factor < 1 else width
+        min_cells = ceil_div(min_history + in_flight_units, units_per_page)
         if min_cells > max_cells:
             raise ValueError(
                 f"A sparse cache for {queries_per_request} query tokens of "

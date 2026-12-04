@@ -5227,6 +5227,13 @@
               "implementation": {
                 "const": "msa"
               },
+              "kv_cache_offload_config": {
+                "properties": {
+                  "gpu_cache_factor": {
+                    "minimum": 1
+                  }
+                }
+              },
               "sparse_block_size": {
                 "const": 128
               },
@@ -8326,7 +8333,7 @@
         "gpu_cache_factor": {
           "anyOf": [
             {
-              "minimum": 1.0,
+              "exclusiveMinimum": 0.0,
               "type": "number"
             },
             {
@@ -8334,7 +8341,7 @@
             }
           ],
           "default": null,
-          "description": "GPU cache size per request in multiples of the units selected by all query tokens in one decode step. A factor of 1 holds their selections and the units being written, rounded up to whole pages. Larger values retain more history between steps. When unset, single-query decode retains two selections and multi-query decode retains one per query token. Multi-query decode caps retention at the device resolve limit.",
+          "description": "GPU cache size per request in multiples of the units selected by all query tokens in one decode step. A factor of 1 holds their selections and the units being written, rounded up to whole pages. With MTP, a factor below 1 budgets for overlap across queries, with room for at least one full query. If distinct selections exceed available cache entries, the generation worker stops. Larger values retain more history between steps. When unset, single-query decode retains two selections and multi-query decode retains one per query token. Multi-query decode caps retention at the device resolve limit.",
           "status": "prototype",
           "title": "Gpu Cache Factor"
         },
@@ -9099,6 +9106,66 @@
     },
     {
       "if": {
+        "properties": {
+          "sparse_attention_config": {
+            "properties": {
+              "kv_cache_offload_config": {
+                "properties": {
+                  "gpu_cache_factor": {
+                    "exclusiveMaximum": 1,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "gpu_cache_factor"
+                ]
+              }
+            },
+            "required": [
+              "kv_cache_offload_config"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "sparse_attention_config"
+        ]
+      },
+      "then": {
+        "properties": {
+          "speculative_config": {
+            "if": {
+              "properties": {
+                "decoding_type": {
+                  "const": "MTP"
+                }
+              },
+              "required": [
+                "decoding_type"
+              ]
+            },
+            "properties": {
+              "decoding_type": {
+                "enum": [
+                  "MTP",
+                  "AUTO"
+                ]
+              }
+            },
+            "then": {
+              "properties": {
+                "max_draft_len": {
+                  "minimum": 1
+                }
+              }
+            },
+            "type": "object"
+          }
+        }
+      }
+    },
+    {
+      "if": {
         "allOf": [
           {
             "properties": {
@@ -9160,6 +9227,18 @@
         },
         "properties": {
           "speculative_config": {
+            "else": {
+              "properties": {
+                "num_nextn_predict_layers": {
+                  "minimum": 1
+                }
+              }
+            },
+            "if": {
+              "required": [
+                "max_draft_len"
+              ]
+            },
             "not": {
               "allOf": [
                 {
@@ -9194,17 +9273,18 @@
               "draft_len_schedule": {
                 "type": "null"
               },
-              "num_nextn_predict_layers": {
-                "enum": [
-                  1,
-                  null
-                ]
-              },
               "use_dynamic_tree": {
                 "const": false
               },
               "use_mtp_vanilla": {
                 "const": false
+              }
+            },
+            "then": {
+              "properties": {
+                "max_draft_len": {
+                  "minimum": 1
+                }
               }
             }
           }

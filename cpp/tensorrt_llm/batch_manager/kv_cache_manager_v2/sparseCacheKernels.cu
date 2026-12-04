@@ -149,6 +149,13 @@ __host__ __device__ inline SmemLayout smemLayout(int32_t tableSize, int32_t entr
     return result;
 }
 
+//! Size for half load when the selection fits, with an empty slot even for a completely
+//! disjoint row. Probing must terminate before the resolve can count distinct misses.
+[[nodiscard]] constexpr int32_t resolveTableSize(int32_t entries, int32_t required) noexcept
+{
+    return nextPow2(std::max(required + 1, 2 * std::min(entries, required)));
+}
+
 //! Programmatic dependent launch, where the hardware has it.
 //!
 //! Both calls are hints, not contracts: a wait with no launch dependency returns at once,
@@ -733,18 +740,25 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
         }
         // The last bucket's running total is every entry the step may give away. The row
         // has the rest of the cache in use, and the entries its misses take.
-        if (tid == kAgeBuckets - 1 && args.peakUse != nullptr)
+        if (tid == kAgeBuckets - 1)
         {
-            atomicMax(args.peakUse, entries - inclusive + numMiss);
+            int32_t const needed = entries - inclusive + numMiss;
+            if (args.peakUse != nullptr)
+            {
+                atomicMax(args.peakUse, needed);
+            }
+            if (needed > entries)
+            {
+                printf(
+                    "Sparse KV offload: row %d needs %d cache entries for its distinct selections and in-flight "
+                    "units, but has %d. Increase gpu_cache_factor or reduce max_draft_len.\n",
+                    row, needed, entries);
+                __threadfence_system();
+                __trap();
+            }
         }
     }
     __syncthreads();
-    // A row may name more distinct units than the cache has cells to give them. The
-    // reservation covers one query's selection beside every in-flight unit, and how far the
-    // queries of a request overlap is the request's content. With more misses than entries
-    // to evict, no assignment keeps every named unit resident, so the step stops here
-    // instead of returning a slot nothing backs.
-    KVCM2_SPARSE_REQUIRE(numMiss == 0 || thresholdStaleness < kAgeBuckets);
 
     // Give the misses the stalest entries. Everything staler than the threshold goes; the
     // bucket at it holds more entries than are left to fill, so those race for the places.
@@ -1368,7 +1382,7 @@ int32_t sparseCopyGridCtas(int32_t workCapacity, int32_t smCount, bool ctaPerIte
 size_t sparseResolveSharedBytes(int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits)
 {
     int32_t const required = maxInFlightUnits + selectionWidth;
-    return smemLayout(nextPow2(2 * required), entriesPerSelection, required).total;
+    return smemLayout(resolveTableSize(entriesPerSelection, required), entriesPerSelection, required).total;
 }
 
 namespace
@@ -1568,7 +1582,8 @@ void launchSparseResolve(SparseResolveArgs const& args, CUstream stream)
     size_t const shared
         = checkedSparseResolveSharedBytes(args.arena.entriesPerSelection, args.selectionWidth, args.maxInFlightUnits);
     // Sized once the check above has bounded the row, so the doubling cannot overflow.
-    int32_t const tableSize = nextPow2(2 * (args.maxInFlightUnits + args.selectionWidth));
+    int32_t const tableSize
+        = resolveTableSize(args.arena.entriesPerSelection, args.maxInFlightUnits + args.selectionWidth);
     if (resolveThreads(args.arena.entriesPerSelection, args.selectionWidth, args.maxInFlightUnits, shared)
         == kResolveThreadsWide)
     {

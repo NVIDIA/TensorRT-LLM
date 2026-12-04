@@ -264,7 +264,7 @@ struct SparseResolveArgs
 };
 
 //! Shared memory one CTA needs for `entriesPerSelection` entries and `selectionWidth`
-//! selections. The probe index grows as next_pow2(2 * (selectionWidth + maxInFlightUnits));
+//! selections. The probe index holds all input positions and targets half load for a fitting selection;
 //! the staged entry words and their classification grow linearly with entriesPerSelection.
 [[nodiscard]] size_t sparseResolveSharedBytes(
     int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits);
