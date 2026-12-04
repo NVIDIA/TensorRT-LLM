@@ -15,9 +15,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+import os
+from typing import Any, Callable, ContextManager, Optional, Sequence
 
 import torch
+import torch.nn as nn
 
 from tensorrt_llm.logger import logger
 
@@ -27,6 +29,138 @@ GUARDRAIL_REVISION = "cf03c0395fac8c4de386c0bdab12cc4fc8d66362"
 # The guardrail repo carries ~17 GB of Cosmos 1.0-era checkpoints that
 # CosmosSafetyChecker no longer instantiates; fetch only what it loads.
 GUARDRAIL_ALLOW_PATTERNS = ["blocklist/*", "face_blur_filter/*"]
+
+# Setting this environment variable to "1" disables the Cosmos3 guardrails.
+GUARDRAILS_DISABLED_ENV = "TRTLLM_DISABLE_COSMOS3_GUARDRAILS"
+
+# Opt-in guardrail offload components (rank 0 only): the Qwen3Guard text checker and
+# the RetinaFace video face-blur model.
+COSMOS3_TEXT_GUARDRAIL_OFFLOAD_COMPONENT = "text_guardrail"
+COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT = "video_guardrail"
+
+# Text guardrail decision broadcast from rank 0.
+_TEXT_ALLOWED = 0
+_TEXT_BLOCKED = 1
+_TEXT_CHECK_FAILED = 2
+
+
+def guardrails_disabled() -> bool:
+    """Whether the environment opts out of the Cosmos3 guardrails."""
+    return os.environ.get(GUARDRAILS_DISABLED_ENV, "0") == "1"
+
+
+def agree_guardrails_disabled(disabled: bool) -> bool:
+    """Rank 0's guardrail opt-out, broadcast to every rank.
+
+    Every rank must call this when torch.distributed is initialized with more than one rank
+    (it broadcasts a CPU tensor on the default group). A rank whose own ``disabled`` differs
+    from rank 0's logs a warning and follows rank 0, so every rank takes the same guardrail
+    branch and reaches the same collectives. Returns ``disabled`` unchanged on one rank.
+    """
+    dist = torch.distributed
+    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
+        return disabled
+    flag = torch.tensor([int(disabled)], dtype=torch.int32)
+    dist.broadcast(flag, src=0)
+    agreed = bool(flag.item())
+    if agreed != disabled:
+        logger.warning(
+            f"{GUARDRAILS_DISABLED_ENV} differs from rank 0 on rank {dist.get_rank()}; "
+            f"following rank 0 (guardrails {'disabled' if agreed else 'enabled'})."
+        )
+    return agreed
+
+
+def load_safety_checker(rank: int, device: torch.device) -> Optional[Any]:
+    """Load the Cosmos safety checker on rank 0; other ranks get ``None``.
+
+    Raises:
+        ValueError: if the ``cosmos_guardrail`` package is not installed (on every rank).
+    """
+    try:
+        from cosmos_guardrail import CosmosSafetyChecker
+    except (ImportError, ModuleNotFoundError):
+        raise ValueError(
+            "Cosmos Guardrail is not installed. This is in violation of the "
+            "[NVIDIA Open Model License Agreement]"
+            "(https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license). "
+            "Please run the following installation commands or "
+            f"explicitly disable guardrails by setting {GUARDRAILS_DISABLED_ENV}=1 "
+            "(user is responsible for deploying the model without guardrails). "
+            "- `pip install cosmos_guardrail==0.3.2 && pip uninstall opencv-python "
+            "&& pip install opencv-python-headless`"
+        )
+    # Guardrails are only evaluated on rank 0; load them only there to avoid
+    # dead model weights occupying GPU memory on every other rank.
+    if rank != 0:
+        return None
+    # The download guardrail checkpoint will bypass CosmosSafetyChecker's checkpoint
+    # download. Both will use HF_HOME as the cache directory.
+    download_guardrail_checkpoint()
+    safety_checker = CosmosSafetyChecker()
+    safety_checker.to(device)
+    return safety_checker
+
+
+def guardrail_offload_components(safety_checker: Optional[Any]) -> dict[str, nn.Module]:
+    """The text and video guardrail offload components of ``safety_checker``.
+
+    CosmosSafetyChecker is an nn.Module but its GuardrailRunner children are plain
+    objects, so expose the real safety nn.Modules (Qwen3Guard, RetinaFaceFilter)
+    wrapped in a ModuleList. Runners without nn.Module members expose nothing.
+    """
+    components: dict[str, nn.Module] = {}
+    if safety_checker is None:
+        return components
+    for component_name, runner in (
+        (COSMOS3_TEXT_GUARDRAIL_OFFLOAD_COMPONENT, safety_checker.text_guardrail),
+        (COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT, safety_checker.video_guardrail),
+    ):
+        modules = [m for m in runner.models if isinstance(m, nn.Module)]
+        if modules:
+            components[component_name] = nn.ModuleList(modules)
+    return components
+
+
+def is_text_blocked(
+    texts: Sequence[str],
+    safety_checker: Optional[Any],
+    *,
+    device: torch.device,
+    offload_context: Callable[[], ContextManager[Any]],
+) -> bool:
+    """Run the text guardrail on ``texts`` and broadcast the decision from rank 0.
+
+    Pass ``safety_checker=None`` on every rank but rank 0, and to skip the check. When
+    torch.distributed is initialized every rank must call this (it broadcasts).
+
+    Raises:
+        Exception: the error of a failed check, re-raised on rank 0 after the broadcast.
+        RuntimeError: on the other ranks when the check failed on rank 0.
+    """
+    decision = torch.full((), _TEXT_ALLOWED, device=device, dtype=torch.int32)
+    error: Optional[Exception] = None
+    if safety_checker is not None:
+        try:
+            with offload_context():
+                for value in texts:
+                    if not safety_checker.check_text_safety(value):
+                        logger.warning("Text guardrail blocked prompt")
+                        decision.fill_(_TEXT_BLOCKED)
+                        break
+        except Exception as e:
+            # Re-raised below, once every rank has reached the broadcast.
+            error = e
+            decision.fill_(_TEXT_CHECK_FAILED)
+
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        torch.distributed.broadcast(decision, src=0)
+    if error is not None:
+        raise error
+    decision_value = int(decision.item())
+    if decision_value == _TEXT_CHECK_FAILED:
+        raise RuntimeError("The Cosmos3 text guardrail failed on rank 0; see rank 0's error.")
+    return decision_value == _TEXT_BLOCKED
 
 
 def download_guardrail_checkpoint() -> str:
@@ -72,3 +206,29 @@ def check_video_safety(video_tensor: torch.Tensor, safety_checker: Any) -> torch
     if was_batched:
         result = result.unsqueeze(0)
     return result.to(video_tensor.device)
+
+
+def check_multiview_video_safety(
+    video_tensor: torch.Tensor, num_views: int, safety_checker: Any
+) -> torch.Tensor | None:
+    """Run the video guardrail on every camera's clip of a camera-major video.
+
+    ``video_tensor`` is uint8 ``[1, V * T, H, W, 3]`` with ``V = num_views`` clips of ``T``
+    frames in camera order. Each clip is checked on its own, in camera order, stopping at
+    the first rejected clip.
+
+    Returns:
+        The processed clips concatenated in camera order, or ``None`` if any clip is rejected.
+    """
+    if video_tensor.dim() != 5 or video_tensor.shape[1] % num_views != 0:
+        raise ValueError(
+            f"Expected a [1, {num_views} * T, H, W, 3] multiview video, got "
+            f"{tuple(video_tensor.shape)}."
+        )
+    clips = []
+    for clip in video_tensor.chunk(num_views, dim=1):
+        checked = check_video_safety(clip, safety_checker)
+        if checked is None:
+            return None
+        clips.append(checked)
+    return torch.cat(clips, dim=1)

@@ -123,6 +123,7 @@ See `examples/visual_gen/configs/`:
 - [cosmos3-super-4gpu.yaml](../../configs/cosmos3-super-4gpu.yaml) — default for 4 Blackwell GPUs (B200 / B300), CFG + Ulysses + parallel VAE
 - [cosmos3-super-4gpu-hopper.yaml](../../configs/cosmos3-super-4gpu-hopper.yaml) — 4 Hopper GPUs (H200), tensor parallel + Ulysses + parallel VAE to reduce per-GPU memory use
 - `cosmos3-t2i-1gpu.yaml` — 1 GPU, text-to-image deployments (base or distilled): warms the deployed 1024×1024 single-frame shape instead of the omni video shape.
+- `cosmos3-nano-transfer-auto-1gpu.yaml`, `cosmos3-nano-transfer-auto-fa4-compile-1gpu.yaml` (experimental torch.compile), `cosmos3-nano-transfer-auto-4gpu.yaml` — multiview transfer (`nvidia/Cosmos3-Nano-Transfer-Auto`); see [Multiview transfer](#multiview-transfer-cosmos3_multiviewpy) and [Measuring multiview performance](#measuring-multiview-performance).
 
 Example prompts live under `prompts/` (mirroring `cosmos3-internal/inputs/omni`).
 
@@ -345,3 +346,91 @@ Distilled 4-step checkpoints sample a fixed schedule from the checkpoint and
 reject `sigma_grid`; omit both `sigma_grid` and `flow_shift` for them. A
 `flow_shift` sent without `sigma_grid` to a mode that samples the Karras grid has
 no effect, and the server logs a warning.
+
+## Multiview transfer (`cosmos3_multiview.py`)
+
+[`nvidia/Cosmos3-Nano-Transfer-Auto`](https://huggingface.co/nvidia/Cosmos3-Nano-Transfer-Auto)
+generates one video per camera of a driving rig in a single pass. The request has no prompt:
+each camera carries its own caption, WSM control video and (for `image2video` /
+`video2video`) conditioning video, sent in `extra_params["multiview"]`. `cosmos3_multiview.py`
+takes one caption, control video and vision video per camera (same order as `--cameras`) and
+writes `<output_dir>/<camera>.mp4` per camera. With the checkpoint's own sample data:
+
+```bash
+SAMPLE=/path/to/Cosmos3-Nano-Transfer-Auto/assets/sample_data/daytime_scene
+CAMERAS="camera_cross_right_120fov camera_front_wide_120fov camera_cross_left_120fov"
+python cosmos3_multiview.py --model /path/to/Cosmos3-Nano-Transfer-Auto \
+    --visual_gen_args ../../configs/cosmos3-nano-transfer-auto-1gpu.yaml \
+    --cameras $CAMERAS \
+    --captions $(for c in $CAMERAS; do echo $SAMPLE/captions/$c.json; done) \
+    --control_videos $(for c in $CAMERAS; do echo $SAMPLE/wsm/$c.mp4; done) \
+    --vision_videos $(for c in $CAMERAS; do echo $SAMPLE/rgb/$c.mp4; done) \
+    --negative_prompt_file $SAMPLE/captions/negative_prompt.txt \
+    --model_mode image2video --height 480 --width 832 --num_frames 61 --seed 0 \
+    --output_dir multiview_output
+```
+
+A caption file is plain text or a structured caption JSON, whose first chunk is used. Flags
+not given fall back to the pipeline defaults (`VisualGen.default_params`). The
+[Sampling schedule](#sampling-schedule) parameters above (`sigma_grid`, top-level
+`flow_shift`) do not apply to this pipeline: it samples flow UniPC with the shift given as
+`flow_shift` inside `extra_params["multiview"]`.
+
+### Measuring multiview performance
+
+The commands below measure multiview performance on one B200 node with the request above
+(3 cameras, 480p, 61 frames, image2video with control), 35 steps, guidance 3, seed 0,
+guardrails off. `--num_runs 2` runs it twice and prints, per run,
+the wall time of `generate()` and the CUDA-event time of the denoising loop (rank 0) divided by
+the step count (s/step; one step is both CFG branches plus the sampler update). Run 1 pays the
+first-request costs such as torch.compile (when enabled), kernel JIT and CUDA-graph capture
+(when enabled), which repeats of the identical request do not pay again; compare s/step with
+run 2. CUDA graphs are keyed on the cameras, each camera's caption length, and other request
+settings such as the resolution, frame count, mode, control presence, and fps; at most four are
+kept, so a request that changes any of these captures new graphs on its first step. These configs run no warmup
+(`skip_warmup: true`, and the multiview pipeline has no default warmup shapes), so no
+autotuning pass runs (`torch_compile_config.enable_autotune` has no effect for these runs).
+`TLLM_VISUAL_GEN_LOG_CUDA_MEMORY=1` makes every worker log its peak `torch.cuda` allocation per
+request; the line is logged at info level, so it also needs `TLLM_LOG_LEVEL=info`.
+
+```bash
+export TRTLLM_DISABLE_COSMOS3_GUARDRAILS=1 TLLM_VISUAL_GEN_LOG_CUDA_MEMORY=1 TLLM_LOG_LEVEL=info
+MODEL=/path/to/Cosmos3-Nano-Transfer-Auto
+SAMPLE=$MODEL/assets/sample_data/daytime_scene
+CAMERAS="camera_cross_right_120fov camera_front_wide_120fov camera_cross_left_120fov"
+mv_bench() {  # <config> [extra flags]
+    python cosmos3_multiview.py --model $MODEL --visual_gen_args ../../configs/$1 \
+        --cameras $CAMERAS \
+        --captions $(for c in $CAMERAS; do echo $SAMPLE/captions/$c.json; done) \
+        --control_videos $(for c in $CAMERAS; do echo $SAMPLE/wsm/$c.mp4; done) \
+        --vision_videos $(for c in $CAMERAS; do echo $SAMPLE/rgb/$c.mp4; done) \
+        --negative_prompt_file $SAMPLE/captions/negative_prompt.txt \
+        --model_mode image2video --height 480 --width 832 --num_frames 61 \
+        --num_inference_steps 35 --guidance_scale 3 --seed 0 \
+        --num_runs 2 --output_dir multiview_perf "${@:2}"
+}
+# 1 GPU, validated path (VANILLA / PyTorch SDPA attention, torch.compile off, eager)
+mv_bench cosmos3-nano-transfer-auto-1gpu.yaml
+# 1 GPU, FA4 multiview attention + torch.compile (torch.compile is experimental)
+mv_bench cosmos3-nano-transfer-auto-fa4-compile-1gpu.yaml
+# 1 GPU, 720p (1280x720 bucket), validated path
+mv_bench cosmos3-nano-transfer-auto-1gpu.yaml --height 720 --width 1280
+# 4 GPUs on one node, CFG parallel 2 x Ulysses 2 (the script starts the 4 workers itself)
+OMP_NUM_THREADS=1 mv_bench cosmos3-nano-transfer-auto-4gpu.yaml
+```
+
+Multi-GPU runs should set `OMP_NUM_THREADS=1` (or another per-worker limit): each worker
+otherwise sizes its CPU thread pool for the whole machine, and the denoising loop can become
+CPU-bound and much slower. Single-GPU runs (one worker) do not set it.
+
+Other configurations change one config field: `attention_config.backend` (`FA4`, `CUDNN`,
+`FLASHINFER`), `cuda_graph_config.enable` (experimental, including with
+`VANILLA` attention on 1 GPU: component tests on small random-weight models, run with
+torch.compile off, compare it with eager for `VANILLA`/`FA4`/`CUDNN` attention and for
+CFG/Ulysses parallelism 2; combined with torch.compile (`torch_compile_config.enable: true`),
+it is not covered by these tests),
+`torch_compile_config.enable` (experimental), or `parallel_config.cfg_size` / `ulysses_size` (`ulysses_size` above 2 is experimental).
+The `FA4`, `CUDNN`, and `FLASHINFER` attention backends, torch.compile, and `ulysses_size` 4 fall outside the
+validated numerical tolerance against the reference on one perceptual metric (front-camera LPIPS;
+this comparison against the reference was measured outside CI, and no CI test checks it).
+Higher `ulysses_size` values are untested.
