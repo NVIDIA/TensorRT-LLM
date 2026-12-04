@@ -281,6 +281,8 @@ class GenerationRequest:
     # ``_prompt_tail_tokens`` on an eligible request so that ``__getstate__``
     # ships only that many trailing ids; the receiving side records the number
     # of ids left out in ``_prompt_trimmed_prefix``.
+    _wire_generated_only: bool = False
+    _decoded_from_proto_wire: bool = False
     _prompt_tail_tokens: int = 0
     _prompt_trimmed_prefix: int = 0
 

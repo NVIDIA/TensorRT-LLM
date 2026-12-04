@@ -156,6 +156,8 @@ class BaseWorker(GenerationExecutor):
         # mapping: client_id -> GenerationResult
         # (None for a prefill-only request that needs no result, see submit)
         self._results: Dict[int, Optional[GenerationResult]] = {}
+        # True for proto requests (generated tokens only), False for native prompt echo.
+        self._wire_request_origins: dict[int, bool] = {}
         # mapping: client_id from Proxy -> request_id returned from runtime backend
         self._client_id_to_request_id: Dict[int, int] = {}
         self._results_lock = RLock()
@@ -868,6 +870,12 @@ class BaseWorker(GenerationExecutor):
                 logprob_params=logprob_params)
 
         self._results[client_id] = result
+        origins = getattr(self, "_wire_request_origins", None)
+        if origins is not None:
+            if getattr(request, "_decoded_from_proto_wire", False):
+                origins[client_id] = True
+            elif not request.sampling_params.exclude_input_from_output:
+                origins[client_id] = False
 
         enqueued = False
         try:
@@ -876,6 +884,8 @@ class BaseWorker(GenerationExecutor):
         finally:
             if not enqueued:
                 self._results.pop(client_id, None)
+                if origins is not None:
+                    origins.pop(client_id, None)
         # request_id returned from backend is necessary for the abort_request method.
         self._client_id_to_request_id[client_id] = request_id
 
@@ -1698,6 +1708,8 @@ class BaseWorker(GenerationExecutor):
         with self._results_lock:
             result = self._results.pop(client_id, None)
             self._client_id_to_request_id.pop(client_id, None)
+            if origins := getattr(self, "_wire_request_origins", None):
+                origins.pop(client_id, None)
         if getattr(self, "_serve_engine_wire_state_key", None) is not None:
             from .zmq_wire.worker_bridge import clear_client_wire_state
 

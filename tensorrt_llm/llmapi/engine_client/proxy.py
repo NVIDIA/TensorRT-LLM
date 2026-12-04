@@ -24,8 +24,9 @@ import tempfile
 import threading
 import time
 import weakref
+from copy import copy
 from queue import Empty, Queue
-from typing import Callable, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 import zmq
@@ -62,8 +63,10 @@ from ...executor.utils import (EngineDeadError, ErrorResponse, PackedResponses,
 from ...executor.worker import GenerationExecutorWorker, worker_main
 from ...executor.worker_process_monitor import (WorkerProcessIdentity,
                                                 WorkerProcessMonitor)
-from ...executor.zmq_wire.transport import get_zmq_wire_mode
+from ...executor.zmq_wire.transport import (StrictProtoWireError,
+                                            get_zmq_wire_mode)
 from ..llm_args import TorchLlmArgs
+from ..thinking_budget import ThinkingBudgetLogitsProcessor
 from ..tracer import enable_llm_tracer, get_tracer, global_tracer
 from ..utils import (AsyncQueue, ManagedThread, _SyncQueue, enable_llm_debug,
                      logger_debug, print_colored)
@@ -71,6 +74,9 @@ from .executor import GenerationExecutor
 from .postproc_worker import PostprocWorker
 from .prompt_tail import PromptTailPolicy
 from .result import GenerationResult, IterationResult
+
+if TYPE_CHECKING:
+    from .zmq_wire import ProxyThinkingBudget
 
 __all__ = [
     "GenerationExecutorProxy",
@@ -453,6 +459,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 "yellow")
 
         self._results: Dict[int, GenerationResult] = {}
+        self._thinking_requests: dict[int, ProxyThinkingBudget] = {}
+        self._thinking_lock = threading.Lock()
         # Sticky engine-dead flag: once a worker death is recorded, pending and
         # new requests fail fast with EngineDeadError instead of blocking on a
         # response queue whose producer is gone.
@@ -901,7 +909,15 @@ class GenerationExecutorProxy(GenerationExecutor):
         # NOTE, it just sends a cancelling request to the request queue, but it
         # may take a while for the request to be cancelled in the worker and
         # send back a finished result.
-        self._send_request(CancellingRequest(request_id))
+        if not getattr(self, "_thinking_requests", None):
+            self._send_request(CancellingRequest(request_id))
+            return
+        with self._thinking_lock:
+            thinking = self._thinking_requests.get(request_id)
+            if thinking is not None:
+                thinking.aborted = True
+                request_id = thinking.active_id
+            self._send_request(CancellingRequest(request_id))
 
     # Per-call timeouts for the synchronous worker round-trip. The stop
     # path can take up to 30s because PyExecutor.stop_profile itself
@@ -1153,6 +1169,35 @@ class GenerationExecutorProxy(GenerationExecutor):
             if result is None:
                 release_undelivered_response(res)
                 return
+            thinking_requests = getattr(self, "_thinking_requests", None)
+            thinking = thinking_requests.get(
+                result.request_id) if thinking_requests else None
+            if thinking is not None:
+                with self._thinking_lock:
+                    res, cancel, continuation = thinking.consume(res)
+                    if cancel:
+                        self._send_request(CancellingRequest(client_id))
+                    if continuation is not None:
+                        next_id = self._get_next_client_id()
+                        continuation.set_id(next_id)
+                        self._results[next_id] = result
+                        thinking.active_id = next_id
+                        self._results.pop(client_id, None)
+                        try:
+                            if self._send_request(continuation) is False:
+                                raise StrictProtoWireError(
+                                    "Proxy request sender rejected continuation during shutdown"
+                                )
+                        except (OSError, StrictProtoWireError,
+                                zmq.ZMQError) as exc:
+                            self._results.pop(next_id, None)
+                            res = ErrorResponse(client_id, str(exc),
+                                                result.request_id)
+                    if res is None:
+                        return
+                    if isinstance(res, ErrorResponse) or res.has_error(
+                    ) or res.result.is_final:
+                        self._thinking_requests.pop(result.request_id, None)
             queue = result.queue
             if isinstance(queue, _SyncQueue):
                 queue.put_nowait(res)
@@ -1788,6 +1833,20 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         request.set_id(self._get_next_client_id())
         logprob_params = self._get_logprob_params(request)
+        wire_request = request
+        thinking = None
+        processor = request.sampling_params.logits_processor
+        if self._serve_engine_wire_mode == "strict" and isinstance(
+                processor, ThinkingBudgetLogitsProcessor):
+            if processor.thinking_token_budget < 0:
+                wire_request = copy(request)
+                wire_request.sampling_params = copy(request.sampling_params)
+                wire_request.sampling_params.logits_processor = None
+            else:
+                from .zmq_wire import ProxyThinkingBudget
+                thinking = ProxyThinkingBudget(request, processor)
+                wire_request = thinking.request
+            request._wire_generated_only = True
 
         result = GenerationResult(
             request,
@@ -1810,16 +1869,22 @@ class GenerationExecutorProxy(GenerationExecutor):
         if self._prompt_tail is not None:
             tail = self._prompt_tail(request)
             if tail:
-                request._prompt_tail_tokens = tail
+                wire_request._prompt_tail_tokens = tail
 
         sent = False
         try:
             with nvtx_range_debug("request_queue.put"):
-                sent = self._send_request(request) is not False
+                if thinking is not None:
+                    self._thinking_requests[request.id] = thinking
+                sent = self._send_request(wire_request) is not False
         finally:
             # A request that never reached the worker gets no response.
             if not sent:
                 self._results.pop(request.id, None)
+                if wire_request is not request:
+                    request._wire_generated_only = False
+                if thinking is not None:
+                    self._thinking_requests.pop(request.id, None)
 
         self._handle_background_error()
 
@@ -2172,6 +2237,8 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
             self._prompt_tail = PromptTailPolicy(prompt_tail)
             logger.info(f"prompt tail trimming on, tail={prompt_tail} "
                         f"(frontend {frontend_id})")
+        self._thinking_requests: dict[int, ProxyThinkingBudget] = {}
+        self._thinking_lock = threading.Lock()
         self.garbage_collection_gen0_threshold = None
         self.dispatch_result_thread: Optional[ManagedThread] = None
         # Must be None: OpenAIServer reads the resource_governor_queue
