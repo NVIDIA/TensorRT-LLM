@@ -248,7 +248,7 @@ Add more `image_url` parts for a multi-image request.
 
 ## Running Evaluations to Verify Accuracy
 
-Brackets are 95% confidence intervals. The scores were measured with the checkpoints' previous configuration and tokenizer files; the weights are the same.
+Brackets are 95% confidence intervals.
 
 ### Thinking Mode
 
