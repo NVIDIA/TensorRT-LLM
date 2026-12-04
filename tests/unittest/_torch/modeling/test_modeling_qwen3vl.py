@@ -1780,16 +1780,24 @@ def test_qwen2_5_image_and_video_embeddings_match_processor_path() -> None:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "value,dtype,error",
+    "make,error",
     [
-        (float("nan"), torch.float16, "finite"),
-        (1, torch.int32, "dtype"),
-        (-_MAX_EMBEDDING_MAGNITUDE * 1.01, torch.bfloat16, "magnitude"),
-        (torch.finfo(torch.bfloat16).max, torch.bfloat16, "magnitude"),
+        (lambda shape: torch.full(shape, float("nan"), dtype=torch.float16), "finite"),
+        (lambda shape: torch.ones(shape, dtype=torch.int32), "dtype"),
+        (
+            lambda shape: torch.full(shape, -_MAX_EMBEDDING_MAGNITUDE * 1.01, dtype=torch.bfloat16),
+            "magnitude",
+        ),
+        (
+            lambda shape: torch.full(shape, torch.finfo(torch.bfloat16).max, dtype=torch.bfloat16),
+            "magnitude",
+        ),
+        (lambda shape: torch.ones(shape).to_sparse(), "dense tensor"),
+        (lambda shape: torch.ones(shape, device="meta"), "dense tensor"),
     ],
-    ids=["nan", "integer", "below-minimum", "bf16-maximum"],
+    ids=["nan", "integer", "below-minimum", "bf16-maximum", "sparse", "meta"],
 )
-def test_invalid_embedding_rejects_only_its_request(value, dtype, error) -> None:
+def test_invalid_embedding_rejects_only_its_request(make, error) -> None:
     processor, width = _make_qwen_vl_embedding_processor("qwen3", [11, 12, 13])
 
     def attach(tensor: torch.Tensor):
@@ -1800,7 +1808,7 @@ def test_invalid_embedding_rejects_only_its_request(value, dtype, error) -> None
         )
 
     with pytest.raises(ValueError, match=error):
-        attach(torch.full((1, width), value, dtype=dtype))
+        attach(make((1, width)))
     good = torch.arange(2 * width, dtype=torch.float32)[::2].unsqueeze(0)
     good[0, 0] = _MAX_EMBEDDING_MAGNITUDE
     good.requires_grad_()
