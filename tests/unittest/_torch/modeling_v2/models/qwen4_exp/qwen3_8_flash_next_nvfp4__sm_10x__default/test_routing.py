@@ -10,6 +10,7 @@ not serve fall back under `auto`. The tp1 engine choices are exercised in
 `tests/unittest/_torch/modeling_v2/test_modeling_v2_routing.py`.
 """
 
+import sys
 from dataclasses import replace
 
 import pytest
@@ -504,6 +505,28 @@ def test_the_cutedsl_backend_declines_where_its_fast_path_does_not_run(monkeypat
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: archs.SM_107)
     _declined(config, match="moe_config.backend='CUTEDSL'; at tp1 the target runs")
     _claimed(replace(config, moe_backend_requested="TRTLLM"))
+
+
+def test_the_lamport_round_trip_routes_on_sm103_only(monkeypatch):
+    """`TRTLLM_QWEN4_EXP_DP_MOE_COMM=lamport` at dep4: the post-load build refuses every device
+    but SM103, where routing could no longer fall back, so routing declines first. The NCCL
+    round trip still routes on SM107, and its check asks the device nothing."""
+    config = _model_config(**_LAYOUTS["dep4"])
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_MOE_COMM", "lamport")
+    _claimed(config)
+    asked = []  # the functions that query the device
+
+    def capability(*args, **kwargs):
+        asked.append(sys._getframe(1).f_code.co_name)
+        return archs.SM_107
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+    _declined(config, match="certified on SM103 only")
+    assert "check_deployment" in asked
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_MOE_COMM", "nccl")
+    del asked[:]
+    _claimed(config)
+    assert "check_deployment" not in asked, "the NCCL round trip's check asks the device nothing"
 
 
 def test_a_float32_state_cache_declines():
