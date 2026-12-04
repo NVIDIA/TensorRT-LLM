@@ -239,10 +239,64 @@ def test_disagg_generation_keeps_model_and_worker_lifecycle_hooks(
     if generic_handoff:
         worker.prepare_generic_disagg_generation.assert_called_once_with(request)
         worker.release_request_state.assert_called_once_with(123)
+        worker.release_private_tail.assert_not_called()
     else:
         worker.prepare_generic_disagg_generation.assert_not_called()
         worker.release_request_state.assert_not_called()
-    worker.release_private_tail.assert_not_called()
+        worker.release_private_tail.assert_called_once_with(123)
+
+
+@pytest.mark.parametrize("dummy", [False, True], ids=["real", "dummy"])
+def test_aggregated_dflash_cleanup_releases_only_finished_slot(dummy: bool) -> None:
+    from collections import deque
+    from functools import partial
+    from unittest.mock import Mock, call
+
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.dummy_requests import (
+        DummyRequestFactory,
+    )
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    worker = object.__new__(DFlashWorker)
+    worker.generic_disagg_handoff_enabled = False
+    worker._ctx_has_position_cap = True
+    worker._private_tail_requests = {42, 43}
+    worker._req_ctx_pos = {42: 64, 43: 96}
+    worker._req_to_slot = {42: 3, 43: 4}
+    worker._free_slots = deque()
+    model = SimpleNamespace(spec_worker=worker, release_request_state=Mock())
+    request = SimpleNamespace(py_request_id=42, is_context_only_request=False)
+    resources = Mock()
+    if dummy:
+        runner = SimpleNamespace(
+            _model=model,
+            _get_spec_worker=lambda: worker,
+            _config=SimpleNamespace(spec_config=None),
+            _get_runtime_tokens_per_gen_step=Mock(),
+        )
+        factory = DummyRequestFactory(**DecoderRunner._dummy_requests_kwargs(runner))
+        cleanup = partial(factory._free_requests, [request], resources)
+    else:
+        executor = SimpleNamespace(
+            model_engine=SimpleNamespace(model=model),
+            draft_model_engine=None,
+            enable_attention_dp=False,
+            sampler=Mock(),
+            resource_manager=resources,
+            _prefetched_request_ids=set(),
+            disagg=Mock(),
+        )
+        cleanup = partial(PyExecutor._free_request_resources, executor, request)
+
+    for _ in range(2):
+        cleanup()
+        assert list(worker._free_slots) == [3]
+        assert worker._req_to_slot == {43: 4}
+        assert worker._req_ctx_pos == {43: 96}
+        assert worker._private_tail_requests == {43}
+    assert model.release_request_state.call_args_list == [call(42), call(42)]
 
 
 @pytest.mark.parametrize(

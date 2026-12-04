@@ -443,8 +443,7 @@ class DecoderRunner(ScheduledModelRunner):
 
             def release_model_and_draft_state(request_id: int) -> None:
                 release_request_state(request_id)
-                if getattr(worker, "generic_disagg_handoff_enabled", False):
-                    release_tail(request_id)
+                release_tail(request_id)
 
             release = release_model_and_draft_state
         return dict(
