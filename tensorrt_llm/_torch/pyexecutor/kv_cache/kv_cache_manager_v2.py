@@ -3814,31 +3814,13 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             if self._level_plan is None:
                 return cache
-            # Cache levels: layer groups that are never read in the low GPU level (DeepSeek-V4's sliding-window
-            # caches) get no slots there. Which layer groups those are is known only to a built native
-            # manager, so it is built again with the list.
+            # Cache levels: layer groups never read in the low GPU level get no slots there (a second build).
             from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import (
-                layer_groups_skipping_low_gpu_level,
+                skip_unread_layer_groups,
             )
 
-            skipped = layer_groups_skipping_low_gpu_level(
-                cache, self._level_plan, self._cache_levels
-            )
-            if skipped is None:
+            if not skip_unread_layer_groups(self, config, cache):
                 return cache
-            cache.shutdown()
-            config.cache_tier_skipped_layer_groups = skipped
-            # A layer group that passes the low GPU level by is locked at level 0. Where memory pressure sends
-            # level-0 pages into the low GPU level (cold page without re-quantization), its pages come back
-            # from the low levels below the GPU to level 0: a cell only such a page takes. A page that was
-            # quantized into the low GPU level never takes it.
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.hooks import matrix_cells
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.matrix import with_unread_returns
-
-            matrix = with_unread_returns(self._level_plan.matrix)
-            if matrix is not self._level_plan.matrix:
-                self._level_plan = replace(self._level_plan, matrix=matrix)
-                config.transition_cells = matrix_cells(self._level_plan)
             return self._allocate_cache_pools(
                 config,
                 event_manager=event_sink,

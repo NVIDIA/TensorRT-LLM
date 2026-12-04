@@ -48,7 +48,6 @@ class HotPressure(str, Enum):
 HARDWARE_ORDER: Tuple[Hardware, ...] = tuple(Hardware)
 # Hardware whose levels attention reads in place.
 READABLE_HARDWARE: FrozenSet[Hardware] = frozenset({Hardware.GPU})
-DROP = "drop"
 
 
 def level_name(hardware: Hardware, precision: Precision) -> str:
@@ -525,25 +524,17 @@ class LevelSpec:
 
 @dataclass(frozen=True)
 class LevelPlan:
-    """The levels that are built and how pages move between them."""
+    """The levels that are built and the cells a method defines on top of the native base default."""
 
     mode: str
     levels: Tuple[LevelSpec, ...]
-    # Direct-transfer matrix, [from][to]: the conversion of that hop, None = not allowed.
-    transfers: Tuple[Tuple[Optional[Conversion], ...], ...]
-    # Per level: where its pages go when it is full, in the order tried. () = they are dropped.
-    pressure_order: Tuple[Tuple[int, ...], ...]
-    # Per level: the GPU level a request reads its pages from (the level itself if readable).
-    resume: Tuple[int, ...]
-    hot_pressure: HotPressure
-    policy: str
     low_format: Optional[str]  # None when no low-precision level is built
     converted_life_cycles: Tuple[str, ...]
-    # The transition matrix (levels.matrix.TransitionMatrix): for every ordered pair of levels who may take it (memory
-    # pressure, an algorithm, a request's return, nobody) and what the hop does.
+    # The cells of the method (levels.matrix.method_cells): ((from level, to level), kind), in order.
+    cells: Tuple[Tuple[Tuple[str, str], str], ...] = ()
+    # The native manager's transition matrix (levels.matrix.TransitionMatrix), once it is built.
     matrix: Optional[object] = None
-    # Per built hardware: (hardware, low-precision share, where the share comes from: "given" = the user
-    # pinned it in kv_cache_config.cache_levels, or "default of <method>").
+    # Per built hardware: (hardware, low-precision share, "given" or "default of <method>").
     shares: Tuple[Tuple[str, float, str], ...] = ()
 
     @property
@@ -551,8 +542,7 @@ class LevelPlan:
         return tuple(spec.name for spec in self.levels)
 
     def share_rows(self) -> List[dict]:
-        """One row per built level: its share of its hardware's KV budget, and whether that share was given or is the
-        method's default (for the start-up log and the start-up record)."""
+        """One row per built level: its share of its hardware's KV budget and where the share comes from."""
         by_hardware = {hardware: (share, source) for hardware, share, source in self.shares}
         rows = []
         for spec in self.levels:
@@ -570,14 +560,6 @@ class LevelPlan:
             )
         return rows
 
-    def describe_shares(self) -> List[str]:
-        """The rows of ``share_rows`` in plain words, one line per level."""
-        return [
-            f"{row['level']} {row['share']:.2f} of the {row['of']} KV budget "
-            f"({row['bytes'] / (1 << 30):.2f} GiB): {row['source']}"
-            for row in self.share_rows()
-        ]
-
     def index(self, name: str) -> Optional[int]:
         """Cache-level index of a level name; None when that level is not built."""
         for level, spec in enumerate(self.levels):
@@ -588,45 +570,10 @@ class LevelPlan:
     def has(self, name: str) -> bool:
         return self.index(name) is not None
 
-    def spec(self, level: Union[int, str]) -> LevelSpec:
-        return self.levels[self._level(level)]
-
     @property
     def uses_level_table(self) -> bool:
         """Whether a low-precision level is built, so the native manager needs the precisions."""
         return any(spec.precision is Precision.LO for spec in self.levels)
-
-    def describe(self) -> str:
-        """One line per level, for the start-up log."""
-        lines = []
-        for level, spec in enumerate(self.levels):
-            # Where the pages really go: the pressure chain of the transition matrix.
-            chain = (
-                self.matrix.pressure_chain(level)
-                if self.matrix is not None
-                else self.pressure_order[level]
-            )
-            order = [self.levels[dst].name for dst in chain] + [DROP]
-            back = (
-                "read in place"
-                if spec.readable
-                else f"returns to {self.levels[self.resume[level]].name}"
-            )
-            lines.append(
-                f"L{level} {spec.name} {spec.quota / (1 << 30):.2f} GiB; "
-                f"when full: {' -> '.join(order)}; {back}"
-            )
-        return "\n".join(lines)
-
-    def _level(self, level: Union[int, str]) -> int:
-        if isinstance(level, str):
-            found = self.index(level)
-            if found is None:
-                raise KeyError(
-                    f"cache level {level!r} is not built; built levels: {list(self.names)}"
-                )
-            return found
-        return int(level)
 
 
 def split_group_quota(total: int, lo_fraction: float) -> Tuple[int, int]:
@@ -645,11 +592,9 @@ def build_level_plan(
     resolved = resolve_settings(settings)
     model = model if model is not None else ModelDeclaration()
     levels = _build_levels(resolved.lo_fraction, group_quota)
-    count = len(levels)
     index = {spec.name: level for level, spec in enumerate(levels)}
     if MODE_PRESETS[settings.mode].gpu_lo > 0 and GPU_LO not in index:
-        # resolve_settings refused a share of 0. This is a share that rounds to no bytes: the
-        # mode is built around gpu.lo, so a plan of another shape must not come back silently.
+        # A share that rounds to no bytes: the mode is built around gpu.lo.
         raise ValueError(
             f"kv_cache_config.cache_levels.mode={settings.mode!r} needs a gpu.lo level, but "
             f"gpu_lo_fraction={resolved.lo_fraction[HARDWARE_ORDER[0]]:g} of the GPU cache size "
@@ -664,37 +609,22 @@ def build_level_plan(
         ).name
         converted = converted_life_cycles(model, low_format, gpu_lo_built=GPU_LO in index)
 
-    transfers = tuple(
-        tuple(_conversion(src, dst, levels) for dst in range(count)) for src in range(count)
-    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.matrix import level_specs, method_cells
 
-    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.matrix import plan_matrix
-
-    matrix = plan_matrix(
-        levels,
+    cells = method_cells(
+        level_specs(levels),
         hot_pressure=resolved.hot_pressure,
         policy=resolved.policy,
         policy_cells=settings.policy_cells,
-        # A layer group whose pages are not converted for the low GPU level is not read there: its pages pass
-        # that level by and are locked at level 0 (DeepSeek-V4's sliding-window caches and state).
+        # A layer group whose pages are not converted for the low GPU level is not read there.
         unread_life_cycles=GPU_LO in index and len(converted) < len(model.life_cycles),
     )
-    # Where the pages of a level fall under memory pressure is ONE thing: the pressure chain of the transition
-    # matrix (the base default: the next deeper level of the level's own precision; a method's pressure cell
-    # where it defined one).
     return LevelPlan(
         mode=settings.mode,
         levels=tuple(levels),
-        transfers=transfers,
-        pressure_order=tuple(
-            tuple(int(level) for level in matrix.pressure_chain(src)) for src in range(count)
-        ),
-        resume=tuple(_resume_target(level, levels, transfers) for level in range(count)),
-        hot_pressure=resolved.hot_pressure,
-        policy=resolved.policy,
         low_format=low_format,
         converted_life_cycles=converted,
-        matrix=matrix,
+        cells=tuple(cells),
         shares=tuple(
             (
                 hardware.value,
@@ -733,33 +663,6 @@ def _build_levels(
             "kv_cache_config.cache_levels: gpu.hi cannot be empty; new tokens are written there."
         )
     return levels
-
-
-def _conversion(src: int, dst: int, levels: Sequence[LevelSpec]) -> Optional[Conversion]:
-    """The static matrix."""
-    if src == dst:
-        return None
-    if src == 0:
-        return Conversion.PACK if levels[dst].precision is Precision.HI else Conversion.ENCODE
-    if dst == 0:
-        return Conversion.UNPACK if levels[src].precision is Precision.HI else Conversion.DECODE
-    if levels[src].precision is levels[dst].precision:
-        return Conversion.COPY
-    return None  # high blob -> low blob: not in this version; low blob -> high blob: never
-
-
-def _resume_target(
-    level: int,
-    levels: Sequence[LevelSpec],
-    transfers: Sequence[Sequence[Optional[Conversion]]],
-) -> int:
-    """The GPU level a request reads a page of ``level`` from."""
-    if levels[level].readable:
-        return level
-    for gpu_level, spec in enumerate(levels):
-        if spec.readable and transfers[level][gpu_level] is Conversion.COPY:
-            return gpu_level
-    return 0
 
 
 # --------------------------------------------------------------------------------------------

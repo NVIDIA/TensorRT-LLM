@@ -596,14 +596,11 @@ class _NativeLevels:
             self.config.cache_tier_skipped_layer_groups = self.skipped
             # As ``KVCacheManagerV2`` does: a layer group that passes the low GPU level by is locked at level
             # 0, so the low levels below the GPU return to level 0 for its pages (gpu.lo never does).
-            from dataclasses import replace
-
             from tensorrt_llm._torch.pyexecutor.kv_cache.levels.hooks import matrix_cells
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.matrix import with_unread_returns
 
-            matrix = with_unread_returns(self.plan.matrix)
-            if matrix is not self.plan.matrix:
-                self.plan = replace(self.plan, matrix=matrix)
+            plan = wiring.with_unread_returns(self.plan)
+            if plan is not self.plan:
+                self.plan = plan
                 self.config.transition_cells = matrix_cells(self.plan)
             self.native = build()
         self.caches = []

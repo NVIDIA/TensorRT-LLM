@@ -290,7 +290,7 @@ def test_what_stays_refused():
     # level without a behaviour that fills it, and the manager refuses the matrix.
     cache_levels_switch.new_executor()
     kv_cache_config = _kv({"mode": "no_requant_cold_page", "gpu_lo_fraction": 0.5})
-    with pytest.raises(ValueError, match="no behaviour defines a move into it|needs level"):
+    with pytest.raises(ValueError, match="nothing fills|needs level"):
         _built(kv_cache_config, _window_method())
 
 

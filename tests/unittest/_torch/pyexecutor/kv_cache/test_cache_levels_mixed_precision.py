@@ -589,7 +589,7 @@ def test_a_manager_without_a_method_on_a_level_list_with_gpu_lo_is_an_error_at_c
     the two GPU levels and changes no precision, so nothing would ever fill gpu.lo: refused when the manager is
     built, on both target classes."""
     cache_levels = {"mode": "policy", "gpu_lo_fraction": 0.5, "policy": {"name": "none"}}
-    with pytest.raises(ValueError, match="no behaviour defines a move into it"):
+    with pytest.raises(ValueError, match="nothing fills"):
         if family == "dsa":
             manager = _dsa_manager(
                 kv_cache_config=_kv(cache_levels, host_bytes=64 << 20),

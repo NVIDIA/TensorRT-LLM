@@ -476,10 +476,7 @@ def _has_page_pressure_cell(plan: LevelPlan) -> bool:
     """Whether the plan's transition matrix has a cell only a page with its own pressure target takes."""
     from tensorrt_llm._torch.pyexecutor.kv_cache.levels.matrix import TransitionKind
 
-    matrix = getattr(plan, "matrix", None)
-    return matrix is not None and any(
-        entry.kind is TransitionKind.PAGE_PRESSURE for row in matrix.entries for entry in row
-    )
+    return any(kind == TransitionKind.PAGE_PRESSURE.value for _, kind in plan.cells)
 
 
 def check_cold_page_levels(plan: LevelPlan) -> None:
@@ -511,10 +508,10 @@ def layer_groups_skipping_page_pressure_levels(native: object, plan: LevelPlan) 
     with its own pressure target takes (the cold-page window: gpu.hi -> host.hi)."""
     if not _has_page_pressure_cell(plan):
         return None
-    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.matrix import TransitionKind
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.matrix import TransitionKind, native_matrix
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
-    matrix = plan.matrix
+    matrix = native_matrix(native, plan.names)
     ordinary = set(matrix.pressure_chain(0))
     marked_only = set()
     for row in matrix.entries:
@@ -617,16 +614,10 @@ def layer_groups_skipping_low_gpu_level(
     if not skip or not read_pool_groups:
         # Nothing to skip, or no layer group is read there (the level would hold nothing).
         return None
-    # Where a page of level 0 lands under memory pressure: the pressure chain of level 0 in the plan's
-    # transition matrix (a plan built without one: its old pressure order).
-    matrix = getattr(plan, "matrix", None)
-    if matrix is not None:
-        chain = list(matrix.pressure_chain(0))
-    else:
-        chain, current = [], 0
-        while plan.pressure_order[current]:
-            current = plan.pressure_order[current][0]
-            chain.append(current)
+    # Where a page of level 0 lands under memory pressure: the pressure chain of level 0 of the native matrix.
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.matrix import native_matrix
+
+    chain = list(native_matrix(native, plan.names).pressure_chain(0))
     # The chain enters the low GPU level and ends there: a page that passed it by would have no level to go to.
     if level in chain and chain[-1] == level:
         logger.warning(
@@ -652,6 +643,37 @@ def layer_groups_skipping_low_gpu_level(
         }
         skipped[below] = [group for group in skip if below_pool_groups[group] not in held]
     return skipped
+
+
+def with_unread_returns(plan: LevelPlan) -> LevelPlan:
+    """The plan with the return cells of the layer groups that pass the low GPU level by (their pages fall from
+    level 0 past it and come back from the low levels below the GPU)."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.matrix import (
+        level_specs,
+        unread_return_cells,
+    )
+
+    extra = unread_return_cells(level_specs(plan.levels), plan.cells)
+    return replace(plan, cells=plan.cells + tuple(extra)) if extra else plan
+
+
+def skip_unread_layer_groups(manager: "KVCacheManagerV2", config: object, native: object) -> bool:
+    """Give the layer groups that are never read in the low GPU level no slots there; True when ``native`` was shut
+    down and must be built again with ``config``."""
+    skipped = layer_groups_skipping_low_gpu_level(
+        native, manager._level_plan, manager._cache_levels
+    )
+    if skipped is None:
+        return False
+    native.shutdown()
+    config.cache_tier_skipped_layer_groups = skipped
+    plan = with_unread_returns(manager._level_plan)
+    if plan is not manager._level_plan:
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.hooks import matrix_cells
+
+        manager._level_plan = plan
+        config.transition_cells = matrix_cells(plan)
+    return True
 
 
 #: The constructor fields of each native tier configuration besides its quota (they are bindings, not
@@ -931,12 +953,9 @@ def fit_default_shares(
         native.shutdown()
         manager._cache_levels = switch
         manager._level_plan = plan = level_plan(manager, switch, list(config.cache_tiers))
-        if plan.matrix is not None and any(config.cache_tier_skipped_layer_groups or ()):
-            # The native routes keep the return cells of the layer groups that pass the low GPU level by (the
-            # first build's skip list, KVCacheManagerV2 allocate_planned_pools); the plan built again has them too.
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.matrix import with_unread_returns
-
-            manager._level_plan = plan = replace(plan, matrix=with_unread_returns(plan.matrix))
+        if any(config.cache_tier_skipped_layer_groups or ()):
+            # The return cells of the layer groups that pass the low GPU level by (skip_unread_layer_groups).
+            manager._level_plan = plan = with_unread_returns(plan)
         config.cache_tiers = level_plan_tiers(list(config.cache_tiers), plan)[0]
         refit = getattr(manager, "_cache_levels_refit_gpu_levels", None)
         if refit is not None:
@@ -1267,20 +1286,6 @@ def check_reader_layer_groups(manager: "KVCacheManagerV2", reader: object) -> No
     )
 
 
-def _declared_low_formats(manager: "KVCacheManagerV2") -> str:
-    """The low-precision formats the manager's class declared for this deployment, with the connections each can be
-    read through on the GPU, in words (for a start-up message)."""
-    formats = model_declaration(manager).low_formats
-    if not formats:
-        return "none"
-    return ", ".join(
-        f"{candidate.name!r} ("
-        + (f"read through {sorted(candidate.readers)}" if candidate.readers else "no GPU reader")
-        + ")"
-        for candidate in formats
-    )
-
-
 def _first_low_level(native: object) -> Optional[int]:
     """The first cache level that stores low-precision pages: with a precision list the first LOW level, without one
     (a codec was given to a manager of main's tiers) level 1; None when there is none."""
@@ -1525,59 +1530,6 @@ def life_cycle_rules(
     return rules
 
 
-def describe_life_cycle_rules(rules: list[dict]) -> list[str]:
-    """One line of plain words per layer group, for the start-up log."""
-    lines = []
-    for row in rules:
-        what = row["kind"]
-        if row["kind"] == "sliding window":
-            what += f" of {row['window_tokens']} tokens" + (
-                f" + {row['sink_tokens']} sink tokens" if row["sink_tokens"] else ""
-            )
-        layers = row["layers"]
-        which = (
-            (
-                f"layers {layers[0]}..{layers[-1]} ({len(layers)})"
-                if len(layers) > 4
-                else f"layers {layers}"
-            )
-            if layers
-            else "no layer (a region)"
-        )
-        holds = ", ".join(
-            f"{entry['level']} ({entry['slots']} pages of {entry['page_bytes']} bytes)"
-            for entry in row["holds"]
-        )
-
-        def words(entry: dict) -> str:
-            if entry["to"] == "drop":
-                return f"{entry['from']} -> dropped"
-            if entry["from"] == entry["to"]:
-                return f"{entry['from']}: {entry['conversion']}"
-            note = (
-                ""
-                if entry["changes_size"]
-                or "copy" in entry["conversion"]
-                or "lossless" in entry["conversion"]
-                else ", same bytes: the low-precision format stores this layer group as it is"
-            )
-            return f"{entry['from']} -> {entry['to']} ({entry['conversion']}{note})"
-
-        route = "; ".join(words(entry) for entry in row["route"])
-        returns = "; ".join(words(entry) for entry in row["returns"]) or "never leaves level 0"
-        shares = "; ".join(
-            f"with layer group(s) {entry['with']} in {entry['where']} ({', '.join(entry['levels'])})"
-            for entry in row.get("shares_pool_group", ())
-        )
-        lines.append(
-            f"layer group {row['layer_group']}: {what}, {which}, buffers {row['roles']}. Holds pages in: {holds}. "
-            f"Under memory pressure: {route}. When a request needs a page again: {returns}. "
-            f"Attention reads it in: {', '.join(row['read_at'])}."
-            + (f" Shares its slots (one pool group) {shares}." if shares else "")
-        )
-    return lines
-
-
 def check_life_cycle_rules(
     manager: "KVCacheManagerV2", rules: list[dict], level_names: tuple
 ) -> list[str]:
@@ -1702,16 +1654,19 @@ def start_cache_levels(
     effective = manager._cache_levels_effective
     from tensorrt_llm._torch.pyexecutor.kv_cache.levels.hooks import (
         level_hooks,
-        log_matrix,
+        manager_matrix,
         matrix_summary,
     )
 
     # The delivery of the decision points to the level policies exists on every manager that runs cache-levels:
     # with no policy configured it drives the base class, whose defaults are the engine's own behaviour.
     level_hooks(manager)
+    plan = getattr(manager, "_level_plan", None)
+    if plan is not None:
+        # The matrix the native manager was built with (it generated and validated it).
+        manager._level_plan = plan = replace(plan, matrix=manager_matrix(manager))
     mover = CacheLevelsMover(manager, switch, codec_provider) if switch is not None else None
     try:
-        plan = getattr(manager, "_level_plan", None)
         level_names = level_names_of(manager, None if plan is None else tuple(plan.names))
         reader = getattr(mover, "reader", None)
         rules = life_cycle_rules(manager, level_names, reader_layer_groups(reader))
@@ -1740,14 +1695,6 @@ def start_cache_levels(
         "transition_matrix": matrix_summary(manager),
     }
     manager._cache_levels_rules = summary
-    logger.info(
-        f"Cache levels rules of {type(manager).__name__} (mode {summary['mode']!r}, asked "
-        f"{summary['requested_mode']!r}, low-precision format {summary['low_format']!r}; levels "
-        f"{', '.join(level_names)}; admission: {summary['admission']}), per layer group:"
-    )
-    for line in describe_life_cycle_rules(rules):
-        logger.info(f"Cache levels rules: {line}")
-    log_matrix(manager)
     for warning in warnings:
         logger.warning(f"Cache levels rules of {type(manager).__name__}: {warning}")
     trace_prefix = os.environ.get(TRACE_ENV, "").strip()
@@ -1795,7 +1742,8 @@ class CacheLevelsMover:
                 raise NotImplementedError(
                     f"{switch.label} is on, but {type(manager).__name__} attached no reader for its low GPU "
                     f"level (low-precision format {getattr(plan, 'low_format', None)!r}; the class declares: "
-                    f"{_declared_low_formats(manager)}; codec provider: {type(codec_provider).__name__}): "
+                    f"{[fmt.name for fmt in model_declaration(manager).low_formats]}; codec provider: "
+                    f"{type(codec_provider).__name__}): "
                     "the codec provider holds no page layout of that format for this manager's KV cache, or "
                     "the class has no reader for it, so the second GPU cache level could not be read where "
                     f"it is. {switch.how_to_turn_off}"
@@ -1873,72 +1821,6 @@ class CacheLevelsMover:
             policy = FirstLastNPolicy(policy_config)
             policy.bind_level_api(ManagerLevelApi(manager, self))
             self.policy = policy
-        quotas = ", ".join(
-            f"level {int(level)} ({name}) {native.get_quota(level) / (1 << 30):.2f} GiB"
-            for level, name in zip(self._levels, self.level_names)
-        )
-        if switch.keeps_window:
-            what = (
-                f"blocks of {self.tokens_per_block} tokens outside the first {switch.first_n} and the last "
-                f"{self.keep_last} committed tokens of a request move to level {self.reader.layout.level} "
-                "after each step, when that level has room (a block that cannot move stays in level 0)"
-            )
-        elif switch.moves_by_policy:
-            # The method object main's factory built: bound by the executor after this manager is built.
-            what = (
-                f"the level method {getattr(getattr(handed, 'config', None), 'algorithm', None)!r} "
-                f"({type(handed).__name__}) moves blocks to level {self.reader.layout.level}; the "
-                "executor's resource cycle drives it"
-            )
-        elif switch.has_low_gpu_level:
-            what = (
-                "no policy move: memory pressure sends pages level 0 -> level 1 (converted to records once), "
-                "level 1 -> host (plain copy) and back host -> level 1 (plain copy), where they are read"
-            )
-        else:
-            what = (
-                "no low GPU level: memory pressure sends pages level 0 -> host converted to the low-precision "
-                "format, and they are decoded back into level 0 when a request needs them"
-            )
-        in_place = (
-            f"level {self.reader.layout.level} is read in place: {self.reader.layout.num_slots} pages of "
-            f"{self.page_bytes} bytes ({self.reader.layout.rows_per_page} rows)"
-            if self.reader is not None
-            else f"low-precision pages of {self.page_bytes} bytes below the GPU (layer group "
-            f"{self.layer_group_id}; format {getattr(plan, 'low_format', None)!r})"
-        )
-        logger.info(
-            f"Cache levels: on ({switch.label}; level layout {switch.mode}). Quotas: {quotas}; {in_place}; {what}"
-        )
-        longest = int(manager.max_seq_len)
-        logger.info(
-            "Cache levels admission: a request must fit GPU level 0 (gpu.hi) by itself, as without a low GPU "
-            f"level; the longest request (prompt and generated tokens) is {longest} tokens"
-            + (
-                "; a longer request is refused directly"
-                if manager.cache_levels_request_limit() is not None
-                # Main's cold-page compression configured alone (levels/methods/entries.py).
-                else "; this old configuration keeps main's admission (no request is refused because of the levels)"
-            )
-            + ". Memory pressure is the engine's own: no page moves, "
-            "and no request waits, because of the precision of a level"
-        )
-        if plan is not None:
-            for line in plan.describe().splitlines():
-                logger.info(f"Cache levels plan: {line}")
-            # The shares: what kv_cache_config.cache_levels gives is pinned, what it leaves out is the method's
-            # own default; and the trade they make (more low-precision GPU memory = a shorter longest request).
-            for line in plan.describe_shares():
-                logger.info(f"Cache levels share: {line}")
-            both = (
-                f"; gpu.hi and gpu.lo together hold {self.capacity.gpu_tokens} tokens"
-                if self.capacity
-                else ""
-            )
-            logger.info(
-                f"Cache levels shares: the longest request (prompt and generated tokens) is {longest} tokens: it "
-                f"must fit gpu.hi by itself{both}"
-            )
 
     # ---- after a step -------------------------------------------------------------------------------------------
 
@@ -2142,27 +2024,9 @@ class CacheLevelsMover:
         return state
 
     def record(self, moved_now: int = 0, attn_metadata: Optional[object] = None) -> dict:
-        """Log the state (and append it to the trace file when one is set)."""
+        """The state, appended to the trace file when one is set."""
         state = self.state(attn_metadata)
         state["moved_now"] = moved_now
-        in_use = ", ".join(
-            f"level {index} ({name}) {state[f'level{index}_pages_in_use']}/{state[f'level{index}_pages_total']}"
-            for index, name in enumerate(self._tier_names)
-        )
-        left = ", ".join(
-            f"level {index} {state[f'level{index}_evicted_pages']}"
-            for index in range(len(self._tier_names) - 1)
-        )
-        came = ", ".join(
-            f"level {index} {state[f'level{index}_restored_pages']}"
-            for index in range(1, len(self._tier_names) - 1)
-        )
-        logger.info(
-            f"Cache levels: step {state['step']}: moved {moved_now} pages to level 1 ({state['pages_moved']} so "
-            f"far); in use {in_use}; pages that left for a level below so far: {left}; pages that came up into "
-            f"a low level so far: {came or 'none'}; copied back to level 0 so far "
-            f"{state['level0_restored_pages']}; rows read {state.get('rows_read')}"
-        )
         if self._trace is not None:
             self._trace.write(json.dumps({"time": round(time.time(), 3), **state}) + "\n")
         return state
