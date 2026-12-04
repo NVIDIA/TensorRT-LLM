@@ -98,55 +98,49 @@ __global__ void __launch_bounds__(160, 4)
     }
     __syncthreads();
 
-    if (!validRow)
+    if (validRow)
     {
-        if (padRow && blk < 20)
-        {
-            *reinterpret_cast<uint32_t*>(s4 + sf4Base + blk * 512LL) = 0u;
-        }
-        if constexpr (kUsePdl)
-        {
-            pdlLaunch();
-        }
-        return;
-    }
+        float const total = sSum[rLoc][0] + sSum[rLoc][1] + sSum[rLoc][2] + sSum[rLoc][3] + sSum[rLoc][4];
+        float const inv = rsqrtApproxFtz(__fadd_rn(__fdiv_rn(total, 1280.0f), eps));
+        float const globalScale = (scaleFactorPtr != nullptr) ? __ldg(scaleFactorPtr) : 1.0f;
+        float const rcp6 = rcpApproxFtz(6.0f);
+        float const rcpGs = rcpApproxFtz(globalScale);
 
-    float const total = sSum[rLoc][0] + sSum[rLoc][1] + sSum[rLoc][2] + sSum[rLoc][3] + sSum[rLoc][4];
-    float const inv = rsqrtApproxFtz(__fadd_rn(__fdiv_rn(total, 1280.0f), eps));
-    float const globalScale = (scaleFactorPtr != nullptr) ? __ldg(scaleFactorPtr) : 1.0f;
-    float const rcp6 = rcpApproxFtz(6.0f);
-    float const rcpGs = rcpApproxFtz(globalScale);
-
-    U32x8 normVec;
+        U32x8 normVec;
 #pragma unroll
-    for (int i = 0; i < 8; ++i)
-    {
-        float const g0 = bf16x2Lo(wu.w[i]);
-        float const g1 = bf16x2Hi(wu.w[i]);
-        uint32_t const packed
-            = packBf16x2(__fmul_rn(__fmul_rn(fx[2 * i], inv), g0), __fmul_rn(__fmul_rn(fx[2 * i + 1], inv), g1));
-        normVec.w[i] = packed;
-        fx[2 * i] = bf16x2Lo(packed);
-        fx[2 * i + 1] = bf16x2Hi(packed);
+        for (int i = 0; i < 8; ++i)
+        {
+            float const g0 = bf16x2Lo(wu.w[i]);
+            float const g1 = bf16x2Hi(wu.w[i]);
+            uint32_t const packed
+                = packBf16x2(__fmul_rn(__fmul_rn(fx[2 * i], inv), g0), __fmul_rn(__fmul_rn(fx[2 * i + 1], inv), g1));
+            normVec.w[i] = packed;
+            fx[2 * i] = bf16x2Lo(packed);
+            fx[2 * i + 1] = bf16x2Hi(packed);
+        }
+
+        if constexpr (kStoreNorm)
+        {
+            stgV8(normOut + row * 1280LL + blk * 16, normVec);
+        }
+
+        uint32_t sf = 0u;
+        uint32_t q0 = 0u;
+        uint32_t q1 = 0u;
+        nvfp4Quant16Exact(fx, globalScale, rcp6, rcpGs, sf, q0, q1);
+        stgV2(q4 + row * 640LL + blk * 8, q0, q1);
+
+        uint32_t const s1 = __shfl_down_sync(0xFFFFFFFFu, sf, 1);
+        uint32_t const s2 = __shfl_down_sync(0xFFFFFFFFu, sf, 2);
+        uint32_t const s3 = __shfl_down_sync(0xFFFFFFFFu, sf, 3);
+        if ((blk & 3) == 0)
+        {
+            *reinterpret_cast<uint32_t*>(s4 + sf4Base + (blk >> 2) * 512LL) = sf | (s1 << 8) | (s2 << 16) | (s3 << 24);
+        }
     }
-
-    if constexpr (kStoreNorm)
+    else if (padRow && blk < 20)
     {
-        stgV8(normOut + row * 1280LL + blk * 16, normVec);
-    }
-
-    uint32_t sf = 0u;
-    uint32_t q0 = 0u;
-    uint32_t q1 = 0u;
-    nvfp4Quant16Exact(fx, globalScale, rcp6, rcpGs, sf, q0, q1);
-    stgV2(q4 + row * 640LL + blk * 8, q0, q1);
-
-    uint32_t const s1 = __shfl_down_sync(0xFFFFFFFFu, sf, 1);
-    uint32_t const s2 = __shfl_down_sync(0xFFFFFFFFu, sf, 2);
-    uint32_t const s3 = __shfl_down_sync(0xFFFFFFFFu, sf, 3);
-    if ((blk & 3) == 0)
-    {
-        *reinterpret_cast<uint32_t*>(s4 + sf4Base + (blk >> 2) * 512LL) = sf | (s1 << 8) | (s2 << 16) | (s3 << 24);
+        *reinterpret_cast<uint32_t*>(s4 + sf4Base + blk * 512LL) = 0u;
     }
     if constexpr (kUsePdl)
     {

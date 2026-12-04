@@ -338,9 +338,10 @@ class MoeCombinePlane:
     def finalize(self) -> torch.Tensor:
         m, hidden = self.shared.shape
         q_u8 = self.combine_quant.view(torch.uint8)
+        sf_u16 = self.combine_sf.view(torch.uint16) if self.combine_sf is not None else None
         if (
             self.combine_format == "16e2m1xbf16"
-            and self.combine_sf is not None
+            and sf_u16 is not None
             and self.topk_scores is None
             and _sm103_mhc_supported()
             and hidden % 16 == 0
@@ -348,12 +349,28 @@ class MoeCombinePlane:
             and self.shared.stride(-1) == 1
             and self.shared.data_ptr() % 32 == 0
             and (m <= 1 or self.shared.stride(0) % 16 == 0)
+            and q_u8.ndim == 3
+            and sf_u16.ndim == 3
+            and q_u8.shape[0] >= m
+            and sf_u16.shape[0] >= m
+            and sf_u16.shape[1] == q_u8.shape[1]
+            and 0 < q_u8.shape[1] <= 32
+            and q_u8.shape[2] >= hidden // 2
+            and sf_u16.shape[2] >= hidden // 16
             and q_u8.stride(-1) == 1
             and q_u8.data_ptr() % 8 == 0
             and (m <= 1 or q_u8.stride(0) % 8 == 0)
             and (q_u8.shape[1] <= 1 or q_u8.stride(1) % 8 == 0)
-            and self.combine_sf.stride(-1) == 1
-            and (self.topk_indices is None or self.topk_indices.stride(-1) == 1)
+            and sf_u16.stride(-1) == 1
+            and (
+                self.topk_indices is None
+                or (
+                    self.topk_indices.ndim == 2
+                    and self.topk_indices.shape[0] >= m
+                    and self.topk_indices.shape[1] >= q_u8.shape[1]
+                    and self.topk_indices.stride(-1) == 1
+                )
+            )
         ):
             out = torch.empty((m, hidden), dtype=torch.bfloat16, device=self.shared.device)
             extra = None if self.two_round else self.shared
@@ -691,7 +708,9 @@ def mhc_post_collapse_norm(
     programmatic-dependency wait unless ``residual_after_wait`` (see ``mHC.split_hc_lagged``).
     ``x_prev`` may also be an un-reduced MoE output (:class:`MoeSharedAdd`, :class:`MoeCombinePlane`,
     or an object with ``rows`` ``[M, k, H]`` and ``shared`` ``[M, H]`` BF16): the kernel sums it
-    inline as its ``finalize()`` does.
+    inline as its ``finalize()`` does. When ``out_sq_buf`` (FP32 ``[>= M]``) is supplied, the
+    per-token sum of squares of the updated residual stream is written into ``out_sq_buf[:M]`` on
+    both the SM103 fast path and the CuTe DSL fallback path.
     """
     m, mult, hidden = residual_prev.shape
     assert mult == 4 and residual_prev.dtype == torch.bfloat16
@@ -727,10 +746,11 @@ def mhc_post_collapse_norm(
         fold_mode = "shared_add"
         fold_rows_keep = x_prev.routed.reshape(m, hidden).contiguous()
         fold_rows_addr = fold_rows_keep.data_ptr()
+        fold_layout_ok = fold_rows_keep.dtype == torch.bfloat16
         x_prev = x_prev.shared
     elif isinstance(x_prev, MoeCombinePlane):
         q = x_prev.combine_quant
-        fold_topk = int(q.shape[1])
+        fold_topk = int(q.shape[1]) if q.ndim == 3 else 0
         fold_num_experts = int(x_prev.num_experts) if x_prev.topk_indices is not None else 0
         fold_has_scores = x_prev.topk_scores is not None
         if x_prev.combine_format == "16e2m1xbf16" and x_prev.combine_sf is not None:
@@ -739,43 +759,66 @@ def mhc_post_collapse_norm(
             fold_sf_keep = x_prev.combine_sf.view(torch.uint16)
             fold_rows_addr = fold_rows_keep.data_ptr()
             fold_sf_addr = fold_sf_keep.data_ptr()
-            plane_row_bytes = fold_rows_keep.stride(0)
-            plane_k_bytes = fold_rows_keep.stride(1)
-            sf_row_elems = fold_sf_keep.stride(0)
-            sf_k_elems = fold_sf_keep.stride(1)
-            fold_layout_ok = (
-                0 < fold_topk <= 32
-                and fold_rows_keep.stride(2) == 1
-                and fold_sf_keep.stride(2) == 1
-                and (m <= 1 or plane_row_bytes % 8 == 0)
-                and (fold_topk <= 1 or plane_k_bytes % 8 == 0)
-            )
+            if fold_rows_keep.ndim == 3 and fold_sf_keep.ndim == 3:
+                plane_row_bytes = fold_rows_keep.stride(0)
+                plane_k_bytes = fold_rows_keep.stride(1)
+                sf_row_elems = fold_sf_keep.stride(0)
+                sf_k_elems = fold_sf_keep.stride(1)
+                fold_layout_ok = (
+                    0 < fold_topk <= 32
+                    and fold_rows_keep.shape[0] >= m
+                    and fold_rows_keep.shape[2] == hidden // 2
+                    and fold_sf_keep.shape[0] >= m
+                    and fold_sf_keep.shape[1] == fold_topk
+                    and fold_sf_keep.shape[2] == hidden // 16
+                    and fold_rows_keep.stride(2) == 1
+                    and fold_sf_keep.stride(2) == 1
+                    and (m <= 1 or plane_row_bytes % 8 == 0)
+                    and (fold_topk <= 1 or plane_k_bytes % 8 == 0)
+                )
+            else:
+                fold_layout_ok = False
         else:
             fold_mode = "bf16_two" if x_prev.two_round else "bf16"
             fold_rows_keep = q
             fold_rows_addr = fold_rows_keep.data_ptr()
-            plane_row_bytes = fold_rows_keep.stride(0) * fold_rows_keep.element_size()
-            plane_k_bytes = fold_rows_keep.stride(1) * fold_rows_keep.element_size()
-            fold_layout_ok = (
-                0 < fold_topk <= 32
-                and fold_rows_keep.dtype == torch.bfloat16
-                and fold_rows_keep.stride(2) == 1
-                and (m <= 1 or plane_row_bytes % 16 == 0)
-                and (fold_topk <= 1 or plane_k_bytes % 16 == 0)
-            )
+            if fold_rows_keep.ndim == 3:
+                plane_row_bytes = fold_rows_keep.stride(0) * fold_rows_keep.element_size()
+                plane_k_bytes = fold_rows_keep.stride(1) * fold_rows_keep.element_size()
+                fold_layout_ok = (
+                    0 < fold_topk <= 32
+                    and fold_rows_keep.dtype == torch.bfloat16
+                    and fold_rows_keep.shape[0] >= m
+                    and fold_rows_keep.shape[2] == hidden
+                    and fold_rows_keep.stride(2) == 1
+                    and (m <= 1 or plane_row_bytes % 16 == 0)
+                    and (fold_topk <= 1 or plane_k_bytes % 16 == 0)
+                )
+            else:
+                fold_layout_ok = False
         if x_prev.topk_scores is not None:
             fold_scores_keep = x_prev.topk_scores.to(torch.float32).contiguous()
             fold_scores_addr = fold_scores_keep.data_ptr()
+            fold_layout_ok = (
+                fold_layout_ok
+                and fold_scores_keep.ndim == 2
+                and fold_scores_keep.shape[0] >= m
+                and fold_scores_keep.shape[1] >= fold_topk
+            )
         if x_prev.topk_indices is not None:
             fold_idx_keep = x_prev.topk_indices
             fold_idx_addr = fold_idx_keep.data_ptr()
-            idx_row_elems = fold_idx_keep.stride(0)
-            fold_idx_i32 = fold_idx_keep.dtype == torch.int32
             fold_layout_ok = (
                 fold_layout_ok
+                and fold_idx_keep.ndim == 2
+                and fold_idx_keep.shape[0] >= m
+                and fold_idx_keep.shape[1] >= fold_topk
                 and fold_idx_keep.stride(1) == 1
                 and fold_idx_keep.dtype in (torch.int32, torch.int64)
             )
+            if fold_idx_keep.ndim == 2:
+                idx_row_elems = fold_idx_keep.stride(0)
+                fold_idx_i32 = fold_idx_keep.dtype == torch.int32
         x_prev = x_prev.shared
     else:
         rows = getattr(x_prev, "rows", None)
@@ -825,6 +868,9 @@ def mhc_post_collapse_norm(
         and weight.data_ptr() % 32 == 0
         and out.data_ptr() % 32 == 0
         and x.data_ptr() % 32 == 0
+        and pre.data_ptr() % 16 == 0
+        and post.data_ptr() % 16 == 0
+        and comb.data_ptr() % 16 == 0
         and (
             fold_mode is None
             or (
@@ -931,6 +977,8 @@ def mhc_post_collapse_norm(
         scale_addr,
         0 if rows is None else rows.data_ptr(),
     )
+    if out_sq_buf is not None:
+        out_sq_buf[:m].copy_(res_out.float().square().sum(dim=-1))
     if quant:
         return res_out.view(m, mult, hidden), out, quantized
     return res_out.view(m, mult, hidden), out
