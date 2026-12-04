@@ -116,7 +116,13 @@ class MyLogitsProcessor(LogitsProcessor):
             logits[..., self.biased_word_id] = 0
 
 
-def tinyllama_logits_processor_test_harness(backend=None, **llm_kwargs):
+def _logits_processor_request() -> tuple[SamplingParams, str, list[int]]:
+    """Sampling params whose logits processor forces token "Z" every step.
+
+    Returns:
+        The sampling params, the output text they must produce, and the token
+        ids they must produce.
+    """
     tokenizer = TransformersTokenizer.from_pretrained(llama_model_path)
     biased_word_id = tokenizer.encode("Z", add_special_tokens=False)[-1]
     max_tokens = 6
@@ -124,15 +130,36 @@ def tinyllama_logits_processor_test_harness(backend=None, **llm_kwargs):
         max_tokens=max_tokens, logits_processor=MyLogitsProcessor(biased_word_id)
     )
 
+    # The biased token's decoded text (e.g. with or without a leading space)
+    # is tokenizer-specific, so derive the expected repeated-token output
+    # rather than hardcoding a particular tokenizer's rendering.
+    expected_token_ids = [biased_word_id] * max_tokens
+    return sampling_params, tokenizer.decode(expected_token_ids), expected_token_ids
+
+
+def check_logits_processor(llm: LLM) -> None:
+    """Check that a per-request logits processor steers every generation step.
+
+    The request's processor forces token "Z" at every step, so the output must
+    be exactly that token, ``max_tokens`` times: a fuzzy text match would pass
+    when one step skips the processor or the request stops early.
+
+    Args:
+        llm: An LLM of ``llama_model_path``.
+    """
+    sampling_params, expected_output, expected_token_ids = _logits_processor_request()
+    output = llm.generate(["A B C"], sampling_params=sampling_params)[0].outputs[0]
+    assert output.token_ids == expected_token_ids, output
+    assert output.text == expected_output, output
+
+
+def tinyllama_logits_processor_test_harness(backend=None, **llm_kwargs):
+    sampling_params, expected_output, _ = _logits_processor_request()
+
     prompts = ["A B C"]
     if llm_kwargs.get("enable_chunked_prefill", None):
         prompts[0] = prompts[0] * 256
         llm_kwargs["max_num_tokens"] = 256
-
-    # The biased token's decoded text (e.g. with or without a leading space)
-    # is tokenizer-specific, so derive the expected repeated-token output
-    # rather than hardcoding a particular tokenizer's rendering.
-    expected_output = tokenizer.decode([biased_word_id] * max_tokens)
 
     llm_test_harness(
         llama_model_path,
