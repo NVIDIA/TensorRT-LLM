@@ -6,6 +6,7 @@ import importlib.util
 import pathlib
 import unittest
 from collections import deque
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 try:
@@ -58,6 +59,16 @@ class OwnerWalkTests(unittest.TestCase):
 
             def reset_forward_hot_reload_state(self):
                 self.hist.zero_()
+
+        @dataclass
+        class DataclassOwner(state.ResettableForwardState):
+            buf: torch.Tensor
+
+            def reset_forward_hot_reload_state(self):
+                self.buf.zero_()
+
+        dc_owner = DataclassOwner(buf=torch.ones(2))
+        self.assertIn(dc_owner, state.registered_forward_state_owners())
 
         Helper = type("Helper", (), {"__module__": "_trtllm_forward_candidate_abc_123"})
         Step = type("Step", (), {"__module__": "tensorrt_llm._torch.example"})

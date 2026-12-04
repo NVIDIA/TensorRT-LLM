@@ -118,9 +118,11 @@ Calling `core.forward` here would recursively call the candidate itself.
 Optional `prepare(core)` and `cleanup(core)` functions own candidate-private
 scratch. Keep scratch in module globals or another candidate-owned object; do not
 overwrite permanent weights or model state. Top-level import must not run GPU
-collectives or mutate the model. `cleanup(core)` must only release local resources
-and must not enter collectives: normal worker shutdown is not a collective callback
-schedule. `prepare(core)` may enter coordinated collectives during installation.
+collectives or mutate the model. `cleanup(core)` must only release local resources and must not enter collectives:
+normal worker shutdown is not a collective callback schedule. `prepare(core)`
+must likewise perform rank-local work only (no inference collectives): all-rank
+consensus (`pre_warmup`) runs immediately after `prepare(core)` and state reset,
+before collective warmup/capture begins.
 Import required installed kernel packages normally;
 the first version transports one Python source file, not arbitrary dependency trees.
 It does not unload/replace already-registered native operators. Content-addressed
@@ -209,7 +211,7 @@ needs `STATELESS=1`:
 
 ```bash
 TLLM_FORWARD_HOT_RELOAD_ADAPTER=default TLLM_FORWARD_HOT_RELOAD_STATELESS=1 \
-  python examples/forward_hot_reload/gpu_check.py --model TinyLlama-1.1B-Chat-v1.0 --tp 2
+  python examples/forward_hot_reload/gpu_check.py --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 --tp 2
 ```
 
 ## Request state

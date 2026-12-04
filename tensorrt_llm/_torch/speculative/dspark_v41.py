@@ -61,6 +61,17 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         self._draft_updates_device = None
         self._draft_indices_device = None
 
+    def reset_forward_hot_reload_state(self) -> None:
+        """Clear managed draft page/residency caches alongside base DSpark rolling state."""
+        super().reset_forward_hot_reload_state()
+        self._draft_page_versions.clear()
+        self._draft_page_indices.clear()
+        self._draft_prepared_batch = None
+        self._managed_residency.clear()
+        self._chunking_ids.clear()
+        self._private_context_history.clear()
+        self._table_slots = None
+
     def _allocate_context_storage(self, rows: int, stages: int, window: int, head_dim: int) -> None:
         return None
 

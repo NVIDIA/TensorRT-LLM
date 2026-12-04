@@ -19,8 +19,9 @@ these methods. It must serialize lifecycle operations (fail may run concurrently
 and coordinate rank consensus before
 ``install`` and again before ``publish_ready``. Importing trusted source is not a
 sandbox: module top-level code must not mutate model state or enter collectives.
-Candidate ``prepare`` hooks run only during installation; ``cleanup`` hooks run
-during installation and ``close``.
+Candidate ``prepare`` hooks run only during installation and must be rank-local
+(no inference collectives: all-rank consensus runs via ``before_warmup`` before
+collective warmup/capture); ``cleanup`` hooks run during installation and ``close``.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ import threading
 import uuid
 from dataclasses import dataclass
 from types import FunctionType, MethodType, ModuleType
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 
 __all__ = ["Candidate", "ForwardHotReload", "ForwardHotReloadAdapter", "KV_COMPATIBLE_ATTR"]
 
@@ -172,31 +173,34 @@ def _check_signature(baseline: inspect.Signature, replacement: inspect.Signature
                 raise ValueError("Candidate forward must preserve baseline variadic arguments")
     has_var_positional = any(item.kind == parameter.VAR_POSITIONAL for item in original)
     has_var_keyword = any(item.kind == parameter.VAR_KEYWORD for item in original)
-    baseline_kw_names = {
-        item.name
-        for item in original
-        if item.kind in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY)
+    baseline_pos_or_kw_names = {
+        item.name for item in original if item.kind == parameter.POSITIONAL_OR_KEYWORD
     }
-    if has_var_keyword:
+    if has_var_keyword or has_var_positional:
         replacement_pos_or_kw = [
             (index, item)
             for index, item in enumerate(replacement.parameters.values())
             if item.kind == parameter.POSITIONAL_OR_KEYWORD
         ]
+        baseline_kw_only_names = {
+            item.name for item in original if item.kind == parameter.KEYWORD_ONLY
+        }
         max_baseline_pos = sum(
             item.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
             for item in original
         )
         for index, item in replacement_pos_or_kw:
-            if item.name in baseline_kw_names:
+            if item.name in baseline_pos_or_kw_names:
                 continue
-            if index < max_baseline_pos or has_var_positional:
+            can_pass_as_kw = has_var_keyword or item.name in baseline_kw_only_names
+            can_pass_at_pos = index < max_baseline_pos or has_var_positional
+            if can_pass_as_kw and can_pass_at_pos:
                 probe_args = [object() for _ in range(index + 1)]
                 try:
                     replacement.bind(*probe_args, **{item.name: object()})
                 except TypeError as error:
                     raise ValueError(
-                        "Candidate forward introduces a positional parameter that collides with **kwargs"
+                        "Candidate forward introduces a positional parameter that collides with keyword arguments"
                     ) from error
     for include_optional in (False, True):
         selected = [
@@ -395,7 +399,7 @@ class ForwardHotReload:
         if note is not None:
             note(step)
 
-    def publish_ready(self) -> dict[str, str | None]:
+    def publish_ready(self) -> dict[str, Any]:
         """Publish the installed version only after every rank captures safely."""
         with self._state_lock:
             self._require("CAPTURING")
@@ -470,10 +474,10 @@ class ForwardHotReload:
                 self._error = str(error)
             self._state = "FAILED"
 
-    def status(self) -> dict[str, str | None]:
-        """Return published and installed versions with the local stage/error."""
+    def status(self) -> dict[str, Any]:
+        """Return published and installed versions with the local stage/error and optional kv_cache report."""
         with self._state_lock:
-            status = {
+            status: dict[str, Any] = {
                 "state": self._state,
                 "active_version": self._active_version,
                 "installed_version": self._installed_version,

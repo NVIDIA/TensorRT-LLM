@@ -59,6 +59,8 @@ class RequestQueueItem:
     # See ``PyExecutor.control_action``.
     control_requires_drain: bool = True
     control_id: Optional[str] = None
+    control_strict_transfer_drain: bool = False
+    control_handler: Optional[str] = None
     # Payload for profile-control items. Populated only when
     # ``is_profile_start_request`` is true; contains the ``output_dir``,
     # ``num_steps``, ``start_step``, and ``activities`` that every rank
@@ -332,13 +334,20 @@ class ExecutorRequestQueue:
 
     def enqueue_control_request(self,
                                 drain: bool = True,
-                                control_id: Optional[str] = None):
+                                control_id: Optional[str] = None,
+                                *,
+                                strict_transfer_drain: bool = False,
+                                handler: Optional[str] = None):
         """Enqueue a control-action sentinel. See ``PyExecutor.control_action``."""
         with self.enqueue_lock:
             self.request_queue.put(
-                RequestQueueItem(id=CONTROL_REQUEST_ID,
-                                 control_requires_drain=drain,
-                                 control_id=control_id))
+                RequestQueueItem(
+                    id=CONTROL_REQUEST_ID,
+                    control_requires_drain=drain,
+                    control_id=control_id,
+                    control_strict_transfer_drain=strict_transfer_drain,
+                    control_handler=handler,
+                ))
 
     def enqueue_profile_start_request(self, profile_config: dict):
         """Enqueue a profile-start control item that is broadcasted to

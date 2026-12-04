@@ -169,19 +169,39 @@ class SessionTests(unittest.TestCase):
             with self.subTest(source=source), self.assertRaises(ValueError):
                 self.stage(source, session)
 
-        def variadic(core, value, /, *args, **kwargs):
+        def variadic(core, value, *args, **kwargs):
             return value
 
         self.core.forward = types.MethodType(variadic, self.core)
         var_session = runtime.ForwardHotReload(self.adapter)
-        for source in (
-            b"def forward(core, value, extra=0, *args, **kwargs): return value\n",
-            b"def forward(core, renamed=0, *args, **kwargs): return renamed\n",
-        ):
-            with self.subTest(source=source), self.assertRaises(ValueError):
-                self.stage(source, var_session)
+        with self.assertRaises(ValueError):
+            self.stage(
+                b"def forward(core, value, extra=0, *args, **kwargs): return value\n", var_session
+            )
         self.stage(b"def forward(core, *args, **kwargs): return args[0]\n", var_session)
         var_session.abort_prepare()
+
+        def posonly(core, value, /, *args, **kwargs):
+            return value
+
+        self.core.forward = types.MethodType(posonly, self.core)
+        pos_session = runtime.ForwardHotReload(self.adapter)
+        with self.assertRaises(ValueError):
+            self.stage(
+                b"def forward(core, renamed=0, *args, **kwargs): return renamed\n", pos_session
+            )
+
+        def kwonly(core, *args, option=0, **kwargs):
+            return option
+
+        self.core.forward = types.MethodType(kwonly, self.core)
+        kw_session = runtime.ForwardHotReload(self.adapter)
+        with self.assertRaises(ValueError):
+            self.stage(b"def forward(core, option=0, *args, **kwargs): return option\n", kw_session)
+        self.stage(
+            b"def forward(core, *args, **kwargs): return kwargs.get('option', 0)\n", kw_session
+        )
+        kw_session.abort_prepare()
         self.activate(
             b"def forward(core, value, /, bias=4, *, scale=2, **kwargs):\n"
             b"    return value + bias + scale + sum(kwargs.values())\n",

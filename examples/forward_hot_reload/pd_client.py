@@ -10,8 +10,9 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from typing import Any, Callable
 
 
 class ExperimentIngress:
@@ -119,13 +120,26 @@ def reload_pd(endpoints, ingress, candidates=None, *, operation_id=None, timeout
     }
     # A P request must no longer be able to submit a late D half when gates close.
     ingress.quiesce()
-    holders = []
+    holders: set[str] = set()
+    hold_lock = threading.Lock()
+    aborted = threading.Event()
+    abort_reason = [f"PD hot reload {operation_id} failed"]
 
-    def hold(name, endpoint):
+    def hold(name: str, endpoint: Callable[..., dict[str, Any]]) -> dict[str, Any]:
         result = endpoint("forward_hot_reload_hold", operation_id=operation_id)
         if result["state"] != "HELD" or result.get("transaction_id") != operation_id:
             raise RuntimeError("Worker did not acknowledge the held transaction")
-        holders.append(name)
+        late_abort = False
+        with hold_lock:
+            if aborted.is_set():
+                late_abort = True
+            else:
+                holders.add(name)
+        if late_abort:
+            try:
+                endpoint("forward_hot_reload_fence", reason=abort_reason[0])
+            except BaseException:
+                pass
         return result
 
     try:
@@ -188,8 +202,32 @@ def reload_pd(endpoints, ingress, candidates=None, *, operation_id=None, timeout
                 raise RuntimeError(f"{name} did not acknowledge release")
     except BaseException as error:
         reason = f"PD hot reload {operation_id} failed: {type(error).__name__}: {error}"
+        with hold_lock:
+            abort_reason[0] = reason
+            aborted.set()
+            to_fence = set(holders)
+            unconfirmed = [name for name in endpoints if name not in to_fence]
 
-        def fence(endpoint):
+        def check_holder(name: str) -> bool:
+            try:
+                status = endpoints[name]("forward_hot_reload_status")
+            except BaseException:
+                return False
+            return (
+                status.get("state") == "HELD" or status.get("control_phase") == "HELD"
+            ) and status.get("transaction_id") == operation_id
+
+        if unconfirmed:
+            try:
+                matched = _parallel(
+                    {name: lambda name=name: check_holder(name) for name in unconfirmed},
+                    min(timeout_s, 30.0),
+                )
+                to_fence.update(name for name, is_ours in matched.items() if is_ours)
+            except BaseException:
+                pass
+
+        def fence(endpoint: Callable[..., Any]) -> str | None:
             try:
                 endpoint("forward_hot_reload_fence", reason=reason)
                 return None
@@ -199,10 +237,10 @@ def reload_pd(endpoints, ingress, candidates=None, *, operation_id=None, timeout
         try:
             failures = (
                 _parallel(
-                    {name: lambda name=name: fence(endpoints[name]) for name in holders},
+                    {name: lambda name=name: fence(endpoints[name]) for name in sorted(to_fence)},
                     timeout_s,
                 )
-                if holders
+                if to_fence
                 else {}
             )
         except BaseException as fence_error:
@@ -214,49 +252,62 @@ def reload_pd(endpoints, ingress, candidates=None, *, operation_id=None, timeout
     return dict(state="READY", operation_id=operation_id, versions=versions, groups=released)
 
 
-def rpc_endpoint(connection_file, timeout_s=900):
-    """Build a bounded RPC callable that keeps one client connection between calls.
+class _RpcEndpoint:
+    """Callable RPC endpoint that keeps one client connection and supports explicit close()."""
 
-    Creating an RPCClient waits about 0.4 s for its event loop and response reader, so a
-    hot reload's hold, install, release and status would pay it inside the ingress pause.
-    The kept client is dropped after any failed call (the next call connects afresh). A call
-    made while another is still running (a fence or status during an install) gets its own
-    client.
-    """
-    connection = json.loads(Path(connection_file).read_text())
-    kept = []
-    lock = threading.Lock()
+    def __init__(self, connection_file: str | Path, timeout_s: float = 900) -> None:
+        self._connection = json.loads(Path(connection_file).read_text())
+        self._timeout_s = timeout_s
+        self._kept: list[Any] = []
+        self._lock = threading.Lock()
 
-    def connect():
+    def _connect(self) -> Any:
         from tensorrt_llm.executor.rpc import RPCClient
 
         return RPCClient(
-            connection["address"],
-            hmac_key=bytes.fromhex(connection["hmac_key_hex"]),
-            timeout=timeout_s,
+            self._connection["address"],
+            hmac_key=bytes.fromhex(self._connection["hmac_key_hex"]),
+            timeout=self._timeout_s,
         )
 
-    def call(method, **kwargs):
-        if not lock.acquire(blocking=False):
-            client = connect()
+    def __call__(self, method: str, **kwargs: Any) -> Any:
+        if not self._lock.acquire(blocking=False):
+            client = self._connect()
             try:
                 return getattr(client, method)(**kwargs).remote()
             finally:
                 client.close()
         try:
-            if not kept:
-                kept.append(connect())
-            client = kept[0]
+            if not self._kept:
+                self._kept.append(self._connect())
+            client = self._kept[0]
             try:
                 return getattr(client, method)(**kwargs).remote()
             except BaseException:
-                kept.clear()
+                self._kept.clear()
                 client.close()
                 raise
         finally:
-            lock.release()
+            self._lock.release()
 
-    return call
+    def close(self) -> None:
+        with self._lock:
+            while self._kept:
+                self._kept.pop().close()
+
+    def __enter__(self) -> "_RpcEndpoint":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+
+def rpc_endpoint(connection_file: str | Path, timeout_s: float = 900) -> _RpcEndpoint:
+    """Build a bounded RPC callable that keeps one client connection between calls.
+
+    Call ``endpoint.close()`` (or use it as a context manager) when done.
+    """
+    return _RpcEndpoint(connection_file, timeout_s=timeout_s)
 
 
 def main():
@@ -288,13 +339,18 @@ def main():
     candidates = {name: Path(path).read_bytes() for name, path in paths.items()}
     if args.action == "restore" and candidates:
         parser.error("restore does not accept candidates")
-    result = reload_pd(
-        {name: rpc_endpoint(path, args.timeout) for name, path in groups.items()},
-        ingress,
-        candidates if args.action == "install" else None,
-        operation_id=args.operation_id,
-        timeout_s=args.timeout,
-    )
+    with ExitStack() as stack:
+        endpoints = {
+            name: stack.enter_context(rpc_endpoint(path, args.timeout))
+            for name, path in groups.items()
+        }
+        result = reload_pd(
+            endpoints,
+            ingress,
+            candidates if args.action == "install" else None,
+            operation_id=args.operation_id,
+            timeout_s=args.timeout,
+        )
     print(json.dumps(result, indent=2))
 
 

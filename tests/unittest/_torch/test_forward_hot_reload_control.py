@@ -160,7 +160,7 @@ class Worker:
     def _run(self):
         while (control_id := self.commands.get()) is not None:
             try:
-                self.controller.execute_safe_point(control_id[len(control.CONTROL_PREFIX) :])
+                self.controller.execute_safe_point(control_id)
             except Exception:
                 pass
 
@@ -514,7 +514,7 @@ class StartupAndTransportTests(unittest.TestCase):
         self.assertEqual(clean_args.env_overrides, {name: "" for name in control.STARTUP_ENV})
 
     def test_startup_collectives(self):
-        """Disabled ranks run no collective; enabled ranks agree on config and factory outcome."""
+        """All ranks agree on startup config; enabled ranks agree on factory outcome before Dup."""
 
         def comm(*peer_values):
             gathered = iter(peer_values)
@@ -523,9 +523,16 @@ class StartupAndTransportTests(unittest.TestCase):
                 Dup=lambda: "duplicated",
             )
 
-        # Disabled ranks run no collective.
-        with patch.dict(os.environ, {"TLLM_FORWARD_HOT_RELOAD_STATELESS": "1"}, clear=True):
-            self.assertIsNone(control.initialize_worker_reload_control(object(), comm()))
+        # All-disabled ranks agree on startup config and return None without factory/Dup.
+        disabled_env = {"TLLM_FORWARD_HOT_RELOAD_STATELESS": "1"}
+        disabled_cfg = tuple(disabled_env.get(name, "") for name in control.STARTUP_ENV)
+        with patch.dict(os.environ, disabled_env, clear=True):
+            self.assertIsNone(
+                control.initialize_worker_reload_control(object(), comm(disabled_cfg))
+            )
+            # Disabled rank vs enabled peer raises instead of deadlocking.
+            with self.assertRaisesRegex(RuntimeError, "differs across ranks"):
+                control.initialize_worker_reload_control(object(), comm(("default", "", "", "")))
         enabled = {control.ADAPTER_ENV: "host:factory"}
         config = tuple(enabled.get(name, "") for name in control.STARTUP_ENV)
         with (
@@ -576,11 +583,17 @@ class StartupAndTransportTests(unittest.TestCase):
             transport.exchange("prepare", True, time.monotonic() + 0.01)
         # A peer waits past the shared deadline for rank 0's final broadcast.
         message = dict(operation_id="op", phase="published", value=[True, True])
-        threading.Timer(0.2, boxes[1, 0, 1].put, args=(message,)).start()
-        transport = control.MPIControlTransport(MailboxComm(1, boxes), 1, 2, "op")
-        self.assertEqual(
-            transport.exchange("published", True, time.monotonic() + 0.05), [True, True]
-        )
+        timer = threading.Timer(0.2, boxes[1, 0, 1].put, args=(message,))
+        timer.start()
+        try:
+            transport = control.MPIControlTransport(MailboxComm(1, boxes), 1, 2, "op")
+            self.assertEqual(
+                transport.exchange("published", True, time.monotonic() + 0.05), [True, True]
+            )
+        finally:
+            timer.cancel()
+            timer.join(2)
+            self.assertFalse(timer.is_alive())
 
 
 class Owner:
@@ -778,18 +791,13 @@ class KeepPrefixCacheTests(unittest.TestCase):
         executor = make_executor()
         self.manager = executor.kv_cache_manager = FakeManagerV2(blocker)
 
-        def scrub_every_pool(method):
-            @functools.wraps(method)
-            def wrapper(engine, resources):
-                method(engine, resources)
-                EVENTS.append("scrub-every-pool")
-
-            return wrapper
-
         class Engine(SimpleNamespace):
-            @scrub_every_pool
-            def warmup(self, resources):
+            def warmup_without_kv_cleanup(self, resources):
                 EVENTS.append("capture")
+
+            def warmup(self, resources):
+                self.warmup_without_kv_cleanup(resources)
+                EVENTS.append("scrub-every-pool")
 
         fields = {k: v for k, v in vars(executor.model_engine).items() if k != "warmup"}
         executor.model_engine = Engine(**fields)
@@ -867,8 +875,7 @@ class KeepPrefixCacheTests(unittest.TestCase):
                 if name == "scope start":
                     self.manager.begin_forward_hot_reload_keep_cache = raises
                 elif name == "warmup":
-                    raises.__wrapped__ = raises
-                    type(adapter.engine).warmup = raises
+                    adapter.engine.warmup_without_kv_cleanup = raises
                 else:
                     self.manager.end_forward_hot_reload_keep_cache = raises
                 with self.assertRaisesRegex(RuntimeError, "boom"):
@@ -904,7 +911,6 @@ class ExecutorHookTests(unittest.TestCase):
             PY_EXECUTOR,
             "PyExecutor",
             "_handle_control_request",
-            CONTROL_PREFIX=control.CONTROL_PREFIX,
             transfers_idle=state.transfers_idle,
             torch=SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: EVENTS.append("cuda"))),
             logger=SimpleNamespace(debug=lambda message: None),
@@ -914,7 +920,10 @@ class ExecutorHookTests(unittest.TestCase):
         executor = SimpleNamespace(
             control_requests=[
                 SimpleNamespace(
-                    control_requires_drain=True, control_id=control.CONTROL_PREFIX + "op"
+                    control_requires_drain=True,
+                    control_id="op",
+                    control_strict_transfer_drain=True,
+                    control_handler=control.CONTROL_HANDLER,
                 )
             ],
             active_requests=[],
@@ -926,10 +935,12 @@ class ExecutorHookTests(unittest.TestCase):
             _control_drain_ready=lambda transfers, connector: True,
             _dist_size=lambda dist, name: 2,
             _retire_inflight_batch_for_control=lambda: EVENTS.append("retire"),
-            _synchronize_forward_hot_reload=lambda: EVENTS.append("sync"),
-            _forward_hot_reload=SimpleNamespace(
-                execute_safe_point=lambda op: EVENTS.append((op, threading.get_ident()))
-            ),
+            _control_handlers={
+                control.CONTROL_HANDLER: lambda op: (
+                    EVENTS.append("sync"),
+                    EVENTS.append((op, threading.get_ident())),
+                )
+            },
             # Past the generic transfer deadline, a reload still waits for PD owners.
             async_transfer_manager=SimpleNamespace(has_any_inflight_requests=lambda: True),
         )
@@ -1018,6 +1029,11 @@ class ExecutorHookTests(unittest.TestCase):
                     release(executor)
                 self.assertEqual(EVENTS, ["close"])
                 self.assertIs(retained[id(executor)], executor)
+                # A subsequent successful close retry removes the executor from retained.
+                reload_control.close = lambda: EVENTS.append("close-retry")
+                self.assertTrue(release(executor))
+                self.assertNotIn(id(executor), retained)
+                self.assertIsNone(executor._forward_hot_reload)
             else:
                 self.assertTrue(release(executor))
                 self.assertEqual(EVENTS, ["close", "graphs", "kv"])

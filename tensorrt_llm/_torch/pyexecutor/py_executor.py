@@ -1925,6 +1925,7 @@ class PyExecutor:
         # and race on the shared communicator, consuming the wrong ACKs.
         self._sleep_wakeup_lock = threading.Lock()
         self._forward_hot_reload = None
+        self._control_handlers: dict[str, Callable[[Optional[str]], None]] = {}
 
         # enable_packed_sync: pack the per-iteration attention-DP votes of
         # the disaggregated loops into two fixed-width int64 tensor
@@ -2534,6 +2535,10 @@ class PyExecutor:
                                and not self._disable_mpi else None)
                 self._forward_hot_reload = initialize_worker_reload_control(
                     self, reload_comm)
+                if self._forward_hot_reload is not None:
+                    self._control_handlers["forward_hot_reload"] = (
+                        self._run_forward_hot_reload_safe_point
+                    )
                 if self.dist.pp_size > 1:
                     self.executed_batch_queue: Queue[BatchStatePP] = Queue(
                         maxsize=self.num_micro_batches)
@@ -3218,7 +3223,14 @@ class PyExecutor:
             # Failed device work may still reference graph-backed resources.
             _failed_forward_hot_reload_executors[id(self)] = self
             raise
+        _failed_forward_hot_reload_executors.pop(id(self), None)
+        getattr(self, "_control_handlers", {}).pop("forward_hot_reload", None)
         self._forward_hot_reload = None
+
+    def _run_forward_hot_reload_safe_point(
+            self, control_id: Optional[str]) -> None:
+        self._synchronize_forward_hot_reload()
+        self._forward_hot_reload.execute_safe_point(control_id or "")
 
     @staticmethod
     def _shutdown_resource_managers(managers) -> None:
@@ -8419,12 +8431,11 @@ class PyExecutor:
             f"This may indicate a race condition or improper control request handling."
         )
 
-        from .forward_hot_reload import CONTROL_PREFIX
         from .forward_hot_reload_state import transfers_idle
 
         pending = self.control_requests[0]
-        is_reload = (getattr(pending, "control_id", None)
-                     or "").startswith(CONTROL_PREFIX)
+        strict_transfer_drain = bool(
+            getattr(pending, "control_strict_transfer_drain", False))
 
         # Under disaggregated serving a context-only request leaves both queues
         # the moment its forward ends: start_transfer() frees its scheduler slot
@@ -8446,7 +8457,7 @@ class PyExecutor:
         if pending.control_requires_drain:
             drained = self._control_drain_ready(transfers_in_flight,
                                                 connector_pending)
-            if is_reload:
+            if strict_transfer_drain:
                 drained = drained and transfers_idle(self)
             if (self.enable_attention_dp and self.dist.world_size != 1
                     or self._dist_size(self.dist, "tp_size") > 1):
@@ -8478,13 +8489,13 @@ class PyExecutor:
         self._retire_inflight_batch_for_control()
         self.control_requests.pop(0)
         control_id = getattr(pending, "control_id", None)
-        if is_reload:
-            self._synchronize_forward_hot_reload()
-            # Install and recapture run on this thread and can take a while.
+        handler_name = getattr(pending, "control_handler", None)
+        handler = (getattr(self, "_control_handlers", {}).get(handler_name)
+                   if handler_name else None)
+        if handler is not None:
             detector = getattr(self, "hang_detector", None)
             with detector.pause() if detector is not None else nullcontext():
-                self._forward_hot_reload.execute_safe_point(
-                    control_id[len(CONTROL_PREFIX):])
+                handler(control_id)
             return
         self._active_control_id = control_id
         pending_abort = self._pop_sleep_wakeup_abort(control_id,

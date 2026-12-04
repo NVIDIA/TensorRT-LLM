@@ -16,13 +16,18 @@ returns that object's owner, or None. Whether every request-state tensor of a
 model has an owner is checked by the model family's ownership tests, not here.
 """
 
+from __future__ import annotations
+
 import weakref
 from collections import deque
+from collections.abc import Callable, Iterable, Iterator
+from typing import Any
 
-# Every owner built in this process (weak: an owner lives as long as its holder).
-_OWNERS = weakref.WeakSet()
+# Every owner built in this process, keyed by identity so unhashable owners
+# (e.g. ordinary dataclasses with __hash__ = None) still register cleanly.
+_OWNERS: dict[int, weakref.ref[object]] = {}
 # Callables object -> owner or None, registered by model families.
-_PROVIDERS = []
+_PROVIDERS: list[Callable[[Any], Any]] = []
 
 _OWNER_HOOK = "reset_forward_hot_reload_state"
 
@@ -36,35 +41,36 @@ class ResettableForwardState:
     the ownership audit; by default the tensors among its own attributes.
     """
 
-    def __new__(cls, *args, **kwargs):
+    def __new__(cls, *args: Any, **kwargs: Any) -> ResettableForwardState:
         owner = super().__new__(cls)
-        _OWNERS.add(owner)  # registered at construction
+        key = id(owner)
+        _OWNERS[key] = weakref.ref(owner, lambda _ref, k=key: _OWNERS.pop(k, None))
         return owner
 
     def reset_forward_hot_reload_state(self) -> None:
         raise NotImplementedError
 
-    def forward_state_tensors(self):
+    def forward_state_tensors(self) -> tuple[Any, ...]:
         return tuple(_tensors_in(vars(self).values()))
 
 
-def register_forward_state_provider(provider) -> None:
+def register_forward_state_provider(provider: Callable[[Any], Any]) -> None:
     """``provider(obj) -> owner or None``: the owner of state ``obj`` keeps as plain attributes."""
     if provider not in _PROVIDERS:
         _PROVIDERS.append(provider)
 
 
-def registered_forward_state_owners():
+def registered_forward_state_owners() -> list[object]:
     """Every live owner built in this process (reachable or not)."""
-    return list(_OWNERS)
+    return [owner for ref in list(_OWNERS.values()) if (owner := ref()) is not None]
 
 
-def _is_owner(obj) -> bool:
+def _is_owner(obj: Any) -> bool:
     # Class lookup only: reading an instance attribute could run a property.
     return not isinstance(obj, type) and callable(getattr(type(obj), _OWNER_HOOK, None))
 
 
-def _children(obj, torch, skip=()):
+def _children(obj: Any, torch: Any, skip: tuple[type, ...] = ()) -> list[Any] | tuple[Any, ...]:
     if isinstance(obj, skip):
         # The engine's ModelConfig: configuration, plus per-step handles the engine injects
         # (spec metadata, its draft worker), which their own owners reset.
@@ -88,14 +94,14 @@ def _children(obj, torch, skip=()):
     return ()
 
 
-def _walk_stop_types():
+def _walk_stop_types() -> tuple[type, ...]:
     """Types whose instances the owner walk does not enter (imported lazily)."""
     from tensorrt_llm._torch.model_config import ModelConfig
 
     return (ModelConfig,)
 
 
-def forward_state_owners(root, exclude=()):
+def forward_state_owners(root: Any, exclude: Iterable[Any] = ()) -> list[Any]:
     """Owners reachable from ``root`` through module and object attributes, in walk order.
 
     An owner is any reachable object whose class implements
@@ -108,9 +114,11 @@ def forward_state_owners(root, exclude=()):
 
     stop_types = _walk_stop_types()
     stop = {id(item) for item in exclude}
-    seen, found, owners = set(), set(), []
+    seen: set[int] = set()
+    found: set[int] = set()
+    owners: list[Any] = []
 
-    def add(owner):
+    def add(owner: Any) -> None:
         if id(owner) not in found and id(owner) not in stop:
             found.add(id(owner))
             owners.append(owner)
@@ -131,7 +139,7 @@ def forward_state_owners(root, exclude=()):
     return owners
 
 
-def forward_state_tensors(owner):
+def forward_state_tensors(owner: Any) -> tuple[Any, ...]:
     """The tensors an owner resets (its own attributes unless it says otherwise)."""
     tensors = getattr(owner, "forward_state_tensors", None)
     if callable(tensors):
@@ -139,7 +147,7 @@ def forward_state_tensors(owner):
     return tuple(_tensors_in(vars(owner).values()))
 
 
-def _tensors_in(values):
+def _tensors_in(values: Iterable[Any]) -> Iterator[Any]:
     import torch
 
     stack = list(values)
@@ -153,13 +161,13 @@ def _tensors_in(values):
             stack.extend(value)
 
 
-def reset_forward_state(owners) -> None:
+def reset_forward_state(owners: Iterable[Any]) -> None:
     """Reset each owner in place (drained, synchronized, under inference mode)."""
     for owner in owners:
         owner.reset_forward_hot_reload_state()
 
 
-def transfers_idle(executor) -> bool:
+def transfers_idle(executor: Any) -> bool:
     """Rank-local ownership check; the executor performs the rank agreement."""
     disagg = getattr(executor, "disagg", None)
     if disagg is not None and disagg.has_retiring_gen_receives:

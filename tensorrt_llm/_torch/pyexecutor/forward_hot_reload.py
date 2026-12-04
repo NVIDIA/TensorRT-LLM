@@ -7,16 +7,18 @@ thread with its existing CUDA stream and inference communicator. The independent
 control communicator only carries bounded point-to-point consensus messages.
 """
 
+from __future__ import annotations
+
 import hashlib
 import importlib
 import os
 import threading
 import time
 from collections import OrderedDict
-from typing import Callable
+from typing import Any, Callable
 
 RESULT_HISTORY_SIZE = 128
-CONTROL_PREFIX = "forward-hot-reload:"
+CONTROL_HANDLER = "forward_hot_reload"
 ADAPTER_ENV = "TLLM_FORWARD_HOT_RELOAD_ADAPTER"
 # Host opt-in (default off): keep the prefix cache across installs of candidates
 # that declare FORWARD_HOT_RELOAD_KV_COMPATIBLE = True.
@@ -100,7 +102,7 @@ class _PhaseClock:
 PHASES = _PhaseClock()
 
 
-def propagate_startup_environment(llm_args):
+def propagate_startup_environment(llm_args: Any) -> None:
     """Carry host opt-in through worker arguments, including reused MPI pools."""
     if llm_args is None:
         return
@@ -485,9 +487,8 @@ class DecoderAdapter:
             getattr(self.executor, "draft_kv_cache_manager", None) is not None
         ):
             return "a separate draft KV cache is not covered"
-        warmup = getattr(type(self.engine), "warmup", None)
-        if not callable(getattr(warmup, "__wrapped__", None)):
-            return "engine warmup lacks the undecorated body"
+        if not callable(getattr(self.engine, "warmup_without_kv_cleanup", None)):
+            return "engine lacks warmup_without_kv_cleanup"
         return manager.forward_hot_reload_keep_cache_support()
 
     def begin_install(self, *, kv_compatible):
@@ -595,10 +596,9 @@ class DecoderAdapter:
                     allgather(self._keep_cache_error)
                 raise RuntimeError(self._keep_cache_error)
             manager.arm_forward_hot_reload_keep_cache(allgather)
-            # ModelEngine.warmup without warmup_with_kv_cache_cleanup: that
-            # decorator zero-fills every pool, including cached pages. The
-            # scope zeroes the pages the dummies used instead.
-            type(self.engine).warmup.__wrapped__(self.engine, self.executor.resource_manager)
+            # Run warmup without the full-pool KV scrub; the keep-cache scope
+            # zeroes only the dummy pages used during warmup and graph capture.
+            self.engine.warmup_without_kv_cleanup(self.executor.resource_manager)
         except BaseException:
             # The install fences; close the scope without zeroing so its error stays.
             self._keep_cache_manager = None
@@ -849,7 +849,10 @@ class WorkerReloadControl:
                 self._operation_id, self._phase = operation_id, "DRAINING"
             try:
                 executor.executor_request_queue.enqueue_control_request(
-                    drain=True, control_id=CONTROL_PREFIX + operation_id
+                    drain=True,
+                    control_id=operation_id,
+                    strict_transfer_drain=True,
+                    handler=CONTROL_HANDLER,
                 )
                 # The drain and the install each get timeout_s.
                 if not done.wait(self.timeout_s) and not (
@@ -885,7 +888,7 @@ class WorkerReloadControl:
                         if self._phase != "FAILED":
                             self._phase = "HELD" if self._held_transaction else "READY"
 
-    def execute_safe_point(self, operation_id):
+    def execute_safe_point(self, operation_id: str) -> None:
         executor = self.executor
         deadline = time.monotonic() + self.timeout_s
         pending = self._pending if executor.dist.rank == 0 else None
@@ -922,9 +925,11 @@ class WorkerReloadControl:
                     if self._held_transaction
                     else ("RELEASING" if executor.dist.rank == 0 else "READY")
                 )
-            # Publish transaction ownership on every rank before rank zero
-            # acknowledges the operation or admits the next control command.
+            # Publish transaction ownership on every rank, then wait for every
+            # peer's terminal receipt before rank zero acknowledges the RPC or
+            # reopens admission.
             transport.exchange("published", self.status(), deadline)
+            transport.exchange("acked", True, deadline)
             if pending:
                 pending[2]["result"] = result
         except BaseException as error:
@@ -939,12 +944,12 @@ class WorkerReloadControl:
                 pending[1].set()
 
 
-def _metric(metrics, name):
+def _metric(metrics: dict[str, Any] | None, name: str) -> Any:
     """A timing metric the engine recorded (``timing_metric``), or None."""
     return metrics.get(name) if metrics is not None else None
 
 
-def create_worker_reload_control(executor):
+def create_worker_reload_control(executor: Any) -> WorkerReloadControl | None:
     """Resolve the host startup opt-in; candidates cannot choose this factory."""
     specification = os.environ.get(ADAPTER_ENV)
     if not specification:
@@ -967,20 +972,20 @@ def create_worker_reload_control(executor):
     return WorkerReloadControl(executor, adapter)
 
 
-def initialize_worker_reload_control(executor, comm=None):
+def initialize_worker_reload_control(executor: Any, comm: Any = None) -> WorkerReloadControl | None:
     """Agree startup configuration and factory failures before communicator Dup.
 
-    Disabled workers return before any collective: propagate_startup_environment
-    gives every rank the same opt-in. Enabled ranks check that their startup
-    options agree. No candidate or GPU lifecycle runs in these startup exchanges.
+    Every rank participates in the startup configuration exchange so disabled
+    and enabled ranks fail cleanly on mismatch rather than stalling. No
+    candidate or GPU lifecycle runs in these startup exchanges.
     """
     config = tuple(os.environ.get(name, "") for name in STARTUP_ENV)
-    if not config[0]:
-        return None
     if comm is not None:
         configurations = comm.allgather(config)
         if any(item != configurations[0] for item in configurations):
             raise RuntimeError("Forward hot reload startup configuration differs across ranks")
+    if not config[0]:
+        return None
     control, error = None, None
     try:
         control = create_worker_reload_control(executor)
