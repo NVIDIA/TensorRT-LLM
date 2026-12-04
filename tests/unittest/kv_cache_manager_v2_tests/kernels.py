@@ -19,6 +19,7 @@ import os
 import struct
 import sys
 import threading
+import time
 from collections.abc import Sequence
 from functools import lru_cache
 from importlib.util import find_spec
@@ -311,13 +312,36 @@ class _BatchScratchSlot:
         self.host_ptr = 0
         self.dev_ptr = 0
         self.event = _unwrap(drv.cuEventCreate(drv.CUevent_flags.CU_EVENT_DISABLE_TIMING))
-        self._alloc(initial_bytes)
+        try:
+            self._alloc(initial_bytes)
+        except BaseException:
+            self.close()
+            raise
 
     def _alloc(self, num_bytes: int) -> None:
         cap = max(num_bytes, 256 << 10)
-        self.host_ptr = int(_unwrap(drv.cuMemAllocHost(cap)))
-        self.dev_ptr = int(_unwrap(drv.cuMemAlloc(cap)))
+        host_ptr = int(_unwrap(drv.cuMemAllocHost(cap)))
+        try:
+            dev_ptr = int(_unwrap(drv.cuMemAlloc(cap)))
+        except BaseException:
+            drv.cuMemFreeHost(host_ptr)
+            raise
+        self.host_ptr = host_ptr
+        self.dev_ptr = dev_ptr
         self.capacity = cap
+
+    def close(self) -> None:
+        host_ptr, dev_ptr, event = self.host_ptr, self.dev_ptr, self.event
+        self.host_ptr = 0
+        self.dev_ptr = 0
+        self.capacity = 0
+        self.event = None
+        if host_ptr:
+            drv.cuMemFreeHost(host_ptr)
+        if dev_ptr:
+            drv.cuMemFree(dev_ptr)
+        if event is not None:
+            drv.cuEventDestroy(event)
 
     def ensure(self, num_bytes: int) -> None:
         if num_bytes <= self.capacity:
@@ -342,35 +366,77 @@ class _BatchScratchSlot:
         return False
 
 
-_BATCH_SCRATCH_LOCK = threading.Lock()
+_BATCH_SCRATCH_COND = threading.Condition()
 _BATCH_SCRATCH_POOL: list[_BatchScratchSlot] = []
 _BATCH_ARG_TYPES = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32)
 _MAX_BATCH_SLEEP_NS = 1_000_000
 _MAX_SCRATCH_SLOTS = 8
 _NUM_SCRATCH_SLOTS = 0
+_SCRATCH_WAIT_TIMEOUT_S = 30.0
+
+
+def _drop_scratch_reservation() -> None:
+    global _NUM_SCRATCH_SLOTS
+    with _BATCH_SCRATCH_COND:
+        _NUM_SCRATCH_SLOTS -= 1
+        _BATCH_SCRATCH_COND.notify()
+
+
+def _return_scratch(slot: _BatchScratchSlot) -> None:
+    with _BATCH_SCRATCH_COND:
+        _BATCH_SCRATCH_POOL.append(slot)
+        _BATCH_SCRATCH_COND.notify()
 
 
 def _acquire_scratch(num_bytes: int) -> _BatchScratchSlot:
     global _NUM_SCRATCH_SLOTS
+    deadline = time.monotonic() + _SCRATCH_WAIT_TIMEOUT_S
+    slot: _BatchScratchSlot | None = None
     wait_slot: _BatchScratchSlot | None = None
-    with _BATCH_SCRATCH_LOCK:
-        for idx, slot in enumerate(_BATCH_SCRATCH_POOL):
-            if slot.is_ready():
-                slot = _BATCH_SCRATCH_POOL.pop(idx)
-                break
-        else:
-            slot = None
-            if _NUM_SCRATCH_SLOTS < _MAX_SCRATCH_SLOTS:
-                _NUM_SCRATCH_SLOTS += 1
-            elif _BATCH_SCRATCH_POOL:
-                wait_slot = _BATCH_SCRATCH_POOL.pop(0)
+    with _BATCH_SCRATCH_COND:
+        while True:
+            for idx, candidate in enumerate(_BATCH_SCRATCH_POOL):
+                if candidate.is_ready():
+                    slot = _BATCH_SCRATCH_POOL.pop(idx)
+                    break
+            else:
+                if _NUM_SCRATCH_SLOTS < _MAX_SCRATCH_SLOTS:
+                    _NUM_SCRATCH_SLOTS += 1
+                    break
+                if _BATCH_SCRATCH_POOL:
+                    wait_slot = _BATCH_SCRATCH_POOL.pop(0)
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for a batch scratch slot")
+                _BATCH_SCRATCH_COND.wait(remaining)
+                continue
+            break
+
     if wait_slot is not None:
-        _unwrap(drv.cuEventSynchronize(wait_slot.event))
-        wait_slot.ensure(num_bytes)
+        try:
+            _unwrap(drv.cuEventSynchronize(wait_slot.event))
+            wait_slot.ensure(num_bytes)
+        except BaseException:
+            if drv.cuEventQuery(wait_slot.event) == (drv.CUresult.CUDA_SUCCESS,):
+                wait_slot.close()
+            _drop_scratch_reservation()
+            raise
         return wait_slot
+
     if slot is None:
-        return _BatchScratchSlot(num_bytes)
-    slot.ensure(num_bytes)
+        try:
+            return _BatchScratchSlot(num_bytes)
+        except BaseException:
+            _drop_scratch_reservation()
+            raise
+
+    try:
+        slot.ensure(num_bytes)
+    except BaseException:
+        slot.close()
+        _drop_scratch_reservation()
+        raise
     return slot
 
 
@@ -390,43 +456,53 @@ def _launch_values_batch(
 ) -> None:
     if num_tasks == 0:
         return
+    kernel = _get_batch_kernel(kernel_name)
     t_len = len(task_bytes)
     tok_bytes = tokens.tobytes()
     tok_offset = (t_len + 7) & ~7
     total_bytes = tok_offset + len(tok_bytes)
 
     slot = _acquire_scratch(total_bytes)
-    src = (
-        (ctypes.c_char * t_len).from_buffer(task_bytes)
-        if isinstance(task_bytes, bytearray)
-        else task_bytes
-    )
-    ctypes.memmove(slot.host_ptr, src, t_len)
-    if tok_bytes:
-        ctypes.memmove(slot.host_ptr + tok_offset, tok_bytes, len(tok_bytes))
-    _unwrap(drv.cuMemcpyHtoDAsync(slot.dev_ptr, slot.host_ptr, total_bytes, stream))
-
-    kernel = _get_batch_kernel(kernel_name)
-    sleep_ns = min(_SLEEP_TIME_NS * num_tasks, _MAX_BATCH_SLEEP_NS) if _SLEEP_TIME_NS else 0
-    args = (slot.dev_ptr, slot.dev_ptr + tok_offset, sleep_ns)
-    _unwrap(
-        drv.cuLaunchKernel(
-            kernel._handle,
-            num_tasks,
-            1,
-            1,
-            256,
-            1,
-            1,
-            0,
-            stream,
-            (args, _BATCH_ARG_TYPES),
-            0,
+    queued = False
+    try:
+        src = (
+            (ctypes.c_char * t_len).from_buffer(task_bytes)
+            if isinstance(task_bytes, bytearray)
+            else task_bytes
         )
-    )
-    _unwrap(drv.cuEventRecord(slot.event, stream))
-    with _BATCH_SCRATCH_LOCK:
-        _BATCH_SCRATCH_POOL.append(slot)
+        ctypes.memmove(slot.host_ptr, src, t_len)
+        if tok_bytes:
+            ctypes.memmove(slot.host_ptr + tok_offset, tok_bytes, len(tok_bytes))
+        queued = True
+        _unwrap(drv.cuMemcpyHtoDAsync(slot.dev_ptr, slot.host_ptr, total_bytes, stream))
+
+        sleep_ns = min(_SLEEP_TIME_NS * num_tasks, _MAX_BATCH_SLEEP_NS) if _SLEEP_TIME_NS else 0
+        args = (slot.dev_ptr, slot.dev_ptr + tok_offset, sleep_ns)
+        _unwrap(
+            drv.cuLaunchKernel(
+                kernel._handle,
+                num_tasks,
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                stream,
+                (args, _BATCH_ARG_TYPES),
+                0,
+            )
+        )
+        _unwrap(drv.cuEventRecord(slot.event, stream))
+    except BaseException:
+        if not queued:
+            _return_scratch(slot)
+        else:
+            if drv.cuStreamSynchronize(stream) == (drv.CUresult.CUDA_SUCCESS,):
+                slot.close()
+            _drop_scratch_reservation()
+        raise
+    _return_scratch(slot)
 
 
 def fill_values_batch(
