@@ -184,13 +184,15 @@ def test_cute_dsl_per_tensor_fp8(m: int, k: int, n: int, dtype: torch.dtype,
     reason="The test requires SM107 and SM107 CuTe DSL support.",
 )
 @pytest.mark.parametrize(
-    "m,dtype",
+    "m,dtype,use_tvm_ffi",
     [
-        pytest.param(7, torch.bfloat16, id="small-m-bf16"),
-        pytest.param(256, torch.float16, id="large-m-fp16"),
+        pytest.param(7, torch.bfloat16, True, id="small-m-bf16"),
+        pytest.param(7, torch.bfloat16, False, id="small-m-bf16-no-tvm-ffi"),
+        pytest.param(256, torch.float16, True, id="large-m-fp16"),
     ],
 )
 def test_cute_dsl_per_tensor_fp8_tactics(m: int, dtype: torch.dtype,
+                                         use_tvm_ffi: bool,
                                          monkeypatch: pytest.MonkeyPatch):
     k, n = 7168, 2112
     a_fp8, b_fp8, a_scale, b_scale, expected_unquant, expected_dequant = (
@@ -205,7 +207,7 @@ def test_cute_dsl_per_tensor_fp8_tactics(m: int, dtype: torch.dtype,
             a_scale,
             b_scale,
             output_dtype=dtype,
-            use_tvm_ffi=True,
+            use_tvm_ffi=use_tvm_ffi,
         )
 
     tactics_list = list(capture)
@@ -222,7 +224,7 @@ def test_cute_dsl_per_tensor_fp8_tactics(m: int, dtype: torch.dtype,
                 a_scale,
                 b_scale,
                 output_dtype=dtype,
-                use_tvm_ffi=True,
+                use_tvm_ffi=use_tvm_ffi,
             )
 
         _assert_per_tensor_fp8_close(
@@ -231,5 +233,5 @@ def test_cute_dsl_per_tensor_fp8_tactics(m: int, dtype: torch.dtype,
             expected_dequant,
             dtype,
             f"Tactic {tactic_idx + 1}/{len(tactics_list)}: "
-            f"{runner_name} tactic={tactic_value}",
+            f"{runner_name} tactic={tactic_value} use_tvm_ffi={use_tvm_ffi}",
         )

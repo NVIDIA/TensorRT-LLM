@@ -209,6 +209,7 @@ _ALL_TEST_CASES = [
 ]
 
 _AUTOTUNE_TEST_CASES = [
+    _ALL_TEST_CASES[0],  # per-tensor FP8 -> FP8 (with scale_c)
     _ALL_TEST_CASES[2],  # per-tensor FP8 -> BF16
     _ALL_TEST_CASES[1],  # DeepSeek block-scale FP8 -> FP8 (with output scales)
 ]

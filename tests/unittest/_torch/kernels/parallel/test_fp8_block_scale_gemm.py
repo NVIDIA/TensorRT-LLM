@@ -20,9 +20,9 @@ from unittest import mock
 
 import pytest
 import torch
-from _torch.helpers import (assert_autotuned, calc_diff,
-                            isolate_autotuner_cache, per_block_cast_to_fp8,
-                            per_block_cast_to_fp8_e8m0)
+from _torch.helpers import (assert_autotuned, assert_autotuner_cache_hit,
+                            calc_diff, isolate_autotuner_cache,
+                            per_block_cast_to_fp8, per_block_cast_to_fp8_e8m0)
 from utils.util import getSMVersion, isSM100Family, isSM120Family
 
 import tensorrt_llm.quantization.utils.fp8_utils as fp8_utils
@@ -260,11 +260,25 @@ def test_fp8_block_scale_small_m_matches_reference(m, k, n, monkeypatch):
                                rtol=1e-2,
                                atol=1e-2)
 
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import \
+        _FP8_BLOCK_SCALE_GEMM_AUTOTUNED_OP
+
     tuner = isolate_autotuner_cache(monkeypatch)
+    seen_ops = []
+    orig_choose_one = tuner.choose_one
+
+    def spy_choose_one(custom_op, *args, **kwargs):
+        seen_ops.append(custom_op)
+        return orig_choose_one(custom_op, *args, **kwargs)
+
+    monkeypatch.setattr(tuner, "choose_one", spy_choose_one)
     with autotune(skip_dynamic_tuning_buckets=True):
         tuned = fp8_block_scale_gemm_autotuned(*inputs)
+    assert _FP8_BLOCK_SCALE_GEMM_AUTOTUNED_OP in seen_ops, (
+        f"Expected outer small-M race op in choose_one calls, got {seen_ops}")
     assert_autotuned(tuner)
-    served = fp8_block_scale_gemm_autotuned(*inputs)
+    served = assert_autotuner_cache_hit(
+        tuner, lambda: fp8_block_scale_gemm_autotuned(*inputs))
     torch.testing.assert_close(served, tuned, rtol=0, atol=0)
     _assert_fp8_close(served, reference, max_diff=1e-2)
 
@@ -288,7 +302,10 @@ def test_fp8_block_scale_deep_gemm(m, k, n, run_autotune, monkeypatch):
         with autotune(skip_dynamic_tuning_buckets=True):
             tuned = torch.ops.trtllm.fp8_swap_ab_gemm(a, act_b_fp8, act_b_sf)
         assert_autotuned(tuner)
-        output = torch.ops.trtllm.fp8_swap_ab_gemm(a, act_b_fp8, act_b_sf)
+        output = assert_autotuner_cache_hit(
+            tuner,
+            lambda: torch.ops.trtllm.fp8_swap_ab_gemm(a, act_b_fp8, act_b_sf),
+        )
         torch.testing.assert_close(output, tuned, rtol=0, atol=0)
     else:
         output = torch.ops.trtllm.fp8_swap_ab_gemm(a, act_b_fp8, act_b_sf)
@@ -352,8 +369,15 @@ def test_cute_dsl_fp8_block_scale_gemm(m, k, n, use_tvm_ffi, run_autotune,
                 act_b_sf,
                 use_tvm_ffi=use_tvm_ffi)
         assert_autotuned(tuner)
-        cute_dsl_output = torch.ops.trtllm.cute_dsl_fp8_gemm_blackwell(
-            act_a_fp8, act_b_fp8, act_a_sf, act_b_sf, use_tvm_ffi=use_tvm_ffi)
+        cute_dsl_output = assert_autotuner_cache_hit(
+            tuner,
+            lambda: torch.ops.trtllm.cute_dsl_fp8_gemm_blackwell(act_a_fp8,
+                                                                 act_b_fp8,
+                                                                 act_a_sf,
+                                                                 act_b_sf,
+                                                                 use_tvm_ffi=
+                                                                 use_tvm_ffi),
+        )
         torch.testing.assert_close(cute_dsl_output, tuned, rtol=0, atol=0)
     else:
         cute_dsl_output = torch.ops.trtllm.cute_dsl_fp8_gemm_blackwell(
@@ -487,12 +511,16 @@ def test_cute_dsl_fp8_block_scale_bmm(m, k, n, num_groups, use_tvm_ffi,
         assert_autotuned(tuner)
         tuned = output.clone()
         output.fill_(float("nan"))
-        torch.ops.trtllm.cute_dsl_fp8_bmm_blackwell(a_fp8,
-                                                    b_fp8,
-                                                    a_scales,
-                                                    b_scales,
-                                                    output,
-                                                    use_tvm_ffi=use_tvm_ffi)
+        assert_autotuner_cache_hit(
+            tuner,
+            lambda: torch.ops.trtllm.cute_dsl_fp8_bmm_blackwell(a_fp8,
+                                                                b_fp8,
+                                                                a_scales,
+                                                                b_scales,
+                                                                output,
+                                                                use_tvm_ffi=
+                                                                use_tvm_ffi),
+        )
         torch.testing.assert_close(output, tuned, rtol=0, atol=0)
     else:
         torch.ops.trtllm.cute_dsl_fp8_bmm_blackwell(a_fp8,
@@ -700,8 +728,15 @@ def test_cute_dsl_fp8_block_scale_gemm_rubin(m, k, n, use_tvm_ffi, run_autotune,
                 act_b_sf,
                 use_tvm_ffi=use_tvm_ffi)
         assert_autotuned(tuner)
-        cute_dsl_output = torch.ops.trtllm.cute_dsl_fp8_gemm_rubin(
-            act_a_fp8, act_b_fp8, act_a_sf, act_b_sf, use_tvm_ffi=use_tvm_ffi)
+        cute_dsl_output = assert_autotuner_cache_hit(
+            tuner,
+            lambda: torch.ops.trtllm.cute_dsl_fp8_gemm_rubin(act_a_fp8,
+                                                             act_b_fp8,
+                                                             act_a_sf,
+                                                             act_b_sf,
+                                                             use_tvm_ffi=
+                                                             use_tvm_ffi),
+        )
         torch.testing.assert_close(cute_dsl_output, tuned, rtol=0, atol=0)
     else:
         cute_dsl_output = torch.ops.trtllm.cute_dsl_fp8_gemm_rubin(
@@ -731,8 +766,11 @@ def test_cute_dsl_mxfp8_gemm_rubin_k128_replicated_scales(monkeypatch):
             a_fp8, b_fp8, a_sf, b_sf, inplace_output)
     assert_autotuned(tuner)
     inplace_output.fill_(float("nan"))
-    torch.ops.trtllm.cute_dsl_mxfp8_gemm_inplace_rubin(a_fp8, b_fp8, a_sf, b_sf,
-                                                       inplace_output)
+    assert_autotuner_cache_hit(
+        tuner,
+        lambda: torch.ops.trtllm.cute_dsl_mxfp8_gemm_inplace_rubin(
+            a_fp8, b_fp8, a_sf, b_sf, inplace_output),
+    )
 
     expected = a.float() @ b.float().t()
     alpha = cute_dsl_custom_ops._get_mxfp8_gemm_alpha(a.device)

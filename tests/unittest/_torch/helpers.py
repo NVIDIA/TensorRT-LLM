@@ -41,11 +41,13 @@ def assert_autotuner_cache_hit(tuner: AutoTuner, fn: Callable[[], _T]) -> _T:
     """Run ``fn`` and assert every AutoTuner cache lookup hits."""
     cache = tuner.profiling_cache
     orig_search = cache.search_cache
-    hits: List[bool] = []
+    lookups: List[Tuple[str, bool]] = []
 
     def tracked_search(*args, **kwargs):
+        custom_op = str(
+            args[0] if args else kwargs.get("custom_op", "<unknown>"))
         result = orig_search(*args, **kwargs)
-        hits.append(bool(result[0]))
+        lookups.append((custom_op, bool(result[0])))
         return result
 
     cache.search_cache = tracked_search
@@ -53,7 +55,9 @@ def assert_autotuner_cache_hit(tuner: AutoTuner, fn: Callable[[], _T]) -> _T:
         out = fn()
     finally:
         cache.search_cache = orig_search
-    assert hits and all(hits), f"Expected AutoTuner cache hits, got {hits}"
+    misses = [op for op, hit in lookups if not hit]
+    assert lookups and not misses, (
+        f"Expected AutoTuner cache hits, lookups={lookups}, misses={misses}")
     return out
 
 
