@@ -200,6 +200,7 @@ def _arch_args(
     encode_only=False,
     model_kwargs=None,
     checkpoint_loader=None,
+    modeling_v2="off",
 ):
     return SimpleNamespace(
         checkpoint_format=checkpoint_format,
@@ -207,6 +208,7 @@ def _arch_args(
         encode_only=encode_only,
         model_kwargs=model_kwargs,
         checkpoint_loader=checkpoint_loader,
+        modeling_v2=modeling_v2,
     )
 
 
@@ -216,6 +218,7 @@ def _arch_args(
         (_arch_args(), ["FooBarForCausalLM"]),
         # model_kwargs overrides the checkpoint's architectures.
         (_arch_args(model_kwargs={"architectures": ["FooBarForCausalLM"]}), ["LlamaForCausalLM"]),
+        (_arch_args(modeling_v2="auto"), ["FooBarForCausalLM"]),
     ],
 )
 def test_unregistered_architecture_is_unsupported(args, architectures):
@@ -249,6 +252,31 @@ def test_architecture_check_passes_or_is_skipped(args, architectures):
 
 def test_architecture_check_skipped_without_config():
     startup_checks.check_architecture_registered(_arch_args(), None)
+
+
+@pytest.mark.parametrize("modeling_v2", ["auto", "require"])
+def test_modeling_v2_routed_architecture_passes(monkeypatch, modeling_v2):
+    # An architecture only a Modeling V2 route implements has no model-zoo class.
+    from tensorrt_llm._torch.modeling_v2._router_index import registered_routes
+
+    monkeypatch.setitem(registered_routes(), "FooBarForCausalLM", lambda *args: None)
+    startup_checks.check_architecture_registered(
+        _arch_args(modeling_v2=modeling_v2), SimpleNamespace(architectures=["FooBarForCausalLM"])
+    )
+
+
+def test_modeling_v2_routed_architecture_with_modeling_v2_off_is_unsupported(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2._router_index import registered_routes
+
+    monkeypatch.setitem(registered_routes(), "FooBarForCausalLM", lambda *args: None)
+    with pytest.raises(ValueError, match="only a Modeling V2 implementation") as e:
+        startup_checks.check_architecture_registered(
+            _arch_args(modeling_v2="off"), SimpleNamespace(architectures=["FooBarForCausalLM"])
+        )
+
+    info = classify_startup_error(e.value)
+    assert info.category == "unsupported"
+    assert "modeling_v2" in info.hint
 
 
 def test_externally_declared_architecture_passes(monkeypatch):
