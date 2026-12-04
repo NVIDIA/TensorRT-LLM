@@ -45,12 +45,19 @@ from tensorrt_llm.executor.zmq_wire.codec import (
     dense_embedding_bias_size,
     encode_cancel_batch,
     encode_generation_requests,
+    external_tensor_handles_in,
+    multimodal_requires_v1_3,
     shm_locations_in,
     unlink_untracked_shm,
 )
 from tensorrt_llm.executor.zmq_wire.disagg_codec import (
     DisaggNotSupportedError,
     unsupported_request_reason,
+)
+from tensorrt_llm.executor.zmq_wire.tensor_handles import (
+    is_local_tensor_handle,
+    release_external_tensor_handle,
+    request_tensor_handles,
 )
 from tensorrt_llm.executor.zmq_wire.transport import (
     ChannelTag,
@@ -455,35 +462,50 @@ def proxy_send_request(
     which happens only in ``auto`` mode; in ``strict`` mode such a request raises
     StrictProtoWireError.
     """
+    handles = []
+    unmaterializable_handles: list[object] = []
+    if isinstance(request, GenerationRequest):
+        if isinstance(request.multimodal_params, pb.request_pb2.MultimodalInput):
+            unmaterializable_handles.extend(external_tensor_handles_in(request.multimodal_params))
+        if request.disaggregated_params is not None:
+            unmaterializable_handles.extend(
+                h
+                for h in (
+                    *(
+                        getattr(request.disaggregated_params, "multimodal_embedding_handles", None)
+                        or ()
+                    ),
+                    getattr(request.disaggregated_params, "mrope_position_ids_handle", None),
+                    getattr(request.disaggregated_params, "mrope_position_deltas_handle", None),
+                )
+                if h is not None
+            )
+        handles.extend(unmaterializable_handles)
+        handles.extend(h for h in request_tensor_handles(request) if not is_local_tensor_handle(h))
+    export_lock = threading.Lock() if handles else None
+
+    def _release_exports() -> None:
+        if export_lock is not None:
+            with export_lock:
+                while handles:
+                    release_external_tensor_handle(handles.pop())
+
     if mode == "off":
         return False
     strict = mode == "strict"
+    if any(is_local_tensor_handle(handle) for handle in unmaterializable_handles):
+        if strict:
+            _release_exports()
+            raise StrictProtoWireError(
+                "Process-local tensor handle cannot be submitted across processes"
+            )
+        _bump_stat("pickle_fallbacks")
+        return False
+    legacy_multimodal = peer_protocol_minor is not None and peer_protocol_minor < 3
 
     if isinstance(request, GenerationRequest):
         original_request = original_request if original_request is not None else request
         original_request._wire_generated_only = False
-        if peer_protocol_minor is not None and peer_protocol_minor < 2:
-            sp = request.sampling_params
-            if (
-                sp.watermarking is not None
-                or sp._decoder_output_token_prefix
-                or request._prompt_tail_tokens > 0
-            ):
-                if strict:
-                    raise StrictProtoWireError(
-                        f"Request {request.id} uses features that require protocol v1.2 "
-                        f"(engine supports v1.{peer_protocol_minor})"
-                    )
-                _bump_stat("pickle_fallbacks")
-                return False
-        reason = unsupported_request_reason(request)
-        if reason is not None:
-            if strict:
-                raise DisaggNotSupportedError(
-                    f"Strict serve_engine ZMQ mode cannot send request {request.id}: {reason}"
-                )
-            _bump_stat("pickle_fallbacks")
-            return False
 
     zmq_q = getattr(request_queue, "queue", request_queue)
     has_hmac_key = bool(getattr(zmq_q, "hmac_key", None))
@@ -504,6 +526,34 @@ def proxy_send_request(
         consumed_seq = _PROXY_CONSUMED_SEQ.get(state_key, 0)
     try:
         if isinstance(request, GenerationRequest):
+            if peer_protocol_minor is not None and peer_protocol_minor < 2:
+                sp = request.sampling_params
+                if (
+                    sp.watermarking is not None
+                    or sp._decoder_output_token_prefix
+                    or request._prompt_tail_tokens > 0
+                ):
+                    if strict:
+                        raise StrictProtoWireError(
+                            f"Request {request.id} uses features that require protocol v1.2 "
+                            f"(engine supports v1.{peer_protocol_minor})"
+                        )
+                    _bump_stat("pickle_fallbacks")
+                    return False
+            reason = unsupported_request_reason(request)
+            if reason is not None:
+                if strict:
+                    raise DisaggNotSupportedError(
+                        f"Strict serve_engine ZMQ mode cannot send request {request.id}: {reason}"
+                    )
+                _bump_stat("pickle_fallbacks")
+                return False
+
+            if legacy_multimodal and handles:
+                raise StrictProtoWireError(
+                    f"Request {request.id} uses multimodal features that require protocol v1.3 "
+                    f"(engine supports v1.{peer_protocol_minor})"
+                )
             dense_size = dense_embedding_bias_size(request.sampling_params)
             if (
                 dense_size is not None
@@ -514,7 +564,10 @@ def proxy_send_request(
             sub_tag = frontend_id if dense_size is None else DENSE_BIAS_SIZE_SUB_TAG | dense_size
             with capture_encode_rollback() as rb_journal:
                 cmsg = encode_generation_requests(
-                    [request], consumed_frame_seq=consumed_seq, strict=strict
+                    [request],
+                    consumed_frame_seq=consumed_seq,
+                    strict=strict,
+                    legacy_multimodal=legacy_multimodal,
                 )
             shm_locs = shm_locations_in(cmsg)
             req_handle: int | None = None
@@ -542,8 +595,19 @@ def proxy_send_request(
                     unlink_untracked_shm(shm_locs)
                 rb_journal.rollback()
 
+            def _cleanup_on_drop() -> None:
+                _cleanup_on_unsent()
+                _release_exports()
+
             sent = 0
             try:
+                wire_request = cmsg.submit_batch.requests[0]
+                if legacy_multimodal and multimodal_requires_v1_3(wire_request.mm):
+                    raise StrictProtoWireError(
+                        f"Request {request.id} uses multimodal features that require protocol v1.3 "
+                        f"(engine supports v1.{peer_protocol_minor})"
+                    )
+                wire_request.accepts_external_tensor_results = not legacy_multimodal
                 if req_handle is not None:
                     # Register before sending so a fast worker response or concurrent on_drop
                     # cannot race ahead of tracking and leave a stale entry behind.
@@ -559,8 +623,8 @@ def proxy_send_request(
                     cmsg,
                     strict=strict,
                     request_sender=request_sender,
-                    on_drop=_cleanup_on_unsent
-                    if (request_sender is not None and has_rollback)
+                    on_drop=_cleanup_on_drop
+                    if (request_sender is not None and (has_rollback or handles))
                     else None,
                 )
             finally:
@@ -574,6 +638,8 @@ def proxy_send_request(
                     original_request._wire_generated_only = False
                     _cleanup_on_unsent()
             if sent == 0:
+                if strict:
+                    _release_exports()
                 return _dropped_or_fallback()
             return True
         if isinstance(request, CancellingRequest):
@@ -616,6 +682,7 @@ def proxy_send_request(
         # Includes UnsupportedCallableError (a Python logits processor) and
         # DisaggNotSupportedError: fields the contract cannot carry.
         if strict:
+            _release_exports()
             raise
         _bump_stat("pickle_fallbacks")
         return False
@@ -629,6 +696,7 @@ def proxy_send_request(
         struct.error,
     ) as exc:
         if strict:
+            _release_exports()
             if isinstance(exc, OSError):
                 logger.error(
                     "Failed to encode %s over strict serve_engine ZMQ wire: %s",

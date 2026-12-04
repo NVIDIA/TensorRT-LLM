@@ -154,6 +154,7 @@ class BaseWorker(GenerationExecutor):
         self._results: Dict[int, Optional[GenerationResult]] = {}
         # True for proto requests (generated tokens only), False for native prompt echo.
         self._wire_request_origins: dict[int, bool] = {}
+        self._wire_external_tensor_result_clients: set[int] = set()
         # mapping: client_id from Proxy -> request_id returned from runtime backend
         self._client_id_to_request_id: Dict[int, int] = {}
         self._results_lock = RLock()
@@ -776,6 +777,12 @@ class BaseWorker(GenerationExecutor):
             elif not request.sampling_params.exclude_input_from_output:
                 origins[client_id] = False
 
+        external_tensor_clients = getattr(
+            self, "_wire_external_tensor_result_clients", None)
+        if external_tensor_clients is not None and getattr(
+                request, "_accepts_external_tensor_results", False):
+            external_tensor_clients.add(client_id)
+
         enqueued = False
         try:
             request_id = self._enqueue_request(request)
@@ -785,6 +792,8 @@ class BaseWorker(GenerationExecutor):
                 self._results.pop(client_id, None)
                 if origins is not None:
                     origins.pop(client_id, None)
+                if external_tensor_clients is not None:
+                    external_tensor_clients.discard(client_id)
         # request_id returned from backend is necessary for the abort_request method.
         self._client_id_to_request_id[client_id] = request_id
 
@@ -1609,6 +1618,9 @@ class BaseWorker(GenerationExecutor):
             self._client_id_to_request_id.pop(client_id, None)
             if origins := getattr(self, "_wire_request_origins", None):
                 origins.pop(client_id, None)
+            if external_tensor_clients := getattr(
+                    self, "_wire_external_tensor_result_clients", None):
+                external_tensor_clients.discard(client_id)
         if getattr(self, "_serve_engine_wire_state_key", None) is not None:
             from .zmq_wire.worker_bridge import clear_client_wire_state
 

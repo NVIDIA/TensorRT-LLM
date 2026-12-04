@@ -1226,6 +1226,14 @@ def test_proxy_send_request_round_trip() -> None:
     sender.send = sender.items.append
     assert proxy_send_request(q, _real_generation_request(), mode="strict", request_sender=sender)
     assert len(q.sent) == 1 and len(sender.items) == 1
+
+    req = _real_generation_request()
+    assert proxy_send_request(q, req, mode="auto")
+    assert req._wire_generated_only
+    no_hmac_q = types.SimpleNamespace(hmac_key=None)
+    assert proxy_send_request(no_hmac_q, req, mode="auto") is False
+    assert not req._wire_generated_only
+    assert get_global_wire_stats()["pickle_fallbacks"] == 1
     reset_global_wire_stats()
 
 
@@ -1794,11 +1802,11 @@ def test_watermarking_and_decoder_prefix_round_trip(watermarking: bool | None) -
 @pytest.mark.parametrize(
     "mm_data",
     [
-        {"image": {"pixel_values": [1, 2], "aspect_ratio": None}},
-        {"image": {"extra": {}}},
+        {"image": {"extra": object()}},
         {"image": {"a.b": [1, 2]}},
+        {"image": {None: [1, 2]}},
     ],
-    ids=["none", "empty_mapping", "dotted_key"],
+    ids=["non_pod", "dotted_key", "none_key"],
 )
 def test_multimodal_data_without_a_lossless_form_raises(mm_data: dict[str, object]) -> None:
     req = _MockGenerationRequest(
@@ -1837,10 +1845,8 @@ def test_multimodal_scalar_model_inputs_roundtrip() -> None:
     assert mi["image.num_frames"] == 8 and type(mi["image.num_frames"]) is int
     assert mi["image.fps"] == pytest.approx(2.5) and type(mi["image.fps"]) is float
     assert mi["image.layout"] == "nhwc"
-    assert mi["image.flags.__list__.0"] is True
-    assert mi["image.flags.__list__.1"] is False
-    assert mi["image.tags.__list__.0"] == "a"
-    assert mi["image.tags.__list__.1"] == "b"
+    assert mi["image.flags"] == [True, False]
+    assert mi["image.tags"] == ["a", "b"]
 
 
 def test_failed_encode_unlinks_the_shm_it_wrote(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1877,7 +1883,7 @@ def test_failed_encode_unlinks_the_shm_it_wrote(monkeypatch: pytest.MonkeyPatch)
         id=93,
         prompt_token_ids=[1, 2, 3],
         sampling_params=_MockSamplingParams(),
-        multimodal_params={"multimodal_data": {"image": {"bad_none": None}}},
+        multimodal_params={"multimodal_data": {"image": {"bad_object": object()}}},
     )
     with pytest.raises(TypeError):
         encode_generation_requests(
@@ -4513,7 +4519,7 @@ def test_failed_encode_rolls_back_only_new_blob_store_shm(
         id=handle + 1,
         prompt_token_ids=[1, 2, 3],
         sampling_params=_MockSamplingParams(),
-        multimodal_params={"multimodal_data": {"image": {"bad_none": None}}},
+        multimodal_params={"multimodal_data": {"image": {"bad_object": object()}}},
     )
     try:
         with pytest.raises(TypeError):
@@ -9724,8 +9730,10 @@ def test_empty_message_error_response_encodes_and_decodes_as_error_row() -> None
     assert dec_proxy.client_id == 2010
 
 
-def test_multimodal_model_inputs_reject_tuple_and_numpy_and_preserve_mixed_list_types() -> None:
-    """Multimodal model_inputs reject tuple/numpy scalars/ndarrays and keep int vs float in mixed lists."""
+def test_legacy_multimodal_model_inputs_reject_tuple_and_numpy_and_preserve_mixed_list_types() -> (
+    None
+):
+    """Legacy inputs reject unsupported types and retain mixed-list element types."""
     import numpy as np
 
     from tensorrt_llm.executor.request import GenerationRequest
@@ -9755,15 +9763,15 @@ def test_multimodal_model_inputs_reject_tuple_and_numpy_and_preserve_mixed_list_
                 multimodal_params=MultimodalParams(multimodal_data={"image": {label: bad_val}}),
             ).set_id(idx)
             with pytest.raises(TypeError):
-                encode_generation_requests([req], strict=True)
+                encode_generation_requests([req], strict=True, legacy_multimodal=True)
 
             cap_auto = _CapQueue(key)
-            assert proxy_send_request(cap_auto, req, mode="auto") is False
+            assert proxy_send_request(cap_auto, req, mode="auto", peer_protocol_minor=2) is False
             assert cap_auto.sent == []
 
             cap_strict = _CapQueue(key)
             with pytest.raises(StrictProtoWireError):
-                proxy_send_request(cap_strict, req, mode="strict")
+                proxy_send_request(cap_strict, req, mode="strict", peer_protocol_minor=2)
             assert cap_strict.sent == []
 
         assert get_global_wire_stats()["pickle_fallbacks"] == len(rejected_values)
