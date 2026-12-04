@@ -17,6 +17,9 @@
 This is the serving half of the gen-only benchmark's insufficient-KV fail-fast:
 the executor fails the request with an error response, and the client must see
 that error end its stream rather than wait on a stream that never ends.
+
+In a list prompt, a prompt that fails reports its error while the other prompts
+keep streaming.
 """
 
 import asyncio
@@ -29,6 +32,8 @@ from fastapi.responses import StreamingResponse
 
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.executor.base_worker import BaseWorker
+from tensorrt_llm.executor.postproc_worker import PostprocWorker
+from tensorrt_llm.executor.rank_failure_requests import RankFailureError
 from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.executor.result import GenerationResult
 from tensorrt_llm.executor.utils import ErrorResponse
@@ -81,6 +86,39 @@ class _FailingEngine:
         return RequestOutput._from_generation_result(result)
 
 
+class _ListPromptEngine(_FailingEngine):
+    """LLM stand-in that fails the first prompt of a list prompt and streams the second.
+
+    The second prompt's chunks reach the server as a postprocess worker's outputs,
+    through the real client-side result.
+    """
+
+    def __init__(self, error: Exception, chunks: list[str]) -> None:
+        super().__init__(error)
+        self.args.num_postprocess_workers = 1
+        self._chunks = chunks
+        self._num_requests = 0
+
+    def generate_async(self, inputs, sampling_params, _postproc_params, streaming, **kwargs):
+        self._num_requests += 1
+        if self._num_requests == 1:
+            return super().generate_async(
+                inputs, sampling_params, _postproc_params, streaming, **kwargs
+            )
+        request = GenerationRequest(
+            inputs["prompt_token_ids"],
+            sampling_params,
+            streaming=streaming,
+            postproc_params=_postproc_params,
+        )
+        request.set_id(self._num_requests)
+        result = GenerationResult(request)
+        for i, chunk in enumerate(self._chunks):
+            is_final = i == len(self._chunks) - 1
+            result.aqueue.put(PostprocWorker.Output(request.id, [chunk], is_final))
+        return RequestOutput._from_generation_result(result)
+
+
 def _bare_server(engine: _FailingEngine) -> OpenAIServer:
     server = object.__new__(OpenAIServer)
     server.generator = engine
@@ -89,6 +127,8 @@ def _bare_server(engine: _FailingEngine) -> OpenAIServer:
     server.model_config = None
     server._internal_disagg_auth_key = None
     server._adjusted_steady_clock = AdjustedSteadyClock(time_source=time.monotonic)
+    server._collect_perf_metrics = False
+    server.metrics_collector = None
     return server
 
 
@@ -107,4 +147,26 @@ async def test_a_failed_request_ends_the_completion_stream_with_an_error_event()
     error = json.loads(chunks[0][len("data: ") :])["error"]
     assert error["message"] == _KV_ERROR
     assert error["type"] == "server_error"
-    assert chunks[1] == "data: [DONE]\n\n"
+    assert chunks[1:] == ["data: [DONE]\n\n"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_prompt_does_not_end_the_stream_of_a_surviving_prompt():
+    chunks = [
+        "data: " + json.dumps({"choices": [{"index": 1, "text": text}]}) + "\n\n"
+        for text in ("Hello", " world")
+    ]
+    error = RankFailureError()
+    server = _bare_server(_ListPromptEngine(error, chunks))
+    raw_request = SimpleNamespace(state=SimpleNamespace(no_client_connection=True), headers={})
+    request = CompletionRequest(
+        model="test-model", prompt=[[1, 2, 3], [4, 5, 6]], max_tokens=4, stream=True
+    )
+
+    response = await server.openai_completion(request, raw_request)
+
+    assert isinstance(response, StreamingResponse), getattr(response, "body", response)
+    events = [event async for event in response.body_iterator]
+    await asyncio.sleep(0)  # let the disconnect watcher tasks finish
+    assert json.loads(events[0][len("data: ") :])["error"]["message"] == str(error)
+    assert events[1:] == [*chunks, "data: [DONE]\n\n"]
