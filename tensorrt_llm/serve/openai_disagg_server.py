@@ -52,8 +52,8 @@ from tensorrt_llm.serve.anthropic_adapter import (AnthropicRequestError,
 from tensorrt_llm.serve.anthropic_protocol import (AnthropicCountTokensRequest,
                                                    AnthropicMessagesRequest)
 from tensorrt_llm.serve.cluster_storage import (
-    HttpClusterStorageServer, create_cluster_storage, read_body_within,
-    validate_http_cluster_storage_scope)
+    PUBLIC_STORAGE_HEADER, HttpClusterStorageServer, create_cluster_storage,
+    read_body_within, validate_http_cluster_storage_scope)
 from tensorrt_llm.serve.conversation_id import (extract_subagent_parent_id,
                                                 resolve_request_conversation_id)
 from tensorrt_llm.serve.coordinator_server import SHUTDOWN_POLL_S
@@ -413,7 +413,7 @@ class OpenAIDisaggServer:
         # owns those routes (CoordinatorClient has no cluster_storage).
         cluster_storage = getattr(self._coordinator, "cluster_storage", None)
         if isinstance(cluster_storage, HttpClusterStorageServer):
-            cluster_storage.add_routes(self.app)
+            cluster_storage.add_routes(self.app, public=True)
         elif (isinstance(self._coordinator, CoordinatorClient)
               and isinstance(self._disagg_cluster_storage,
                              HttpClusterStorageServer)):
@@ -455,7 +455,9 @@ class OpenAIDisaggServer:
                 "check internal_request_auth_key and the clocks of both nodes")
             return JSONResponse(status_code=502,
                                 content={"error": "coordinator refused the relay"})
-        headers = {"Content-Type": content_type} if content_type else None
+        headers = {PUBLIC_STORAGE_HEADER: "1"}
+        if content_type:
+            headers["Content-Type"] = content_type
         return Response(content=body, status_code=status, headers=headers)
 
     @staticmethod
@@ -822,9 +824,11 @@ class OpenAIDisaggServer:
         return Response(status_code=200)
 
     async def cluster_info(self) -> JSONResponse:
-        if isinstance(self._coordinator, CoordinatorClient):
-            # A fleet worker answers clients of the public port, which get only
-            # readiness; the cluster state stays with the coordinator and the fleet.
+        if (isinstance(self._coordinator, CoordinatorClient)
+                and self._config.internal_request_auth_key):
+            # When coordinator authentication is enabled, the fleet's public port
+            # reports readiness only; worker topology stays on the authenticated
+            # coordinator port.
             return JSONResponse(
                 content={"is_ready": await self._coordinator.is_ready()})
         return JSONResponse(content=await self._coordinator.cluster_info())
