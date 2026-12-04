@@ -270,6 +270,7 @@ def test_sender_late_done_reports_physical_failure_only(
         receiver_slice_id=3,
         is_last_slice=False,
         meta_type=transfer_mod.WriteMetaType.AUX if auxiliary else transfer_mod.WriteMetaType.KV,
+        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
     )
     assert task.begin_physical_operation(7)
     if auxiliary:
@@ -297,7 +298,8 @@ def test_sender_late_done_reports_physical_failure_only(
     assert dealer.send.call_count == 2
     messages = [call.args[0] for call in dealer.send.call_args_list]
     if auxiliary:
-        assert [message[-1].decode() for message in messages] == ["IN_DOUBT", "FAILED_QUIESCED"]
+        assert all(message[4] == _KV_RESULT_REPORT_TOKEN for message in messages)
+        assert [message[3].decode() for message in messages] == ["IN_DOUBT", "FAILED_QUIESCED"]
         assert task._transfer_count == 1
         session._claim_aux_terminal_result.assert_called_once_with(7)
     else:
@@ -326,17 +328,17 @@ def test_receiver_late_settlement_retains_logical_failure_and_quarantine(auxilia
     task.expected_transfers = 1
     assert session.try_begin_transfer(task.slice_id, set(), writer_cohort={7})
     result = transfer_mod.AgentResult
+    _publish_report_tokens(session)
     if auxiliary:
-        _publish_report_tokens(session)
         session.process_kv_agent_result(
             7, 0, True, result.FAILED, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
         )
     else:
-        session.process_aux_agent_result(7, result.FAILED)
+        session.process_aux_agent_result(7, result.FAILED, _KV_RESULT_REPORT_TOKEN)
 
     def report(status: transfer_mod.AgentResult) -> None:
         if auxiliary:
-            session.process_aux_agent_result(7, status)
+            session.process_aux_agent_result(7, status, _KV_RESULT_REPORT_TOKEN)
         else:
             _publish_report_tokens(session)
             session.process_kv_agent_result(
@@ -469,7 +471,7 @@ def test_committed_session_outcome_survives_late_settlement(
     if direction == "send":
         assert task.poll_in_doubt_physical_operation(7)
     else:
-        _publish_report_tokens(session)
+        assert isinstance(session, transfer_mod.RxSession)
         session.process_kv_agent_result(
             7,
             0,
@@ -477,7 +479,9 @@ def test_committed_session_outcome_survives_late_settlement(
             transfer_mod.AgentResult.FAILED_QUIESCED,
             kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
         )
-        session.process_aux_agent_result(7, transfer_mod.AgentResult.FAILED)
+        session.process_aux_agent_result(
+            7, transfer_mod.AgentResult.FAILED, _KV_RESULT_REPORT_TOKEN
+        )
     assert task.resources_drained
     for outcome in (handle.poll(), TaskHandle(session, task, token_end=16).poll()):
         assert isinstance(outcome, expected_type)

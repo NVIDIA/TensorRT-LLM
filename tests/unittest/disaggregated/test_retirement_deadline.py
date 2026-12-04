@@ -948,7 +948,9 @@ def test_complete_session_stops_deadline_before_delayed_consumer_poll(direction:
         assert session.send_aux() is auxiliary
     else:
         session, _, _ = _settled_rx_session(watchdog, succeeded=True)
-        session.process_aux_agent_result(7, transfer_mod.AgentResult.SUCCESS)
+        session.process_aux_agent_result(
+            7, transfer_mod.AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN
+        )
     assert session._retirement._pieces_complete
     assert not session._retirement._claims
     clock.return_value = 100.0
@@ -979,8 +981,10 @@ def test_final_completion_precedes_delayed_perf_logging(final_piece: str, monkey
         assert session.try_begin_transfer(
             0, {"sender"}, {7}, publish=lambda: published.add(7), published_writers=published
         )
-        session.process_aux_agent_result(7, transfer_mod.AgentResult.SUCCESS)
         _publish_report_tokens(session)
+        session.process_aux_agent_result(
+            7, transfer_mod.AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN
+        )
         finish = partial(
             session.process_kv_agent_result,
             7,
@@ -1234,7 +1238,7 @@ def _settled_rx_session(
     session.process_kv_agent_result(
         7, 0, True, result, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
     )
-    session.process_aux_agent_result(7, result)
+    session.process_aux_agent_result(7, result, _KV_RESULT_REPORT_TOKEN)
     assert session.resources_drained()
     assert not session._retirement._claims
     return session, task, aux
@@ -1264,7 +1268,7 @@ def test_late_receive_evidence_cannot_escape_retirement_deadline(
             kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
         )
         if payload == "kv"
-        else partial(session.process_aux_agent_result, 7)
+        else partial(session.process_aux_agent_result, 7, report_token=_KV_RESULT_REPORT_TOKEN)
     )
     result = (
         transfer_mod.AgentResult.SUCCESS

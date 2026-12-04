@@ -270,7 +270,7 @@ class _ReceiveCase:
             )
         else:
             self.aux.slot.data[:] = b"old-data"
-            self.session.process_aux_agent_result(0, AgentResult.SUCCESS)
+            self.session.process_aux_agent_result(0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
 
 
 @pytest.mark.parametrize("cause", ["user", "timeout"])
@@ -301,7 +301,7 @@ def test_cancelled_receive_retains_destinations_until_all_accessors_settle(
     case.session.process_kv_agent_result(
         0, 0, True, AgentResult.SUCCESS, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
     )
-    case.session.process_aux_agent_result(0, AgentResult.SUCCESS)
+    case.session.process_aux_agent_result(0, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
     for _ in range(2):
         case.poll_and_cleanup()
         assert case.coordinator.request_cancellation(case.request)
