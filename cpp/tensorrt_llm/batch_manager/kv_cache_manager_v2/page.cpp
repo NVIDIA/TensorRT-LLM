@@ -572,16 +572,20 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
                 if (!page->scheduledForEviction() && storeMgr->isEvictable(*page))
                     storeMgr->scheduleForEviction(*page);
         });
-    // A request takes a page back only along a kReturn entry of the transition matrix.
-    for (auto const& page : pages)
+    // With virtual levels a request takes a page back only along a kReturn entry of the transition matrix (without
+    // them every level returns to the hot level).
+    if (storeMgr->hasVirtualLevels())
     {
-        CacheLevel const target = storeMgr->lockLevel(*page);
-        if (page->cacheLevel != target
-            && storeMgr->transition(page->cacheLevel, target).kind != TransitionKind::kReturn)
+        for (auto const& page : pages)
         {
-            throw LogicError("A page at cache level " + std::to_string(page->cacheLevel.value())
-                + " cannot be taken back at level " + std::to_string(target.value())
-                + ": the transition matrix has no return entry for that pair");
+            CacheLevel const target = storeMgr->lockLevel(*page);
+            if (page->cacheLevel != target
+                && storeMgr->transition(page->cacheLevel, target).kind != TransitionKind::kReturn)
+            {
+                throw LogicError("A page at cache level " + std::to_string(page->cacheLevel.value())
+                    + " cannot be taken back at level " + std::to_string(target.value())
+                    + ": the transition matrix has no return entry for that pair");
+            }
         }
     }
     for (auto const& page : pages)

@@ -669,41 +669,28 @@ def level_plan_tiers(cache_tiers: Sequence[object], plan: LevelPlan) -> Tuple[li
     return tiers, precisions, cells
 
 
-# ---- what the first build tells the plan: the layer groups that skip a level -------------------------------------
+# ---- the layer groups that skip a level, from the configuration before the one build ------------------------------
 
 
-def _pool_groups(native: object, level: int) -> List[int]:
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
-
-    return [int(index) for index in native.get_life_cycle_pool_group_indices(CacheLevel(level))]
-
-
-def _pressure_chain(native: object, level: int) -> List[int]:
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
-
-    chain = []
-    following = native.eviction_successor(CacheLevel(level))
+def _chain(layout: object, level: int) -> List[int]:
+    """The levels the pages evicted from ``level`` fall through, in order."""
+    chain, following = [], layout.eviction_successors[level]
     while following is not None:
         chain.append(int(following))
-        following = native.eviction_successor(CacheLevel(int(following)))
+        following = layout.eviction_successors[int(following)]
     return chain
 
 
-def _unread_skips(native: object, plan: LevelPlan) -> Tuple[Optional[list], List[int]]:
-    """Per level the layer groups with no slots there, and the layer groups not read in gpu.lo (built plan with gpu.lo):
-    they get no slots in gpu.lo, nor in a level below the GPU that level 0's chain never reaches."""
+def _unread_skips(layout: object, plan: LevelPlan) -> Tuple[Optional[list], List[int]]:
+    """Per level the layer groups with no slots there, and the layer groups not read in gpu.lo (a plan with gpu.lo):
+    they get no slots in gpu.lo, nor in a level below the GPU that level 0's chain never reaches. Below level 0 a pool
+    group never mixes layer groups read in place with others (StorageManager::groupColdLayout)."""
     level = plan.index(GPU_LO)
-    pool_groups = _pool_groups(native, level)
-    read = [bool(native.is_read_in_place_layer_group(group)) for group in range(len(pool_groups))]
-    read_pool_groups = {pool_groups[group] for group, is_read in enumerate(read) if is_read}
-    skip = [
-        group
-        for group, is_read in enumerate(read)
-        if not is_read and pool_groups[group] not in read_pool_groups
-    ]
-    if not skip or not read_pool_groups:
+    read = [bool(flag) for flag in layout.read_in_place]
+    skip = [group for group, is_read in enumerate(read) if not is_read]
+    if not skip or not any(read):
         return None, []
-    chain = _pressure_chain(native, 0)
+    chain = _chain(layout, 0)
     if level in chain and chain[-1] == level:
         logger.warning(
             f"Cache levels: layer group(s) {skip} are never read in gpu.lo but keep their slots there: no level is "
@@ -711,82 +698,63 @@ def _unread_skips(native: object, plan: LevelPlan) -> Tuple[Optional[list], List
         )
         return None, []
     skipped: list = [[] for _ in plan.levels]
-    skipped[level] = skip
+    skipped[level] = list(skip)
     for below, spec in enumerate(plan.levels):
         if below and spec.hardware is not Hardware.GPU and below not in chain:
-            held = {
-                pool for group, pool in enumerate(_pool_groups(native, below)) if group not in skip
-            }
-            skipped[below] = [
-                group for group in skip if _pool_groups(native, below)[group] not in held
-            ]
+            skipped[below] = list(skip)
     return skipped, skip
 
 
-def _marked_level_skips(native: object, plan: LevelPlan) -> Optional[list]:
-    """Without gpu.lo: a level only marked pages reach (the cold-page window's host.hi) holds only the full-history
-    attention layer groups whose pages are marked."""
+def _marked_level_skips(layout: object, plan: LevelPlan) -> Optional[list]:
+    """Without gpu.lo: a HIGH level only marked pages reach (the cold-page window's host.hi) holds only the
+    full-history attention layer groups, whose pages are marked."""
     if not any(kind == "page_pressure" for _, _, kind in plan.cells):
         return None
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, TransitionKind
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import TransitionKind
 
-    ordinary = set(_pressure_chain(native, 0))
+    count = len(plan.levels)
+    ordinary = set(_chain(layout, 0))
     marked_only = set()
-    for src in range(len(plan.levels)):
-        for dst in range(len(plan.levels)):
-            if (
-                src != dst
-                and native.transition(CacheLevel(src), CacheLevel(dst))[0]
-                == TransitionKind.PAGE_PRESSURE
-            ):
+    for src in range(count):
+        for dst in range(count):
+            if src != dst and layout.kinds[src][dst] == TransitionKind.PAGE_PRESSURE:
                 marked_only.update(
-                    level for level in (dst, *_pressure_chain(native, dst)) if level not in ordinary
+                    level for level in (dst, *_chain(layout, dst)) if level not in ordinary
                 )
-    count = len(_pool_groups(native, 0))
-    full = [
-        group
-        for group in range(count)
-        if hasattr(native.get_life_cycle(group), "num_sink_blocks")
-        and getattr(native.get_life_cycle(group), "window_size", 0) is None
-    ]
+    full = [group for group, is_full in enumerate(layout.full_history) if is_full]
+    pools = [int(pool) for pool in layout.high_pool_groups]
+    kept = {pools[group] for group in full}
     skipped: list = [[] for _ in plan.levels]
     for level in sorted(marked_only):
-        pool_groups = _pool_groups(native, level)
-        kept = {pool_groups[group] for group in full}
-        skipped[level] = [g for g in range(count) if g not in full and pool_groups[g] not in kept]
+        if plan.levels[level].precision is Precision.HI:
+            skipped[level] = [
+                g for g in range(len(pools)) if g not in full and pools[g] not in kept
+            ]
     return skipped if any(skipped) else None
 
 
-def _host_share_of(native: object, plan: LevelPlan, groups: Sequence[int]) -> Optional[float]:
-    """The share of the first low level below the GPU the built pools gave ``groups``."""
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
-
-    level = next(
-        (
-            i
-            for i, spec in enumerate(plan.levels)
-            if spec.hardware is not Hardware.GPU and spec.precision is Precision.LO
-        ),
-        None,
-    )
-    if level is None:
-        return None
-    mine = {pool for group, pool in enumerate(_pool_groups(native, level)) if group in groups}
-    sizes = [
-        int(stats.total) * sum(int(size) for size in stats.slot_sizes)
-        for stats in native.get_storage_statistics(CacheLevel(level))
+def _unread_host_share(manager: object, layout: object, unread: Sequence[int]) -> Optional[float]:
+    """cold_page_v2: the share of the host that host.hi takes for the layer groups that leave the GPU unquantized:
+    their pages of a typical request at level 0's bytes, against the other layer groups' pages at low precision."""
+    method = manager._level_method
+    typical = int(method._typical_request(manager)[0]) if method is not None else 0
+    blocks = max(1, -(-typical // max(1, int(manager.tokens_per_block))))
+    weights = [
+        (blocks if is_full else 1) * int(page_bytes)
+        for is_full, page_bytes in zip(layout.full_history, layout.hot_page_bytes)
     ]
-    return sum(sizes[pool] for pool in mine) / sum(sizes) if sum(sizes) else None
+    high = sum(weights[group] for group in unread)
+    low = LOW_PAGE_PER_HIGH_PAGE * sum(w for group, w in enumerate(weights) if group not in unread)
+    return high / (high + low) if high + low > 0 else None
 
 
-def _unread_returns(native: object, plan: LevelPlan) -> Tuple[Tuple[str, str, str], ...]:
+def _unread_returns(layout: object, plan: LevelPlan) -> Tuple[Tuple[str, str, str], ...]:
     """The returns a layer group that falls past gpu.lo needs (level 0's successor is gpu.lo and no page of level 0
     leaves the GPU unquantized): from every low level below the GPU without a return to level 0."""
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, TransitionKind
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import TransitionKind
 
     level = plan.index(GPU_LO)
-    successor = None if level is None else native.eviction_successor(CacheLevel(0))
-    if successor is None or int(successor) != level:
+    if level is None or layout.eviction_successors[0] != level:
         return ()
     if any(
         src == GPU_HI and dst.endswith(".hi") and kind == "page_pressure"
@@ -799,42 +767,43 @@ def _unread_returns(native: object, plan: LevelPlan) -> Tuple[Tuple[str, str, st
         if index
         and spec.precision is Precision.LO
         and spec.hardware is not Hardware.GPU
-        and native.transition(CacheLevel(index), CacheLevel(0))[0] == TransitionKind.FORBIDDEN
+        and layout.kinds[index][0] == TransitionKind.FORBIDDEN
     )
 
 
-def refine_after_build(manager: object, config: object, native: object) -> bool:
-    """Look at the first build once: the layer groups that skip a level, and with cold_page_v2 the host.hi share of the
-    layer groups that leave the GPU unquantized. Updates ``manager._level_plan`` and ``config``; True when the pools
-    must be built again (``native`` is shut down then)."""
+def plan_layer_group_skips(manager: object, config: object) -> None:
+    """Before the one build: the layer groups that skip a level, the returns of the layer groups that fall past
+    gpu.lo, and with cold_page_v2 the host.hi share of the layer groups that leave the GPU unquantized, from what the
+    configuration gives the native manager (``plan_virtual_levels``, nothing allocated). Updates
+    ``manager._level_plan`` and ``config``."""
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import plan_virtual_levels
+
     plan = manager._level_plan
     method = manager._level_method
+    layout = plan_virtual_levels(config)
     unread: List[int] = []
     if plan.has(GPU_LO):
-        skipped, unread = _unread_skips(native, plan)
+        skipped, unread = _unread_skips(layout, plan)
     else:
-        skipped = _marked_level_skips(native, plan)
+        skipped = _marked_level_skips(layout, plan)
     if skipped is None:
-        return False
-    count = len(_pool_groups(native, 0))
+        return
+    count = len(layout.read_in_place)
     declared = dict(getattr(method, "level_transition_cells", None) or {})
     unquantized = bool(unread) and str(declared.get((GPU_HI, HOST_HI), "")) == "page_pressure"
-    share = _host_share_of(native, plan, unread) if unquantized else None
-    returns = _unread_returns(native, plan) if unread else ()
-    native.shutdown()
+    returns = _unread_returns(layout, plan) if unread else ()
     pinned = any(
         hardware == Hardware.HOST.value and source == "given" for hardware, _, source in plan.shares
     )
+    share = _unread_host_share(manager, layout, unread) if unquantized and not pinned else None
     take = getattr(method, "take_unread_layer_groups", None)
-    took = bool(share and not pinned and take is not None and take(share))
-    if took:
-        # Planned again with host.hi's share of the unread layer groups (cold_page_v2).
-        tiers = list(
-            config.cache_tiers
-        )  # as main's configuration built them (its own adjustments kept)
+    if share and take is not None and take(share):
+        # Planned again with host.hi's share of the unread layer groups (cold_page_v2), from the tiers as main's
+        # configuration built them (its own adjustments kept; plan_levels sums them per hardware).
+        tiers = list(config.cache_tiers)
         plan = plan_levels(manager, plan.choice, tiers, method)
         manager._level_plan = plan
-        config.cache_tiers, config.cache_tier_precisions, _ = level_plan_tiers(tiers, plan)
+        config.cache_tiers, config.level_precisions, _ = level_plan_tiers(tiers, plan)
         refit = getattr(manager, "_cache_levels_refit_gpu_levels", None)
         if refit is not None:
             refit(config)
@@ -855,9 +824,8 @@ def refine_after_build(manager: object, config: object, native: object) -> bool:
     if returns:
         plan = replace(plan, cells=plan.cells + returns)
     manager._level_plan = plan
-    config.cache_tier_skipped_layer_groups = skipped
+    config.level_skipped_layer_groups = skipped
     config.transition_cells = level_plan_tiers(list(config.cache_tiers), plan)[2]
-    return True
 
 
 # ---- the formats every manager class has, and their codec providers ---------------------------------------------

@@ -450,7 +450,7 @@ public:
     //! there; a page for which that does not hold is left as it is. Nothing moves. Returns the pages changed.
     //! Throws std::out_of_range for a level or layer group that does not exist, std::invalid_argument when no row
     //! of the matrix has a pressure entry into `level`.
-    int setBlockPressureTarget(std::vector<BlockOrdinal> const& blocks, std::optional<CacheLevel> level,
+    int markBlockPressureLevel(std::vector<BlockOrdinal> const& blocks, std::optional<CacheLevel> level,
         std::vector<LayerGroupId> const& layerGroups = {});
 
     //! What the manager knows about the page of every block of this request, for one layer group and beam.
@@ -478,7 +478,7 @@ public:
     //! Throws std::invalid_argument / std::out_of_range for a block or layer group that cannot be named, and
     //! LogicError for a manager without a read-in-place level, a request that is not ACTIVE, is in a Batch, has
     //! more than one beam or has SWA scratch reuse on; nothing changes then either.
-    bool resizeIncoming(std::optional<int> capacity, std::optional<int> historyLength,
+    bool resizeWithIncomingLevels(std::optional<int> capacity, std::optional<int> historyLength,
         std::vector<std::vector<BlockOrdinal>> const& inPlaceBlocks);
 
     // Zero-copy page index buffer: copy current base indices into [buf, buf+len)

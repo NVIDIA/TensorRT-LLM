@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-// Level table: precision per cache level (kv_cache_manager_v2/levelTable.h and its use in the storage manager).
+// Level table: precision per cache level (kv_cache_manager_v2/virtualLevels.h and its use in the storage manager).
 //
 //   Rules*        the pure functions: valid level lists, the transition matrix (base default, main's tiers, the
 //                 cells of a method and their refusals).
@@ -30,8 +30,8 @@
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/config.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCache.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCacheManager.h"
-#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/levelTable.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/storageManager.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/virtualLevels.h"
 #include "tensorrt_llm/common/tllmException.h"
 
 #include <cuda_runtime_api.h>
@@ -58,7 +58,7 @@ using namespace tensorrt_llm::batch_manager::kv_cache_manager_v2;
 using tensorrt_llm::batch_manager::kv_cache_manager_v2::test::makeTieredConfig;
 
 //! The cells of the transition matrix a method passes (KVCacheManagerConfig::transitionCells).
-using Cells = std::vector<TransitionCell>;
+using Cells = std::vector<LevelTransitionCell>;
 
 constexpr CachePrecision kHigh = CachePrecision::HIGH;
 constexpr CachePrecision kLow = CachePrecision::LOW;
@@ -219,8 +219,8 @@ Cells everyCell(std::vector<Lv> const& levels, bool demoteFirst = false)
             {
                 continue;
             }
-            auto const op = migrationOpBetween(dst == 0, precision(dst), src == 0, precision(src));
-            if (op == MigrationOp::kUnsupported)
+            auto const op = conversionBetween(dst == 0, precision(dst), src == 0, precision(src));
+            if (op == LevelConversion::kUnsupported)
             {
                 continue;
             }
@@ -228,11 +228,11 @@ Cells everyCell(std::vector<Lv> const& levels, bool demoteFirst = false)
             TransitionKind kind = TransitionKind::kAlgorithm;
             if (dst > src)
             {
-                kind = dst != successor                              ? TransitionKind::kAlgorithm
-                    : (op == MigrationOp::kEncodeLow || readInPlace) ? TransitionKind::kBoth
-                                                                     : TransitionKind::kPressure;
+                kind = dst != successor                                  ? TransitionKind::kAlgorithm
+                    : (op == LevelConversion::kEncodeLow || readInPlace) ? TransitionKind::kBoth
+                                                                         : TransitionKind::kPressure;
             }
-            else if (dst == 0 || (readInPlace && op == MigrationOp::kRawCopy))
+            else if (dst == 0 || (readInPlace && op == LevelConversion::kRawCopy))
             {
                 kind = TransitionKind::kReturn;
             }
@@ -264,7 +264,7 @@ TEST(KvCacheManagerV2LevelTableTest, RulesLevelListsAreValidated)
             tiers.push_back(tierOf(level));
             precisions.push_back(precisionOf(level));
         }
-        validateCacheTierPrecisions(tiers, precisions);
+        validateLevelPrecisions(tiers, precisions);
     };
     for (auto const& levels : allValidLevelLists())
     {
@@ -281,10 +281,9 @@ TEST(KvCacheManagerV2LevelTableTest, RulesLevelListsAreValidated)
     EXPECT_THROW(check({Lv::kGpuHi, Lv::kDiskHi, Lv::kHostHi}), std::invalid_argument);
     EXPECT_THROW(check({Lv::kGpuLo}), std::invalid_argument);
     // One precision per tier, and no remote tier.
+    EXPECT_THROW(validateLevelPrecisions({CacheTier::GPU_MEM, CacheTier::HOST_MEM}, {kHigh}), std::invalid_argument);
     EXPECT_THROW(
-        validateCacheTierPrecisions({CacheTier::GPU_MEM, CacheTier::HOST_MEM}, {kHigh}), std::invalid_argument);
-    EXPECT_THROW(
-        validateCacheTierPrecisions({CacheTier::GPU_MEM, CacheTier::REMOTE}, {kHigh, kHigh}), std::invalid_argument);
+        validateLevelPrecisions({CacheTier::GPU_MEM, CacheTier::REMOTE}, {kHigh, kHigh}), std::invalid_argument);
 }
 
 constexpr size_t kPageBytes = 1UL << 20;
@@ -386,7 +385,7 @@ KVCacheManagerConfig makeLevelTableConfig(std::vector<Lv> const& levels, bool wi
         }
         if (withPrecisions)
         {
-            config.cacheTierPrecisions.push_back(precisionOf(level));
+            config.levelPrecisions.push_back(precisionOf(level));
         }
     }
     if (withPrecisions && hasLowLevel(levels))
@@ -496,21 +495,21 @@ struct LevelTableFixture
         storage->prepareFreeSlots(level, goals);
     }
 
-    std::array<uint64_t, kNumMigrationOps> ops() const
+    std::array<uint64_t, kNumLevelConversions> ops() const
     {
-        std::array<uint64_t, kNumMigrationOps> pages{};
-        for (size_t op = 0; op < kNumMigrationOps; ++op)
+        std::array<uint64_t, kNumLevelConversions> pages{};
+        for (size_t op = 0; op < kNumLevelConversions; ++op)
         {
-            pages[op] = storage->migrationOpPages(static_cast<MigrationOp>(op));
+            pages[op] = storage->conversionPages(static_cast<LevelConversion>(op));
         }
         return pages;
     }
 
     //! The conversions run since `before`, as {raw copy, encode high, encode low, decode high, decode low}.
-    std::array<uint64_t, kNumMigrationOps> opsSince(std::array<uint64_t, kNumMigrationOps> const& before) const
+    std::array<uint64_t, kNumLevelConversions> opsSince(std::array<uint64_t, kNumLevelConversions> const& before) const
     {
         auto pages = ops();
-        for (size_t op = 0; op < kNumMigrationOps; ++op)
+        for (size_t op = 0; op < kNumLevelConversions; ++op)
         {
             pages[op] -= before[op];
         }
@@ -635,7 +634,7 @@ struct LevelTableFixture
     }
 };
 
-using Ops = std::array<uint64_t, kNumMigrationOps>; // {raw copy, encode high, encode low, decode high, decode low}
+using Ops = std::array<uint64_t, kNumLevelConversions>; // {raw copy, encode high, encode low, decode high, decode low}
 
 TEST(KvCacheManagerV2LevelTableTest, ConfigValidatesThePrecisionListAndTheCells)
 {
@@ -659,12 +658,12 @@ TEST(KvCacheManagerV2LevelTableTest, ConfigValidatesThePrecisionListAndTheCells)
     auto twoHosts = makeTieredConfig();
     twoHosts.cacheTiers.emplace_back(HostCacheTierConfig{4 << 20});
     EXPECT_NO_THROW(twoHosts.validate());
-    twoHosts.cacheTierPrecisions = {kHigh, kHigh, kHigh};
+    twoHosts.levelPrecisions = {kHigh, kHigh, kHigh};
     EXPECT_THROW(twoHosts.validate(), std::invalid_argument);
 
     std::vector<Lv> const four{Lv::kGpuHi, Lv::kGpuLo, Lv::kHostHi, Lv::kHostLo};
     auto config = makeLevelTableConfig(four);
-    config.cacheTierPrecisions.pop_back();
+    config.levelPrecisions.pop_back();
     EXPECT_THROW(config.validate(), std::invalid_argument);
     // The cells of each method are accepted; a cell without a conversion is refused.
     config = makeLevelTableConfig(four);
@@ -702,7 +701,7 @@ TEST(KvCacheManagerV2LevelTableTest, LowLevelNeedsACodecAndACodecNeedsALowLevel)
     EXPECT_NO_THROW({
         auto manager = std::make_shared<KvCacheManager>(
             makeLevelTableConfig({Lv::kGpuHi, Lv::kHostHi}, false), nullptr, std::make_unique<HalvingColdPageCodec>());
-        EXPECT_FALSE(manager->storage().hasLevelTable());
+        EXPECT_FALSE(manager->storage().hasVirtualLevels());
         EXPECT_EQ(manager->storage().cachePrecision(CacheLevel{1}), kLow); // a label only
     });
 }
@@ -741,8 +740,8 @@ TEST_P(SinglePrecisionTest, ExplicitListEqualsNoList)
         config.cacheTiers = tiers;
         if (withList)
         {
-            config.cacheTierPrecisions.assign(tiers.size(), withCodec ? kLow : kHigh);
-            config.cacheTierPrecisions[0] = kHigh;
+            config.levelPrecisions.assign(tiers.size(), withCodec ? kLow : kHigh);
+            config.levelPrecisions[0] = kHigh;
             if (withCodec)
             {
                 // Main's cold-page compression, written as what it is in the level framework: a method that lets
@@ -763,7 +762,7 @@ TEST_P(SinglePrecisionTest, ExplicitListEqualsNoList)
         f.manager = std::make_shared<KvCacheManager>(config, nullptr, std::move(codec));
         f.storage = &f.manager->storage();
         auto& storage = *f.storage;
-        EXPECT_EQ(storage.hasLevelTable(), withList);
+        EXPECT_EQ(storage.hasVirtualLevels(), withList);
         Outcome out;
         for (CacheLevel level{0}; level < storage.numCacheLevels(); ++level)
         {
@@ -811,7 +810,8 @@ TEST_P(SinglePrecisionTest, ExplicitListEqualsNoList)
     EXPECT_EQ(without.afterPressure0, with.afterPressure0);
     EXPECT_EQ(without.afterPressure1, with.afterPressure1);
     EXPECT_EQ(without.afterResume, with.afterResume);
-    EXPECT_EQ(without.ops, with.ops);
+    // The conversion counters are virtual-level bookkeeping: none runs without a list.
+    EXPECT_EQ(without.ops, (Ops{0, 0, 0, 0, 0}));
     EXPECT_EQ(without.encoded, with.encoded);
     EXPECT_EQ(without.decoded, with.decoded);
     EXPECT_TRUE(without.restoredBytesOk);
@@ -828,7 +828,7 @@ TEST_P(SinglePrecisionTest, ExplicitListEqualsNoList)
     EXPECT_EQ(without.encoded, withCodec ? 3U : 0U);
     EXPECT_EQ(without.decoded, withCodec ? 3U : 0U);
     uint64_t const rawCopies = tiers.size() > 2 ? 3 : 0;
-    EXPECT_EQ(without.ops, withCodec ? (Ops{rawCopies, 0, 3, 0, 3}) : (Ops{rawCopies, 3, 0, 3, 0}));
+    EXPECT_EQ(with.ops, withCodec ? (Ops{rawCopies, 0, 3, 0, 3}) : (Ops{rawCopies, 3, 0, 3, 0}));
 }
 
 // (shape, with a codec).
@@ -843,12 +843,12 @@ TEST(KvCacheManagerV2LevelTableTest, EachMigrationRunsItsConversion)
     auto& storage = *f.storage;
     Sequence sequence;
     f.write(sequence, 1, 2)->close();
-    auto const move = [&](int block, Lv destination, MigrationOp expected)
+    auto const move = [&](int block, Lv destination, LevelConversion expected)
     {
         SCOPED_TRACE("block " + std::to_string(block) + " to level " + std::to_string(f.at(destination).value()));
         auto* p = f.page(sequence, block);
         ASSERT_NE(p, nullptr);
-        ASSERT_EQ(storage.migrationOp(f.at(destination), p->cacheLevel), expected);
+        ASSERT_EQ(storage.conversion(f.at(destination), p->cacheLevel), expected);
         auto const before = f.ops();
         size_t const encodedBefore = f.codec->encodedPages;
         size_t const decodedBefore = f.codec->decodedPages;
@@ -862,39 +862,39 @@ TEST(KvCacheManagerV2LevelTableTest, EachMigrationRunsItsConversion)
         delta[static_cast<size_t>(expected)] = 1;
         EXPECT_EQ(f.opsSince(before), delta);
         // Only the two LOW conversions go through the codec given to the manager.
-        EXPECT_EQ(f.codec->encodedPages - encodedBefore, expected == MigrationOp::kEncodeLow ? 1U : 0U);
-        EXPECT_EQ(f.codec->decodedPages - decodedBefore, expected == MigrationOp::kDecodeLow ? 1U : 0U);
+        EXPECT_EQ(f.codec->encodedPages - encodedBefore, expected == LevelConversion::kEncodeLow ? 1U : 0U);
+        EXPECT_EQ(f.codec->decodedPages - decodedBefore, expected == LevelConversion::kDecodeLow ? 1U : 0U);
     };
     // Block 0 through the HIGH levels and back: lossless pack, plain copies, unpack. Every byte survives.
-    move(0, Lv::kHostHi, MigrationOp::kEncodeHigh);
+    move(0, Lv::kHostHi, LevelConversion::kEncodeHigh);
     EXPECT_TRUE(f.storedPageIsIntact(sequence, 0));
-    move(0, Lv::kDiskHi, MigrationOp::kRawCopy);
-    move(0, Lv::kHostHi, MigrationOp::kRawCopy);
+    move(0, Lv::kDiskHi, LevelConversion::kRawCopy);
+    move(0, Lv::kHostHi, LevelConversion::kRawCopy);
     EXPECT_TRUE(f.storedPageIsIntact(sequence, 0));
-    move(0, Lv::kGpuHi, MigrationOp::kDecodeHigh);
+    move(0, Lv::kGpuHi, LevelConversion::kDecodeHigh);
     EXPECT_TRUE(LevelTableFixture::holds(f.pageBytesOf(*f.page(sequence, 0)), sequence.pattern(0), kPageBytes, 0));
     // Block 1 through the LOW levels and back: one encode, plain copies between the three LOW levels, one decode.
-    move(1, Lv::kGpuLo, MigrationOp::kEncodeLow);
+    move(1, Lv::kGpuLo, LevelConversion::kEncodeLow);
     EXPECT_TRUE(f.storedPageIsIntact(sequence, 1));
-    move(1, Lv::kHostLo, MigrationOp::kRawCopy);
+    move(1, Lv::kHostLo, LevelConversion::kRawCopy);
     EXPECT_TRUE(f.storedPageIsIntact(sequence, 1));
-    move(1, Lv::kDiskLo, MigrationOp::kRawCopy);
-    move(1, Lv::kGpuLo, MigrationOp::kRawCopy);
+    move(1, Lv::kDiskLo, LevelConversion::kRawCopy);
+    move(1, Lv::kGpuLo, LevelConversion::kRawCopy);
     EXPECT_TRUE(f.storedPageIsIntact(sequence, 1));
-    move(1, Lv::kGpuHi, MigrationOp::kDecodeLow);
+    move(1, Lv::kGpuHi, LevelConversion::kDecodeLow);
     EXPECT_TRUE(LevelTableFixture::holds(
         f.pageBytesOf(*f.page(sequence, 1)), sequence.pattern(1), kPageBytes / 2, HalvingColdPageCodec::kDecodedFill));
     // Straight into the two disk levels and back, through the staging buffer.
-    move(0, Lv::kDiskHi, MigrationOp::kEncodeHigh);
-    move(0, Lv::kGpuHi, MigrationOp::kDecodeHigh);
+    move(0, Lv::kDiskHi, LevelConversion::kEncodeHigh);
+    move(0, Lv::kGpuHi, LevelConversion::kDecodeHigh);
     EXPECT_TRUE(LevelTableFixture::holds(f.pageBytesOf(*f.page(sequence, 0)), sequence.pattern(0), kPageBytes, 0));
-    move(1, Lv::kDiskLo, MigrationOp::kEncodeLow);
-    move(1, Lv::kGpuHi, MigrationOp::kDecodeLow);
+    move(1, Lv::kDiskLo, LevelConversion::kEncodeLow);
+    move(1, Lv::kGpuHi, LevelConversion::kDecodeLow);
     EXPECT_TRUE(LevelTableFixture::holds(
         f.pageBytesOf(*f.page(sequence, 1)), sequence.pattern(1), kPageBytes / 2, HalvingColdPageCodec::kDecodedFill));
     // The counters are kept per layer group; there is one here.
-    EXPECT_EQ(storage.migrationOpPages(MigrationOp::kEncodeLow, LayerGroupId{0}),
-        storage.migrationOpPages(MigrationOp::kEncodeLow));
+    EXPECT_EQ(storage.conversionPages(LevelConversion::kEncodeLow, LayerGroupId{0}),
+        storage.conversionPages(LevelConversion::kEncodeLow));
     // Two of the moves were between the two GPU levels: neither an offload nor an onboard.
     EXPECT_EQ(storage.deviceLevelMoves().demotedPages, 1U);
     EXPECT_EQ(storage.deviceLevelMoves().promotedPages, 1U);
@@ -995,10 +995,10 @@ TEST(KvCacheManagerV2LevelTableTest, SkippedLayerGroupHasNoSlotsAndItsPagesPassT
         config.cacheTiers.emplace_back(GpuCacheTierConfig{16UL << 20});
         config.cacheTiers.emplace_back(GpuCacheTierConfig{8UL << 20});
         config.cacheTiers.emplace_back(HostCacheTierConfig{32UL << 20});
-        config.cacheTierPrecisions = {kHigh, kLow, kLow};
+        config.levelPrecisions = {kHigh, kLow, kLow};
         // Pressure on level 0 goes into gpu.lo here (the cells of "every cell").
         config.transitionCells = everyCell({Lv::kGpuHi, Lv::kGpuLo, Lv::kHostLo});
-        config.cacheTierSkippedLayerGroups = std::move(skipped);
+        config.levelSkippedLayerGroups = std::move(skipped);
         for (int layerId = 0; layerId < 2; ++layerId)
         {
             // Layer 0: full attention, 1 MiB pages. Layer 1: a sliding window, 2 MiB pages. Two life cycles, and
@@ -1075,15 +1075,15 @@ TEST(KvCacheManagerV2LevelTableTest, SkippedLayerGroupHasNoSlotsAndItsPagesPassT
     EXPECT_EQ(storage.movedPages(kHotLevel, hostLo, skippedGroup, MoveCause::kFallThrough), 2U);
     EXPECT_EQ(storage.movedPages(kHotLevel, hostLo, skippedGroup, MoveCause::kPressure), 0U);
     EXPECT_EQ(storage.movedPages(kHotLevel, gpuLo, kept, MoveCause::kPressure), 2U);
-    EXPECT_EQ(storage.migrationOpPages(MigrationOp::kEncodeLow), 4U);
-    EXPECT_EQ(storage.migrationOpPages(MigrationOp::kRawCopy), 0U);
-    EXPECT_EQ(storage.migrationOpPages(MigrationOp::kRawCopy, skippedGroup), 0U);
+    EXPECT_EQ(storage.conversionPages(LevelConversion::kEncodeLow), 4U);
+    EXPECT_EQ(storage.conversionPages(LevelConversion::kRawCopy), 0U);
+    EXPECT_EQ(storage.conversionPages(LevelConversion::kRawCopy, skippedGroup), 0U);
     // The kept group goes on to the host from the low GPU level by a plain copy.
     pressure(gpuLo);
     EXPECT_EQ(pages[0]->cacheLevel, hostLo);
     EXPECT_EQ(pages[1]->cacheLevel, hostLo);
-    EXPECT_EQ(storage.migrationOpPages(MigrationOp::kRawCopy, kept), 2U);
-    EXPECT_EQ(storage.migrationOpPages(MigrationOp::kEncodeLow), 4U);
+    EXPECT_EQ(storage.conversionPages(LevelConversion::kRawCopy, kept), 2U);
+    EXPECT_EQ(storage.conversionPages(LevelConversion::kEncodeLow), 4U);
 
     // Resizing keeps the skipped group empty at the low GPU level, and the host level keeps its own split: the
     // level that skips a group is left out of the target ratio the LOW levels share.
@@ -1109,7 +1109,7 @@ using Rows = std::vector<std::string>;
 
 //! One string per source level: "." for the level itself, "-" for a forbidden cell, else "<kind>:<conversion>"
 //! with P pressure, A algorithm, B both, R return, T pressure for a page that names the level as its target.
-Rows render(TransitionMatrix const& matrix)
+Rows render(LevelTransitionMatrix const& matrix)
 {
     static constexpr char const* kKinds[] = {"-", "P", "A", "B", "R", "T"};
     static constexpr char const* kOps[] = {"copy", "pack", "enc", "unpack", "dec", "none"};
@@ -1141,7 +1141,7 @@ Rows render(TransitionMatrix const& matrix)
 
 //! The matrix of a level list; with precisions gpu.lo is read in place. Without precisions every level below
 //! level 0 has `label`.
-TransitionMatrix matrixOf(
+LevelTransitionMatrix matrixOf(
     std::vector<Lv> const& levels, Cells const& cells = {}, bool withPrecisions = true, CachePrecision label = kHigh)
 {
     std::vector<CacheTier> tiers;
@@ -1156,7 +1156,7 @@ TransitionMatrix matrixOf(
         }
         labels.push_back(label);
     }
-    return TransitionMatrix(tiers, precisions, labels, cells);
+    return LevelTransitionMatrix(tiers, precisions, labels, cells);
 }
 
 constexpr auto kForbid = TransitionKind::kForbidden;
@@ -1197,11 +1197,11 @@ TEST(KvCacheManagerV2LevelTableTest, ALayerGroupWithoutSlotsAtTheSuccessorTakesT
         config.cacheTiers.emplace_back(GpuCacheTierConfig{8UL << 20});
         config.cacheTiers.emplace_back(HostCacheTierConfig{32UL << 20});
         config.cacheTiers.emplace_back(HostCacheTierConfig{32UL << 20});
-        config.cacheTierPrecisions = {kHigh, kLow, kHigh, kLow};
+        config.levelPrecisions = {kHigh, kLow, kHigh, kLow};
         Cells cells = noRequantColdPageCells(levels);
         cells.push_back({0, indexOf(levels, Lv::kHostHi), TransitionKind::kPagePressure});
         config.transitionCells = cells;
-        config.cacheTierSkippedLayerGroups = std::move(skipped);
+        config.levelSkippedLayerGroups = std::move(skipped);
         for (int layerId = 0; layerId < 2; ++layerId)
         {
             AttentionLayerConfig layer;
@@ -1255,14 +1255,14 @@ TEST(KvCacheManagerV2LevelTableTest, ALayerGroupWithoutSlotsAtTheSuccessorTakesT
     EXPECT_EQ(pages[3]->cacheLevel, hostHi);
     EXPECT_EQ(storage.movedPages(kHotLevel, hostHi, window, MoveCause::kPressure), 2U);
     EXPECT_EQ(storage.movedPages(kHotLevel, hostLo, window, MoveCause::kFallThrough), 0U);
-    EXPECT_EQ(storage.migrationOpPages(MigrationOp::kEncodeLow, window), 0U);
-    EXPECT_EQ(storage.migrationOpPages(MigrationOp::kEncodeHigh, window), 2U);
-    EXPECT_EQ(storage.migrationOpPages(MigrationOp::kEncodeLow, kept), 2U);
+    EXPECT_EQ(storage.conversionPages(LevelConversion::kEncodeLow, window), 0U);
+    EXPECT_EQ(storage.conversionPages(LevelConversion::kEncodeHigh, window), 2U);
+    EXPECT_EQ(storage.conversionPages(LevelConversion::kEncodeLow, kept), 2U);
     pressure(gpuLo);
     EXPECT_EQ(pages[0]->cacheLevel, hostLo);
     EXPECT_EQ(pages[1]->cacheLevel, hostLo);
     EXPECT_EQ(pages[2]->cacheLevel, hostHi);
-    EXPECT_EQ(storage.migrationOpPages(MigrationOp::kRawCopy, kept), 2U);
+    EXPECT_EQ(storage.conversionPages(LevelConversion::kRawCopy, kept), 2U);
     pages.clear();
 
     // A layer group that no level of its route holds is refused (V6): skipped at gpu.lo, host.hi and host.lo.
@@ -1312,7 +1312,7 @@ TEST(KvCacheManagerV2TransitionTest, RulesMethodCellsAndTheirRefusals)
     std::vector<Lv> const four{Lv::kGpuHi, Lv::kGpuLo, Lv::kHostHi, Lv::kHostLo};
     std::vector<Lv> const six{Lv::kGpuHi, Lv::kGpuLo, Lv::kHostHi, Lv::kHostLo, Lv::kDiskHi, Lv::kDiskLo};
     // Every cell (the mechanism tests' matrix), with single pairs changed.
-    auto const with = [&](std::vector<TransitionCell> cells) { return everyCellBut(four, cells); };
+    auto const with = [&](std::vector<LevelTransitionCell> cells) { return everyCellBut(four, cells); };
     // Forbid one pair, let an algorithm take the pressure pair too.
     auto matrix = matrixOf(four, with({{0, 3, kForbid}, {0, 2, kByBoth}}));
     EXPECT_EQ(render(matrix), (Rows{". A:enc B:pack -", "R:dec . - P:copy", "R:unpack - . -", "R:dec R:copy - ."}));
@@ -1351,7 +1351,7 @@ TEST(KvCacheManagerV2TransitionTest, RulesMethodCellsAndTheirRefusals)
     EXPECT_TRUE(matrix.prefetchMay(CacheLevel{3}, CacheLevel{1}));
     EXPECT_TRUE(matrix.prefetchMay(CacheLevel{2}, kHotLevel));
 
-    auto const refuse = [&](std::vector<Lv> const& levels, std::vector<TransitionCell> cells, char const* why)
+    auto const refuse = [&](std::vector<Lv> const& levels, std::vector<LevelTransitionCell> cells, char const* why)
     { EXPECT_THROW(matrixOf(levels, everyCellBut(levels, cells)), std::invalid_argument) << why; };
     refuse(four, {{1, 2, kByAlgorithm}}, "V2: gpu.lo -> host.hi has no conversion");
     refuse(four, {{3, 1, kByPressure}}, "V3: pressure only moves pages deeper");
@@ -1361,8 +1361,8 @@ TEST(KvCacheManagerV2TransitionTest, RulesMethodCellsAndTheirRefusals)
     refuse(four, {{0, 9, kByAlgorithm}}, "not a level");
     refuse(four, {{2, 2, kByAlgorithm}}, "not a pair");
     // V1: the level list itself.
-    EXPECT_THROW(
-        TransitionMatrix({CacheTier::GPU_MEM, CacheTier::HOST_MEM, CacheTier::HOST_MEM}, {kHigh, kLow, kHigh}, {}, {}),
+    EXPECT_THROW(LevelTransitionMatrix(
+                     {CacheTier::GPU_MEM, CacheTier::HOST_MEM, CacheTier::HOST_MEM}, {kHigh, kLow, kHigh}, {}, {}),
         std::invalid_argument);
     // Cells need a precision list.
     EXPECT_THROW(
@@ -1422,8 +1422,8 @@ TEST(KvCacheManagerV2TransitionTest, CountersSayWhatMovedAndWhy)
     EXPECT_EQ(moved(kHotLevel, gpuLo, MoveCause::kPressure), intoGpuLo);
     EXPECT_EQ(moved(kHotLevel, hostLo, MoveCause::kFallThrough), 6U - intoGpuLo);
     EXPECT_EQ(moved(kHotLevel, hostLo, MoveCause::kPressure), 0U);
-    EXPECT_EQ(f.storage->migrationOpPages(MigrationOp::kEncodeLow), 6U);
-    EXPECT_EQ(f.storage->migrationOpPages(MigrationOp::kRawCopy), 0U);
+    EXPECT_EQ(f.storage->conversionPages(LevelConversion::kEncodeLow), 6U);
+    EXPECT_EQ(f.storage->conversionPages(LevelConversion::kRawCopy), 0U);
     f.pressure(gpuLo);
     EXPECT_EQ(moved(gpuLo, hostLo, MoveCause::kPressure), intoGpuLo);
     EXPECT_EQ(f.levelsOf(first), std::vector<int>(6, hostLo.value()));

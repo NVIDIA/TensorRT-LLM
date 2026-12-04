@@ -803,7 +803,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
                     storageMgr.scheduleForEviction(*page);
             }
         });
-    if (mNeverResumed && hasPartial && storageMgr.hasLevelTable())
+    if (mNeverResumed && hasPartial && storageMgr.hasVirtualLevels())
     {
         for (LifeCycleId lc{0}; lc < numLc; ++lc)
         {
@@ -4368,7 +4368,7 @@ std::vector<std::vector<TransferResult>> KvCache::_transferBlocks(std::vector<Kv
     return results;
 }
 
-int KvCache::setBlockPressureTarget(std::vector<BlockOrdinal> const& blocks, std::optional<CacheLevel> level,
+int KvCache::markBlockPressureLevel(std::vector<BlockOrdinal> const& blocks, std::optional<CacheLevel> level,
     std::vector<LayerGroupId> const& layerGroups)
 {
     KVCM2_API_GUARD();
@@ -4376,18 +4376,18 @@ int KvCache::setBlockPressureTarget(std::vector<BlockOrdinal> const& blocks, std
     auto& storage = mManager->storage();
     if (level.has_value())
     {
-        storage.checkPressureTarget(*level, "setBlockPressureTarget");
+        storage.checkPressureTarget(*level, "markBlockPressureLevel");
     }
     for (LayerGroupId const layerGroup : layerGroups)
     {
         if (layerGroup < LayerGroupId{0} || layerGroup >= storage.numLifeCycles())
         {
-            throw std::out_of_range("setBlockPressureTarget: no layer group " + std::to_string(layerGroup.value()));
+            throw std::out_of_range("markBlockPressureLevel: no layer group " + std::to_string(layerGroup.value()));
         }
     }
     if (mStatus == Status::CLOSED || mStatus == Status::UNMATERIALIZED)
     {
-        throw LogicError("setBlockPressureTarget requires an ACTIVE or SUSPENDED KvCache");
+        throw LogicError("markBlockPressureLevel requires an ACTIVE or SUSPENDED KvCache");
     }
     int changed = 0;
     uint64_t const visit = storage.nextVisitStamp();
@@ -4447,13 +4447,13 @@ std::vector<PageInfo> KvCache::pageInfo(LayerGroupId layerGroup, BeamIndex beamI
 }
 
 // ---------------------------------------------------------------------------
-// resizeIncoming: resize() for a request that receives its blocks from a peer, with the pages that arrive in the
-// format of the read-in-place level reserved at that level. resize() itself is not touched: with nothing named it
+// resizeWithIncomingLevels: resize() for a request that receives its blocks from a peer, with the pages that arrive in
+// the format of the read-in-place level reserved at that level. resize() itself is not touched: with nothing named it
 // is called; with something named the growth below follows its append branch (stale ranges, statistics, page-index
 // buffers, one page per block and layer group), with the level of each new page taken from `inPlaceBlocks`.
 // ---------------------------------------------------------------------------
 
-bool KvCache::resizeIncoming(std::optional<int> capacity, std::optional<int> historyLength,
+bool KvCache::resizeWithIncomingLevels(std::optional<int> capacity, std::optional<int> historyLength,
     std::vector<std::vector<BlockOrdinal>> const& inPlaceBlocks)
 {
     KVCM2_API_GUARD();
@@ -4472,16 +4472,16 @@ bool KvCache::resizeIncoming(std::optional<int> capacity, std::optional<int> his
     LifeCycleId const numLc = storage.numLifeCycles();
     if (inPlaceBlocks.size() > toSizeT(numLc))
     {
-        throw std::out_of_range("resizeIncoming: no layer group " + std::to_string(numLc.value()));
+        throw std::out_of_range("resizeWithIncomingLevels: no layer group " + std::to_string(numLc.value()));
     }
     auto const inPlaceLevel = storage.readInPlaceLevel();
     if (!inPlaceLevel.has_value())
     {
-        throw LogicError("resizeIncoming: this manager has no read-in-place level for a block to arrive at");
+        throw LogicError("resizeWithIncomingLevels: this manager has no read-in-place level for a block to arrive at");
     }
     if (mStatus != Status::ACTIVE)
     {
-        throw LogicError("resizeIncoming requires an ACTIVE KvCache");
+        throw LogicError("resizeWithIncomingLevels requires an ACTIVE KvCache");
     }
     if (mBatch != nullptr)
     {
@@ -4489,12 +4489,12 @@ bool KvCache::resizeIncoming(std::optional<int> capacity, std::optional<int> his
     }
     if (mBeamWidth != BeamIndex{1})
     {
-        throw LogicError("resizeIncoming: a request with more than one beam cannot reserve incoming pages");
+        throw LogicError("resizeWithIncomingLevels: a request with more than one beam cannot reserve incoming pages");
     }
     if (mEnableSwaScratchReuse || hasScratchSlots())
     {
         throw LogicError(
-            "resizeIncoming: a request with SWA scratch reuse cannot reserve incoming pages; switch it "
+            "resizeWithIncomingLevels: a request with SWA scratch reuse cannot reserve incoming pages; switch it "
             "off first (a request that receives its prompt computes no prefill chunk)");
     }
 
@@ -4510,7 +4510,7 @@ bool KvCache::resizeIncoming(std::optional<int> capacity, std::optional<int> his
     }
     if (newCap < mCapacity)
     {
-        throw std::invalid_argument("resizeIncoming cannot decrease the capacity");
+        throw std::invalid_argument("resizeWithIncomingLevels cannot decrease the capacity");
     }
     if (newCap != newHist)
     {
@@ -4561,17 +4561,18 @@ bool KvCache::resizeIncoming(std::optional<int> capacity, std::optional<int> his
         }
         if (lcs.isSsm(lc) || !storage.isReadInPlaceLifeCycle(lc))
         {
-            throw std::invalid_argument("resizeIncoming: layer group " + std::to_string(lc.value())
+            throw std::invalid_argument("resizeWithIncomingLevels: layer group " + std::to_string(lc.value())
                 + " is not read at the read-in-place level, so no page of it can arrive there");
         }
         for (size_t i = 0; i < blocks.size(); ++i)
         {
             BlockOrdinal const ordinal = blocks[i];
-            std::string const what = "resizeIncoming: block " + std::to_string(ordinal.value()) + " of layer group "
-                + std::to_string(lc.value());
+            std::string const what = "resizeWithIncomingLevels: block " + std::to_string(ordinal.value())
+                + " of layer group " + std::to_string(lc.value());
             if (i > 0 && ordinal <= blocks[i - 1])
             {
-                throw std::invalid_argument("resizeIncoming: the blocks of a layer group must be strictly ascending");
+                throw std::invalid_argument(
+                    "resizeWithIncomingLevels: the blocks of a layer group must be strictly ascending");
             }
             if (ordinal < BlockOrdinal{0})
             {

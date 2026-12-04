@@ -18,7 +18,7 @@
 #pragma once
 
 #include "kv_cache_manager_v2/common.h"
-#include "kv_cache_manager_v2/levelTable.h"
+#include "kv_cache_manager_v2/virtualLevels.h"
 
 #include "tensorrt_llm/common/assert.h"
 #include <cmath>
@@ -774,24 +774,24 @@ struct KVCacheManagerConfig
 
     HostMemBackingConfig hostMemBacking;
 
-    // Level table (levelTable.h). Precision class of each entry of cacheTiers, same length and order. Empty (the
+    // Level table (virtualLevels.h). Precision class of each entry of cacheTiers, same length and order. Empty (the
     // default) turns the level table off: every level below the first then uses the one cold-page codec given to
     // the manager, as before. When set: entry 0 is HIGH; HIGH levels below the first store pages losslessly (the
     // default codec, created by the storage manager); LOW levels store what the cold-page codec given to the
     // manager produces, so a LOW level needs that codec. The LOW level of the GPU group is read in place
     // (KvCache::getInPlacePageIndices()). A level that is not wanted is left out of both lists.
-    std::vector<CachePrecision> cacheTierPrecisions;
+    std::vector<CachePrecision> levelPrecisions;
 
     // The cells of the transition matrix a method defines on top of the base default of the level list (needs
-    // cacheTierPrecisions). Empty: the base default alone, valid only for a list without a LOW level.
-    std::vector<TransitionCell> transitionCells;
+    // levelPrecisions). Empty: the base default alone, valid only for a list without a LOW level.
+    std::vector<LevelTransitionCell> transitionCells;
 
     // Per cache tier, the layer groups that hold no pages at that level: their pool group there gets no slots
     // (its share of the level goes to the other groups), and their pages evicted from a level above pass on to
     // the next level of the chain. Empty (the default), or one list per tier with an empty first list. Every layer
     // group that shares a pool group at that level must be listed together. Meant for a low GPU level that only
     // some layer groups are read at; the sizing of every other level is not affected.
-    std::vector<std::vector<int>> cacheTierSkippedLayerGroups;
+    std::vector<std::vector<int>> levelSkippedLayerGroups;
 
     bool enableSwaScratchReuse() const noexcept
     {

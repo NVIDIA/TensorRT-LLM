@@ -21,12 +21,12 @@
 // precision class (CachePrecision). Pure functions and plain data: nothing here needs a StorageManager, so the
 // config validation, the storage manager and the tests all run the same code.
 //
-//   1. which level lists are valid                      validateCacheTierPrecisions
-//   2. what a migration between two levels does          migrationOpBetween
+//   1. which level lists are valid                      validateLevelPrecisions
+//   2. what a migration between two levels does          conversionBetween
 //   3. where the pages evicted from a level fall         defaultEvictionSuccessors (the base default)
 //   4. which levels still have somewhere to evict to     computeHasLiveSuccessor
 //   5. which level is read in place                      readInPlaceLevelOf
-//   6. who may take each ordered pair of levels          TransitionMatrix (kind + conversion per pair)
+//   6. who may take each ordered pair of levels          LevelTransitionMatrix (kind + conversion per pair)
 
 #include "kv_cache_manager_v2/common.h"
 
@@ -41,7 +41,7 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
 //! What a migration between two cache levels does to the page bytes.
-enum class MigrationOp : int
+enum class LevelConversion : int
 {
     kRawCopy = 0,     //!< same representation on both sides: level 0 to level 0, or two lower levels of one precision
     kEncodeHigh = 1,  //!< level 0 -> HIGH level below it: the lossless default codec packs the pools into one blob
@@ -50,29 +50,29 @@ enum class MigrationOp : int
     kDecodeLow = 4,   //!< LOW level -> level 0: the configured cold-page codec decodes
     kUnsupported = 5, //!< between a HIGH and a LOW level below level 0: refused
 };
-inline constexpr size_t kNumMigrationOps = 5; // kUnsupported never runs, so it is never counted
+inline constexpr size_t kNumLevelConversions = 5; // kUnsupported never runs, so it is never counted
 
 //! The one conversion rule. "Level 0" is the first cache level, which is always HIGH and holds the hot multi-pool
 //! pages; the precision argument of a level-0 side is ignored.
-[[nodiscard]] constexpr MigrationOp migrationOpBetween(
+[[nodiscard]] constexpr LevelConversion conversionBetween(
     bool dstIsLevel0, CachePrecision dstPrecision, bool srcIsLevel0, CachePrecision srcPrecision) noexcept
 {
     if (srcIsLevel0 && dstIsLevel0)
     {
-        return MigrationOp::kRawCopy;
+        return LevelConversion::kRawCopy;
     }
     if (srcIsLevel0)
     {
-        return dstPrecision == CachePrecision::HIGH ? MigrationOp::kEncodeHigh : MigrationOp::kEncodeLow;
+        return dstPrecision == CachePrecision::HIGH ? LevelConversion::kEncodeHigh : LevelConversion::kEncodeLow;
     }
     if (dstIsLevel0)
     {
-        return srcPrecision == CachePrecision::HIGH ? MigrationOp::kDecodeHigh : MigrationOp::kDecodeLow;
+        return srcPrecision == CachePrecision::HIGH ? LevelConversion::kDecodeHigh : LevelConversion::kDecodeLow;
     }
-    return srcPrecision == dstPrecision ? MigrationOp::kRawCopy : MigrationOp::kUnsupported;
+    return srcPrecision == dstPrecision ? LevelConversion::kRawCopy : LevelConversion::kUnsupported;
 }
 
-//! Who may take an ordered pair of levels (source -> destination). One kind per pair, in the TransitionMatrix.
+//! Who may take an ordered pair of levels (source -> destination). One kind per pair, in the LevelTransitionMatrix.
 enum class TransitionKind : uint8_t
 {
     kForbidden = 0, //!< nobody: no conversion exists for the pair, or the configuration took it away
@@ -83,15 +83,15 @@ enum class TransitionKind : uint8_t
     //! Memory pressure, only for a page that names the destination as its pressure target (Page::pressureTarget)
     //! or whose layer group has no slots at the row's kPressure / kBoth destination and has some at this one
     //! (StorageManager::pressureTarget); every other page evicted from the source takes the row's kPressure /
-    //! kBoth entry. Never generated: a method defines it (a TransitionCell).
+    //! kBoth entry. Never generated: a method defines it (a LevelTransitionCell).
     kPagePressure = 5,
 };
 
-//! One entry of the TransitionMatrix: who may take the pair and what the move does to the page bytes.
+//! One entry of the LevelTransitionMatrix: who may take the pair and what the move does to the page bytes.
 struct Transition
 {
     TransitionKind kind = TransitionKind::kForbidden;
-    MigrationOp op = MigrationOp::kUnsupported;
+    LevelConversion op = LevelConversion::kUnsupported;
 
     bool operator==(Transition const&) const = default;
 };
@@ -102,13 +102,13 @@ struct Transition
 //! was it is no longer defined); a cell that takes kPressure / kBoth away from the successor leaves the source
 //! without one; a kPagePressure cell adds a pressure destination that only a page that names it takes, or a
 //! page of a layer group that has no slots at the row's successor.
-struct TransitionCell
+struct LevelTransitionCell
 {
     int src = 0;
     int dst = 0;
     TransitionKind kind = TransitionKind::kForbidden;
 
-    bool operator==(TransitionCell const&) const = default;
+    bool operator==(LevelTransitionCell const&) const = default;
 };
 
 //! Per cache level: the level its evicted pages fall into, or nullopt when they are dropped.
@@ -116,7 +116,7 @@ using LevelSuccessors = TypedVec<CacheLevel, std::optional<CacheLevel>>;
 
 namespace level_table_detail
 {
-inline std::optional<CacheLevel> nextOfPrecision(
+inline std::optional<CacheLevel> nextLevelOfPrecision(
     TypedVec<CacheLevel, CachePrecision> const& precisions, CacheLevel after, CachePrecision precision)
 {
     for (CacheLevel next = after + 1; next < precisions.size(); ++next)
@@ -132,10 +132,10 @@ inline std::optional<CacheLevel> nextOfPrecision(
 //! The base default: a level hands its pages on unchanged, so only to the next deeper level of its own precision
 //! (level 0 is HIGH); levels of the other precision in between are passed by. Memory pressure never changes a
 //! precision.
-inline std::optional<CacheLevel> generatedSuccessor(
+inline std::optional<CacheLevel> defaultEvictionSuccessor(
     TypedVec<CacheLevel, CachePrecision> const& precisions, CacheLevel level)
 {
-    return nextOfPrecision(precisions, level, level == kHotLevel ? CachePrecision::HIGH : precisions[level]);
+    return nextLevelOfPrecision(precisions, level, level == kHotLevel ? CachePrecision::HIGH : precisions[level]);
 }
 } // namespace level_table_detail
 
@@ -147,7 +147,7 @@ inline std::optional<CacheLevel> generatedSuccessor(
     LevelSuccessors successors(precisions.size(), std::nullopt);
     for (CacheLevel level{0}; level < precisions.size(); ++level)
     {
-        successors[level] = level_table_detail::generatedSuccessor(precisions, level);
+        successors[level] = level_table_detail::defaultEvictionSuccessor(precisions, level);
     }
     return successors;
 }
@@ -175,12 +175,11 @@ inline std::optional<CacheLevel> generatedSuccessor(
 //! Checks a level list given as (tier, precision) per level. Throws std::invalid_argument.
 //! Rules: one precision per tier; level 0 is HIGH; hardware groups in the order GPU, host, disk; a group holds at
 //! most one HIGH level followed by at most one LOW level; no remote tier (first version).
-inline void validateCacheTierPrecisions(
-    std::vector<CacheTier> const& tiers, std::vector<CachePrecision> const& precisions)
+inline void validateLevelPrecisions(std::vector<CacheTier> const& tiers, std::vector<CachePrecision> const& precisions)
 {
     if (precisions.size() != tiers.size())
     {
-        throw std::invalid_argument("cache_tier_precisions must have one entry per cache tier");
+        throw std::invalid_argument("level_precisions must have one entry per cache tier");
     }
     for (size_t i = 0; i < tiers.size(); ++i)
     {
@@ -192,7 +191,7 @@ inline void validateCacheTierPrecisions(
         }
         if (tiers[i] == CacheTier::REMOTE)
         {
-            throw std::invalid_argument(level + ": a remote tier cannot be combined with cache_tier_precisions");
+            throw std::invalid_argument(level + ": a remote tier cannot be combined with level_precisions");
         }
         if (i == 0)
         {
@@ -202,15 +201,15 @@ inline void validateCacheTierPrecisions(
             }
             continue;
         }
-        CacheLevelGroup const group = cacheLevelGroupOf(tiers[i]);
-        CacheLevelGroup const previousGroup = cacheLevelGroupOf(tiers[i - 1]);
+        LevelMemory const group = levelMemoryOf(tiers[i]);
+        LevelMemory const previousGroup = levelMemoryOf(tiers[i - 1]);
         if (group < previousGroup)
         {
             throw std::invalid_argument(level + ": cache levels must be ordered GPU, host, disk");
         }
         if (group == previousGroup)
         {
-            bool const third = i >= 2 && cacheLevelGroupOf(tiers[i - 2]) == group;
+            bool const third = i >= 2 && levelMemoryOf(tiers[i - 2]) == group;
             if (third || precisions[i - 1] != CachePrecision::HIGH || precision != CachePrecision::LOW)
             {
                 throw std::invalid_argument(
@@ -227,7 +226,7 @@ inline void validateCacheTierPrecisions(
 {
     for (size_t i = 1; i < tiers.size() && i < precisions.size(); ++i)
     {
-        if (cacheLevelGroupOf(tiers[i]) == CacheLevelGroup::GPU && precisions[i] == CachePrecision::LOW)
+        if (levelMemoryOf(tiers[i]) == LevelMemory::GPU && precisions[i] == CachePrecision::LOW)
         {
             return CacheLevel{static_cast<int>(i)};
         }
@@ -240,18 +239,18 @@ inline void validateCacheTierPrecisions(
 // ---------------------------------------------------------------------------
 
 //! For every ordered pair of cache levels: who may take it (TransitionKind) and what the move does to the page
-//! (MigrationOp). One per manager, the same for every life cycle; every entry is a direct transfer (one
+//! (LevelConversion). One per manager, the same for every life cycle; every entry is a direct transfer (one
 //! conversion, one copy). Memory pressure follows only kPressure / kBoth entries (and, for a page that names the
 //! destination as its pressure target or whose layer group has no slots at the successor, a kPagePressure
 //! entry), a request that needs a page back only kReturn entries, an algorithm's transfer only kAlgorithm /
 //! kBoth entries.
 //!
 //! THE RULE: a cell can be taken exactly when a behaviour defines it. The matrix is the BASE DEFAULT of the level
-//! list (B1 to B4), then the cells of the configured method (TransitionCell, in order). The constructor validates
+//! list (B1 to B4), then the cells of the configured method (LevelTransitionCell, in order). The constructor validates
 //! the result (V1 to V8) and throws std::invalid_argument with one sentence that names the pair or the level.
 //! Nothing falls back at run time.
 //!
-//!   op(S, D) = migrationOpBetween (fixed by the two levels; a cell cannot choose it).
+//!   op(S, D) = conversionBetween (fixed by the two levels; a cell cannot choose it).
 //!
 //!   With a precision list (the base default = today's engine for the levels that are built; no cell of it
 //!   changes a precision):
@@ -273,7 +272,7 @@ inline void validateCacheTierPrecisions(
 //!
 //!   The kReturn destinations of a row are ordered: the plain-copy destination first, level 0 last.
 //!
-//!   V1  with a precision list the level list is valid (validateCacheTierPrecisions).
+//!   V1  with a precision list the level list is valid (validateLevelPrecisions).
 //!   V2  an entry that is not kForbidden has a conversion: HIGH <-> LOW between two levels below level 0 is not
 //!       implemented, and a method that declares such a cell fails with "... does not exist yet".
 //!   V3  a row has at most one kPressure / kBoth entry (its successor), and its destination is deeper. A row may
@@ -297,15 +296,15 @@ inline void validateCacheTierPrecisions(
 //!   produce one) and nothing implicit moves a page there: a page moves between them only through a cell of a
 //!   method, of any kind the method declares (kPressure, kPagePressure, kBoth, kReturn, kAlgorithm). A method may
 //!   define any cell that has a conversion, also one that decodes a LOW page (LOW -> level 0).
-class TransitionMatrix
+class LevelTransitionMatrix
 {
 public:
-    TransitionMatrix() = default;
+    LevelTransitionMatrix() = default;
 
     //! `precisions` empty = no precision list: `labels` (one per level; level 0 is taken as HIGH) give the
     //! representation of every level, every successor is the next level and `cells` must be empty.
-    TransitionMatrix(std::vector<CacheTier> const& tiers, std::vector<CachePrecision> const& precisions,
-        std::vector<CachePrecision> const& labels, std::vector<TransitionCell> const& cells = {})
+    LevelTransitionMatrix(std::vector<CacheTier> const& tiers, std::vector<CachePrecision> const& precisions,
+        std::vector<CachePrecision> const& labels, std::vector<LevelTransitionCell> const& cells = {})
     {
         size_t const count = tiers.size();
         if (count == 0)
@@ -315,7 +314,7 @@ public:
         bool const hasList = !precisions.empty();
         if (hasList)
         {
-            validateCacheTierPrecisions(tiers, precisions); // V1
+            validateLevelPrecisions(tiers, precisions); // V1
         }
         else
         {
@@ -325,7 +324,7 @@ public:
             }
             if (!cells.empty())
             {
-                throw std::invalid_argument("transition_cells needs cache_tier_precisions");
+                throw std::invalid_argument("transition_cells needs level_precisions");
             }
         }
         mNumLevels = CacheLevel{static_cast<int>(count)};
@@ -335,8 +334,8 @@ public:
         mLowGpuLevels = TypedVec<CacheLevel, bool>(mNumLevels, false);
         for (CacheLevel level{0}; level < mNumLevels; ++level)
         {
-            mLowGpuLevels[level] = cacheLevelGroupOf(tiers[toSizeT(level)]) == CacheLevelGroup::GPU
-                && mPrecisions[level] == CachePrecision::LOW;
+            mLowGpuLevels[level]
+                = levelMemoryOf(tiers[toSizeT(level)]) == LevelMemory::GPU && mPrecisions[level] == CachePrecision::LOW;
         }
         if (hasList)
         {
@@ -401,15 +400,15 @@ public:
                 Transition& entry = mEntries[index(src, dst)];
                 if (src == dst)
                 {
-                    entry = Transition{TransitionKind::kForbidden, MigrationOp::kRawCopy};
+                    entry = Transition{TransitionKind::kForbidden, LevelConversion::kRawCopy};
                     continue;
                 }
-                entry.op = migrationOpBetween(dst == kHotLevel, mPrecisions[dst], src == kHotLevel, mPrecisions[src]);
+                entry.op = conversionBetween(dst == kHotLevel, mPrecisions[dst], src == kHotLevel, mPrecisions[src]);
                 if (auto const& kind = overridden[index(src, dst)]; kind.has_value())
                 {
                     entry.kind = *kind;
                 }
-                else if (entry.op == MigrationOp::kUnsupported)
+                else if (entry.op == LevelConversion::kUnsupported)
                 {
                     entry.kind = TransitionKind::kForbidden;
                 }
@@ -419,7 +418,7 @@ public:
                 }
                 else
                 {
-                    entry.kind = mainTiersKind(src, dst, entry.op, successors[src]);
+                    entry.kind = plainTiersKind(src, dst, entry.op, successors[src]);
                 }
             }
         }
@@ -580,7 +579,7 @@ private:
 
     //! B1 to B4: the kind of a pair that has a conversion, in the base default of a precision list.
     [[nodiscard]] TransitionKind baseDefaultKind(std::vector<CacheTier> const& tiers, CacheLevel src, CacheLevel dst,
-        MigrationOp op, std::optional<CacheLevel> successor) const
+        LevelConversion op, std::optional<CacheLevel> successor) const
     {
         if (dst > src)
         {
@@ -590,9 +589,9 @@ private:
         if (dst == kHotLevel)
         {
             // B2: a HIGH page comes back lossless. Decoding a LOW page into level 0 is a method's cell.
-            return op == MigrationOp::kDecodeHigh ? TransitionKind::kReturn : TransitionKind::kForbidden;
+            return op == LevelConversion::kDecodeHigh ? TransitionKind::kReturn : TransitionKind::kForbidden;
         }
-        if (op != MigrationOp::kRawCopy)
+        if (op != LevelConversion::kRawCopy)
         {
             return TransitionKind::kForbidden;
         }
@@ -601,15 +600,15 @@ private:
             return TransitionKind::kReturn; // B2: a LOW page is read where a plain copy brings it
         }
         // B3: main's prefetch, between two levels below the GPU.
-        bool const belowGpu = cacheLevelGroupOf(tiers[toSizeT(src)]) != CacheLevelGroup::GPU
-            && cacheLevelGroupOf(tiers[toSizeT(dst)]) != CacheLevelGroup::GPU;
+        bool const belowGpu = levelMemoryOf(tiers[toSizeT(src)]) != LevelMemory::GPU
+            && levelMemoryOf(tiers[toSizeT(dst)]) != LevelMemory::GPU;
         return belowGpu ? TransitionKind::kAlgorithm : TransitionKind::kForbidden;
     }
 
     //! M1, M2: the kind of a pair that has a conversion when there is no precision list: what main's manager does
     //! with its tier list.
-    [[nodiscard]] static TransitionKind mainTiersKind(
-        CacheLevel src, CacheLevel dst, MigrationOp op, std::optional<CacheLevel> successor) noexcept
+    [[nodiscard]] static TransitionKind plainTiersKind(
+        CacheLevel src, CacheLevel dst, LevelConversion op, std::optional<CacheLevel> successor) noexcept
     {
         if (dst > src)
         {
@@ -617,7 +616,7 @@ private:
             {
                 return TransitionKind::kAlgorithm;
             }
-            return op == MigrationOp::kEncodeLow ? TransitionKind::kBoth : TransitionKind::kPressure;
+            return op == LevelConversion::kEncodeLow ? TransitionKind::kBoth : TransitionKind::kPressure;
         }
         return dst == kHotLevel ? TransitionKind::kReturn : TransitionKind::kAlgorithm;
     }
@@ -659,7 +658,7 @@ private:
                 {
                     continue;
                 }
-                if (entry.op == MigrationOp::kUnsupported)
+                if (entry.op == LevelConversion::kUnsupported)
                 {
                     throw std::invalid_argument(pair + ": the two levels hold different precisions and neither is "
                         + "level 0; that conversion does not exist yet"); // V2
@@ -675,7 +674,7 @@ private:
                     }
                 }
                 if (entry.kind == TransitionKind::kReturn
-                    && !(dst == kHotLevel || (mReadInPlace[dst] && entry.op == MigrationOp::kRawCopy)))
+                    && !(dst == kHotLevel || (mReadInPlace[dst] && entry.op == LevelConversion::kRawCopy)))
                 {
                     throw std::invalid_argument(pair
                         + ": a page returns to level 0, or by a plain copy to a level where it is read in place"); // V4

@@ -3563,7 +3563,7 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         if level_precisions:
             config = replace(
-                config, cache_tier_precisions=level_precisions, transition_cells=level_cells
+                config, level_precisions=level_precisions, transition_cells=level_cells
             )
         if host_tier_numa_node is not None:
             config = replace(
@@ -3625,21 +3625,18 @@ class KVCacheManagerV2(BaseResourceManager):
         )
 
         def allocate_cache_pools() -> KVCacheManagerPy:
-            def build() -> KVCacheManagerPy:
-                return self._allocate_cache_pools(
-                    config,
-                    event_manager=event_sink,
-                    cold_page_codec=create_cold_page_codec(config),
-                    max_gpu_total_bytes=kv_cache_config.max_gpu_total_bytes,
-                )
+            return self._allocate_cache_pools(
+                config,
+                event_manager=event_sink,
+                cold_page_codec=create_cold_page_codec(config),
+                max_gpu_total_bytes=kv_cache_config.max_gpu_total_bytes,
+            )
 
-            cache = build()
-            if self._level_plan is None:
-                return cache
-            # Cache levels: the layer groups that skip a level are known from the first build only (one refinement).
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import refine_after_build
+        if self._level_plan is not None:
+            # Cache levels: the layer groups that skip a level, from the configuration (nothing is built for it).
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import plan_layer_group_skips
 
-            return build() if refine_after_build(self, config, cache) else cache
+            plan_layer_group_skips(self, config)
 
         # Aggregated helix CP ranks need a common verdict even without a host
         # tier: a rank that fails to allocate would otherwise leave its peers
@@ -8150,7 +8147,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if in_place_blocks is not None and any(in_place_blocks):
             # The native call beside resize: the named blocks get an unwritten page in the low-precision
             # GPU level, locked by the request; no room there or in level 0 answers False, as resize does.
-            success = kv_cache.resize_incoming(capacity, history_len, in_place_blocks)
+            success = kv_cache.resize_with_incoming_levels(capacity, history_len, in_place_blocks)
         else:
             success = kv_cache.resize(capacity, history_len)
         if not success:
@@ -9205,7 +9202,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     grouped[pool_group_id].add(life_cycle_id)
                 membership = tuple(sorted((pg, frozenset(lcs)) for pg, lcs in grouped.items()))
                 if len(self.impl.cache_tier_list) > 2 and getattr(
-                    self.impl, "has_level_table", False
+                    self.impl, "has_virtual_levels", False
                 ):
                     # Cache levels: the levels below level 0 have a precision each, and a pool group below
                     # level 0 is per precision (and, at the low-precision levels, per read kind).
@@ -9278,7 +9275,7 @@ class KVCacheManagerV2(BaseResourceManager):
         """The precision of each configured cache level, in level order: ``"high"`` or ``"low"``."""
         native = self.impl
         count = len(native.cache_tier_list)
-        if not getattr(native, "has_level_table", False):
+        if not getattr(native, "has_virtual_levels", False):
             return ["high"] * count
         from tensorrt_llm.runtime.kv_cache_manager_v2 import CachePrecision
 

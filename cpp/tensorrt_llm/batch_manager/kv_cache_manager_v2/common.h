@@ -59,7 +59,7 @@ enum class CacheTier : int
     REMOTE = 3,
 };
 
-//! Precision class of a cache level (level table, levelTable.h). A page in a HIGH level holds exactly what the
+//! Precision class of a cache level (level table, virtualLevels.h). A page in a HIGH level holds exactly what the
 //! first level holds; a page in a LOW level holds what the cold-page codec given to the manager produced.
 enum class CachePrecision : int
 {
@@ -70,19 +70,26 @@ inline constexpr size_t kNumCachePrecisions = 2;
 
 //! The hardware a cache level sits on, derived from its CacheTier. With a level table, a group holds at most one
 //! HIGH level followed by one LOW level, and the groups come in this order.
-enum class CacheLevelGroup : int
+enum class LevelMemory : int
 {
     GPU = 0,
     HOST = 1,
     STORAGE = 2, // disk or remote
 };
 
-constexpr CacheLevelGroup cacheLevelGroupOf(CacheTier tier) noexcept
+constexpr LevelMemory levelMemoryOf(CacheTier tier) noexcept
 {
-    return tier == CacheTier::GPU_MEM ? CacheLevelGroup::GPU
-        : tier == CacheTier::HOST_MEM ? CacheLevelGroup::HOST
-                                      : CacheLevelGroup::STORAGE;
+    return tier == CacheTier::GPU_MEM ? LevelMemory::GPU
+        : tier == CacheTier::HOST_MEM ? LevelMemory::HOST
+                                      : LevelMemory::STORAGE;
 }
+
+//! A virtual level: a cache level with a precision, on the memory of its tier.
+struct VirtualLevel
+{
+    LevelMemory memory = LevelMemory::GPU;
+    CachePrecision precision = CachePrecision::HIGH;
+};
 
 // PageIndexMode — how converted page indices relate to layers within a layer group.
 // Mirrors _common.py::PageIndexMode.

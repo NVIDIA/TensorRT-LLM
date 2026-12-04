@@ -356,8 +356,8 @@ void KVCacheManagerConfig::validate() const
         std::visit([](auto const& cfg) { cfg.validate(); }, tier);
     }
 
-    // Level table. Nothing here runs when cacheTierPrecisions is empty, so the rules on tier order stay as they were.
-    if (!cacheTierPrecisions.empty())
+    // Level table. Nothing here runs when levelPrecisions is empty, so the rules on tier order stay as they were.
+    if (!levelPrecisions.empty())
     {
         std::vector<CacheTier> tiers;
         tiers.reserve(cacheTiers.size());
@@ -365,24 +365,24 @@ void KVCacheManagerConfig::validate() const
         {
             tiers.push_back(cacheTierOf(tier));
         }
-        validateCacheTierPrecisions(tiers, cacheTierPrecisions);
+        validateLevelPrecisions(tiers, levelPrecisions);
         // Built for its checks (the level list, the method's cells, every entry of the transition matrix); the
         // storage manager builds the matrix again from the same inputs.
-        static_cast<void>(TransitionMatrix(tiers, cacheTierPrecisions, {}, transitionCells));
+        static_cast<void>(LevelTransitionMatrix(tiers, levelPrecisions, {}, transitionCells));
     }
     else if (!transitionCells.empty())
     {
-        throw std::invalid_argument("KVCacheManagerConfig: transition_cells needs cache_tier_precisions");
+        throw std::invalid_argument("KVCacheManagerConfig: transition_cells needs level_precisions");
     }
-    if (!cacheTierSkippedLayerGroups.empty())
+    if (!levelSkippedLayerGroups.empty())
     {
-        if (cacheTierSkippedLayerGroups.size() != cacheTiers.size() || !cacheTierSkippedLayerGroups.front().empty())
+        if (levelSkippedLayerGroups.size() != cacheTiers.size() || !levelSkippedLayerGroups.front().empty())
         {
             throw std::invalid_argument(
-                "KVCacheManagerConfig: cache_tier_skipped_layer_groups must have one list "
+                "KVCacheManagerConfig: level_skipped_layer_groups must have one list "
                 "per cache tier, the first one empty");
         }
-        for (auto const& layerGroups : cacheTierSkippedLayerGroups)
+        for (auto const& layerGroups : levelSkippedLayerGroups)
         {
             if (std::any_of(layerGroups.begin(), layerGroups.end(), [](int layerGroup) { return layerGroup < 0; }))
             {

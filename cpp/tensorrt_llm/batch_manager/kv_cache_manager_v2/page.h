@@ -221,9 +221,9 @@ public:
     KvCache* kvCache;
     BlockOrdinal ordinal;
     BeamIndex beamIndex;
-    //! Reserved for a block whose bytes arrive from a peer (disaggregated serving, KvCache::resizeIncoming): the
-    //! request does not write into this page, the peer writes the whole page in the format of the level the page
-    //! is at. Such a page is created at the read-in-place level and is locked there like a committed page
+    //! Reserved for a block whose bytes arrive from a peer (disaggregated serving, KvCache::resizeWithIncomingLevels):
+    //! the request does not write into this page, the peer writes the whole page in the format of the level the page is
+    //! at. Such a page is created at the read-in-place level and is locked there like a committed page
     //! (StorageManager::lockLevel); every other uncommitted page lives at the hot level only. The mark ends with
     //! the page: the committed page a commit makes of it is an ordinary committed page at the same level.
     bool incoming = false;

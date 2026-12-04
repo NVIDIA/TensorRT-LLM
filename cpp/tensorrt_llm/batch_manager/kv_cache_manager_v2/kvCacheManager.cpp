@@ -33,9 +33,11 @@
 #include <map>
 #include <memory>
 #include <new>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
@@ -123,6 +125,57 @@ std::vector<int> PageIndexConverter::operator()(int baseIndex) const
 uint32_t KvCacheManager::numLiveManagers() noexcept
 {
     return PoisonHold::count();
+}
+
+VirtualLevelLayout planVirtualLevels(KVCacheManagerConfig const& config)
+{
+    config.validate();
+    LifeCycleRegistry const lifeCycles(config);
+    StorageConfig const storage = createStorageConfig(config);
+    auto const grouping = storage.lifeCycleGrouping();
+    std::vector<CacheTier> tiers;
+    for (auto const& tier : config.cacheTiers)
+    {
+        tiers.push_back(cacheTierOf(tier));
+    }
+    auto const& precisions = config.levelPrecisions;
+    bool const hasList = !precisions.empty();
+    bool const inPlace = hasList && readInPlaceLevelOf(tiers, precisions).has_value();
+    auto const readKinds = StorageManager::readInPlaceKinds(lifeCycles, storage.slotDescList, grouping);
+
+    VirtualLevelLayout layout;
+    // The pool groups of a HIGH level below level 0, keyed as StorageManager::groupColdLayout keys them; the default
+    // codec's page is every pool of the life cycle's pool group at level 0.
+    std::map<std::tuple<ReusePolicy, size_t, bool>, int> highGroups;
+    for (LifeCycleId lifeCycle{0}; lifeCycle < lifeCycles.size(); ++lifeCycle)
+    {
+        bool const read = inPlace && readKinds[lifeCycle];
+        auto const* attn = std::get_if<AttnLifeCycle>(&lifeCycles[lifeCycle]);
+        auto const sizes = storage.slotDescList[grouping[lifeCycle]].slotSizeList();
+        size_t const pageBytes = std::accumulate(sizes.begin(), sizes.end(), size_t{0});
+        auto const key = std::make_tuple(effectivePoolReusePolicy(lifeCycles[lifeCycle]), pageBytes, read);
+        layout.readInPlace.push_back(read);
+        layout.fullHistory.push_back(!lifeCycles.isSsm(lifeCycle) && attn != nullptr && !attn->windowSize.has_value());
+        layout.hotPageBytes.push_back(pageBytes);
+        layout.highPoolGroups.push_back(highGroups.emplace(key, static_cast<int>(highGroups.size())).first->second);
+    }
+
+    std::vector<CachePrecision> const labels
+        = hasList ? precisions : std::vector<CachePrecision>(tiers.size(), CachePrecision::HIGH);
+    LevelTransitionMatrix const matrix(
+        tiers, precisions, labels, hasList ? config.transitionCells : std::vector<LevelTransitionCell>{});
+    auto const& successors = matrix.pressureSuccessors();
+    for (CacheLevel src{0}; src < CacheLevel{static_cast<int>(tiers.size())}; ++src)
+    {
+        layout.evictionSuccessors.push_back(
+            successors[src].has_value() ? std::optional<int>{successors[src]->value()} : std::nullopt);
+        auto& row = layout.kinds.emplace_back();
+        for (CacheLevel dst{0}; dst < CacheLevel{static_cast<int>(tiers.size())}; ++dst)
+        {
+            row.push_back(matrix.at(src, dst).kind);
+        }
+    }
+    return layout;
 }
 
 KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_ptr<EventSink> eventSink,
@@ -1014,16 +1067,16 @@ void checkLevelAndLayerGroups(
 }
 } // namespace
 
-int KvCacheManager::setReusePressureTarget(ReuseScope reuseScope, TokenSpan inputTokens,
+int KvCacheManager::markReusePressureLevel(ReuseScope reuseScope, TokenSpan inputTokens,
     std::optional<CacheLevel> level, std::vector<LayerGroupId> const& layerGroups, bool knownNoDigest)
 {
     KVCM2_API_GUARD();
     auto const apiLock = lockExclusive();
     TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for a pressure target");
-    checkLevelAndLayerGroups(*mStorage, kHotLevel, layerGroups, "setReusePressureTarget");
+    checkLevelAndLayerGroups(*mStorage, kHotLevel, layerGroups, "markReusePressureLevel");
     if (level.has_value())
     {
-        mStorage->checkPressureTarget(*level, "setReusePressureTarget");
+        mStorage->checkPressureTarget(*level, "markReusePressureLevel");
     }
     _unlinkPagesOfFailedRemoteLevels();
     auto const match = matchReuse(reuseScope, inputTokens, knownNoDigest);
@@ -2137,7 +2190,7 @@ bool KvCacheManager::needAdjustment() const
 {
     auto const apiLock = lockShared();
     // First version: no automatic rebalance with a level table (resize() and adjust() still work per level).
-    if (mStorage->hasLevelTable())
+    if (mStorage->hasVirtualLevels())
         return false;
     if (mNumSampledKvCaches < mConfig.poolRebalance.minSampledKvCaches)
         return false;

@@ -407,7 +407,7 @@ def levels(manager) -> tuple:
     for index, tier in enumerate(native.cache_tier_list):
         hardware = str(getattr(tier, "name", tier)).rsplit(".", 1)[-1].lower().split("_")[0]
         low = (
-            native.has_level_table
+            native.has_virtual_levels
             and native.cache_precision(CacheLevel(index)) == CachePrecision.LOW
         )
         names.append(f"{hardware}.{'lo' if low else 'hi'}")

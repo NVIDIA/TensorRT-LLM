@@ -33,7 +33,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     HostCacheTierConfig,
     KVCacheManager,
     KVCacheManagerConfig,
-    MigrationOp,
+    LevelConversion,
     ReuseScope,
     TransferResult,
     TransitionKind,
@@ -68,13 +68,13 @@ def _manager(tiers, precisions, cells, layers=None, skipped=None) -> KVCacheMana
     config = KVCacheManagerConfig(
         tokens_per_block=TOKENS_PER_BLOCK,
         cache_tiers=tiers,
-        cache_tier_precisions=precisions,
+        level_precisions=precisions,
         transition_cells=cells,
         layers=layers,
         max_util_for_resume=1.0,
     )
     if skipped is not None:
-        config.cache_tier_skipped_layer_groups = skipped
+        config.level_skipped_layer_groups = skipped
     sizes = {index: 2 * int(layer.buffers[0].size) for index, layer in enumerate(layers)}
     return KVCacheManager(
         config, cold_page_codec=_introspection.create_test_padding_cold_page_codec(sizes)
@@ -165,7 +165,7 @@ def test_transfer_results_page_info_and_counters() -> None:
         counters = manager.get_level_counters()
         assert sorted(counters["moved"]) == [(0, 1, 0, "ALGORITHM", 2), (0, 3, 0, "ALGORITHM", 2)]
         assert counters["dropped"] == []
-        assert manager.migration_op_pages(0)["ENCODE_LOW"] == 4
+        assert manager.conversion_pages(0)["ENCODE_LOW"] == 4
         assert manager.device_level_moves() == (2, 0)
         cache.close()
         cache = None
@@ -208,7 +208,7 @@ def test_a_page_that_falls_through_a_full_gpu_lo_is_booked_as_such() -> None:
         }
         assert moved.get((0, 2, "FALL_THROUGH"), 0) == 4, moved
         assert (0, 2, "PRESSURE") not in moved and moved.get((0, 1, "PRESSURE"), 0) == 0, moved
-        assert manager.migration_op_pages()["ENCODE_LOW"] == 2 + 4
+        assert manager.conversion_pages()["ENCODE_LOW"] == 2 + 4
         assert _tree(manager, prompt)[1]["level"].tolist() == [2] * 4
     finally:
         _close(manager, reader, filler)
@@ -294,18 +294,18 @@ def test_marked_pages_go_to_their_pressure_target() -> None:
     try:
         assert manager.transition(0, host_hi) == (
             TransitionKind.PAGE_PRESSURE,
-            MigrationOp.ENCODE_HIGH,
+            LevelConversion.ENCODE_HIGH,
         )
         assert manager.eviction_successor(0) == host_lo
         prompt = list(range(4 * TOKENS_PER_BLOCK))
         first = _committed(manager, stream, prompt)
-        assert first.set_block_pressure_target([0, 3, 9], host_hi) == 2  # block 9 does not exist
-        assert first.set_block_pressure_target([0, 3], host_hi) == 0
+        assert first.mark_block_pressure_level([0, 3, 9], host_hi) == 2  # block 9 does not exist
+        assert first.mark_block_pressure_level([0, 3], host_hi) == 0
         assert first.get_page_info(0)["pressure_target"].tolist() == [host_hi, -1, -1, host_hi]
         with pytest.raises(IndexError):
-            first.set_block_pressure_target([0], 9)
+            first.mark_block_pressure_level([0], 9)
         with pytest.raises(ValueError, match="no pressure entry into cache level 0"):
-            first.set_block_pressure_target([0], 0)
+            first.mark_block_pressure_level([0], 0)
         first.suspend()
         second = manager.create_kv_cache(None, [])
         assert second.resume(stream.cuda_stream) and second.resize(8 * TOKENS_PER_BLOCK)
@@ -321,13 +321,13 @@ def test_marked_pages_go_to_their_pressure_target() -> None:
         assert first.resume(stream.cuda_stream)
         assert first.get_page_info(0)["pressure_target"].tolist() == [host_hi, -1, -1, host_hi]
         assert (
-            manager.migration_op_pages(0)["DECODE_LOW"] == 2
-            and manager.migration_op_pages(0)["DECODE_HIGH"] == 2
+            manager.conversion_pages(0)["DECODE_LOW"] == 2
+            and manager.conversion_pages(0)["DECODE_HIGH"] == 2
         )
         first.close()
         first = None
         # Pages nobody runs with, through the prompt.
-        assert manager.set_reuse_pressure_target(ReuseScope(), prompt, None) == 2
+        assert manager.mark_reuse_pressure_level(ReuseScope(), prompt, None) == 2
         assert _tree(manager, prompt)[1]["pressure_target"].tolist() == [-1] * 4
     finally:
         _close(manager, first, second)
@@ -346,7 +346,7 @@ def test_incoming_pages_are_reserved_at_the_read_in_place_level() -> None:
     try:
         prompt = list(range(100, 100 + 5 * TOKENS_PER_BLOCK))
         assert cache.resume(stream.cuda_stream)
-        assert cache.resize_incoming(len(prompt), len(prompt), [[1, 2, 3]]) is True
+        assert cache.resize_with_incoming_levels(len(prompt), len(prompt), [[1, 2, 3]]) is True
         levels = [0, 1, 1, 1, 0]
         info = cache.get_page_info(0)
         assert info["level"].tolist() == levels and info["status"].tolist() == [LOCKED] * 5

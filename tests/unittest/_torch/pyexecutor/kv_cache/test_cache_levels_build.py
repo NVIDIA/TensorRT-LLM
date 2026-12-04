@@ -80,7 +80,7 @@ def _no_return_into_gpu_hi_from_a_low_level(manager):
 def test_nothing_configured_is_mains_manager(family):
     with built(family, kv_config(family, host_cache_size=HOST[family])) as b:
         manager, native = b.manager, b.manager.impl
-        assert levels(manager) == ("gpu.hi", "host.hi") and native.has_level_table is False
+        assert levels(manager) == ("gpu.hi", "host.hi") and native.has_virtual_levels is False
         assert (
             ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
             not in b.resource_manager.resource_managers
@@ -205,7 +205,7 @@ def test_the_window_keeps_the_first_and_last_n_in_gpu_hi_and_moves_the_rest_to_g
         assert (lv1[0, 2:10] >= 0).all() and (lv0[0, :2] >= 0).all()
         assert moved(manager) == {(0, 1, "ALGORITHM"): 8}
         assert manager.impl.device_level_moves() == (8, 0)
-        assert manager.impl.migration_op_pages()["DECODE_LOW"] == 0
+        assert manager.impl.conversion_pages()["DECODE_LOW"] == 0
         finish(b, one)
         # A second request with the same prompt reuses the blocks where they are: nothing is decoded.
         two = request(2, prompt(family, 12))
@@ -213,7 +213,7 @@ def test_the_window_keeps_the_first_and_last_n_in_gpu_hi_and_moves_the_rest_to_g
         assert (
             manager.kv_cache_map[2].get_page_info(group)["level"].tolist()[:10] == [0, 0] + [1] * 8
         )
-        assert manager.impl.migration_op_pages()["DECODE_LOW"] == 0
+        assert manager.impl.conversion_pages()["DECODE_LOW"] == 0
         finish(b, two)
 
 

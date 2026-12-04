@@ -263,7 +263,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     ) -> KVCacheManagerConfigPy:
         """Cache levels: keep the bytes only GPU cache level 0 can hold out of the low-precision GPU level."""
         plan = self._level_plan
-        precisions = list(config.cache_tier_precisions)
+        precisions = list(config.level_precisions)
         if not precisions and plan is not None and len(plan.levels) == len(config.cache_tiers):
             # KVCacheManagerV2.__init__ builds the config before it attaches the precision list of the level
             # plan (``levels.plan.level_plan_tiers``): the plan says which level is the low GPU level.
@@ -336,8 +336,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         return replace(config, cache_tiers=tiers)
 
     def _cache_levels_refit_gpu_levels(self, config: KVCacheManagerConfigPy) -> None:
-        """Cache levels: divide the GPU levels of ``config`` as the first build divided them, after
-        ``levels.plan.refine_after_build`` built the level plan again with another share of the low-precision
+        """Cache levels: divide the GPU levels of ``config`` as the level plan divided them, after
+        ``levels.plan.plan_layer_group_skips`` planned the levels again with another share of the low-precision
         GPU level: what only GPU level 0 can hold stays there (``_cache_levels_split_gpu_levels``), and the
         typical step that splits level 0 between its pool groups follows level 0's share of the attention pages."""
         config.cache_tiers = self._cache_levels_split_gpu_levels(config).cache_tiers

@@ -22,11 +22,11 @@
 #include "kv_cache_manager_v2/config.h"
 #include "kv_cache_manager_v2/eventSink.h"
 #include "kv_cache_manager_v2/evictionController.h"
-#include "kv_cache_manager_v2/levelTable.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
 #include "kv_cache_manager_v2/page.h"
 #include "kv_cache_manager_v2/storage/config.h"
 #include "kv_cache_manager_v2/storage/core.h"
+#include "kv_cache_manager_v2/virtualLevels.h"
 #include "tensorrt_llm/common/assert.h"
 
 #include <array>
@@ -331,11 +331,18 @@ public:
         return mReadInPlaceLevel.has_value() && mReadInPlaceKind.at(lifeCycle);
     }
 
-    // ---- Transition matrix (levelTable.h) and what follows from it per life cycle ------------
+    //! The kinds of isReadInPlaceKind() from a configuration alone (the manager and planVirtualLevels() use it):
+    //! per life cycle, whether it is attention without a sliding window, not recurrent state, and its pool group at
+    //! level 0 (`hotGrouping` into `hotSlotDescList`) has no sparse pool.
+    [[nodiscard]] static TypedVec<LifeCycleId, bool> readInPlaceKinds(LifeCycleRegistry const& lifeCycles,
+        TypedVec<PoolGroupIndex, SlotDesc> const& hotSlotDescList,
+        TypedVec<LifeCycleId, PoolGroupIndex> const& hotGrouping);
+
+    // ---- Transition matrix (virtualLevels.h) and what follows from it per life cycle ------------
 
     //! Who may take each ordered pair of levels, and the conversion. Always present: generated from the precision
     //! list, or without one from the labels of the levels (every chain "the next level", every return to level 0).
-    [[nodiscard]] TransitionMatrix const& transitionMatrix() const noexcept
+    [[nodiscard]] LevelTransitionMatrix const& transitionMatrix() const noexcept
     {
         return mTransitions;
     }
@@ -369,7 +376,7 @@ public:
     //! a page a request can still write (an uncommitted page, a committed partial block) at level 0. Memory
     //! pressure puts a page only where this holds: a held page stays where it is (isEvictable), a page nobody
     //! holds is dropped instead. With the entries every matrix had before a method could leave out the way from
-    //! a LOW level back to level 0 (TransitionMatrix, V8) this is always true.
+    //! a LOW level back to level 0 (LevelTransitionMatrix, V8) this is always true.
     [[nodiscard]] bool comesBackFrom(Page const& page, CacheLevel level) const;
 
     //! Whether an algorithm's transfer may bring `page` to `dstLevel`: the matrix has a kAlgorithm / kBoth entry
@@ -461,12 +468,12 @@ public:
         return !mHasLiveSuccessor[lvl];
     }
 
-    // ---- Level table (levelTable.h) ----------------------------------------
+    // ---- Level table (virtualLevels.h) ----------------------------------------
 
-    //! Whether KVCacheManagerConfig::cacheTierPrecisions was given.
-    [[nodiscard]] bool hasLevelTable() const noexcept
+    //! Whether KVCacheManagerConfig::levelPrecisions was given.
+    [[nodiscard]] bool hasVirtualLevels() const noexcept
     {
-        return mHasLevelTable;
+        return mHasVirtualLevels;
     }
 
     //! Precision class of a level. Level 0 is HIGH. With the level table off this is a label only: every level
@@ -476,9 +483,15 @@ public:
         return mLevelPrecision.at(level);
     }
 
-    [[nodiscard]] CacheLevelGroup cacheLevelGroup(CacheLevel level) const
+    [[nodiscard]] LevelMemory levelMemory(CacheLevel level) const
     {
-        return cacheLevelGroupOf(cacheTier(level));
+        return levelMemoryOf(cacheTier(level));
+    }
+
+    //! The memory and the precision of `level`.
+    [[nodiscard]] VirtualLevel virtualLevel(CacheLevel level) const
+    {
+        return VirtualLevel{levelMemory(level), cachePrecision(level)};
     }
 
     //! Whether pages at `level` count as being on the GPU: level 0, or with the level table on any level of the
@@ -486,20 +499,20 @@ public:
     //! between two device levels is neither (deviceLevelMoves()). With the level table off this is `level == 0`.
     [[nodiscard]] bool isDeviceLevel(CacheLevel level) const
     {
-        return level == kHotLevel || (mHasLevelTable && cacheLevelGroup(level) == CacheLevelGroup::GPU);
+        return level == kHotLevel || (mHasVirtualLevels && levelMemory(level) == LevelMemory::GPU);
     }
 
-    //! What moving a page from `srcLevel` to `dstLevel` does to its bytes (migrationOpBetween).
-    [[nodiscard]] MigrationOp migrationOp(CacheLevel dstLevel, CacheLevel srcLevel) const
+    //! What moving a page from `srcLevel` to `dstLevel` does to its bytes (conversionBetween).
+    [[nodiscard]] LevelConversion conversion(CacheLevel dstLevel, CacheLevel srcLevel) const
     {
         return mTransitions.at(srcLevel, dstLevel).op; // the conversion of the matrix entry
     }
 
     //! False only between a HIGH and a LOW level below level 0. Every migration entry point refuses such a pair
     //! (LogicError) before it takes a slot.
-    [[nodiscard]] bool canMigrate(CacheLevel dstLevel, CacheLevel srcLevel) const
+    [[nodiscard]] bool canConvert(CacheLevel dstLevel, CacheLevel srcLevel) const
     {
-        return migrationOp(dstLevel, srcLevel) != MigrationOp::kUnsupported;
+        return conversion(dstLevel, srcLevel) != LevelConversion::kUnsupported;
     }
 
     //! The level the pages evicted from `level` fall into, or nullopt when they are dropped: the kPressure / kBoth
@@ -517,8 +530,8 @@ public:
 
     //! Pages each conversion moved since construction, in total or for one layer group (the page's own, also when
     //! several layer groups share a pool group).
-    [[nodiscard]] uint64_t migrationOpPages(MigrationOp op) const;
-    [[nodiscard]] uint64_t migrationOpPages(MigrationOp op, LayerGroupId batchingLayerGroupId) const;
+    [[nodiscard]] uint64_t conversionPages(LevelConversion op) const;
+    [[nodiscard]] uint64_t conversionPages(LevelConversion op, LayerGroupId batchingLayerGroupId) const;
 
     //! Pages moved between two device levels since construction. Always zero with the level table off.
     struct DeviceLevelMoves
@@ -533,7 +546,7 @@ public:
     }
 
     //! Whether `level` holds pages of this pool group / layer group. False for the groups named in
-    //! KVCacheManagerConfig::cacheTierSkippedLayerGroups: they have no slots there and their pages pass it by.
+    //! KVCacheManagerConfig::levelSkippedLayerGroups: they have no slots there and their pages pass it by.
     [[nodiscard]] bool holdsPoolGroup(CacheLevel level, PoolGroupIndex pgIdx) const
     {
         auto const& skipped = mSkippedPoolGroups.at(level);
@@ -830,7 +843,7 @@ private:
     //! level of the chain being served: a page that takes its own pressure target, and the pages of a chain while
     //! a shallower level is served first. Owned by whoever owns `fallenPages` (it outlives the rollback guards, as
     //! `keepAlive` does). Stays empty, and allocates nothing, until a victim names a pressure target.
-    struct PressureDetours
+    struct FallThroughPages
     {
         TypedVec<CacheLevel, PagesByLifeCycle> waiting; //!< [level][life cycle]; sized when the first page waits
         size_t numWaiting = 0;
@@ -841,9 +854,9 @@ private:
         std::optional<LocalityDomainId> localityDomainId = std::nullopt);
     //! `keepAlive` collects the pages each level accepts for migration. A frame's own containers die as an exception
     //! unwinds it, before the rollback guards of the frames above run; whoever owns `keepAlive` keeps those pages
-    //! alive until then, so that the guards can put them back. `detours`: see PressureDetours.
+    //! alive until then, so that the guards can put them back. `detours`: see FallThroughPages.
     void _prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>>& goals, CacheLevel lvlId,
-        PagesByLifeCycle& fallenPages, std::vector<SharedPtr<Page>>& keepAlive, PressureDetours& detours,
+        PagesByLifeCycle& fallenPages, std::vector<SharedPtr<Page>>& keepAlive, FallThroughPages& detours,
         MigrationRecorder const& migrationRecorder = {}, DropRecorder const& dropRecorder = {},
         std::optional<LocalityDomainId> localityDomainId = std::nullopt);
 
@@ -855,11 +868,11 @@ private:
     //! shallowest of the successor and the levels where pages wait (levels are served in index order, so every
     //! level is planned before any page moves and the eviction stays one transaction). When that is not the
     //! successor, the pages for the successor wait too.
-    [[nodiscard]] std::optional<CacheLevel> _routeFallenPages(
-        CacheLevel level, std::optional<CacheLevel> successor, PagesByLifeCycle& fallenPages, PressureDetours& detours);
+    [[nodiscard]] std::optional<CacheLevel> _routeFallThrough(CacheLevel level, std::optional<CacheLevel> successor,
+        PagesByLifeCycle& fallenPages, FallThroughPages& detours);
 
     //! The pages that waited for `level` join `fallenPages` (behind the pages of the chain being served).
-    void _takeWaitingPages(CacheLevel level, PagesByLifeCycle& fallenPages, PressureDetours& detours);
+    void _takeWaitingPages(CacheLevel level, PagesByLifeCycle& fallenPages, FallThroughPages& detours);
 
     std::optional<std::vector<Slot>> _batchedMigrate(CacheLevel dstLevel, CacheLevel srcLevel,
         std::vector<SharedPtr<Page>> const& srcPages, bool updateSrc, MigrationRecorder const& migrationRecorder = {},
@@ -988,7 +1001,7 @@ private:
     LifeCyclePoolGroupMapping mHotPoolGroupMapping;
     // Level table: whether a precision list was given, and the precision class of every level (a label for the
     // levels below the first when it was not).
-    bool mHasLevelTable{false};
+    bool mHasVirtualLevels{false};
     TypedVec<CacheLevel, CachePrecision> mLevelPrecision;
     std::unordered_map<LayerId, std::vector<LifeCycleId>> mLayerToLifeCycleIds;
 
@@ -1025,8 +1038,8 @@ private:
 
     std::vector<UnquiescedRemoteTransfer> mUnquiescedRemoteTransfers;
     bool mHasRemoteLevel = false;
-    // Who may take each ordered pair of levels (levelTable.h). Always built.
-    TransitionMatrix mTransitions;
+    // Who may take each ordered pair of levels (virtualLevels.h). Always built.
+    LevelTransitionMatrix mTransitions;
     // Per life cycle: whether it is of the kind that is read at the read-in-place level (all false without one).
     TypedVec<LifeCycleId, bool> mReadInPlaceKind;
     // Pages by (source, destination, the page's own life cycle, cause); dropped pages by (level, life cycle).
@@ -1040,7 +1053,7 @@ private:
     // some level later in that chain still takes pages (all of them, until remote levels fail).
     LevelSuccessors mEvictNext;
     TypedVec<CacheLevel, bool> mHasLiveSuccessor;
-    // Per level: the pool groups that hold no pages there (cacheTierSkippedLayerGroups); an empty list = none.
+    // Per level: the pool groups that hold no pages there (levelSkippedLayerGroups); an empty list = none.
     TypedVec<CacheLevel, TypedVec<PoolGroupIndex, bool>> mSkippedPoolGroups;
     // Per level and life cycle: the kPagePressure destination its pages take from that level when the successor
     // holds no slots of it (pressureTarget); nullopt = the chain.
@@ -1050,7 +1063,7 @@ private:
     [[nodiscard]] TypedVec<PoolGroupIndex, SlotCount> coldMinSlots(CacheLevel level) const;
     [[nodiscard]] FixedSlotCounts coldFixedSlots(CacheLevel level) const;
     // Pages moved by each conversion, by the page's own layer group.
-    std::array<TypedVec<LayerGroupId, uint64_t>, kNumMigrationOps> mMigrationOpPages;
+    std::array<TypedVec<LayerGroupId, uint64_t>, kNumLevelConversions> mConversionPages;
     DeviceLevelMoves mDeviceLevelMoves;
     // Failed remote levels takeNewlyFailedRemoteLevels() has returned.
     std::vector<CacheLevel> mRetiredRemoteLevels;

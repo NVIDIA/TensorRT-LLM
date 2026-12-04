@@ -71,7 +71,7 @@ def level_names_of(manager: "KVCacheManagerV2") -> Tuple[str, ...]:
     plan = manager._level_plan
     if plan is not None and len(plan.names) == len(tiers):
         return tuple(plan.names)
-    has_table = bool(getattr(native, "has_level_table", False))
+    has_table = bool(getattr(native, "has_virtual_levels", False))
 
     def low(level: int) -> bool:
         return (
@@ -95,7 +95,7 @@ class Matrix:
         ]
         in_place = native.read_in_place_level
         self.read_in_place = None if in_place is None else int(in_place)
-        self.precision_list = bool(getattr(native, "has_level_table", False))
+        self.precision_list = bool(getattr(native, "has_virtual_levels", False))
 
     def index(self, name: str) -> int:
         return self.names.index(name)
@@ -469,7 +469,7 @@ class CacheLevelsRuntime:
             (
                 level
                 for level in range(1, len(native.cache_tier_list))
-                if getattr(native, "has_level_table", False)
+                if getattr(native, "has_virtual_levels", False)
                 and native.cache_precision(_level(level)) == CachePrecision.LOW
             ),
             None,
@@ -637,7 +637,7 @@ class CacheLevelsRuntime:
             return 0
         target = None if level is None else self.level_names.index(level)
         return int(
-            kv_cache.set_block_pressure_target([int(b) for b in blocks], target, list(layer_groups))
+            kv_cache.mark_block_pressure_level([int(b) for b in blocks], target, list(layer_groups))
         )
 
     def set_tail_pressure_target(self, request: object, level: Optional[str], layer_groups) -> int:
@@ -660,11 +660,11 @@ class CacheLevelsRuntime:
                 lora_id=request.lora_task_id, salt=manager._derive_reuse_salt(request.cache_salt)
             )
             target = None if level is None else self.level_names.index(level)
-            changed += int(manager.impl.set_reuse_pressure_target(scope, tokens, target, groups))
+            changed += int(manager.impl.mark_reuse_pressure_level(scope, tokens, target, groups))
         full_blocks = committed // self.tokens_per_block
         if full_blocks:
             changed += int(
-                kv_cache.set_block_pressure_target(list(range(full_blocks)), None, groups)
+                kv_cache.mark_block_pressure_level(list(range(full_blocks)), None, groups)
             )
         return changed
 
@@ -783,13 +783,13 @@ class CacheLevelsRuntime:
         stats = getattr(self.method, "stats", None)
         if stats is not None:
             state.update(stats())
-        if getattr(native, "has_level_table", False):
+        if getattr(native, "has_virtual_levels", False):
             state["migration_op_pages"] = {
                 str(name): int(pages)
-                for name, pages in native.migration_op_pages(self.layer_group_id).items()
+                for name, pages in native.conversion_pages(self.layer_group_id).items()
             }
             state["migration_op_pages_all"] = {
-                str(name): int(pages) for name, pages in native.migration_op_pages().items()
+                str(name): int(pages) for name, pages in native.conversion_pages().items()
             }
             state["device_level_moves"] = [int(count) for count in native.device_level_moves()]
             counted = native.get_level_counters()

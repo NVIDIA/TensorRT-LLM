@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 def reuse_cut(manager: "KVCacheManagerV2", kv_cache: object) -> Optional[int]:
     """The number of tokens the reuse of ``kv_cache`` has to be cut to, or None when it may stay as it is."""
     native = manager.impl
-    if not getattr(native, "has_level_table", False):
+    if not getattr(native, "has_virtual_levels", False):
         return None
     reused = int(kv_cache.num_committed_tokens)
     per_block = int(manager.tokens_per_block)

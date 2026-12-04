@@ -346,11 +346,11 @@ static std::vector<kv::LayerGroupId> toLayerGroupIds(std::optional<std::vector<i
     return result;
 }
 
-//! The whole transition matrix as rows[src][dst] = (TransitionKind, MigrationOp).
-static std::vector<std::vector<std::pair<kv::TransitionKind, kv::MigrationOp>>> transitionMatrixRows(
-    kv::TransitionMatrix const& matrix)
+//! The whole transition matrix as rows[src][dst] = (TransitionKind, LevelConversion).
+static std::vector<std::vector<std::pair<kv::TransitionKind, kv::LevelConversion>>> transitionMatrixRows(
+    kv::LevelTransitionMatrix const& matrix)
 {
-    std::vector<std::vector<std::pair<kv::TransitionKind, kv::MigrationOp>>> rows;
+    std::vector<std::vector<std::pair<kv::TransitionKind, kv::LevelConversion>>> rows;
     for (kv::CacheLevel src{0}; src < matrix.numLevels(); ++src)
     {
         auto& row = rows.emplace_back();
@@ -1087,18 +1087,18 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .value("REMOTE", kv::CacheTier::REMOTE)
         .export_values();
 
-    // ---- Level table (kv_cache_manager_v2/levelTable.h) -------------------
+    // ---- Level table (kv_cache_manager_v2/virtualLevels.h) -------------------
     nb::enum_<kv::CachePrecision>(m, "CachePrecision")
         .value("HIGH", kv::CachePrecision::HIGH)
         .value("LOW", kv::CachePrecision::LOW);
 
-    nb::enum_<kv::MigrationOp>(m, "MigrationOp")
-        .value("RAW_COPY", kv::MigrationOp::kRawCopy)
-        .value("ENCODE_HIGH", kv::MigrationOp::kEncodeHigh)
-        .value("ENCODE_LOW", kv::MigrationOp::kEncodeLow)
-        .value("DECODE_HIGH", kv::MigrationOp::kDecodeHigh)
-        .value("DECODE_LOW", kv::MigrationOp::kDecodeLow)
-        .value("UNSUPPORTED", kv::MigrationOp::kUnsupported);
+    nb::enum_<kv::LevelConversion>(m, "LevelConversion")
+        .value("RAW_COPY", kv::LevelConversion::kRawCopy)
+        .value("ENCODE_HIGH", kv::LevelConversion::kEncodeHigh)
+        .value("ENCODE_LOW", kv::LevelConversion::kEncodeLow)
+        .value("DECODE_HIGH", kv::LevelConversion::kDecodeHigh)
+        .value("DECODE_LOW", kv::LevelConversion::kDecodeLow)
+        .value("UNSUPPORTED", kv::LevelConversion::kUnsupported);
 
     nb::enum_<kv::TransitionKind>(
         m, "TransitionKind", "Who may take an ordered pair of cache levels (one entry of the transition matrix).")
@@ -2147,9 +2147,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 kv::Priority coldTierOffloadMinPriority, std::optional<size_t> hostSparsePoolQuota,
                 std::vector<kv::RegionConfig> regions, kv::HostMemBackingConfig hostMemBacking,
                 std::optional<kv::BatchDesc> coldTypicalStep, int reuseMatchAlignment,
-                std::vector<kv::CachePrecision> cacheTierPrecisions,
+                std::vector<kv::CachePrecision> levelPrecisions,
                 std::vector<std::tuple<int, int, kv::TransitionKind>> transitionCells,
-                std::vector<std::vector<int>> cacheTierSkippedLayerGroups)
+                std::vector<std::vector<int>> levelSkippedLayerGroups)
             {
                 new (cfg) kv::KVCacheManagerConfig();
                 cfg->tokensPerBlock = tokensPerBlock;
@@ -2180,12 +2180,12 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 cfg->regions = std::move(regions);
                 cfg->hostMemBacking = std::move(hostMemBacking);
                 cfg->coldTypicalStep = std::move(coldTypicalStep);
-                cfg->cacheTierPrecisions = std::move(cacheTierPrecisions);
+                cfg->levelPrecisions = std::move(levelPrecisions);
                 for (auto const& [src, dst, kind] : transitionCells)
                 {
-                    cfg->transitionCells.push_back(kv::TransitionCell{src, dst, kind});
+                    cfg->transitionCells.push_back(kv::LevelTransitionCell{src, dst, kind});
                 }
-                cfg->cacheTierSkippedLayerGroups = std::move(cacheTierSkippedLayerGroups);
+                cfg->levelSkippedLayerGroups = std::move(levelSkippedLayerGroups);
                 // Mirror Python's __post_init__: validate at construction. Config-integrity
                 // failures raise AssertionError (translated below).
                 cfg->validate();
@@ -2202,17 +2202,17 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("regions") = std::vector<kv::RegionConfig>{},
             nb::arg("host_mem_backing") = kv::HostMemBackingConfig{},
             nb::arg("cold_typical_step").none() = std::nullopt, nb::arg("reuse_match_alignment") = 1,
-            nb::arg("cache_tier_precisions") = std::vector<kv::CachePrecision>{},
+            nb::arg("level_precisions") = std::vector<kv::CachePrecision>{},
             nb::arg("transition_cells") = std::vector<std::tuple<int, int, kv::TransitionKind>>{},
-            nb::arg("cache_tier_skipped_layer_groups") = std::vector<std::vector<int>>{})
+            nb::arg("level_skipped_layer_groups") = std::vector<std::vector<int>>{})
         .def_rw("tokens_per_block", &kv::KVCacheManagerConfig::tokensPerBlock)
         .def_rw("cache_tiers", &kv::KVCacheManagerConfig::cacheTiers)
-        .def_rw("cache_tier_precisions", &kv::KVCacheManagerConfig::cacheTierPrecisions,
+        .def_rw("level_precisions", &kv::KVCacheManagerConfig::levelPrecisions,
             "Level table: the precision of each entry of cache_tiers, same length and order. Empty (the default) "
             "turns it off: every level below the first uses the one cold-page codec of the manager. When set, "
             "entry 0 is HIGH; HIGH levels below the first store pages losslessly; LOW levels store what the "
             "cold-page codec produces (so a LOW level needs one, and a codec needs a LOW level).")
-        .def_rw("cache_tier_skipped_layer_groups", &kv::KVCacheManagerConfig::cacheTierSkippedLayerGroups,
+        .def_rw("level_skipped_layer_groups", &kv::KVCacheManagerConfig::levelSkippedLayerGroups,
             "Per cache tier, the layer groups that hold no pages at that level: their pool group there gets no "
             "slots and their pages evicted from a level above pass on to the next level of the chain. Empty (the "
             "default), or one list per tier with an empty first list.")
@@ -2232,11 +2232,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 self.transitionCells.clear();
                 for (auto const& [src, dst, kind] : value)
                 {
-                    self.transitionCells.push_back(kv::TransitionCell{src, dst, kind});
+                    self.transitionCells.push_back(kv::LevelTransitionCell{src, dst, kind});
                 }
             },
             "The cells of the transition matrix a method defines, (src_level, dst_level, TransitionKind), applied "
-            "in order on top of the base default (needs cache_tier_precisions).")
+            "in order on top of the base default (needs level_precisions).")
         .def_rw("layers", &kv::KVCacheManagerConfig::layers)
         .def_rw("regions", &kv::KVCacheManagerConfig::regions,
             "Regions, each with a life cycle of its own, numbered after every layer life cycle in declaration "
@@ -2549,7 +2549,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "Slot indices, at the read-in-place cache level, of the blocks this request reads there; -1 for "
             "every other block. Those blocks have no hot page: their base page index is -1.")
         .def(
-            "set_block_pressure_target",
+            "mark_block_pressure_level",
             [](kv::KvCache& self, std::vector<int> const& blocks, std::optional<int> level,
                 std::optional<std::vector<int>> layerGroupIds)
             {
@@ -2561,7 +2561,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 }
                 auto const layerGroups = toLayerGroupIds(layerGroupIds);
                 nb::gil_scoped_release release;
-                return self.setBlockPressureTarget(ordinals,
+                return self.markBlockPressureLevel(ordinals,
                     level.has_value() ? std::optional<kv::CacheLevel>{kv::CacheLevel{*level}} : std::nullopt,
                     layerGroups);
             },
@@ -2575,7 +2575,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "clears it. Nothing moves. Returns the number of pages changed. IndexError: no such level or layer "
             "group; ValueError: no row of the matrix has a pressure entry into `level`.")
         .def(
-            "resize_incoming",
+            "resize_with_incoming_levels",
             [](kv::KvCache& self, std::optional<int> capacity, std::optional<int> historyLength,
                 std::vector<std::vector<int>> const& inPlaceBlocks)
             {
@@ -2589,7 +2589,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     }
                 }
                 nb::gil_scoped_release release;
-                return self.resizeIncoming(capacity, historyLength, ordinals);
+                return self.resizeWithIncomingLevels(capacity, historyLength, ordinals);
             },
             nb::arg("capacity").none(), nb::arg("history_length").none(), nb::arg("in_place_blocks"),
             "resize(capacity, history_length) for a request whose blocks arrive from a peer (disaggregated "
@@ -4055,11 +4055,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     checkedLayerGroup(self, layerGroupId, "holds_layer_group"));
             },
             nb::arg("level"), nb::arg("layer_group_id"),
-            "False when the layer group is in cache_tier_skipped_layer_groups of that level: it has no slots "
+            "False when the layer group is in level_skipped_layer_groups of that level: it has no slots "
             "there and its pages pass the level by.")
         .def_prop_ro(
-            "has_level_table", [](kv::KvCacheManager& self) { return self.storage().hasLevelTable(); },
-            "Whether the config gave cache_tier_precisions. When False, cache_precision() of a level below the "
+            "has_virtual_levels", [](kv::KvCacheManager& self) { return self.storage().hasVirtualLevels(); },
+            "Whether the config gave level_precisions. When False, cache_precision() of a level below the "
             "first is only a label (LOW whenever a cold-page codec was given).")
         .def(
             "cache_precision",
@@ -4068,13 +4068,13 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def(
             "migration_op",
             [](kv::KvCacheManager& self, int dstLevel, int srcLevel)
-            { return self.storage().migrationOp(kv::CacheLevel{dstLevel}, kv::CacheLevel{srcLevel}); },
+            { return self.storage().conversion(kv::CacheLevel{dstLevel}, kv::CacheLevel{srcLevel}); },
             nb::arg("dst_level"), nb::arg("src_level"),
             "What moving a page from src_level to dst_level does to its bytes.")
         .def(
-            "can_migrate",
+            "can_convert",
             [](kv::KvCacheManager& self, int dstLevel, int srcLevel)
-            { return self.storage().canMigrate(kv::CacheLevel{dstLevel}, kv::CacheLevel{srcLevel}); },
+            { return self.storage().canConvert(kv::CacheLevel{dstLevel}, kv::CacheLevel{srcLevel}); },
             nb::arg("dst_level"), nb::arg("src_level"), "False only between a HIGH and a LOW level below level 0.")
         .def(
             "pressure_target",
@@ -4096,26 +4096,26 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             },
             nb::arg("level"), "The level the pages evicted from this level fall into, or None when they are dropped.")
         .def(
-            "migration_op_pages",
+            "conversion_pages",
             [](kv::KvCacheManager& self, std::optional<int> layerGroupId)
             {
-                static constexpr std::pair<char const*, kv::MigrationOp> kOps[]
-                    = {{"RAW_COPY", kv::MigrationOp::kRawCopy}, {"ENCODE_HIGH", kv::MigrationOp::kEncodeHigh},
-                        {"ENCODE_LOW", kv::MigrationOp::kEncodeLow}, {"DECODE_HIGH", kv::MigrationOp::kDecodeHigh},
-                        {"DECODE_LOW", kv::MigrationOp::kDecodeLow}};
+                static constexpr std::pair<char const*, kv::LevelConversion> kOps[] = {
+                    {"RAW_COPY", kv::LevelConversion::kRawCopy}, {"ENCODE_HIGH", kv::LevelConversion::kEncodeHigh},
+                    {"ENCODE_LOW", kv::LevelConversion::kEncodeLow}, {"DECODE_HIGH", kv::LevelConversion::kDecodeHigh},
+                    {"DECODE_LOW", kv::LevelConversion::kDecodeLow}};
                 // Plain counters read without the manager lock: taking it here, with the GIL held, could wait
                 // for a migration that is itself waiting for the GIL (a Python cold-page codec).
                 nb::dict result;
                 for (auto const& [name, op] : kOps)
                 {
                     result[name] = layerGroupId.has_value()
-                        ? self.storage().migrationOpPages(op, kv::LayerGroupId{*layerGroupId})
-                        : self.storage().migrationOpPages(op);
+                        ? self.storage().conversionPages(op, kv::LayerGroupId{*layerGroupId})
+                        : self.storage().conversionPages(op);
                 }
                 return result;
             },
             nb::arg("layer_group_id").none() = std::nullopt,
-            "Pages each conversion moved since construction, by MigrationOp member name; for one batching layer "
+            "Pages each conversion moved since construction, by LevelConversion member name; for one batching layer "
             "group, or summed over all of them.")
         .def(
             "device_level_moves",
@@ -4135,14 +4135,14 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 return std::make_pair(entry.kind, entry.op);
             },
             nb::arg("src_level"), nb::arg("dst_level"),
-            "(TransitionKind, MigrationOp) of the ordered pair src_level -> dst_level: who may take it (memory "
+            "(TransitionKind, LevelConversion) of the ordered pair src_level -> dst_level: who may take it (memory "
             "pressure, an algorithm, both, a request that needs the page back, nobody) and what the move does to "
             "the page. For src == dst: (FORBIDDEN, RAW_COPY).")
         .def(
             "transition_matrix",
             [](kv::KvCacheManager& self) { return transitionMatrixRows(self.storage().transitionMatrix()); },
-            "The whole transition matrix: rows[src][dst] = (TransitionKind, MigrationOp). Every manager has one; "
-            "without cache_tier_precisions every chain is the next level and every return ends at level 0.")
+            "The whole transition matrix: rows[src][dst] = (TransitionKind, LevelConversion). Every manager has one; "
+            "without level_precisions every chain is the next level and every return ends at level 0.")
         .def(
             "return_level",
             [](kv::KvCacheManager& self, int level, int layerGroupId)
@@ -4208,7 +4208,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "NO_SPACE, NOT_ALLOWED (no ALGORITHM / BOTH entry; a page still written; no slots for the layer "
             "group there; or a running request could not read it there), NO_PAGE.")
         .def(
-            "set_reuse_pressure_target",
+            "mark_reuse_pressure_level",
             [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
                 std::optional<int> level, std::optional<std::vector<int>> layerGroupIds)
             {
@@ -4218,14 +4218,14 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     [&](kv::TokenSpan view, bool knownNoDigest)
                     {
                         nb::gil_scoped_release release;
-                        return self->setReusePressureTarget(reuseScope, view,
+                        return self->markReusePressureLevel(reuseScope, view,
                             level.has_value() ? std::optional<kv::CacheLevel>{kv::CacheLevel{*level}} : std::nullopt,
                             layerGroups, knownNoDigest);
                     });
             },
             nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("level").none(),
             nb::arg("layer_group_ids").none() = std::nullopt,
-            "_KVCache.set_block_pressure_target for the pages of the reuse tree along the match of a prompt; "
+            "_KVCache.mark_block_pressure_level for the pages of the reuse tree along the match of a prompt; "
             "returns the number of pages changed.")
         .def(
             "get_level_counters",
@@ -4630,6 +4630,22 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         },
         nb::arg("id_offset"), nb::arg("multi_modal_data_digest"), nb::arg("num_tokens"), nb::arg("token_offset") = 0,
         nb::arg("uuid") = std::nullopt);
+    nb::class_<kv::VirtualLevelLayout>(m, "VirtualLevelLayout",
+        "The layer groups and the level chains of a configuration's virtual levels, as a manager built from it has "
+        "them (plan_virtual_levels).")
+        .def_ro("read_in_place", &kv::VirtualLevelLayout::readInPlace,
+            "Per layer group: read in place at the read-in-place level.")
+        .def_ro("full_history", &kv::VirtualLevelLayout::fullHistory,
+            "Per layer group: attention without a sliding window.")
+        .def_ro("hot_page_bytes", &kv::VirtualLevelLayout::hotPageBytes,
+            "Per layer group: the bytes of one of its pages at level 0.")
+        .def_ro("high_pool_groups", &kv::VirtualLevelLayout::highPoolGroups,
+            "Per layer group: its pool group at a HIGH level below level 0.")
+        .def_ro("eviction_successors", &kv::VirtualLevelLayout::evictionSuccessors,
+            "Per level: the level its evicted pages fall into, or None when they are dropped.")
+        .def_ro("kinds", &kv::VirtualLevelLayout::kinds, "[src][dst]: the kind of the transition matrix.");
+    m.def("plan_virtual_levels", &kv::planVirtualLevels, nb::arg("config"),
+        "The VirtualLevelLayout of a configuration, without building a manager: nothing is allocated.");
     // Lazy iterator yielding (token_block, key) pairs; hashes one block per __next__.
     nb::class_<BlockchainKeyIterator>(m, "_BlockchainKeyIterator")
         .def("__iter__", [](nb::handle self) { return self; })

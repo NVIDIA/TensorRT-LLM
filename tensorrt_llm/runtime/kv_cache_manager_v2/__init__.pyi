@@ -86,7 +86,7 @@ class CacheTier(enum.IntEnum):
     DISK = 2
     REMOTE = 3
 
-# Level table (cpp/tensorrt_llm/batch_manager/kv_cache_manager_v2/levelTable.h).
+# Level table (cpp/tensorrt_llm/batch_manager/kv_cache_manager_v2/virtualLevels.h).
 class CachePrecision(enum.Enum):
     """Precision class of a cache level.
 
@@ -97,7 +97,7 @@ class CachePrecision(enum.Enum):
     HIGH = 0
     LOW = 1
 
-class MigrationOp(enum.Enum):
+class LevelConversion(enum.Enum):
     """What moving a page between two cache levels does to its bytes."""
 
     RAW_COPY = 0  # level 0 to level 0, or two lower levels of one precision
@@ -690,18 +690,18 @@ class KVCacheManagerConfig:
     # level; HIGH levels below the first store pages losslessly; LOW levels store what the cold-page codec
     # produces (a LOW level needs a codec, and a codec needs a LOW level: ValueError otherwise). The LOW level of
     # the GPU group is read in place (``_KVCache.get_in_place_page_indices``).
-    cache_tier_precisions: list[CachePrecision] = ...
+    level_precisions: list[CachePrecision] = ...
     # The cells of the transition matrix a method defines, (src_level, dst_level, kind), applied in order on top
-    # of the base default (needs cache_tier_precisions). Empty = the base default alone, which is valid only for a
+    # of the base default (needs level_precisions). Empty = the base default alone, which is valid only for a
     # list without a LOW level. PRESSURE / BOTH makes dst the level the pages of src fall into (the cell that was
     # the successor is no longer defined); taking it away from that level leaves src without one. PAGE_PRESSURE
-    # adds a pressure destination that only a page that names it takes (set_block_pressure_target).
+    # adds a pressure destination that only a page that names it takes (mark_block_pressure_level).
     transition_cells: list[tuple[int, int, TransitionKind]] = ...
     # Per cache tier, the layer groups that hold no pages at that level: their pool group there gets no slots
     # (the level's bytes go to its other groups) and their pages evicted from a level above pass on to the next
     # level of the chain. Empty (default), or one list per tier with an empty first list; layer groups that share
     # a pool group at that level are listed together. The sizing of every other level is unchanged.
-    cache_tier_skipped_layer_groups: list[list[int]] = ...
+    level_skipped_layer_groups: list[list[int]] = ...
     @property
     def enable_swa_scratch_reuse(self) -> bool: ...
 
@@ -862,6 +862,27 @@ def sequence_to_blockchain_keys(
     tokens: Sequence[TokenIdExt],
 ) -> Iterator[tuple[list[TokenIdExt], bytes]]: ...
 
+class VirtualLevelLayout:
+    """The layer groups and the level chains of a configuration's virtual levels.
+
+    As a manager built from the configuration has them (plan_virtual_levels).
+    """
+
+    @property
+    def read_in_place(self) -> list[bool]: ...
+    @property
+    def full_history(self) -> list[bool]: ...
+    @property
+    def hot_page_bytes(self) -> list[int]: ...
+    @property
+    def high_pool_groups(self) -> list[int]: ...
+    @property
+    def eviction_successors(self) -> list[int | None]: ...
+    @property
+    def kinds(self) -> list[list[TransitionKind]]: ...
+
+def plan_virtual_levels(config: KVCacheManagerConfig) -> VirtualLevelLayout: ...
+
 # From _core/_kv_cache.py
 class _Status(enum.Enum):
     ACTIVE = enum.auto()
@@ -975,7 +996,7 @@ class _KVCache:
         """
         ...
 
-    def set_block_pressure_target(
+    def mark_block_pressure_level(
         self,
         blocks: list[int],
         level: CacheLevel | None,
@@ -993,7 +1014,7 @@ class _KVCache:
         """
         ...
 
-    def resize_incoming(
+    def resize_with_incoming_levels(
         self,
         capacity: int | None,
         history_length: int | None,
@@ -2098,12 +2119,12 @@ class KVCacheManager:
         ...
 
     def holds_layer_group(self, level: CacheLevel, layer_group_id: LayerGroupId) -> bool:
-        """False when the layer group is in ``cache_tier_skipped_layer_groups`` of that level."""
+        """False when the layer group is in ``level_skipped_layer_groups`` of that level."""
         ...
 
     @property
-    def has_level_table(self) -> bool:
-        """Whether the config gave cache_tier_precisions.
+    def has_virtual_levels(self) -> bool:
+        """Whether the config gave level_precisions.
 
         When False, cache_precision() of a level below the first is only a label (LOW whenever a cold-page codec was
         given).
@@ -2114,11 +2135,11 @@ class KVCacheManager:
         """Precision class of a cache level (level 0 is HIGH)."""
         ...
 
-    def migration_op(self, dst_level: CacheLevel, src_level: CacheLevel) -> MigrationOp:
+    def migration_op(self, dst_level: CacheLevel, src_level: CacheLevel) -> LevelConversion:
         """What moving a page from src_level to dst_level does to its bytes."""
         ...
 
-    def can_migrate(self, dst_level: CacheLevel, src_level: CacheLevel) -> bool:
+    def can_convert(self, dst_level: CacheLevel, src_level: CacheLevel) -> bool:
         """False only between a HIGH and a LOW level below level 0."""
         ...
 
@@ -2129,7 +2150,7 @@ class KVCacheManager:
     def migration_op_pages(self, layer_group_id: LayerGroupId | None = None) -> dict[str, int]:
         """Pages each conversion moved since construction, for one batching layer group or summed.
 
-        Keyed by MigrationOp member name ("RAW_COPY", "ENCODE_HIGH", "ENCODE_LOW", "DECODE_HIGH", "DECODE_LOW").
+        Keyed by LevelConversion member name ("RAW_COPY", "ENCODE_HIGH", "ENCODE_LOW", "DECODE_HIGH", "DECODE_LOW").
         """
         ...
 
@@ -2142,17 +2163,17 @@ class KVCacheManager:
 
     def transition(
         self, src_level: CacheLevel, dst_level: CacheLevel
-    ) -> tuple[TransitionKind, MigrationOp]:
+    ) -> tuple[TransitionKind, LevelConversion]:
         """Who may take the ordered pair ``src_level -> dst_level`` and what the move does to the page.
 
         For ``src == dst``: (FORBIDDEN, RAW_COPY).
         """
         ...
 
-    def transition_matrix(self) -> list[list[tuple[TransitionKind, MigrationOp]]]:
+    def transition_matrix(self) -> list[list[tuple[TransitionKind, LevelConversion]]]:
         """The whole transition matrix, ``rows[src][dst]``.
 
-        Every manager has one; without ``cache_tier_precisions`` every chain is the next level and every return ends
+        Every manager has one; without ``level_precisions`` every chain is the next level and every return ends
         at level 0.
         """
         ...
@@ -2181,14 +2202,14 @@ class KVCacheManager:
         """
         ...
 
-    def set_reuse_pressure_target(
+    def mark_reuse_pressure_level(
         self,
         reuse_scope: ReuseScope,
         input_tokens: Any,
         level: CacheLevel | None,
         layer_group_ids: list[LayerGroupId] | None = None,
     ) -> int:
-        """``_KVCache.set_block_pressure_target`` for the pages of the reuse tree along the match of a prompt."""
+        """``_KVCache.mark_block_pressure_level`` for the pages of the reuse tree along the match of a prompt."""
         ...
 
     def get_level_counters(self) -> dict[str, Any]:
