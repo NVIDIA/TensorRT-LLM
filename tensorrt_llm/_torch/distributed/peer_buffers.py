@@ -83,7 +83,13 @@ class PeerBuffers:
         overrides the group's own (IPC within a node, MNNVL across nodes).
         """
         if transport is None:
-            transport = cls._group_transport(mapping)
+            from .communicator import Distributed
+
+            local = cls._group_transport(mapping)
+            agreed = Distributed.get(mapping).tp_allgather(local)
+            if len(set(agreed)) != 1 or agreed[0] is None:
+                return None
+            transport = agreed[0]
         if transport is PeerTransport.IPC:
             return cls._create_ipc(mapping, nbytes)
         if transport is PeerTransport.MNNVL:

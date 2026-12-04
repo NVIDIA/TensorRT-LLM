@@ -1398,6 +1398,10 @@ class CUDAGraphRunner:
         else:
             step_inputs.copy_(dst, src)
 
+    def invalidate_mrope_dummy_rows(self) -> None:
+        """Forget cached dummy MRoPE fills (e.g. after virtual memory sleep/wakeup)."""
+        self._mrope_dummy_rows = None
+
     def _fill_mrope_dummy_slots(self, buf: torch.Tensor, num_slots: int,
                                 dummy_slot: int) -> None:
         """Fill the first ``num_slots`` MRoPE delta read slots with the dummy seq slot, unless
