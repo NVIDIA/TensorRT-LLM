@@ -146,11 +146,7 @@ def test_native_ownership_selection_preserves_legacy_generation_first(
             assert entry is session
         else:
             assert isinstance(entry, weakref.ReferenceType)
-        if session is rx and expected and style == DisaggScheduleStyle.GENERATION_FIRST:
-            # AUX is pending, but this fixture has not published any destination.
-            assert not session.close()
-            assert session.cancel_local()
-            assert session.resources_drained()
+        # An unopened receive has no published destinations.
         assert session.close()
         assert session.close()
     assert not worker._retirement_watchdog._owners
@@ -221,7 +217,7 @@ def test_context_first_completes_after_kv_without_auxiliary_transfer(
     worker._sender._deliver_kv_to_agent(meta)
 
     assert not tx._need_aux and tx.aux_task is None
-    assert not rx._need_aux and rx._aux_physical_owner is None
+    assert not rx._need_aux and rx._aux_logical_index is None
     for session, task in ((tx, tx.kv_tasks[0]), (rx, rx._kv_tasks[0])):
         assert session.is_completed()
         assert session.resources_drained()
@@ -480,6 +476,12 @@ def test_context_first_rejection_cache_does_not_block_legacy_requests(
         assert receiver._request_sender_data.call_args.args[0] == "ctx-sender"
         validator.assert_not_called()
     finally:
+        task = rx._kv_tasks[0]
+        token = task._kv_result_report_tokens[0]
+        rx.process_kv_agent_result(0, 0, True, transfer_mod.AgentResult.SUCCESS, token)
+        if rx._need_aux:
+            payload = bytes(16) if rx.aux_slot is not None else b""
+            rx.process_aux_agent_result(0, transfer_mod.AgentResult.SUCCESS, token, payload)
         assert rx.close()
 
 

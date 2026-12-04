@@ -664,7 +664,6 @@ def test_shutdown_retains_receive_reserved_for_blocked_publication() -> None:
     assert not thread.is_alive()
     assert not errors
     task.record_writer_result(7, True)
-    session._aux_physical_owner.record_writer_result(7, True)
     instance.shutdown()
     assert session.status is SessionStatus.CANCELLED
     aux.free_slot.assert_called_once_with(3)

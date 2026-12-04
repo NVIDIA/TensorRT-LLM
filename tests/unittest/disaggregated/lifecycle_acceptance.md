@@ -64,22 +64,18 @@ not a real `PyExecutor`, KV allocator, distributed cohort, or GPU/NIXL test.
 
 `test_cancelled_receive_retains_destinations_until_all_accessors_settle` covers
 user cancellation and elapsed request timeout with the bridge enabled and disabled.
-Each configuration runs with both KV and auxiliary completion last.
+Each configuration exercises both delivery orders for the KV result and the AUX message.
 
-1. Publish a receive with pending KV and auxiliary writers, then cancel it.
-   Timeout cases exercise the coordinator's elapsed-time check before and after
-   the threshold, then use the same executor-effect cancellation seam. Verify
-   in bridge mode that the cancellation notification reaches the published CTX endpoint once; later
-   polls must not notify that successfully contacted endpoint again.
-2. Repeatedly poll actual receive status and attempt replacement allocation;
-   neither destination may be released or reused while either writer is pending.
-3. Complete both writers; the logical outcome stays cancelled and both
-   allocations are released exactly once.
-4. Allocate a new request in those slots, replay duplicate completion reports,
-   and check unchanged sentinels and release counts. This checks bookkeeping
-   after notification replay, not real DMA against reused GPU addresses.
+1. Publish a receive, then cancel it with KV and AUX outstanding. In bridge mode,
+   verify that the published CTX endpoint receives the cancellation notification once.
+2. Assign the released local AUX slot to a replacement request while the old native
+   KV writer still owns the KV destination.
+3. Deliver the KV result and the old AUX message in both orders. The KV result
+   allows the cancelled request to retire. The delayed AUX payload must leave the
+   replacement request's token data intact.
+4. Replay both results and verify that each allocation was released exactly once.
 
-The default Python receiver keeps a cancelled destination reserved when a legacy
+The default Python receiver keeps a cancelled KV destination reserved when a legacy
 writer reports FAILED. That result can also mean a previously submitted write
 has an unknown outcome, so releasing the pages requires worker teardown in
 that case.
@@ -170,8 +166,8 @@ bridge with real GPU allocations, the C++ NIXL agent, and separate MPI CTX/GEN
 worlds. The generation-first profile has an active attention-DP rank and an idle
 peer in each world; the context-first BF16 profile has two active TP ranks per
 world. The generation-first tests use generic `KVCacheManagerV2`
-NVFP4/`SELFKONLY` allocations with explicit key and block-scale coverage
-and real KV/AUX transfers, without loading a model or
+NVFP4/`SELFKONLY` allocations with explicit key and block-scale coverage,
+native KV writes and AUX result messages, without loading a model or
 introducing production fault-injection hooks. This deliberately excludes the
 dense FP4 MLA manager's high-precision tail, local-only V-scale/packed-V roles,
 and replicated-role mapping, which are not qualified here under the bridge;
@@ -193,7 +189,7 @@ target uses 60 seconds and the independent peer uses 360 seconds. The
 supervisor stops the peer after observing the target's exit; it does not wait
 for the peer's clock to expire. The fixture never resets these clocks.
 The supervisor requires more than half the case clock to remain after
-preparation. For late AUX after timeout it also checks the window between
+preparation. For late KV after timeout it also checks the window between
 the last request deadline and the earliest grace expiry. These margins are
 separate from the observation limits: ordinary phase waits are 30 seconds,
 and waits spanning expiry are 150–180 seconds, based on the 120-second
@@ -202,7 +198,7 @@ outer pytest timeout is 1080 seconds.
 
 For clock calibration, run the full module explicitly on four B200s. The
 supervisor logs `prep_slack_s` (seconds until the earliest request deadline)
-and `reserve_s` at the transition. For late AUX after timeout it also logs
+and `reserve_s` at the transition. For late KV after timeout it also logs
 `settlement_window_s` (time from the last request deadline to the earliest
 grace expiry) and `gate_slack_s` (time still left before that expiry when
 the supervisor releases completion evidence). A passing case alone does not
@@ -229,8 +225,8 @@ supervisor share one 600-second startup deadline and reject readiness observed
 at or after expiry; startup failures print bounded
 worker logs and missing readiness markers before cleanup.
 
-The eight generation-first cases cover normal delivery, cancellation before publication,
-cancellation with KV or AUX completing late, peer-first cancellation, timeout with AUX
+The seven generation-first cases cover normal delivery, cancellation before publication,
+cancellation with KV completing late, peer-first cancellation, timeout with KV
 completing late, and fatal expiry on the source or destination. Five context-first BF16
 cases cover normal delivery, cancellation with KV completing late, peer-first
 cancellation, and source/destination fatal expiry. Fatal cases deliberately give the
@@ -239,11 +235,11 @@ without simultaneously losing its peer. This is fault isolation, not a claim to
 qualify arbitrary mixed configurations.
 
 [B200 pre-merge CI](../../integration/test_lists/test-db/l0_dgx_b200.yml)
-selects each of the 13 scenarios once. Both `cancel_late_kv` profiles
+selects each of the 12 scenarios once. Both `cancel_late_kv` profiles
 (generation-first FP4 and context-first BF16) run on [two GPUs](test_transfer_lifecycle_tp1_gpu.py):
 CTX and GEN each launch a single-rank MPI job on a separate B200. These cases
 check late completion, retention and reuse, but do not exercise an idle sibling
-or TP2 consensus. The other 11 scenarios, including both `cancel_peer_first`
+or TP2 consensus. The other 10 scenarios, including both `cancel_peer_first`
 profiles and all fatal cases, stay on four B200s.
 
 For targeted multi-rank verification, run just the two four-GPU variants:

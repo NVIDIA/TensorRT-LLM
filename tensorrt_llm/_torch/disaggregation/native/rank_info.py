@@ -27,9 +27,8 @@ from tensorrt_llm._utils import get_size_in_bytes
 
 # Native transfer wire-protocol version. Bumped whenever the control-plane
 # frames change so a mismatched peer is rejected at registration instead of
-# failing or hanging per request. Version 6 binds AUX results and AUX-bearing cancellation
-# acknowledgments to the destination publication.
-NATIVE_TRANSFER_PROTOCOL_VERSION = 6
+# failing or hanging per request. Version 7 carries AUX data in the result message.
+NATIVE_TRANSFER_PROTOCOL_VERSION = 7
 # A peer whose RankInfo carries no version field predates the versioned frames.
 _LEGACY_PROTOCOL_VERSION = 1
 

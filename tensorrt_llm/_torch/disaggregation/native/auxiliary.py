@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import struct
 from abc import ABC, abstractmethod
 from collections import deque, namedtuple
 from dataclasses import dataclass, field
@@ -118,6 +119,7 @@ AuxSlot = namedtuple("AuxSlot", ["id", "buffer"])
 # (``LlmRequest.py_disagg_handoff``): one int64 word per field, the identity digest's first
 # 128 bits as four 32-bit words. A slot without a record has ``present`` 0.
 HANDOFF_RECORD_WORDS = 10
+_AUX_COUNTS = struct.Struct("<4i")
 _NO_VALUE = -1
 
 
@@ -248,8 +250,7 @@ class AuxBuffer(AuxBufferBase):
             self._max_slot_num, self._max_draft_len, dtype=data_type, device=self._device
         )
 
-        # Stores (first_tokens_len, draft_tokens_len) per slot as a tensor so it
-        # gets transferred via RDMA alongside the token data.
+        # Local counts select the populated prefix of each token buffer.
         self._token_counts_buffer = torch.zeros(
             self._max_slot_num, 2, dtype=data_type, device=self._device
         )
@@ -355,6 +356,39 @@ class AuxBuffer(AuxBufferBase):
                     device=self._device,
                 )
             )
+
+    def encode_slot(self, slot: int) -> bytes:
+        """Snapshot the occupied CPU slot; the queued message owns its bytes."""
+        first, drafts = self._slot_token_counts[slot]
+        prompt, cached = self._prompt_token_counts_buffer[slot].tolist()
+        fields = [
+            _AUX_COUNTS.pack(first, drafts, prompt, cached),
+            self._first_tokens_buffer[slot, :first].numpy().astype("<i4", copy=False).tobytes(),
+            self._draft_tokens_buffer[slot, :drafts].numpy().astype("<i4", copy=False).tobytes(),
+        ]
+        if self._handoff_buffer is not None:
+            fields.append(self._handoff_buffer[slot].numpy().astype("<i8", copy=False).tobytes())
+        return b"".join(fields)
+
+    def install_payload(self, slot: int, payload: bytes) -> None:
+        """Validate the complete payload before copying to the receiver-owned slot."""
+        if slot not in self._occupied_slots or len(payload) < _AUX_COUNTS.size:
+            raise ValueError("invalid AUX destination or truncated count header")
+        first, drafts, prompt, cached = _AUX_COUNTS.unpack_from(payload)
+        if not (0 <= first <= self._beam_width and 0 <= drafts <= self._max_draft_len):
+            raise ValueError("AUX token counts exceed the destination capacity")
+        end = _AUX_COUNTS.size + 4 * (first + drafts)
+        handoff_bytes = 8 * HANDOFF_RECORD_WORDS if self._handoff_buffer is not None else 0
+        if len(payload) != end + handoff_bytes:
+            raise ValueError("AUX payload length does not match counts and handoff layout")
+        tokens = np.frombuffer(payload, dtype="<i4", count=first + drafts, offset=_AUX_COUNTS.size)
+        self._first_tokens_buffer[slot, :first].numpy()[:] = tokens[:first]
+        self._draft_tokens_buffer[slot, :drafts].numpy()[:] = tokens[first:]
+        self._token_counts_buffer[slot].numpy()[:] = (first, drafts)
+        self._prompt_token_counts_buffer[slot].numpy()[:] = (prompt, cached)
+        if self._handoff_buffer is not None:
+            self._handoff_buffer[slot].numpy()[:] = np.frombuffer(payload, dtype="<i8", offset=end)
+        self._slot_token_counts[slot] = (first, drafts)
 
     @staticmethod
     def _resolve_prompt_token_counts(request: LlmRequest) -> tuple[int, int]:

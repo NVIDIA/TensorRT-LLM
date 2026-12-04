@@ -100,7 +100,9 @@ def _make_tx_session(num_slices: int, rid: int = 42, prompt_len: int = 8, **kwar
     return session
 
 
-def _make_rx_session(num_slices: int, rid: int = 42, prompt_len: int = 8) -> RxSession:
+def _make_rx_session(
+    num_slices: int, rid: int = 42, prompt_len: int = 8, *, need_aux: bool = False
+) -> RxSession:
     """Create a real RxSession and receive num_slices slices into it."""
     params = _make_params(rid)
     session = RxSession(
@@ -108,6 +110,7 @@ def _make_rx_session(num_slices: int, rid: int = 42, prompt_len: int = 8) -> RxS
         params=params,
         receiver=_stub_receiver(),
         prompt_len=prompt_len,
+        need_aux=need_aux,
     )
     for i in range(num_slices):
         s = Chunk(
@@ -445,7 +448,7 @@ def test_rx_session_status_follows_its_single_task():
 
 def test_rx_session_process_aux_completes_at_expected_transfers():
     """Aux completes only once the expected transfer count is reached."""
-    session = _make_rx_session(1)
+    session = _make_rx_session(1, need_aux=True)
     session._kv_tasks[0].expected_transfers = 2
     _publish_report_tokens(session, (0, 1))
 

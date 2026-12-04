@@ -18,10 +18,9 @@ pytestmark = pytest.mark.cpu_only
 _EXPECTED_ENDPOINT_CLOCKS = {
     "baseline": (120.0, 120.0),
     "cancel_before_publication": (120.0, 120.0),
-    "cancel_late_aux": (120.0, 120.0),
     "cancel_late_kv": (120.0, 120.0),
     "cancel_peer_first": (120.0, 120.0),
-    "timeout_late_aux": (60.0, 60.0),
+    "timeout_late_kv": (60.0, 60.0),
     "source_fatal": (60.0, 360.0),
     "destination_fatal": (360.0, 60.0),
 }
@@ -83,7 +82,7 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     return now
 
 
-@pytest.mark.parametrize("case", ["cancel_late_kv", "source_fatal", "timeout_late_aux"])
+@pytest.mark.parametrize("case", ["cancel_late_kv", "source_fatal", "timeout_late_kv"])
 @pytest.mark.parametrize("offset", [-0.001, 0.0, 0.001], ids=["below", "at", "above"])
 def test_transition_requires_strict_preparation_margin(
     clock: list[float], case: str, offset: float
@@ -131,10 +130,10 @@ def test_both_request_timeouts_precede_earliest_fatal(
         {"request_deadline": clock[0] + timeout + skew_limit + offset, "timeout": timeout},
     ]
     if offset < 0:
-        qualification._assert_transition_budget("timeout_late_aux", clocks)
+        qualification._assert_transition_budget("timeout_late_kv", clocks)
     else:
         with pytest.raises(AssertionError):
-            qualification._assert_transition_budget("timeout_late_aux", clocks)
+            qualification._assert_transition_budget("timeout_late_kv", clocks)
 
 
 def test_startup_gates_share_absolute_deadline(clock: list[float]) -> None:
