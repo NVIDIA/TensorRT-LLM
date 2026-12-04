@@ -2906,6 +2906,9 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 content_hashes = await asyncio.to_thread(
                     self._conversation_content_hashes, request)
             async with self._lock:
+                if self._require_context_cancellation and not self.has_prepared_server:
+                    raise ServerPreparationPending(
+                        "No admitted CTX worker is available")
                 if self._is_routable_session(conv_id, exclude_server):
                     # Sticky hit: keep the pinned server, refresh LRU only.
                     server = self._session_table[conv_id][0]
