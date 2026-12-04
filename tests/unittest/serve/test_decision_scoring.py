@@ -16,19 +16,34 @@ from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.llmapi.llm_args import AutoDecodingConfig, MTPDecodingConfig, NGramDecodingConfig
 from tensorrt_llm.serve.decision import openai as openai_decision
 from tensorrt_llm.serve.decision import scoring
-from tensorrt_llm.serve.decision.scoring import DecisionReader, ReadQuestion, _distribution
+from tensorrt_llm.serve.decision.scoring import (
+    GenerationLogitsReadout,
+    PplxHeadReadout,
+    ReadQuestion,
+    _distribution,
+)
 from tensorrt_llm.serve.encode_batcher import InputTooLongError
-from tensorrt_llm.serve.render import chat
+from tensorrt_llm.serve.render import chat, pplx_decision
 from tensorrt_llm.serve.render import decisions as render_decisions_mod
 from tensorrt_llm.serve.render.decisions import (
     RenderedDecision,
-    _pplx_body,
     _read_labels,
-    render_decisions,
+    render_generation_decisions,
 )
+from tensorrt_llm.serve.render.pplx_decision import pplx_body
 from tensorrt_llm.serve.render.resources import RenderResources
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_pplx_decider_constants_match_model_definition():
+    from tensorrt_llm._torch.models.modeling_pplx_decider import (
+        PPLX_DECIDER_ARCHITECTURE,
+        PPLX_DECIDER_NUM_LABELS,
+    )
+
+    assert pplx_decision.PPLX_DECIDER_ARCHITECTURE == PPLX_DECIDER_ARCHITECTURE
+    assert pplx_decision.PPLX_DECIDER_NUM_LABELS == PPLX_DECIDER_NUM_LABELS
 
 
 def test_selected_logits_include_candidates_below_top_k():
@@ -41,7 +56,7 @@ def test_selected_logits_include_candidates_below_top_k():
 
 def test_pplx_noul_uses_checkpoint_order_and_json_encoding():
     question = ReadQuestion("noul", {"q": ["α", "β"]}, ["yes", "no"], [None, None])
-    body, indices = _pplx_body({"a": 1}, question, ["A", "B"])
+    body, indices = pplx_body({"a": 1}, question, ["A", "B"])
     assert indices == [1, 0]
     assert body == (
         'State:\n{"a": 1}\n\nQuestion:\n{"q": ["α", "β"]}\n\nOptions:\n'
@@ -58,20 +73,20 @@ def test_pplx_matches_reference_for_empty_and_omitted_fields():
             openai_decision.ChoiceOption(value=True, description="Send money back"),
         ],
     )
-    body, indices = _pplx_body("x", openai_decision.read_question(oa_choice), ["A", "B", "C"])
+    body, indices = pplx_body("x", openai_decision.read_question(oa_choice), ["A", "B", "C"])
     assert indices == [0, 1]
     assert 'Options:\nA: "refund"\nB: true: Send money back\n\n' in body
 
     # System One preserves empty-string choice descriptions as "key: " (matching reference).
     so_choice = ReadQuestion("choice", "", ["billing", "sales"], ["", None])
-    so_body, _ = _pplx_body("x", so_choice, ["A", "B"])
+    so_body, _ = pplx_body("x", so_choice, ["A", "B"])
     assert "Question:\nChoose the best matching option.\n\n" in so_body
     assert "Options:\nA: billing: \nB: sales\n\n" in so_body
 
     # Empty instructions and falsy noul descriptions ("", {}, []) fall back to reference defaults.
     for falsy in ("", {}, []):
         noul = ReadQuestion("noul", falsy, ["yes", "no"], [falsy, falsy])
-        noul_body, noul_indices = _pplx_body("x", noul, ["A", "B"])
+        noul_body, noul_indices = pplx_body("x", noul, ["A", "B"])
         assert noul_indices == [1, 0]
         assert "Question:\nChoose the best matching option.\n\n" in noul_body
         assert "Options:\nA: No / false\nB: Yes / true\n\n" in noul_body
@@ -93,23 +108,23 @@ def _write_decision_checkpoint(model_dir, temperature=1.5):
 
 def test_decision_reader_matches_the_loaded_model(serve_env, monkeypatch):
     generation = serve_env.build_openai_server(AggConfig())
-    assert scoring.decision_reader(generation) == DecisionReader(
+    assert scoring.decision_reader(generation) == GenerationLogitsReadout(
         max_context=8192, max_prompt_tokens=8192
     )
     generation.generator.args.enable_chunked_prefill = True
-    assert scoring.decision_reader(generation) == DecisionReader()
+    assert scoring.decision_reader(generation) == GenerationLogitsReadout()
     generation.generator.args.enable_chunked_prefill = False
     generation.generator.args.max_seq_len = 64
     for cp_size, expected_limit in ((1, 64), (2, 128)):
         generation.generator.args.context_parallel_size = cp_size
-        assert scoring.decision_reader(generation) == DecisionReader(
+        assert scoring.decision_reader(generation) == GenerationLogitsReadout(
             max_context=expected_limit, max_prompt_tokens=expected_limit - 1
         )
     # When max_seq_len is larger than max_num_tokens (with chunked prefill off), max_num_tokens binds.
     generation.generator.args.context_parallel_size = 1
     generation.generator.args.max_seq_len = 16384
     generation.generator.args.max_num_tokens = 8192
-    assert scoring.decision_reader(generation) == DecisionReader(
+    assert scoring.decision_reader(generation) == GenerationLogitsReadout(
         max_context=8192, max_prompt_tokens=8192
     )
 
@@ -170,7 +185,7 @@ def test_decision_reader_matches_the_loaded_model(serve_env, monkeypatch):
     embedding.generator._encoder_executor.pretrained_config = SimpleNamespace(
         architectures=["PplxDeciderForDecision"]
     )
-    assert scoring.decision_reader(embedding) == DecisionReader(pplx=config)
+    assert scoring.decision_reader(embedding) == PplxHeadReadout(config=config)
 
     warning.reset_mock()
     # The same checkpoint on the generation service has no decision head to read.
@@ -200,8 +215,8 @@ async def test_user_text_cannot_insert_model_control_tokens(serve_env):
     ]
     rows = [
         row
-        async for row in render_decisions(
-            RenderResources.from_server(server), state, questions, None
+        async for row in render_generation_decisions(
+            RenderResources.from_server(server), state, questions
         )
     ]
     first, second = rows
@@ -230,8 +245,8 @@ async def test_state_is_escaped_once_across_questions(serve_env, monkeypatch):
     questions = [ReadQuestion("noul", f"Q{i}?", ["yes", "no"], [None, None]) for i in range(3)]
     rows = [
         row
-        async for row in render_decisions(
-            RenderResources.from_server(server), "shared <think> state", questions, None
+        async for row in render_generation_decisions(
+            RenderResources.from_server(server), "shared <think> state", questions
         )
     ]
     assert len(rows) == 3
@@ -265,7 +280,7 @@ async def test_template_probed_noul_casing_and_single_choice(serve_env):
         ReadQuestion("choice", "Pick.", ["only"], [None]),
     ]
     res = RenderResources.from_server(server)
-    rows = [row async for row in render_decisions(res, "He arrived late.", questions, None)]
+    rows = [row async for row in render_generation_decisions(res, "He arrived late.", questions)]
     noul_row, choice_row = rows
 
     # Leading vocabulary marker "ok" moves into the prompt for both noul and 1-criterion choice.
@@ -349,8 +364,8 @@ async def test_decision_template_kwargs_include_thinking_and_extension_overrides
     res = RenderResources.from_server(server)
     rows = [
         row
-        async for row in render_decisions(
-            res, "x", [ReadQuestion("noul", "Q?", ["yes", "no"], [None, None])], None
+        async for row in render_generation_decisions(
+            res, "x", [ReadQuestion("noul", "Q?", ["yes", "no"], [None, None])]
         )
     ]
     assert len(rows) == 1
@@ -372,7 +387,9 @@ async def test_pair_labels_and_unresolvable_label_kind(serve_env):
     q = ReadQuestion("choice", "Pick.", names, [None] * 27)
     rows = [
         row
-        async for row in render_decisions(RenderResources.from_server(server), "state", [q], None)
+        async for row in render_generation_decisions(
+            RenderResources.from_server(server), "state", [q]
+        )
     ]
     assert len(rows) == 1
     assert len(rows[0].label_ids) == 27
@@ -381,8 +398,8 @@ async def test_pair_labels_and_unresolvable_label_kind(serve_env):
     # Score labels "0"-"9" are not in the fake vocab (map to <unk>), raising DecisionRequestError.
     score_q = ReadQuestion("score", "Rate.", ["0", "1"], ["low", "high"])
     with pytest.raises(scoring.DecisionRequestError, match="score") as raised:
-        async for _ in render_decisions(
-            RenderResources.from_server(server), "state", [score_q], None
+        async for _ in render_generation_decisions(
+            RenderResources.from_server(server), "state", [score_q]
         ):
             pass
     assert raised.value.index == 0
@@ -426,11 +443,13 @@ async def test_ready_questions_reach_backend_before_earlier_reads_finish(monkeyp
             release[i - 1].set()
         return scoring.ReadResult([1.0], input_tokens=i)
 
-    monkeypatch.setattr(scoring, "render_decisions", render)
+    monkeypatch.setattr(scoring, "render_generation_decisions", render)
     monkeypatch.setattr(scoring, "_generate_read", read)
     release[-1].set()
     results = await asyncio.wait_for(
-        scoring.score_decision_questions(server, DecisionReader(), state="shared", questions=[]),
+        scoring.score_decision_questions(
+            server, GenerationLogitsReadout(), state="shared", questions=[]
+        ),
         timeout=5,
     )
     assert finished == [2, 1, 0]
@@ -441,9 +460,9 @@ async def test_ready_questions_reach_backend_before_earlier_reads_finish(monkeyp
 @pytest.mark.parametrize(
     ("reader", "prompt_len", "expect_request_error"),
     [
-        (DecisionReader(max_context=8, max_prompt_tokens=7), 8, True),
-        (DecisionReader(max_context=8, max_prompt_tokens=8), 9, True),
-        (DecisionReader(), 8, False),
+        (GenerationLogitsReadout(max_context=8, max_prompt_tokens=7), 8, True),
+        (GenerationLogitsReadout(max_context=8, max_prompt_tokens=8), 9, True),
+        (GenerationLogitsReadout(), 8, False),
     ],
     ids=["max-seq-len-bound", "max-num-tokens-bound", "unbounded"],
 )
@@ -463,7 +482,7 @@ async def test_first_oversize_prompt_stops_rendering_later_questions(
         submitted.append(row)
         raise ValueError("maximum context length")
 
-    monkeypatch.setattr(scoring, "render_decisions", render)
+    monkeypatch.setattr(scoring, "render_generation_decisions", render)
     monkeypatch.setattr(scoring, "_generate_read", read)
     with pytest.raises(ValueError, match="maximum context length") as raised:
         await scoring.score_decision_questions(server, reader, state="shared", questions=[])
@@ -504,13 +523,13 @@ async def test_failure_stops_rendering_and_cancels_submitted_reads(monkeypatch, 
             read_cancelled.set()
             raise
 
-    monkeypatch.setattr(scoring, "render_decisions", render)
+    monkeypatch.setattr(scoring, "render_generation_decisions", render)
     monkeypatch.setattr(scoring, "_generate_read", read)
     with pytest.raises(ValueError, match="invalid question"):
         await asyncio.wait_for(
             scoring.score_decision_questions(
                 server,
-                DecisionReader(max_context=128, max_prompt_tokens=127),
+                GenerationLogitsReadout(max_context=128, max_prompt_tokens=127),
                 state="shared",
                 questions=[],
             ),
@@ -532,8 +551,8 @@ async def test_trimming_chat_template_ignores_user_think_marker(serve_env, monke
     questions = [ReadQuestion("noul", "Is it a tag?", ["yes", "no"], [None, None])]
     rows = [
         row
-        async for row in render_decisions(
-            RenderResources.from_server(server), "\n<think>", questions, None
+        async for row in render_generation_decisions(
+            RenderResources.from_server(server), "\n<think>", questions
         )
     ]
     assert len(rows) == 1
@@ -563,7 +582,7 @@ async def test_backend_context_errors_map_to_question_index(
     monkeypatch, backend, exc, is_request_error
 ):
     config = {"codes": ["A", "B"], "token_ids": [1, 2], "temperature": 1.0}
-    reader = DecisionReader(pplx=config) if backend == "pplx" else DecisionReader()
+    reader = PplxHeadReadout(config=config) if backend == "pplx" else GenerationLogitsReadout()
     server = SimpleNamespace(encode_batcher=SimpleNamespace(submit=AsyncMock(side_effect=exc)))
 
     async def render(*args, **kwargs):
@@ -580,9 +599,10 @@ async def test_backend_context_errors_map_to_question_index(
             SimpleNamespace(logits=torch.tensor([0.0, 0.0])),
             exc,
         ]
+        monkeypatch.setattr(scoring, "render_pplx_decisions", render)
     else:
+        monkeypatch.setattr(scoring, "render_generation_decisions", render)
         monkeypatch.setattr(scoring, "_generate_read", generate_read)
-    monkeypatch.setattr(scoring, "render_decisions", render)
 
     with pytest.raises((scoring.DecisionRequestError, RequestError)) as raised:
         await scoring.score_decision_questions(server, reader, state="shared", questions=[])
