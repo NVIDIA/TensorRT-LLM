@@ -10,6 +10,7 @@ not serve fall back under `auto`. The tp1 engine choices are exercised in
 `tests/unittest/_torch/modeling_v2/test_modeling_v2_routing.py`.
 """
 
+import sys
 from dataclasses import replace
 
 import pytest
@@ -506,6 +507,28 @@ def test_the_cutedsl_backend_declines_where_its_fast_path_does_not_run(monkeypat
     _claimed(replace(config, moe_backend_requested="TRTLLM"))
 
 
+def test_the_lamport_round_trip_routes_on_sm103_only(monkeypatch):
+    """`TRTLLM_QWEN4_EXP_DP_MOE_COMM=lamport` at dep4: the post-load build refuses every device
+    but SM103, where routing could no longer fall back, so routing declines first. The NCCL
+    round trip still routes on SM107, and its check asks the device nothing."""
+    config = _model_config(**_LAYOUTS["dep4"])
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_MOE_COMM", "lamport")
+    _claimed(config)
+    asked = []  # the functions that query the device
+
+    def capability(*args, **kwargs):
+        asked.append(sys._getframe(1).f_code.co_name)
+        return archs.SM_107
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+    _declined(config, match="certified on SM103 only")
+    assert "check_deployment" in asked
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_MOE_COMM", "nccl")
+    del asked[:]
+    _claimed(config)
+    assert "check_deployment" not in asked, "the NCCL round trip's check asks the device nothing"
+
+
 def test_a_float32_state_cache_declines():
     _declined(
         _model_config(**_LAYOUTS["dep4"]),
@@ -590,9 +613,14 @@ def test_a_misspelled_ple_host_table_mode_fails_at_routing(monkeypatch):
 # --- the family's GPUs and fast paths (`archs.py`) ------------------------------------
 
 
+_SM103_ONLY = ("cute_dsl_moe", "qsa_fp8_verify")
+
+
 def test_the_gpus_the_family_serves_and_each_fast_path_runs_on():
     assert {f"sm_{a}{b}" for a, b in archs.SERVED} == {a.value for a in archs.SERVED_ARCHS}
     assert archs.served_names() == "sm_103, sm_107" and not archs.served((10, 0))
     for name, capabilities in archs.FAST_PATHS.items():
         assert capabilities <= archs.SERVED, name
-        assert archs.fast_path(name, archs.SM_107) is (name != "cute_dsl_moe"), name
+        # On sm_107 every fast path runs but the CuTe DSL MoE (no sm_107 runners) and the
+        # bitmap-union e4m3 verify kernel (measured on GB300 only).
+        assert archs.fast_path(name, archs.SM_107) is (name not in _SM103_ONLY), name
