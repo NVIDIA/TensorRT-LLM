@@ -340,6 +340,23 @@ def test_radio_blocks_cuda_graph_matches_eager_multi_context(tiny_vit_config):
 
     torch.testing.assert_close(graph_out, eager_out, rtol=0, atol=0)
 
+    # Verify apply_pos_enc_dynamic builds the concatenated position encoding with
+    # a single torch.cat rather than re-concatenating patches once per image.
+    patch_gen = vision_tower.patch_generator
+    with torch.no_grad():
+        embedded = patch_gen.embedder(pixel_values)
+        with mock.patch.object(torch, "cat", wraps=torch.cat) as cat_spy:
+            out_patches, full_pos = patch_gen.apply_pos_enc_dynamic(embedded, image_sizes)
+    assert cat_spy.call_count == 1
+    assert full_pos is not None
+    expected_pos = torch.cat([patch_gen.get_pos_enc(input_size=s) for s in image_sizes], dim=1)
+    torch.testing.assert_close(full_pos, expected_pos, rtol=0, atol=0)
+    torch.testing.assert_close(out_patches, embedded + expected_pos, rtol=0, atol=0)
+    # Empty image_sizes should return patches untouched without allocating.
+    empty_out, empty_pos = patch_gen.apply_pos_enc_dynamic(embedded, [])
+    assert empty_out is embedded
+    assert empty_pos is None
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("vision_attn_backend", ["FLASHINFER", "TRTLLM"])
