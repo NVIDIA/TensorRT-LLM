@@ -3842,7 +3842,7 @@ async def test_coordinator_single_reaper_and_finish_batch(monkeypatch):
     coordinator = DisaggCoordinatorService(
         config,
         lambda *args, **kwargs: None,
-        reservation_timeout_secs=0.08,
+        reservation_timeout_secs=60.0,
     )
     assert isinstance(coordinator.gen_router, LoadBalancingRouter)
     try:
@@ -3852,7 +3852,8 @@ async def test_coordinator_single_reaper_and_finish_batch(monkeypatch):
         assert reaper is not None and not reaper.done()
         assert len(coordinator._reservation_tasks) == 50
 
-        # Batch-finish 48 items through DisaggCoordinatorService.finish_batch.
+        # Batch-finish 48 items through DisaggCoordinatorService.finish_batch
+        # while the long setup TTL prevents runner pauses from expiring early.
         await coordinator.finish_batch("generation",
                                        [(rid, True) for rid in range(48)])
         assert len(coordinator._reservation_tasks) == 2
@@ -3860,7 +3861,7 @@ async def test_coordinator_single_reaper_and_finish_batch(monkeypatch):
             st._num_active_requests
             for st in coordinator.gen_router._server_state.values()) == 2)
 
-        # Signal completion when rid=49 expires; give rid=48 a long renewed TTL.
+        # Shorten rid=49's deadline while keeping rid=48 renewed to a long TTL.
         expired_49 = asyncio.Event()
         orig_gen_finish = coordinator.gen_router.finish_request_by_id
 
@@ -3870,6 +3871,8 @@ async def test_coordinator_single_reaper_and_finish_batch(monkeypatch):
                 expired_49.set()
 
         coordinator.gen_router.finish_request_by_id = _track_gen_finish
+        coordinator._reservation_timeout_secs = 0.02
+        await coordinator.renew("generation", 49)
         coordinator._reservation_timeout_secs = 60.0
         await coordinator.renew("generation", 48)
         await asyncio.wait_for(expired_49.wait(), timeout=2.0)
@@ -3935,12 +3938,17 @@ async def test_coordinator_single_reaper_and_finish_batch(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_coordinator_reaper_heap_compaction_preserves_live_expiry():
-    """Compacting >1024 stale heap entries preserves live reservations until expiry."""
+async def test_coordinator_reaper_heap_compaction_preserves_live_expiry(
+        monkeypatch):
+    """Compacting >1024 stale heap entries preserves live expiry and avoids duplicate dispatches."""
     from tensorrt_llm.llmapi.disagg_utils import (CtxGenServerConfig,
                                                   DisaggServerConfig,
                                                   ServerRole)
+    from tensorrt_llm.serve import disagg_coordinator as coord_mod
     from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
+
+    clock = [1000.0]
+    monkeypatch.setattr(coord_mod.time, "monotonic", lambda: clock[0])
 
     config = DisaggServerConfig(
         ctx_router_config=RouterConfig(type="round_robin",
@@ -3954,7 +3962,7 @@ async def test_coordinator_reaper_heap_compaction_preserves_live_expiry():
     coordinator = DisaggCoordinatorService(
         config,
         lambda *args, **kwargs: None,
-        reservation_timeout_secs=0.05,
+        reservation_timeout_secs=10.0,
     )
     assert isinstance(coordinator.gen_router, LoadBalancingRouter)
     try:
@@ -3972,7 +3980,8 @@ async def test_coordinator_reaper_heap_compaction_preserves_live_expiry():
         coordinator.gen_router.finish_request_by_id = _track_finish
 
         # Arm 1025 reservations, finish 1024 so stale entries remain, then arm
-        # one more (>1024 heap entries vs 2 live) to trigger compaction.
+        # one more (>1024 heap entries vs 2 live) to trigger compaction while
+        # the controlled clock stays fixed.
         for rid in range(1025):
             await coordinator.select("generation", {}, rid, None)
         await coordinator.finish_batch("generation",
@@ -3981,11 +3990,95 @@ async def test_coordinator_reaper_heap_compaction_preserves_live_expiry():
         assert len(coordinator._reservation_deadlines) == 2
         assert len(coordinator._reservation_heap) == 2
 
+        clock[0] = 1011.0
+        assert coordinator._reaper_wakeup is not None
+        coordinator._reaper_wakeup.set()
         await asyncio.wait_for(all_expired.wait(), timeout=2.0)
         assert coordinator._reservation_tasks == {}
         assert (sum(
             st._num_active_requests
             for st in coordinator.gen_router._server_state.values()) == 0)
+
+        # Repeated compactions while an expiry release waits on a stripe lock
+        # must not spawn duplicate tasks, while a renewed sequence still expires.
+        num_stripes = len(coordinator._reservation_locks)
+        held_id = 5000
+        held_stripe_idx = hash(("generation", held_id)) % num_stripes
+        renewed_id = next(i for i in range(5001, 6000)
+                          if hash(("generation", i)) %
+                          num_stripes != held_stripe_idx)
+        held_expired = asyncio.Event()
+        renewed_expired = asyncio.Event()
+
+        async def _track_dedup(req_id, success=True):
+            await orig_finish(req_id, success)
+            if req_id == held_id and not success:
+                held_expired.set()
+            if req_id == renewed_id and not success:
+                renewed_expired.set()
+
+        coordinator.gen_router.finish_request_by_id = _track_dedup
+        await coordinator.select("generation", {}, held_id, None)
+        await coordinator.select("generation", {}, renewed_id, None)
+        await asyncio.sleep(0)
+
+        held_stripe = coordinator._reservation_locks[held_stripe_idx]
+        await held_stripe.acquire()
+        try:
+            clock[0] = 1022.0
+            assert coordinator._reaper_wakeup is not None
+            coordinator._reaper_wakeup.set()
+            # Wait until held_id's single expiry task is dispatched and waiting.
+            while len(coordinator._reaper_release_tasks) < 1:
+                await asyncio.sleep(0)
+            await asyncio.wait_for(renewed_expired.wait(), timeout=2.0)
+            # Let renewed_id's finished task run its done_callback discard.
+            await asyncio.sleep(0)
+            assert len(coordinator._reaper_release_tasks) == 1
+
+            # Trigger multiple compactions while held_id's release waits on the stripe.
+            next_rid = 6000
+            for _ in range(3):
+                batch_ids: list[int] = []
+                while len(batch_ids) < 1050:
+                    if hash(("generation",
+                             next_rid)) % num_stripes != held_stripe_idx:
+                        batch_ids.append(next_rid)
+                    next_rid += 1
+                for rid in batch_ids:
+                    await coordinator.select("generation", {}, rid, None)
+                await coordinator.finish_batch("generation",
+                                               [(rid, True)
+                                                for rid in batch_ids])
+                while hash(
+                    ("generation", next_rid)) % num_stripes == held_stripe_idx:
+                    next_rid += 1
+                trigger_rid = next_rid
+                next_rid += 1
+                await coordinator.select("generation", {}, trigger_rid, None)
+                await coordinator.finish("generation", trigger_rid, True)
+                assert len(coordinator._reaper_release_tasks) == 1
+
+            # Arm and renew a fresh reservation; compaction must preserve its
+            # new sequence so it still expires after advancing the clock.
+            renewed_expired.clear()
+            await coordinator.select("generation", {}, renewed_id, None)
+            clock[0] = 1025.0
+            await coordinator.renew("generation", renewed_id)
+            coordinator._compact_reservation_heap()
+            clock[0] = 1036.0
+            assert coordinator._reaper_wakeup is not None
+            coordinator._reaper_wakeup.set()
+            await asyncio.wait_for(renewed_expired.wait(), timeout=2.0)
+            await asyncio.sleep(0)
+            assert len(coordinator._reaper_release_tasks) == 1
+        finally:
+            held_stripe.release()
+
+        await asyncio.wait_for(held_expired.wait(), timeout=2.0)
+        await asyncio.sleep(0)
+        assert coordinator._reaper_release_tasks == set()
+        assert coordinator._dispatched_expiry_seqs == set()
     finally:
         await coordinator.stop()
 
@@ -4161,8 +4254,15 @@ async def test_coordinator_reaper_releases_later_role_while_earlier_release_wait
     )
     assert isinstance(coordinator.ctx_router, LoadBalancingRouter)
     assert isinstance(coordinator.gen_router, LoadBalancingRouter)
+    num_stripes = len(coordinator._reservation_locks)
+    ctx_id = 1
+    ctx_stripe = hash(("context", ctx_id)) % num_stripes
+    gen_id = next(i for i in range(1, 10000)
+                  if hash(("generation", i)) % num_stripes != ctx_stripe)
+
     ctx_gate = asyncio.Event()
     ctx_lock_held = asyncio.Event()
+    ctx_release_entered = asyncio.Event()
     ctx_release_done = asyncio.Event()
     gen_release_done = asyncio.Event()
 
@@ -4170,13 +4270,15 @@ async def test_coordinator_reaper_releases_later_role_while_earlier_release_wait
     orig_gen_finish = coordinator.gen_router.finish_request_by_id
 
     async def _track_ctx_finish(req_id, success=True):
+        if req_id == ctx_id and not success:
+            ctx_release_entered.set()
         await orig_ctx_finish(req_id, success)
-        if req_id == 1 and not success:
+        if req_id == ctx_id and not success:
             ctx_release_done.set()
 
     async def _track_gen_finish(req_id, success=True):
         await orig_gen_finish(req_id, success)
-        if req_id == 2 and not success:
+        if req_id == gen_id and not success:
             gen_release_done.set()
 
     coordinator.ctx_router.finish_request_by_id = _track_ctx_finish
@@ -4189,16 +4291,19 @@ async def test_coordinator_reaper_releases_later_role_while_earlier_release_wait
 
     lock_holder = None
     try:
-        await coordinator.select("context", {}, 1, None)
+        await coordinator.select("context", {}, ctx_id, None)
         lock_holder = asyncio.create_task(_hold_ctx_router_lock())
         await asyncio.wait_for(ctx_lock_held.wait(), timeout=2.0)
 
-        # Arm generation after ctx_router._lock is held; its expiry must
-        # complete while the context expiry task is still waiting on ctx_gate.
-        await coordinator.select("generation", {}, 2, None)
+        # Wait until the context expiry task has entered its blocked release
+        # before arming generation on a distinct reservation lock stripe.
+        await asyncio.wait_for(ctx_release_entered.wait(), timeout=2.0)
+        assert not ctx_release_done.is_set()
+
+        await coordinator.select("generation", {}, gen_id, None)
         await asyncio.wait_for(gen_release_done.wait(), timeout=2.0)
         assert not ctx_release_done.is_set()
-        assert ("generation", 2) not in coordinator._reservation_deadlines
+        assert ("generation", gen_id) not in coordinator._reservation_deadlines
         assert (sum(
             st._num_active_requests
             for st in coordinator.gen_router._server_state.values()) == 0)
@@ -4206,7 +4311,7 @@ async def test_coordinator_reaper_releases_later_role_while_earlier_release_wait
         ctx_gate.set()
         await asyncio.wait_for(lock_holder, timeout=2.0)
         await asyncio.wait_for(ctx_release_done.wait(), timeout=2.0)
-        assert ("context", 1) not in coordinator._reservation_deadlines
+        assert ("context", ctx_id) not in coordinator._reservation_deadlines
     finally:
         ctx_gate.set()
         if lock_holder is not None and not lock_holder.done():
@@ -4343,8 +4448,24 @@ async def test_coordinator_finish_batch_settles_independent_stripes_concurrently
         await asyncio.wait_for(batch_task, timeout=2.0)
         assert coordinator.ctx_router._conv_num_tokens["conv_b"] == 75
 
-        # Verify order is preserved for items sharing the same stripe.
+        # Verify contended same-stripe ordering against expiry: when req_a and
+        # req_a2 share one stripe and ctx_router._lock is held past req_a2's
+        # lease deadline, holding the stripe lock across the ordered group keeps
+        # req_a2's expiry from rolling conv_same back from 75 to 20.
         observed_ctx_finishes.clear()
+        await coordinator.select(
+            "context",
+            {
+                "conversation_id": "conv_same",
+                "block_hashes": [],
+                "num_tokens": 20,
+            },
+            998,
+            None,
+        )
+        await coordinator.finish("context", 998, True)
+        assert coordinator.ctx_router._conv_num_tokens["conv_same"] == 20
+
         await coordinator.select(
             "context",
             {
@@ -4358,16 +4479,66 @@ async def test_coordinator_finish_batch_settles_independent_stripes_concurrently
         await coordinator.select(
             "context",
             {
-                "conversation_id": "conv_s2",
-                "block_hashes": [],
-                "num_tokens": 10,
+                "conversation_id": "conv_same",
+                "num_tokens": 75,
             },
             req_a2,
             None,
         )
-        await coordinator.finish_batch("context", [(req_a, True),
-                                                   (req_a2, False)])
-        assert observed_ctx_finishes == [(req_a, True), (req_a2, False)]
+        req_a2_seq = coordinator._reservation_deadlines[("context", req_a2)][1]
+        observed_ctx_finishes.clear()
+
+        ctx_gate = asyncio.Event()
+        ctx_lock_held = asyncio.Event()
+        a_entered_ctx_finish = asyncio.Event()
+
+        async def _track_same_stripe(req_id, success=True):
+            observed_ctx_finishes.append((req_id, success))
+            if req_id == req_a and success:
+                a_entered_ctx_finish.set()
+            await orig_ctx_finish(req_id, success)
+
+        coordinator.ctx_router.finish_request_by_id = _track_same_stripe
+
+        async def _hold_ctx_router_lock():
+            async with coordinator.ctx_router._lock:
+                ctx_lock_held.set()
+                await ctx_gate.wait()
+
+        ctx_lock_holder = asyncio.create_task(_hold_ctx_router_lock())
+        same_batch_task = None
+        try:
+            await asyncio.wait_for(ctx_lock_held.wait(), timeout=2.0)
+            same_batch_task = asyncio.create_task(
+                coordinator.finish_batch("context", [(req_a, True),
+                                                     (req_a2, True)]))
+            await asyncio.wait_for(a_entered_ctx_finish.wait(), timeout=2.0)
+
+            # Wait until req_a2's expiry task is dispatched and waiting on the
+            # shared stripe lock behind req_a.
+            async def _wait_expiry_queued():
+                while req_a2_seq not in coordinator._dispatched_expiry_seqs:
+                    await asyncio.sleep(0.005)
+
+            await asyncio.wait_for(_wait_expiry_queued(), timeout=2.0)
+            ctx_gate.set()
+            await asyncio.wait_for(ctx_lock_holder, timeout=2.0)
+            await asyncio.wait_for(same_batch_task, timeout=2.0)
+            # Let the queued expiry task wake up and verify it is a no-op.
+            if coordinator._reaper_release_tasks:
+                await asyncio.wait_for(
+                    asyncio.gather(*list(coordinator._reaper_release_tasks)),
+                    timeout=2.0,
+                )
+            assert coordinator.ctx_router._conv_num_tokens["conv_same"] == 75
+            assert ("req_id",
+                    req_a2) not in coordinator.ctx_router._conv_tokens_undo
+            assert observed_ctx_finishes == [(req_a, True), (req_a2, True)]
+        finally:
+            ctx_gate.set()
+            for task in (ctx_lock_holder, same_batch_task):
+                if task is not None and not task.done():
+                    await asyncio.gather(task, return_exceptions=True)
     finally:
         gen_gate.set()
         for task in (lock_holder, gen_finish_task, batch_task):

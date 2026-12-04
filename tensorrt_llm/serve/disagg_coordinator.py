@@ -252,6 +252,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
         self._reaper_task: Optional[asyncio.Task] = None
         self._reaper_next_deadline: float = float("inf")
         self._reaper_release_tasks: set[asyncio.Task] = set()
+        self._dispatched_expiry_seqs: set[int] = set()
         self._reservation_locks = [
             asyncio.Lock() for _ in range(COORDINATOR_RESERVATION_LOCK_STRIPES)
         ]
@@ -474,7 +475,9 @@ class DisaggCoordinatorService(DisaggCoordinator):
 
     def _compact_reservation_heap(self) -> None:
         self._reservation_heap = [
-            (dl, seq, key) for key, (dl, seq, _router) in self._reservation_deadlines.items()
+            (dl, seq, key)
+            for key, (dl, seq, _router) in self._reservation_deadlines.items()
+            if seq not in self._dispatched_expiry_seqs
         ]
         heapq.heapify(self._reservation_heap)
 
@@ -529,6 +532,8 @@ class DisaggCoordinatorService(DisaggCoordinator):
                 f"Failed releasing stale coordinator reservation for "
                 f"role={entry_key[0]}, req_id={entry_key[1]}: {e}"
             )
+        finally:
+            self._dispatched_expiry_seqs.discard(entry_seq)
 
     async def _reap_expired_reservations(self) -> None:
         """Single background task expiring stale reservations in deadline order.
@@ -583,6 +588,9 @@ class DisaggCoordinatorService(DisaggCoordinator):
                         expired.append((key, seq, current[2]))
 
                 for entry_key, entry_seq, entry_router in expired:
+                    if entry_seq in self._dispatched_expiry_seqs:
+                        continue
+                    self._dispatched_expiry_seqs.add(entry_seq)
                     release_task = asyncio.create_task(
                         self._release_expired_reservation(entry_key, entry_seq, entry_router)
                     )
@@ -640,11 +648,11 @@ class DisaggCoordinatorService(DisaggCoordinator):
             stripe_lock: asyncio.Lock,
             stripe_items: list[tuple[int, bool]],
         ) -> None:
-            for item_req_id, item_success in stripe_items:
-                if is_gen:
-                    self._prediction_keys.pop(item_req_id, None)
-                reservation_key = (normalized_role, item_req_id)
-                async with stripe_lock:
+            async with stripe_lock:
+                for item_req_id, item_success in stripe_items:
+                    if is_gen:
+                        self._prediction_keys.pop(item_req_id, None)
+                    reservation_key = (normalized_role, item_req_id)
                     self._disarm_reservation(reservation_key, wake_if_empty=False)
                     await router.finish_request_by_id(item_req_id, item_success)
 
@@ -746,6 +754,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
             pending_tasks.append(reaper)
         release_tasks = list(self._reaper_release_tasks)
         self._reaper_release_tasks.clear()
+        self._dispatched_expiry_seqs.clear()
         for task in release_tasks:
             task.cancel()
             pending_tasks.append(task)
