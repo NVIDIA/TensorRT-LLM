@@ -26,6 +26,7 @@ def _requires_sm103():
         pytest.skip("SM103 GPU required for fp8 sparse GQA verify grouped kernel")
 
 
+@pytest.mark.cpu_only
 def test_split_plan_wave_bands(monkeypatch):
     # Default off: TWO_WAVE_SPLITS = 2 for units in (76..152] on 152 SMs
     monkeypatch.delenv("TRTLLM_QWEN4_EXP_DP_GQA_SPLIT_PLAN", raising=False)
@@ -48,8 +49,9 @@ def test_block_bitmap_bitwise_parity(monkeypatch, conc):
     _requires_sm103()
     dev = "cuda"
     g = torch.Generator(device=dev).manual_seed(conc + 7)
-    # Mix full groups + causal tails of lengths 0, 1, 2, 3
-    pos = torch.randint(60000, 166000, (conc,), generator=g, device=dev)
+    # Mix full groups + causal tails of lengths 0, 1, 2, 3; include pos >= 180224 to exercise n_rounds == 2
+    pos = torch.randint(60000, 210000, (conc,), generator=g, device=dev)
+    pos[0] = 196000
     positions = (pos[:, None] + torch.arange(4, device=dev)[None, :]).flatten()
     req = torch.arange(conc, device=dev, dtype=torch.int32).repeat_interleave(4)
     mapped = [math.ceil((int(x) + 4) / TPB) for x in pos.tolist()]
@@ -99,3 +101,12 @@ def test_block_bitmap_bitwise_parity(monkeypatch, conc):
     )
     torch.cuda.synchronize()
     assert torch.equal(o_ref.view(torch.int16), o_bbm.view(torch.int16)), f"not bitwise equal at c={conc}"
+
+    # Also verify DP_GQA_SPLIT_PLAN=1 matches reference within FP8/bf16 tolerance on GPU.
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_GQA_SPLIT_PLAN", "1")
+    o_sp = mod.fp8_sparse_gqa_verify_grouped(
+        q, pool[:, 0], pool[:, 1], bt, sel, req, TPB, D ** -0.5, 4,
+        output_gate=gate, pdl=True, splits=None, min_groups=2, union_checked=True,
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(o_sp, o_ref, atol=2e-2, rtol=2e-2)

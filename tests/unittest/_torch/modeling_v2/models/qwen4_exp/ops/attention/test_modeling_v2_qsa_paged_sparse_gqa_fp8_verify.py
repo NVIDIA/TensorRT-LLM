@@ -330,16 +330,24 @@ def _ratio2_selection(rows: int, disjoint: bool) -> torch.Tensor:
 
 
 @pytest.mark.parametrize("disjoint, union", [(True, 4096), (False, 1024)])
-def test_a_union_past_the_kernels_list_is_not_dropped(disjoint, union) -> None:
+@pytest.mark.parametrize("pages, block_bm", [(1024, False), (2048, True)])
+def test_a_union_past_the_kernels_list_is_not_dropped(
+    monkeypatch, disjoint, union, pages, block_bm
+) -> None:
     """The grouped kernel lists `ug_max` four-token groups a pass (4 x ceil(2049 / 4) = 2052
     here) and would drop the rest without an error. Counted on the host first: past the list,
     the grouped entry raises and the routed entry returns the per-row kernel's output; a union
-    that fits runs grouped, inside the band of the reference."""
-    args = build(tuple((20000 + 37 * i, 4) for i in range(8)), seed=4242, pages=1024)
+    that fits runs grouped, inside the band of the reference, including on wide tables when
+    `TRTLLM_QWEN4_EXP_DP_GQA_BLOCK_BITMAP=1` (unchecked eager calls must not enter block_bm)."""
+    if block_bm:
+        monkeypatch.setenv("TRTLLM_QWEN4_EXP_DP_GQA_BLOCK_BITMAP", "1")
+    else:
+        monkeypatch.delenv("TRTLLM_QWEN4_EXP_DP_GQA_BLOCK_BITMAP", raising=False)
+    args = build(tuple((20000 + 37 * i, 4) for i in range(8)), seed=4242, pages=pages)
     args["selected_tokens"] = _ratio2_selection(32, disjoint)
     one = dict(args, rows_per_request=4)
     assert _takes_grouped(one), "a decision on shapes: the plan takes the call"
-    assert _verify_module._layout(4, 12, 2049, 1024, 32, 1).ug_max == 2052
+    assert _verify_module._layout(4, 12, 2049, pages, 32, 1).ug_max == 2052
     got = _verify_module.union_groups(
         args["selected_tokens"], args["request_indices"], 4, args["block_table"], 32
     )
@@ -352,6 +360,9 @@ def test_a_union_past_the_kernels_list_is_not_dropped(disjoint, union) -> None:
         out = _verify_module.fp8_sparse_gqa_verify_grouped(**one)
         el, rms, ok = within_ulp(out, op.reference(**one))
         assert ok, f"vs reference: {el:.2f} ulp element, {rms:.2f} ulp RMS"
+        out_routed = op(**one)
+        el2, rms2, ok2 = within_ulp(out_routed, op.reference(**one))
+        assert ok2, f"routed vs reference: {el2:.2f} ulp element, {rms2:.2f} ulp RMS"
 
 
 def test_union_counts_each_request_of_a_group_apart() -> None:

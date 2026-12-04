@@ -217,6 +217,7 @@ def test_flat_is_bitwise_the_group_kernel(requests, rpr, _launches):
         assert torch.equal(flat[r, :v], group[r, :v])
 
 
+@_GPU
 @pytest.mark.parametrize(
     "requests, rpr",
     [
@@ -253,6 +254,7 @@ def test_early_is_bitwise_the_default_flat_launch(requests, rpr):
             assert torch.equal(out[r, :v], want[r, :v])
 
 
+@_GPU
 @pytest.mark.parametrize(
     "requests, rpr",
     [
@@ -290,6 +292,7 @@ def test_early_without_prefetch_is_bitwise(monkeypatch, requests, rpr):
             assert torch.equal(out[r, :v], want[r, :v]), f"row {r}"
 
 
+@pytest.mark.cpu_only
 def test_early_pf_rows_env(monkeypatch):
     """The switch's parse: unset or 0 is off, a negative or non-integer value raises."""
     monkeypatch.delenv(_module.EARLY_PF_ROWS_ENV, raising=False)
@@ -302,6 +305,7 @@ def test_early_pf_rows_env(monkeypatch):
             _module._early_pf_rows()
 
 
+@_GPU
 @pytest.mark.parametrize(
     "cutoff, early, want",
     [

@@ -156,6 +156,7 @@ def _record_calls(monkeypatch, md, new_keys, fused=(False, False)):
     return calls
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "new_keys, draft, unscaled",
     [
@@ -182,6 +183,7 @@ def test_steady_step_unscales_only_copied_tables(monkeypatch, new_keys, draft, u
     ]
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "cuda_graph, contexts, replay_gap", [(True, 0, True), (False, 0, False), (True, 1, False)]
 )
@@ -208,6 +210,7 @@ def test_replay_gap_fuses_the_unscale_and_leaves_the_mapping(
     ]
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("policy", [QsaRuntimePolicy(), QsaRuntimePolicy(steady_decode=True)])
 def test_the_prompt_lengths_of_joining_requests_reach_the_parent(monkeypatch, policy):
     md = _metadata(policy, draft=False)
@@ -216,6 +219,7 @@ def test_the_prompt_lengths_of_joining_requests_reach_the_parent(monkeypatch, po
     assert calls[0] == ("parent", [5, 6], [3, 4])
 
 
+@pytest.mark.cpu_only
 def test_without_the_policy_the_step_is_the_parents(monkeypatch):
     md = _metadata(QsaRuntimePolicy(), draft=True)
     calls = _record_calls(monkeypatch, md, ("t1", "d1"))
@@ -239,6 +243,7 @@ def _supports(monkeypatch, policy, fmha_plans=(), **over):
     return md.supports_steady_decode_step
 
 
+@pytest.mark.cpu_only
 def test_supports_steady_decode_step_follows_the_policy(monkeypatch):
     assert not _supports(monkeypatch, QsaRuntimePolicy())
     assert _supports(monkeypatch, QsaRuntimePolicy(steady_decode=True))
@@ -254,6 +259,7 @@ def test_supports_steady_decode_step_follows_the_policy(monkeypatch):
     )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "change, plain",
     [
@@ -290,6 +296,7 @@ def test_plain_copy_detection(monkeypatch, change, plain):
     assert qsa_metadata._plain_block_offsets_copy(manager, block_offsets) is plain
 
 
+@pytest.mark.cpu_only
 def test_on_update_kv_lens_rewrites_the_mapping(monkeypatch):
     """What steady_replay_gap relies on when the decode prologue declines: preprocess_inputs calls
     on_update_kv_lens on every other step (tests/unittest/_torch/pyexecutor/test_kv_lens_update_once.py),
@@ -304,3 +311,24 @@ def test_on_update_kv_lens_rewrites_the_mapping(monkeypatch):
     )
     md.on_update_kv_lens()
     assert calls == ["parent", "mapping"]
+
+
+@pytest.mark.cpu_only
+def test_copy_changed_block_offsets_reuses_keys_and_guards_beam_width(monkeypatch):
+    md = _metadata(QsaRuntimePolicy(steady_decode=True, steady_replay_gap=True), draft=False)
+    md.beam_width = 2
+    md.kv_cache_block_offsets = torch.zeros((1, 4, 2, 8), dtype=torch.int32)
+    md.draft_kv_cache_block_offsets = None
+    md.qsa_block_table = torch.zeros((4, 8), dtype=torch.int32)
+    md._qsa_attention_pool_id = 0
+    md._qsa_page_index_scale = 1
+    assert md._copy_changed_block_offsets(("t0", None)) == (False, False)
+
+    # beam_width == 1: computes batch_block_table_key once and stores it for parent step reuse
+    md.beam_width = 1
+    key_calls = []
+    md.kv_cache_manager.batch_block_table_key = lambda rids: key_calls.append(tuple(rids)) or "t0"
+    monkeypatch.setattr(qsa_metadata, "_plain_block_offsets_copy", lambda m, b: True)
+    assert md._copy_changed_block_offsets(("t0", None)) == (False, False)
+    assert key_calls == [(3, 4)]
+    assert md._precomputed_steady_block_table_keys == ("t0", None)

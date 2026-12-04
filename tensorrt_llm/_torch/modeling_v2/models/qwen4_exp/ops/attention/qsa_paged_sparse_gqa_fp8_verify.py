@@ -315,7 +315,9 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         self.u_bt = lay.u_bt
         self.wide, self.rows_k, self.rounds = lay.wide, lay.rows_k, lay.rounds
         self.bm_ngw = ((lay.ngw + 3) // 4) * 4
-        self.block_bm = bool(block_bm and lay.wide and rpr * self.bm_ngw * 4 + 256 <= 65536)
+        self.block_bm = bool(
+            block_bm and lay.wide and rpr * self.bm_ngw * 4 + 192 + 16 * rpr <= 65536
+        )
         self.p_cnt_off = rpr * self.bm_ngw * 4
         self.p_gid_off = self.p_cnt_off + 64
         self.p_m4_off = self.p_gid_off + 128
@@ -1620,6 +1622,7 @@ def fp8_sparse_gqa_verify_grouped(
     splits: Optional[int] = None,
     min_groups: Optional[int] = None,
     union_checked: bool = False,
+    allow_block_bm: bool = True,
 ) -> torch.Tensor:
     """The grouped kernel (and the merge with more than one split), whatever the row count;
     `splits` overrides the plan. `fp8_sparse_gqa_verify` is the routed entry. The first call of
@@ -1684,7 +1687,7 @@ def fp8_sparse_gqa_verify_grouped(
     else:
         n_whole, tail_row0, n_ctas = units, rows, units
     merged = rows - tail_row0
-    use_block_bm = _use_block_bitmap()
+    use_block_bm = _use_block_bitmap() and union_checked and allow_block_bm
     use_split_plan = _use_split_plan()
     key = (
         rpr,
@@ -1845,6 +1848,7 @@ def fp8_sparse_gqa_verify(
     plan = _plan(
         q, k_cache, block_table, selected_tokens, tokens_per_block, rows_per_request, min_groups
     )
+    orig_checked = union_checked
     if plan is not None and not union_checked and not torch.cuda.is_current_stream_capturing():
         n = union_groups(selected_tokens, request_indices, rows_per_request, block_table,
                          tokens_per_block)  # fmt: skip
@@ -1882,6 +1886,7 @@ def fp8_sparse_gqa_verify(
         splits=None,
         min_groups=min_groups,
         union_checked=union_checked,
+        allow_block_bm=orig_checked,
     )
 
 

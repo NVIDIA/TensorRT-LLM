@@ -900,7 +900,7 @@ class QsaPagedSparseGqaE4m3Decode(OpWrapper):
     Cells: the tep4 shard (6 query heads on one KV head) on GB300 (SM103) at 1, 2, 4 and 8
     requests of four verify rows and one decode row, against the composition's reference. The
     kernel was measured as an engine overlay on that shape (outputs equal to the full-height
-    kernel's at 4-32 rows); this file has not run on a GPU yet.
+    kernel's at 4-32 rows).
     """
 
     def __call__(
