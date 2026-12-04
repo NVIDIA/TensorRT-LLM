@@ -4196,6 +4196,7 @@ def test_keyed_receive_cannot_turn_recorded_timeout_into_first_token_success(
         tc._gen_allgather = dist.tp_allgather
         tc._init_gen_idle_poll(True)
         tc._pending_rank_info_admissions = {1: (request, None)}
+        engine.disagg._started_gen_receives[request.py_request_id] = request
         tc._kv_cache_manager = SimpleNamespace(get_history_length=lambda req: req.prompt_len)
         tc._need_aux_transfer = Mock(return_value=False)
         tc.commit_blocks_for_reuse = Mock()
