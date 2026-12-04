@@ -33,9 +33,8 @@ import pytest
 import requests
 import yaml
 from defs.common import get_free_port_in_ci as get_free_port
-from defs.common import (get_ucx_tls, parse_gsm8k_output,
-                         resolve_llm_model_path, wait_for_reported_addr,
-                         wait_for_server)
+from defs.common import (parse_gsm8k_output, resolve_llm_model_path,
+                         wait_for_reported_addr, wait_for_server)
 from defs.conftest import (get_sm_version, llm_models_root, skip_arm,
                            skip_no_hopper, skip_no_sm100f, skip_pre_blackwell,
                            skip_pre_hopper)
@@ -70,18 +69,6 @@ class TestConfig:
 
     def __str__(self):
         return self.test_desc
-
-
-def get_ucx_net_devices():
-    """Get UCX_NET_DEVICES for these single-node disaggregated tests.
-
-    Every worker runs on this host, so loopback is the only TCP device UCX
-    needs. With every netdev enabled, UCX protocol selection re-queries each
-    TCP interface (ethtool ioctls, slow on bonded NICs) for every new endpoint,
-    which pushed cold NIXL peer setup past kv_transfer_timeout_ms on B200
-    nodes (https://nvbugs/6836097).
-    """
-    return "lo"
 
 
 def apply_pre_hopper_nccl_workaround(env: dict) -> None:
@@ -1184,8 +1171,6 @@ def run_disaggregated_test(example_dir,
         )
 
     run_env = env.copy() if env else os.environ.copy()
-    run_env["UCX_TLS"] = get_ucx_tls()
-    run_env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     ctx_run_env = run_env.copy()
     if ctx_env:
         ctx_run_env.update(ctx_env)
@@ -1438,8 +1423,6 @@ def test_disaggregated_benchmark_gen_only_insufficient_kv(
     env = llm_venv._new_env.copy()
     env['TRTLLM_DISAGG_BENCHMARK_GEN_ONLY'] = '1'
     env['TLLM_BENCHMARK_REQ_QUEUES_SIZE'] = '64'
-    env["UCX_TLS"] = get_ucx_tls()
-    env["UCX_NET_DEVICES"] = get_ucx_net_devices()
 
     config_file = get_test_config("gen_only_insufficient_kv",
                                   disaggregated_example_root,
@@ -1576,8 +1559,10 @@ def test_disaggregated_overlap(disaggregated_test_root, llm_venv,
 
 
 @skip_pre_hopper
-@pytest.mark.skip_less_device(8)
-@pytest.mark.parametrize("ctx_pp", [1, 4], ids=["ctx_pp1", "ctx_pp4"])
+@pytest.mark.parametrize("ctx_pp", [
+    pytest.param(1, marks=pytest.mark.skip_less_device(2), id="ctx_pp1"),
+    pytest.param(4, marks=pytest.mark.skip_less_device(8), id="ctx_pp4"),
+])
 def test_disaggregated_overlap_gen_first(disaggregated_test_root,
                                          disaggregated_example_root, llm_venv,
                                          ctx_pp):
@@ -1615,8 +1600,6 @@ def test_disaggregated_overlap_transceiver_runtime_python(
     setup_model_symlink(llm_venv, qwen_model_root, "Qwen3/Qwen3-0.6B")
 
     env = llm_venv._new_env.copy()
-    env["UCX_TLS"] = get_ucx_tls()
-    env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     run_disaggregated_test(disaggregated_example_root,
                            "overlap_transceiver_runtime_python",
                            env=env,
@@ -1700,8 +1683,6 @@ def test_disaggregated_overlap_transceiver_runtime_python_fabric_memory(
     setup_model_symlink(llm_venv, qwen_model_root, "Qwen3/Qwen3-0.6B")
 
     env = llm_venv._new_env.copy()
-    env["UCX_TLS"] = get_ucx_tls()
-    env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     env["TRTLLM_KVCACHE_POOL_USE_FABRIC_MEMORY"] = "1"
     run_disaggregated_test(disaggregated_example_root,
                            "overlap_transceiver_runtime_python",
@@ -1721,8 +1702,6 @@ def test_disaggregated_overlap_transceiver_runtime_python_bounce(
     setup_model_symlink(llm_venv, qwen_model_root, "Qwen3/Qwen3-0.6B")
 
     env = llm_venv._new_env.copy()
-    env["UCX_TLS"] = get_ucx_tls()
-    env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     env["TRTLLM_USE_PY_NIXL_KVCACHE"] = "0"
     run_disaggregated_test(
         disaggregated_example_root,
@@ -1752,13 +1731,9 @@ def test_disaggregated_perf_metrics(disaggregated_test_root, llm_venv,
                 "kv_cache_transfer_end"} <= gen_timing.keys()
         validate_timing_metrics(item, "Python transceiver perf_metrics test")
 
-    env = llm_venv._new_env | {
-        "UCX_TLS": get_ucx_tls(),
-        "UCX_NET_DEVICES": get_ucx_net_devices(),
-    }
     run_disaggregated_test(disaggregated_example_root,
                            "perf_metrics",
-                           env=env,
+                           env=llm_venv._new_env,
                            extra_endpoints_test=extra_endpoints_test,
                            model_path=qwen_model_root,
                            cwd=llm_venv.get_working_directory(),
@@ -1794,8 +1769,6 @@ def test_disaggregated_kv_cache_time_output(disaggregated_test_root, llm_venv,
 
     output_path = str(tmp_path / "cache_time")
     env = llm_venv._new_env.copy()
-    env["UCX_TLS"] = get_ucx_tls()
-    env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     env["TRTLLM_KVCACHE_TIME_OUTPUT_PATH"] = output_path
     run_disaggregated_test(disaggregated_example_root,
                            "perf_metrics",
@@ -2129,8 +2102,6 @@ def test_disaggregated_deepseek_v3_lite_fp8_nixl(disaggregated_test_root,
                         "DeepSeek-V3-Lite/fp8")
     env = llm_venv._new_env.copy()
     env["TRTLLM_USE_NIXL_KVCACHE"] = "1"
-    env["UCX_TLS"] = get_ucx_tls()
-    env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     env["UCX_MM_ERROR_HANDLING"] = "y"
 
     # @skip_pre_hopper (SM >= 90), not @skip_no_hopper (SM == 90): placement is
@@ -2211,6 +2182,7 @@ def test_disaggregated_deepseek_v3_lite_fp8_attention_dp_gen_only(
                            cwd=llm_venv.get_working_directory())
 
 
+@skip_pre_hopper
 @pytest.mark.skip_less_device(4)
 @pytest.mark.parametrize("deepseek_v3_model_root", ['DeepSeek-V3-Lite-fp8'],
                          indirect=True)
@@ -2469,15 +2441,18 @@ def run_disaggregated_benchmark(example_dir,
                                 max_concurrency=32,
                                 skip_warmup=False,
                                 model_path=None,
-                                cwd=None):
+                                cwd=None,
+                                server_start_timeout: int | None = None):
     """Run disaggregated test with given configuration."""
     run_env = env.copy() if env else os.environ.copy()
-    run_env["UCX_TLS"] = get_ucx_tls()
-    run_env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     run_env["UCX_MM_ERROR_HANDLING"] = "y"
 
     config, ctx_workers, gen_workers, disagg_server, server_port, work_dir = \
-        setup_disagg_cluster(config_file, model_name=model_path, env=run_env, cwd=cwd)
+        setup_disagg_cluster(config_file,
+                             model_name=model_path,
+                             env=run_env,
+                             cwd=cwd,
+                             server_start_timeout=server_start_timeout)
 
     server_host = config.get("hostname", "localhost")
 
@@ -2742,8 +2717,6 @@ def run_disaggregated_aiperf(config_file,
             when the run fails (pass the output_dir fixture so CI uploads them)
     """
     run_env = env.copy()
-    run_env["UCX_TLS"] = get_ucx_tls()
-    run_env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     run_env["UCX_MM_ERROR_HANDLING"] = "y"
 
     config, ctx_workers, gen_workers, disagg_server, server_port, work_dir = \
@@ -3071,7 +3044,8 @@ def test_disaggregated_deepseek_v3_lite_bf16_empty_batch(
         random_output_len=1536,
         skip_warmup=True,
         model_path=benchmark_model_root,
-        cwd=llm_venv.get_working_directory())
+        cwd=llm_venv.get_working_directory(),
+        server_start_timeout=1200)
     print(f"E2EL: {e2el} ms, TTFT: {ttft} ms")
 
     assert e2el > 0 and ttft > 0
@@ -3125,7 +3099,8 @@ def test_disaggregated_deepseek_v3_lite_bf16_tllm_gen_helix(
                            env=llm_venv._new_env,
                            prompt_file=prompt_file,
                            model_path=deepseek_v3_model_root,
-                           cwd=llm_venv.get_working_directory())
+                           cwd=llm_venv.get_working_directory(),
+                           server_start_timeout=1200)
 
 
 # Its config pins moe_config.tactic trtllm_gen (SM100 family only).
@@ -3372,6 +3347,10 @@ def _run_deepseek_v41_gsm8k(llm_venv, model_path, tmp_path, *,
     for role in ("context_servers", "generation_servers"):
         config[role] = model_kwargs(attention_dp=attention_dp) | {
             "num_instances": 1,
+            "speculative_config": {
+                "decoding_type": "DSpark",
+                "max_draft_len": 5,
+            },
             "cache_transceiver_config": {
                 "backend": "NIXL",
                 "transceiver_runtime": "PYTHON",
@@ -3384,19 +3363,12 @@ def _run_deepseek_v41_gsm8k(llm_venv, model_path, tmp_path, *,
         # keeps the V2 suspend/resume path available without oversubscribing.
         config[role]["kv_cache_config"]["host_cache_size"] = 2 * (1 << 30)
     config["context_servers"].update(cuda_graph_config=None,
-                                     disable_overlap_scheduler=True,
-                                     speculative_config=None)
-    config["generation_servers"]["speculative_config"] = {
-        "decoding_type": "DSpark",
-        "max_draft_len": 5,
-    }
+                                     disable_overlap_scheduler=True)
     config_path = tmp_path / "disagg.yaml"
     config_path.write_text(yaml.safe_dump(config))
     metrics_dir, transfer_dir = str(tmp_path / "metrics"), str(tmp_path /
                                                                "transfers")
     env = baseline_env(llm_venv._new_env) | {
-        "UCX_TLS": get_ucx_tls(),
-        "UCX_NET_DEVICES": get_ucx_net_devices(),
         "TRTLLM_NIXL_KVCACHE_BACKEND": "UCX",
         "TRTLLM_NIXL_NUM_THREADS": "1",
         "TRTLLM_KVCACHE_TIME_OUTPUT_PATH": transfer_dir,
@@ -4247,8 +4219,6 @@ def run_disaggregated_mixed_stress(example_dir: str,
         profiles = _DEFAULT_MIXED_STRESS_PROFILES
 
     run_env = env.copy() if env else os.environ.copy()
-    run_env["UCX_TLS"] = get_ucx_tls()
-    run_env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     run_env["UCX_MM_ERROR_HANDLING"] = "y"
 
     setup_start = time.monotonic()
@@ -4404,8 +4374,6 @@ def run_disaggregated_cancel_test(example_dir,
                                   cwd=None):
     """Run disaggregated test with request cancellation stress test."""
     run_env = env.copy()
-    run_env["UCX_TLS"] = get_ucx_tls()
-    run_env["UCX_NET_DEVICES"] = get_ucx_net_devices()
 
     config_file = get_test_config(test_desc, example_dir,
                                   os.path.dirname(__file__))
@@ -4557,8 +4525,6 @@ def test_disaggregated_logprobs_serving(disaggregated_test_root,
                                   os.path.dirname(__file__))
 
     env = llm_venv._new_env.copy()
-    env["UCX_TLS"] = get_ucx_tls()
-    env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     ctx_workers, gen_workers, disagg_server, work_dir = [], [], None, None
     config, ctx_workers, gen_workers, disagg_server, server_port, work_dir = \
         setup_disagg_cluster(config_file, env=env,
@@ -4701,8 +4667,6 @@ def test_disaggregated_mamba_conc_greater_than_mbs(disaggregated_example_root,
                                   os.path.dirname(__file__))
 
     env = llm_venv._new_env.copy()
-    env["UCX_TLS"] = get_ucx_tls()
-    env["UCX_NET_DEVICES"] = get_ucx_net_devices()
     e2el, ttft = run_disaggregated_benchmark(
         disaggregated_example_root,
         config_file,
@@ -4716,7 +4680,10 @@ def test_disaggregated_mamba_conc_greater_than_mbs(disaggregated_example_root,
         random_output_len=1024,
         skip_warmup=True,
         model_path=model_dir,
-        cwd=llm_venv.get_working_directory())
+        cwd=llm_venv.get_working_directory(),
+        # Cold FlashInfer JIT on all 8 ranks pushes startup to ~480-505 s on
+        # B300; 900 s leaves headroom.
+        server_start_timeout=900)
     print(f"E2EL: {e2el} ms, TTFT: {ttft} ms")
 
 
