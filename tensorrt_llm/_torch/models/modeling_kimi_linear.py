@@ -2441,7 +2441,8 @@ class KimiK3MoERuntime(nn.Module):
         # Side stream (+ fork/join events) for overlapping shared-expert
         # compute with the routed chain. Only engaged when multi-stream is
         # active (CUDA graphs on); otherwise both run in order on the default
-        # stream.
+        # stream. The eager sequence-parallel prefill also uses it, for the
+        # shared expert's exchange and GEMMs (``forward_seq_parallel``).
         self.shared_expert_stream = aux_stream_dict[AuxStreamType.MoeShared]
         self.moe_main_event = torch.cuda.Event()
         self.moe_shared_event = torch.cuda.Event()
@@ -4478,11 +4479,17 @@ class KimiK3MoERuntime(nn.Module):
     ) -> torch.Tensor:
         """Sequence-parallel MoE block: ``hidden_states`` and the result are this rank's ``[sp.rows, hidden]`` rows.
 
-        The router and the latent down-projection run on the local rows; one grouped all-gather brings every rank
-        the full normed input (for the TP-sharded shared expert), latent and router logits (for its routed experts),
-        and one grouped reduce-scatter sums the routed latent and shared partials back onto the local rows, where
-        the latent norm and up-projection run.
+        The router and the latent down-projection run on the local rows; an all-gather brings every rank the full
+        normed input (for the TP-sharded shared expert), latent and router logits (for its routed experts), and a
+        reduce-scatter sums the routed latent and shared partials back onto the local rows, where the latent norm
+        and up-projection run.
+
+        With a shared-expert stream (``KIMI_K3_SEQ_PARALLEL_SHARED_STREAM_ENV``) the shared expert's all-gather,
+        GEMMs and reduce-scatter are issued there, so they run beside the routed experts' chain instead of in
+        front of and behind it; otherwise each exchange is one grouped call on the calling stream.
         """
+        if _SEQ_PARALLEL_SHARED_STREAM and self.shared_expert_stream is not None:
+            return self._forward_seq_parallel_shared_stream(hidden_states, sp)
         router_logits = self.gate.compute_logits(hidden_states)
         latent = self._routed_projection(hidden_states, self.routed_expert_down_proj)
         hidden_full, latent_full, logits_full = sp.gather([hidden_states, latent, router_logits])
@@ -4491,6 +4498,47 @@ class KimiK3MoERuntime(nn.Module):
             hidden_full, final_all_reduce_params=AllReduceParams(enable_allreduce=False)
         )
         routed_latent, shared_out = sp.reduce_scatter([routed_partial, shared_partial])
+        routed_out = self._routed_projection(
+            self.routed_expert_norm(routed_latent), self.routed_expert_up_proj
+        )
+        return routed_out + shared_out
+
+    def _forward_seq_parallel_shared_stream(
+        self, hidden_states: torch.Tensor, sp: _KimiSeqParallel
+    ) -> torch.Tensor:
+        """``forward_seq_parallel`` with the shared expert's chain on ``shared_expert_stream``.
+
+        NCCL runs the collectives of one communicator in the order they are issued, whatever stream each is
+        issued on, so the issue order below is the order on every rank:
+
+        1. shared stream: all-gather of the normed input (beside the router and the latent down-projection);
+        2. calling stream: all-gather of the latent and the router logits (beside the shared expert's GEMMs);
+        3. shared stream: reduce-scatter of the shared partial (beside the routed experts);
+        4. calling stream: reduce-scatter of the routed latent partial.
+
+        Each tensor is gathered and reduced by the same collective as in the grouped calls, and every kernel has
+        the same inputs, so the values are those of the one-stream path.
+        """
+        main_stream = torch.cuda.current_stream()
+        self.moe_main_event.record()
+        with torch.cuda.stream(self.shared_expert_stream):
+            self.moe_main_event.wait()
+            hidden_full = sp.gather([hidden_states])[0]
+        router_logits = self.gate.compute_logits(hidden_states)
+        latent = self._routed_projection(hidden_states, self.routed_expert_down_proj)
+        latent_full, logits_full = sp.gather([latent, router_logits])
+        with torch.cuda.stream(self.shared_expert_stream):
+            shared_partial = self.shared_experts(
+                hidden_full, final_all_reduce_params=AllReduceParams(enable_allreduce=False)
+            )
+            shared_out = sp.reduce_scatter([shared_partial])[0]
+            self.moe_shared_event.record()
+        routed_partial = self.routed_experts(latent_full, logits_full, all_rank_num_tokens=None)
+        routed_latent = sp.reduce_scatter([routed_partial])[0]
+        self.moe_shared_event.wait()
+        # Allocated in the shared stream's order and read on the calling stream: keep its memory from being
+        # handed out again before the calling stream's use is done (as maybe_execute_in_parallel does).
+        shared_out.record_stream(main_stream)
         routed_out = self._routed_projection(
             self.routed_expert_norm(routed_latent), self.routed_expert_up_proj
         )
@@ -4650,9 +4698,19 @@ class KimiK3HelixA2A(nn.Module):
 # all-gathers the normed input of its column-parallel projections (the MoE all-gathers the latent and the router
 # logits instead of recomputing them) and reduce-scatters the row-parallel outputs it used to all-reduce. Not bitwise
 # (other reduction order). Eager forwards only; CUDA-graph and breakable-graph forwards keep the replicated path.
-# Below a few thousand tokens the four NCCL collectives per layer cost more than the replicated row-wise work they
-# remove.
+# Below a few thousand tokens a layer's NCCL collectives cost more than the replicated row-wise work they remove.
 _SEQ_PARALLEL_MIN_TOKENS = 8192
+
+KIMI_K3_SEQ_PARALLEL_SHARED_STREAM_ENV = "TLLM_KIMI_K3_SEQ_PARALLEL_SHARED_STREAM"
+"""``0`` keeps the sequence-parallel MoE block on one stream (A/B escape hatch; default ``1``).
+
+By default the TP-sharded shared expert's all-gather, GEMMs and reduce-scatter are issued on the shared-expert
+stream, beside the routed experts' chain (``KimiK3MoERuntime.forward_seq_parallel``). Same collective per tensor
+and same kernels, so the values do not change. Set it to the same value on every rank: the two settings issue
+the collectives in a different order.
+"""
+
+_SEQ_PARALLEL_SHARED_STREAM = os.environ.get(KIMI_K3_SEQ_PARALLEL_SHARED_STREAM_ENV, "1") == "1"
 
 
 KIMI_K3_TRIM_GRAPH_PADDING_ENV = "TLLM_KIMI_K3_TRIM_GRAPH_PADDING"
