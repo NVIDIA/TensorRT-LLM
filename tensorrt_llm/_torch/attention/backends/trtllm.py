@@ -21,7 +21,7 @@ import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, FrozenSet,
-                    Iterator, List, Optional, Tuple)
+                    Iterator, List, Optional, Tuple, TypeGuard)
 
 import numpy as np
 import torch
@@ -64,6 +64,7 @@ from .fmha.fallback import FallbackFmha
 from .fmha.fmha_v2 import FmhaV2Fmha
 from .fmha.fp4_mla import Fp4MlaFmha
 from .fmha.manager import FmhaManager
+from .fmha.phased import PhasedFmha
 from .fmha.registry import is_fmha_lib_enabled, step_planning_fmha_lib_classes
 from .fmha.trtllm_gen import TrtllmGenFmha
 from .fmha.xqa import XqaFmha
@@ -159,6 +160,10 @@ class _ContextPlan:
                  "num_contexts", "num_ctx_tokens", "block_offsets", "workspace",
                  "kv_cache_manager", "pool_pointers", "sig", "fmha_cls",
                  "counter_rows", "total_num_blocks", "max_q_len", "max_kv_len")
+
+    workspace: torch.Tensor | None
+    fmha_cls: type[PhasedFmha] | None
+    total_num_blocks: int
 
 
 @functools.cache
@@ -3977,7 +3982,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         self._context_plan_layer_key: tuple = ()
         # This layer's instance of the plan's FMHA class, the manager owning it,
         # and the multi-CTA counter rows the instance was prepared for.
-        self._context_plan_fmha: Optional["Fmha"] = None
+        self._context_plan_fmha: PhasedFmha | None = None
         self._context_plan_fmha_owner: Optional[FmhaManager] = None
         self._context_plan_counter_rows = 0
         self._set_layer_quant_config(self.quant_config)
@@ -5022,8 +5027,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                 and q.shape[0] == metadata.num_ctx_tokens and q.size(-1)
                 == (self.num_heads + 2 * self.num_kv_heads) * self.head_dim)
 
-    def _context_plan_matches(self, plan: Optional[_ContextPlan], sig: tuple,
-                              metadata: TrtllmAttentionMetadata) -> bool:
+    def _context_plan_matches(
+            self, plan: Optional[_ContextPlan], sig: tuple,
+            metadata: TrtllmAttentionMetadata) -> TypeGuard[_ContextPlan]:
         return (plan is not None and plan.sig == sig
                 and plan.kv_lens is metadata.kv_lens_runtime
                 and plan.prompt_lens is metadata.prompt_lens_cpu_runtime
@@ -5128,17 +5134,22 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         self._context_plan_counter_rows = plan.counter_rows
         return plan
 
-    def _context_plan_fmha_for(self, plan: _ContextPlan) -> Optional["Fmha"]:
+    def _context_plan_fmha_for(self, plan: _ContextPlan) -> PhasedFmha | None:
         """This layer's library instance of plan.fmha_cls, prepared for the plan's counter rows."""
         fmha = self._context_plan_fmha
+        manager = self._fmha_manager
         if (type(fmha) is not plan.fmha_cls
-                or self._context_plan_fmha_owner is not self._fmha_manager):
-            fmha = next((f for f in self._fmha_manager.fmha_libs
-                         if type(f) is plan.fmha_cls), None)
+                or self._context_plan_fmha_owner is not manager):
+            if manager is None:
+                return None
+            fmha = next(
+                (f for f in manager.fmha_libs
+                 if type(f) is plan.fmha_cls and isinstance(f, PhasedFmha)),
+                None)
             if fmha is None:
                 return None
             self._context_plan_fmha = fmha
-            self._context_plan_fmha_owner = self._fmha_manager
+            self._context_plan_fmha_owner = manager
             self._context_plan_counter_rows = 0
         return fmha
 

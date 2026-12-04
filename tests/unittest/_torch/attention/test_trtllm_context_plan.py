@@ -57,6 +57,8 @@ class Layer:
     head_dim: int
     local_layer_idx: int
 
+    _set_layer_quant_config = A._set_layer_quant_config
+
     def out_head_size(self, is_gen_only: bool) -> int:
         return self.head_dim
 
