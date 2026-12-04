@@ -164,11 +164,12 @@ class CudaReloadTests(unittest.TestCase):
             worker.reset_forward_hot_reload_state()
         self.assertFalse(bool(worker._valid_len.any()))
         self.assertFalse(bool(worker._position_initialized.any()))
-        # DSv41DSparkWorker also clears its managed page tables, capacities, and upload caches.
+
+    def test_dspark_v41_worker_reset_clears_managed_draft_state(self):
         try:
             from tensorrt_llm._torch.speculative import dspark_v41
-        except ImportError:
-            return
+        except ImportError as error:  # needs the built TensorRT-LLM package
+            self.skipTest(f"tensorrt_llm DSpark V4.1 import unavailable: {error}")
         invalidated = []
         v41 = object.__new__(dspark_v41.DSv41DSparkWorker)
         v41._prep_fork = ("fork",)

@@ -208,6 +208,15 @@ def reload_pd(endpoints, ingress, candidates=None, *, operation_id=None, timeout
             to_fence = set(holders)
             unconfirmed = [name for name in endpoints if name not in to_fence]
 
+        fence_started = threading.Event()
+
+        def fence(endpoint: Callable[..., Any]) -> str | None:
+            try:
+                endpoint("forward_hot_reload_fence", reason=reason)
+                return None
+            except BaseException as fence_error:
+                return str(fence_error)
+
         def check_holder(name: str) -> bool:
             try:
                 status = endpoints[name]("forward_hot_reload_status")
@@ -220,8 +229,14 @@ def reload_pd(endpoints, ingress, candidates=None, *, operation_id=None, timeout
                 and status.get("control_phase") not in (None, "READY", "CLOSED")
             )
             if is_ours:
+                late_fence = False
                 with hold_lock:
-                    to_fence.add(name)
+                    if fence_started.is_set():
+                        late_fence = True
+                    else:
+                        to_fence.add(name)
+                if late_fence:
+                    fence(endpoints[name])
             return is_ours
 
         if unconfirmed:
@@ -234,14 +249,8 @@ def reload_pd(endpoints, ingress, candidates=None, *, operation_id=None, timeout
                 pass
 
         with hold_lock:
+            fence_started.set()
             fence_targets = sorted(to_fence)
-
-        def fence(endpoint: Callable[..., Any]) -> str | None:
-            try:
-                endpoint("forward_hot_reload_fence", reason=reason)
-                return None
-            except BaseException as fence_error:
-                return str(fence_error)
 
         try:
             failures = (

@@ -537,6 +537,19 @@ def forward(core, value):
             with self.assertRaisesRegex(RuntimeError, "published status mismatch"):
                 self.root.submit("op-pub-mismatch")
         self.wait_for_all_failed()
+
+    def test_acked_gather_timeout_fences_root_without_reopening_admission(self):
+        def failing_gather(transport, phase, value, deadline):
+            if phase == "acked" and transport.rank == 0:
+                raise TimeoutError("acked gather timed out")
+            return self.gather(transport, phase, value, deadline)
+
+        with patch.object(control.MPIControlTransport, "gather", failing_gather):
+            with self.assertRaisesRegex(RuntimeError, "acked gather timed out"):
+                self.root.submit("op-ack-timeout")
+        self.assertEqual((self.root.reopens, self.root.queue.state), (0, "failed"))
+        self.assertEqual(self.root.controller.status()["state"], "FAILED")
+        self.assertIsNone(self.root.controller._operations["op-ack-timeout"]["result"])
         self.assertEqual(self.root.queue.state, "failed")
 
 
@@ -1123,6 +1136,7 @@ class ExecutorHookTests(unittest.TestCase):
                 # A subsequent successful close retry removes the executor from retained.
                 reload_control.close = lambda: EVENTS.append("close-retry")
                 self.assertTrue(release(executor))
+                self.assertEqual(EVENTS, ["close", "close-retry", "graphs", "kv"])
                 self.assertNotIn(id(executor), retained)
                 self.assertIsNone(executor._forward_hot_reload)
             else:

@@ -202,6 +202,16 @@ class SessionTests(unittest.TestCase):
             b"def forward(core, *args, **kwargs): return kwargs.get('option', 0)\n", kw_session
         )
         kw_session.abort_prepare()
+
+        def kwonly_no_kwargs(core, *args, option=0):
+            return option
+
+        self.core.forward = types.MethodType(kwonly_no_kwargs, self.core)
+        no_kw_session = runtime.ForwardHotReload(self.adapter)
+        with self.assertRaises(ValueError):
+            self.stage(b"def forward(core, option=0, *args): return option\n", no_kw_session)
+        self.stage(b"def forward(core, *args, option=0): return option\n", no_kw_session)
+        no_kw_session.abort_prepare()
         self.activate(
             b"def forward(core, value, /, bias=4, *, scale=2, **kwargs):\n"
             b"    return value + bias + scale + sum(kwargs.values())\n",

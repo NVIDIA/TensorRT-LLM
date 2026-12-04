@@ -124,13 +124,15 @@ class TransfersIdleTests(unittest.TestCase):
 
         old = SimpleOwner()
         key = id(old)
+        old_ref = state._OWNERS[key]
         new = SimpleOwner()
         # Simulate id() reuse: a newer owner is stored at the same key before
-        # the old weakref cleanup callback runs.
+        # the old weakref cleanup callback runs; keep old_ref alive so its callback fires.
         new_ref = weakref.ref(new)
         state._OWNERS[key] = new_ref
         del old
         gc.collect()
+        self.assertIsNone(old_ref())
         self.assertIs(state._OWNERS.get(key), new_ref)
         self.assertIn(new, state.registered_forward_state_owners())
 

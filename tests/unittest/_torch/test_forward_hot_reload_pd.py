@@ -186,18 +186,14 @@ class PDTests(unittest.TestCase):
             pass
 
     def test_late_hold_after_timeout_is_still_fenced(self):
-        finish, completed = threading.Event(), threading.Event()
+        finish, fenced = threading.Event(), threading.Event()
         self.addCleanup(finish.set)
-        self.wrap(
-            "decode",
-            "forward_hot_reload_hold",
-            before=lambda: finish.wait(5),
-            finally_=completed.set,
-        )
+        self.wrap("decode", "forward_hot_reload_hold", before=lambda: finish.wait(5))
+        self.wrap("decode", "forward_hot_reload_fence", finally_=fenced.set)
         self.reload(timeout_s=0.1)
         self.assertEqual(self.admission()[0], "failed")
         finish.set()  # decode's late hold returns after timeout and must self-fence
-        self.assertTrue(completed.wait(5))
+        self.assertTrue(fenced.wait(5))
         self.assertEqual(self.admission(), ["failed", "failed"])
         self.assertFalse(self.resumed)
 
