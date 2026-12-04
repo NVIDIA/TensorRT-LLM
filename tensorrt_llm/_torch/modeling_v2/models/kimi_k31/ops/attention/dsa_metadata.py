@@ -27,11 +27,8 @@ import tensorrt_llm.bindings
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import (
     DSAtrtllmAttentionMetadata as _EngineDSAtrtllmAttentionMetadata,
 )
-from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import (
-    TokenMajorGenView,
-    build_req_idx_per_token,
-)
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import build_req_idx_per_token
+from tensorrt_llm._torch.attention.backends.trtllm import TokenMajorGenView, TrtllmAttentionMetadata
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import dsa_prefill_share
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_cache import (
     is_dsa_cache_manager,

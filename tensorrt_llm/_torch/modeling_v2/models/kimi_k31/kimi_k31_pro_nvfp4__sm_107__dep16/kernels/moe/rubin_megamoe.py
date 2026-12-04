@@ -180,7 +180,7 @@ def build_workspace(
     _bind_pusher_ctas(pusher_ctas)
     buckets = []
     for max_t in ladder(min(chunk_tokens, max_num_tokens), rungs):
-        shared_bytes, direct = query_megamoe_kernel_properties(
+        properties = query_megamoe_kernel_properties(
             world_size=ep_size,
             num_topk=top_k,
             num_experts_per_rank=num_local_experts,
@@ -206,7 +206,7 @@ def build_workspace(
                 torch.zeros(max_t, top_k, dtype=torch.float32, device=device),
                 torch.empty(max_t, 1, hidden, dtype=torch.bfloat16, device=device),
                 # Zeroed: its leading counters are atomic-add targets the first launch reads.
-                torch.zeros(shared_bytes, **u8),
+                torch.zeros(properties.shared_workspace_bytes, **u8),
                 [0],
                 topk_idx,
                 False,
@@ -221,7 +221,7 @@ def build_workspace(
                 num_topk=top_k,
                 output_dtype=torch.bfloat16,
                 combine_format="bf16",
-                shared_workspace_bytes=shared_bytes,
+                shared_workspace_bytes=properties.shared_workspace_bytes,
             ).get_regions()
             bucket = MegaMoeBucket(
                 max_t,
@@ -232,7 +232,7 @@ def build_workspace(
                 regions.shared_workspace,
                 list(regions.peer_offsets),
                 topk_idx,
-                bool(direct),
+                properties.supports_direct_inputs,
             )
         buckets.append(bucket)
     if ep_rank == 0:
