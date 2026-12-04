@@ -1085,8 +1085,9 @@ _DRAFT_GQA_G1_ROWS = (4, 96)  # capacity: fixed: the measured row range
 #: top-2048 block overlap with bf16 keys p50 0.976. Read once, when the core is built, at every
 #: layout.
 INDEX_KEY_FP8_ENV = "TRTLLM_QWEN4_EXP_INDEX_KEY_FP8"
-#: Opt-in 1-sweep CuTe DSL hybrid scorer + streaming SMEM top-512 select/expand for e4m3 context
-#: rows on SM10x (bitwise identical to `qsa_index_scores_fp8` + `qsa_topk_expand_decode`).
+#: On by default when `INDEX_KEY_FP8_ENV` is active (opt-out with =0): 1-sweep CuTe DSL hybrid
+#: scorer + streaming SMEM top-512 select/expand for e4m3 context rows on SM10x (same selected set
+#: as `qsa_index_scores_fp8` + `qsa_topk_expand_decode`; bitwise when `sort_topk=True`).
 CTX_INDEX_HYBRID_CUTE_ENV = "TRTLLM_QWEN4_EXP_CTX_INDEX_HYBRID_CUTE"
 #: Off by default (race-risk: two launches read step inputs before their grid-dependency wait).
 #: At a dep4 / dep8 rank on SM103 (`_dp_decode_rank`) with `INDEX_KEY_FP8_ENV` on and PDL: a
@@ -9315,6 +9316,8 @@ def _score_and_select(
     row_starts,
     selected,
     live_cols,
+    *,
+    sort_topk: bool = False,
 ) -> None:
     """Score each part's rows against the index cache and select into their rows of
     `selected` (`_selection`). A part's rows go in chunks of fewer than
@@ -9353,6 +9356,7 @@ def _score_and_select(
                 tokens_per_block=tokens_per_block,
                 compress_ratio=core.compress_ratio,
                 live_cols=live_cols,
+                sort_topk=sort_topk,
             )
             continue
         for a in range(lo, hi, chunk):
@@ -11460,6 +11464,7 @@ class PrefillTarget:
                 row_starts,
                 selected,
                 _live_score_columns(core, md, batch),
+                sort_topk=share,
             )
             if share:
                 self._capture_selection(md, topk_indices, visible_blocks)
