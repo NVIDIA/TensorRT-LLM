@@ -286,6 +286,17 @@ __device__ __forceinline__ void nanoSleep(int32_t ns)
     }
 }
 
+//! Wall-clock GPU timestamp in nanoseconds (only queried inside cold spin loops).
+__device__ __forceinline__ uint64_t globalTimerNs()
+{
+    uint64_t ns;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ns));
+    return ns;
+}
+
+//! Upper bound (30 s) on cross-GPU spin waits before trapping with a diagnosable CUDA error.
+constexpr uint64_t kEngramSpinTimeoutNs = 30ULL * 1000ULL * 1000ULL * 1000ULL;
+
 __device__ __forceinline__ float2 bf2U32ToF2(uint32_t raw)
 {
     return make_float2(__uint_as_float(raw << 16), __uint_as_float(raw & 0xFFFF0000U));

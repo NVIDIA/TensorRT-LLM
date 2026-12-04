@@ -351,8 +351,8 @@ void ep2EngramLookupDirectP2p(at::Tensor const& weight, at::Tensor const& scale,
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void ep2P2pWait(
-    int64_t localBasePtr, int64_t peerBasePtr, int64_t slotBytes, int64_t spinNs, bool autoAck, int64_t deviceIdx)
+void ep2P2pWait(int64_t localBasePtr, int64_t peerBasePtr, int64_t slotBytes, int64_t spinNs, bool autoAck,
+    int64_t deviceIdx, int64_t expectedEpoch)
 {
     TORCH_CHECK(localBasePtr != 0 && slotBytes > 0 && (slotBytes & 255) == 0,
         "ep2_p2p_wait: invalid local buffer pointer or slot alignment");
@@ -363,6 +363,7 @@ void ep2P2pWait(
     params.slotBytes = slotBytes;
     params.spinNs = static_cast<int32_t>(spinNs);
     params.autoAck = autoAck;
+    params.expectedEpoch = expectedEpoch;
 
     ek::runEp2P2pWait(params, at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(deviceIdx)));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -462,7 +463,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
     m.def(
         "ep2_p2p_wait("
         "int local_base_ptr, int peer_base_ptr, int slot_bytes, "
-        "int spin_ns=16, bool auto_ack=False, int device_idx=0) -> ()");
+        "int spin_ns=16, bool auto_ack=False, int device_idx=0, int expected_epoch=-1) -> ()");
     m.def(
         "ep2_p2p_release("
         "int local_base_ptr, int peer_base_ptr, int slot_bytes, int device_idx=0) -> ()");
