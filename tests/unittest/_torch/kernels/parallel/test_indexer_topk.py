@@ -55,7 +55,7 @@ _PREFILL_BATCH_SIZES, _PREFILL_NUM_TOKENS = _prefill_param_values()
 #
 # Pre-merge CI runs these cells of the grids below; tests/unittest/conftest.py
 # marks every other case post_merge, and Post-Merge stages run those.
-# Production decode reaches cute_dsl_indexer_topk_decode (mode 1, the
+# DSA decode reaches cute_dsl_indexer_topk_decode (mode 1, the
 # radix-filter runner for long rows) with fp32 scores and K in {512, 1024,
 # 2048}: its cells cover each K, each N bucket, rows past the SM count and
 # next_n > 1. The other CuTe DSL entry points, 16-bit scores, odd or
@@ -145,6 +145,8 @@ PRE_MERGE_CELLS = {
         dict(batch_size=8, index_topk=4095, num_tokens=32768),
         dict(batch_size=8, index_topk=4096, num_tokens=131072),
         dict(batch_size=1, index_topk=8192, num_tokens=32768),
+        # TriAttention's maximum budget exercises the multi-chunk decode fallback.
+        dict(batch_size=1, index_topk=16384, num_tokens=32768),
     ],
     "test_filtered_topk_varlen_odd_k": [
         dict(top_k=2048, dtype_name="float32"),
@@ -192,11 +194,14 @@ PRE_MERGE_CELLS = {
         dict(overflow_policy="REREAD_ALWAYS", batch_size=1, top_k=2048, dtype=_F32),
         dict(overflow_policy="REREAD", batch_size=4, top_k=512, dtype=_F32),
     ],
-    # The prefill kernel uses every overflow policy: each one in fp32, plus a bf16 cell
+    # REREAD runs at K=512, 1024 and 2048 in fp32 and at K=512 in bf16.
+    # GMEM_SPILL, TRUNCATE and REREAD_ALWAYS run at K=512, 1024 and 2048, respectively.
     "test_prefill_overflow_policy_overflow": [
         dict(overflow_policy="GMEM_SPILL", top_k=512, dtype=_F32),
         dict(overflow_policy="TRUNCATE", top_k=1024, dtype=_F32),
         dict(overflow_policy="REREAD_ALWAYS", top_k=2048, dtype=_F32),
+        dict(overflow_policy="REREAD", top_k=512, dtype=_F32),
+        dict(overflow_policy="REREAD", top_k=1024, dtype=_F32),
         dict(overflow_policy="REREAD", top_k=2048, dtype=_F32),
         dict(overflow_policy="REREAD", top_k=512, dtype=_BF16),
     ],
