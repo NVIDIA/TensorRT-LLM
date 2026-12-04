@@ -174,9 +174,10 @@ __device__ __forceinline__ uint4 ldgV4Na(void const* ptr)
 {
     uint4 r;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm("ld.global.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
-        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-        : "l"(ptr));
+    asm volatile("ld.global.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(ptr)
+                 : "memory");
 #else
     r = *reinterpret_cast<uint4 const*>(ptr);
 #endif
@@ -332,7 +333,17 @@ __device__ __forceinline__ void stgV8L2(void* ptr, U32x8 const& v, uint64_t pol)
 __device__ __forceinline__ float4 ldgF4(float const* ptr)
 {
     float4 r;
-    asm("ld.global.nc.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(ptr));
+    asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
+                 : "l"(ptr)
+                 : "memory");
+    return r;
+}
+
+__device__ __forceinline__ float ldgF32Ordered(float const* ptr)
+{
+    float r;
+    asm volatile("ld.global.f32 %0, [%1];" : "=f"(r) : "l"(ptr) : "memory");
     return r;
 }
 

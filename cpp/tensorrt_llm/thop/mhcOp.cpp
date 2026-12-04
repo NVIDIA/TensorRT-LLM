@@ -269,9 +269,10 @@ void mhcCoefSm103Op(torch::Tensor residual, torch::Tensor weight, torch::Tensor 
 {
     TORCH_CHECK(residual.is_cuda() && residual.is_contiguous() && residual.dtype() == torch::kBFloat16,
         "mhc_coef_sm103: residual must be contiguous CUDA bf16");
-    TORCH_CHECK(weight.is_cuda() && weight.is_contiguous()
+    auto const dev = residual.device();
+    TORCH_CHECK(weight.device() == dev && weight.is_contiguous()
             && (weight.dtype() == torch::kFloat32 || weight.dtype() == torch::kBFloat16),
-        "mhc_coef_sm103: weight must be contiguous CUDA fp32 or bf16");
+        "mhc_coef_sm103: weight must be contiguous CUDA fp32 or bf16 on residual's device");
     TORCH_CHECK(reinterpret_cast<std::uintptr_t>(residual.data_ptr()) % 32 == 0
             && reinterpret_cast<std::uintptr_t>(weight.data_ptr()) % 32 == 0,
         "mhc_coef_sm103: residual and weight must be 32-byte aligned");
@@ -292,19 +293,20 @@ void mhcCoefSm103Op(torch::Tensor residual, torch::Tensor weight, torch::Tensor 
             "mhc_coef_sm103: 2D weight must be [24, 4*H]");
         weightMode = (weight.dtype() == torch::kBFloat16) ? 1 : 0;
     }
-    TORCH_CHECK(scale.is_cuda() && scale.is_contiguous() && scale.dtype() == torch::kFloat32 && scale.numel() >= 3,
-        "mhc_coef_sm103: scale must be contiguous CUDA fp32 with at least 3 elements");
-    TORCH_CHECK(base.is_cuda() && base.is_contiguous() && base.dtype() == torch::kFloat32 && base.numel() >= 24,
-        "mhc_coef_sm103: base must be contiguous CUDA fp32 with at least 24 elements");
     TORCH_CHECK(
-        preOut.is_cuda() && preOut.is_contiguous() && preOut.dtype() == torch::kFloat32 && preOut.numel() >= M * 4,
-        "mhc_coef_sm103: preOut must be contiguous CUDA fp32 with at least M * 4 elements");
-    TORCH_CHECK(
-        postOut.is_cuda() && postOut.is_contiguous() && postOut.dtype() == torch::kFloat32 && postOut.numel() >= M * 4,
-        "mhc_coef_sm103: postOut must be contiguous CUDA fp32 with at least M * 4 elements");
-    TORCH_CHECK(
-        combOut.is_cuda() && combOut.is_contiguous() && combOut.dtype() == torch::kFloat32 && combOut.numel() >= M * 16,
-        "mhc_coef_sm103: combOut must be contiguous CUDA fp32 with at least M * 16 elements");
+        scale.device() == dev && scale.is_contiguous() && scale.dtype() == torch::kFloat32 && scale.numel() >= 3,
+        "mhc_coef_sm103: scale must be contiguous CUDA fp32 on residual's device with at least 3 elements");
+    TORCH_CHECK(base.device() == dev && base.is_contiguous() && base.dtype() == torch::kFloat32 && base.numel() >= 24,
+        "mhc_coef_sm103: base must be contiguous CUDA fp32 on residual's device with at least 24 elements");
+    TORCH_CHECK(preOut.device() == dev && preOut.is_contiguous() && preOut.dtype() == torch::kFloat32
+            && preOut.numel() >= M * 4,
+        "mhc_coef_sm103: preOut must be contiguous CUDA fp32 on residual's device with at least M * 4 elements");
+    TORCH_CHECK(postOut.device() == dev && postOut.is_contiguous() && postOut.dtype() == torch::kFloat32
+            && postOut.numel() >= M * 4,
+        "mhc_coef_sm103: postOut must be contiguous CUDA fp32 on residual's device with at least M * 4 elements");
+    TORCH_CHECK(combOut.device() == dev && combOut.is_contiguous() && combOut.dtype() == torch::kFloat32
+            && combOut.numel() >= M * 16,
+        "mhc_coef_sm103: combOut must be contiguous CUDA fp32 on residual's device with at least M * 16 elements");
     auto stream = at::cuda::getCurrentCUDAStream(residual.get_device());
     sm103::launchMhcCoefSm103(reinterpret_cast<__nv_bfloat16 const*>(residual.data_ptr<at::BFloat16>()),
         weight.data_ptr(), weightMode, scale.data_ptr<float>(), base.data_ptr<float>(), preOut.data_ptr<float>(),
@@ -324,32 +326,33 @@ void mhcPostCollapseNormSm103Op(torch::Tensor x, torch::Tensor res, torch::Tenso
     TORCH_CHECK(res.is_cuda() && res.is_contiguous() && res.dtype() == torch::kBFloat16
             && reinterpret_cast<std::uintptr_t>(res.data_ptr()) % 32 == 0,
         "mhc_post_collapse_norm_sm103: res must be contiguous 32-byte aligned CUDA bf16");
-    TORCH_CHECK(weight.is_cuda() && weight.is_contiguous() && weight.dtype() == torch::kBFloat16
+    auto const dev = res.device();
+    TORCH_CHECK(weight.device() == dev && weight.is_contiguous() && weight.dtype() == torch::kBFloat16
             && reinterpret_cast<std::uintptr_t>(weight.data_ptr()) % 32 == 0,
-        "mhc_post_collapse_norm_sm103: weight must be contiguous 32-byte aligned CUDA bf16");
+        "mhc_post_collapse_norm_sm103: weight must be contiguous 32-byte aligned CUDA bf16 on res's device");
     int64_t const M = res.size(0);
     int64_t const hiddenSize = weight.numel();
     TORCH_CHECK(res.numel() == M * 4 * hiddenSize, "mhc_post_collapse_norm_sm103: res shape mismatch");
-    TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dtype() == torch::kBFloat16 && out.numel() == M * hiddenSize
-            && reinterpret_cast<std::uintptr_t>(out.data_ptr()) % 32 == 0,
-        "mhc_post_collapse_norm_sm103: out must be contiguous 32-byte aligned CUDA bf16 [M, H]");
-    TORCH_CHECK(resOut.is_cuda() && resOut.is_contiguous() && resOut.dtype() == torch::kBFloat16
+    TORCH_CHECK(out.device() == dev && out.is_contiguous() && out.dtype() == torch::kBFloat16
+            && out.numel() == M * hiddenSize && reinterpret_cast<std::uintptr_t>(out.data_ptr()) % 32 == 0,
+        "mhc_post_collapse_norm_sm103: out must be contiguous 32-byte aligned CUDA bf16 [M, H] on res's device");
+    TORCH_CHECK(resOut.device() == dev && resOut.is_contiguous() && resOut.dtype() == torch::kBFloat16
             && resOut.numel() == M * 4 * hiddenSize && reinterpret_cast<std::uintptr_t>(resOut.data_ptr()) % 32 == 0,
-        "mhc_post_collapse_norm_sm103: resOut must be contiguous 32-byte aligned CUDA bf16 [M, 4*H]");
-    TORCH_CHECK(pre.is_cuda() && pre.is_contiguous() && pre.dtype() == torch::kFloat32 && pre.numel() == M * 4
+        "mhc_post_collapse_norm_sm103: resOut must be contiguous 32-byte aligned CUDA bf16 [M, 4*H] on res's device");
+    TORCH_CHECK(pre.device() == dev && pre.is_contiguous() && pre.dtype() == torch::kFloat32 && pre.numel() == M * 4
             && reinterpret_cast<std::uintptr_t>(pre.data_ptr()) % 16 == 0,
-        "mhc_post_collapse_norm_sm103: pre must be contiguous 16-byte aligned CUDA fp32 [M, 4]");
+        "mhc_post_collapse_norm_sm103: pre must be contiguous 16-byte aligned CUDA fp32 [M, 4] on res's device");
     if (postUpdate)
     {
-        TORCH_CHECK(x.is_cuda() && x.is_contiguous() && x.dtype() == torch::kBFloat16 && x.numel() == M * hiddenSize
-                && reinterpret_cast<std::uintptr_t>(x.data_ptr()) % 32 == 0,
-            "mhc_post_collapse_norm_sm103: x must be contiguous 32-byte aligned CUDA bf16 [M, H]");
-        TORCH_CHECK(post.is_cuda() && post.is_contiguous() && post.dtype() == torch::kFloat32 && post.numel() == M * 4
-                && reinterpret_cast<std::uintptr_t>(post.data_ptr()) % 16 == 0,
-            "mhc_post_collapse_norm_sm103: post must be contiguous 16-byte aligned CUDA fp32 [M, 4]");
-        TORCH_CHECK(comb.is_cuda() && comb.is_contiguous() && comb.dtype() == torch::kFloat32 && comb.numel() == M * 16
-                && reinterpret_cast<std::uintptr_t>(comb.data_ptr()) % 16 == 0,
-            "mhc_post_collapse_norm_sm103: comb must be contiguous 16-byte aligned CUDA fp32 [M, 16]");
+        TORCH_CHECK(x.device() == dev && x.is_contiguous() && x.dtype() == torch::kBFloat16
+                && x.numel() == M * hiddenSize && reinterpret_cast<std::uintptr_t>(x.data_ptr()) % 32 == 0,
+            "mhc_post_collapse_norm_sm103: x must be contiguous 32-byte aligned CUDA bf16 [M, H] on res's device");
+        TORCH_CHECK(post.device() == dev && post.is_contiguous() && post.dtype() == torch::kFloat32
+                && post.numel() == M * 4 && reinterpret_cast<std::uintptr_t>(post.data_ptr()) % 16 == 0,
+            "mhc_post_collapse_norm_sm103: post must be contiguous 16-byte aligned CUDA fp32 [M, 4] on res's device");
+        TORCH_CHECK(comb.device() == dev && comb.is_contiguous() && comb.dtype() == torch::kFloat32
+                && comb.numel() == M * 16 && reinterpret_cast<std::uintptr_t>(comb.data_ptr()) % 16 == 0,
+            "mhc_post_collapse_norm_sm103: comb must be contiguous 16-byte aligned CUDA fp32 [M, 16] on res's device");
     }
     TORCH_CHECK(quantMode >= 0 && quantMode <= 3, "mhc_post_collapse_norm_sm103: invalid quantMode");
     if (quantMode > 0)
@@ -376,6 +379,11 @@ void mhcPostCollapseNormSm103Op(torch::Tensor x, torch::Tensor res, torch::Tenso
                     && (foldMode == static_cast<int64_t>(sm103::PostCollapseFoldMode::kSharedAdd)
                         || ((M <= 1 || planeRowBytes % 16 == 0) && (foldTopk <= 1 || planeKBytes % 16 == 0))),
                 "mhc_post_collapse_norm_sm103: BF16/shared_add fold requires 16-byte aligned foldRows");
+        }
+        if (foldHasScores && foldMode != static_cast<int64_t>(sm103::PostCollapseFoldMode::kSharedAdd))
+        {
+            TORCH_CHECK(foldScoresAddr != 0 && (static_cast<std::uintptr_t>(foldScoresAddr) % 4 == 0),
+                "mhc_post_collapse_norm_sm103: weighted fold requires non-null 4-byte aligned foldScoresAddr");
         }
     }
 
@@ -427,8 +435,10 @@ void mhcTopkReduceFp4V256Op(torch::Tensor combineQuant, torch::Tensor combineSf,
     c10::optional<torch::Tensor> topkIndices, c10::optional<torch::Tensor> extraTerm, torch::Tensor out,
     int64_t numExperts, bool usePdl)
 {
-    TORCH_CHECK(combineQuant.is_cuda() && combineSf.is_cuda() && out.is_cuda(),
-        "mhc_topk_reduce_fp4_v256: tensors must be on CUDA");
+    TORCH_CHECK(out.is_cuda(), "mhc_topk_reduce_fp4_v256: tensors must be on CUDA");
+    auto const dev = out.device();
+    TORCH_CHECK(combineQuant.device() == dev && combineSf.device() == dev,
+        "mhc_topk_reduce_fp4_v256: combine_quant and combine_sf must be on out's device");
     TORCH_CHECK(out.dtype() == torch::kBFloat16 && out.dim() == 2 && out.stride(1) == 1,
         "mhc_topk_reduce_fp4_v256: out must be 2D CUDA bf16 with unit last stride");
     TORCH_CHECK(reinterpret_cast<std::uintptr_t>(out.data_ptr()) % 32 == 0
@@ -458,8 +468,8 @@ void mhcTopkReduceFp4V256Op(torch::Tensor combineQuant, torch::Tensor combineSf,
     bool idxIsI32 = true;
     if (topkIndices.has_value() && topkIndices->defined())
     {
-        TORCH_CHECK(topkIndices->is_cuda() && topkIndices->dim() == 2 && topkIndices->stride(1) == 1,
-            "mhc_topk_reduce_fp4_v256: topk_indices must be 2D CUDA with unit inner stride");
+        TORCH_CHECK(topkIndices->device() == dev && topkIndices->dim() == 2 && topkIndices->stride(1) == 1,
+            "mhc_topk_reduce_fp4_v256: topk_indices must be 2D CUDA on out's device with unit inner stride");
         TORCH_CHECK(topkIndices->dtype() == torch::kInt32 || topkIndices->dtype() == torch::kInt64,
             "mhc_topk_reduce_fp4_v256: topk_indices must be int32 or int64");
         TORCH_CHECK(topkIndices->size(0) >= M && topkIndices->size(1) >= topk,
@@ -473,9 +483,9 @@ void mhcTopkReduceFp4V256Op(torch::Tensor combineQuant, torch::Tensor combineSf,
     int64_t exRowElems = 0;
     if (extraTerm.has_value() && extraTerm->defined())
     {
-        TORCH_CHECK(extraTerm->is_cuda() && extraTerm->dtype() == torch::kBFloat16 && extraTerm->dim() == 2
+        TORCH_CHECK(extraTerm->device() == dev && extraTerm->dtype() == torch::kBFloat16 && extraTerm->dim() == 2
                 && extraTerm->stride(1) == 1,
-            "mhc_topk_reduce_fp4_v256: extra_term must be 2D CUDA bf16 with unit inner stride");
+            "mhc_topk_reduce_fp4_v256: extra_term must be 2D CUDA bf16 on out's device with unit inner stride");
         TORCH_CHECK(extraTerm->size(0) >= M && extraTerm->size(1) >= hiddenSize,
             "mhc_topk_reduce_fp4_v256: extra_term must cover M rows and hidden_size columns");
         TORCH_CHECK(reinterpret_cast<std::uintptr_t>(extraTerm->data_ptr()) % 32 == 0
@@ -497,29 +507,30 @@ void mhcRmsNormMxfp81280Sm103Op(torch::Tensor x, torch::Tensor weight, c10::opti
 {
     TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.dim() == 2 && x.size(1) == 1280 && x.stride(1) == 1,
         "mhc_rms_norm_mxfp8_1280_sm103: x must be CUDA bf16 [M, 1280] with unit inner stride");
+    auto const dev = x.device();
     int64_t const M = x.size(0);
     int64_t const paddedM = ((M + 127) / 128) * 128;
     TORCH_CHECK(reinterpret_cast<std::uintptr_t>(x.data_ptr()) % 16 == 0 && (M <= 1 || x.stride(0) % 8 == 0),
         "mhc_rms_norm_mxfp8_1280_sm103: x rows must be 16-byte aligned");
-    TORCH_CHECK(weight.is_cuda() && weight.dtype() == torch::kBFloat16 && weight.is_contiguous()
+    TORCH_CHECK(weight.device() == dev && weight.dtype() == torch::kBFloat16 && weight.is_contiguous()
             && weight.numel() == 1280 && reinterpret_cast<std::uintptr_t>(weight.data_ptr()) % 16 == 0,
-        "mhc_rms_norm_mxfp8_1280_sm103: weight must be contiguous 16-byte aligned CUDA bf16[1280]");
-    TORCH_CHECK(quantOut.is_cuda() && quantOut.is_contiguous() && quantOut.element_size() == 1
+        "mhc_rms_norm_mxfp8_1280_sm103: weight must be contiguous 16-byte aligned CUDA bf16[1280] on x's device");
+    TORCH_CHECK(quantOut.device() == dev && quantOut.is_contiguous() && quantOut.element_size() == 1
             && quantOut.numel() >= M * 1280 && reinterpret_cast<std::uintptr_t>(quantOut.data_ptr()) % 16 == 0,
-        "mhc_rms_norm_mxfp8_1280_sm103: quantOut must be contiguous 16-byte aligned CUDA byte tensor with >= M * 1280 "
-        "elements");
-    TORCH_CHECK(scaleOut.is_cuda() && scaleOut.is_contiguous() && scaleOut.element_size() == 1
+        "mhc_rms_norm_mxfp8_1280_sm103: quantOut must be contiguous 16-byte aligned CUDA byte tensor on x's device "
+        "with >= M * 1280 elements");
+    TORCH_CHECK(scaleOut.device() == dev && scaleOut.is_contiguous() && scaleOut.element_size() == 1
             && scaleOut.numel() >= paddedM * 40 && reinterpret_cast<std::uintptr_t>(scaleOut.data_ptr()) % 4 == 0,
-        "mhc_rms_norm_mxfp8_1280_sm103: scaleOut must be contiguous 4-byte aligned CUDA byte tensor covering paddedM * "
-        "40 elements");
+        "mhc_rms_norm_mxfp8_1280_sm103: scaleOut must be contiguous 4-byte aligned CUDA byte tensor on x's device "
+        "covering paddedM * 40 elements");
     auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
     __nv_bfloat16* normPtr = nullptr;
     if (normOut.has_value() && normOut->defined())
     {
-        TORCH_CHECK(normOut->is_cuda() && normOut->dtype() == torch::kBFloat16 && normOut->is_contiguous()
+        TORCH_CHECK(normOut->device() == dev && normOut->dtype() == torch::kBFloat16 && normOut->is_contiguous()
                 && normOut->numel() >= M * 1280 && reinterpret_cast<std::uintptr_t>(normOut->data_ptr()) % 16 == 0,
-            "mhc_rms_norm_mxfp8_1280_sm103: normOut must be contiguous 16-byte aligned CUDA bf16 with >= M * 1280 "
-            "elements");
+            "mhc_rms_norm_mxfp8_1280_sm103: normOut must be contiguous 16-byte aligned CUDA bf16 on x's device with >= "
+            "M * 1280 elements");
         normPtr = reinterpret_cast<__nv_bfloat16*>(normOut->data_ptr<at::BFloat16>());
     }
     sm103::launchRmsNormMxfp81280Sm103(reinterpret_cast<__nv_bfloat16 const*>(x.data_ptr<at::BFloat16>()),
@@ -535,66 +546,75 @@ void mhcFusedQNormMxfp8SwaScatterSm103Op(torch::Tensor combined, torch::Tensor q
     TORCH_CHECK(combined.is_cuda() && combined.dtype() == torch::kBFloat16 && combined.dim() == 2
             && combined.size(1) == 1792 && combined.stride(1) == 1,
         "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: combined must be CUDA bf16 [M, 1792]");
+    auto const dev = combined.device();
     int64_t const M = combined.size(0);
     int64_t const paddedM = ((M + 127) / 128) * 128;
     TORCH_CHECK(
         reinterpret_cast<std::uintptr_t>(combined.data_ptr()) % 16 == 0 && (M <= 1 || combined.stride(0) % 8 == 0),
         "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: combined rows must be 16-byte aligned");
-    TORCH_CHECK(qNormW.is_cuda() && qNormW.dtype() == torch::kBFloat16 && qNormW.is_contiguous()
+    TORCH_CHECK(qNormW.device() == dev && qNormW.dtype() == torch::kBFloat16 && qNormW.is_contiguous()
             && qNormW.numel() == 1280 && reinterpret_cast<std::uintptr_t>(qNormW.data_ptr()) % 16 == 0,
-        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: qNormW must be contiguous 16-byte aligned CUDA bf16[1280]");
-    TORCH_CHECK(kvNormW.is_cuda() && kvNormW.dtype() == torch::kBFloat16 && kvNormW.is_contiguous()
+        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: qNormW must be contiguous 16-byte aligned CUDA bf16[1280] on "
+        "combined's device");
+    TORCH_CHECK(kvNormW.device() == dev && kvNormW.dtype() == torch::kBFloat16 && kvNormW.is_contiguous()
             && kvNormW.numel() == 512 && reinterpret_cast<std::uintptr_t>(kvNormW.data_ptr()) % 16 == 0,
-        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: kvNormW must be contiguous 16-byte aligned CUDA bf16[512]");
-    TORCH_CHECK(qFp8.is_cuda() && qFp8.is_contiguous() && qFp8.element_size() == 1 && qFp8.numel() >= M * 1280
+        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: kvNormW must be contiguous 16-byte aligned CUDA bf16[512] on "
+        "combined's device");
+    TORCH_CHECK(qFp8.device() == dev && qFp8.is_contiguous() && qFp8.element_size() == 1 && qFp8.numel() >= M * 1280
             && reinterpret_cast<std::uintptr_t>(qFp8.data_ptr()) % 16 == 0,
-        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: qFp8 must be contiguous 16-byte aligned CUDA byte tensor with >= M * "
-        "1280 elements");
-    TORCH_CHECK(qSf.is_cuda() && qSf.is_contiguous() && qSf.element_size() == 1 && qSf.numel() >= paddedM * 40
+        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: qFp8 must be contiguous 16-byte aligned CUDA byte tensor on "
+        "combined's device with >= M * 1280 elements");
+    TORCH_CHECK(qSf.device() == dev && qSf.is_contiguous() && qSf.element_size() == 1 && qSf.numel() >= paddedM * 40
             && reinterpret_cast<std::uintptr_t>(qSf.data_ptr()) % 4 == 0,
-        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: qSf must be contiguous 4-byte aligned CUDA byte tensor covering "
-        "paddedM * 40 elements");
-    TORCH_CHECK(positions.is_cuda() && positions.dtype() == torch::kInt32 && positions.is_contiguous()
+        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: qSf must be contiguous 4-byte aligned CUDA byte tensor on combined's "
+        "device covering paddedM * 40 elements");
+    TORCH_CHECK(positions.device() == dev && positions.dtype() == torch::kInt32 && positions.is_contiguous()
             && positions.numel() >= M,
-        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: positions must be contiguous CUDA int32 with >= M elements");
-    TORCH_CHECK(cosSin.is_cuda() && cosSin.dtype() == torch::kFloat32 && cosSin.is_contiguous() && cosSin.dim() >= 1
-            && cosSin.size(-1) == 64,
-        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: cosSin must be contiguous CUDA fp32 [..., 64]");
-    TORCH_CHECK(swaSlots.is_cuda() && swaSlots.dtype() == torch::kInt64 && swaSlots.dim() == 1 && swaSlots.size(0) >= M,
-        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: swaSlots must be 1D CUDA int64 with >= M elements");
-    TORCH_CHECK(swaPool.is_cuda() && swaPool.dtype() == torch::kUInt8 && swaPool.dim() == 2 && swaPool.size(1) >= 528
-            && swaPool.stride(1) == 1 && reinterpret_cast<std::uintptr_t>(swaPool.data_ptr()) % 16 == 0
-            && swaPool.stride(0) % 16 == 0,
-        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: swaPool rows must be 16-byte aligned with width >= 528");
+        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: positions must be contiguous CUDA int32 on combined's device with >= "
+        "M elements");
+    TORCH_CHECK(cosSin.device() == dev && cosSin.dtype() == torch::kFloat32 && cosSin.is_contiguous()
+            && cosSin.dim() >= 1 && cosSin.size(-1) == 64,
+        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: cosSin must be contiguous CUDA fp32 [..., 64] on combined's device");
+    TORCH_CHECK(
+        swaSlots.device() == dev && swaSlots.dtype() == torch::kInt64 && swaSlots.dim() == 1 && swaSlots.size(0) >= M,
+        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: swaSlots must be 1D CUDA int64 on combined's device with >= M "
+        "elements");
+    TORCH_CHECK(swaPool.device() == dev && swaPool.dtype() == torch::kUInt8 && swaPool.dim() == 2
+            && swaPool.size(1) >= 528 && swaPool.stride(1) == 1
+            && reinterpret_cast<std::uintptr_t>(swaPool.data_ptr()) % 16 == 0 && swaPool.stride(0) % 16 == 0,
+        "mhc_fused_qnorm_mxfp8_swa_scatter_sm103: swaPool rows must be 16-byte aligned on combined's device with width "
+        ">= 528");
+    int64_t const cosSinRows = cosSin.numel() / 64;
     auto stream = at::cuda::getCurrentCUDAStream(combined.get_device());
     sm103::launchFusedQNormMxfp8SwaScatterSm103(
         reinterpret_cast<__nv_bfloat16 const*>(combined.data_ptr<at::BFloat16>()),
         reinterpret_cast<__nv_bfloat16 const*>(qNormW.data_ptr<at::BFloat16>()),
         reinterpret_cast<uint8_t*>(qFp8.data_ptr()), reinterpret_cast<uint8_t*>(qSf.data_ptr()),
         reinterpret_cast<__nv_bfloat16 const*>(kvNormW.data_ptr<at::BFloat16>()), positions.data_ptr<int32_t>(),
-        cosSin.data_ptr<float>(), reinterpret_cast<uint8_t*>(swaPool.data_ptr()), swaSlots.data_ptr<int64_t>(),
-        static_cast<int32_t>(M), combined.stride(0), swaPool.size(0), swaPool.stride(0), swaSlots.stride(0),
-        static_cast<float>(qEps), static_cast<float>(kvEps), usePdl, stream);
+        cosSin.data_ptr<float>(), cosSinRows, reinterpret_cast<uint8_t*>(swaPool.data_ptr()),
+        swaSlots.data_ptr<int64_t>(), static_cast<int32_t>(M), combined.stride(0), swaPool.size(0), swaPool.stride(0),
+        swaSlots.stride(0), static_cast<float>(qEps), static_cast<float>(kvEps), usePdl, stream);
 }
 
 void mhcMxfp8QuantizeV256Sm103Op(torch::Tensor x, torch::Tensor quantOut, torch::Tensor scaleOut, bool usePdl)
 {
     TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.dim() == 2 && x.stride(1) == 1,
         "mhc_mxfp8_quantize_v256_sm103: x must be CUDA bf16 2D with unit inner stride");
+    auto const dev = x.device();
     int64_t const M = x.size(0);
     int64_t const N = x.size(1);
     int64_t const paddedM = ((M + 127) / 128) * 128;
     TORCH_CHECK(N > 0 && (N % 128 == 0), "mhc_mxfp8_quantize_v256_sm103: x width must be a positive multiple of 128");
     TORCH_CHECK(reinterpret_cast<std::uintptr_t>(x.data_ptr()) % 32 == 0 && (M <= 1 || x.stride(0) % 16 == 0),
         "mhc_mxfp8_quantize_v256_sm103: x rows must be 32-byte aligned with row stride a multiple of 16 elements");
-    TORCH_CHECK(quantOut.is_cuda() && quantOut.is_contiguous() && quantOut.element_size() == 1
+    TORCH_CHECK(quantOut.device() == dev && quantOut.is_contiguous() && quantOut.element_size() == 1
             && quantOut.numel() >= M * N && reinterpret_cast<std::uintptr_t>(quantOut.data_ptr()) % 16 == 0,
-        "mhc_mxfp8_quantize_v256_sm103: quantOut must be contiguous 16-byte aligned CUDA byte tensor with >= M * N "
-        "elements");
-    TORCH_CHECK(scaleOut.is_cuda() && scaleOut.is_contiguous() && scaleOut.element_size() == 1
-            && scaleOut.numel() >= paddedM * (N / 32),
-        "mhc_mxfp8_quantize_v256_sm103: scaleOut must be contiguous CUDA byte tensor covering paddedM * (N / 32) "
-        "elements");
+        "mhc_mxfp8_quantize_v256_sm103: quantOut must be contiguous 16-byte aligned CUDA byte tensor on x's device "
+        "with >= M * N elements");
+    TORCH_CHECK(scaleOut.device() == dev && scaleOut.is_contiguous() && scaleOut.element_size() == 1
+            && scaleOut.numel() >= paddedM * (N / 32) && reinterpret_cast<std::uintptr_t>(scaleOut.data_ptr()) % 4 == 0,
+        "mhc_mxfp8_quantize_v256_sm103: scaleOut must be contiguous 4-byte aligned CUDA byte tensor on x's device "
+        "covering paddedM * (N / 32) elements");
     auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
     sm103::launchMxfp8QuantizeV256Sm103(reinterpret_cast<__nv_bfloat16 const*>(x.data_ptr<at::BFloat16>()),
         reinterpret_cast<uint8_t*>(quantOut.data_ptr()), reinterpret_cast<uint8_t*>(scaleOut.data_ptr()), M, N,

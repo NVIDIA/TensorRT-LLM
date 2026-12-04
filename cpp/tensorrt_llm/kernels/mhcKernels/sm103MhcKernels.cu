@@ -887,10 +887,10 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
         auto doStream = [&](int j, float pj, float prj)
         {
-            float const c0 = __ldg(cbase + 0 + j);
-            float const c1 = __ldg(cbase + 4 + j);
-            float const c2 = __ldg(cbase + 8 + j);
-            float const c3 = __ldg(cbase + 12 + j);
+            float const c0 = ldgF32Ordered(cbase + 0 + j);
+            float const c1 = ldgF32Ordered(cbase + 4 + j);
+            float const c2 = ldgF32Ordered(cbase + 8 + j);
+            float const c3 = ldgF32Ordered(cbase + 12 + j);
             auto calc = [&](uint32_t xw, uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3) -> uint32_t
             {
                 float lo = __fmul_rn(pj, bf16x2Lo(xw));
@@ -1251,10 +1251,10 @@ __global__ void __launch_bounds__(kHidden / 16, kPostUpdate ? 1 : 2)
         U32x8 cur;
         if constexpr (kPostUpdate)
         {
-            float const c0 = __ldg(cbase + 0 + j);
-            float const c1 = __ldg(cbase + 4 + j);
-            float const c2 = __ldg(cbase + 8 + j);
-            float const c3 = __ldg(cbase + 12 + j);
+            float const c0 = ldgF32Ordered(cbase + 0 + j);
+            float const c1 = ldgF32Ordered(cbase + 4 + j);
+            float const c2 = ldgF32Ordered(cbase + 8 + j);
+            float const c3 = ldgF32Ordered(cbase + 12 + j);
 #pragma unroll
             for (int p = 0; p < 8; ++p)
             {

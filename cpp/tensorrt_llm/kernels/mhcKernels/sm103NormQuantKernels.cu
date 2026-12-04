@@ -98,6 +98,7 @@ __global__ void __launch_bounds__(160, 4)
     }
     __syncthreads();
 
+    uint32_t const validMask = __ballot_sync(0xFFFFFFFFu, validRow);
     if (validRow)
     {
         float const total = sSum[rLoc][0] + sSum[rLoc][1] + sSum[rLoc][2] + sSum[rLoc][3] + sSum[rLoc][4];
@@ -130,9 +131,9 @@ __global__ void __launch_bounds__(160, 4)
         nvfp4Quant16Exact(fx, globalScale, rcp6, rcpGs, sf, q0, q1);
         stgV2(q4 + row * 640LL + blk * 8, q0, q1);
 
-        uint32_t const s1 = __shfl_down_sync(0xFFFFFFFFu, sf, 1);
-        uint32_t const s2 = __shfl_down_sync(0xFFFFFFFFu, sf, 2);
-        uint32_t const s3 = __shfl_down_sync(0xFFFFFFFFu, sf, 3);
+        uint32_t const s1 = __shfl_down_sync(validMask, sf, 1);
+        uint32_t const s2 = __shfl_down_sync(validMask, sf, 2);
+        uint32_t const s3 = __shfl_down_sync(validMask, sf, 3);
         if ((blk & 3) == 0)
         {
             *reinterpret_cast<uint32_t*>(s4 + sf4Base + (blk >> 2) * 512LL) = sf | (s1 << 8) | (s2 << 16) | (s3 << 24);
@@ -565,11 +566,16 @@ __device__ __forceinline__ void doQNormMxfp81280(__nv_bfloat16 const* __restrict
 // Single deduplicated SWA K-Norm + RoPE + FP8 QuantizeScatter device helper.
 __device__ __forceinline__ void doSwaScatter512(__nv_bfloat16 const* __restrict__ swaRowPtr,
     __nv_bfloat16 const* __restrict__ kvNormW, int32_t const* __restrict__ positions, float const* __restrict__ cosSin,
-    uint8_t* __restrict__ swaPool, int64_t const* __restrict__ swaSlots, int32_t row, int64_t swaCapacity,
-    int64_t swaPoolStride, int64_t swaSlotStride, float kvEps, int lane)
+    int64_t cosSinRows, uint8_t* __restrict__ swaPool, int64_t const* __restrict__ swaSlots, int32_t row,
+    int64_t swaCapacity, int64_t swaPoolStride, int64_t swaSlotStride, float kvEps, int lane)
 {
     int64_t const slot = swaSlots[static_cast<int64_t>(row) * swaSlotStride];
     if (slot < 0 || slot >= swaCapacity)
+    {
+        return;
+    }
+    int64_t const pos = static_cast<int64_t>(positions[row]);
+    if (pos < 0 || pos >= cosSinRows)
     {
         return;
     }
@@ -612,7 +618,6 @@ __device__ __forceinline__ void doSwaScatter512(__nv_bfloat16 const* __restrict_
 
     if (first >= 448)
     {
-        int64_t const pos = static_cast<int64_t>(positions[row]);
         float const* csRow = cosSin + pos * 64;
         int const pairBase = (first - 448) >> 1;
 #pragma unroll
@@ -721,8 +726,8 @@ template <bool kSplitRole, bool kUsePdl>
 __global__ void fusedQNormMxfp8SwaScatterKernel(__nv_bfloat16 const* __restrict__ combined,
     __nv_bfloat16 const* __restrict__ qNormW, uint8_t* __restrict__ qFp8, uint8_t* __restrict__ qSf,
     __nv_bfloat16 const* __restrict__ kvNormW, int32_t const* __restrict__ positions, float const* __restrict__ cosSin,
-    uint8_t* __restrict__ swaPool, int64_t const* __restrict__ swaSlots, int32_t M, int64_t combinedStride,
-    int64_t swaCapacity, int64_t swaPoolStride, int64_t swaSlotStride, float qEps, float kvEps)
+    int64_t cosSinRows, uint8_t* __restrict__ swaPool, int64_t const* __restrict__ swaSlots, int32_t M,
+    int64_t combinedStride, int64_t swaCapacity, int64_t swaPoolStride, int64_t swaSlotStride, float qEps, float kvEps)
 {
     constexpr int kN = 1280;
     constexpr int kNBlocks = 40;
@@ -762,7 +767,7 @@ __global__ void fusedQNormMxfp8SwaScatterKernel(__nv_bfloat16 const* __restrict_
         else if (row < M)
         {
             doSwaScatter512(combined + static_cast<int64_t>(row) * combinedStride + kN, kvNormW, positions, cosSin,
-                swaPool, swaSlots, row, swaCapacity, swaPoolStride, swaSlotStride, kvEps, lane);
+                cosSinRows, swaPool, swaSlots, row, swaCapacity, swaPoolStride, swaSlotStride, kvEps, lane);
         }
     }
     else
@@ -783,8 +788,8 @@ __global__ void fusedQNormMxfp8SwaScatterKernel(__nv_bfloat16 const* __restrict_
         {
             __nv_bfloat16 const* rowPtr = combined + static_cast<int64_t>(row) * combinedStride;
             doQNormMxfp81280<false>(rowPtr, qNormW, nullptr, qFp8 + static_cast<int64_t>(row) * kN, s32, qEps, lane);
-            doSwaScatter512(rowPtr + kN, kvNormW, positions, cosSin, swaPool, swaSlots, row, swaCapacity, swaPoolStride,
-                swaSlotStride, kvEps, lane);
+            doSwaScatter512(rowPtr + kN, kvNormW, positions, cosSin, cosSinRows, swaPool, swaSlots, row, swaCapacity,
+                swaPoolStride, swaSlotStride, kvEps, lane);
         }
     }
 
@@ -1004,9 +1009,9 @@ void launchRmsNormMxfp81280Sm103(__nv_bfloat16 const* x, __nv_bfloat16 const* we
 }
 
 void launchFusedQNormMxfp8SwaScatterSm103(__nv_bfloat16 const* combined, __nv_bfloat16 const* qNormW, uint8_t* qFp8,
-    uint8_t* qSf, __nv_bfloat16 const* kvNormW, int32_t const* positions, float const* cosSin, uint8_t* swaPool,
-    int64_t const* swaSlots, int32_t M, int64_t combinedStride, int64_t swaCapacity, int64_t swaPoolStride,
-    int64_t swaSlotStride, float qEps, float kvEps, bool usePdl, cudaStream_t stream)
+    uint8_t* qSf, __nv_bfloat16 const* kvNormW, int32_t const* positions, float const* cosSin, int64_t cosSinRows,
+    uint8_t* swaPool, int64_t const* swaSlots, int32_t M, int64_t combinedStride, int64_t swaCapacity,
+    int64_t swaPoolStride, int64_t swaSlotStride, float qEps, float kvEps, bool usePdl, cudaStream_t stream)
 {
 #if defined(PLACEHOLDER_KERNELS)
     static_cast<void>(combined);
@@ -1016,6 +1021,7 @@ void launchFusedQNormMxfp8SwaScatterSm103(__nv_bfloat16 const* combined, __nv_bf
     static_cast<void>(kvNormW);
     static_cast<void>(positions);
     static_cast<void>(cosSin);
+    static_cast<void>(cosSinRows);
     static_cast<void>(swaPool);
     static_cast<void>(swaSlots);
     static_cast<void>(M);
@@ -1043,14 +1049,14 @@ void launchFusedQNormMxfp8SwaScatterSm103(__nv_bfloat16 const* combined, __nv_bf
         if (usePdl)
         {
             launchSimplePdl(fusedQNormMxfp8SwaScatterKernel<true, true>, grid, block, stream, true, combined, qNormW,
-                qFp8, qSf, kvNormW, positions, cosSin, swaPool, swaSlots, M, combinedStride, swaCapacity, swaPoolStride,
-                swaSlotStride, qEps, kvEps);
+                qFp8, qSf, kvNormW, positions, cosSin, cosSinRows, swaPool, swaSlots, M, combinedStride, swaCapacity,
+                swaPoolStride, swaSlotStride, qEps, kvEps);
         }
         else
         {
             launchSimplePdl(fusedQNormMxfp8SwaScatterKernel<true, false>, grid, block, stream, false, combined, qNormW,
-                qFp8, qSf, kvNormW, positions, cosSin, swaPool, swaSlots, M, combinedStride, swaCapacity, swaPoolStride,
-                swaSlotStride, qEps, kvEps);
+                qFp8, qSf, kvNormW, positions, cosSin, cosSinRows, swaPool, swaSlots, M, combinedStride, swaCapacity,
+                swaPoolStride, swaSlotStride, qEps, kvEps);
         }
     }
     else
@@ -1060,14 +1066,14 @@ void launchFusedQNormMxfp8SwaScatterSm103(__nv_bfloat16 const* combined, __nv_bf
         if (usePdl)
         {
             launchSimplePdl(fusedQNormMxfp8SwaScatterKernel<false, true>, grid, block, stream, true, combined, qNormW,
-                qFp8, qSf, kvNormW, positions, cosSin, swaPool, swaSlots, M, combinedStride, swaCapacity, swaPoolStride,
-                swaSlotStride, qEps, kvEps);
+                qFp8, qSf, kvNormW, positions, cosSin, cosSinRows, swaPool, swaSlots, M, combinedStride, swaCapacity,
+                swaPoolStride, swaSlotStride, qEps, kvEps);
         }
         else
         {
             launchSimplePdl(fusedQNormMxfp8SwaScatterKernel<false, false>, grid, block, stream, false, combined, qNormW,
-                qFp8, qSf, kvNormW, positions, cosSin, swaPool, swaSlots, M, combinedStride, swaCapacity, swaPoolStride,
-                swaSlotStride, qEps, kvEps);
+                qFp8, qSf, kvNormW, positions, cosSin, cosSinRows, swaPool, swaSlots, M, combinedStride, swaCapacity,
+                swaPoolStride, swaSlotStride, qEps, kvEps);
         }
     }
 #endif

@@ -401,12 +401,13 @@ class MoeCombinePlane:
             deq = (vals * sf_bf16.unsqueeze(-1)).reshape(m, q_slice.shape[1], hidden)
         else:
             deq = self.combine_quant[:m].float()
+        topk = int(self.combine_quant.shape[1])
         if self.topk_indices is not None and self.num_experts > 0:
-            idx = self.topk_indices[:m]
+            idx = self.topk_indices[:m, :topk]
             valid = ((idx >= 0) & (idx < self.num_experts)).unsqueeze(-1)
             deq = deq * valid
         if self.topk_scores is not None:
-            deq = deq * self.topk_scores[:m].float().unsqueeze(-1)
+            deq = deq * self.topk_scores[:m, :topk].float().unsqueeze(-1)
         routed = deq.sum(1)
         if self.two_round:
             routed = routed.to(torch.bfloat16).float()
@@ -708,12 +709,24 @@ def mhc_post_collapse_norm(
     programmatic-dependency wait unless ``residual_after_wait`` (see ``mHC.split_hc_lagged``).
     ``x_prev`` may also be an un-reduced MoE output (:class:`MoeSharedAdd`, :class:`MoeCombinePlane`,
     or an object with ``rows`` ``[M, k, H]`` and ``shared`` ``[M, H]`` BF16): the kernel sums it
-    inline as its ``finalize()`` does. When ``out_sq_buf`` (FP32 ``[>= M]``) is supplied, the
-    per-token sum of squares of the updated residual stream is written into ``out_sq_buf[:M]`` on
-    both the SM103 fast path and the CuTe DSL fallback path.
+    inline as its ``finalize()`` does. When ``out_sq_buf`` (1D FP32 CUDA tensor on
+    ``residual_prev``'s device with ``>= M`` elements) is supplied, the per-token sum of squares of
+    the updated residual stream is written into ``out_sq_buf[:M]`` on both paths; strided
+    ``out_sq_buf`` views route through the CuTe DSL fallback so stride semantics stay exact.
     """
     m, mult, hidden = residual_prev.shape
     assert mult == 4 and residual_prev.dtype == torch.bfloat16
+    if out_sq_buf is not None:
+        if (
+            not out_sq_buf.is_cuda
+            or out_sq_buf.device != residual_prev.device
+            or out_sq_buf.dtype != torch.float32
+            or out_sq_buf.ndim != 1
+            or out_sq_buf.shape[0] < m
+        ):
+            raise ValueError(
+                "out_sq_buf must be a 1D FP32 CUDA tensor on residual_prev's device with >= M elements"
+            )
     post_update = x_prev is not None
     res_flat = residual_prev.reshape(m, mult * hidden).contiguous()
     pre = pre_mix.reshape(m, mult).to(torch.float32).contiguous()
@@ -797,14 +810,15 @@ def mhc_post_collapse_norm(
             else:
                 fold_layout_ok = False
         if x_prev.topk_scores is not None:
-            fold_scores_keep = x_prev.topk_scores.to(torch.float32).contiguous()
-            fold_scores_addr = fold_scores_keep.data_ptr()
-            fold_layout_ok = (
-                fold_layout_ok
-                and fold_scores_keep.ndim == 2
-                and fold_scores_keep.shape[0] >= m
-                and fold_scores_keep.shape[1] >= fold_topk
-            )
+            if (
+                x_prev.topk_scores.ndim == 2
+                and x_prev.topk_scores.shape[0] >= m
+                and x_prev.topk_scores.shape[1] >= fold_topk
+            ):
+                fold_scores_keep = x_prev.topk_scores[:m, :fold_topk].to(torch.float32).contiguous()
+                fold_scores_addr = fold_scores_keep.data_ptr()
+            else:
+                fold_layout_ok = False
         if x_prev.topk_indices is not None:
             fold_idx_keep = x_prev.topk_indices
             fold_idx_addr = fold_idx_keep.data_ptr()
@@ -871,6 +885,7 @@ def mhc_post_collapse_norm(
         and pre.data_ptr() % 16 == 0
         and post.data_ptr() % 16 == 0
         and comb.data_ptr() % 16 == 0
+        and (out_sq_buf is None or out_sq_buf.is_contiguous())
         and (
             fold_mode is None
             or (

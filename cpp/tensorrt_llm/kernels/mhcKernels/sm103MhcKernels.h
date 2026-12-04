@@ -121,9 +121,9 @@ void launchRmsNormMxfp81280Sm103(__nv_bfloat16 const* x, __nv_bfloat16 const* we
 
 //! SM103 unified single-pass [M, 1792] -> Q-Norm (1280) + MXFP8 & SWA (512) K-Norm + RoPE + FP8 Scatter.
 void launchFusedQNormMxfp8SwaScatterSm103(__nv_bfloat16 const* combined, __nv_bfloat16 const* qNormW, uint8_t* qFp8,
-    uint8_t* qSf, __nv_bfloat16 const* kvNormW, int32_t const* positions, float const* cosSin, uint8_t* swaPool,
-    int64_t const* swaSlots, int32_t M, int64_t combinedStride, int64_t swaCapacity, int64_t swaPoolStride,
-    int64_t swaSlotStride, float qEps, float kvEps, bool usePdl, cudaStream_t stream);
+    uint8_t* qSf, __nv_bfloat16 const* kvNormW, int32_t const* positions, float const* cosSin, int64_t cosSinRows,
+    uint8_t* swaPool, int64_t const* swaSlots, int32_t M, int64_t combinedStride, int64_t swaCapacity,
+    int64_t swaPoolStride, int64_t swaSlotStride, float qEps, float kvEps, bool usePdl, cudaStream_t stream);
 
 } // namespace kernels::mhc::sm103
 

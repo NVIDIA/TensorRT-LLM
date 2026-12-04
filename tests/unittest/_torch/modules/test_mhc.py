@@ -2217,10 +2217,14 @@ def _coeffs_with(module: mHC, x: torch.Tensor, *, fma: bool):
 
 def _assert_bf16_within_one_ulp(actual: torch.Tensor, expected: torch.Tensor, what: str):
     """Per-element one-bf16-ULP comparison (fp32 accumulation cast to bf16 may differ by one ULP)."""
+    actual_f = actual.float()
     expected_f = expected.float()
+    assert torch.isfinite(actual_f).all() and torch.isfinite(expected_f).all(), (
+        f"{what}: non-finite values detected in BF16 comparison"
+    )
     exponent = torch.frexp(expected_f).exponent  # |x| in [2^(e-1), 2^e)
     ulp = torch.ldexp(torch.ones_like(expected_f), exponent - 8)
-    diff = (actual.float() - expected_f).abs()
+    diff = (actual_f - expected_f).abs()
     bad = int((diff > ulp).sum())
     assert bad == 0, (
         f"{what}: {bad}/{diff.numel()} elements differ by more than one bf16 ULP; "
@@ -3626,6 +3630,11 @@ def test_sm103_topk_reduce_fp4_v256_exact_and_cuda_graph(num_tokens: int, has_ex
             torch.ops.trtllm.mhc_topk_reduce_fp4_v256(
                 short_q, bad_sf, None, None, good_out, 0, False
             )
+        short_sf = bad_sf[:, :, :-1].contiguous()
+        with pytest.raises(RuntimeError, match="cover hidden_size"):
+            torch.ops.trtllm.mhc_topk_reduce_fp4_v256(
+                bad_q, short_sf, None, None, good_out, 0, False
+            )
         short_idx = idx[:2, :2].contiguous()
         with pytest.raises(RuntimeError, match="cover M rows and topk"):
             torch.ops.trtllm.mhc_topk_reduce_fp4_v256(
@@ -3702,10 +3711,81 @@ def test_sm103_alt_hidden_and_pcn_guards(monkeypatch):
             )
         assert torch.equal(res_s, res_f)
         _assert_bf16_within_one_ulp(li_s, li_f, f"pcn_h{hidden}")
-        torch.testing.assert_close(sq_sm103, sq_fb, rtol=1e-5, atol=1e-4)
+        sq_ref = res_f.float().flatten(1).square().sum(-1)
+        torch.testing.assert_close(sq_sm103, sq_ref, rtol=1e-5, atol=1e-4)
+        torch.testing.assert_close(sq_fb, sq_ref, rtol=1e-5, atol=1e-4)
+
+    # Strided out_sq_buf must preserve untouched storage elements and match across both paths,
+    # while invalid dtype/rank/extent raises ValueError consistently.
+    x5, res5, post5, comb5, pre5, w5 = _split_inputs(12)
+    sq_store_s = torch.full((24,), -7.0, device="cuda", dtype=torch.float32)
+    sq_store_f = torch.full((24,), -7.0, device="cuda", dtype=torch.float32)
+    res_st_s, _ = mhc_post_collapse_norm(
+        x5, res5, post5, comb5, pre5, w5, V41_RMS_NORM_EPS, out_sq_buf=sq_store_s[::2]
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(mhc_lowm, "_sm103_mhc_supported", lambda: False)
+        mhc_post_collapse_norm(
+            x5, res5, post5, comb5, pre5, w5, V41_RMS_NORM_EPS, out_sq_buf=sq_store_f[::2]
+        )
+    sq_st_ref = res_st_s.float().flatten(1).square().sum(-1)
+    torch.testing.assert_close(sq_store_s[::2], sq_st_ref, rtol=1e-5, atol=1e-4)
+    torch.testing.assert_close(sq_store_f[::2], sq_st_ref, rtol=1e-5, atol=1e-4)
+    assert torch.all(sq_store_s[1::2] == -7.0) and torch.all(sq_store_f[1::2] == -7.0)
+    with pytest.raises(ValueError, match="out_sq_buf"):
+        mhc_post_collapse_norm(
+            x5,
+            res5,
+            post5,
+            comb5,
+            pre5,
+            w5,
+            V41_RMS_NORM_EPS,
+            out_sq_buf=torch.empty((12,), device="cuda", dtype=torch.bfloat16),
+        )
+
+    # Padded routing scores ([2, 3] for topk=2) and padded indices ([2, 3] for 2-slot FP4 plane)
+    # must match between SM103 fast path and fallback without reading padding columns.
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import MoeCombinePlane
+
+    x2, res2, post2, comb2, pre2, w2 = _split_inputs(2)
+    plane_bf16_pad = (
+        torch.randn(2, 2, V41_REAL_HIDDEN_SIZE, device="cuda", dtype=torch.bfloat16) * 0.25
+    )
+    scores_pad = torch.tensor(
+        [[0.3, 0.7, 99.0], [0.8, 0.2, -55.0]], device="cuda", dtype=torch.float32
+    )
+    mcp_sc = MoeCombinePlane(
+        shared=x2, combine_quant=plane_bf16_pad, topk_scores=scores_pad, combine_format="bf16"
+    )
+    res_sc_s, _ = mhc_post_collapse_norm(mcp_sc, res2, post2, comb2, pre2, w2, V41_RMS_NORM_EPS)
+    res_sc_ref, _ = mhc_post_collapse_norm(
+        mcp_sc.finalize(), res2, post2, comb2, pre2, w2, V41_RMS_NORM_EPS
+    )
+    torch.testing.assert_close(res_sc_s.float(), res_sc_ref.float(), rtol=2e-2, atol=5e-3)
+
+    q_fp4_pad = torch.randint(
+        0, 256, (2, 2, V41_REAL_HIDDEN_SIZE // 2), device="cuda", dtype=torch.uint8
+    )
+    sf_fp4_pad = (torch.rand(2, 2, V41_REAL_HIDDEN_SIZE // 16, device="cuda") + 0.1).to(
+        torch.bfloat16
+    )
+    idx_pad = torch.tensor([[0, -1, 5], [3, 4, -1]], device="cuda", dtype=torch.int32)
+    mcp_idx = MoeCombinePlane(
+        shared=x2,
+        combine_quant=q_fp4_pad,
+        combine_sf=sf_fp4_pad,
+        topk_indices=idx_pad,
+        combine_format="16e2m1xbf16",
+        num_experts=384,
+    )
+    sm103_idx_fin = mcp_idx.finalize()
+    with monkeypatch.context() as mp:
+        mp.setattr(mhc_lowm, "_sm103_mhc_supported", lambda: False)
+        fb_idx_fin = mcp_idx.finalize()
+    torch.testing.assert_close(sm103_idx_fin.float(), fb_idx_fin.float(), rtol=2e-2, atol=5e-2)
 
     # Non-bf16 MoeSharedAdd.routed must fall back cleanly to finalize() instead of misreading bytes.
-    x5, res5, post5, comb5, pre5, w5 = _split_inputs(12)
     routed_fp32 = torch.randn(12, V41_REAL_HIDDEN_SIZE, device="cuda", dtype=torch.float32)
     sa_fp32 = MoeSharedAdd(shared=x5, routed=routed_fp32)
     got_res, got_li = mhc_post_collapse_norm(
@@ -3753,6 +3833,46 @@ def test_sm103_alt_hidden_and_pcn_guards(monkeypatch):
             0,
             True,
             False,
+            True,
+            0,
+            False,
+            0,
+            False,
+        )
+    # Weighted fold with null foldScoresAddr must be rejected before launch.
+    with pytest.raises(RuntimeError, match="foldScoresAddr"):
+        torch.ops.trtllm.mhc_post_collapse_norm_sm103(
+            x5.contiguous(),
+            res5.reshape(12, -1).contiguous(),
+            post5.reshape(12, 4).float().contiguous(),
+            comb5.reshape(12, 16).float().contiguous(),
+            pre5.reshape(12, 4).float().contiguous(),
+            w5.contiguous(),
+            torch.empty_like(res5.reshape(12, -1)),
+            torch.empty_like(x5),
+            0,
+            0,
+            0,
+            0,
+            x5.data_ptr(),
+            0,
+            0,
+            0,
+            V41_REAL_HIDDEN_SIZE * 2,
+            V41_REAL_HIDDEN_SIZE * 2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            V41_RMS_NORM_EPS,
+            1,
+            1,
+            0,
+            True,
+            True,
             True,
             0,
             False,
@@ -3864,6 +3984,15 @@ def test_sm103_qnorm_80t_and_v256_quant_exact(monkeypatch):
             torch.empty(128 * 8, device="cuda", dtype=torch.uint8),
             False,
         )
+    x_ok = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
+    sf_unaligned = torch.empty(128 * 8 + 1, device="cuda", dtype=torch.uint8)[1:]
+    with pytest.raises(RuntimeError, match="4-byte aligned"):
+        torch.ops.trtllm.mhc_mxfp8_quantize_v256_sm103(
+            x_ok,
+            torch.empty((128, 256), device="cuda", dtype=torch.float8_e4m3fn),
+            sf_unaligned,
+            False,
+        )
     w_q_unaligned = torch.cat([w_q[:1], w_q])[1:]
     assert w_q_unaligned.data_ptr() % 16 != 0
     ua_bf16, ua_q8, ua_sf8 = csa2_proj.rms_norm_mxfp8(x_q, w_q_unaligned, 1e-6, normalized=True)
@@ -3932,15 +4061,44 @@ def test_sm103_qnorm_80t_and_v256_quant_exact(monkeypatch):
         written[valid_slots] = True
         assert torch.all(swa_pool[~written] == sentinel)
 
+        # Out-of-range RoPE positions must skip SWA publication without OOB cosSin reads.
+        if m_swa == 1024:
+            untouched = (~written).nonzero().reshape(-1)
+            s0, s1 = int(untouched[0].item()), int(untouched[1].item())
+            oob_pool = torch.full((pool_rows, 528), sentinel, device="cuda", dtype=torch.uint8)
+            oob_pos = positions.clone()
+            oob_pos[0] = m_swa + 5
+            oob_pos[1] = -3
+            oob_slots = swa_slots.clone()
+            oob_slots[0] = s0
+            oob_slots[1] = s1
+            assert (
+                csa2_proj.fused_qnorm_mxfp8_swa_scatter(
+                    comb, w_q, 1e-6, kv_w, 1e-6, oob_pos, cos_sin, oob_pool, oob_slots
+                )
+                is not None
+            )
+            assert torch.all(oob_pool[s0] == sentinel)
+            assert torch.all(oob_pool[s1] == sentinel)
+
 
 @requires_cuda
-def test_sm103_mega_mhc_fused_skip_bf16_and_cuda_graph():
-    """Upstream mega_mhc skip_bf16=True matches plain MXFP8 bit-for-bit and replays under CG."""
+def test_sm103_mega_mhc_fused_skip_bf16_and_cuda_graph(monkeypatch):
+    """Upstream mega_mhc skip_bf16=True omits y_bf16, matches plain MXFP8 bit-for-bit & CG replays."""
     from tensorrt_llm._torch.modules.mhc import mhc_cuda
 
     _require_sm103_mhc()
-    if mhc_cuda._get_mega_mhc() is None:
+    orig_mega = mhc_cuda._get_mega_mhc()
+    if orig_mega is None:
         pytest.skip("DeepGEMM mega_mhc not available")
+    seen_y_bf16: list[bool] = []
+
+    def spy_mega(*args, **kwargs):
+        y_bf16 = kwargs["y_bf16"] if "y_bf16" in kwargs else args[6]
+        seen_y_bf16.append(y_bf16 is not None)
+        return orig_mega(*args, **kwargs)
+
+    monkeypatch.setattr(mhc_cuda, "_get_mega_mhc", lambda: spy_mega)
     num_tokens = 1024
     hidden = V41_REAL_HIDDEN_SIZE
     module_prev = _build_mhc(hidden, seed=0)
@@ -3951,9 +4109,12 @@ def test_sm103_mega_mhc_fused_skip_bf16_and_cuda_graph():
     pre_ext = module_prev.hc_coeffs(_residual(num_tokens, hidden, seed=3))[0]
     norm_w = (torch.rand(hidden, device="cuda") + 0.5).bfloat16()
 
+    seen_y_bf16.clear()
     plain = module.fused_hc_lagged(
         x_prev, res_prev, post_prev, comb_prev, pre_ext, norm_weight=norm_w, norm_eps=1e-6
     )
+    assert seen_y_bf16 and all(seen_y_bf16)
+    seen_y_bf16.clear()
     *s_out, (s_q8, s_sf8) = module.fused_hc_lagged(
         x_prev,
         res_prev,
@@ -3965,6 +4126,7 @@ def test_sm103_mega_mhc_fused_skip_bf16_and_cuda_graph():
         mxfp8=True,
         skip_bf16=True,
     )
+    assert seen_y_bf16 == [False]
     assert torch.equal(s_out[0], plain[0])
     for got, want in zip(s_out[1:4], plain[1:4]):
         assert torch.equal(got, want)
