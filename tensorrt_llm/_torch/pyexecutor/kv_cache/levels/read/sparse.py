@@ -596,6 +596,13 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
 
     _cache_name = "dsv4_cache_levels_block_table"
 
+    def __init__(
+        self, metadata: "DeepseekV4TrtllmAttentionMetadata", reader: CacheLevelsRead
+    ) -> None:
+        super().__init__(metadata, reader)
+        # Made here, before any graph capture: making it copies host values to the device.
+        self._decode_table = reader.decode_table(self.block_table.device)
+
     def gather_rows(
         self,
         attention: "TrtllmAttention",
@@ -675,12 +682,7 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
         return global_indices
 
     def _decode_level1(self, rows1: torch.Tensor, scratch: torch.Tensor) -> None:
-        decode_dsv4_rows(
-            rows1.reshape(-1),
-            self.reader.pool_bytes(),
-            self.reader.decode_table(scratch.device),
-            scratch,
-        )
+        decode_dsv4_rows(rows1.reshape(-1), self.reader.pool_bytes(), self._decode_table, scratch)
 
     def _level0_rows(self, manager: object, layer_idx: int) -> torch.Tensor:
         """The layer's level-0 compressed rows as ``[rows, 512]`` uint8, rooted at the layer's own buffer."""

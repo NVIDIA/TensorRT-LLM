@@ -222,6 +222,7 @@ def test_dsv4_selected_rows_come_from_the_level_of_their_block(generation):
         layout=layout, views={}, pool_bytes=lambda: pool, decode_table=nvfp4_decode_table
     )
     batch.block_table, batch.pair_ids = table1.cuda(), {}
+    batch._decode_table = nvfp4_decode_table(batch.block_table.device)
     batch.gen_has_level1 = batch.ctx_has_level1 = True
     raw_tokens = 2 * blocks * rows * ratio
     metadata = SimpleNamespace(
