@@ -272,10 +272,15 @@ class ViTPatchGenerator(nn.Module):
         if not self.abs_pos or not image_sizes:
             return patches, None
 
-        pos_enc_list = [
-            self.get_pos_enc(input_size=size) for size in image_sizes
-        ]
-        full_pos_enc = torch.cat(pos_enc_list, dim=1)
+        pos_enc_by_size: dict[Tuple[int, int], torch.Tensor] = {}
+        for size in image_sizes:
+            key = (size[0], size[1])
+            if key not in pos_enc_by_size:
+                pos_enc_by_size[key] = self.get_pos_enc(input_size=key)
+        full_pos_enc = torch.cat(
+            [pos_enc_by_size[(size[0], size[1])] for size in image_sizes],
+            dim=1,
+        )
         pos_len = full_pos_enc.shape[1]
         if pos_len == patches.shape[1]:
             return patches + full_pos_enc, full_pos_enc
