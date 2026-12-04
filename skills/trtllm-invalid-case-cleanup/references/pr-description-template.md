@@ -1,30 +1,39 @@
-# Draft PR Description Template
+# PR Description Template
 
-Title: `[None][test] <what was cleaned and why>`
+Title: `[None][test] Invalid L0 and QA test clean up`
 
-Replace `None` with a JIRA or NVBug id when one exists. Open the PR as a **draft** (`gh pr create --draft`). Fill every section; write `none` rather than deleting a section.
+Replace `None` with a JIRA or NVBug id when one exists. Open a draft PR with this command. `GITHUB_USERNAME` is `gh api user --jq .login`. `BRANCH` is `${GITHUB_USERNAME}/invalid-case-cleanup`, already pushed to the fork remote. `gh pr create` prints the PR URL; report that URL back. Fill every section of the body; write `none` rather than deleting a section.
+
+```bash
+gh pr create \
+  --draft \
+  --repo NVIDIA/TensorRT-LLM \
+  --base main \
+  --head "${GITHUB_USERNAME}:${BRANCH}" \
+  --title "[None][test] Invalid L0 and QA test clean up" \
+  --body "$(cat <<EOF
+<this template, every section filled>
+EOF
+)"
+```
 
 ```markdown
 ## Summary
 
-<Two or three sentences summarizing the full-repo L0 `test-db` validity audit (`l0_*.yml`), how many invalid entries/tests were cleaned up under Condition 1 (entirely skipped) and Condition 2 (claim mismatch / undocumented escape or fallback), and the commit/HEAD inspected.>
+<Two or three sentences summarizing the full-repo L0 `test-db` validity audit (`l0_*.yml`), how many invalid entries/tests were cleaned up under Condition 1 (entirely skipped) and Condition 2 (claim mismatch / undocumented escape or fallback / 100% duplicate), and the commit/HEAD inspected.>
 
 ## How the cases were found
 
 - **Scope:** Full scan of all `tests/integration/test_lists/test-db/l0_*.yml` entries resolved against `jenkins/L0_Test.groovy`, `tests/integration/test_lists/waives.txt`, test code, and product source.
-- **Condition 1 (Not entirely skipped):** Verified whether at least 1 subtest per entry executes on at least 1 matching live stage (`--unittest-markexpr`, `--run-ray`, markers, fixtures, waives, CTest/GTest wrappers, perf sanity).
-- **Condition 2 (Exact claim, no undocumented escape/fallback):** Traced claims (node id, params, docstrings, comments) through test bodies and source selectors/validators to confirm the claimed path runs without silent bypass or fallback.
-- **Ownership:** Resolved via `.github/CODEOWNERS` (last match wins across test and source paths) and `git log` / `git blame`.
+- **Condition 1 (Not entirely skipped):** Verified whether at least 1 subtest per entry executes on at least 1 matching live stage (`--unittest-markexpr`, `--run-ray`, markers, fixtures, waives, CTest/GTest wrappers, perf sanity). Each static C1 candidate is kept for manual review, with its [test history](https://trtllm-infra-dashboard.nvidia.com/test-history) link and the date the skip started.
+- **Condition 2 (Exact claim, no undocumented escape/fallback, no 100% duplicate):** Traced claims (node id, params, docstrings, comments) through test bodies and source selectors/validators to confirm the claimed path runs without silent bypass or fallback, and that the entry is not the same leaf as a sibling test or a narrower entry already selected by a file or directory entry on the same stage and markexpr.
+- **Ownership:** CODEOWNERS team (last match wins across test and source paths). A deleted list entry adds the list-line author. A test edit adds the test-function author. Both actions add both authors. No raw email addresses.
 
 ## Decisions
 
-| # | Entry or test | Criterion | Owner | Why it is invalid (evidence) | Change | Coverage afterwards |
-|---|---|---|---|---|---|---|
-| 1 | `<node id or list entry>` | C1 / C2 | `@NVIDIA/trt-llm-...` (`<last commit/author>`) | `<what the test claims or schedule expects> vs <what happens>`, `path/to/file.py:<line>` | removed from `l0_x.yml` / moved to `l0_y.yml` / fixed / unlisted with NOTE / skip changed to fail | still runs on `<stage>` via `<test>`; or **lost** |
-
-## Tracked full-entry waives (unchanged)
-
-- `<entry>`: waived by `<waives.txt line>` (`<tracking bug>`), owner `@NVIDIA/...` — left registered per `tests/integration/test_lists/AGENTS.md`.
+| # | Entry or test | Criterion | Type | Owner | Why it is invalid (evidence) | Change | Coverage afterwards |
+|---|---|---|---|---|---|---|---|
+| 1 | `<node id or list entry>` | C1 / C2 | `<Type from the skill report>` | `@NVIDIA/trt-llm-...`; `<list entry or test>: <name> (<sha>)` | `<what the test claims or schedule expects> vs <what happens>`, `path/to/file.py:<line>`. History: `<link or unavailable>`. Skipped since: `<date or no tracked start>` | removed from `l0_x.yml` / moved to `l0_y.yml` / fixed / unlisted with NOTE / skip changed to fail / left for manual review | still runs on `<stage>` via `<test>`; or **lost** |
 
 ## Unchanged on purpose / Unresolved
 
@@ -49,7 +58,7 @@ For each test kept in the tree with a `# NOTE:`: the change required before rest
 
 Writing rules:
 
-- Open as a draft PR (`gh pr create --draft`).
+- Open with the `gh pr create` command above: `--draft`, `--repo NVIDIA/TensorRT-LLM`, `--base main`, `--head <github-username>:<branch>`, and the filled template as `--body "$(cat <<EOF` … `EOF)"`.
 - One row per decision (shared root causes may share an evidence cell); cite exact `file:line`.
-- Always include the owning team from `.github/CODEOWNERS` and author/commit reference (no raw email addresses).
+- Always include the CODEOWNERS team. Add the list-line author when the action deletes or edits the list entry, and the test-function author when the action changes the test, each with a short SHA (no raw email addresses). When git history is absent, write `author unavailable`.
 - State remaining coverage explicitly (`<stage>` + `<test>`, or **lost**); a smaller list alone does not prove equal coverage.
