@@ -33,7 +33,12 @@ if TYPE_CHECKING:
     from ..kv_cache_layout import KvCacheLayout
     from .config import MooncakeStoreConnectorConfig
 
-__all__ = ["validate_layout", "validate_llm_args", "validate_node_budget"]
+__all__ = [
+    "validate_donation_budget",
+    "validate_layout",
+    "validate_llm_args",
+    "validate_node_budget",
+]
 
 _GIB = 1 << 30
 
@@ -98,12 +103,6 @@ def _available_host_memory() -> Optional[int]:
         return None
 
 
-def _gpus_on_node() -> Optional[int]:
-    """GPUs Slurm allocated to the job on this node, or `None` outside Slurm."""
-    value = os.environ.get("SLURM_GPUS_ON_NODE", "").strip()
-    return int(value) if value.isdigit() and int(value) > 0 else None
-
-
 def validate_node_budget(
     config: "MooncakeStoreConnectorConfig",
     *,
@@ -120,15 +119,10 @@ def validate_node_budget(
 
     Args:
         config: The resolved connector configuration.
-        ranks_on_node: Ranks that claim a segment on this physical node.
-            Defaults to the larger of the local MPI communicator's size and
-            the GPUs Slurm gave the job on this node: servers placed on one
-            node start together, so each checks before any of them has
-            allocated, and only counting every GPU's rank keeps them from
-            all passing.
+        ranks_on_node: Ranks of this server sharing this physical node.
+            Defaults to the local MPI communicator's size.
         available_bytes: Host memory to measure against. Defaults to the
-            kernel's own figure, capped by the room under any cgroup memory
-            limit of the job.
+            kernel's own figure.
     """
     from tensorrt_llm._utils import local_mpi_size
 
@@ -137,7 +131,6 @@ def validate_node_budget(
             ranks_on_node = max(1, local_mpi_size())
         except Exception:  # noqa: BLE001 - a missing communicator must not block startup
             ranks_on_node = 1
-        ranks_on_node = max(ranks_on_node, _gpus_on_node() or 0)
 
     segment_claim = ranks_on_node * max(0, config.global_segment_size)
     # Staging is pinned for the process's lifetime and comes out of the same
@@ -156,10 +149,6 @@ def validate_node_budget(
 
     if available_bytes is None:
         available_bytes = _available_host_memory()
-        # A job's memory limit can be far below what the host has available.
-        room = _cgroup_room()
-        if room is not None:
-            available_bytes = room if available_bytes is None else min(available_bytes, room)
     if available_bytes is None:
         logger.warning(
             "mooncake-store: cannot read this node's available memory, so the "
@@ -269,7 +258,8 @@ def validate_donation_budget(
         segment_size: Bytes the donor lends.
         local_buffer_size: Mooncake's per-process transfer buffer, also host memory.
         available_bytes: Host memory to measure against. Defaults to the
-            kernel's own figure.
+            kernel's own figure, capped by the room under any cgroup v2
+            memory limit of the job.
     """
     claimed = segment_size + local_buffer_size
     if available_bytes is None:

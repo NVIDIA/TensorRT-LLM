@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from itertools import chain
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 import torch
 from strenum import StrEnum
@@ -37,7 +37,8 @@ from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
                                           ContextChunkingPolicy,
                                           ExecutorMemoryType,
                                           GuidedDecodingConfig, KvCacheConfig,
-                                          SpeculativeConfig, TorchLlmArgs)
+                                          SpeculativeConfig,
+                                          StoreHostDonorConfig, TorchLlmArgs)
 from tensorrt_llm.llmapi.tokenizer import (TokenizerBase,
                                            _llguidance_tokenizer_info,
                                            _xgrammar_tokenizer_info)
@@ -703,6 +704,7 @@ def _check_scheduled_encoder_support(llm_args: TorchLlmArgs,
          is not None),
         ("enable_resource_governor", llm_args.enable_resource_governor),
         ("sleep_config", llm_args.sleep_config is not None),
+        ("store_host_donor", llm_args.store_host_donor is not None),
         ("orchestrator_type='ray'", llm_args.orchestrator_type == "ray"),
         ("enable_client_io_during_gpu_wait",
          llm_args.enable_client_io_during_gpu_wait),
@@ -1524,6 +1526,13 @@ def _create_py_executor(
         )
         logger.info(f"Using Sampler: {type(sampler).__name__}")
 
+    if store_host_donor is not None:
+        # Join the startup registrations before the connector and the KV
+        # cache measure host memory, so none of them sizes from memory the
+        # donation is still taking.
+        with _startup_timer.phase("store_host_donor_startup"):
+            _fleet_vote(dist, store_host_donor.wait_startup)
+
     if kv_connector_config is not None:
         logger.info(
             f"Initializing kv connector with config: {kv_connector_config}")
@@ -1904,7 +1913,16 @@ def _create_py_executor(
     return py_executor
 
 
-def _fleet_vote(dist: Distributed, step) -> None:
+def _describe(error: BaseException) -> str:
+    """``Type: message`` of ``error`` and every cause behind it."""
+    parts = []
+    while error is not None and len(parts) < 5:
+        parts.append(f"{type(error).__name__}: {error}")
+        error = error.__cause__
+    return " <- ".join(parts)
+
+
+def _fleet_vote(dist: Distributed, step: Callable[[], None]) -> None:
     """Run ``step`` on every rank, then fail every rank if any rank failed."""
     error = None
     try:
@@ -1915,7 +1933,7 @@ def _fleet_vote(dist: Distributed, step) -> None:
         error = exc
     failures = [
         failure for failure in dist.allgather(
-            None if error is None else f"rank {dist.rank}: {error}")
+            None if error is None else f"rank {dist.rank}: {_describe(error)}")
         if failure is not None
     ]
     if error is not None:
@@ -1925,7 +1943,8 @@ def _fleet_vote(dist: Distributed, step) -> None:
                            "; ".join(failures))
 
 
-def _start_store_host_donor(config, dist: Distributed,
+def _start_store_host_donor(config: Optional[StoreHostDonorConfig],
+                            dist: Distributed,
                             rank: int) -> Optional[StoreHostDonor]:
     """Start the donor on every rank, or fail every rank before model loading.
 
@@ -1936,6 +1955,15 @@ def _start_store_host_donor(config, dist: Distributed,
         return None
     disabled = os.environ.get(DISABLE_ENV, "0") == "1"
     numa_nodes, detect_error = None, None
+    node_rank, node_size, node_error = 0, 1, None
+    if not disabled and not mpi_disabled():
+        try:
+            # Split_type is a collective: every rank runs it here, before
+            # anything can raise and send some ranks straight to the vote.
+            node_size = local_mpi_size()
+            node_rank = local_mpi_comm().Get_rank() if node_size > 1 else 0
+        except BaseException as exc:  # noqa: BLE001 - raised inside the vote
+            node_error = exc
     if not disabled and not config.numa_nodes:
         try:
             numa_nodes = cpu_numa_nodes()
@@ -1959,6 +1987,8 @@ def _start_store_host_donor(config, dist: Distributed,
                 "on all ranks or none")
         if detect_error is not None:
             raise detect_error
+        if node_error is not None:
+            raise node_error
         if mpi_disabled():
             # Without MPI the node-local rank is the CUDA device and the size
             # is not the node's worker count, so the NUMA shares could be
@@ -1970,14 +2000,13 @@ def _start_store_host_donor(config, dist: Distributed,
                                         platform.node())
         if reason is not None:
             raise ValueError(reason)
-        # Rank and size from the same node-local communicator: the GPU-modulo
-        # local rank disagrees with it when a node runs more ranks than GPUs.
-        local_size = local_mpi_size()
-        local_rank = local_mpi_comm().Get_rank() if local_size > 1 else 0
+        # Rank and size from the same node-local communicator (taken above):
+        # the GPU-modulo local rank disagrees with it when a node runs more
+        # ranks than GPUs. Each server splits the sizes over its own ranks.
         donor = start_store_host_donor(config,
                                        rank=rank,
-                                       local_rank=local_rank,
-                                       local_size=local_size,
+                                       local_rank=node_rank,
+                                       local_size=node_size,
                                        numa_nodes=numa_nodes)
         owned = getattr(_construction_donors, "donors", None)
         if owned is not None and donor is not None:
@@ -2005,9 +2034,11 @@ def _register_store_host_donor_late(py_executor: PyExecutor,
                                     dist: Distributed) -> None:
     """Finish the donor once the final executor's warmup is done everywhere.
 
-    The startup registrations are joined, then (with no late delay) the late
-    ones run, each step followed by a vote so that one rank's failure fails
-    all ranks instead of leaving them in a collective.
+    The startup registrations were joined before KV sizing; joining again is
+    a no-op whose vote holds every rank until all have finished warmup. Then
+    (with no late delay) the late ones run, each step followed by a vote so
+    that one rank's failure fails all ranks instead of leaving them in a
+    collective.
     """
     py_executor.store_host_donor = donor
     _fleet_vote(dist, donor.wait_startup)

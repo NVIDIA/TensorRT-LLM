@@ -60,10 +60,13 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import KvCacheConnectorConfig, MooncakeStoreConfig
 
 __all__ = [
+    "MASTER_ARGS_ENV",
     "POOL_MANIFEST_NAME",
     "PoolManifest",
     "claim_run_dir",
+    "effective_eviction_ratio",
     "local_address",
+    "master_extra_args",
     "maybe_provision_pool",
     "provision_pool",
     "resolve_device_name",
@@ -90,12 +93,14 @@ DEFAULT_MASTER_METRICS_PORT = 9004
 DEFAULT_MASTER_EVICTION_RATIO = 0.05
 #: Extra `mooncake_master` flags, split like a shell command line, for the
 #: settings this launcher does not spell out: the eviction watermarks, the KV
-#: lease TTL, the allocation strategy. Flags given to the launcher directly are
-#: passed after these, so they win where both set the same one.
+#: lease TTL, the allocation strategy. They are passed after the launcher's
+#: own `--eviction_ratio`, so a pass-through `--eviction_ratio` overrides it;
+#: the launcher's other options are passed after these and win.
 MASTER_ARGS_ENV = "TRTLLM_MOONCAKE_MASTER_ARGS"
 #: Flags the launcher owns: the manifest it publishes states them, so a pass-
-#: through that changed them would send every server to the wrong place.
-_RESERVED_MASTER_FLAGS = ("port", "rpc_port", "metrics_port")
+#: through that changed them (directly or from a file or the environment)
+#: would send every server to the wrong place.
+_RESERVED_MASTER_FLAGS = ("port", "rpc_port", "metrics_port", "flagfile", "fromenv", "tryfromenv")
 
 
 def _log_tail(path: str, lines: int = LOG_TAIL_LINES) -> str:
@@ -459,15 +464,17 @@ def master_extra_args(extra_args: Sequence[str] = ()) -> List[str]:
     """The pass-through flags for `mooncake_master`: `$TRTLLM_MOONCAKE_MASTER_ARGS`, then `extra_args`.
 
     gflags keeps the last value of a repeated flag, so `extra_args` override the
-    environment. Raises `ValueError` for a flag that is not `--name[=value]` or
-    that names a port the published manifest has to state.
+    environment. Raises `ValueError` for a flag that is not `--name=value`
+    (booleans are written `--flag=true` or `--flag=false`) or that names a
+    setting the published manifest has to state.
     """
     args = shlex.split(os.environ.get(MASTER_ARGS_ENV, "")) + list(extra_args)
     for arg in args:
-        if not arg.startswith("-"):
+        if not arg.startswith("-") or "=" not in arg:
             raise ValueError(
-                f"mooncake_master flag {arg!r} is not of the form --name=value; "
-                f"check {MASTER_ARGS_ENV} and the launcher's extra arguments"
+                f"mooncake_master flag {arg!r} is not of the form --name=value "
+                f"(write booleans as --flag=true); check {MASTER_ARGS_ENV} and the "
+                "launcher's extra arguments"
             )
         name = arg.lstrip("-").split("=", 1)[0]
         if name in _RESERVED_MASTER_FLAGS:
@@ -487,7 +494,13 @@ def effective_eviction_ratio(eviction_ratio: float, args: Sequence[str]) -> floa
     for arg in args:
         name, sep, value = arg.lstrip("-").partition("=")
         if name == "eviction_ratio" and sep:
-            eviction_ratio = float(value)
+            try:
+                eviction_ratio = float(value)
+            except ValueError:
+                raise ValueError(
+                    f"mooncake_master flag {arg!r}: the eviction ratio must be a decimal "
+                    "number the published manifest can state"
+                ) from None
     return eviction_ratio
 
 
@@ -621,6 +634,8 @@ def running_master(
     placed this process. One is written to `run_dir` either way.
     """
     os.makedirs(run_dir, exist_ok=True)
+    # Checked before launch, so a ratio the manifest cannot state starts nothing.
+    published_ratio = effective_eviction_ratio(eviction_ratio, master_extra_args(extra_args))
     master = _launch_master(
         run_dir,
         rpc_port=rpc_port,
@@ -636,7 +651,7 @@ def running_master(
         protocol=protocol,
         namespace=namespace,
         metrics_port=metrics_port,
-        eviction_ratio=effective_eviction_ratio(eviction_ratio, master_extra_args(extra_args)),
+        eviction_ratio=published_ratio,
     )
     try:
         with _published_manifest(manifest, _manifest_paths(run_dir, pool_file)):

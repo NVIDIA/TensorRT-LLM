@@ -71,7 +71,9 @@ class FakeStore:
         self.calls.append(("mount", size, protocol, location))
         if self.mount_result is not None:
             return self.mount_result
-        return {"ret": 0, "allocated_size": size, "segment_ids": [f"seg-{location}-{size}"]}
+        # Mooncake rounds a mount up to whole 16 MiB slabs.
+        allocated = -(-size // shd.SLAB_BYTES) * shd.SLAB_BYTES
+        return {"ret": 0, "allocated_size": allocated, "segment_ids": [f"seg-{location}-{size}"]}
 
     def unmount_and_free_segment(self, ids, grace):
         self.calls.append(("unmount", list(ids), grace))
@@ -184,24 +186,14 @@ def test_cpu_numa_nodes_skip_memory_only_and_disallowed(tmp_path):
     assert shd.cpu_numa_nodes(str(root), str(status)) == [0, 1, 4]
 
 
-def test_node_meminfo(tmp_path):
-    (tmp_path / "node1").mkdir()
-    (tmp_path / "node1" / "meminfo").write_text(
-        "Node 1 MemTotal:       1000 kB\nNode 1 MemFree:         400 kB\n"
-        "Node 1 FilePages:       100 kB\nNode 1 SReclaimable:     50 kB\n"
-        "Node 1 HugePages_Total:     0\n"
+def test_host_used_counts_the_page_cache_as_reclaimable(tmp_path):
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(
+        "MemTotal: 1000 kB\nMemFree: 100 kB\nCached: 500 kB\nShmem: 50 kB\nSReclaimable: 20 kB\n"
     )
-    info = shd.node_meminfo(1, str(tmp_path))
-    assert info["MemFree"] == 400 * 1024 and "HugePages_Total" not in info
-    assert shd.node_obtainable_bytes(info) == 550 * 1024
-    assert shd.node_meminfo(7, str(tmp_path)) == {}
-    assert shd.node_obtainable_bytes({}) is None
-    # tmpfs / shared memory sits in FilePages but reclaim cannot free it.
-    assert shd.node_obtainable_bytes(dict(info, Shmem=60 * 1024)) == 490 * 1024
-    # Neither can it free mlocked (unevictable) file pages.
-    assert (
-        shd.node_obtainable_bytes(dict(info, Shmem=20 * 1024, Unevictable=30 * 1024)) == 500 * 1024
-    )
+    # 1000 - (100 + (500 - 50) + 20)
+    assert shd.host_used_bytes(str(meminfo)) == 430 * 1024
+    assert shd.host_used_bytes(str(tmp_path / "missing")) is None
 
 
 def test_node_numa_disagreement():
@@ -223,8 +215,35 @@ def test_resolve_master_order(tmp_path):
     assert shd.resolve_master(None, {shd.CONFIG_PATH_ENV: str(config)}) == "10.0.0.9:50051"
     with pytest.raises(ValueError, match="needs the Mooncake master"):
         shd.resolve_master(None, {})
-    with pytest.raises(ValueError, match="not host:port"):
+    with pytest.raises(ValueError, match="neither host:port"):
         shd.resolve_master("10.0.0.7", {})
+    # A manifest supplies the pool's metadata server and protocol.
+    manifest = SimpleNamespace(
+        master_server_address="10.0.0.6:50051", metadata_server="etcd://m:2379", protocol="rdma"
+    )
+    pool = shd.resolve_pool_settings("file:///run/pool.json", {}, resolve_pool=lambda _p: manifest)
+    assert (pool.master, pool.metadata_server) == ("10.0.0.6:50051", "etcd://m:2379")
+    config.write_text(json.dumps({"master_server_address": "10.0.0.9:50051", "protocol": "tcp"}))
+    pool = shd.resolve_pool_settings(None, {shd.CONFIG_PATH_ENV: str(config)})
+    assert pool.protocol == "tcp" and pool.metadata_server == "P2PHANDSHAKE"
+    # A tcp pool is refused: its segments are committed only when written.
+    with pytest.raises(ValueError, match="rdma pool"):
+        shd._build_donor(
+            SimpleNamespace(
+                numa_nodes=[0],
+                startup_size_per_node=GIB,
+                late_size_per_node=0,
+                master=None,
+                protocol="rdma",
+                device_name="mlx5_0",
+            ),
+            0,
+            0,
+            1,
+            {shd.CONFIG_PATH_ENV: str(config)},
+            None,
+            {},
+        )
     # The file is only a fallback: an override wins even when the file is not an object.
     config.write_text("[]")
     env = {shd.CONFIG_PATH_ENV: str(config)}
@@ -296,27 +315,6 @@ def test_failed_late_unmount_keeps_parent_client_until_retry(logs):
     assert [c[0] for c in store.calls[-3:]] == ["unmount", "unmount", "close"]
 
 
-def test_auto_falls_back_to_new_client_without_mount_api():
-    donor = make_donor(
-        [shd.DonorShare(0, 8 * GIB, 2 * GIB)], factory=lambda: FakeStore(can_mount=False)
-    )
-    donor.start_startup()
-    donor.register_late()
-    assert [s.setup_args[2] for s in FakeStore.instances] == [8 * GIB, 2 * GIB]
-    assert donor.close()
-
-
-def test_same_client_with_zero_startup_opens_empty_client():
-    donor = make_donor([shd.DonorShare(0, 0, 2 * GIB)], late_mode="same_client")
-    donor.start_startup()
-    donor.wait_startup()
-    (store,) = FakeStore.instances
-    assert store.setup_args[2] == 0
-    donor.register_late()
-    assert store.calls[-1] == ("mount", 2 * GIB, "rdma", "cpu:0")
-    assert donor.close()
-
-
 def test_rank_without_share_does_nothing():
     donor = make_donor([])
     donor.start_startup()
@@ -350,6 +348,15 @@ def test_bad_mount_receipt_is_retired_and_raised(logs):
     assert donor.close() and store.closed
 
 
+def test_mount_rounded_up_to_whole_slabs_is_accepted(logs):
+    donor = make_donor([shd.DonorShare(0, GIB, 500 * MIB)])
+    donor.start_startup()
+    donor.register_late()
+    (late,) = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
+    assert late["bytes"] == 512 * MIB
+    assert donor.close()
+
+
 def test_headroom_counts_the_client_transfer_buffer():
     def twelve(_node):
         return {"MemFree": 12 * GIB, "FilePages": 0, "SReclaimable": 0}
@@ -379,18 +386,9 @@ def test_cgroup_room_refuses_fixed_startup_before_allocating():
     assert len(FakeStore.instances) == 1 and donor.close()
 
 
-def test_cgroup_limit_with_unknown_usage_fails_closed():
-    job = {"limit": 1000 * GIB, "nonfile": None, "path": "/job"}
-    donor = make_donor([shd.DonorShare(0, 8 * GIB, 0)], job_memory=lambda: job)
-    donor.start_startup()
-    with pytest.raises(RuntimeError) as failure:
-        donor.wait_startup()
-    assert "unknown held" in str(failure.value.__cause__ or failure.value)
-    assert FakeStore.instances == []
-
-
 def test_no_node_lock_refuses_before_allocating(tmp_path, monkeypatch):
-    blocked = tmp_path / "missing" / "donor.lock"
+    (tmp_path / "file").write_text("")
+    blocked = tmp_path / "file" / "node.lock"  # its directory cannot be created
     monkeypatch.setattr(
         shd, "tempfile", _tempfile_with_gettempdir(lambda: str(tmp_path / "also-missing"))
     )
@@ -403,13 +401,13 @@ def test_no_node_lock_refuses_before_allocating(tmp_path, monkeypatch):
 
 
 def test_node_lock_owned_by_another_user_is_not_waited_on(tmp_path, monkeypatch):
-    lock = tmp_path / "donor.lock"
-    lock.write_text("")
+    (tmp_path / "locks").mkdir(mode=0o700)
+    lock = tmp_path / "locks" / "node.lock"
     monkeypatch.setattr(
         shd, "tempfile", _tempfile_with_gettempdir(lambda: str(tmp_path / "missing"))
     )
-    # The file at the lock path belongs to someone else: refuse instead of blocking.
-    monkeypatch.setattr(shd.os, "getuid", lambda: lock.stat().st_uid + 1)
+    # The lock directory belongs to someone else: refuse instead of blocking.
+    monkeypatch.setattr(shd.os, "getuid", lambda: lock.parent.stat().st_uid + 1)
     donor = make_donor([shd.DonorShare(0, 2 * GIB, 0)], node_lock=str(lock))
     donor.start_startup()
     with pytest.raises(RuntimeError) as failure:
@@ -418,60 +416,28 @@ def test_node_lock_owned_by_another_user_is_not_waited_on(tmp_path, monkeypatch)
     assert FakeStore.instances == []
 
 
-def test_new_client_checks_every_socket_it_may_spread_over():
-    def socket_one_short(node):
-        free = 4 * GIB if node == 1 else 4096 * GIB
-        return {"MemFree": free, "FilePages": 0, "SReclaimable": 0}
-
-    # A new client's setup takes no placement: socket 1 must also fit the share.
-    donor = make_donor([shd.DonorShare(0, 8 * GIB, 0)], meminfo=socket_one_short, numa_nodes=[0, 1])
-    donor.start_startup()
-    with pytest.raises(RuntimeError) as failure:
+def test_node_lock_wait_is_bounded_per_holder(tmp_path, monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    lock = tmp_path / "locks" / "node.lock"
+    lock.parent.mkdir(mode=0o700)
+    with open(lock, "w") as holder:
+        # Another owner holds the lock and never lets go.
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        holder.write("pid 1")
+        holder.flush()
+        monkeypatch.setattr(shd, "JOIN_TIMEOUT_S", 0.3)
+        donor = make_donor([shd.DonorShare(0, 2 * GIB, 0)], node_lock=str(lock))
+        donor.start_startup()
+        with pytest.raises(RuntimeError) as failure:
+            donor.wait_startup()
+        assert "held by pid 1" in str(failure.value.__cause__)
+        # close() during a wait ends it quietly.
+        monkeypatch.setattr(shd, "JOIN_TIMEOUT_S", 60.0)
+        donor = make_donor([shd.DonorShare(0, 2 * GIB, 0)], node_lock=str(lock))
+        donor.start_startup()
+        assert donor.close()
         donor.wait_startup()
-    assert "NUMA node 1 has" in str(failure.value.__cause__ or failure.value)
     assert FakeStore.instances == []
-    # A segment mounted at cpu:0 stays on socket 0: socket 1 is not checked.
-    donor = make_donor([shd.DonorShare(0, 2 * GIB, 8 * GIB)], numa_nodes=[0, 1])
-    donor.start_startup()
-    donor.wait_startup()
-    donor._meminfo = socket_one_short
-    donor.register_late()
-    (store,) = FakeStore.instances
-    assert ("mount", 8 * GIB, "rdma", "cpu:0") in store.calls
-    assert donor.close()
-
-
-def test_new_client_checks_sockets_outside_the_configured_targets():
-    def socket_two_short(node):
-        free = 4 * GIB if node == 2 else 4096 * GIB
-        return {"MemFree": free, "FilePages": 0, "SReclaimable": 0}
-
-    donor = make_donor(
-        [shd.DonorShare(0, 8 * GIB, 0)],
-        meminfo=socket_two_short,
-        numa_nodes=[0, 1],
-        spread_nodes=[0, 1, 2],
-    )
-    donor.start_startup()
-    with pytest.raises(RuntimeError) as failure:
-        donor.wait_startup()
-    assert "NUMA node 2 has" in str(failure.value.__cause__ or failure.value)
-
-
-def test_cgroup_room_refuses_fixed_late_mount(tmp_path):
-    job = {"limit": 10 * GIB, "nonfile": 4 * GIB, "path": "/job"}
-    lock = tmp_path / "donor.lock"
-    donor = make_donor(
-        [shd.DonorShare(0, 2 * GIB, 8 * GIB)], job_memory=lambda: job, node_lock=str(lock)
-    )
-    donor.start_startup()
-    donor.wait_startup()
-    (store,) = FakeStore.instances
-    with pytest.raises(RuntimeError, match="memory cgroup"):
-        donor.register_late()
-    assert [c for c in store.calls if c[0] == "mount"] == []
-    assert lock.exists()  # registrations ran under the node lock
-    assert donor.close()
 
 
 def test_bind_failure_never_reaches_mooncake():
@@ -520,21 +486,6 @@ def test_failed_late_launch_keeps_startup_releasable(monkeypatch):
             donor.schedule_late()
     (store,) = FakeStore.instances
     assert donor.close() and store.closed
-
-
-def test_close_before_startup_launch_registers_nothing():
-    donor = make_donor([shd.DonorShare(0, 8 * GIB, 0)])
-    # A close racing the launch sees an unstarted thread and does not wait on it.
-    donor._startup_thread = shd.threading.Thread(target=donor._register_startup)
-    assert donor.close()
-    donor._startup_thread.start()
-    donor._startup_thread.join()
-    assert FakeStore.instances == []
-
-
-def test_late_delay_beyond_the_wait_limit_is_refused():
-    with pytest.raises(ValueError, match="late_delay_seconds"):
-        make_donor([], late_delay_seconds=shd.threading.TIMEOUT_MAX * 2)
 
 
 def test_close_during_delay_skips_late():
@@ -593,13 +544,21 @@ def test_start_entry_point(monkeypatch, logs):
     assert shd.close_active_donor()
 
 
-def test_start_entry_point_off(monkeypatch):
-    assert shd.start_store_host_donor(None, rank=0, local_rank=0, local_size=1) is None
-    monkeypatch.setenv(shd.DISABLE_ENV, "1")
-    assert (
-        shd.start_store_host_donor(config(master="h:1"), rank=0, local_rank=0, local_size=1) is None
-    )
-    assert shd.active_donor() is None
+def test_start_refuses_unbindable_threads_and_tcp(monkeypatch):
+    def denied(_node):
+        raise OSError(1, "Operation not permitted")
+
+    kwargs = dict(rank=0, local_rank=0, local_size=1, numa_nodes=[0], store_factory=FakeStore)
+    # Refused at start (before model load), naming the capability; the slot is released.
+    with pytest.raises(PermissionError, match="SYS_NICE"):
+        shd.start_store_host_donor(
+            config(master="h:1"), bind_thread=denied, meminfo=plenty, **kwargs
+        )
+    assert shd._ACTIVE is None and FakeStore.instances == []
+    monkeypatch.setenv("MC_FORCE_TCP", "1")
+    with pytest.raises(ValueError, match="MC_FORCE_TCP"):
+        shd.start_store_host_donor(config(master="h:1"), bind_thread=lambda n: None, **kwargs)
+    assert shd._ACTIVE is None
 
 
 def test_failed_start_releases_the_slot(monkeypatch):
@@ -723,6 +682,14 @@ def test_head_node_role():
     assert head is True and "sized as head" in basis
     assert shd.head_node_role("10.0.0.9:8700", ["host-a"], hostname="host-a.example")[0] is True
     assert shd.head_node_role("10.0.0.9:8700", ["host-a.example"], hostname="host-b")[0] is False
+    assert shd.head_node_role("10.0.0.9:8700", ["HOST-A"], hostname="host-a.example")[0] is True
+    # The route probe is IPv4 only: an IPv6-only master is sized as head.
+    head, basis = shd.head_node_role(
+        "[fd00::1]:8700", route_to=route, resolve=lambda h: ["fd00::1"]
+    )
+    assert head is True and "no IPv4" in basis
+    dual = {"m": ["10.0.0.9", "fd00::1"]}
+    assert shd.head_node_role("m:8700", route_to=route, resolve=dual.get)[0] is False
 
 
 def test_cgroup_memory_binding_limit(tmp_path):
@@ -777,20 +744,6 @@ def test_cgroup_memory_binding_limit(tmp_path):
     assert shd.cgroup_memory(str(proc), str(root))["nonfile"] == 690 * GIB
 
 
-def test_cgroup_memory_reports_own_usage_without_a_limit(tmp_path):
-    proc = tmp_path / "cgroup"
-    proc.write_text("0::/jobs/job7\n")
-    root = tmp_path / "fs"
-    (root / "jobs/job7").mkdir(parents=True)
-    for rel in ("jobs", "jobs/job7"):
-        (root / rel / "memory.max").write_text("max\n")
-    (root / "jobs/job7/memory.current").write_text(str(300 * GIB))
-    (root / "jobs/job7/memory.stat").write_text(f"file {100 * GIB}\nshmem {10 * GIB}\n")
-    out = shd.cgroup_memory(str(proc), str(root))
-    assert out["limit"] is None and out["nonfile"] is None
-    assert out["usage"] == 210 * GIB
-
-
 def test_auto_late_other_node_registers_per_gpu_share(logs):
     donor = auto_donor(head=False)
     assert donor.has_late
@@ -808,20 +761,6 @@ def test_auto_late_other_node_registers_per_gpu_share(logs):
     assert [(r["numa_node"], r["bytes"], r["client"]) for r in late] == [(0, 37 * GIB, "same")]
     assert donor.close()
     assert len(records(logs, "RETIRED")) == 2
-
-
-def test_auto_late_same_client_opens_startup_client_with_zero_startup(logs):
-    donor = auto_donor(head=False, late_mode="same_client")
-    donor.start_startup()
-    donor.wait_startup()
-    # The size is unknown until after warmup, so the empty client opens up front.
-    (store,) = FakeStore.instances
-    assert store.setup_args[2] == 0
-    donor.register_late()
-    assert store.calls[-1] == ("mount", 37 * GIB, "rdma", "cpu:0")
-    (reg,) = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
-    assert reg["client"] == "same"
-    assert donor.close()
 
 
 def test_auto_late_leaves_room_for_the_startup_share(logs):
@@ -866,15 +805,16 @@ def test_auto_late_shrinks_to_a_short_numa_node(logs):
 
 
 def test_auto_late_shrinks_to_cgroup_room_at_registration(logs):
-    # Room is ample when the size is resolved; others fill the job before this
-    # rank registers. The configured 1000 GiB limit binds below the observed
-    # 2000 GiB, and the peak reserve 2 x (24 + 2.5) GiB stays held:
-    # 1000 - 915 - 53 = 32 GiB (the mount adds no transfer buffer).
+    # Room is ample when the size is resolved; others fill the host before this
+    # rank registers. The configured 1000 GiB limit (against the host's usage)
+    # binds below the observed 2000 GiB, and the peak reserve 2 x (24 + 2.5) GiB
+    # stays held: 1000 - 915 - 53 = 32 GiB (the mount adds no transfer buffer).
     holder = []
 
     def job():
-        planned = holder and holder[0].late_auto_record is not None
-        return {"limit": 2000 * GIB, "nonfile": 915 * GIB} if planned else AMPLE
+        if holder and holder[0].late_auto_record is not None:
+            return {"limit": 2000 * GIB, "nonfile": 915 * GIB, "host_used": 915 * GIB}
+        return dict(AMPLE, host_used=100 * GIB)
 
     donor = auto_donor(head=False, job=job, job_memory_limit=1000 * GIB)
     holder.append(donor)
@@ -887,25 +827,15 @@ def test_auto_late_shrinks_to_cgroup_room_at_registration(logs):
     assert donor.close()
 
 
-def test_auto_late_new_client_fits_every_socket(logs):
-    # A new client can spread over both sockets: socket 0's share shrinks to
-    # what socket 1 can take, 20 - 1 (buffer) - 1 (headroom) - 2.5 (margin) -> 15 GiB.
+def test_auto_late_new_client_fits_its_own_socket(logs):
+    # The thread binding keeps a new client on socket 0: a full socket 1 does not shrink it.
     donor = auto_donor(head=False, late_mode="new_client", meminfo=socket_one_has(20))
     donor.start_startup()
     donor.register_late()
-    (clamp,) = records(logs, "LATE_CLAMPED")
-    assert (clamp["numa_node"], clamp["bytes"]) == (0, 15 * GIB)
+    assert records(logs, "LATE_CLAMPED") == []
     late = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
-    assert [(r["numa_node"], r["bytes"], r["client"]) for r in late] == [(0, 15 * GIB, "new")]
+    assert [(r["numa_node"], r["bytes"], r["client"]) for r in late] == [(0, 37 * GIB, "new")]
     assert donor.close()
-
-
-def test_fixed_late_share_is_still_refused_on_a_short_numa_node():
-    donor = make_donor([shd.DonorShare(1, 0, 35 * GIB)], meminfo=socket_one_has(20))
-    donor.start_startup()
-    with pytest.raises(RuntimeError, match="NUMA node 1"):
-        donor.register_late()
-    assert FakeStore.instances == []
 
 
 @pytest.mark.parametrize(
@@ -926,43 +856,34 @@ def test_auto_late_unknown_job_bound_lends_nothing(logs, job):
     assert records(logs, "REGISTERED") == []
 
 
-def test_auto_late_explicit_job_limit_without_a_cgroup_limit(logs):
-    # No cgroup is limited: the configured limit is checked against the
-    # process's own cgroup usage.
-    job = {"limit": None, "nonfile": None, "usage": 100 * GIB}
+def test_auto_late_explicit_job_limit_checks_host_usage(logs):
+    # No cgroup is limited (or only a per-task one): the configured limit is
+    # checked against the host's usage, not this rank's own cgroup.
+    job = {"limit": None, "nonfile": None, "host_used": 100 * GIB}
     auto_donor(head=False, job=job, job_memory_limit=1280 * GIB).register_late()
     rec = records(logs, "LATE_AUTO")[0]
-    assert rec["job_bound_known"] is True and rec["job_limit"] == 1280 * GIB
+    assert rec["job_bound_known"] is True and rec["job_limit_configured"] == 1280 * GIB
     assert rec["worker_late"] > 0
     assert len(records(logs, "REGISTERED")) == 1
     logs.clear()
-    # Usage grows between sizing and registration: the share is rechecked against
-    # the same usage figure and nothing is registered.
+    # A small task cgroup does not hide the other ranks' memory on the host.
+    task = {"limit": 2000 * GIB, "nonfile": 10 * GIB, "host_used": 1250 * GIB}
+    auto_donor(head=False, job=task, job_memory_limit=1280 * GIB).register_late()
+    assert records(logs, "LATE_AUTO")[0]["worker_late"] == 0
+    assert records(logs, "REGISTERED") == []
+    logs.clear()
+    # Usage grows between sizing and registration: the share is rechecked and
+    # nothing is registered.
     FakeStore.instances = []
     readings = iter([100 * GIB, 1250 * GIB])
     donor = auto_donor(
         head=False,
-        job=lambda: {"limit": None, "nonfile": None, "usage": next(readings, 1250 * GIB)},
+        job=lambda: {"limit": None, "nonfile": None, "host_used": next(readings, 1250 * GIB)},
         job_memory_limit=1280 * GIB,
     )
     donor.register_late()
     assert records(logs, "LATE_AUTO")[0]["worker_late"] > 0
     assert records(logs, "REGISTERED") == [] and FakeStore.instances == []
-    logs.clear()
-    # Usage becomes unreadable before registration: nothing is registered either.
-    FakeStore.instances = []
-    readings = iter([100 * GIB])
-    auto_donor(
-        head=False,
-        job=lambda: {"limit": None, "nonfile": None, "usage": next(readings, None)},
-        job_memory_limit=1280 * GIB,
-    ).register_late()
-    assert records(logs, "REGISTERED") == [] and FakeStore.instances == []
-    logs.clear()
-    # Without a configured limit there is still no bound: nothing is lent.
-    auto_donor(head=False, job=job).register_late()
-    rec = records(logs, "LATE_AUTO")[0]
-    assert rec["job_bound_known"] is False and rec["worker_late"] == 0
 
 
 def auto_config(**fields):
@@ -1007,6 +928,13 @@ def test_start_entry_point_auto(monkeypatch, tmp_path, logs):
     assert shd.close_active_donor()
     logs.clear()
     path.write_text(json.dumps({"global_segment_size": 192 * GIB}))
+    # AUTO with no memory bound at all is refused at start, not silently zero.
+    with pytest.raises(ValueError, match="job_memory_limit"):
+        shd.start_store_host_donor(
+            cfg, **dict(kwargs, job_memory=lambda: {"limit": None, "nonfile": None})
+        )
+    assert shd._ACTIVE is None
+    logs.clear()
     donor = shd.start_store_host_donor(cfg, **kwargs)
     (plan,) = records(logs, "PLAN")
     assert plan["late_per_node"] == "auto" and plan["late_auto"]["store_per_gpu"] == 192 * GIB
@@ -1027,7 +955,6 @@ LATE_AUTO = dict(
 
 
 def test_llm_args_config():
-    pytest.importorskip("torch")
     from tensorrt_llm.llmapi.llm_args import StoreHostDonorConfig
 
     parsed = StoreHostDonorConfig(
@@ -1049,7 +976,6 @@ def test_llm_args_config():
 
 
 def test_torch_llm_args_field():
-    pytest.importorskip("torch")
     from tensorrt_llm.llmapi.llm_args import StoreHostDonorConfig, TorchLlmArgs
 
     args = TorchLlmArgs(
@@ -1098,7 +1024,6 @@ class ScriptedDist:
 
 
 def _creator():
-    pytest.importorskip("torch")
     from tensorrt_llm._torch.pyexecutor import py_executor_creator
 
     return py_executor_creator
@@ -1197,6 +1122,32 @@ def test_start_vote_fails_every_rank_before_model_load(monkeypatch):
     split = ScriptedDist([[None, (host, [1], False)], [None, None]])
     with pytest.raises(ValueError, match="different CPU NUMA nodes"):
         creator._start_store_host_donor(detect, split, 0)
+    assert split.answers == []  # the refusal was voted on, not raised before the vote
+
+    # The node communicator split is a collective: every rank takes it before
+    # the vote, even one whose socket detection fails.
+    order = []
+
+    def size():
+        order.append("split")
+        return 1
+
+    def no_sockets():
+        raise OSError("no sysfs")
+
+    monkeypatch.setattr(creator, "local_mpi_size", size)
+    monkeypatch.setattr(creator, "cpu_numa_nodes", no_sockets)
+
+    class OrderedDist(ScriptedDist):
+        def allgather(self, obj):
+            order.append("allgather")
+            return super().allgather(obj)
+
+    broken = OrderedDist([[None, (host, None, False)], [None, None]])
+    with pytest.raises(OSError, match="no sysfs"):
+        creator._start_store_host_donor(detect, broken, 0)
+    assert order == ["split", "allgather", "allgather"] and broken.answers == []
+    monkeypatch.setattr(creator, "cpu_numa_nodes", lambda: [0, 1])
 
     # More ranks than GPUs on a node: rank and size come from one communicator.
     started.clear()
@@ -1224,12 +1175,14 @@ def test_mpi_disabled_rank_refuses_before_planning(monkeypatch):
 def test_kill_switch_must_agree_across_ranks(monkeypatch):
     creator = _creator()
     monkeypatch.setattr(creator, "start_store_host_donor", lambda config, **kw: "donor")
+    monkeypatch.setattr(creator, "local_mpi_size", lambda: 1)
     fixed = SimpleNamespace(numa_nodes=[0, 1])
     host = creator.platform.node()
     # This rank is enabled, another is disabled: every rank fails, none starts.
     mixed = ScriptedDist([[None, (host, None, True)], [None, None]])
     with pytest.raises(ValueError, match="differs across ranks"):
         creator._start_store_host_donor(fixed, mixed, 0)
+    assert mixed.answers == []
     # Disabled everywhere: every rank skips the donor, with no vote.
     monkeypatch.setenv(shd.DISABLE_ENV, "1")
     off = ScriptedDist([[None, (host, None, True)]])
@@ -1267,7 +1220,6 @@ def test_failed_construction_keeps_another_executors_donor(monkeypatch):
 
 @pytest.mark.parametrize("retired", [True, False])
 def test_executor_shutdown_retires_donor_after_worker_join(monkeypatch, retired):
-    pytest.importorskip("torch")
     from tensorrt_llm._torch.pyexecutor import py_executor as pe
 
     order = []

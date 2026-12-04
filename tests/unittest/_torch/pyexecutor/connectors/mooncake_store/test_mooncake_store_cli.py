@@ -304,7 +304,8 @@ def test_the_launched_master_gets_the_environment_flags_then_the_given_ones(monk
 
 
 @pytest.mark.parametrize(
-    "flag", ["--port=1", "--rpc_port=1", "-metrics_port=1", "eviction_ratio=0.1"]
+    "flag",
+    ["--port=1", "--rpc_port=1", "-metrics_port=1", "eviction_ratio=0.1", "--flagfile=f", "--v"],
 )
 def test_a_pass_through_flag_cannot_move_a_published_port_or_be_bare(monkeypatch, flag):
     monkeypatch.delenv(master_module.MASTER_ARGS_ENV, raising=False)
@@ -320,6 +321,9 @@ def test_the_published_eviction_ratio_is_the_one_the_master_runs_with(monkeypatc
     args = master_module.master_extra_args(["--eviction_ratio=0.1"])
     assert master_module.effective_eviction_ratio(0.05, args) == 0.1
     assert master_module.effective_eviction_ratio(0.05, []) == 0.05
+    # A ratio the manifest cannot state is refused (before any launch).
+    with pytest.raises(ValueError, match="decimal number"):
+        master_module.effective_eviction_ratio(0.05, ["--eviction_ratio=0x1p-4"])
 
 
 def test_a_signal_right_after_publication_still_removes_the_ready_file(monkeypatch, tmp_path):
@@ -568,6 +572,16 @@ def test_the_donor_refuses_a_donation_the_node_cannot_back(
     assert not ready.exists()
 
 
+def test_the_donor_refuses_a_tcp_pool(pool_manifest, mooncake_binding, ample_host_memory):
+    # A tcp segment is committed only when written, so no budget check could hold.
+    manifest = json.loads(pool_manifest.read_text())
+    pool_manifest.write_text(json.dumps(dict(manifest, protocol="tcp")))
+    with pytest.raises(ValueError, match="rdma pool"):
+        with donor_module.donate_segment(f"file://{pool_manifest}", 1024**3):
+            pass
+    assert mooncake_binding == []
+
+
 def test_a_failed_setup_lends_nothing(
     tmp_path, monkeypatch, pool_manifest, mooncake_binding, ample_host_memory
 ):
@@ -622,17 +636,12 @@ def test_a_failed_close_is_not_reported_as_a_withdrawal(
 ):
     store_class = sys.modules["mooncake.store"].MooncakeDistributedStore
 
-    def broken_close(self):
-        raise OSError("close failed")
-
-    monkeypatch.setattr(store_class, "close", broken_close)
+    # The binding reports a failed close by its status, not by raising.
+    monkeypatch.setattr(store_class, "close", lambda self: -1)
     log = RecordingLogger()
     monkeypatch.setattr(donor_module, "logger", log)
-    with pytest.raises(OSError, match="close failed"):
-        with donor_module.donate_segment(
-            f"file://{pool_manifest}", 1024**3, local_hostname="10.0.0.9"
-        ):
-            pass
+    with donor_module.donate_segment(f"file://{pool_manifest}", 1024**3, local_hostname="10.0.0.9"):
+        pass
     assert not any("withdrew" in line for _, line in log.lines)
     assert any(level == "error" and "may still count" in line for level, line in log.lines)
 

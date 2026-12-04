@@ -22,13 +22,16 @@ Configured by ``store_host_donor`` in the LLM args, so it works the same under
     store_host_donor:
       startup_size_per_node: 512GiB    # mounted while the model loads
       late_size_per_node: 64GiB        # mounted after warmup
-      # master: host:port              # default: $MOONCAKE_MASTER
+      # master: host:port or file://<manifest>  # default: $MOONCAKE_MASTER
 
-Each node's sizes are split evenly over its CPU NUMA nodes ("sockets"). One
-rank per socket owns that socket's share: it opens a Mooncake client whose
-segment memory is bound to the socket (``MPOL_BIND`` on the registering
-thread, which Mooncake honours when it places the segment) and keeps it until
-the executor shuts down. No CUDA memory is involved and no KV cache is
+Each server splits the per-node sizes evenly over the node's CPU NUMA nodes
+("sockets") and its own ranks there, so every server on a node lends them.
+One of its ranks per socket owns that socket's share: it opens a Mooncake
+client whose segment memory is bound to the socket (``MPOL_BIND`` on the
+registering thread, which Mooncake honours when it places the segment; in a
+container this needs ``--cap-add SYS_NICE``) and keeps it until the executor
+shuts down. Only rdma pools are joined: a tcp segment is committed only when
+the pool writes it, so no room check before registration could hold. No CUDA memory is involved and no KV cache is
 registered, so a connector-free server stays connector-free, and a server
 that also runs the ``mooncake-store`` connector keeps its connector client
 separate.
@@ -37,7 +40,8 @@ Timing:
 
 * startup portion: registered on a background thread from the moment the
   executor's process group exists, overlapping model load. It is joined
-  before the late portion, so a failure fails executor creation.
+  before the KV connector and the KV cache size host memory, so a failure
+  fails executor creation.
 * late portion: registered after the final executor finished warmup (all CUDA
   graphs captured) on every rank. With ``late_delay_seconds == 0`` it is
   registered before the worker loop starts; otherwise a background thread
@@ -53,9 +57,11 @@ host memory budget instead (``late_auto``)::
       process_peak_per_gpu: 24GiB       # nodes without the frontend
       head_process_peak_per_gpu: 48GiB  # the head (frontend) node
 
-Each GPU then lends ``max(0, budget - store - peak - margin)``, with the head
-node's peak where the pool master runs (or on ``head_hosts``), cut to what the
-job's memory limit leaves and rounded down per NUMA node. A node whose role
+Each GPU then lends ``max(0, budget - store - peak - margin - startup)``, with
+the head node's peak where the pool master runs (or on ``head_hosts``), cut to
+what the job's memory bound leaves and rounded down per NUMA node. The bound is
+the cgroup v2 limit above the process and ``late_auto.job_memory_limit``
+(checked against the host's usage); with neither, the donor refuses to start. A node whose role
 cannot be determined is sized as a head node. The computed size is logged as
 one ``STORE_HOST_DONOR_LATE_AUTO`` line per rank.
 
@@ -67,15 +73,17 @@ release one ``STORE_HOST_DONOR_RETIRED`` line.
 import atexit
 import contextlib
 import ctypes
+import errno
 import json
 import os
 import platform
 import socket
+import stat
 import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
 from tensorrt_llm.logger import logger
 
@@ -96,7 +104,10 @@ __all__ = [
     "late_auto_per_gpu",
     "node_numa_disagreement",
     "plan_shares",
+    "PoolSettings",
+    "host_used_bytes",
     "resolve_master",
+    "resolve_pool_settings",
     "start_store_host_donor",
 ]
 
@@ -112,16 +123,31 @@ METADATA_SERVER = "P2PHANDSHAKE"
 LOG_TAG = "STORE_HOST_DONOR"
 
 _GIB = 1 << 30
+#: Mooncake 0.3.14 rounds every mounted segment up to whole 16 MiB slabs
+#: (``Slab::kSize`` in mooncake-store).
+SLAB_BYTES = 16 << 20
 #: Kept free on a socket beyond the share, so a bound allocation is refused
 #: here instead of invoking the OOM killer inside the bound node.
 NODE_HEADROOM_BYTES = 1 << 30
 # Node-local lock that serializes the room check and the allocation of every
-# owner on a node, so two sockets' owners never both count the same room.
-# Per user, so another user's file at this path cannot hold this user's owners.
-NODE_LOCK_PATH = f"/dev/shm/trtllm-store-host-donor-{getattr(os, 'getuid', lambda: 0)()}.lock"  # nosec B108
+# owner on a node, so two sockets' owners never both count the same room. It
+# lives in a per-user 0700 directory, so no other account can open (and hold) it.
+NODE_LOCK_DIR = f"/dev/shm/trtllm-store-host-donor-{getattr(os, 'getuid', lambda: 0)()}"  # nosec B108
+NODE_LOCK_PATH = os.path.join(NODE_LOCK_DIR, "node.lock")
 _DEFAULT_LOCK = object()
-#: Seconds `close` waits for a registration still in flight.
+#: Seconds `close` waits for a registration still in flight, and the longest
+#: one holder may keep the node lock before a waiter gives up.
 JOIN_TIMEOUT_S = 900.0
+_LOCK_POLL_S = 0.2
+_LOCK_LOG_S = 30.0
+#: Environment variables that make Mooncake register over TCP, whose segments
+#: are committed only when the pool writes them, so no check here could hold.
+_TCP_ENVS = ("MC_FORCE_TCP", "MC_MS_AUTO_DISC")
+
+
+class _Stopped(Exception):
+    """The donor was closed while a registration waited; not a failure."""
+
 
 _MPOL_BIND = 2
 _MPOL_MODE_MASK = 0xFF
@@ -295,10 +321,11 @@ def head_node_role(
     loopback address. When that cannot be determined the node counts as a head
     node, the smaller donation.
     """
-    hostname = socket.gethostname() if hostname is None else hostname
+    hostname = (socket.gethostname() if hostname is None else hostname).lower()
     if head_hosts:
         names = {hostname, hostname.split(".", 1)[0]}
-        wanted = set(head_hosts) | {h.split(".", 1)[0] for h in head_hosts}
+        configured = {h.lower() for h in head_hosts}
+        wanted = configured | {h.split(".", 1)[0] for h in configured}
         return bool(names & wanted), "head_hosts"
     if route_to is None:
         from .connectors.mooncake_store.config import local_address as route_to
@@ -317,6 +344,10 @@ def head_node_role(
         return True, "unknown (master did not resolve); sized as head"
     if any(a.startswith("127.") or a == "::1" for a in addresses):
         return True, "master is loopback"
+    # The route probe is IPv4 only, so only IPv4 addresses can be matched.
+    addresses = [a for a in addresses if ":" not in a]
+    if not addresses:
+        return True, "unknown (master has no IPv4 address); sized as head"
     if local in addresses:
         return True, f"master {host} is local ({local})"
     return False, f"master {host} is remote (local {local})"
@@ -347,11 +378,9 @@ def cgroup_memory(
     Returns that cgroup's ``limit`` and ``nonfile`` usage, so that
     ``limit - nonfile`` is the room. ``{"limit": None, ...}`` when no cgroup
     v2 limit is set; ``nonfile`` is None when any limited cgroup's usage is
-    unreadable. ``usage`` is the same figure for this process's own cgroup
-    when no cgroup is limited (None otherwise or when unreadable), so that a
-    configured job limit can still be checked against it.
+    unreadable, and ``path`` then names the cgroup that could not be read.
     """
-    out: Dict[str, Any] = {"limit": None, "nonfile": None, "path": None, "usage": None}
+    out: Dict[str, Any] = {"limit": None, "nonfile": None, "path": None}
     try:
         with open(proc_cgroup) as handle:
             path = next(
@@ -373,17 +402,16 @@ def cgroup_memory(
         if text.isdigit():
             limited.append((int(text), directory))
     if not limited:
+        return out
+    levels = []
+    for limit, directory in limited:
         try:
-            out["usage"] = _cgroup_nonfile(os.path.join(root, *parts))
+            levels.append((limit, directory, _cgroup_nonfile(directory)))
         except (OSError, ValueError):
-            pass
-        return out
-    try:
-        levels = [(limit, directory, _cgroup_nonfile(directory)) for limit, directory in limited]
-    except (OSError, ValueError):
-        # Unknown usage at any limited level: report the tightest limit only.
-        out["limit"], out["path"] = min(limited)
-        return out
+            # Unknown usage at any limited level: report the tightest limit
+            # and the cgroup that could not be read.
+            out["limit"], out["path"] = min(limited)[0], directory
+            return out
     limit, directory, nonfile = min(levels, key=lambda level: level[0] - level[2])
     out.update(limit=limit, path=directory, nonfile=nonfile)
     return out
@@ -404,56 +432,153 @@ def _segment_name(store: Any, hostname: str) -> str:
     return hostname
 
 
-def _default_job_memory() -> Dict[str, Any]:
-    return cgroup_memory()
+def host_used_bytes(path: str = "/proc/meminfo") -> Optional[int]:
+    """Memory in use on the whole host that reclaim cannot free, or None.
 
-
-def _job_bound(
-    job: Mapping[str, Any], configured: Optional[int]
-) -> "tuple[Optional[int], Optional[int]]":
-    """(limit, usage) an AUTO late size is checked against.
-
-    A configured limit can only tighten the observed cgroup limit. When no
-    cgroup is limited, a configured limit is checked against the usage of
-    this process's own cgroup. Usage is None when it cannot be read.
+    ``/proc/meminfo`` is not namespaced, so inside a container this is still
+    the host's figure: it counts every process on the node and errs toward
+    lending less.
     """
-    observed = job.get("limit")
-    limits = [v for v in (observed, configured) if v is not None]
-    limit = min(limits) if limits else None
-    nonfile = job.get("nonfile")
-    if nonfile is None and observed is None:
-        nonfile = job.get("usage")
-    return limit, nonfile
+    info = {}
+    try:
+        with open(path) as handle:
+            for line in handle:
+                # "MemFree:   123456 kB"
+                parts = line.split()
+                if len(parts) == 3 and parts[2] == "kB":
+                    info[parts[0].rstrip(":")] = int(parts[1]) * 1024
+    except (OSError, ValueError):
+        return None
+    # The host file names the page cache "Cached"; a NUMA node's names it "FilePages".
+    info.setdefault("FilePages", info.get("Cached", 0))
+    obtainable = node_obtainable_bytes(info)
+    if "MemTotal" not in info or obtainable is None:
+        return None
+    return max(0, info["MemTotal"] - obtainable)
 
 
-def resolve_master(configured: Optional[str], environ: Optional[Mapping[str, str]] = None) -> str:
-    """The master's ``host:port``: config, then ``$MOONCAKE_MASTER``, then the
-    ``master_server_address`` of ``$MOONCAKE_CONFIG_PATH``."""
+def _default_job_memory() -> Dict[str, Any]:
+    return dict(cgroup_memory(), host_used=host_used_bytes())
+
+
+@dataclass
+class _JobBound:
+    """The room an AUTO late size is checked against."""
+
+    #: Smallest (limit - usage) over the bounds that apply; None when no bound
+    #: applies or one's usage is unreadable.
+    room: Optional[int]
+    #: Some bound applies (a cgroup limit or a configured job limit).
+    limited: bool
+    #: What could not be read, when ``limited`` and ``room`` is None.
+    unreadable: Optional[str]
+    record: Dict[str, Any]
+
+
+def _job_bound(job: Mapping[str, Any], configured: Optional[int]) -> _JobBound:
+    """The bounds an AUTO late size must fit under.
+
+    The observed cgroup limit is checked against that cgroup's usage, and a
+    configured ``job_memory_limit`` against the host's usage: a per-task
+    cgroup under srun holds this rank only, while the job limit covers the
+    whole node.
+    """
+    observed, nonfile, host_used = job.get("limit"), job.get("nonfile"), job.get("host_used")
+    record = {
+        "job_limit_observed": observed,
+        "job_nonfile_now": nonfile,
+        "job_limit_configured": configured,
+        "host_used_now": host_used,
+    }
+    rooms, unreadable = [], None
+    if observed is not None:
+        if nonfile is None:
+            unreadable = f"the usage of memory cgroup {job.get('path')}"
+        else:
+            rooms.append(observed - nonfile)
+    if configured is not None:
+        if host_used is None:
+            unreadable = unreadable or "the host's memory usage (/proc/meminfo)"
+        else:
+            rooms.append(configured - host_used)
+    limited = observed is not None or configured is not None
+    room = min(rooms) if rooms and unreadable is None else None
+    record["job_room_raw"] = room
+    return _JobBound(room=room, limited=limited, unreadable=unreadable, record=record)
+
+
+@dataclass
+class PoolSettings:
+    """What this donor must agree on with the rest of the pool."""
+
+    master: str
+    metadata_server: str = METADATA_SERVER
+    protocol: str = "rdma"
+    source: str = ""
+
+
+def resolve_pool_settings(
+    configured: Optional[str],
+    environ: Optional[Mapping[str, str]] = None,
+    resolve_pool: Optional[Callable[[str], Any]] = None,
+) -> PoolSettings:
+    """The pool to join: config, then ``$MOONCAKE_MASTER``, then
+    ``$MOONCAKE_CONFIG_PATH``.
+
+    A ``file://<manifest>`` (as ``mooncake_store.pool`` takes) supplies the
+    master, metadata server and protocol the pool published; the config file
+    supplies its own; a bare ``host:port`` takes the defaults, as the
+    connector's bare form does.
+    """
     environ = os.environ if environ is None else environ
     candidates: List[tuple] = [
-        ("store_host_donor.master", configured),
-        (MASTER_ENV, environ.get(MASTER_ENV)),
+        ("store_host_donor.master", configured, None),
+        (MASTER_ENV, environ.get(MASTER_ENV), None),
     ]
     path = environ.get(CONFIG_PATH_ENV)
-    if path and not any(value for _, value in candidates):
+    if path and not any(value for _, value, _ in candidates):
         try:
             with open(path) as handle:
                 document = json.load(handle)
             if not isinstance(document, dict):
                 raise ValueError(f"top-level value is {type(document).__name__}, not an object")
-            candidates.append((path, document.get("master_server_address")))
+            candidates.append((path, document.get("master_server_address"), document))
         except (OSError, ValueError) as error:
             logger.warning(f"{LOG_TAG}: cannot read {CONFIG_PATH_ENV}={path}: {error}")
-    for source, value in candidates:
-        if value:
-            host, separator, port = str(value).rpartition(":")
-            if not separator or not host or not port.isdigit():
-                raise ValueError(f"{LOG_TAG}: master {value!r} from {source} is not host:port")
-            return str(value)
+    for source, value, document in candidates:
+        if not value:
+            continue
+        value = str(value)
+        if value.startswith("file://"):
+            if resolve_pool is None:
+                from .connectors.mooncake_store.master import resolve_pool
+            manifest = resolve_pool(value)
+            return PoolSettings(
+                master=manifest.master_server_address,
+                metadata_server=manifest.metadata_server,
+                protocol=manifest.protocol,
+                source=value,
+            )
+        host, separator, port = value.rpartition(":")
+        if not separator or not host or not port.isdigit():
+            raise ValueError(
+                f"{LOG_TAG}: master {value!r} from {source} is neither host:port "
+                "nor file://<manifest>"
+            )
+        settings = PoolSettings(master=value, source=source)
+        if document is not None:
+            settings.metadata_server = str(document.get("metadata_server") or METADATA_SERVER)
+            settings.protocol = str(document.get("protocol") or "rdma")
+        return settings
     raise ValueError(
         "store_host_donor needs the Mooncake master: set store_host_donor.master, "
         f"or export {MASTER_ENV}=host:port (or {CONFIG_PATH_ENV}) for the workers."
     )
+
+
+def resolve_master(configured: Optional[str], environ: Optional[Mapping[str, str]] = None) -> str:
+    """The master's ``host:port``; see `resolve_pool_settings`."""
+    return resolve_pool_settings(configured, environ).master
 
 
 # --------------------------------------------------------------------------
@@ -485,9 +610,9 @@ class _MemPolicy:
             )
             != 0
         ):
-            errno = ctypes.get_errno()
+            code = ctypes.get_errno()
             raise OSError(
-                errno, f"{LOG_TAG}: set_mempolicy(MPOL_BIND, node {node}): {os.strerror(errno)}"
+                code, f"{LOG_TAG}: set_mempolicy(MPOL_BIND, node {node}): {os.strerror(code)}"
             )
 
     def current(self) -> tuple:
@@ -505,8 +630,8 @@ class _MemPolicy:
             )
             != 0
         ):
-            errno = ctypes.get_errno()
-            raise OSError(errno, f"{LOG_TAG}: get_mempolicy: {os.strerror(errno)}")
+            code = ctypes.get_errno()
+            raise OSError(code, f"{LOG_TAG}: get_mempolicy: {os.strerror(code)}")
         nodes = [n for n in range(_MASK_WORDS * width) if mask[n // width] & (1 << (n % width))]
         return mode.value & _MPOL_MODE_MASK, nodes
 
@@ -569,7 +694,7 @@ def _default_store_factory():
         from mooncake.store import MooncakeDistributedStore
     except ImportError as error:
         raise ImportError(
-            "store_host_donor needs the Mooncake Python bindings (mooncake-transfer-engine)"
+            "store_host_donor needs the Mooncake Python bindings (mooncake-transfer-engine-cuda13)"
         ) from error
     return MooncakeDistributedStore()
 
@@ -598,6 +723,7 @@ class StoreHostDonor:
         local_rank: int,
         local_size: int,
         protocol: str = "rdma",
+        metadata_server: str = METADATA_SERVER,
         device_name: str = "",
         local_buffer_size: int = _GIB,
         local_hostname: Optional[str] = None,
@@ -606,7 +732,6 @@ class StoreHostDonor:
         late_auto: Optional[LateAuto] = None,
         startup_per_node: int = 0,
         numa_nodes: Sequence[int] = (),
-        spread_nodes: Sequence[int] = (),
         head_role: Callable[..., tuple] = head_node_role,
         job_memory: Optional[Callable[[], Dict[str, Any]]] = None,
         node_lock: Any = _DEFAULT_LOCK,
@@ -625,7 +750,13 @@ class StoreHostDonor:
         self.rank = rank
         self.local_rank = local_rank
         self.local_size = local_size
+        if protocol != "rdma":
+            raise ValueError(
+                f"{LOG_TAG}: a donation needs an rdma pool, not {protocol!r}: a tcp segment is "
+                "committed only when the pool writes it, so no room check can hold"
+            )
         self.protocol = protocol
+        self.metadata_server = metadata_server
         self.device_name = device_name
         self.local_buffer_size = local_buffer_size
         self.local_hostname = local_hostname
@@ -634,9 +765,6 @@ class StoreHostDonor:
         self.late_auto = late_auto
         self.startup_per_node = startup_per_node
         self.numa_nodes = list(numa_nodes)
-        # Every socket a new client's segment can land on (the donation targets
-        # may be a subset of the sockets this process can allocate on).
-        self.spread_nodes = sorted(set(spread_nodes) | set(self.numa_nodes))
         if late_auto is not None and not self.numa_nodes:
             raise ValueError(f"{LOG_TAG}: late_auto needs the NUMA node list")
         self._head_role = head_role
@@ -666,75 +794,106 @@ class StoreHostDonor:
 
         return local_address(self.master)
 
+    @staticmethod
+    def _private_lock_file(path: str) -> int:
+        """Open ``path`` in a directory only this user can enter."""
+        directory = os.path.dirname(path)
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(directory, 0o700)
+        info = os.lstat(directory)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise OSError(f"{directory} is not a directory owned by uid {os.getuid()}")
+        if info.st_mode & 0o077:
+            raise OSError(f"{directory} is open to other users (mode {info.st_mode & 0o777:o})")
+        return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+
+    def _acquire(self, fd: int, path: str) -> None:
+        """Take the lock, giving up once one holder keeps it past JOIN_TIMEOUT_S."""
+        import fcntl
+
+        holder, since, logged = None, time.monotonic(), time.monotonic()
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                pass
+            # Each hold writes a record of itself, so the timer restarts for
+            # every new holder and a queue of owners is not cut short.
+            try:
+                current = os.pread(fd, 128, 0).decode(errors="replace").strip()
+            except OSError:
+                current = holder
+            now = time.monotonic()
+            if current != holder:
+                holder, since = current, now
+            if now - since > JOIN_TIMEOUT_S:
+                raise RuntimeError(
+                    f"{LOG_TAG}: the node-local lock {path} has been held by "
+                    f"{holder or 'an unknown holder'} for over {JOIN_TIMEOUT_S:.0f} s; "
+                    "refusing to wait longer"
+                )
+            if now - logged >= _LOCK_LOG_S:
+                logged = now
+                logger.warning(f"{LOG_TAG}: waiting for the node-local lock {path} ({holder})")
+            if self._stop.wait(_LOCK_POLL_S):
+                raise _Stopped()
+        with contextlib.suppress(OSError):  # the record is informational
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, f"pid {os.getpid()} at {time.time():.3f}".encode(), 0)
+
     @contextlib.contextmanager
-    def _node_serialized(self):
+    def _node_serialized(self) -> Iterator[None]:
         """Hold the node-local lock; refuse to allocate when no lock can be taken.
 
         Without it two socket owners could each count the same cgroup room.
         The temporary directory is the fallback when the lock path is unusable.
         """
-        handle = None
+        fd, path = None, None
         if self._node_lock_path:
             errors = []
-            for path in (
+            name = os.path.basename(os.path.dirname(self._node_lock_path))
+            for candidate in (
                 self._node_lock_path,
-                os.path.join(tempfile.gettempdir(), os.path.basename(self._node_lock_path)),
+                os.path.join(tempfile.gettempdir(), name, os.path.basename(self._node_lock_path)),
             ):
                 try:
-                    import fcntl
-
-                    handle = open(path, "a")
-                    # Another user's file at this path could be held forever:
-                    # only wait on a lock this user owns.
-                    owner = os.fstat(handle.fileno()).st_uid
-                    if owner != os.getuid():
-                        raise OSError(f"owned by uid {owner}, not {os.getuid()}")
-                    fcntl.flock(handle, fcntl.LOCK_EX)
+                    fd, path = self._private_lock_file(candidate), candidate
                     break
-                except (ImportError, OSError) as error:
-                    errors.append(f"{path}: {error}")
-                    if handle is not None:
-                        handle.close()
-                    handle = None
-            if handle is None:
+                except OSError as error:
+                    errors.append(f"{candidate}: {error}")
+            if fd is None:
                 raise RuntimeError(
                     f"{LOG_TAG}: cannot take the node-local lock ({'; '.join(errors)}); refusing "
                     "to allocate without serializing this node's owners"
                 )
         try:
+            if fd is not None:
+                self._acquire(fd, str(path))
             yield
         finally:
-            if handle is not None:
-                handle.close()  # closing releases the flock
-
-    def _reachable_nodes(self, node: int, client: bool) -> List[int]:
-        """Sockets an allocation for ``node`` can land on: ``node`` itself for a
-        mount at ``cpu:<node>``, every socket for a new client."""
-        return [node] + [n for n in self.spread_nodes if n != node] if client else [node]
+            if fd is not None:
+                os.close(fd)  # closing releases the flock
 
     def _check_headroom(self, node: int, size: int, client: bool = False) -> Dict[str, int]:
         """Refuse an allocation the NUMA node or the job cgroup cannot take.
 
-        A segment mounted at ``cpu:<node>`` stays on ``node``. A new client's
-        ``setup`` takes no placement and can spread its segment over every
-        socket, so each socket this process may allocate on must be able to
-        take all of it. Returns ``node``'s meminfo.
+        The registering thread is bound to ``node`` (``MPOL_BIND``), which keeps
+        a new client's segment and transfer buffer there, as it does a segment
+        mounted at ``cpu:<node>``. Returns ``node``'s meminfo.
         """
-        # Opening a client also allocates its transfer buffer under the binding.
-        need = size + (self.local_buffer_size if client else 0)
-        nodes = self._reachable_nodes(node, client)
-        infos = {}
-        for checked in nodes:
-            infos[checked] = info = self._meminfo(checked)
-            obtainable = node_obtainable_bytes(info)
-            if obtainable is not None and obtainable < need + NODE_HEADROOM_BYTES:
-                raise RuntimeError(
-                    f"{LOG_TAG}: NUMA node {checked} has {obtainable / _GIB:.1f} GiB free or "
-                    f"reclaimable, short of {need / _GIB:.1f} GiB (share and transfer buffer) "
-                    f"plus {NODE_HEADROOM_BYTES / _GIB:.0f} GiB headroom; refusing an "
-                    f"allocation for NUMA node {node} that would invoke the OOM killer"
-                )
-        info = infos[node]
+        # Mooncake rounds a segment up to whole slabs, and opening a client
+        # also allocates its transfer buffer under the binding.
+        need = -(-size // SLAB_BYTES) * SLAB_BYTES + (self.local_buffer_size if client else 0)
+        info = self._meminfo(node)
+        obtainable = node_obtainable_bytes(info)
+        if obtainable is not None and obtainable < need + NODE_HEADROOM_BYTES:
+            raise RuntimeError(
+                f"{LOG_TAG}: NUMA node {node} has {obtainable / _GIB:.1f} GiB free or "
+                f"reclaimable, short of {need / _GIB:.1f} GiB (share and transfer buffer) "
+                f"plus {NODE_HEADROOM_BYTES / _GIB:.0f} GiB headroom; refusing an "
+                "allocation that would invoke the OOM killer"
+            )
         # The pinned pages also count against the job's memory cgroup, which
         # can be far smaller than the node: refuse what cannot fit under it.
         job = self._job_memory()
@@ -789,7 +948,17 @@ class StoreHostDonor:
 
         def target():
             try:
-                self._bind_thread(node)
+                try:
+                    self._bind_thread(node)
+                except OSError as error:
+                    if error.errno in (errno.EPERM, errno.EACCES):
+                        raise PermissionError(
+                            error.errno,
+                            f"{LOG_TAG}: binding a thread to NUMA node {node} was refused "
+                            f"({error}); in a container, add --cap-add SYS_NICE or a seccomp "
+                            "profile that allows set_mempolicy, get_mempolicy and mbind",
+                        ) from error
+                    raise
                 box["result"] = work()
             except BaseException as error:  # noqa: BLE001 - re-raised on the caller
                 box["error"] = error
@@ -802,13 +971,13 @@ class StoreHostDonor:
         return box.get("result")
 
     def _fit_late_auto(self, reg: _Registration, client: bool) -> bool:
-        """Shrink an AUTO late share to what its NUMA node and the job cgroup can back.
+        """Shrink an AUTO late share to what its NUMA node and the job can back.
 
         The AUTO total is split evenly over the sockets, but the memory already
-        held on a node need not be: lend less on the fuller socket instead of
-        refusing. The node keeps the per-GPU margin of the ranks it hosts on top
-        of the headroom, so the share never fills the socket to the edge.
-        Returns False when nothing is left to lend on this node.
+        held on a socket need not be: lend less on the fuller socket instead of
+        refusing. The socket keeps the per-GPU margin of this server's ranks it
+        hosts on top of the headroom, so the share never fills it to the edge.
+        Returns False when nothing is left to lend on this socket.
         Call with the node lock held.
         """
         auto = self.late_auto
@@ -816,46 +985,39 @@ class StoreHostDonor:
         assert auto is not None and record is not None, "late AUTO share fitted before sizing"
         node = reg.share.numa_node
         buffer = self.local_buffer_size if client else 0
-        ranks_on_node = -(-self.local_size // max(1, len(self.numa_nodes)))
+        ranks_per_socket = -(-self.local_size // max(1, len(self.numa_nodes)))
         fits = []
-        obtainable = None
-        node_reserve = NODE_HEADROOM_BYTES + ranks_on_node * auto.margin_per_gpu
-        # Fit against every socket the final headroom check covers.
-        for checked in self._reachable_nodes(node, client):
-            room = node_obtainable_bytes(self._meminfo(checked))
-            if checked == node:
-                obtainable = room
-            if room is not None:
-                fits.append(room - buffer - node_reserve)
-        job = self._job_memory()
-        limit, nonfile = _job_bound(job, auto.job_memory_limit)
-        if limit is not None:
-            if nonfile is None:
+        obtainable = node_obtainable_bytes(self._meminfo(node))
+        if obtainable is not None:
+            fits.append(
+                obtainable - buffer - NODE_HEADROOM_BYTES - ranks_per_socket * auto.margin_per_gpu
+            )
+        bound = _job_bound(self._job_memory(), auto.job_memory_limit)
+        if bound.limited:
+            if bound.room is None:
                 # Usage became unreadable since sizing: the bound cannot be
                 # rechecked, so lend nothing rather than reuse the earlier plan.
                 fits.append(0)
             else:
                 # Keep the peak-process reserve the planned size was computed with.
                 peak = record["process_peak_per_gpu"]
-                reserve = self.local_size * (peak + auto.margin_per_gpu)
-                fits.append(limit - nonfile - reserve - buffer)
+                fits.append(bound.room - self.local_size * (peak + auto.margin_per_gpu) - buffer)
         if not fits:
             return True
         granularity = auto.granularity
         fit = max(0, min(fits)) // granularity * granularity
         if fit >= reg.bytes:
             return True
-        record = {
+        clamped = {
             "rank": self.rank,
             "local_rank": self.local_rank,
             "numa_node": node,
             "planned": reg.bytes,
             "bytes": fit,
             "node_obtainable": obtainable,
-            "job_limit": limit,
-            "job_nonfile_now": nonfile,
+            **bound.record,
         }
-        logger.warning(f"{LOG_TAG}_LATE_CLAMPED {json.dumps(record, sort_keys=True)}")
+        logger.warning(f"{LOG_TAG}_LATE_CLAMPED {json.dumps(clamped, sort_keys=True)}")
         reg.bytes = fit
         return fit > 0
 
@@ -876,7 +1038,7 @@ class StoreHostDonor:
             try:
                 status = store.setup(
                     hostname,
-                    METADATA_SERVER,
+                    self.metadata_server,
                     reg.bytes,
                     self.local_buffer_size,
                     self.protocol,
@@ -926,7 +1088,8 @@ class StoreHostDonor:
             and type(result.get("ret")) is int
             and result["ret"] == 0
             and type(result.get("allocated_size")) is int
-            and result["allocated_size"] == reg.bytes
+            # Mooncake rounds a mount up to whole slabs.
+            and reg.bytes <= result["allocated_size"] < reg.bytes + SLAB_BYTES
             and isinstance(ids, list)
             and ids
             and all(isinstance(i, str) and i for i in ids)
@@ -935,6 +1098,8 @@ class StoreHostDonor:
         reg.store = store
         reg.own_client = False
         reg.segment_name = base.segment_name
+        if ok:
+            reg.bytes = result["allocated_size"]
         if not ok:
             if reg.segment_ids:
                 # Registered something we cannot account for: retire it.
@@ -957,6 +1122,9 @@ class StoreHostDonor:
         except Exception as error:  # noqa: BLE001 - reported, memory retained
             status = f"{type(error).__name__}: {error}"
         ok = status in (0, None)
+        # Mooncake's close() clears the native client even when it fails, so
+        # a failed close is final: nothing is left to retry.
+        terminal = reg.own_client and not ok and not isinstance(status, str)
         record = {
             "phase": reg.phase,
             "rank": self.rank,
@@ -977,6 +1145,10 @@ class StoreHostDonor:
                 f"{LOG_TAG}_RETIRE_FAILED {json.dumps(record, sort_keys=True)}; "
                 "memory retained until process exit"
             )
+            if terminal:
+                with self._lock:
+                    if reg in self._registrations:
+                        self._registrations.remove(reg)
         return ok
 
     def _base_for(self, node: int) -> Optional[_Registration]:
@@ -1019,9 +1191,6 @@ class StoreHostDonor:
         for share in self.shares:
             if self._stop.is_set():
                 return
-            # An AUTO late share is sized against one NUMA node's free memory, so it
-            # must land there: a segment set up by a new client can be spread over
-            # every socket, while a segment mounted at "cpu:<node>" stays on it.
             needs_client = (
                 share.startup_bytes > 0
                 or (share.late_bytes > 0 and self.late_mode == "same_client")
@@ -1056,6 +1225,8 @@ class StoreHostDonor:
         def target():
             try:
                 self._register_startup()
+            except _Stopped:
+                return
             except BaseException as error:  # noqa: BLE001 - surfaced by wait_startup
                 self._startup_error = error
                 logger.error(f"{LOG_TAG}_FAILED phase=startup rank={self.rank}: {error}")
@@ -1087,19 +1258,18 @@ class StoreHostDonor:
         startup_per_gpu = -(-self.startup_per_node // self.local_size)
         per_gpu = max(0, late_auto_per_gpu(auto, head) - startup_per_gpu)
         worker = per_gpu * self.local_size
-        job = self._job_memory()
-        observed = job.get("limit")
-        limit, nonfile = _job_bound(job, auto.job_memory_limit)
+        bound = _job_bound(self._job_memory(), auto.job_memory_limit)
         peak = auto.head_process_peak_per_gpu if head else auto.process_peak_per_gpu
         room = None
-        if limit is None or nonfile is None:
-            # Without the job's limit and current usage the bound cannot be
-            # checked: lend nothing rather than assume room.
+        planned = worker
+        if bound.room is None:
+            # Without a job bound and its current usage nothing caps the
+            # donation: lend nothing rather than assume room.
             worker = 0
         else:
-            # Room under the job limit, reserving this worker's full peak process
-            # memory and margin on top of what the job holds now.
-            room = max(0, limit - nonfile - self.local_size * (peak + auto.margin_per_gpu))
+            # Room under the job bound, reserving this worker's full peak process
+            # memory and margin on top of what is held now.
+            room = max(0, bound.room - self.local_size * (peak + auto.margin_per_gpu))
             worker = min(worker, room)
         count = len(self.numa_nodes)
         unit = count * auto.granularity
@@ -1130,11 +1300,9 @@ class StoreHostDonor:
             "late_per_gpu": per_gpu,
             "worker_late": total,
             "worker_late_gib": round(total / _GIB, 3),
-            "job_limit": limit,
-            "job_limit_observed": observed,
-            "job_nonfile_now": nonfile,
+            **bound.record,
             "job_room": room,
-            "job_bound_known": limit is not None and nonfile is not None,
+            "job_bound_known": bound.room is not None,
             "capped_by_job_limit": room is None or room < per_gpu * self.local_size,
             "owned": {str(node): size for node, size in late.items()},
             "startup_per_gpu": startup_per_gpu,
@@ -1142,7 +1310,38 @@ class StoreHostDonor:
                 (auto.store_per_gpu + peak + startup_per_gpu + total / self.local_size) / _GIB, 3
             ),
         }
-        logger.info(f"{LOG_TAG}_LATE_AUTO {json.dumps(self.late_auto_record, sort_keys=True)}")
+        line = f"{LOG_TAG}_LATE_AUTO {json.dumps(self.late_auto_record, sort_keys=True)}"
+        if planned > 0 and total == 0:
+            why = bound.unreadable or "the job's memory bound"
+            logger.warning(f"{line}; nothing is lent: limited by {why}")
+        else:
+            logger.info(line)
+
+    def check_bindable(self) -> None:
+        """Bind a short-lived thread to every NUMA node this rank may register on.
+
+        Runs before model load, so a container without the capability fails
+        there rather than after warmup. Every AUTO share owner is probed: its
+        late size is known only after warmup.
+        """
+        for share in self.shares:
+            if share.startup_bytes > 0 or share.late_bytes > 0 or self.late_auto is not None:
+                self._run_bound(
+                    share.numa_node, lambda: None, f"store-host-donor-probe-n{share.numa_node}"
+                )
+
+    def check_job_bound(self) -> None:
+        """Refuse an AUTO late size that no memory bound can cap."""
+        if self.late_auto is None:
+            return
+        bound = _job_bound(self._job_memory(), self.late_auto.job_memory_limit)
+        if not bound.limited:
+            raise ValueError(
+                f"{LOG_TAG}: late_size_per_node 'auto' needs a memory bound, and this job has "
+                "no cgroup v2 memory.max: set store_host_donor.late_auto.job_memory_limit"
+            )
+        if bound.room is None:
+            raise ValueError(f"{LOG_TAG}: late_size_per_node 'auto' cannot read {bound.unreadable}")
 
     def _register_late_now(self) -> None:
         self._resolve_late_auto()
@@ -1181,6 +1380,8 @@ class StoreHostDonor:
                 if self._stop.wait(self.late_delay_seconds):
                     return
                 self._register_late_now()
+            except _Stopped:
+                return
             except BaseException as error:  # noqa: BLE001 - nobody to raise to
                 self._late_error = error
                 logger.error(f"{LOG_TAG}_FAILED phase=late rank={self.rank}: {error}")
@@ -1200,7 +1401,7 @@ class StoreHostDonor:
     # -- shutdown -------------------------------------------------------------
 
     def close(self) -> bool:
-        """Release every registration, late ones first. Idempotent.
+        """Release every registration, mounted segments before their client. Idempotent.
 
         Returns False when some memory could not be released; it then stays
         registered and allocated until the process exits.
@@ -1362,6 +1563,9 @@ def start_store_host_donor(
     with _ACTIVE_LOCK:
         _ACTIVE = donor
     try:
+        # Both fail here, before model load, rather than after warmup.
+        donor.check_job_bound()
+        donor.check_bindable()
         donor.start_startup()
     except BaseException:
         # Nothing was registered yet; an unstarted donor must not hold the slot,
@@ -1386,29 +1590,51 @@ def _late_sizing(config: Any, environ: Mapping[str, str]) -> tuple:
     return None, _parse(config.late_size_per_node)
 
 
-def _build_donor(config, rank, local_rank, local_size, environ, numa_nodes, donor_kwargs):
+def _build_donor(
+    config: "StoreHostDonorConfig",
+    rank: int,
+    local_rank: int,
+    local_size: int,
+    environ: Mapping[str, str],
+    numa_nodes: Optional[Sequence[int]],
+    donor_kwargs: Dict[str, Any],
+) -> StoreHostDonor:
     """Plan, construct and log one donor (the caller holds the process slot)."""
     nodes = (
         list(config.numa_nodes)
         if config.numa_nodes
         else (list(numa_nodes) if numa_nodes is not None else cpu_numa_nodes())
     )
-    spread = nodes
-    if config.numa_nodes:
-        # Configured targets can be a subset of the sockets a new client can use.
-        try:
-            spread = sorted(set(nodes) | set(cpu_numa_nodes()))
-        except Exception as error:  # noqa: BLE001 - fall back to the targets
-            logger.warning(f"{LOG_TAG}: cannot list this process's NUMA nodes: {error}")
     startup = _parse(config.startup_size_per_node)
     auto, late = _late_sizing(config, environ)
     shares = plan_shares(startup, late, nodes, local_rank, local_size)
-    master = resolve_master(config.master, environ)
+    pool = resolve_pool_settings(config.master, environ)
+    master = pool.master
+    if pool.protocol != config.protocol:
+        raise ValueError(
+            f"{LOG_TAG}: the pool from {pool.source} uses protocol {pool.protocol!r}; a "
+            "donation needs an rdma pool (a tcp segment is committed only when the pool "
+            "writes it, so no room check can hold)"
+        )
     device_name = config.device_name
-    if device_name is None:
-        device_name = _default_device_name(config.protocol) if shares else ""
+    if shares:
+        forced = [name for name in _TCP_ENVS if environ.get(name, "0") not in ("", "0")]
+        if forced:
+            raise ValueError(
+                f"{LOG_TAG}: {', '.join(forced)} would make Mooncake register over tcp; "
+                "unset it for donating ranks"
+            )
+        if device_name is None:
+            device_name = _default_device_name(config.protocol)
+        if not device_name:
+            raise ValueError(
+                f"{LOG_TAG}: no active InfiniBand device found, and Mooncake's own discovery "
+                "can fall back to tcp; set store_host_donor.device_name"
+            )
+    device_name = device_name or ""
     donor = StoreHostDonor(
         master=master,
+        metadata_server=pool.metadata_server,
         shares=shares,
         rank=rank,
         local_rank=local_rank,
@@ -1422,7 +1648,6 @@ def _build_donor(config, rank, local_rank, local_size, environ, numa_nodes, dono
         late_auto=auto,
         startup_per_node=startup,
         numa_nodes=nodes,
-        spread_nodes=spread,
         **donor_kwargs,
     )
     plan = {
@@ -1438,6 +1663,8 @@ def _build_donor(config, rank, local_rank, local_size, environ, numa_nodes, dono
         | {"head_hosts": list(auto.head_hosts) if auto.head_hosts else None},
         "owned": [share.__dict__ for share in shares],
         "master": master,
+        "metadata_server": pool.metadata_server,
+        "pool_source": pool.source,
         "late_mode": config.late_mode,
         "late_delay_seconds": config.late_delay_seconds,
     }

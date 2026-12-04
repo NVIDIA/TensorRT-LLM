@@ -25,6 +25,7 @@ no connector, and so lend nothing on their own.
 """
 
 import contextlib
+import math
 import os
 import signal
 import tempfile
@@ -89,6 +90,13 @@ def _signal_handoff():
         raise
 
 
+def _finite(value: Optional[float], name: str) -> Optional[float]:
+    """Refuse a NaN, which click's range check lets through."""
+    if value is not None and not math.isfinite(value):
+        raise click.BadParameter(f"{name} must be a finite number, got {value}")
+    return value
+
+
 def _master_flags(
     eviction_high_watermark_ratio: Optional[float],
     default_kv_lease_ttl: Optional[int],
@@ -130,7 +138,8 @@ def _master_flags(
     type=float,
     default=0.05,
     show_default=True,
-    help="Fraction of the pool freed per eviction pass.",
+    help="Fraction of the pool freed per eviction pass. A --eviction_ratio "
+    "in $TRTLLM_MOONCAKE_MASTER_ARGS or --master_arg overrides this one.",
 )
 @click.option(
     "--pool_file",
@@ -186,6 +195,7 @@ def _master_flags(
     "--eviction_high_watermark_ratio",
     type=click.FloatRange(0.0, 1.0, min_open=True),
     default=None,
+    callback=lambda _ctx, _param, value: _finite(value, "--eviction_high_watermark_ratio"),
     help="Pool occupancy at which the master starts evicting, applied to the "
     "global and the tenant watermark. Unset keeps the master's default.",
 )
@@ -198,19 +208,19 @@ def _master_flags(
 )
 @click.option(
     "--allocation_strategy",
-    type=str,
+    type=click.Choice(["random", "free_ratio_first", "cxl", "ssd_free_ratio_first", "local_first"]),
     default=None,
-    help="The master's segment allocation strategy, e.g. 'random'. Unset "
-    "keeps the master's default.",
+    help="The master's segment allocation strategy. Unset keeps the "
+    "master's default; --master_arg reaches strategies newer masters add.",
 )
 @click.option(
     "--master_arg",
     "master_args",
     type=str,
     multiple=True,
-    help="Another --name=value flag for the master binary; repeatable. "
-    "Appended after $TRTLLM_MOONCAKE_MASTER_ARGS and the options above, so it "
-    "wins where they overlap.",
+    help="Another --name=value flag for the master binary (booleans as "
+    "--flag=true); repeatable. Appended after $TRTLLM_MOONCAKE_MASTER_ARGS and "
+    "the options above, so it wins where they overlap.",
 )
 @click.option(
     "--timeout",
@@ -355,10 +365,9 @@ def _announced(path: Optional[str], content: str) -> Iterator[None]:
     "--device_name",
     type=str,
     default="",
-    help="Comma-separated RDMA devices to register the segment on, as "
-    "mooncake_store.device_name. Empty picks the fastest active "
-    "InfiniBand devices, or leaves the choice to Mooncake when there "
-    "are none.",
+    help="Comma-separated RDMA devices to register the segment on. Empty "
+    "picks the fastest active InfiniBand devices; with none found the "
+    "donation is refused, since Mooncake's own discovery can fall back to tcp.",
 )
 @click.option(
     "--local_hostname",

@@ -3697,9 +3697,11 @@ class StoreHostDonorLateAutoConfig(StrictBaseModel):
     ``max(0, host_budget_per_gpu - store_per_gpu - peak - margin_per_gpu
     - startup)``, where ``peak`` is ``head_process_peak_per_gpu`` on the head
     node (the node that runs the pool master and the frontend) and
-    ``process_peak_per_gpu`` elsewhere, and ``startup`` is the node's
-    ``startup_size_per_node`` over its ranks. The result is cut to the job's
-    memory limit and rounded down to ``granularity`` per NUMA node.
+    ``process_peak_per_gpu`` elsewhere, and ``startup`` is
+    ``startup_size_per_node`` over this server's ranks on the node. The
+    result is cut to the job's memory bound and rounded down to
+    ``granularity`` per NUMA node. AUTO needs a bound: a cgroup v2
+    memory.max above the process, or ``job_memory_limit``.
     """
     host_budget_per_gpu: Union[StrictInt, str] = Field(
         status="prototype",
@@ -3745,8 +3747,10 @@ class StoreHostDonorLateAutoConfig(StrictBaseModel):
         None,
         status="prototype",
         telemetry=False,
-        description="Memory limit of this job on the node. Default: the "
-        "tightest cgroup v2 memory.max above this process.")
+        description="Memory limit of this job on the node, checked against "
+        "all memory in use on the host, in addition to any cgroup v2 "
+        "memory.max above this process. Required for 'auto' when no cgroup "
+        "limit applies.")
 
     @field_validator("host_budget_per_gpu",
                      "store_per_gpu",
@@ -3791,22 +3795,27 @@ class StoreHostDonorConfig(StrictBaseModel):
     The worker itself registers the memory with the pool's master, so no KV
     connector and no helper process is needed; a server that also runs the
     'mooncake-store' connector keeps its connector client separate. Each
-    node-level size is split evenly over the node's CPU NUMA nodes and one
-    rank per NUMA node registers that share with its memory bound there.
+    per-node size is split evenly over the node's CPU NUMA nodes and one of
+    this server's ranks per NUMA node registers that share with its memory
+    bound there (in a container this needs --cap-add SYS_NICE). Every server
+    on a node lends the sizes, and in a disaggregated config a top-level
+    store_host_donor is copied into every server section.
     TLLM_DISABLE_STORE_HOST_DONOR=1 turns it off.
     """
     master: Optional[str] = Field(
         None,
         status="prototype",
         telemetry=False,
-        description="The pool master's 'host:port'. Defaults to "
-        "$MOONCAKE_MASTER, then to master_server_address in "
-        "$MOONCAKE_CONFIG_PATH.")
-    protocol: Literal["rdma", "tcp"] = Field(
+        description="The pool: a master's 'host:port', or the "
+        "'file://<manifest>' a master published (as mooncake_store.pool). "
+        "Defaults to $MOONCAKE_MASTER, then to $MOONCAKE_CONFIG_PATH.")
+    protocol: Literal["rdma"] = Field(
         "rdma",
         status="prototype",
         telemetry=False,
-        description="Transport the pool reaches this memory over.")
+        description="Transport the pool reaches this memory over. Only rdma: "
+        "a tcp segment is committed only when the pool writes it, so the "
+        "room checks before registration could not hold.")
     device_name: Optional[str] = Field(
         None,
         status="prototype",
@@ -3817,16 +3826,17 @@ class StoreHostDonorConfig(StrictBaseModel):
         0,
         status="prototype",
         telemetry=False,
-        description="Host bytes per node registered while the model loads, as "
-        "a binary size ('512GiB') or a byte count.")
+        description="Host bytes per node, for this server's ranks on it, "
+        "registered while the model loads, as a binary size ('512GiB') or a "
+        "byte count. Each server on a node lends this much.")
     late_size_per_node: Union[StrictInt, str] = Field(
         0,
         status="prototype",
         telemetry=False,
-        description="Host bytes per node registered after every rank has "
-        "finished warmup and CUDA graph capture, when memory used only during "
-        "startup has been released. 'auto' sizes it per GPU from the "
-        "late_auto budget.")
+        description="Host bytes per node, for this server's ranks on it, "
+        "registered after this server's ranks finished warmup and CUDA graph "
+        "capture; other servers on the node may still be starting. 'auto' "
+        "sizes it per GPU from the late_auto budget.")
     numa_nodes: Optional[List[NonNegativeInt]] = Field(
         None,
         status="prototype",

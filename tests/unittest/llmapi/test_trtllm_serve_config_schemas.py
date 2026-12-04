@@ -1689,6 +1689,7 @@ _DONOR_LATE_AUTO = {
         ({"late_auto": _DONOR_LATE_AUTO}, False),
         ({"startup_size_per_node": "64GiB", "numa_nodes": []}, False),
         ({"startup_size_per_node": "64GiB", "numa_nodes": [0, 0]}, False),
+        ({"startup_size_per_node": "64GiB", "protocol": "tcp"}, False),
     ],
 )
 def test_store_host_donor_rules_match_runtime(

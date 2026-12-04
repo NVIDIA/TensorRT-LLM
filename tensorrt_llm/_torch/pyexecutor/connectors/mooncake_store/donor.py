@@ -30,7 +30,7 @@ else: no KV cache is registered and no page moves through it.
 import contextlib
 import time
 from dataclasses import dataclass
-from typing import Iterator, Optional
+from typing import Any, Iterator, Optional
 
 from tensorrt_llm.logger import logger
 
@@ -67,7 +67,7 @@ class DonatedSegment:
     device_name: str
 
 
-def _close_after_failed_setup(store) -> None:
+def _close_after_failed_setup(store: Any) -> None:
     """Close a store whose setup failed, without hiding that failure."""
     try:
         store.close()
@@ -122,10 +122,21 @@ def donate_segment(
         ) from exc
 
     manifest = resolve_pool(pool, timeout)
+    if manifest.protocol != "rdma":
+        raise ValueError(
+            f"mooncake-store: a donation needs an rdma pool, but {pool} uses "
+            f"{manifest.protocol!r}: a tcp segment is committed only when the pool "
+            "writes it, so the budget check cannot hold"
+        )
     # Before setup, so an absent master is reported as such rather than as the
     # status code setup returns for every kind of failure.
     wait_for_master(manifest.master_server_address, timeout)
     devices = resolve_device_name(manifest.protocol, device_name)
+    if not devices:
+        raise ValueError(
+            "mooncake-store: no active InfiniBand device found, and Mooncake's own "
+            "discovery can fall back to tcp; pass --device_name"
+        )
     host = local_hostname or local_address(manifest.master_server_address)
     lent = f"{segment_size / _GIB:.1f} GiB"
     # The byte count is spelled out beside the rounded size: a misread size
@@ -183,14 +194,20 @@ def donate_segment(
         )
     finally:
         try:
-            store.close()
+            status = store.close()
         except BaseException:
             logger.error(
                 f"mooncake-store: closing the store that holds the {lent} {host} lent "
                 "failed, so the master may still count that segment"
             )
             raise
-        logger.warning(
-            f"mooncake-store: withdrew the {lent} {host} lent; the master reports "
-            "the blocks that lived there as lost"
-        )
+        if status not in (0, None):
+            logger.error(
+                f"mooncake-store: closing the store that holds the {lent} {host} lent "
+                f"returned {status}, so the master may still count that segment"
+            )
+        else:
+            logger.warning(
+                f"mooncake-store: withdrew the {lent} {host} lent; the master reports "
+                "the blocks that lived there as lost"
+            )
