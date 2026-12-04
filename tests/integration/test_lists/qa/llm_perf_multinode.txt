@@ -134,6 +134,7 @@ perf/test_perf_sanity.py::test_e2e[disagg-e2e-vr200_deepseek-v4-pro-fp4_8k1k_con
 
 # VR200 Kimi-K3
 perf/test_perf_sanity.py::test_e2e[disagg-e2e-vr200_kimi-k3-fp4_8k1k_con512_ctx1_dep16_gen1_dep16_eplb0_mtp0_ccb-NIXL]
+perf/test_perf_sanity.py::test_e2e[disagg-e2e-vr200_kimi-k3-nvfp4-dspark_8k1k_con4_ctx12_dwdp12_gen1_helix16_moetp16ep1_eplb0_dspark7_ccb-NIXL]
 
 # VR200 Kimi-K3 NVFP4 ModelingV2 targets: full GSM8K through the disaggregated harness. A case is one
 # deployment of one-GPU DWDP context servers (the tp1 target) and one generation target; tp1's file
