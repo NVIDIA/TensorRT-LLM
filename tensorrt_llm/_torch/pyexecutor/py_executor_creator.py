@@ -1889,27 +1889,43 @@ def _create_py_executor(
         raise
 
     if estimating_kv_cache:
+        reuse_kv_cache_manager = False
         try:
             assert kv_cache_creator is not None
             _move_model_engine_metrics(py_executor, model_engine, "initial")
             # Preserve profiling metrics across execution-state reinitialization.
             initial_model_engine_metrics = dict(py_executor.metrics)
+            reuse_kv_cache_manager = bool(
+                getattr(
+                    kv_cache_creator,
+                    "can_reuse_kv_cache_manager_after_estimation",
+                    lambda *_args, **_kwargs: False,
+                )(resources, model_engine_max_seq_len))
             with allocation_scope(ExecutorMemoryType.MODEL_EXTRA):
-                kv_cache_creator.configure_kv_cache_capacity(py_executor)
+                if reuse_kv_cache_manager:
+                    kv_cache_creator.configure_kv_cache_capacity(
+                        py_executor, preserve_kv_cache_managers=True)
+                else:
+                    kv_cache_creator.configure_kv_cache_capacity(py_executor)
 
             with _startup_timer.phase("profiling_resource_teardown"):
                 # Profiling has released graphs, registrations and manager resources.
-                kv_cache_creator.teardown_managers(resources)
+                if not reuse_kv_cache_manager:
+                    kv_cache_creator.teardown_managers(resources)
                 gc.collect()
                 torch.cuda.empty_cache()
             monitor_startup.set_sizing_pass(False)
 
             with allocation_scope(ExecutorMemoryType.KV_CACHE):
-                # Before estimating KV cache size, a minimal KV cache has been allocated using
-                # create_kv_cache_manager above, which caps kv_cache_creator.max_seq_len. Restoring
-                # the original value before creating the final KV cache.
-                kv_cache_creator._max_seq_len = model_engine_max_seq_len
-                kv_cache_creator.build_managers(resources, False)
+                if reuse_kv_cache_manager:
+                    kv_cache_creator.expand_managers(resources,
+                                                     model_engine_max_seq_len)
+                else:
+                    # Before estimating KV cache size, a minimal KV cache has been allocated using
+                    # create_kv_cache_manager above, which caps kv_cache_creator.max_seq_len. Restoring
+                    # the original value before creating the final KV cache.
+                    kv_cache_creator._max_seq_len = model_engine_max_seq_len
+                    kv_cache_creator.build_managers(resources, False)
 
             model_engine.set_warmup_purpose("final_executor")
 
@@ -1947,7 +1963,12 @@ def _create_py_executor(
         except BaseException as error:
             # Also past the final build, whose target manager's shutdown would withdraw the donation unmarked.
             kv_cache_creator.close_remote_donor(error)
-            py_executor.shutdown()
+            try:
+                if (reuse_kv_cache_manager
+                        and getattr(py_executor, "_resources_released", False)):
+                    kv_cache_creator.teardown_managers(resources)
+            finally:
+                py_executor.shutdown()
             raise
 
     torch_mem_fraction = _adjust_torch_mem_fraction(

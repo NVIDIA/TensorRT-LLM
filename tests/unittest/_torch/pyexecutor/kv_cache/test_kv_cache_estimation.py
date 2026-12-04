@@ -3393,3 +3393,184 @@ def test_indexer_reserve_uses_estimated_max_seq_len() -> None:
         _configure_context_mla_capacity(Mapping(), sparse_algorithm="deepseek_v4")
 
     get_indexer_bytes.assert_called_once_with(256, 1024)
+
+
+def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
+    """KVCacheManagerV2 estimation manager expands in place without teardown/rebuild."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        CACHE_LEVEL1,
+        GPU_LEVEL,
+        GpuCacheTierConfig,
+        HostCacheTierConfig,
+    )
+
+    def _make_v2_stub(*, with_host_tier: bool = True) -> KVCacheManagerV2:
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.mapping = Mapping()
+        mgr.is_estimating_kv_cache = True
+        mgr.is_draft = False
+        mgr.kv_connector_manager = None
+        mgr._remote_donor = None
+        mgr._sparse_kv_offload = None
+        mgr.mixed_precision_low_dtype = None
+        mgr.layer_specs = None
+        mgr._appended_draft_layer_specs = {}
+        mgr._region_layout = None
+        mgr.enable_stats = False
+        mgr.event_manager = None
+        mgr.num_pools = 1
+        mgr.is_vswa = False
+        mgr.tokens_per_block = 32
+        mgr.max_seq_len = 256
+        mgr.max_blocks_per_seq = 8
+        mgr._index_mapper_capacity = 4
+        mgr._gpu_max_tokens = 256
+        mgr.kv_cache_map = {}
+        mgr._guard_page_by_layer = {}
+        mgr._guard_page_value = None
+        mgr._guard_page_fill = ""
+        from collections import deque
+
+        mgr._defer_close_enabled = False
+        mgr._deferred_closes = deque()
+        mgr.conversation_manager = None
+        mgr._sharing = None
+
+        quotas = {GPU_LEVEL: 64 << 20}
+        tiers: list[object] = [GpuCacheTierConfig(quota=quotas[GPU_LEVEL])]
+        if with_host_tier:
+            quotas[CACHE_LEVEL1] = 64 << 20
+            tiers.append(HostCacheTierConfig(quota=quotas[CACHE_LEVEL1]))
+
+        @dataclass
+        class _FakeConfig:
+            cache_tiers: list[object]
+
+        mgr.kv_cache_manager_py_config = _FakeConfig(cache_tiers=tiers)
+
+        def _resize(level, quota):
+            quotas[level] = int(quota)
+            return True
+
+        mgr.impl = SimpleNamespace(
+            resize=Mock(side_effect=_resize),
+            get_quota=lambda level: quotas[level],
+            clear_reusable_blocks=Mock(),
+            clamp_max_seq_len_for_mem=lambda _bs, upper: upper,
+        )
+        mgr.num_extra_kv_tokens = 0
+        mgr._kv_reserve_draft_tokens = 0
+        mgr.max_draft_len = 0
+        mgr._get_max_blocks_per_seq = lambda seq_len: (seq_len + 31) // 32
+        mgr._prepare_page_table_tensor = Mock()
+        mgr.check_invalid_values_in_kv_cache = Mock(return_value=False)
+        mgr.enable_deferred_close = Mock()
+        mgr.release_guard_page_for_sleep = Mock(return_value=False)
+        mgr.restore_guard_page_after_sleep = Mock()
+        mgr.shutdown = Mock()
+        return mgr
+
+    # 1. Eligibility gates: plain V2 passes; incompatible options fall back.
+    mgr = _make_v2_stub(with_host_tier=True)
+    base_cfg = KvCacheConfig(
+        use_kv_cache_manager_v2=True,
+        max_gpu_total_bytes=512 << 20,
+        host_cache_size=None,
+    )
+    assert mgr.can_expand_from_estimation(base_cfg) is True
+    assert mgr.can_expand_from_estimation(base_cfg, enable_stats=True) is False
+    assert (
+        mgr.can_expand_from_estimation(
+            KvCacheConfig(use_kv_cache_manager_v2=True, host_cache_size=0)
+        )
+        is False
+    )
+    assert (
+        mgr.can_expand_from_estimation(
+            KvCacheConfig(use_kv_cache_manager_v2=True, pool_ratio=[1.0])
+        )
+        is False
+    )
+    assert (
+        mgr.can_expand_from_estimation(
+            KvCacheConfig(use_kv_cache_manager_v2=True, host_cache_bind_to_gpu_numa_node=True)
+        )
+        is False
+    )
+
+    # 2. In-place expansion resizes GPU & host tiers, restores max_seq_len,
+    #    rebuilds page table for larger max_blocks_per_seq, scrubs NaNs, and
+    #    clears is_estimating_kv_cache without calling shutdown().
+    with (
+        patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.get_host_memory_limits",
+            return_value=(1, 16 << 30, 16 << 30),
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.is_device_integrated",
+            return_value=False,
+        ),
+    ):
+        mgr.expand_from_estimation(base_cfg, max_seq_len=2048)
+
+    assert mgr.is_estimating_kv_cache is False
+    assert mgr.max_seq_len == 2048
+    assert mgr.max_blocks_per_seq == 64
+    assert mgr._gpu_max_tokens is None
+    mgr.impl.clear_reusable_blocks.assert_called_once()
+    mgr.impl.resize.assert_any_call(GPU_LEVEL, 512 << 20)
+    mgr.impl.resize.assert_any_call(CACHE_LEVEL1, 512 << 20)
+    mgr._prepare_page_table_tensor.assert_called_once_with(4)
+    mgr.check_invalid_values_in_kv_cache.assert_called_once_with(fill_with_zero=True)
+    mgr.shutdown.assert_not_called()
+
+    # 3. PyExecutor._release_execution_resources preserves KV cache managers
+    #    while still shutting down non-KV resource managers.
+    other_mgr = SimpleNamespace(shutdown=Mock())
+    kv_mgr = SimpleNamespace(shutdown=Mock())
+    ex = object.__new__(PyExecutor)
+    ex._shutdown_runtime_complete = False
+    ex._openengine_node_server = None
+    ex.worker_started = False
+    ex.enable_attention_dp = False
+    ex.kv_connector_manager = None
+    ex._kv_connector_failed = False
+    ex._profile_manager = SimpleNamespace(cleanup=Mock())
+    ex.hang_detector = None
+    ex.dist = SimpleNamespace(pp_size=1)
+    ex._shutdown_sleep_wakeup_listeners = Mock()
+    ex._release_memory_monitor = Mock()
+    ex.encoder_launch_executor = None
+    ex._shutdown_sampler_complete = True
+    ex.model_engine = None
+    ex.draft_model_engine = None
+    ex.kv_cache_transceiver = None
+    ex.virtual_memory_pools = None
+    ex.dwdp_manager = None
+    ex.dense_dwdp_manager = None
+    ex.resource_manager = SimpleNamespace(
+        resource_managers={
+            ResourceManagerType.SEQ_SLOT_MANAGER: other_mgr,
+            ResourceManagerType.KV_CACHE_MANAGER: kv_mgr,
+        }
+    )
+    with patch("torch.cuda.is_available", return_value=False):
+        assert ex._release_execution_resources(preserve_kv_cache_managers=True) is True
+    other_mgr.shutdown.assert_called_once()
+    kv_mgr.shutdown.assert_not_called()
+
+    # 4. KvCacheCreator.expand_managers wires final max_seq_len and fp8 MLA cap.
+    creator = object.__new__(KvCacheCreator)
+    creator._kv_cache_config = base_cfg
+    creator._fp8_ctx_mla_kv_len_cap = 4096
+    creator._max_seq_len = 256
+    creator._warn_if_admitted_concurrency_outruns_graph_capture = Mock()
+    mgr2 = _make_v2_stub(with_host_tier=False)
+    resources = {ResourceManagerType.KV_CACHE_MANAGER: mgr2}
+    creator.expand_managers(resources, final_max_seq_len=1024)
+    assert resources[ResourceManagerType.KV_CACHE_MANAGER] is mgr2
+    assert mgr2.is_estimating_kv_cache is False
+    assert mgr2.max_seq_len == 1024
+    assert creator._max_seq_len == 1024
+    assert mgr2.fp8_ctx_mla_kv_len_cap == 4096
