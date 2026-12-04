@@ -1,0 +1,944 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Cosmos3 multiview (camera-rig) pipeline.
+
+Loads the multiview transformer after validating the checkpoint's multiview attention policy
+and the safetensors shard layout of its weight files, then generates RGB videos from
+per-camera captions and, for transfer, WSM control videos on every camera
+(``extra_params["multiview"]``, see ``multiview_request``). A request carries any non-empty
+set of distinct cameras of the checkpoint rig, in any order.
+
+Generation, per request:
+
+* per-camera captions and the shared negative caption (``multiview_inputs``); with controls
+  the captions carry the control sentence and the multiview system prompt; without controls
+  they carry no control sentence, and the system turn follows the checkpoint's
+  ``vlm_config.use_system_prompt``;
+* per-camera pixels: cover resize and center crop, padded to the frame count by repeating the
+  last frame; the image2video target is the camera's first frame repeated, the video2video
+  target its first five frames, the text2video target a mid-gray canvas;
+* per-camera VAE encode of the control video (when given) and of the target video;
+* one host NumPy noise draw over the camera-major target latent; the control latent (when
+  given) is conditioned on every frame, starts clean and draws no noise; conditioned target
+  latent frames (frame 0 for image2video, frames 0 and 1 for video2video) start from the clean
+  latent;
+* flow UniPC on the float32 flat state ``[control | target]`` (``[target]`` without
+  controls); each step evaluates the conditional and the unconditional caption separately and
+  combines ``u + g * (c - u)``; conditioned frames get zero velocity;
+* per-camera VAE decode; the output video is every camera's frames concatenated along time
+  in request order, ``[1, V * T, H, W, 3]`` uint8.
+"""
+
+import dataclasses
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
+
+import torch
+import torch.nn as nn
+from safetensors import safe_open
+from transformers import AutoTokenizer
+
+from tensorrt_llm._torch.visual_gen.checkpoints.weight_loader import WeightLoader
+from tensorrt_llm._torch.visual_gen.models.wan.vae_loader import load_wan_vae
+from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
+from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, ExtraParamSchema
+from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
+from tensorrt_llm._torch.visual_gen.utils import (
+    classify_worker_error,
+    synchronize_media_prepare_status,
+)
+from tensorrt_llm.logger import logger
+
+from .defaults import COSMOS3_EXTRA_SPECS, COSMOS3_T2I_SYSTEM_PROMPT
+from .guardrails import (
+    COSMOS3_TEXT_GUARDRAIL_OFFLOAD_COMPONENT,
+    COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT,
+    agree_guardrails_disabled,
+    check_multiview_video_safety,
+    guardrail_offload_components,
+    guardrails_disabled,
+    is_text_blocked,
+    load_safety_checker,
+)
+from .multiview import Cosmos3MultiviewAttentionPolicy, load_multiview_attention_policy
+from .multiview_inputs import (
+    Cosmos3MultiviewPrompts,
+    build_per_view_prompts,
+    camera_major_frames,
+    flow_unipc_schedule,
+    multiview_initial_noise,
+    multiview_latent_shape,
+    rig_view_ids,
+    tokenize_per_view_prompts,
+)
+from .multiview_request import (
+    DEFAULT_FLOW_SHIFT,
+    MULTIVIEW_EXTRA_PARAM,
+    SUPPORTED_FPS,
+    Cosmos3MultiviewRequest,
+    frames_to_uint8,
+    load_view_media,
+    multiview_resolution,
+    normalize_levels,
+    pad_view_frames,
+    resolve_multiview_request,
+    round_up_num_frames,
+    validate_multiview_extra_param,
+)
+from .multiview_sampler import FlowUniPCMultistepSampler
+from .transformer_cosmos3 import (
+    COSMOS3_MULTIVIEW_BACKBONE_TYPE,
+    Cosmos3VFMTransformer,
+    resolve_arch_recipe,
+)
+
+# Control hint of the released RGB transfer checkpoints.
+CONTROL_HINT_NAMES = ("wsm",)
+
+
+class MultiviewTextInputs(NamedTuple):
+    """Model text input of one caption branch, one row per camera caption."""
+
+    text_ids: torch.Tensor
+    """``[V, S]`` caption ids, right-padded."""
+
+    text_mask: torch.Tensor
+    """``[V, S]`` 0/1 mask of the real tokens."""
+
+    caption_lens: Tuple[int, ...]
+    """The real tokens of each row, on the host."""
+
+
+USE_GUARDRAILS_EXTRA_PARAM = "use_guardrails"
+
+# Same manifests and index names that WeightLoader uses to locate component weight files.
+_PIPELINE_MANIFESTS = ("model_index.json", "modular_model_index.json")
+_SAFETENSORS_INDEX_NAMES = (
+    "diffusion_pytorch_model.safetensors.index.json",
+    "model.safetensors.index.json",
+)
+
+
+def validate_safetensors_shard_layout(weight_dir: Union[str, Path]) -> None:
+    """Check the safetensors shard layout of ``weight_dir`` from file headers only.
+
+    The weight files are the ones ``WeightLoader`` would read; there must be at least one and
+    all must be ``.safetensors``. Every tensor name must appear in exactly one weight file.
+    When a safetensors index exists, every shard it names must exist and hold exactly the
+    tensor names the index assigns to it.
+
+    Raises:
+        ValueError: on no weight files, a non-``.safetensors`` weight file, a tensor name
+            stored in more than one file, a missing shard, or a shard whose tensor names
+            differ from the index.
+    """
+    weight_dir = Path(weight_dir)
+    index_path = next(
+        (weight_dir / name for name in _SAFETENSORS_INDEX_NAMES if (weight_dir / name).exists()),
+        None,
+    )
+    weight_files = [Path(f) for f in WeightLoader()._find_weight_files(weight_dir)]
+    if not weight_files:
+        raise ValueError(f"No weight files found in {weight_dir}")
+    non_safetensors = sorted(str(f) for f in weight_files if f.suffix != ".safetensors")
+    if non_safetensors:
+        raise ValueError(
+            "Cosmos3 multiview checkpoints must store weights as .safetensors; found "
+            f"{non_safetensors}."
+        )
+
+    if index_path is not None:
+        for weight_file in weight_files:
+            if not weight_file.is_file():
+                raise ValueError(
+                    f"Shard {weight_file.name!r} listed in {index_path} does not exist."
+                )
+
+    owner: Dict[str, Path] = {}
+    keys_by_file: Dict[Path, Set[str]] = {}
+    for weight_file in weight_files:
+        with safe_open(str(weight_file), framework="pt") as f:
+            keys = set(f.keys())
+        keys_by_file[weight_file] = keys
+        for key in sorted(keys):
+            if key in owner:
+                raise ValueError(
+                    f"Tensor {key!r} is stored in both {owner[key]} and {weight_file}; "
+                    "each tensor must appear in exactly one weight file."
+                )
+            owner[key] = weight_file
+
+    if index_path is None:
+        return
+    with open(index_path) as f:
+        weight_map = json.load(f).get("weight_map", {})
+    expected_by_file: Dict[Path, Set[str]] = {}
+    for key, filename in weight_map.items():
+        expected_by_file.setdefault(weight_dir / filename, set()).add(key)
+    for weight_file, keys in keys_by_file.items():
+        expected = expected_by_file.get(weight_file, set())
+        if keys != expected:
+            unlisted = sorted(keys - expected)
+            absent = sorted(expected - keys)
+            raise ValueError(
+                f"Shard {weight_file} does not match {index_path}: tensors stored but assigned "
+                f"elsewhere by the index: {unlisted}; tensors the index assigns to it but "
+                f"missing: {absent}."
+            )
+
+
+@register_pipeline(
+    "Cosmos3MultiviewPipeline",
+    hf_ids=["nvidia/Cosmos3-Nano-Transfer-Auto"],
+    doc="Cosmos3 multiview (camera-rig) world models.",
+)
+class Cosmos3MultiviewPipeline(BasePipeline):
+    def __init__(self, pipeline_config):
+        recipe = resolve_arch_recipe(pipeline_config.primary_pretrained_config)
+        if not recipe.multiview:
+            raise ValueError(
+                "Cosmos3MultiviewPipeline requires a transformer config with backbone_type="
+                f"{COSMOS3_MULTIVIEW_BACKBONE_TYPE!r}, got the {recipe.name!r} recipe."
+            )
+        if pipeline_config.cache_backend is not None:
+            raise NotImplementedError(
+                f"Cache acceleration ({pipeline_config.cache_backend}) is not supported for "
+                "Cosmos3MultiviewPipeline (multi-camera Cosmos3, e.g. "
+                "nvidia/Cosmos3-Nano-Transfer-Auto). Remove the cache config."
+            )
+        # Read from the checkpoint's root config.json by load_multiview_attention, which
+        # must run before any weights are loaded.
+        self.multiview_attention: Optional[Cosmos3MultiviewAttentionPolicy] = None
+        super().__init__(pipeline_config)
+        # Set by load_standard_components: the environment opt-out read at load time, and
+        # the safety checker (rank 0 only, None when the guardrails are disabled).
+        self.guardrails_disabled = guardrails_disabled()
+        self.safety_checker: Optional[Any] = None
+        # The root config.json ``vlm_config.use_system_prompt``, read by
+        # load_standard_components: the system turn of captions without controls.
+        self.vlm_use_system_prompt: Optional[bool] = None
+
+    def _init_transformer(self) -> None:
+        logger.info("Initializing Cosmos3VFMTransformer (multiview)")
+        model_config = self.pipeline_config.model_configs["transformer"]
+        self.transformer = Cosmos3VFMTransformer(model_config)
+
+    def _setup_cuda_graphs(self) -> None:
+        """Refuse CUDA graphs, which this pipeline does not support."""
+        if self.pipeline_config.cuda_graph.enable:
+            raise NotImplementedError(
+                "CUDA graphs are not supported by Cosmos3MultiviewPipeline. "
+                "Disable cuda_graph_config.enable."
+            )
+
+    def torch_compile(self) -> None:
+        """Compile only when ``torch_compile_config.enable`` is set explicitly.
+
+        This pipeline runs eager under the default torch.compile configuration; setting
+        ``torch_compile_config.enable: true`` compiles the transformer blocks as the base
+        pipeline does.
+        """
+        if "enable" not in self.pipeline_config.torch_compile.model_fields_set:
+            logger.info(
+                "Cosmos3MultiviewPipeline runs eager by default; set "
+                "torch_compile_config.enable: true to torch.compile it."
+            )
+            return
+        super().torch_compile()
+
+    def load_multiview_attention(self, checkpoint_dir: str) -> None:
+        """Validate the root ``config.json`` attention policy of ``checkpoint_dir``.
+
+        Raises:
+            FileNotFoundError: if the checkpoint has no root ``config.json``.
+            ValueError: if the policy is malformed or unsupported.
+        """
+        policy = load_multiview_attention_policy(checkpoint_dir, self.transformer.multiview_rig)
+        self.multiview_attention = policy
+        self.transformer.multiview_attention = policy
+        logger.info(f"Cosmos3 multiview attention policy: {policy}")
+
+    def load_transformer_weights(self, checkpoint_dir: str) -> dict:
+        # Validate the policy, then the shard layout, before any weight file is read.
+        self.load_multiview_attention(checkpoint_dir)
+        checkpoint_path = Path(checkpoint_dir)
+        is_pipeline = any((checkpoint_path / name).exists() for name in _PIPELINE_MANIFESTS)
+        for component in self.transformer_components:
+            weight_dir = checkpoint_path / component if is_pipeline else checkpoint_path
+            validate_safetensors_shard_layout(weight_dir)
+        return super().load_transformer_weights(checkpoint_dir)
+
+    def _require_multiview_attention(self, action: str) -> None:
+        if self.multiview_attention is None:
+            raise RuntimeError(
+                f"Cosmos3MultiviewPipeline cannot {action} before the checkpoint's root "
+                "config.json attention policy is validated; call "
+                "load_multiview_attention(checkpoint_dir) first."
+            )
+
+    def load_weights(self, weights: dict) -> None:
+        self._require_multiview_attention("load weights")
+        transformer_weights = weights.get("transformer", weights)
+        self.transformer.load_weights(transformer_weights)
+        self.transformer.eval()
+
+    def load_standard_components(
+        self,
+        checkpoint_dir: str,
+        device: torch.device,
+        skip_components: Optional[list] = None,
+        **kwargs,
+    ) -> None:
+        self._require_multiview_attention("load its components")
+        skip_components = skip_components or []
+        self.num_train_timesteps, self.config_flow_shift = _root_inference_schedule(checkpoint_dir)
+        self.vlm_use_system_prompt = _root_vlm_use_system_prompt(checkpoint_dir)
+        if PipelineComponent.TOKENIZER not in skip_components:
+            logger.info("Loading tokenizer...")
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                checkpoint_dir, subfolder="text_tokenizer"
+            )
+        if PipelineComponent.VAE not in skip_components:
+            logger.info("Loading VAE...")
+            vae_device = (
+                torch.device("cpu")
+                if PipelineComponent.VAE.value in self.offloader.requested_components()
+                else device
+            )
+            self.vae = load_wan_vae(checkpoint_dir, vae_device, dtype=torch.bfloat16)
+            scale_t = getattr(self.vae.config, "scale_factor_temporal", 4)
+            scale_s = getattr(self.vae.config, "scale_factor_spatial", 16)
+            if (scale_t, scale_s) != (4, 16):
+                raise ValueError(
+                    "Cosmos3 multiview expects a VAE with 4x temporal and 16x spatial "
+                    f"compression, got {scale_t}x and {scale_s}x."
+                )
+            transformer_t = self.transformer.temporal_compression_factor
+            if transformer_t != scale_t:
+                raise ValueError(
+                    "Cosmos3 multiview needs the transformer's temporal_compression_factor "
+                    f"({transformer_t}) to equal the VAE's temporal compression ({scale_t})."
+                )
+        self.guardrails_disabled = agree_guardrails_disabled(guardrails_disabled())
+        if not self.guardrails_disabled:
+            # Raises on every rank if cosmos_guardrail is missing; loads on rank 0 only.
+            self.safety_checker = load_safety_checker(self.rank, device)
+
+    def offload_pipeline_components(self) -> Dict[str, nn.Module]:
+        """The base pipeline's offload components plus the guardrails (rank 0 only)."""
+        components = super().offload_pipeline_components()
+        components.update(guardrail_offload_components(getattr(self, "safety_checker", None)))
+        return components
+
+    def extra_offload_component_names(self) -> Set[str]:
+        # Guardrails load on rank 0 only; their names are valid stage entries on every rank.
+        return {COSMOS3_TEXT_GUARDRAIL_OFFLOAD_COMPONENT, COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT}
+
+    # ------------------------------------------------------------------
+    # Request surface
+    # ------------------------------------------------------------------
+
+    @property
+    def default_generation_params(self) -> dict:
+        # Sampling values of the reference multiview sample defaults; fps is fixed at 30 for
+        # these checkpoints and the resolution is the 480p 16:9 bucket.
+        return {
+            "height": 480,
+            "width": 832,
+            "num_frames": 93,
+            "num_inference_steps": 35,
+            "guidance_scale": 6.0,
+            "frame_rate": SUPPORTED_FPS,
+        }
+
+    @property
+    def extra_param_specs(self) -> Dict[str, ExtraParamSchema]:
+        return {
+            MULTIVIEW_EXTRA_PARAM: ExtraParamSchema(
+                type="dict",
+                default=None,
+                description=(
+                    "Cameras of the request: model_mode ('image2video' | 'text2video' | "
+                    "'video2video'), views "
+                    "[{camera_key, caption, control, vision}] (control on every camera or "
+                    "none), optional "
+                    "per_view_negative_prompt, control_guidance (1.0) and flow_shift "
+                    f"(default {DEFAULT_FLOW_SHIFT}). control and vision are encoded video "
+                    "bytes or a uint8 [T, H, W, 3] tensor."
+                ),
+                validator=validate_multiview_extra_param,
+            ),
+            USE_GUARDRAILS_EXTRA_PARAM: COSMOS3_EXTRA_SPECS[USE_GUARDRAILS_EXTRA_PARAM],
+        }
+
+    def classify_request_failure(self, exc: BaseException) -> Optional[str]:
+        """Cosmos3 multiview rejects unusable request content with ``ValueError`` and
+        reports capacity exhaustion as ``MemoryError``, so those map onto the response
+        channel's client / capacity classes."""
+        return classify_worker_error(exc)
+
+    def infer(self, req):
+        self._require_multiview_attention("generate")
+        request = resolve_multiview_request(
+            req.prompt,
+            req.params,
+            max_views=len(self.transformer.multiview_rig.camera_ids),
+        )
+        extra_params = getattr(req.params, "extra_params", None) or {}
+        use_guardrails = bool(extra_params.get(USE_GUARDRAILS_EXTRA_PARAM, True))
+        return self.forward(request, use_guardrails=use_guardrails)
+
+    def validate_resolution(self, height: int, width: int, num_frames: int) -> None:
+        """The base checks, and ``height`` x ``width`` must be a multiview resolution bucket.
+
+        Raises:
+            ValueError: on a non-positive dimension or a size outside the buckets of
+                ``multiview_request.MULTIVIEW_VIDEO_SIZES``.
+        """
+        super().validate_resolution(height, width, num_frames)
+        multiview_resolution(height, width)
+
+    def warmup_cache_key(self, height: int, width: int, num_frames: int) -> tuple:
+        """``(height, width, num_frames)`` with ``num_frames`` rounded up to ``1 + 4 * k``.
+
+        ``resolve_multiview_request`` applies the same rounding, so a configured warmup frame
+        count and a request frame count that run the same shape map to the same key. A missing
+        or non-positive frame count is kept as given.
+        """
+        if num_frames is not None and num_frames >= 1:
+            num_frames = round_up_num_frames(num_frames)
+        return (height, width, num_frames)
+
+    def _run_warmup(self, height: int, width: int, num_frames: int, steps: int) -> None:
+        """One text2video transfer request on every rig camera, in checkpoint order.
+
+        Every camera carries the same synthetic control, a single mid-gray uint8 frame that the
+        request path pads to ``num_frames``, so the warmup runs the control item of a transfer
+        request. Guardrails are off and the default guidance scale runs both caption branches.
+        The request holds no decoded media and no random input, so every rank builds the same
+        request.
+
+        The class sets no default warmup shapes: warmup runs only for the shapes given by
+        ``compilation.resolutions`` and ``compilation.num_frames``, and ``validate_resolution``
+        drops shapes outside the multiview buckets.
+        """
+        defaults = self.default_generation_params
+        cameras = list(self.transformer.multiview_rig.camera_ids)
+        control = torch.full((1, height, width, 3), 128, dtype=torch.uint8)
+        params = SimpleNamespace(
+            height=height,
+            width=width,
+            num_frames=num_frames,
+            num_inference_steps=steps,
+            guidance_scale=defaults["guidance_scale"],
+            frame_rate=defaults["frame_rate"],
+            seed=42,
+            extra_params={
+                MULTIVIEW_EXTRA_PARAM: {
+                    "model_mode": "text2video",
+                    "views": [
+                        {"camera_key": camera, "caption": "warmup", "control": control}
+                        for camera in cameras
+                    ],
+                }
+            },
+        )
+        request = resolve_multiview_request("", params, max_views=len(cameras))
+        self.forward(request, use_guardrails=False)
+
+    def _is_text_blocked(self, request: Cosmos3MultiviewRequest) -> bool:
+        """Rank 0 checks every camera caption, then the negative prompt; decision broadcast."""
+        texts = [view.caption for view in request.views]
+        if request.per_view_negative_prompt is not None:
+            texts.append(request.per_view_negative_prompt)
+        return is_text_blocked(
+            texts,
+            self.safety_checker if self.rank == 0 else None,
+            device=self.device,
+            offload_context=lambda: self.offloader.context_if_requested(
+                COSMOS3_TEXT_GUARDRAIL_OFFLOAD_COMPONENT
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Generation
+    # ------------------------------------------------------------------
+
+    @torch.no_grad()
+    def forward(
+        self,
+        request: Cosmos3MultiviewRequest,
+        *,
+        use_guardrails: bool = COSMOS3_EXTRA_SPECS[USE_GUARDRAILS_EXTRA_PARAM].default,
+    ) -> PipelineOutput:
+        """Generate ``request``, screened by the guardrails unless disabled.
+
+        With ``use_guardrails`` (and the guardrails not disabled at load), a blocked caption or
+        negative prompt returns an empty output, and rank 0 runs the video guardrail on every
+        camera's decoded clip and returns no video if any camera is rejected.
+        """
+        if not isinstance(request, Cosmos3MultiviewRequest):
+            raise TypeError("Cosmos3MultiviewPipeline.forward takes a Cosmos3MultiviewRequest.")
+        use_guardrails = use_guardrails and not self.guardrails_disabled
+        # Every rank takes the same branch: the flag comes from the request and the load-time
+        # environment, and the text decision is broadcast from rank 0.
+        if use_guardrails and self._is_text_blocked(request):
+            return PipelineOutput()
+        timer = CudaPhaseTimer()
+        timer.mark_pre_start()
+        rig_ids = rig_view_ids(
+            request.camera_keys,
+            self.transformer.multiview_rig.camera_ids,
+            self.transformer.multiview_rig.num_embeddings,
+        )
+        view_ids = rig_ids.to(self.device)
+        latent_shape = multiview_latent_shape(
+            len(request.views), request.num_frames, request.height, request.width
+        )
+        _, cond_ids, uncond_ids = self.build_prompts(request)
+        # Every rank decodes the camera media on its own; all ranks agree on the outcome
+        # before the VAE encode (collective under a parallel VAE) and the transformer
+        # collectives, so a failure on one rank raises on every rank.
+        prepare_error = None
+        control_levels, target_levels = [], []
+        try:
+            control_levels, target_levels = self.prepare_view_media(request)
+        except Exception as exc:
+            prepare_error = exc
+        synchronize_media_prepare_status(prepare_error)
+        has_control = request.has_control
+        control_x0 = self.encode_views(control_levels) if has_control else None
+        target_x0 = self.encode_views(target_levels)
+        num_latent_frames = latent_shape[1]
+        target_condition_frames = camera_major_frames(
+            list(request.condition_latent_frames), len(request.views), num_latent_frames
+        )
+        if has_control:
+            items_x0 = [control_x0, target_x0]
+            items_condition_frames = [None, target_condition_frames]
+        else:
+            items_x0 = [target_x0]
+            items_condition_frames = [target_condition_frames]
+        state = self.initial_state(request.seed, items_x0, items_condition_frames)
+        sigmas, timesteps = flow_unipc_schedule(
+            request.num_inference_steps,
+            request.flow_shift,
+            num_train_timesteps=self.num_train_timesteps,
+            config_shift=self.config_flow_shift,
+        )
+        timesteps = timesteps.to(self.device)
+        noisy_frame_mask = torch.ones(
+            1, 1, num_latent_frames, 1, 1, device=self.device, dtype=self.dtype
+        )
+        noisy_frame_mask[:, :, target_condition_frames] = 0
+
+        branches = [("cond", self._text_inputs(cond_ids))]
+        if request.guidance_scale != 1.0:
+            branches.append(("uncond", self._text_inputs(uncond_ids)))
+
+        timer.mark_denoise_start()
+        sampler = FlowUniPCMultistepSampler(sigmas, timesteps)
+        item_shape = tuple(target_x0.shape)
+        try:
+            for step_index, timestep in self._profile_denoise_steps(timesteps):
+                velocity = self.guided_velocity(
+                    state,
+                    timestep.reshape(1, 1),
+                    branches,
+                    guidance=request.guidance_scale,
+                    item_shape=item_shape,
+                    has_control=has_control,
+                    noisy_frame_mask=noisy_frame_mask,
+                    view_ids=view_ids,
+                    fps=request.fps,
+                    step_index=step_index,
+                )
+                state = sampler.step(velocity, state.unsqueeze(0)).squeeze(0)
+        finally:
+            # Also on failure, so a failed request's caption cache is not kept alive.
+            self.transformer.reset_cache()
+
+        timer.mark_post_start()
+        num_control = control_x0.numel() if has_control else 0
+        final_target = state[num_control:].view(item_shape)
+        num_views = len(request.views)
+        # Only the decoding ranks (rank 0, or the VAE ranks) decode; the others get None.
+        video = self.decode_latents(
+            final_target, lambda latent: self.decode_views(latent, num_views, request.num_frames)
+        )
+        if use_guardrails and self.rank == 0 and self.safety_checker is not None:
+            with self.offloader.context_if_requested(COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT):
+                video = check_multiview_video_safety(video, num_views, self.safety_checker)
+        timer.mark_end()
+        return timer.fill(PipelineOutput(video=video, frame_rate=request.fps))
+
+    def build_prompts(
+        self, request: Cosmos3MultiviewRequest
+    ) -> Tuple[Cosmos3MultiviewPrompts, List[List[int]], List[List[int]]]:
+        """Per-camera conditional and unconditional captions and their chat-template ids.
+
+        With controls the captions end with the control sentence and are tokenized after the
+        multiview system prompt. Without controls, as the reference builds a multiview sample
+        without a transfer hint, they carry no control sentence and are tokenized after the
+        default image system prompt when the checkpoint's ``vlm_config.use_system_prompt`` is
+        true, else without a system turn.
+
+        Raises:
+            RuntimeError: for a request without controls before ``load_standard_components``
+                has read ``vlm_config.use_system_prompt``.
+        """
+        prompts = build_per_view_prompts(
+            [view.caption.strip() for view in request.views],
+            request.camera_keys,
+            # The reference RGB route reads the caption task from the model config, which never
+            # carries it, so it always uses the AV multiview system prompt.
+            caption_task=None,
+            negative_prompt=request.per_view_negative_prompt,
+            fps=int(request.fps),
+            num_frames=request.num_frames,
+            height=request.height,
+            width=request.width,
+            aspect_ratio=request.aspect_ratio,
+            control_hint_names=CONTROL_HINT_NAMES,
+            emphasize_control=request.has_control,
+            use_system_prompt=request.has_control,
+        )
+        if not request.has_control:
+            if self.vlm_use_system_prompt is None:
+                raise RuntimeError(
+                    "Cosmos3MultiviewPipeline cannot build captions without controls before "
+                    "load_standard_components reads the root config.json "
+                    "vlm_config.use_system_prompt."
+                )
+            if self.vlm_use_system_prompt:
+                # The reference tokenizes these captions with the chat template's default
+                # image system prompt.
+                prompts = dataclasses.replace(prompts, system_prompt=COSMOS3_T2I_SYSTEM_PROMPT)
+        cond_ids, uncond_ids = tokenize_per_view_prompts(prompts, self.tokenizer)
+        return prompts, cond_ids, uncond_ids
+
+    def _text_inputs(self, per_view_chat_ids: Sequence[Sequence[int]]) -> MultiviewTextInputs:
+        """Model text input, one row per camera caption: ``[V, S]`` ids, 0/1 mask, row lengths.
+
+        A row is the caption's chat-template ids, end of text and start of generation; shorter
+        rows are right-padded (mask 0).
+        """
+        suffix = [
+            self.tokenizer.eos_token_id,
+            self.tokenizer.convert_tokens_to_ids("<|vision_start|>"),
+        ]
+        rows = [list(chat_ids) + suffix for chat_ids in per_view_chat_ids]
+        if not rows:
+            raise ValueError("Cosmos3 multiview needs at least one caption.")
+        length = max(len(row) for row in rows)
+        text_ids = torch.zeros(len(rows), length, dtype=torch.long)
+        text_mask = torch.zeros(len(rows), length, dtype=torch.long)
+        for index, row in enumerate(rows):
+            text_ids[index, : len(row)] = torch.tensor(row, dtype=torch.long)
+            text_mask[index, : len(row)] = 1
+        return MultiviewTextInputs(
+            text_ids.to(self.device),
+            text_mask.to(self.device),
+            tuple(len(row) for row in rows),
+        )
+
+    def _decode_media(self, data: bytes, max_frames: int) -> torch.Tensor:
+        """Encoded video -> uint8 ``[T, H, W, 3]`` CPU frames (the first ``max_frames``).
+
+        ``data`` is passed as bytes to ``nvc.SimpleDecoder``, which decodes the frames on NVDEC
+        at the source resolution.
+
+        Failure classes follow ``tensorrt_llm.media.decoding.decode_video_reference_window``:
+
+        Raises:
+            ImportError: if PyNvVideoCodec is not installed.
+            RuntimeError: if ``nvc.SimpleDecoder`` cannot be created. It demuxes the stream and
+                creates the NVDEC decoder in one call, so the error does not tell an unreadable
+                or unsupported stream from a driver or decoder-session failure.
+            ValueError: if the frame count cannot be read, a frame fails to decode, the video
+                has no frames, or fewer frames than requested are decoded.
+        """
+        try:
+            import PyNvVideoCodec as nvc
+        except ImportError as exc:
+            raise ImportError(
+                "PyNvVideoCodec is required to decode Cosmos3 multiview camera videos; "
+                "install the declared dependency (pip install PyNvVideoCodec)."
+            ) from exc
+
+        # A bare "cuda" device has no index; each rank selects its GPU with set_device.
+        gpu_id = self.device.index
+        if gpu_id is None:
+            gpu_id = torch.cuda.current_device()
+        try:
+            decoder = nvc.SimpleDecoder(
+                data,
+                gpu_id=gpu_id,
+                use_device_memory=True,
+                output_color_type=nvc.OutputColorType.RGB,
+            )
+        except nvc.PyNvVCException as exc:
+            raise RuntimeError(
+                "Cosmos3 multiview could not open a camera video for decoding: the stream may "
+                "be corrupt or use a container, codec or profile this GPU does not support, or "
+                f"the NVDEC decoder session could not be created: {exc}"
+            ) from exc
+        try:
+            count = min(len(decoder), max_frames)
+        except nvc.PyNvVCException as exc:
+            raise ValueError(
+                "Cosmos3 multiview could not read the frame count of a camera video (corrupt or "
+                f"unsupported stream for this deployment's decoder): {exc}"
+            ) from exc
+        if count <= 0:
+            raise ValueError("Cosmos3 multiview camera video contains no frames.")
+        try:
+            decoded = decoder.get_batch_frames_by_index(list(range(count)))
+        except nvc.PyNvVCException as exc:
+            raise ValueError(
+                "Cosmos3 multiview could not decode a camera video (corrupt or unsupported "
+                f"stream for this deployment's decoder): {exc}"
+            ) from exc
+        if len(decoded) != count:
+            raise ValueError(
+                f"Cosmos3 multiview decoded {len(decoded)} of the first {count} camera frames."
+            )
+        # Copy every frame off the decoder's surfaces before the decoder is released.
+        frames = torch.stack([torch.from_dlpack(frame) for frame in decoded]).cpu()
+        del decoded, decoder
+        return frames
+
+    def prepare_view_media(
+        self, request: Cosmos3MultiviewRequest
+    ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+        """uint8 ``[3, F, H, W]`` control and target pixels of every camera, in request order.
+
+        The target is the camera's first ``request.num_vision_frames`` vision frames with the
+        last one repeated (image2video: the first frame; video2video: the first five); the
+        text2video target is a mid-gray canvas. The control list is empty without controls.
+        """
+        size = dict(height=request.height, width=request.width, decode=self._decode_media)
+        num_frames = request.num_frames
+        controls, targets = [], []
+        for view in request.views:
+            if view.control is not None:
+                control = load_view_media(view.control, max_frames=num_frames, **size)
+                controls.append(pad_view_frames(control, num_frames))
+            if view.vision is not None:
+                condition = load_view_media(
+                    view.vision, max_frames=request.num_vision_frames, **size
+                )
+                targets.append(pad_view_frames(condition, num_frames))
+            else:
+                gray = (3, num_frames, request.height, request.width)
+                targets.append(torch.full(gray, 128, dtype=torch.uint8))
+        return controls, targets
+
+    def _latent_scale(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Per-channel ``(mean, 1 / std)`` of the latent normalization, ``[1, C, 1, 1, 1]``.
+
+        Both are built in the VAE dtype and the reciprocal is taken in that dtype, so
+        ``1 / std`` is the reciprocal of the rounded std, rounded again.
+        """
+        dtype = self.vae.dtype
+        mean = torch.tensor(self.vae.config.latents_mean, dtype=dtype, device=self.device)
+        std = torch.tensor(self.vae.config.latents_std, dtype=dtype, device=self.device)
+        shape = (1, -1, 1, 1, 1)
+        return mean.view(shape), (1.0 / std).view(shape)
+
+    def encode_views(self, view_levels: Sequence[torch.Tensor]) -> torch.Tensor:
+        """VAE-encode every camera separately: float32 ``[1, C, V*T, h, w]``, camera-major."""
+        mean, inv_std = self._latent_scale()
+        latents = []
+        for levels in view_levels:
+            video = normalize_levels(levels, self.device).to(self.vae.dtype)
+            with self.offloader.context_if_requested(PipelineComponent.VAE.value):
+                mu = self.vae.encode(video).latent_dist.mode()
+            latents.append(((mu - mean) * inv_std).contiguous().float())
+            del video
+        return torch.cat(latents, dim=2)
+
+    def initial_state(
+        self,
+        seed: int,
+        items_x0: Sequence[torch.Tensor],
+        condition_frames: Sequence[Optional[Sequence[int]]],
+    ) -> torch.Tensor:
+        """Flat float32 sampler state ``[item0 | item1 | ...]``.
+
+        ``condition_frames[i]`` lists the latent frames of item ``i`` that start clean; ``None``
+        conditions every frame (controls), so that item's state is its ``x0`` and it draws no
+        noise. Every other item draws its own noise with ``seed``.
+        """
+        parts = []
+        for x0, frames in zip(items_x0, condition_frames, strict=True):
+            if frames is None:
+                parts.append(x0.float().reshape(-1))
+                continue
+            noise = self.initial_noise(seed, tuple(x0.shape)).to(x0.device)
+            mask = torch.zeros(1, 1, x0.shape[2], 1, 1, dtype=torch.float32, device=x0.device)
+            mask[:, :, list(frames)] = 1.0
+            blended = mask * x0 + (1.0 - mask) * noise
+            parts.append(blended.reshape(-1))
+        return torch.cat(parts)
+
+    def initial_noise(self, seed: int, shape: Tuple[int, ...]) -> torch.Tensor:
+        return multiview_initial_noise(seed, shape)
+
+    def branch_velocity(
+        self,
+        state: torch.Tensor,
+        timestep: torch.Tensor,
+        text: MultiviewTextInputs,
+        *,
+        item_shape: Tuple[int, ...],
+        has_control: bool,
+        noisy_frame_mask: torch.Tensor,
+        view_ids: torch.Tensor,
+        fps: float,
+        branch: str,
+        step_index: int,
+    ) -> torch.Tensor:
+        """Masked network velocity of one caption branch, flat ``[control | target]``, or flat
+        ``[target]`` without ``has_control``.
+        """
+        del branch, step_index  # Identify the call for callers that wrap this method.
+        num_control = int(torch.Size(item_shape).numel()) if has_control else 0
+        control = state[:num_control].view(item_shape).to(self.dtype) if has_control else None
+        target = state[num_control:].view(item_shape).to(self.dtype)
+        text_ids, text_mask, _ = text
+        raw_timestep = timestep.reshape(-1)
+        # The text tower runs again for every call: each branch reads its own caption.
+        self.transformer.reset_cache()
+        result = self.transformer(
+            hidden_states=target,
+            timestep=raw_timestep / self.num_train_timesteps,
+            raw_timestep=raw_timestep,
+            text_ids=text_ids,
+            text_mask=text_mask,
+            video_shape=tuple(item_shape[2:]),
+            fps=fps,
+            noisy_frame_mask=noisy_frame_mask,
+            offload_context=self.offloader.context_if_requested,
+            control_latents=control,
+            view_ids=view_ids,
+        )
+        target_velocity = result.video * noisy_frame_mask.to(result.video.dtype)
+        if not has_control:
+            return target_velocity.reshape(-1)
+        # Controls are clean context: zero velocity.
+        control_velocity = torch.zeros_like(target_velocity)
+        return torch.cat([control_velocity.reshape(-1), target_velocity.reshape(-1)])
+
+    def guided_velocity(
+        self,
+        state: torch.Tensor,
+        timestep: torch.Tensor,
+        branches: Sequence[Tuple[str, MultiviewTextInputs]],
+        *,
+        guidance: float,
+        step_index: int,
+        **kwargs,
+    ) -> torch.Tensor:
+        """``u + g * (c - u)`` over the conditional and unconditional branch velocities."""
+        velocities = {
+            name: self.branch_velocity(
+                state, timestep, text, branch=name, step_index=step_index, **kwargs
+            )
+            for name, text in branches
+        }
+        if "uncond" not in velocities:
+            return velocities["cond"]
+        cond, uncond = velocities["cond"], velocities["uncond"]
+        return uncond + guidance * (cond - uncond)
+
+    def decode_views(self, latent: torch.Tensor, num_views: int, num_frames: int) -> torch.Tensor:
+        """Decode every camera separately: uint8 ``[1, V*F, H, W, 3]``, camera-major."""
+        mean, inv_std = self._latent_scale()
+        frames = []
+        for view_latent in latent.chunk(num_views, dim=2):
+            z = view_latent.to(self.vae.dtype) / inv_std + mean
+            with self.offloader.context_if_requested(PipelineComponent.VAE.value):
+                decoded = self.vae.decode(z, return_dict=False)[0].float()
+            if decoded.shape[2] != num_frames:
+                raise RuntimeError(
+                    f"Cosmos3 multiview VAE decoded {decoded.shape[2]} frames, expected "
+                    f"{num_frames}."
+                )
+            frames.append(frames_to_uint8(((1.0 + decoded) / 2).clamp(0, 1)[0]))
+        return torch.cat(frames, dim=0).unsqueeze(0)
+
+
+def _root_inference_schedule(checkpoint_dir: str) -> Tuple[int, float]:
+    """``(num_train_timesteps, shift)`` of the root config's flow inference schedule.
+
+    Raises:
+        ValueError: on dynamic shifting, a scheduler other than UniPC, a
+            ``num_train_timesteps`` that is not an integer of at least 2, or a ``shift`` that
+            is not a finite positive number.
+    """
+    path = Path(checkpoint_dir) / "config.json"
+    with open(path) as f:
+        root = json.load(f)
+    model_config = (root.get("model") or {}).get("config") or {}
+    schedule = model_config.get("rectified_flow_inference_config") or {}
+    num_train_timesteps = schedule.get("num_train_timesteps", 1000)
+    shift = schedule.get("shift", 1.0)
+    if schedule.get("use_dynamic_shifting", False):
+        raise ValueError(f"{path}: dynamic flow shifting is not supported for multiview sampling.")
+    scheduler_type = schedule.get("scheduler_type", "unipc")
+    if scheduler_type != "unipc":
+        raise ValueError(f"{path}: unsupported multiview scheduler_type {scheduler_type!r}.")
+    if (
+        isinstance(num_train_timesteps, bool)
+        or not isinstance(num_train_timesteps, int)
+        or num_train_timesteps < 2
+    ):
+        raise ValueError(
+            f"{path}: rectified_flow_inference_config.num_train_timesteps must be an integer "
+            f">= 2, got {num_train_timesteps!r}."
+        )
+    if (
+        isinstance(shift, bool)
+        or not isinstance(shift, (int, float))
+        or not math.isfinite(shift)
+        or shift <= 0
+    ):
+        raise ValueError(
+            f"{path}: rectified_flow_inference_config.shift must be a finite positive number, "
+            f"got {shift!r}."
+        )
+    return num_train_timesteps, float(shift)
+
+
+def _root_vlm_use_system_prompt(checkpoint_dir: str) -> bool:
+    """The root config's ``model.config.vlm_config.use_system_prompt``; ``False`` when absent.
+
+    Raises:
+        ValueError: if the value is present but not a boolean.
+    """
+    path = Path(checkpoint_dir) / "config.json"
+    with open(path) as f:
+        root = json.load(f)
+    model_config = (root.get("model") or {}).get("config") or {}
+    value = (model_config.get("vlm_config") or {}).get("use_system_prompt", False)
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"{path}: model.config.vlm_config.use_system_prompt must be a boolean, got {value!r}."
+        )
+    return value

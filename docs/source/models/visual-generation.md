@@ -51,6 +51,7 @@ TensorRT-LLM **VisualGen** provides a unified inference stack for diffusion mode
 | `nvidia/Cosmos3-Super-Image2Video-4Step` | Image-to-Video (DMD2-distilled, fixed 4-step schedule) |
 | `nvidia/Cosmos3-Edge` | Text-to-Image, Text-to-Video, Image-to-Video (Nemotron-dense backbone, 480p-native) |
 | `nvidia/Cosmos3-Edge-FP8` | Text-to-Image, Text-to-Video, Image-to-Video (static ModelOpt FP8, W8A8/W8A16 step policy) |
+| `nvidia/Cosmos3-Nano-Transfer-Auto` | Multi-camera Text-to-Video, Image-to-Video, Video-to-Video, each with optional per-camera control videos (transfer) |
 | `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v` | Text-to-Video |
 | `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_t2v` | Text-to-Video |
 | `MiniMaxAI/MiniMax-H3` | Text-to-Video, First/Last-Frame-to-Video, Reference-to-Video (all with Audio) |
@@ -78,15 +79,46 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 | **Qwen-Image** | Yes | Yes | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | Yes | Yes | Yes | No | No | No |
 | **Qwen-Image-Layered** | Yes | No | No | Yes | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No |
 | **Qwen-Image-Edit-2511** | Yes | Yes | No | No | No | No | Yes | Yes | No | Yes | Yes | Yes | No | No | No | No | No |
-| **Cosmos3** | Yes | Yes | No | No | Yes\*\* | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes | No | No |
+| **Cosmos3** | Yes\*\*\*\*\*\* | Yes\*\*\*\*\*\* | No | No | Yes\*\* | Yes\*\*\*\*\*\*\*\* | Yes\*\*\*\*\*\*\* | Yes\*\*\*\*\*\*\* | Yes\*\*\*\*\*\*\* | Yes\*\*\*\* | Yes\*\*\*\*\*\*\* | Yes | No | No | Yes\*\*\*\*\* | No | No |
 | **HunyuanVideo 1.5** | Yes | Yes | No | No | No | No | No | No | No | No | No | Yes | No | No | No | No | No |
 | **GlmImage** | Yes | Yes | No | No | No | No | No | No | No | No | No | Yes | No | No | No | No | No |
 
 \* Wan 2.1 and Wan 2.2 (not VSA) also support a token-sharded TP layout (prototype), enabled with `parallel_config.tp_layout: token_sharded`; see [Multi-GPU Parallelism](#multi-gpu-parallelism).
 
-\*\* SeaCache on Cosmos3: single-GPU base (non-distilled) checkpoints, multi-frame video generation without audio, action or transfer controls; see [SeaCache](#seacache).
+\*\* SeaCache on Cosmos3: single-GPU base (non-distilled) checkpoints, multi-frame video generation without audio, action or transfer controls; see [SeaCache](#seacache). Step caching does not apply to the multi-camera Cosmos3-Nano-Transfer-Auto pipeline: loading fails with an error when any cache backend is configured.
 
 \*\*\* With CUDA graphs on, Cache-DiT caches blocks only on FLUX.1 and FLUX.2, which capture each block as its own graph. Other models capture the whole transformer forward, so Cache-DiT caches nothing; disable `cuda_graph_config.enable` to use Cache-DiT with them. See [VisualGen CUDA Graphs](../features/visualgen-cuda-graph.md).
+
+\*\*\*\* Cosmos3 CUDA graphs apply to the single-view Cosmos3 pipeline only; the multi-camera Cosmos3-Nano-Transfer-Auto pipeline does not support them.
+
+\*\*\*\*\* Tensor Parallelism does not apply to Cosmos3-Nano-Transfer-Auto: its multi-camera transformer rejects `tp_size > 1`.
+
+\*\*\*\*\*\* FP8 blockwise and NVFP4 are not validated for the multi-camera Cosmos3-Nano-Transfer-Auto pipeline.
+
+\*\*\*\*\*\*\* Cosmos3-Nano-Transfer-Auto runs on one GPU: it rejects `cfg_size` and `ulysses_size` above 1, so Parallel VAE does not apply (`parallel_vae_size` cannot exceed the world size). Its torch.compile path is experimental; see the multi-camera notes below.
+
+\*\*\*\*\*\*\*\* For Cosmos3-Nano-Transfer-Auto, `cpu_offload_config.enable` alone offloads nothing: the multi-camera pipeline defines no default offload stages. Set `cpu_offload_config.stages` from its offloadable components, `vae` and, when the guardrails are enabled, `text_guardrail` and `video_guardrail`; its transformer cannot be offloaded.
+
+The multi-camera attention of Cosmos3-Nano-Transfer-Auto merges its same-camera and cross-camera passes by log-sum-exp. It runs on PyTorch SDPA for every `attention_config.backend`. Cosmos3 does not support `CUTEDSL` with Ulysses.
+
+torch.compile is experimental for Cosmos3-Nano-Transfer-Auto: it falls outside the validated numerical tolerance against the reference on one perceptual metric (front-camera LPIPS; this comparison against the reference was measured outside CI, and no CI test checks it). The multi-camera pipeline therefore runs eager unless `torch_compile_config.enable: true` is set explicitly. The validated path is `VANILLA` multi-camera attention (`attention_config.backend: VANILLA`), eager (torch.compile not enabled), on 1 GPU. The shipped `examples/visual_gen/configs/cosmos3-nano-transfer-auto-1gpu.yaml` sets these values. Validated requests use per-camera control videos; requests without control videos are not validated for output quality. `TRTLLM` and `CUTEDSL` are not validated for Cosmos3-Nano-Transfer-Auto: the multi-camera attention runs on SDPA, but the caption (text-tower) self-attention runs on the configured backend.
+
+Cosmos3-Nano-Transfer-Auto takes its cameras in `extra_params.multiview`: `model_mode` plus `views`, a list of `{camera_key, caption, control, vision}`. `control` and `vision` are encoded video bytes or a uint8 `[T, H, W, 3]` tensor, which JSON cannot carry, so over `trtllm-serve` only requests without per-camera media can be sent; these carry no control videos, so their output quality is not validated. The request `prompt` is required by the API and must be empty, because every camera brings its own caption. A minimal JSON request to `POST /v1/videos/sync`:
+
+```json
+{
+  "prompt": "",
+  "seed": 0,
+  "extra_params": {
+    "multiview": {
+      "model_mode": "text2video",
+      "views": [
+        {"camera_key": "camera_front_wide_120fov", "caption": "A car drives down a city street."}
+      ]
+    }
+  }
+}
+```
 
 SOL-Attn is a runtime sparse-attention feature of the `TRTLLM` and `CUTEDSL` backends (bfloat16 self-attention with `head_dim=128` on SM100/SM103); it needs no dedicated checkpoint. Video Sparse Attention (VSA) requires a VSA-fine-tuned checkpoint and is therefore listed as its own model, `Wan 2.1 VSA`. See [VisualGen Sparse Attention](../features/visualgen-sparse-attention.md) for both.
 
@@ -509,7 +541,7 @@ cache_config:
 | `max_warmup_steps` | int | `12` | Leading denoising steps that always run the full stack; the first step always does. Skipping early, high-noise steps can change the scene's composition. |
 | `max_continuous_cached_steps` | int | `2` | Maximum number of consecutive cached steps before a full step is forced; `-1` removes the limit and `0` disables caching. |
 
-SeaCache is currently available for Cosmos3 base checkpoints on a single GPU. Loading fails with an error when it is combined with multi-GPU parallelism, CUDA graphs, CPU offloading, a checkpoint's per-step precision policy, or a distilled few-step checkpoint. Text-to-image (single-frame) requests and requests with audio, action or transfer controls run uncached. The cached steps are logged after each denoising loop.
+SeaCache is currently available for single-view Cosmos3 base checkpoints on a single GPU (not the multi-camera Cosmos3-Nano-Transfer-Auto). Loading fails with an error when it is combined with multi-GPU parallelism, CUDA graphs, CPU offloading, a checkpoint's per-step precision policy, or a distilled few-step checkpoint. Text-to-image (single-frame) requests and requests with audio, action or transfer controls run uncached. The cached steps are logged after each denoising loop.
 
 ### Sparse Attention
 

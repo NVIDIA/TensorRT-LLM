@@ -1,0 +1,390 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Decomposed multiview generation attention of the Cosmos3 camera-rig checkpoints.
+
+The generation stream of a multiview sample is ``[control item(s) | target item]`` for
+transfer and ``[target item]`` for a sample without controls (no control item); each item is
+camera-major (camera, then latent frame, then the patches of a frame). The captions are one
+per camera, in camera order. Under the ``decomposed`` scope with ``control_attends_sensor`` a
+generation query reaches, within its sample:
+
+* the caption of its own camera;
+* every token of its own camera, control (when present) and target, at every frame;
+* for a target (sensor) query only: the target tokens of every OTHER camera whose frame
+  capture time lies in the cross-view window relative to the query's frame.
+
+No other key. The attention runs as two passes over disjoint key sets, merged by
+log-sum-exp, which equals attention over their union:
+
+* **same view**: per camera, all of that camera's generation queries against its caption and
+  its own control and target tokens (one gather per camera). With ``control_attends_sensor``
+  off and a control item, the camera's control queries take its caption and control tokens
+  only.
+* **cross view**: per camera and target frame, the frame's queries against the other
+  cameras' target frames inside the window. Blocks with equally many keys are stacked on the
+  batch axis and split into calls of bounded size.
+
+No ``[N, N]`` mask is built and no key is gathered more than once per query.
+"""
+
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+import torch
+
+# Tolerance added to both window bounds before the capture-time comparison; capture times are
+# float32 and a key exactly on a bound must not be lost to rounding.
+CROSS_VIEW_WINDOW_EPS = 1e-4
+
+# ``(q [B, Nq, H, D], k [B, Nk, H_kv, D], v [B, Nk, H_kv, D]) -> (out [B, Nq, H, D],
+# lse [B, Nq, H])``: unmasked attention that also returns the natural-log softmax normalizer.
+AttentionWithLse = Callable[
+    [torch.Tensor, torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]
+]
+
+
+@dataclass(frozen=True)
+class Cosmos3MultiviewAttentionGroup:
+    """Query blocks of one shape, stacked along the batch axis."""
+
+    # [B, Nq] positions in the generation stream.
+    query_index: torch.Tensor
+    # [B, Nk] positions in the ``[captions | generation]`` key stream.
+    key_index: torch.Tensor
+
+
+@dataclass(frozen=True)
+class Cosmos3MultiviewAttentionPlan:
+    """Which keys every generation query reads, as gathers for the two attention passes."""
+
+    num_views: int
+    frames_per_view: int
+    tokens_per_frame: int
+    # Control items (none without controls), then the target item.
+    num_items: int
+    # Tokens of each camera's caption, in camera order.
+    caption_lens: Tuple[int, ...]
+    # Every generation query is in exactly one same-view block.
+    same_view_groups: Tuple[Cosmos3MultiviewAttentionGroup, ...]
+    # Every target query of a frame with other-camera keys in its window is in exactly one
+    # cross-view block; control queries are in none.
+    cross_view_groups: Tuple[Cosmos3MultiviewAttentionGroup, ...]
+
+    @property
+    def num_caption_tokens(self) -> int:
+        return sum(self.caption_lens)
+
+    @property
+    def num_gen_tokens(self) -> int:
+        return self.num_items * self.num_views * self.frames_per_view * self.tokens_per_frame
+
+    @property
+    def groups(self) -> Tuple[Cosmos3MultiviewAttentionGroup, ...]:
+        return self.same_view_groups + self.cross_view_groups
+
+
+def cross_view_frame_window(
+    frames_per_view: int,
+    seconds_per_frame: float,
+    bounds: Tuple[float, float],
+) -> List[Tuple[int, int]]:
+    """Per query frame, the half-open range ``[first, end)`` of key frames in its cross-view window.
+
+    Frame ``f`` is captured at ``f * seconds_per_frame`` (float32). A key frame is in the
+    window when ``start - eps <= t_key - t_query <= end + eps`` (float32 difference and
+    bounds). The capture times are non-decreasing in the frame index and float32 rounding is
+    monotone, so for a fixed query the offset ``t_key - t_query`` is non-decreasing in the key
+    frame and the in-window key frames are contiguous: ``first`` counts the keys below the
+    lower bound and ``end`` the keys at or below the upper bound. An empty window has
+    ``first == end``. Storage is linear in the frame count.
+    """
+    if frames_per_view < 1:
+        raise ValueError(f"Cosmos3 multiview: frames_per_view must be >= 1, got {frames_per_view}.")
+    if not seconds_per_frame > 0:
+        raise ValueError(
+            f"Cosmos3 multiview: seconds_per_frame must be positive, got {seconds_per_frame}."
+        )
+    start, end = bounds
+    if start > end:
+        raise ValueError(f"Cosmos3 multiview: cross-view window needs start <= end, got {bounds}.")
+    times = torch.arange(frames_per_view, dtype=torch.float32) * seconds_per_frame  # [F]
+    lower, upper = torch.tensor(
+        (start - CROSS_VIEW_WINDOW_EPS, end + CROSS_VIEW_WINDOW_EPS), dtype=torch.float32
+    ).unbind()
+    ranges = []
+    for query_time in times:
+        offsets = times - query_time  # [F_key], key time minus query time
+        ranges.append((int((offsets < lower).sum()), int((offsets <= upper).sum())))
+    return ranges
+
+
+def build_multiview_attention_plan(
+    *,
+    num_views: int,
+    frames_per_view: int,
+    tokens_per_frame: int,
+    num_control_items: int,
+    caption_lens: Sequence[int],
+    seconds_per_frame: float,
+    cross_view_window_bounds: Tuple[float, float],
+    control_attends_sensor: bool,
+    device: torch.device,
+    max_keys_per_call: Optional[int] = None,
+) -> Cosmos3MultiviewAttentionPlan:
+    """Build the same-view and cross-view gathers of one multiview sample.
+
+    The generation stream holds ``num_control_items`` control items, then the target item;
+    ``num_control_items=0`` is a sample without controls.
+
+    Args:
+        max_keys_per_call: cap on the key rows one stacked cross-view call gathers (a single
+            block is never split). ``None``: the number of generation tokens.
+
+    Raises:
+        ValueError: on an empty or inconsistent layout, or a camera without a caption.
+    """
+    if num_views < 1 or frames_per_view < 1 or tokens_per_frame < 1:
+        raise ValueError(
+            "Cosmos3 multiview: views, frames per view and tokens per frame must be positive, "
+            f"got {num_views}, {frames_per_view}, {tokens_per_frame}."
+        )
+    if num_control_items < 0:
+        raise ValueError(
+            f"Cosmos3 multiview: num_control_items must be >= 0, got {num_control_items}."
+        )
+    caption_lens = tuple(int(length) for length in caption_lens)
+    if len(caption_lens) != num_views:
+        raise ValueError(
+            f"Cosmos3 multiview: one caption per camera is required; got {len(caption_lens)} "
+            f"captions for {num_views} cameras."
+        )
+    if any(length < 1 for length in caption_lens):
+        raise ValueError(
+            f"Cosmos3 multiview: every camera must read a non-empty caption, got lengths "
+            f"{list(caption_lens)}."
+        )
+
+    views, frames, patches = num_views, frames_per_view, tokens_per_frame
+    num_items = num_control_items + 1
+    target = num_control_items
+    item_len = views * frames * patches
+    num_gen = num_items * item_len
+    num_captions = sum(caption_lens)
+    caption_starts = [sum(caption_lens[:view]) for view in range(views)]
+    window = cross_view_frame_window(frames, seconds_per_frame, cross_view_window_bounds)
+    if max_keys_per_call is None:
+        max_keys_per_call = num_gen
+    if max_keys_per_call < 1:
+        raise ValueError(
+            f"Cosmos3 multiview: max_keys_per_call must be positive, got {max_keys_per_call}."
+        )
+
+    def span(item: int, view: int, first: int = 0, last: int = frames) -> torch.Tensor:
+        start = item * item_len + (view * frames + first) * patches
+        return torch.arange(start, start + (last - first) * patches, dtype=torch.long)
+
+    def group(queries: torch.Tensor, keys: torch.Tensor) -> Cosmos3MultiviewAttentionGroup:
+        return Cosmos3MultiviewAttentionGroup(
+            query_index=queries.to(device), key_index=keys.to(device)
+        )
+
+    # Same view: caption + own control (if any) and target tokens, one block per camera (two
+    # with control items and control_attends_sensor off: target queries, then control queries).
+    same_view: List[Cosmos3MultiviewAttentionGroup] = []
+    for view in range(views):
+        caption = torch.arange(
+            caption_starts[view], caption_starts[view] + caption_lens[view], dtype=torch.long
+        )
+        own_view = torch.cat([span(item, view) for item in range(num_items)])
+        own_keys = torch.cat([caption, own_view + num_captions])
+        if control_attends_sensor or num_control_items == 0:
+            same_view.append(group(own_view[None], own_keys[None]))
+            continue
+        own_controls = torch.cat([span(item, view) for item in range(num_control_items)])
+        same_view.append(group(span(target, view)[None], own_keys[None]))
+        same_view.append(
+            group(own_controls[None], torch.cat([caption, own_controls + num_captions])[None])
+        )
+
+    # Cross view: a target frame's queries against the other cameras' target frames in its
+    # window. Own-camera keys never enter, so no key meets a query in both passes.
+    blocks: Dict[int, Tuple[List[torch.Tensor], List[torch.Tensor]]] = {}
+    for view in range(views):
+        for frame in range(frames):
+            first_key, end_key = window[frame]
+            spans = [
+                span(target, other, key_frame, key_frame + 1)
+                for other in range(views)
+                if other != view
+                for key_frame in range(first_key, end_key)
+            ]
+            if not spans:
+                continue
+            keys = torch.cat(spans) + num_captions
+            query_list, key_list = blocks.setdefault(keys.numel(), ([], []))
+            query_list.append(span(target, view, frame, frame + 1))
+            key_list.append(keys)
+    cross_view: List[Cosmos3MultiviewAttentionGroup] = []
+    for num_keys, (query_list, key_list) in blocks.items():
+        per_call = max(1, max_keys_per_call // num_keys)
+        for first in range(0, len(query_list), per_call):
+            cross_view.append(
+                group(
+                    torch.stack(query_list[first : first + per_call]),
+                    torch.stack(key_list[first : first + per_call]),
+                )
+            )
+
+    # Every generation token queries the same-view pass exactly once, the cross-view pass at
+    # most once and only as a target token.
+    same_queries = torch.cat([g.query_index.flatten().cpu() for g in same_view]).sort().values
+    if not torch.equal(same_queries, torch.arange(num_gen, dtype=torch.long)):
+        raise RuntimeError("Cosmos3 multiview same-view pass does not cover every query once.")
+    if cross_view:
+        cross_queries = torch.cat([g.query_index.flatten().cpu() for g in cross_view])
+        if cross_queries.unique().numel() != cross_queries.numel() or bool(
+            (cross_queries < target * item_len).any()
+        ):
+            raise RuntimeError("Cosmos3 multiview cross-view pass reads a query twice.")
+
+    return Cosmos3MultiviewAttentionPlan(
+        num_views=views,
+        frames_per_view=frames,
+        tokens_per_frame=patches,
+        num_items=num_items,
+        caption_lens=caption_lens,
+        same_view_groups=tuple(same_view),
+        cross_view_groups=tuple(cross_view),
+    )
+
+
+def flatten_per_view_captions(per_view: torch.Tensor, caption_lens: Sequence[int]) -> torch.Tensor:
+    """``[V, S, ...]`` padded per-camera rows -> ``[1, sum(lens), ...]`` real tokens, camera order."""
+    if per_view.shape[0] != len(caption_lens):
+        raise ValueError(
+            f"Cosmos3 multiview: {per_view.shape[0]} caption rows for {len(caption_lens)} cameras."
+        )
+    return torch.cat(
+        [per_view[view, : int(length)] for view, length in enumerate(caption_lens)], dim=0
+    ).unsqueeze(0)
+
+
+def attention_with_lse(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Unmasked attention with the softmax log-normalizer, scale ``1/sqrt(D)``.
+
+    ``q [B, Nq, H, D]``, ``k``/``v [B, Nk, H_kv, D]`` -> ``(out [B, Nq, H, D] in q.dtype,
+    lse [B, Nq, H])``. Key/value heads are repeated to the query heads (the LSE-returning
+    ATen kernels take no grouped heads). CUDA half/bfloat16 runs the ATen flash kernel, other
+    CUDA dtypes the ATen memory-efficient kernel; both return a float32 LSE. Off CUDA the
+    attention is computed explicitly in at least float32.
+    """
+    heads, kv_heads = q.shape[2], k.shape[2]
+    if heads % kv_heads != 0:
+        raise ValueError(
+            f"Cosmos3 multiview attention: {heads} query heads are not a multiple of "
+            f"{kv_heads} key/value heads."
+        )
+    if kv_heads != heads:
+        k = k.repeat_interleave(heads // kv_heads, dim=2)
+        v = v.repeat_interleave(heads // kv_heads, dim=2)
+    q_t, k_t, v_t = (x.transpose(1, 2) for x in (q, k, v))  # [B, H, N, D]
+    if q.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
+        out, lse = torch.ops.aten._scaled_dot_product_flash_attention(q_t, k_t, v_t)[:2]
+    elif q.is_cuda:
+        out, lse = torch.ops.aten._scaled_dot_product_efficient_attention(
+            q_t, k_t, v_t, None, True
+        )[:2]
+        # The memory-efficient kernel may pad the LSE's query axis.
+        lse = lse[..., : q_t.shape[2]]
+    else:
+        compute = torch.promote_types(q.dtype, torch.float32)
+        scores = torch.matmul(q_t.to(compute), k_t.to(compute).transpose(-1, -2))
+        scores = scores * q.shape[-1] ** -0.5  # [B, H, Nq, Nk]
+        lse = scores.logsumexp(dim=-1)  # [B, H, Nq]
+        out = torch.matmul((scores - lse[..., None]).exp(), v_t.to(compute)).to(q.dtype)
+    return out.transpose(1, 2), lse.transpose(1, 2)
+
+
+def merge_attention_outputs(
+    out_a: torch.Tensor, lse_a: torch.Tensor, out_b: torch.Tensor, lse_b: torch.Tensor
+) -> torch.Tensor:
+    """Attention over the union of two disjoint key sets from the two passes' results.
+
+    ``out_* [..., H, D]``, ``lse_* [..., H]``; the merge runs in at least float32 and returns
+    ``out_a.dtype``.
+    """
+    compute = torch.promote_types(torch.promote_types(out_a.dtype, lse_a.dtype), torch.float32)
+    lse_a, lse_b = lse_a.to(compute), lse_b.to(compute)
+    lse = torch.logaddexp(lse_a, lse_b)
+    weight_a = (lse_a - lse).exp().unsqueeze(-1)
+    weight_b = (lse_b - lse).exp().unsqueeze(-1)
+    return (out_a.to(compute) * weight_a + out_b.to(compute) * weight_b).to(out_a.dtype)
+
+
+def multiview_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_captions: torch.Tensor,
+    v_captions: torch.Tensor,
+    plan: Cosmos3MultiviewAttentionPlan,
+    attend: AttentionWithLse = attention_with_lse,
+) -> torch.Tensor:
+    """Run the plan's same-view and cross-view passes and merge them by log-sum-exp.
+
+    Args:
+        q: ``[1, N_gen, H, D]`` generation queries (normed, rotated).
+        k, v: ``[1, N_gen, H_kv, D]`` generation keys (normed, rotated) and values.
+        k_captions, v_captions: ``[1, N_captions, H_kv, D]`` caption keys and values, camera
+            order (:func:`flatten_per_view_captions`).
+        plan: :func:`build_multiview_attention_plan` of this sample.
+        attend: unmasked attention returning its log-sum-exp (:data:`AttentionWithLse`).
+
+    Returns:
+        ``[1, N_gen, H*D]`` attention output in generation-stream order.
+    """
+    num_gen = q.shape[1]
+    if q.shape[0] != 1 or num_gen != plan.num_gen_tokens:
+        raise ValueError(
+            f"Cosmos3 multiview attention expects [1, {plan.num_gen_tokens}, H, D] queries, got "
+            f"{tuple(q.shape)}."
+        )
+    if k_captions.shape[1] != plan.num_caption_tokens:
+        raise ValueError(
+            f"Cosmos3 multiview attention expects {plan.num_caption_tokens} caption keys, got "
+            f"{k_captions.shape[1]}."
+        )
+    keys = torch.cat([k_captions, k], dim=1)[0]  # [N_captions + N_gen, H_kv, D]
+    values = torch.cat([v_captions, v], dim=1)[0]
+    queries = q[0]  # [N_gen, H, D]
+    out = torch.empty_like(queries)
+    lse = None
+    for group in plan.same_view_groups:
+        block, block_lse = attend(
+            queries[group.query_index], keys[group.key_index], values[group.key_index]
+        )  # [1, Nq, H, D], [1, Nq, H]
+        if lse is None:
+            lse = block_lse.new_empty(queries.shape[:2])  # [N_gen, H]
+        out[group.query_index] = block.to(out.dtype)
+        lse[group.query_index] = block_lse
+    for group in plan.cross_view_groups:
+        block, block_lse = attend(
+            queries[group.query_index], keys[group.key_index], values[group.key_index]
+        )  # [B, Nq, H, D], [B, Nq, H]
+        rows = group.query_index
+        out[rows] = merge_attention_outputs(out[rows], lse[rows], block, block_lse)
+    return out.flatten(-2).unsqueeze(0)
