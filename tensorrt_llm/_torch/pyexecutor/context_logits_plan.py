@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Sequence
 
 import torch
 
-from tensorrt_llm.executor.result import reduce_prompt_logprobs
+from tensorrt_llm.executor.logprobs import reduce_prompt_logprobs
 from tensorrt_llm.logger import logger
 
 from .ced_replay import encoder_replay_tokens
@@ -118,6 +118,7 @@ class ContextLogitsPlan:
         batch: ScheduledRequests,
         *,
         is_spec_decode: bool,
+        returns_full_context_logits: bool = False,
     ) -> ContextLogitsPlan | None:
         """Select bounded projection or account for replay in full-row logits.
 
@@ -126,6 +127,8 @@ class ContextLogitsPlan:
                 computed once.
             batch: The scheduled batch.
             is_spec_decode: Whether this step runs speculative decoding.
+            returns_full_context_logits: Whether the model returns every packed
+                prompt row when any request asks for context logits.
         """
         if is_spec_decode or not any(
             request.py_return_context_logits for request in batch.context_requests
@@ -137,7 +140,9 @@ class ContextLogitsPlan:
             getattr(request, "py_logits_post_processors", None) for request in batch.all_requests()
         )
         plan = cls(batch, project_in_forward=project_in_forward)
-        return plan if project_in_forward or plan.replay_rows else None
+        return (
+            plan if project_in_forward or returns_full_context_logits or plan.replay_rows else None
+        )
 
     def _chunk_rows(self, contexts: Sequence[LlmRequest]) -> list[slice]:
         """New prompt rows in packing order, excluding each replayed prefix."""

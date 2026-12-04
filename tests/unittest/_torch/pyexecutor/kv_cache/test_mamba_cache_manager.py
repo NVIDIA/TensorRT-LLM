@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.runtime.kv_cache_manager_v2 import TokenIdExt
 
 from tensorrt_llm._device_copy import DeviceCopyBuffer
+from tensorrt_llm._torch import virtual_memory
 from tensorrt_llm._torch.attention.backends.fp4_mla import (
     FP4_MLA_ATTENTION_BACKEND_ENV,
     FP4_MLA_TOKENS_PER_BLOCK,
@@ -87,7 +88,7 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     KimiK3HybridCacheManager,
     _kda_replay_layout,
 )
-from tensorrt_llm._torch.modules.kimi_kda.replay_region import REPLAY_STATE_REGION
+from tensorrt_llm._torch.modules.kimi_kda.replay_region import REPLAY_STATE_REGION, KDAReplayRegion
 from tensorrt_llm._torch.modules.mamba.cache_manager import (
     MIN_REPLAY_HISTORY_SIZE,
     Mamba2State,
@@ -173,6 +174,7 @@ from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 from tensorrt_llm._torch.speculative.mtp import MTPWorker
 from tensorrt_llm._torch.speculative.mtp_dynamic_tree import MTPEagleDynamicTreeWorker
 from tensorrt_llm._torch.speculative.sa_worker import SAWorker
+from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError, RestoreMode
 from tensorrt_llm._utils import get_sm_version, torch_dtype_to_binding
 from tensorrt_llm.bindings.executor import KvCacheRetentionConfig
 from tensorrt_llm.bindings.internal.batch_manager import LinearCacheType
@@ -195,6 +197,7 @@ from tensorrt_llm.llmapi.llm_utils import (
     _resolve_transceiver_runtime_auto,
 )
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     GPU_LEVEL,
     AttentionLayerConfig,
@@ -203,9 +206,11 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BufferConfig,
     DataRole,
     GpuCacheTierConfig,
+    HostCacheTierConfig,
     KVCacheDesc,
     KVCacheManagerConfig,
     LayerId,
+    ResourceBusyError,
     ReuseScope,
     SsmLayerConfig,
     _introspection,
@@ -338,6 +343,7 @@ def test_mamba_kv_cache_params_separate_target_and_draft_masks():
 
 def test_kimi_kda_cache_params_preserve_qkv_and_fp32_state_geometry() -> None:
     config = SimpleNamespace(
+        architectures=["KimiLinearForCausalLM"],
         model_type="kimi_linear",
         num_hidden_layers=4,
         linear_attn_config={
@@ -371,6 +377,7 @@ def test_kimi_kda_cache_params_preserve_qkv_and_fp32_state_geometry() -> None:
 
 def _kimi_kda_hf_config() -> SimpleNamespace:
     return SimpleNamespace(
+        architectures=["KimiLinearForCausalLM"],
         model_type="kimi_linear",
         num_hidden_layers=4,
         linear_attn_config={
@@ -441,15 +448,16 @@ def _capture_kimi_v2_manager_ctor(
     spec_config=None,
     model_engine=None,
     kv_dtype: str = "auto",
-) -> tuple[tuple, dict]:
+) -> tuple[KimiK3HybridCacheManager, tuple, dict]:
     """Route a Kimi config through _create_kv_cache_manager with an explicit
-    V2 manager and capture the constructor arguments."""
+    V2 manager and capture the constructed manager and base-class arguments."""
     captured: dict[str, object] = {}
 
-    class RecordingV2Manager(KimiK3HybridCacheManager):
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            captured["args"] = args
-            captured["kwargs"] = kwargs
+    def _record_base_init(self: object, *args: object, **kwargs: object) -> None:
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(MambaHybridCacheManagerV2, "__init__", _record_base_init)
 
     model_config = _kimi_model_config()
     tokens_per_block = FP4_MLA_TOKENS_PER_BLOCK if kv_dtype == "nvfp4" else 64
@@ -464,9 +472,9 @@ def _capture_kimi_v2_manager_ctor(
 
     assert get_kv_cache_manager_cls(model_config, kv_cache_config) is KimiK3HybridCacheManager
 
-    _create_kv_cache_manager(
+    manager = _create_kv_cache_manager(
         model_engine=model_engine,
-        kv_cache_manager_cls=RecordingV2Manager,
+        kv_cache_manager_cls=KimiK3HybridCacheManager,
         mapping=Mapping(world_size=1, tp_size=1, pp_size=1),
         kv_cache_config=kv_cache_config,
         tokens_per_block=tokens_per_block,
@@ -481,31 +489,33 @@ def _capture_kimi_v2_manager_ctor(
         dtype=torch.bfloat16,
         is_draft=False,
     )
-    return captured["args"], captured["kwargs"]
+    assert isinstance(manager, KimiK3HybridCacheManager)
+    return manager, captured["args"], captured["kwargs"]
 
 
 def test_kimi_explicit_v2_manager_geometry(monkeypatch: pytest.MonkeyPatch) -> None:
-    args, kwargs = _capture_kimi_v2_manager_ctor(monkeypatch)
-    assert isinstance(args, tuple)
+    manager, args, kwargs = _capture_kimi_v2_manager_ctor(monkeypatch)
+    assert args == ()
     assert isinstance(kwargs, dict)
-    assert args[:9] == (
-        8,
-        4,
-        4,
-        4,
-        8,
-        2,
-        [True, False, True, False],
-        torch.bfloat16,
-        torch.float32,
-    )
-    assert kwargs["num_layers"] == 2
+    mamba_params = kwargs["mamba_params"]
+    assert isinstance(mamba_params, MambaKVCacheParams)
+    assert mamba_params.state_size == 8
+    assert mamba_params.conv_kernel == 4
+    assert mamba_params.num_heads == 4
+    assert mamba_params.n_groups == 4
+    assert mamba_params.head_dim == 8
+    assert mamba_params.num_mamba_layers == 2
+    assert mamba_params.mamba_layer_mask == [True, False, True, False]
+    assert mamba_params.dtype == torch.bfloat16
+    assert mamba_params.mamba_ssm_cache_dtype == torch.float32
+    assert kwargs["mamba_layer_mask"] == [True, False, True, False]
+    assert kwargs["kv_cache_type"] == CacheTypeCpp.SELFKONLY
     assert kwargs["layer_mask"] == [False, True, False, True]
     assert kwargs["num_kv_heads"] == 1
     assert kwargs["head_dim"] == 40
     assert kwargs["max_num_tokens"] == 256
     assert kwargs["vocab_size"] == 163840
-    assert "kda_replay_num_spec" not in kwargs
+    assert manager._requested_num_spec is None
 
 
 def _fp4_kv_quant_config() -> SimpleNamespace:
@@ -617,7 +627,7 @@ def test_kimi_fp4_mla_disagg_routes_to_hybrid_v2_manager(
 
 
 def test_kimi_fp4_mla_manager_receives_model_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    _, kwargs = _capture_kimi_v2_manager_ctor(monkeypatch)
+    _, _, kwargs = _capture_kimi_v2_manager_ctor(monkeypatch)
 
     # The FP4 MLA layout reads kv_lora_rank and the per-layer KV dtype policy
     # from the model config.
@@ -639,28 +649,24 @@ def test_kimi_explicit_v2_manager_enables_owned_kda_replay_policy(
         _mock_kda_mtp_available,
     )
 
-    _, kwargs = _capture_kimi_v2_manager_ctor(monkeypatch, spec_config, kv_dtype=kv_dtype)
+    mgr, _, kwargs = _capture_kimi_v2_manager_ctor(monkeypatch, spec_config, kv_dtype=kv_dtype)
 
     if kv_dtype == "nvfp4":
         # The FP4 MLA layout must not cost KDA its fused-verify replay caches.
         assert kwargs["dtype"] == DataType.NVFP4
         assert kwargs["tokens_per_block"] == FP4_MLA_TOKENS_PER_BLOCK
     assert "speculative_state" not in kwargs
-    mgr = object.__new__(KimiK3HybridCacheManager)
     mgr.kv_connector_manager = None
     mgr.is_estimating_kv_cache = False
     mgr.spec_config = spec_config
-    mgr._mamba_ssm_stochastic_rounding = False
-    mgr._requested_num_spec = None
-    mgr._requested_draft_records = False
     mgr._state_layout = SimpleNamespace(spec_config=spec_config, mamba_pp_layers=())
     mgr._speculative_state = mgr._initialize_spec_state()
     policy = mgr._kda_replay
     assert isinstance(policy, KDAReplayState)
     assert policy.num_speculative_tokens == spec_config.tokens_per_gen_step - 1
     assert kwargs["conv_state_layout"] == "q_k_v"
-    assert "kda_replay_num_spec" not in kwargs
-    assert "kda_draft_records" not in kwargs
+    assert mgr._requested_num_spec is None
+    assert mgr._requested_draft_records is False
 
 
 @pytest.mark.parametrize("backbone_asks", [True, False])
@@ -668,7 +674,7 @@ def test_kimi_explicit_v2_manager_kda_draft_records_follow_the_model(
     monkeypatch: pytest.MonkeyPatch,
     backbone_asks: bool,
 ) -> None:
-    """The factory asks the V2 manager for per-token KDA verify states only when
+    """The V2 manager asks for per-token KDA verify states only when
     the model's backbone sets ``kda_draft_records``."""
     monkeypatch.setattr(
         "tensorrt_llm._torch.modules.kimi_kda._kda_kernels.is_kda_mtp_verify_available",
@@ -681,12 +687,140 @@ def test_kimi_explicit_v2_manager_kda_draft_records_follow_the_model(
         input_processor=MagicMock(spec=BaseMultimodalInputProcessor),
     )
 
-    _, kwargs = _capture_kimi_v2_manager_ctor(
+    mgr, _, _ = _capture_kimi_v2_manager_ctor(
         monkeypatch, MTPDecodingConfig(max_draft_len=3), model_engine
     )
 
-    assert "kda_replay_num_spec" not in kwargs
-    assert kwargs.get("kda_draft_records", False) is backbone_asks
+    assert mgr._requested_num_spec is None
+    assert mgr._requested_draft_records is backbone_asks
+
+
+@pytest.mark.parametrize("replay_enabled", [True, False])
+def test_kimi_explicit_v2_manager_kda_mtp_replay_follows_the_model(
+    monkeypatch: pytest.MonkeyPatch,
+    replay_enabled: bool,
+) -> None:
+    """The V2 manager enables ``kda_mtp_replay`` only when ``uses_kda_mtp_replay`` allows it."""
+    model_engine = SimpleNamespace(
+        model=SimpleNamespace(model=SimpleNamespace()),
+        max_cuda_graph_batch_size=4,
+        input_processor=MagicMock(spec=BaseMultimodalInputProcessor),
+    )
+
+    def _stub_uses_kda_mtp_replay(model: object) -> bool:
+        assert model is model_engine.model
+        return replay_enabled
+
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.modules.kimi_kda.cache_manager.uses_kda_mtp_replay",
+        _stub_uses_kda_mtp_replay,
+    )
+
+    mgr, _, _ = _capture_kimi_v2_manager_ctor(
+        monkeypatch, MTPDecodingConfig(max_draft_len=3), model_engine
+    )
+
+    assert mgr._kda_mtp_replay is replay_enabled
+
+
+def test_per_manager_cache_cost_resolves_mtp_replay_from_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_per_manager_cache_cost`` forwards ``model`` and each family resolves its own MTP
+    replay mode from it during cost estimation."""
+    import tensorrt_llm._torch.cute_dsl_utils as cute_dsl_utils
+    import tensorrt_llm._torch.modules.fla.cache_manager as gdn_cache_manager
+    import tensorrt_llm._torch.modules.kimi_kda._kda_kernels as kda_kernels
+    import tensorrt_llm._utils as trtllm_utils
+
+    monkeypatch.setenv("TRTLLM_USE_GDN_REPLAY", "1")
+    monkeypatch.setattr(gdn_cache_manager, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(trtllm_utils, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_AVAILABLE", True)
+    monkeypatch.setattr(kda_kernels, "is_kda_mtp_verify_available", lambda: True)
+    monkeypatch.setattr(kda_kernels, "kda_mtp_max_num_spec", lambda: 7)
+
+    spec_config = MTPDecodingConfig(max_draft_len=2)
+    mapping = Mapping(world_size=1, rank=0, tp_size=1, pp_size=1)
+    kv_cache_config = KvCacheConfig(enable_block_reuse=False)
+
+    def _make_creator(model: object) -> KvCacheCreator:
+        creator = object.__new__(KvCacheCreator)
+        creator._model_engine = SimpleNamespace(model=model)
+        creator._mapping = mapping
+        creator._tokens_per_block = 32
+        creator._max_seq_len = 128
+        creator._max_batch_size = 2
+        creator._gen_preemption_headroom = 0
+        creator._max_num_tokens = 256
+        creator._kv_cache_config = kv_cache_config
+        creator._speculative_config = spec_config
+        creator._is_disagg = False
+        creator._disable_overlap_scheduler = False
+        creator._should_unify_dflash_kv_cache = lambda: False
+        return creator
+
+    # GDN: model with eligible PyTorch GDN layers selects GDNMtpReplayState in the estimate.
+    gdn_model_config = SimpleNamespace(
+        pretrained_config=SimpleNamespace(
+            architectures=["Qwen3_5MoeForCausalLM"],
+            hidden_size=1024,
+            num_attention_heads=8,
+            num_key_value_heads=4,
+            head_dim=128,
+            num_hidden_layers=2,
+            layer_types=["linear_attention", "full_attention"],
+            linear_key_head_dim=128,
+            linear_conv_kernel_dim=4,
+            linear_num_value_heads=8,
+            linear_num_key_heads=4,
+            linear_value_head_dim=128,
+            torch_dtype=torch.bfloat16,
+        ),
+        quant_config=QuantConfig(mamba_ssm_cache_dtype="bfloat16"),
+    )
+    gdn_layer = Qwen3NextGatedDeltaNet.__new__(Qwen3NextGatedDeltaNet)
+    torch.nn.Module.__init__(gdn_layer)
+    gdn_layer.fused_verify = False
+    gdn_layer.norm = SimpleNamespace(fp8_scale=None)
+    gdn_model = torch.nn.ModuleList([gdn_layer])
+    plain_model = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
+
+    gdn_with_model = _make_creator(gdn_model)._per_manager_cache_cost(
+        Qwen35HybridCacheManager, gdn_model_config
+    )
+    gdn_explicit = _make_creator(plain_model)._per_manager_cache_cost(
+        Qwen35HybridCacheManager, gdn_model_config, gdn_mtp_replay=True
+    )
+    gdn_without_model = _make_creator(plain_model)._per_manager_cache_cost(
+        Qwen35HybridCacheManager, gdn_model_config
+    )
+    assert gdn_with_model == gdn_explicit
+    assert gdn_with_model != gdn_without_model
+
+    # KDA: model with eligible PyTorch KDA layers selects KDA MTP replay in the estimate.
+    from tensorrt_llm._torch.modules.kimi_kda.kimi_kda_mixer import KimiKDALinearAttention
+
+    kda_model_config = _kimi_model_config()
+    kda_model_config.pretrained_config.linear_attn_config["head_dim"] = 128
+    kda_model_config.pretrained_config.linear_attn_config["num_heads"] = 6
+    kda_layer = KimiKDALinearAttention.__new__(KimiKDALinearAttention)
+    torch.nn.Module.__init__(kda_layer)
+    kda_layer.conv_size = 4
+    kda_layer.gate_lower_bound = -5.0
+    kda_model = torch.nn.ModuleList([kda_layer])
+
+    kda_with_model = _make_creator(kda_model)._per_manager_cache_cost(
+        KimiK3HybridCacheManager, kda_model_config
+    )
+    kda_explicit = _make_creator(plain_model)._per_manager_cache_cost(
+        KimiK3HybridCacheManager, kda_model_config, kda_mtp_replay=True
+    )
+    kda_without_model = _make_creator(plain_model)._per_manager_cache_cost(
+        KimiK3HybridCacheManager, kda_model_config
+    )
+    assert kda_with_model == kda_explicit
+    assert kda_with_model != kda_without_model
 
 
 @pytest.mark.parametrize("max_draft_len, replay_enabled", [(7, True), (8, False)])
@@ -701,16 +835,12 @@ def test_kimi_kda_replay_respects_fused_verify_draft_limit(
     monkeypatch.setattr(f"{kda_kernels}.kda_mtp_max_num_spec", lambda: 7)
     spec_config = MTPDecodingConfig(max_draft_len=max_draft_len)
 
-    _, kwargs = _capture_kimi_v2_manager_ctor(monkeypatch, spec_config)
+    mgr, _, _ = _capture_kimi_v2_manager_ctor(monkeypatch, spec_config)
 
-    assert "kda_replay_num_spec" not in kwargs
-    mgr = object.__new__(KimiK3HybridCacheManager)
+    assert mgr._requested_num_spec is None
     mgr.kv_connector_manager = None
     mgr.is_estimating_kv_cache = False
     mgr.spec_config = spec_config
-    mgr._mamba_ssm_stochastic_rounding = False
-    mgr._requested_num_spec = None
-    mgr._requested_draft_records = False
     mgr._state_layout = SimpleNamespace(spec_config=spec_config, mamba_pp_layers=())
     state = mgr._initialize_spec_state()
     assert isinstance(state, KDAReplayState) is replay_enabled
@@ -737,7 +867,7 @@ def test_kimi_explicit_v2_manager_uses_qkv_convolution_layout(
     ``model_type`` is not a substitute: the V2 manager rejects it so a caller
     cannot silently retain the default ``x_b_c`` layout.
     """
-    _, kwargs = _capture_kimi_v2_manager_ctor(monkeypatch)
+    _, _, kwargs = _capture_kimi_v2_manager_ctor(monkeypatch)
     assert kwargs["conv_state_layout"] == "q_k_v"
     assert "model_type" not in kwargs
 
@@ -750,6 +880,7 @@ def test_kimi_v1_manager_receives_model_identity_for_replay_selection(
 
     class RecordingV1Manager(CppMambaHybridCacheManager):
         def __init__(self, *args: object, **kwargs: object) -> None:
+            captured["args"] = args
             captured["kwargs"] = kwargs
 
     model_config = _kimi_model_config()
@@ -775,6 +906,11 @@ def test_kimi_v1_manager_receives_model_identity_for_replay_selection(
         is_draft=False,
     )
     kwargs = captured["kwargs"]
+    # The MLA layers keep one key-only head of the latent and RoPE widths (32 + 8).
+    assert captured["args"] == ()
+    assert kwargs["kv_cache_type"] == CacheTypeCpp.SELFKONLY
+    assert kwargs["num_kv_heads"] == 1
+    assert kwargs["head_dim"] == 40
     assert "vocab_size" not in kwargs
     assert kwargs["model_type"] == "kimi_linear"
     assert "conv_state_layout" not in kwargs
@@ -787,18 +923,21 @@ def test_v2_manager_rejects_model_type_kwarg() -> None:
     **kwargs is how the TRTLLM-15216 wrong-layout bug went unnoticed."""
     with pytest.raises(TypeError, match="conv_state_layout"):
         MambaHybridCacheManagerV2(
-            16,  # mamba_d_state
-            4,  # mamba_d_conv
-            8,  # mamba_num_heads
-            1,  # mamba_n_groups
-            16,  # mamba_head_dim
-            2,  # mamba_num_layers
-            [True, True],  # mamba_layer_mask
-            torch.float16,
-            torch.float16,
-            KvCacheConfig(),
-            CacheTypeCpp.SELF,
-            num_layers=0,
+            mamba_params=MambaKVCacheParams(
+                state_size=16,
+                conv_kernel=4,
+                num_heads=8,
+                n_groups=1,
+                head_dim=16,
+                mamba_layer_mask=[True, True],
+                target_full_attention_layer_mask=[False, False],
+                num_mamba_layers=2,
+                num_draft_layers=0,
+                dtype=torch.float16,
+                mamba_ssm_cache_dtype=torch.float16,
+            ),
+            kv_cache_config=KvCacheConfig(),
+            kv_cache_type=CacheTypeCpp.SELF,
             num_kv_heads=1,
             head_dim=16,
             tokens_per_block=32,
@@ -817,7 +956,7 @@ def test_v2_manager_rejects_model_type_kwarg() -> None:
 def test_gdn_mtp_replay_leaves_the_fused_fp8_verify_alone(fused_verify, fp8_out, expected):
     """GDN layers of the PyTorch mixer can use GDN MTP replay unless they verify with the fused
     kernels into an FP8 out_proj input, which keep the cached replay history."""
-    from tensorrt_llm._torch.pyexecutor._util import _uses_gdn_mtp_replay
+    from tensorrt_llm._torch.modules.fla.cache_manager import uses_gdn_mtp_replay
 
     layers = []
     for _ in range(2):
@@ -826,8 +965,8 @@ def test_gdn_mtp_replay_leaves_the_fused_fp8_verify_alone(fused_verify, fp8_out,
         gdn.fused_verify = fused_verify
         gdn.norm = SimpleNamespace(fp8_scale=torch.tensor(0.5) if fp8_out else None)
         layers.append(gdn)
-    assert _uses_gdn_mtp_replay(torch.nn.ModuleList(layers)) is expected
-    assert _uses_gdn_mtp_replay(torch.nn.ModuleList([torch.nn.Linear(2, 2)])) is False
+    assert uses_gdn_mtp_replay(torch.nn.ModuleList(layers)) is expected
+    assert uses_gdn_mtp_replay(torch.nn.ModuleList([torch.nn.Linear(2, 2)])) is False
 
 
 @pytest.mark.parametrize(
@@ -891,6 +1030,10 @@ def test_skip_softmax_hybrid_follows_the_dense_manager_routing(
     monkeypatch.delenv("TLLM_MAMBA_MANAGER_PREFERENCE", raising=False)
     model_config = _hybrid_model_config()
     model_config.get_num_mamba_layers = lambda: num_mamba_layers
+    # The stub config carries no state geometry for the model's declaration to read.
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor._util.declares_recurrent_state", lambda config: True
+    )
     if variable_geometry:
         model_config.kv_cache_layer_specs = tuple(
             ModelKVCacheLayerSpec(head_dim=head_dim, num_kv_heads=2, num_q_heads=8)
@@ -916,9 +1059,14 @@ def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(monkeypatch):
         def __init__(self, *args, **kwargs):
             captured_mixed.update(kwargs)
 
-    class RecordingV2Manager(MambaHybridCacheManagerV2):
-        def __init__(self, *args, **kwargs):
-            captured_v2.update(kwargs)
+    class RecordingV2Manager(Qwen35HybridCacheManager):
+        pass
+
+    monkeypatch.setattr(
+        MambaHybridCacheManagerV2,
+        "__init__",
+        lambda self, *args, **kwargs: captured_v2.update(kwargs),
+    )
 
     pretrained_config = SimpleNamespace(
         architectures=["Qwen3_5MoeForCausalLM"],
@@ -928,6 +1076,11 @@ def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(monkeypatch):
         num_key_value_heads=2,
         num_hidden_layers=2,
         layer_types=["linear_attention", "full_attention"],
+        linear_key_head_dim=8,
+        linear_conv_kernel_dim=4,
+        linear_num_value_heads=4,
+        linear_num_key_heads=1,
+        linear_value_head_dim=8,
     )
     model_config = SimpleNamespace(
         pretrained_config=pretrained_config,
@@ -995,7 +1148,7 @@ def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(monkeypatch):
         kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=False),
         **common_kwargs,
     )
-    _create_kv_cache_manager(
+    mgr_v2 = _create_kv_cache_manager(
         kv_cache_manager_cls=RecordingV2Manager,
         kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True),
         **common_kwargs,
@@ -1004,8 +1157,9 @@ def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(monkeypatch):
     assert captured_cpp["use_replay_state_update"] is None
     assert captured_cpp["gdn_fused_verify"] is True
     assert "gdn_fused_verify" not in captured_mixed
-    assert captured_v2["gdn_fused_verify"] is True
-    assert captured_v2["gdn_mtp_replay"] is True
+    assert isinstance(mgr_v2, Qwen35HybridCacheManager)
+    assert mgr_v2.gdn_fused_verify is True
+    assert mgr_v2.gdn_mtp_replay is True
     assert "gdn_mtp_replay" not in captured_cpp
     assert captured_cpp["model_type"] == "qwen3_next"
     assert captured_cpp["max_num_tokens"] == 256
@@ -1014,18 +1168,19 @@ def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(monkeypatch):
     assert captured_mixed["use_replay_state_update"] is None
     assert captured_mixed["model_type"] == "qwen3_next"
     assert captured_mixed["max_num_tokens"] == 256
-    assert captured_v2["use_replay_state_update"] is None
+    assert mgr_v2._requested_replay is None
     assert "speculative_state" not in captured_v2
-    mgr = object.__new__(Qwen35HybridCacheManager)
-    mgr.spec_config = common_kwargs["spec_config"]
-    mgr.ssm_state_dtype = torch.bfloat16
-    mgr._requested_replay = None
-    mgr.local_num_mamba_layers = 0
-    mgr._state_layout = SimpleNamespace(
-        spec_config=mgr.spec_config, mamba_pp_layers=(), n_groups_per_rank=1
+    mgr_v2.spec_config = common_kwargs["spec_config"]
+    mgr_v2.ssm_state_dtype = torch.bfloat16
+    mgr_v2.local_num_mamba_layers = 0
+    mgr_v2._state_layout = SimpleNamespace(
+        spec_config=mgr_v2.spec_config,
+        mamba_pp_layers=(),
+        n_groups_per_rank=1,
+        ssm_state_shape=(4, 8, 8),
     )
-    mgr._speculative_state = mgr._initialize_spec_state()
-    assert isinstance(mgr._speculative_state, GDNReplayState)
+    mgr_v2._speculative_state = mgr_v2._initialize_spec_state()
+    assert isinstance(mgr_v2._speculative_state, GDNReplayState)
     assert captured_v2["max_num_tokens"] == 256
     assert captured_v2["vocab_size"] == pretrained_config.vocab_size
     assert captured_v2["pretrained_config"] is pretrained_config
@@ -1051,21 +1206,41 @@ def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(monkeypatch):
     assert not any("RecordingV2Manager was selected" in log for log in fallback_logs)
 
 
-@pytest.mark.parametrize(
-    "manager_cls",
-    [CppMambaHybridCacheManager, MixedMambaHybridCacheManager, MambaHybridCacheManagerV2],
-)
-@pytest.mark.parametrize("nested_vocab_size", [False, True])
-def test_nemotron_factory_passes_vocab_size_only_to_v2(monkeypatch, manager_cls, nested_vocab_size):
+def _capture_nemotron_manager_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+    manager_cls: type,
+    *,
+    nested_vocab_size: bool = False,
+    quant_config: QuantConfig | None = None,
+    ssm_cache_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[SimpleNamespace, object, dict[str, object]]:
+    """Build ``manager_cls`` for a Nemotron-H config and return the config, the manager and the
+    keyword arguments passed to the base constructor (V2) or manager constructor (V1)."""
     captured = {}
 
-    class RecordingManager(manager_cls):
-        def __init__(self, *args, **kwargs):
-            captured.update(kwargs)
+    if issubclass(manager_cls, MambaHybridCacheManagerV2):
+        monkeypatch.setattr(
+            MambaHybridCacheManagerV2,
+            "__init__",
+            lambda self, *args, **kwargs: captured.update(kwargs),
+        )
+        target_cls = manager_cls
+    else:
+
+        class RecordingManager(manager_cls):
+            def __init__(self, *args, **kwargs):
+                captured.update(kwargs)
+
+        target_cls = RecordingManager
 
     config = SimpleNamespace(
         architectures=["NemotronHForCausalLM"],
         hybrid_override_pattern="M*",
+        ssm_state_size=8,
+        conv_kernel=4,
+        mamba_num_heads=4,
+        n_groups=1,
+        mamba_head_dim=8,
         vocab_size=131072,
         hidden_size=32,
         num_attention_heads=4,
@@ -1086,15 +1261,15 @@ def test_nemotron_factory_passes_vocab_size_only_to_v2(monkeypatch, manager_cls,
         num_mamba_layers=1,
         num_draft_layers=0,
         dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.bfloat16,
+        mamba_ssm_cache_dtype=ssm_cache_dtype,
     )
     monkeypatch.setattr(
         "tensorrt_llm._torch.pyexecutor._util.extract_mamba_kv_cache_params",
         lambda *args, **kwargs: mamba_params,
     )
-    _create_kv_cache_manager(
+    manager = _create_kv_cache_manager(
         model_engine=None,
-        kv_cache_manager_cls=RecordingManager,
+        kv_cache_manager_cls=target_cls,
         mapping=Mapping(world_size=1, tp_size=1, pp_size=1),
         kv_cache_config=KvCacheConfig(),
         tokens_per_block=32,
@@ -1105,18 +1280,55 @@ def test_nemotron_factory_passes_vocab_size_only_to_v2(monkeypatch, manager_cls,
         max_num_tokens=256,
         max_beam_width=1,
         kv_connector_manager=None,
-        model_config=SimpleNamespace(pretrained_config=config, quant_config=None),
+        model_config=SimpleNamespace(pretrained_config=config, quant_config=quant_config),
         dtype=torch.bfloat16,
         is_draft=False,
     )
+    return config, manager, captured
 
-    if manager_cls is MambaHybridCacheManagerV2:
+
+_NEMOTRON_MANAGER_CLASSES = [
+    CppMambaHybridCacheManager,
+    MixedMambaHybridCacheManager,
+    NemotronHybridCacheManager,
+]
+
+
+@pytest.mark.parametrize("manager_cls", _NEMOTRON_MANAGER_CLASSES)
+@pytest.mark.parametrize("nested_vocab_size", [False, True])
+def test_nemotron_factory_passes_vocab_size_only_to_v2(monkeypatch, manager_cls, nested_vocab_size):
+    config, manager, captured = _capture_nemotron_manager_kwargs(
+        monkeypatch, manager_cls, nested_vocab_size=nested_vocab_size
+    )
+
+    if manager_cls is NemotronHybridCacheManager:
+        assert isinstance(manager, NemotronHybridCacheManager)
+        assert manager._mamba_ssm_stochastic_rounding is False
         assert captured["vocab_size"] == 131072
         # The manager tells its draft layers apart by the model's layer count.
         assert captured["pretrained_config"] is config
     else:
+        assert captured["mamba_ssm_stochastic_rounding"] is False
         assert "vocab_size" not in captured
         assert "pretrained_config" not in captured
+
+
+@pytest.mark.parametrize("manager_cls", _NEMOTRON_MANAGER_CLASSES)
+def test_nemotron_factory_keeps_rounding_seeds_on_an_fp16_ssm_cache(monkeypatch, manager_cls):
+    _, manager, captured = _capture_nemotron_manager_kwargs(
+        monkeypatch,
+        manager_cls,
+        quant_config=QuantConfig(
+            mamba_ssm_cache_dtype="float16", mamba_ssm_stochastic_rounding=True
+        ),
+        ssm_cache_dtype=torch.float16,
+    )
+
+    if manager_cls is NemotronHybridCacheManager:
+        assert isinstance(manager, NemotronHybridCacheManager)
+        assert manager._mamba_ssm_stochastic_rounding is True
+    else:
+        assert captured["mamba_ssm_stochastic_rounding"] is True
 
 
 def test_hybrid_cache_manager_factory_rejects_cpp_preference_with_explicit_v2(
@@ -1619,6 +1831,11 @@ def test_v2_hybrid_incompatibility_fails_without_cpp_fallback(
         architectures=["Qwen3_5MoeForCausalLM"],
         num_hidden_layers=2,
         layer_types=["linear_attention", "full_attention"],
+        linear_key_head_dim=8,
+        linear_conv_kernel_dim=4,
+        linear_num_value_heads=4,
+        linear_num_key_heads=1,
+        linear_value_head_dim=8,
     )
     model_config = ModelConfig(
         pretrained_config=config,
@@ -3048,15 +3265,19 @@ def _build_v2_hybrid_fp4_mla(
     monkeypatch.setenv(FP4_MLA_ATTENTION_BACKEND_ENV, "triton")
     monkeypatch.delenv(KIMI_K3_FP8_KV_LAYERS_ENV, raising=False)
     return KimiK3HybridCacheManager(
-        mamba_d_state=8,
-        mamba_d_conv=4,
-        mamba_num_heads=4,
-        mamba_n_groups=1,
-        mamba_head_dim=8,
-        mamba_num_layers=1,
-        mamba_layer_mask=[True, False],
-        mamba_cache_dtype=torch.float16,
-        mamba_ssm_cache_dtype=torch.float16,
+        mamba_params=MambaKVCacheParams(
+            state_size=8,
+            conv_kernel=4,
+            num_heads=4,
+            n_groups=1,
+            head_dim=8,
+            mamba_layer_mask=[True, False],
+            target_full_attention_layer_mask=[False, True],
+            num_mamba_layers=1,
+            num_draft_layers=0,
+            dtype=torch.float16,
+            mamba_ssm_cache_dtype=torch.float16,
+        ),
         kv_cache_config=KvCacheConfig(
             max_tokens=1024,
             dtype="nvfp4",
@@ -3069,7 +3290,6 @@ def _build_v2_hybrid_fp4_mla(
             ),
         ),
         kv_cache_type=CacheTypeCpp.SELFKONLY,
-        num_layers=1,
         num_kv_heads=1,
         head_dim=96,
         tokens_per_block=FP4_MLA_TOKENS_PER_BLOCK,
@@ -4234,18 +4454,21 @@ def _build_v2_hybrid_with_mamba_layer(
 
     manager_cls = ModelStateManager
     return manager_cls(
-        mamba_d_state=mamba_d_state,
-        mamba_d_conv=mamba_d_conv,
-        mamba_num_heads=mamba_num_heads,
-        mamba_n_groups=mamba_n_groups,
-        mamba_head_dim=mamba_head_dim,
-        mamba_num_layers=num_mamba_layers,
-        mamba_layer_mask=mamba_mask,
-        mamba_cache_dtype=torch.float16,
-        mamba_ssm_cache_dtype=mamba_ssm_cache_dtype,
+        mamba_params=MambaKVCacheParams(
+            state_size=mamba_d_state,
+            conv_kernel=mamba_d_conv,
+            num_heads=mamba_num_heads,
+            n_groups=mamba_n_groups,
+            head_dim=mamba_head_dim,
+            mamba_layer_mask=mamba_mask,
+            target_full_attention_layer_mask=attn_mask,
+            num_mamba_layers=num_mamba_layers,
+            num_draft_layers=0,
+            dtype=torch.float16,
+            mamba_ssm_cache_dtype=mamba_ssm_cache_dtype,
+        ),
         kv_cache_config=kv_cache_config,
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=num_attention_layers + num_draft_layers,
         num_kv_heads=num_kv_heads,
         head_dim=64,
         tokens_per_block=32,
@@ -5839,8 +6062,11 @@ def test_v2_hybrid_saves_conversation_plan_only_after_final_context_chunk():
 
 
 @skip_no_cuda
-def test_v2_hybrid_mamba_state_views_use_logical_slots():
-    mgr = _build_v2_hybrid_with_mamba_layer(max_batch_size=4, num_mamba_layers=2)
+@pytest.mark.parametrize("restore_mode", [None, RestoreMode.NONE])
+def test_v2_hybrid_mamba_state_views_use_logical_slots(restore_mode):
+    mgr = _build_v2_hybrid_with_mamba_layer(
+        max_batch_size=4, num_mamba_layers=2, host_cache_size=16 << 20
+    )
     try:
         assert len(mgr.all_ssm_states) == 2
         assert len(mgr.all_conv_states) == 2
@@ -5879,9 +6105,21 @@ def test_v2_hybrid_mamba_state_views_use_logical_slots():
                 // conv_scale
             )
 
+        hole = mgr.add_dummy_requests([122], token_nums=[8], is_gen=False)[0]
         mgr.add_dummy_requests([123, 456], token_nums=[8, 8], is_gen=False)
+        mgr.free_resources(hole)
         indices = mgr.get_state_indices([123, 456], [False, False])
         assert all(0 <= index < ssm_slots for index in indices)
+        if restore_mode is not None:
+            mgr.release_memory(restore_mode)
+            mgr.materialize_memory()
+            restored = mgr.get_state_indices([123, 456], [False, False])
+            # The freed hole forces ordinary allocation onto different slots.
+            assert restored != indices
+            assert restored == [
+                mgr.kv_cache_map[rid].get_ssm_block_base_index(mgr.ssm_layer_group_id)
+                for rid in (123, 456)
+            ]
     finally:
         mgr.shutdown()
 
@@ -6693,15 +6931,17 @@ def test_v2_kda_replay_suspend_leaves_the_replay_state_to_the_request(manager_cl
     assert _kda_replay_slot(mgr, 0) == (2, [1.0] * len(mgr._kda_replay._layer_replay_buffers()))
 
 
-@pytest.mark.parametrize("recorded_by", ["update_resources", "revert_allocate_generation"])
+@pytest.mark.parametrize(
+    "recorded_by", ["update_resources", "revert_allocate_generation", "keep_generation_allocation"]
+)
 @pytest.mark.parametrize("manager_cls", [KimiK3HybridCacheManager, Glm5NextCacheManager])
 def test_v2_kda_replay_refuses_a_suspend_before_the_host_drafter_acceptance(
     monkeypatch, recorded_by, manager_cls
 ):
     """With a host drafter, update_resources records the acceptance of a batch's verify in the request's replay
     state, which must happen before the request's pages can move. A suspend between the batch's prepare_resources and
-    its update_resources raises. Once update_resources has recorded it, or the batch is reverted without running, the
-    request suspends."""
+    its update_resources raises. Once update_resources has recorded it, or the batch is reverted or kept for a retry
+    without running, the request suspends."""
     mgr = _v2_kda_replay_stub(manager_cls=manager_cls)
     if recorded_by == "update_resources":
         # update_resources records the acceptance with the CUDA kernel.
@@ -6710,8 +6950,13 @@ def test_v2_kda_replay_refuses_a_suspend_before_the_host_drafter_acceptance(
         replay = mgr._kda_replay
         replay.prev_num_accepted_tokens = replay.prev_num_accepted_tokens.cuda()
     mgr.spec_config = SimpleNamespace(decoding_type="NGram")
-    for method in ("prepare_resources", "update_resources", "revert_allocate_generation"):
+    for method in ("prepare_resources", "update_resources"):
         monkeypatch.setattr(KVCacheManagerV2, method, MagicMock())
+    # Stub the base skip paths down to undoing the step's per-request state.
+    for method in ("revert_allocate_generation", "keep_generation_allocation"):
+        monkeypatch.setattr(
+            KVCacheManagerV2, method, lambda self, req: self._undo_generation_step(req)
+        )
     request = SimpleNamespace(
         py_request_id=1, is_dummy=False, py_draft_tokens=[11, 12], py_num_accepted_draft_tokens=2
     )
@@ -6727,7 +6972,7 @@ def test_v2_kda_replay_refuses_a_suspend_before_the_host_drafter_acceptance(
         mgr.update_resources(batch)
         assert int(mgr._kda_replay.prev_num_accepted_tokens[0]) == 2
     else:
-        mgr.revert_allocate_generation(request)
+        getattr(mgr, recorded_by)(request)
     mgr.suspend_request(request)
     assert not mgr.kv_cache_map[1].is_active
 
@@ -6799,23 +7044,28 @@ def _v2_kda_replay_manager_with_large_slots(manager_cls=KimiK3HybridCacheManager
     than the replay region's fixed slot count, and runs out before the attention pages do. max_util_for_resume 1.0
     lets resume admit caches until the pool is full."""
     num_mamba_layers = 6
+    mamba_mask = [True] * num_mamba_layers + [False]
+    attn_mask = [False] * num_mamba_layers + [True]
     if manager_cls is Glm5NextCacheManager:
         kwargs.setdefault("index_state_dim", 16)
     return manager_cls(
-        mamba_d_state=128,
-        mamba_d_conv=4,
-        mamba_num_heads=6,
-        mamba_n_groups=6,
-        mamba_head_dim=128,
-        mamba_num_layers=num_mamba_layers,
-        mamba_layer_mask=[True] * num_mamba_layers + [False],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=128,
+            conv_kernel=4,
+            num_heads=6,
+            n_groups=6,
+            head_dim=128,
+            mamba_layer_mask=mamba_mask,
+            target_full_attention_layer_mask=attn_mask,
+            num_mamba_layers=num_mamba_layers,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(
             max_tokens=4096, enable_block_reuse=False, max_util_for_resume=1.0
         ),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=1,
         num_kv_heads=4,
         head_dim=64,
         tokens_per_block=32,
@@ -6824,7 +7074,7 @@ def _v2_kda_replay_manager_with_large_slots(manager_cls=KimiK3HybridCacheManager
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         dtype=DataType.HALF,
         spec_config=MTPDecodingConfig(max_draft_len=2),
-        layer_mask=[False] * num_mamba_layers + [True],
+        layer_mask=attn_mask,
         vocab_size=1024,
         conv_state_layout="q_k_v",
         kda_replay_num_spec=2,
@@ -7529,21 +7779,26 @@ def _v2_mamba2_replay_manager_with_large_slots():
     grain, so the SSM pool holds a handful of slots, fewer than the replay region's fixed slot count, and runs out
     before the attention pages do. max_util_for_resume 1.0 lets resume admit caches until the pool is full."""
     num_mamba_layers = 6
+    mamba_mask = [True] * num_mamba_layers + [False]
+    attn_mask = [False] * num_mamba_layers + [True]
     return NemotronHybridCacheManager(
-        mamba_d_state=128,
-        mamba_d_conv=4,
-        mamba_num_heads=16,
-        mamba_n_groups=1,
-        mamba_head_dim=64,
-        mamba_num_layers=num_mamba_layers,
-        mamba_layer_mask=[True] * num_mamba_layers + [False],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=128,
+            conv_kernel=4,
+            num_heads=16,
+            n_groups=1,
+            head_dim=64,
+            mamba_layer_mask=mamba_mask,
+            target_full_attention_layer_mask=attn_mask,
+            num_mamba_layers=num_mamba_layers,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(
             max_tokens=4096, enable_block_reuse=False, max_util_for_resume=1.0
         ),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=1,
         num_kv_heads=4,
         head_dim=64,
         tokens_per_block=32,
@@ -7552,7 +7807,7 @@ def _v2_mamba2_replay_manager_with_large_slots():
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         dtype=DataType.HALF,
         spec_config=MTPDecodingConfig(max_draft_len=2),
-        layer_mask=[False] * num_mamba_layers + [True],
+        layer_mask=attn_mask,
         vocab_size=1024,
         use_replay_state_update=True,
     )
@@ -7734,6 +7989,188 @@ def test_v2_mamba2_replay_suspend_resume_matches_an_unsuspended_run(slot_taken):
     for round_idx, (actual, expected) in enumerate(zip(outputs, expected_outputs, strict=True)):
         assert torch.equal(actual, expected), f"verify round {round_idx}"
     assert torch.equal(states, expected_states)
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("mode", [RestoreMode.CPU, RestoreMode.NONE])
+def test_v2_kda_replay_sleep_restores_slot_history(mode):
+    tag = "kda_replay_sleep"
+    with virtual_memory.maybe_scope(True, tag, RestoreMode.CPU) as pool:
+        mgr = _build_v2_hybrid_with_mamba_layer(
+            spec_config=MTPDecodingConfig(max_draft_len=2),
+            conv_state_layout="q_k_v",
+            mamba_n_groups=4,
+            mamba_ssm_cache_dtype=torch.float32,
+            kda_replay_num_spec=2,
+            host_cache_size=16 << 20,
+        )
+    try:
+        assert pool is not None
+        replay = mgr._kda_replay
+        assert replay is not None and replay.prev_num_accepted_tokens is not None
+        hole = mgr.add_dummy_requests([100], token_nums=[8], is_gen=True)[0]
+        requests = mgr.add_dummy_requests([101, 102], token_nums=[8, 8], is_gen=True)
+        mgr.free_resources(hole)
+        old_slots = mgr.get_replay_state_indices([101, 102])
+        replay.prev_num_accepted_tokens[old_slots] = torch.tensor(
+            [1, 2], dtype=torch.int32, device="cuda"
+        )
+        assert replay.pool_layers is not None
+        replay_buffers = tuple(
+            layer[name] for layer in replay.pool_layers for name in _KDA_REPLAY_BUFFERS
+        )
+        for offset, replay_buffer in enumerate(replay_buffers):
+            replay_buffer[old_slots[0]].fill_(offset * 10 + 1)
+            replay_buffer[old_slots[1]].fill_(offset * 10 + 2)
+        expected_rows = [replay_buffer[old_slots].clone() for replay_buffer in replay_buffers]
+        expected_counts = replay.prev_num_accepted_tokens[old_slots].clone()
+        if mode == RestoreMode.NONE:
+            expected_counts.zero_()
+            for expected in expected_rows:
+                expected.zero_()
+
+        mgr.release_memory(mode)
+        assert virtual_memory.release_with_tag(tag) > 0
+        assert virtual_memory.materialize_with_tag(tag) > 0
+        torch.cuda.synchronize()
+        mgr.materialize_memory()
+        mgr._setup_state_indices(requests)
+
+        new_slots = mgr.get_replay_state_indices([101, 102])
+        replay_group = mgr.replay_layer_group_id
+        if replay_group is None:
+            replay_group = mgr.ssm_layer_group_id
+        assert new_slots == [
+            mgr.kv_cache_map[rid].get_ssm_block_base_index(replay_group) for rid in (101, 102)
+        ]
+        torch.testing.assert_close(replay.prev_num_accepted_tokens[new_slots], expected_counts)
+        for replay_buffer, expected in zip(replay_buffers, expected_rows):
+            torch.testing.assert_close(replay_buffer[new_slots], expected)
+    finally:
+        mgr.shutdown()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("recover_release", [False, True])
+@pytest.mark.parametrize("mode", [RestoreMode.CPU, RestoreMode.MEMSET])
+@pytest.mark.parametrize("local_num_mamba_layers", [0, 1])
+@pytest.mark.parametrize("new_slot", [5, 7])
+@pytest.mark.parametrize("replay_slot", [None, 11])
+@pytest.mark.parametrize(
+    "manager_cls,region_cls,region_name",
+    [
+        (MambaHybridCacheManagerV2, None, None),
+        (NemotronHybridCacheManager, Mamba2ReplayRegion, "_replay_region"),
+        (Qwen35HybridCacheManager, GDNReplayRegion, "_replay_region"),
+        (Qwen4ExpHybridCacheManager, GDNReplayRegion, "_replay_region"),
+        (KimiK3HybridCacheManager, KDAReplayRegion, "_kda_replay_region"),
+        (Glm5NextCacheManager, KDAReplayRegion, "_kda_replay_region"),
+    ],
+)
+def test_v2_sleep_restore_refreshes_active_slots(
+    monkeypatch: pytest.MonkeyPatch,
+    local_num_mamba_layers: int,
+    new_slot: int,
+    mode: RestoreMode,
+    recover_release: bool,
+    replay_slot: int | None,
+    manager_cls,
+    region_cls,
+    region_name,
+) -> None:
+    """Both wakeup and recovered release must refresh Python-owned SSM slots."""
+    mgr = object.__new__(manager_cls)
+    mgr._sleep_restore_mode = None if recover_release else mode
+    mgr.event_manager = None
+    mgr.conversation_manager = None
+    mgr._fresh_pages_filled = set()
+    mgr.impl = MagicMock(
+        init_config=SimpleNamespace(
+            cache_tiers=[GpuCacheTierConfig(quota=16 << 20), HostCacheTierConfig(quota=16 << 20)]
+        )
+    )
+    mgr.impl.is_memory_ready.return_value = True
+    mgr.impl.is_stats_excluded.return_value = True
+    mgr.local_num_mamba_layers = local_num_mamba_layers
+    mgr.ssm_layer_group_id = 0
+    mgr._request_id_to_state_index = {101: 5, 202: 9}
+    region = None
+    if region_cls is not None:
+        if region_cls is KDAReplayRegion:
+            mgr._kda_replay = state = KDAReplayState(2)
+        else:
+            state = MagicMock()
+        region = region_cls(state, SimpleNamespace(mamba_pp_layers=[]), {}, 4, 1.0)
+        region.group_id = None if replay_slot is None else 1
+        region._request_indices = {101: 6, 202: 10}
+        region._initialized_requests = {101, 202}
+        region._last_index_key = ((101,), (6,))
+        setattr(mgr, region_name, region)
+    mgr._steady_state_index_key = "previous upload"
+    mgr.kv_cache_map = {
+        101: SimpleNamespace(
+            is_active=True,
+            batch_row=None,
+            num_committed_tokens=0,
+            get_ssm_block_base_index=MagicMock(
+                side_effect=lambda group: new_slot if group == 0 else replay_slot
+            ),
+        ),
+        202: SimpleNamespace(is_active=False, num_committed_tokens=0),
+        303: SimpleNamespace(is_active=True, batch_row=None, num_committed_tokens=0),
+    }
+    mgr._stream = MagicMock()
+    mgr._restore_page_index_bufs = MagicMock()
+    mgr._on_state_slots_relocated = MagicMock()
+    stream_scope = MagicMock(return_value=contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "stream", stream_scope)
+
+    if recover_release:
+        mgr.impl.release_gpu_memory.side_effect = ResourceBusyError("release recovered")
+        with pytest.raises(MemoryReleaseAbortedError):
+            mgr.release_memory(mode)
+        mgr.impl.release_gpu_memory.assert_called_once_with(discard=mode == RestoreMode.MEMSET)
+        mgr.impl.materialize_gpu_memory.assert_not_called()
+    else:
+        mgr.materialize_memory()
+        mgr.impl.materialize_gpu_memory.assert_called_once_with(zero=True)
+
+    assert mgr._sleep_restore_mode is None
+    assert mgr._restore_page_index_bufs.call_count == 2
+    if local_num_mamba_layers and new_slot != 5:
+        mgr._on_state_slots_relocated.assert_called_once_with([5], [new_slot])
+        stream_scope.assert_called_once_with(mgr._stream)
+        assert mgr._stream.synchronize.call_count == 2
+        assert mgr._request_id_to_state_index == {101: new_slot, 202: 9}
+    else:
+        mgr._on_state_slots_relocated.assert_not_called()
+        stream_scope.assert_not_called()
+        mgr._stream.synchronize.assert_called_once_with()
+        assert mgr._request_id_to_state_index == {101: 5, 202: 9}
+    if region is not None:
+        expected_replay = replay_slot if local_num_mamba_layers and replay_slot is not None else 6
+        assert region.request_indices([101, 202]) == [expected_replay, 10]
+        if manager_cls in (KimiK3HybridCacheManager, Glm5NextCacheManager):
+            expected_slot = (
+                mgr._request_id_to_state_index[101] if replay_slot is None else expected_replay
+            )
+            assert mgr.get_replay_state_indices([101]) == [expected_slot]
+        assert region._initialized_requests == {101, 202}
+        assert region._last_index_key == (None if local_num_mamba_layers else ((101,), (6,)))
+    assert mgr._steady_state_index_key == (None if local_num_mamba_layers else "previous upload")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("region_cls", [Mamba2ReplayRegion, GDNReplayRegion, KDAReplayRegion])
+@pytest.mark.parametrize("group_id", [None, 1])
+def test_replay_restore_without_surviving_requests(region_cls, group_id):
+    region = region_cls(MagicMock(), SimpleNamespace(mamba_pp_layers=[]), {}, 4, 1.0)
+    region.group_id = group_id
+    region._last_index_key = ((101,), (6,))
+    region.restore_indices({})
+    assert region._last_index_key is None
+    assert region._request_indices == {}
+    assert region._initialized_requests == set()
 
 
 def test_v2_kda_replay_policy_seeds_disaggregated_generation_slots():
@@ -9117,6 +9554,7 @@ def test_v2_kda_replay_estimate_reserves_the_fixed_pool(manager_cls):
         assert mgr._fixed_region_quota() == fixed_bytes
         # The manager's geometry: two KDA layers of 6 heads, K = V = 8, and a 4-tap convolution.
         config = Glm5NextTextConfig(
+            architectures=["Glm5NextForCausalLM"],
             num_hidden_layers=3,
             layer_types=["linear_attention", "linear_attention", "deepseek_sparse_attention"],
             kv_lora_rank=512,
@@ -10075,21 +10513,28 @@ def _v2_gdn_replay_manager_with_large_slots(
     than the living caches allow, and runs out before the attention pages do. max_util_for_resume 1.0 lets resume
     admit caches until the pool is full."""
     num_gdn_layers = 6
+    mamba_mask = [True] * num_gdn_layers + [False]
+    attn_mask = [False] * num_gdn_layers + [True]
     return manager_cls(
-        mamba_d_state=128,
-        mamba_d_conv=4,
-        mamba_num_heads=16,
-        mamba_n_groups=4,
-        mamba_head_dim=128,
-        mamba_num_layers=num_gdn_layers,
-        mamba_layer_mask=[True] * num_gdn_layers + [False],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.bfloat16 if flashinfer_ring or bf16_states else torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=128,
+            conv_kernel=4,
+            num_heads=16,
+            n_groups=4,
+            head_dim=128,
+            mamba_layer_mask=mamba_mask,
+            target_full_attention_layer_mask=attn_mask,
+            num_mamba_layers=num_gdn_layers,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.bfloat16
+            if flashinfer_ring or bf16_states
+            else torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(
             max_tokens=4096, enable_block_reuse=False, max_util_for_resume=1.0
         ),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=1,
         num_kv_heads=4,
         head_dim=64,
         tokens_per_block=32,
@@ -10098,7 +10543,7 @@ def _v2_gdn_replay_manager_with_large_slots(
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         dtype=DataType.HALF,
         spec_config=MTPDecodingConfig(max_draft_len=3),
-        layer_mask=[False] * num_gdn_layers + [True],
+        layer_mask=attn_mask,
         vocab_size=1024,
         use_replay_state_update=True,
         gdn_mtp_replay=gdn_mtp_replay,
@@ -10606,18 +11051,21 @@ def test_v2_gdn_mtp_replay_is_selected_when_supported(
     monkeypatch.setattr(gdn_cache_manager, "get_sm_version", lambda: sm)
     monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_AVAILABLE", cute_dsl)
     mgr = Qwen35HybridCacheManager(
-        mamba_d_state=head_dim,
-        mamba_d_conv=4,
-        mamba_num_heads=16,
-        mamba_n_groups=4,
-        mamba_head_dim=head_dim,
-        mamba_num_layers=2,
-        mamba_layer_mask=[True, True, False],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=ssm_dtype,
+        mamba_params=MambaKVCacheParams(
+            state_size=head_dim,
+            conv_kernel=4,
+            num_heads=16,
+            n_groups=4,
+            head_dim=head_dim,
+            mamba_layer_mask=[True, True, False],
+            target_full_attention_layer_mask=[False, False, True],
+            num_mamba_layers=2,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=ssm_dtype,
+        ),
         kv_cache_config=KvCacheConfig(max_tokens=4096, enable_block_reuse=False),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=1,
         num_kv_heads=4,
         head_dim=64,
         tokens_per_block=32,
@@ -11585,6 +12033,7 @@ def test_verification_and_acceptance_replay_in_a_cuda_graph() -> None:
             num_contexts=0,
             num_seqs=2,
             num_tokens=6,
+            num_ctx_tokens=0,
             is_cuda_graph=True,
             seq_lens_cuda=torch.tensor([3, 3], dtype=torch.int32, device="cuda"),
             kv_cache_manager=mgr,

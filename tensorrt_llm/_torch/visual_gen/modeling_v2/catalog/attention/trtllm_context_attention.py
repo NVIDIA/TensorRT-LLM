@@ -49,11 +49,13 @@ class TrtllmContextWorkspace:
             trtllm_gen_jit_warmup=False,
             helix_position_offsets=None,
             helix_is_inactive_rank=None,
+            helix_spec_tokens_valid=False,
             kv_cache_block_offsets=None,
             block_ids_per_seq=None,
             flash_mla_tile_scheduler_metadata=None,
             flash_mla_num_splits=None,
             use_paged_context_fmha=False,
+            uses_trtllm_gen_only_page_size=False,
             num_sparse_topk=0,
             host_kv_cache_pool_pointers=None,
             host_kv_cache_pool_mapping=None,
@@ -67,6 +69,8 @@ class _ContextLayer(SimpleNamespace):
     is_mla_enable = False
     skip_correction_threshold = 0.0
     uses_spcompress = False
+    uses_dsa_sparse_mla = False
+    use_fp8_ds_mla = False
     q_lora_rank = None
     kv_lora_rank = None
     qk_nope_head_dim = None

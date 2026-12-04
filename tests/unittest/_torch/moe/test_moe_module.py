@@ -496,6 +496,7 @@ def _test_moe_worker(
     swiglu_beta: float = 0,
     swiglu_limit: float = float("inf"),
     bias_dtype: Optional[torch.dtype] = None,
+    graph_padding_replay: bool = False,
 ):
     """
     Test MoE module worker function.
@@ -516,6 +517,10 @@ def _test_moe_worker(
         bias_dtype: Data type for routing bias (default: same as dtype).
                     Use torch.float32 to test fp32 bias plumbing.
     """
+    env_key = "TRTLLM_NVLINK_ONE_SIDED_A2A_SYNC_PROTOCOL"
+    old_sync_protocol = os.environ.get(env_key)
+    if graph_padding_replay:
+        os.environ[env_key] = "fence"
     try:
         _test_moe_worker_impl(
             moe_backend=moe_backend,
@@ -534,10 +539,17 @@ def _test_moe_worker(
             swiglu_beta=swiglu_beta,
             swiglu_limit=swiglu_limit,
             bias_dtype=bias_dtype,
+            graph_padding_replay=graph_padding_replay,
         )
     except Exception:
         traceback.print_exc()
         raise
+    finally:
+        if graph_padding_replay:
+            if old_sync_protocol is None:
+                os.environ.pop(env_key, None)
+            else:
+                os.environ[env_key] = old_sync_protocol
 
 
 def _test_moe_worker_impl(
@@ -557,6 +569,7 @@ def _test_moe_worker_impl(
     swiglu_beta: float = 0,
     swiglu_limit: float = float("inf"),
     bias_dtype: Optional[torch.dtype] = None,
+    graph_padding_replay: bool = False,
 ):
     """Actual implementation of _test_moe_worker."""
     # Default routing logits dtype to model dtype if not specified
@@ -774,6 +787,11 @@ def _test_moe_worker_impl(
             # Get reference output
             with torch.inference_mode():
                 ref_output = ref_fused_moe.forward(x, router_logits)
+
+            if graph_padding_replay:
+                _check_graph_padding_replay(
+                    fused_moe, backend_type, quant_algo, x, router_logits, all_rank_num_tokens
+                )
 
             # Run tests
             if enable_autotune:
@@ -1972,20 +1990,10 @@ MULTI_GPU_TEST_PARAMS += _generate_focused_multi_gpu_test_params(
 # ============================================================================
 # Pre-merge subset of the multi-GPU matrix
 # ============================================================================
-# MULTI_GPU_TEST_PARAMS runs post-merge. Pre-merge runs what only a multi-GPU
-# test can cover, each once across DGX H100 / B200 / B300; kernels, routing,
-# dtypes and shapes are covered by the single-GPU tests.
-#   comm:  DEP x each comm method, plus the backends with their own
-#          post-dispatch path (TRTLLM runs the kernel on precomputed top-k).
-#          DeepEP quantizes NVFP4 before dispatch. The DeepEP low-latency rows
-#          dispatch BF16: post-quant low-latency dispatch needs a hidden size
-#          that the CI-mode matrix does not run.
-#   shard: TTP x one case per quant-method family; the TP split lives in the
-#          quant method's weight and scale loaders, which backends share.
-#   fused: MegaMoE, whose kernels own the cross-rank exchange.
-# What Hopper can run is placed on DGX H100. DGX B300 keeps the backends with
-# SM103-specific kernels other than CUTLASS: CuteDSL NVFP4, TRTLLM
-# W4A8_NVFP4_FP8 (sm_103a cubins) and MegaMoE CuteDSL.
+# The full matrix runs post-merge. The pre-merge rows cover selected DEP
+# communication paths (comm), TTP weight sharding (shard), and MegaMoE kernels
+# with fused communication (fused).
+# See MOE_DEVELOPER_GUIDE.md ("Tests") for when to add a _PremergeCase row.
 _MULTI_GPU_ARGNAMES = (
     "parallel_mode",
     "comm_method_type",
@@ -2049,41 +2057,21 @@ _ROUTING_METHODS = {
 
 _MULTI_GPU_PREMERGE_CASES = {
     90: [
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "W8A16", _E60),
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "FP8", _E60),
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "FP8_BLOCK_SCALES", _E60),
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "W8A16", _E8),
-        _PremergeCase("comm", "DEP", _TWO_SIDED, "CUTLASS", "W8A16", _E60),
-        _PremergeCase("comm", "DEP", _DEEPEP, "CUTLASS", "W8A16", _E60),
         _PremergeCase("comm", "DEP", "ALLGATHER", "MARLIN", "NVFP4", _E60),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "FP8", _E8),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "FP8_BLOCK_SCALES", _E8),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "W8A16", _E8),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "W4A8_AWQ", _E8),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "W4A16_MXFP4", _E60),
     ],
     100: [
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "DEEPGEMM", "FP8_BLOCK_SCALES", _E60),
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "NVFP4", _E60),
+        # The TRTLLM kernel consumes the top-k routing results computed before dispatch.
         _PremergeCase("comm", "DEP", _ONE_SIDED, "TRTLLM", "NVFP4", _E8),
         _PremergeCase("comm", "DEP", _ONE_SIDED, "TRTLLM", "W4A8_MXFP4_MXFP8", _E8),
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "TRTLLM", "W4A16_MXFP4", _E60, swiglu_alpha=1.702),
-        _PremergeCase("comm", "DEP", _TWO_SIDED, "CUTLASS", "NVFP4", _E60),
         _PremergeCase("comm", "DEP", _TWO_SIDED, "TRTLLM", "W4A8_MXFP4_MXFP8", _E8),
-        _PremergeCase("comm", "DEP", _DEEPEP, "CUTLASS", "NVFP4", _E60),
+        # DeepEP sends activations quantized to NVFP4 before dispatch.
         _PremergeCase("comm", "DEP", _DEEPEP, "TRTLLM", "NVFP4", _E8),
-        _PremergeCase("comm", "DEP", _DEEPEP_LL, "CUTLASS", "W8A16", _E60),
-        _PremergeCase("comm", "DEP", _DEEPEP_LL, "CUTLASS", "FP8", _E60),
-        _PremergeCase("comm", "DEP", _DEEPEP_LL, "CUTLASS", "NVFP4", _E60),
-        _PremergeCase("comm", "DEP", _DEEPEP_LL, "TRTLLM", "W4A16_MXFP4", _E60),
+        # DeepEP low-latency sends BF16 here: hidden size 2048 lacks NVFP4 dispatch support.
         _PremergeCase("comm", "DEP", _DEEPEP_LL, "CUTEDSL", "NVFP4", _E60),
         _PremergeCase("shard", "TTP", None, "CUTLASS", "NVFP4", _E8),
         _PremergeCase("shard", "TTP", None, "CUTEDSL", "NVFP4", _E8),
         _PremergeCase("shard", "TTP", None, "TRTLLM", "NVFP4", _E8),
         _PremergeCase("shard", "TTP", None, "TRTLLM", "W4A8_NVFP4_FP8", _E8),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "W4A8_MXFP4_MXFP8", _E60),
-        _PremergeCase("shard", "TTP", None, "TRTLLM", "W4A16_MXFP4", _E60),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "MXFP8", _E8),
         _PremergeCase(
             "fused",
             "DEP",
@@ -2112,6 +2100,7 @@ _MULTI_GPU_PREMERGE_CASES = {
             "DeepSeekV3",
         ),
     ],
+    # DGX B300 covers the SM103-specific kernels for these backend/format combinations.
     103: [
         _PremergeCase("comm", "DEP", _DEEPEP, "CUTEDSL", "NVFP4", _E60),
         _PremergeCase("comm", "DEP", _DEEPEP, "TRTLLM", "W4A8_NVFP4_FP8", _E60),
@@ -2825,3 +2814,93 @@ def test_configurable_moe_multi_gpu_eplb(
         model_config=model_config,
         routing_method_cls=routing_method_cls,
     )
+
+
+def _check_graph_padding_replay(
+    moe, backend_type, quant_algo, x, router_logits, all_rank_num_tokens
+):
+    from _torch.moe.moe_test_utils import get_backend_class
+
+    from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
+        BreakableCUDAGraph,
+        BreakableCUDAGraphCapture,
+        enable_breakable_cuda_graph,
+    )
+    from tensorrt_llm._torch.utils import model_extra_attrs
+
+    assert isinstance(moe.backend, get_backend_class(backend_type, quant_algo))
+    assert isinstance(moe.comm, NVLinkOneSided)
+    assert moe.backend.capabilities.supports_graph_padding_trim
+    mask = torch.zeros(x.shape[0], device=x.device, dtype=torch.bool)
+    attrs = {"moe_graph_padding": mask}
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = BreakableCUDAGraph()
+    with torch.inference_mode(), torch.cuda.stream(stream):
+        reference = moe(x, router_logits, all_rank_num_tokens=all_rank_num_tokens).clone()
+        with model_extra_attrs(attrs):
+            moe(x, router_logits, all_rank_num_tokens=all_rank_num_tokens)
+            with enable_breakable_cuda_graph(), BreakableCUDAGraphCapture(graph, stream=stream):
+                output = moe(x, router_logits, all_rank_num_tokens=all_rank_num_tokens)
+            assert graph.num_segments > 0
+            try:
+                # Rank-skewed counts and globally empty dispatch must still run
+                # the real expert kernels and participate in all collectives.
+                for count in (x.shape[0], MPI.COMM_WORLD.rank * 3, 0, x.shape[0]):
+                    mask[:count].fill_(False)
+                    mask[count:].fill_(True)
+                    graph.replay()
+                    live_ok = torch.allclose(
+                        output[:count], reference[:count], rtol=0.05, atol=0.01
+                    )
+                    padding_ok = torch.count_nonzero(output[count:]).item() == 0
+                    results = MPI.COMM_WORLD.allgather((live_ok, padding_ok))
+                    assert all(a and b for a, b in results), (backend_type, count, results)
+            finally:
+                stream.synchronize()
+                graph.reset()
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize(
+    "backend,quant_algo",
+    [
+        (MoeBackendType.TRTLLM, QuantAlgo.NVFP4),
+        (MoeBackendType.CUTLASS, QuantAlgo.NVFP4),
+        (MoeBackendType.CUTEDSL, QuantAlgo.NVFP4),
+        (MoeBackendType.DEEPGEMM, QuantAlgo.FP8_BLOCK_SCALES),
+    ],
+)
+def test_configurable_moe_graph_padding_replay(moe_multi_gpu_executor, backend, quant_algo):
+    if torch.cuda.device_count() < 4:
+        pytest.skip("requires four NVLink GPUs")
+    if get_sm_version() not in (100, 103, 107) or not _is_mnnvl_supported():
+        pytest.skip("requires Blackwell/Rubin NVLink communication")
+    mapping = _create_mapping_for_parallel_mode(4, "DEP")
+    args = (
+        backend.value,
+        torch.bfloat16,
+        quant_algo,
+        mapping,
+        False,
+        -1,
+        -1,
+        MoeModelConfig(8, 2, 512, 512),
+        32,
+        False,
+        RenormalizeMoeRoutingMethod,
+        None,
+        1,
+        0,
+        float("inf"),
+        None,
+        True,
+    )
+    futures = [
+        moe_multi_gpu_executor.submit(_moe_worker_entry, "NVLINK_ONE_SIDED", *args)
+        for _ in range(4)
+    ]
+    for future in futures:
+        future.result()

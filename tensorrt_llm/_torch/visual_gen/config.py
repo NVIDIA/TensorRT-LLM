@@ -31,6 +31,7 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
+    BatchingConfig,
     CacheBackendName,
     CacheConfig,
     CacheDiTConfig,
@@ -214,6 +215,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
     compilation: CompilationConfig = PydanticField(default_factory=CompilationConfig)
     torch_compile: TorchCompileConfig = PydanticField(default_factory=TorchCompileConfig)
     cuda_graph: CudaGraphConfig = PydanticField(default_factory=CudaGraphConfig)
+    batching: BatchingConfig = PydanticField(default_factory=BatchingConfig)
     cpu_offload_config: CpuOffloadConfig = PydanticField(default_factory=CpuOffloadConfig)
     attention: AttentionConfig = PydanticField(default_factory=AttentionConfig)
     # Seed state copied into each model component before attention metadata is created.
@@ -647,6 +649,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         compilation_cfg = args.compilation_config if args else CompilationConfig()
         torch_compile_cfg = args.torch_compile_config if args else TorchCompileConfig()
         cuda_graph_cfg = args.cuda_graph_config if args else CudaGraphConfig()
+        batching_cfg = args.batching_config if args else BatchingConfig()
         offload_cfg = args.cpu_offload_config if args else CpuOffloadConfig()
         attention_cfg = args.attention_config if args else AttentionConfig()
         parallel_cfg = args.parallel_config if args else ParallelConfig()
@@ -708,6 +711,18 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
             for component_name, component_config_path in components.items():
                 with open(component_config_path) as f:
                     component_config_dicts[component_name] = json.load(f)
+            if model_index.get("_class_name") in (
+                "Flux3ModularPipeline",
+                "Flux3DistilledModularPipeline",
+            ):
+                from .models.flux3.variants import apply_variant_quantization
+
+                component_config_dicts = apply_variant_quantization(
+                    str(checkpoint_path),
+                    component_config_dicts,
+                    resolved_pipeline_config.get("variant"),
+                    args.quant_config if args else None,
+                )
 
             config_dict = component_config_dicts[component]
             pretrained_config = SimpleNamespace(**config_dict)
@@ -872,6 +887,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
             compilation=compilation_cfg,
             torch_compile=torch_compile_cfg,
             cuda_graph=cuda_graph_cfg,
+            batching=batching_cfg,
             cpu_offload_config=offload_cfg,
             attention=attention_cfg,
             attention_metadata_state=attention_metadata_state,

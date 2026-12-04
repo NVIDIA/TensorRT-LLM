@@ -214,6 +214,7 @@ package_data += [
     'grpc/openengine/_generated/*.pyi',
     'grpc/openengine/proto/manifest.json',
     'grpc/openengine/proto/openengine/v1/*.proto',
+    'grpc/openengine/proto/trtllm/openengine/v1/*.proto',
 ]
 
 # MSA packages staged under 3rdparty/ by scripts/build_wheel.py from the msa_vllm
@@ -816,13 +817,12 @@ setup(
     classifiers=[
         "Development Status :: 4 - Beta",
         "Intended Audience :: Developers",
-        "Programming Language :: Python :: 3.10",
         "Programming Language :: Python :: 3.12",
     ],
     distclass=BinaryDistribution,
     cmdclass={"build_py": BuildPy},
     options=get_build_state_options(),
-    license="Apache License 2.0",
+    license="NVIDIA Software License Agreement, Apache License 2.0, and others",
     keywords="nvidia tensorrt deeplearning inference",
     package_data={
         'tensorrt_llm':
@@ -865,5 +865,5 @@ setup(
     install_requires=required_deps,
     dependency_links=
     extra_URLs,  # Warning: Dependency links support has been dropped by pip 19.0
-    python_requires=">=3.10, <4",
+    python_requires=">=3.12, <4",
     project_urls=get_project_urls())

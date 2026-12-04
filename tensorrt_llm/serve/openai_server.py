@@ -45,8 +45,8 @@ from tensorrt_llm._utils import EnergyMonitor
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 # yapf: disable
 from tensorrt_llm.executor import CppExecutorError
-from tensorrt_llm.executor.postproc_worker import PostprocArgs, PostprocParams
-from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
+from tensorrt_llm.executor.request import (DEFAULT_REQUEST_PRIORITY,
+                                           PostprocArgs, PostprocParams)
 from tensorrt_llm.executor.rpc import RPCError
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
                                          is_context_length_exceeded_message)
@@ -78,6 +78,8 @@ from tensorrt_llm.metrics.perf_utils import (_record_input_processing,
 from tensorrt_llm.runtime.kv_cache_hash import \
     get_effective_kv_cache_event_hash_algo
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
+from tensorrt_llm.serve._frontend_processes import (_frontend_affinity_ports,
+                                                    _frontend_ready_timeout_s)
 from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
 from tensorrt_llm.serve._visual_gen_errors import \
     render_visual_gen_validation_error
@@ -97,7 +99,8 @@ from tensorrt_llm.serve.anthropic_protocol import (AnthropicBatchDeleteResponse,
                                                    AnthropicMessagesRequest)
 from tensorrt_llm.serve.chat_tokenization import tokenize_harmony_chat_request
 from tensorrt_llm.serve.chat_utils import (load_chat_template,
-                                           parse_chat_messages_coroutines)
+                                           parse_chat_messages_coroutines,
+                                           resolve_top_level_model_type)
 from tensorrt_llm.serve.cluster_storage import create_cluster_storage_client
 from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
                                                 resolve_request_conversation_id)
@@ -163,7 +166,8 @@ from tensorrt_llm.serve.responses_web_search import web_search_rejection_reason
 from tensorrt_llm.serve.rl_control_auth import validate_rl_control_request
 from tensorrt_llm.serve.runtime_control_auth import (
     RuntimeControlReplayCache, validate_runtime_control_request)
-from tensorrt_llm.serve.serving_extensions import load_builtin_extensions
+from tensorrt_llm.serve.serving_extensions import (get_serving_extension,
+                                                   load_builtin_extensions)
 from tensorrt_llm.serve.tokenization_owners import (TokenizationOwners,
                                                     start_tokenization_owners)
 from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
@@ -381,7 +385,8 @@ def _record_generator_termination(generator) -> None:
     reporting_source = "self"
     termination_kind = "exception"
     try:
-        from tensorrt_llm.executor.proxy import GenerationExecutorProxy
+        from tensorrt_llm.llmapi.engine_client.proxy import \
+            GenerationExecutorProxy
 
         if isinstance(getattr(generator, "_executor", None),
                       GenerationExecutorProxy):
@@ -841,11 +846,28 @@ class OpenAIServer(_VideoRoutesMixin):
             perf_metrics_output_dir, server_kind)
         # Multi-frontend serving: see serve/multi_frontend.py.
         self._multi_frontend = multi_frontend_serving
+        self._frontend_affinity_ready = (multi_frontend_serving is None or
+                                         not multi_frontend_serving.is_launcher)
+        self._frontend_affinity_ready_path: Optional[Path] = None
+        if (multi_frontend_serving is not None
+                and multi_frontend_serving.num_frontends > 1
+                and self.generator.args.serve_frontend_affinity_port_stride
+                is not None):
+            self._frontend_affinity_ready_path = Path(
+                multi_frontend_serving.launcher_uds).with_name(
+                    "frontend_affinity_ready")
         self._launcher_forwarder: Optional[LauncherForwarder] = None
+        self._launcher_watchdog: Optional[AttachedFrontendWatchdog] = None
         self._launcher_watchdog_task: Optional[asyncio.Task] = None
         if multi_frontend_serving is not None and multi_frontend_serving.is_attached:
+            launcher_pid = multi_frontend_serving.launcher_pid
+            if launcher_pid is None:
+                raise ValueError(
+                    "launcher_pid is required for an attached frontend")
             self._launcher_forwarder = LauncherForwarder(
                 multi_frontend_serving.launcher_uds)
+            self._launcher_watchdog = AttachedFrontendWatchdog(
+                self._launcher_forwarder, launcher_pid, self._on_launcher_lost)
         self._tokenization_owners: Optional[
             TokenizationOwners] = start_tokenization_owners(
                 multi_frontend_serving,
@@ -875,6 +897,7 @@ class OpenAIServer(_VideoRoutesMixin):
         # as disagg-worker
         self.disagg_cluster_storage = None
         self.disagg_cluster_worker = None
+        self._registration_task: Optional[asyncio.Task] = None
         self.resource_governor = None
 
         # Skip loading AutoProcessor and model_config for VISUAL_GEN models
@@ -905,12 +928,9 @@ class OpenAIServer(_VideoRoutesMixin):
                 # Start background iteration stats collector if metrics are enabled
                 # The PyTorch backend args include `enable_iter_perf_stats`.
                 # Attached frontends leave the engine queue to the launcher.
-                if self._launcher_forwarder is not None:
+                if self._launcher_watchdog is not None:
                     self._launcher_watchdog_task = asyncio.create_task(
-                        AttachedFrontendWatchdog(
-                            self._launcher_forwarder,
-                            self._multi_frontend.launcher_pid,
-                            self._on_launcher_lost).run())
+                        self._launcher_watchdog.run())
                     self._clock_offset_task = asyncio.create_task(
                         follow_clock_offset(self._shared_clock_offset,
                                             self._apply_shared_clock_offset))
@@ -949,6 +969,10 @@ class OpenAIServer(_VideoRoutesMixin):
 
             yield
 
+            if self._registration_task is not None:
+                self._registration_task.cancel()
+                await asyncio.gather(self._registration_task,
+                                     return_exceptions=True)
             await self._perf_metrics_writer.close()
             for task in (self._launcher_watchdog_task, self._clock_offset_task):
                 if task is not None:
@@ -1170,7 +1194,14 @@ class OpenAIServer(_VideoRoutesMixin):
             logger.debug("Failed to load AutoConfig for %s", hf_tokenizer_path)
             self.model_config = None
 
+        model_type = (resolve_top_level_model_type(self.model_config)
+                      if self.model_config is not None else None)
+        model_extension = get_serving_extension(model_type)
         self.chat_template = load_chat_template(chat_template)
+        if model_extension.ignores_server_chat_template and self.chat_template:
+            logger.warning("This model renders chats without a chat template; "
+                           "ignoring the server chat template.")
+            self.chat_template = None
 
         # Enable response storage for Responses API
         self.enable_store = (len(
@@ -1204,6 +1235,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 self.tool_call_id_type = "kimi_k2"
             elif self.model_config.model_type == "deepseek_v32":
                 self.tool_call_id_type = "deepseek_v32"
+        if model_extension.tool_call_id_type is not None:
+            self.tool_call_id_type = model_extension.tool_call_id_type
 
         if self.generator.args.return_perf_metrics:
             set_prometheus_multiproc_dir()
@@ -2009,7 +2042,11 @@ class OpenAIServer(_VideoRoutesMixin):
 
     async def health(self) -> Response:
         if self._check_health():
-            return Response(status_code=200)
+            frontend_ready = self._frontend_affinity_ready
+            if self._frontend_affinity_ready_path is not None:
+                frontend_ready = (frontend_ready and
+                                  self._frontend_affinity_ready_path.exists())
+            return Response(status_code=200 if frontend_ready else 503)
         else:
             # If the engine has a fatal error, trigger server shutdown so the
             # pod doesn't linger as a zombie that accepts connections but never
@@ -2481,6 +2518,30 @@ class OpenAIServer(_VideoRoutesMixin):
                         f"template, not enforced by a grammar: {e}",
                         key=f"required_tool_choice_without_grammar: {e}")
                     required_tool_grammar = False
+            # A model whose own grammar forces a required or named call takes
+            # it here, in place of the begin prefix and the required-tool modes
+            # below.
+            forced_tool_decoding = None
+            if request.tool_choice == "required" or isinstance(
+                    request.tool_choice, ChatCompletionNamedToolChoiceParam):
+                forced_tool_decoding = extension.forced_tool_call_decoding(
+                    request,
+                    self.tokenizer,
+                    tool_parser=self.tool_parser,
+                    guided_decoding_backend=self.generator.args.
+                    guided_decoding_backend)
+            if forced_tool_decoding is not None:
+                if sampling_params.guided_decoding is not None:
+                    raise ValueError(
+                        "Required or named tool calls cannot be combined with "
+                        "response_format.")
+                sampling_params.guided_decoding = forced_tool_decoding
+            elif (request.tool_choice == "required"
+                  and required_mode == "native"):
+                # Only the extension's grammar enforces "required" here; without
+                # it the request would silently degrade to "auto".
+                raise ValueError(
+                    "tool_choice='required' is not supported for this model.")
             # Pre-render, so the mode may be unresolved. Safe because the
             # boundary lookup reads the parser class attributes, not the
             # branch `__init__` picked.
@@ -2503,8 +2564,8 @@ class OpenAIServer(_VideoRoutesMixin):
             # the tool call.
             forced_tool_name = None
             forced_tool_begin_prefix = None
-            if isinstance(request.tool_choice,
-                          ChatCompletionNamedToolChoiceParam):
+            if forced_tool_decoding is None and isinstance(
+                    request.tool_choice, ChatCompletionNamedToolChoiceParam):
                 if not request.tools:
                     return self.create_error_response(
                         message=("tool_choice with a named function requires "
@@ -4316,14 +4377,20 @@ class OpenAIServer(_VideoRoutesMixin):
         assert isinstance(
             self.generator, AsyncLLM
         ), "/release_memory endpoint is only supported with AsyncLLM()"
-        await self.generator.collective_rpc('sleep', args=(request.tags, ))
+        try:
+            await self.generator.release(request.tags)
+        except Exception as error:
+            return self._runtime_control_error_response(error)
         return JSONResponse(content={"status": "success"})
 
     async def resume_memory(self, request: MemoryUpdateRequest) -> JSONResponse:
         assert isinstance(
             self.generator, AsyncLLM
         ), "/resume_memory endpoint is only supported with AsyncLLM()"
-        await self.generator.collective_rpc('wakeup', args=(request.tags, ))
+        try:
+            await self.generator.resume(request.tags)
+        except Exception as error:
+            return self._runtime_control_error_response(error)
         return JSONResponse(content={"status": "success"})
 
     async def update_weights(self,
@@ -4808,6 +4875,46 @@ class OpenAIServer(_VideoRoutesMixin):
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             )
 
+    async def _wait_for_frontend_affinity_ports(self) -> None:
+        """Wait for attached affinity listeners before advertising this worker.
+
+        Raises:
+            RuntimeError: Attached listeners exceed the launcher startup budget.
+        """
+        mode = self._multi_frontend
+        if mode is None or not mode.is_launcher:
+            return
+        ports = _frontend_affinity_ports(
+            self.port, mode.num_frontends,
+            self.generator.args.serve_frontend_affinity_port_stride)[1:]
+        if not ports:
+            return
+        host = {
+            "0.0.0.0": "127.0.0.1",  # nosec B104 - probe target, not binding
+            "::": "::1"
+        }.get(self.host, self.host)
+
+        async def wait_for_port(port: int) -> None:
+            while True:
+                try:
+                    _, writer = await asyncio.open_connection(host, port)
+                except OSError:
+                    await asyncio.sleep(0.1)
+                else:
+                    writer.close()
+                    await writer.wait_closed()
+                    return
+
+        timeout = _frontend_ready_timeout_s()
+        try:
+            await asyncio.wait_for(asyncio.gather(*(wait_for_port(port)
+                                                    for port in ports)),
+                                   timeout=timeout)
+        except asyncio.TimeoutError as error:
+            raise RuntimeError(
+                "Attached frontend affinity ports not listening within "
+                f"{timeout:g}s (TLLM_FRONTEND_READY_TIMEOUT)") from error
+
     async def __call__(self,
                        host: str,
                        port: int,
@@ -4816,6 +4923,10 @@ class OpenAIServer(_VideoRoutesMixin):
         self.binding_addr = f"http://{host}:{port}"
         self.host = host
         self.port = port
+        if (self._multi_frontend is not None
+                and self._multi_frontend.is_launcher
+                and self._frontend_affinity_ready_path is not None):
+            self._frontend_affinity_ready_path.unlink(missing_ok=True)
         # Without graceful_shutdown_timeout, uvicorn keeps its default and
         # waits for every request handler during graceful shutdown.
         config_kwargs = {}
@@ -4833,19 +4944,44 @@ class OpenAIServer(_VideoRoutesMixin):
                                 **config_kwargs)
         server = create_uvicorn_server(config)
 
-        async def _register_after_serving():
+        if self._launcher_watchdog is not None:
+            try:
+                await self._launcher_watchdog.wait_until_ready()
+            except BaseException:
+                await self._launcher_forwarder.close()
+                raise
+
+        async def _register_after_serving() -> None:
             with _StartupTimer("http_server_start"):
                 while not server.started:
                     await asyncio.sleep(0.1)
-            if self.disagg_cluster_worker:
-                try:
+            try:
+                await self._wait_for_frontend_affinity_ports()
+                if server.should_exit:
+                    return
+                if (self._multi_frontend is not None
+                        and self._multi_frontend.is_launcher
+                        and self._frontend_affinity_ready_path is not None):
+                    self._frontend_affinity_ready_path.touch()
+                self._frontend_affinity_ready = True
+                if self.disagg_cluster_worker:
                     with _StartupTimer(
                             f"service_registration/{self.disagg_cluster_worker.worker_info.worker_id}"
                     ):
-                        await self.disagg_cluster_worker.register_worker()
-                except Exception as e:
-                    logger.error(f"Worker registration failed: {e}")
-                    server.should_exit = True
+                        await self.disagg_cluster_worker.register_worker(
+                            validator=lambda: not server.should_exit)
+            except Exception as error:
+                logger.error(f"Frontend startup failed: {error}")
+                server.should_exit = True
+                raise
 
-        asyncio.create_task(_register_after_serving())
-        await server.serve(sockets=sockets)
+        registration_task = asyncio.create_task(_register_after_serving())
+        self._registration_task = registration_task
+        try:
+            await server.serve(sockets=sockets)
+            if registration_task.done() and not registration_task.cancelled():
+                await registration_task
+        finally:
+            registration_task.cancel()
+            await asyncio.gather(registration_task, return_exceptions=True)
+            self._registration_task = None

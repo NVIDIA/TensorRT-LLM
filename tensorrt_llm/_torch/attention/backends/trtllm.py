@@ -59,9 +59,13 @@ from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from ...utils import (compute_swizzled_sf_shape, get_global_attrs,
                       get_model_extra_attrs, helix_local_len_tensor)
 from ..kernels.sage_quant import SageQuantized, sage_quantize
+from .fmha.fallback import FallbackFmha
+from .fmha.fmha_v2 import FmhaV2Fmha
 from .fmha.fp4_mla import Fp4MlaFmha
 from .fmha.manager import FmhaManager
 from .fmha.registry import is_fmha_lib_enabled, step_planning_fmha_lib_classes
+from .fmha.trtllm_gen import TrtllmGenFmha
+from .fmha.xqa import XqaFmha
 from .fp4_mla import (can_fuse_fp4_mla_q_quant, fp4_mla_cache_layout,
                       has_fp4_mla_cache_layout, load_fp4_mla_chunked_kv_cache,
                       populate_helix_spec_buffers, scatter_fp4_mla_kv_cache)
@@ -513,6 +517,16 @@ class TrtllmAttentionMetadata(AttentionMetadata):
     def _draft_sizing_cap(self) -> int:
         """Draft tokens per sequence the persistent row buffers hold."""
         return self._draft_alloc_cap
+
+    @property
+    def helix_spec_tokens_valid(self) -> bool:
+        return self._helix_spec_tokens_valid
+
+    @property
+    def uses_trtllm_gen_only_page_size(self) -> bool:
+        """Whether the KV page size is one only the trtllm-gen kernels outside the native op read."""
+        return self.tokens_per_block in getattr(
+            self.kv_cache_manager, "trtllm_gen_extra_tokens_per_block", ())
 
     @property
     def effective_workspace(self) -> Optional[torch.Tensor]:
@@ -3874,7 +3888,7 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                          quant_config, **kwargs)
         self.sparse_params = sparse_params
         self.kv_cache_dtype = kv_cache_dtype
-        self.use_fp8_ds_mla = kv_cache_dtype == "fp8_ds_mla"
+        self.use_fp8_ds_mla: bool = kv_cache_dtype == "fp8_ds_mla"
         self.is_mla_enable = mla_params is not None
         sparse_algorithm = getattr(self.sparse_params, "algorithm", None)
         if (self.is_mla_enable and sparse_algorithm in ("deepseek_v4", "dsa")
@@ -3964,8 +3978,14 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         self._context_plan_fmha: Optional["Fmha"] = None
         self._context_plan_fmha_owner: Optional[FmhaManager] = None
         self._context_plan_counter_rows = 0
+        self._set_layer_quant_config(self.quant_config)
         if not skip_create_weights_in_init:
             self.update_quant_config(self.quant_config)
+
+    @property
+    def uses_dsa_sparse_mla(self) -> bool:
+        return getattr(self.sparse_params, "algorithm",
+                       None) in ("deepseek_v4", "dsa")
 
     @property
     def uses_fp4_mla_attention(self) -> bool:
@@ -3987,8 +4007,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         if manager is not None:
             manager.prewarm(config, attempted)
 
-    def update_quant_config(self, new_quant_config: Optional[QuantConfig]):
-        self.quant_config = new_quant_config or QuantConfig()
+    def _set_layer_quant_config(self,
+                                quant_config: Optional[QuantConfig]) -> None:
+        self.quant_config = quant_config or QuantConfig()
         self.quant_mode = self.quant_config.layer_quant_mode
         self.has_fp8_qdq = self.has_fp8_kv_cache = self.has_nvfp4 = False
         if self.quant_config is not None:
@@ -4005,6 +4026,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             self.has_nvfp4 = self.quant_config.layer_quant_mode.has_nvfp4()
             self.has_w4a8_nvfp4_fp8 = self.quant_config.layer_quant_mode.has_w4a8_nvfp4_fp8(
             )
+
+    def update_quant_config(self, new_quant_config: Optional[QuantConfig]):
+        self._set_layer_quant_config(new_quant_config)
         self._fmha_manager = FmhaManager(self)
         # Every layer input of the FMHA selection and of the context workspace size.
         self._context_plan_layer_key = ()
@@ -4381,6 +4405,14 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             self.rotary_inv_freq, self.rotary_cos_sin = (
                 self.rope_params.create_rope_const_params())
 
+    def _has_fmha_lib(self, fmha_cls: type) -> bool:
+        """Whether this layer enables ``fmha_cls``, alone or in the native fallback group."""
+        manager = self._fmha_manager
+        assert manager is not None
+        return any(
+            isinstance(fmha, (fmha_cls, FallbackFmha))
+            for fmha in manager.fmha_libs)
+
     def _is_nvfp4_output_kernel_available(
         self,
         *,
@@ -4406,6 +4438,9 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             self.quant_mode,
             use_paged_context_fmha,
             is_mla_enable,
+            self._has_fmha_lib(TrtllmGenFmha),
+            self._has_fmha_lib(FmhaV2Fmha),
+            self._has_fmha_lib(XqaFmha),
         )
 
     def out_head_size(self, is_gen_only: bool) -> int:
@@ -4444,6 +4479,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             self.attention_chunk_size,
             metadata.kv_cache_manager is not None,
             metadata.use_paged_context_fmha,
+            self._has_fmha_lib(TrtllmGenFmha),
+            self._has_fmha_lib(FmhaV2Fmha),
         )
 
     def create_output(self, q, *, is_quantize_output: bool,
@@ -4867,6 +4904,47 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                             "The per-tensor FP8 attention recipe needs the PrimTS "
                             "FMHA library (TLLM_FMHA_LIBS=+prims_ts), which is not "
                             "enabled or does not support this request.")
+                    if part_args.sage_attn_smooth_v:
+                        raise RuntimeError(
+                            "SageAttention V smoothing needs the PrimTS FMHA library "
+                            "(TLLM_FMHA_LIBS=+prims_ts_block_sparse), which is not "
+                            "enabled or does not support this request.")
+                    if (metadata.num_contexts > 0
+                            and metadata.use_paged_context_fmha
+                            and metadata.uses_trtllm_gen_only_page_size):
+                        raise RuntimeError(
+                            "No TRT-LLM attention FMHA library serves paged prefill "
+                            f"with {metadata.tokens_per_block}-token KV pages. Enable "
+                            "flashinfer_trtllm_gen in TLLM_FMHA_LIBS, use a supported "
+                            "TRTLLM-Gen configuration or disable chunked prefill, KV "
+                            "reuse and speculative decoding.")
+                    if (metadata.num_contexts > 0
+                            and metadata.use_paged_context_fmha
+                            and metadata.kv_cache_manager is not None
+                            and part_args.variable_window_token_starts is None
+                            and part_args.attention_mask
+                            in (PredefinedAttentionMask.CAUSAL,
+                                PredefinedAttentionMask.FULL)):
+                        features = [
+                            name for name in (
+                                "chunked_prefill",
+                                "cache_reuse",
+                                "has_speculative_draft_tokens",
+                            ) if getattr(metadata.runtime_features, name, False)
+                        ]
+                        feature_desc = ("/".join(features) if features else
+                                        "use_paged_context_fmha")
+                        raise RuntimeError(
+                            f"{feature_desc} requires a fused paged-context FMHA "
+                            f"kernel, but no enabled library serves head_dim="
+                            f"{self.head_dim} on SM{get_sm_version()} (kv_cache_dtype="
+                            f"{getattr(metadata.kv_cache_manager, 'dtype', 'unknown')}, "
+                            f"tokens_per_block={metadata.tokens_per_block}). The "
+                            "unfused path cannot attend to cached KV without "
+                            "corrupting the prefix. Check that --cuda_architectures "
+                            f"includes SM{get_sm_version()}, use the FLASHINFER "
+                            "attention backend, or disable chunked prefill, KV block "
+                            "reuse and speculative decoding.")
                     raise RuntimeError(
                         "No TRT-LLM attention FMHA library supports this request."
                     )

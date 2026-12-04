@@ -170,7 +170,7 @@ These options are set within the YAML file passed to `trtllm-serve` via the `--c
 #### `attn_backend` / `allreduce_strategy` / `moe_config.backend`
 
 * **Description:** The validated configuration uses the `TRTLLM` attention backend, `NCCL` all-reduce, and the `TRTLLM` MoE backend.
-* **`allreduce_strategy`:** For this model, `AUTO` (the default) is replaced by `NCCL`, `NCCL_SYMMETRIC` is rejected, and any other value is used as given.
+* **`allreduce_strategy`:** For this model, `AUTO` (the default) is replaced by `NCCL`, `NCCL_SYMMETRIC` is rejected, and any other value is used as given. Its NCCL all-reduce runs with NCCL graph mixing enabled by default; setting `NCCL_GRAPH_MIXING_SUPPORT=0` is not safe with `musespark-open.yaml`, because eager prefill steps can overlap captured decode graphs on the same communicator.
 
 #### `trust_remote_code`
 

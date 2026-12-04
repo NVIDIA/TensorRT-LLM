@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_key
 from tensorrt_llm.logger import logger
+from tensorrt_llm.visual_gen.args import QuantAttentionConfig
 from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig, SolAttentionConfig
 
 from .skip_softmax_threshold import (
@@ -31,7 +32,7 @@ def _cute_output(q, k, v, scale, *, recipe=None, threshold=None):
         v,
         sm_scale=scale,
         qk_dtype=recipe.qk_dtype if recipe else None,
-        v_block_size=recipe.v_block_size if recipe else None,
+        v_scale_granularity=recipe.v_scale_granularity if recipe else None,
         skip_softmax_threshold_scale_factor=threshold,
     )
     return out.to(dtype)
@@ -73,6 +74,15 @@ class H3DenseAttention:
         self.head_dim = head_dim
         self.scale = 1.0 / math.sqrt(head_dim)
         self.recipe = config.attention.quant_attention_config
+        if (
+            backend == "CUTEDSL"
+            and self.recipe is not None
+            and not isinstance(self.recipe, QuantAttentionConfig)
+        ):
+            raise NotImplementedError(
+                f"MiniMax-H3 Modeling V2 does not implement algorithm={self.recipe.algorithm!r} "
+                "on CUTEDSL; unset TLLM_VISUALGEN_MODELING2_H3 to run it on the V1 pipeline."
+            )
         self.heads_first = backend == "VANILLA"
         self.runner = None
         self.sparse_params = sparse_params

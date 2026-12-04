@@ -701,7 +701,7 @@ backend/quantization paths without SiTU retain the existing SwiGLU proxy.
 The explicit `--quant` selects the module's quantization; it does not reproduce
 the checkpoint's mixed layer precisions or checkpoint-specific quantization recipe.
 
-`kimi_k3_1_pro` uses the checkpoint's latent routed-expert width 3584 and
+`kimi_k3_1_pro` uses FP32 sigmoid routing, the checkpoint's latent routed-expert width 3584, and
 SiTU gate/linear softcaps 4/25. The benchmark records the actual epilogue;
 backend/quantization paths without SiTU retain the existing SwiGLU proxy.
 Its routed-expert geometry and SiTU parameters match `kimi_k3`.

@@ -82,6 +82,7 @@ class TrtllmCutedslGroupedGemmNvfp4Impl(CuteDslFusedMoEBase):
         identity=grouped_gemm_identity("nvfp4"),
         scheduler_kind=MoESchedulerKind.EXTERNAL_COMM,
         capabilities=MoEStaticCapability(
+            supports_graph_padding_trim=True,
             supports_dwdp=True,
             supports_eplb=True,
             supports_apply_router_weight_on_input=True,

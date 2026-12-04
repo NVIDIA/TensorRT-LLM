@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, Union
 
 import torch
 
@@ -25,7 +25,9 @@ from tensorrt_llm._device_copy import DeviceCopyBuffer
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
+    from tensorrt_llm.models.modeling_utils import QuantConfig
     from tensorrt_llm.sampling_params import SamplingParams
 
 from tensorrt_llm._torch.modules.fla.replay_promotion import promote_conv_and_advance_replay_triton
@@ -2398,10 +2400,74 @@ class CppMambaHybridCacheManager(KVCacheManager, _LegacyMambaHybridCacheManager)
         )
 
 
+def legacy_recurrent_manager_arguments(
+    kv_cache_manager_cls: type,
+    config: Any,
+    quant_config: Optional[QuantConfig],
+    mamba_params: MambaKVCacheParams,
+    model: Optional[torch.nn.Module],
+    *,
+    num_kv_heads: Union[int, List[int]],
+    head_dim: Union[int, List[int]],
+) -> Tuple[CacheTypeCpp, Union[int, List[int]], Union[int, List[int]], Dict[str, object]]:
+    """Attention geometry and family keyword arguments of a V1 hybrid manager.
+
+    V2 hybrid managers resolve their own attention geometry and family options in
+    ``__init__``; this helper keeps the V1 branches out of ``_create_kv_cache_manager``.
+
+    Returns:
+        The cache type, KV head counts and head dimension of the attention layers, and the
+        keyword arguments the family adds to the constructor call.
+    """
+    from tensorrt_llm._torch.pyexecutor.config_utils import (
+        is_kimi_linear,
+        is_nemotron_hybrid,
+        is_qwen3_hybrid,
+        is_qwen4_exp,
+    )
+
+    if is_kimi_linear(config):
+        # The MLA layers keep the absorbed latent cache: one head of the latent and RoPE widths.
+        return (
+            CacheTypeCpp.SELFKONLY,
+            1,
+            config.kv_lora_rank + config.qk_rope_head_dim,
+            {"model_type": "kimi_linear"},
+        )
+    if is_nemotron_hybrid(config):
+        stochastic_rounding = getattr(quant_config, "mamba_ssm_stochastic_rounding", False)
+        family_kwargs: Dict[str, object] = {
+            "model_type": "nemotron_hybrid",
+            "use_replay_state_update": None,
+            # The manager keeps the rounding seeds whenever rounding can fire on the fp16 SSM
+            # cache, which is the condition the mixer applies (`_stochastic_rounding_for_flashinfer`
+            # and `_stochastic_rounding_for_replay` of `Mamba2Mixer`).
+            "mamba_ssm_stochastic_rounding": (
+                stochastic_rounding and mamba_params.mamba_ssm_cache_dtype == torch.float16
+            ),
+        }
+        return CacheTypeCpp.SELF, num_kv_heads, head_dim, family_kwargs
+    if is_qwen3_hybrid(config) or is_qwen4_exp(config):
+        family_kwargs = {
+            "model_type": "qwen3_next",
+            "use_replay_state_update": None,
+        }
+        if model is not None and issubclass(kv_cache_manager_cls, CppMambaHybridCacheManager):
+            from tensorrt_llm._torch.modules.fla.cache_manager import uses_gdn_fused_verify
+
+            family_kwargs["gdn_fused_verify"] = uses_gdn_fused_verify(model)
+        return CacheTypeCpp.SELF, num_kv_heads, head_dim, family_kwargs
+    raise ValueError(
+        f"{kv_cache_manager_cls.__name__} does not hold the recurrent state "
+        f"of this model (architectures={getattr(config, 'architectures', None)!r})."
+    )
+
+
 __all__ = [
     "PythonMambaCacheManager",
     "MambaCacheManager",
     "MixedMambaHybridCacheManager",
     "CppMambaHybridCacheManager",
+    "legacy_recurrent_manager_arguments",
     "warn_legacy_mamba_cache_manager",
 ]

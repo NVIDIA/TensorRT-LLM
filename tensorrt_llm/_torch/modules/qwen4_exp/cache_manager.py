@@ -33,6 +33,8 @@ from tensorrt_llm._torch.modules.fla.cache_manager import (
     ReplayStateUpdateMetadata,
     create_gdn_state,
     estimate_gdn_replay_bytes_per_slot,
+    uses_gdn_fused_verify,
+    uses_gdn_mtp_replay,
     validate_gdn_layout,
 )
 from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
@@ -43,7 +45,7 @@ from tensorrt_llm._torch.modules.fla.inforward_snapshot import (
 )
 from tensorrt_llm._torch.modules.fla.replay_region import REPLAY_STATE_REGION, GDNReplayRegion
 from tensorrt_llm._torch.modules.qwen4_exp.ple import PLESpeculativeRecord
-from tensorrt_llm._torch.pyexecutor.config_utils import resolve_hf_torch_dtype
+from tensorrt_llm._torch.pyexecutor.config_utils import is_qwen4_exp, resolve_hf_torch_dtype
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
@@ -64,6 +66,7 @@ if TYPE_CHECKING:
     import transformers
 
     from tensorrt_llm._torch.attention.backends.sparse.qsa.indexer import QSASpeculativeRecord
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 
 # Storage-layout constants; model geometry comes from QSASparseParams.
@@ -150,8 +153,6 @@ def _qwen4_exp_ple_state_bytes_per_rank(
     use_separate_draft_kv_cache: bool,
 ) -> int:
     """Bytes this rank needs for Qwen4-Exp PLE recurrent state; 0 otherwise."""
-    from tensorrt_llm._torch.pyexecutor.config_utils import is_qwen4_exp
-
     # The estimator is also called with minimal model-config stubs that carry no
     # `pretrained_config`; such a config is definitionally not Qwen4-Exp.
     pretrained_config = getattr(model_config, "pretrained_config", None)
@@ -249,23 +250,42 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
     @override
     def __init__(
         self,
-        *args,
+        *,
         sparse_attention_config=None,
         pretrained_config=None,
         layer_mask=None,
         use_replay_state_update: bool | None = None,
         qwen4_exp_ple_cache_params: Qwen4ExpPLECacheParams | None = None,
-        gdn_fused_verify: bool = False,
-        gdn_mtp_replay: bool = False,
-        inforward_snapshot_min_main: int = 0,
-        **kwargs,
+        gdn_fused_verify: bool | None = None,
+        gdn_mtp_replay: bool | None = None,
+        inforward_snapshot_min_main: int | None = None,
+        model_config: ModelConfig | None = None,
+        model: torch.nn.Module | None = None,
+        **pool_args,
     ) -> None:
-        kwargs.pop("mamba_ssm_stochastic_rounding", False)
+        pool_args.pop("mamba_ssm_stochastic_rounding", False)
+        if gdn_fused_verify is None:
+            gdn_fused_verify = uses_gdn_fused_verify(model) if model is not None else False
+        if gdn_mtp_replay is None:
+            gdn_mtp_replay = uses_gdn_mtp_replay(model) if model is not None else False
+        if model_config is not None:
+            if pretrained_config is None:
+                pretrained_config = model_config.pretrained_config
+            # QSA selects this manager for other GDN models too; they have no PLE
+            # state and no in-forward snapshot split of it.
+            if not is_qwen4_exp(model_config.pretrained_config):
+                sparse_attention_config = None
+            elif inforward_snapshot_min_main is None and model is not None:
+                inforward_snapshot_min_main = int(
+                    getattr(model, "inforward_snapshot_min_main", 0) or 0
+                )
+        if inforward_snapshot_min_main is None:
+            inforward_snapshot_min_main = 0
         self._requested_replay = use_replay_state_update
         self.gdn_fused_verify = gdn_fused_verify
         self.gdn_mtp_replay = gdn_mtp_replay
         # A disaggregated context server never decodes and keeps no replay history.
-        self._context_only = _is_disagg_context_server(kwargs.get("is_disagg", False))
+        self._context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
         self._replay_region = None
         # The model implements the in-forward snapshot split (GDN and PLE state at P) and opts in
         # by naming its fewest chunk tokens before P; 0 leaves the path off.
@@ -294,9 +314,9 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
                 params.index_kv_heads,
             )
             self.qsa_sparse_layer_ids = [i for i, active in enumerate(layer_mask) if active]
-        self._is_ple_draft = kwargs.get("is_draft", False)
-        kwargs.setdefault("conv_state_layout", "q_k_v")
-        super().__init__(*args, layer_mask=layer_mask, **kwargs)
+        self._is_ple_draft = pool_args.get("is_draft", False)
+        pool_args.setdefault("conv_state_layout", "q_k_v")
+        super().__init__(layer_mask=layer_mask, **pool_args)
 
     @cached_property
     def qsa_local_sparse_layer_ids(self) -> list[int]:
@@ -1023,6 +1043,12 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
         if region is None or region.group_id is None:
             return [self._request_id_to_state_index[rid] for rid in request_ids]
         return region.request_indices(request_ids)
+
+    @override
+    def _restore_memory_bindings(self) -> None:
+        super()._restore_memory_bindings()
+        if self._replay_region is not None and self.local_num_mamba_layers:
+            self._replay_region.restore_indices(self.kv_cache_map)
 
     @override
     def _setup_state_indices(self, requests, num_contexts: int = 0) -> None:
