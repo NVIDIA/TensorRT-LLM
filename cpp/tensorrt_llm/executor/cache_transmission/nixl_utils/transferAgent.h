@@ -208,7 +208,9 @@ public:
         return mProgressThreadDelayUs;
     }
 
-    /// Effective number of NIXL/UCX workers configured on this agent.
+    /// Effective number of shared UCX workers configured on this agent (after accounting for
+    /// dedicated num_threads workers in NIXL's UCX plugin), or 0 when the active backend does not
+    /// expose a num_workers parameter (e.g. LIBFABRIC).
     [[nodiscard]] uint32_t getNumWorkers() const noexcept
     {
         return mNumWorkers;

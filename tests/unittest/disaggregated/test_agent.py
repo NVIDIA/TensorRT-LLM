@@ -377,6 +377,7 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
         with self.assertRaises(Exception):
             agent.submit_transfer_requests(Mock())
 
+    @pytest.mark.cpu_only
     @patch(f"{_AGENT_CPP_MODULE}.CppNixlTransferAgent")
     @patch(f"{_AGENT_CPP_MODULE}.BaseAgentConfig")
     def test_topology_is_forwarded_to_config(self, base_config, cpp_agent):
@@ -397,7 +398,7 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             bounce_params={},
             progress_thread_delay_us=0,
             num_workers=0,
-            enable_numa_affinity=True,
+            enable_numa_affinity=False,
             numa_node=None,
         )
         cpp_agent.assert_called_once_with(base_config.return_value)
@@ -406,13 +407,21 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
     @patch(f"{_AGENT_CPP_MODULE}.CppNixlTransferAgent")
     @patch(f"{_AGENT_CPP_MODULE}.BaseAgentConfig")
     def test_nixl_tuning_and_worker_precedence_forwarded(self, base_config, cpp_agent):
-        # Explicit num_workers overrides TRTLLM_NIXL_NUM_WORKERS; progress delay & NUMA flow cleanly.
-        with patch.dict(os.environ, {"TRTLLM_NIXL_NUM_WORKERS": "8"}, clear=False):
+        cpp_agent.normalize_backend.side_effect = (
+            lambda b: "LIBFABRIC" if b == "LIBFABRIC" else "UCX"
+        )
+        # Explicit num_workers (shared UCX workers) adds on top of num_threads and overrides
+        # TRTLLM_NIXL_NUM_WORKERS; progress delay & NUMA flow cleanly.
+        with patch.dict(
+            os.environ,
+            {"TRTLLM_NIXL_NUM_WORKERS": "8", "TRTLLM_NIXL_KVCACHE_BACKEND": "UCX"},
+            clear=False,
+        ):
             BindingsNixlTransferAgent(
                 "tunedAgent",
                 progress_thread_delay_us=2000,
                 num_workers=3,
-                enable_numa_affinity=False,
+                enable_numa_affinity=True,
                 numa_node=1,
             )
 
@@ -428,35 +437,87 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             agent_buffer_size_mb=0,
             bounce_params={},
             progress_thread_delay_us=2000,
-            num_workers=3,
-            enable_numa_affinity=False,
+            num_workers=4,
+            enable_numa_affinity=True,
             numa_node=1,
         )
         cpp_agent.assert_called_once_with(base_config.return_value)
 
-        # Fallback to valid TRTLLM_NIXL_NUM_WORKERS when num_workers is omitted.
+        # With num_threads=8 (transceiver default), num_workers=2 requests 8 + 2 = 10 total.
+        base_config.reset_mock()
+        with patch.dict(os.environ, {"TRTLLM_NIXL_KVCACHE_BACKEND": "UCX"}, clear=False):
+            BindingsNixlTransferAgent("poolAgent", num_threads=8, num_workers=2)
+        self.assertEqual(base_config.call_args.kwargs["num_workers"], 10)
+
+        # Fallback to valid TRTLLM_NIXL_NUM_WORKERS (raw plugin total) when num_workers is omitted.
         base_config.reset_mock()
         with patch.dict(os.environ, {"TRTLLM_NIXL_NUM_WORKERS": "4"}, clear=False):
             BindingsNixlTransferAgent("envAgent")
         self.assertEqual(base_config.call_args.kwargs["num_workers"], 4)
 
-        # Invalid env value is ignored (falls back to 0 -> C++ default 1).
-        base_config.reset_mock()
-        with patch.dict(os.environ, {"TRTLLM_NIXL_NUM_WORKERS": "-1"}, clear=False):
-            BindingsNixlTransferAgent("badEnvAgent")
-        self.assertEqual(base_config.call_args.kwargs["num_workers"], 0)
+        # Invalid or out-of-range env values are ignored (falls back to 0 -> backend default).
+        for bad_env in ("-1", "4294967296", "abc"):
+            base_config.reset_mock()
+            with patch.dict(os.environ, {"TRTLLM_NIXL_NUM_WORKERS": bad_env}, clear=False):
+                BindingsNixlTransferAgent("badEnvAgent")
+            self.assertEqual(base_config.call_args.kwargs["num_workers"], 0)
 
-        # Legacy string kwarg callers (num_workers="4") remain supported.
-        for raw_workers in ("4", " 4 "):
-            BindingsNixlTransferAgent("strWorkersAgent", num_workers=raw_workers)
-            self.assertEqual(base_config.call_args.kwargs["num_workers"], 4)
+        # Legacy string kwarg callers (num_workers="4") remain supported (1 + 4 = 5 on UCX).
+        with patch.dict(os.environ, {"TRTLLM_NIXL_KVCACHE_BACKEND": "UCX"}, clear=False):
+            for raw_workers in ("4", " 4 "):
+                BindingsNixlTransferAgent("strWorkersAgent", num_workers=raw_workers)
+                self.assertEqual(base_config.call_args.kwargs["num_workers"], 5)
 
         for bad_delay in (-1, 1 << 31, True, 1.5):
             with self.assertRaises(ValueError):
                 BindingsNixlTransferAgent("badDelay", progress_thread_delay_us=bad_delay)
-        for bad_workers in (0, -2, True, False, 0.5, 1.5, "0", "-1", "abc", "1.5", ""):
+        for bad_workers in (0, -2, 1 << 32, True, False, 0.5, 1.5, "0", "-1", "abc", "1.5", ""):
             with self.assertRaises(ValueError):
                 BindingsNixlTransferAgent("badWorkers", num_workers=bad_workers)
+
+    @pytest.mark.cpu_only
+    @patch(f"{_AGENT_CPP_MODULE}.CppNixlTransferAgent")
+    @patch(f"{_AGENT_CPP_MODULE}.BaseAgentConfig")
+    def test_create_nixl_agent_backend_delay_and_shared_workers(self, base_config, cpp_agent):
+        from tensorrt_llm._torch.disaggregation.native import transfer as transfer_mod
+
+        cpp_agent.normalize_backend.side_effect = (
+            lambda b: "LIBFABRIC" if b == "LIBFABRIC" else "UCX"
+        )
+
+        with (
+            patch.object(transfer_mod, "NixlTransferAgent", BindingsNixlTransferAgent),
+            patch.dict(
+                os.environ,
+                {"TRTLLM_NIXL_KVCACHE_BACKEND": "UCX", "TRTLLM_NIXL_NUM_THREADS": "8"},
+                clear=False,
+            ),
+        ):
+            transfer_mod._create_nixl_agent("ucx_agent", rank=0, world_size=1, num_workers=2)
+            self.assertEqual(base_config.call_args.kwargs["progress_thread_delay_us"], 2000)
+            self.assertEqual(base_config.call_args.kwargs["num_workers"], 10)
+            self.assertFalse(base_config.call_args.kwargs["enable_numa_affinity"])
+
+        warnings: list[str] = []
+        with (
+            patch.object(transfer_mod, "NixlTransferAgent", BindingsNixlTransferAgent),
+            patch.object(transfer_mod.logger, "warning", side_effect=warnings.append),
+            patch.dict(
+                os.environ,
+                {"TRTLLM_NIXL_KVCACHE_BACKEND": "LIBFABRIC", "TRTLLM_NIXL_NUM_THREADS": "8"},
+                clear=False,
+            ),
+        ):
+            base_config.reset_mock()
+            transfer_mod._create_nixl_agent("efa_default", rank=0, world_size=1)
+            self.assertEqual(base_config.call_args.kwargs["progress_thread_delay_us"], 0)
+            self.assertEqual(warnings, [])
+
+            transfer_mod._create_nixl_agent(
+                "efa_explicit", rank=0, world_size=1, progress_thread_delay_us=2000
+            )
+            self.assertEqual(base_config.call_args.kwargs["progress_thread_delay_us"], 2000)
+            self.assertTrue(any("LIBFABRIC" in msg for msg in warnings))
 
 
 if __name__ == "__main__":

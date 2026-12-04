@@ -732,7 +732,10 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
             "enable_nixl_numa_affinity",
         ) if field in explicit_fields or (
             field == "nixl_num_workers"
-            and cache_transceiver_config.nixl_num_workers is not None))
+            and cache_transceiver_config.nixl_num_workers is not None
+        ) or (
+            field == "nixl_progress_thread_delay_us" and
+            cache_transceiver_config.nixl_progress_thread_delay_us is not None))
         if ignored_nixl_fields:
             logger.warning(
                 f"{', '.join(ignored_nixl_fields)} "

@@ -637,14 +637,12 @@ constexpr uint64_t kDefaultListenerThreadDelayUs = 10000;
         (void) cudaGetLastError();
         return std::nullopt;
     }
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12050
     int hostNumaId = -1;
     if (cudaDeviceGetAttribute(&hostNumaId, cudaDevAttrHostNumaId, deviceId) == cudaSuccess && hostNumaId >= 0)
     {
         return hostNumaId;
     }
     (void) cudaGetLastError();
-#endif
 #if defined(__linux__)
     char pciBusId[64]{};
     if (cudaDeviceGetPCIBusId(pciBusId, sizeof(pciBusId), deviceId) == cudaSuccess)
@@ -714,16 +712,6 @@ public:
     DynamicCpuSet(DynamicCpuSet const&) = delete;
     DynamicCpuSet& operator=(DynamicCpuSet const&) = delete;
 
-    DynamicCpuSet(DynamicCpuSet&& other) noexcept
-        : mNumCpus{other.mNumCpus}
-        , mBytes{other.mBytes}
-        , mSet{other.mSet}
-    {
-        other.mNumCpus = 0;
-        other.mBytes = 0;
-        other.mSet = nullptr;
-    }
-
     DynamicCpuSet& operator=(DynamicCpuSet&& other) noexcept
     {
         if (this != &other)
@@ -748,11 +736,6 @@ public:
     }
 
     [[nodiscard]] cpu_set_t* get() noexcept
-    {
-        return mSet;
-    }
-
-    [[nodiscard]] cpu_set_t const* get() const noexcept
     {
         return mSet;
     }
@@ -1176,11 +1159,16 @@ nixl_status_t NixlTransferStatus::queryStatus() const
 NixlTransferAgent::NixlTransferAgent(BaseAgentConfig const& config)
     : mName{config.mName}
     , mProgressThreadDelayUs{config.progressThreadDelayUs}
-    , mNumWorkers{resolveNumWorkers(config)}
+    , mNumWorkers{0}
 {
+    // NIXL's UCX progress thread (nixlUcxSharedThread) casts pthrDelay to int before poll(), so
+    // values above INT_MAX would turn negative and make poll() block indefinitely.
     TLLM_CHECK_WITH_INFO(mProgressThreadDelayUs <= static_cast<uint64_t>(std::numeric_limits<int>::max()),
         "NIXL progressThreadDelayUs must be <= %d, got %llu", std::numeric_limits<int>::max(),
         static_cast<unsigned long long>(mProgressThreadDelayUs));
+    uint32_t const requestedNumWorkers = resolveNumWorkers(config);
+    bool const numWorkersRequested
+        = (config.numWorkers > 0 || config.backendParams.find("num_workers") != config.backendParams.end());
     bool const mpiEnabled = !common::getBoolEnv("TLLM_DISABLE_MPI");
     TLLM_CHECK_WITH_INFO(config.rank.has_value() == config.worldSize.has_value(),
         "NIXL agent config fields 'rank' and 'worldSize' must be specified together");
@@ -1221,7 +1209,7 @@ NixlTransferAgent::NixlTransferAgent(BaseAgentConfig const& config)
             }
             uint16_t const port = getAvailablePort();
             nixlAgentConfig nixlConfig{config.useProgThread, true, port, nixl_thread_sync_t::NIXL_THREAD_SYNC_RW,
-                mNumWorkers, mProgressThreadDelayUs, kDefaultListenerThreadDelayUs, config.enableTelemetry};
+                requestedNumWorkers, mProgressThreadDelayUs, kDefaultListenerThreadDelayUs, config.enableTelemetry};
             std::string localIp = common::getLocalIp(common::getEnvNixlInterface(), mRank);
             // Bracket IPv6 literals (RFC 3986) so the last ':' always separates the port;
             // IPv4 keeps the legacy "ip:port" format for cross-version compatibility.
@@ -1236,7 +1224,7 @@ NixlTransferAgent::NixlTransferAgent(BaseAgentConfig const& config)
         {
             mAddress.clear();
             nixlAgentConfig nixlConfig{config.useProgThread, false, 0, nixl_thread_sync_t::NIXL_THREAD_SYNC_RW,
-                mNumWorkers, mProgressThreadDelayUs, kDefaultListenerThreadDelayUs, config.enableTelemetry};
+                requestedNumWorkers, mProgressThreadDelayUs, kDefaultListenerThreadDelayUs, config.enableTelemetry};
             mRawAgent = std::make_shared<nixlAgent>(config.mName, std::move(nixlConfig));
         }
 
@@ -1247,12 +1235,6 @@ NixlTransferAgent::NixlTransferAgent(BaseAgentConfig const& config)
             TLLM_LOG_WARNING("Unsupported NIXL backend: %s, fallback to UCX", requestedBackend.c_str());
         }
 
-        TLLM_LOG_INFO(
-            "NixlTransferAgent::NixlTransferAgent name=%s backend=%s numWorkers=%u progressThreadDelayUs=%llu "
-            "numaNode=%d",
-            mName.c_str(), nixlBackend.c_str(), mNumWorkers, static_cast<unsigned long long>(mProgressThreadDelayUs),
-            mNumaNode.value_or(-1));
-
         // Get default plugin params first, then override with user-provided backendParams
         // NOTE: getPluginParams overwrites init1, so we must call it BEFORE setting user params
         nixl_b_params_t init1;
@@ -1261,21 +1243,60 @@ NixlTransferAgent::NixlTransferAgent(BaseAgentConfig const& config)
         TLLM_CHECK(status == NIXL_SUCCESS);
 
         bool const pluginSupportsNumWorkers = init1.find("num_workers") != init1.end();
-        // Override default params with user-provided backendParams
+        // Override default params with user-provided backendParams (num_workers is handled below
+        // after validation so raw/invalid strings are neither logged nor forwarded to non-UCX plugins).
         for (auto const& [key, value] : config.backendParams)
         {
-            if (key == "num_workers" && !pluginSupportsNumWorkers)
+            if (key == "num_workers")
             {
                 continue;
             }
             init1[key] = value;
             TLLM_LOG_INFO("NixlTransferAgent::NixlTransferAgent backendParams: %s: %s", key.c_str(), value.c_str());
         }
-        if (pluginSupportsNumWorkers
-            && (config.numWorkers > 0 || config.backendParams.find("num_workers") != config.backendParams.end()))
+        if (pluginSupportsNumWorkers)
         {
-            init1["num_workers"] = std::to_string(mNumWorkers);
+            if (numWorkersRequested)
+            {
+                init1["num_workers"] = std::to_string(requestedNumWorkers);
+            }
+            // Mirror NIXL UCX plugin's worker-split calculation (nixlUcxEngine): dedicated
+            // num_threads workers come first, and total workers are bumped to at least
+            // num_threads + 1 so at least one shared worker exists.
+            uint32_t effectiveTotalWorkers = 1U;
+            if (auto const it = init1.find("num_workers"); it != init1.end())
+            {
+                (void) parsePositiveDecimalUint32(it->second, effectiveTotalWorkers);
+            }
+            uint32_t dedicatedWorkers = 0U;
+            if (auto const it = init1.find("num_threads"); it != init1.end())
+            {
+                (void) parsePositiveDecimalUint32(it->second, dedicatedWorkers);
+            }
+            if (effectiveTotalWorkers <= dedicatedWorkers)
+            {
+                effectiveTotalWorkers = dedicatedWorkers + 1U;
+            }
+            mNumWorkers = effectiveTotalWorkers - dedicatedWorkers;
         }
+        else
+        {
+            mNumWorkers = 0U;
+            if (numWorkersRequested)
+            {
+                TLLM_LOG_WARNING_ONCE("nixl_backend_ignores_num_workers",
+                    "NixlTransferAgent: backend %s does not expose a num_workers parameter; ignoring requested "
+                    "num_workers=%u",
+                    nixlBackend.c_str(), requestedNumWorkers);
+            }
+        }
+
+        // Preserve "using NIXL backend: <backend>" verbatim (asserted by EFA validation tests).
+        TLLM_LOG_INFO(
+            "NixlTransferAgent::NixlTransferAgent using NIXL backend: %s (name=%s sharedWorkers=%u "
+            "progressThreadDelayUs=%llu numaNode=%d)",
+            nixlBackend.c_str(), mName.c_str(), mNumWorkers, static_cast<unsigned long long>(mProgressThreadDelayUs),
+            mNumaNode.value_or(-1));
 
         status = mRawAgent->createBackend(nixlBackend.c_str(), init1, mRawBackend);
         if (status != NIXL_SUCCESS || !mRawBackend)
@@ -1311,7 +1332,7 @@ std::vector<int> NixlTransferAgent::parseCpuList(std::string_view cpuList)
         return {};
     }
 
-    auto parseNonNegInt = [](std::string_view token, int& out) noexcept -> bool
+    auto const parseNonNegInt = [](std::string_view token, int& out) noexcept -> bool
     {
         if (token.empty())
         {
@@ -1815,7 +1836,7 @@ void NixlTransferAgent::shutdown() noexcept
     if (mRawAgent)
     {
         // Inline invalidate: invalidateRemoteAgent() would re-enter the non-recursive lock.
-        auto invalidatePeer = [this](std::string const& name)
+        auto const invalidatePeer = [this](std::string const& name)
         {
             try
             {

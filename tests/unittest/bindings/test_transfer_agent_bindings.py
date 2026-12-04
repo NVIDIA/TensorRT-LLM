@@ -18,6 +18,7 @@ import ipaddress
 import os
 import socket
 import sys
+from collections.abc import Iterator
 
 import numpy as np
 import pytest
@@ -39,7 +40,7 @@ except ImportError:
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _scoped_ucx_transport_env():
+def _scoped_ucx_transport_env() -> Iterator[None]:
     """Pin deterministic UCX settings before agent construction and restore on teardown.
 
     Deliberately does NOT clear UCX_NET_DEVICES (cluster images pin it to a bindable NIC).
@@ -540,7 +541,7 @@ class TestNixlTransferAgent:
         assert not host.startswith("["), f"expected an IPv4 address, got IPv6 {connection_info!r}"
         ipaddress.IPv4Address(host)
 
-    def test_parse_cpu_list(self):
+    def test_parse_cpu_list(self) -> None:
         """Test Linux sysfs cpulist parser used for NUMA affinity."""
         assert tab.NixlTransferAgent.parse_cpu_list("0-3,8,10-12\n") == [0, 1, 2, 3, 8, 10, 11, 12]
         assert tab.NixlTransferAgent.parse_cpu_list(" 4 ") == [4]
@@ -548,7 +549,7 @@ class TestNixlTransferAgent:
         for bad in ("", "   ", "5-2", "-1", "0,", ",0", "0-1-2", "abc", "0,abc"):
             assert tab.NixlTransferAgent.parse_cpu_list(bad) == []
 
-    def test_role_isolated_delay_workers_and_numa_affinity(self):
+    def test_role_isolated_delay_workers_and_numa_affinity(self) -> None:
         """Agents in one process keep isolated progress delays, worker counts, and NUMA affinity."""
         # Values above INT_MAX would turn negative when NIXL/UCX casts to int for poll().
         with pytest.raises(RuntimeError, match="progressThreadDelayUs"):
@@ -565,8 +566,9 @@ class TestNixlTransferAgent:
         )
 
         # Pick a NUMA node that overlaps but strictly narrows the caller's CPU mask so
-        # affinity narrowing and restoration are actively exercised when topology permits.
+        # affinity narrowing, spawned-thread inheritance, and caller restoration are exercised.
         narrowing_node = None
+        narrowing_overlap: set[int] = set()
         if caller_affinity_before:
             for path in sorted(glob.glob("/sys/devices/system/node/node*/cpulist")):
                 node_name = os.path.basename(os.path.dirname(path))
@@ -580,6 +582,7 @@ class TestNixlTransferAgent:
                 overlap = caller_affinity_before & node_cpus
                 if overlap and len(overlap) < len(caller_affinity_before):
                     narrowing_node = int(node_name[4:])
+                    narrowing_overlap = overlap
                     break
 
         disagg_cfg = tab.BaseAgentConfig(
@@ -587,7 +590,8 @@ class TestNixlTransferAgent:
             use_prog_thread=True,
             use_listen_thread=False,
             progress_thread_delay_us=2000,
-            num_workers=2,
+            num_workers=10,
+            backend_params={"num_threads": "8"},
             enable_numa_affinity=True,
             numa_node=narrowing_node,
         )
@@ -596,28 +600,45 @@ class TestNixlTransferAgent:
             use_prog_thread=True,
             use_listen_thread=False,
             progress_thread_delay_us=0,
-            backend_params={"num_workers": "invalid"},
+            backend_params={"num_workers": "invalid", "num_threads": "8"},
             enable_numa_affinity=False,
         )
 
         with contextlib.ExitStack() as stack:
+            tids_before = (
+                set(os.listdir("/proc/self/task")) if os.path.isdir("/proc/self/task") else set()
+            )
             disagg_agent = tab.NixlTransferAgent(disagg_cfg)
             stack.callback(disagg_agent.shutdown)
 
             if narrowing_node is not None:
                 assert disagg_agent.numa_node == narrowing_node
                 assert os.sched_getaffinity(0) == caller_affinity_before
+                if os.path.isdir("/proc/self/task"):
+                    new_tids = [
+                        int(t)
+                        for t in (set(os.listdir("/proc/self/task")) - tids_before)
+                        if t.isdigit()
+                    ]
+                    assert new_tids, "expected NIXL progress/worker threads to be spawned"
+                    for tid in new_tids:
+                        try:
+                            assert os.sched_getaffinity(tid) <= narrowing_overlap
+                        except ProcessLookupError:
+                            pass
 
             remote_kv_agent = tab.NixlTransferAgent(remote_kv_cfg)
             stack.callback(remote_kv_agent.shutdown)
 
             assert disagg_agent.progress_thread_delay_us == 2000
+            # 10 total workers - 8 dedicated num_threads workers = 2 effective shared UCX workers.
             assert disagg_agent.num_workers == 2
             assert remote_kv_agent.progress_thread_delay_us == 0
+            # Invalid num_workers falls back to 1 shared worker (9 total - 8 dedicated).
             assert remote_kv_agent.num_workers == 1
             assert remote_kv_agent.numa_node is None
 
-    def test_dram_coalesced_transfer(self):
+    def test_dram_coalesced_transfer(self) -> None:
         """Contiguous multi-page DRAM transfers coalesce safely and honor peer reload replacement."""
         if not HAS_TORCH:
             pytest.skip("PyTorch required for DRAM tensor allocation")
@@ -635,10 +656,10 @@ class TestNixlTransferAgent:
             name="dram_coal_b", use_prog_thread=True, progress_thread_delay_us=2000, num_workers=2
         )
         src_reg = tab.MemoryDescs(
-            tab.MemoryType.DRAM, [tab.MemoryDesc(src.data_ptr(), src.numel() * 4, 0)]
+            tab.MemoryType.DRAM, [tab.MemoryDesc(src.data_ptr(), src.nbytes, 0)]
         )
         dst_reg = tab.MemoryDescs(
-            tab.MemoryType.DRAM, [tab.MemoryDesc(dst.data_ptr(), dst.numel() * 4, 0)]
+            tab.MemoryType.DRAM, [tab.MemoryDesc(dst.data_ptr(), dst.nbytes, 0)]
         )
 
         transfer_in_flight = False
@@ -666,7 +687,8 @@ class TestNixlTransferAgent:
             agent_b.register_memory(dst_reg)
             stack.callback(_deregister_memory, agent_b, dst_reg)
 
-            peer_desc = agent_b.get_local_agent_desc()
+            # Exercise the full wire serialization/deserialization path for the optional DRAM table.
+            peer_desc = tab.AgentDesc.deserialize(agent_b.get_local_agent_desc().serialize())
             agent_a.load_remote_agent("dram_coal_b", peer_desc)
 
             order = list(range(num_pages - 1, -1, -1))

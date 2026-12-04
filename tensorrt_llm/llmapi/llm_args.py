@@ -7580,44 +7580,50 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
         "bounced writes; set kv_cache_bounce_size_mb=0 to turn the feature "
         "off.")
 
-    nixl_progress_thread_delay_us: NonNegativeInt = Field(
-        default=2000,
+    nixl_progress_thread_delay_us: Optional[NonNegativeInt] = Field(
+        default=None,
         le=2_147_483_647,
         description=
-        "Event-wait timeout in microseconds for the NIXL progress thread "
-        "(nixlAgentConfig::pthrDelay) on the Python (v2) transceiver with the "
-        "C++ NIXL bindings agent (ignored on the deprecated C++ transceiver and "
-        "pure-Python NIXL agent). With the UCX backend, NIXL arms UCX worker "
-        "event fds and blocks in poll() for ceil(delay_us / 1000) ms, so armed "
-        "worker events wake immediately and active transfer-status checks "
-        "progress UCX directly without waiting for the progress thread; the "
-        "timeout only bounds periodic fallback wakeups when an event fd does "
-        "not signal (such as passive peers). Default 2000 us avoids idle CPU "
-        "core spin-polling and worker-lock contention; set to 0 to revert to "
-        "standard zero-timeout spin-polling. Isolated per agent so KVCM2 "
-        "remote-cache NIXL agents keep 0 us polling.")
+        "Event-wait timeout in microseconds for the NIXL progress thread on "
+        "the Python (v2) transceiver with the C++ NIXL bindings agent (ignored "
+        "on the deprecated C++ transceiver and pure-Python NIXL agent). When "
+        "None (default), resolves to 2000 us on UCX and 0 us on LIBFABRIC. On "
+        "UCX, the progress thread arms worker event fds and waits in poll() "
+        "for the value rounded up to whole milliseconds, so armed worker "
+        "events wake immediately and active status checks progress UCX "
+        "directly, avoiding idle CPU spin-polling. On LIBFABRIC, a positive "
+        "value sleeps for that duration after each idle pass, which can add "
+        "latency. Upper bound 2,147,483,647 matches NIXL UCX's signed 32-bit "
+        "poll timeout. Set to 0 for zero-timeout spin-polling; scoped per "
+        "agent so remote-cache NIXL agents keep 0 us polling.")
 
     nixl_num_workers: Optional[PositiveInt] = Field(
         default=None,
+        le=256,
         description=
-        "Number of UCX workers for the C++ NIXL transfer agent on the Python "
-        "(v2) transceiver (ignored on the deprecated C++ transceiver and "
-        "pure-Python NIXL agent). When None (default), falls back to "
-        "TRTLLM_NIXL_NUM_WORKERS if set, otherwise the NIXL backend default "
-        "(1). A positive integer overrides TRTLLM_NIXL_NUM_WORKERS.")
+        "Number of shared UCX workers for the C++ NIXL transfer agent on the "
+        "Python (v2) transceiver (ignored on the deprecated C++ transceiver, "
+        "pure-Python NIXL agent, and non-UCX backends such as LIBFABRIC). "
+        "Added on top of dedicated TRTLLM_NIXL_NUM_THREADS workers when "
+        "num_threads > 0 so shared workers are never clamped to 1. When None "
+        "(default), falls back to TRTLLM_NIXL_NUM_WORKERS (raw total UCX "
+        "worker count) if set, otherwise the backend default (1 shared "
+        "worker). An explicit positive integer overrides "
+        "TRTLLM_NIXL_NUM_WORKERS.")
 
     enable_nixl_numa_affinity: bool = Field(
-        default=True,
+        default=False,
         description=
-        "Pin NIXL agent and backend initialization (spawned NIXL progress, "
-        "listener, and UCX threads) to the host NUMA node local to the rank's "
-        "GPU, intersected with the calling thread's existing CPU affinity mask "
-        "(fail-closed if disjoint). Applies to the Python (v2) transceiver "
-        "with the C++ NIXL bindings agent (ignored on the deprecated C++ "
-        "transceiver and pure-Python NIXL agent). Set to False to disable "
-        "NUMA pinning (for example, in multi-socket containers with asymmetric "
-        "or tightly restricted cpusets where external launcher pinning is "
-        "preferred).")
+        "Opt-in NUMA pinning for NIXL agent and backend initialization "
+        "(spawned NIXL progress, listener, and UCX threads) to the host NUMA "
+        "node local to the rank's GPU, intersected with the calling thread's "
+        "existing CPU affinity mask (fail-closed if disjoint). Applies to the "
+        "Python (v2) transceiver with the C++ NIXL bindings agent only when "
+        "worker-level NUMA affinity is opted out "
+        "(TLLM_NUMA_AWARE_WORKER_AFFINITY=0); when worker-level affinity is "
+        "active (unset or 1), the worker policy already governs thread "
+        "placement and setting this flag to True logs a one-time warning and "
+        "has no effect.")
 
     @field_validator('agent_bounce_params', mode='before')
     @classmethod

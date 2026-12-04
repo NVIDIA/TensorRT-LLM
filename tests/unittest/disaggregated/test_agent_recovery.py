@@ -73,6 +73,7 @@ def worker(monkeypatch):
     )
     replacement = Mock()
     replacement.get_local_agent_desc.return_value = b"new"
+    monkeypatch.setenv("TLLM_NUMA_AWARE_WORKER_AFFINITY", "0")
     monkeypatch.setattr(transfer, "_create_nixl_agent", Mock(return_value=replacement))
     monkeypatch.setattr(transfer.torch.cuda, "set_device", Mock())
     monkeypatch.setattr(transfer.cudart, "cudaSetDevice", Mock(return_value=0))
@@ -141,6 +142,33 @@ def test_peer_error_recovers_only_when_native_retirement_fails(worker, task, rel
     assert submit(sender, task, sender._agent_generation) == (True, None)
     if not released:
         assert sender._peer_disconnect_failures == {"other0": 2}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("worker_affinity_env", "expected_enable_numa", "expect_warn"),
+    [
+        (None, False, True),
+        ("1", False, True),
+        ("0", True, False),
+    ],
+)
+def test_new_agent_gates_nixl_numa_on_worker_affinity_policy(
+    worker, monkeypatch, worker_affinity_env, expected_enable_numa, expect_warn
+):
+    if worker_affinity_env is None:
+        monkeypatch.delenv("TLLM_NUMA_AWARE_WORKER_AFFINITY", raising=False)
+    else:
+        monkeypatch.setenv("TLLM_NUMA_AWARE_WORKER_AFFINITY", worker_affinity_env)
+
+    create_agent = Mock(return_value=Mock())
+    monkeypatch.setattr(transfer, "_create_nixl_agent", create_agent)
+    warnings: list[str] = []
+    monkeypatch.setattr(transfer.logger, "warning_once", lambda msg, *a, **kw: warnings.append(msg))
+
+    worker._new_agent()
+    assert create_agent.call_args.kwargs["enable_numa_affinity"] is expected_enable_numa
+    assert bool(warnings) is expect_warn
 
 
 @pytest.mark.parametrize("owner", ["receive", "write"])

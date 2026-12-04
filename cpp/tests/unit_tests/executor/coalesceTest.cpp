@@ -160,7 +160,7 @@ TEST(SplitAndCoalesceTest, UnsortedInput)
 
 TEST(SplitAndCoalesceTest, NonVramPassthrough)
 {
-    // Non-kVRAM descs pass through unchanged: no region info exists to bound a merge
+    // Non-kVRAM descs without region maps pass through unchanged: no region info exists to bound a merge
     TransferDescs src{MemoryType::kDRAM, {MemoryDesc{0x1000, 256, 0}, MemoryDesc{0x1100, 256, 0}}};
     TransferDescs dst{MemoryType::kDRAM, {MemoryDesc{0x5000, 256, 0}, MemoryDesc{0x5100, 256, 0}}};
     auto [resSrc, resDst] = run(src, dst);
