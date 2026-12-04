@@ -446,12 +446,17 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             BindingsNixlTransferAgent("badEnvAgent")
         self.assertEqual(base_config.call_args.kwargs["num_workers"], 0)
 
-        with self.assertRaises(ValueError):
-            BindingsNixlTransferAgent("negDelay", progress_thread_delay_us=-1)
-        with self.assertRaises(ValueError):
-            BindingsNixlTransferAgent("overflowDelay", progress_thread_delay_us=(1 << 31))
-        with self.assertRaises(ValueError):
-            BindingsNixlTransferAgent("zeroWorkers", num_workers=0)
+        # Legacy string kwarg callers (num_workers="4") remain supported.
+        for raw_workers in ("4", " 4 "):
+            BindingsNixlTransferAgent("strWorkersAgent", num_workers=raw_workers)
+            self.assertEqual(base_config.call_args.kwargs["num_workers"], 4)
+
+        for bad_delay in (-1, 1 << 31, True, 1.5):
+            with self.assertRaises(ValueError):
+                BindingsNixlTransferAgent("badDelay", progress_thread_delay_us=bad_delay)
+        for bad_workers in (0, -2, True, False, 0.5, 1.5, "0", "-1", "abc", "1.5", ""):
+            with self.assertRaises(ValueError):
+                BindingsNixlTransferAgent("badWorkers", num_workers=bad_workers)
 
 
 if __name__ == "__main__":

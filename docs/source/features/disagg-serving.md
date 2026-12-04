@@ -157,6 +157,9 @@ cache_transceiver_config:
   max_tokens_in_buffer: <int>
   kv_transfer_timeout_ms: <int>
   kv_cache_bounce_size_mb: <int>
+  nixl_progress_thread_delay_us: <int>
+  nixl_num_workers: <int>
+  enable_nixl_numa_affinity: <bool>
 ```
 
 `backend` selects the communication library used to transfer the KV cache. Set it to `NIXL`, which transfers over RDMA / NVLink. The field has no default — if it is left unset, the worker still starts, but it brings up no cache transceiver and rejects the disaggregated requests it is then routed. Set the same value on the context and the generation worker.
@@ -204,6 +207,14 @@ By default, only writes with at least 1024 descriptors averaging at most 16 KiB 
 The two sides must also agree on `request_timeout_ms` (an `agent_bounce_params` key) and on the effective chunk size, `min(max_chunk_size, buffer size rounded down to a power of two)`. With the default `max_chunk_size` (32 MiB), the chunk sizes can only differ when a buffer is smaller than 32 MiB. If either value differs, the worker logs a WARNING when it first loads the peer's metadata, and then uses standard NIXL for that peer without further messages.
 
 `agent_bounce_buffer_enable` is deprecated and ignored. Remove it from existing configs.
+
+#### NIXL transfer agent tuning (Python transceiver)
+
+The following `cache_transceiver_config` fields configure the C++ NIXL bindings agent (`TRTLLM_USE_PY_NIXL_KVCACHE=0`) used by the Python (v2) transceiver (`transceiver_runtime: PYTHON`). They are ignored with a warning when explicitly set on the deprecated C++ transceiver or pure-Python NIXL agent.
+
+- `nixl_progress_thread_delay_us` (default `2000`, range `0..2147483647`): sets `nixlAgentConfig::pthrDelay` (in microseconds) for the disaggregated transceiver's NIXL progress thread. Previously this defaulted to `0` (continuous spin-polling at ~100% of one CPU core per rank). With the UCX backend, a positive delay arms UCX worker event fds and waits in `poll()` for `ceil(delay_us / 1000)` ms — armed worker events wake the progress thread immediately, and active transfer-status checks progress UCX directly without waiting for the progress thread, while the timeout bounds periodic fallback wakeups for transports/cases that do not signal the event fd. Set to `0` to revert to standard zero-timeout spin-polling. Because this setting is scoped per agent instance, KVCM2 remote-KV NIXL agents in the same process keep `0` us polling.
+- `nixl_num_workers` (default `null`): sets the number of UCX workers for the C++ NIXL transfer agent. When `null`, it falls back to `TRTLLM_NIXL_NUM_WORKERS` if set, and otherwise the NIXL backend default (`1`). An explicit positive integer overrides `TRTLLM_NIXL_NUM_WORKERS`.
+- `enable_nixl_numa_affinity` (default `true`): temporarily pins `nixlAgent` and backend initialization to the host NUMA node local to the rank's GPU, intersected with the calling thread's existing CPU affinity mask (fail-closed if disjoint so Slurm/cgroup/`taskset` policies are never overridden), so spawned NIXL progress, listener, and UCX threads inherit GPU-local socket placement while the calling thread's original mask is restored immediately afterward. Set to `false` to disable automatic NUMA pinning (for example, in multi-socket containers with asymmetric or tightly restricted cpusets where external launcher pinning is preferred).
 
 #### KV transfer lifecycle enforcement (PACT)
 

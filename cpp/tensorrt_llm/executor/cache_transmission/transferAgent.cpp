@@ -116,16 +116,17 @@ std::string AgentDesc::serialize() const
         su::serialize(r.chunkSize, os);
     }
     su::serialize(mBounceHandshake, os); // NIXL-bounce capability handshake (empty when bounce disabled)
-    if (!mDramRegions.empty())
+    // Always write the DRAM region count (0 when empty), matching mBounceHandshake above, so future
+    // optional fields can be appended after this table without colliding with an omitted count.
+    // Pre-DRAM readers stop after mBounceHandshake and ignore trailing bytes; deserialize() still
+    // accepts legacy records that reach EOF right after mBounceHandshake.
+    size_t const numDramRegions = mDramRegions.size();
+    su::serialize(numDramRegions, os);
+    for (auto const& r : mDramRegions)
     {
-        size_t const numDramRegions = mDramRegions.size();
-        su::serialize(numDramRegions, os);
-        for (auto const& r : mDramRegions)
-        {
-            su::serialize(r.baseAddr, os);
-            su::serialize(r.totalLen, os);
-            su::serialize(r.chunkSize, os);
-        }
+        su::serialize(r.baseAddr, os);
+        su::serialize(r.totalLen, os);
+        su::serialize(r.chunkSize, os);
     }
     return os.str();
 }

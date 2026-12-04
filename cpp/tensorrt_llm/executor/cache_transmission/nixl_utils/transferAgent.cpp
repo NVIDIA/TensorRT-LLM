@@ -1204,81 +1204,87 @@ NixlTransferAgent::NixlTransferAgent(BaseAgentConfig const& config)
     }
 
     auto const targetNumaNode = resolveTargetNumaNode(config);
-    ScopedNumaAffinity const numaAffinity(targetNumaNode, mName);
-    mNumaNode = numaAffinity.appliedNumaNode();
-
-    nixl_status_t status;
-    if (config.useListenThread)
     {
-        FileLock lock("/tmp/trtllm_nixl_port.lock");
-        if (!lock.lock())
+        // Scope NUMA pinning strictly to nixlAgent + createBackend initialization so spawned NIXL
+        // progress, listener, and UCX threads inherit local-socket affinity without narrowing
+        // subsequent bounce v2 initialization or caller threads.
+        ScopedNumaAffinity const numaAffinity(targetNumaNode, mName);
+        mNumaNode = numaAffinity.appliedNumaNode();
+
+        nixl_status_t status;
+        if (config.useListenThread)
         {
-            TLLM_THROW("Failed to lock /tmp/trtllm_nixl_port.lock");
+            FileLock lock("/tmp/trtllm_nixl_port.lock");
+            if (!lock.lock())
+            {
+                TLLM_THROW("Failed to lock /tmp/trtllm_nixl_port.lock");
+            }
+            uint16_t const port = getAvailablePort();
+            nixlAgentConfig nixlConfig{config.useProgThread, true, port, nixl_thread_sync_t::NIXL_THREAD_SYNC_RW,
+                mNumWorkers, mProgressThreadDelayUs, kDefaultListenerThreadDelayUs, config.enableTelemetry};
+            std::string localIp = common::getLocalIp(common::getEnvNixlInterface(), mRank);
+            // Bracket IPv6 literals (RFC 3986) so the last ':' always separates the port;
+            // IPv4 keeps the legacy "ip:port" format for cross-version compatibility.
+            if (localIp.find(':') != std::string::npos)
+            {
+                localIp = "[" + localIp + "]";
+            }
+            mAddress = localIp + ":" + std::to_string(port);
+            mRawAgent = std::make_shared<nixlAgent>(config.mName, std::move(nixlConfig));
         }
-        uint16_t const port = getAvailablePort();
-        nixlAgentConfig nixlConfig{config.useProgThread, true, port, nixl_thread_sync_t::NIXL_THREAD_SYNC_RW,
-            mNumWorkers, mProgressThreadDelayUs, kDefaultListenerThreadDelayUs, config.enableTelemetry};
-        std::string localIp = common::getLocalIp(common::getEnvNixlInterface(), mRank);
-        // Bracket IPv6 literals (RFC 3986) so the last ':' always separates the port;
-        // IPv4 keeps the legacy "ip:port" format for cross-version compatibility.
-        if (localIp.find(':') != std::string::npos)
+        else
         {
-            localIp = "[" + localIp + "]";
+            mAddress.clear();
+            nixlAgentConfig nixlConfig{config.useProgThread, false, 0, nixl_thread_sync_t::NIXL_THREAD_SYNC_RW,
+                mNumWorkers, mProgressThreadDelayUs, kDefaultListenerThreadDelayUs, config.enableTelemetry};
+            mRawAgent = std::make_shared<nixlAgent>(config.mName, std::move(nixlConfig));
         }
-        mAddress = localIp + ":" + std::to_string(port);
-        mRawAgent = std::make_shared<nixlAgent>(config.mName, std::move(nixlConfig));
-    }
-    else
-    {
-        mAddress.clear();
-        nixlAgentConfig nixlConfig{config.useProgThread, false, 0, nixl_thread_sync_t::NIXL_THREAD_SYNC_RW, mNumWorkers,
-            mProgressThreadDelayUs, kDefaultListenerThreadDelayUs, config.enableTelemetry};
-        mRawAgent = std::make_shared<nixlAgent>(config.mName, std::move(nixlConfig));
-    }
 
-    auto const requestedBackend = common::getEnvNixlBackend();
-    auto const nixlBackend = normalizeBackend(requestedBackend);
-    if (nixlBackend != requestedBackend)
-    {
-        TLLM_LOG_WARNING("Unsupported NIXL backend: %s, fallback to UCX", requestedBackend.c_str());
-    }
-
-    TLLM_LOG_INFO(
-        "NixlTransferAgent::NixlTransferAgent name=%s backend=%s numWorkers=%u progressThreadDelayUs=%llu numaNode=%d",
-        mName.c_str(), nixlBackend.c_str(), mNumWorkers, static_cast<unsigned long long>(mProgressThreadDelayUs),
-        mNumaNode.value_or(-1));
-
-    // Get default plugin params first, then override with user-provided backendParams
-    // NOTE: getPluginParams overwrites init1, so we must call it BEFORE setting user params
-    nixl_b_params_t init1;
-    nixl_mem_list_t mems1;
-    status = mRawAgent->getPluginParams(nixlBackend.c_str(), mems1, init1);
-    TLLM_CHECK(status == NIXL_SUCCESS);
-
-    bool const pluginSupportsNumWorkers = init1.find("num_workers") != init1.end();
-    // Override default params with user-provided backendParams
-    for (auto const& [key, value] : config.backendParams)
-    {
-        if (key == "num_workers" && !pluginSupportsNumWorkers)
+        auto const requestedBackend = common::getEnvNixlBackend();
+        auto const nixlBackend = normalizeBackend(requestedBackend);
+        if (nixlBackend != requestedBackend)
         {
-            continue;
+            TLLM_LOG_WARNING("Unsupported NIXL backend: %s, fallback to UCX", requestedBackend.c_str());
         }
-        init1[key] = value;
-        TLLM_LOG_INFO("NixlTransferAgent::NixlTransferAgent backendParams: %s: %s", key.c_str(), value.c_str());
-    }
-    if (pluginSupportsNumWorkers
-        && (config.numWorkers > 0 || config.backendParams.find("num_workers") != config.backendParams.end()))
-    {
-        init1["num_workers"] = std::to_string(mNumWorkers);
-    }
 
-    status = mRawAgent->createBackend(nixlBackend.c_str(), init1, mRawBackend);
-    if (status != NIXL_SUCCESS || !mRawBackend)
-    {
-        TLLM_THROW("Failed to create NIXL backend: %s", nixlBackend.c_str());
+        TLLM_LOG_INFO(
+            "NixlTransferAgent::NixlTransferAgent name=%s backend=%s numWorkers=%u progressThreadDelayUs=%llu "
+            "numaNode=%d",
+            mName.c_str(), nixlBackend.c_str(), mNumWorkers, static_cast<unsigned long long>(mProgressThreadDelayUs),
+            mNumaNode.value_or(-1));
+
+        // Get default plugin params first, then override with user-provided backendParams
+        // NOTE: getPluginParams overwrites init1, so we must call it BEFORE setting user params
+        nixl_b_params_t init1;
+        nixl_mem_list_t mems1;
+        status = mRawAgent->getPluginParams(nixlBackend.c_str(), mems1, init1);
+        TLLM_CHECK(status == NIXL_SUCCESS);
+
+        bool const pluginSupportsNumWorkers = init1.find("num_workers") != init1.end();
+        // Override default params with user-provided backendParams
+        for (auto const& [key, value] : config.backendParams)
+        {
+            if (key == "num_workers" && !pluginSupportsNumWorkers)
+            {
+                continue;
+            }
+            init1[key] = value;
+            TLLM_LOG_INFO("NixlTransferAgent::NixlTransferAgent backendParams: %s: %s", key.c_str(), value.c_str());
+        }
+        if (pluginSupportsNumWorkers
+            && (config.numWorkers > 0 || config.backendParams.find("num_workers") != config.backendParams.end()))
+        {
+            init1["num_workers"] = std::to_string(mNumWorkers);
+        }
+
+        status = mRawAgent->createBackend(nixlBackend.c_str(), init1, mRawBackend);
+        if (status != NIXL_SUCCESS || !mRawBackend)
+        {
+            TLLM_THROW("Failed to create NIXL backend: %s", nixlBackend.c_str());
+        }
+        mExtraParams.backends.push_back(mRawBackend);
+        TLLM_LOG_INFO("NixlTransferAgent::NixlTransferAgent mAddress: %s", mAddress.c_str());
     }
-    mExtraParams.backends.push_back(mRawBackend);
-    TLLM_LOG_INFO("NixlTransferAgent::NixlTransferAgent mAddress: %s", mAddress.c_str());
 
     // Bring up bounce v2 now, if enabled, so its shared arena is registered before any peer fetches
     // our metadata. This is a no-op when bounce is disabled or not built.
@@ -1461,17 +1467,21 @@ void NixlTransferAgent::loadRemoteAgent(std::string const& name, AgentDesc const
     }
 #endif
 
-    // Store remote VMM region info for chunk boundary calculations in
-    // VmmDescSplitter::splitAndCoalesceTransferDescs. Per-agent map because different remote agents may have
-    // overlapping virtual addresses.
+    // Replace per-peer VRAM and DRAM region tables wholesale so reloading a peer with fewer,
+    // moved, or empty regions never leaves stale coalescing/splitting bounds behind.
     auto const& regions = agentDesc.getVramRegions();
-    if (!regions.empty())
+    if (regions.empty())
     {
-        auto& remoteMap = mRemoteVramRegionInfo[name];
+        mRemoteVramRegionInfo.erase(name);
+    }
+    else
+    {
+        VramRegionMap remoteMap;
         for (auto const& r : regions)
         {
             remoteMap[r.baseAddr] = {r.totalLen, r.chunkSize};
         }
+        mRemoteVramRegionInfo[name] = std::move(remoteMap);
     }
     auto const& dramRegions = agentDesc.getDramRegions();
     if (dramRegions.empty())

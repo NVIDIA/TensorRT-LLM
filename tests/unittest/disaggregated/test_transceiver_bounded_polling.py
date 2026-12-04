@@ -1175,6 +1175,30 @@ def test_transceiver_routes_nixl_tuning_to_worker_config(
     assert worker_config.agent_enable_numa_affinity is enable_numa
 
 
+def test_transceiver_warns_when_pure_python_agent_ignores_explicit_nixl_tuning(
+    monkeypatch,
+) -> None:
+    import tensorrt_llm._torch.disaggregation.nixl.agent as nixl_agent_mod
+
+    class _FakePurePyAgent:
+        pass
+
+    warnings: list[str] = []
+    monkeypatch.setattr(nixl_agent_mod, "NixlTransferAgent", _FakePurePyAgent)
+    monkeypatch.setattr(
+        transceiver_mod.logger, "warning", lambda msg, *a, **kw: warnings.append(msg)
+    )
+
+    cfg = _make_cache_config(nixl_progress_thread_delay_us=0, enable_nixl_numa_affinity=False)
+    cfg.model_fields_set = {"nixl_progress_thread_delay_us", "enable_nixl_numa_affinity"}
+    _construct_worker_config(monkeypatch, cfg)
+
+    assert any(
+        "enable_nixl_numa_affinity" in msg and "nixl_progress_thread_delay_us" in msg
+        for msg in warnings
+    ), warnings
+
+
 def test_transceiver_rejects_unset_transfer_timeout() -> None:
     cache_config = SimpleNamespace(
         kv_transfer_timeout_ms=None,

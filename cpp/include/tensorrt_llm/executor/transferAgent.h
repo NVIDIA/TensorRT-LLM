@@ -282,6 +282,10 @@ public:
     }
 
     /// Optional registered DRAM regions advertised by this agent for safe contiguous DRAM coalescing.
+    /// This table is a point-in-time snapshot captured at getLocalAgentDesc(): registered host DRAM
+    /// layouts must remain stable for the lifetime of an exchanged AgentDesc, or callers must
+    /// re-exchange and reload AgentDesc via loadRemoteAgent() after deregistering/re-registering
+    /// host buffers so peers do not coalesce against stale region bounds.
     [[nodiscard]] std::vector<VramRegionMeta> const& getDramRegions() const noexcept
     {
         return mDramRegions;
