@@ -103,7 +103,7 @@ def test_a_forward_that_may_capture_keeps_the_window_shut(reason) -> None:
     ex._forward_step(batch)
 
     ex._kv_host_helper.begin_forward.assert_called_once_with(True)
-    ex.kv_cache_manager.claim_context_ahead.assert_not_called()
+    ex.kv_cache_manager.claim_context_ahead.assert_called_once_with((), submit=False)
     ex._kv_host_helper.end_forward.assert_called_once_with()
 
 
@@ -115,6 +115,17 @@ def test_the_window_closes_when_the_forward_raises() -> None:
         ex._forward_step(_batch(context=[_request(1)]))
 
     ex._kv_host_helper.end_forward.assert_called_once_with()
+
+
+def test_the_window_closes_when_begin_forward_raises() -> None:
+    ex = _executor()
+    ex._kv_host_helper.begin_forward.side_effect = RuntimeError("pending helper error")
+
+    with pytest.raises(RuntimeError, match="pending helper error"):
+        ex._forward_step(_batch(context=[_request(1)]))
+
+    ex._kv_host_helper.end_forward.assert_called_once_with()
+    ex._forward_step_impl.assert_not_called()
 
 
 def test_without_a_helper_the_forward_is_unchanged() -> None:

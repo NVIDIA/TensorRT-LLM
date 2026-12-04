@@ -13288,11 +13288,12 @@ class PyExecutor:
         # forward and has finished its running item when it begins.
         may_capture = (bool(scheduled_requests.generation_requests)
                        or self.is_warmup or self._uses_torch_compile)
-        helper.begin_forward(may_capture)
         try:
-            if not may_capture:
-                self.kv_cache_manager.claim_context_ahead(
-                    self._context_claim_candidates(scheduled_requests))
+            helper.begin_forward(may_capture)
+            self.kv_cache_manager.claim_context_ahead(
+                () if may_capture else
+                self._context_claim_candidates(scheduled_requests),
+                submit=not may_capture)
             return self._forward_step_impl(scheduled_requests,
                                            new_tensors_device)
         finally:

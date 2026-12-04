@@ -5874,6 +5874,14 @@ def create_py_executor_resources(
         logger.warning("scheduler_config.context_demote_no_walk is ignored: it "
                        "needs the KV cache manager V2 scheduler")
         context_demote_no_walk = False
+    if context_demote_no_walk and (
+            mapping.has_cp()
+            or (mapping.has_tp() and mapping.tp_group_shares_requests)):
+        logger.warning(
+            "scheduler_config.context_demote_no_walk is ignored on ranks that "
+            "schedule in lock step (tensor parallelism without attention DP, "
+            "context parallelism)")
+        context_demote_no_walk = False
 
     if isinstance(kv_cache_manager, KVCacheManagerV2):
         # V2: interleaved scheduler handles both capacity and budget
