@@ -2474,11 +2474,18 @@ class TestSparseFetch(unittest.TestCase):
             batch.fetch_sparse_pages(self._buffers(roles), reverse, second, handle)
             torch.cuda.synchronize()
 
-            self.assertEqual(int(first[0, 0, 0]), int(second[0, 0, 1]))
-            self.assertEqual(int(first[0, 0, 1]), int(second[0, 0, 0]))
+            idx0, idx1 = int(first[0, 0, 0]), int(first[0, 0, 1])
+            self.assertNotIn(BAD_PAGE_INDEX, (idx0, idx1))
+            self.assertNotIn(12345, (idx0, idx1))
+            self.assertNotEqual(idx0, idx1)
             after = _introspection.sparse_cache_resident_ordinals(cache, lg_id)
             self.assertIn(0, after, "the selected units are resident afterwards")
             self.assertIn(1, after)
+            base_cell = _introspection.sparse_cache_base_cell(cache, lg_id)
+            self.assertEqual(idx0, base_cell + after.index(0))
+            self.assertEqual(idx1, base_cell + after.index(1))
+            self.assertEqual(idx0, int(second[0, 0, 1]))
+            self.assertEqual(idx1, int(second[0, 0, 0]))
 
     def test_fetch_argument_validation(self):
         """fetch_sparse_pages rejects partial layer buffer lists and mismatched tensor rows."""
@@ -5867,7 +5874,7 @@ class TestRetention(TestKVCacheManagerV2):
     def test_unconfigured_claim_preserves_priority_and_clears_expiry(self) -> None:
         self._prepare_retention()
         tokens = list(range(12))
-        duration = timedelta(milliseconds=20)
+        duration = timedelta(milliseconds=200)
         config = KvCacheRetentionConfig(
             [KvCacheRetentionConfig.TokenRangeRetentionConfig(1, None, 80, duration)],
             decode_retention_priority=10,
@@ -5877,7 +5884,7 @@ class TestRetention(TestKVCacheManagerV2):
         timed.close()
         untimed = self._cache(tokens)
         untimed.close()
-        time.sleep(0.04)
+        time.sleep(0.25)
         self.manager.refresh_retention()
         self.assertEqual(self._cache(tokens).get_page_priorities(0), [35, 80, 10])
 
@@ -5905,13 +5912,16 @@ class TestRetention(TestKVCacheManagerV2):
                 self.manager.prefetch_reuse(ReuseScope(), [1, 2, 3, 4], CacheLevel(level))
 
     def test_offload_reload_preserves_priority_and_partial_reuse(self) -> None:
+        fresh_cfg = create_config(4, 2 << 20, 0, 0, 1, None, 0, 65536)
+        self.assertEqual(
+            fresh_cfg.cold_tier_offload_min_priority, DEFAULT_COLD_TIER_OFFLOAD_MIN_PRIORITY
+        )
+        fresh_cfg.cold_tier_offload_min_priority = 80
+        self.assertEqual(replace(fresh_cfg).cold_tier_offload_min_priority, 80)
+        self.assertEqual(
+            replace(fresh_cfg, cold_tier_offload_min_priority=0).cold_tier_offload_min_priority, 0
+        )
         self._prepare_retention(host_quota=2 << 20)
-        self.assertEqual(
-            self.cfg.cold_tier_offload_min_priority, DEFAULT_COLD_TIER_OFFLOAD_MIN_PRIORITY
-        )
-        self.assertEqual(
-            replace(self.cfg, cold_tier_offload_min_priority=80).cold_tier_offload_min_priority, 80
-        )
         tokens = [1, 2, 3, 4]
         cached = self._cache(tokens, self._config(80))
         cached.suspend()
@@ -5994,12 +6004,12 @@ class TestRetention(TestKVCacheManagerV2):
     def test_eviction_offload_preserves_priority_and_clears_expiry(self) -> None:
         self._prepare_retention(host_quota=2 << 20, offload_threshold=50)
         tokens = [1, 2, 3, 4]
-        self._cache(tokens, self._config(80, timedelta(milliseconds=20))).close()
+        self._cache(tokens, self._config(80, timedelta(milliseconds=200))).close()
         pressure = self._apply_memory_pressure()
         self.assertEqual(self.manager.probe_reuse(input_tokens=tokens), 4)
         self.assertEqual(self.manager.get_storage_statistics(CacheLevel(1))[0].evictable, 1)
         pressure.close()
-        time.sleep(0.04)
+        time.sleep(0.25)
         self.manager.refresh_retention()
         # GPU eviction-driven offload clears the old duration, retaining the priority.
         self.assertEqual(self._cache(tokens).get_page_priorities(0), [80])

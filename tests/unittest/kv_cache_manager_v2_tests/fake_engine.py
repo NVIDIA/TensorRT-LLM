@@ -69,14 +69,23 @@ finally:
     if _ADDED_TEST_DIR:
         sys.path.remove(_TEST_DIR)
 
-with temporary_sys_path(_TEST_DIR):
-    from kernels import (
+if TYPE_CHECKING:
+    from kv_cache_manager_v2_tests.kernels import (
         VALUE_TASK_STRUCT,
         Value,
         check_values_batch,
         encode_token,
         fill_values_batch,
     )
+else:
+    with temporary_sys_path(_TEST_DIR):
+        from kernels import (
+            VALUE_TASK_STRUCT,
+            Value,
+            check_values_batch,
+            encode_token,
+            fill_values_batch,
+        )
 
 
 class Step(NamedTuple):
@@ -299,7 +308,7 @@ class FakeEngine:
                             continue
                         p_end = p_beg + tpb
                         need_page = (p_beg < sink and 0 < p_end) or (
-                            p_beg < capacity and win_beg < p_end
+                            p_beg < capacity and win_beg < min(p_end, capacity)
                         )
                         if not need_page:
                             assert kv_history_len != history_len or page == bad
