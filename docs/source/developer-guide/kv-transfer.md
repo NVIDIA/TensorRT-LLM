@@ -53,6 +53,8 @@ The control plane â€” discovery, per-request metadata, and completion notices â€
 
 Unidirectional read/write protocol facility, defined by the `BaseTransferAgent` ABC in `base/agent.py`. It provides memory registration, remote agent loading, and transfer request submission. NIXL accesses the system through this facility, either through the `tensorrt_llm_transfer_agent_binding` nanobind module (preferred, releases the GIL while waiting) or through the Python `nixl` package when `TRTLLM_USE_PY_NIXL_KVCACHE=1`.
 
+On the C++ NIXL bindings path (`BindingsNixlTransferAgent` / `NixlTransferAgent`), per-agent tuning fields from `CacheTransceiverConfig` (`nixl_progress_thread_delay_us`, `nixl_num_workers`, and `enable_nixl_numa_affinity`) flow through `TransferWorkerConfig` into `BaseAgentConfig` without affecting unrelated C++ NIXL agents in the same process (such as KVCM2 remote-KV agents, which keep `progressThreadDelayUs=0` and `enableNumaAffinity=false`). An explicit `nixl_num_workers` takes precedence over the legacy `TRTLLM_NIXL_NUM_WORKERS` environment variable. In addition, `NixlTransferAgent` advertises registered `kDRAM` regions in `AgentDesc` so `VmmDescSplitter::splitAndCoalesceTransferDescs` can safely coalesce contiguous host-DRAM descriptor pairs strictly within single local and remote registrations (disabled when `TRTLLM_NIXL_DISABLE_COALESCE=1`).
+
 ## Customization
 
 ### Integrating a New Transport

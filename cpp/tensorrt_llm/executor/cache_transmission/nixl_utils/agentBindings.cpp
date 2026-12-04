@@ -344,7 +344,9 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
         .def_prop_ro("progress_thread_delay_us", &kvc::NixlTransferAgent::getProgressThreadDelayUs)
         .def_prop_ro("num_workers", &kvc::NixlTransferAgent::getNumWorkers)
         .def_prop_ro("numa_node", &kvc::NixlTransferAgent::getNumaNode)
-        .def_prop_ro("last_submitted_desc_count", &kvc::NixlTransferAgent::getLastSubmittedDescCount);
+        .def_prop_ro("last_submitted_desc_count", &kvc::NixlTransferAgent::getLastSubmittedDescCount,
+            "Test observability hook: descriptor count passed to postXferRequest by the most recent "
+            "submit_transfer_requests call (single per-agent slot, not meaningful under concurrent submits).");
 #endif
 
     // NOTE: MooncakeTransferAgent/MooncakeTransferStatus class bindings are intentionally

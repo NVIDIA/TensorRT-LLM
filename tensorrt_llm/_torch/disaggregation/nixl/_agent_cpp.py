@@ -145,18 +145,39 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         agent_buffer_size_mb: int = 0,
         agent_bounce_params: dict[str, str] | None = None,
         progress_thread_delay_us: int = 0,
-        num_workers: int | None = None,
+        num_workers: int | str | None = None,
         enable_numa_affinity: bool = True,
         numa_node: int | None = None,
         **kwargs,
     ):
-        if progress_thread_delay_us < 0 or progress_thread_delay_us > _MAX_PROGRESS_THREAD_DELAY_US:
+        if (
+            isinstance(progress_thread_delay_us, bool)
+            or not isinstance(progress_thread_delay_us, int)
+            or progress_thread_delay_us < 0
+            or progress_thread_delay_us > _MAX_PROGRESS_THREAD_DELAY_US
+        ):
             raise ValueError(
-                f"progress_thread_delay_us must be in [0, {_MAX_PROGRESS_THREAD_DELAY_US}], "
-                f"got {progress_thread_delay_us}"
+                f"progress_thread_delay_us must be an int in [0, {_MAX_PROGRESS_THREAD_DELAY_US}], "
+                f"got {progress_thread_delay_us!r}"
             )
-        if num_workers is not None and num_workers <= 0:
-            raise ValueError(f"num_workers must be positive, got {num_workers}")
+
+        parsed_num_workers: int | None = None
+        if num_workers is not None:
+            if isinstance(num_workers, bool):
+                raise ValueError(f"num_workers must be a positive integer, got {num_workers!r}")
+            if isinstance(num_workers, str):
+                stripped = num_workers.strip()
+                if not stripped or not stripped.isascii() or not stripped.isdigit():
+                    raise ValueError(f"num_workers must be a positive integer, got {num_workers!r}")
+                parsed_num_workers = int(stripped)
+            elif isinstance(num_workers, int):
+                parsed_num_workers = num_workers
+            else:
+                raise ValueError(f"num_workers must be a positive integer, got {num_workers!r}")
+            if parsed_num_workers <= 0 or parsed_num_workers > (1 << 32) - 1:
+                raise ValueError(
+                    f"num_workers must be a positive 32-bit integer, got {num_workers!r}"
+                )
 
         backend_params = kwargs
         for key, value in backend_params.items():
@@ -166,8 +187,8 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         # Resolve UCX worker count: explicit num_workers > TRTLLM_NIXL_NUM_WORKERS env var >
         # backend_params["num_workers"] / backend default (1).
         resolved_num_workers = 0
-        if num_workers is not None:
-            resolved_num_workers = int(num_workers)
+        if parsed_num_workers is not None:
+            resolved_num_workers = parsed_num_workers
         else:
             nixl_num_workers = os.environ.get("TRTLLM_NIXL_NUM_WORKERS")
             if nixl_num_workers is not None:

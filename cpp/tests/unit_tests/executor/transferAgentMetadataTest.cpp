@@ -225,21 +225,26 @@ TEST(AgentDescTest, SerializeDeserializeWithDramRegions)
     EXPECT_EQ(decoded.getDramRegions()[1].baseAddr, 0x550040000000UL);
     EXPECT_EQ(decoded.getDramRegions()[1].totalLen, 536870912U);
 
-    // Empty DRAM regions must keep the legacy wire representation byte-for-byte unchanged
-    // (ending right after the bounce handshake, with no trailing DRAM region count).
+    // Empty DRAM regions always serialize a trailing 0 count (matching mBounceHandshake) so future
+    // optional tail fields remain unambiguously parseable, while deserialize() still accepts legacy
+    // records that end right after the bounce handshake.
     AgentDesc const noDram{nixlBlob, vramRegions};
-    std::string expectedLegacy;
-    appendSize(expectedLegacy, nixlBlob.size());
-    expectedLegacy += nixlBlob;
-    appendSize(expectedLegacy, vramRegions.size());
+    std::string legacyWithoutDram;
+    appendSize(legacyWithoutDram, nixlBlob.size());
+    legacyWithoutDram += nixlBlob;
+    appendSize(legacyWithoutDram, vramRegions.size());
     for (auto const& r : vramRegions)
     {
-        expectedLegacy.append(reinterpret_cast<char const*>(&r.baseAddr), sizeof(r.baseAddr));
-        appendSize(expectedLegacy, r.totalLen);
-        appendSize(expectedLegacy, r.chunkSize);
+        legacyWithoutDram.append(reinterpret_cast<char const*>(&r.baseAddr), sizeof(r.baseAddr));
+        appendSize(legacyWithoutDram, r.totalLen);
+        appendSize(legacyWithoutDram, r.chunkSize);
     }
-    appendSize(expectedLegacy, 0); // empty bounce handshake
-    EXPECT_EQ(noDram.serialize(), expectedLegacy);
+    appendSize(legacyWithoutDram, 0); // empty bounce handshake
+    EXPECT_TRUE(AgentDesc::deserialize(legacyWithoutDram).getDramRegions().empty());
+
+    std::string expectedWithZeroDram = legacyWithoutDram;
+    appendSize(expectedWithZeroDram, 0); // explicit 0 DRAM regions
+    EXPECT_EQ(noDram.serialize(), expectedWithZeroDram);
     EXPECT_TRUE(AgentDesc::deserialize(noDram.serialize()).getDramRegions().empty());
 
     // Malformed DRAM region counts and geometry must be rejected before allocation, matching VRAM bounds.

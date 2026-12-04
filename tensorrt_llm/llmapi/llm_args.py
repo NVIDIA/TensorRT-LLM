@@ -7585,28 +7585,39 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
         le=2_147_483_647,
         description=
         "Event-wait timeout in microseconds for the NIXL progress thread "
-        "(nixlAgentConfig::pthrDelay) on disaggregated KV transceiver agents. "
-        "Default 2000 us lets the progress thread wait for worker events "
-        "instead of busy-spinning a CPU core when idle; set to 0 to revert to "
-        "standard NIXL zero-timeout polling. Isolated per agent so KVCM2 "
+        "(nixlAgentConfig::pthrDelay) on the Python (v2) transceiver with the "
+        "C++ NIXL bindings agent (ignored on the deprecated C++ transceiver and "
+        "pure-Python NIXL agent). With the UCX backend, NIXL arms UCX worker "
+        "event fds and blocks in poll() for ceil(delay_us / 1000) ms, so armed "
+        "worker events wake immediately and active transfer-status checks "
+        "progress UCX directly without waiting for the progress thread; the "
+        "timeout only bounds periodic fallback wakeups when an event fd does "
+        "not signal (such as passive peers). Default 2000 us avoids idle CPU "
+        "core spin-polling and worker-lock contention; set to 0 to revert to "
+        "standard zero-timeout spin-polling. Isolated per agent so KVCM2 "
         "remote-cache NIXL agents keep 0 us polling.")
 
     nixl_num_workers: Optional[PositiveInt] = Field(
         default=None,
         description=
-        "Number of UCX workers for the C++ NIXL transfer agent. When None "
-        "(default), falls back to TRTLLM_NIXL_NUM_WORKERS if set, otherwise "
-        "the NIXL backend default (1). A positive integer overrides the "
-        "environment variable.")
+        "Number of UCX workers for the C++ NIXL transfer agent on the Python "
+        "(v2) transceiver (ignored on the deprecated C++ transceiver and "
+        "pure-Python NIXL agent). When None (default), falls back to "
+        "TRTLLM_NIXL_NUM_WORKERS if set, otherwise the NIXL backend default "
+        "(1). A positive integer overrides TRTLLM_NIXL_NUM_WORKERS.")
 
     enable_nixl_numa_affinity: bool = Field(
         default=True,
         description=
-        "Pin NIXL agent/backend initialization (including its spawned "
-        "progress, listener, and UCX worker threads) to the host NUMA node "
-        "closest to the active CUDA device, intersected with the process's "
-        "existing CPU affinity mask. Set to False to revert to standard NIXL "
-        "unpinned thread placement.")
+        "Pin NIXL agent and backend initialization (spawned NIXL progress, "
+        "listener, and UCX threads) to the host NUMA node local to the rank's "
+        "GPU, intersected with the calling thread's existing CPU affinity mask "
+        "(fail-closed if disjoint). Applies to the Python (v2) transceiver "
+        "with the C++ NIXL bindings agent (ignored on the deprecated C++ "
+        "transceiver and pure-Python NIXL agent). Set to False to disable "
+        "NUMA pinning (for example, in multi-socket containers with asymmetric "
+        "or tightly restricted cpusets where external launcher pinning is "
+        "preferred).")
 
     @field_validator('agent_bounce_params', mode='before')
     @classmethod

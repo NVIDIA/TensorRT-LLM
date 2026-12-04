@@ -131,10 +131,8 @@ class NixlTransferAgent(BaseTransferAgent):
             )
         if num_workers is not None or numa_node is not None:
             logger.warning(
-                "Pure-Python NIXL agent ignores C++ transfer-agent tuning options "
-                f"(num_workers={num_workers}, numa_node={numa_node}, "
-                f"progress_thread_delay_us={progress_thread_delay_us}, "
-                f"enable_numa_affinity={enable_numa_affinity})"
+                "Pure-Python NIXL agent ignores C++ transfer-agent options "
+                f"(num_workers={num_workers}, numa_node={numa_node})"
             )
         if (rank is None) != (world_size is None):
             raise ValueError("rank and world_size must be specified together")
