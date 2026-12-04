@@ -367,7 +367,8 @@ class FrontendPostprocPool:
                                     is_final=output.is_final,
                                 )
                                 for seq_idx, chunk in enumerate(value.outputs)
-                            )
+                            ),
+                            value.active_index,
                         )
                     else:
                         value = _snapshot_formatter_output(value)

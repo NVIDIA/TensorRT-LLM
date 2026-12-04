@@ -716,32 +716,47 @@ class GenerationResultBase:
                                                0)
             self.ctx_first_begin = getattr(response, 'ctx_first_begin', -1)
             self.ctx_num_chunks = getattr(response, 'ctx_num_chunks', 0)
+            target_output = self._outputs[0]
             if isinstance(response.res, PostprocWorker.SequenceOutputs):
-                for seq_idx, output in enumerate(response.res.outputs):
-                    if isinstance(output, PostprocWorker.CompletionDelta):
-                        _apply_completion_delta(self._outputs[seq_idx], output)
+                for seq_idx, seq_output in enumerate(response.res.outputs):
+                    if isinstance(seq_output, PostprocWorker.CompletionDelta):
+                        _apply_completion_delta(self._outputs[seq_idx],
+                                                seq_output)
                     else:
-                        self._outputs[seq_idx] = output
+                        self._outputs[seq_idx] = seq_output
+                active_idx = response.res.active_index
+                target_output = (self._outputs[active_idx]
+                                 if 0 <= active_idx < len(self._outputs) else
+                                 self._outputs[0])
             elif isinstance(response.res, PostprocWorker.CompletionDelta):
                 _apply_completion_delta(self._outputs[0], response.res)
+                target_output = self._outputs[0]
             elif isinstance(response.res, CompletionOutput):
-                self._outputs[0] = response.res
+                seq_output = response.res
+                seq_idx = seq_output.index if self.postproc_params is None else 0
+                for idx, sibling in enumerate(self._outputs):
+                    if idx != seq_idx:
+                        sibling._last_token_ids_len = len(sibling.token_ids)
+                        sibling._last_logprobs_len = len(sibling.logprobs)
+                        sibling._last_text_len = len(sibling.text)
+                self._outputs[seq_idx] = seq_output
+                target_output = seq_output
             else:
-                self._outputs[0]._postprocess_result = response.res
+                target_output._postprocess_result = response.res
 
             if getattr(response, 'context_logits', None) is not None:
                 self._context_logits = response.context_logits
 
-            self._outputs[
-                0].request_perf_metrics = response.request_perf_metrics
-            if not self._outputs[0].disaggregated_params:
+            if not isinstance(response.res, PostprocWorker.SequenceOutputs):
+                target_output.request_perf_metrics = response.request_perf_metrics
+            if not target_output.disaggregated_params:
                 disaggregated_params = response.disaggregated_params
 
                 # Generation only response has no disaggregated_params attached
                 if not disaggregated_params:
                     disaggregated_params = self.disaggregated_params
 
-                self._outputs[0].disaggregated_params = disaggregated_params
+                target_output.disaggregated_params = disaggregated_params
 
             if response.metrics:
                 self.metrics_dict.update(response.metrics)
@@ -771,7 +786,7 @@ class GenerationResultBase:
                         self._outputs[0].token_ids = [
                             -1
                         ] * response.num_generated_tokens  # placeholder for tracing token_ids.length
-                self.do_tracing(self._outputs[0], req_perf_metrics_dict)
+                self.do_tracing(target_output, req_perf_metrics_dict)
 
             if response.abort_sent:
                 self._aborted = True

@@ -1929,7 +1929,7 @@ def test_strict_proxy_thinking_budget_honors_synthesized_stop_tokens(
     if not include_stop:
         # 2. prompt_ignore_length > original prompt length clamps to original prompt length on
         # phase-two continuation; non-empty handoff DisaggregatedParams is still rejected.
-        with pytest.raises(StrictProtoWireError, match="aggregated decoder-only"):
+        with pytest.raises(StrictProtoWireError, match="disaggregated handoff state"):
             proxy.submit(
                 GenerationRequest(
                     [1, 28],

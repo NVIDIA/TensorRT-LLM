@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Sequence
 from typing import Any, List, Optional
 
 import torch
@@ -136,6 +137,23 @@ class _ChainedLogitsProcessor(LogitsProcessor):
             processor(req_id, logits, token_ids, stream_ptr, client_id)
 
 
+def split_thinking_budget_processor(
+    processors: LogitsProcessor | Sequence[LogitsProcessor] | None,
+) -> tuple[ThinkingBudgetLogitsProcessor | None, list[LogitsProcessor]]:
+    """Extract the built-in budget from a callback list or legacy chain."""
+    if isinstance(processors, _ChainedLogitsProcessor):
+        processors = processors.processors
+    items = processors if isinstance(processors, (list, tuple)) else [processors]
+    budget = None
+    remaining = []
+    for processor in items:
+        if isinstance(processor, ThinkingBudgetLogitsProcessor):
+            budget = processor
+        elif processor is not None:
+            remaining.append(processor)
+    return budget, remaining
+
+
 def add_thinking_budget_logits_processor(
     sampling_params: SamplingParams,
     *,
@@ -186,9 +204,9 @@ def add_thinking_budget_logits_processor(
     if existing is None:
         sampling_params.logits_processor = processor
     elif isinstance(existing, list):
-        existing.append(processor)
+        sampling_params.logits_processor = [*existing, processor]
     else:
-        sampling_params.logits_processor = _ChainedLogitsProcessor([existing, processor])
+        sampling_params.logits_processor = [existing, processor]
 
 
 def _get_reasoning_boundary(parser: Any, boundary: str) -> str:
