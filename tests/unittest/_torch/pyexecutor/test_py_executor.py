@@ -891,6 +891,7 @@ def _make_admission_executor(model, requests):
         active_requests=[],
         _mm_encoder_item_scheduling_enabled=False,
         _fetch_new_requests=Mock(return_value=requests),
+        _benchmark_stage_error=None,
         _configure_csa2_remote_tail=Mock(),
         _validate_token_id_range=Mock(),
         _validate_request_budget=Mock(),

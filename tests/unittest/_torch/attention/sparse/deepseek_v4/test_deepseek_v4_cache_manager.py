@@ -2344,8 +2344,12 @@ def test_sparse_offload_initializes_for_mtp_verify_tokens() -> None:
         manager.shutdown()
 
 
-def test_offload_rejects_ratio_four_mtp_draft_layer():
-    with pytest.raises(ValueError, match="draft layers without ratio-4"):
+@pytest.mark.cpu_only
+def test_offload_rejects_ratio_four_mtp_draft_layer() -> None:
+    with (
+        patch.object(deepseek_v4_cache, "get_sm_version", return_value=100),
+        pytest.raises(ValueError, match="draft layers without ratio-4"),
+    ):
         _mtp_offload_manager(1, disable_overlap_scheduler=False, draft_ratio=4)
 
 

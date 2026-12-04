@@ -171,6 +171,7 @@ class MockBenchmarkExecutor:
         max_num_active_requests: int = 8,
     ):
         self._benchmark_sweep = False
+        self._benchmark_stage_error = None
         self._benchmark_stage_base_fetch = 0
         self._benchmark_gate_rearm_pending = False
         self.benchmark_req_queues_size = benchmark_req_queues_size
@@ -756,6 +757,7 @@ class MockPadDummyExecutor:
         tp_size: int = 2,
     ):
         self.is_benchmark_disagg = is_benchmark_disagg
+        self._benchmark_stage_error = None
         self._benchmark_fill_phase_active = (
             benchmark_fill_phase_active
             if benchmark_fill_phase_active is not None
@@ -1636,8 +1638,8 @@ class TestFailFastDuringBenchmarkFill:
         """Every active request is answered, whether it still waits for KV or is
         already generating: one error response naming the KV shortfall, the
         request finished with its resources freed once, nothing left active and
-        no batch to run. The failure is request-scoped; it does not take the
-        engine down."""
+        no batch to run. A single-fill benchmark exits its loop without
+        recording a fatal engine error."""
         ex, requests = self._executor_with_real_error_path(monkeypatch)
 
         result, _ = ex._prepare_and_schedule_batch()
@@ -1655,6 +1657,50 @@ class TestFailFastDuringBenchmarkFill:
         released = [call.args[0] for call in ex.sampler.release_request.call_args_list]
         assert released == requests
         assert ex._fatal_error is None and not ex.is_shutdown
+
+    def test_failed_stage_answers_late_arrivals_until_its_budget_drains(self, monkeypatch):
+        monkeypatch.setenv("TLLM_BENCHMARK_REQ_QUEUES_SIZE", "8/10,2")
+        ex, requests = self._executor_with_real_error_path(monkeypatch, num_ready_requests=5)
+        ex.kv_cache_transceiver.check_gen_transfer_complete.return_value = True
+        ex.max_num_active_requests = 8
+        ex.dist.pp_size = 1
+        ex._configure_benchmark_req_queues_size()
+        ex.previous_batch = None
+        ex._benchmark_completed_gen_transfer_ids = set()
+        ex._benchmark_first_token_finished_ids = set()
+        ex.executor_request_queue = Mock()
+        ex.num_fetch_requests = 0
+        ex._maybe_advance_benchmark_stage(0)
+
+        ex.num_fetch_requests = len(requests)
+        batch, _ = ex._prepare_and_schedule_batch()
+        assert batch is not None and batch.batch_size == 0
+        assert ex._check_benchmark_disagg_gate(batch, False) == (True, False)
+        assert ex._should_skip_dummy_for_benchmark_disagg(0)
+        ex._maybe_advance_benchmark_stage(0)
+        ex.executor_request_queue.enqueue_benchmark_stage_vote_request.assert_not_called()
+
+        del ex._fetch_and_activate_new_requests  # use the real admission and response paths
+        tail = [_gen_only_request(9), _gen_only_request(10)]
+        ex._fetch_new_requests = Mock(return_value=tail)
+        ex.num_fetch_requests += len(tail)
+        assert ex._fetch_and_activate_new_requests() == []
+        assert ex.active_requests == []
+        assert ex._error_budget.last_error_time is None
+        for request in requests + tail:
+            (response,) = ex._response_channel.responses[request.py_request_id]
+            assert "Insufficient KV cache for gen-only benchmark mode" in response.error_msg
+        ex._maybe_advance_benchmark_stage(0)
+        ex.executor_request_queue.enqueue_benchmark_stage_vote_request.assert_called_once()
+        ex._benchmark_stage_vote_pending = True
+        ex._maybe_advance_benchmark_stage(0)
+        assert ex._benchmark_stage_index == 1 and ex._benchmark_gate_rearm_pending
+
+        next_requests = [_gen_only_request(11), _gen_only_request(12)]
+        ex._fetch_new_requests.return_value = next_requests
+        ex._validate_request = Mock()
+        ex._mm_encoder_item_scheduling_enabled = False
+        assert ex._fetch_and_activate_new_requests() == next_requests
 
     def test_a_fitting_init_request_keeps_the_real_error_path_quiet(self, monkeypatch):
         """Healthy fill on the same harness: no response, no termination."""

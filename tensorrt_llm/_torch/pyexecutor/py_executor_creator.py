@@ -1648,13 +1648,16 @@ def _create_py_executor(
     # Get draft config for one-engine speculative decoding if available
     draft_config = getattr(model_engine.model, 'draft_config', None)
 
+    profile_sparse_decode = False
     if not skip_est and is_decode_only(sparse_attention_config):
-        # The estimation dry run prefills dummy prompts, which a
-        # decode-only worker cannot execute. Size the KV cache from free
-        # memory instead, as with TRTLLM_SKIP_KV_CACHE_ESTIMATION=1.
-        logger.info("KV cache size estimation is not supported for a "
-                    "decode-only worker, disable it.")
-        skip_est = True
+        profile_sparse_decode = (
+            spec_config is not None
+            and spec_config.spec_dec_mode.is_mtp_eagle_one_model())
+        skip_est = not profile_sparse_decode
+        if skip_est:
+            logger.info(
+                "Skipping the dummy-prefill KV sizing pass on a decode-only worker."
+            )
 
     kv_cache_creator = KvCacheCreator(
         model_engine=model_engine,
@@ -1676,6 +1679,7 @@ def _create_py_executor(
         gen_preemption_headroom=getattr(model_engine, "gen_preemption_headroom",
                                         0),
         skip_est=skip_est,
+        profile_sparse_decode=profile_sparse_decode,
         is_disagg=is_disagg,
     )
     startup_cleanup.callback(kv_cache_creator.release_encoder_profile_output)

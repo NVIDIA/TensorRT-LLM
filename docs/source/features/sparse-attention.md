@@ -346,6 +346,13 @@ Offload rejects Eagle3, vanilla MTP, dynamic trees, a variable draft length
 (`draft_len_schedule` or the acceptance-rate fallback), pipeline parallelism,
 and speculative decoding with MiniMax-M3.
 
+With MTP and sparse KV offload, the generation worker warms up the configured
+decode shapes using a temporary cache. It accounts for activation and CUDA graph
+memory before applying `free_gpu_memory_fraction` and captures the serving
+graphs again with the final cache. The capacity report gives the number of
+requests whose histories fit at the reported sequence length. Shorter requests
+can use larger graph batches.
+
 #### DeepSeek-V4 Hybrid Sparse Attention
 
 For generation-worker offload and MTP constraints, see the [KV cache offload section](#deepseek-sparse-attention).

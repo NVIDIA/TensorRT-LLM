@@ -17,11 +17,11 @@ generation_servers:
   tensor_parallel_size: 1
   pipeline_parallel_size: 1
   kv_cache_config:
-    max_tokens: 64
+    max_tokens: 512
     enable_block_reuse: false
     enable_partial_reuse: false
   cache_transceiver_config:
     backend: DEFAULT
   print_iter_log: true
   env_overrides:
-    TLLM_BENCHMARK_REQ_QUEUES_SIZE: "64"
+    TLLM_BENCHMARK_REQ_QUEUES_SIZE: "4,64,4"

@@ -9396,6 +9396,12 @@ class KVCacheManagerV2(BaseResourceManager):
                 ]
         return pool_utilization
 
+    def get_sparse_offload_device_bytes(self) -> int:
+        """Device KV pool, sparse arenas and batch buffers charged to the KV budget."""
+        arena = sparse_arena_bytes(self.kv_cache_manager_py_config, self.max_batch_size)
+        pools = self.impl.get_num_bytes(GPU_LEVEL, CacheTier.GPU_MEM)
+        return pools + arena + self._sparse_batch_buffer_bytes
+
     def get_kv_cache_stats(self):
         kv_cache_stats = KvCacheStats()
         pool_group_stats = self._get_storage_statistics(GPU_LEVEL)

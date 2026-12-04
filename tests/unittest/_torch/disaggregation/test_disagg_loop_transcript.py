@@ -556,27 +556,39 @@ def test_overlap_kv_events_keep_adp_collectives_aligned(
     [PyExecutor._executor_loop, PyExecutor._executor_loop_overlap],
     ids=["executor_loop", "executor_loop_overlap"],
 )
-def test_insufficient_kv_fail_fast_ends_the_loop_before_the_benchmark_gate(
-    monkeypatch, loop
-) -> None:
-    """Once the ranks agree the benchmark fill can no longer fit KV, the
-    iteration fails every active request, flushes buffered responses and leaves
-    the loop: the benchmark gate and everything behind it (resource
-    preparation, forward, sampling) never run for the doomed batch."""
+@pytest.mark.parametrize("sweep", [False, True], ids=["single_fill", "sweep"])
+def test_insufficient_kv_fails_the_fill_in_both_loops(monkeypatch, loop, sweep) -> None:
+    """A sweep must complete another fetch after it reports the capacity errors."""
     calls = []
     executor = _idle_executor(monkeypatch, calls)
     executor.dist = Mock(tp_size=1, world_size=1)
     executor.active_requests = [Mock(), Mock()]
+    executor._benchmark_sweep = sweep
     executor.benchmark_req_queues_size = 2  # quoted in the error message
     executor._sync_gen_only_benchmark_has_insufficient_kv = Mock(return_value=True)
-    executor._handle_errors = lambda error_msg, *, requests: calls.append(
-        ("fail_requests", len(requests))
-    )
+
+    def fail_requests(error_msg, *, requests, charge_budget):
+        calls.append(("fail_requests", len(requests), charge_budget))
+        executor.active_requests = []
+
+    executor._handle_errors = fail_requests
 
     loop(executor)
 
-    assert calls == _SCHEDULE_HEAD + [("fail_requests", 2), ("flush_pending_transfer_responses",)]
-    executor._check_benchmark_disagg_gate.assert_not_called()
+    failed_fill = _SCHEDULE_HEAD + [("fail_requests", 2, not sweep)]
+    if sweep:
+        assert calls[: len(failed_fill)] == failed_fill
+        assert ("flush_pending_transfer_responses",) in calls[
+            len(failed_fill) : -len(_SHUTDOWN_PASS)
+        ]
+        assert calls[-len(_SHUTDOWN_PASS) :] == _SHUTDOWN_PASS
+        executor._check_benchmark_disagg_gate.assert_called_once()
+        batch, _ = executor._check_benchmark_disagg_gate.call_args.args
+        assert batch.batch_size == 0
+        assert executor.is_shutdown  # the test fetch requests shutdown on its second call
+    else:
+        assert calls == failed_fill + [("flush_pending_transfer_responses",)]
+        executor._check_benchmark_disagg_gate.assert_not_called()
     assert executor._event_loop_completed
 
 
