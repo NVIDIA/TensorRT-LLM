@@ -25,10 +25,16 @@ from scipy.stats import power_divergence
 from utils.util import UutProvider, assert_no_cuda_sync, force_ampere, run_test_with_warmup
 
 import tensorrt_llm._torch.pyexecutor.sampler.sampler as sampler_module
+import tensorrt_llm.bindings.executor as tllme
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
     LlmRequestState,
     get_draft_token_length,
+)
+from tensorrt_llm._torch.pyexecutor.request_utils import (
+    merge_helix_requests,
+    merge_requests_to_llm_requests,
 )
 from tensorrt_llm._torch.pyexecutor.sampler import (
     SampleStateTensorsHostTorch,
@@ -3264,6 +3270,77 @@ class TestRequestSeed:
             assert seeds.seed.tolist() == [42, 42]
             seeded_offset, unseeded_offset = seeds.offset.tolist()
             assert seeded_offset < UNSEEDED_OFFSET_BASE <= unseeded_offset
+
+    @pytest.mark.parametrize("cp_size", [4, 8], ids=["cp4", "cp8_with_an_empty_rank"])
+    def test_helix_cp_ranks_draw_at_the_unsliced_position(self, cp_size: int):
+        """A disaggregated Helix generation worker gives each CP rank only its
+        slice of the prompt. Each sequence of an n = 2 request, which C++
+        seeds (registerChildRequest) even without a user seed, must draw with
+        the (seed, offset) the unsliced request draws with on every rank, or
+        the ranks sample different tokens."""
+        prompt = list(range(1, 14))  # 7 blocks of 2 tokens
+        generated = [21, 22, 23]
+        params = SamplingParams(temperature=1.0, top_k=64, n=2)
+        item = RequestQueueItem(
+            id=1,
+            request=tllme.Request(
+                input_token_ids=prompt,
+                max_tokens=8,
+                sampling_config=params._get_sampling_config(),
+            ),
+            child_req_ids=[2],
+        )
+
+        def first_row_seeds(requests: list[LlmRequest]) -> list[tuple[int, int]]:
+            manager = _SeedManager(max_num_sequences=len(requests), global_seed=42)
+            for seq_slot, request in enumerate(requests):
+                request.py_seq_slot = seq_slot
+                for token in generated:
+                    request.add_new_token(token, 0)
+            manager.observe(requests)
+            seeds = manager.take_row_seeds(list(range(len(requests))), device=torch.device("cpu"))
+            return list(zip(seeds.seed.tolist(), seeds.offset.tolist()))
+
+        unsliced = first_row_seeds(
+            merge_requests_to_llm_requests([item], exclude_last_generation_logits=False)
+        )
+        position = len(prompt) + len(generated)
+        # registerChildRequest seeds the parent with 0; the child adds its index.
+        assert unsliced == [(0, position), (1, position)]
+
+        local_prompt_lens = set()
+        for cp_rank in range(cp_size):
+            sliced = merge_helix_requests(
+                [item],
+                cp_rank=cp_rank,
+                cp_size=cp_size,
+                tokens_per_block=2,
+                exclude_last_generation_logits=False,
+            )
+            local_prompt_lens.update(request.prompt_len for request in sliced)
+            assert first_row_seeds(sliced) == unsliced, f"CP rank {cp_rank}"
+        assert len(local_prompt_lens) > 1
+
+    def test_paused_request_continues_its_stream(self):
+        """A non-recompute pause turns the generated tokens into prompt, which
+        moves prompt_len but not total_input_len_cp. Back on another slot, the
+        request must continue at its position, not restart at its prompt
+        length."""
+        request = self._generation_request(1, 0, self.PROMPT_LEN, self._sampling_params(1234))
+        for token in range(self.RESUME_AFTER):
+            request.add_new_token(token, 0)
+        manager = _SeedManager(max_num_sequences=2, global_seed=42)
+        device = torch.device("cpu")
+        position = self.PROMPT_LEN + self.RESUME_AFTER
+        manager.observe([request])
+        assert manager.take_row_seeds([0], device=device).offset.tolist() == [position]
+        request.add_new_token(0, 0)
+
+        request.pause(1024)
+        request.py_seq_slot = 1
+        assert request.prompt_len == position + 1
+        manager.observe([request])
+        assert manager.take_row_seeds([1], device=device).offset.tolist() == [position + 1]
 
 
 class TestTopPDecay:
