@@ -310,12 +310,19 @@ def _get_attn_bytes_per_token(
     return token_bytes
 
 
-def _translate_page_indices(base: torch.Tensor, bindings: torch.Tensor) -> torch.Tensor:
+def _padded_bindings(bindings: torch.Tensor) -> torch.Tensor:
+    """A bound pool's bindings framed by BAD_PAGE_INDEX on both sides, for _translate_page_indices."""
+    bad = torch.full((1,), BAD_PAGE_INDEX, dtype=bindings.dtype, device=bindings.device)
+    return torch.cat([bad, bindings, bad])
+
+
+def _translate_page_indices(base: torch.Tensor, padded_bindings: torch.Tensor) -> torch.Tensor:
     """Base page indices to a bound pool's own ids (copy-based rebalancing with several pools in a
-    pool group). Bad or out-of-range indices become BAD_PAGE_INDEX."""
-    valid = (base >= 0) & (base < bindings.numel())
-    translated = bindings[base.clamp(0, bindings.numel() - 1).long()]
-    return torch.where(valid, translated, torch.full_like(base, BAD_PAGE_INDEX))
+    pool group), through _padded_bindings(bindings). Bad or out-of-range indices become
+    BAD_PAGE_INDEX: a negative index lands on the leading pad, one past the bindings on the
+    trailing pad. One gather, no temporaries the size of ``base`` beyond its index."""
+    idx = (base + 1).clamp_(0, padded_bindings.numel() - 1)
+    return padded_bindings.index_select(0, idx.flatten()).view_as(base)
 
 
 def _get_index_mode(attn_type: DeepseekV4AttentionType) -> PageIndexMode:
@@ -1020,10 +1027,9 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         binding_key = self._binding_key(layer_id, data_role)
         if binding_key is not None:
             self._refresh_page_index_bindings()
-            bindings = self._host_bindings[binding_key]
-            base_indices = [
-                int(bindings[i]) if i != BAD_PAGE_INDEX else BAD_PAGE_INDEX for i in base_indices
-            ]
+            base_indices = _translate_page_indices(
+                torch.tensor(base_indices, dtype=torch.int32), self._host_bindings[binding_key]
+            ).tolist()
         converter = self.impl.get_page_index_converter(layer_id, data_role)
         page_index_mode = _get_index_mode(attn_type)
         scratch_range, scratch_slots = get_scratch_entry(kv_cache, pool_id) or (None, ())
@@ -1775,8 +1781,9 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
             bindings = torch.tensor(
                 self.impl.get_page_index_bindings(layer_id, role), dtype=torch.int32
             )
-            self._host_bindings[key] = bindings
-            self._device_bindings[key] = bindings.to(device)
+            padded = _padded_bindings(bindings)
+            self._host_bindings[key] = padded
+            self._device_bindings[key] = padded.to(device)
         self._bindings_version = version
 
     def _compute_shared_block_table(
@@ -1876,12 +1883,21 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
             self.host_kv_cache_block_offsets,
             non_blocking=True,
         )
-        self._refresh_page_index_bindings()
-        for row, (pool_id, binding_key) in enumerate(self._bound_pools, start=self.num_pools):
-            self._device_kv_cache_block_offsets_input[row] = _translate_page_indices(
-                self._device_kv_cache_block_offsets_input[pool_id],
-                self._device_bindings[binding_key],
-            )
+        if self._bound_pools:
+            self._refresh_page_index_bindings()
+            # Only the batch's rows: the kernels below read no others (rows past num_tables in the
+            # fixed-size copy index feed tables nothing copies out).
+            rows = device_copy_idx[:num_tables].long()
+            offsets = self._device_kv_cache_block_offsets_input
+            for row, (pool_id, binding_key) in enumerate(self._bound_pools, start=self.num_pools):
+                offsets[row].index_copy_(
+                    0,
+                    rows,
+                    _translate_page_indices(
+                        offsets[pool_id].index_select(0, rows),
+                        self._device_bindings[binding_key],
+                    ),
+                )
 
         if scratch_descs_by_pool is not None:
             scratch_begs, scratch_ends, scratch_slots = self._copy_scratch_metadata_to_device(
