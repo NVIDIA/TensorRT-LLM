@@ -1,0 +1,303 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// trtllm.engine.v1: iteration statistics and KV cache events.
+//
+// Referenced by output.proto (IterationStats piggybacked on Frame.iteration_stats), session.proto
+// (standalone IterationStats pushes) and control.proto (GetIterationStats, SubscribeKvEvents,
+// GetKvEvents). This file does not import output.proto, session.proto or control.proto, so there is no
+// import cycle.
+
+syntax = "proto3";
+
+package trtllm.engine.v1;
+
+// ============================================================================
+// Iteration statistics
+// ============================================================================
+
+// KV cache statistics of one iteration (mirrors native C++ executor::KvCacheStats).
+message KvCacheStats {
+  uint32 max_num_blocks = 1;
+  uint32 free_num_blocks = 2;
+  uint32 used_num_blocks = 3;
+  uint32 tokens_per_block = 4;
+  uint32 alloc_total_blocks = 5;
+  uint32 alloc_new_blocks = 6;
+  uint32 reused_blocks = 7;
+  uint32 missed_blocks = 8;
+  // reused_blocks / (reused_blocks + missed_blocks); 0 when the denominator is 0.
+  float cache_hit_rate = 9;
+}
+
+// Static batching scheduler statistics (mirrors native StaticBatchingStats).
+message StaticBatchingStats {
+  uint32 num_scheduled_requests = 1;
+  uint32 num_context_requests = 2;
+  uint32 num_ctx_tokens = 3;
+  uint32 num_gen_tokens = 4;
+  uint32 empty_gen_slots = 5;
+}
+
+// In-flight batching statistics (mirrors native InflightBatchingStats).
+message InflightBatchingStats {
+  uint32 num_scheduled_requests = 1;
+  uint32 num_context_requests = 2;
+  uint32 num_gen_requests = 3;
+  uint32 num_paused_requests = 4;
+  uint32 num_ctx_tokens = 5;
+  uint32 micro_batch_id = 6;
+  float avg_num_decoded_tokens_per_iter = 7;
+  // Context tokens read from the KV cache instead of recomputed in this iteration (prefix hits plus
+  // earlier chunked-prefill chunks).
+  uint32 num_ctx_kv_tokens = 8;
+  // Sum of the KV context lengths of the scheduled decode requests.
+  uint32 num_gen_kv_tokens = 9;
+  uint32 num_queued_context_requests = 10;
+  uint32 num_queued_ctx_tokens = 11;
+  // Number of queued generation-only requests waiting for KV transfer on a disaggregated decode engine,
+  // and their token budget.
+  uint32 num_queued_gen_requests = 12;
+  uint32 num_queued_gen_kv_tokens = 13;
+  uint32 num_paused_kv_tokens = 14;
+}
+
+// Engine-level speculative decoding statistics of one iteration (mirrors native SpecDecodingStats).
+message IterSpecDecodingStats {
+  uint64 num_draft_tokens = 1;
+  uint64 num_accepted_tokens = 2;
+  uint64 num_requests_with_draft_tokens = 3;
+  // Average tokens produced per step, over requests with at least one draft token.
+  double acceptance_length = 4;
+  // Latency of the iteration spent generating draft tokens only (milliseconds).
+  double iter_latency_ms = 5;
+  // Fraction of the iteration latency spent on drafting.
+  double draft_overhead = 6;
+}
+
+// Current execution stage of a request (mirrors native executor::RequestStage).
+enum RequestStage {
+  REQUEST_STAGE_UNSPECIFIED = 0;
+  REQUEST_STAGE_QUEUED = 1;
+  REQUEST_STAGE_ENCODER_IN_PROGRESS = 2;
+  REQUEST_STAGE_CONTEXT_IN_PROGRESS = 3;
+  REQUEST_STAGE_GENERATION_IN_PROGRESS = 4;
+  REQUEST_STAGE_GENERATION_COMPLETE = 5;
+}
+
+// Per-iteration, per-request disaggregated serving statistics (mirrors native DisServingRequestStats).
+message DisServingRequestStats {
+  // Total KV cache transfer time (milliseconds).
+  double kv_transfer_ms = 1;
+  // Total KV cache transfer size (bytes).
+  uint64 kv_size_bytes = 2;
+}
+
+// Per-iteration, per-request statistics (mirrors native RequestStats).
+// Filled only when Capabilities.metrics.request_stats is true (native enable_iter_req_stats).
+message RequestIterationStats {
+  // Engine-internal request id (same as PromptInfo.engine_request_id).
+  uint64 engine_request_id = 1;
+  RequestStage stage = 2;
+  // Current prefill position under chunked prefill.
+  uint32 context_prefill_position = 3;
+  uint32 num_generated_tokens = 4;
+  float avg_decoded_tokens_per_iter = 5;
+  bool scheduled = 6;
+  bool paused = 7;
+  DisServingRequestStats dis_serving = 8;
+  uint32 alloc_total_blocks = 9;
+  uint32 alloc_new_blocks = 10;
+  uint32 reused_blocks = 11;
+  uint32 missed_blocks = 12;
+  float kv_cache_hit_rate = 13;
+}
+
+// Scheduler mode of the PyTorch executor.
+enum SchedulerMode {
+  SCHEDULER_MODE_UNSPECIFIED = 0;
+  SCHEDULER_MODE_NON_OVERLAP = 1;
+  SCHEDULER_MODE_OVERLAP = 2;
+}
+
+// Typed statistics of one engine iteration (replaces the native JSON string).
+message IterationStats {
+  // Engine iteration number (relates to Frame.iter_first / iter_last and
+  // RequestTiming.first_iter / last_iter).
+  uint64 iter = 1;
+  // End of this iteration (host monotonic nanoseconds); only for same-machine correlation and relative
+  // differences.
+  uint64 timestamp_ns = 2;
+  // Optional wall-clock time (unix milliseconds) for /metrics-compatible output; 0 = not provided.
+  uint64 wall_time_unix_ms = 3;
+  // Iteration latency (milliseconds). In overlap mode it may span about two loop turns (see
+  // scheduler_mode).
+  double iter_latency_ms = 4;
+  // Total time the requests newly activated in this iteration waited in the queue (milliseconds).
+  double new_active_requests_queue_latency_ms = 5;
+
+  uint32 num_new_active_requests = 6;
+  uint32 num_active_requests = 7;
+  uint32 num_queued_requests = 8;
+  uint32 num_completed_requests = 9;
+  uint32 max_num_active_requests = 10;
+
+  // Batch-size and token limits in three forms: static configuration, tuner recommendation, and the
+  // value in effect at run time.
+  uint32 max_batch_size_static = 11;
+  uint32 max_batch_size_tuner_recommended = 12;
+  uint32 max_batch_size_runtime = 13;
+  uint32 max_num_tokens_static = 14;
+  uint32 max_num_tokens_tuner_recommended = 15;
+  uint32 max_num_tokens_runtime = 16;
+
+  // Memory usage (bytes).
+  uint64 gpu_mem_usage_bytes = 17;
+  uint64 cpu_mem_usage_bytes = 18;
+  uint64 pinned_mem_usage_bytes = 19;
+
+  // Sub-statistics; absent when not enabled or not applicable.
+  KvCacheStats kv = 20;
+  KvCacheStats cross_kv = 21;
+  StaticBatchingStats static_batching = 22;
+  InflightBatchingStats inflight_batching = 23;
+  IterSpecDecodingStats spec_decoding = 24;
+
+  // Fine-grained per-iteration timings and identification from the PyTorch executor.
+  optional double host_step_ms = 25;
+  optional double prev_device_step_ms = 26;
+  optional double gpu_forward_ms = 27;
+  SchedulerMode scheduler_mode = 28;
+  // Rank that produced these statistics (may be unset without attention DP or when aggregated over
+  // ranks).
+  optional uint32 rank = 29;
+  // Per-request statistics of this iteration (present when Capabilities.metrics.request_stats is true).
+  repeated RequestIterationStats request_stats = 30;
+  // Optional canonical JSON with per-window / per-pool KV iteration statistics, filled only when the
+  // engine reports multi-window or tiered-pool statistics. The protocol does not flatten these internal
+  // pool structures, which change with the KV cache manager.
+  optional bytes kv_iter_stats_json = 31;
+  // Native metrics without a typed equivalent, retained for legacy Python statistics consumers.
+  optional bytes native_extra_json = 32;
+}
+
+// ============================================================================
+// KV cache events
+// ============================================================================
+
+// KV event kind: the four native KVCacheEventData event types plus ALL_CLEARED.
+enum KvEventKind {
+  KV_EVENT_KIND_UNSPECIFIED = 0;
+  KV_EVENT_KIND_CREATED = 1;
+  KV_EVENT_KIND_STORED = 2;
+  KV_EVENT_KIND_REMOVED = 3;
+  KV_EVENT_KIND_UPDATED = 4;
+  KV_EVENT_KIND_ALL_CLEARED = 5;
+}
+
+// Unique token within a KV block (mirrors native UniqueToken).
+message KvUniqueToken {
+  sfixed32 token_id = 1;
+  // Extra id that distinguishes the same token_id from different sources (multimodal placeholders,
+  // LoRA, ...).
+  uint64 token_extra_id = 2;
+}
+
+// Multimodal key of a KV event (mirrors the native multimodal key serialization).
+// hash and uuid may both be present (when the digest hash is preserved) or only one of them.
+message KvMmKey {
+  // Content digest bytes (usually 32 B); empty means no digest, uuid only.
+  bytes hash = 1;
+  // Multimodal item uuid; unset = none.
+  optional string uuid = 2;
+  // Start offset (tokens) of this multimodal item within the current block.
+  uint32 start_offset = 3;
+}
+
+// Metadata of one newly stored KV block (mirrors native KVCacheStoredBlockData).
+message KvStoredBlock {
+  // Block hash (fixed 64-bit, native IdType).
+  fixed64 block_hash = 1;
+  // Tokens in the block (length usually <= tokens_per_block).
+  repeated KvUniqueToken tokens = 2;
+  // LoRA task id; unset = base model.
+  optional uint64 lora_id = 3;
+  // Cache salt (Request.kv.cache_salt); unset = none.
+  optional string cache_salt = 4;
+  // Cache level (0 = primary GPU pool, 1 = secondary host pool, ...).
+  int32 cache_level = 5;
+  // Eviction priority (0-100).
+  int32 priority = 6;
+  // Multimodal keys of the block.
+  repeated KvMmKey mm_keys = 7;
+}
+
+// Payload of KV_EVENT_KIND_CREATED.
+message KvEventCreated {
+  // Number of blocks created per cache level.
+  repeated uint32 num_blocks_per_cache_level = 1;
+}
+
+// Payload of KV_EVENT_KIND_STORED.
+message KvEventStored {
+  // Hash of the parent block; unset = root block.
+  optional fixed64 parent_hash = 1;
+  // Stored blocks in prefix-chain order (the parent of blocks[i] is blocks[i-1]).
+  repeated KvStoredBlock blocks = 2;
+}
+
+// Payload of KV_EVENT_KIND_REMOVED.
+message KvEventRemoved {
+  repeated fixed64 block_hashes = 1;
+}
+
+// Change of an integer field (mirrors native KVCacheEventDiff<SizeType32>).
+message KvEventIntDiff {
+  int32 old_value = 1;
+  int32 new_value = 2;
+}
+
+// Payload of KV_EVENT_KIND_UPDATED.
+message KvEventUpdated {
+  fixed64 block_hash = 1;
+  // Cache level change; unset = unchanged.
+  KvEventIntDiff cache_level = 2;
+  // Priority change; unset = unchanged.
+  KvEventIntDiff priority = 3;
+}
+
+// Payload of KV_EVENT_KIND_ALL_CLEARED (explicit marker that the whole pool was cleared).
+message KvEventAllCleared {}
+
+// One KV cache event (mirrors native KVCacheEvent).
+message KvEvent {
+  // Monotonic event id within the engine (resume key for SubscribeKvEvents).
+  uint64 event_id = 1;
+  // Sliding window size (0 or the global context window, depending on the KV cache manager
+  // configuration).
+  int32 window_size = 2;
+  // Layer group id of a multi-group KV cache manager; unset = the single default group.
+  optional int32 layer_group = 3;
+  // Attention DP rank; unset = attention DP is off or ranks are not distinguished.
+  optional uint32 dp_rank = 4;
+  // Event kind (redundant tag; must match the `data` branch).
+  KvEventKind kind = 5;
+  // Optional hash algorithm name, set only when it overrides Capabilities.kv.hash_algo for this event.
+  optional string hash_algo = 6;
+  // Event payload; corresponds one-to-one to `kind`.
+  oneof data {
+    KvEventCreated created = 10;
+    KvEventStored stored = 11;
+    KvEventRemoved removed = 12;
+    KvEventUpdated updated = 13;
+    KvEventAllCleared all_cleared = 14;
+  }
+}
+
+// Batch of KV events.
+message KvEventBatch {
+  repeated KvEvent events = 1;
+  // True when the engine ring buffer overflowed and dropped older events before this delivery because
+  // they were not consumed in time (a router should refresh its state).
+  bool truncated = 2;
+}

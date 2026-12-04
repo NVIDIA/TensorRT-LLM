@@ -70,23 +70,11 @@ _SHARED_FOR_NOW = (
     "tensorrt_llm.llmapi.utils",
 )
 
-# Legacy engine -> frontend imports tracked as a shrinking baseline:
-# - GenerationExecutor.create() still lives in tensorrt_llm.executor.executor and constructs
-#   GenerationExecutorProxy / GenerationExecutorFrontendProxy from tensorrt_llm.llmapi.engine_client.
-# - MPI/startup/load-balance/disagg helpers, tokenizer shim imports, AsyncLLM and
-#   executor.result's tracing import predate the boundary split and will be retired in follow-ups.
-# - The precompile pool reuses _llmapi_process_guard, PyExecutor starts the OpenEngine node
-#   service, and tensorrt_llm._torch.llm keeps the _TorchLLM alias.
+# Legacy engine -> frontend dependencies. The worker launch paths still use the
+# client's result and post-processing classes, and the precompile pool still
+# reuses the llmapi process guard.
 _ENGINE_USES_FRONTEND = frozenset(
     {
-        # Staged engine_client proxy boundary: factory still lives in executor.executor.
-        (
-            "tensorrt_llm.executor.executor",
-            f"{_CLIENT}.proxy",
-            "GenerationExecutorFrontendProxy",
-        ),
-        ("tensorrt_llm.executor.executor", f"{_CLIENT}.proxy", "GenerationExecutorProxy"),
-        # Legacy launch / MPI / startup / load-balance / disagg helpers still under llmapi.
         (
             "tensorrt_llm._torch.attention.backends.fmha.prims_ts_precompile",
             "tensorrt_llm.llmapi._llmapi_process_guard",
@@ -97,112 +85,18 @@ _ENGINE_USES_FRONTEND = frozenset(
             "tensorrt_llm.llmapi._llmapi_process_guard",
             "_cleanup_group",
         ),
+        ("tensorrt_llm.executor.base_worker", f"{_CLIENT}.executor", "GenerationExecutor"),
+        ("tensorrt_llm.executor.base_worker", f"{_CLIENT}.result", "GenerationResult"),
+        ("tensorrt_llm.executor.ray.gpu_worker", f"{_CLIENT}.result", "GenerationResult"),
+        ("tensorrt_llm.executor.base_worker", f"{_CLIENT}.postproc_worker", "PostprocWorker"),
+        ("tensorrt_llm.executor.rpc_worker_mixin", f"{_CLIENT}.postproc_worker", "PostprocWorker"),
         (
-            "tensorrt_llm._torch.attention.backends.fmha.prims_ts_precompile",
-            "tensorrt_llm.llmapi.mpi_session",
-            "split_mpi_env",
+            "tensorrt_llm.executor.rpc_worker_mixin",
+            f"{_CLIENT}.postproc_worker",
+            "postproc_worker_main",
         ),
-        (
-            "tensorrt_llm._torch.pyexecutor.executor_request_queue",
-            "tensorrt_llm.llmapi.disagg_utils",
-            "get_local_request_id",
-        ),
-        (
-            "tensorrt_llm.executor.base_worker",
-            "tensorrt_llm.llmapi._load_balance_env",
-            "LAUNCH_QUEUES_ENV",
-        ),
-        (
-            "tensorrt_llm.executor.base_worker",
-            "tensorrt_llm.llmapi._load_balance_env",
-            "configure_moe_launch_queues",
-        ),
-        (
-            "tensorrt_llm.executor.base_worker",
-            "tensorrt_llm.llmapi._load_balance_env",
-            "uses_collective_shutdown",
-        ),
-        (
-            "tensorrt_llm.executor.base_worker",
-            "tensorrt_llm.llmapi.startup_checks",
-            "no_visible_gpu_error",
-        ),
-        ("tensorrt_llm.executor.executor", "tensorrt_llm.llmapi.mpi_session", "MpiSession"),
-        (
-            "tensorrt_llm.executor.executor",
-            "tensorrt_llm.llmapi.mpi_session",
-            "external_mpi_comm_available",
-        ),
-        (
-            "tensorrt_llm.executor.executor",
-            "tensorrt_llm.llmapi.mpi_session",
-            "need_spawn_mpi_workers",
-        ),
-        (
-            "tensorrt_llm.executor.ray.executor",
-            "tensorrt_llm.llmapi._load_balance_env",
-            "uses_collective_shutdown",
-        ),
-        (
-            "tensorrt_llm.executor.ray.gpu_worker",
-            "tensorrt_llm.llmapi._load_balance_env",
-            "LAUNCH_QUEUES_ENV",
-        ),
-        (
-            "tensorrt_llm.executor.ray.gpu_worker",
-            "tensorrt_llm.llmapi._load_balance_env",
-            "configure_moe_launch_queues",
-        ),
-        (
-            "tensorrt_llm.executor.ray.gpu_worker",
-            "tensorrt_llm.llmapi._load_balance_env",
-            "uses_collective_shutdown",
-        ),
-        (
-            "tensorrt_llm.executor.rpc_proxy",
-            "tensorrt_llm.llmapi._load_balance_env",
-            "uses_collective_shutdown",
-        ),
-        ("tensorrt_llm.executor.rpc_proxy", "tensorrt_llm.llmapi.mpi_session", "MpiPoolSession"),
-        ("tensorrt_llm.executor.rpc_proxy", "tensorrt_llm.llmapi.mpi_session", "MpiSession"),
-        (
-            "tensorrt_llm.executor.rpc_proxy",
-            "tensorrt_llm.llmapi.mpi_session",
-            "validate_session_world_size",
-        ),
-        (
-            "tensorrt_llm.executor.rpc_worker",
-            "tensorrt_llm.llmapi._load_balance_env",
-            "uses_collective_shutdown",
-        ),
-        ("tensorrt_llm.executor.utils", "tensorrt_llm.llmapi.mpi_session", "MpiCommSession"),
-        ("tensorrt_llm.executor.utils", "tensorrt_llm.llmapi.mpi_session", "MpiPoolSession"),
-        ("tensorrt_llm.executor.utils", "tensorrt_llm.llmapi.mpi_session", "MpiSession"),
-        (
-            "tensorrt_llm.executor.utils",
-            "tensorrt_llm.llmapi.mpi_session",
-            "RemoteMpiCommSessionClient",
-        ),
-        (
-            "tensorrt_llm.executor.worker",
-            "tensorrt_llm.llmapi._load_balance_env",
-            "LAUNCH_QUEUES_ENV",
-        ),
-        (
-            "tensorrt_llm.executor.worker",
-            "tensorrt_llm.llmapi._load_balance_env",
-            "configure_moe_launch_queues",
-        ),
-        (
-            "tensorrt_llm.executor.worker",
-            "tensorrt_llm.llmapi._load_balance_env",
-            "uses_collective_shutdown",
-        ),
-        (
-            "tensorrt_llm.executor.worker",
-            "tensorrt_llm.llmapi.mpi_session",
-            "set_mpi_session_cpp",
-        ),
+        ("tensorrt_llm.executor.worker", f"{_CLIENT}.postproc_worker", "PostprocWorker"),
+        ("tensorrt_llm.executor.worker", f"{_CLIENT}.postproc_worker", "postproc_worker_main"),
         # Legacy re-export imports through llmapi / llmapi.tokenizer.
         (
             "tensorrt_llm._torch.modeling_v2.models.kimi_k31.input_processor",
@@ -241,29 +135,16 @@ _ENGINE_USES_FRONTEND = frozenset(
             "NGramDecodingConfig",
         ),
         ("tensorrt_llm.executor.base_worker", "tensorrt_llm.llmapi.tokenizer", "TokenizerBase"),
-        ("tensorrt_llm.executor.executor", "tensorrt_llm.llmapi.tokenizer", "TokenizerBase"),
-        (
-            "tensorrt_llm.executor.postproc_worker",
-            "tensorrt_llm.llmapi.tokenizer",
-            "TransformersTokenizer",
-        ),
-        (
-            "tensorrt_llm.executor.postproc_worker",
-            "tensorrt_llm.llmapi.tokenizer",
-            "load_hf_tokenizer",
-        ),
         ("tensorrt_llm.executor.ray.gpu_worker", "tensorrt_llm.llmapi.tokenizer", "TokenizerBase"),
         ("tensorrt_llm.executor.rpc_worker", "tensorrt_llm.llmapi.tokenizer", "TokenizerBase"),
         ("tensorrt_llm.executor.worker", "tensorrt_llm.llmapi.tokenizer", "TokenizerBase"),
         # Remaining pre-existing frontend couplings.
-        ("tensorrt_llm._torch.async_llm", "tensorrt_llm.llmapi.llm", "LLM"),
         ("tensorrt_llm._torch.llm", "tensorrt_llm.llmapi.llm", "_TorchLLM"),
         (
             "tensorrt_llm._torch.pyexecutor.py_executor_creator",
             "tensorrt_llm.grpc.openengine.node",
             "initialize_node_discovery",
         ),
-        ("tensorrt_llm.executor.result", "tensorrt_llm.llmapi", "tracing"),
     }
 )
 
@@ -343,7 +224,9 @@ def test_no_stale_allowances(edges):
     "module",
     [
         "tensorrt_llm.executor.logprobs",
+        "tensorrt_llm.executor.mpi_session",
         "tensorrt_llm.llmapi",
+        "tensorrt_llm.llmapi.async_llm",
         "tensorrt_llm.inputs",
         "tensorrt_llm.commands.serve",
     ],

@@ -457,6 +457,8 @@ class MuseSparkOpenGatedResidual(nn.Module):
 class MuseSparkOpenLogitsProcessor(LogitsProcessor):
     """LM head epilogue: metap multiplier then a tanh soft cap, both FP32."""
 
+    wire_name = "musespark_open"
+
     def __init__(self, logit_multiplier: float, soft_cap: float):
         super().__init__()
         self.logit_multiplier = logit_multiplier
