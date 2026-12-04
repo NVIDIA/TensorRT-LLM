@@ -105,7 +105,10 @@ def test_the_mixed_dtype_builds_a_low_gpu_level_read_in_place(family):
             read_group(manager)
         )
         assert manager.low_level_format is not None
-        assert 0.1 <= lo_share(manager, 0, 1) < 1  # the default split gives gpu.lo at least 0.1
+        # The default split gives gpu.lo at least 0.1, less where the layer groups never read there keep main's
+        # level-0 slots first (DeepSeek-V4 at this small budget).
+        assert (0.0 if family == "dsv4" else 0.1) <= lo_share(manager, 0, 1) < 1
+        assert lo_share(manager, 0, 1) > 0
 
 
 @pytest.mark.parametrize("family", ["dsa", "dense"])
@@ -338,3 +341,33 @@ def test_a_reused_history_read_in_gpu_lo_is_cut_to_what_gpu_lo_holds():
 
     assert reuse_cut(manager, cache(40)) == 18 * 32
     assert reuse_cut(manager, cache(10)) is None
+
+
+@pytest.mark.parametrize("feature", ["mixed", "cold_page_v2"])
+def test_dsv4_groups_never_read_in_gpu_lo_keep_mains_level0_slots(feature):
+    """DeepSeek-V4: the layer groups never read in gpu.lo (windows, compressor state) keep at least the level-0 slots
+    main gives them at the same budget, and gpu.hi and gpu.lo together take no more GPU memory than main."""
+
+    def slots(manager):
+        native, hot = manager.impl, CacheLevel(0)
+        pools = native.get_life_cycle_pool_group_indices(hot)
+        stats = native.get_storage_statistics(hot)
+        return [int(stats[int(pools[group])].total) for group in range(len(pools))]
+
+    sizes = dict(max_tokens=4096)  # small quotas round to allocation units
+    if feature == "mixed":
+        kv, compression = _mixed("dsv4", **sizes), None
+    else:
+        shares = KvCacheLevelsConfig(gpu_low_precision_fraction=0.3)
+        kv = kv_config("dsv4", host_cache_size=3 << 30, cache_levels=shares, **sizes)
+        compression = ColdPageQuantizationCompressionConfig(cold_page_v2=True)
+    with built("dsv4", kv_config("dsv4", **sizes)) as b:
+        mains, main_bytes = slots(b.manager), int(b.manager.impl.get_quota(CacheLevel(0)))
+    with built("dsv4", kv, compression) as b:
+        native = b.manager.impl
+        ours = slots(b.manager)
+        unread = [g for g in range(len(ours)) if not native.is_read_in_place_layer_group(g)]
+        gpu_bytes = sum(int(native.get_quota(CacheLevel(level))) for level in (0, 1))
+        assert levels(b.manager)[:2] == ("gpu.hi", "gpu.lo")
+    assert unread and all(ours[g] >= mains[g] for g in unread), (mains, ours, unread)
+    assert gpu_bytes <= main_bytes, (gpu_bytes, main_bytes)

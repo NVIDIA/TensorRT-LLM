@@ -559,10 +559,62 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     // bounds the slot counts and each sparse pool's address-space reservation alike.
     mHostSparsePoolQuota = config.hostSparsePoolQuota.has_value() ? *config.hostSparsePoolQuota
                                                                   : defaultHostSparsePoolQuota(config.cacheTiers);
+    auto const hotSecondBudget = _secondaryBudget(sparsePools, hostMemSizeGranularity(), mHostSparsePoolQuota);
+    // A GPU level read in place shares the GPU budget with level 0. The pool groups never read there keep at level 0
+    // at least the slots level 0 would give them with the whole budget, as floors. When level 0's quota cannot hold
+    // the floors, the difference comes off the read-in-place level's quota, so the GPU total stays as configured.
+    std::optional<size_t> readInPlaceQuota;
+    if (mReadInPlaceLevel.has_value()
+        && std::holds_alternative<GpuCacheTierConfig>(config.cacheTiers[*mReadInPlaceLevel]))
+    {
+        CacheLevel const readLevel = *mReadInPlaceLevel;
+        size_t const hotQuota = cacheTierQuota(config.cacheTiers[kHotLevel]);
+        size_t const readQuota = cacheTierQuota(config.cacheTiers[readLevel]);
+        auto whole = std::get<GpuCacheTierConfig>(config.cacheTiers[kHotLevel]);
+        whole.quota = hotQuota + readQuota;
+        auto const wholeSlots = computeSlotCountForLevel(whole, slotSizeLists, hotRatio, mHotMinSlots, gpuGranularity,
+            hotSecondBudget, mFixedSlots, mNumLocalityDomains);
+        TypedVec<LifeCycleId, bool> readThere = mReadInPlaceKind;
+        if (toSizeT(readLevel) < config.levelSkippedLayerGroups.size())
+        {
+            for (int layerGroup : config.levelSkippedLayerGroups[toSizeT(readLevel)])
+            {
+                if (layerGroup >= 0 && layerGroup < numLifeCycles().value())
+                {
+                    readThere[LifeCycleId{layerGroup}] = false;
+                }
+            }
+        }
+        TypedVec<PoolGroupIndex, bool> readPoolGroup(slotSizeLists.size(), false);
+        for (LifeCycleId lifeCycle{0}; lifeCycle < numLifeCycles(); ++lifeCycle)
+        {
+            if (readThere[lifeCycle])
+            {
+                readPoolGroup[getPoolGroupIndex(kHotLevel, lifeCycle)] = true;
+            }
+        }
+        for (PoolGroupIndex pgIdx{0}; pgIdx < slotSizeLists.size(); ++pgIdx)
+        {
+            if (!readPoolGroup[pgIdx] && !mFixedSlots[pgIdx].has_value())
+            {
+                mHotMinSlots[pgIdx] = std::max(mHotMinSlots[pgIdx], wholeSlots[pgIdx]);
+            }
+        }
+        size_t const needed = minQuotaForLevel(slotSizeLists, gpuGranularity, mHotMinSlots, hotSecondBudget);
+        size_t const held = roundUp(hotQuota, gpuGranularity);
+        if (needed > held)
+        {
+            size_t const moved = std::min(needed - held, readQuota);
+            readInPlaceQuota = readQuota - moved;
+            TLLM_LOG_INFO(
+                "KVCacheManagerV2: level 0 keeps the slots of the layer groups never read in place at cache level %d: "
+                "%zu bytes of that level's quota of %zu move to level 0",
+                readLevel.value(), moved, readQuota);
+        }
+    }
     // From the descriptors: the level's storage does not exist yet.
     auto gpuSlotCounts = computeSlotCountForLevel(config.cacheTiers[kHotLevel], slotSizeLists, hotRatio, mHotMinSlots,
-        gpuGranularity, _secondaryBudget(sparsePools, hostMemSizeGranularity(), mHostSparsePoolQuota), mFixedSlots,
-        mNumLocalityDomains);
+        gpuGranularity, hotSecondBudget, mFixedSlots, mNumLocalityDomains);
     mLevels.emplace_back(lifeCycleGrouping(kHotLevel), kHotLevel, config.cacheTiers[kHotLevel], slotDescList(kHotLevel),
         gpuSlotCounts, mGpuPhysMemAllocator.get(), HostMemBackingOptions{}, mHostSparsePoolQuota);
     for (PoolGroupIndex pgIdx{0}; pgIdx < numPoolGroups(); ++pgIdx)
@@ -711,11 +763,17 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         auto const coldRatio = remotePoolRatio.has_value() ? levelShareRatio(level, *remotePoolRatio)
             : coldTypicalBatch.has_value() ? coldPoolGroupRatioFromBatch(level, *coldTypicalBatch, tokensPerBlock)
                                            : projectPoolGroupRatio(kHotLevel, level, lifeCycleRatio);
+        // The read-in-place level's quota less what level 0 took of it for the layer groups never read there.
+        auto tierConfig = config.cacheTiers[level];
+        if (readInPlaceQuota.has_value() && level == *mReadInPlaceLevel)
+        {
+            std::get<GpuCacheTierConfig>(tierConfig).quota = *readInPlaceQuota;
+        }
         // No second budget: a cold group is a single pool holding whatever the codec packs
         // into it, dense and sparse buffers alike, so its quota pays for all of it.
         // A skipped pool group is fixed at no slots; the others divide the level by the same ratio as ever.
-        auto slotCounts = computeSlotCountForLevel(config.cacheTiers[level], layout.slotSizeLists, coldRatio,
-            coldMinSlots(level), gpuGranularity, std::nullopt, coldFixedSlots(level));
+        auto slotCounts = computeSlotCountForLevel(tierConfig, layout.slotSizeLists, coldRatio, coldMinSlots(level),
+            gpuGranularity, std::nullopt, coldFixedSlots(level));
         auto* gpuPhysMemAllocator
             = cacheTierOf(config.cacheTiers[level]) == CacheTier::GPU_MEM ? mGpuPhysMemAllocator.get() : nullptr;
         // The shared allocator would place this tier per domain while allocation always targets
@@ -727,9 +785,9 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                 "cache tier "
                 + std::to_string(level.value()) + " is a GPU tier");
         }
-        mLevels.emplace_back(lifeCycleGrouping(level), level, config.cacheTiers[level], slotDescList(level), slotCounts,
-            gpuPhysMemAllocator, tierBackingOptions(config.cacheTiers[level], gpuGranularity, config.hostMemBacking),
-            std::nullopt, remoteClientFor(config.cacheTiers[level]));
+        mLevels.emplace_back(lifeCycleGrouping(level), level, tierConfig, slotDescList(level), slotCounts,
+            gpuPhysMemAllocator, tierBackingOptions(tierConfig, gpuGranularity, config.hostMemBacking), std::nullopt,
+            remoteClientFor(config.cacheTiers[level]));
     }
 
     for (CacheLevel level{0}; level < mLevels.size(); ++level)
