@@ -163,6 +163,8 @@ struct Ep2P2pWaitParams
     int64_t slotBytes = 0;
     int32_t spinNs = 16;
     bool autoAck = false;
+    //! Expected uint32 epoch when >= 0 (traps if mismatched with wait_epoch + 1); -1 uses auto-increment.
+    int64_t expectedEpoch = -1;
 };
 
 //! Parameters for SM103 single-CTA decoupled-epoch EP=2 P2P slot release.

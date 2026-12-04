@@ -1694,7 +1694,10 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         ep2_ctx_p2p.reset_ep2_p2p_state()
 
         # 3b. Single-rank peer-access RuntimeError must still join tp_allgather and fall back cleanly.
+        from unittest.mock import Mock
+
         from tensorrt_llm import _ipc_utils
+        from tensorrt_llm._torch.modules.engram import functional as engram_functional
 
         injected_calls = [0]
 
@@ -1705,12 +1708,14 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
             return True
 
         with (
-            patch.object(ep2_ctx_p2p, "_engram_sm103_supported", return_value=True),
+            patch.object(engram_functional, "engram_sm103_supported", return_value=True),
             patch.object(mapping, "is_multi_node", return_value=False),
             patch.object(_ipc_utils, "can_access_peer", side_effect=_fail_on_rank0),
         ):
-            assert ep2_ctx_p2p.probe_ep2_p2p_capability(mapping) is False
-        assert injected_calls[0] == 1
+            probe_res = ep2_ctx_p2p.probe_ep2_p2p_capability(mapping)
+        # Gather both probe verdict and injection call count across ranks before asserting.
+        inj_state = MPI.COMM_WORLD.allgather((probe_res, injected_calls[0]))
+        assert all(res is False and calls == 1 for res, calls in inj_state), inj_state
         ep2_ctx_p2p.reset_ep2_p2p_state()
 
         # 4. Determine SM103 + P2P hardware prerequisites independently of probe_ep2_p2p_capability
@@ -1734,6 +1739,7 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         stub_model.model_config = SimpleNamespace(mapping=mapping)
         stub_model._engram_ep2_p2p_ready = True
         stub_model._engram_ep2_p2p_active = None
+        stub_model._engram_ep2_p2p_zero_quota_probes = 0
         stub_model._engram_lookup_ctas = {1: 32}
         stub_model._use_engram_context_overlap = lambda _meta: True
         stub_engram = SimpleNamespace(
@@ -1745,36 +1751,81 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         stub_model.layers = {1: SimpleNamespace(engram=stub_engram)}
         dummy_h = torch.zeros((4, 24), dtype=torch.int64, device=device)
 
-        def _meta_with_quota(quota_bytes: int):
+        def _meta_with_quota(quota_bytes: int | None):
+            impl = (
+                SimpleNamespace(get_quota=lambda _lvl: quota_bytes)
+                if quota_bytes is not None
+                else SimpleNamespace()
+            )
             return SimpleNamespace(
                 all_rank_num_tokens=[4, 4],
-                kv_cache_manager=SimpleNamespace(
-                    impl=SimpleNamespace(get_quota=lambda _lvl: quota_bytes)
-                ),
+                kv_cache_manager=SimpleNamespace(impl=impl),
             )
 
+        def _assert_quota_case(
+            case_name: str,
+            expected_active: bool | None,
+            expected_allow: bool,
+            prev_len: int,
+        ) -> None:
+            local_ok = (
+                stub_model._engram_ep2_p2p_active is expected_active
+                and len(recorded_allow) == prev_len + 1
+                and recorded_allow[-1] is expected_allow
+            )
+            local_err = (
+                None
+                if local_ok
+                else (
+                    f"rank {rank} {case_name}: active={stub_model._engram_ep2_p2p_active}, "
+                    f"len_delta={len(recorded_allow) - prev_len}, "
+                    f"allow={recorded_allow[-1] if recorded_allow else None}"
+                )
+            )
+            errs = [e for e in MPI.COMM_WORLD.allgather(local_err) if e is not None]
+            assert not errs, errs
+
+        # Case 0: missing get_quota on any rank immediately latches False on call 1.
+        prev_len = len(recorded_allow)
+        stub_model._precompute_engram(
+            1, dummy_h, torch.bfloat16, _meta_with_quota(None if rank == 0 else (20 << 30))
+        )
+        _assert_quota_case("missing_get_quota", False, False, prev_len)
+
         # Case A: rank 0 still in KV profiling (quota=0), rank 1 > 16 GiB -> stays undecided (None).
+        stub_model._engram_ep2_p2p_active = None
+        stub_model._engram_ep2_p2p_zero_quota_probes = 0
+        prev_len = len(recorded_allow)
         stub_model._precompute_engram(
             1, dummy_h, torch.bfloat16, _meta_with_quota(0 if rank == 0 else (20 << 30))
         )
-        assert stub_model._engram_ep2_p2p_active is None
-        assert recorded_allow[-1] is False
+        _assert_quota_case("profiling_zero_quota", None, False, prev_len)
 
         # Case B: rank 0 at exact 16 GiB threshold (not strictly >) -> both ranks latch False.
+        prev_len = len(recorded_allow)
         stub_model._precompute_engram(
             1, dummy_h, torch.bfloat16, _meta_with_quota((16 << 30) if rank == 0 else (20 << 30))
         )
-        assert stub_model._engram_ep2_p2p_active is False
-        assert recorded_allow[-1] is False
+        _assert_quota_case("exact_16g_threshold", False, False, prev_len)
 
         # Case C: both ranks strictly above 16 GiB -> both ranks latch True and cache decision.
         stub_model._engram_ep2_p2p_active = None
+        stub_model._engram_ep2_p2p_zero_quota_probes = 0
+        prev_len = len(recorded_allow)
         stub_model._precompute_engram(1, dummy_h, torch.bfloat16, _meta_with_quota((16 << 30) + 1))
-        assert stub_model._engram_ep2_p2p_active is True
-        assert recorded_allow[-1] is True
-        # Cached latch stays True without re-reading quota.
-        stub_model._precompute_engram(1, dummy_h, torch.bfloat16, _meta_with_quota(0))
-        assert recorded_allow[-1] is True
+        _assert_quota_case("above_16g_latch_true", True, True, prev_len)
+
+        # Case D: cached latch stays True and must NOT call get_quota again.
+        prev_len = len(recorded_allow)
+        mock_get_quota = Mock(return_value=0)
+        cached_meta = SimpleNamespace(
+            all_rank_num_tokens=[4, 4],
+            kv_cache_manager=SimpleNamespace(impl=SimpleNamespace(get_quota=mock_get_quota)),
+        )
+        stub_model._precompute_engram(1, dummy_h, torch.bfloat16, cached_meta)
+        _assert_quota_case("cached_latch_true", True, True, prev_len)
+        quota_calls = MPI.COMM_WORLD.allgather(mock_get_quota.call_count)
+        assert quota_calls == [0, 0], f"cached path unexpectedly called get_quota: {quota_calls}"
 
         # 5. EP=2 NVLink-5 P2P AllGather vs NCCL allgather: 100% bitwise exact across shapes.
         ag_cases = [
@@ -2001,7 +2052,13 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
                 prev_kv_r1 = p2p_kv.clone()
             round_errs = [e for e in MPI.COMM_WORLD.allgather(local_err) if e is not None]
             assert not round_errs, round_errs
-        assert used_slots[1] != used_slots[0] and used_slots[2] == used_slots[0]
+        slot_seq_err = (
+            None
+            if (used_slots[1] != used_slots[0] and used_slots[2] == used_slots[0])
+            else f"rank {rank}: unexpected staged slot sequence {used_slots}"
+        )
+        slot_seq_errs = [e for e in MPI.COMM_WORLD.allgather(slot_seq_err) if e is not None]
+        assert not slot_seq_errs, slot_seq_errs
 
         # 6c. 32-bit epoch wraparound regression (0xFFFFFFFE -> 0xFFFFFFFF -> 0 -> 1) verifying
         #     kOffCreditArmed keeps 2-slot back-pressure active on both direct lookup and V256 P2P.
@@ -2024,10 +2081,12 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         wrap_ctrl[16] = -2  # wait_epoch = 0xFFFFFFFE
         wrap_ctrl[17] = -2  # rel_epoch = 0xFFFFFFFE
         wrap_ctrl[22] = 1  # kOffCreditArmed = 1
+        wrap_ctrl[23] = -2  # kOffCreditCleared = 0xFFFFFFFE
         wrap_ctrl[32] = -2  # ack_epoch = 0xFFFFFFFE
         ch_w.state[0] = -2
         ch_w.state[1] = 0
         ch_w.host_epoch = 0xFFFFFFFE
+        ch_w.wait_host_epoch = 0xFFFFFFFE
 
         wrap_tbl = staged_engram.multi_head_embedding
         wrap_w, wrap_sc = wrap_tbl.storage()
@@ -2056,11 +2115,16 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
             torch.cuda.Event(),
             torch.cuda.Event(),
         )
+        started_ev = torch.cuda.Event()
         main_s = torch.cuda.current_stream()
 
-        def _launch_wrap_direct(ids_t: torch.Tensor, ev: torch.cuda.Event) -> None:
+        def _launch_wrap_direct(
+            ids_t: torch.Tensor, ev: torch.cuda.Event, mark_start: bool = False
+        ) -> None:
             assert ch_w is not None
             with torch.cuda.stream(wrap_side):
+                if mark_start:
+                    started_ev.record()
                 torch.ops.trtllm.ep2_engram_lookup_direct_p2p(
                     wrap_w.view(torch.uint8),
                     wrap_sc.view(torch.uint8),
@@ -2086,38 +2150,49 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
 
         # Launch epoch 0xFFFFFFFF (slot 1 -> payload 0) and 0x00000000 (slot 0 -> payload 1),
         # holding both consumers' releases so slot 1 credit is NOT yet returned.
+        info_ep_ff = (ch_w, 1, wrap_t, wrap_row_bytes, 0xFFFFFFFF)
+        info_ep_0 = (ch_w, 0, wrap_t, wrap_row_bytes, 0)
+        info_ep_1 = (ch_w, 1, wrap_t, wrap_row_bytes, 1)
         _launch_wrap_direct(wrap_ids_list[0], wrap_ev0)
         main_s.wait_event(wrap_ev0)
-        slot1_view = ep2_ctx_p2p.ep2_engram_direct_wait(
-            (ch_w, 1, wrap_t, wrap_row_bytes), device, auto_ack=False
-        )
+        slot1_view = ep2_ctx_p2p.ep2_engram_direct_wait(info_ep_ff, device, auto_ack=False)
         _launch_wrap_direct(wrap_ids_list[1], wrap_ev1)
         main_s.wait_event(wrap_ev1)
-        slot0_view = ep2_ctx_p2p.ep2_engram_direct_wait(
-            (ch_w, 0, wrap_t, wrap_row_bytes), device, auto_ack=False
-        )
+        slot0_view = ep2_ctx_p2p.ep2_engram_direct_wait(info_ep_0, device, auto_ack=False)
         main_s.synchronize()
-        # Now enqueue wrapping epoch 0x00000001 (slot 1 -> payload 2): MUST wait for credit!
-        _launch_wrap_direct(wrap_ids_list[2], wrap_ev2)
-        time.sleep(0.005)
-        wrap_direct_blocked = not wrap_side.query()
+        # Enqueue wrapping epoch 0x00000001 (slot 1 -> payload 2): MUST wait on slot 1 credit!
+        _launch_wrap_direct(wrap_ids_list[2], wrap_ev2, mark_start=True)
+        started_ev.synchronize()
+        credit_cleared_before = int(wrap_ctrl[23].item())
+        wrap_direct_blocked = not wrap_ev2.query()
         slot1_before = slot1_view.clone()
         slot0_before = slot0_view.clone()
         main_s.synchronize()
         MPI.COMM_WORLD.Barrier()
-        # Release epochs 0xFFFFFFFF and 0x00000000 so epoch 0x00000001 unblocks cleanly.
-        ep2_ctx_p2p.ep2_engram_direct_release((ch_w, 1, wrap_t, wrap_row_bytes), device)
-        ep2_ctx_p2p.ep2_engram_direct_release((ch_w, 0, wrap_t, wrap_row_bytes), device)
+        # Release ONLY slot 1 (epoch 0xFFFFFFFF) first and confirm epoch 1 unblocks without
+        # needing slot 0 (epoch 0x00000000) to be released yet.
+        ep2_ctx_p2p.ep2_engram_direct_release(info_ep_ff, device)
+        main_s.synchronize()
+        MPI.COMM_WORLD.Barrier()
+        deadline = time.monotonic() + 5.0
+        while not wrap_ev2.query() and time.monotonic() < deadline:
+            time.sleep(0.0005)
+        unblocked_by_slot1_only = wrap_ev2.query()
+        # Now release slot 0 (epoch 0), consume epoch 1, and release epoch 1.
+        ep2_ctx_p2p.ep2_engram_direct_release(info_ep_0, device)
         main_s.wait_event(wrap_ev2)
-        slot1_after = ep2_ctx_p2p.ep2_engram_direct_wait(
-            (ch_w, 1, wrap_t, wrap_row_bytes), device, auto_ack=False
-        ).clone()
-        ep2_ctx_p2p.ep2_engram_direct_release((ch_w, 1, wrap_t, wrap_row_bytes), device)
+        slot1_after = ep2_ctx_p2p.ep2_engram_direct_wait(info_ep_1, device, auto_ack=False).clone()
+        ep2_ctx_p2p.ep2_engram_direct_release(info_ep_1, device)
         torch.cuda.synchronize()
 
         wrap_err: str | None = None
-        if not wrap_direct_blocked:
-            wrap_err = f"rank {rank}: wrapping direct lookup did not wait for held slot credit"
+        if not wrap_direct_blocked or credit_cleared_before == 1:
+            wrap_err = (
+                f"rank {rank}: wrapping direct lookup did not wait for held slot 1 credit "
+                f"(blocked={wrap_direct_blocked}, cleared={credit_cleared_before})"
+            )
+        elif not unblocked_by_slot1_only:
+            wrap_err = f"rank {rank}: releasing slot 1 credit alone did not unblock epoch 1"
         elif not torch.equal(slot1_before, wrap_refs[0]):
             wrap_err = f"rank {rank}: wrapping direct lookup overwrote slot 1 before release"
         elif not torch.equal(slot0_before, wrap_refs[1]):
@@ -2136,6 +2211,7 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         v_ctrl.zero_()
         v_ctrl[17] = -2  # rel_epoch = 0xFFFFFFFE
         v_ctrl[22] = 1  # kOffCreditArmed = 1
+        v_ctrl[23] = -2  # kOffCreditCleared = 0xFFFFFFFE
         v_ctrl[32] = -2  # ack_epoch = 0xFFFFFFFE (one behind need = 0xFFFFFFFF for epoch = 1)
         ch_v.state[0] = 0  # next epoch = 1 (wraps across 0)
         ch_v.state[1] = 0
@@ -2148,7 +2224,9 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         torch.cuda.synchronize()
         MPI.COMM_WORLD.Barrier()
 
+        v_done_ev = torch.cuda.Event()
         with torch.cuda.stream(wrap_side):
+            started_ev.record()
             torch.ops.trtllm.ep2_p2p_exchange_v256(
                 int(v_src.data_ptr()),
                 4096,
@@ -2165,25 +2243,75 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
                 ch_v.spin_ns,
                 False,
             )
-        time.sleep(0.005)
-        v256_blocked = not wrap_side.query()
+            v_done_ev.record()
+        started_ev.synchronize()
+        v_cleared_before = int(v_ctrl[23].item())
+        v256_blocked = not v_done_ev.query()
         v_slot1_before = v_slot1.clone()
         main_s.synchronize()
         MPI.COMM_WORLD.Barrier()
         # Release 0xFFFFFFFF -> sets peer's ack_epoch = 0xFFFFFFFF, unblocking epoch = 1 push.
         torch.ops.trtllm.ep2_p2p_release(ch_v.local_ptr, ch_v.peer_ptr, ch_v.slot_bytes, local_rank)
+        deadline = time.monotonic() + 5.0
+        while not v_done_ev.query() and time.monotonic() < deadline:
+            time.sleep(0.0005)
+        v_unblocked = v_done_ev.query()
         torch.cuda.synchronize()
 
         expected_v_byte = 0xB2 if rank == 0 else 0xA1
         v_err: str | None = None
-        if not v256_blocked:
-            v_err = f"rank {rank}: wrapping V256 exchange did not wait for held ack credit"
+        if not v256_blocked or v_cleared_before == 1:
+            v_err = (
+                f"rank {rank}: wrapping V256 exchange did not wait for held ack credit "
+                f"(blocked={v256_blocked}, cleared={v_cleared_before})"
+            )
+        elif not v_unblocked:
+            v_err = f"rank {rank}: wrapping V256 exchange did not unblock after credit release"
         elif not bool(torch.all(v_slot1_before == 0x5A)):
             v_err = f"rank {rank}: wrapping V256 exchange overwrote slot 1 before credit release"
         elif not bool(torch.all(v_dst == expected_v_byte)):
             v_err = f"rank {rank}: wrapping V256 exchange delivered unexpected payload"
         v_errs = [e for e in MPI.COMM_WORLD.allgather(v_err) if e is not None]
         assert not v_errs, v_errs
+
+        # 6d. Dropped staged lookup regression: launching epoch N and skipping its wait causes
+        #     waiting on epoch N+1 to raise RuntimeError loudly rather than reading stale rows.
+        ep2_ctx_p2p.reset_ep2_p2p_state()
+        MPI.COMM_WORLD.Barrier()
+        dropped_info_1 = ep2_ctx_p2p.ep2_engram_direct_lookup_launch(
+            wrap_tbl,
+            wrap_ids_list[0],
+            (wrap_t, wrap_t),
+            mapping,
+            max_ctas=32,
+            min_tokens=2048,
+            max_tokens=4096,
+        )
+        assert dropped_info_1 is not None
+        # Deliberately drop dropped_info_1 without calling wait/release, then launch epoch 2.
+        dropped_info_2 = ep2_ctx_p2p.ep2_engram_direct_lookup_launch(
+            wrap_tbl,
+            wrap_ids_list[1],
+            (wrap_t, wrap_t),
+            mapping,
+            max_ctas=32,
+            min_tokens=2048,
+            max_tokens=4096,
+        )
+        assert dropped_info_2 is not None
+        torch.cuda.synchronize()
+        drop_caught = False
+        try:
+            ep2_ctx_p2p.ep2_engram_direct_wait(dropped_info_2, device, auto_ack=False)
+        except RuntimeError as exc:
+            drop_caught = "epoch mismatch" in str(exc)
+        drop_errs = [
+            f"rank {r}: dropped staged lookup did not raise epoch mismatch"
+            for r, ok in enumerate(MPI.COMM_WORLD.allgather(drop_caught))
+            if not ok
+        ]
+        ep2_ctx_p2p.reset_ep2_p2p_state()
+        assert not drop_errs, drop_errs
 
         # 7. SM103 256-bit EngramAdpExchange at dim=256, capacity=2048 (row 2047 boundary).
         exchange = adp_exchange.EngramAdpExchange.create(

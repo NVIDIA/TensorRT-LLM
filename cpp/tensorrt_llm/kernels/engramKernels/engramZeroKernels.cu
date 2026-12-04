@@ -393,9 +393,17 @@ __launch_bounds__(256, 1) __global__
         if (tid < nranks)
         {
             void const* const addr = reinterpret_cast<void const*>(mineFlags + static_cast<uint64_t>(tid) * 4ULL);
-            while (detail::ldRlxSysU32(addr) != epoch)
+            if (detail::ldRlxSysU32(addr) != epoch)
             {
-                detail::nanoSleep(sleepNs);
+                uint64_t const startNs = detail::globalTimerNs();
+                while (detail::ldRlxSysU32(addr) != epoch)
+                {
+                    if (detail::globalTimerNs() - startNs > detail::kEngramSpinTimeoutNs)
+                    {
+                        __trap();
+                    }
+                    detail::nanoSleep(sleepNs);
+                }
             }
             static_cast<void>(detail::ldAcqSysU32(addr));
             auto const* const mineI64 = reinterpret_cast<int64_t const*>(peersPtr[rank]);
@@ -427,9 +435,17 @@ __launch_bounds__(32, 1) __global__ void adpReceiveWaitKernel(int32_t const* __r
     uint32_t const stateEpoch = detail::ldAcqGpuU32(statePtr);
     uint32_t const epoch = (stateEpoch == 1U) ? 0xFFFFFFFFU : (stateEpoch - 1U);
     uint64_t const addr = peersPtr[rank] + static_cast<uint64_t>(flagsByteBase) + static_cast<uint64_t>(tid) * 4ULL;
-    while (detail::ldRlxSysU32(reinterpret_cast<void const*>(addr)) != epoch)
+    if (detail::ldRlxSysU32(reinterpret_cast<void const*>(addr)) != epoch)
     {
-        detail::nanoSleep(sleepNs);
+        uint64_t const startNs = detail::globalTimerNs();
+        while (detail::ldRlxSysU32(reinterpret_cast<void const*>(addr)) != epoch)
+        {
+            if (detail::globalTimerNs() - startNs > detail::kEngramSpinTimeoutNs)
+            {
+                __trap();
+            }
+            detail::nanoSleep(sleepNs);
+        }
     }
     static_cast<void>(detail::ldAcqSysU32(reinterpret_cast<void const*>(addr)));
 #endif
@@ -948,18 +964,42 @@ bool isSm103Supported()
 #if defined(PLACEHOLDER_KERNELS)
     return false;
 #else
-    if (common::getSMVersion() != 103)
-    {
-        return false;
-    }
-    cudaFuncAttributes attributes{};
-    cudaError_t const status = cudaFuncGetAttributes(&attributes, adpReceiveWaitKernel);
-    if (status != cudaSuccess)
+    // Zero-initialized: 0 = unprobed, 1 = supported, -1 = unsupported.
+    static std::atomic<int8_t> sCached[kMaxTrackedDevices]{};
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess)
     {
         static_cast<void>(cudaGetLastError());
         return false;
     }
-    return true;
+    bool const trackable = (device >= 0 && device < kMaxTrackedDevices);
+    if (trackable)
+    {
+        int8_t const cached = sCached[device].load(std::memory_order_acquire);
+        if (cached != 0)
+        {
+            return cached > 0;
+        }
+    }
+    bool supported = false;
+    if (common::getSMVersion() == 103)
+    {
+        cudaFuncAttributes attributes{};
+        cudaError_t const status = cudaFuncGetAttributes(&attributes, adpReceiveWaitKernel);
+        if (status == cudaSuccess)
+        {
+            supported = true;
+        }
+        else
+        {
+            static_cast<void>(cudaGetLastError());
+        }
+    }
+    if (trackable)
+    {
+        sCached[device].store(supported ? 1 : -1, std::memory_order_release);
+    }
+    return supported;
 #endif
 }
 

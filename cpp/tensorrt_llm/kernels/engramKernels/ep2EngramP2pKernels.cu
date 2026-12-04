@@ -50,6 +50,7 @@ constexpr int64_t kOffRelEpoch = 68;      // uint32_t (consumer release only)
 constexpr int64_t kOffUnpackCtaDone = 72; // uint32_t (unpack CTA barrier)
 constexpr int64_t kOffCachedPeerPtr = 80; // uint64_t (peer base pointer)
 constexpr int64_t kOffCreditArmed = 88;   // uint32_t (1 once two epochs have launched; wrap-safe)
+constexpr int64_t kOffCreditCleared = 92; // uint32_t (epoch published by CTA 0 once credits clear)
 constexpr int64_t kOffAckEpoch = 128;     // uint32_t (isolated Cache Line 1, written by peer)
 
 constexpr int32_t kLookupDim = 256;
@@ -155,27 +156,65 @@ __launch_bounds__(1024, 1) __global__ void ep2EngramLookupDirectP2pKernel(uint8_
     }
 
     // 2-slot credit back-pressure: once two epochs have launched (kOffCreditArmed != 0,
-    // remaining active across 32-bit epoch wrap), guarantee both peer and local consumers
-    // have released epoch - 2 before overwriting slot = epoch & 1.
+    // remaining active across 32-bit epoch wrap), CTA 0 polls peer ack_epoch and local
+    // rel_epoch (with bounded timeout) and broadcasts epoch via kOffCreditCleared so
+    // remaining CTAs poll local L2 instead of issuing concurrent NVLink traffic.
     auto* const creditArmedPtr = reinterpret_cast<uint32_t*>(ctrlBase + kOffCreditArmed);
     if (checkAck != 0 && detail::ldRlxGpuU32(creditArmedPtr) != 0U)
     {
         uint32_t const need = epoch - 2U;
+        auto* const creditClearedPtr = reinterpret_cast<uint32_t*>(ctrlBase + kOffCreditCleared);
         if (tid == 0)
         {
-            auto const* const myAck = reinterpret_cast<uint32_t const*>(ctrlBase + kOffAckEpoch);
-            while (static_cast<int32_t>(detail::ldRlxSysU32(myAck) - need) < 0)
+            if (blockIdx.x == 0)
             {
-                detail::nanoSleep(spinNs);
-            }
-            static_cast<void>(detail::ldAcqSysU32(myAck));
+                auto const* const myAck = reinterpret_cast<uint32_t const*>(ctrlBase + kOffAckEpoch);
+                if (static_cast<int32_t>(detail::ldRlxSysU32(myAck) - need) < 0)
+                {
+                    uint64_t const startNs = detail::globalTimerNs();
+                    while (static_cast<int32_t>(detail::ldRlxSysU32(myAck) - need) < 0)
+                    {
+                        if (detail::globalTimerNs() - startNs > detail::kEngramSpinTimeoutNs)
+                        {
+                            __trap();
+                        }
+                        detail::nanoSleep(spinNs);
+                    }
+                }
+                static_cast<void>(detail::ldAcqSysU32(myAck));
 
-            auto const* const localRel = reinterpret_cast<uint32_t const*>(ctrlBase + kOffRelEpoch);
-            while (static_cast<int32_t>(detail::ldRlxGpuU32(localRel) - need) < 0)
-            {
-                detail::nanoSleep(spinNs);
+                auto const* const localRel = reinterpret_cast<uint32_t const*>(ctrlBase + kOffRelEpoch);
+                if (static_cast<int32_t>(detail::ldRlxGpuU32(localRel) - need) < 0)
+                {
+                    uint64_t const startNs = detail::globalTimerNs();
+                    while (static_cast<int32_t>(detail::ldRlxGpuU32(localRel) - need) < 0)
+                    {
+                        if (detail::globalTimerNs() - startNs > detail::kEngramSpinTimeoutNs)
+                        {
+                            __trap();
+                        }
+                        detail::nanoSleep(spinNs);
+                    }
+                }
+                static_cast<void>(detail::ldAcqGpuU32(localRel));
+                detail::stRelGpuU32(creditClearedPtr, epoch);
             }
-            static_cast<void>(detail::ldAcqGpuU32(localRel));
+            else
+            {
+                if (detail::ldRlxGpuU32(creditClearedPtr) != epoch)
+                {
+                    uint64_t const startNs = detail::globalTimerNs();
+                    while (detail::ldRlxGpuU32(creditClearedPtr) != epoch)
+                    {
+                        if (detail::globalTimerNs() - startNs > detail::kEngramSpinTimeoutNs)
+                        {
+                            __trap();
+                        }
+                        detail::nanoSleep(spinNs);
+                    }
+                }
+                static_cast<void>(detail::ldAcqGpuU32(creditClearedPtr));
+            }
         }
         __syncthreads();
     }
@@ -304,8 +343,8 @@ __launch_bounds__(1024, 1) __global__ void ep2EngramLookupDirectP2pKernel(uint8_
 //   mode == 1: wait + auto_ack
 //   mode == 2: release only
 // ============================================================================
-__launch_bounds__(32, 1) __global__ void ep2P2pWaitKernel(
-    uint8_t* __restrict__ localBase, uint8_t* __restrict__ peerBase, int64_t slotBytes, int32_t spinNs, int32_t mode)
+__launch_bounds__(32, 1) __global__ void ep2P2pWaitKernel(uint8_t* __restrict__ localBase,
+    uint8_t* __restrict__ peerBase, int64_t slotBytes, int32_t spinNs, int32_t mode, int64_t expectedEpoch)
 {
 #if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
     __trap();
@@ -335,10 +374,24 @@ __launch_bounds__(32, 1) __global__ void ep2P2pWaitKernel(
         {
             auto* const waitPtr = reinterpret_cast<uint32_t*>(ctrlBase + kOffWaitEpoch);
             uint32_t const epoch = detail::ldRlxGpuU32(waitPtr) + 1U;
-            auto const* const myFlag = reinterpret_cast<uint32_t const*>(ctrlBase + kOffReadyFlags) + (epoch & 15U);
-            while (static_cast<int32_t>(detail::ldRlxSysU32(myFlag) - epoch) < 0)
+            if (expectedEpoch >= 0 && epoch != static_cast<uint32_t>(expectedEpoch))
             {
-                detail::nanoSleep(spinNs);
+                // A staged launch was dropped between enqueue and wait; trap loudly
+                // rather than returning a view aliased to an unwritten slot.
+                __trap();
+            }
+            auto const* const myFlag = reinterpret_cast<uint32_t const*>(ctrlBase + kOffReadyFlags) + (epoch & 15U);
+            if (static_cast<int32_t>(detail::ldRlxSysU32(myFlag) - epoch) < 0)
+            {
+                uint64_t const startNs = detail::globalTimerNs();
+                while (static_cast<int32_t>(detail::ldRlxSysU32(myFlag) - epoch) < 0)
+                {
+                    if (detail::globalTimerNs() - startNs > detail::kEngramSpinTimeoutNs)
+                    {
+                        __trap();
+                    }
+                    detail::nanoSleep(spinNs);
+                }
             }
             static_cast<void>(detail::ldAcqSysU32(myFlag));
             __threadfence_system();
@@ -384,14 +437,43 @@ __launch_bounds__(256, 4) __global__ void ep2P2pPushKernel(uint8_t const* __rest
     if (detail::ldRlxGpuU32(creditArmedPtr) != 0U)
     {
         uint32_t const need = epoch - 2U;
+        auto* const creditClearedPtr = reinterpret_cast<uint32_t*>(ctrlBase + kOffCreditCleared);
         if (threadIdx.x == 0)
         {
-            auto const* const myAck = reinterpret_cast<uint32_t const*>(ctrlBase + kOffAckEpoch);
-            while (static_cast<int32_t>(detail::ldRlxSysU32(myAck) - need) < 0)
+            if (blockIdx.x == 0)
             {
-                detail::nanoSleep(spinNs);
+                auto const* const myAck = reinterpret_cast<uint32_t const*>(ctrlBase + kOffAckEpoch);
+                if (static_cast<int32_t>(detail::ldRlxSysU32(myAck) - need) < 0)
+                {
+                    uint64_t const startNs = detail::globalTimerNs();
+                    while (static_cast<int32_t>(detail::ldRlxSysU32(myAck) - need) < 0)
+                    {
+                        if (detail::globalTimerNs() - startNs > detail::kEngramSpinTimeoutNs)
+                        {
+                            __trap();
+                        }
+                        detail::nanoSleep(spinNs);
+                    }
+                }
+                static_cast<void>(detail::ldAcqSysU32(myAck));
+                detail::stRelGpuU32(creditClearedPtr, epoch);
             }
-            static_cast<void>(detail::ldAcqSysU32(myAck));
+            else
+            {
+                if (detail::ldRlxGpuU32(creditClearedPtr) != epoch)
+                {
+                    uint64_t const startNs = detail::globalTimerNs();
+                    while (detail::ldRlxGpuU32(creditClearedPtr) != epoch)
+                    {
+                        if (detail::globalTimerNs() - startNs > detail::kEngramSpinTimeoutNs)
+                        {
+                            __trap();
+                        }
+                        detail::nanoSleep(spinNs);
+                    }
+                }
+                static_cast<void>(detail::ldAcqGpuU32(creditClearedPtr));
+            }
         }
         __syncthreads();
     }
@@ -501,15 +583,15 @@ void runEp2EngramLookupDirectP2p(Ep2EngramLookupDirectP2pParams const& params, c
 void runEp2P2pWait(Ep2P2pWaitParams const& params, cudaStream_t stream)
 {
     TLLM_CHECK_WITH_INFO(isSm103Supported(), "SM103 EP=2 P2P wait requires SM103");
-    ep2P2pWaitKernel<<<1, 32, 0, stream>>>(
-        params.localBase, params.peerBase, params.slotBytes, params.spinNs, params.autoAck ? 1 : 0);
+    ep2P2pWaitKernel<<<1, 32, 0, stream>>>(params.localBase, params.peerBase, params.slotBytes, params.spinNs,
+        params.autoAck ? 1 : 0, params.expectedEpoch);
     TLLM_CUDA_CHECK(cudaGetLastError());
 }
 
 void runEp2P2pRelease(Ep2P2pReleaseParams const& params, cudaStream_t stream)
 {
     TLLM_CHECK_WITH_INFO(isSm103Supported(), "SM103 EP=2 P2P release requires SM103");
-    ep2P2pWaitKernel<<<1, 32, 0, stream>>>(params.localBase, params.peerBase, params.slotBytes, 0, 2);
+    ep2P2pWaitKernel<<<1, 32, 0, stream>>>(params.localBase, params.peerBase, params.slotBytes, 0, 2, -1);
     TLLM_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -537,7 +619,7 @@ void runEp2P2pExchangeV256(Ep2P2pExchangeParams const& params, cudaStream_t stre
 
     bool const hasUnpack = (params.recvBytes > 0 && params.recvDst != nullptr);
     ep2P2pWaitKernel<<<1, 32, 0, stream>>>(
-        params.localBase, params.peerBase, params.slotBytes, params.spinNs, hasUnpack ? 0 : 1);
+        params.localBase, params.peerBase, params.slotBytes, params.spinNs, hasUnpack ? 0 : 1, -1);
     TLLM_CUDA_CHECK(cudaGetLastError());
 
     if (hasUnpack)

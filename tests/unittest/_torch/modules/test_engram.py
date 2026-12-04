@@ -172,7 +172,7 @@ def test_v41_engram_gate_parity(monkeypatch: pytest.MonkeyPatch, add_residual: b
         with monkeypatch.context() as gate_patch:
             gate_patch.setattr(engram_functional._engram_gate_kernel, "run", launch)
             gate_module.warmup_kernels()
-        if engram_functional._engram_sm103_supported():
+        if engram_functional.engram_sm103_supported():
             # On SM103, the precomputed-weight call dispatches to engram_gate_sm103 instead of Triton.
             assert [call.kwargs["PRECOMPUTED_WEIGHT"] for call in launch.call_args_list] == [False]
         else:
@@ -219,7 +219,7 @@ def test_v41_engram_gate_parity(monkeypatch: pytest.MonkeyPatch, add_residual: b
             gate_config.norm_eps,
             False,
         )
-        if engram_functional._engram_sm103_supported():
+        if engram_functional.engram_sm103_supported():
             orig_sm103_gate = torch.ops.trtllm.engram_gate_sm103
             delta_calls: list[bool] = []
 
@@ -952,7 +952,7 @@ def test_sm103_engram_fused_gate_collapse_norm(
     has_post: bool, batch_size: int, valid_rows: int, use_mask: bool
 ) -> None:
     """Verify 1-ahead fused EngramGate + mHC Collapse + RMSNorm (+ MXFP8) across mixed-step and boundary shapes."""
-    if not engram_functional._engram_sm103_supported():
+    if not engram_functional.engram_sm103_supported():
         pytest.skip("SM103 Engram kernels require SM103")
 
     torch.manual_seed(2026)
@@ -1061,7 +1061,7 @@ def test_sm103_decoder_resolved_fused_engram_matches_fallback(
 ) -> None:
     """Verify DeepseekV41DecoderLayer resolved-state fused Engram path matches fallback
     with text + masked image rows and preserves input residual without in-place aliasing."""
-    if not engram_functional._engram_sm103_supported():
+    if not engram_functional.engram_sm103_supported():
         pytest.skip("SM103 Engram kernels require SM103")
 
     from types import SimpleNamespace
@@ -1151,7 +1151,7 @@ def test_sm103_decoder_resolved_fused_engram_matches_fallback(
         with monkeypatch.context() as mp:
             mp.setattr(torch.ops.trtllm, "engram_fused_gate_collapse_norm", _spy_fused)
             if not enable_fused:
-                mp.setattr(v41, "_engram_sm103_supported", lambda: False)
+                mp.setattr(engram_functional, "engram_sm103_supported", lambda: False)
             with pytest.raises(_StopAfterAttn):
                 layer.forward(
                     position_ids=position_ids,
@@ -1175,7 +1175,7 @@ def test_sm103_decoder_resolved_fused_engram_matches_fallback(
     torch.testing.assert_close(fused_li, ref_li, rtol=1.6e-2, atol=2e-3)
 
     # Verify full byte-range overlap check rejects partially overlapping views while
-    # allowing disjoint views from the same backing tensor.
+    # allowing disjoint views from the same backing tensor and producing exact outputs.
     base = torch.randn((4, hc, dim), dtype=torch.bfloat16, device="cuda")
     y_tmp = torch.empty((2, dim), dtype=torch.bfloat16, device="cuda")
     gnp = engram_mod._gate_norm_product
@@ -1199,6 +1199,26 @@ def test_sm103_decoder_resolved_fused_engram_matches_fallback(
             norm_eps,
             2,
         )
+    ref_disjoint_res = torch.empty((2, hc, dim), dtype=torch.bfloat16, device="cuda")
+    ref_disjoint_y = torch.empty((2, dim), dtype=torch.bfloat16, device="cuda")
+    torch.ops.trtllm.engram_fused_gate_collapse_norm(
+        None,
+        base[:2].clone(),
+        None,
+        None,
+        kv,
+        gnp,
+        pre_mix,
+        norm_weight,
+        ref_disjoint_res,
+        ref_disjoint_y,
+        None,
+        None,
+        None,
+        engram_mod.norm_eps,
+        norm_eps,
+        2,
+    )
     torch.ops.trtllm.engram_fused_gate_collapse_norm(
         None,
         base[:2],
@@ -1217,6 +1237,8 @@ def test_sm103_decoder_resolved_fused_engram_matches_fallback(
         norm_eps,
         2,
     )
+    assert torch.equal(base[2:4], ref_disjoint_res)
+    assert torch.equal(y_tmp, ref_disjoint_y)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Fallback test requires CUDA")
@@ -1225,20 +1247,21 @@ def test_sm103_engram_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch) -> N
     """When SM103 support is absent, engram_gate and adp_exchange fail closed cleanly."""
     from tensorrt_llm._torch.modules.engram import adp_exchange
 
-    assert adp_exchange.engine_capacity(2048) == 2048
-    assert adp_exchange.engine_capacity(2049) is None
-
-    # Verify shape/rank/block-size gating independently when SM103 CUDA support is True.
+    # Verify SM103-gated capacity and shape/rank/block-size gating when SM103 support is True.
     with monkeypatch.context() as mp_on:
-        mp_on.setattr(adp_exchange, "_sm103_cuda_supported", lambda: True)
+        mp_on.setattr(engram_functional, "engram_sm103_supported", lambda: True)
+        assert adp_exchange.engine_capacity(2048) == 2048
+        assert adp_exchange.engine_capacity(2049) is None
         assert adp_exchange._supports_sm103_fast_exchange(4, 256, 32)
         assert adp_exchange._supports_sm103_fast_exchange(4, 128, 32)
         assert not adp_exchange._supports_sm103_fast_exchange(33, 256, 32)
         assert not adp_exchange._supports_sm103_fast_exchange(4, 64, 32)
         assert not adp_exchange._supports_sm103_fast_exchange(4, 256, 16)
 
-    monkeypatch.setattr(engram_functional, "_engram_sm103_supported", lambda: False)
-    monkeypatch.setattr(adp_exchange, "_sm103_cuda_supported", lambda: False)
+    # Single canonical helper gates both functional.engram_gate and adp_exchange.
+    monkeypatch.setattr(engram_functional, "engram_sm103_supported", lambda: False)
+    assert adp_exchange.engine_capacity(256) == 256
+    assert adp_exchange.engine_capacity(257) is None
     assert not adp_exchange._supports_sm103_fast_exchange(4, 256, 32)
 
     # Disabled SM103 must size buffer_bytes with the Triton packet-layout formula.

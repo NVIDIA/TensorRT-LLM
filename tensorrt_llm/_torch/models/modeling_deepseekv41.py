@@ -64,6 +64,7 @@ from ..modules.engram import (
     adp_exchange,
     engram_gate,
 )
+from ..modules.engram import functional as engram_functional
 from ..modules.engram.projection import EngramFp8Projection
 from ..modules.mhc.hyper_connection import HCState, mHC
 from ..modules.mhc.mhc_lowm import (
@@ -590,9 +591,13 @@ class _ExchangedEngramLookup:
         return self.exchange.receive(self.round, self.layer_index, zero_copy=zero_copy)
 
 
-def _engram_sm103_supported() -> bool:
-    op = getattr(torch.ops.trtllm, "engram_sm103_supported", None)
-    return bool(op is not None and op())
+# Minimum allocated GPU KV-cache quota (16 GiB) required per rank before lazily allocating the
+# persistent ~447 MiB/rank EP=2 P2P symmetric buffers (2 slots x 2 x 32768 x 3168 B direct-lookup
+# + 2 x 16 MiB hash buffer). Distinguishes live serving from dummy memory-profiling passes
+# (quota == 0) and avoids allocating peer memory out of tightly constrained KV pools.
+_ENGRAM_EP2_P2P_MIN_KV_QUOTA_BYTES = 16 << 30
+# Maximum consecutive zero-quota context-overlap calls (profiling passes) before latching False.
+_ENGRAM_EP2_P2P_MAX_ZERO_QUOTA_PROBES = 2
 
 
 def _engram_table_share_key(checkpoint_dir: Optional[str], layer_id: int) -> Optional[str]:
@@ -1479,7 +1484,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             self.engram is not None
             and engram_embeddings is not None
             and pre_mix is not None
-            and _engram_sm103_supported()
+            and engram_functional.engram_sm103_supported()
             and not (capture_this_layer and not dspark_capture)
             and self.hidden_size == 5120
             and self.hc_attn.mult == 4
@@ -1923,6 +1928,7 @@ class DeepseekV41Model(DeepseekV4Model):
     _engram_context_overlap = False
     _engram_ep2_p2p_ready = False
     _engram_ep2_p2p_active: bool | None = None
+    _engram_ep2_p2p_zero_quota_probes = 0
     _engram_projection_layers: dict[int, int] = {}
     _engram_wkv_gather_event: torch.cuda.Event | None = None
     _engram_pair_on_consumer = False
@@ -2354,20 +2360,45 @@ class DeepseekV41Model(DeepseekV4Model):
                 if self._engram_ep2_p2p_active is None:
                     kvm = getattr(attn_metadata, "kv_cache_manager", None)
                     impl = getattr(kvm, "impl", None) if kvm is not None else None
-                    local_quota = (
-                        int(impl.get_quota(0))
-                        if (impl is not None and hasattr(impl, "get_quota"))
-                        else 0
-                    )
+                    get_quota = getattr(impl, "get_quota", None) if impl is not None else None
+                    has_getter = callable(get_quota)
+                    local_quota = int(get_quota(0)) if callable(get_quota) else -1
                     # Collectively agree on post-profiling KV quota across TP=2 ranks once so
                     # both ranks always choose the same transport with zero steady-state overhead.
                     from ..distributed.communicator import Distributed
 
                     rank_quotas = Distributed.get(self.model_config.mapping).tp_allgather(
-                        (local_quota > 0, local_quota > (16 << 30))
+                        (has_getter, local_quota)
                     )
-                    if all(has_kv for has_kv, _ in rank_quotas):
-                        self._engram_ep2_p2p_active = all(ok for _, ok in rank_quotas)
+                    if not all(has_g for has_g, _ in rank_quotas):
+                        self._engram_ep2_p2p_active = False
+                        logger.info(
+                            "DeepSeek-V4.1 EP=2 Engram context transport: NCCL "
+                            "(kv_cache_manager.impl.get_quota unavailable on at least one rank)."
+                        )
+                    elif all(quota > 0 for _, quota in rank_quotas):
+                        active = all(
+                            quota > _ENGRAM_EP2_P2P_MIN_KV_QUOTA_BYTES for _, quota in rank_quotas
+                        )
+                        self._engram_ep2_p2p_active = active
+                        quotas_gib = [round(q / (1 << 30), 2) for _, q in rank_quotas]
+                        logger.info(
+                            f"DeepSeek-V4.1 EP=2 Engram context transport: "
+                            f"{'NVLink-5 P2P' if active else 'NCCL'} "
+                            f"(kv_quota_gib={quotas_gib}, min_gib="
+                            f"{_ENGRAM_EP2_P2P_MIN_KV_QUOTA_BYTES // (1 << 30)})."
+                        )
+                    else:
+                        self._engram_ep2_p2p_zero_quota_probes += 1
+                        if (
+                            self._engram_ep2_p2p_zero_quota_probes
+                            >= _ENGRAM_EP2_P2P_MAX_ZERO_QUOTA_PROBES
+                        ):
+                            self._engram_ep2_p2p_active = False
+                            logger.info(
+                                "DeepSeek-V4.1 EP=2 Engram context transport: NCCL "
+                                "(KV cache quota remained 0 across consecutive probes)."
+                            )
                 allow_p2p = bool(self._engram_ep2_p2p_active)
             return engram.precompute_lookup(
                 hash_indices,

@@ -37,6 +37,7 @@ import torch
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.kernels.blackwell.engram.lookup import packed_row_bytes
+from tensorrt_llm._torch.modules.engram import functional as _engram_functional
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -57,11 +58,6 @@ def is_ep2_p2p_enabled() -> bool:
     """Whether EP=2 NVLink-5 P2P communication is enabled (default True)."""
     raw = os.environ.get(_EP2_P2P_ENV, "1").strip().lower()
     return raw not in ("0", "false", "no", "off")
-
-
-def _engram_sm103_supported() -> bool:
-    op = getattr(torch.ops.trtllm, "engram_sm103_supported", None)
-    return bool(op is not None and op())
 
 
 def _tp_group(mapping: Mapping) -> list[int]:
@@ -136,7 +132,7 @@ def probe_ep2_p2p_capability(mapping: Optional[Mapping]) -> bool:
     if cached is not None:
         return cached
 
-    sm103_ok = _engram_sm103_supported() if enabled else False
+    sm103_ok = _engram_functional.engram_sm103_supported() if enabled else False
     hw_ok = _local_nvlink_p2p_capable(mapping) if (enabled and sm103_ok) else False
 
     from .communicator import Distributed
@@ -215,6 +211,7 @@ class Ep2CtxP2pChannel:
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.state = torch.zeros(2, dtype=torch.int32, device=self.device)
         self.host_epoch = 0
+        self.wait_host_epoch = 0
         self.push_ctas = _DEFAULT_PUSH_CTAS
         self.spin_ns = _DEFAULT_SPIN_NS
         self.use_pdl = get_env_enable_pdl()
@@ -258,11 +255,11 @@ def ep2_engram_direct_lookup_launch(
     *,
     min_tokens: int = _DEFAULT_DIRECT_MIN_TOKENS,
     max_tokens: int = _DEFAULT_DIRECT_MAX_TOKENS,
-) -> Optional[tuple[Ep2CtxP2pChannel, int, int, int]]:
+) -> Optional[tuple[Ep2CtxP2pChannel, int, int, int, int]]:
     """Launch fused Engram packed lookup + direct EP=2 NVLink-5 peer write on the current stream.
 
-    Returns ``(channel, slot, my_tokens, row_bytes)`` on success, or ``None`` to fall back
-    cleanly to the standard packed lookup + NCCL ``alltoallv_tokens`` path.
+    Returns ``(channel, slot, my_tokens, row_bytes, expected_epoch)`` on success, or ``None`` to
+    fall back cleanly to the standard packed lookup + NCCL ``alltoallv_tokens`` path.
     """
     if (
         mapping is None
@@ -290,7 +287,7 @@ def ep2_engram_direct_lookup_launch(
     my_tokens = r0 if rank == 0 else r1
     ctas = _DEFAULT_DIRECT_CTAS if max_ctas is None else min(_DEFAULT_DIRECT_CTAS, int(max_ctas))
 
-    next_epoch = channel.host_epoch + 1
+    next_epoch = (channel.host_epoch + 1) & 0xFFFFFFFF
     slot = next_epoch & 1
     torch.ops.trtllm.ep2_engram_lookup_direct_p2p(
         weight.view(torch.uint8),
@@ -314,17 +311,29 @@ def ep2_engram_direct_lookup_launch(
         True,
     )
     channel.host_epoch = next_epoch
-    return (channel, slot, my_tokens, row_bytes)
+    return (channel, slot, my_tokens, row_bytes, next_epoch)
 
 
 def ep2_engram_direct_wait(
-    info: tuple[Ep2CtxP2pChannel, int, int, int],
+    info: tuple[Ep2CtxP2pChannel, int, int, int, int],
     device: torch.device,
     *,
     auto_ack: bool = False,
 ) -> torch.Tensor:
-    """Wait on the current stream for peer's direct lookup completion and return ``[2, my_T, row_bytes]``."""
-    channel, slot, my_tokens, row_bytes = info
+    """Wait on the current stream for peer's direct lookup completion and return ``[2, my_T, row_bytes]``.
+
+    Raises ``RuntimeError`` (and traps in device code as defense in depth) if the launch epoch
+    does not match the next expected consumer wait epoch (e.g., an earlier staged lookup was
+    dropped before consumption), preventing stale-slot reads.
+    """
+    channel, slot, my_tokens, row_bytes, expected_epoch = info
+    next_wait_epoch = (channel.wait_host_epoch + 1) & 0xFFFFFFFF
+    if expected_epoch != next_wait_epoch:
+        raise RuntimeError(
+            f"EP=2 direct P2P epoch mismatch on channel '{channel.name}' (rank={channel.rank}): "
+            f"expected wait epoch {next_wait_epoch}, got staged launch epoch {expected_epoch}. "
+            "An earlier staged lookup was dropped before consumption; aborting to avoid reading stale rows."
+        )
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     torch.ops.trtllm.ep2_p2p_wait(
         channel.local_ptr,
@@ -333,7 +342,9 @@ def ep2_engram_direct_wait(
         channel.spin_ns,
         auto_ack,
         dev_idx,
+        expected_epoch,
     )
+    channel.wait_host_epoch = next_wait_epoch
     if my_tokens == 0:
         return torch.empty((2, 0, row_bytes), dtype=torch.uint8, device=device)
     return _cuda_view(
@@ -345,7 +356,7 @@ def ep2_engram_direct_wait(
 
 
 def ep2_engram_direct_release(
-    info: tuple[Ep2CtxP2pChannel, int, int, int],
+    info: tuple[Ep2CtxP2pChannel, int, int, int, int],
     device: torch.device,
 ) -> None:
     """Release a consumed direct-P2P slot on the current stream after ``kv_proj`` reads it."""

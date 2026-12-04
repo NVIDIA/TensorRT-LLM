@@ -58,11 +58,15 @@ import triton.language as tl
 
 from tensorrt_llm.logger import logger
 
+from . import functional as _engram_functional
 from .engram import ShardedFp8MultiHeadEmbedding, _multi_processor_count
 
 # Largest token budget per rank (max_num_tokens) of an engine that takes the exchange (it sizes the
-# peer buffers): decode-only engines; others keep the NCCL path.
-_MAX_ROWS = 2048
+# peer buffers): 256 rows for the Triton LL-packet path on non-SM103 GPUs, and 2048 rows for the
+# SM103 256-bit raw-BF16 fast path (which uses half the peer memory per row); larger budgets keep
+# the NCCL path.
+_MAX_ROWS = 256
+_SM103_MAX_ROWS = 2048
 
 _HASH_BLOCK = 512
 _RECV_BLOCK = 1024
@@ -79,13 +83,13 @@ def _align256(nbytes: int) -> int:
     return ((nbytes + 255) // 256) * 256
 
 
-def _sm103_cuda_supported() -> bool:
-    op = getattr(torch.ops.trtllm, "engram_sm103_supported", None)
-    return bool(op is not None and op())
-
-
 def _supports_sm103_fast_exchange(nranks: int, dim: int, block_size: int = 32) -> bool:
-    return _sm103_cuda_supported() and 1 <= nranks <= 32 and dim in (128, 256) and block_size == 32
+    return (
+        _engram_functional.engram_sm103_supported()
+        and 1 <= nranks <= 32
+        and dim in (128, 256)
+        and block_size == 32
+    )
 
 
 class _CudaArrayView:
@@ -772,8 +776,10 @@ class EngramAdpExchange:
 
 
 def engine_capacity(max_num_tokens: int) -> Optional[int]:
-    """Rows per rank of an engine's exchange: its ``max_num_tokens``, or None above ``_MAX_ROWS``."""
-    return max_num_tokens if 0 < max_num_tokens <= _MAX_ROWS else None
+    """Rows per rank of an engine's exchange: its ``max_num_tokens`` up to ``_SM103_MAX_ROWS``
+    (2048) on SM103 or ``_MAX_ROWS`` (256) on other architectures, else None."""
+    max_rows = _SM103_MAX_ROWS if _engram_functional.engram_sm103_supported() else _MAX_ROWS
+    return max_num_tokens if 0 < max_num_tokens <= max_rows else None
 
 
 __all__ = ["EngramAdpExchange", "ExchangeRound", "engine_capacity"]
