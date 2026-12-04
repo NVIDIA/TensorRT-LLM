@@ -607,8 +607,7 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
         testFilter[(AUTO_TRIGGER_TAG_LIST)] = getAutoTriggerTagList(pipeline, testFilter, globalVars)
         testFilter[(CBTS_RESULT)] = getCbtsResult(pipeline, testFilter, globalVars)
         // L0_Test applies stage eligibility after the pipeline-level gate.
-        testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE &&
-            ((env.JOB_NAME ==~ /.*PostMerge.*/) || runRealCoverageAIProbe(testFilter, globalVars))
+        testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE && (env.JOB_NAME ==~ /.*PostMerge.*/)
     }
     pipeline.echo("CBTS coverage eligible: ${testFilter[(CBTS_COVERAGE)]}")
     testFilter[(OSS_COMPLIANCE_FILE_CHANGED)] = getOssComplianceFileChanged(pipeline, globalVars)
@@ -2244,15 +2243,8 @@ def uploadArchCoverage(String arch, pipeline, testFilter) {
     }
 }
 
-def runRealCoverageAIProbe(testFilter, globalVars)
-{
-    return globalVars[GITHUB_PR_API_URL]?.endsWith('/23281') &&
-        testFilter[TEST_STAGE_LIST] == ['RTX5080-PyTorch-2']
-}
-
 def collectTestResults(pipeline, testFilter, globalVars)
 {
-    def realCoverageAIProbe = runRealCoverageAIProbe(testFilter, globalVars)
     collectResultPodSpec = createKubernetesPodConfig("", "agent", "amd64", "Collect Test Result")
     trtllm_utils.launchKubernetesPod(pipeline, collectResultPodSpec, "alpine", {
         // 1. Serial: download tarballs, extract, and run junit
@@ -2278,9 +2270,6 @@ def collectTestResults(pipeline, testFilter, globalVars)
             trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 config set global.break-system-packages true")
             // This is minimal alpine pod, install the libraries needed by CBTS utilities manually
             trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install -r ${LLM_ROOT}/jenkins/scripts/cbts/requirements.txt")
-            if (realCoverageAIProbe) {
-                sh 'rm -rf ai_failure_probe coverage_probe_uploaded'
-            }
         } // Collect test result stage
 
         // Process reports and run agent-side failure analysis concurrently.
@@ -2333,15 +2322,6 @@ def collectTestResults(pipeline, testFilter, globalVars)
             timeout(time: 10, unit: 'MINUTES') {
             try {
                 stage("Test Coverage") {
-                    if (realCoverageAIProbe) {
-                        sh(label: 'Wait for the two controlled AI requests', script: '''
-                            for attempt in $(seq 1 45); do
-                                [ ! -s ai_failure_probe/ready.json ] || exit 0
-                                sleep 1
-                            done
-                            exit 1
-                        ''')
-                    }
                     sh "ls"
                     sh "rm -rf cov && mkdir -p cov"
                     // Collect the per-process PY_START data files from every stage's results tarball.
@@ -2366,9 +2346,6 @@ def collectTestResults(pipeline, testFilter, globalVars)
                     trtllm_utils.uploadArtifacts("cov/cbts_pystart_report.tar.gz", testResultsDirTarget("cbts-coverage"), "aws")
                     echo "CBTS coverage (touch DB + report): " +
                         trtllm_utils.llmArtifactsBrowseUrl("aws", "${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz")
-                    if (realCoverageAIProbe) {
-                        writeFile file: 'coverage_probe_uploaded', text: 'published\n'
-                    }
                 } // Test coverage
             }
             catch (InterruptedException e)
@@ -2403,7 +2380,7 @@ def collectTestResults(pipeline, testFilter, globalVars)
                         }
                         writeFile file: 'ai_failure_analysis_request.json',
                             text: groovy.json.JsonOutput.toJson([input_message: message])
-                        def requestScript = '''
+                        def requestStatus = sh(returnStatus: true, label: 'Request AI failure analysis on agent', script: '''
                             exec curl --silent --show-error --fail --location \\
                                 --connect-timeout 15 --max-time 540 \\
                                 --header 'Content-Type: application/json' \\
@@ -2411,26 +2388,7 @@ def collectTestResults(pipeline, testFilter, globalVars)
                                 --output ai_failure_analysis_response.json \\
                                 --write-out 'Agent response code: %{http_code}\\n' \\
                                 https://traci-deploy-backend.prd.astra.nvidia.com/generate
-                        '''
-                        def requestStatus = null
-                        def runRequest = {
-                            requestStatus = sh(returnStatus: true, label: 'Request AI failure analysis on agent', script: requestScript)
-                        }
-                        if (realCoverageAIProbe) {
-                            writeFile file: 'ai_failure_probe_request.sh', text: requestScript
-                            parallel([
-                                'AI service request': runRequest,
-                                'Controlled HTTP waits': {
-                                    sh(label: 'Exercise slow and timed-out AI requests on the agent', script: '''
-                                        python3 llm/jenkins/scripts/temporary_ai_parallel_probe.py \\
-                                            --script ai_failure_probe_request.sh \\
-                                            --coverage-marker coverage_probe_uploaded --timeout-seconds 180
-                                    ''')
-                                }
-                            ])
-                        } else {
-                            runRequest()
-                        }
+                        ''')
                         def analysis = requestStatus == 0 ?
                             readJSON(file: 'ai_failure_analysis_response.json', returnPojo: true).value : null
                         if (requestStatus != 0) {
@@ -3561,10 +3519,6 @@ pipeline {
                 if (!isReleaseCheckMode &&
                     !GEN_POST_MERGE_BUILDS_ONLY &&
                     runMode != "nightly_release") {
-                    if (runRealCoverageAIProbe(testFilter, globalVars)) {
-                        echo 'CBTS validation: forcing FAILURE after real pre-merge tests.'
-                        currentBuild.result = 'FAILURE'
-                    }
                     collectTestResults(this, testFilter, globalVars)
                 }
             }
