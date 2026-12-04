@@ -80,13 +80,8 @@ public:
         }
         broadcastCpuBytes(mProcessGroup, &uniqueOpId, sizeof(uniqueOpId), 0);
 
-        mSocket = ncclIpcSocketInit(mGroupRank, uniqueOpId, &mAbortFlag);
+        mSocket.value = ncclIpcSocketInit(mGroupRank, uniqueOpId, &mAbortFlag);
         cpuBarrier(mProcessGroup);
-    }
-
-    ~IpcSocketProcessGroupCommunicator() override
-    {
-        ncclIpcSocketClose(mSocket);
     }
 
     void bcastMemHandle(IpcMemHandle* handle, int root) override
@@ -101,7 +96,7 @@ public:
             {
                 if (rank != root)
                 {
-                    ncclIpcSocketSendFd(mSocket, handle->fd, rank);
+                    ncclIpcSocketSendFd(mSocket.value, handle->fd, rank);
                 }
             }
             cpuBarrier(mProcessGroup);
@@ -109,7 +104,7 @@ public:
         else
         {
             cpuBarrier(mProcessGroup);
-            handle->fd = ncclIpcSocketRecvFd(mSocket);
+            handle->fd = ncclIpcSocketRecvFd(mSocket.value);
         }
         cpuBarrier(mProcessGroup);
     }
@@ -139,7 +134,19 @@ private:
     int mGroupRank;
     int mGroupSize;
     uint32_t volatile mAbortFlag{0};
-    std::shared_ptr<NcclIpcSocket> mSocket;
+
+    struct SocketOwner
+    {
+        std::shared_ptr<NcclIpcSocket> value;
+
+        ~SocketOwner()
+        {
+            if (value)
+            {
+                ncclIpcSocketClose(value);
+            }
+        }
+    } mSocket;
 };
 
 class IpcFabricProcessGroupCommunicator final : public IpcCommunicator
@@ -189,6 +196,17 @@ public:
     {
         TLLM_CHECK_WITH_INFO(mProcessGroup != nullptr, "ProcessGroup must not be null");
         TLLM_CHECK_WITH_INFO(mProcessGroup->getSize() >= 2, "TorchDist NVLS rendezvous requires at least two ranks");
+        bool hasCpuBackend = false;
+        try
+        {
+            hasCpuBackend = mProcessGroup->getBackend(c10::DeviceType::CPU) != nullptr;
+        }
+        catch (c10::Error const&)
+        {
+            // getBackend throws when this device type has no registered backend.
+        }
+        TLLM_CHECK_WITH_INFO(hasCpuBackend,
+            "TorchDist NVLS rendezvous requires a CPU collective backend (for example cpu:gloo,cuda:nccl)");
     }
 
     IpcNvlsHandle* allocate(size_t bytes) const override

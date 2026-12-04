@@ -131,6 +131,7 @@ public:
                 cudaMemset(mTileBarriers.getUnicastPointer(), 0, mTileBarriers.getCapacity() * sizeof(BarrierT)));
             TLLM_CUDA_CHECK(cudaMemset(
                 mCompletionBarriers.getUnicastPointer(), 0, mCompletionBarriers.getCapacity() * sizeof(BarrierT)));
+            TLLM_CUDA_CHECK(cudaDeviceSynchronize());
             mRendezvous->barrier();
         }
 
@@ -209,12 +210,12 @@ public:
             "SM90 FP8 block-scaled GEMM requires D_mc for more than two ranks");
 
         auto* workspace = static_cast<PersistentWorkspace*>(problem.workspace);
-        TLLM_CHECK_WITH_INFO(workspace != nullptr, "Persistent workspace must not be null");
+        TLLM_CHECK_WITH_INFO(worldSize == 1 || workspace != nullptr, "Persistent workspace must not be null");
 
         ElementD* gemmOutput = reinterpret_cast<ElementD*>(problem.D);
         ElementD* multicastGemmOutput = reinterpret_cast<ElementD*>(problem.D_mc);
         ElementD** ipcGemmOutput = reinterpret_cast<ElementD**>(problem.D_ipc);
-        if (workspace->mStageBuffer.getCapacity() > 0)
+        if (worldSize > 1 && workspace->mStageBuffer.getCapacity() > 0)
         {
             gemmOutput = workspace->mStageBuffer.getUnicastPointer();
             multicastGemmOutput = workspace->mStageBuffer.getMulticastPointer();
@@ -224,7 +225,8 @@ public:
         auto const strideD = cutlass::make_cute_packed_stride(StrideD{}, cute::make_shape(m, n, 1));
         typename CollectiveAllReduce::Arguments allReduceArguments{multicastGemmOutput,
             reinterpret_cast<ElementD*>(problem.D_mc), ipcGemmOutput, reinterpret_cast<ElementD**>(problem.D_ipc),
-            strideD, workspace->getTileBarrierParams(), workspace->getCompletionBarrierParams(), problem.rank,
+            strideD, worldSize > 1 ? workspace->getTileBarrierParams() : typename TileBarrier::Params{},
+            worldSize > 1 ? workspace->getCompletionBarrierParams() : typename TileBarrier::Params{}, problem.rank,
             static_cast<int>(problem.ranks.size())};
         auto const allReduceParams
             = CollectiveAllReduce::to_underlying_arguments(cute::make_shape(m, n, k, 1), allReduceArguments);

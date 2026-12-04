@@ -1008,6 +1008,25 @@ TEST(GemmAllReduceValidation, BlockScaleCommunicationPointers)
     expectError("requires D_mc for more than two ranks");
     problem.argD(d.device_data(), d.device_data());
     expectError("Persistent workspace must not be null");
+
+    // One rank is an ordinary GEMM: no NVLS allocation or workspace is needed.
+    cutlass::reference::host::TensorFill(a.host_view(), cutlass::float_e4m3_t(1.0F));
+    cutlass::reference::host::TensorFill(b.host_view(), cutlass::float_e4m3_t(1.0F));
+    cutlass::reference::host::TensorFill(scales.host_view(), 1.0F);
+    a.sync_device();
+    b.sync_device();
+    scales.sync_device();
+    problem.argRanks(0, {0}).argD(d.device_data());
+    ASSERT_NO_THROW(runner.run(problem, nullptr));
+    TLLM_CUDA_CHECK(cudaDeviceSynchronize());
+    d.sync_host();
+    for (int row = 0; row < 32; ++row)
+    {
+        for (int col = 0; col < 128; ++col)
+        {
+            EXPECT_EQ(float(d.at({row, col})), 128.0F);
+        }
+    }
 }
 #endif
 

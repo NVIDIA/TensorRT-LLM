@@ -17,13 +17,17 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from utils.util import skip_pre_blackwell
 
+from tensorrt_llm._torch.custom_ops.torch_custom_ops import Fp4GemmAllreduceRunner
 from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 from tensorrt_llm.bindings import ipc_nvls_supported
 from tensorrt_llm.functional import AllReduceStrategy
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.quantization.utils.fp4_utils import FP4GemmType
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -50,8 +54,8 @@ def _run_raw_runner(rank: int, world_size: int) -> None:
     process_group = dist.group.WORLD
     for dtype in (torch.float16, torch.bfloat16):
         torch.manual_seed(1234 + rank)
-        input = torch.randn(16, 128, device="cuda", dtype=dtype)
-        weight = torch.randn(64, 128, device="cuda", dtype=dtype)
+        input = torch.randn(257, 1024, device="cuda", dtype=dtype)
+        weight = torch.randn(512, 1024, device="cuda", dtype=dtype)
 
         expected = input @ weight.t()
         dist.all_reduce(expected, group=process_group)
@@ -59,10 +63,40 @@ def _run_raw_runner(rank: int, world_size: int) -> None:
         runner = torch.classes.trtllm.GemmAllreduceRunner(dtype, dtype, process_group.boxed())
         assert runner.get_num_configs() > 0
 
-        # The second call exercises the global allocation/workspace cache.
-        for _ in range(2):
+        # Enqueue different generations without a host synchronization between
+        # them: an identical second input would hide stale peer-stage reads.
+        inputs = [input, -input, input * 2, -input * 2]
+        outputs = [runner.run_gemm(value, weight, -1) for value in inputs]
+        for output, factor in zip(outputs, (1, -1, 2, -2)):
+            _assert_close(output, expected * factor)
+
+        with pytest.raises(RuntimeError, match="same CUDA device"):
+            runner.run_gemm(input, weight.to(f"cuda:{(rank + 1) % world_size}"), -1)
+
+        # The operand device, rather than the caller's current device, owns
+        # allocations, launches, and the output copy.
+        torch.cuda.set_device((rank + 1) % world_size)
+        try:
             output = runner.run_gemm(input, weight, -1)
-            _assert_close(output, expected)
+        finally:
+            torch.cuda.set_device(rank)
+        _assert_close(output, expected)
+
+        streams = [torch.cuda.Stream() for _ in range(2)]
+        for stream in streams:
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                runner.run_gemm(input, weight, -1)
+        torch.cuda.synchronize()
+        outputs = []
+        for stream, value in zip(streams, inputs[:2]):
+            with torch.cuda.stream(stream):
+                if stream is streams[0]:
+                    torch.cuda._sleep(1_000_000)
+                outputs.append(runner.run_gemm(value, weight, -1))
+        torch.cuda.synchronize()
+        _assert_close(outputs[0], expected)
+        _assert_close(outputs[1], -expected)
 
     torch.manual_seed(2468 + rank)
     input_fp8 = torch.randn(16, 128, device="cuda").to(torch.float8_e4m3fn)
@@ -98,7 +132,7 @@ def _quantize_weight_128x128(weight: torch.Tensor) -> tuple[torch.Tensor, torch.
 def _run_fp8_blockscale_runner(rank: int) -> None:
     process_group = dist.group.WORLD
     torch.manual_seed(1357 + rank)
-    m, n, k = 65, 256, 256
+    m, n, k = 257, 512, 1024
     input = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     weight = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
     input_fp8, input_scale = torch.ops.trtllm.fp8_quantize_1x128(input)
@@ -125,9 +159,23 @@ def _run_fp8_blockscale_runner(rank: int) -> None:
         torch.bfloat16, process_group.boxed()
     )
     assert runner.get_num_configs() > 0
-    for _ in range(2):
+    scales = [input_scale, input_scale * 2, input_scale * 3]
+    outputs = [runner.run_gemm(input_fp8, weight_fp8, scale, weight_scale, -1) for scale in scales]
+    for output, factor in zip(outputs, (1, 2, 3)):
+        torch.testing.assert_close(output, expected * factor, rtol=5e-2, atol=1.0)
+
+    # This output fits 128 MiB but needs more tile flags than the old
+    # synthetic 4096x16384 cache shape. Reuse the same N with a larger M.
+    n, k = 16320, 128
+    weight_fp8 = torch.ones(n, k, device="cuda", dtype=torch.float8_e4m3fn)
+    weight_scale = torch.ones((n + 127) // 128, 1, device="cuda")
+    for m in (4096, 4097):
+        input_fp8 = torch.ones(m, k, device="cuda", dtype=torch.float8_e4m3fn)
+        input_scale = torch.ones((m + 3) // 4 * 4, device="cuda")
         output = runner.run_gemm(input_fp8, weight_fp8, input_scale, weight_scale, -1)
-        torch.testing.assert_close(output, expected, rtol=5e-2, atol=1.0)
+        torch.testing.assert_close(
+            output, torch.full_like(output, k * process_group.size()), rtol=0, atol=0
+        )
 
 
 def _run_distinct_process_groups(rank: int) -> None:
@@ -185,6 +233,60 @@ def _run_visual_gen_linear(rank: int, world_size: int) -> None:
     _assert_close(output, expected)
 
 
+def _run_linear_fallbacks(rank: int, world_size: int) -> None:
+    # Plain Mapping deliberately has no TorchDist TP group implementation.
+    plain = Linear(
+        128, 64, dtype=torch.float16, mapping=Mapping(), enable_gemm_allreduce_fusion=False
+    )
+    assert not plain.use_fused_gemm_allreduce
+    mapping = VisualGenMapping(world_size=world_size, rank=rank, tp_size=world_size)
+    linear = Linear(
+        in_features=128 * world_size + 1,
+        out_features=64,
+        bias=False,
+        dtype=torch.float16,
+        mapping=mapping,
+        tensor_parallel_mode=TensorParallelMode.ROW,
+        allreduce_strategy=AllReduceStrategy.NCCL,
+    ).cuda()
+    assert not linear.use_fused_gemm_allreduce
+    linear.weight.data.fill_(1)
+    input = torch.ones(3, linear.in_features, device="cuda", dtype=torch.float16)
+    torch.testing.assert_close(
+        linear(input), torch.full((3, 64), 128 * world_size + 1, device="cuda", dtype=torch.float16)
+    )
+
+    # Model an OSS_CUTLASS_ALLREDUCE_GEMM=OFF installation at class lookup.
+    from unittest.mock import patch
+
+    with patch.object(
+        type(torch.classes.trtllm),
+        "__getattr__",
+        side_effect=RuntimeError("class is not registered"),
+    ):
+        linear = Linear(
+            128 * world_size,
+            64,
+            bias=False,
+            dtype=torch.float16,
+            mapping=mapping,
+            tensor_parallel_mode=TensorParallelMode.ROW,
+            allreduce_strategy=AllReduceStrategy.NCCL,
+        )
+        assert not linear.use_fused_gemm_allreduce
+
+
+def _run_nccl_only_rejection() -> None:
+    group = dist.new_group(backend="nccl")
+    try:
+        with pytest.raises(RuntimeError, match="CPU collective backend"):
+            torch.classes.trtllm.GemmAllreduceRunner(torch.float16, torch.float16, group.boxed())
+        with pytest.raises(RuntimeError, match="CPU collective backend"):
+            torch.classes.trtllm.Fp8BlockScaleGemmAllreduceRunner(torch.bfloat16, group.boxed())
+    finally:
+        dist.destroy_process_group(group)
+
+
 def _run_visual_gen_fp8_blockscale_linear(rank: int, world_size: int) -> None:
     mapping = VisualGenMapping(world_size=world_size, rank=rank, tp_size=world_size)
     process_group = mapping.tp_group_pg
@@ -235,11 +337,13 @@ def _run_visual_gen_fp8_blockscale_linear(rank: int, world_size: int) -> None:
 def _worker(rank: int, world_size: int, port: int, include_visual_gen: bool) -> None:
     try:
         _init_dist(rank, world_size, port)
+        _run_nccl_only_rejection()
         _run_raw_runner(rank, world_size)
         _run_fp8_blockscale_runner(rank)
         if world_size == 2:
             _run_distinct_process_groups(rank)
         if include_visual_gen:
+            _run_linear_fallbacks(rank, world_size)
             _run_visual_gen_linear(rank, world_size)
             _run_visual_gen_fp8_blockscale_linear(rank, world_size)
     finally:
@@ -275,3 +379,43 @@ def test_torchdist_gemm_allreduce_and_visual_gen_linear() -> None:
 @pytest.mark.gpu4
 def test_torchdist_gemm_allreduce_four_ranks() -> None:
     _run_multi_gpu(world_size=4)
+
+
+def _fp4_worker(rank: int, port: int) -> None:
+    try:
+        _init_dist(rank, 2, port)
+        torch.manual_seed(1234 + rank)
+        x = torch.randn(256, 512, dtype=torch.bfloat16, device="cuda")
+        w = torch.randn(128, 512, dtype=torch.bfloat16, device="cuda")
+        x_scale = (448 * 6) / x.abs().max().float()
+        w_scale = (448 * 6) / w.abs().max().float()
+        x_fp4, x_sf = torch.ops.trtllm.fp4_quantize(x, x_scale, 16, False)
+        w_fp4, w_sf = torch.ops.trtllm.fp4_quantize(w, w_scale, 16, False)
+        alpha = 1.0 / (x_scale * w_scale)
+        assert alpha.item() != 1.0
+        expected = torch.ops.trtllm.fp4_gemm(
+            x_fp4, w_fp4, x_sf, w_sf, alpha, FP4GemmType.W4A4_NVFP4_NVFP4, torch.bfloat16
+        )
+        dist.all_reduce(expected)
+        runner = Fp4GemmAllreduceRunner(torch.bfloat16, process_group=dist.group.WORLD)
+        output = runner.forward([x_fp4, w_fp4, x_sf, w_sf, alpha])
+        _assert_close(output, expected)
+        group = dist.new_group(backend="nccl")
+        try:
+            with pytest.raises(RuntimeError, match="CPU collective backend"):
+                Fp4GemmAllreduceRunner(torch.bfloat16, process_group=group)
+        finally:
+            dist.destroy_process_group(group)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+@skip_pre_blackwell
+@pytest.mark.gpu2
+def test_torchdist_fp4_gemm_allreduce() -> None:
+    if torch.cuda.device_count() < 2 or not ipc_nvls_supported():
+        pytest.skip("Requires two NVLS-capable Blackwell GPUs")
+    from ._visual_gen_dist_utils import spawn_with_retry
+
+    spawn_with_retry(lambda port: mp.spawn(_fp4_worker, args=(port,), nprocs=2, join=True))

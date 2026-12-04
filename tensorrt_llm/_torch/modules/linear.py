@@ -4656,6 +4656,7 @@ class Linear(nn.Module):
                     f"features={features} must be divisible by tp_size={self.tp_size}."
                 )
 
+        self._gemm_allreduce_global_in_features = in_features
         self.in_features = self.calculate_local_in_features(in_features)
         self.out_features = self.calculate_local_out_features(out_features)
 
@@ -5309,35 +5310,64 @@ class Linear(nn.Module):
 
     def _refresh_fused_gemm_allreduce(self) -> None:
         """Recompute the fused GEMM/all-reduce gate from final quantization."""
-        quant_valid = quant_config_has_nvfp4_activation_quantization(
-            self.quant_config)
         self._gemm_allreduce_process_group = None
-        if mpi_disabled():
-            self._gemm_allreduce_process_group = getattr(
-                self.mapping, 'tp_group_pg', None)
-        unquantized = self.quant_config is None or self.quant_config.quant_algo is None
-        fp8_block_scaled = (self.quant_config is not None
-                            and self.quant_config.quant_algo
-                            == QuantAlgo.FP8_BLOCK_SCALES)
-        mpi_fusion = not mpi_disabled() and quant_valid and get_sm_version(
-        ) >= 100
-        torch_dist_fusion = (
-            mpi_disabled() and self._gemm_allreduce_process_group is not None
-            and get_sm_version() == 90
-            and (unquantized or
-                 (fp8_block_scaled and self.dtype == torch.bfloat16)))
-        enabled = all([
-            self.reduce_output,
-            self.dtype in (torch.float16, torch.bfloat16),
-            self.in_features % 128 == 0,
-            self.out_features % 64 == 0,
-            self.tp_mode == TensorParallelMode.ROW,
-            self.tp_size > 1,
-            mpi_fusion or torch_dist_fusion,
-            self._enable_gemm_allreduce_fusion,
-            os.environ.get("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", "0") == "1",
-        ])
-        self.use_fused_gemm_allreduce = enabled and ipc_nvls_supported()
+        self.use_fused_gemm_allreduce = False
+        if not all([
+                self.reduce_output,
+                self.dtype in (torch.float16, torch.bfloat16),
+                self.out_features % 64 == 0,
+                self.tp_mode == TensorParallelMode.ROW,
+                self.tp_size > 1,
+                self._enable_gemm_allreduce_fusion,
+                os.environ.get("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", "0")
+                == "1",
+        ]):
+            return
+
+        if not mpi_disabled():
+            eligible = (quant_config_has_nvfp4_activation_quantization(
+                self.quant_config) and get_sm_version() >= 100
+                        and self.in_features % 128 == 0)
+        else:
+            unquantized = self.quant_config is None or self.quant_config.quant_algo is None
+            fp8_block_scaled = (self.quant_config is not None
+                                and self.quant_config.quant_algo
+                                == QuantAlgo.FP8_BLOCK_SCALES)
+            if get_sm_version() != 90 or not (
+                    unquantized or
+                (fp8_block_scaled and self.dtype == torch.bfloat16)):
+                return
+            # Every rank must select the same collective. Custom shard layouts
+            # cannot be proven eligible from this rank's local width alone.
+            if self.tp_sharding is not None and not self._tp_sharding_is_auto:
+                return
+            if self._tp_sharding_is_auto:
+                widths = [
+                    end - start
+                    for start, end in (self._auto_tp_sharding(
+                        self._gemm_allreduce_global_in_features,
+                        self.quant_config, rank)
+                                       for rank in range(self.tp_size))
+                ]
+            else:
+                widths = [
+                    self._gemm_allreduce_global_in_features // self.tp_size
+                ]
+            if any(width == 0 or width % 128 for width in widths):
+                return
+            runner_name = ('Fp8BlockScaleGemmAllreduceRunner'
+                           if fp8_block_scaled else 'GemmAllreduceRunner')
+            try:
+                getattr(torch.classes.trtllm, runner_name)
+            except RuntimeError:
+                # OSS_CUTLASS_ALLREDUCE_GEMM=OFF omits these custom classes.
+                return
+            try:
+                self._gemm_allreduce_process_group = self.mapping.tp_group_pg
+            except (AttributeError, NotImplementedError):
+                return
+            eligible = self._gemm_allreduce_process_group is not None
+        self.use_fused_gemm_allreduce = eligible and ipc_nvls_supported()
 
     def _replan_locality_domain(self) -> None:
         """Plan locality domain execution from the final effective Linear config."""

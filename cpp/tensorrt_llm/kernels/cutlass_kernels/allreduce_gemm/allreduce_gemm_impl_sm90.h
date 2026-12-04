@@ -186,6 +186,7 @@ public:
                 _completion_barriers.getUnicastPointer(), 0, _completion_barriers.getCapacity() * sizeof(BarrierT)));
 
             // Ensure local memset is visible across all processes.
+            TLLM_CUDA_CHECK(cudaDeviceSynchronize());
             _rendezvous->barrier();
         }
 

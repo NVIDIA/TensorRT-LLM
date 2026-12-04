@@ -201,7 +201,7 @@ public:
         auto [M, N, K, L] = problem_shape;
         auto [m, n, k, l] = tile_coord;
 
-        if (!tile_valid(m, n) || params_ptr->world_size <= 2)
+        if (!tile_valid(m, n) || params_ptr->world_size <= 1)
         {
             return; // nothing to do
         }
@@ -210,7 +210,7 @@ public:
 
         sync_threads();
 
-        // Wait for all multicast writes to be visible to us.
+        // Wait for peer reads (two ranks) or multicast writes to finish before tile reuse.
         // This is safe between phases.
         SystemBarrier::arrive_and_wait<cuda::thread_scope::thread_scope_system>(
             params_ptr->barrier_params_final_sync, thread_idx, tile_index, params_ptr->rank, params_ptr->world_size);

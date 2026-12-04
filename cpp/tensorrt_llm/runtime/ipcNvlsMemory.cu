@@ -359,6 +359,95 @@ CUmemAllocationHandleType detail::getIpcNvlsMemHandleType()
     return CU_MEM_HANDLE_TYPE_FABRIC;
 }
 
+// Own resources until all ranks have completed allocation. Cleanup must not
+// throw while unwinding a failed host collective.
+struct PendingNvlsAllocation
+{
+    std::unique_ptr<IpcNvlsHandle> handle{std::make_unique<IpcNvlsHandle>()};
+    int device{0};
+    int localRank{-1};
+    bool unicastMapped{false};
+    bool multicastMapped{false};
+    bool multicastBound{false};
+    std::vector<bool> peerMapped;
+
+    ~PendingNvlsAllocation()
+    {
+        if (!handle)
+        {
+            return;
+        }
+        auto const& h = *handle;
+        if (multicastMapped)
+        {
+            cuMemUnmap(h.mc_va, h.size);
+        }
+        if (h.mc_va)
+        {
+            cuMemAddressFree(h.mc_va, h.size);
+        }
+        if (multicastBound)
+        {
+            cuMulticastUnbind(h.mc_handle, device, 0, h.size);
+        }
+        if (h.mc_handle)
+        {
+            cuMemRelease(h.mc_handle);
+        }
+        for (size_t rank = 0; rank < h.ipc_uc_handles.size(); ++rank)
+        {
+            if (static_cast<int>(rank) == localRank)
+            {
+                continue;
+            }
+            if (peerMapped[rank])
+            {
+                cuMemUnmap(h.ipc_uc_vas[rank], h.size);
+            }
+            if (h.ipc_uc_vas[rank])
+            {
+                cuMemAddressFree(h.ipc_uc_vas[rank], h.size);
+            }
+            if (h.ipc_uc_handles[rank])
+            {
+                cuMemRelease(h.ipc_uc_handles[rank]);
+            }
+        }
+        if (unicastMapped)
+        {
+            cuMemUnmap(h.uc_va, h.size);
+        }
+        if (h.uc_va)
+        {
+            cuMemAddressFree(h.uc_va, h.size);
+        }
+        if (h.uc_handle)
+        {
+            cuMemRelease(h.uc_handle);
+        }
+    }
+};
+
+struct ScopedShareableHandle
+{
+    explicit ScopedShareableHandle(CUmemAllocationHandleType type)
+        : type(type)
+    {
+        value.fd = static_cast<unsigned int>(-1);
+    }
+
+    ~ScopedShareableHandle()
+    {
+        if (type == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR && static_cast<int>(value.fd) != -1)
+        {
+            close(static_cast<int>(value.fd));
+        }
+    }
+
+    CUmemAllocationHandleType type;
+    IpcMemHandle value{};
+};
+
 class NVLSCudaAllocator
 {
 public:
@@ -391,15 +480,18 @@ public:
     static IpcNvlsHandle* allocate(size_t size, std::shared_ptr<IpcCommunicator> const& communicator)
     {
         TLLM_CHECK_WITH_INFO(communicator != nullptr, "IPC communicator must not be null");
-        auto nvlsHandle = new IpcNvlsHandle();
+        PendingNvlsAllocation pending;
+        auto* nvlsHandle = pending.handle.get();
 
         int deviceId;
         int cuDevice;
         TLLM_CUDA_CHECK(cudaGetDevice(&deviceId));
         CUCHECK(cuDeviceGet(&cuDevice, deviceId));
+        pending.device = cuDevice;
 
         auto const handleType = communicator->getMemHandleType();
         auto const groupRank = communicator->getGroupRank();
+        pending.localRank = groupRank;
         auto const groupSize = communicator->getGroupSize();
         TLLM_CHECK_WITH_INFO(groupSize >= 2, "NVLS allocation requires at least two ranks");
 
@@ -431,26 +523,30 @@ public:
         CUCHECK(cuMemCreate(&nvlsHandle->uc_handle, size, &prop, 0));
         CUCHECK(cuMemAddressReserve(&nvlsHandle->uc_va, size, granularity, 0U, 0));
         CUCHECK(cuMemMap(nvlsHandle->uc_va, size, 0, nvlsHandle->uc_handle, 0));
+        pending.unicastMapped = true;
         CUCHECK(cuMemSetAccess(nvlsHandle->uc_va, size, &accessDesc, 1));
         nvlsHandle->uc_ptr = reinterpret_cast<uintptr_t>((void*) nvlsHandle->uc_va);
 
-        IpcMemHandle ipcHandle;
-        CUCHECK(cuMemExportToShareableHandle((void*) &ipcHandle, nvlsHandle->uc_handle, handleType, 0));
+        ScopedShareableHandle exportedUnicast(handleType);
+        CUCHECK(cuMemExportToShareableHandle(&exportedUnicast.value, nvlsHandle->uc_handle, handleType, 0));
 
         nvlsHandle->ipc_uc_ptrs.resize(groupSize);
         nvlsHandle->ipc_uc_vas.resize(groupSize);
+        pending.peerMapped.resize(groupSize, false);
         nvlsHandle->ipc_uc_handles.resize(groupSize);
 
         for (int rank = 0; rank < groupSize; ++rank)
         {
-            IpcMemHandle peerHandle = ipcHandle;
-            communicator->bcastMemHandle(&peerHandle, rank);
+            ScopedShareableHandle importedPeer(handleType);
+            auto* peerHandle = rank == groupRank ? &exportedUnicast.value : &importedPeer.value;
+            communicator->bcastMemHandle(peerHandle, rank);
             if (rank != groupRank)
             {
-                void* osHandle = handleType == CU_MEM_HANDLE_TYPE_FABRIC ? (void*) &peerHandle : (void*) peerHandle.fd;
+                void* osHandle = handleType == CU_MEM_HANDLE_TYPE_FABRIC ? (void*) peerHandle : (void*) peerHandle->fd;
                 CUCHECK(cuMemImportFromShareableHandle(&nvlsHandle->ipc_uc_handles[rank], osHandle, handleType));
                 CUCHECK(cuMemAddressReserve(&nvlsHandle->ipc_uc_vas[rank], size, granularity, 0U, 0));
                 CUCHECK(cuMemMap(nvlsHandle->ipc_uc_vas[rank], size, 0, nvlsHandle->ipc_uc_handles[rank], 0));
+                pending.peerMapped[rank] = true;
                 CUCHECK(cuMemSetAccess(nvlsHandle->ipc_uc_vas[rank], size, &accessDesc, 1));
                 nvlsHandle->ipc_uc_ptrs[rank] = reinterpret_cast<uintptr_t>((void*) nvlsHandle->ipc_uc_vas[rank]);
             }
@@ -462,6 +558,8 @@ public:
             }
         }
 
+        ScopedShareableHandle multicastHandle(handleType);
+        auto& ipcHandle = multicastHandle.value;
         if (groupRank == 0)
         {
             CUCHECK(cuMulticastCreate(&nvlsHandle->mc_handle, &multicastProp));
@@ -477,13 +575,15 @@ public:
 
         CUCHECK(cuMulticastAddDevice(nvlsHandle->mc_handle, cuDevice));
         CUCHECK(cuMulticastBindMem(nvlsHandle->mc_handle, 0, nvlsHandle->uc_handle, 0, size, 0));
+        pending.multicastBound = true;
         CUCHECK(cuMemAddressReserve(&nvlsHandle->mc_va, size, multicastGranularity, 0U, 0));
         CUCHECK(cuMemMap(nvlsHandle->mc_va, size, 0, nvlsHandle->mc_handle, 0));
+        pending.multicastMapped = true;
         CUCHECK(cuMemSetAccess(nvlsHandle->mc_va, size, &accessDesc, 1));
         nvlsHandle->mc_ptr = reinterpret_cast<uintptr_t>((void*) nvlsHandle->mc_va);
 
         communicator->barrier();
-        return nvlsHandle;
+        return pending.handle.release();
     }
 
     static void free(IpcNvlsHandle* nvls_handle)

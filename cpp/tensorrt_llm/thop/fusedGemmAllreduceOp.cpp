@@ -24,6 +24,7 @@
 #include "tensorrt_llm/thop/thUtils.h"
 
 #include <ATen/cuda/EmptyTensor.h>
+#include <c10/cuda/CUDAGuard.h>
 
 #include <cstddef>
 #include <cuda_fp16.h>
@@ -49,6 +50,8 @@ enum class GemmAllreduceRunnerKind : int64_t
 struct AllocationKey
 {
     int64_t device_index;
+    c10::StreamId stream_id;
+    int64_t columns;
     std::set<int> group;
     uintptr_t rendezvous_identity{0};
     at::ScalarType input_dtype;
@@ -57,9 +60,10 @@ struct AllocationKey
 
     bool operator==(AllocationKey const& other) const
     {
-        return device_index == other.device_index && group == other.group
-            && rendezvous_identity == other.rendezvous_identity && input_dtype == other.input_dtype
-            && output_dtype == other.output_dtype && runner_kind == other.runner_kind;
+        return device_index == other.device_index && stream_id == other.stream_id && columns == other.columns
+            && group == other.group && rendezvous_identity == other.rendezvous_identity
+            && input_dtype == other.input_dtype && output_dtype == other.output_dtype
+            && runner_kind == other.runner_kind;
     }
 
     std::string toString() const
@@ -85,6 +89,8 @@ struct AllocationKeyHash
 
         // Hash the device index
         hash_combine(seed, key.device_index);
+        hash_combine(seed, key.stream_id);
+        hash_combine(seed, key.columns);
 
         // Hash the set elements
         for (auto const& elem : key.group)
@@ -179,6 +185,7 @@ public:
     {
         int M = std::get<0>(problem.problem_size);
         int N = std::get<1>(problem.problem_size);
+        TLLM_CHECK_WITH_INFO(M > 0 && N > 0, "GEMM dimensions must be positive");
         size_t const elementSize = c10::elementSize(outputDtype);
         size_t requiredSize = static_cast<size_t>(M) * static_cast<size_t>(N) * elementSize;
         size_t preferredWorkspaceSize = getPreferredWorkspaceSize();
@@ -199,7 +206,8 @@ public:
                 tensorrt_llm::common::nativeMemoryLabels::kGemmAllreduceNvls);
             handle = std::make_shared<IpcNvlsHandleWrapper>(preferredWorkspaceSize, rendezvous);
             GemmAllReduceImplInterface::ProblemArgs tmpArgs;
-            int maxN = 16384;
+            // Keep N in the cache key: equal output bytes do not imply equal tile counts.
+            int maxN = N;
             int maxM = preferredWorkspaceSize / (maxN * elementSize);
             tmpArgs.argProblemShape(maxM, maxN, 512, 1)
                 .argRanks(problem.rank, problem.ranks)
@@ -228,12 +236,13 @@ at::Tensor runGemmImpl(GemmAllReduceImplInterface* runner, GemmAllReduceImplInte
     tensorrt_llm::runtime::IpcNvlsRendezvousPtr rendezvous = nullptr,
     GemmAllreduceRunnerKind runnerKind = GemmAllreduceRunnerKind::kDefault)
 {
+    c10::cuda::CUDAGuard const deviceGuard(stream.device());
     if (!rendezvous)
     {
         rendezvous = tensorrt_llm::runtime::makeMpiIpcNvlsRendezvous(problem.ranks);
     }
-    AllocationKey key{
-        stream.device_index(), problem.ranks, rendezvous->identity(), inputDtype, outputDtype, runnerKind};
+    AllocationKey key{stream.device_index(), stream.id(), std::get<1>(problem.problem_size), problem.ranks,
+        rendezvous->identity(), inputDtype, outputDtype, runnerKind};
     auto [workspace, handle]
         = getGemmAllreduceNvlsMemoryManager()->getWorkspace(runner, problem, key, outputDtype, rendezvous);
     problem.argD((void*) handle->uc_ptr, (void*) handle->mc_ptr, (void**) handle->ipc_uc_ptrs.data());
@@ -510,6 +519,7 @@ public:
     at::Tensor runGemm(at::Tensor const& mat1, at::Tensor const& mat2, int64_t configIdx) const
     {
         TORCH_CHECK(mat1.is_cuda() && mat2.is_cuda(), "GEMM+allreduce inputs must be CUDA tensors");
+        TORCH_CHECK(mat1.device() == mat2.device(), "GEMM+allreduce inputs must be on the same CUDA device");
         TORCH_CHECK(mat1.dim() == 2 && mat2.dim() == 2, "GEMM+allreduce inputs must be matrices");
         TORCH_CHECK(mat1.scalar_type() == mInputDtype && mat2.scalar_type() == mInputDtype,
             "GEMM+allreduce operand dtypes must match the runner input dtype");
