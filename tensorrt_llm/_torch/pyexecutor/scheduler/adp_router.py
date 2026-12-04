@@ -917,10 +917,15 @@ class DefaultADPRouter(ADPRouter):
         # max(expected, busiest rank) whatever the placement; past the largest
         # captured size decode runs eagerly, and rounds with context-only
         # requests never join decode CUDA graphs.
+        has_context_only = any(_is_context_only_request(item) for item in new_requests) or any(
+            _is_context_only_request(item)
+            for reqs in all_ranks_new_requests.values()
+            for item in reqs
+        )
         use_graph_bucket = (
             bool(sizes)
             and max(expected_num_active_requests, max(all_ranks_num_active_requests)) <= sizes[-1]
-            and not any(_is_context_only_request(item) for item in new_requests)
+            and not has_context_only
         )
 
         def bucket(num_requests: int) -> int:

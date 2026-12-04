@@ -2802,6 +2802,29 @@ class TestDefaultADPRouterGraphBucket:
         assert [it.id for it in assignment[1]] == [5]
         assert [it.id for it in assignment[2]] == []
 
+    def test_explicit_rank_context_only_triggers_token_order_for_remaining_requests(self):
+        """An explicit-rank context-only request still disables bucket ordering for the round."""
+        dist = _mock_dist(tp_size=3)
+        router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[8, 16, 24, 32])
+        states = [
+            RankState(rank=0, num_active_requests=16, num_active_tokens=1000),
+            RankState(rank=1, num_active_requests=14, num_active_tokens=50000),
+            RankState(rank=2, num_active_requests=17, num_active_tokens=100000),
+        ]
+        ctx_req = _MockRequest(
+            input_token_ids=[1] * 2000,
+            py_scheduling_params=SimpleNamespace(attention_dp_rank=1, attention_dp_relax=False),
+            request_type=RequestType.REQUEST_TYPE_CONTEXT_ONLY,
+        )
+        pinned_ctx = RequestQueueItem(id=5, request=ctx_req)
+        unpinned_gen = _gen_item(6, 2000)
+        assignment, _ = router.route_requests(
+            states, [pinned_ctx, unpinned_gen], max_num_active_requests=32
+        )
+        assert [it.id for it in assignment[0]] == [6]
+        assert [it.id for it in assignment[1]] == [5]
+        assert [it.id for it in assignment[2]] == []
+
     def test_factory_forwards_cuda_graph_batch_sizes_to_default_router(self):
         router = ADPRouter.create(
             dist=_mock_dist(tp_size=2),
