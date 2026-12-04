@@ -83,7 +83,7 @@ public:
                 constexpr int kTargetSmMajor = 10;
                 constexpr int kTargetSmMinor = 3;
                 constexpr int kMinRuntimeVersion = NCCL_VERSION(2, 31, 0);
-                constexpr int kMaxRuntimeVersionExclusive = NCCL_VERSION(2, 32, 0);
+                constexpr int kMaxRuntimeVersionExclusive = NCCL_VERSION(2, 32, 7);
                 // TODO: Remove this tuning once the upstream NCCL ReduceScatter regression is fixed.
                 constexpr int kPrefillCtas = 64;
                 auto const* properties = at::cuda::getCurrentDeviceProperties();

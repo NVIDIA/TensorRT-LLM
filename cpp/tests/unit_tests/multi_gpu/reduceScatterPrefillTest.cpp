@@ -144,12 +144,12 @@ TEST_F(ReduceScatterPrefillTest, DisabledExplicitly)
 
 TEST_F(ReduceScatterPrefillTest, EnabledBelowUpperBound)
 {
-    checkGuard("1", NCCL_VERSION(2, 31, 99), 1);
+    checkGuard("1", NCCL_VERSION(2, 32, 6), 1);
 }
 
 TEST_F(ReduceScatterPrefillTest, DisabledAtUpperBound)
 {
-    checkGuard("1", NCCL_VERSION(2, 32, 0), 0);
+    checkGuard("1", NCCL_VERSION(2, 32, 7), 0);
 }
 
 } // namespace
