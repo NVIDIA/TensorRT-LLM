@@ -1366,14 +1366,31 @@ class MNNVLAllReduce(nn.Module):
         not run during CUDA graph capture (it returns None there); the eager
         warm-up forwards make it.
         """
-        from ..kernels.blackwell import k3_lamport_ar
-        world = self.mapping.tp_size
-        nbytes = num_tokens * hidden_dim * world * 2
+        nbytes = num_tokens * hidden_dim * self.mapping.tp_size * 2
         cpp_one_shot = nbytes <= _MNNVL_ONE_SHOT_THRESHOLD_BYTES
         if one_shot is not None and in_place and one_shot:
             raise ValueError("the in-place finish needs the two-shot transport")
         if one_shot is None:
             one_shot = not in_place and nbytes <= _K3_AR_PUSH_ONE_SHOT_MAX_BYTES
+        view = self.lamport_workspace(num_tokens, hidden_dim, one_shot)
+        if view is None:
+            return None
+        output = torch.empty(num_tokens,
+                             hidden_dim,
+                             dtype=self.dtype,
+                             device=view.peer_ptrs.device)
+        return LamportPushTarget(view, one_shot, cpp_one_shot, output)
+
+    def lamport_workspace(self, num_tokens: int, hidden_dim: int,
+                          one_shot: bool):
+        """The ``k3_lamport_ar.LamportWorkspace`` of this group's workspace,
+        grown for a Lamport call of BF16 ``[num_tokens, hidden_dim]`` per rank
+        with that transport, or None: the call does not fit a workspace, or
+        this is a CUDA graph capture and the workspace's device peer table
+        does not exist yet (the eager warm-up forwards make it).
+        """
+        from ..kernels.blackwell import k3_lamport_ar
+        world = self.mapping.tp_size
         need = max(
             self.get_required_workspace_size(num_tokens, hidden_dim, world,
                                              self.dtype),
@@ -1387,12 +1404,7 @@ class MNNVLAllReduce(nn.Module):
                 not in MNNVLAllReduce._lamport_views
                 and torch.cuda.is_current_stream_capturing()):
             return None
-        view = self._lamport_view(workspace)
-        output = torch.empty(num_tokens,
-                             hidden_dim,
-                             dtype=self.dtype,
-                             device=workspace["uc_buffer"].device)
-        return LamportPushTarget(view, one_shot, cpp_one_shot, output)
+        return self._lamport_view(workspace)
 
     @staticmethod
     def finish_lamport_push(
