@@ -353,7 +353,8 @@ def test_read_no_xdist_tests_consumes_the_list(tmp_path: Path) -> None:
         "CPU/unittest/b.py::TestB::test_x",
     ]
     assert not listed.exists()
-    assert _read_no_xdist_tests(str(listed)) == []
+    # No file: the workers stopped before collection finished, so it is unknown.
+    assert _read_no_xdist_tests(str(listed)) is None
 
 
 def test_read_no_xdist_tests_empty_list_means_no_serial_phase(tmp_path: Path) -> None:
@@ -422,11 +423,11 @@ class _ScriptedVenv:
             raise CalledProcessError(run["returncode"], cmd)
 
     def phases(self) -> list[str]:
-        """Name each run by its --xdist-phase, or "retry" for the serial --lf rerun."""
+        """Each run's --xdist-phase, with " --lf" added for the rerun of failed tests."""
         names = []
         for cmd in self.commands:
             phase = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--xdist-phase="))
-            names.append("retry" if "--lf" in cmd else phase)
+            names.append(f"{phase} --lf" if "--lf" in cmd else phase)
         return names
 
 
@@ -444,6 +445,10 @@ def _no_nvml() -> types.ModuleType:
     return module
 
 
+_FAKE_CASE = "unittest/fake"
+_FAKE_CASE_FN = _unittest_case_filename(_FAKE_CASE)
+
+
 def _run_with_two_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, venv: _ScriptedVenv
 ) -> Path:
@@ -455,15 +460,14 @@ def _run_with_two_workers(
         config=SimpleNamespace(getoption=lambda name, default=None: options.get(name, default))
     )
     output_dir = tmp_path / "output"
-    output_dir.mkdir()
-    case = "unittest/fake"
+    output_dir.mkdir(exist_ok=True)
     with warnings.catch_warnings():
         # The fake case has no parallel config entry; the override sets the workers.
         warnings.filterwarnings(
             "ignore", message="Cannot find parallel config entry", category=UserWarning
         )
-        _TEST_UNITTESTS.test_unittests_v2(str(tmp_path), venv, case, str(output_dir), request)
-    return output_dir / f"results-sub-unittests-{_unittest_case_filename(case)}.xml"
+        _TEST_UNITTESTS.test_unittests_v2(str(tmp_path), venv, _FAKE_CASE, str(output_dir), request)
+    return output_dir / f"results-sub-unittests-{_FAKE_CASE_FN}.xml"
 
 
 def test_worker_run_without_no_xdist_tests_is_one_phase(
@@ -533,7 +537,7 @@ def test_failed_parallel_phase_retries_before_the_serial_phase(
     report = _run_with_two_workers(tmp_path, monkeypatch, venv)
 
     # The retry keeps deselecting no_xdist tests, so they run once, in the serial phase.
-    assert venv.phases() == ["parallel", "retry", "serial"]
+    assert venv.phases() == ["parallel", "parallel --lf", "serial"]
     assert _report_outcomes(report) == {"t1": "passed", "t2": "passed", "test_alone": "passed"}
 
 
@@ -579,3 +583,66 @@ def test_parallel_phase_without_report_or_no_xdist_tests_is_fatal(
         _run_with_two_workers(tmp_path, monkeypatch, venv)
 
     assert venv.phases() == ["parallel"]
+
+
+def test_unlisted_no_xdist_tests_still_run_after_a_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The workers failed before writing the list, so the serial phase looks for the tests.
+    venv = _ScriptedVenv(
+        [
+            {"tests": {"t1": "passed", "t2": "failed"}, "returncode": 1},
+            {"tests": {"t2": "passed"}},
+            {"tests": {"test_alone": "passed"}},
+        ]
+    )
+
+    report = _run_with_two_workers(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel", "parallel --lf", "serial"]
+    assert _report_outcomes(report) == {"t1": "passed", "t2": "passed", "test_alone": "passed"}
+
+
+def test_unlisted_bundle_without_no_xdist_tests_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv(
+        [
+            {"tests": {"t1": "passed", "t2": "failed"}, "returncode": 1},
+            {"tests": {"t2": "passed"}},
+            {"returncode": 5},
+        ]
+    )
+
+    report = _run_with_two_workers(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel", "parallel --lf", "serial"]
+    assert _report_outcomes(report) == {"t1": "passed", "t2": "passed"}
+
+
+def test_files_from_an_earlier_run_do_not_leak_into_the_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    _write_junit(str(output_dir / f"results-sub-unittests-{_FAKE_CASE_FN}.xml"), {"old": "failed"})
+    for phase in ("parallel", "retry", "serial"):
+        _write_junit(
+            str(output_dir / f"{phase}-sub-results-unittests-{_FAKE_CASE_FN}.xml.intermediate"),
+            {f"stale_{phase}": "failed"},
+        )
+    (output_dir / f"no-xdist-tests-{_FAKE_CASE_FN}.txt").write_text(
+        "unittest/fake/test_old.py::x\n"
+    )
+    venv = _ScriptedVenv(
+        [
+            {"serial_list": ["unittest/fake/test_a.py::test_alone"], "returncode": 5},
+            {"tests": {"test_alone": "passed"}},
+        ]
+    )
+
+    report = _run_with_two_workers(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel", "serial"]
+    assert _report_outcomes(report) == {"test_alone": "passed"}
+    assert sorted(path.name for path in output_dir.iterdir()) == [report.name]
