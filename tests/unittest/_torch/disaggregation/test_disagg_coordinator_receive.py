@@ -34,6 +34,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
 )
 from tensorrt_llm._torch.pyexecutor.adp_iter_stats import ADPIterStatsBuffer
 from tensorrt_llm._torch.pyexecutor.disagg_adapter import PyExecutorEffects
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmResponse
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
@@ -41,6 +42,7 @@ from tensorrt_llm._torch.pyexecutor.request_utils import partition_context_for_h
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
+from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import FCFSWaitingQueue
 from tensorrt_llm.bindings import LlmRequestState
 from tensorrt_llm.bindings import executor as trtllm
 from tensorrt_llm.bindings.executor import (
@@ -926,6 +928,7 @@ def _closing_executor(
     executor.dense_dwdp_manager = None
     executor._disagg_coordinator = coordinator
     executor.active_requests = list(active)
+    executor.waiting_queue = FCFSWaitingQueue()
     coordinator._started_gen_receives.update((req.py_request_id, req) for req in active)
     executor.enable_attention_dp = attention_dp
     executor.dist = SimpleNamespace(
@@ -958,6 +961,70 @@ def test_idle_handoff_hooks_do_not_visit_active_decodes() -> None:
     executor.active_requests = DecodeBatch([object()] * 1024)
     assert not executor._cancel_pending_gen_receives()
     executor._finish_gen_requests_ended_by_first_token()
+
+
+def test_idle_pp_handoff_vote_wakes_for_a_one_stage_timeout() -> None:
+    group = FakeDistGroup(world_size=2, tp_size=1)
+
+    def run_stage(rank):
+        dist = group.rank(rank)
+        dist.pp_size = 2
+        h = CoordinatorHarness(dist=dist)
+        engine = _closing_executor(h.coordinator, [])
+        engine._pp_handoff_vote_idle = True
+        poll = engine._cancel_pending_gen_receives
+        assert not poll(pipeline_parallel=True)
+        ctx = RequestQueueItem(
+            1, SimpleNamespace(request_type=trtllm.RequestType.REQUEST_TYPE_CONTEXT_ONLY)
+        )
+        engine._handle_special_queue_items([ctx])
+        decoding = _GenRequest(2, state=LlmRequestState.GENERATION_IN_PROGRESS)
+        engine.active_requests.append(decoding)
+        for _ in range(8):
+            assert not poll(pipeline_parallel=True)
+        assert not dist.calls
+
+        # The same broadcast reaches both stages before placement. Delaying
+        # admission must not put either back to sleep.
+        gen = RequestQueueItem(
+            3,
+            SimpleNamespace(
+                request_type=trtllm.RequestType.REQUEST_TYPE_GENERATION_ONLY,
+                priority=0,
+                num_input_tokens=4,
+                py_prompt_trimmed_prefix=0,
+            ),
+        )
+        engine.waiting_queue.add_requests(engine._handle_special_queue_items([gen]))
+        assert not poll(pipeline_parallel=True)
+        assert not engine._pp_handoff_vote_idle
+        assert engine.waiting_queue.pop_request() is gen
+        req = _GenRequest(
+            3,
+            state=(_RECEIVING if rank else LlmRequestState.GENERATION_IN_PROGRESS),
+            is_disagg_generation_transmission_in_progress=bool(rank),
+        )
+        engine.active_requests.append(req)
+        h.coordinator._started_gen_receives[3] = req
+        assert not poll(pipeline_parallel=True)
+        assert not engine._pp_handoff_vote_idle
+        req.py_kv_transfer_timed_out = rank == 1
+        h.transceiver.cancel_request = lambda _: True
+        held = poll(pipeline_parallel=True)
+        assert held == {3}
+        assert not h.effects.failed
+        assert not poll(pipeline_parallel=True, previous_held=held)
+        assert len(h.effects.failed) == 1
+        assert engine.active_requests == [decoding]
+        assert not poll(pipeline_parallel=True)
+        assert engine._pp_handoff_vote_idle
+        votes = len(dist.calls)
+        for _ in range(8):
+            assert not poll(pipeline_parallel=True)
+        assert len(dist.calls) == votes
+        return votes
+
+    assert group.run(run_stage) == [5, 5]
 
 
 @pytest.mark.parametrize("stop", ["timeout", "cancel"])

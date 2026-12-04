@@ -101,9 +101,9 @@ def _recording_coordinator(calls: list) -> DisaggTransferCoordinator:
         calls.append(("align_gen_admission_across_cp", admitted))
         return admitted
 
-    def agree_pp_handoff_stops(cancel, timeout, ready, failed):
-        calls.append(("agree_pp_handoff_stops", cancel, timeout, ready, failed))
-        return cancel, timeout, ready, failed
+    def agree_pp_handoff_stops(cancel, timeout, ready, failed, pending):
+        calls.append(("agree_pp_handoff_stops", cancel, timeout, ready, failed, pending))
+        return cancel, timeout, ready, failed, pending
 
     coordinator.agree_pp_handoff_stops = agree_pp_handoff_stops
     coordinator.admit = admit
@@ -199,6 +199,7 @@ def _pp_executor(monkeypatch, calls: list, *, rank: int) -> PyExecutor:
     """Idle executor on a two-stage pipeline; rank 0 schedules, rank 1 receives
     the schedule from its predecessor and re-runs the scheduler locally."""
     executor = _idle_executor(monkeypatch, calls)
+    executor._pp_handoff_vote_idle = True
     executor.dist = Mock(
         rank=rank,
         pp_rank=rank,
@@ -254,12 +255,6 @@ _SCHEDULE_HEAD = [
 ]
 # Non-PP loops flush at loop exit; the PP loop does not.
 _SHUTDOWN_PASS = [("handle_errors_synced",), ("flush_pending_transfer_responses",)]
-_PP_HANDOFF = [
-    ("check_transfer_timeouts",),
-    ("inflight_cancel_active",),
-    ("agree_pp_handoff_stops", set(), set(), set(), set()),
-    ("fail_timed_out", []),
-]
 _PP_SHUTDOWN_PASS = [("handle_errors_synced",)]
 
 
@@ -595,7 +590,7 @@ def test_insufficient_kv_fail_fast_ends_the_loop_before_the_benchmark_gate(
 
 
 def test_executor_loop_pp_transcript_on_first_rank(monkeypatch) -> None:
-    """The PP loop votes on stopped handoffs before schedule propagation. Responses are flushed
+    """An idle PP loop skips the handoff vote before schedule propagation. Responses are flushed
     from executed-batch handling or, when no batch executed, from the idle
     iteration, so buffered responses do not wait for the next executed batch."""
     calls = []
@@ -607,7 +602,7 @@ def test_executor_loop_pp_transcript_on_first_rank(monkeypatch) -> None:
             ("handle_errors_synced",),
             ("prepare_context_schedulable", []),
             ("poll_gen_transfers",),
-            *_PP_HANDOFF,
+            ("check_transfer_timeouts",),
             ("admit", []),
             ("receive_gen_init", []),
             ("poll_progress_when_idle", "batch_is_empty=True"),
@@ -631,7 +626,7 @@ def test_executor_loop_pp_transcript_on_non_first_rank(monkeypatch) -> None:
             ("handle_errors_synced",),
             ("prepare_context_schedulable", []),
             ("poll_gen_transfers",),
-            *_PP_HANDOFF,
+            ("check_transfer_timeouts",),
             ("revert_deferred_gen_init", [], []),
             ("receive_gen_init", []),
             ("poll_progress_when_idle", "batch_is_empty=True"),
