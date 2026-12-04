@@ -31,6 +31,7 @@ from tensorrt_llm.bench.benchmark.utils.general import generate_warmup_dataset
 from tensorrt_llm.bench.dataclasses.configuration import RuntimeConfig
 from tensorrt_llm.bench.dataclasses.general import BenchmarkEnvironment
 from tensorrt_llm.bench.dataclasses.reporting import ReportUtility
+from tensorrt_llm.commands._telemetry import TelemetryCommand
 from tensorrt_llm.llmapi import CapacitySchedulerPolicy
 from tensorrt_llm.models.modeling_utils import SpeculativeDecodingMode
 
@@ -47,7 +48,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import SamplingParams
 
 
-@click.command(name="latency")
+@click.command(name="latency", cls=TelemetryCommand, telemetry_llm_startup=True)
 @optgroup.group("Engine run configuration",
                 help="Runtime settings for executing a TensorRT LLM model.")
 @optgroup.option(
@@ -219,7 +220,8 @@ def latency_command(
 
     custom_tokenizer: str = params.get("custom_tokenizer", None)
     # Initialize the HF tokenizer for the specified model.
-    tokenizer = initialize_tokenizer(options.checkpoint_path, custom_tokenizer)
+    tokenizer = initialize_tokenizer(options.checkpoint_path, custom_tokenizer,
+                                     options.checkpoint_format)
 
     # Dataset Loading and Preparation
     with open(options.dataset_path, "r") as dataset:
@@ -267,11 +269,8 @@ def latency_command(
     exec_settings["settings_config"][
         "scheduler_policy"] = CapacitySchedulerPolicy.GUARANTEED_NO_EVICT
 
-    # Performance options
-    exec_settings["performance_options"]["cuda_graphs"] = True
-    exec_settings["performance_options"]["multi_block_mode"] = True
-
     exec_settings["extra_llm_api_options"] = params.get("extra_llm_api_options")
+    exec_settings["iteration_log"] = options.iteration_log
     exec_settings["explicit_cli_keys"] = collect_explicit_cli_keys()
 
     # Construct the runtime configuration dataclass.
@@ -304,6 +303,8 @@ def latency_command(
 
         llm = get_llm(runtime_config, kwargs)
         startup_metrics = llm.startup_metrics
+        engine_config = (llm._executor.get_engine_config()
+                         if llm._executor else {})
 
         ignore_eos = True if runtime_config.decoding_config.decoding_mode == SpeculativeDecodingMode.NONE else False
         eos_id = tokenizer.eos_token_id if not ignore_eos else -1
@@ -366,7 +367,8 @@ def latency_command(
                                        logger,
                                        kwargs,
                                        True,
-                                       startup_metrics=startup_metrics)
+                                       startup_metrics=startup_metrics,
+                                       engine_config=engine_config)
         # Generate reports for statistics, output tokens, and request info.
         generate_json_report(options.report_json,
                              report_utility.get_statistics_dict)

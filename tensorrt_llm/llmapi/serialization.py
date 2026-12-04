@@ -73,33 +73,37 @@ BASE_EXAMPLE_CLASSES = {
     "tensorrt_llm._torch.speculative.interface": ["SpeculativeDecodingMode"],
     ### ending import of torch models classes
     "tensorrt_llm.bindings.executor": [
-        "BatchingType", "CacheTransceiverConfig", "CapacitySchedulerPolicy",
+        "CacheTransceiverConfig", "CapacitySchedulerPolicy",
         "ContextPhaseParams", "ContextChunkingPolicy", "DynamicBatchConfig",
-        "ExtendedRuntimePerfKnobConfig", "Response", "Result", "FinishReason",
-        "KvCacheConfig", "KvCacheTransferMode", "KvCacheRetentionConfig",
+        "Response", "Result", "FinishReason", "KvCacheConfig",
+        "KvCacheTransferMode", "KvCacheRetentionConfig",
         "KvCacheRetentionConfig.TokenRangeRetentionConfig", "PeftCacheConfig",
         "SchedulerConfig"
     ],
+    "tensorrt_llm.checkpoint_format": ["CheckpointFormat"],
     "tensorrt_llm.disaggregated_params": ["DisaggregatedParams"],
     "tensorrt_llm.inputs.multimodal": ["MultimodalInput"],
-    "tensorrt_llm.executor.postproc_worker": [
-        "PostprocArgs", "PostprocParams", "PostprocWorkerConfig",
-        "PostprocWorker.Input", "PostprocWorker.Output"
-    ],
+    "tensorrt_llm.executor.logprobs": ["Logprob", "LogProbsResult"],
+    "tensorrt_llm.executor.postproc_worker":
+    ["PostprocWorker.Input", "PostprocWorker.Output"],
     "tensorrt_llm.executor.request": [
-        "CancellingRequest", "GenerationRequest", "LoRARequest",
-        "PromptAdapterRequest"
+        "CancellingRequest", "GenerationRequest", "LoRARequest", "PostprocArgs",
+        "PostprocParams", "PromptAdapterRequest"
     ],
     "tensorrt_llm.executor.result": [
         "CompletionOutput", "DetokenizedGenerationResultBase",
-        "GenerationResult", "GenerationResultBase", "IterationResult",
-        "Logprob", "LogProbsResult", "ResponseWrapper"
+        "GenerationResult", "GenerationResultBase", "IterationResult"
     ],
-    "tensorrt_llm.executor.utils": ["ErrorResponse", "WorkerCommIpcAddrs"],
+    "tensorrt_llm.executor.utils": [
+        "ErrorResponse", "PostprocWorkerConfig", "ResponseWrapper",
+        "WorkerCommIpcAddrs"
+    ],
     "tensorrt_llm.executor.worker": ["GenerationExecutorWorker", "worker_main"],
     "tensorrt_llm.llmapi.llm_args": [
         "_ParallelConfig", "CalibConfig", "CapacitySchedulerPolicy",
-        "KvCacheConfig", "SchedulerConfig", "LoadFormat", "DynamicBatchConfig"
+        "CheckpointIOPolicy", "KvCacheConfig", "SchedulerConfig", "LoadFormat",
+        "DynamicBatchConfig", "MoeLoadBalancerConfig",
+        "MoePerLayerDynamicLoadBalancerConfig", "MoeWarmupPlacementConfig"
     ],
     "tensorrt_llm.llmapi.mpi_session": ["RemoteTask"],
     "tensorrt_llm.llmapi.tokenizer": ["TransformersTokenizer"],
@@ -117,16 +121,6 @@ BASE_EXAMPLE_CLASSES = {
     ],
     "torch._utils": ["_rebuild_tensor_v2"],
     "torch.storage": ["_load_from_bytes"],
-    # Pre-move module paths, so older artifacts still load.  find_class()
-    # matches the key exactly and rejects before the forwarding module is
-    # imported, so the shims alone do not cover this path.  Removed together
-    # with the forwarding modules.
-    #
-    # lora_helper is the module a real pre-move LoraConfig pickle names -- it
-    # was absent here, so those artifacts have never loaded.  lora_manager is
-    # the key that was present; it is kept as it was.
-    "tensorrt_llm.lora_helper": ["LoraConfig"],
-    "tensorrt_llm.lora_manager": ["LoraConfig"],
 }
 
 

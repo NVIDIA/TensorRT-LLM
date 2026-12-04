@@ -24,7 +24,7 @@ import json
 import os
 import re
 import shutil
-from typing import Dict, List, NamedTuple
+from typing import Dict, List, NamedTuple, Optional
 
 import pytest
 import yaml
@@ -33,13 +33,15 @@ from defs.trt_test_alternative import (is_linux, is_windows, print_info,
 
 from tensorrt_llm.llmapi.mpi_session import get_mpi_world_size
 
-from ..conftest import get_device_count, llm_models_root, trt_environment
+from ..conftest import get_device_count, get_gpu_device_list, llm_models_root
 from ._model_paths import HF_MODEL_PATH, LORA_MODEL_PATH, MODEL_PATH_DICT
-from .pytorch_model_config import get_model_yaml_config
+from .pytorch_model_config import get_model_yaml_config, get_perf_config_preset
 from .sampler_options_config import get_sampler_options_config
 from .utils import (AbstractPerfScriptTestClass, PerfBenchScriptTestCmds,
                     PerfMetricType, PerfServeScriptTestCmds,
                     generate_test_nodes)
+from .warmup_pass import (WarmupPass, build_warmup_pass_cmd, one_wave_requests,
+                          warmup_pass_enabled)
 
 if not hasattr(re, "Pattern"):
     re.Pattern = type(re.compile(""))
@@ -48,6 +50,14 @@ ALLOWED_CONFIGS_CACHE = None  # Cache to avoid modifying sys.path many times.
 MAP_BY_SOCKET = None
 
 TIMING_CACHE_DIR = os.environ.get("TIMING_CACHE_DIR", "")
+
+# trtllm-bench throughput's --warmup default.
+TRTLLM_BENCH_DEFAULT_WARMUP = 2
+
+
+class NotEnoughSamplesError(ValueError):
+    """A real-text source holds fewer usable articles than a dataset file asks for."""
+
 
 # Models served with the Nemotron reasoning/tool parsers, a long max model len
 # and a longer server-start timeout. "nano-v3" and "nemotron-v3" are two
@@ -62,8 +72,31 @@ NEMOTRON_SUPER_MODELS = {
     "nemotron_3.5_lightning_30b_bf16_mtp",
 }
 
+# Cases that run out of memory on H100 at the default KV cache fraction, keyed
+# by (model, input length, output length) and mapped to the fraction they run
+# with there: KV cache sizing does not yet reserve memory for a full batch of
+# logits. Remove an entry once it does. 128/128 is not KV-bound (0.75); the
+# long cases are KV-bound on H100, so they keep more KV (0.82).
+_H100_KV_CACHE_FRACTION_CAPS = {
+    ("qwen3.5_122b_a10b", 128, 128): 0.75,
+    ("qwen3.5_122b_a10b", 500, 2000): 0.82,
+    ("qwen3.5_122b_a10b", 2000, 500): 0.82,
+    ("qwen3.5_122b_a10b", 1000, 2000): 0.82,
+}
+
 KIMI_K3_MODELS = {"kimi_k3"}
+DEEPSEEK_V41_MODELS = {
+    "deepseek_v41_flash_nvfp4",
+    "deepseek_v41_flash_nvfp4_dspark",
+}
+GLM53_FLASH_NVFP4_MODELS = {
+    "glm_5.3_flash_nvfp4_mtp_bf16_kv",
+    "glm_5.3_flash_nvfp4",
+    "glm_5.3_flash_nvfp4_mtp",
+}
 QWEN38_MTP_MODELS = {
+    "qwen3.8_flash_next_nvfp4_mtp_tep4",
+    "qwen3.8_flash_next_fp8_mtp_tep4",
     "qwen3.8_max_fp4_mtp",
     "qwen3.8_flash_next_fp8_mtp",
     "qwen3.8_flash_next_fp4_mtp",
@@ -73,17 +106,29 @@ KIMI_K3_SERVER_ENV = {
 }
 
 TRUST_REMOTE_CODE_MODELS = {  # these models require explicit trust_remote_code=True
+    "kimi_k3_nvfp4_dep8",
+    "minimax_m3.1_flash_nvfp4",
+    "minimax_m3.1_flash_nvfp4_dspark",
+    "muse_spark_open_nvfp4_agentx",
+    *GLM53_FLASH_NVFP4_MODELS,
+    *DEEPSEEK_V41_MODELS,
     *QWEN38_MTP_MODELS,
     "kimi_k2.5_fp4",
     "kimi_k3",
     "minimax_m3_fp4",
     "nemotron_3_super_120b_nvfp4",
     "nemotron_3_super_120b_nvfp4_mtp",
+    "nemotron_3_super_120b_fp8",
     "nemotron_3_ultra_550b_nvfp4",
-    "glm_5_fp8",
+    "glm_5.3_fp8",
+    "glm_5.3_flash_fp8",
     "minimax_m3_mxfp8",
     "qwen3.6_35b_a3b_fp4",
     "qwen3.6_35b_a3b_fp4_mtp",
+    "qwen3.8_27b",
+    "qwen3.8_27b_fp4",
+    "qwen3.8_flash_next_fp4",
+    "qwen3.8_flash_next_fp8",
     "nemotron_3_nano_omni_nvfp4",
     "nemotron_3_nano_omni_nvfp4_image",
     "nemotron_3.5_lightning_30b_nvfp4_mtp",
@@ -106,17 +151,29 @@ OPENAI_CHAT_BACKEND_MODELS = {
     "nemotron_3_nano_omni_nvfp4_image",
 }
 
-# Spec-dec models real dataset in serve perf tests.
+# Spec-dec models and their non-speculative controls use real text in serve tests.
 SPEC_DEC_REAL_DATASET_MODELS = {
+    **{
+        model: "cnn_dailymail"
+        for model in GLM53_FLASH_NVFP4_MODELS
+    },
+    **{
+        model: "cnn_dailymail"
+        for model in DEEPSEEK_V41_MODELS | QWEN38_MTP_MODELS
+    },
     "nemotron_3_super_120b_nvfp4_mtp": "cnn_dailymail",
     "nemotron_3.5_lightning_30b_nvfp4_mtp": "cnn_dailymail",
     "nemotron_3.5_lightning_30b_bf16_mtp": "cnn_dailymail",
+    "gpt_oss_120b_eagle3": "cnn_dailymail",
+    "qwen3.6_35b_a3b_fp4_mtp": "cnn_dailymail",
 }
 
 # All spec-decoding models (MTP, Eagle3, etc.). Used to skip --ignore-eos in
 # benchmark client commands and fixed sequence-length inference: forcing
 # generation past EOS produces unstable acceptance rates for spec-dec.
 SPEC_DEC_MODELS = {
+    "minimax_m3.1_flash_nvfp4_dspark",
+    "glm_5.3_flash_fp8_mtp",
     "deepseek_v4_pro_base_fp8",
     *QWEN38_MTP_MODELS,
     "qwen3_4b_eagle3",
@@ -162,15 +219,12 @@ def cpu_socket_count_gt_1():
 
 # A helper function to import allowed_configs.py.
 def import_allowed_perf_config():
-    if trt_environment:
-        from llm import allowed_configs
+    global ALLOWED_CONFIGS_CACHE
+    if ALLOWED_CONFIGS_CACHE is None:
+        import allowed_configs
+        ALLOWED_CONFIGS_CACHE = allowed_configs
     else:
-        global ALLOWED_CONFIGS_CACHE
-        if ALLOWED_CONFIGS_CACHE is None:
-            import allowed_configs
-            ALLOWED_CONFIGS_CACHE = allowed_configs
-        else:
-            allowed_configs = ALLOWED_CONFIGS_CACHE
+        allowed_configs = ALLOWED_CONFIGS_CACHE
     return allowed_configs
 
 
@@ -247,23 +301,28 @@ AGGR_SERVER_PERF_METRIC_LOG_QUERIES = {
     PerfMetricType.USER_THROUGHPUT:
     re.compile(r"User throughput \(tok\/s\):\s+(-?[\d\.]+)"),
     PerfMetricType.FIRST_TOKEN_TIME:
-    re.compile(r"Mean TTFT \(ms\):\s+(-?[\d\.]+)"),
+    re.compile(
+        r"Mean TTFT \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
     PerfMetricType.MEDIAN_FIRST_TOKEN_TIME:
-    re.compile(r"Median TTFT \(ms\):\s+(-?[\d\.]+)"),
+    re.compile(
+        r"Median TTFT \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
     PerfMetricType.P99_FIRST_TOKEN_TIME:
-    re.compile(r"P99 TTFT \(ms\):\s+(-?[\d\.]+)"),
+    re.compile(r"P99 TTFT \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
     PerfMetricType.INTER_TOKEN_TIME:
-    re.compile(r"Mean ITL \(ms\):\s+(-?[\d\.]+)"),
+    re.compile(r"Mean ITL \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
     PerfMetricType.MEDIAN_INTER_TOKEN_TIME:
-    re.compile(r"Median ITL \(ms\):\s+(-?[\d\.]+)"),
+    re.compile(
+        r"Median ITL \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
     PerfMetricType.P99_INTER_TOKEN_TIME:
-    re.compile(r"P99 ITL \(ms\):\s+(-?[\d\.]+)"),
+    re.compile(r"P99 ITL \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
     PerfMetricType.OUTPUT_TOKEN_TIME:
-    re.compile(r"Mean TPOT \(ms\):\s+(-?[\d\.]+)"),
+    re.compile(
+        r"Mean TPOT \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
     PerfMetricType.MEDIAN_OUTPUT_TOKEN_TIME:
-    re.compile(r"Median TPOT \(ms\):\s+(-?[\d\.]+)"),
+    re.compile(
+        r"Median TPOT \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
     PerfMetricType.P99_OUTPUT_TOKEN_TIME:
-    re.compile(r"P99 TPOT \(ms\):\s+(-?[\d\.]+)"),
+    re.compile(r"P99 TPOT \(ms\):\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)|N/A)[ \t]*$"),
     PerfMetricType.INFERENCE_TIME:
     re.compile(r"Mean E2EL \(ms\):\s+(-?[\d\.]+)"),
     PerfMetricType.MEDIAN_INFERENCE_TIME:
@@ -417,6 +476,26 @@ class PerfTestMetric(NamedTuple):
     cmd_idx: int
 
 
+# Test-name options also consumed by the launcher, with their YAML paths.
+_LAUNCH_OPTIONS = {
+    'maxbs': ('max_batch_size', 'max_batch_size'),
+    'maxnt': ('max_num_tokens', 'max_num_tokens'),
+    'tp': ('tp_size', 'tensor_parallel_size'),
+    'pp': ('pp_size', 'pipeline_parallel_size'),
+    'ep': ('ep_size', 'moe_expert_parallel_size'),
+    'kv_frac': ('kv_cache_free_gpu_mem_fraction',
+                'kv_cache_config.free_gpu_memory_fraction'),
+}
+
+
+def _launch_options_in(config: dict):
+    for option, (attribute, path) in _LAUNCH_OPTIONS.items():
+        parent, _, key = path.rpartition('.')
+        section = config.get(parent, {}) if parent else config
+        if section is not None and key in section:
+            yield option, attribute, section, key
+
+
 class PerfTestConfig:
     """
     Configurations defining the LLM perf test.
@@ -450,6 +529,8 @@ class PerfTestConfig:
         pp_size: int = 1,
         num_gpus: int = 1,
         moe_backend: str | None = None,
+        prefix_len: int = 0,
+        cfg_presets: str | None = None,
     ):
         # The model name.
         self.model_name = model_name
@@ -500,6 +581,11 @@ class PerfTestConfig:
         # Number of GPUs.
         self.num_gpus = num_gpus
         self.moe_backend = moe_backend
+        # Shared random prefix length (serve only), added in front of every prompt.
+        self.prefix_len = prefix_len
+        # "+"-joined presets with optional per-recipe field overrides.
+        self.cfg_presets = cfg_presets
+        self.explicit_options: set[str] = set()
 
     def to_string(self,
                   custom_server_name: str = None,
@@ -613,6 +699,12 @@ class PerfTestConfig:
         if self.moe_backend is not None:
             entries.append(f"moe:{self.moe_backend}")
 
+        if self.prefix_len > 0:
+            entries.append(f"prefix:{self.prefix_len}")
+
+        if self.cfg_presets is not None:
+            entries.append(f"cfg:{self.cfg_presets}")
+
         # Concatenate labels with "-".
         return "-".join(entries)
 
@@ -624,8 +716,15 @@ class PerfTestConfig:
         Populate the config properties given the test param string.
         """
 
-        # Extract configs from test param labels.
-        labels = test_param_labels.split("-")
+        # Keep hyphens in curated YAML filenames within the final cfg label.
+        case, separator, presets = test_param_labels.partition("-cfg:")
+        labels = case.split("-")
+        self.explicit_options = {
+            label.partition(':')[0]
+            for label in labels if ':' in label
+        }
+        if separator:
+            labels.append(f"cfg:{presets}")
 
         self.model_name = labels.pop(0)
 
@@ -720,12 +819,36 @@ class PerfTestConfig:
         if labels and labels[0].startswith("moe:"):
             self.moe_backend = labels.pop(0).removeprefix("moe:")
 
+        self.prefix_len = 0
+        if labels and labels[0].startswith("prefix:"):
+            self.prefix_len = int(labels.pop(0).removeprefix("prefix:"))
+
+        self.cfg_presets = None
+        if labels and labels[0].startswith("cfg:"):
+            self.cfg_presets = labels.pop(0).removeprefix("cfg:")
+
         assert len(
             labels
         ) == 0, f"Invalid test name! Some labels cannot be parsed: {labels}"
 
-        # Validate the parsed config.
+        supplied = self.explicit_options.copy()
+        if self.cfg_presets is not None:
+            for selection in self.cfg_presets.split("+"):
+                recipe = get_perf_config_preset(selection)
+                for option, attribute, section, key in _launch_options_in(
+                        recipe):
+                    if option not in self.explicit_options:
+                        setattr(self, attribute, section[key])
+                    supplied.add(option)
+
+        self._resolve_topology(supplied)
         self.validate()
+
+    def _resolve_topology(self, supplied: set[str]) -> None:
+        if 'gpus' not in supplied:
+            self.num_gpus = self.tp_size * self.pp_size
+        elif 'tp' not in supplied and self.pp_size > 0:
+            self.tp_size = self.num_gpus // self.pp_size
 
     def validate(self):
         """
@@ -760,6 +883,13 @@ class PerfTestConfig:
         VALID_KV_CACHE_DTYPES = ["auto", "fp8"]
         assert self.kv_cache_dtype in VALID_KV_CACHE_DTYPES, f"Invalid kv_cache_dtype {self.kv_cache_dtype}!"
 
+        if self.prefix_len > 0:
+            assert self.runtime == "serve", \
+                "prefix (shared random prompt prefix) requires the serve runtime!"
+            assert self.model_name not in SPEC_DEC_REAL_DATASET_MODELS \
+                and self.model_name not in SERVE_IMAGE_MODELS, \
+                "prefix applies only to the random text dataset!"
+
         # Validate quantization mode.
         if self.model_name in MODEL_PATH_DICT.keys():
             VALID_QUANTS = [
@@ -788,12 +918,7 @@ class PerfTestConfig:
         if self.pp_size > 1:
             assert self.model_name in MODEL_PATH_DICT.keys(
             ), f"Invalid model name for pp size {self.pp_size} test"
-        if self.num_gpus > 1 and self.tp_size == 1 and self.pp_size == 1:
-            self.tp_size = self.num_gpus
-
-        if self.tp_size > 1 or self.pp_size > 1 and self.num_gpus == 1:
-            self.num_gpus = self.tp_size * self.pp_size
-
+        assert self.tp_size > 0 and self.pp_size > 0, "TP and PP must be positive!"
         assert self.num_gpus == self.tp_size * self.pp_size, f"Num of GPU shall be equal to TP*PP: {self.num_gpus}, {self.tp_size}, {self.pp_size}"
         if self.gpu_weights_percent != -1:
             assert 0 <= self.gpu_weights_percent <= 1, f"Invalid gpu_weights_percent: {self.gpu_weights_percent}!"
@@ -801,7 +926,7 @@ class PerfTestConfig:
         if self.is_bert_like():
             assert len(self.output_lens
                        ) == 0, f"BERT-like models must not have output_lens!"
-        else:
+        elif self.model_name != "muse_spark_open_nvfp4_agentx":
             assert len(
                 self.output_lens
             ) > 0, f"GPT-like models and enc-dec models must have output_lens!"
@@ -912,7 +1037,7 @@ class PerfTestConfig:
             return None
 
         sequence_lengths = {
-            input_len + output_len
+            self.prefix_len + input_len + output_len
             for input_len, output_len in zip(
                 self.input_lens, self.output_lens, strict=True)
         }
@@ -949,6 +1074,27 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
     def get_test_name(self) -> str:
         return str(self._config)
 
+    def _get_kv_cache_free_gpu_mem_fraction(self,
+                                            fraction: float | None = None
+                                            ) -> float:
+        """Return the KV cache fraction, capped on H100 for known OOM cases.
+
+        The cap leaves the test name, and thus its perf history, unchanged.
+        """
+        if fraction is None:
+            fraction = self._config.kv_cache_free_gpu_mem_fraction
+        lens = list(zip(self._config.input_lens, self._config.output_lens))
+        cap = None
+        if len(lens) == 1:
+            cap = _H100_KV_CACHE_FRACTION_CAPS.get(
+                (self._config.model_name, *lens[0]))
+        if cap is not None and cap < fraction and any(
+                "H100" in gpu for gpu in get_gpu_device_list()):
+            print_info(f"Capping kv_cache_free_gpu_mem_fraction {fraction} -> "
+                       f"{cap} for {self.get_test_name()} on H100.")
+            return cap
+        return fraction
+
     def set_runtime_configs(self,
                             llm_root,
                             working_dir,
@@ -962,9 +1108,6 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         else:
             raise RuntimeError(f"Invalid runtime {self._config.runtime}.")
 
-        build_script = "trtllm-bench" if self._config.runtime == "bench" else None
-
-        self._build_script = build_script
         self._benchmark_script = benchmark_script
         self._working_dir = working_dir
         self._output_dir = output_dir
@@ -973,11 +1116,62 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         self._gpu_clock_lock = gpu_clock_lock
 
     def get_trtllm_bench_model(self):
-        return get_model_dir(self._config.model_name)
+        model_dir = get_model_dir(self._config.model_name)
+        if self._config.model_name == "glm_5.3_flash_nvfp4_mtp_bf16_kv":
+            return self._prepare_bf16_kv_checkpoint(model_dir)
+        return model_dir
+
+    def _prepare_bf16_kv_checkpoint(self, model_dir: str) -> str:
+        """Keep checkpoint weight quantization while disabling KV quantization.
+
+        The shared GLM export declares FP8 KV. The loader's ``auto`` preserves
+        that metadata and it rejects an explicit ``bfloat16`` override. Use a
+        workspace-local view with amended JSON metadata and symlinked weights.
+        """
+
+        def clear_kv_quantization(config: dict) -> None:
+            for key, value in config.items():
+                if key in {"kv_cache_quant_algo", "kv_cache_scheme"}:
+                    config[key] = None
+                elif isinstance(value, dict):
+                    clear_kv_quantization(value)
+                elif isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, dict):
+                            clear_kv_quantization(item)
+
+        checkpoint = os.path.join(self._get_engine_dir(), "bf16-kv-model")
+        os.makedirs(checkpoint, exist_ok=True)
+        for name in os.listdir(model_dir):
+            source = os.path.join(model_dir, name)
+            destination = os.path.join(checkpoint, name)
+            if name in {
+                    "config.json", "hf_quant_config.json", "quant_cfg.json"
+            }:
+                with open(source) as f:
+                    config = json.load(f)
+                if name == "config.json":
+                    dtype = config.get("dtype", config.get("torch_dtype"))
+                    if dtype not in {"bfloat16", "bf16"}:
+                        raise ValueError(
+                            "The GLM BF16-KV recipe requires a BF16 checkpoint; "
+                            f"found dtype={dtype!r}")
+                clear_kv_quantization(config)
+                with open(destination, "w") as f:
+                    json.dump(config, f)
+            elif not os.path.lexists(destination):
+                os.symlink(os.path.abspath(source), destination)
+        return checkpoint
 
     def _get_model_yaml_config(self) -> dict:
         config = get_model_yaml_config(self._config.to_string(),
                                        lora_dirs=self.lora_dirs)
+        for option, attribute, section, key in _launch_options_in(config):
+            if option in self._config.explicit_options:
+                section[key] = getattr(self._config, attribute)
+        if 'kv_cache_dtype' in self._config.explicit_options:
+            config.setdefault('kv_cache_config',
+                              {})['dtype'] = self._config.kv_cache_dtype
         if self._config.moe_backend is not None:
             config.setdefault('moe_config',
                               {})['backend'] = self._config.moe_backend
@@ -1025,8 +1219,8 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         elif self._config.model_name in HF_MODEL_PATH.keys():
             tokenizer_dir = HF_MODEL_PATH[self._config.model_name]
         else:
-            tokenizer_dir = os.path.join(llm_models_root(), "llama-models-v2",
-                                         "TinyLlama-1.1B-Chat-v1.0")
+            tokenizer_dir = os.path.join(llm_models_root(), "Qwen3",
+                                         "Qwen3-0.6B")
         if not os.path.exists(engine_dir):
             os.makedirs(engine_dir, exist_ok=True)
 
@@ -1086,7 +1280,7 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
             istdev = 0
             ostdev = 0
             dataset_path = os.path.join(engine_dir, "synthetic_data.json")
-            if self._build_script == 'trtllm-bench':
+            if self._config.runtime == "bench":
                 data_cmd += [
                     "trtllm-bench",
                     f"--model={tokenizer_dir}",
@@ -1104,10 +1298,33 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                 ]
             else:
                 raise RuntimeError(
-                    f"Unsupported build script {self._build_script} for "
+                    f"Unsupported runtime {self._config.runtime} for "
                     "dataset preparation.")
 
         return data_cmd
+
+    def _get_bench_warmup_requests(self) -> int:
+        """Return trtllm-bench's --warmup for this case, or 0 for its default.
+
+        trtllm-bench runs these requests in its own process before the measured
+        ones, at the same concurrency, and reports none of them. With the warmup
+        pass on, they are one wave of the measured traffic (see warmup_pass.py),
+        and never fewer than without it. They are drawn from the measured
+        dataset, though, so a case whose config reuses KV cache blocks keeps the
+        fewer requests it has without the pass: otherwise its measured requests
+        would hit the warmup's cached prefixes.
+        """
+        without_pass = 2 * self._config.num_gpus if self._config.num_gpus > 1 else 0
+        if not warmup_pass_enabled():
+            return without_pass
+        kv_cache_config = self._get_model_yaml_config().get(
+            'kv_cache_config') or {}
+        if kv_cache_config.get('enable_block_reuse'):
+            return without_pass
+        wave = one_wave_requests(self._config.concurrency,
+                                 self._config.num_reqs,
+                                 self._config.max_batch_size)
+        return max(without_pass or TRTLLM_BENCH_DEFAULT_WARMUP, wave)
 
     def get_trtllm_bench_command(self, engine_dir):
         model_dir = self.get_trtllm_bench_model()
@@ -1128,7 +1345,7 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
             f"--max_batch_size={self._config.max_batch_size}",
             f"--max_num_tokens={self._config.max_num_tokens}",
             f"--report_json={report_path}",
-            f"--kv_cache_free_gpu_mem_fraction={self._config.kv_cache_free_gpu_mem_fraction}",
+            f"--kv_cache_free_gpu_mem_fraction={self._get_kv_cache_free_gpu_mem_fraction()}",
         ]
         benchmark_cmd += [f"--backend={self._config.backend}"]
         if self._config.num_reqs > 0:
@@ -1143,8 +1360,9 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
             benchmark_cmd += [f"--pp={self._config.pp_size}"]
         if self._config.streaming == "streaming":
             benchmark_cmd += [f"--streaming"]
-        if self._config.num_gpus > 1:
-            benchmark_cmd += [f"--warmup={2 * self._config.num_gpus}"]
+        warmup_requests = self._get_bench_warmup_requests()
+        if warmup_requests:
+            benchmark_cmd += [f"--warmup={warmup_requests}"]
 
         # Add extra-llm-api-config.yml for the PyTorch backend.
         if self._config.backend == "pytorch":
@@ -1194,8 +1412,9 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         serve_config.setdefault('max_batch_size', self._config.max_batch_size)
         serve_config.setdefault('max_num_tokens', self._config.max_num_tokens)
         kv_cache_cfg = serve_config.setdefault('kv_cache_config', {})
-        kv_cache_cfg.setdefault('free_gpu_memory_fraction',
-                                self._config.kv_cache_free_gpu_mem_fraction)
+        fraction = self._get_kv_cache_free_gpu_mem_fraction(
+            kv_cache_cfg.get('free_gpu_memory_fraction'))
+        kv_cache_cfg['free_gpu_memory_fraction'] = fraction
         if self._config.tp_size > 1:
             serve_config.setdefault('tensor_parallel_size',
                                     self._config.tp_size)
@@ -1221,9 +1440,20 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
 
         return server_cmd
 
-    def generate_trtllm_custom_dataset(self, dst_dataset_path: str,
-                                       input_len: int, output_len: int,
-                                       dataset_source: str):
+    def generate_trtllm_custom_dataset(self,
+                                       dst_dataset_path: str,
+                                       input_len: int,
+                                       output_len: int,
+                                       dataset_source: str,
+                                       num_requests: Optional[int] = None,
+                                       skip_requests: int = 0):
+        """Write a real-text dataset with target-length prompts.
+
+        Args:
+            num_requests: Samples to write; the case's request count if None.
+            skip_requests: Leading usable articles to skip, so that another
+                file can hold prompts this one does not.
+        """
         # Currently only support cnn_dailymail dataset source.
         if dataset_source != "cnn_dailymail":
             raise ValueError(
@@ -1233,10 +1463,18 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         from transformers import AutoTokenizer
 
         model_dir = self.get_trtllm_bench_model()
-        tokenizer = AutoTokenizer.from_pretrained(
-            model_dir,
-            trust_remote_code=self._config.model_name
-            in TRUST_REMOTE_CODE_MODELS)
+        model_config = self._get_model_yaml_config()
+        custom_tokenizer = model_config.get('custom_tokenizer')
+        trust_remote_code = self._config.model_name in TRUST_REMOTE_CODE_MODELS
+        if custom_tokenizer:
+            from tensorrt_llm.tokenizer import load_custom_tokenizer
+            tokenizer = load_custom_tokenizer(
+                custom_tokenizer,
+                model_dir,
+                trust_remote_code=trust_remote_code)
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(
+                model_dir, trust_remote_code=trust_remote_code)
         dataset = load_dataset(os.path.join(llm_models_root(), "datasets",
                                             "cnn_dailymail"),
                                "3.0.0",
@@ -1246,8 +1484,9 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         if not os.path.exists(os.path.dirname(dst_dataset_path)):
             os.makedirs(os.path.dirname(dst_dataset_path), exist_ok=True)
 
-        num_reqs = self._config.num_reqs
+        num_reqs = self._config.num_reqs if num_requests is None else num_requests
         req_count = 0
+        num_skipped = 0
         with open(dst_dataset_path, "w", encoding="utf-8") as f:
             for req in dataset:
                 article = req.get("article")
@@ -1260,15 +1499,37 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                     if not prompt_ids:
                         continue
                     if len(prompt_ids) < input_len:
-                        # Keep strict fixed-length requests for perf coverage
-                        # by extending short real-dataset prompts.
+                        # Extend short articles to the target token-ID length.
                         repeats = (input_len + len(prompt_ids) -
                                    1) // len(prompt_ids)
                         prompt_ids = (prompt_ids * repeats)[:input_len]
                     elif len(prompt_ids) > input_len:
                         prompt_ids = prompt_ids[:input_len]
+                if num_skipped < skip_requests:
+                    num_skipped += 1
+                    continue
                 prompt_text = tokenizer.decode(prompt_ids,
                                                skip_special_tokens=False)
+                if self._config.model_name in DEEPSEEK_V41_MODELS:
+                    prompt_text = tokenizer.apply_chat_template(
+                        [{
+                            "role": "user",
+                            "content": prompt_text
+                        }],
+                        tokenize=False,
+                        enable_thinking=False,
+                        add_generation_prompt=True,
+                    )
+
+                # Count the final text after decoding and any template rendering.
+                prompt_ids = tokenizer.encode(prompt_text,
+                                              add_special_tokens=False)
+                if self._config.model_name in DEEPSEEK_V41_MODELS:
+                    max_seq_len = model_config['max_seq_len']
+                    if len(prompt_ids) + output_len > max_seq_len:
+                        raise ValueError(
+                            "Rendered V4.1 prompt and output cap exceed max_seq_len"
+                        )
 
                 sample = {
                     "input": {
@@ -1291,7 +1552,7 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                     break
 
         if req_count < num_reqs:
-            raise ValueError(
+            raise NotEnoughSamplesError(
                 f"Cannot sample enough requests from cnn_dailymail: requested={num_reqs}, sampled={req_count}"
             )
         print_info(f"Generated {req_count} samples from {dataset_source} to "
@@ -1303,6 +1564,28 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                                         output_len,
                                         real_dataset_path: str = ""):
         model_dir = self.get_trtllm_bench_model()
+        if self._config.model_name == "muse_spark_open_nvfp4_agentx":
+            return [
+                "env",
+                "AGENTX_DURATION=3600",
+                # Cover warmup, benchmark grace, and dataset preparation.
+                "AGENTX_TIMEOUT_GRACE=2400",
+                "AGENTX_MAX_CTX=1048576",
+                "AGENTX_WARMUP_PER_LANE=10",
+                "AGENTX_EXTRA_ARGS=--benchmark-grace-period 30 "
+                "--warmup-grace-period 1800 --num-dataset-entries 393",
+                "python",
+                os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "agentx_client.py"),
+                "--model",
+                model_dir,
+                "--concurrency",
+                str(self._config.concurrency),
+                "--dataset",
+                "semianalysis_cc_traces_weka_062126",
+                "--artifact-dir",
+                os.path.join(self._output_dir, "agentx"),
+            ]
         client_cmd = [
             "python",
             "-m",
@@ -1318,6 +1601,18 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
             "--percentile-metrics",
             "ttft,tpot,itl,e2el",
         ]
+        custom_tokenizer = self._get_model_yaml_config().get('custom_tokenizer')
+        if custom_tokenizer:
+            client_cmd += ["--custom-tokenizer", custom_tokenizer]
+        if self._config.model_name in DEEPSEEK_V41_MODELS:
+            client_cmd += [
+                "--save-result",
+                "--save-detailed",
+                "--result-dir",
+                engine_dir,
+                "--result-filename",
+                f"result_{input_len}_{output_len}.json",
+            ]
         # --ignore-eos must be off for spec-decoding models: forcing generation
         # past EOS produces unstable acceptance rates.
         if self._config.model_name not in SPEC_DEC_MODELS:
@@ -1363,6 +1658,11 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                 "--random-range-ratio",
                 "0.0",
             ]
+            if self._config.prefix_len > 0:
+                client_cmd += [
+                    "--random-prefix-len",
+                    str(self._config.prefix_len)
+                ]
         if self._config.concurrency != -1:
             client_cmd += ["--max-concurrency", str(self._config.concurrency)]
         if self._config.streaming == "streaming":
@@ -1373,7 +1673,57 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
             client_cmd += ["--trust-remote-code"]
         return client_cmd
 
+    def _get_serve_warmup_pass(self, engine_dir: str, input_len: int,
+                               output_len: int,
+                               client_cmd: List[str]) -> Optional[WarmupPass]:
+        """Return the warmup pass before a serve client, or None; see warmup_pass.py.
+
+        A real-text client gets a prompt file of its own, with the articles
+        after the measured ones. The measured file holds exactly the measured
+        prompts, so another shuffle of it would resend them, and KV cache block
+        reuse would then serve their prefixes to the measured requests. If the
+        source has no articles to spare, the client gets no pass.
+        """
+        if self._config.model_name == "muse_spark_open_nvfp4_agentx":
+            # AgentX owns the scenario warmup and measured duration.
+            return None
+        if not warmup_pass_enabled():
+            return None
+        num_requests = one_wave_requests(self._config.concurrency,
+                                         self._config.num_reqs,
+                                         self._config.max_batch_size)
+        if num_requests < 1:
+            return None
+        dataset_source = SPEC_DEC_REAL_DATASET_MODELS.get(
+            self._config.model_name)
+        if dataset_source is not None:
+            warmup_dataset_path = os.path.join(
+                engine_dir,
+                f"dataset_custom_{input_len}_{output_len}_warmup_pass.jsonl")
+            try:
+                self.generate_trtllm_custom_dataset(
+                    warmup_dataset_path,
+                    input_len,
+                    output_len,
+                    dataset_source=dataset_source,
+                    num_requests=num_requests,
+                    skip_requests=self._config.num_reqs)
+            except NotEnoughSamplesError as error:
+                print_warning(
+                    f"Warmup pass: none for this client, since {dataset_source} "
+                    f"has no {num_requests} articles to spare after the "
+                    f"{self._config.num_reqs} measured ones: {error}")
+                return None
+            client_cmd = self.get_trtllm_serve_client_command(
+                engine_dir,
+                input_len,
+                output_len,
+                real_dataset_path=warmup_dataset_path)
+        return WarmupPass(build_warmup_pass_cmd(client_cmd, num_requests),
+                          num_requests)
+
     def get_commands(self):
+        """Build performance commands with per-case server log storage."""
         num_gpus = self._config.num_gpus
 
         if is_windows() and num_gpus > 1:
@@ -1385,10 +1735,12 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         if self._config.runtime == "serve":
             server_cmd = self.get_trtllm_serve_server_command(engine_dir)
             client_cmds = []
+            warmup_passes = []
             data_cmds = []
             for bs in self._config.batch_sizes:
                 for len_idx, input_len in enumerate(self._config.input_lens):
-                    output_len = self._config.output_lens[len_idx]
+                    output_len = (self._config.output_lens[len_idx]
+                                  if self._config.output_lens else None)
                     real_dataset_path = ""
                     if self._config.model_name in SPEC_DEC_REAL_DATASET_MODELS:
                         dataset_source = SPEC_DEC_REAL_DATASET_MODELS[
@@ -1410,6 +1762,9 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                         output_len,
                         real_dataset_path=real_dataset_path)
                     client_cmds.append(client_cmd)
+                    warmup_passes.append(
+                        self._get_serve_warmup_pass(engine_dir, input_len,
+                                                    output_len, client_cmd))
             server_env = os.environ.copy()
             if self._config.model_name.startswith("qwen3.8_flash_next_"):
                 server_env["TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD"] = "1"
@@ -1417,22 +1772,65 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                 server_env["TLLM_ALLOW_LONG_MAX_MODEL_LEN"] = "1"
             if self._config.model_name in KIMI_K3_MODELS:
                 server_env.update(KIMI_K3_SERVER_ENV)
-            if self._config.model_name in QWEN38_MTP_MODELS:
+            if self._config.model_name in DEEPSEEK_V41_MODELS:
+                # Compare real acceptance with the same bounded-replay policy.
+                server_env = {
+                    name: value
+                    for name, value in server_env.items()
+                    if not name.startswith("TRTLLM_V41_")
+                }
+                server_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS",
+                               None)
+                server_env["TRTLLM_V41_DECODER_BOUNDED_REPLAY"] = "1"
+            if self._config.model_name in {
+                    "kimi_k3_nvfp4_dep8",
+                    "glm_5.3_flash_nvfp4_mtp_bf16_kv",
+                    "minimax_m3.1_flash_nvfp4",
+                    "minimax_m3.1_flash_nvfp4_dspark",
+                    "muse_spark_open_nvfp4_agentx",
+            }:
+                server_timeout = 5400
+            elif self._config.model_name in QWEN38_MTP_MODELS:
                 server_timeout = 5400
             elif self._config.model_name in NEMOTRON_SUPER_MODELS:
                 server_timeout = 3600
             elif self._config.model_name in KIMI_K3_MODELS:
                 server_timeout = 5400
+            elif self._config.model_name in DEEPSEEK_V41_MODELS:
+                server_timeout = 3600
+            elif self._config.model_name == "deepseek_v4_pro_base_fp8":
+                # Allow time for model loading and executor warmup.
+                server_timeout = 1800
             elif self._config.model_name == "minimax_m3_fp4":
                 # Cold MSA JIT compilation can exceed the default 10 minutes.
                 server_timeout = 1800
+            elif self._config.model_name == "glm_5.3_fp8":
+                # Allow time for checkpoint loading and cold executor warmup.
+                server_timeout = 1800
+            elif self._config.model_name == "muse_spark_open_nvfp4":
+                # Allow time for NVFP4 checkpoint loading and executor warmup.
+                server_timeout = 3600
+            elif self._config.model_name in {
+                    "glm_5.3_flash_fp8",
+                    "glm_5.3_flash_fp8_mtp",
+                    *GLM53_FLASH_NVFP4_MODELS,
+            }:
+                # Weight loading and executor warmup can exceed 10 minutes.
+                server_timeout = 3600
             else:
                 server_timeout = 600
+            server_log_dir = None
+            if self._output_dir is not None:
+                server_log_dir = os.path.abspath(
+                    os.path.join(self._output_dir, "detailed_results",
+                                 os.path.basename(engine_dir)))
             return PerfServeScriptTestCmds(server_cmd=server_cmd,
                                            client_cmds=client_cmds,
                                            data_cmds=data_cmds,
                                            server_env=server_env,
-                                           server_timeout=server_timeout)
+                                           server_timeout=server_timeout,
+                                           warmup_passes=warmup_passes,
+                                           server_log_dir=server_log_dir)
 
         # PyTorch loads model checkpoints directly.
         build_cmd = []
@@ -1468,15 +1866,12 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                         mpi_cmd.extend(["-x", var])
                 mpi_cmd.append("trtllm-llmapi-launch")
 
-        if self._build_script == "trtllm-bench":
-            return PerfBenchScriptTestCmds(data_cmds, build_cmd, benchmark_cmds,
-                                           mpi_cmd)
-        else:
-            pytest.skip("only support trtllm-bench and serve runtime")
+        return PerfBenchScriptTestCmds(data_cmds, build_cmd, benchmark_cmds,
+                                       mpi_cmd)
 
-    def get_perf_result(self, outputs: Dict[int, str]) -> float:
+    def get_perf_result(self, outputs: Dict[int, str]) -> float | None:
         """
-        Get perf metric result from test output logs.
+        Get a measured value, or None for an explicitly unavailable metric.
         """
         metric = self._current_metric
         cmd_idx = metric.cmd_idx
@@ -1496,6 +1891,7 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
             for line in outputs[cmd_idx].split("\n")
         ]
         metric_values = []
+        unavailable = False
         for match in regex_matches:
             if match:
                 # Handle multiple capture groups - use the first non-None group
@@ -1504,18 +1900,19 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                     if match.group(i) is not None:
                         value = match.group(i)
                         break
-                if value is not None:
+                if value == "N/A":
+                    unavailable = True
+                elif value is not None:
                     metric_values.append(float(value))
 
-        if len(metric_values) == 0:
-            if self._build_script == "trtllm-bench" and self._config.num_gpus > 1 and metric.metric_type == PerfMetricType.BUILD_TIME:
-                print_info("skip building process for multi-gpu test"
-                           )  #https://nvbugspro.nvidia.com/bug/5210111
-                metric_values = [0.0]
-            else:
-                raise RuntimeError(
-                    f"Cannot find perf result for {metric_name} from perf script logs!"
-                )
+        if not metric_values and unavailable:
+            print_info(f"Metric {metric_name} is N/A; skip recording it.")
+            return None
+
+        if not metric_values:
+            raise RuntimeError(
+                f"Cannot find perf result for {metric_name} from perf script logs!"
+            )
 
         if metric.metric_type in BUILDER_METRICS and metric.metric_type != PerfMetricType.ENGINE_SIZE:
             # For enc-dec models, there are 2 builder perf metrics, we add them up.
@@ -1542,7 +1939,7 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
                     f"Combining up enc builder_perf {enc_metrics} and dec builder_perf {dec_metrics} to {metric_values}."
                 )
             # For other models, builder metric should equal # gpus.
-            elif self._build_script != "trtllm-build" and self._build_script != "trtllm-bench":
+            elif self._config.runtime != "bench":
                 assert len(
                     metric_values
                 ) == num_gpus, f"num of metrics: {len(metric_values)} should match num_gpus: {num_gpus}"
@@ -1580,6 +1977,7 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         outputs = {}
         result_states = {}
         errors = []
+        copy_error = None
 
         if self._config.runtime == 'bench':
             print_info(f"Running command for generating dataset")
@@ -1646,7 +2044,24 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
             if isinstance(commands, PerfServeScriptTestCmds):
                 print_info("Stopping serve server")
                 commands.stop_server()
-            shutil.rmtree(self._get_engine_dir(), ignore_errors=True)
+            engine_dir = self._get_engine_dir()
+            if (self._config.model_name in DEEPSEEK_V41_MODELS
+                    and os.path.isdir(engine_dir)):
+                # Preserve raw results, prompts and config before workspace cleanup.
+                result_dir = os.path.join(output_dir, "detailed_results",
+                                          os.path.basename(engine_dir))
+                try:
+                    shutil.copytree(engine_dir, result_dir, dirs_exist_ok=True)
+                except OSError as error:
+                    copy_error = error
+                    print_warning(
+                        f"Failed to preserve detailed results in {result_dir}: {error}"
+                    )
+            if copy_error is None:
+                shutil.rmtree(engine_dir, ignore_errors=True)
+
+        if copy_error is not None:
+            errors.append(copy_error)
 
         def add_myelin_time_pass_to(input_env):
             time_pass_flag = r" -time_pass=on"
@@ -1659,7 +2074,8 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         llm_venv._new_env["__LUNOWUD"] = old_llm_venv
 
         # Check if any commands failed.
-        if not all([result_states[idx] == "valid" for idx in result_states]):
+        if errors or not all(
+            [result_states[idx] == "valid" for idx in result_states]):
             # If there is only one error, throw it directly.
             if len(errors) == 1:
                 raise errors[0]
@@ -1729,8 +2145,8 @@ class MultiMetricPerfTest(AbstractPerfScriptTestClass):
         for bs in self._config.batch_sizes:
             for len_idx, input_len in enumerate(self._config.input_lens):
                 cmd_idx += 1
-                output_len = None if self._config.is_bert_like(
-                ) else self._config.output_lens[len_idx]
+                output_len = (self._config.output_lens[len_idx]
+                              if self._config.output_lens else None)
 
                 # Get list of metrics depending on config.
                 if self._config.runtime == "serve":

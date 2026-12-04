@@ -131,6 +131,7 @@ __device__ __forceinline__ void storeHeadElements(
     }
     else
     {
+        static_assert(std::is_same_v<OutT, __nv_fp8_e4m3>, "Unsupported output type for fused QK norm RoPE");
         static_assert(numElemsPerThread % 2 == 0, "FP8 store expects an even element count per thread");
 #pragma unroll
         for (int i = 0; i < numElemsPerThread; i += 2)
@@ -197,58 +198,24 @@ __device__ __forceinline__ uint16_t quantizeMinimaxM3Fp4x4(
     return static_cast<uint16_t>(fp32_vec_to_e2m1(quantValues));
 }
 
-// Perform per-head QK Norm and RoPE in a single kernel, reading a 16-bit input and
-// writing to a (possibly different-dtype) output buffer.
+// Perform QK Norm and RoPE of one head of one token, reading an FP16 or BF16 input and
+// writing to a (possibly different-dtype) output buffer. The 32 threads of a warp
+// process the head: vec holds this thread's input elements of the head, and
+// cos_vals/sin_vals the RoPE cos/sin of these elements for the token.
+// localHeadIdx: Q heads, then K heads, then V heads of the token.
 // head_dim: the dimension of each head
 // interleave: interleave=!is_neox.
-// OutT: output element type (__nv_bfloat16, half or __nv_fp8_e4m3).
-template <typename InT, int head_dim, bool interleave, typename OutT>
-__global__ void fusedQKNormRopeKernel(
-    InT const* qkv_in,       // Combined QKV input [num_tokens, (num_heads_q+num_heads_k+num_heads_v)*head_dim]
-    OutT* qkv_out,           // Output buffer, same layout as qkv_in
-    int const num_heads_q,   // Number of query heads
-    int const num_heads_k,   // Number of key heads
-    int const num_heads_v,   // Number of value heads
-    bool const process_v,    // Whether to copy-cast V heads into qkv_out
-    int const rotary_dim,    // Dimension for RoPE
-    float const eps,         // Epsilon for RMS normalization
-    InT const* q_weight,     // RMSNorm weights for query
-    InT const* k_weight,     // RMSNorm weights for key
-    float const base,        // Base for RoPE computation
-    int const* position_ids, // Position IDs for RoPE
-    int const num_tokens,    // Number of tokens
-    // parameters for yarn
-    float factor, // factor in rope_scaling in config.json. When it is not 1.0, it means the model is using yarn.
-    float low,    // threshold for high frequency
-    float high,   // threshold for low frequency
-    float attention_factor, // attention_factor applied on cos and sin
-    // stop of parameters for yarn
-    bool is_qk_norm, // Whether to apply QK norm
-    bool use_gemma,  // Whether QK norm uses Gemma-style RMSNorm (scale by (1 + weight))
-    // parameters for interleaved mRoPE (use_mrope=false -> plain RoPE, single position per token)
-    bool use_mrope,     // Whether to use interleaved mRoPE position selection
-    int mrope_section1, // mrope_section[1] (height); section 0 (temporal) is implied
-    int mrope_section2  // mrope_section[2] (width)
-)
+// OutT: output element type (half, __nv_bfloat16 or __nv_fp8_e4m3).
+template <typename InT, int head_dim, bool interleave, typename OutT, typename vec_T>
+__device__ __forceinline__ void fusedQKNormRopeHead(vec_T vec, OutT* qkv_out, int const num_heads_q,
+    int const num_heads_k, int const num_heads_v, int const rotary_dim, float const eps, InT const* q_weight,
+    InT const* k_weight, float const attention_factor, bool const is_qk_norm, bool const use_gemma, int const tokenIdx,
+    int const localHeadIdx, float const (&cos_vals)[head_dim / 32], float const (&sin_vals)[head_dim / 32])
 {
-    int const warpsPerBlock = blockDim.x / 32;
-    int const warpId = threadIdx.x / 32;
     int const laneId = threadIdx.x % 32;
-
-    // Calculate global warp index to determine which head/token this warp processes
-    int const globalWarpIdx = blockIdx.x * warpsPerBlock + warpId;
 
     // Total number of attention heads (Q and K)
     int const total_qk_heads = num_heads_q + num_heads_k;
-    int const total_proc_heads = total_qk_heads + (process_v ? num_heads_v : 0);
-
-    // Determine which token and head this warp processes
-    int const tokenIdx = globalWarpIdx / total_proc_heads;
-    int const localHeadIdx = globalWarpIdx % total_proc_heads;
-
-    // Skip if this warp is assigned beyond the number of tokens
-    if (tokenIdx >= num_tokens)
-        return;
 
     bool const isQ = localHeadIdx < num_heads_q;
     bool const isV = localHeadIdx >= total_qk_heads;
@@ -273,15 +240,17 @@ __global__ void fusedQKNormRopeKernel(
     int const num_heads = num_heads_q + num_heads_k + num_heads_v;
 
     static_assert(head_dim % (32 * 2) == 0,
-        "head_dim must be divisible by 64 (each warp processes one head, and each thread gets even number of "
-        "elements)");
+        "head_dim must be divisible by 64 (the 32 threads of a warp process a head, and each thread gets even number "
+        "of elements)");
     constexpr int numElemsPerThread = head_dim / 32;
     float elements[numElemsPerThread];
     constexpr int elemSizeBytes = numElemsPerThread * sizeof(InT);
     static_assert(elemSizeBytes % 4 == 0, "numSizeBytes must be a multiple of 4");
     constexpr int vecSize = elemSizeBytes / 4; // Use packed_as<uint, vecSize> to perform loading/saving.
-    using vec_T = typename tensorrt_llm::common::packed_as<uint, vecSize>::type;
-    using PackedType = typename FusedQKNormRopeTypeTraits<InT>::PackedType;
+    static_assert(sizeof(vec_T) == elemSizeBytes, "vec_T must hold this thread's elements of the head");
+
+    using Traits = FusedQKNormRopeTypeTraits<InT>;
+    using PackedType = typename Traits::PackedType;
     static_assert(sizeof(PackedType) == sizeof(uint));
 
     int const offsetWarp = tokenIdx * num_heads * head_dim + segStart + headIdx * head_dim;
@@ -292,12 +261,11 @@ __global__ void fusedQKNormRopeKernel(
 
     // Load.
     {
-        vec_T vec = *reinterpret_cast<vec_T const*>(&qkv_in[offsetThread]);
 #pragma unroll
         for (int i = 0; i < vecSize; i++)
         {
-            float2 vals = FusedQKNormRopeTypeTraits<InT>::toFloat2(
-                *reinterpret_cast<PackedType*>(reinterpret_cast<uint*>(&vec) + i));
+            float2 vals
+                = Traits::toFloat2(*reinterpret_cast<PackedType const*>(reinterpret_cast<uint const*>(&vec) + i));
             sumOfSquares += vals.x * vals.x;
             sumOfSquares += vals.y * vals.y;
 
@@ -325,35 +293,16 @@ __global__ void fusedQKNormRopeKernel(
         for (int i = 0; i < numElemsPerThread; i++)
         {
             int dim = laneId * numElemsPerThread + i;
-            float weight = isQ ? FusedQKNormRopeTypeTraits<InT>::toFloat(q_weight[dim])
-                               : FusedQKNormRopeTypeTraits<InT>::toFloat(k_weight[dim]);
+            float weight = Traits::toFloat(isQ ? q_weight[dim] : k_weight[dim]);
             // Gemma RMSNorm scales by (1 + weight); standard RMSNorm scales by weight.
             elements[i] *= rms_rcp * (use_gemma ? (1.0f + weight) : weight);
         }
     }
     // Apply RoPE to normalized elements
     float elements2[numElemsPerThread]; // Additional buffer required for RoPE.
-    float cos_vals[numElemsPerThread];
-    float sin_vals[numElemsPerThread];
-
-    // pos_id is selected per rotary half-dim (interleaved mRoPE); for plain RoPE
-    // selectMRopePosId always returns position_ids[tokenIdx].
-
-    // Hoist log2(base) and the loop-invariant constants out of the per-thread
-    // per-elem loop. powf(base, -2*hd/rd) == exp2f(-2*hd/rd * log2(base)); base
-    // and rotary_dim are kernel-uniform, so one MUFU.LG2 per warp instead of
-    // one per (thread, iter). Uses the fast __log2f intrinsic (a few ULPs of
-    // error, absorbed by bf16 downcast at store time).
-    float const neg2_log2base_over_rd = -2.0f * __log2f(base) / static_cast<float>(rotary_dim);
-    // rotary_dim is even by contract; when it's also a power of 2 (always in
-    // practice — 64/128/256) '% rotary_dim' becomes '& (rotary_dim - 1)'.
-    // The bool is warp-uniform → predicated select, no branch divergence.
-    int const rd_mask = rotary_dim - 1;
-    bool const rd_is_pow2 = ((rotary_dim & rd_mask) == 0);
-    // TODO: cos sin calculation could be halved.
     if constexpr (interleave)
     {
-        // Perform interleaving. Fill cos_vals and sin_vals.
+        // Perform interleaving.
         for (int i = 0; i < numElemsPerThread; i++)
         {
             if (i % 2 == 0)
@@ -364,33 +313,6 @@ __global__ void fusedQKNormRopeKernel(
             {
                 elements2[i] = elements[i - 1];
             }
-
-            int dim_idx = laneId * numElemsPerThread + i;
-            int half_dim = dim_idx / 2;
-            float freq = exp2f(static_cast<float>(half_dim) * neg2_log2base_over_rd);
-
-            if (factor != 1.0f)
-            {
-                float inv_freq_extrapolation = freq;
-                float inv_freq_interpolation = freq / factor;
-
-                // linear_ramp_factor
-                if (fabsf(low - high) <= 1e-6f)
-                {
-                    high += 0.001; // Prevent singularity
-                }
-                float linear_func = (static_cast<float>(half_dim) - low) / (high - low);
-                // clamp linear_func to [0.0f, 1.0f]
-                float ramp_func = fmin(fmax(linear_func, 0.0f), 1.0f);
-                float inv_freq_extrapolation_factor = 1.0f - ramp_func;
-                freq = inv_freq_interpolation * (1.0f - inv_freq_extrapolation_factor)
-                    + inv_freq_extrapolation * inv_freq_extrapolation_factor;
-            }
-
-            float pos_id = selectMRopePosId(
-                position_ids, tokenIdx, num_tokens, half_dim, use_mrope, mrope_section1, mrope_section2);
-            float theta = pos_id * freq;
-            __sincosf(theta, &sin_vals[i], &cos_vals[i]);
         }
     }
     else
@@ -398,7 +320,7 @@ __global__ void fusedQKNormRopeKernel(
         // Before data exchange with in warp, we need to sync.
         __syncwarp();
         int pairOffset = (rotary_dim / 2) / numElemsPerThread;
-        // Get the data from the other half of the warp. Fill cos_vals and sin_vals.
+        // Get the data from the other half of the warp.
         for (int i = 0; i < numElemsPerThread; i++)
         {
             elements2[i] = __shfl_xor_sync(0xffffffff, elements[i], pairOffset);
@@ -406,34 +328,6 @@ __global__ void fusedQKNormRopeKernel(
             {
                 elements2[i] = -elements2[i];
             }
-
-            int dim_idx = laneId * numElemsPerThread + i;
-            dim_idx = rd_is_pow2 ? ((dim_idx * 2) & rd_mask) : ((dim_idx * 2) % rotary_dim);
-            int half_dim = dim_idx / 2;
-            float freq = exp2f(static_cast<float>(half_dim) * neg2_log2base_over_rd);
-
-            if (factor != 1.0f)
-            {
-                float inv_freq_extrapolation = freq;
-                float inv_freq_interpolation = freq / factor;
-
-                // linear_ramp_factor
-                if (fabsf(low - high) <= 1e-6f)
-                {
-                    high += 0.001; // Prevent singularity
-                }
-                float linear_func = (static_cast<float>(half_dim) - low) / (high - low);
-                // clamp linear_func to [0.0f, 1.0f]
-                float ramp_func = fmin(fmax(linear_func, 0.0f), 1.0f);
-                float inv_freq_extrapolation_factor = 1.0f - ramp_func;
-                freq = inv_freq_interpolation * (1.0f - inv_freq_extrapolation_factor)
-                    + inv_freq_extrapolation * inv_freq_extrapolation_factor;
-            }
-
-            float pos_id = selectMRopePosId(
-                position_ids, tokenIdx, num_tokens, half_dim, use_mrope, mrope_section1, mrope_section2);
-            float theta = pos_id * freq;
-            __sincosf(theta, &sin_vals[i], &cos_vals[i]);
         }
         // __shfl_xor_sync does not provide memfence. Need to sync again.
         __syncwarp();
@@ -462,6 +356,145 @@ __global__ void fusedQKNormRopeKernel(
 
     // Store.
     storeHeadElements<OutT, numElemsPerThread, vecSize>(qkv_out, offsetThread, elements);
+}
+
+// Perform per-head QK Norm and RoPE in a single kernel, reading an FP16 or BF16 input and
+// writing to a (possibly different-dtype) output buffer.
+// Each warp processes heads_per_warp consecutive heads of one token. The RoPE
+// cos/sin of a thread's elements depend only on the token, so they are computed
+// once per warp and reused for every head the warp processes.
+// head_dim: the dimension of each head
+// interleave: interleave=!is_neox.
+// OutT: output element type (half, __nv_bfloat16 or __nv_fp8_e4m3).
+template <typename InT, int head_dim, bool interleave, typename OutT>
+__global__ void fusedQKNormRopeKernel(
+    InT const* qkv_in,       // Combined QKV input [num_tokens, (num_heads_q+num_heads_k+num_heads_v)*head_dim]
+    OutT* qkv_out,           // Output buffer, same layout as qkv_in
+    int const num_heads_q,   // Number of query heads
+    int const num_heads_k,   // Number of key heads
+    int const num_heads_v,   // Number of value heads
+    bool const process_v,    // Whether to copy-cast V heads into qkv_out
+    int const rotary_dim,    // Dimension for RoPE
+    float const eps,         // Epsilon for RMS normalization
+    InT const* q_weight,     // RMSNorm weights for query
+    InT const* k_weight,     // RMSNorm weights for key
+    float const base,        // Base for RoPE computation
+    int const* position_ids, // Position IDs for RoPE
+    int const num_tokens,    // Number of tokens
+    // parameters for yarn
+    float factor, // factor in rope_scaling in config.json. When it is not 1.0, it means the model is using yarn.
+    float low,    // threshold for high frequency
+    float high,   // threshold for low frequency
+    float attention_factor, // attention_factor applied on cos and sin
+    // stop of parameters for yarn
+    bool is_qk_norm, // Whether to apply QK norm
+    bool use_gemma,  // Whether QK norm uses Gemma-style RMSNorm (scale by (1 + weight))
+    // parameters for interleaved mRoPE (use_mrope=false -> plain RoPE, single position per token)
+    bool use_mrope,           // Whether to use interleaved mRoPE position selection
+    int mrope_section1,       // mrope_section[1] (height); section 0 (temporal) is implied
+    int mrope_section2,       // mrope_section[2] (width)
+    int const heads_per_warp, // Number of consecutive heads of one token processed by each warp
+    int const warps_per_token // ceil((num_heads_q + num_heads_k + (process_v ? num_heads_v : 0)) / heads_per_warp)
+)
+{
+    int const warpsPerBlock = blockDim.x / 32;
+    int const warpId = threadIdx.x / 32;
+    int const laneId = threadIdx.x % 32;
+
+    // Calculate global warp index to determine which heads/token this warp processes
+    int const globalWarpIdx = blockIdx.x * warpsPerBlock + warpId;
+
+    // Total number of attention heads (Q and K)
+    int const total_qk_heads = num_heads_q + num_heads_k;
+    int const total_proc_heads = total_qk_heads + (process_v ? num_heads_v : 0);
+
+    // Determine which token and heads this warp processes
+    int const tokenIdx = globalWarpIdx / warps_per_token;
+    int const firstHeadIdx = (globalWarpIdx - tokenIdx * warps_per_token) * heads_per_warp;
+
+    // Skip if this warp is assigned beyond the number of tokens
+    if (tokenIdx >= num_tokens)
+        return;
+
+    int const endHeadIdx = min(firstHeadIdx + heads_per_warp, total_proc_heads);
+    int const num_heads = num_heads_q + num_heads_k + num_heads_v;
+
+    constexpr int numElemsPerThread = head_dim / 32;
+    using vec_T = typename tensorrt_llm::common::packed_as<uint, numElemsPerThread * sizeof(InT) / 4>::type;
+
+    // Offset of this thread's elements of head 0 of the token; head h starts h * head_dim further.
+    int const offsetHead0 = tokenIdx * num_heads * head_dim + laneId * numElemsPerThread;
+
+    // Issue the first head's load before the RoPE math so that both overlap.
+    vec_T vec = *reinterpret_cast<vec_T const*>(&qkv_in[offsetHead0 + firstHeadIdx * head_dim]);
+
+    // RoPE cos/sin of this thread's elements, shared by all Q and K heads of the token.
+    float cos_vals[numElemsPerThread];
+    float sin_vals[numElemsPerThread];
+    if (firstHeadIdx < total_qk_heads)
+    {
+        // pos_id is selected per rotary half-dim (interleaved mRoPE); for plain RoPE
+        // selectMRopePosId always returns position_ids[tokenIdx].
+
+        // Hoist log2(base) and the loop-invariant constants out of the per-thread
+        // per-elem loop. powf(base, -2*hd/rd) == exp2f(-2*hd/rd * log2(base)); base
+        // and rotary_dim are kernel-uniform, so one MUFU.LG2 per warp instead of
+        // one per (thread, iter). Uses the fast __log2f intrinsic (a few ULPs of
+        // error, absorbed by bf16 downcast at store time).
+        float const neg2_log2base_over_rd = -2.0f * __log2f(base) / static_cast<float>(rotary_dim);
+        // rotary_dim is even by contract; when it's also a power of 2 (always in
+        // practice — 64/128/256) '% rotary_dim' becomes '& (rotary_dim - 1)'.
+        // The bool is warp-uniform → predicated select, no branch divergence.
+        int const rd_mask = rotary_dim - 1;
+        bool const rd_is_pow2 = ((rotary_dim & rd_mask) == 0);
+        for (int i = 0; i < numElemsPerThread; i++)
+        {
+            int dim_idx = laneId * numElemsPerThread + i;
+            if constexpr (!interleave)
+            {
+                dim_idx = rd_is_pow2 ? ((dim_idx * 2) & rd_mask) : ((dim_idx * 2) % rotary_dim);
+            }
+            int half_dim = dim_idx / 2;
+            float freq = exp2f(static_cast<float>(half_dim) * neg2_log2base_over_rd);
+
+            if (factor != 1.0f)
+            {
+                float inv_freq_extrapolation = freq;
+                float inv_freq_interpolation = freq / factor;
+
+                // linear_ramp_factor
+                if (fabsf(low - high) <= 1e-6f)
+                {
+                    high += 0.001; // Prevent singularity
+                }
+                float linear_func = (static_cast<float>(half_dim) - low) / (high - low);
+                // clamp linear_func to [0.0f, 1.0f]
+                float ramp_func = fmin(fmax(linear_func, 0.0f), 1.0f);
+                float inv_freq_extrapolation_factor = 1.0f - ramp_func;
+                freq = inv_freq_interpolation * (1.0f - inv_freq_extrapolation_factor)
+                    + inv_freq_extrapolation * inv_freq_extrapolation_factor;
+            }
+
+            float pos_id = selectMRopePosId(
+                position_ids, tokenIdx, num_tokens, half_dim, use_mrope, mrope_section1, mrope_section2);
+            float theta = pos_id * freq;
+            __sincosf(theta, &sin_vals[i], &cos_vals[i]);
+        }
+    }
+
+    for (int localHeadIdx = firstHeadIdx; localHeadIdx < endHeadIdx; localHeadIdx++)
+    {
+        // Prefetch the next head of this warp while this one is processed.
+        vec_T nextVec = vec;
+        if (localHeadIdx + 1 < endHeadIdx)
+        {
+            nextVec = *reinterpret_cast<vec_T const*>(&qkv_in[offsetHead0 + (localHeadIdx + 1) * head_dim]);
+        }
+        fusedQKNormRopeHead<InT, head_dim, interleave>(vec, qkv_out, num_heads_q, num_heads_k, num_heads_v, rotary_dim,
+            eps, q_weight, k_weight, attention_factor, is_qk_norm, use_gemma, tokenIdx, localHeadIdx, cos_vals,
+            sin_vals);
+        vec = nextVec;
+    }
 }
 
 namespace
@@ -624,10 +657,11 @@ __global__ void minimaxM3Fp8QKNormRopeKVInsertKernel(__nv_bfloat16 const* qkvInp
 // model's precomputed FP32 RoPE table, eliminating per-head powf/sincos work.
 __global__ void minimaxM3Fp8QKVIndexerNormRopeKVInsertKernel(__nv_bfloat16 const* packedInput, __nv_fp8_e4m3* qOutput,
     __nv_fp8_e4m3* indexQOutput, __nv_fp8_e4m3* kvCache, __nv_fp8_e4m3* indexKCache, int const* outCacheLoc,
-    int64_t kvPageStride, int64_t kvPlaneStride, int64_t kvHeadStride, int64_t kvTokenStride, int64_t indexPageStride,
-    int64_t indexTokenStride, int64_t numPages, int numTokens, int numHeadsQ, int numHeadsKV, int numHeadsIndex,
-    float eps, __nv_bfloat16 const* qWeight, __nv_bfloat16 const* kWeight, __nv_bfloat16 const* indexQWeight,
-    __nv_bfloat16 const* indexKWeight, float const* rotaryCosSin, int const* positionIds)
+    int const* indexOutCacheLoc, int64_t kvPageStride, int64_t kvPlaneStride, int64_t kvHeadStride,
+    int64_t kvTokenStride, int64_t indexPageStride, int64_t indexTokenStride, int64_t numPages, int64_t numIndexPages,
+    int numTokens, int numHeadsQ, int numHeadsKV, int numHeadsIndex, float eps, __nv_bfloat16 const* qWeight,
+    __nv_bfloat16 const* kWeight, __nv_bfloat16 const* indexQWeight, __nv_bfloat16 const* indexKWeight,
+    float const* rotaryCosSin, int const* positionIds)
 {
     int const warpsPerBlock = blockDim.x / 32;
     int const warpId = threadIdx.x / 32;
@@ -734,14 +768,15 @@ __global__ void minimaxM3Fp8QKVIndexerNormRopeKVInsertKernel(__nv_bfloat16 const
         return;
     }
 
-    int slot = laneId == 0 ? outCacheLoc[tokenIdx] : 0;
+    int const* slots = isIndexK ? indexOutCacheLoc : outCacheLoc;
+    int slot = laneId == 0 ? slots[tokenIdx] : 0;
     slot = __shfl_sync(0xffffffff, slot, 0);
     if (slot < 0)
     {
         return;
     }
     int const page = slot / kMinimaxM3PageSize;
-    if (page >= numPages)
+    if (page >= (isIndexK ? numIndexPages : numPages))
     {
         return;
     }
@@ -767,15 +802,16 @@ __global__ void minimaxM3Fp8QKVIndexerNormRopeKVInsertKernel(__nv_bfloat16 const
 // rounded to BF16 (matching the existing materialized producer), quantized in
 // four-lane SF16 groups, and written directly to the packed-data and scale
 // pools.  K scales are token-major; V scales use the runtime's 4x4 token-quad
-// swizzle.
+// swizzle.  The data and scale caches share outCacheLoc's slots; index-K uses
+// indexOutCacheLoc, so either main cache may be a sparse cache arena.
 __global__ void minimaxM3Nvfp4QKVIndexerNormRopeKVInsertKernel(__nv_bfloat16 const* packedInput, __nv_fp8_e4m3* qOutput,
     __nv_fp8_e4m3* indexQOutput, uint8_t* kvDataCache, uint8_t* kvScaleCache, __nv_fp8_e4m3* indexKCache,
-    int const* outCacheLoc, float const* kvQuantScale, int64_t dataPageStride, int64_t dataPlaneStride,
-    int64_t dataHeadStride, int64_t dataTokenStride, int64_t scalePageStride, int64_t scalePlaneStride,
-    int64_t scaleHeadStride, int64_t indexPageStride, int64_t indexTokenStride, int64_t numPages, int numTokens,
-    int numHeadsQ, int numHeadsKV, int numHeadsIndex, float eps, __nv_bfloat16 const* qWeight,
-    __nv_bfloat16 const* kWeight, __nv_bfloat16 const* indexQWeight, __nv_bfloat16 const* indexKWeight,
-    float const* rotaryCosSin, int const* positionIds)
+    int const* outCacheLoc, int const* indexOutCacheLoc, float const* kvQuantScale, int64_t dataPageStride,
+    int64_t dataPlaneStride, int64_t dataHeadStride, int64_t dataTokenStride, int64_t scalePageStride,
+    int64_t scalePlaneStride, int64_t scaleHeadStride, int64_t indexPageStride, int64_t indexTokenStride,
+    int64_t numPages, int64_t numIndexPages, int numTokens, int numHeadsQ, int numHeadsKV, int numHeadsIndex, float eps,
+    __nv_bfloat16 const* qWeight, __nv_bfloat16 const* kWeight, __nv_bfloat16 const* indexQWeight,
+    __nv_bfloat16 const* indexKWeight, float const* rotaryCosSin, int const* positionIds)
 {
     int const warpsPerBlock = blockDim.x / 32;
     int const warpId = threadIdx.x / 32;
@@ -878,14 +914,15 @@ __global__ void minimaxM3Nvfp4QKVIndexerNormRopeKVInsertKernel(__nv_bfloat16 con
         return;
     }
 
-    int slot = laneId == 0 ? outCacheLoc[tokenIdx] : 0;
+    int const* slots = isIndexK ? indexOutCacheLoc : outCacheLoc;
+    int slot = laneId == 0 ? slots[tokenIdx] : 0;
     slot = __shfl_sync(0xffffffff, slot, 0);
     if (slot < 0)
     {
         return;
     }
     int const page = slot / kMinimaxM3PageSize;
-    if (page >= numPages)
+    if (page >= (isIndexK ? numIndexPages : numPages))
     {
         return;
     }
@@ -931,12 +968,49 @@ __global__ void minimaxM3Nvfp4QKVIndexerNormRopeKVInsertKernel(__nv_bfloat16 con
         __VA_ARGS__                                                                                                    \
     }
 
+// Number of consecutive heads of one token that one warp of fusedQKNormRopeKernel processes. A warp computes the
+// RoPE cos/sin of its token once for all of its heads, so more heads per warp means less repeated RoPE math but
+// fewer warps. Use the largest divisor of the head count that keeps at least two warps per token and at least
+// kMinWarpsPerSm warps per SM. If no divisor fits (for example 17 heads), split the heads as evenly as possible over
+// the fewest warps that keep these limits; the last warp of a token then gets fewer heads. Small batches (decode)
+// keep one head per warp.
+static int fusedQKNormRopeHeadsPerWarp(int numTokens, int totalProcHeads, int smCount)
+{
+    constexpr int kMinWarpsPerSm = 16;
+    int64_t const minWarps = static_cast<int64_t>(smCount) * kMinWarpsPerSm;
+    auto const enoughWarps = [&](int headsPerWarp)
+    {
+        int const warpsPerToken = common::divUp(totalProcHeads, headsPerWarp);
+        return static_cast<int64_t>(numTokens) * warpsPerToken >= minWarps;
+    };
+    int headsPerWarp = 1;
+    for (int candidate = 2; candidate <= totalProcHeads / 2; ++candidate)
+    {
+        if (totalProcHeads % candidate == 0 && enoughWarps(candidate))
+        {
+            headsPerWarp = candidate;
+        }
+    }
+    if (headsPerWarp == 1)
+    {
+        for (int warpsPerToken = 2; warpsPerToken < totalProcHeads; ++warpsPerToken)
+        {
+            int const candidate = common::divUp(totalProcHeads, warpsPerToken);
+            if (enoughWarps(candidate))
+            {
+                return candidate;
+            }
+        }
+    }
+    return headsPerWarp;
+}
+
 template <typename InT, typename OutT>
-static void launchFusedQKNormRopeImpl(InT const* qkv_in, OutT* qkv_out, bool const process_v,
-    int const num_tokens, int const num_heads_q, int const num_heads_k, int const num_heads_v, int const head_dim,
-    int const rotary_dim, float const eps, InT const* q_weight, InT const* k_weight, float const base,
-    bool const interleave, int const* position_ids, float factor, float low, float high, float attention_factor,
-    cudaStream_t stream, bool is_qk_norm, bool use_gemma, bool use_mrope, int mrope_section1, int mrope_section2)
+static void launchFusedQKNormRopeImpl(InT const* qkv_in, OutT* qkv_out, bool const process_v, int const num_tokens,
+    int const num_heads_q, int const num_heads_k, int const num_heads_v, int const head_dim, int const rotary_dim,
+    float const eps, InT const* q_weight, InT const* k_weight, float const base, bool const interleave,
+    int const* position_ids, float factor, float low, float high, float attention_factor, cudaStream_t stream,
+    bool is_qk_norm, bool use_gemma, bool use_mrope, int mrope_section1, int mrope_section2)
 {
     if (factor == 1.0f)
     {
@@ -960,7 +1034,10 @@ static void launchFusedQKNormRopeImpl(InT const* qkv_in, OutT* qkv_out, bool con
 
     int const warpsPerBlock = blockSize / 32;
     int const totalProcHeads = num_heads_q + num_heads_k + (process_v ? num_heads_v : 0);
-    int const totalWarps = num_tokens * totalProcHeads;
+    static int const smCount = common::getMultiProcessorCount();
+    int const headsPerWarp = fusedQKNormRopeHeadsPerWarp(num_tokens, totalProcHeads, smCount);
+    int const warpsPerToken = common::divUp(totalProcHeads, headsPerWarp);
+    int const totalWarps = num_tokens * warpsPerToken;
 
     int const gridSize = common::divUp(totalWarps, warpsPerBlock);
     dim3 gridDim(gridSize);
@@ -975,7 +1052,7 @@ static void launchFusedQKNormRopeImpl(InT const* qkv_in, OutT* qkv_out, bool con
             fusedQKNormRopeKernel<InT, 64, INTERLEAVE, OutT><<<gridDim, blockDim, 0, stream>>>(qkv_in, qkv_out,
                 num_heads_q, num_heads_k, num_heads_v, process_v, rotary_dim, eps, q_weight, k_weight, base,
                 position_ids, num_tokens, factor, low, high, attention_factor, is_qk_norm, use_gemma, use_mrope,
-                mrope_section1, mrope_section2);
+                mrope_section1, mrope_section2, headsPerWarp, warpsPerToken);
         });
         break;
     case 128:
@@ -983,7 +1060,7 @@ static void launchFusedQKNormRopeImpl(InT const* qkv_in, OutT* qkv_out, bool con
             fusedQKNormRopeKernel<InT, 128, INTERLEAVE, OutT><<<gridDim, blockDim, 0, stream>>>(qkv_in, qkv_out,
                 num_heads_q, num_heads_k, num_heads_v, process_v, rotary_dim, eps, q_weight, k_weight, base,
                 position_ids, num_tokens, factor, low, high, attention_factor, is_qk_norm, use_gemma, use_mrope,
-                mrope_section1, mrope_section2);
+                mrope_section1, mrope_section2, headsPerWarp, warpsPerToken);
         });
         break;
     case 256:
@@ -991,7 +1068,7 @@ static void launchFusedQKNormRopeImpl(InT const* qkv_in, OutT* qkv_out, bool con
             fusedQKNormRopeKernel<InT, 256, INTERLEAVE, OutT><<<gridDim, blockDim, 0, stream>>>(qkv_in, qkv_out,
                 num_heads_q, num_heads_k, num_heads_v, process_v, rotary_dim, eps, q_weight, k_weight, base,
                 position_ids, num_tokens, factor, low, high, attention_factor, is_qk_norm, use_gemma, use_mrope,
-                mrope_section1, mrope_section2);
+                mrope_section1, mrope_section2, headsPerWarp, warpsPerToken);
         });
         break;
     default: TLLM_THROW("Unsupported head dimension for fusedQKNormRope: %d", head_dim);
@@ -1000,11 +1077,11 @@ static void launchFusedQKNormRopeImpl(InT const* qkv_in, OutT* qkv_out, bool con
 
 void launchFusedQKNormRope(void* qkv, int const num_tokens, int const num_heads_q, int const num_heads_k,
     int const num_heads_v, int const head_dim, int const rotary_dim, float const eps, void const* q_weight,
-    void const* k_weight, bool is_bfloat16, float const base, bool const interleave, int const* position_ids,
+    void const* k_weight, cudaDataType_t dtype, float const base, bool const interleave, int const* position_ids,
     float factor, float low, float high, float attention_factor, cudaStream_t stream, bool is_qk_norm, bool use_gemma,
     bool use_mrope, int mrope_section1, int mrope_section2)
 {
-    if (is_bfloat16)
+    if (dtype == CUDA_R_16BF)
     {
         launchFusedQKNormRopeImpl<__nv_bfloat16, __nv_bfloat16>(static_cast<__nv_bfloat16 const*>(qkv),
             static_cast<__nv_bfloat16*>(qkv), /*process_v=*/false, num_tokens, num_heads_q, num_heads_k, num_heads_v,
@@ -1012,13 +1089,17 @@ void launchFusedQKNormRope(void* qkv, int const num_tokens, int const num_heads_
             static_cast<__nv_bfloat16 const*>(k_weight), base, interleave, position_ids, factor, low, high,
             attention_factor, stream, is_qk_norm, use_gemma, use_mrope, mrope_section1, mrope_section2);
     }
-    else
+    else if (dtype == CUDA_R_16F)
     {
         launchFusedQKNormRopeImpl<half, half>(static_cast<half const*>(qkv), static_cast<half*>(qkv),
             /*process_v=*/false, num_tokens, num_heads_q, num_heads_k, num_heads_v, head_dim, rotary_dim, eps,
             static_cast<half const*>(q_weight), static_cast<half const*>(k_weight), base, interleave, position_ids,
             factor, low, high, attention_factor, stream, is_qk_norm, use_gemma, use_mrope, mrope_section1,
             mrope_section2);
+    }
+    else
+    {
+        TLLM_THROW("Unsupported dtype for fused QK norm RoPE: %d; expected FP16 or BF16", static_cast<int>(dtype));
     }
 }
 
@@ -1062,11 +1143,12 @@ void launchMinimaxM3Fp8QKNormRopeKVInsert(void const* qkv_input, void* q_output,
 }
 
 void launchMinimaxM3Fp8QKVIndexerNormRopeKVInsert(void const* packed_input, void* q_output, void* index_q_output,
-    void* kv_cache, void* index_k_cache, int const* out_cache_loc, int64_t kv_page_stride, int64_t kv_plane_stride,
-    int64_t kv_head_stride, int64_t kv_token_stride, int64_t index_page_stride, int64_t index_token_stride,
-    int64_t num_pages, int page_size, int num_tokens, int num_heads_q, int num_heads_kv, int num_heads_index,
-    int head_dim, int rotary_dim, float eps, void const* q_weight, void const* k_weight, void const* index_q_weight,
-    void const* index_k_weight, float const* rotary_cos_sin, int const* position_ids, cudaStream_t stream)
+    void* kv_cache, void* index_k_cache, int const* out_cache_loc, int const* index_out_cache_loc,
+    int64_t kv_page_stride, int64_t kv_plane_stride, int64_t kv_head_stride, int64_t kv_token_stride,
+    int64_t index_page_stride, int64_t index_token_stride, int64_t num_pages, int64_t num_index_pages, int page_size,
+    int num_tokens, int num_heads_q, int num_heads_kv, int num_heads_index, int head_dim, int rotary_dim, float eps,
+    void const* q_weight, void const* k_weight, void const* index_q_weight, void const* index_k_weight,
+    float const* rotary_cos_sin, int const* position_ids, cudaStream_t stream)
 {
     TLLM_CHECK_WITH_INFO(head_dim == kMinimaxM3HeadDim, "MiniMax-M3 horizontal producer requires head_dim=128");
     TLLM_CHECK_WITH_INFO(rotary_dim == kMinimaxM3RotaryDim, "MiniMax-M3 horizontal producer requires rotary_dim=64");
@@ -1085,21 +1167,21 @@ void launchMinimaxM3Fp8QKVIndexerNormRopeKVInsert(void const* packed_input, void
         minimaxM3Fp8QKVIndexerNormRopeKVInsertKernel, gridSize, kBlockSize, 0, stream,
         static_cast<__nv_bfloat16 const*>(packed_input), static_cast<__nv_fp8_e4m3*>(q_output),
         static_cast<__nv_fp8_e4m3*>(index_q_output), static_cast<__nv_fp8_e4m3*>(kv_cache),
-        static_cast<__nv_fp8_e4m3*>(index_k_cache), out_cache_loc, kv_page_stride, kv_plane_stride, kv_head_stride,
-        kv_token_stride, index_page_stride, index_token_stride, num_pages, num_tokens, num_heads_q, num_heads_kv,
-        num_heads_index, eps, static_cast<__nv_bfloat16 const*>(q_weight), static_cast<__nv_bfloat16 const*>(k_weight),
-        static_cast<__nv_bfloat16 const*>(index_q_weight), static_cast<__nv_bfloat16 const*>(index_k_weight),
-        rotary_cos_sin, position_ids);
+        static_cast<__nv_fp8_e4m3*>(index_k_cache), out_cache_loc, index_out_cache_loc, kv_page_stride, kv_plane_stride,
+        kv_head_stride, kv_token_stride, index_page_stride, index_token_stride, num_pages, num_index_pages, num_tokens,
+        num_heads_q, num_heads_kv, num_heads_index, eps, static_cast<__nv_bfloat16 const*>(q_weight),
+        static_cast<__nv_bfloat16 const*>(k_weight), static_cast<__nv_bfloat16 const*>(index_q_weight),
+        static_cast<__nv_bfloat16 const*>(index_k_weight), rotary_cos_sin, position_ids);
 }
 
 void launchMinimaxM3Nvfp4QKVIndexerNormRopeKVInsert(void const* packed_input, void* q_output, void* index_q_output,
     void* kv_data_cache, void* kv_scale_cache, void* index_k_cache, int const* out_cache_loc,
-    float const* kv_quant_scale, int64_t data_page_stride, int64_t data_plane_stride, int64_t data_head_stride,
-    int64_t data_token_stride, int64_t scale_page_stride, int64_t scale_plane_stride, int64_t scale_head_stride,
-    int64_t index_page_stride, int64_t index_token_stride, int64_t num_pages, int page_size, int num_tokens,
-    int num_heads_q, int num_heads_kv, int num_heads_index, int head_dim, int rotary_dim, float eps,
-    void const* q_weight, void const* k_weight, void const* index_q_weight, void const* index_k_weight,
-    float const* rotary_cos_sin, int const* position_ids, cudaStream_t stream)
+    int const* index_out_cache_loc, float const* kv_quant_scale, int64_t data_page_stride, int64_t data_plane_stride,
+    int64_t data_head_stride, int64_t data_token_stride, int64_t scale_page_stride, int64_t scale_plane_stride,
+    int64_t scale_head_stride, int64_t index_page_stride, int64_t index_token_stride, int64_t num_pages,
+    int64_t num_index_pages, int page_size, int num_tokens, int num_heads_q, int num_heads_kv, int num_heads_index,
+    int head_dim, int rotary_dim, float eps, void const* q_weight, void const* k_weight, void const* index_q_weight,
+    void const* index_k_weight, float const* rotary_cos_sin, int const* position_ids, cudaStream_t stream)
 {
     TLLM_CHECK_WITH_INFO(head_dim == kMinimaxM3HeadDim, "MiniMax-M3 NVFP4 horizontal producer requires head_dim=128");
     TLLM_CHECK_WITH_INFO(
@@ -1130,11 +1212,12 @@ void launchMinimaxM3Nvfp4QKVIndexerNormRopeKVInsert(void const* packed_input, vo
         static_cast<__nv_bfloat16 const*>(packed_input), static_cast<__nv_fp8_e4m3*>(q_output),
         static_cast<__nv_fp8_e4m3*>(index_q_output), static_cast<uint8_t*>(kv_data_cache),
         static_cast<uint8_t*>(kv_scale_cache), static_cast<__nv_fp8_e4m3*>(index_k_cache), out_cache_loc,
-        kv_quant_scale, data_page_stride, data_plane_stride, data_head_stride, data_token_stride, scale_page_stride,
-        scale_plane_stride, scale_head_stride, index_page_stride, index_token_stride, num_pages, num_tokens,
-        num_heads_q, num_heads_kv, num_heads_index, eps, static_cast<__nv_bfloat16 const*>(q_weight),
-        static_cast<__nv_bfloat16 const*>(k_weight), static_cast<__nv_bfloat16 const*>(index_q_weight),
-        static_cast<__nv_bfloat16 const*>(index_k_weight), rotary_cos_sin, position_ids));
+        index_out_cache_loc, kv_quant_scale, data_page_stride, data_plane_stride, data_head_stride, data_token_stride,
+        scale_page_stride, scale_plane_stride, scale_head_stride, index_page_stride, index_token_stride, num_pages,
+        num_index_pages, num_tokens, num_heads_q, num_heads_kv, num_heads_index, eps,
+        static_cast<__nv_bfloat16 const*>(q_weight), static_cast<__nv_bfloat16 const*>(k_weight),
+        static_cast<__nv_bfloat16 const*>(index_q_weight), static_cast<__nv_bfloat16 const*>(index_k_weight),
+        rotary_cos_sin, position_ids));
 }
 } // namespace kernels
 

@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Iterator, Mapping, Sequence
 
 import torch
 import torch.nn as nn
+from torch._prims_common import is_non_overlapping_and_dense_or_false
 
 from tensorrt_llm.logger import logger
 
@@ -143,6 +144,10 @@ class ModuleOffloadManager:
         return tensor.numel() * tensor.element_size()
 
     @staticmethod
+    def _is_non_overlapping_and_dense(tensor: torch.Tensor) -> bool:
+        return is_non_overlapping_and_dense_or_false(tensor)
+
+    @staticmethod
     def _storage_key(tensor: torch.Tensor) -> tuple[int, int] | None:
         if tensor.numel() == 0:
             return None
@@ -179,9 +184,9 @@ class ModuleOffloadManager:
         offset: int,
     ) -> _FlatTensorSpec:
         display_name = f"{stage_name}.{qualified_name}"
-        if not tensor.is_contiguous():
+        if not self._is_non_overlapping_and_dense(tensor):
             raise ValueError(
-                f"Cannot offload non-contiguous tensor '{display_name}' "
+                f"Cannot offload overlapping or non-dense tensor '{display_name}' "
                 f"with stride {tuple(tensor.stride())}"
             )
 
@@ -291,7 +296,8 @@ class ModuleOffloadManager:
                 continue
             try:
                 tensor = getattr(spec.owner, spec.name).detach()
-                tensor_bytes = tensor.reshape(-1).view(torch.uint8).cpu()
+                # Copy physical storage order so rebinding with the original stride is lossless.
+                tensor_bytes = tensor.as_strided((tensor.numel(),), (1,)).view(torch.uint8).cpu()
                 layout.cpu_storage.narrow(0, spec.offset, spec.nbytes).copy_(tensor_bytes)
             except RuntimeError as e:
                 raise RuntimeError(
@@ -368,6 +374,9 @@ class ModuleOffloadManager:
                         f"got {type(view).__name__}"
                     )
                 spec.owner.register_parameter(spec.name, view)
+                metadata = getattr(spec.owner, "rebuild_tensor_metadata", {})
+                if spec.name in metadata:
+                    metadata[spec.name]["param"] = view
             else:
                 if not isinstance(view, torch.Tensor):
                     raise TypeError(
@@ -637,7 +646,7 @@ class PipelineOffloader:
             return
 
         pipeline = self._pipeline
-        available_components = pipeline.offload_pipeline_components()
+        available_components = pipeline.all_offload_pipeline_components()
         cpu_offload_config = getattr(pipeline.pipeline_config, "cpu_offload_config", None)
         has_user_stages = (
             cpu_offload_config is not None

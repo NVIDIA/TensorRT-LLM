@@ -2,8 +2,9 @@
 import copy
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
+from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -26,8 +27,10 @@ from einops import rearrange as einops_rearrange
 from PIL import Image
 
 from tensorrt_llm._torch.models.checkpoints import NemotronHHfWeightMapper
+from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import BaseWeightMapper
 from tensorrt_llm.inputs.multimodal import (
-    DisaggPrefillMultimodalInputs,
+    MultimodalItemMetadata,
+    MultimodalItemPartition,
     MultimodalParams,
     _as_cpu_tensor,
     _compute_mm_masks,
@@ -56,6 +59,7 @@ from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
 from ..model_config import ModelConfig
 from ..peft.lora.config import LoraConfig
+from ..peft.lora.ownership import DecoderLoraOwner
 from ..speculative import SpecMetadata
 from .modeling_auto import AutoModelForCausalLM
 from .modeling_multimodal_mixin import (
@@ -65,6 +69,7 @@ from .modeling_multimodal_mixin import (
 )
 from .modeling_multimodal_utils import (
     _is_mm_disagg,
+    filter_mm_token_from_input_ids,
     find_input_mm_embeds,
     fuse_input_embeds,
     get_attached_multimodal_embeddings,
@@ -73,21 +78,31 @@ from .modeling_multimodal_utils import (
 )
 from .modeling_nemotron_h import NemotronHForCausalLM
 from .modeling_parakeet import ParakeetExtractor, ProjectedParakeet
-from .modeling_radio import RADIOVisionModel, calc_seq_lens
+from .modeling_radio import RADIOVisionModel, calc_seq_len, calc_seq_lens, radio_prefix_token_counts
 from .modeling_utils import register_auto_model, register_vision_encoder
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
     from tensorrt_llm.llmapi.llm_args import (
         MultimodalConfig,
         MultimodalEncoderCudaGraphConfig,
         TorchLlmArgs,
     )
+    from tensorrt_llm.models.modeling_utils import QuantConfig
 
 # Set max_num_tiles to 1 for video modality, to match the training behavior.
 VIDEO_MAX_NUM_TILES = 1
 IMAGE_PLACEHOLDER = "<image>"
 VIDEO_PLACEHOLDER = "<video>"
 AUDIO_PLACEHOLDER = "<so_embedding>"
+
+
+def _resolve_video_context_token_id(config: transformers.PretrainedConfig) -> int:
+    """Resolve the internal marker replaced by image tokens during EVS merge."""
+    token_id = getattr(config, "video_context_token_id", None)
+    # Tokenizer IDs are nonnegative. This marker stays in evs_ids and is
+    # replaced before token embedding, so it needs no vocabulary entry.
+    return -1 if token_id is None else token_id
 
 
 def _compute_aspect_preserving_size(
@@ -220,8 +235,10 @@ def video_to_pixel_values(
     return _resize_and_normalize(video_tensor, target_h, target_w, norm_mean, norm_std)
 
 
-def _get_media_dimensions(media: Union[Image.Image, torch.Tensor]) -> Tuple[int, int]:
-    """Return (width, height) for a PIL Image or a CHW tensor."""
+def _get_media_dimensions(media: Image.Image | torch.Tensor | np.ndarray) -> Tuple[int, int]:
+    """Return (width, height) for a PIL image, CHW tensor or decoded HWC frame."""
+    if isinstance(media, np.ndarray):
+        return media.shape[1], media.shape[0]
     if isinstance(media, torch.Tensor):
         return media.shape[2], media.shape[1]
     return media.width, media.height
@@ -272,18 +289,9 @@ class DynamicResolutionParams:
 def _get_vision_encoder_cuda_graph_config(
     mm_config: Optional["MultimodalConfig"],
 ) -> Optional["MultimodalEncoderCudaGraphConfig"]:
+    """Select the vision tower's graph config from the model-wide modality mapping."""
     if mm_config is None or mm_config.encoder_cuda_graph is None:
         return None
-
-    # TODO: Add support for audio encoder CUDA graphs.
-    supported_modalities = {"vision"}
-    unknown_modalities = set(mm_config.encoder_cuda_graph) - supported_modalities
-    if unknown_modalities:
-        raise ValueError(
-            f"Unsupported multimodal encoder CUDA graph modalities: {sorted(unknown_modalities)}. "
-            f"Supported modalities: {sorted(supported_modalities)}."
-        )
-
     return mm_config.encoder_cuda_graph.get("vision")
 
 
@@ -664,6 +672,7 @@ class NemotronHVisionEncoder(transformers.PreTrainedModel):
         self.vision_model = RADIOVisionModel(
             vision_model_config,
             disable_quantization=True,
+            vision_attn_backend=model_config.get_encoder_attention_backend("vision", "FLASHINFER"),
             encoder_cuda_graph_config=encoder_cuda_graph_config,
         )
 
@@ -1116,7 +1125,20 @@ class NemotronHMultimodalEncoder(NemotronHVisionEncoder):
                 )
                 for p in multimodal_params
             ]
-            embeds, _ = super(NemotronHMultimodalEncoder, self).forward(views)
+            embeds, retained_counts = super(NemotronHMultimodalEncoder, self).forward(views)
+            if retained_counts is not None:
+                for param, counts in zip(multimodal_params, retained_counts, strict=True):
+                    if counts is None:
+                        continue
+                    tubelet_lengths = [
+                        math.ceil(size[0] / self.video_temporal_patch_size)
+                        for size in param.multimodal_data["video"]["video_size"]
+                    ]
+                    # Per-item counts travel with the embedding they describe.
+                    param.multimodal_data["multimodal_embedding_metadata"] = [
+                        {"retained_token_counts": item.tolist()}
+                        for item in counts.split(tubelet_lengths)
+                    ]
             return torch.cat(embeds, dim=0)
 
         pack = lambda params: {"multimodal_params": params}  # noqa: E731
@@ -1127,6 +1149,7 @@ class NemotronHMultimodalEncoder(NemotronHVisionEncoder):
                     EncoderGroup(("video",), partial(_encoder_fn, modality="video"), pack),
                 ),
                 multimodal_params,
+                self,
             )
         ]
 
@@ -1135,6 +1158,74 @@ class NemotronHMultimodalInputProcessor(
     BaseMultimodalInputProcessor, BaseMultimodalDummyInputsBuilder
 ):
     supports_token_id_mm_expansion: ClassVar[bool] = True
+
+    @property
+    def supported_modalities(self) -> frozenset[str]:
+        modalities = super().supported_modalities
+        if getattr(self, "_audio_extractor", None) is None:
+            return modalities - {"audio"}
+        return modalities
+
+    def get_mm_item_metadata(
+        self,
+        prompt_token_ids: List[int],
+        multimodal_data: Dict[str, Any],
+        mm_item_order: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[MultimodalItemMetadata]:
+        metadata = super().get_mm_item_metadata(prompt_token_ids, multimodal_data, mm_item_order)
+        image = multimodal_data.get("image")
+        if metadata is not None and image and all(m == "image" for m, _ in metadata.item_refs):
+            prefix = self._image_prefix_tokens
+            pixels = image.get("pixel_values")
+            if prefix is None:
+                return metadata
+            if (sizes := image.get("image_sizes")) is not None:
+                if len(sizes) == len(metadata.item_refs):
+                    costs = calc_seq_lens(sizes, self.patch_size)
+                    return replace(
+                        metadata,
+                        encoder_token_lengths=[costs[i] + prefix for _, i in metadata.item_refs],
+                    )
+            elif isinstance(pixels, torch.Tensor) and pixels.ndim == 4:
+                size = (pixels.shape[-2], pixels.shape[-1])
+                tile_cost = calc_seq_len(size, self.patch_size) + prefix
+                if len(metadata.item_refs) == 1:
+                    return replace(metadata, encoder_token_lengths=[len(pixels) * tile_cost])
+                # Fixed tiles each produce the same number of projected tokens.
+                lengths = metadata.output_embedding_lengths
+                tokens = calc_seq_len(size, self.spatial_merge_size)
+                if (
+                    lengths is not None
+                    and tokens > 0
+                    and sum(lengths) == len(pixels) * tokens
+                    and all(length > 0 and length % tokens == 0 for length in lengths)
+                ):
+                    return replace(
+                        metadata,
+                        encoder_token_lengths=[length // tokens * tile_cost for length in lengths],
+                    )
+        audio = multimodal_data.get("audio")
+        # EVS merge also carries full prompt IDs for image/audio requests.
+        # Selecting individual items would require rebuilding that prompt stream.
+        if metadata is not None and isinstance(audio, dict) and audio.get("evs_ids") is None:
+            # One audio item can contain several clips. Video's embedded audio
+            # stays in its video bucket and retains the model's AV interleave.
+            clip_counts = audio.get("audio_num_clips")
+            if clip_counts is None:
+                return metadata
+            clip_counts = clip_counts.cpu()
+            audio["audio_num_clips"] = clip_counts
+            clips = clip_counts.tolist()
+            item_count = sum(m == "audio" for m, _ in metadata.item_refs)
+            if len(clips) == item_count:
+                packed = MultimodalItemPartition.packed(clips)
+                metadata.input_partitions["audio"] = {
+                    "input_audio_features": packed,
+                    "feature_attention_mask": packed,
+                    "audio_output_lengths": packed,
+                    "audio_num_clips": MultimodalItemPartition.batched(),
+                }
+        return metadata
 
     def __init__(
         self,
@@ -1183,7 +1274,7 @@ class NemotronHMultimodalInputProcessor(
         self.video_pruning_rate = video_pruning_rate
         self.img_context_token = self.config.img_context_token
         self.video_context_token = self.config.video_context_token
-        self.video_context_token_id = self.config.video_context_token_id
+        self.video_context_token_id = _resolve_video_context_token_id(self.config)
         # Nemotron 3.5 Super VL carries only `img_context_token`; fall back to the
         # InternVL `<img>`/`</img>` pair its processor uses.
         self.img_start_token = getattr(self.config, "img_start_token", "<img>")
@@ -1201,11 +1292,9 @@ class NemotronHMultimodalInputProcessor(
         )
         # Pre-tokenize the user-facing "<video>" placeholder string. NOTE this may
         # be a multi-token BPE sequence (e.g. [1060, 24073, 1062]) rather than
-        # `video_context_token_id`, because `<video>` is typically NOT registered
-        # as an added special token in the HF tokenizer (unlike `<image>` /
-        # `<so_embedding>`). `video_context_token_id` is instead a reserved
-        # extended-vocab ID that the model uses internally as the per-tubelet EVS
-        # placeholder; the tokenizer cannot produce it from user text. The fast
+        # `video_context_token_id`, because `<video>` is typically not registered
+        # as an added special token in the HF tokenizer. The per-tubelet EVS
+        # marker is resolved separately from the user-facing placeholder. The fast
         # path (token IDs & MM data) searches for this subsequence in the
         # caller's `prompt_token_ids`.
         self._video_placeholder_token_ids = self.tokenizer.encode(
@@ -1218,6 +1307,11 @@ class NemotronHMultimodalInputProcessor(
         # Detect dynamic resolution from config.
         self.dynamic_tiler = None
         vision_args = getattr(getattr(config, "vision_config", None), "args", None)
+        self._image_prefix_tokens = (
+            sum(radio_prefix_token_counts(SimpleNamespace(**vision_args)))
+            if isinstance(vision_args, dict) and "cls_token_per_teacher" in vision_args
+            else None
+        )
         if isinstance(vision_args, dict) and "min_num_patches" in vision_args:
             pixel_shuffle_version = config.ps_version
             if pixel_shuffle_version != "v2":
@@ -1483,7 +1577,7 @@ class NemotronHMultimodalInputProcessor(
     def get_num_tokens_per_video(
         self,
         *,
-        video: List[Union[Image.Image, torch.Tensor]],
+        video: List[Union[Image.Image, torch.Tensor, np.ndarray]],
         video_pruning_rate: Optional[float] = None,
         video_metadata: Optional[dict] = None,
         video_audio: Optional[AudioData] = None,
@@ -1764,7 +1858,7 @@ class NemotronHMultimodalInputProcessor(
 
     def _compute_video_shape_descriptor(
         self,
-        video_frames: List[Image.Image],
+        video_frames: List[Image.Image | torch.Tensor] | np.ndarray,
     ) -> List[int]:
         """Compute the `video_size` descriptor `[num_frames, num_tiles, h, w]`
         from frame dimensions only, without running the pixel-processing
@@ -1790,11 +1884,7 @@ class NemotronHMultimodalInputProcessor(
         """
         num_frames = len(video_frames)
         if self.video_target_num_patches is not None:
-            frame = video_frames[0]
-            if isinstance(frame, Image.Image):
-                orig_w, orig_h = frame.width, frame.height
-            else:
-                orig_h, orig_w = frame.shape[-2], frame.shape[-1]
+            orig_w, orig_h = _get_media_dimensions(video_frames[0])
             target_w, target_h, _ = get_video_target_size_and_feature_size(
                 orig_w=orig_w,
                 orig_h=orig_h,
@@ -2150,7 +2240,7 @@ class NemotronHMultimodalInputProcessor(
         return processed_data, processed_query
 
     def _process_videos_frames(
-        self, videos: List[List[Image.Image | torch.Tensor]]
+        self, videos: List[List[Image.Image | torch.Tensor] | np.ndarray]
     ) -> Dict[str, Any]:
         """Process video frames using custom video preprocessing.
 
@@ -2163,6 +2253,8 @@ class NemotronHMultimodalInputProcessor(
         pixel_values_list = []
         video_size_list = []
         for video in videos:
+            if isinstance(video, np.ndarray):
+                video = [Image.fromarray(frame) for frame in video]
             num_frames = len(video)
 
             if self.video_target_num_patches is not None:
@@ -2464,8 +2556,12 @@ class NemotronHMultimodalInputProcessor(
         return input_ids[0].to(torch.int32).tolist(), {"multimodal_data": multimodal_data}
 
     def build_disagg_prefill_multimodal_inputs(
-        self, inputs: Union[TextPrompt, TokensPrompt], mm_handles: List[Dict[str, Any]]
-    ) -> DisaggPrefillMultimodalInputs:
+        self,
+        inputs: Union[TextPrompt, TokensPrompt],
+        mm_handles: List[Dict[str, Any]],
+        *,
+        mm_hashes: list[list[int]] | None = None,
+    ) -> tuple[list[int], MultimodalParams]:
         text_prompt = inputs.get("prompt")
         prompt_token_ids = inputs.get("prompt_token_ids")
         if prompt_token_ids is None and not text_prompt:
@@ -2512,12 +2608,54 @@ class NemotronHMultimodalInputProcessor(
             prompt_token_ids = self.tokenizer.encode(text_prompt, add_special_tokens=False)
         prompt_token_ids = list(prompt_token_ids)
 
-        expanded_ids, _ = self.expand_prompt_token_ids_for_mm(
+        expanded_ids, updates = self.expand_prompt_token_ids_for_mm(
             prompt_token_ids,
             num_mm_tokens,
             hf_processor_mm_kwargs=inputs.get("mm_processor_kwargs"),
             mm_data=mm_data,
         )
+
+        if modalities[0] == "video":
+            retained_counts = [
+                handle.get("metadata", {}).get("retained_token_counts") for handle in mm_handles
+            ]
+            if self.video_pruning_rate > 0:
+                videos = mm_data["video"]
+                if not isinstance(videos, list):
+                    videos = [videos]
+                counts = []
+                for video, item_counts, embedding_length in zip(
+                    videos, retained_counts, multimodal_embedding_lengths, strict=True
+                ):
+                    frames = getattr(video, "frames", video)
+                    num_tubelets = math.ceil(len(frames) / self.video_temporal_patch_size)
+                    if (
+                        not isinstance(item_counts, list)
+                        or len(item_counts) != num_tubelets
+                        or any(type(count) is not int or count < 0 for count in item_counts)
+                        or sum(item_counts) != embedding_length
+                    ):
+                        raise ValueError(
+                            "EVS handoff requires non-negative retained_token_counts per tubelet "
+                            "whose sum matches the embedding length."
+                        )
+                    counts.extend(item_counts)
+                if updates is None or "video" not in updates:
+                    raise ValueError("EVS handoff requires the video placeholder layout.")
+                evs_ids = updates["video"]["evs_ids"].tolist()
+                if evs_ids.count(self.video_context_token_id) != len(counts):
+                    raise ValueError(
+                        "EVS handoff tubelet counts do not match the video placeholders."
+                    )
+                expanded_ids = []
+                count_iter = iter(counts)
+                for token_id in evs_ids:
+                    if token_id == self.video_context_token_id:
+                        expanded_ids.extend([self.img_context_token_id] * next(count_iter))
+                    else:
+                        expanded_ids.append(token_id)
+            elif any(counts is not None for counts in retained_counts):
+                raise ValueError("EVS must be enabled on both encoder and prefill workers.")
 
         input_ids_tensor = _as_cpu_tensor(expanded_ids)
         mm_mask, embed_mask, special_mask = _compute_mm_masks(
@@ -2539,11 +2677,15 @@ class NemotronHMultimodalInputProcessor(
             mm_mask, num_mm_tokens
         )
 
-        return DisaggPrefillMultimodalInputs(
-            prompt_token_ids=expanded_ids,
+        return expanded_ids, MultimodalParams.from_embeddings(
+            mm_handles,
+            MultimodalItemMetadata(
+                [(modalities[0], i) for i in range(len(mm_handles))],
+                output_embedding_lengths=multimodal_embedding_lengths,
+            ),
+            multimodal_hashes=mm_hashes,
             multimodal_lengths=num_mm_tokens,
             multimodal_positions=mm_token_offsets,
-            multimodal_embedding_lengths=multimodal_embedding_lengths,
             multimodal_item_run_cu_offsets=item_run_cu_offsets,
             multimodal_run_positions=run_positions,
             multimodal_run_lengths=run_lengths,
@@ -2801,14 +2943,26 @@ _NEMOTRON_H_MM_PLACEHOLDER_METADATA = MultimodalPlaceholderMetadata(
     placeholder_metadata=_NEMOTRON_H_MM_PLACEHOLDER_METADATA,
 )
 class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedModel):
+    supported_encoder_attention_backends = {
+        "vision": frozenset({"VANILLA", "TRTLLM", "FLASHINFER"}),
+        "audio": frozenset(),  # Parakeet uses fixed relative-position SDPA.
+    }
+
+    supports_multimodal_breakable_cuda_graph = True
     _supports_flash_attn = True
+    lora_owner = DecoderLoraOwner(module_path="language_model")
+
+    @property
+    def mamba_metadata_cls(self):
+        """The Mamba metadata class of the language model's recurrent layers."""
+        return getattr(self.llm, "mamba_metadata_cls", None)
 
     def __init__(self, model_config: ModelConfig):
         config = model_config.pretrained_config
         super().__init__(config)
 
         self.model_config = model_config
-        llm_model_config = copy.deepcopy(model_config)
+        llm_model_config = model_config.deepcopy_with_shared_extra_attrs()
         if hasattr(self, "llm"):
             return
 
@@ -2837,7 +2991,7 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         self.vocab_size = llm_model_config.pretrained_config.vocab_size
         self.model_dtype = getattr(config, "torch_dtype", torch.bfloat16)
         self.img_context_token_id = config.img_context_token_id
-        self.video_context_token_id = config.video_context_token_id
+        self.video_context_token_id = _resolve_video_context_token_id(config)
         self.sound_context_token_id = getattr(config, "sound_context_token_id", None)
         self.post_config()
         # Expose the in-vocab context tokens to the model engine so
@@ -2884,7 +3038,6 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         # Load vision encoder weights.
         if self.vision_encoder is not None:
             self.vision_encoder.load_weights(weights)
-            self.vision_encoder.enable_radio_cuda_graph()
 
         # Free vision encoder weights from the dict so the backing mmap pages can be released.
         if hasattr(weights, "mark_consumed"):
@@ -2916,11 +3069,17 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
             weights.mark_consumed("language_model")
 
     @property
-    def language_model(self) -> torch.nn.Module:
-        # `MultimodalModelMixin` routes `vocab_size_padded`,
-        # `infer_max_seq_len` and `set_guided_decoder` through this property,
-        # and its base implementation raises.
-        return self.llm
+    def draft_config(self) -> Optional[ModelConfig]:
+        return self.llm.draft_config
+
+    @property
+    def draft_model(self) -> Optional[torch.nn.Module]:
+        return self.llm.draft_model
+
+    def load_draft_weights(
+        self, weights: Dict, weight_mapper: Optional[BaseWeightMapper] = None
+    ) -> None:
+        self.llm.load_draft_weights(weights, weight_mapper=weight_mapper)
 
     @classmethod
     def get_model_defaults(cls, llm_args: "TorchLlmArgs") -> dict:
@@ -2949,6 +3108,22 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
     ) -> Literal["PYTHON"]:
         """Match the NemotronH backbone's Python disaggregated route."""
         return NemotronHForCausalLM.get_preferred_transceiver_runtime(pretrained_config)
+
+    @staticmethod
+    def get_recurrent_state_spec(
+        pretrained_config: Any,
+        *,
+        quant_config: Optional["QuantConfig"] = None,
+    ) -> "RecurrentStateSpec":
+        """Return the NemotronH backbone's declaration, read from ``llm_config``."""
+        llm_config = getattr(pretrained_config, "llm_config", None) or pretrained_config
+        return NemotronHForCausalLM.get_recurrent_state_spec(llm_config, quant_config=quant_config)
+
+    @staticmethod
+    def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
+        """Return the NemotronH backbone's cache manager class."""
+        llm_config = getattr(pretrained_config, "llm_config", None) or pretrained_config
+        return NemotronHForCausalLM.get_recurrent_kv_cache_manager_cls(llm_config)
 
     def post_config(self):
         # use llm.config as config for pytorch model engine
@@ -3180,9 +3355,15 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         padded_features: List[torch.Tensor] = []
         padded_masks: List[torch.Tensor] = []
         clips_per_input: List[int] = []
+        valid_output_lens: List[int] = []
+        has_output_lengths = all(
+            ad.get("audio_output_lengths") is not None for ad in audio_data_list
+        )
         for audio_data in audio_data_list:
             features = audio_data["input_audio_features"].to(dtype=self.model_dtype)
             mask = audio_data["feature_attention_mask"]
+            if has_output_lengths:
+                valid_output_lens.extend(audio_data["audio_output_lengths"].tolist())
             pad_amount = max_time - features.shape[1]
             if pad_amount > 0:
                 features = torch.nn.functional.pad(features, (0, 0, 0, pad_amount))
@@ -3196,10 +3377,12 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
 
         sound_embeds = self.sound_encoder(all_features, all_masks)
 
-        valid_input_lens = all_masks.sum(dim=1)
-        valid_output_lens = self.sound_encoder.encoder._get_subsampling_output_length(
-            valid_input_lens
-        ).tolist()
+        if not has_output_lengths:
+            # Compatibility for feature dicts not built by ParakeetExtractor.
+            # Keep one batched readback rather than synchronizing per input.
+            valid_output_lens = self.sound_encoder.encoder._get_subsampling_output_length(
+                all_masks.sum(dim=1)
+            ).tolist()
 
         per_clip_embeds: List[torch.Tensor] = []
         per_clip_counts: List[int] = []
@@ -3362,15 +3545,6 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
             EncoderGroup(("audio",), self._encode_audio_group, pack),
         )
 
-    def encode_multimodal_inputs(
-        self, multimodal_params: List[MultimodalParams], **_: Any
-    ) -> torch.Tensor:
-        # Raw encoder hook per the `MultimodalModelMixin` contract. Cache
-        # bookkeeping belongs to callers (`_get_or_encode_multimodal_embeddings`,
-        # `_dispatch_cross_iter_prefetch`), not here — wrapping in
-        # `get_multimodal_embeddings` would double-cache.
-        return encode_multimodal_by_groups(self.mm_encoder_groups, list(multimodal_params))
-
     @torch.inference_mode()
     def forward(
         self,
@@ -3395,6 +3569,9 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         )
 
         multimodal_params = kwargs.get("multimodal_params", [])
+        mm_token_indices = kwargs.get("mm_token_indices")
+        text_token_indices = kwargs.get("text_token_indices")
+        evs_layout_updated = False
         mm_embedding = []
         if len(multimodal_params) > 0:
             ctx_params = multimodal_params[:num_context_requests]
@@ -3403,28 +3580,14 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
             if raw_ctx_params:
                 self._check_encoders_exist(raw_ctx_params)
                 mm_embedding = get_multimodal_embeddings(
-                    encoder_forward_fn=partial(encode_multimodal_by_groups, self.mm_encoder_groups),
+                    encoder_forward_fn=self.encode_multimodal_inputs,
                     multimodal_params=ctx_params,
                 )
             # E/P prefill: encoder already ran; use attached embeddings.
             else:
-                # Attached-embedding params drop the raw bucket keys and only
-                # keep the legacy `modality_type` tag as a modality hint, so
-                # detection here uses that tag rather than a bucket-key check
-                # (which works for the raw path above but is always None here).
-                if self.video_pruning_rate > 0 and any(
-                    param.has_content() and param.multimodal_data.get("modality_type") == "video"
-                    for param in ctx_params
-                ):
-                    # TODO(TRTLLM-12534): Carry EVS retained-token counts through
-                    # encoder handoff before enabling video pruning for E/P.
-                    raise ValueError(
-                        "EVS video pruning is not supported with attached "
-                        "multimodal embeddings yet."
-                    )
                 mm_embedding = get_attached_multimodal_embeddings(ctx_params)
             # Adjust input_ids in videos if EVS is applied.
-            if self.video_pruning_rate > 0:
+            if self.video_pruning_rate > 0 and raw_ctx_params:
                 # `merge_evs_mm_embeds` reads the legacy `modality_type` tag,
                 # which the input processor only emits for single-modality
                 # requests. Mixed-modality + EVS would additionally need
@@ -3437,7 +3600,7 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
                         p.multimodal_data.get(m) is not None for m in ("image", "video", "audio")
                     )
                     > 1
-                    for p in ctx_params
+                    for p in raw_ctx_params
                 ):
                     raise ValueError(
                         "EVS video pruning is not supported for mixed-modality "
@@ -3446,16 +3609,38 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
                 # Retrieve per-video count stashed by `_encode_vision`.
                 num_tokens_in_videos = [
                     param.multimodal_data.get("num_tokens_in_video")
-                    for param in ctx_params
+                    for param in raw_ctx_params
                     if param.has_content()
                 ]
                 input_ids = self.merge_evs_mm_embeds(
                     num_tokens_in_videos,
-                    multimodal_params=ctx_params,
+                    multimodal_params=raw_ctx_params,
                     input_ids=input_ids,
+                )
+                evs_layout_updated = any(
+                    param.multimodal_data.get("modality_type") == "video"
+                    for param in raw_ctx_params
                 )
 
             mm_embedding = find_input_mm_embeds(mm_embedding, ctx_params)
+
+        if evs_layout_updated and mm_embedding:
+            # EVS rewrites context positions after the executor builds indices.
+            # Appended generation and draft tokens remain text positions.
+            num_ctx_tokens = attn_metadata.num_ctx_tokens
+            text_token_indices, mm_token_indices = filter_mm_token_from_input_ids(
+                input_ids[:num_ctx_tokens],
+                vocab_size=self.llm.model.embed_tokens.num_embeddings,
+                mm_token_ids=self.mm_token_ids,
+            )
+            if num_ctx_tokens < input_ids.numel():
+                generation_indices = torch.arange(
+                    num_ctx_tokens,
+                    input_ids.numel(),
+                    dtype=text_token_indices.dtype,
+                    device=input_ids.device,
+                )
+                text_token_indices = torch.cat([text_token_indices, generation_indices])
 
         # `fuse_input_embeds` returns input_ids=None whenever it produced fused
         # embeddings, so the MTP drafter downstream would lose the prompt
@@ -3467,8 +3652,8 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
             input_ids,
             mm_embedding,
             mm_token_ids=self.mm_token_ids,
-            mm_token_indices=kwargs.get("mm_token_indices"),
-            text_token_indices=kwargs.get("text_token_indices"),
+            mm_token_indices=mm_token_indices,
+            text_token_indices=text_token_indices,
         )
 
         output_prob = self.llm.forward(
