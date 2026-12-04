@@ -725,10 +725,11 @@ def _consumer_kernel_class():
 
 
 def _sm103_mapped_radix_available(scores: torch.Tensor, top_k: int) -> bool:
-    op = getattr(torch.ops.trtllm, "csa2_indexer_sm103_supported", None)
-    if op is None or not op():
-        return False
     if not (scores.is_cuda and scores.dim() == 2 and scores.dtype == torch.bfloat16):
+        return False
+    from .sm103_support import sm103_indexer_supported
+
+    if not sm103_indexer_supported(scores.device):
         return False
     width = scores.shape[1]
     return bool(

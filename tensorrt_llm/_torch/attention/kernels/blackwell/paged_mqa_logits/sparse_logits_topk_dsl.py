@@ -367,9 +367,12 @@ def _ptr(dtype, tensor, align):
     return make_ptr(dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=align)
 
 
-def _sm103_sparse_topk_available() -> bool:
-    op = getattr(torch.ops.trtllm, "csa2_indexer_sm103_supported", None)
-    return bool(op is not None and op())
+def _sm103_sparse_topk_available(device: torch.device | int | None = None) -> bool:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import (
+        sm103_indexer_supported,
+    )
+
+    return sm103_indexer_supported(device)
 
 
 def sparse_logits_topk_blocks_supported(
@@ -377,8 +380,8 @@ def sparse_logits_topk_blocks_supported(
 ) -> bool:
     """Whether the SM103 TMA block-mapped Top-K handles this geometry bit-for-bit."""
     return bool(
-        _sm103_sparse_topk_available()
-        and logits.is_cuda
+        logits.is_cuda
+        and _sm103_sparse_topk_available(logits.device)
         and logits.dtype == torch.bfloat16
         and logits.dim() == 2
         and logits.shape[1] == 16384
@@ -387,12 +390,14 @@ def sparse_logits_topk_blocks_supported(
         and logits.stride(0) % 16 == 0
         and logits.data_ptr() % 32 == 0
         and sparse_blocks.is_cuda
+        and sparse_blocks.device == logits.device
         and sparse_blocks.dtype == torch.int32
         and sparse_blocks.dim() == 2
         and sparse_blocks.shape[0] == logits.shape[0]
         and sparse_blocks.shape[1] >= 2048
         and sparse_blocks.stride(1) == 1
         and output.is_cuda
+        and output.device == logits.device
         and output.dtype == torch.int32
         and output.dim() == 2
         and output.shape == (logits.shape[0], 512)

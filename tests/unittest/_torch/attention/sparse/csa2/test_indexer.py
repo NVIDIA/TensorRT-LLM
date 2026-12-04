@@ -3038,3 +3038,100 @@ def test_sm103_sparse_topk_v2_pre_mqa_and_full_logits_bitwise_exact(monkeypatch)
             logits_fl.gather(1, out_with_fl.long()).sort(dim=1).values,
             logits_dg.gather(1, out_without_fl.long()).sort(dim=1).values,
         )
+
+    # 5. FullLogits CUDA-graph capture: warm capture uses FullLogits, cold capture falls back
+    #    cleanly to DeepGEMM with identical visible logits.
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import full_logits as fl_mod
+
+    fl_next_n = 4
+    fl_pages = 16
+    width = fl_pages * 64
+    layout = CSA2Layout((1,), (0,), (0,), index_topk=512)
+    packed_k = pack_rows(
+        torch.randn(fl_pages * 64, 128, device="cuda", dtype=torch.bfloat16), "index"
+    )
+    manager = _StridedOwner(layout, packed_k)
+    setattr(manager, "max_total_draft_tokens", fl_next_n - 1)
+    metadata = CSA2TrtllmMetadata(max_num_requests=1, max_num_tokens=fl_next_n)
+    metadata.kv_cache_manager = manager
+    metadata.mapping = Mapping()
+    metadata.is_cuda_graph = True
+    metadata.csa2_kv_sources = {0: 0}
+    metadata.csa2_num_context_requests = 0
+    metadata.csa2_request_query_ranges = [(0, fl_next_n)]
+    metadata.csa2_request_start_positions = [width - fl_next_n]
+    metadata.csa2_request_lengths = [fl_next_n]
+    metadata.csa2_global_max_positions = {0: width}
+    metadata.csa2_global_page_sizes = {0: 128}
+    tbl = torch.arange(fl_pages // 2, device="cuda", dtype=torch.int32).view(1, fl_pages // 2)
+    tbl[0, 1] = -1
+    row_req = torch.zeros(fl_next_n, device="cuda", dtype=torch.int32)
+    vis_g = torch.tensor(
+        [width - fl_next_n + t + 1 for t in range(fl_next_n)], device="cuda", dtype=torch.int32
+    )
+    metadata.csa2_global_page_tables = {0: tbl}
+    metadata.csa2_visible_lengths = {0: vis_g}
+    metadata.csa2_token_requests = row_req.to(torch.int64)
+    metadata.csa2_decode_row_requests = row_req
+    metadata.csa2_indices = {}
+    metadata.indexer_max_chunk_size = 16
+    metadata.indexer_q_split_threshold = -1
+    _plan_indexer(metadata)
+    q_g = torch.randn(fl_next_n, 32, 128, device="cuda", dtype=torch.bfloat16)
+    w_g = torch.randn(fl_next_n, 32, device="cuda", dtype=torch.float32)
+    state_g = CSA2ForwardState(
+        metadata=metadata,
+        swa_kv=torch.zeros(fl_next_n, 512, device="cuda", dtype=torch.bfloat16),
+        index_q=q_g,
+        index_weights=w_g,
+    )
+    indexer_g = CSA2Indexer(layout, 0, 32, 128)
+    # Warm up DeepGEMM and FullLogits once before testing cold vs warm capture.
+    metadata._csa2_forward_serial = 100
+    warm_eager = indexer_g(state_g, 0, fl_next_n).clone()
+    with monkeypatch.context() as patch:
+        patch.setattr(indexer_g, "_full_logits", lambda *a, **kw: None)
+        metadata._csa2_forward_serial = 101
+        indexer_g(state_g, 0, fl_next_n)
+    torch.cuda.synchronize()
+
+    # Warm capture: FullLogits caches are populated, so capture records FullLogits.
+    warm_fl_hits: list[bool] = []
+    orig_fl_g = indexer_g._full_logits
+
+    def spy_fl_g(*args, **kwargs):
+        res = orig_fl_g(*args, **kwargs)
+        warm_fl_hits.append(res is not None)
+        return res
+
+    with monkeypatch.context() as patch:
+        patch.setattr(indexer_g, "_full_logits", spy_fl_g)
+        metadata._csa2_forward_serial = 102
+        graph_warm = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph_warm):
+            warm_cap_out = indexer_g(state_g, 0, fl_next_n)
+    assert warm_fl_hits == [True]
+    graph_warm.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(warm_cap_out, warm_eager)
+
+    # Cold capture: clear FullLogits caches so capture falls back to DeepGEMM without raising.
+    cold_fl_hits: list[bool] = []
+
+    def spy_fl_cold(*args, **kwargs):
+        res = orig_fl_g(*args, **kwargs)
+        cold_fl_hits.append(res is not None)
+        return res
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fl_mod, "_TENSOR_MAPS", {})
+        patch.setattr(fl_mod, "_COMPILED", {})
+        patch.setattr(indexer_g, "_full_logits", spy_fl_cold)
+        metadata._csa2_forward_serial = 103
+        graph_cold = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph_cold):
+            cold_cap_out = indexer_g(state_g, 0, fl_next_n)
+    assert cold_fl_hits == [False]
+    graph_cold.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(cold_cap_out, warm_cap_out)
