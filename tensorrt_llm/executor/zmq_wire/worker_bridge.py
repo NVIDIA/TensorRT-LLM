@@ -51,6 +51,7 @@ from .codec import (
     unlink_untracked_shm,
 )
 from .disagg_codec import unsupported_result_reason
+from .logits_registry import LEGACY_BATCHED_PROCESSOR, LogitsProcessorRegistry
 from .tensor_handles import release_external_tensor_handle
 from .transport import (
     ChannelTag,
@@ -401,9 +402,6 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> object:
                 pattern = "^(?:" + "|".join(re.escape(str(c)) for c in choices) + ")$"
                 sp_kwargs["guided_decoding"] = GuidedDecodingParams(regex=pattern)
 
-    if "default_batched" in (dreq.logits_processors or ()):
-        sp_kwargs["apply_batched_logits_processor"] = True
-
     # Detokenize stays on frontend; worker only deals with token ids
     sp_kwargs.setdefault("detokenize", False)
     sp_kwargs.pop("_serve_engine_logit_bias", None)
@@ -417,6 +415,7 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> object:
     filtered = {k: v for k, v in sp_kwargs.items() if k in valid_fields}
     sp = SamplingParams(**filtered)
     sp._decoder_output_token_prefix = tuple(s.get("decoder_output_token_prefix", ()))
+    sp._begin_suppress_token_ids = tuple(st.get("begin_suppress_token_ids", ()))
     # The contract carries stop and bad words as token sequences only. The rank-0 worker reads
     # them through _get_stop_words / _get_bad_words, which return _stop_word_ids / _bad_word_ids
     # only while ``stop`` / ``bad`` is set, so one non-empty placeholder string per sequence is
@@ -443,6 +442,44 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
     from tensorrt_llm.scheduling_params import SchedulingParams
 
     sp = _build_native_sampling_params(dreq)
+    callbacks = []
+    if dreq.logits_processors:
+        registry: LogitsProcessorRegistry | None = getattr(
+            worker, "logits_processor_registry", None
+        )
+        for name in dreq.logits_processors:
+            if name == LEGACY_BATCHED_PROCESSOR:
+                sp.apply_batched_logits_processor = True
+                continue
+            if registry is None:
+                raise ValueError(f"Unknown logits processor name {name!r}")
+            registered = registry.resolve(name)
+            # Model-owned epilogues already run in the LM head.
+            if not registered.model_owned:
+                callbacks.append(registered.processor)
+    suppress = dreq.stop.get("suppress_token_ids", ())
+    begin_suppress = sp._begin_suppress_token_ids
+    if suppress or begin_suppress:
+        from tensorrt_llm._whisper_logits import _WhisperSuppressTokensLogitsProcessor
+
+        vocab_size = _worker_vocab_size(worker)
+        for field, tokens in (
+            ("suppress_token_ids", suppress),
+            ("begin_suppress_token_ids", begin_suppress),
+        ):
+            for token in tokens:
+                if token < 0 or (vocab_size is not None and token >= vocab_size):
+                    raise ValueError(
+                        f"{field} contains invalid token ID {token} (vocab_size={vocab_size})"
+                    )
+        callbacks.append(
+            _WhisperSuppressTokensLogitsProcessor(
+                suppress_token_ids=tuple(dict.fromkeys(suppress)),
+                begin_suppress_token_ids=tuple(dict.fromkeys(begin_suppress)),
+            )
+        )
+        sp._begin_suppress_token_ids = ()
+    sp.logits_processor = callbacks or None
 
     # Reconstruct sparse logit_bias as the native EmbeddingBias tuple of (token_id, bias) pairs.
     # base_worker passes sparse tuples straight to PyExecutor._validate_embedding_bias, which
@@ -877,6 +914,21 @@ def worker_decode_raw_frame(
     return []
 
 
+def _worker_vocab_size(worker: object) -> int | None:
+    engine = getattr(worker, "engine", None)
+    model = getattr(getattr(engine, "model_engine", None), "model", None)
+    for size in (
+        getattr(engine, "_num_embeddings", None),
+        getattr(model, "embedding_bias_vocab_size", None),
+        getattr(worker, "vocab_size", None),
+        getattr(engine, "vocab_size", None),
+        getattr(model, "vocab_size", None),
+    ):
+        if size is not None:
+            return size
+    return None
+
+
 def _decode_and_reconstruct_or_error(
     req_proto: pb.request_pb2.Request,
     worker: object,
@@ -914,13 +966,7 @@ def _decode_and_reconstruct_or_error(
             if len(req_proto.prompt_tokens) + omitted > max_seq_len:
                 raise ValueError("Prompt length exceeds max_seq_len")
         if dense_bias_size is not None:
-            engine = getattr(worker, "engine", None)
-            model = getattr(getattr(engine, "model_engine", None), "model", None)
-            vocab_size = (
-                getattr(engine, "_num_embeddings", None)
-                or getattr(model, "embedding_bias_vocab_size", None)
-                or getattr(worker, "vocab_size", None)
-            )
+            vocab_size = _worker_vocab_size(worker)
             if vocab_size and dense_bias_size != vocab_size:
                 raise ValueError(
                     f"embedding_bias length {dense_bias_size} must equal vocab_size {vocab_size}"

@@ -296,9 +296,11 @@ message MetricsCapabilities {
 message ProcessorCapabilities {
   reserved 1;
   reserved "thinking_budget";
-  // Names of the batched logits processors registered at engine initialization
+  // Names of the logits processors registered at engine initialization
   // (Request.logits_processors may only use these names).
   repeated string registered_names = 2;
+  // Registered names implemented by a model epilogue and safe for one-model speculation.
+  repeated string model_owned_names = 3;
 }
 
 // Guided decoding kinds (one-to-one with the GuidedDecoding.kind branches).

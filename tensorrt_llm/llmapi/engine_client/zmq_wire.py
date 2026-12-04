@@ -55,6 +55,7 @@ from tensorrt_llm.executor.zmq_wire.tensor_handles import (
 from tensorrt_llm.executor.zmq_wire.transport import (
     ChannelTag,
     StrictProtoWireError,
+    UnsupportedCallableError,
     unpack_raw_frame,
 )
 from tensorrt_llm.executor.zmq_wire.worker_bridge import (
@@ -62,6 +63,7 @@ from tensorrt_llm.executor.zmq_wire.worker_bridge import (
     encode_profile_control_payload,
     send_raw_proto,
 )
+from tensorrt_llm.logger import logger
 
 from ..thinking_budget import ThinkingBudgetLogitsProcessor
 from .thinking_budget import ThinkingBudget
@@ -69,38 +71,45 @@ from .thinking_budget import ThinkingBudget
 # Highest frame_seq each frontend lane has consumed; reported back in every ClientMessage.
 _PROXY_SEQ_LOCK = threading.Lock()
 _PROXY_CONSUMED_SEQ: dict[int, int] = {}
+_CALLABLE_WARNING_LOCK = threading.Lock()
+_callable_warning_emitted = False
 
 
 class ProxyThinkingBudget:
     """Continue the classic proxy's wire requests under a stable GenerationResult."""
 
-    def __init__(
-        self, request: GenerationRequest, processor: ThinkingBudgetLogitsProcessor
-    ) -> None:
+    @staticmethod
+    def validate_request(request: GenerationRequest) -> None:
         sp = request.sampling_params
         dp = request.disaggregated_params
-        if (
-            (dp is not None and dp.request_type != "aggregated")
-            or (sp.best_of or 1) != 1
-            or sp.beam_width_array
-            or request.multimodal_params is not None
-            or request.encoder_input_token_ids is not None
-        ):
+        if dp is not None and dp.request_type not in ("aggregated", "context_and_generation"):
+            if dp.request_type == "context_only":
+                reason = "the first sampled token is committed in the KV handoff"
+            else:
+                reason = "a continuation cannot reuse the original KV handoff"
             raise StrictProtoWireError(
-                "thinking_token_budget requires an aggregated decoder-only request with one "
-                "sequence and beam width 1"
+                f"thinking_token_budget cannot continue a {dp.request_type} disaggregated "
+                f"request because {reason}"
             )
+        if sp.use_beam_search or sp.beam_width_array:
+            raise StrictProtoWireError("thinking_token_budget does not support beam search")
+        if request.multimodal_params is not None or request.encoder_input_token_ids is not None:
+            raise StrictProtoWireError("thinking_token_budget requires a text decoder-only request")
         if sp.params_imply_top_p_decay_active(sp.top_p_decay):
             raise StrictProtoWireError("thinking_token_budget cannot continue top_p_decay state")
 
-        self.request = copy(request)
-        self.request.sampling_params = copy(sp)
-        self.request.sampling_params.logits_processor = None
-        self.request.streaming = True
-        assert request.id is not None
-        self.active_id = request.id
+    def __init__(
+        self,
+        request: GenerationRequest,
+        processor: ThinkingBudgetLogitsProcessor,
+        sequence_index: int,
+    ) -> None:
+        sp = request.sampling_params
+        self.request = request
+        self.sequence_index = sequence_index
         self.budget = ThinkingBudget(processor, request.prompt_token_ids)
         self.aborted = False
+        self.submitted = False
         self._generated: list[int] = []
         self._pending_tokens: list[int] = []
         self._pending_logprobs: list = []
@@ -133,7 +142,25 @@ class ProxyThinkingBudget:
         if sp.min_tokens is not None:
             sp.min_tokens = max(0, sp.min_tokens - self._phase_offset - self._prefix_len)
         sp._decoder_output_token_prefix = ()
+        sp._begin_suppress_token_ids = ()
+        if isinstance(sp.logits_processor, list):
+            from ..._whisper_logits import _WhisperSuppressTokensLogitsProcessor
+
+            callbacks = []
+            for processor in sp.logits_processor:
+                if type(processor) is _WhisperSuppressTokensLogitsProcessor:
+                    if processor.suppress_token_ids:
+                        callbacks.append(
+                            _WhisperSuppressTokensLogitsProcessor(
+                                suppress_token_ids=processor.suppress_token_ids,
+                                begin_suppress_token_ids=(),
+                            )
+                        )
+                else:
+                    callbacks.append(processor)
+            sp.logits_processor = callbacks or None
         sp.prompt_logprobs = None
+        sp.prompt_logprobs_simple_format = False
         sp.return_context_logits = False
         return request
 
@@ -247,6 +274,8 @@ def proxy_send_request(
     which happens only in ``auto`` mode; in ``strict`` mode such a request raises
     StrictProtoWireError.
     """
+    global _callable_warning_emitted
+
     handles = []
     if isinstance(request, GenerationRequest):
         if isinstance(request.multimodal_params, pb.request_pb2.MultimodalInput):
@@ -301,6 +330,20 @@ def proxy_send_request(
                 if legacy_multimodal and multimodal_requires_v1_3(wire_request.mm):
                     raise StrictProtoWireError(
                         f"Request {request.id} uses multimodal features that require protocol v1.3 "
+                        f"(engine supports v1.{peer_protocol_minor})"
+                    )
+                if (
+                    peer_protocol_minor is not None
+                    and peer_protocol_minor < 4
+                    and (
+                        wire_request.stop.begin_suppress_token_ids
+                        or wire_request.stop.suppress_token_ids
+                        or wire_request.logits_processors
+                    )
+                ):
+                    raise StrictProtoWireError(
+                        f"Request {request.id} uses token suppression or named "
+                        f"logits processors, which require protocol v1.4 "
                         f"(engine supports v1.{peer_protocol_minor})"
                     )
                 wire_request.accepts_external_tensor_results = not legacy_multimodal
@@ -370,11 +413,19 @@ def proxy_send_request(
             )
         _bump_stat("pickle_fallbacks")
         return False
-    except StrictProtoWireError:
-        # Includes UnsupportedCallableError (a Python logits processor) and
-        # DisaggNotSupportedError: fields the contract cannot carry.
+    except StrictProtoWireError as exc:
+        # Fields the contract cannot carry, including legacy Python callbacks.
         if strict:
             raise
+        if isinstance(exc, UnsupportedCallableError):
+            with _CALLABLE_WARNING_LOCK:
+                if not _callable_warning_emitted:
+                    logger.warning(
+                        "Falling back to pickle for a per-request Python logits_processor or "
+                        "apply_batched_logits_processor=True. Both are deprecated over ZeroMQ. "
+                        "Use startup-registered named logits_processors instead."
+                    )
+                    _callable_warning_emitted = True
         transferred_exports = True  # The pickle fallback still owns the exports.
         _bump_stat("pickle_fallbacks")
         return False

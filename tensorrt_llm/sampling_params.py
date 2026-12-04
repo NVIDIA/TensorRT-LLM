@@ -215,9 +215,13 @@ class SamplingParams:
             Dense representations can be torch.Tensor (float32 dtype, shape (vocab_size,)) or list of length vocab_size.
             Sparse representation is a tuple of (vocabulary index, bias value) pairs. The behavior for repeated indices is undefined.
             Defaults to None.
-        logits_processor (tensorrt_llm.sampling_params.LogitsProcessor, List[tensorrt_llm.sampling_params.LogitsProcessor], optional): The logits postprocessor callback(s). Defaults to None.
+        logits_processor (str, tensorrt_llm.sampling_params.LogitsProcessor, list[str], list[tensorrt_llm.sampling_params.LogitsProcessor], list[str | tensorrt_llm.sampling_params.LogitsProcessor], optional): A startup-registered processor name, a logits postprocessor callback, or a list of these.
+            Set TLLM_SERVE_LOGITS_PROCESSOR_FACTORIES to a JSON mapping such as
+            {"my_proc": "my_package:build_processor"}, where the zero-argument factory
+            returns a logits processor on worker startup.
+            Per-request callbacks are deprecated over ZeroMQ. Defaults to None.
             If a list, each processor is applied in order during generation (supported in PyTorch backend only).
-        apply_batched_logits_processor (bool): Whether to apply batched logits postprocessor callback. Defaults to False.
+        apply_batched_logits_processor (bool): Legacy batched-callback flag. Deprecated over ZeroMQ. Defaults to False.
             The BatchedLogitsProcessor class is recommended for callback creation. The callback must be provided when initializing LLM.
 
         n (int): Number of sequences to generate. Defaults to 1.
@@ -303,7 +307,14 @@ class SamplingParams:
     _stop_word_ids: Optional[List[List[int]]] = field(default=None, init=False, repr=False)
 
     embedding_bias: Optional[Union[EmbeddingBias, torch.Tensor, List[float]]] = None
-    logits_processor: Optional[Union[LogitsProcessor, List[LogitsProcessor]]] = None
+    logits_processor: (
+        str
+        | LogitsProcessor
+        | list[str]
+        | list[LogitsProcessor]
+        | list[str | LogitsProcessor]
+        | None
+    ) = None
     apply_batched_logits_processor: bool = False
 
     n: int = 1
@@ -378,6 +389,8 @@ class SamplingParams:
     # explicitly present before they materialize their protocol defaults.
     _request_provided_fields: Optional[frozenset[str]] = field(default=None, init=False, repr=False)
 
+    _begin_suppress_token_ids: tuple[int, ...] = field(default=(), init=False, repr=False)
+
     def __post_init__(self):
         if self.pad_id is None:
             self.pad_id = self.end_id
@@ -390,7 +403,14 @@ class SamplingParams:
         # Pickle the field values in field order; subclasses may add fields.
         if type(self) is not SamplingParams:
             return object.__reduce_ex__(self, protocol)
-        return _restore_sampling_params, (_get_sampling_params_state(self),)
+        state = _get_sampling_params_state(self)
+        if self._begin_suppress_token_ids:
+            return (
+                _restore_sampling_params,
+                (state,),
+                (None, {"_begin_suppress_token_ids": self._begin_suppress_token_ids}),
+            )
+        return _restore_sampling_params, (state,)
 
     def _validate(self):
         """Verify the sampling parameters.
@@ -778,7 +798,11 @@ class SamplingParams:
             return None
 
 
-_SAMPLING_PARAMS_FIELDS = tuple(f.name for f in fields(SamplingParams))
+# Keep the positional pickle layout readable by v1.3. New private fields can
+# ride in pickle's optional instance state, outside this tuple.
+_SAMPLING_PARAMS_FIELDS = tuple(
+    f.name for f in fields(SamplingParams) if f.name != "_begin_suppress_token_ids"
+)
 _get_sampling_params_state = operator.attrgetter(*_SAMPLING_PARAMS_FIELDS)
 # Only its generated ``__init__`` is used: one store per field, no ``__post_init__``.
 _set_sampling_params_state = make_dataclass(
@@ -789,6 +813,7 @@ _set_sampling_params_state = make_dataclass(
 def _restore_sampling_params(state: tuple) -> "SamplingParams":
     sampling_params = object.__new__(SamplingParams)
     _set_sampling_params_state(sampling_params, *state)
+    sampling_params._begin_suppress_token_ids = ()
     return sampling_params
 
 

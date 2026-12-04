@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU unit tests for the frozen trtllm.engine.v1 (v1.3) contract and columnar wire_codec."""
+"""CPU unit tests for the frozen trtllm.engine.v1 (v1.4) contract and columnar wire_codec."""
 
 from __future__ import annotations
 
@@ -34,9 +34,9 @@ _EXPECTED_PROTOS = (
 def test_manifest_and_proto_tree_digest_match() -> None:
     manifest = json.loads((_CONTRACT_DIR / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["contract"] == "trtllm.engine.v1"
-    assert manifest["protocol_version"] == {"major": 1, "minor": 3}
+    assert manifest["protocol_version"] == {"major": 1, "minor": 4}
     assert pb.PROTOCOL_MAJOR == 1
-    assert pb.PROTOCOL_MINOR == 3
+    assert pb.PROTOCOL_MINOR == 4
 
     per_file: dict[str, str] = {}
     h = hashlib.sha256()

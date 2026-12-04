@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Full bidirectional trtllm.engine.v1 (v1.2) codec for the ZeroMQ executor transport.
+"""Full bidirectional trtllm.engine.v1 codec for the ZeroMQ executor transport.
 
 Covers the feature families of aggregated serving:
   1. prompt_tokens, encoder_input_tokens, multimodal (MEDIA + PREPROCESSED + CAP-20 extensions
      + large tensors via INLINE / SHM / CUDA_IPC / BLOB_FETCH)
   2. SamplingParams (including sparse logit_bias, watermarking and decoder prefix)
-  3. StopParams (7 fields: max_tokens, min_tokens, end_id, pad_id, ignore_eos, sequences, bad_sequences)
+  3. Stop and bad-word sequences, including beginning-only token suppression
   4. OutputOptions (logprobs, logprob_rank, prompt_logprobs, tensors, metrics, return_expanded_prompt)
   5. n / best_of / beam search (num_sequences, beam_width, num_return_beams, beam_width_array,
      length_penalty, early_stopping, beam_search_diversity_rate, replace_from)
@@ -48,6 +48,7 @@ from tensorrt_llm.contracts.engine.v1 import _native
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
 
+from .logits_registry import LEGACY_BATCHED_PROCESSOR
 from .tensor_handles import (
     decode_external_tensor_handle,
     encode_external_tensor_handle,
@@ -925,7 +926,7 @@ def _encode_sampling_params(
 def _encode_stop_params(
     sp: object, msg: Optional[pb.request_pb2.StopParams] = None
 ) -> pb.request_pb2.StopParams:
-    """Encode StopParams (all 7 fields) into request_pb2.StopParams."""
+    """Encode limits, stop sequences, and token suppression."""
     if msg is None:
         msg = pb.request_pb2.StopParams()
     max_tokens = getattr(sp, "max_tokens", None)
@@ -973,6 +974,7 @@ def _encode_stop_params(
             bad_seqs.append([int(t) for t in seq])
     for seq in bad_seqs:
         msg.bad_sequences.append(pb.common_pb2.TokenSeq(tokens=seq))
+    msg.begin_suppress_token_ids.extend(getattr(sp, "_begin_suppress_token_ids", ()))
     return msg
 
 
@@ -1101,58 +1103,47 @@ def _encode_guided_decoding(gd: object) -> Optional[ProtoMessage]:
     return None
 
 
-def _encode_processors(sp: object, req: object, *, strict: bool) -> list[str]:
-    """Extract named logits_processors; reject arbitrary callables in strict mode.
-
-    ``Request.thinking_budget`` was removed from the serve_engine v1.1 wire contract
-    (thinking_token_budget is enforced on the client layer). Any remaining callable
-    ``logits_processor`` is rejected in strict proto mode.
-    """
-    named_procs: list[str] = []
-
-    # 1. Named logits processors list (string names)
-    explicit_names = getattr(req, "logits_processors", None) or getattr(
-        sp, "logits_processors", None
+def _encode_processors(sp: object, req: object, stop: pb.request_pb2.StopParams) -> list[str]:
+    """Encode registered names and translate legacy Whisper suppression in place."""
+    names = list(
+        getattr(req, "logits_processors", None) or getattr(sp, "logits_processors", None) or ()
     )
-    if explicit_names:
-        for item in explicit_names:
-            if isinstance(item, str):
-                named_procs.append(item)
-            else:
-                if strict:
-                    raise UnsupportedCallableError(
-                        f"Arbitrary Python logits processor {item!r} cannot be sent in strict proto mode; "
-                        "register a named processor on the engine instead."
-                    )
-                raise StrictProtoWireError(f"Non-string logits_processors entry: {item!r}")
+    if any(not isinstance(name, str) for name in names):
+        raise UnsupportedCallableError("logits_processors must contain registered string names")
 
-    # 2. Legacy SamplingParams.logits_processor (named strings only in strict proto mode)
-    raw_proc = getattr(sp, "logits_processor", None)
-    if raw_proc is not None:
-        proc_list = raw_proc if isinstance(raw_proc, (list, tuple)) else [raw_proc]
-        for proc in proc_list:
-            if proc is None:
-                continue
-            if isinstance(proc, str):
-                named_procs.append(proc)
-                continue
-            if strict:
-                raise UnsupportedCallableError(
-                    f"Arbitrary Python callable logits_processor ({type(proc).__qualname__}) "
-                    "is rejected in strict proto mode; use a registered processor name instead."
-                )
+    if getattr(sp, "apply_batched_logits_processor", False):
+        raise UnsupportedCallableError(
+            "apply_batched_logits_processor=True is unsupported in strict proto mode; "
+            "use startup-registered named logits_processors instead."
+        )
+
+    raw = getattr(sp, "logits_processor", None)
+    for processor in raw if isinstance(raw, (list, tuple)) else (raw,):
+        if processor is None:
+            continue
+        if isinstance(processor, str):
+            names.append(processor)
+            continue
+
+        # Keep torch and the legacy callback out of the codec's import path.
+        from tensorrt_llm._whisper_logits import _WhisperSuppressTokensLogitsProcessor
+
+        if type(processor) is _WhisperSuppressTokensLogitsProcessor:
+            stop.suppress_token_ids.extend(processor.suppress_token_ids)
+            stop.begin_suppress_token_ids.extend(processor.begin_suppress_token_ids)
+            continue
+        if getattr(processor, "wire_name", None):
             raise UnsupportedCallableError(
-                f"Cannot encode callable logits_processor ({type(proc).__qualname__}) into proto"
+                f"Logits processor instance {type(processor).__qualname__} cannot be sent "
+                "by name without discarding its state; use a startup-registered string name."
             )
-
-    # 3. apply_batched_logits_processor legacy flag
-    if (
-        bool(getattr(sp, "apply_batched_logits_processor", False))
-        and "default_batched" not in named_procs
-    ):
-        named_procs.append("default_batched")
-
-    return named_procs
+        raise UnsupportedCallableError(
+            f"Arbitrary Python callable logits_processor ({type(processor).__qualname__}) "
+            "cannot be sent over the proto wire; use startup-registered named logits_processors instead."
+        )
+    if LEGACY_BATCHED_PROCESSOR in names:
+        raise UnsupportedCallableError(f"{LEGACY_BATCHED_PROCESSOR!r} is a legacy wire name")
+    return names
 
 
 def _encode_lora(lora: object) -> Optional[ProtoMessage]:
@@ -1960,7 +1951,7 @@ def _encode_requests_into(
             pb_req.output.CopyFrom(out_msg)
 
         # Named logits processors (strict rejects arbitrary callables)
-        proc_names = _encode_processors(sp, req, strict=strict)
+        proc_names = _encode_processors(sp, req, pb_req.stop)
         if proc_names:
             pb_req.logits_processors.extend(proc_names)
 
@@ -2064,7 +2055,7 @@ def _decode_sampling_params(msg: pb.request_pb2.SamplingParams) -> dict[str, obj
     return out
 
 
-def _decode_stop_params(msg: ProtoMessage) -> dict[str, object]:
+def _decode_stop_params(msg: pb.request_pb2.StopParams) -> dict[str, object]:
     return {
         "max_tokens": int(msg.max_tokens) if msg.HasField("max_tokens") else None,
         "min_tokens": int(msg.min_tokens) if msg.HasField("min_tokens") else None,
@@ -2073,6 +2064,8 @@ def _decode_stop_params(msg: ProtoMessage) -> dict[str, object]:
         "ignore_eos": bool(msg.ignore_eos),
         "sequences": [list(s.tokens) for s in msg.sequences],
         "bad_sequences": [list(s.tokens) for s in msg.bad_sequences],
+        "begin_suppress_token_ids": list(msg.begin_suppress_token_ids),
+        "suppress_token_ids": list(msg.suppress_token_ids),
     }
 
 

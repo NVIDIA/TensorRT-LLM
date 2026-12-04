@@ -427,6 +427,9 @@ class GenerationResultBase:
         # prompt logprobs handling
         if logprobs_result and logprobs_result.prompt is not None:
             output.prompt_logprobs = logprobs_result.prompt
+            if self.sampling_params.prompt_logprobs is not None:
+                for sibling in self._outputs:
+                    sibling.prompt_logprobs = output.prompt_logprobs
         # Generation logprobs are computed by the sampler.
         if has_sampler_outputs and (log_probs :=
                                     response_tensors.log_probs) is not None:
@@ -623,21 +626,30 @@ class GenerationResultBase:
             self.ctx_first_begin = getattr(response, 'ctx_first_begin', -1)
             self.ctx_num_chunks = getattr(response, 'ctx_num_chunks', 0)
             if isinstance(response.res, CompletionOutput):
-                # in streaming mode
-                self._outputs[0] = response.res
+                output = response.res
+                seq_idx = output.index if self.postproc_params is None else 0
+                for idx, sibling in enumerate(self._outputs):
+                    if idx != seq_idx:
+                        sibling._last_token_ids_len = len(sibling.token_ids)
+                        sibling._last_logprobs_len = len(sibling.logprobs)
+                        sibling._last_text_len = len(sibling.text)
+                self._outputs[seq_idx] = output
+                if self.sampling_params.prompt_logprobs is not None and output.prompt_logprobs:
+                    for sibling in self._outputs:
+                        sibling.prompt_logprobs = output.prompt_logprobs
             else:
-                self._outputs[0]._postprocess_result = response.res
+                output = self._outputs[0]
+                output._postprocess_result = response.res
 
-            self._outputs[
-                0].request_perf_metrics = response.request_perf_metrics
-            if not self._outputs[0].disaggregated_params:
+            output.request_perf_metrics = response.request_perf_metrics
+            if not output.disaggregated_params:
                 disaggregated_params = response.disaggregated_params
 
                 # Generation only response has no disaggregated_params attached
                 if not disaggregated_params:
                     disaggregated_params = self.disaggregated_params
 
-                self._outputs[0].disaggregated_params = disaggregated_params
+                output.disaggregated_params = disaggregated_params
 
             if response.metrics:
                 self.metrics_dict.update(response.metrics)
@@ -664,7 +676,7 @@ class GenerationResultBase:
                         self._outputs[0].token_ids = [
                             -1
                         ] * response.num_generated_tokens  # placeholder for tracing token_ids.length
-                self.do_tracing(self._outputs[0], req_perf_metrics_dict)
+                self.do_tracing(output, req_perf_metrics_dict)
 
             if response.abort_sent:
                 self._aborted = True

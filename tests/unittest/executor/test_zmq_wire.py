@@ -2160,16 +2160,6 @@ def test_prompt_and_gen_logprobs_out_of_topk_rank_and_native_type() -> None:
     assert decoded_simple[0].logprobs.prompt == [pytest.approx(-9.5), pytest.approx(-0.3)]
 
 
-def test_apply_batched_logits_processor_roundtrip() -> None:
-    from tensorrt_llm.executor.request import GenerationRequest
-    from tensorrt_llm.sampling_params import SamplingParams
-
-    sp = SamplingParams(max_tokens=4, apply_batched_logits_processor=True)
-    req = GenerationRequest([1, 2, 3], sampling_params=sp).set_id(305)
-    rebuilt = _send_real_request(req, mode="strict")
-    assert rebuilt.sampling_params.apply_batched_logits_processor is True
-
-
 def test_r3_selfreview_regressions() -> None:
     """Regressions for R3 self-review Important fixes (C3, C7, C10, C11, C12, C14)."""
     from tensorrt_llm.executor.request import GenerationRequest
