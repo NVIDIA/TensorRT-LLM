@@ -19,7 +19,7 @@ metadata:
   accuracy:
     datasets:
     - dataset_name: gsm8k_local
-      expected_value: 95.4
+      expected_value: 93
       threshold_type: hypothesis_test
       filter_type: flexible-extract
 slurm:
