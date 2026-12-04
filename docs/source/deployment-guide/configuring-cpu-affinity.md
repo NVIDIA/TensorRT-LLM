@@ -33,7 +33,13 @@ not to the main thread alone, so threads created earlier (for example by MPI
 or communication libraries) are covered too. This is best effort: threads
 created concurrently may be missed. A final existing-thread refresh is done
 immediately before the executor worker threads start; later threads inherit
-their creator's mask.
+their creator's mask. In disaggregated serving, NIXL transfer-agent threads
+therefore inherit the worker's mask whenever this policy is active (GPU-local
+with `1` or an unconstrained launch, or all CPUs when a constrained launch mask
+was cleared). When you opt out with `TLLM_NUMA_AWARE_WORKER_AFFINITY=0`, you
+can optionally set `cache_transceiver_config.enable_nixl_numa_affinity: true`
+to pin only the NIXL/UCX initialization threads to the rank's GPU-local NUMA
+node (intersected with the calling thread's mask).
 
 Where the worker shares a process with caller code, non-worker threads in that
 process are rebound too, and the mask is not restored at shutdown. This covers

@@ -441,18 +441,20 @@ struct BaseAgentConfig
     std::unordered_map<std::string, std::string> bounceParams;
     /// Progress thread event-wait timeout in microseconds (NIXL nixlAgentConfig::pthrDelay).
     /// 0 (default) keeps NIXL's zero-timeout polling (e.g. latency-sensitive remote-KV cache);
-    /// a positive value lets the progress thread wait for worker events up to this timeout before
-    /// progressing unconditionally, isolating CPU overhead per agent role.
+    /// a positive value lets the UCX progress thread wait in poll() for ceil(delay_us / 1000) ms
+    /// on armed worker event fds (note: LIBFABRIC sleeps for this duration after each idle pass).
+    /// Must be <= INT_MAX because NIXL's UCX progress thread casts it to int before poll().
     uint64_t progressThreadDelayUs{0};
-    /// Number of NIXL/UCX workers. 0 (default) defers to backendParams["num_workers"] if set,
-    /// otherwise uses 1. A positive value overrides backendParams["num_workers"] and is propagated
-    /// to both nixlAgentConfig and UCX backend plugin parameters.
+    /// Total number of UCX workers passed to the UCX plugin's init1["num_workers"] parameter
+    /// (NIXL's nixlAgentConfig ignores its num_workers field). 0 (default) defers to
+    /// backendParams["num_workers"] if set, otherwise leaves the backend default unchanged.
+    /// Ignored with a one-time warning on backends without a num_workers parameter (e.g. LIBFABRIC).
     uint32_t numWorkers{0};
     /// Pin NIXL agent/backend initialization (and therefore spawned progress, listener, and UCX
     /// threads) to the host NUMA node local to the active CUDA device, intersected with the calling
     /// thread's current CPU affinity mask. Defaults to false so direct C++ callers and
-    /// non-transceiver roles keep OS thread scheduling unless explicitly opted in; disaggregated
-    /// KV transceiver config enables it by default.
+    /// worker-managed affinity policies (TLLM_NUMA_AWARE_WORKER_AFFINITY) keep control of thread
+    /// placement unless explicitly opted in.
     bool enableNumaAffinity{false};
     /// Optional explicit host NUMA node override when enableNumaAffinity is true. When unset, the
     /// agent auto-detects the host NUMA node closest to the active CUDA device.

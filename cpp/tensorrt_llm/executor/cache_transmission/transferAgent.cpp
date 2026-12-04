@@ -100,6 +100,10 @@ namespace
 // first one (see detectVramRegionMap). The registrations that span allocations are VMM mappings, whose allocations
 // are never smaller than 4 KiB.
 constexpr size_t kMinRegionChunkBytes = 4096;
+// Magic tag ("DRAMREG1") prefixing the optional DRAM region table after mBounceHandshake.
+// Omitted when mDramRegions is empty so legacy wire bytes stay identical; any future optional tail
+// section should follow with its own distinct 8-byte tag.
+constexpr uint64_t kDramRegionsTag = 0x4452414D52454731ULL;
 } // namespace
 
 std::string AgentDesc::serialize() const
@@ -116,17 +120,17 @@ std::string AgentDesc::serialize() const
         su::serialize(r.chunkSize, os);
     }
     su::serialize(mBounceHandshake, os); // NIXL-bounce capability handshake (empty when bounce disabled)
-    // Always write the DRAM region count (0 when empty), matching mBounceHandshake above, so future
-    // optional fields can be appended after this table without colliding with an omitted count.
-    // Pre-DRAM readers stop after mBounceHandshake and ignore trailing bytes; deserialize() still
-    // accepts legacy records that reach EOF right after mBounceHandshake.
-    size_t const numDramRegions = mDramRegions.size();
-    su::serialize(numDramRegions, os);
-    for (auto const& r : mDramRegions)
+    if (!mDramRegions.empty())
     {
-        su::serialize(r.baseAddr, os);
-        su::serialize(r.totalLen, os);
-        su::serialize(r.chunkSize, os);
+        su::serialize(kDramRegionsTag, os);
+        size_t const numDramRegions = mDramRegions.size();
+        su::serialize(numDramRegions, os);
+        for (auto const& r : mDramRegions)
+        {
+            su::serialize(r.baseAddr, os);
+            su::serialize(r.totalLen, os);
+            su::serialize(r.chunkSize, os);
+        }
     }
     return os.str();
 }
@@ -160,45 +164,28 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
     };
     auto backendAgentDesc = readBytes("backend descriptor");
     constexpr size_t regionBytes = sizeof(uintptr_t) + 2 * sizeof(size_t);
-    auto const readRegions = [&](char const* field, bool allowChunking)
+    auto const numRegions = readSize("region table");
+    TLLM_CHECK_WITH_INFO(numRegions <= remainingBytes() / regionBytes,
+        "AgentDesc::deserialize failed: %zu regions declared in region table but the record holds %zu more bytes "
+        "(data size=%zu)",
+        numRegions, remainingBytes(), data.size());
+    std::vector<VramRegionMeta> regions;
+    regions.reserve(numRegions);
+    for (size_t i = 0; i < numRegions; ++i)
     {
-        auto const numRegions = readSize(field);
-        TLLM_CHECK_WITH_INFO(numRegions <= remainingBytes() / regionBytes,
-            "AgentDesc::deserialize failed: %zu regions declared in %s but the record holds %zu more bytes "
-            "(data size=%zu)",
-            numRegions, field, remainingBytes(), data.size());
-        std::vector<VramRegionMeta> out;
-        out.reserve(numRegions);
-        for (size_t i = 0; i < numRegions; ++i)
-        {
-            auto const baseAddr = su::deserialize<uintptr_t>(is);
-            auto const totalLen = su::deserialize<size_t>(is);
-            auto const chunkSize = su::deserialize<size_t>(is);
-            if (allowChunking)
-            {
-                // Transfers to and from the peer are split at its chunk boundaries, so a chunk size below 4 KiB would
-                // multiply the descriptors of every transfer. A chunk size of 0 marks memory that is not split.
-                TLLM_CHECK_WITH_INFO(chunkSize == 0 || chunkSize >= kMinRegionChunkBytes,
-                    "AgentDesc::deserialize failed: %s region %zu declares a chunk size of %zu bytes (must be 0 or at "
-                    "least %zu)",
-                    field, i, chunkSize, kMinRegionChunkBytes);
-            }
-            else
-            {
-                // Host DRAM registrations are never VMM-chunked; reject nonzero chunk sizes so a peer cannot force
-                // arbitrary descriptor fragmentation on DRAM transfers.
-                TLLM_CHECK_WITH_INFO(chunkSize == 0,
-                    "AgentDesc::deserialize failed: %s region %zu declares a nonzero chunk size of %zu bytes (must be "
-                    "0)",
-                    field, i, chunkSize);
-            }
-            TLLM_CHECK_WITH_INFO(totalLen <= std::numeric_limits<uintptr_t>::max() - baseAddr,
-                "AgentDesc::deserialize failed: %s region %zu ends beyond the address space", field, i);
-            out.push_back({baseAddr, totalLen, chunkSize});
-        }
-        return out;
-    };
-    auto regions = readRegions("region table", /*allowChunking=*/true);
+        auto const baseAddr = su::deserialize<uintptr_t>(is);
+        auto const totalLen = su::deserialize<size_t>(is);
+        auto const chunkSize = su::deserialize<size_t>(is);
+        // Transfers to and from the peer are split at its chunk boundaries, so a chunk size below 4 KiB would
+        // multiply the descriptors of every transfer. A chunk size of 0 marks memory that is not split.
+        TLLM_CHECK_WITH_INFO(chunkSize == 0 || chunkSize >= kMinRegionChunkBytes,
+            "AgentDesc::deserialize failed: region table region %zu declares a chunk size of %zu bytes (must be 0 or "
+            "at least %zu)",
+            i, chunkSize, kMinRegionChunkBytes);
+        TLLM_CHECK_WITH_INFO(totalLen <= std::numeric_limits<uintptr_t>::max() - baseAddr,
+            "AgentDesc::deserialize failed: region table region %zu ends beyond the address space", i);
+        regions.push_back({baseAddr, totalLen, chunkSize});
+    }
     // Peers built before the handshake field existed end the stream right after the regions. An empty handshake
     // means "bounce not advertised" and the peer stays on standard NIXL (registerPeerHandshake treats it that way).
     std::string bounceHandshake;
@@ -206,10 +193,77 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
     {
         bounceHandshake = readBytes("bounce handshake");
     }
+    // Optional tagged DRAM region table: parsed leniently so an unknown future tail tag or a malformed
+    // optional DRAM suffix degrades gracefully to uncoalesced DRAM transfers instead of rejecting the
+    // peer's valid backend blob, VRAM table, and bounce handshake.
     std::vector<VramRegionMeta> dramRegions;
     if (is.peek() != std::char_traits<char>::eof())
     {
-        dramRegions = readRegions("DRAM region table", /*allowChunking=*/false);
+        if (remainingBytes() < sizeof(kDramRegionsTag))
+        {
+            TLLM_LOG_WARNING_ONCE("agent_desc_short_optional_tail",
+                "AgentDesc::deserialize: ignoring truncated optional tail (%zu bytes remaining); DRAM coalescing "
+                "disabled for this peer",
+                remainingBytes());
+        }
+        else
+        {
+            auto const tailTag = su::deserialize<uint64_t>(is);
+            if (is.fail())
+            {
+                TLLM_LOG_WARNING_ONCE("agent_desc_tail_tag_read_fail",
+                    "AgentDesc::deserialize: failed to read optional tail tag; DRAM coalescing disabled for this peer");
+            }
+            else if (tailTag != kDramRegionsTag)
+            {
+                TLLM_LOG_DEBUG("AgentDesc::deserialize: ignoring unrecognized optional tail tag 0x%llx",
+                    static_cast<unsigned long long>(tailTag));
+            }
+            else if (remainingBytes() < sizeof(size_t))
+            {
+                TLLM_LOG_WARNING_ONCE("agent_desc_dram_truncated_count",
+                    "AgentDesc::deserialize: truncated DRAM region count (%zu bytes remaining); DRAM coalescing "
+                    "disabled for this peer",
+                    remainingBytes());
+            }
+            else
+            {
+                auto const numDramRegions = su::deserialize<size_t>(is);
+                if (is.fail() || numDramRegions > remainingBytes() / regionBytes)
+                {
+                    TLLM_LOG_WARNING_ONCE("agent_desc_dram_bad_count",
+                        "AgentDesc::deserialize: invalid DRAM region count %zu (%zu bytes remaining); DRAM coalescing "
+                        "disabled for this peer",
+                        numDramRegions, remainingBytes());
+                }
+                else
+                {
+                    std::vector<VramRegionMeta> parsedDram;
+                    parsedDram.reserve(numDramRegions);
+                    bool dramValid = true;
+                    for (size_t i = 0; i < numDramRegions; ++i)
+                    {
+                        auto const baseAddr = su::deserialize<uintptr_t>(is);
+                        auto const totalLen = su::deserialize<size_t>(is);
+                        auto const chunkSize = su::deserialize<size_t>(is);
+                        if (is.fail() || chunkSize != 0 || totalLen > std::numeric_limits<uintptr_t>::max() - baseAddr)
+                        {
+                            TLLM_LOG_WARNING_ONCE("agent_desc_dram_bad_region",
+                                "AgentDesc::deserialize: invalid DRAM region entry %zu (chunkSize=%zu); DRAM "
+                                "coalescing disabled for this peer",
+                                i, chunkSize);
+                            dramValid = false;
+                            break;
+                        }
+                        parsedDram.push_back({baseAddr, totalLen, chunkSize});
+                    }
+                    if (dramValid)
+                    {
+                        dramRegions = std::move(parsedDram);
+                    }
+                }
+            }
+        }
     }
     return AgentDesc{
         std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake), std::move(dramRegions)};
@@ -345,10 +399,10 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
                 = dstChunkSize == prevDstChunkSize && dstBase == prevDstBase && dstTotalLen == prevDstTotalLen;
             bool srcWithinChunk = srcChunkSize == 0 || (srcAddr - srcBase) % srcChunkSize != 0;
             bool dstWithinChunk = dstChunkSize == 0 || (dstAddr - dstBase) % dstChunkSize != 0;
-            bool srcWithinRegion = lastSrc.getAddr() >= prevSrcBase
+            bool const srcWithinRegion = lastSrc.getAddr() >= prevSrcBase
                 && lastSrc.getLen() <= prevSrcTotalLen - (lastSrc.getAddr() - prevSrcBase)
                 && len <= prevSrcTotalLen - (lastSrc.getAddr() - prevSrcBase) - lastSrc.getLen();
-            bool dstWithinRegion = lastDst.getAddr() >= prevDstBase
+            bool const dstWithinRegion = lastDst.getAddr() >= prevDstBase
                 && lastDst.getLen() <= prevDstTotalLen - (lastDst.getAddr() - prevDstBase)
                 && len <= prevDstTotalLen - (lastDst.getAddr() - prevDstBase) - lastDst.getLen();
             if (contiguous && sameSrcRegion && sameDstRegion && srcWithinChunk && dstWithinChunk && srcWithinRegion
@@ -383,10 +437,10 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
     // requireFullSpan is true) is not covered by a single known registration (e.g. overlapping DRAM
     // registrations or a peer without region metadata). Two misses both look like {0, 0, 0} yet may
     // belong to distinct regions, so pieces with a missed lookup on either side are never merged.
-    auto cachedLookup
+    auto const cachedLookup
         = [](uintptr_t addr, size_t len, bool requireFullSpan, VramRegionMap const& regionMap, RegionCache& cache)
     {
-        auto covers = [addr, len, requireFullSpan](uintptr_t base, size_t totalLen) noexcept -> bool
+        auto const covers = [addr, len, requireFullSpan](uintptr_t base, size_t totalLen) noexcept -> bool
         {
             if (addr < base || addr - base >= totalLen)
             {
@@ -418,9 +472,9 @@ std::pair<MemoryDescs, MemoryDescs> VmmDescSplitter::splitAndCoalesceTransferDes
         auto const& src = srcVec[idx];
         auto const& dst = dstVec[idx];
         auto [srcChunkSize, srcBase, srcTotalLen, srcFound]
-            = cachedLookup(src.getAddr(), src.getLen(), !isVram, localRegionMap, srcCache);
+            = cachedLookup(src.getAddr(), src.getLen(), /*requireFullSpan=*/!isVram, localRegionMap, srcCache);
         auto [dstChunkSize, dstBase, dstTotalLen, dstFound]
-            = cachedLookup(dst.getAddr(), dst.getLen(), !isVram, remoteRegionMap, dstCache);
+            = cachedLookup(dst.getAddr(), dst.getLen(), /*requireFullSpan=*/!isVram, remoteRegionMap, dstCache);
 
         uintptr_t srcAddr = src.getAddr();
         uintptr_t dstAddr = dst.getAddr();

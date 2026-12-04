@@ -1155,13 +1155,22 @@ def test_transceiver_routes_bounce_capacity_to_agent_buffer(
 @pytest.mark.parametrize(
     ("delay_us", "num_workers", "enable_numa"),
     [
-        (2000, None, True),
-        (0, 4, False),
+        (None, None, False),
+        (1500, 4, True),
     ],
 )
 def test_transceiver_routes_nixl_tuning_to_worker_config(
-    monkeypatch, delay_us: int, num_workers: Optional[int], enable_numa: bool
+    monkeypatch, delay_us: Optional[int], num_workers: Optional[int], enable_numa: bool
 ) -> None:
+    default_worker_cfg = TransferWorkerConfig(
+        kv_cache_manager=make_host_cache_manager(),
+        device_id=0,
+        instance_name="ctx",
+    )
+    assert default_worker_cfg.agent_progress_thread_delay_us is None
+    assert default_worker_cfg.agent_num_workers is None
+    assert default_worker_cfg.agent_enable_numa_affinity is False
+
     worker_config = _construct_worker_config(
         monkeypatch,
         _make_cache_config(

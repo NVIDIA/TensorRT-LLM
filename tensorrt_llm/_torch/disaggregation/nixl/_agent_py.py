@@ -101,7 +101,7 @@ class NixlTransferAgent(BaseTransferAgent):
         agent_bounce_params: dict[str, str] | None = None,
         progress_thread_delay_us: int = 0,
         num_workers: int | None = None,
-        enable_numa_affinity: bool = True,
+        enable_numa_affinity: bool = False,
         numa_node: int | None = None,
         **kwargs,
     ):
