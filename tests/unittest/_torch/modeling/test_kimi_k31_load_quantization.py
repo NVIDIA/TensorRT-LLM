@@ -21,12 +21,15 @@ from tensorrt_llm._torch.models.modeling_kimi_k3_vl import (
     KimiK3ForConditionalGeneration,
     KimiK31ForConditionalGeneration,
 )
-from tensorrt_llm._torch.models.modeling_kimi_linear import KimiK3MoERuntime
+from tensorrt_llm._torch.models.modeling_kimi_linear import (
+    KimiK3MoERuntime,
+    resolve_attention_quant_config,
+)
 from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 
-def _config(*, kda=True, native=False):
+def _config(*, kda=True, native=False, moe_backend="TRTLLM", exclude_modules=None):
     text = SimpleNamespace(
         num_hidden_layers=1,
         first_k_dense_replace=0,
@@ -36,8 +39,10 @@ def _config(*, kda=True, native=False):
     )
     return ModelConfig(
         pretrained_config=SimpleNamespace(model_type="kimi_k31", text_config=text),
-        moe_backend="TRTLLM",
-        quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8),
+        moe_backend=moe_backend,
+        quant_config=QuantConfig(
+            kv_cache_quant_algo=QuantAlgo.FP8, exclude_modules=exclude_modules
+        ),
         quant_config_dict={
             "model.layers.0.block_sparse_moe.experts": QuantConfig(
                 quant_algo=QuantAlgo.NVFP4, group_size=16
@@ -53,7 +58,9 @@ class _Vision(nn.Module):
         pass
 
 
-_KDA_NAMES = ("q_proj", "k_proj", "v_proj", "g_proj", "o_proj", "f_a_proj", "f_b_proj", "b_proj")
+_KDA_FP8_NAMES = ("q_proj", "k_proj", "v_proj", "g_proj", "o_proj")
+_KDA_NAMES = (*_KDA_FP8_NAMES, "f_a_proj", "f_b_proj", "b_proj")
+_MLA_NAMES = ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "g_proj", "o_proj")
 _EXPERTS = "model.layers.0.block_sparse_moe.experts"
 
 
@@ -71,7 +78,6 @@ def _attention_keys(*names):
         ("1", False, True),
         ("1", True, False),
         ("kda", False, True),
-        ("kda", True, False),
     ],
 )
 def test_k31_construction_switch(monkeypatch, setting, native, converts, ssm_dtype):
@@ -109,20 +115,42 @@ def test_k31_construction_switch(monkeypatch, setting, native, converts, ssm_dty
             assert routed.quant_algo == QuantAlgo.NVFP4
         else:
             # Only the projections KDA runs as FP8; the routed experts keep the source format.
-            assert set(declared) == _attention_keys(*_KDA_NAMES[:5])
+            assert set(declared) == _attention_keys(*_KDA_FP8_NAMES)
             assert routed.quant_algo == QuantAlgo.W4A8_MXFP4_MXFP8
     else:
         assert config.quant_config is original
 
 
 @pytest.mark.cpu_only
-def test_k31_kda_scope_leaves_mla_layers_unconverted(monkeypatch):
+@pytest.mark.parametrize("kda", [True, False])
+def test_k31_kda_scope_resolves_everything_else_as_the_source(monkeypatch, kda):
     monkeypatch.setenv("TLLM_K31_LOAD_QUANTIZE", "kda")
-    config = _config(kda=False)
+    # A source checkpoint excludes attention from its quantization; the rewrite drops that list.
+    config = _config(kda=kda, exclude_modules=["*self_attn*"])
     adapter = K31LoadQuantization.configure(config)
-    assert config.quant_config_dict == {}
-    assert adapter.attention_keys == set()
+    converted = _KDA_FP8_NAMES if kda else ()
+    assert set(config.quant_config_dict) == _attention_keys(*converted)
+    assert adapter.attention_keys == {f"{name}.weight" for name in config.quant_config_dict}
     assert not adapter.convert_experts
+    assert config.quant_config.exclude_modules is None
+    for name in _KDA_NAMES if kda else _MLA_NAMES:
+        algo = resolve_attention_quant_config(config, 0, name).quant_algo
+        assert algo == (QuantAlgo.FP8_BLOCK_SCALES if name in converted else None)
+    routed = KimiK3MoERuntime._resolve_routed_quant_config(config, 0)
+    assert routed.quant_algo == QuantAlgo.W4A8_MXFP4_MXFP8
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("setting,accepted", [("1", False), ("kda", True)])
+def test_k31_moe_backend_limit_follows_scope(monkeypatch, setting, accepted):
+    # Only the expert conversion is limited to the TRTLLM and CUTLASS MoE backends.
+    monkeypatch.setenv("TLLM_K31_LOAD_QUANTIZE", setting)
+    config = _config(moe_backend="CUTEDSL")
+    if accepted:
+        assert K31LoadQuantization.configure(config) is not None
+    else:
+        with pytest.raises(ValueError, match="supports the TRTLLM and CUTLASS MoE backends"):
+            K31LoadQuantization.configure(config)
 
 
 @pytest.mark.cpu_only
@@ -130,7 +158,7 @@ def test_k31_kda_scope_leaves_mla_layers_unconverted(monkeypatch):
 def test_k31_prepare_weights_follows_scope(monkeypatch, setting):
     monkeypatch.setenv("TLLM_K31_LOAD_QUANTIZE", setting)
     adapter = K31LoadQuantization.configure(_config())
-    converted = _KDA_NAMES if setting == "1" else _KDA_NAMES[:5]
+    converted = _KDA_NAMES if setting == "1" else _KDA_FP8_NAMES
     native_spec = object()
     layer = SimpleNamespace(
         is_moe=True, block_sparse_moe=SimpleNamespace(expert_ckpt_spec=native_spec)
@@ -268,9 +296,17 @@ def test_k31_wrapper_loads_bf16_attention_into_fp8(monkeypatch, setting, kda, tp
             codes, scales = quantize_attention_weight(weight.cuda())
             converted[key], converted[key + "_scale"] = codes.cpu(), scales.cpu()
     reference.load_weights(converted)
-    for name, value in model.llm.named_parameters():
-        expected = dict(reference.named_parameters())[name]
-        torch.testing.assert_close(value.float(), expected.float(), rtol=0, atol=0)
+    # FP8 projections hold their codes and scales as buffers, not as parameters.
+    loaded = dict(model.llm.named_parameters()) | dict(model.llm.named_buffers())
+    expected = dict(reference.named_parameters()) | dict(reference.named_buffers())
+    assert loaded.keys() == expected.keys()
+    for name, value in loaded.items():
+        if value.dtype == torch.float8_e4m3fn:
+            assert torch.equal(value.view(torch.uint8), expected[name].view(torch.uint8)), name
+        else:
+            torch.testing.assert_close(value.float(), expected[name].float(), rtol=0, atol=0)
+    fp8 = [name for name, value in loaded.items() if value.dtype == torch.float8_e4m3fn]
+    assert bool(fp8) == bool(declared)
     for key, value in checkpoint.items():
         if value.is_floating_point():
             assert value.dtype != torch.float8_e4m3fn

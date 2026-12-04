@@ -29,16 +29,9 @@ if TYPE_CHECKING:
 
 _SWITCH = "TLLM_K31_LOAD_QUANTIZE"
 _DEQUANT_MAX_CHUNK_ELEMENTS = 1 << 22
-_KDA_PROJECTIONS = (
-    "q_proj",
-    "k_proj",
-    "v_proj",
-    "g_proj",
-    "o_proj",
-    "f_a_proj",
-    "f_b_proj",
-    "b_proj",
-)
+# KDA runs these as FP8; it loads its small gate projections as BF16 from either format.
+_KDA_FP8_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "g_proj", "o_proj")
+_KDA_PROJECTIONS = (*_KDA_FP8_PROJECTIONS, "f_a_proj", "f_b_proj", "b_proj")
 _MLA_PROJECTIONS = ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "g_proj", "o_proj")
 
 
@@ -51,9 +44,8 @@ class _Scope(NamedTuple):
 
 
 _SCOPES = {
-    "1": _Scope(True, _KDA_PROJECTIONS, _MLA_PROJECTIONS),
-    # The projections KDA runs as FP8; it loads the small gate projections as BF16 either way.
-    "kda": _Scope(False, _KDA_PROJECTIONS[:5], ()),
+    "1": _Scope(experts=True, kda_projections=_KDA_PROJECTIONS, mla_projections=_MLA_PROJECTIONS),
+    "kda": _Scope(experts=False, kda_projections=_KDA_FP8_PROJECTIONS, mla_projections=()),
 }
 
 
@@ -232,7 +224,13 @@ def _load_converted_expert(
 class K31LoadQuantization:
     """Configure native quantized modules and adapt the source checkpoint lazily."""
 
-    def __init__(self, attention_keys: set[str], convert_experts: bool = True) -> None:
+    def __init__(self, attention_keys: set[str], *, convert_experts: bool) -> None:
+        """Hold what ``prepare_weights`` converts.
+
+        Args:
+            attention_keys: Checkpoint names of the projections to convert to FP8.
+            convert_experts: Whether the routed experts are converted to NVFP4.
+        """
         self.attention_keys = attention_keys
         self.convert_experts = convert_experts
 
@@ -277,7 +275,7 @@ class K31LoadQuantization:
             raise ValueError(f"{_SWITCH} does not accept source per-layer quantization overrides")
 
         # Source exclusions include all attention. The explicit per-layer map
-        # now owns precision, leaving unspecified modules unquantized. Routed
+        # now owns precision: unspecified modules stay unquantized, and routed
         # experts without an entry keep the source MXFP4 format.
         quant = config.quant_config.model_copy(
             update={"quant_algo": QuantAlgo.MIXED_PRECISION, "exclude_modules": None}
