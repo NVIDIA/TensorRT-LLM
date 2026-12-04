@@ -49,7 +49,7 @@ MODEL_NAME = "Qwen3/Qwen3-0.6B"
 GUIDED_BACKEND = "xgrammar"
 
 # The engine is module-scoped, so the executor proxy's `proxy_dispatch_result_thread`
-# -- started lazily on the first dispatched request (executor/proxy.py) -- outlives
+# -- started lazily on the first dispatched request (llmapi/engine_client/proxy.py) -- outlives
 # whichever test happens to submit first and is torn down with the fixture, not with
 # that test. pytest-threadleak snapshots per test, so it blames the first one to
 # drive Generate. The thread is the engine's to own rather than the test's, so exempt
