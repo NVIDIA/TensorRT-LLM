@@ -6108,8 +6108,13 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         if self.cold_page_v2 and self.quant != "nvfp4":
             raise ValueError(
                 f"cold_page_v2 cannot be combined with quant={self.quant!r}: "
-                "its low-precision levels hold the model's own "
-                "attention-readable format.")
+                "attention reads its low-precision GPU cache level in place, "
+                "in the model's own low-precision format, and a quantized "
+                "page leaves the GPU by plain copies; storing it below the "
+                f"GPU as a {self.quant!r} page would quantize it a second "
+                "time. Use cold_page_v2 with quant='nvfp4', or "
+                f"quant={self.quant!r} without cold_page_v2 (the plain cold "
+                "page).")
         return self
 
     @property

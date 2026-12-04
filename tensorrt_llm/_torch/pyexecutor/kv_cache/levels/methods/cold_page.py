@@ -69,7 +69,8 @@ def codec_options(config: Optional[object], effective: Optional[object]) -> Opti
 
 
 def codec_options_at_default(config: Optional[object]) -> bool:
-    """Whether every option of main's NVFP4 codec in ``config`` has its default (the window aside)."""
+    """Whether every option of main's cold-page codec in ``config`` has its default (the window aside): its format
+    included, so a TurboQuant configuration (``quant='turboquant'``) asks for main's TurboQuant codec."""
     if (
         config is None
         or getattr(config, "algorithm", None) != ALGORITHM

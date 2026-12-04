@@ -12,7 +12,8 @@ Two configurations of main lower the precision of KV pages, and both are spelled
 - ``kv_cache_compression_config: {algorithm: quantization_for_cold_page}`` (main's cold-page compression) runs
   as the cold-page method: ``gpu.hi`` + ``host.lo`` (+ ``disk.lo``), and ``host.hi`` (+ ``disk.hi``) for the
   pages its first N / last N window keeps. The codec is the object main's own factory builds from the user's
-  options, on every model family, so the bytes that leave the GPU are main's.
+  options (its format, ``quant``: NVFP4 or TurboQuant, included), on every model family, so the bytes that leave
+  the GPU are main's.
 
 Nothing configured stays traditional offloading: no method object, main's cache tiers.
 
@@ -27,7 +28,10 @@ WHEN MAIN'S OWN CODE IS KEPT (each said once in the log, never as an error): wha
 serve yet. An old configuration never gets a new refusal. The mechanisms a level layout conflicts with are
 asked of ``levels/table.py``, ``check_deployment`` (disaggregated serving is not one of them: the two servers
 hand the levels over, and refuse where they are not aligned when they meet); the rest is listed in
-``mixed_dtype_reasons`` and ``cold_page_reasons``.
+``mixed_dtype_reasons`` and ``cold_page_reasons``. A Modeling V2 target brings attention code of its own: it takes
+the level path when the KV cache manager class its model class names for the cache levels says, in its own body,
+through which reader that code reads a low-precision GPU level (``modeling_v2_reader``), and keeps main's code
+otherwise.
 
 This module imports nothing of the package at load time.
 """
@@ -50,6 +54,16 @@ COLD_PAGE_V2_OPTION = "cold_page_v2"
 #: The sparse attention families whose model is built with another KV type under main's mixed dtype (their own
 #: pool holds the low format), so the route must be known before the model is loaded.
 SPARSE_FAMILIES = ("dsa", "deepseek_v4")
+#: The attribute of a Modeling V2 target's model class that names the KV cache manager class the cache levels run
+#: on for the model's own KV cache (``levels.manager.level_path_manager_cls`` takes it).
+MODELING_V2_MANAGER = "cache_levels_kv_cache_manager_cls"
+#: What that manager class says in its OWN body (not inherited: a subclass can bring attention code of its own)
+#: when the target's model-private attention code reads a low-precision GPU level: the kind of the reader it reads
+#: through (``levels.read.base``), "staging" (its attention ops run inside main's mixed-precision staging context)
+#: or "gather" (its sparse attention takes the rows the family's gather reader prepares after top-k). The manager's
+#: own decision (``levels.manager.effective_cache_levels``) reads the same attribute of the class it is built as.
+MODELING_V2_READER = "cache_levels_modeling_v2_reader"
+MODELING_V2_READERS = ("staging", "gather")
 
 
 @dataclass(frozen=True)
@@ -111,6 +125,18 @@ def _sparse_algorithm(llm_args: object, model_config: Optional[object]) -> Optio
     return getattr(sparse, "algorithm", None)
 
 
+def modeling_v2_reader(target: Optional[object]) -> Optional[str]:
+    """The reader through which the model-private attention code of the Modeling V2 target ``target`` (the model
+    class routing selected, ``ModelConfig.modeling_v2_target``) reads a low-precision GPU level: what the KV cache
+    manager class its model class names for the cache levels (``MODELING_V2_MANAGER``) says in its own body
+    (``MODELING_V2_READER``). None when the model class names no class or the class says no known reader."""
+    manager_cls = getattr(target, MODELING_V2_MANAGER, None)
+    if not isinstance(manager_cls, type):
+        return None
+    reader = vars(manager_cls).get(MODELING_V2_READER)
+    return reader if reader in MODELING_V2_READERS else None
+
+
 def _deployment_reasons(
     llm_args: object,
     model_config: Optional[object],
@@ -132,10 +158,12 @@ def _deployment_reasons(
 
     kv = getattr(llm_args, "kv_cache_config", None)
     reasons = []
-    if getattr(model_config, "modeling_v2_target", None) is not None:
+    target = getattr(model_config, "modeling_v2_target", None)
+    if target is not None and modeling_v2_reader(target) is None:
         reasons.append(
-            "a Modeling V2 target was selected for this model: its model-private attention code and cache "
-            "manager were not taught the cache levels"
+            f"a Modeling V2 target was selected for this model ({getattr(target, '__name__', target)}): the "
+            "cache levels are not wired into its model-private attention code (the KV cache manager class its "
+            f"model class names for them, {MODELING_V2_MANAGER}, says no {MODELING_V2_READER} in its own body)"
         )
     if getattr(kv, "use_kv_cache_manager_v2", True) is not True:
         reasons.append("the V1 KV cache manager has no cache levels")
@@ -232,7 +260,11 @@ def mixed_dtype_reasons(llm_args: object, model_config: Optional[object]) -> lis
 
 
 def cold_page_reasons(llm_args: object, model_config: Optional[object]) -> list:
-    """Why main's cold-page compression keeps main's own code in this deployment (empty: the level path)."""
+    """Why main's cold-page compression keeps main's own code in this deployment (empty: the level path).
+
+    Its page format (``quant``) is not a reason: the low-precision levels below the GPU hold the pages of main's
+    codec for that format, NVFP4 or TurboQuant (``levels.manager.create_default_codec_provider`` builds it with
+    main's factory from these options)."""
     kv = getattr(llm_args, "kv_cache_config", None)
     reasons = []
     compression = getattr(llm_args, "kv_cache_compression_config", None)
@@ -246,15 +278,13 @@ def cold_page_reasons(llm_args: object, model_config: Optional[object]) -> list:
         )
     )
     cold_page_format = getattr(compression, "quant", "nvfp4")
-    if cold_page_format != "nvfp4":
-        reasons.append(
-            f"kv_cache_compression_config.quant={cold_page_format!r}: the cold-page method takes main's NVFP4 "
-            "codec only"
-        )
     quant = getattr(getattr(model_config, "quant_config", None), "kv_cache_quant_algo", None)
     if quant is not None and str(getattr(quant, "value", quant)).upper() == "NVFP4":
         reasons.append(
             "the KV cache is already NVFP4: main passes no codec (traditional offloading)"
+            if cold_page_format == "nvfp4"
+            else f"the KV cache is NVFP4: main's {cold_page_format!r} cold-page codec takes an FP16, BF16 or "
+            "FP8 KV cache only (main's own factory refuses this deployment)"
         )
     if getattr(kv, "host_cache_size", None) == 0 and not any(
         "host_cache_size is 0" in reason for reason in reasons
@@ -373,9 +403,9 @@ def cold_page_layout(
 ) -> object:
     """The level layout of main's cold-page compression on the level path, in the spelling the cache-levels code
     reads: mode ``cold_page`` (gpu.hi, host.lo, disk.lo; with the window host.hi and disk.hi as well) and the
-    page format ``cold_page_blob`` = main's own codec, on every model family. The shares the user wrote in
-    ``kv_cache_config.cache_levels`` (the split of the host and the disk for the window) are kept; the result is
-    a new object and is never stored."""
+    page format ``cold_page_blob`` = main's own codec for the configured ``quant``, on every model family. The
+    shares the user wrote in ``kv_cache_config.cache_levels`` (the split of the host and the disk for the window)
+    are kept; the result is a new object and is never stored."""
     from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import COLD_PAGE_BLOB
 
     cold_page_v2 = asks_cold_page_v2(compression)
@@ -402,7 +432,8 @@ def cold_page_layout(
 
 
 def mains_page_format() -> tuple:
-    """Main's NVFP4 cold-page page as a low-precision format a model family offers BY NAME next to its own
+    """Main's cold-page page (written by main's codec for ``kv_cache_compression_config.quant``: NVFP4 or
+    TurboQuant) as a low-precision format a model family offers BY NAME next to its own
     (``levels.table.LowFormat``): ``auto`` never takes it, the layout of main's cold-page compression names it.
     Whether main's codec takes the deployment is main's own answer (its factory and ``build_codec_state``
     raise what they raise on main), so no reason is stated here. No kernel reads this page on the GPU: host

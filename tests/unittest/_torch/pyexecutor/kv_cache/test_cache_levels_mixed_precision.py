@@ -565,11 +565,9 @@ def test_the_configurations_a_level_list_refuses_keep_mains_code():
         ), decided
     # With a host cache and nothing else in the way: the level path, with main's codec in the LOW seat.
     assert old_configs.route(_args(_cold_kv(), cold), None).level_path
-    # Main's TurboQuant format keeps main's own code.
+    # Main's TurboQuant format too: its codec writes the pages of the low-precision levels.
     turboquant = old_configs.route(_args(_cold_kv(), dict(cold, quant="turboquant")), None)
-    assert not turboquant.level_path and any(
-        "quant='turboquant'" in reason for reason in turboquant.reasons
-    ), turboquant
+    assert turboquant.level_path and turboquant.method_config.quant == "turboquant", turboquant
 
 
 # ---- the reuse cut: a prefix that ends inside a gpu.lo block ------------------------------------------------------
