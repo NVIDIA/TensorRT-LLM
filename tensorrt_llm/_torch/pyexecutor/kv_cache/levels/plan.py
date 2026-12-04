@@ -768,7 +768,8 @@ def _unread_returns(native: object, plan: LevelPlan) -> Tuple[Tuple[str, str, st
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, TransitionKind
 
     level = plan.index(GPU_LO)
-    if level is None or native.eviction_successor(CacheLevel(0)) != level:
+    successor = None if level is None else native.eviction_successor(CacheLevel(0))
+    if successor is None or int(successor) != level:
         return ()
     if any(
         src == GPU_HI and dst.endswith(".hi") and kind == "page_pressure"
@@ -819,7 +820,8 @@ def refine_after_build(manager: object, config: object, native: object) -> bool:
         if refit is not None:
             refit(config)
             plan = manager._level_plan
-        returns = ()
+        if plan.has(HOST_HI):
+            returns = ()
     if unquantized and plan.has(HOST_HI):
         keep_read_high = bool(getattr(manager, "_has_recurrent_state", False))
         read = [group for group in range(count) if group not in unread]

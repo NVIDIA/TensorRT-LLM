@@ -252,9 +252,8 @@ def _mixed_dtype_kv(
 
     choice = choose_before_load(llm_args, replace(model_config, modeling_v2_target=target))
     if choice.runs:
-        return {"fp8": QuantAlgo.FP8, "nvfp4": QuantAlgo.NVFP4}.get(
-            str(llm_args.kv_cache_config.mixed_precision_kv.high)
-        ), ""
+        high = str(llm_args.kv_cache_config.mixed_precision_kv.high)
+        return {"fp8": QuantAlgo.FP8, "nvfp4": QuantAlgo.NVFP4}.get(high, high), ""
     return llm_args.kv_cache_config.dtype, choice.describe()
 
 

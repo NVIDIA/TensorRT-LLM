@@ -2742,6 +2742,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if (
             self._cache_levels_choice is not None
             and self._cache_levels_choice.feature != "mixed_dtype"
+            and hasattr(cold_page_codec_provider, "codec_provider")
         ):
             self._level_method = cold_page_codec_provider
             cold_page_codec_provider = cold_page_codec_provider.codec_provider

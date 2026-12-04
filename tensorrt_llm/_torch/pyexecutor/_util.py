@@ -1417,6 +1417,11 @@ class KvCacheCreator:
                                         self._kv_cache_manager_cls,
                                         self._cache_levels_facts())
         if choice.runs and not self._is_kv_cache_manager_v2:
+            if getattr(model_config, "cache_levels", None) is not None:
+                raise RuntimeError(
+                    f"{choice.configuration}: the model was loaded for the cache levels, but the V1 KV cache "
+                    "manager was selected; set kv_cache_config.use_kv_cache_manager_v2=True."
+                )
             choice = dataclasses.replace(
                 choice,
                 keeps_mains_code=True,
@@ -1438,6 +1443,11 @@ class KvCacheCreator:
         return choice
 
     def _cache_levels_runs(self, feature: str) -> bool:
+        if (not getattr(self, "_cache_levels_decided", True)
+                and not getattr(self, "_cache_levels_deciding", False)
+                and hasattr(self, "_kv_cache_manager_cls")):
+            # Asked before the start-up took the decision: take it now (once).
+            self._choose_cache_levels()
         choice = getattr(self, "_cache_levels_choice", None)
         if getattr(self, "_cache_levels_deciding", False):
             # While the facts of the decision are read: as if the levels ran (main's questions about its own two

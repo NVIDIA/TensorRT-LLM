@@ -174,6 +174,9 @@ def layer_group_kinds(manager: "KVCacheManagerV2") -> List[dict]:
 
     native = manager.impl
     layers = manager.kv_cache_manager_py_config.layers
+    layers_by_id = {
+        int(getattr(layer, "layer_id", index)): layer for index, layer in enumerate(layers)
+    }
     members = [
         (sorted({int(b.layer_id) for b in buffers}), sorted({str(b.role) for b in buffers}))
         for buffers in native.buffer_grouping
@@ -181,7 +184,7 @@ def layer_group_kinds(manager: "KVCacheManagerV2") -> List[dict]:
     kinds = []
     for group in range(len(native.get_life_cycle_pool_group_indices(_level(0)))):
         layer_ids, roles = members[group] if group < len(members) else ([], [])
-        config = layers[layer_ids[0]] if layer_ids and layer_ids[0] < len(layers) else None
+        config = layers_by_id.get(layer_ids[0]) if layer_ids else None
         row = {
             "layer_group": group,
             "layers": layer_ids,
@@ -299,7 +302,7 @@ def _check_rules(manager: "KVCacheManagerV2", rules: List[dict], names: Sequence
                 f"Cache levels: layer group(s) {uncovered} of {type(manager).__name__} are read in {low}, but the "
                 "attached reader does not cover them; give them a reader or keep them out of that level."
             )
-        if manager.impl.eviction_successor(int(in_place)) is None:
+        if manager.impl.eviction_successor(_level(in_place)) is None:
             warnings.append(f"{low} has no level below it: a page that falls out of it is dropped")
     if any(not name.startswith("gpu.") for name in names) and manager._gpu_hi_ends_chain:
         warnings.append(
@@ -366,7 +369,9 @@ class CacheLevelsRuntime:
         self.matrix = Matrix(native, self.level_names)
         self.tokens_per_block = int(manager.tokens_per_block)
         # The tail speculative decoding may rewind (draft tokens, the one-model draft layers' extra KV tokens).
-        self.rewind_tail_tokens = int(manager.max_draft_len) + int(manager.num_extra_kv_tokens)
+        self.rewind_tail_tokens = int(manager.max_draft_len or 0) + int(
+            manager.num_extra_kv_tokens or 0
+        )
         self.reader = None
         groups: Tuple[int, ...] = ()
         if self.plan.has(GPU_LO):
