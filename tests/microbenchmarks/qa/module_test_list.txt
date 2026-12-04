@@ -7,6 +7,7 @@
 
 # --- MoE (pilot, verified) ---
 tests/microbenchmarks/bench_moe/test_discrete_metrics.py::test_moe_backend_selection      discrete    # Cat3.4 — AUTO backend routing (pure CPU)
+tests/microbenchmarks/bench_moe/test_discrete_metrics.py::test_top16_single_group_presets_use_fp32_router   discrete    # FP32 bias for single-group top-16 routing (pure CPU)
 tests/microbenchmarks/bench_moe/test_discrete_metrics.py::test_moe_forward_launch_count   discrete    # Cat11/2 — fused-MoE kernel count (golden: sm120=9,sm90=10,sm103=10)
 
 # --- Attention (context / decode; harness: attention_perf/attention_perf_harness.py) ---

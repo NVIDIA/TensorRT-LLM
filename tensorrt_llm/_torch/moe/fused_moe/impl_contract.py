@@ -40,6 +40,7 @@ class MoEStaticCapability:
 
     # Legacy gate: ``moe.backend.__class__ == CutlassFusedMoE`` in MoEScheduler.
     supports_moe_lora: bool = False
+    supports_graph_padding_trim: bool = False
     # Legacy gate: CuteDslFusedMoE isinstance check in ConfigurableMoE DWDP.
     supports_dwdp: bool = False
     # Legacy gate: ``assert moe_cls in supported_load_balancer_backends`` in
@@ -84,6 +85,12 @@ class MoEDecodeOptions:
     fc2_weights_evict_first_rows: int = 0
     # TRTLLM-Gen BF16: logits-routed un-finalized SwiGLU runs of up to 32 rows take the BF16 decode MoE engine.
     bf16_decode_engine: bool = False
+    # TRTLLM-Gen NVFP4 op without ``tuning``: un-finalized attention-TP calls of up to this many rows run FC2 on the
+    # CuTe DSL kernel where it reproduces the tactic's cubin (trtllm_gen.decode_moe.cute_fc2_opt_in; 0: none).
+    cute_fc2_rows: int = 0
+    # TRTLLM-Gen NVFP4 on the DS-V4 route kernel's tables: launches of the shapes dsv4_route_one.applies takes route
+    # in one cluster.
+    one_cluster_route: bool = False
 
     @classmethod
     def of(cls, extra_attrs: Dict) -> "MoEDecodeOptions":
@@ -113,6 +120,11 @@ class MoEInputRequirement:
     # output before the next chunk runs. ``FusedCommMoEScheduler`` copies no
     # chunk output, so it refuses a backend that declares this.
     run_moe_reuses_buffers: bool = False
+    # ``run_moe`` launches a persistent grid that needs all its CTAs resident
+    # at once and waits on its own progress counters. Two calls in flight on
+    # different streams can each hold part of the GPU and wait forever, so a
+    # multi-chunk forward runs every chunk on one stream.
+    run_moe_requires_coresident_grid: bool = False
 
     # No sentinel for invalid_token_expert_id: every Communication uses -1.
 
@@ -729,10 +741,11 @@ class MoECommPlan:
 @dataclass(frozen=True)
 class MoERoutingTables:
     """Routing tables in the kernel's layout, one entry per tile of ``tiles``; a tactic with
-    another tile routes itself."""
+    another tile routes itself. ``max_ctas`` > 0 bounds the CTAs any of them assigns."""
 
     tables: torch.Tensor
     tiles: Tuple[int, ...]
+    max_ctas: int = 0
 
 
 @dataclass(frozen=True)
@@ -797,6 +810,7 @@ class MoEReplicaPlan:
     ready_generation: int
     reserved_sms: int
     _wait_for_routes: Callable[[], None] = field(repr=False, compare=False)
+    ready_generation_tensor: Optional[torch.Tensor] = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         resident = int(self.resident_experts_per_rank)
@@ -879,6 +893,12 @@ class MoERunContext:
     lamport_fc2_out: Optional[torch.Tensor] = None
     # produced by per-layer dynamic EPLB; None for standard EPLB and OFF.
     replica_plan: Optional[MoEReplicaPlan] = None
+    # produced by a fused-communication scheduler: the stream wait the impl must
+    # issue on its launch stream after its own input preparation and before
+    # its first kernel that waits for peer ranks (the load balancer's statistic
+    # allreduce on its auxiliary stream). Passed only to an impl that declares
+    # ``takes_before_launch``; None when there is nothing to wait for.
+    before_launch: Optional[Callable[[], None]] = None
     # produced by routing when the impl's ``try_route_with_sort`` routed this
     # forward: the ``moe_sort`` tables of ``token_selected_experts``.
     sort_tables: Optional[MoESortTables] = None

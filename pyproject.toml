@@ -392,6 +392,7 @@ exclude = [
     "tensorrt_llm/commands/bench.py",
     "tensorrt_llm/commands/eval.py",
     "tensorrt_llm/commands/serve.py",
+    "tensorrt_llm/commands/serve_cli/_net.py",
     "tensorrt_llm/evaluate/__init__.py",
     "tensorrt_llm/evaluate/cnn_dailymail.py",
     "tensorrt_llm/evaluate/interface.py",
@@ -406,7 +407,6 @@ exclude = [
     "tensorrt_llm/executor/executor.py",
     "tensorrt_llm/executor/ipc.py",
     "tensorrt_llm/executor/postproc_worker.py",
-    "tensorrt_llm/executor/proxy.py",
     "tensorrt_llm/executor/ray/executor.py",
     "tensorrt_llm/executor/ray/gpu_worker.py",
     "tensorrt_llm/executor/ray/stub.py",
@@ -430,6 +430,7 @@ exclude = [
     "tensorrt_llm/inputs/utils.py",
     "tensorrt_llm/llmapi/__init__.py",
     "tensorrt_llm/llmapi/disagg_utils.py",
+    "tensorrt_llm/llmapi/engine_client/proxy.py",
     "tensorrt_llm/llmapi/kv_cache_type.py",
     "tensorrt_llm/llmapi/llm.py",
     "tensorrt_llm/llmapi/llm_args.py",
@@ -494,6 +495,8 @@ exclude = [
     "tensorrt_llm/serve/disagg_auto_scaling.py",
     "tensorrt_llm/serve/harmony_adapter.py",
     "tensorrt_llm/serve/metadata_server.py",
+    "tensorrt_llm/serve/middleware/arrival_time.py",
+    "tensorrt_llm/serve/middleware/user_middleware.py",
     "tensorrt_llm/serve/openai_disagg_server.py",
     "tensorrt_llm/serve/openai_protocol.py",
     "tensorrt_llm/serve/openai_server.py",
@@ -593,6 +596,7 @@ exclude = [
     "tests/unittest/_torch/attention/test_vanilla_attention.py",
     "tests/unittest/_torch/compilation/test_add_norm.py",
     "tests/unittest/_torch/debugger/test_debugger_addon.py",
+    "tests/unittest/_torch/disaggregation/test_cache_transceiver_comm.py",
     "tests/unittest/_torch/helpers.py",
     "tests/unittest/_torch/kernels/parallel/deep_gemm_tests.py",
     "tests/unittest/_torch/kernels/parallel/test_dsv3_fused_a_gemm.py",
@@ -672,7 +676,6 @@ exclude = [
     "tests/unittest/_torch/ray_orchestrator/multi_gpu/test_executor.py",
     "tests/unittest/_torch/ray_orchestrator/multi_gpu/test_mapping.py",
     "tests/unittest/_torch/ray_orchestrator/multi_gpu/test_ops.py",
-    "tests/unittest/_torch/ray_orchestrator/single_gpu/test_cache_transceiver_comm.py",
     "tests/unittest/_torch/sampler/test_beam_search.py",
     "tests/unittest/_torch/sampler/test_best_of_n.py",
     "tests/unittest/_torch/speculative/test_eagle3.py",
@@ -808,6 +811,7 @@ select = [
     "I", # isort
     # "N",   # pep8 naming # no naming convention enforced for now the reduce the burden
     "PLE", # pylint errors
+    "TID251",
     "W",   # pycodestyle warnings
 ]
 extend-ignore = [
@@ -827,6 +831,10 @@ extend-ignore = [
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401", "F403"]
 "*/_[a-zA-Z]*" = ["D"]                       # Private packages (_abc/*.py) or modules (_xyz.py)
+
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"tests".msg = "Import test helpers through __extra_import_path__ (tests/test_common/magic_import.py)"
 
 
 [tool.ruff.lint.pycodestyle]
@@ -860,6 +868,7 @@ project-excludes = [
     "tensorrt_llm/_torch/attention/kernels/**",
     "tensorrt_llm/_torch/attention/backends/prims_ts/kernels/**",
     "tensorrt_llm/_torch/modeling_v2/**",
+    "tests/unittest/_torch/modeling_v2/**",
 ]
 # Keep test helper paths out of product import resolution.
 search-path = ["."]
@@ -931,12 +940,19 @@ ignore-missing-imports = [
 [tool.pyrefly.errors]
 parse-error = "error"
 missing-import = "error"
+missing-module-attribute = "error"
+missing-attribute = "error"
 unknown-name = "error"
 unbound-name = "error"
 bad-argument-count = "error"
 missing-argument = "error"
 unexpected-keyword = "error"
 unexpected-positional-argument = "error"
+
+[[tool.pyrefly.sub-config]]
+matches = "tests/**"
+[tool.pyrefly.sub-config.errors]
+missing-attribute = "ignore"
 
 # Test settings are read by scripts/run_pyrefly.sh, not by Pyrefly directly.
 [tool.pyrefly-tests]
@@ -983,4 +999,5 @@ symbols = [
     "AttentionMetadata",
     "FlashInferAttentionMetadata",
     "_SparseMqaGqaMetadata",
+    "torch._C._CudaStreamBase.priority_range",
 ]

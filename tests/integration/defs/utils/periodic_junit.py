@@ -25,26 +25,28 @@ import json
 import os
 import platform
 import signal
+import sys
 import threading
 import time
+import traceback
 import xml.etree.ElementTree as ET
 from contextlib import nullcontext
 from datetime import datetime
 from typing import Optional, TextIO
 
 import pytest
+from pytest import Item
+from test_common.disagg_timeout import can_supervise, is_supervised
 
 try:
     from _pytest.config import Config
     from _pytest.junitxml import LogXML
-    from _pytest.nodes import Item
     from _pytest.reports import TestReport
 except ImportError:
     # Fallback for different pytest versions
     Config = None  # type: ignore
     TestReport = None  # type: ignore
     LogXML = None  # type: ignore
-    Item = None  # type: ignore
 
 _TIMEOUT_EVIDENCE_MARKER = "TRTLLM_PYTEST_TIMEOUT "
 _TIMEOUT_ATTEMPT_MARKER = "TRTLLM_PYTEST_ATTEMPT "
@@ -104,8 +106,20 @@ class _PytestTimeoutEvidencePlugin:
         if attempt > 1:
             _emit_timeout_event(_TIMEOUT_ATTEMPT_MARKER, item, attempt)
 
+    def emit_timeout(self, item: "Item", timeout: float) -> None:
+        """Preserve exact attempt evidence for a custom timeout supervisor.
+
+        Args:
+            item: The pytest test item whose timeout expired.
+            timeout: The expired timeout budget in seconds.
+        """
+        _emit_timeout_event(_TIMEOUT_EVIDENCE_MARKER, item,
+                            self._attempts.get(item.nodeid, 1), timeout)
+
     @pytest.hookimpl(optionalhook=True, tryfirst=True)
     def pytest_timeout_set_timer(self, item, settings):
+        if can_supervise(item, settings):
+            return None
         import pytest_timeout
 
         timeout_method = settings.method
@@ -157,6 +171,22 @@ class _PytestTimeoutEvidencePlugin:
         return True
 
 
+def report_test_timeout(item: "Item", timeout: float) -> None:
+    """Record timeout evidence and dump stacks for the active test.
+
+    Args:
+        item: The pytest test item whose timeout expired.
+        timeout: The expired timeout budget in seconds.
+    """
+    manager = item.config.pluginmanager
+    evidence = manager.getplugin(_TIMEOUT_EVIDENCE_PLUGIN_NAME)
+    if isinstance(evidence, _PytestTimeoutEvidencePlugin):
+        evidence.emit_timeout(item, timeout)
+    reporter = manager.getplugin("periodic_junit")
+    if isinstance(reporter, PeriodicJUnitXML):
+        reporter.dump_hang(item.nodeid)
+
+
 def register_pytest_timeout_evidence(config) -> None:
     """Register timeout evidence in controllers and xdist workers once."""
     if not config.pluginmanager.hasplugin(_TIMEOUT_EVIDENCE_PLUGIN_NAME):
@@ -164,6 +194,22 @@ def register_pytest_timeout_evidence(config) -> None:
             _PytestTimeoutEvidencePlugin(),
             _TIMEOUT_EVIDENCE_PLUGIN_NAME,
         )
+
+
+def _dump_all_thread_stacks(output: TextIO) -> None:
+    """Write every thread's stack to ``output``, with or without a file descriptor."""
+    try:
+        output.fileno()
+    except (OSError, ValueError):
+        # faulthandler needs a real descriptor; pytest's sys-level capture replaces
+        # sys.stderr with an in-memory stream, so format the stacks in Python.
+        names = {thread.ident: thread.name for thread in threading.enumerate()}
+        for ident, frame in sys._current_frames().items():
+            output.write(f"\nThread {names.get(ident, '<unknown>')} "
+                         f"({ident:#x}):\n")
+            output.write("".join(traceback.format_stack(frame)))
+        return
+    faulthandler.dump_traceback(file=output, all_threads=True)
 
 
 class PeriodicJUnitXML:
@@ -231,8 +277,8 @@ class PeriodicJUnitXML:
                 reads.
             dump_hang_traceback: If True, dump every thread's stack to
                 output-dir/hang_traceback.txt when a test overruns its timeout or the
-                process is signalled, so a hang leaves a diagnosable stack instead of an
-                empty "Test terminated unexpectedly" record.
+                process is signalled. Watchdog dumps fall back to stderr if the
+                sidecar is unavailable or writing to it fails.
             hang_dump_fraction: Dump the traceback after this fraction of a test's
                 timeout elapses (default: 0.9), i.e. just before the test is killed.
         """
@@ -593,17 +639,24 @@ class PeriodicJUnitXML:
         except (TypeError, ValueError):
             return None
 
-    def _dump_hang(self, nodeid: str) -> None:
-        """Write every thread's stack to the sidecar file (called from the timer)."""
-        if self._hang_file is None:
+    def dump_hang(self, nodeid: str) -> None:
+        """Write every thread's stack to the sidecar, falling back to stderr.
+
+        Args:
+            nodeid: The pytest node ID of the hung test.
+        """
+        for output in (self._hang_file, sys.stderr):
+            if output is None:
+                continue
+            try:
+                output.write(
+                    f"\n===== hang watchdog fired for {nodeid} =====\n")
+                output.flush()
+                _dump_all_thread_stacks(output)
+                output.flush()
+            except (OSError, RuntimeError, ValueError):
+                continue
             return
-        try:
-            self._hang_file.write(
-                f"\n===== hang watchdog fired for {nodeid} =====\n")
-            faulthandler.dump_traceback(file=self._hang_file, all_threads=True)
-            self._hang_file.flush()
-        except (OSError, RuntimeError, ValueError):
-            pass
 
     def _cancel_hang_timer(self) -> None:
         """Cancel the pending watchdog timer, if any."""
@@ -622,9 +675,14 @@ class PeriodicJUnitXML:
         completed test can never produce a dump. This also makes ``func_only``
         irrelevant: any phase overrunning the timeout dumps.
         """
-        if not self.dump_hang_traceback or self._hang_file is None:
+        # Armed even when the sidecar could not be opened: the dump still goes to
+        # stderr.
+        if not self.dump_hang_traceback:
             return
         self._cancel_hang_timer()  # never leave a stale timer armed
+        if is_supervised(item):
+            # The phase supervisor dumps at the actual active-phase deadline.
+            return
         timeout = self._effective_timeout(item)
         if not timeout or timeout <= 0:
             return
@@ -636,7 +694,7 @@ class PeriodicJUnitXML:
         # subsecond timeout had already killed the test.
         dump_after = timeout * self.hang_dump_fraction
         timer = threading.Timer(dump_after,
-                                self._dump_hang,
+                                self.dump_hang,
                                 args=(item.nodeid, ))
         timer.daemon = True
         with self._hang_lock:

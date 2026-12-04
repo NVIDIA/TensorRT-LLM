@@ -53,29 +53,37 @@ def load_ops():
 # ---------------------------------------------------------------------------------------------------------------
 # The cache objects
 # ---------------------------------------------------------------------------------------------------------------
-def build_manager(num_layers: int, num_spec: int | None = None, max_batch_size: int = 8):
+def build_manager(
+    num_layers: int, num_spec: int | None = None, max_batch_size: int = 8, max_tokens: int = 512
+):
     """A real KimiK3HybridCacheManager with ``num_layers`` KDA layers (and one attention layer). With ``num_spec``:
     MTP-style speculation of ``num_spec`` drafts, the KDA replay caches and the drafts' records
     (``kda_draft_records``) that k3_kda_verify / k3_kda_attn read and write."""
     from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
     from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
     from tensorrt_llm.mapping import Mapping
 
     spec = MTPDecodingConfig(max_draft_len=num_spec) if num_spec else None
+    mamba_mask = [True] * num_layers + [False]
+    attn_mask = [False] * num_layers + [True]
     return KimiK3HybridCacheManager(
-        mamba_d_state=K,
-        mamba_d_conv=W,
-        mamba_num_heads=H,
-        mamba_n_groups=H,
-        mamba_head_dim=V,
-        mamba_num_layers=num_layers,
-        mamba_layer_mask=[True] * num_layers + [False],
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
-        kv_cache_config=KvCacheConfig(max_tokens=512, enable_block_reuse=False),
+        mamba_params=MambaKVCacheParams(
+            state_size=K,
+            conv_kernel=W,
+            num_heads=H,
+            n_groups=H,
+            head_dim=V,
+            mamba_layer_mask=mamba_mask,
+            target_full_attention_layer_mask=attn_mask,
+            num_mamba_layers=num_layers,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
+        kv_cache_config=KvCacheConfig(max_tokens=max_tokens, enable_block_reuse=False),
         kv_cache_type=CacheTypeCpp.SELF,
-        num_layers=1,
         num_kv_heads=4,
         head_dim=64,
         tokens_per_block=32,
@@ -84,7 +92,7 @@ def build_manager(num_layers: int, num_spec: int | None = None, max_batch_size: 
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         dtype=DataType.HALF,
         spec_config=spec,
-        layer_mask=[False] * num_layers + [True],
+        layer_mask=attn_mask,
         vocab_size=1024,
         conv_state_layout="q_k_v",
         kda_replay_num_spec=num_spec,

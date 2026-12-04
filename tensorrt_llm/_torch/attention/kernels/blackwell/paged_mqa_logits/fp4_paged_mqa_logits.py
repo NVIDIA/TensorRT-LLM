@@ -64,6 +64,11 @@ from cutlass.cute.nvgpu.tcgen05 import find_tmem_tensor_col_offset
 from cutlass.cutlass_dsl import BaseDSL, T, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch.kernels.blackwell.utils import (
+    TRTLLM_ENABLE_PDL,
+    griddepcontrol_launch_dependents,
+)
+
 from .mqa_logits_util import (
     atom_token_offset,
     atom_tokens_after,
@@ -75,6 +80,9 @@ from .mqa_logits_util import (
 # CuTe DSL CUDA 13 validates rounding modes as string literals. The string
 # form is also accepted by older wrappers, so keep it version-independent.
 _RND_RN = "rn"
+
+# L2::evict_first cache policy for single-use streaming paged KV TMA loads.
+_TMA_L2_EVICT_FIRST = 0x12F0000000000000
 
 
 # Reduction identities for emit_block_meta; must match the GVR kernel's
@@ -563,6 +571,7 @@ class FP4MQALogitsKernel:
         use_relu_trick: bool = True,
         row_heads: int = 0,
         emit_block_max: bool = False,
+        use_pdl: bool = TRTLLM_ENABLE_PDL,
     ):
         # The epilogue FMA works on head groups of 4. The N tile itself only
         # needs the tcgen05 rule (8 <= N <= N_max, N % 8 == 0); the SF layouts
@@ -728,6 +737,7 @@ class FP4MQALogitsKernel:
         # epilogue; x+|x| overflows to inf for finite x >= 2^127, which
         # unbounded scales and weights can reach.
         self.use_relu_trick = use_relu_trick
+        self.use_pdl = bool(use_pdl)
         # ``row_heads`` < num_heads: each query row holds num_heads / row_heads
         # rows of row_heads consecutive heads, each written as its own logits
         # row (out_rows per sequence) and reduced in DeepGEMM's add order,
@@ -1991,6 +2001,12 @@ class FP4MQALogitsKernel:
         # 64 threads = 32 (umma_warp_0) + 32 (umma_warp_1). DeepGEMM avoids this
         # entirely by issuing both groups' UMMAs from a single UMMA warp.
         sfb_sync_barrier = pipeline.NamedBarrier(barrier_id=2, num_threads=64)
+        # All math warps (256 threads) rendezvous on this barrier before math
+        # warp 0 deallocates TMEM, so no math warp can still have a tcgen05.ld
+        # in flight on the freed columns.
+        tmem_dealloc_barrier = pipeline.NamedBarrier(
+            barrier_id=3, num_threads=self.num_math_threads
+        )
         tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
@@ -2342,6 +2358,7 @@ class FP4MQALogitsKernel:
                         tAsA_0[(None, i, stage)],
                         tma_bar_ptr=bar,
                         mcast_mask=a_mcast_mask,
+                        cache_policy=cutlass.Int64(_TMA_L2_EVICT_FIRST),
                     )
                     cute.copy(
                         tma_atom_sf_kv,
@@ -2421,6 +2438,7 @@ class FP4MQALogitsKernel:
                         tAsA_1[(None, i, stage)],
                         tma_bar_ptr=bar,
                         mcast_mask=a_mcast_mask,
+                        cache_policy=cutlass.Int64(_TMA_L2_EVICT_FIRST),
                     )
                     cute.copy(
                         tma_atom_sf_kv,
@@ -4432,6 +4450,12 @@ class FP4MQALogitsKernel:
                     q_cons_state.advance()
 
             # TMEM dealloc: math warps are allocator + last consumer.
+            # Every math thread has already waited for its own loads
+            # (fence_view_async_tmem_load after each tcgen05.ld); the barrier
+            # orders the last loads of warps 1-7 before warp 0's
+            # tcgen05.dealloc.
+            cute.arch.fence_view_async_tmem_load()
+            tmem_dealloc_barrier.arrive_and_wait()
             # Pass the static column count: dealloc_tmem only marks the release
             # exclusive (required for >512-col allocations on Rubin) when
             # num_columns is a Python int. Without it free() uses the allocator's
@@ -4439,6 +4463,8 @@ class FP4MQALogitsKernel:
             # value inside this warp-specialized branch.
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr, num_tmem_alloc_cols_total)
+            if cutlass.const_expr(self.use_pdl):
+                griddepcontrol_launch_dependents()
 
         else:
             cute.arch.warpgroup_reg_dealloc(24)
