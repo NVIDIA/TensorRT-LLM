@@ -51,3 +51,18 @@ def test_core_break_zeroes_the_padding_rows(extra_attrs) -> None:
     kda_graph_ops.kda_core_inplace(torch.zeros(8, 16), key, output)
     assert torch.equal(output[:5], torch.ones(5, 2, 4))
     assert torch.equal(output[5:], torch.zeros(3, 2, 4))
+
+
+@pytest.mark.parametrize("num_tokens", [5, 8], ids=["padded", "exact"])
+def test_shared_core_break_zeroes_only_padding_rows(monkeypatch, num_tokens) -> None:
+    from tensorrt_llm._torch.modules.kimi_kda import kimi_kda_mixer
+
+    metadata = SimpleNamespace(num_tokens=num_tokens)
+    layer = _Layer()
+    monkeypatch.setattr(
+        kimi_kda_mixer, "_extract_kda_extra_attrs", lambda layer_idx: (metadata, layer)
+    )
+    output = torch.full((8, 2, 4), float("nan"))
+    kimi_kda_mixer.kda_core_inplace(torch.zeros(8, 16), "0", output)
+    assert torch.equal(output[:num_tokens], torch.ones(num_tokens, 2, 4))
+    assert torch.equal(output[num_tokens:], torch.zeros(8 - num_tokens, 2, 4))
