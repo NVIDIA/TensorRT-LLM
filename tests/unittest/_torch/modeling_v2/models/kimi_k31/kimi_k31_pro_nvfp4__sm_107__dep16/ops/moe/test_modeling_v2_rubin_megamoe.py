@@ -52,9 +52,9 @@ class _Engine:
 
     def module(self):
         m = types.ModuleType("cute_dsl_megamoe_custom_op")
-        m.query_megamoe_kernel_properties = lambda **kw: (
-            64,
-            kw["max_tokens_per_rank"] in self.direct,
+        m.query_megamoe_kernel_properties = lambda **kw: types.SimpleNamespace(
+            shared_workspace_bytes=64,
+            supports_direct_inputs=kw["max_tokens_per_rank"] in self.direct,
         )
         m.get_megamoe_symm_provider = self.provider
         m.megamoe_activation_sf_bytes_per_row = lambda hidden: hidden // 16
