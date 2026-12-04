@@ -18,12 +18,15 @@
 import enum
 import importlib
 import traceback
+import uuid
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import (TYPE_CHECKING, Any, ClassVar, Dict, Iterator, List, Mapping,
-                    Optional, Protocol, Tuple, Type, TypeVar, Union)
+from functools import partial
+from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Iterator,
+                    List, Mapping, Optional, Protocol, Tuple, Type, TypeVar,
+                    Union)
 
 import numpy as np
 import torch
@@ -53,25 +56,35 @@ from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
                          hexdigest_to_int32, split_multimodal_embedding_items,
                          validate_mm_inputs)
 # yapf: enable
-from .multimodal_data import MEDIA_MODALITIES, _to_host, serialize_item
+from .multimodal_data import (MEDIA_MODALITIES, _to_host,
+                              _update_serialized_item, serialize_item)
 from .prefix_token_cache import (OffsetTokenizer, PrefixTokenCache,
                                  create_prefix_token_cache)
 from .tokenization import tokenize_prompt
+from .video import video_metadata_records, video_sampling_options
 
 if TYPE_CHECKING:
     from ..llmapi.llm_args import PromptTokenCacheConfig
+    from .media_io import VideoFrameSelector
 
 N = TypeVar("N", bound=Type[nn.Module])
 
 ExtraProcessedInputs = Dict[str, Any]
 
 
-def _hash_mm_processor_kwargs(mm_processor_kwargs: Dict[str, Any],
-                              hash_lib=default_hasher) -> Optional[str]:
+def _hash_mm_processor_kwargs(mm_processor_kwargs: Mapping[str, Any],
+                              hash_lib=default_hasher,
+                              *,
+                              video_options: bool = False) -> Optional[str]:
     hasher = hash_lib()
     try:
-        hasher.update(serialize_item(mm_processor_kwargs))
-    except (TypeError, ValueError, RuntimeError):
+        if video_options:
+            _update_serialized_item(lambda chunk: hasher.update(bytes(chunk)),
+                                    mm_processor_kwargs,
+                                    video_options=True)
+        else:
+            hasher.update(serialize_item(mm_processor_kwargs))
+    except (TypeError, ValueError, OverflowError, RuntimeError):
         return None
     return hasher.hexdigest()
 
@@ -193,6 +206,12 @@ class BaseMultimodalInputProcessor(ABC):
     If the flag is False, the pipeline detokenizes the text prompt first and then
     processes the multimodal inputs.
     """
+
+    # Given the checkpoint's video component, request options, source count,
+    # FPS and frame budget, return ordered source indices (repeats allowed).
+    # None selects the media loader's uniform schedule.
+    select_video_frames: ClassVar[Optional[Callable[
+        [Any, dict, int, float, int], list[int]]]] = None
 
     @property
     def supported_modalities(self) -> frozenset[str]:
@@ -1260,6 +1279,47 @@ class InputProcessorRegistry:
         self._input_processors_cls_by_model_type: Dict[
             Type[nn.Module], Type[InputProcessor]] = {}
 
+    @staticmethod
+    def video_frame_selector(
+        input_processor: object,
+        mm_processor_kwargs: Optional[dict[str, Any]] = None,
+    ) -> Optional["VideoFrameSelector"]:
+        """Bind the registered input processor's rule to this checkpoint and request."""
+        if not isinstance(input_processor, BaseMultimodalInputProcessor):
+            return None
+        hook = type(input_processor).select_video_frames
+        if hook is None:
+            return None
+        component = getattr(input_processor.processor, "video_processor", None)
+        if component is None:
+            return None
+        options = video_sampling_options(mm_processor_kwargs or {})
+        if options.get("do_sample_frames") is False:
+            return None
+        # Encoded media use the clock and frame count probed from the container.
+        options.pop("video_metadata", None)
+        return partial(hook, component, options)
+
+    def processor_classes(
+        self,
+        config: PretrainedConfig,
+    ) -> tuple[Optional[type[nn.Module]], Optional[type[InputProcessor]]]:
+        """Resolve the model and its registered input processor from the checkpoint."""
+        from tensorrt_llm._torch.models import get_model_architecture
+
+        try:
+            model_cls, _ = get_model_architecture(config)
+            return model_cls, self._input_processors_cls_by_model_type.get(
+                model_cls)
+        except (RuntimeError, ConfigInputError, UnsupportedError):
+            # Modeling V2 can register a processor without a model zoo class.
+            from tensorrt_llm._torch.modeling_v2._router_index import \
+                modeling_v2_input_processor
+            processor_cls = modeling_v2_input_processor(config)
+            if processor_cls is None:
+                logger.info("Unregistered model, using DefaultInputProcessor")
+            return None, processor_cls
+
 
 INPUT_PROCESSOR_REGISTRY = InputProcessorRegistry()
 
@@ -1377,7 +1437,6 @@ def create_input_processor(
     """
     from tensorrt_llm._torch.model_config import (ModelConfig,
                                                   hf_remote_code_lock)
-    from tensorrt_llm._torch.models import get_model_architecture
 
     config = None
 
@@ -1412,20 +1471,8 @@ def create_input_processor(
             f"checkpoint_format={checkpoint_format}; skipping HF config load.")
 
     if config is not None:
-        try:
-            model_cls, _ = get_model_architecture(config)
-            input_processor_cls = INPUT_PROCESSOR_REGISTRY._input_processors_cls_by_model_type \
-                .get(model_cls)
-        except (RuntimeError, ConfigInputError,
-                UnsupportedError):  # unregistered model
-            # An architecture served only by modeling_v2 has no zoo class to
-            # key the registry by; its family declares the processor.
-            from tensorrt_llm._torch.modeling_v2._router_index import \
-                modeling_v2_input_processor
-            model_cls = None
-            input_processor_cls = modeling_v2_input_processor(config)
-            if input_processor_cls is None:
-                logger.info("Unregistered model, using DefaultInputProcessor")
+        model_cls, input_processor_cls = INPUT_PROCESSOR_REGISTRY.processor_classes(
+            config)
         if input_processor_cls is not None:
             if "vision_gpu_normalize" in kwargs:
                 kwargs["vision_gpu_normalize"] = kwargs[
@@ -1624,6 +1671,45 @@ def _validate_media_representations(modality: str, items: list | tuple) -> None:
                 f"got {float_kind} and {byte_kind}")
 
 
+def _apply_video_processing_hashes(
+        source_hashes: list[str], options: dict[str, Any],
+        hash_lib: Callable[[], Any]) -> Optional[str]:
+    """Fold shared options and each video's own clock override into its item hash."""
+    options = dict(options)
+    scope = options
+    nested = options.get("videos_kwargs")
+    if isinstance(nested, Mapping) and "video_metadata" in nested:
+        scope = dict(nested)
+        options["videos_kwargs"] = scope
+    record_keys: list[str | None] = [""] * len(source_hashes)
+    if "video_metadata" in scope:
+        metadata = scope.pop("video_metadata")
+        if not scope and scope is not options:
+            options.pop("videos_kwargs")
+        try:
+            records = video_metadata_records(metadata, len(source_hashes))
+            record_keys = [
+                _hash_mm_processor_kwargs(record, hash_lib, video_options=True)
+                for record in records
+            ]
+        except (TypeError, ValueError):
+            # A processor can ignore metadata outside the shared video contract.
+            record_keys = [None] * len(source_hashes)
+
+    common_hash = _hash_mm_processor_kwargs(options,
+                                            hash_lib,
+                                            video_options=True)
+    common_key = common_hash or uuid.uuid4().hex
+    for i, (digest,
+            key) in enumerate(zip(source_hashes, record_keys, strict=True)):
+        hasher = hash_lib()
+        if key is None:
+            key = uuid.uuid4().hex
+        hasher.update(serialize_item((digest, common_key, key)))
+        source_hashes[i] = hasher.hexdigest()
+    return common_hash if None not in record_keys else None
+
+
 def create_input_processor_with_hash(
     input_processor: BaseMultimodalInputProcessor,
     hash_lib=default_hasher,
@@ -1680,10 +1766,16 @@ def create_input_processor_with_hash(
         if not isinstance(multimodal_data, dict):
             raise TypeError(
                 "extra_processed_inputs['multimodal_data'] must be a dict")
+        options = inputs.get("mm_processor_kwargs") or {}
+        video_hashes = mm_hashes.get("video")
+        options_hash = None
+        if video_hashes and options:
+            options_hash = _apply_video_processing_hashes(
+                video_hashes, options, hash_lib)
+        elif encoder_cache_enabled:
+            options_hash = _hash_mm_processor_kwargs(options, hash_lib)
         if encoder_cache_enabled:
-            multimodal_data[
-                "mm_processor_kwargs_hash"] = _hash_mm_processor_kwargs(
-                    inputs.get("mm_processor_kwargs") or {}, hash_lib)
+            multimodal_data["mm_processor_kwargs_hash"] = options_hash
 
         num_mm_tokens_by_key = find_mm_token_lengths(
             mm_data,
@@ -1826,11 +1918,11 @@ def create_input_processor_with_hash(
                 if try_multimodal_hashing:
                     # if trying for first time, fall back to basic input processor
                     # and set the flag to False so that we don't try again
-                    input_processor.multimodal_hashing_supported = False
                     logger.warning("Falling back to basic input processor.")
                     try:
                         prompt_token_ids, extra_processed_inputs = input_processor(
                             inputs, sampling_params)
+                        input_processor.multimodal_hashing_supported = False
                     except Exception as e2:
                         logger.warning(f"Basic input processor failed: {e}.")
                         logger.debug(traceback.format_exc())
