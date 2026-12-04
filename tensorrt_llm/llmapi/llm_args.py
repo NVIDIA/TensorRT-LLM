@@ -6096,8 +6096,9 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         "back: it moves between the low-precision GPU, host and disk levels by plain "
         "copies, so each page is quantized once. The low-precision format is the "
         "model's own attention-readable format. Requires KV cache manager V2 and a "
-        "host cache; kv_cache_config.cache_levels.gpu_lo_fraction sets the share of the "
-        "GPU KV cache budget given to the low-precision GPU level.")
+        "host cache; kv_cache_config.cache_levels.gpu_low_precision_fraction sets the share "
+        "of the GPU KV cache budget given to the low-precision GPU level (default 0.1)."
+    )
 
     @model_validator(mode="after")
     def validate_cold_page_v2(self) -> 'ColdPageQuantizationCompressionConfig':
@@ -6716,6 +6717,12 @@ class RemoteCacheConfig(StrictBaseModel):
         return self
 
 
+#: The fields of KvCacheLevelsConfig in the order of its short form (a list).
+_CACHE_LEVELS_SHORT_FORM = ("gpu_low_precision_fraction",
+                            "host_low_precision_fraction",
+                            "disk_low_precision_fraction")
+
+
 class KvCacheLevelsConfig(StrictBaseModel):
     """Shares of the cache levels of KV cache manager v2.
 
@@ -6724,20 +6731,24 @@ class KvCacheLevelsConfig(StrictBaseModel):
     `host.lo`, `disk.hi`, `disk.lo`. A page lives in one level. The levels are built for
     the mixed-precision KV dtype (`dtype='mixed_nvfp4_<dtype>'`) and for cold-page
     compression (`kv_cache_compression_config.algorithm='quantization_for_cold_page'`); a
-    share that is left out takes that feature's default.
+    share that is left out takes that feature's default. The short form is a list of one
+    to three fractions in the order GPU, host, disk: `cache_levels: [0.8, 0.2, 0.5]`.
     """
 
-    gpu_lo_fraction: Optional[float] = Field(
+    gpu_low_precision_fraction: Optional[float] = Field(
         default=None,
         ge=0,
         lt=1,
         status="prototype",
         description=
-        "Share of the GPU KV budget given to the low-precision GPU level; None takes the "
-        "configured feature's default. A request must fit the high-precision GPU level by "
-        "itself, so a larger share shortens the longest request; the start-up log prints "
-        "both.")
-    host_lo_fraction: Optional[float] = Field(
+        "Share of the GPU KV budget given to the low-precision GPU level. None takes the "
+        "configured feature's default: for the mixed-precision KV dtype the high-precision "
+        "GPU level keeps the first / last N tokens of the running requests and one "
+        "iteration's new tokens, and the low-precision level the rest (at least 0.1); for "
+        "cold_page_v2 0.1. Without chunked prefill a request must fit the high-precision "
+        "GPU level by itself, so a larger share shortens the longest request; the start-up "
+        "log prints both.")
+    host_low_precision_fraction: Optional[float] = Field(
         default=None,
         ge=0,
         le=1,
@@ -6747,7 +6758,7 @@ class KvCacheLevelsConfig(StrictBaseModel):
         "high-precision host level, 0 no low-precision one. None takes the configured "
         "feature's default: the GPU share for the mixed-precision KV dtype, 1 for "
         "cold-page compression.")
-    disk_lo_fraction: Optional[float] = Field(
+    disk_low_precision_fraction: Optional[float] = Field(
         default=None,
         ge=0,
         le=1,
@@ -6755,6 +6766,40 @@ class KvCacheLevelsConfig(StrictBaseModel):
         description=
         "Share of the disk cache given to its low-precision level; None follows the host "
         "share.")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_short_form(cls, data: Any) -> Any:
+        """``[gpu, host, disk]``: the fractions in that order; a missing one takes the default."""
+        if not isinstance(data, (list, tuple)):
+            return data
+        if not 1 <= len(data) <= len(_CACHE_LEVELS_SHORT_FORM):
+            raise ValueError(
+                "kv_cache_config.cache_levels as a list takes 1 to 3 fractions (GPU, host, "
+                f"disk in that order), got {len(data)}.")
+        return dict(zip(_CACHE_LEVELS_SHORT_FORM, data))
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, core_schema, handler):
+        """The editor schema takes the short form too."""
+        json_schema = super().__get_pydantic_json_schema__(core_schema, handler)
+        definition = handler.resolve_ref_schema(json_schema)
+        named = {
+            key: definition.pop(key)
+            for key in ("type", "properties", "required",
+                        "additionalProperties") if key in definition
+        }
+        share = dict(type="number", minimum=0, maximum=1)
+        gpu_share = dict(type="number", minimum=0, exclusiveMaximum=1)
+        short_form = dict(type="array",
+                          minItems=1,
+                          maxItems=len(_CACHE_LEVELS_SHORT_FORM),
+                          prefixItems=[
+                              dict(anyOf=[item, dict(type="null")])
+                              for item in (gpu_share, share, share)
+                          ])
+        definition["anyOf"] = [named, short_form]
+        return json_schema
 
 
 # Mixed-precision KV dtype: "mixed_<low dtype>_<high dtype>". The
@@ -7158,8 +7203,9 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         description=
         "KV cache manager v2: the shares of the cache levels (a cache level is one "
         "hardware at one precision) of the mixed-precision KV dtype or of cold-page "
-        "compression. None (default): that feature's default shares; without either "
-        "feature the cache tiers are built as before.")
+        "compression, by name or as a list of 1 to 3 fractions in the order GPU, host, "
+        "disk. None (default): that feature's default shares; without either feature the "
+        "cache tiers are built as before.")
 
     def _to_pybind(self):
         config = _KvCacheConfig(
@@ -7437,14 +7483,14 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
             raise ValueError(
                 "kv_cache_config.cache_levels builds low-precision levels and cannot be "
                 "combined with remote_cache_config.level.")
-        if cache_levels.host_lo_fraction is not None and self.host_cache_size == 0:
+        if cache_levels.host_low_precision_fraction is not None and self.host_cache_size == 0:
             raise ValueError(
-                "kv_cache_config.cache_levels.host_lo_fraction is set but host_cache_size is 0 "
-                "(no host cache level).")
-        if cache_levels.disk_lo_fraction is not None and not self.disk_cache_size:
+                "kv_cache_config.cache_levels.host_low_precision_fraction is set but "
+                "host_cache_size is 0 (no host cache level).")
+        if cache_levels.disk_low_precision_fraction is not None and not self.disk_cache_size:
             raise ValueError(
-                "kv_cache_config.cache_levels.disk_lo_fraction is set but disk_cache_size is "
-                "not (no disk cache level).")
+                "kv_cache_config.cache_levels.disk_low_precision_fraction is set but "
+                "disk_cache_size is not (no disk cache level).")
         return self
 
     @model_validator(mode='after')

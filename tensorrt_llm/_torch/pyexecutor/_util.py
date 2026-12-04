@@ -1433,6 +1433,13 @@ class KvCacheCreator:
                 f"{choice.describe()}. Remove cache_levels.")
         if choice.runs and choice.manager_cls is not None:
             self._kv_cache_manager_cls = choice.manager_cls
+        if choice.runs and choice.feature == plan.MIXED_DTYPE:
+            # How the prompts arrive, which the loader's decision does not know: with chunks only a request's window
+            # and current chunk must fit gpu.hi (the manager sizes gpu.hi and the longest request from it).
+            choice = dataclasses.replace(
+                choice,
+                chunked_prefill=bool(
+                    self._model_engine.attn_runtime_features.chunked_prefill))
         plan.log_choice(choice)
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import \
             announce_cache_levels_read
@@ -1488,8 +1495,6 @@ class KvCacheCreator:
                 getattr(model_engine, "attn_backend", None), "__name__", None),
             sm_version=get_sm_version(),
             separate_draft_kv=separate_draft_kv,
-            chunked_prefill=bool(
-                model_engine.attn_runtime_features.chunked_prefill),
             cp_helix=bool(model_engine.mapping.has_cp_helix()),
             modeling_v2_target=getattr(model_config, "modeling_v2_target",
                                        None) is not None,

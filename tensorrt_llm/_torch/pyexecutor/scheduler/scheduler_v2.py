@@ -318,14 +318,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             self.chunk_unit_size = ctx_chunk_config[1]
         limit_of = getattr(kv_cache_manager, "cache_levels_request_limit", None)
         if limit_of is not None:
-            # Cache levels (the manager says whether it runs them): a request that cannot fit GPU cache level 0 by
-            # itself is refused directly; see _cache_levels_refused.
+            # Cache levels (the manager says whether it runs them): a request longer than the GPU levels hold of one
+            # request is refused directly; see _cache_levels_refused.
             self._cache_levels_request_limit = limit_of()
             if self._cache_levels_request_limit is not None:
                 logger.info(
                     "KVCacheV2Scheduler: cache-levels refuses a request longer than "
-                    f"{self._cache_levels_request_limit} tokens (prompt and generated tokens), what GPU cache "
-                    "level 0 holds of one request"
+                    f"{self._cache_levels_request_limit} tokens (prompt and generated tokens), what the GPU "
+                    "cache levels hold of one request"
                 )
 
         # State value caches for fast comparison.
@@ -2678,7 +2678,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         return list(lost)
 
     def _cache_levels_refused(self, req: LlmRequest) -> bool:
-        """Cache levels: fail ``req`` now when it can never fit GPU cache level 0 by itself."""
+        """Cache levels: fail ``req`` now when the GPU cache levels can never hold it."""
         message = self.kv_cache_manager.cache_levels_refusal(req, self._cache_levels_request_limit)
         if message is None:
             return False

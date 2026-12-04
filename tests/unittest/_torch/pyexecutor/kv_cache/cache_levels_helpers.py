@@ -23,7 +23,7 @@ request through main's calls of one executor pass. Everything else the tests rea
 """
 
 import contextlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import Callable, Optional
 from unittest.mock import patch
@@ -166,7 +166,7 @@ def kv_config(family: str, **fields) -> KvCacheConfig:
     return KvCacheConfig(**fields)
 
 
-def _model_engine(family: Family) -> SimpleNamespace:
+def _model_engine(family: Family, chunked_prefill: bool = False) -> SimpleNamespace:
     """What the executor's builder reads of a model engine, for a model of the family with an FP8 KV cache."""
     model_config = SimpleNamespace(
         pretrained_config=SimpleNamespace(model_type="plain", architectures=[]),
@@ -182,7 +182,7 @@ def _model_engine(family: Family) -> SimpleNamespace:
         ),
         mapping=Mapping(),
         spec_config=None,
-        attn_runtime_features=SimpleNamespace(chunked_prefill=False),
+        attn_runtime_features=SimpleNamespace(chunked_prefill=chunked_prefill),
         cuda_graph_batch_sizes=[],
         cuda_graph_padding_enabled=False,
         max_cuda_graph_batch_size=None,
@@ -214,13 +214,19 @@ def build(
     compression=None,
     *,
     max_batch_size: int = 2,
+    chunked_prefill: bool = False,
+    shape: Optional[dict] = None,
     **llm_fields,
 ) -> Built:
     """Build the KV cache manager of a family from main's configurations, the way the executor does.
 
-    ``llm_fields`` are further fields of ``TorchLlmArgs``. Raises what the start-up raises.
+    ``chunked_prefill``: the executor's prompts arrive in chunks. ``shape`` overrides the family's shape (e.g.
+    ``max_seq_len``, ``max_num_tokens``). ``llm_fields`` are further fields of ``TorchLlmArgs``. Raises what the
+    start-up raises.
     """
     fam = FAMILIES[family]
+    if shape:
+        fam = replace(fam, shape={**fam.shape, **shape})
     kv_cache_config = kv_cache_config if kv_cache_config is not None else kv_config(family)
     llm_args = TorchLlmArgs(
         model="/tmp/dummy_model",
@@ -228,7 +234,7 @@ def build(
         kv_cache_compression_config=compression,
         **llm_fields,
     )
-    engine = _model_engine(fam)
+    engine = _model_engine(fam, chunked_prefill)
     max_seq_len = int(fam.shape["max_seq_len"])
 
     creators = []
@@ -348,6 +354,34 @@ def prefill(
         torch.cuda.synchronize()
     one.move_to_next_context_chunk()
     manager.update_context_resources(batch)
+    one.state = LlmRequestState.GENERATION_IN_PROGRESS
+    one.add_new_token(7, 0)
+    one.py_decoding_iter = 1
+    one.py_num_accepted_draft_tokens = 0
+    one.py_rewind_len = 0
+    b.resource_manager.update_resources(batch)
+    torch.cuda.synchronize()
+
+
+def prefill_in_chunks(b: Built, one: LlmRequest, chunk: int) -> None:
+    """Executor passes that prefill the prompt of ``one`` ``chunk`` tokens at a time (chunked prefill): each pass ends
+    with the context update and ``update_resources`` (which moves the blocks that left the window); the last one
+    samples the first token, as ``prefill``."""
+    manager = b.manager
+    while True:
+        assert manager.prepare_context(one)
+        one.context_chunk_size = min(chunk, one.prompt_len - one.context_current_position)
+        assert manager.resize_context(one, one.context_chunk_size)
+        batch = context_batch([one])
+        b.resource_manager.prepare_resources(batch)
+        torch.cuda.synchronize()
+        last = one.is_last_context_chunk
+        one.move_to_next_context_chunk()
+        manager.update_context_resources(batch)
+        if last:
+            break
+        b.resource_manager.update_resources(batch)
+        torch.cuda.synchronize()
     one.state = LlmRequestState.GENERATION_IN_PROGRESS
     one.add_new_token(7, 0)
     one.py_decoding_iter = 1

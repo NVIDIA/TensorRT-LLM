@@ -78,7 +78,7 @@ def test_mains_compression_managers_define_no_cell_and_no_share():
 @needs_sm100
 def test_a_cell_the_method_defines_is_the_one_its_transfer_may_take():
     method = CellAndShares()
-    kv = kv_config("dsa", cache_levels=KvCacheLevelsConfig(gpu_lo_fraction=0.5))
+    kv = kv_config("dsa", cache_levels=KvCacheLevelsConfig(gpu_low_precision_fraction=0.5))
     b = build_with_method("dsa", method, kv)
     try:
         manager, native = b.manager, b.manager.impl
@@ -127,7 +127,7 @@ def test_the_method_splits_each_hardware_with_level_shares():
         "dsa",
         max_tokens=4096,
         host_cache_size=host,
-        cache_levels=KvCacheLevelsConfig(gpu_lo_fraction=0.5),
+        cache_levels=KvCacheLevelsConfig(gpu_low_precision_fraction=0.5),
     )
     b = build_with_method("dsa", CellAndShares({"gpu": 0.25, "host": 0.75}), kv)
     try:

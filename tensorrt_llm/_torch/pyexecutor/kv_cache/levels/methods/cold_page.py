@@ -153,7 +153,8 @@ class ColdPage(KVCacheCompressionManager):
             if self.typical_request_tokens is None:
                 logger.warning(
                     f"kv_cache_config.avg_seq_len is not set; host.hi of the cold-page window is sized for {typical} "
-                    "tokens per request. Set avg_seq_len, or pin kv_cache_config.cache_levels.host_lo_fraction."
+                    "tokens per request. Set avg_seq_len, or pin "
+                    "kv_cache_config.cache_levels.host_low_precision_fraction."
                 )
         logger.info(
             f"Cold page levels: host.hi takes {1 - host:.4f} of the host cache (a typical request of {typical} tokens, "

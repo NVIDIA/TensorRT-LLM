@@ -859,7 +859,7 @@
         },
         "cold_page_v2": {
           "default": false,
-          "description": "True (cold page v2): under GPU memory pressure, quantize full committed pages into a low-precision GPU cache level that attention reads in place, instead of quantizing them on the way to the host. A quantized page is never decoded back: it moves between the low-precision GPU, host and disk levels by plain copies, so each page is quantized once. The low-precision format is the model's own attention-readable format. Requires KV cache manager V2 and a host cache; kv_cache_config.cache_levels.gpu_lo_fraction sets the share of the GPU KV cache budget given to the low-precision GPU level.",
+          "description": "True (cold page v2): under GPU memory pressure, quantize full committed pages into a low-precision GPU cache level that attention reads in place, instead of quantizing them on the way to the host. A quantized page is never decoded back: it moves between the low-precision GPU, host and disk levels by plain copies, so each page is quantized once. The low-precision format is the model's own attention-readable format. Requires KV cache manager V2 and a host cache; kv_cache_config.cache_levels.gpu_low_precision_fraction sets the share of the GPU KV cache budget given to the low-precision GPU level (default 0.1).",
           "status": "prototype",
           "title": "Cold Page V2",
           "type": "boolean"
@@ -3925,7 +3925,7 @@
             }
           ],
           "default": null,
-          "description": "KV cache manager v2: the shares of the cache levels (a cache level is one hardware at one precision) of the mixed-precision KV dtype or of cold-page compression. None (default): that feature's default shares; without either feature the cache tiers are built as before.",
+          "description": "KV cache manager v2: the shares of the cache levels (a cache level is one hardware at one precision) of the mixed-precision KV dtype or of cold-page compression, by name or as a list of 1 to 3 fractions in the order GPU, host, disk. None (default): that feature's default shares; without either feature the cache tiers are built as before.",
           "status": "prototype"
         },
         "cold_tier_offload_min_priority": {
@@ -4495,60 +4495,107 @@
       "type": "object"
     },
     "KvCacheLevelsConfig": {
-      "additionalProperties": false,
-      "description": "Shares of the cache levels of KV cache manager v2.\n\nA cache level is one hardware tier at one precision: `gpu.hi` (where new tokens are\nwritten), `gpu.lo` (low-precision pages that attention reads in place), `host.hi`,\n`host.lo`, `disk.hi`, `disk.lo`. A page lives in one level. The levels are built for\nthe mixed-precision KV dtype (`dtype='mixed_nvfp4_<dtype>'`) and for cold-page\ncompression (`kv_cache_compression_config.algorithm='quantization_for_cold_page'`); a\nshare that is left out takes that feature's default.",
-      "properties": {
-        "disk_lo_fraction": {
-          "anyOf": [
-            {
-              "maximum": 1,
-              "minimum": 0,
-              "type": "number"
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "disk_low_precision_fraction": {
+              "anyOf": [
+                {
+                  "maximum": 1,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Share of the disk cache given to its low-precision level; None follows the host share.",
+              "status": "prototype",
+              "title": "Disk Low Precision Fraction"
             },
-            {
-              "type": "null"
+            "gpu_low_precision_fraction": {
+              "anyOf": [
+                {
+                  "exclusiveMaximum": 1,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Share of the GPU KV budget given to the low-precision GPU level. None takes the configured feature's default: for the mixed-precision KV dtype the high-precision GPU level keeps the first / last N tokens of the running requests and one iteration's new tokens, and the low-precision level the rest (at least 0.1); for cold_page_v2 0.1. Without chunked prefill a request must fit the high-precision GPU level by itself, so a larger share shortens the longest request; the start-up log prints both.",
+              "status": "prototype",
+              "title": "Gpu Low Precision Fraction"
+            },
+            "host_low_precision_fraction": {
+              "anyOf": [
+                {
+                  "maximum": 1,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Share of the host cache given to its low-precision level; 1 builds no high-precision host level, 0 no low-precision one. None takes the configured feature's default: the GPU share for the mixed-precision KV dtype, 1 for cold-page compression.",
+              "status": "prototype",
+              "title": "Host Low Precision Fraction"
             }
-          ],
-          "default": null,
-          "description": "Share of the disk cache given to its low-precision level; None follows the host share.",
-          "status": "prototype",
-          "title": "Disk Lo Fraction"
+          },
+          "type": "object"
         },
-        "gpu_lo_fraction": {
-          "anyOf": [
+        {
+          "maxItems": 3,
+          "minItems": 1,
+          "prefixItems": [
             {
-              "exclusiveMaximum": 1,
-              "minimum": 0,
-              "type": "number"
+              "anyOf": [
+                {
+                  "exclusiveMaximum": 1,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Share of the GPU KV budget given to the low-precision GPU level; None takes the configured feature's default. A request must fit the high-precision GPU level by itself, so a larger share shortens the longest request; the start-up log prints both.",
-          "status": "prototype",
-          "title": "Gpu Lo Fraction"
-        },
-        "host_lo_fraction": {
-          "anyOf": [
-            {
-              "maximum": 1,
-              "minimum": 0,
-              "type": "number"
+              "anyOf": [
+                {
+                  "maximum": 1,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             {
-              "type": "null"
+              "anyOf": [
+                {
+                  "maximum": 1,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           ],
-          "default": null,
-          "description": "Share of the host cache given to its low-precision level; 1 builds no high-precision host level, 0 no low-precision one. None takes the configured feature's default: the GPU share for the mixed-precision KV dtype, 1 for cold-page compression.",
-          "status": "prototype",
-          "title": "Host Lo Fraction"
+          "type": "array"
         }
-      },
-      "title": "KvCacheLevelsConfig",
-      "type": "object"
+      ],
+      "description": "Shares of the cache levels of KV cache manager v2.\n\nA cache level is one hardware tier at one precision: `gpu.hi` (where new tokens are\nwritten), `gpu.lo` (low-precision pages that attention reads in place), `host.hi`,\n`host.lo`, `disk.hi`, `disk.lo`. A page lives in one level. The levels are built for\nthe mixed-precision KV dtype (`dtype='mixed_nvfp4_<dtype>'`) and for cold-page\ncompression (`kv_cache_compression_config.algorithm='quantization_for_cold_page'`); a\nshare that is left out takes that feature's default. The short form is a list of one\nto three fractions in the order GPU, host, disk: `cache_levels: [0.8, 0.2, 0.5]`.",
+      "title": "KvCacheLevelsConfig"
     },
     "KvPoolRebalanceConfig": {
       "additionalProperties": false,

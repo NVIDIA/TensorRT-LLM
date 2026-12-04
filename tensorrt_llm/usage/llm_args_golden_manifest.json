@@ -740,17 +740,17 @@
     {
       "capture_policy": "float|none",
       "kind": "value",
-      "path": "kv_cache_config.cache_levels.disk_lo_fraction"
+      "path": "kv_cache_config.cache_levels.disk_low_precision_fraction"
     },
     {
       "capture_policy": "float|none",
       "kind": "value",
-      "path": "kv_cache_config.cache_levels.gpu_lo_fraction"
+      "path": "kv_cache_config.cache_levels.gpu_low_precision_fraction"
     },
     {
       "capture_policy": "float|none",
       "kind": "value",
-      "path": "kv_cache_config.cache_levels.host_lo_fraction"
+      "path": "kv_cache_config.cache_levels.host_low_precision_fraction"
     },
     {
       "capture_policy": "int|none",

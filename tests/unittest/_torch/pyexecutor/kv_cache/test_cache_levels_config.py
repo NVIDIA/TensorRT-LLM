@@ -47,33 +47,74 @@ def _args(kv_cache_config, compression=None, **fields) -> TorchLlmArgs:
 
 def test_the_shares_default_to_the_features_own_and_are_checked_for_range():
     shares = KvCacheLevelsConfig()
-    assert (shares.gpu_lo_fraction, shares.host_lo_fraction, shares.disk_lo_fraction) == (None,) * 3
+    assert (
+        shares.gpu_low_precision_fraction,
+        shares.host_low_precision_fraction,
+        shares.disk_low_precision_fraction,
+    ) == (None,) * 3
     assert KvCacheConfig().cache_levels is None
-    KvCacheLevelsConfig(gpu_lo_fraction=0.0, host_lo_fraction=1.0, disk_lo_fraction=0.0)
+    KvCacheLevelsConfig(
+        gpu_low_precision_fraction=0.0,
+        host_low_precision_fraction=1.0,
+        disk_low_precision_fraction=0.0,
+    )
     # gpu.hi can never be empty (a request must fit it); the host and the disk may hold one precision only.
-    for bad in (dict(gpu_lo_fraction=1.0), dict(gpu_lo_fraction=-0.1), dict(host_lo_fraction=1.5)):
+    for bad in (
+        dict(gpu_low_precision_fraction=1.0),
+        dict(gpu_low_precision_fraction=-0.1),
+        dict(host_low_precision_fraction=1.5),
+    ):
         with pytest.raises(ValidationError):
             KvCacheLevelsConfig(**bad)
     with pytest.raises(ValidationError):
         KvCacheLevelsConfig(
-            gpu_lo_fraction=0.5, low_format="raw"
+            gpu_low_precision_fraction=0.5, low_format="raw"
         )  # no field beyond the three shares
+
+
+def test_the_short_form_lists_the_shares_of_the_gpu_the_host_and_the_disk():
+    """``cache_levels: [gpu, host, disk]``: one to three shares in that order, the missing ones the defaults; each
+    is checked like the named field."""
+    host, disk = (
+        dict(host_cache_size=1 << 30),
+        dict(disk_cache_size=1 << 30, disk_cache_path="/tmp"),
+    )
+    assert _kv(cache_levels=[0.8]).cache_levels == KvCacheLevelsConfig(
+        gpu_low_precision_fraction=0.8
+    )
+    assert _kv(cache_levels=[0.8, 0.2], **host).cache_levels == KvCacheLevelsConfig(
+        gpu_low_precision_fraction=0.8, host_low_precision_fraction=0.2
+    )
+    shares = _kv(cache_levels=(0.8, 0.2, 0.5), **host, **disk).cache_levels
+    assert shares.disk_low_precision_fraction == 0.5
+    for bad in ([], [0.5, 0.5, 0.5, 0.5], [1.0], [0.5, 1.5]):
+        with pytest.raises(ValidationError):
+            _kv(cache_levels=bad, **host)
+    # The named form's checks of the configuration hold for the short form too.
+    with pytest.raises(ValidationError, match="host_cache_size is 0"):
+        _kv(cache_levels=[0.5, 0.5], host_cache_size=0)
 
 
 def test_the_kv_cache_config_refuses_shares_it_has_no_level_for():
     with pytest.raises(ValidationError, match="requires use_kv_cache_manager_v2"):
         KvCacheConfig(
-            cache_levels=KvCacheLevelsConfig(gpu_lo_fraction=0.3), use_kv_cache_manager_v2=False
+            cache_levels=KvCacheLevelsConfig(gpu_low_precision_fraction=0.3),
+            use_kv_cache_manager_v2=False,
         )
     with pytest.raises(ValidationError, match="host_cache_size is 0"):
-        _kv(cache_levels=KvCacheLevelsConfig(host_lo_fraction=0.5), host_cache_size=0)
+        _kv(cache_levels=KvCacheLevelsConfig(host_low_precision_fraction=0.5), host_cache_size=0)
     with pytest.raises(ValidationError, match="disk_cache_size is"):
-        _kv(cache_levels=KvCacheLevelsConfig(disk_lo_fraction=0.5), host_cache_size=1 << 30)
+        _kv(
+            cache_levels=KvCacheLevelsConfig(disk_low_precision_fraction=0.5),
+            host_cache_size=1 << 30,
+        )
     accepted = _kv(
-        cache_levels=KvCacheLevelsConfig(gpu_lo_fraction=0.3, host_lo_fraction=1.0),
+        cache_levels=KvCacheLevelsConfig(
+            gpu_low_precision_fraction=0.3, host_low_precision_fraction=1.0
+        ),
         host_cache_size=1 << 30,
     )
-    assert accepted.cache_levels.gpu_lo_fraction == 0.3
+    assert accepted.cache_levels.gpu_low_precision_fraction == 0.3
 
 
 def test_cold_page_v2_is_an_option_of_the_nvfp4_cold_page_only():
@@ -95,15 +136,17 @@ def test_cold_page_v2_is_an_option_of_the_nvfp4_cold_page_only():
 
 def test_the_arguments_accept_the_features_with_their_shares():
     host = 1 << 30
-    _args(_kv(**MIXED, cache_levels=KvCacheLevelsConfig(gpu_lo_fraction=0.25)))
+    _args(_kv(**MIXED, cache_levels=KvCacheLevelsConfig(gpu_low_precision_fraction=0.25)))
     _args(
-        _kv(cache_levels=KvCacheLevelsConfig(host_lo_fraction=0.5), host_cache_size=host),
+        _kv(
+            cache_levels=KvCacheLevelsConfig(host_low_precision_fraction=0.5), host_cache_size=host
+        ),
         ColdPageQuantizationCompressionConfig(
             mixed_precision_first_n=64, mixed_precision_last_n=64
         ),
     )
     _args(
-        _kv(cache_levels=KvCacheLevelsConfig(gpu_lo_fraction=0.3), host_cache_size=host),
+        _kv(cache_levels=KvCacheLevelsConfig(gpu_low_precision_fraction=0.3), host_cache_size=host),
         ColdPageQuantizationCompressionConfig(cold_page_v2=True),
     )
     # Nothing configured is main's configuration.
@@ -112,9 +155,14 @@ def test_the_arguments_accept_the_features_with_their_shares():
 
 def test_the_arguments_refuse_what_no_feature_builds_levels_for():
     with pytest.raises(ValidationError, match="neither is configured"):
-        _args(_kv(cache_levels=KvCacheLevelsConfig(gpu_lo_fraction=0.3)))
+        _args(_kv(cache_levels=KvCacheLevelsConfig(gpu_low_precision_fraction=0.3)))
     with pytest.raises(ValidationError, match="neither is configured"):
-        _args(_kv(cache_levels=KvCacheLevelsConfig(host_lo_fraction=1.0), host_cache_size=1 << 30))
+        _args(
+            _kv(
+                cache_levels=KvCacheLevelsConfig(host_low_precision_fraction=1.0),
+                host_cache_size=1 << 30,
+            )
+        )
 
 
 def test_cold_page_v2_refuses_sleep_and_beam_search():

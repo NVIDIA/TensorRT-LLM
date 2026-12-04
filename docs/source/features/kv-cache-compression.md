@@ -488,9 +488,19 @@ and `disk.lo`. Both features are configured as before:
   decoded back. `cold_page_v2` cannot be combined with `quant: turboquant`, and TurboQuant cold pages run
   as before.
 
-`kv_cache_config.cache_levels` sets the share of each level (`gpu_lo_fraction`, `host_lo_fraction`,
-`disk_lo_fraction`); a share that is left out takes the feature's default. A deployment that cannot use
-the levels runs the feature as before, and the start-up log says why.
+`kv_cache_config.cache_levels` sets the share of each hardware's KV budget that its low-precision level
+takes (`gpu_low_precision_fraction`, `host_low_precision_fraction`, `disk_low_precision_fraction`), or, as
+a list of one to three numbers, the same fractions in the order GPU, host, disk. A share that is left out
+takes the feature's default:
+
+- The mixed-precision KV dtype: `gpu.hi` keeps the first and last N tokens of the running requests and one
+  iteration's new tokens, and `gpu.lo` takes the rest of the GPU budget (at least 0.1). With chunked
+  prefill a request's earlier chunks move to `gpu.lo`, so only its first and last N tokens and its current
+  chunk must fit `gpu.hi`; without chunked prefill a request must fit `gpu.hi` by itself. The host and the
+  disk are split like the GPU.
+- `cold_page_v2`: `gpu.lo` takes 0.1 of the GPU budget.
+
+A deployment that cannot use the levels runs the feature as before, and the start-up log says why.
 
 ```yaml
 kv_cache_config:
@@ -498,8 +508,11 @@ kv_cache_config:
   mixed_precision_first_n: 256
   mixed_precision_last_n: 256
   cache_levels:
-    gpu_lo_fraction: 0.5
+    gpu_low_precision_fraction: 0.5
 ```
+
+The short form `cache_levels: [0.5]` gives the same GPU share; `[0.5, 1.0]` also keeps only low-precision
+Pages in the host cache.
 
 ## Support
 

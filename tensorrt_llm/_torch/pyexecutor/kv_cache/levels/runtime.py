@@ -18,6 +18,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
     MIXED_DTYPE,
     TRACE_ENV,
     LevelPlan,
+    window_blocks,
 )
 from tensorrt_llm.logger import logger
 
@@ -48,6 +49,10 @@ _ROUTE_WORDS = {
     "DECODE_LOW": "decode from low precision",
 }
 ADMISSION_RULE = "a request must fit {level0} by itself; the policy moves blocks when it can"
+CHUNKED_ADMISSION_RULE = (
+    "a request's first N / last N window and current chunk must fit {level0}, "
+    "the rest of it {level1}"
+)
 _TIER_HARDWARE = {"GPU_MEM": "gpu", "HOST_MEM": "host", "DISK": "disk", "REMOTE": "remote"}
 
 
@@ -307,7 +312,8 @@ def _check_rules(manager: "KVCacheManagerV2", rules: List[dict], names: Sequence
     if any(not name.startswith("gpu.") for name in names) and manager._gpu_hi_ends_chain:
         warnings.append(
             f"no high-precision level is built below the GPU: a page memory pressure pushes out of {names[0]} is "
-            "dropped (give the host a high-precision share: kv_cache_config.cache_levels.host_lo_fraction below 1)"
+            "dropped (give the host a high-precision share: kv_cache_config.cache_levels.host_low_precision_fraction "
+            "below 1)"
         )
     return warnings
 
@@ -353,6 +359,47 @@ def gpu_capacity(manager: "KVCacheManagerV2") -> Optional[CacheLevelsCapacity]:
         level1=level1,
         level1_pool_groups=tuple(sorted(read1)),
     )
+
+
+def chunked_window_rule(manager: "KVCacheManagerV2") -> bool:
+    """Whether only a request's window and current chunk must fit gpu.hi: the mixed dtype with chunked prefill, when
+    gpu.hi holds a window and a whole chunk and every full-history layer group is read in gpu.lo."""
+    choice, capacity = manager._level_plan.choice, manager._cache_levels_capacity
+    if choice.feature != MIXED_DTYPE or not choice.chunked_prefill or capacity is None:
+        return False
+    native = manager.impl
+    rewind = int(manager.max_draft_len or 0) + int(manager.num_extra_kv_tokens or 0)
+    per_block = int(manager.tokens_per_block)
+    needed = window_blocks(choice.window, per_block, rewind) * per_block + int(
+        manager.max_num_tokens
+    )
+    needed += int(manager._kv_alloc_extra_tokens)
+    return int(native.clamp_max_seq_len_for_mem(1, needed)) >= needed and all(
+        row["kind"] != "full history" or native.is_read_in_place_layer_group(row["layer_group"])
+        for row in layer_group_kinds(manager)
+    )
+
+
+def longest_request(manager: "KVCacheManagerV2", upper: int, held: int) -> int:
+    """The longest request (prompt and generated tokens, at most ``upper``) the GPU levels serve. ``held`` is what
+    gpu.hi holds of one request by itself, the bound unless ``chunked_window_rule``: then the blocks of the
+    read-in-place layer groups that leave the window move to gpu.lo after each chunk, so gpu.lo's blocks add to it."""
+    if not chunked_window_rule(manager):
+        return held
+    from collections import Counter
+
+    native, level1 = manager.impl, _level(manager._cache_levels_capacity.level1)
+    pools = native.get_life_cycle_pool_group_indices(level1)
+    stats = native.get_storage_statistics(level1)
+    read = Counter(
+        int(pools[group])
+        for group in range(len(pools))
+        if native.is_read_in_place_layer_group(group)
+    )
+    if not read:
+        return held
+    low_blocks = min(int(stats[pool].total) // count for pool, count in read.items())
+    return min(upper, held + low_blocks * int(manager.tokens_per_block))
 
 
 # ---- the runtime ------------------------------------------------------------------------------------------------
@@ -477,7 +524,9 @@ class CacheLevelsRuntime:
             "levels": list(names),
             "configuration": self.configuration_record(),
             "shares": self.plan.share_rows(),
-            "admission": ADMISSION_RULE.format(level0=names[0]),
+            "admission": (
+                CHUNKED_ADMISSION_RULE if chunked_window_rule(manager) else ADMISSION_RULE
+            ).format(level0=names[0], level1=GPU_LO),
             "life_cycles": rules,
             "warnings": warnings,
             "transition_matrix": {

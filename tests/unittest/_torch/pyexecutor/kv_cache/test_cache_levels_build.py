@@ -21,6 +21,7 @@ Each manager is built the way the executor builds it (``cache_levels_helpers.bui
 import pytest
 import torch
 from cache_levels_helpers import (
+    FAMILIES,
     MIB,
     block_levels,
     build,
@@ -33,6 +34,7 @@ from cache_levels_helpers import (
     moved,
     needs_sm100,
     prefill,
+    prefill_in_chunks,
     prompt,
     read_group,
     request,
@@ -103,25 +105,51 @@ def test_the_mixed_dtype_builds_a_low_gpu_level_read_in_place(family):
             read_group(manager)
         )
         assert manager.low_level_format is not None
-        assert 0.1 <= lo_share(manager, 0, 1) <= 0.9  # the default split
+        assert 0.1 <= lo_share(manager, 0, 1) < 1  # the default split gives gpu.lo at least 0.1
 
 
 @pytest.mark.parametrize("family", ["dsa", "dense"])
-def test_the_longest_request_fits_gpu_hi_by_itself(family):
-    """The default split leaves gpu.hi room for the longest request the configuration allows: its whole prompt is
-    written there in one prefill before the window moves its middle to gpu.lo."""
+def test_without_chunked_prefill_the_longest_request_fits_gpu_hi_by_itself(family):
+    """Without chunked prefill a request's whole prompt is written into gpu.hi in one pass before the window moves its
+    middle to gpu.lo: the default split leaves gpu.hi room for the longest request the configuration allows, and no
+    request is longer than gpu.hi holds of one request."""
     with built(family, _mixed(family)) as b:
+        manager = b.manager
+        assert manager.max_seq_len <= manager.impl.clamp_max_seq_len_for_mem(1, 1 << 20)
         longest = int(b.family.shape["max_seq_len"]) // b.family.block - 1
         one = request(1, prompt(family, longest))
         prefill(b, one)
-        levels_of_blocks = block_levels(b.manager, 1)
+        levels_of_blocks = block_levels(manager, 1)
         assert levels_of_blocks[:2] == [0, 0] and set(levels_of_blocks[2 : longest - 2]) == {1}
+        finish(b, one)
+
+
+@pytest.mark.parametrize("family", ["dsa", "dense"])
+def test_with_chunked_prefill_only_the_window_and_the_current_chunk_fit_gpu_hi(family):
+    """With chunked prefill the blocks that left a request's window move to gpu.lo after each chunk: the default split
+    gives gpu.hi the windows of the running requests and the new tokens of an iteration, and a request longer than
+    gpu.hi holds is served by the two GPU levels together."""
+    chunk = 8 * FAMILIES[family].block
+    budget = {"dsa": 65536, "dense": 131072}[family]
+    shape = dict(max_seq_len=32768, max_num_tokens=chunk)
+    with built(family, _mixed(family, max_tokens=budget), chunked_prefill=True, shape=shape) as b:
+        manager, block = b.manager, b.family.block
+        assert lo_share(manager, 0, 1) > 0.75
+        held = manager.impl.clamp_max_seq_len_for_mem(1, shape["max_seq_len"])  # gpu.hi by itself
+        blocks = held // block + 4
+        assert blocks * block < manager.max_seq_len
+        one = request(1, prompt(family, blocks))
+        prefill_in_chunks(b, one, chunk)
+        levels_of_blocks = block_levels(manager, 1)
+        assert levels_of_blocks[:2] == [0, 0] and set(levels_of_blocks[2 : blocks - 2]) == {1}
         finish(b, one)
 
 
 @pytest.mark.parametrize("share", [0.25, 0.5])
 def test_the_users_gpu_share_pins_the_split_of_the_gpu_budget(share):
-    with built("dsa", _mixed("dsa", cache_levels=KvCacheLevelsConfig(gpu_lo_fraction=share))) as b:
+    with built(
+        "dsa", _mixed("dsa", cache_levels=KvCacheLevelsConfig(gpu_low_precision_fraction=share))
+    ) as b:
         assert lo_share(b.manager, 0, 1) == pytest.approx(share, abs=0.02)
 
 
@@ -135,7 +163,7 @@ def test_the_mixed_dtype_with_a_host_cache_keeps_each_precision_on_its_own_chain
         # The host is split like the GPU by default.
         assert lo_share(manager, 2, 3) == pytest.approx(lo_share(manager, 0, 1), abs=0.05)
     # A host that holds low precision only: what memory pressure takes out of gpu.hi is quantized into gpu.lo.
-    shares = KvCacheLevelsConfig(gpu_lo_fraction=0.5, host_lo_fraction=1.0)
+    shares = KvCacheLevelsConfig(gpu_low_precision_fraction=0.5, host_low_precision_fraction=1.0)
     with built("dsa", _mixed("dsa", host_cache_size=HOST["dsa"], cache_levels=shares)) as b:
         assert levels(b.manager) == ("gpu.hi", "gpu.lo", "host.lo")
         assert b.manager.impl.eviction_successor(CacheLevel(0)) == 1
@@ -147,7 +175,9 @@ def test_the_mixed_dtype_with_a_disk_has_six_levels(tmp_path):
         host_cache_size=HOST["dsa"],
         disk_cache_size=128 * MIB,
         disk_cache_path=str(tmp_path),
-        cache_levels=KvCacheLevelsConfig(host_lo_fraction=0.5, disk_lo_fraction=0.5),
+        cache_levels=KvCacheLevelsConfig(
+            host_low_precision_fraction=0.5, disk_low_precision_fraction=0.5
+        ),
     )
     with built("dsa", kv) as b:
         manager = b.manager
@@ -221,7 +251,7 @@ def test_cold_page_v2_quantizes_into_gpu_lo_and_never_back_into_gpu_hi(family):
     """``cold_page_v2``: memory pressure quantizes a page into gpu.lo, where attention reads it; it moves below the
     GPU by plain copies. DeepSeek-V4's layer groups that are never read in gpu.lo (windows, compressor state) leave
     the GPU as they are, into host.hi."""
-    shares = KvCacheLevelsConfig(gpu_lo_fraction=0.3)
+    shares = KvCacheLevelsConfig(gpu_low_precision_fraction=0.3)
     host = 3 << 30 if family == "dsv4" else HOST[family]
     sizes = (
         dict(max_tokens=4096) if family == "dsv4" else {}
@@ -250,12 +280,20 @@ def test_cold_page_v2_quantizes_into_gpu_lo_and_never_back_into_gpu_hi(family):
             assert lo_share(manager, 0, 1) == pytest.approx(0.3, abs=0.02)
 
 
+def test_cold_page_v2_gives_gpu_lo_a_tenth_of_the_gpu_budget_by_default():
+    kv = kv_config("dsa", host_cache_size=HOST["dsa"], max_tokens=65536)
+    with built("dsa", kv, ColdPageQuantizationCompressionConfig(cold_page_v2=True)) as b:
+        assert lo_share(b.manager, 0, 1) == pytest.approx(0.1, abs=0.03)
+
+
 def test_shares_that_no_level_takes_are_refused_at_start_up():
     """Main's cold page builds no low-precision GPU level: a GPU share is refused, not ignored."""
     kv = kv_config(
-        "dsa", host_cache_size=HOST["dsa"], cache_levels=KvCacheLevelsConfig(gpu_lo_fraction=0.3)
+        "dsa",
+        host_cache_size=HOST["dsa"],
+        cache_levels=KvCacheLevelsConfig(gpu_low_precision_fraction=0.3),
     )
-    with pytest.raises(ValueError, match="gpu_lo_fraction"):
+    with pytest.raises(ValueError, match="gpu_low_precision_fraction"):
         build("dsa", kv, ColdPageQuantizationCompressionConfig())
 
 
@@ -263,7 +301,9 @@ def test_the_gpu_levels_take_the_gpu_budget_of_main():
     """gpu.hi and gpu.lo split the bytes main's manager gives its one GPU level."""
     with built("dsa", kv_config("dsa")) as b:
         mains = level_bytes(b.manager, 0)
-    with built("dsa", _mixed("dsa", cache_levels=KvCacheLevelsConfig(gpu_lo_fraction=0.5))) as b:
+    with built(
+        "dsa", _mixed("dsa", cache_levels=KvCacheLevelsConfig(gpu_low_precision_fraction=0.5))
+    ) as b:
         split = level_bytes(b.manager, 0) + level_bytes(b.manager, 1)
     assert split == pytest.approx(mains, rel=0.05)
     torch.cuda.synchronize()

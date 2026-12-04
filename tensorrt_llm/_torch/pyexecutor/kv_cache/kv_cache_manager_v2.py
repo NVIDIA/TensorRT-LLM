@@ -3816,10 +3816,15 @@ class KVCacheManagerV2(BaseResourceManager):
 
         max_num_tokens = self.get_num_available_tokens(token_num_upper_bound=max_seq_len)
         if self._level_plan is not None:
-            # Cache levels: the longest request is decided by GPU level 0 alone, as above; what the GPU levels hold.
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.runtime import gpu_capacity
+            # Cache levels: what gpu.hi holds of one request, as above, or with the mixed dtype's chunked prefill what
+            # the two GPU levels hold of it (levels.runtime.longest_request).
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.runtime import (
+                gpu_capacity,
+                longest_request,
+            )
 
             self._cache_levels_capacity = gpu_capacity(self)
+            max_num_tokens = longest_request(self, max_seq_len, max_num_tokens)
 
         if max_seq_len > max_num_tokens:
             logger.warning(
@@ -6993,7 +6998,8 @@ class KVCacheManagerV2(BaseResourceManager):
             clamped = min(clamped, self._gpu_max_tokens - extra_tokens)
         return clamped
 
-    # ---- Cache levels: admission (the engine's rule: a request must fit GPU level 0 by itself) --------------------
+    # ---- Cache levels: admission (a request must fit GPU level 0 by itself; with the mixed dtype's chunked prefill
+    # its window and current chunk must fit it, the rest of it the low-precision GPU level) ----------------------------
 
     def cache_levels_request_limit(self) -> Optional[int]:
         """The longest request (prompt and generated tokens) a manager with cache-levels serves; None for a manager
@@ -7015,11 +7021,18 @@ class KVCacheManagerV2(BaseResourceManager):
         # A request that has not started must also hold the first token it generates.
         if num_tokens + (0 if generating else 1) <= limit:
             return None
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.runtime import chunked_window_rule
+
+        rule = (
+            "a request's first N / last N window and current chunk must fit GPU cache level 0 (gpu.hi) and the "
+            "rest of it the low-precision GPU level (gpu.lo); the two hold"
+            if chunked_window_rule(self)
+            else "a request must fit GPU cache level 0 (gpu.hi) by itself; that level holds"
+        )
         why = (
-            "With cache_levels a request must fit GPU cache level 0 (gpu.hi) by itself, as without a "
-            f"low-precision level; that level holds {limit} tokens of one request, prompt and generated "
-            "tokens together (kv_cache_config.max_tokens, max_gpu_total_bytes or free_gpu_memory_fraction size "
-            "it, and the low-precision GPU level takes its share of that budget)."
+            f"With cache levels {rule} {limit} tokens of one request, prompt and generated tokens together "
+            "(kv_cache_config.max_tokens, max_gpu_total_bytes or free_gpu_memory_fraction size the GPU budget, "
+            "and kv_cache_config.cache_levels.gpu_low_precision_fraction splits it)."
         )
         if generating:
             return (

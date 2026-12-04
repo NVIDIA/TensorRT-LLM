@@ -63,14 +63,16 @@ SHORT_SEQ_MHA_ENV = "TRTLLM_MLA_SHORT_SEQ_MHA_THRESHOLD"
 #: that class says in its OWN body when the target's attention code reads gpu.lo (the reader kind).
 MODELING_V2_MANAGER = "cache_levels_kv_cache_manager_cls"
 MODELING_V2_READER = "cache_levels_modeling_v2_reader"
-#: The least and the most of the GPU KV budget a default share gives gpu.lo.
-MIN_GPU_LO_SHARE, MAX_GPU_LO_SHARE = 0.1, 0.9
+#: The least of the GPU KV budget a default share gives gpu.lo, and the default share of ``cold_page_v2``.
+MIN_GPU_LO_SHARE = 0.1
 #: Bytes of a low-precision page per byte of the high-precision page of the same block (for the default shares).
 LOW_PAGE_PER_HIGH_PAGE = 0.5
-#: The slack the default gpu.lo share leaves above the longest request (a share of its tokens).
-_LONGEST_REQUEST_MARGIN = 0.02
+#: The slack a default share leaves gpu.hi above the tokens it must hold (a share of them).
+_GPU_HI_MARGIN = 0.02
 #: The allocation granule of a native pool (bytes).
 _POOL_GRANULE = 2 << 20
+#: The fields of ``kv_cache_config.cache_levels`` per hardware.
+SHARE_FIELD = "{}_low_precision_fraction"
 
 
 @dataclass(frozen=True)
@@ -96,7 +98,6 @@ class CacheLevelsFacts:
     )
     sm_version: Optional[int] = None
     separate_draft_kv: bool = False
-    chunked_prefill: bool = False
     cp_helix: bool = False
     modeling_v2_target: bool = False
     num_kv_shared_layers: int = 0
@@ -125,6 +126,9 @@ class LevelChoice:
     )
     reasons: Tuple[str, ...] = ()
     window: Optional[Tuple[int, int]] = None  # (first_n, last_n) of the mixed dtype
+    # The executor's prompts arrive in chunks: with the mixed dtype only a request's window and current chunk must
+    # fit gpu.hi (the executor sets it once it knows; it decides nothing).
+    chunked_prefill: bool = False
 
     @property
     def runs(self) -> bool:
@@ -416,53 +420,59 @@ class LevelPlan:
         return rows
 
 
-def share_left_by_the_longest_request(manager: object) -> Tuple[Optional[float], int]:
-    """``(share of the GPU KV budget left when gpu.hi holds the longest request, its tokens)``."""
+def _share_left_by_gpu_hi(manager: object, tokens: int) -> Optional[float]:
+    """The share of the GPU KV budget left when gpu.hi holds ``tokens`` tokens (main's sizing model, with a margin and
+    the 2 MiB granules of its pools); None when the budget is not known."""
     quota = getattr(manager, "_cache_levels_gpu_quota", None)
-    longest = int(getattr(manager, "max_seq_len", 0) or 0)
     quota_for = getattr(manager, "_gpu_quota_for_max_tokens", None)
-    if not quota or longest <= 0 or quota_for is None:
-        return None, 0
+    if not quota or quota_for is None:
+        return None
     per_block = max(1, int(manager.tokens_per_block))
     utilisation = float(
         getattr(manager._cache_levels_kv_cache_config, "max_util_for_resume", 1.0) or 1.0
     )
-    extra = int(getattr(manager, "_kv_alloc_extra_tokens", 0) or 0) + 2 * per_block
-    padded = -(-(longest + int(longest * _LONGEST_REQUEST_MARGIN)) // per_block) * per_block
-    needed = int(quota_for(padded + extra, utilisation))
+    padded = -(-(tokens + int(tokens * _GPU_HI_MARGIN)) // per_block) * per_block
     # Every level-0 pool is a whole number of 2 MiB granules (one pool per buffer slot; at most four here).
-    needed += 4 * _POOL_GRANULE
-    return max(0.0, 1.0 - needed / float(quota)), longest
+    needed = int(quota_for(padded, utilisation)) + 4 * _POOL_GRANULE
+    return max(0.0, 1.0 - needed / float(quota))
 
 
-def _mixed_gpu_share(manager: object, window: Tuple[int, int]) -> float:
-    """gpu.lo's default share under the mixed dtype: what the longest request leaves of the GPU KV budget, and with a
-    typical request (``kv_cache_config.avg_seq_len``) no more than its low part, in [0.1, 0.9]."""
+def window_blocks(window: Tuple[int, int], tokens_per_block: int, rewind: int) -> int:
+    """Blocks of one request the mixed dtype keeps in gpu.hi: the first N, the last N with the tail speculative
+    decoding may rewind, the block the window's end falls in and the block being written."""
     first_n, last_n = window
-    kv_cache_config = manager._cache_levels_kv_cache_config
+    return (
+        -(-int(first_n) // tokens_per_block)
+        + -(-max(1, int(last_n) + rewind) // tokens_per_block)
+        + 2
+    )
+
+
+def _mixed_gpu_share(manager: object, choice: LevelChoice) -> float:
+    """gpu.lo's default share under the mixed dtype: gpu.hi holds the first N / last N windows of the requests the
+    manager keeps resident (main's count for per-request windows) and one iteration's new tokens (with the overlap
+    scheduler also those of the iteration before, whose blocks move after the next one is scheduled), with a margin.
+    Without chunked prefill a request must also fit gpu.hi by itself (its whole prompt is written there in one pass).
+    gpu.lo takes the rest of the GPU KV budget, at least 0.1."""
     per_block = max(1, int(manager.tokens_per_block))
     rewind = int(manager.max_draft_len or 0) + int(manager.num_extra_kv_tokens or 0)
-    rest, longest = share_left_by_the_longest_request(manager)
-    typical = getattr(kv_cache_config, "avg_seq_len", None)
-    balanced = None
-    if typical:
-        typical = int(typical)
-        head = -(-first_n // per_block) * per_block
-        tail = (-(-(last_n + rewind + 1) // per_block) + 1) * per_block
-        kept = min(typical, head + tail)
-        low = (typical - kept) * LOW_PAGE_PER_HIGH_PAGE
-        balanced = low / (kept + low)
-        budget = getattr(kv_cache_config, "max_tokens", None)
-        if budget:
-            balanced = min(balanced, 1.0 - min(1.0, typical / float(budget)))
-    if rest is None and balanced is None:
-        return 0.7
-    wanted = min(value for value in (rest, balanced) if value is not None)
-    share = min(MAX_GPU_LO_SHARE, max(MIN_GPU_LO_SHARE, wanted))
+    extra = int(getattr(manager, "_kv_alloc_extra_tokens", 0) or 0)
+    resident = int(manager._get_generation_request_capacity())
+    iterations = 1 if getattr(manager, "_disable_overlap_scheduler", False) else 2
+    step = -(-int(manager.max_num_tokens) // per_block) * per_block
+    tokens = (
+        resident * window_blocks(choice.window, per_block, rewind) * per_block + iterations * step
+    )
+    longest = int(getattr(manager, "max_seq_len", 0) or 0)
+    if not choice.chunked_prefill:
+        tokens = max(tokens, longest + extra + 2 * per_block)
+    left = _share_left_by_gpu_hi(manager, tokens)
+    share = 0.7 if left is None else max(MIN_GPU_LO_SHARE, left)
     logger.info(
-        f"First N / last N: default share of gpu.lo {share:.4f} of the GPU KV budget (the longest request, "
-        f"max_seq_len = {longest} tokens, leaves {rest}; a typical request of {typical} tokens gives {balanced}). "
-        "kv_cache_config.cache_levels.gpu_lo_fraction pins another share."
+        f"First N / last N: default share of gpu.lo {share:.4f} of the GPU KV budget: gpu.hi holds {tokens} tokens, "
+        f"the windows of {resident} requests and {iterations} x {step} new tokens"
+        + ("" if choice.chunked_prefill else f", at least the longest request ({longest} tokens)")
+        + f" (left {left}). kv_cache_config.cache_levels.{SHARE_FIELD.format('gpu')} pins another share."
     )
     return share
 
@@ -474,14 +484,14 @@ def _shares(
     ``level_shares(manager)`` > the feature's default."""
     written = getattr(manager._cache_levels_kv_cache_config, "cache_levels", None)
     given = {
-        hardware: float(getattr(written, f"{hardware.value}_lo_fraction"))
+        hardware: float(getattr(written, SHARE_FIELD.format(hardware.value)))
         for hardware in HARDWARE_ORDER
         if written is not None
-        and getattr(written, f"{hardware.value}_lo_fraction", None) is not None
+        and getattr(written, SHARE_FIELD.format(hardware.value), None) is not None
     }
     if not choice.gpu_lo and given.get(Hardware.GPU):
         raise ValueError(
-            f"kv_cache_config.cache_levels.gpu_lo_fraction={given[Hardware.GPU]:g} is given, but "
+            f"kv_cache_config.cache_levels.{SHARE_FIELD.format('gpu')}={given[Hardware.GPU]:g} is given, but "
             f"{choice.configuration} "
             "builds no low-precision GPU level. Remove it."
         )
@@ -503,10 +513,9 @@ def _shares(
             if not choice.gpu_lo:
                 value = 0.0
             elif choice.feature == MIXED_DTYPE:
-                value = _mixed_gpu_share(manager, choice.window)
+                value = _mixed_gpu_share(manager, choice)
             else:
-                rest, _ = share_left_by_the_longest_request(manager)
-                value = 0.7 if rest is None else min(0.7, max(MIN_GPU_LO_SHARE, rest))
+                value = MIN_GPU_LO_SHARE  # cold_page_v2: memory pressure fills gpu.lo
             source = f"default of {name}"
         elif choice.feature == MIXED_DTYPE:
             warmer = HARDWARE_ORDER[HARDWARE_ORDER.index(hardware) - 1]
@@ -580,7 +589,8 @@ def plan_levels(
     names = [spec.name for spec in levels]
     if choice.gpu_lo and GPU_LO not in names:
         raise ValueError(
-            f"{choice.configuration}: the gpu.lo share rounds to 0 bytes; raise gpu_lo_fraction"
+            f"{choice.configuration}: the gpu.lo share rounds to 0 bytes; raise "
+            f"kv_cache_config.cache_levels.{SHARE_FIELD.format('gpu')}"
         )
     high_below = [spec.name for spec in levels[1:] if spec.precision is Precision.HI]
     if (
@@ -590,7 +600,8 @@ def plan_levels(
     ):
         raise ValueError(
             f"{choice.configuration} builds the high-precision level(s) {high_below} below the GPU "
-            "(host_lo_fraction / disk_lo_fraction below 1), which only the blocks kept by its first N / last N window "
+            f"({SHARE_FIELD.format('host')} / {SHARE_FIELD.format('disk')} below 1), which only the blocks kept by "
+            "its first N / last N window "
             "go to; set the window or leave the two fractions unset."
         )
     return LevelPlan(
@@ -792,44 +803,10 @@ def _unread_returns(native: object, plan: LevelPlan) -> Tuple[Tuple[str, str, st
     )
 
 
-def _fitted_gpu_share(manager: object, native: object, plan: LevelPlan) -> Optional[float]:
-    """A DEFAULT gpu.lo share that leaves the built gpu.hi short of the longest request (pools are whole allocation
-    units): the share that gives gpu.hi the missing blocks, at least the floor; None when it fits or is pinned."""
-    gpu = next(
-        (
-            (share, source)
-            for hardware, share, source in plan.shares
-            if hardware == Hardware.GPU.value
-        ),
-        None,
-    )
-    if gpu is None or gpu[1] == "given" or not plan.has(GPU_LO) or gpu[0] <= MIN_GPU_LO_SHARE:
-        return None
-    extra = int(getattr(manager, "_kv_alloc_extra_tokens", 0) or 0)
-    per_block = max(1, int(manager.tokens_per_block))
-    longest = int(manager.max_seq_len)
-    budget = getattr(manager._cache_levels_kv_cache_config, "max_tokens", None)
-    if budget:
-        longest = min(longest, int(budget) - extra)
-    held = max(0, min(longest, int(native.clamp_max_seq_len_for_mem(1, longest + extra)) - extra))
-    if held >= longest:
-        return None
-    gpu_bytes = sum(int(spec.quota) for spec in plan.levels if spec.hardware is Hardware.GPU)
-    held_blocks = max(1, (held + extra) // per_block)
-    want_blocks = max(held_blocks + 1, -(-(longest + extra) // per_block) + 1)
-    share = 1.0 - int(plan.levels[0].quota) * want_blocks / held_blocks / float(gpu_bytes)
-    logger.info(
-        f"Cache levels: gpu.hi held {held} of the {longest} tokens of the longest request; gpu.lo share "
-        f"{gpu[0]:.4f} -> {max(MIN_GPU_LO_SHARE, share):.4f}"
-    )
-    return max(MIN_GPU_LO_SHARE, share)
-
-
 def refine_after_build(manager: object, config: object, native: object) -> bool:
-    """Look at the first build once: a default gpu.lo share that leaves gpu.hi short of the longest request, the layer
-    groups that skip a level, and with cold_page_v2 the host.hi share of the layer groups that leave the GPU
-    unquantized. Updates ``manager._level_plan`` and ``config``; True when the pools must be built again (``native``
-    is shut down then)."""
+    """Look at the first build once: the layer groups that skip a level, and with cold_page_v2 the host.hi share of the
+    layer groups that leave the GPU unquantized. Updates ``manager._level_plan`` and ``config``; True when the pools
+    must be built again (``native`` is shut down then)."""
     plan = manager._level_plan
     method = manager._level_method
     unread: List[int] = []
@@ -837,8 +814,7 @@ def refine_after_build(manager: object, config: object, native: object) -> bool:
         skipped, unread = _unread_skips(native, plan)
     else:
         skipped = _marked_level_skips(native, plan)
-    gpu_share = None
-    if skipped is None and gpu_share is None:
+    if skipped is None:
         return False
     count = len(_pool_groups(native, 0))
     declared = dict(getattr(method, "level_transition_cells", None) or {})
@@ -851,26 +827,21 @@ def refine_after_build(manager: object, config: object, native: object) -> bool:
     )
     take = getattr(method, "take_unread_layer_groups", None)
     took = bool(share and not pinned and take is not None and take(share))
-    if gpu_share is not None or took:
-        # Planned again with the fitted gpu.lo share and (cold_page_v2) host.hi's share of the unread layer groups.
-        shares = _shares(manager, plan.choice, method)
-        if gpu_share is not None:
-            shares[Hardware.GPU] = (gpu_share, shares[Hardware.GPU][1])
+    if took:
+        # Planned again with host.hi's share of the unread layer groups (cold_page_v2).
         tiers = list(
             config.cache_tiers
         )  # as main's configuration built them (its own adjustments kept)
-        plan = plan_levels(manager, plan.choice, tiers, method, shares)
+        plan = plan_levels(manager, plan.choice, tiers, method)
         manager._level_plan = plan
         config.cache_tiers, config.cache_tier_precisions, _ = level_plan_tiers(tiers, plan)
         refit = getattr(manager, "_cache_levels_refit_gpu_levels", None)
         if refit is not None:
             refit(config)
             plan = manager._level_plan
-        if took and plan.has(HOST_HI):
+        if plan.has(HOST_HI):
             returns = ()
-    if skipped is None:
-        skipped = []
-    elif unquantized and plan.has(HOST_HI):
+    if unquantized and plan.has(HOST_HI):
         keep_read_high = bool(getattr(manager, "_has_recurrent_state", False))
         read = [group for group in range(count) if group not in unread]
         skipped = [
