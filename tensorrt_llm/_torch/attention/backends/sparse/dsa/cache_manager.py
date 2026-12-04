@@ -548,41 +548,30 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
     _supports_mixed_precision_kv = True
     _own_pool_is_mixed_precision_low = True
 
-    # ---- Cache levels (pyexecutor/kv_cache/levels/manager.py): what the DSA family declares ----
+    # ---- Cache levels (pyexecutor/kv_cache/levels/plan.py): what the DSA family declares ----
 
     @classmethod
     def cache_levels_low_formats(cls, facts: object) -> tuple:
-        """FP8 level 0: the 352-byte ``fp8rope`` records of the cache-levels record codec, which attention reads in
-        the low GPU level, and main's cold-page pages by name (host and disk only)."""
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import RECORD_PROVIDER
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import LowFormat
+        """FP8 level 0: the 352-byte ``fp8rope`` records attention reads in gpu.lo, and main's cold-page page."""
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
+            COLD_PAGE_BLOB,
+            COLD_PAGE_BLOB_PROVIDER,
+            RECORD_PROVIDER,
+            LowFormat,
+            sparse_read_path_problems,
+        )
 
-        if cls._cache_levels_sparse_kv_offload(facts):
+        offload = getattr(facts.sparse_attention_config, "enable_kv_cache_offload", False)
+        if offload or getattr(facts.kv_cache_config, "dtype", None) == "fp8_ds_mla":
             return ()
-        if getattr(facts.kv_cache_config, "dtype", None) == "fp8_ds_mla":
-            return ()
-        if facts.kv_dtype == DataType.FP8:
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.methods.entries import (
-                mains_page_format,
-            )
-
-            return (
-                LowFormat("fp8rope", readable_on_gpu=True, provider=RECORD_PROVIDER),
-            ) + mains_page_format()
         if facts.kv_dtype == DataType.BF16:
             return super().cache_levels_low_formats(facts)
-        return ()
-
-    @staticmethod
-    def _cache_levels_sparse_kv_offload(facts: object) -> bool:
-        """Whether sparse KV cache offload is on: what the manager's constructor has set, or, before a manager
-        exists, the sparse attention configuration."""
-        if getattr(facts, "manager", None) is not None:
-            return getattr(facts.manager, "_sparse_kv_offload", None) is not None
-        return bool(
-            getattr(
-                getattr(facts, "sparse_attention_config", None), "enable_kv_cache_offload", False
-            )
+        if facts.kv_dtype != DataType.FP8:
+            return ()
+        problems = sparse_read_path_problems(facts.kv_cache_config, facts.attn_backend)
+        return (
+            LowFormat("fp8rope", True, "; ".join(problems) or None, RECORD_PROVIDER),
+            LowFormat(COLD_PAGE_BLOB, provider=COLD_PAGE_BLOB_PROVIDER),
         )
 
     @classmethod
@@ -602,25 +591,6 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         return super().create_cache_levels_codec_provider(
             low_format, model_engine, kv_cache_config, compression_config
         )
-
-    @classmethod
-    def cache_levels_gpu_lo_unsupported_reasons(cls, facts: object) -> list:
-        """What keeps this deployment from reading a low GPU level, whatever its low format: an NVFP4 level 0, sparse
-        KV cache offload, and an attention backend the family's gather is not wired into."""
-        reasons = []
-        if facts.kv_dtype == DataType.NVFP4:
-            reasons.append("the KV cache of level 0 is already NVFP4; there is no lower format")
-        if cls._cache_levels_sparse_kv_offload(facts):
-            reasons.append(
-                "sparse KV cache offload (the offloaded history is a sparse buffer no low codec converts)"
-            )
-        backend = facts.attn_backend
-        if backend is not None and str(backend).upper() != "TRTLLM":
-            reasons.append(
-                f"attn_backend={backend!r}: the DSA family's gather is wired into TRTLLM sparse attention "
-                "(DSATrtllmAttention) only"
-            )
-        return reasons
 
     def attach_cache_levels_reader(self, codec_provider: object) -> Optional[object]:
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (

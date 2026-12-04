@@ -241,20 +241,21 @@ def _mixed_dtype_kv(
 
     The dtype runs as the cache levels' first N / last N method when the KV cache manager class
     ``target`` names for the cache levels reads a low-precision GPU level
-    (``levels.methods.entries.modeling_v2_reader``); the loader then builds the model with the
-    dtype's high type (``entries.loader_kv_dtype``, the rule it applies after routing), so the
+    (``levels.plan.modeling_v2_manager_cls``); the loader then builds the model with the
+    dtype's high type (``levels.plan.loader_kv_dtype``, the rule it applies after routing), so the
     latent cache of this family is FP8. Where main's own code keeps the dtype, the latent cache
     is NVFP4, which the target does not read.
     """
     from dataclasses import replace
 
-    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.methods import entries
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import choose_before_load
 
-    candidate = replace(model_config, modeling_v2_target=target)
-    decided = entries.route(llm_args, candidate)
-    dtype = entries.loader_kv_dtype(llm_args, candidate)
-    why = "" if decided is None or decided.level_path else decided.describe()
-    return {"fp8": QuantAlgo.FP8, "nvfp4": QuantAlgo.NVFP4}.get(dtype, dtype), why
+    choice = choose_before_load(llm_args, replace(model_config, modeling_v2_target=target))
+    if choice.runs:
+        return {"fp8": QuantAlgo.FP8, "nvfp4": QuantAlgo.NVFP4}.get(
+            str(llm_args.kv_cache_config.mixed_precision_kv.high)
+        ), ""
+    return llm_args.kv_cache_config.dtype, choice.describe()
 
 
 def _mtp_eagle_linear(spec_config: Optional[Any], draft_len: int) -> bool:

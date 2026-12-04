@@ -227,7 +227,7 @@ def _loader_kv_dtype(llm_args: TorchLlmArgs, model_config: ModelConfig) -> str:
     dtype = llm_args.kv_cache_config.dtype
     if not (isinstance(dtype, str) and dtype.startswith("mixed_")):
         return dtype
-    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.methods.entries import \
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import \
         loader_kv_dtype
 
     return loader_kv_dtype(llm_args, model_config)

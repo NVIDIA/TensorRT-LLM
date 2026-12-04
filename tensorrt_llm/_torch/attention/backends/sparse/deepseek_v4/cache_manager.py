@@ -333,63 +333,45 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
     # For other attention types, block size is tokens_per_block.
     compressed_block_sizes: List[int]
 
-    # ---- Cache levels (pyexecutor/kv_cache/levels/manager.py): what DeepSeek-V4 declares ----
-
-    @classmethod
-    def _cache_levels_record_problems(cls, facts: object) -> List[str]:
-        """Why the compressed history cannot be stored as the 288-byte records of the DeepSeek-V4 record codec
-        (empty: it can)."""
-        if facts.manager is not None:
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsv4 import (
-                dsv4_cache_levels_unsupported_reasons,
-            )
-
-            return dsv4_cache_levels_unsupported_reasons(facts.manager)
-        kv_cache_config = facts.kv_cache_config
-        reasons = []
-        if facts.kv_dtype == DataType.NVFP4:
-            reasons.append(
-                "the compressed cache of level 0 is already NVFP4 (kv dtype nvfp4); level 0 must be FP8"
-            )
-        elif facts.kv_dtype != DataType.FP8:
-            reasons.append(f"the KV cache dtype is {facts.kv_dtype}; level 0 must be FP8")
-        if getattr(kv_cache_config, "dtype", None) == "fp8_ds_mla":
-            reasons.append(
-                "kv_cache_config.dtype='fp8_ds_mla': the footer-scale page (584 bytes per row, scales in the "
-                "page footer) is not the 512-byte FP8 row the record codec converts"
-            )
-        if getattr(facts.sparse_attention_config, "enable_kv_cache_offload", False):
-            reasons.append(
-                "sparse KV cache offload (the ratio-4 compressed rows are a sparse buffer)"
-            )
-        if getattr(kv_cache_config, "mixed_precision_kv", None) is not None and not getattr(
-            type(facts.compression_config), "is_level_method", False
-        ):
-            # Main's two-pool mixed precision.
-            reasons.append(
-                "today's mixed-precision KV (a high-precision layer per compressed layer)"
-            )
-        return reasons
+    # ---- Cache levels (pyexecutor/kv_cache/levels/plan.py): what DeepSeek-V4 declares ----
 
     @classmethod
     def cache_levels_low_formats(cls, facts: object) -> tuple:
-        """FP8 level 0: the 288-byte ``dsv4_records`` of the compressed history, which attention reads in the low GPU
-        level."""
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import RECORD_PROVIDER
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import LowFormat
+        """FP8 level 0: the 288-byte ``dsv4_records`` of the compressed history, read in gpu.lo, and main's page."""
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
+            COLD_PAGE_BLOB,
+            COLD_PAGE_BLOB_PROVIDER,
+            RECORD_PROVIDER,
+            LowFormat,
+            sparse_read_path_problems,
+        )
 
-        problems = cls._cache_levels_record_problems(facts)
-        if not problems:
-            # By name only, next to the family's records: main's own cold-page page (host and disk levels),
-            # which main's cold-page compression configured alone runs with (levels/methods/entries.py).
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.methods.entries import (
-                mains_page_format,
+        config = facts.kv_cache_config
+        record_problems = [
+            reason
+            for reason, holds in (
+                (
+                    f"the KV cache dtype is {facts.kv_dtype}; level 0 must be FP8",
+                    facts.kv_dtype != DataType.FP8,
+                ),
+                (
+                    "kv_cache_config.dtype='fp8_ds_mla'",
+                    getattr(config, "dtype", None) == "fp8_ds_mla",
+                ),
+                (
+                    "sparse KV cache offload",
+                    getattr(facts.sparse_attention_config, "enable_kv_cache_offload", False),
+                ),
             )
-
+            if holds
+        ]
+        if not record_problems:
+            problems = sparse_read_path_problems(config, facts.attn_backend)
             return (
-                LowFormat("dsv4_records", readable_on_gpu=True, provider=RECORD_PROVIDER),
-            ) + mains_page_format()
-        if facts.kv_dtype == DataType.BF16 and len(problems) == 1:
+                LowFormat("dsv4_records", True, "; ".join(problems) or None, RECORD_PROVIDER),
+                LowFormat(COLD_PAGE_BLOB, provider=COLD_PAGE_BLOB_PROVIDER),
+            )
+        if facts.kv_dtype == DataType.BF16 and len(record_problems) == 1:
             return super().cache_levels_low_formats(facts)
         return ()
 
@@ -402,7 +384,6 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         compression_config: Optional[object] = None,
     ) -> Optional[object]:
         if low_format == "dsv4_records":
-            # The cache-levels record codec provider hands a DeepSeek-V4 cache to its DeepSeek-V4 codec.
             from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
                 CacheLevelsRecordCodecProvider,
             )
@@ -411,38 +392,6 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         return super().create_cache_levels_codec_provider(
             low_format, model_engine, kv_cache_config, compression_config
         )
-
-    @classmethod
-    def cache_levels_gpu_lo_unsupported_reasons(cls, facts: object) -> list:
-        """What keeps the compressed history out of a low GPU level: no record format for this cache, and the
-        attention paths that read GPU level 0 only."""
-        return cls._cache_levels_record_problems(facts) + cls._cache_levels_read_path_reasons(facts)
-
-    @staticmethod
-    def _cache_levels_read_path_reasons(facts: object) -> list:
-        """The attention paths of this family that read GPU level 0 only: with a low GPU level they would drop its
-        tokens, so the method is inactive there."""
-        from tensorrt_llm._utils import get_sm_version
-
-        reasons = []
-        backend = facts.attn_backend
-        if backend is not None and str(backend).upper() != "TRTLLM":
-            reasons.append(
-                f"attn_backend={backend!r}: only the TRTLLM sparse attention backend "
-                "(DeepseekV4TrtllmAttention) reads both GPU levels"
-            )
-        sm_version = get_sm_version()
-        if sm_version < 100:
-            reasons.append(
-                f"this GPU is SM{sm_version}: below SM100 attention runs on the FlashMLA path "
-                "(DeepSeekV4FlashMLA), which reads level 0 only"
-            )
-        if getattr(facts.kv_cache_config, "dtype", None) == "fp8_ds_mla":
-            reasons.append(
-                "kv_cache_config.dtype='fp8_ds_mla': the inline-scale cache is read by the FlashInfer sparse MLA "
-                "backend (deepseek_v4/flashinfer.py), which reads level 0 only"
-            )
-        return reasons
 
     def attach_cache_levels_reader(self, codec_provider: object) -> Optional[object]:
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsv4 import (

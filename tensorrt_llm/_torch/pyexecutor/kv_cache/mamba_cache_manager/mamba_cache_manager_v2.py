@@ -48,7 +48,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     PagePriorityCallback,
     Role,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import Precision
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import Precision
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import ByHead, PageTableSpec, Sectioned
 from tensorrt_llm._torch.pyexecutor.kv_cache_stats import KVCacheV2IterationStatsReport
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -200,63 +200,51 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     @classmethod
     @override
     def cache_levels_low_formats(cls, facts: object) -> tuple:
-        """The base manager's formats: for a class whose attention enters the staging context, the formats the
-        staging reads in a low-precision GPU level have the connection ``convert`` (the piece is the reader's
-        kind, "staging"): the NVFP4 row records first (what ``auto`` takes for a mode with a low GPU level), and
-        the lossless ``raw`` by name (``levels.read.staging.dense_staging_formats``, which asks the class for its
-        own declaration)."""
-        return tuple(super().cache_levels_low_formats(facts))
+        """The base manager's formats; the row records are read in gpu.lo only by a class that declared its attention
+        enters main's staging context, and on a hybrid manager not with speculative decoding or HELIX."""
+        from dataclasses import replace as replace_format
 
-    @classmethod
-    @override
-    def cache_levels_gpu_lo_unsupported_reasons(cls, facts: object) -> list:
-        """Why this deployment cannot read a low-precision GPU level (empty: it can)."""
-        if not cls._cache_levels_staging_declared():
-            return [
-                f"{cls.__name__} has no reader for a low-precision GPU level: it has not declared that every "
-                "attention layer of its model runs inside main's mixed-precision staging context "
-                "(cache_levels_attention_enters_staging)"
-            ]
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.staging import (
             dense_staging_unsupported_reasons,
         )
 
-        manager = getattr(facts, "manager", None)
-        backend = facts.attn_backend_cls or facts.attn_backend
-        if backend is not None:
-            # The class the built model resolved (TrtllmAttention, FlashInferAttention) or the argument.
-            lowered = str(backend).lower()
+        formats = list(super().cache_levels_low_formats(facts))
+        if not cls._cache_levels_staging_declared():
+            reasons = [f"{cls.__name__} has not declared cache_levels_attention_enters_staging"]
+        else:
+            backend = str(facts.attn_backend_cls or facts.attn_backend or "").lower()
             backend = (
                 "TRTLLM"
-                if "trtllm" in lowered
+                if "trtllm" in backend
                 else "FLASHINFER"
-                if "flashinfer" in lowered
-                else backend
+                if "flashinfer" in backend
+                else None
             )
-        sparse = getattr(facts, "sparse_attention_config", None)
-        reasons = dense_staging_unsupported_reasons(
-            kv_dtype=facts.kv_dtype,
-            attn_backend=backend,
-            sm_major=None if facts.sm_version is None else int(facts.sm_version) // 10,
-            cp_size=getattr(getattr(manager, "mapping", None), "cp_size", 1) or 1,
-            max_beam_width=getattr(manager, "max_beam_width", 1) or 1,
-            separate_draft_manager=bool(facts.separate_draft_kv),
-            head_dims=facts.head_dims or (),
-            sparse_algorithm=getattr(sparse, "algorithm", None),
-            layer_dtypes=("several", "dtypes") if facts.mixed_layer_dtypes else (),
+            sparse = getattr(facts, "sparse_attention_config", None)
+            reasons = dense_staging_unsupported_reasons(
+                kv_dtype=facts.kv_dtype,
+                attn_backend=backend,
+                sm_major=None if facts.sm_version is None else int(facts.sm_version) // 10,
+                max_beam_width=facts.max_beam_width,
+                separate_draft_manager=bool(facts.separate_draft_kv),
+                sparse_algorithm=getattr(sparse, "algorithm", None),
+            )
+            if facts.cp_helix:
+                reasons.append(
+                    "HELIX context parallelism: the Helix generation path does not enter the staging"
+                )
+            if facts.spec_config is not None:
+                reasons.append(
+                    "speculative decoding on a hybrid manager was not validated with gpu.lo"
+                )
+        return tuple(
+            replace_format(
+                fmt, unsupported_reason=fmt.unsupported_reason or "; ".join(reasons) or None
+            )
+            if fmt.readable_on_gpu
+            else fmt
+            for fmt in formats
         )
-        if facts.cp_helix:
-            reasons.append(
-                "HELIX context parallelism: the Helix generation path does not enter the staging"
-            )
-        if facts.spec_config is not None:
-            # Replay regions, draft records in the state slots and appended draft layers (a second
-            # full-history layer group) were not run with a low-precision GPU level.
-            reasons.append(
-                "speculative decoding on a hybrid (recurrent-state) manager was not validated with a "
-                "low-precision GPU level"
-            )
-        return reasons
 
     @override
     def attach_cache_levels_reader(self, codec_provider: object) -> Optional[object]:
@@ -274,12 +262,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self, config: KVCacheManagerConfigPy
     ) -> KVCacheManagerConfigPy:
         """Cache levels: keep the bytes only GPU cache level 0 can hold out of the low-precision GPU level."""
-        switch = self._cache_levels
-        precisions = list(config.cache_tier_precisions)
         plan = self._level_plan
+        precisions = list(config.cache_tier_precisions)
         if not precisions and plan is not None and len(plan.levels) == len(config.cache_tiers):
             # KVCacheManagerV2.__init__ builds the config before it attaches the precision list of the level
-            # plan (``levels.manager.level_plan_tiers``): the plan says which level is the low GPU level.
+            # plan (``levels.plan.level_plan_tiers``): the plan says which level is the low GPU level.
             precisions = [
                 CachePrecision.LOW if spec.precision is Precision.LO else CachePrecision.HIGH
                 for spec in plan.levels
@@ -295,8 +282,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             ),
             None,
         )
-        if switch is None or low_level is None or self.local_num_mamba_layers == 0:
+        if plan is None or low_level is None or self.local_num_mamba_layers == 0:
             return config
+        low_fraction = next(share for hardware, share, _ in plan.shares if hardware == "gpu")
         tiers = list(config.cache_tiers)
         level0_quota, low_quota = int(tiers[0].quota), int(tiers[low_level].quota)
         gpu_quota = level0_quota + low_quota
@@ -314,10 +302,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 )
             ),
         )
-        new_low = int(attention_quota * float(switch.low_fraction))
+        new_low = int(attention_quota * float(low_fraction))
         if new_low <= 0:
             raise ValueError(
-                f"{switch.label}: the GPU KV budget of {gpu_quota} bytes holds {int(max_tokens)} tokens of "
+                f"{plan.choice.configuration}: the GPU KV budget of {gpu_quota} bytes holds {int(max_tokens)} "
+                "tokens of "
                 f"attention pages ({attention_quota} bytes) beside the recurrent states, their snapshots and "
                 "the regions, which leaves no bytes for a low-precision GPU level. Raise the KV cache budget "
                 "(max_tokens / free_gpu_memory_fraction)."
@@ -340,7 +329,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             "[MambaHybridCacheManagerV2] cache-levels: recurrent states, their snapshots and the regions live "
             f"in GPU cache level 0 only, so {gpu_quota - attention_quota} of the {gpu_quota} bytes of the "
             "GPU KV budget stay there; the low-precision GPU level gets "
-            f"{float(switch.low_fraction):.2f} of the other {attention_quota} bytes (the attention pages of "
+            f"{float(low_fraction):.2f} of the other {attention_quota} bytes (the attention pages of "
             f"{int(max_tokens)} tokens): level 0 {level0_quota} -> {new_level0} bytes, low-precision GPU "
             f"level {low_quota} -> {new_low} bytes"
         )
@@ -348,7 +337,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
     def _cache_levels_refit_gpu_levels(self, config: KVCacheManagerConfigPy) -> None:
         """Cache levels: divide the GPU levels of ``config`` as the first build divided them, after
-        ``levels.manager.fit_default_shares`` built the level plan again with another share of the low-precision
+        ``levels.plan.refine_after_build`` built the level plan again with another share of the low-precision
         GPU level: what only GPU level 0 can hold stays there (``_cache_levels_split_gpu_levels``), and the
         typical step that splits level 0 between its pool groups follows level 0's share of the attention pages."""
         config.cache_tiers = self._cache_levels_split_gpu_levels(config).cache_tiers
@@ -1345,7 +1334,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
     def _cache_levels_warn_state_in_low_gpu_level(self) -> None:
         """Cache levels: warn when the recurrent-state layer group holds slots in the low-precision GPU level."""
-        if self._cache_levels is None:
+        if self._level_plan is None:
             return
         level = getattr(self.impl, "read_in_place_level", None)
         if level is None:
@@ -1953,12 +1942,6 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 if self.conversation_manager is not None:
                     self.conversation_manager.save_drop_plan(request, kv_cache)
                 kv_cache.enable_swa_scratch_reuse = False
-        if self._cache_levels_mover is not None:
-            # Cache levels: drive the level policy after every prefill chunk, as the base manager does.
-            self._cache_levels_mover.after_step(scheduled_batch.context_requests)
-        elif self._level_hooks is not None:
-            # A level policy bound to a hybrid manager without the cache-levels runtime (the traditional levels).
-            self._level_hooks.drive_step(scheduled_batch.context_requests)
 
     @override
     def prepare_expect_snapshot_points(self, requests: List[LlmRequest]) -> None:

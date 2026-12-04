@@ -49,7 +49,6 @@ __all__ = [
     "Dsv4CacheLevelsRead",
     "attach_dsv4_cache_levels_read",
     "build_dsv4_read_layout",
-    "dsv4_cache_levels_unsupported_reasons",
     "gather_two_level_rows",
 ]
 
@@ -267,29 +266,6 @@ def attach_dsv4_cache_levels_read(
     )
     reader.attach(manager)
     return reader
-
-
-def dsv4_cache_levels_unsupported_reasons(manager: object) -> list[str]:
-    """Why a ``DeepseekV4CacheManager`` cannot keep its compressed history in a read-in-place level (empty = it can)."""
-    from tensorrt_llm.bindings import DataType
-
-    reasons = []
-    if getattr(manager, "_use_nvfp4_compress", False):
-        reasons.append(
-            "the compressed cache of level 0 is already NVFP4 (kv dtype nvfp4); level 0 must be FP8"
-        )
-    elif manager.dtype != DataType.FP8:
-        reasons.append(f"the KV cache dtype is {manager.dtype}; level 0 must be FP8")
-    if getattr(manager, "use_fp8_ds_mla", False):
-        reasons.append(
-            "kv_cache_config.dtype='fp8_ds_mla': the footer-scale page (584 bytes per row, scales in the page "
-            "footer) is not the 512-byte FP8 row the record codec converts"
-        )
-    if getattr(manager, "_enable_kv_cache_offload", False):
-        reasons.append("sparse KV cache offload (the ratio-4 compressed rows are a sparse buffer)")
-    if getattr(manager, "mixed_precision_high_layers", None):
-        reasons.append("today's mixed-precision KV (a high-precision layer per compressed layer)")
-    return reasons
 
 
 # ---- the row gather ---------------------------------------------------------------------------------------------

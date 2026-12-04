@@ -2521,35 +2521,19 @@ class KVCacheManagerV2(BaseResourceManager):
     # at run time when a transfer or their donor fails (see can_evict).
     _can_evict: bool = False
     _only_remote_below_gpu: bool = False
-    # Cache levels (levels/manager.py), off unless this manager's own arguments ask for it
-    # (kv_cache_config.cache_levels, or a level method handed over as cold_page_codec_provider): the switch of a manager
-    # whose cache levels have precisions, the level plan its tiers were built from, and the runtime that binds the level
-    # policy and drives it after each step.
-    _cache_levels: Optional[object] = None
+    # Cache levels (levels/plan.py), off unless the executor hands a choice (``cache_levels=``): the executor's choice,
+    # the plan the levels were built from, their runtime, the cold-page method handed over, what the two GPU levels
+    # hold, the requests in a disaggregated hand-over, main's tier list before the split, the first level that is not
+    # GPU memory, and whether level 0 has no pressure successor (its pages leave it by the window move only).
+    _cache_levels_choice: Optional[object] = None
     _level_plan: Optional[object] = None
-    _cache_levels_mover: Optional[object] = None
-    # The level method this manager was built with: a KvLevelPolicy that main's compression factory built and the
-    # executor handed over as cold_page_codec_provider (levels/methods/level_method.py).
+    _cache_levels_runtime: Optional[object] = None
     _level_method: Optional[object] = None
-    # What the two GPU levels hold, for reports (levels.manager.CacheLevelsCapacity); None without a low GPU level.
     _cache_levels_capacity: Optional[object] = None
-    # What was asked, the mode this manager class runs and why they differ (levels.table.EffectiveCacheLevels); set
-    # when cache-levels was asked for this manager, also when it then runs with high-precision levels only.
-    _cache_levels_effective: Optional[object] = None
-    # The low-precision formats the class declared for this deployment (levels.table.ModelDeclaration).
-    _cache_levels_declaration: Optional[object] = None
-    # The level rules of every layer group, read off the native manager at start-up (levels.manager.start_cache_levels).
-    _cache_levels_rules: Optional[dict] = None
-    # The delivery of the decision points to the level policies bound to this manager (levels.hooks.LevelHooks).
-    _level_hooks: Optional[object] = None
-    # Disaggregated serving with cache levels: the requests whose hand-over to a generation server has started
-    # (hold_block_levels).
     _cache_levels_handover: Optional[set] = None
-    # The first cache level that is not GPU memory: 1, or 2 when cache-levels built a low GPU level.
+    _cache_levels_main_tiers: Optional[list] = None
+    _cache_levels_gpu_quota: Optional[int] = None
     _first_level_below_gpu: int = 1
-    # Cache levels: True when the transition matrix gives level 0 no pressure successor although levels are built below
-    # the GPU (a method that moves blocks by transfer, with a host that holds low precision only: a level-0 page is
-    # never quantized by memory pressure).
     _gpu_hi_ends_chain: bool = False
     # Host history pages the smallest rank's pool has for requests once dummy
     # requests are set aside, the most one request can be given; None when no
@@ -2579,57 +2563,16 @@ class KVCacheManagerV2(BaseResourceManager):
     # On the class for instances built without running __init__.
     _keep_growth_block = False
 
-    # ---- Cache levels: what a model family declares (levels/manager.py) ------------------------------------------
-    # Four methods, overridden by the families. The first three are class methods: the executor knows the
-    # manager class before a manager exists, and decides the mode and builds the codec provider from them.
-    # ``facts`` is levels.table.CacheLevelsFacts. None of them is called with cache-levels off.
-    #
-    # The ONE place a family says whether its attention takes the default connection of dense attention: the
-    # class attribute ``cache_levels_attention_enters_staging`` of its manager class, True when every attention
-    # layer of the model runs inside main's mixed-precision staging context
-    # (``AttentionMetadata.mixed_precision_kv_staging``, entered by ``Attention._attn_impl`` and
-    # ``MLA.forward_impl``), which is what lets today's kernels read a low-precision GPU level through the
-    # staging reader (``levels/read/staging.py``). It is NOT inherited: a class says it in its own body, because
-    # a subclass can bring attention code of its own. THIS class is dense K / V and dense MLA attention by
-    # definition and is answered by ``levels.read.staging.attention_enters_staging`` itself (it carries no such
-    # attribute: main's guard on the public names of this class, ``sharing/test_public_surface.py``, allows
-    # none with that word). A subclass that does not say it and has no reader of its own runs its method
-    # inactive: the levels below the GPU hold high precision, one warning says why.
+    # ---- Cache levels: what a model family declares (levels/plan.py) ----------------------------------------------
+    # Asked of the class before a manager exists. A class whose attention reads gpu.lo through main's staging context
+    # says ``cache_levels_attention_enters_staging = True`` in its own body; this class is dense attention.
 
     @classmethod
     def cache_levels_low_formats(cls, facts: object) -> tuple:
-        """The low-precision page formats of this model family for a deployment, best first
-        (``levels.table.LowFormat``; ``readable_on_gpu``: attention reads it in gpu.lo, else host and disk levels
-        only; ``unsupported_reason`` set: declared, but not for this deployment)."""
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import (
-            COLD_PAGE_BLOB_PROVIDER,
-            NVFP4_ROWS,
-            NVFP4_ROWS_PROVIDER,
-            cold_page_blob_problem,
-            nvfp4_rows_problem,
-        )
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.staging import (
-            dense_staging_formats,
-        )
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import COLD_PAGE_BLOB, LowFormat
+        """The low-precision page formats of this family for a deployment (``levels.plan.LowFormat``)."""
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.staging import dense_formats
 
-        return dense_staging_formats(
-            cls,
-            facts,
-            (
-                LowFormat(
-                    COLD_PAGE_BLOB,
-                    unsupported_reason=cold_page_blob_problem(facts),
-                    provider=COLD_PAGE_BLOB_PROVIDER,
-                ),
-                LowFormat(
-                    NVFP4_ROWS,
-                    unsupported_reason=nvfp4_rows_problem(facts),
-                    provider=NVFP4_ROWS_PROVIDER,
-                    by_name=True,
-                ),
-            ),
-        )
+        return dense_formats(cls, facts)
 
     @classmethod
     def create_cache_levels_codec_provider(
@@ -2639,46 +2582,23 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache_config: KvCacheConfig,
         compression_config: Optional[object] = None,
     ) -> Optional[object]:
-        """The cold-page codec provider that writes ``low_format`` (one of ``cache_levels_low_formats``, or the
-        lossless ``raw``); None when no low-precision level is built."""
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import (
-            create_default_codec_provider,
-        )
+        """The codec provider that writes ``low_format`` (main's cold-page codec, or the row codec)."""
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import create_codec_provider
 
-        return create_default_codec_provider(
+        return create_codec_provider(
             cls, low_format, model_engine, kv_cache_config, compression_config
         )
 
-    @classmethod
-    def cache_levels_gpu_lo_unsupported_reasons(cls, facts: object) -> list:
-        """Why this deployment cannot read a low-precision GPU level (empty: it can)."""
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.staging import (
-            dense_staging_reasons,
-        )
-
-        return dense_staging_reasons(cls, facts)
-
     def attach_cache_levels_reader(self, codec_provider: object) -> Optional[object]:
-        """Attach and return the reader (``levels.read.base.CacheLevelsReader``) that lets attention read the pages
-        of the low GPU level where they are, once the native manager exists; None when the family has none."""
+        """Attach the reader that lets attention read gpu.lo where it is; None when the family has none."""
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.staging import (
             attach_cache_levels_staging_reader,
             attention_enters_staging,
         )
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.switch import deployment_facts
 
         if not attention_enters_staging(type(self)):
             return None
-        return attach_cache_levels_staging_reader(
-            self,
-            codec_provider,
-            num_kv_shared_layers=int(getattr(deployment_facts(), "num_kv_shared_layers", 0) or 0),
-        )
-
-    def cache_levels_layer_has_reader(self, layer_idx: int) -> bool:
-        """Whether a reader is attached that reads this (global) layer's pages in the low GPU level."""
-        reader = getattr(self, "cache_levels_reader", None)
-        return reader is not None and reader.reads_layer(layer_idx)
+        return attach_cache_levels_staging_reader(self, codec_provider)
 
     def get_level_page_tables(
         self,
@@ -2726,14 +2646,11 @@ class KVCacheManagerV2(BaseResourceManager):
 
     @property
     def low_level_format(self) -> Optional[str]:
-        """The page format of the low-precision cache levels (a ``levels.table.LowFormat`` name); None when this
-        manager builds none."""
-        effective = self._cache_levels_effective
-        return None if effective is None else effective.low_format
+        """The page format of the low-precision cache levels; None when this manager builds none."""
+        return None if self._level_plan is None else self._level_plan.low_format
 
     def hold_block_levels(self, request_id: int, held: bool = True) -> None:
-        """Keep the blocks of a request in the cache levels they are in (``held``), or let the level method move them
-        again."""
+        """Keep the blocks of a request in the cache levels they are in (``held``), or let them move again."""
         if held:
             if self._cache_levels_handover is None:
                 self._cache_levels_handover = set()
@@ -2781,6 +2698,7 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_events_config: Optional[KVEventsConfig] = None,
         is_estimating_kv_cache: bool = False,
         cold_page_codec_provider: Optional[object] = None,
+        cache_levels: Optional[object] = None,
         joint_kv_cache_reuse: bool = False,
         max_cuda_graph_batch_size: Optional[int] = None,
         layer_specs: Optional[Sequence[KVCacheLayerSpec]] = None,
@@ -2816,10 +2734,15 @@ class KVCacheManagerV2(BaseResourceManager):
             and getattr(kv_cache_config, "mixed_precision_kv", None) is not None
         ):
             raise ValueError("layer_specs does not support mixed-precision KV cache.")
-        if getattr(type(cold_page_codec_provider), "is_level_method", False):
-            # Main's hand-over of a level method (a compression manager with both capability flags; the mark
-            # is on its class): the object is kept, and everything below sees the codec
-            # provider it carries (the model family's).
+        # Cache levels: the executor's choice (levels.plan.LevelChoice); for a method (cold page) the provider handed
+        # over is the method object, which carries the codec provider of the low-precision pages.
+        self._cache_levels_choice = (
+            cache_levels if cache_levels is not None and cache_levels.runs else None
+        )
+        if (
+            self._cache_levels_choice is not None
+            and self._cache_levels_choice.feature != "mixed_dtype"
+        ):
             self._level_method = cold_page_codec_provider
             cold_page_codec_provider = cold_page_codec_provider.codec_provider
         # A separate drafter manager without MTP keeps a plain cache.
@@ -3448,31 +3371,14 @@ class KVCacheManagerV2(BaseResourceManager):
         cache_tiers: List[CacheTierConfig] = [
             GpuCacheTierConfig(quota=int(quota), enable_locality_domains=enable_locality_domains)
         ]
-        # Cache levels: this manager's own arguments ask for it, kv_cache_config.cache_levels or a level method
-        # (kv_cache_compression_config names it; main handed its object over as the codec provider).
-        layout = None
         if (
-            getattr(kv_cache_config, "cache_levels", None) is not None
-            or self._level_method is not None
+            self._cache_levels_choice is not None
+            and not self.is_draft
+            and not self.is_estimating_kv_cache
+            and getattr(getattr(self, "kv_cache_type", None), "name", None) != "CROSS"
         ):
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.methods.declared import (
-                requested_cache_levels,
-            )
-
-            layout = requested_cache_levels(kv_cache_config, self._level_method)
-        if getattr(layout, "mode", None) not in (None, "offload"):
-            # The switch of this manager.
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import resolve_cache_levels
-
-            # What the default shares of a level method divide: the GPU KV budget of this manager.
+            # Cache levels: what the default shares divide is this GPU KV budget; the levels are planned below.
             self._cache_levels_gpu_quota = int(quota)
-            self._cache_levels = resolve_cache_levels(
-                self,
-                kv_cache_config,
-                cold_page_codec_provider,
-                enable_locality_domains=enable_locality_domains,
-                has_kv_connector=kv_connector_manager is not None,
-            )
         # A remote-tier failure on one rank, raised once every rank has agreed on the init status.
         remote_init_error: Optional[Exception] = None
         # A capacity-only connector registers nothing for migration to
@@ -3633,15 +3539,17 @@ class KVCacheManagerV2(BaseResourceManager):
         self.vocab_size = vocab_size
 
         level_precisions, level_cells = [], []
-        if self._cache_levels is not None:
-            # Cache levels: main's tiers split into the levels of the plan (gpu.hi, gpu.lo, host.hi, host.lo,
-            # disk.hi, disk.lo, as far as they are built), with the precision of each and the routes.
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import (
-                level_plan,
+        if self._cache_levels_gpu_quota is not None:
+            # Cache levels: main's tiers split into the planned levels (gpu.hi, gpu.lo, host.hi, host.lo, ...).
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
                 level_plan_tiers,
+                plan_levels,
             )
 
-            self._level_plan = level_plan(self, self._cache_levels, cache_tiers)
+            self._cache_levels_main_tiers = list(cache_tiers)
+            self._level_plan = plan_levels(
+                self, self._cache_levels_choice, cache_tiers, self._level_method
+            )
             cache_tiers, level_precisions, level_cells = level_plan_tiers(
                 cache_tiers, self._level_plan
             )
@@ -3679,11 +3587,6 @@ class KVCacheManagerV2(BaseResourceManager):
             # The estimation run never migrates a page, so it builds no codec.
             if cold_page_codec_provider is None or self.is_estimating_kv_cache:
                 return None
-            if self._cache_levels_effective is not None and (
-                self._level_plan is None or not self._level_plan.uses_level_table
-            ):
-                # Cache levels was asked for and this manager runs with high-precision levels only: no codec.
-                return None
             if (
                 self.layer_specs is not None
                 and len({layer.dtype for layer in self.layer_specs}) > 1
@@ -3702,23 +3605,14 @@ class KVCacheManagerV2(BaseResourceManager):
                         if int(layer.layer_id) not in high_layers
                     ],
                 )
-            codec_arguments = dict(
+            return cold_page_codec_provider.create_cold_page_codec(
+                cache_config,
                 runtime_dtype=self.layer_specs[0].dtype if self.layer_specs else self.dtype,
                 pp_layers=self.pp_layers,
                 num_kv_heads_per_layer=self.num_kv_heads_per_layer,
                 head_dim_per_layer=self.head_dim_per_layer,
                 is_draft=self.is_draft,
             )
-            if self._level_method is not None:
-                # Main's provider protocol, asked of the level method this manager was handed: a method that
-                # supplies its own codec returns it here and it is the one used; None (the default body)
-                # takes the codec of the provider the method carries, the model family's.
-                own_codec = self._level_method.create_cold_page_codec(
-                    cache_config, **codec_arguments
-                )
-                if own_codec is not None:
-                    return own_codec
-            return cold_page_codec_provider.create_cold_page_codec(cache_config, **codec_arguments)
 
         candidate: Optional[KVCacheManagerPy] = None
         event_sink = (
@@ -3728,47 +3622,21 @@ class KVCacheManagerV2(BaseResourceManager):
         )
 
         def allocate_cache_pools() -> KVCacheManagerPy:
-            cache = allocate_planned_pools()
-            if self._level_plan is None:
-                return cache
-            # Cache levels: a DEFAULT share of gpu.lo must leave gpu.hi the longest request the configuration allows.
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import fit_default_shares
-
-            return fit_default_shares(
-                self,
-                config,
-                max_seq_len,
-                cache,
-                lambda: self._allocate_cache_pools(
+            def build() -> KVCacheManagerPy:
+                return self._allocate_cache_pools(
                     config,
                     event_manager=event_sink,
                     cold_page_codec=create_cold_page_codec(config),
                     max_gpu_total_bytes=kv_cache_config.max_gpu_total_bytes,
-                ),
-            )
+                )
 
-        def allocate_planned_pools() -> KVCacheManagerPy:
-            cache = self._allocate_cache_pools(
-                config,
-                event_manager=event_sink,
-                cold_page_codec=create_cold_page_codec(config),
-                max_gpu_total_bytes=kv_cache_config.max_gpu_total_bytes,
-            )
+            cache = build()
             if self._level_plan is None:
                 return cache
-            # Cache levels: layer groups never read in the low GPU level get no slots there (a second build).
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import (
-                skip_unread_layer_groups,
-            )
+            # Cache levels: the layer groups that skip a level are known from the first build only (one refinement).
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import refine_after_build
 
-            if not skip_unread_layer_groups(self, config, cache):
-                return cache
-            return self._allocate_cache_pools(
-                config,
-                event_manager=event_sink,
-                cold_page_codec=create_cold_page_codec(config),
-                max_gpu_total_bytes=kv_cache_config.max_gpu_total_bytes,
-            )
+            return build() if refine_after_build(self, config, cache) else cache
 
         # Aggregated helix CP ranks need a common verdict even without a host
         # tier: a rank that fails to allocate would otherwise leave its peers
@@ -3839,16 +3707,11 @@ class KVCacheManagerV2(BaseResourceManager):
             # This rank's claims are done: place the donation now (a no-op once placed, as after the estimation), so
             # it does not fault in and register beside warmup, CUDA-graph capture and the first serving steps.
             self._remote_donor.wait_started()
-        if self._cache_levels is not None and self._cache_levels.has_low_gpu_level:
-            # Cache levels: cache level 1 is GPU memory too.
-            self._first_level_below_gpu = 2
         if self._level_plan is not None:
-            # Level 0 without a pressure successor (the plan's transition matrix): its pages leave it only
-            # by an algorithm's transfer, so for the scheduler there is no level below the GPU.
-            self._gpu_hi_ends_chain = (
-                self._level_plan.uses_level_table
-                and self.impl.eviction_successor(GPU_LEVEL) is None
-            )
+            # Cache levels: with gpu.lo, cache level 1 is GPU memory too. Level 0 without a pressure successor: its
+            # pages leave it only by the window move, so for the scheduler there is no level below the GPU.
+            self._first_level_below_gpu = 2 if self._level_plan.has("gpu.lo") else 1
+            self._gpu_hi_ends_chain = self.impl.eviction_successor(GPU_LEVEL) is None
         tiers_below_gpu = (
             [] if self._gpu_hi_ends_chain else config.cache_tiers[self._first_level_below_gpu :]
         )
@@ -3949,12 +3812,11 @@ class KVCacheManagerV2(BaseResourceManager):
         self._gpu_max_tokens = kv_cache_config.max_tokens
 
         max_num_tokens = self.get_num_available_tokens(token_num_upper_bound=max_seq_len)
-        if self._cache_levels is not None:
-            # Cache levels: the longest request is decided by the line above in every mode, as without it (GPU
-            # level 0 alone; a low GPU level adds nothing). Here only what the two GPU levels hold, for reports.
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import cache_levels_capacity
+        if self._level_plan is not None:
+            # Cache levels: the longest request is decided by GPU level 0 alone, as above; what the GPU levels hold.
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.runtime import gpu_capacity
 
-            self._cache_levels_capacity = cache_levels_capacity(self, self._cache_levels)
+            self._cache_levels_capacity = gpu_capacity(self)
 
         if max_seq_len > max_num_tokens:
             logger.warning(
@@ -4037,13 +3899,11 @@ class KVCacheManagerV2(BaseResourceManager):
         self._reserve_guard_page()
         if self._sparse_kv_offload is not None:
             self._setup_sparse_kv_offload(kv_cache_config, max_seq_len, num_reserved_index_slots)
-        if self._cache_levels is not None or self._cache_levels_effective is not None:
-            # Cache levels: the runtime of the levels (it hands the readers the page layout of the low GPU
-            # level; none when this manager runs with high-precision levels only), and the level rules of
-            # every layer group, logged once.
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import start_cache_levels
+        if self._level_plan is not None:
+            # Cache levels: the reader of gpu.lo, the window move and the start-up record.
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.runtime import CacheLevelsRuntime
 
-            self._cache_levels_mover = start_cache_levels(self, cold_page_codec_provider)
+            self._cache_levels_runtime = CacheLevelsRuntime(self, cold_page_codec_provider)
 
         # Last: bind the publisher socket and start its thread only once every check
         # above has passed. Constructing the manager is side-effect free, so a failure
@@ -4857,7 +4717,7 @@ class KVCacheManagerV2(BaseResourceManager):
             # statistics, metrics and events; with nothing configured and with one precision per hardware the event is
             # main's, byte for byte): a low-precision level holds smaller pages, and not every layer group holds pages
             # there.
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import _page_bytes
+            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.runtime import _page_bytes
 
             native = self.impl
             groups = range(len(native.get_life_cycle_pool_group_indices(GPU_LEVEL)))
@@ -6120,14 +5980,9 @@ class KVCacheManagerV2(BaseResourceManager):
         self._cache_levels_never_resumed: set[int] = set()
         # Tests pass plain config stand-ins that predate the mixed-precision fields.
         mixed = getattr(kv_cache_config, "mixed_precision_kv", None)
-        if mixed is not None and self._level_method is not None:
-            # The old dtype runs as the level method this manager was handed (first N / last N, every
-            # block stored once; levels/methods/entries.py): nothing of the two-pool machinery is built.
-            from tensorrt_llm._torch.pyexecutor.kv_cache.levels.methods.entries import (
-                mains_mixed_precision_kv,
-            )
-
-            mixed = mains_mixed_precision_kv(kv_cache_config, self._level_method)
+        if getattr(self._cache_levels_choice, "feature", None) == "mixed_dtype":
+            # The dtype runs on the cache levels (every block stored once): no high layers, no second pool.
+            mixed = None
         # (first_n, last_n) of the cold-page compression config, if it asks for the window.
         cold_page_window = getattr(cold_page_codec_provider, "mixed_precision_high_window", None)
         if mixed is None and cold_page_window is None:
@@ -7140,12 +6995,8 @@ class KVCacheManagerV2(BaseResourceManager):
     def cache_levels_request_limit(self) -> Optional[int]:
         """The longest request (prompt and generated tokens) a manager with cache-levels serves; None for a manager
         without cache-levels, whose behaviour does not change."""
-        if self._cache_levels is None and self._cache_levels_effective is None:
-            return None
-        if getattr(self._level_method, "old_configuration", "") == "cold_page":
-            # Main's cold-page compression configured alone runs as the cold-page method
-            # (levels/methods/entries.py): no low GPU level, and its admission stays main's.
-            return None
+        if self._level_plan is None or self._cache_levels_choice.feature != "mixed_dtype":
+            return None  # cold page keeps main's admission
         return int(self.max_seq_len)
 
     def cache_levels_refusal(self, req: LlmRequest, limit: Optional[int] = None) -> Optional[str]:
@@ -7179,12 +7030,8 @@ class KVCacheManagerV2(BaseResourceManager):
     def _cache_levels_past_page_table(self, req: LlmRequest, capacity: int) -> bool:
         """Guard of a manager with cache-levels (False for any other): whether ``capacity`` tokens are more blocks
         than the page table of one request holds."""
-        if self._cache_levels is None and self._cache_levels_effective is None:
+        if self._level_plan is None or self._cache_levels_choice.feature != "mixed_dtype":
             return False
-        if getattr(self._level_method, "old_configuration", "") == "cold_page":
-            return (
-                False  # main's cold-page compression configured alone: main's admission, as above
-            )
         num_blocks = ceil_div(capacity, self._ledger_tokens_per_block)
         if num_blocks <= self.max_blocks_per_seq:
             return False
@@ -7626,9 +7473,8 @@ class KVCacheManagerV2(BaseResourceManager):
         would cause illegal memory accesses during the forward pass.
         """
         self._set_page_index_bufs(request_id, kv_cache)
-        if self._level_hooks is not None:
-            # The decision point on_request_resumed of the level policies (a note: nothing moves here).
-            self._level_hooks.request_resumed(request_id)
+        if self._cache_levels_runtime is not None:
+            self._cache_levels_runtime.note("on_request_resumed", request_id)
 
     def _resume_and_restore(
         self, req_id: int, kv_cache, optional_reuse_groups=None, *, optional_reuse_endpoints=None
@@ -8273,7 +8119,7 @@ class KVCacheManagerV2(BaseResourceManager):
             if req.is_first_context_chunk:
                 kv_cache.suspend()
             return False
-        if self._cache_levels is not None:
+        if self._level_plan is not None:
             # Cache levels: a block arrives in the level it is in on the context server.
             from tensorrt_llm._torch.pyexecutor.kv_cache.levels.transfer import (
                 incoming_in_place_blocks,
@@ -8365,8 +8211,8 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache = self.kv_cache_map.get(req.py_request_id)
         if kv_cache is not None and kv_cache.is_active:
             kv_cache.suspend()
-            if self._level_hooks is not None:
-                self._level_hooks.request_suspended(req)
+            if self._cache_levels_runtime is not None:
+                self._cache_levels_runtime.note("on_request_suspended", req)
 
     def resume_request(self, req: LlmRequest) -> bool:
         """Resume a previously-suspended KV cache for *req*.
@@ -9986,14 +9832,6 @@ class KVCacheManagerV2(BaseResourceManager):
         total = sum(pool.total for pool in stats)
         return used, total
 
-    def get_low_gpu_level_block_counts(self) -> Optional[tuple[int, int]]:
-        """Cache levels: used and total blocks of the low-precision GPU level (its pool groups that are read in
-        place); None for a manager without such a level."""
-        if self._cache_levels_capacity is None:
-            return None
-        used, _, total = self._cache_levels_capacity.level1_counts(self.impl)
-        return used, total
-
     @staticmethod
     def _check_sparse_kv_offload_config(
         offload_config: SparseKvCacheOffloadConfig,
@@ -10437,14 +10275,6 @@ class KVCacheManagerV2(BaseResourceManager):
             alignment_forfeited_tokens=self._take_alignment_forfeit(),
         )
 
-    def get_level_allocated_bytes(self) -> List[int]:
-        """The bytes each cache level was given, in level order (``get_kv_cache_stats().allocated_bytes`` is what the
-        manager holds on the device: GPU level 0, plus the low GPU level when one is built)."""
-        return [
-            int(self.impl.get_quota(CacheLevel(level)))
-            for level in range(len(self.impl.cache_tier_list))
-        ]
-
     def _connector_reports_cached_tokens(self) -> bool:
         """Whether a KV connector can serve prompt tokens, so its cache tier is reported."""
         return (
@@ -10820,8 +10650,8 @@ class KVCacheManagerV2(BaseResourceManager):
         self._cache_levels_never_resumed.discard(request_id)
         if self._cache_levels_handover:
             self._cache_levels_handover.discard(request_id)  # its hand-over ends with its KV cache
-        if self._level_hooks is not None:
-            self._level_hooks.request_closed(request_id, bool(kv_cache.is_active))
+        if self._cache_levels_runtime is not None:
+            self._cache_levels_runtime.note("forget_request", request_id)
         if self.num_locality_domains > 1:
             self._locality_domain_load[kv_cache.locality_domain_id] -= 1
         kv_cache.close()
@@ -10977,6 +10807,9 @@ class KVCacheManagerV2(BaseResourceManager):
         return True
 
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
+        if self._cache_levels_runtime is not None:
+            # Cache levels: a request that ended gets its last window move before its KV cache closes.
+            self._cache_levels_runtime.request_freed(request)
         # A request awaiting preemption can still be cancelled or fail while
         # its saves drain, and a dead entry here would block every later
         # preemption through has_pending_preemption.
@@ -11449,13 +11282,10 @@ class KVCacheManagerV2(BaseResourceManager):
             self.conversation_manager.clear()
         if self._waiter_snapshot_points is not None:
             self._waiter_snapshot_points.clear()
-        if self._cache_levels_mover is not None:
-            # Cache levels prototype: the readers' views of the level-1 pool go before the pool.
-            self._cache_levels_mover.close()
-            self._cache_levels_mover = None
-        if self._level_hooks is not None:
-            self._level_hooks.close()
-            self._level_hooks = None
+        if self._cache_levels_runtime is not None:
+            # Cache levels: the reader's views of gpu.lo go before the pool.
+            self._cache_levels_runtime.close()
+            self._cache_levels_runtime = None
         self.impl.shutdown()
         if self._sharing is not None:
             # After the runtime's shutdown, which raises while any cache is open, in the map or not;
@@ -11982,12 +11812,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 # the context/generation boundary so generation uses normal KV
                 # pages before the first generation allocation.
                 kv_cache.enable_swa_scratch_reuse = False
-        if self._cache_levels_mover is not None:
-            # Cache levels prototype: blocks this chunk committed outside the first/last N go to GPU level 1.
-            self._cache_levels_mover.after_step(scheduled_batch.context_requests)
-        elif self._level_hooks is not None:
-            # A level policy bound to a manager without the cache-levels runtime (the traditional levels).
-            self._level_hooks.drive_step(scheduled_batch.context_requests)
 
     def _expected_prompt_length(self, req: LlmRequest) -> int:
         """Return the cached prompt length after which allocations count as generation."""
@@ -12088,11 +11912,10 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._after_shrink(req.py_request_id, kv_cache)
             self._allocated_draft_lens.pop(req.py_request_id, None)
             self.try_commit_generation_blocks(req)
-        if self._cache_levels_mover is not None:
-            # Cache levels prototype: blocks this step committed outside the first/last N go to GPU level 1.
-            self._cache_levels_mover.after_step(scheduled_batch.generation_requests, attn_metadata)
-        elif self._level_hooks is not None:
-            self._level_hooks.drive_step(scheduled_batch.generation_requests, attn_metadata)
+        if self._cache_levels_runtime is not None:
+            # Cache levels: after this iteration's commits, committed blocks that left the mixed dtype's window
+            # go to gpu.lo.
+            self._cache_levels_runtime.after_step(scheduled_batch.all_requests())
 
     def keep_growth_blocks(self) -> None:
         """Keep a decoding request's growth block across a draft shrink (``_kept_generation_capacity``),

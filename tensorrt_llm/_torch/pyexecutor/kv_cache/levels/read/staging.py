@@ -38,7 +38,7 @@ __all__ = [
     "attach_cache_levels_staging_reader",
     "attention_enters_staging",
     "attention_modules_outside_staging",
-    "dense_staging_formats",
+    "dense_formats",
     "dense_staging_low_formats",
     "dense_staging_reasons",
     "dense_staging_unsupported_reasons",
@@ -454,9 +454,8 @@ def attach_cache_levels_staging_reader(
             + "; ".join(reasons)
         )
     low_format = getattr(codec_provider, "low_format", None)
-    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.switch import deployment_facts
 
-    outside = getattr(deployment_facts(), "attention_outside_staging", None)
+    outside = None  # judged when the levels were chosen (dense_staging_reasons)
     reader = CacheLevelsStagingReader(
         manager,
         CacheLevelsStagingLayout(
@@ -556,28 +555,28 @@ def dense_staging_unsupported_reasons(
     return reasons
 
 
-# ---- what a manager class declares when its attention enters the staging context --------------------------------
-#
-# The two class methods of the family interface (``KVCacheManagerV2.cache_levels_low_formats`` and
-# ``cache_levels_gpu_lo_unsupported_reasons``) of every class that takes the default connection of dense attention.
+def dense_formats(manager_cls: type, facts: object) -> tuple:
+    """The formats of a dense family (``KVCacheManagerV2.cache_levels_low_formats``): the NVFP4 row records read in
+    gpu.lo through main's staging (first; its ``unsupported_reason`` says why gpu.lo cannot be read), and main's
+    cold-page page for host and disk levels."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
+        COLD_PAGE_BLOB,
+        COLD_PAGE_BLOB_PROVIDER,
+        NVFP4_ROWS_PROVIDER,
+        LowFormat,
+        cold_page_blob_problem,
+        nvfp4_rows_problem,
+    )
 
-
-def dense_staging_formats(manager_cls: type, facts: object, formats: Sequence[object]) -> tuple:
-    """``formats`` with the connection of the staging reader on the formats it reads at ``gpu.lo``."""
-    formats = tuple(formats)
-    if not attention_enters_staging(manager_cls):
-        return formats
-    from dataclasses import replace
-
-    staged = set(dense_staging_low_formats(getattr(facts, "kv_dtype", None)))
-    if not staged:
-        return formats
-    rows = [
-        replace(fmt, readable_on_gpu=True, by_name=False, auto_needs_gpu_lo=True)
-        for fmt in formats
-        if fmt.name in staged
-    ]
-    return (*rows, *(fmt for fmt in formats if fmt.name not in staged))
+    problems = (
+        [nvfp4_rows_problem(facts)]
+        if nvfp4_rows_problem(facts)
+        else dense_staging_reasons(manager_cls, facts)
+    )
+    return (
+        LowFormat(NVFP4_ROWS, True, "; ".join(problems) or None, NVFP4_ROWS_PROVIDER),
+        LowFormat(COLD_PAGE_BLOB, False, cold_page_blob_problem(facts), COLD_PAGE_BLOB_PROVIDER),
+    )
 
 
 def enabled_opt_in_fmha_libraries() -> tuple:
@@ -611,7 +610,6 @@ def dense_staging_reasons(manager_cls: type, facts: object) -> list:
             f"context ({', '.join(outside)}): they would read a block of the low GPU level as a level-0 block. "
             "Only modules that are main's Attention or MLA enter it"
         ]
-    manager = getattr(facts, "manager", None)
     backend = getattr(facts, "attn_backend_cls", None) or getattr(facts, "attn_backend", None)
     if backend is not None:
         # The class the built model resolved (TrtllmAttention, FlashInferAttention) or the argument.
@@ -629,8 +627,7 @@ def dense_staging_reasons(manager_cls: type, facts: object) -> list:
         kv_dtype=getattr(facts, "kv_dtype", None),
         attn_backend=backend,
         sm_major=None if sm_version is None else int(sm_version) // 10,
-        cp_size=getattr(getattr(manager, "mapping", None), "cp_size", 1) or 1,
-        max_beam_width=getattr(manager, "max_beam_width", 1) or 1,
+        max_beam_width=int(getattr(facts, "max_beam_width", 1) or 1),
         separate_draft_manager=bool(getattr(facts, "separate_draft_kv", False)),
         num_kv_shared_layers=int(getattr(facts, "num_kv_shared_layers", 0) or 0),
         head_dims=getattr(facts, "head_dims", ()) or (),

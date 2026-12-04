@@ -5913,7 +5913,7 @@ class ModelingV2Glm52Nvfp4Sm103Tep4(
 ):
     # Cache levels: the subclass of the DSA family's KV cache manager the engine builds for this
     # model's own KV cache when, and only when, the cache levels are on for the executor (a level
-    # method is configured; `levels.manager.level_path_manager_cls`). It is that manager,
+    # method is configured; `levels.plan.modeling_v2_manager_cls`). It is that manager,
     # unchanged; it carries the target's cache-levels declaration (`cache_manager.py`). With nothing
     # configured the engine builds the class it resolved, as on main: this class declares no
     # manager class to the engine.
