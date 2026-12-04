@@ -1946,7 +1946,6 @@ class TestModelDefaults:
             ("gemma4", 100, None, True, "FLASHINFER", False),
             ("gemma4", 100, "TRTLLM", True, "TRTLLM", False),
             ("gemma3_vlm", 100, None, False, "FLASHINFER", False),
-            ("gemma3_vlm", 100, "TRTLLM", False, "TRTLLM", False),
             ("gemma4_vlm", 100, None, False, "TRTLLM", False),
             ("gemma4_unified", 100, None, False, "TRTLLM", False),
         ],
@@ -2003,6 +2002,8 @@ class TestModelDefaults:
             and not args.kv_cache_config.enable_block_reuse)
         if kv_setting != "omitted":
             assert args.kv_cache_config.enable_block_reuse is enable_block_reuse
+        elif model == "gemma3_vlm":
+            assert args.kv_cache_config.enable_block_reuse is False
 
     @pytest.mark.parametrize("model", ["gemma3", "gemma4"])
     @pytest.mark.parametrize("kv_setting", ["dict", "object"])

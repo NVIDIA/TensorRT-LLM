@@ -191,8 +191,13 @@ class Gemma3VLM(PreTrainedModel):
 
     @classmethod
     def get_model_defaults(cls, llm_args: "TorchLlmArgs") -> dict:
-        """Default to the attention backend the text decoder requires."""
-        return {"attn_backend": "FLASHINFER"}
+        """Use FlashInfer and no block reuse: image prefills cannot start from cached KV."""
+        return {
+            "attn_backend": "FLASHINFER",
+            "kv_cache_config": {
+                "enable_block_reuse": False
+            },
+        }
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls,
