@@ -933,9 +933,9 @@ def _sm107_tactic_bucket(max_tokens_per_rank: int) -> Optional[int]:
 
 # Generation-phase rows of single shapes, keyed by the full runner key with max_tokens_per_rank
 # normalized to its bucket; they replace the bucket entry above for that key only. Each row is the
-# tactic measured fastest for its key and bucket on VR200: GLM 5.2 (top-8, hidden 6144,
-# intermediate 2048, top-k weights at FC1) at EP4 and EP16, and DeepSeek-V4.1-Flash and Kimi K3.1
-# at EP16.
+# tactic selected for its key and bucket on VR200: GLM 5.2 (top-8, hidden 6144, intermediate 2048,
+# top-k weights at FC1) at EP4 and EP16, DeepSeek-V4.1-Flash at EP16, and Kimi K3.1 at EP16 and
+# EP32.
 def _sm107_glm52_problem_key(world_size: int, num_experts_per_rank: int, bucket: int) -> Tuple:
     return (
         107,
@@ -1030,6 +1030,10 @@ _SM107_GENPHASE_SHAPE_TACTICS: dict[Tuple, Tuple] = {
     _sm107_kimi_k3_problem_key(16, 256): _SM107_N128_LEAD27,
     _sm107_kimi_k3_problem_key(16, 384): _SM107_N256_LEAD14,
     _sm107_kimi_k3_problem_key(16, 512): _SM107_N256_LEAD14,
+    **{
+        _sm107_kimi_k3_problem_key(32, bucket): _SM107_N256_LEAD14
+        for bucket in (192, 256, 384, 512)
+    },
 }
 
 
