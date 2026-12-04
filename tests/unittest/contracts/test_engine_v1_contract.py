@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU unit tests for the frozen trtllm.engine.v1 (v1.2) contract and columnar wire_codec."""
+"""CPU unit tests for the frozen trtllm.engine.v1 (v1.3) contract and columnar wire_codec."""
 
 from __future__ import annotations
 
@@ -34,9 +34,9 @@ _EXPECTED_PROTOS = (
 def test_manifest_and_proto_tree_digest_match() -> None:
     manifest = json.loads((_CONTRACT_DIR / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["contract"] == "trtllm.engine.v1"
-    assert manifest["protocol_version"] == {"major": 1, "minor": 2}
+    assert manifest["protocol_version"] == {"major": 1, "minor": 3}
     assert pb.PROTOCOL_MAJOR == 1
-    assert pb.PROTOCOL_MINOR == 2
+    assert pb.PROTOCOL_MINOR == 3
 
     per_file: dict[str, str] = {}
     h = hashlib.sha256()
@@ -475,3 +475,104 @@ def test_open_cuda_ipc_ref_raises_not_implemented(monkeypatch: pytest.MonkeyPatc
     )
     with pytest.raises(ValueError, match="mem_handle"):
         wc.open_cuda_ipc_ref(bad_ref)
+
+
+def test_v1_3_multimodal_fields_are_additive() -> None:
+    req = pb.request_pb2
+    common = pb.common_pb2
+    output = pb.output_pb2
+    assert req.MULTIMODAL_MODE_EMBEDDINGS == 3
+    mm = req.MultimodalInput.DESCRIPTOR
+    legacy = mm.fields_by_number[7]
+    assert legacy.name == legacy.json_name == "embeddings"
+    assert legacy.message_type is req.PrecomputedEmbedding.DESCRIPTOR
+    assert not legacy.GetOptions().deprecated
+    assert legacy.is_repeated
+    assert req.Request.DESCRIPTOR.fields_by_name["accepts_external_tensor_results"].number == 71
+    for name, number in {
+        "embedding_items": 11,
+        "mrope_position_ids": 12,
+        "mrope_position_deltas": 13,
+        "multimodal_input_layout": 14,
+        "multimodal_hashes": 15,
+    }.items():
+        assert mm.fields_by_name[name].number == number
+    assert mm.fields_by_name["embedding_items"].is_repeated
+    assert (
+        mm.fields_by_name["embedding_items"].message_type is req.MultimodalEmbeddingItem.DESCRIPTOR
+    )
+    metadata = common.ExternalTensorHandle.DESCRIPTOR.fields_by_name["metadata"]
+    assert metadata.message_type is common.ModelInputProperties.DESCRIPTOR
+    assert mm.fields_by_name["multimodal_hashes"].is_repeated
+    kinds = pb.capabilities_pb2.ModelInputValueKind.DESCRIPTOR.values_by_name
+    assert kinds["MODEL_INPUT_VALUE_KIND_SEQUENCE"].number == 8
+    assert kinds["MODEL_INPUT_VALUE_KIND_EXTERNAL_TENSOR"].number == 11
+    layout = mm.fields_by_name["multimodal_input_layout"]
+    assert layout.type == layout.TYPE_STRING and layout.has_presence
+    assert not set(req.DisaggParams.DESCRIPTOR.fields_by_number).intersection(range(10, 30))
+    for name, index in {
+        "cuda_ipc": 10,
+        "shm_or_blob": 11,
+        "nixl": 12,
+        "local": 13,
+    }.items():
+        field = common.ExternalTensorHandle.DESCRIPTOR.fields_by_name[name]
+        assert field.number == index and field.containing_oneof.name == "transport"
+    for name, index in {"tensor": 10, "handle": 11}.items():
+        field = req.MultimodalEmbeddingItem.DESCRIPTOR.fields_by_name[name]
+        assert field.number == index and field.containing_oneof.name == "payload"
+    for name in (
+        "mm_embedding_handles",
+        "mrope_position_ids_handle",
+        "mrope_position_deltas_handle",
+    ):
+        field = output.RowExtra.DESCRIPTOR.fields_by_name[name]
+        assert field.message_type is common.ExternalTensorHandle.DESCRIPTOR
+        assert field.is_repeated == (name == "mm_embedding_handles")
+
+
+def test_multimodal_contract_parses_legacy_and_current_payloads() -> None:
+    from google.protobuf.json_format import Parse
+
+    common = pb.common_pb2
+    request = pb.request_pb2
+    old = Parse(
+        '{"mode":"MULTIMODAL_MODE_PREPROCESSED","embeddings":[{"itemIndex":3}]}',
+        request.MultimodalInput(),
+    )
+    assert old.embeddings[0].item_index == 3
+    mm = request.MultimodalInput(mode=request.MULTIMODAL_MODE_EMBEDDINGS)
+    mm.embeddings.add(item_index=3, tensor=common.TensorRef(inline_bytes=b"old"))
+    cuda = common.ExternalTensorHandle(
+        dtype=common.DTYPE_F16,
+        shape=[2, 4],
+        strides=[4, 1],
+        byte_size=16,
+        cuda_ipc=common.CudaIpcTensorHandle(storage_handle=b"x" * 64, byte_offset=8),
+    )
+    nixl = common.ExternalTensorHandle(
+        dtype=common.DTYPE_I64,
+        shape=[1],
+        strides=[1],
+        byte_size=8,
+        expires_at_unix_ms=2**48,
+        nixl=common.NixlTensorHandle(
+            agent_name="encoder",
+            endpoint="encoder.example:5000",
+            xfer_descriptor=b"x",
+            lease_id="lease",
+        ),
+    )
+    mm.embedding_items.add(modality="image", prompt_offset=0, token_length=2, handle=cuda)
+    mm.mrope_position_ids.CopyFrom(nixl)
+    mm.mrope_position_deltas.CopyFrom(nixl)
+    mm.multimodal_input_layout = '{"prompt_token_ids":[0,1]}'
+    mm.multimodal_hashes.append(bytes(32))
+    mm.model_inputs.add(path="image.optional").null_value.SetInParent()
+    assert request.MultimodalInput.FromString(mm.SerializeToString()) == mm
+    extra = pb.output_pb2.RowExtra(
+        mm_embedding_handles=[cuda],
+        mrope_position_ids_handle=nixl,
+        mrope_position_deltas_handle=nixl,
+    )
+    assert pb.output_pb2.RowExtra.FromString(extra.SerializeToString()) == extra

@@ -1431,9 +1431,12 @@ class GenerationExecutorProxy(GenerationExecutor):
         With TLLM_SERVE_ENGINE_ZMQ=auto|strict the request is sent as a
         serve_engine.v1 frame instead when it can be encoded.
         """
-        if self._serve_engine_wire_mode != "off":
+        wire_mode = self._serve_engine_wire_mode
+        if wire_mode != "off" or (isinstance(request, GenerationRequest) and
+                                  (request.multimodal_params is not None or
+                                   request.disaggregated_params is not None)):
             original_request = None
-            if (self._frontend_postproc_pool is not None
+            if (wire_mode != "off" and self._frontend_postproc_pool is not None
                     and isinstance(request, GenerationRequest)
                     and request.postproc_params is not None):
                 original_request = request
@@ -1442,7 +1445,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             from .zmq_wire import proxy_send_request
             if proxy_send_request(self.request_queue,
                                   request,
-                                  mode=self._serve_engine_wire_mode,
+                                  mode=wire_mode,
                                   frontend_id=getattr(self, "_frontend_id", 0),
                                   request_sender=self._request_sender,
                                   peer_protocol_minor=self.peer_protocol_minor,

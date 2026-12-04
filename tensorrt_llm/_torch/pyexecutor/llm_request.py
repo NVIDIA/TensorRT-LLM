@@ -854,7 +854,7 @@ class PyResult:
 
 
 def release_exported_handles(result: "PyResult | LlmResult") -> None:
-    """Consume a result's CUDA IPC handles that no consumer will open.
+    """Consume a result's shared tensor handles that no consumer will open.
 
     The producer cannot free an exported allocation until each of its handles is opened
     and released, or consumed here.
@@ -872,12 +872,19 @@ def release_exported_handles(result: "PyResult | LlmResult") -> None:
 def release_undelivered_response(response: Any) -> None:
     """Consume the exported handles of a response that no client will receive.
 
-    Takes the executor's responses, also when the worker has wrapped them; error
-    responses and other records carry no ``LlmResult`` and export nothing.
+    Handles both native responses and responses decoded from the ZMQ wire.
     """
     result = getattr(response, "result", None)
     if isinstance(result, LlmResult):
         release_exported_handles(result)
+    elif result is not None:
+        from tensorrt_llm.executor.zmq_wire.codec import ZmqStepResult
+        from tensorrt_llm.executor.zmq_wire.tensor_handles import (
+            release_external_tensor_handle, result_tensor_handles)
+
+        if isinstance(result, ZmqStepResult):
+            for handle in result_tensor_handles(result):
+                release_external_tensor_handle(handle)
 
 
 class LlmResult:

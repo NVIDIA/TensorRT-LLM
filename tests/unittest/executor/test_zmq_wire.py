@@ -1587,8 +1587,8 @@ def test_strict_wire_restores_input_on_frontend(streaming: bool) -> None:
 def test_auto_wire_does_not_echo_the_prompt_from_a_pickle_request_twice() -> None:
     from tensorrt_llm.bindings.executor import FinishReason
     from tensorrt_llm.executor.request import GenerationRequest
-    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
     from tensorrt_llm.executor.zmq_wire.worker_bridge import worker_publish_responses
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResult
     from tensorrt_llm.sampling_params import SamplingParams
 
     req = GenerationRequest(
@@ -1758,11 +1758,11 @@ def test_watermarking_and_decoder_prefix_round_trip(watermarking: bool | None) -
 @pytest.mark.parametrize(
     "mm_data",
     [
-        {"image": {"pixel_values": [1, 2], "aspect_ratio": None}},
-        {"image": {"extra": {}}},
+        {"image": {"extra": object()}},
         {"image": {"a.b": [1, 2]}},
+        {"image": {None: [1, 2]}},
     ],
-    ids=["none", "empty_mapping", "dotted_key"],
+    ids=["non_pod", "dotted_key", "none_key"],
 )
 def test_multimodal_data_without_a_lossless_form_raises(mm_data: dict[str, object]) -> None:
     req = _MockGenerationRequest(
@@ -1801,10 +1801,8 @@ def test_multimodal_scalar_model_inputs_roundtrip() -> None:
     assert mi["image.num_frames"] == 8 and type(mi["image.num_frames"]) is int
     assert mi["image.fps"] == pytest.approx(2.5) and type(mi["image.fps"]) is float
     assert mi["image.layout"] == "nhwc"
-    assert mi["image.flags.__list__.0"] is True
-    assert mi["image.flags.__list__.1"] is False
-    assert mi["image.tags.__list__.0"] == "a"
-    assert mi["image.tags.__list__.1"] == "b"
+    assert mi["image.flags"] == [True, False]
+    assert mi["image.tags"] == ["a", "b"]
 
 
 def test_failed_encode_unlinks_the_shm_it_wrote() -> None:
@@ -1823,7 +1821,7 @@ def test_failed_encode_unlinks_the_shm_it_wrote() -> None:
             "multimodal_data": {
                 "image": {
                     "pixel_values": _make_f32_tensor((2, 4), [float(i) for i in range(8)]),
-                    "bad_none": None,
+                    "bad_object": object(),
                 }
             }
         },

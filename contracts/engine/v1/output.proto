@@ -142,6 +142,12 @@ message RowExtra {
   // (including the last step slice on the SEQ_FINAL row) always go here and may omit `ref`, carrying
   // only token_range.
   repeated OutputTensor tensors = 5;
+  // Encoder outputs forwarded to a prefill worker. Each descriptor is a lease
+  // on an external tensor and appears only once per request.
+  repeated ExternalTensorHandle mm_embedding_handles = 6;
+  ExternalTensorHandle mrope_position_ids_handle = 7;
+  ExternalTensorHandle mrope_position_deltas_handle = 8;
+  bool has_empty_mm_embedding_handles = 9;
 }
 
 // ============================================================================

@@ -2383,8 +2383,8 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
                 || hasNonNoneAttr(res, sn.addGenOutputs) || hasNonNoneAttr(res, sn.expandedPromptTokens)
                 || hasNonNoneAttr(res, sn.requestPerfMetrics) || hasNonNoneAttr(res, sn.timeBreakdownMetrics)
                 || hasNonNoneAttr(res, sn.ctxUsage) || hasNonNoneAttr(res, sn.remoteTailStart)
-                || hasTruthyAttr(res, sn.streamingTensorRanges) || hasTruthyAttr(res, sn.mmEmbeddingHandles)
-                || hasTruthyAttr(res, sn.mropePosIdsHandle) || hasTruthyAttr(res, sn.mropePosDeltasHandle))
+                || hasTruthyAttr(res, sn.streamingTensorRanges) || hasNonNoneAttr(res, sn.mmEmbeddingHandles)
+                || hasNonNoneAttr(res, sn.mropePosIdsHandle) || hasNonNoneAttr(res, sn.mropePosDeltasHandle))
             {
                 return nb::none();
             }

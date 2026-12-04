@@ -38,12 +38,19 @@ from tensorrt_llm.executor.zmq_wire.codec import (
     dense_embedding_bias_size,
     encode_cancel_batch,
     encode_generation_requests,
+    external_tensor_handles_in,
+    multimodal_requires_v1_3,
     shm_locations_in,
     unlink_untracked_shm,
 )
 from tensorrt_llm.executor.zmq_wire.disagg_codec import (
     DisaggNotSupportedError,
     unsupported_request_reason,
+)
+from tensorrt_llm.executor.zmq_wire.tensor_handles import (
+    is_local_tensor_handle,
+    release_external_tensor_handle,
+    request_tensor_handles,
 )
 from tensorrt_llm.executor.zmq_wire.transport import (
     ChannelTag,
@@ -240,46 +247,63 @@ def proxy_send_request(
     which happens only in ``auto`` mode; in ``strict`` mode such a request raises
     StrictProtoWireError.
     """
+    handles = []
+    if isinstance(request, GenerationRequest):
+        if isinstance(request.multimodal_params, pb.request_pb2.MultimodalInput):
+            handles.extend(external_tensor_handles_in(request.multimodal_params))
+        handles.extend(request_tensor_handles(request))
+    if any(is_local_tensor_handle(handle) for handle in handles):
+        for handle in handles:
+            release_external_tensor_handle(handle)
+        raise StrictProtoWireError(
+            "Process-local tensor handle cannot be submitted across processes"
+        )
     if mode == "off":
         return False
     strict = mode == "strict"
+    legacy_multimodal = peer_protocol_minor is not None and peer_protocol_minor < 3
 
-    if isinstance(request, GenerationRequest):
-        original_request = original_request if original_request is not None else request
-        original_request._wire_generated_only = False
-        if peer_protocol_minor is not None and peer_protocol_minor < 2:
-            sp = request.sampling_params
-            if (
-                (sp.use_beam_search and (sp.best_of or 1) <= 1)
-                or sp.watermarking is not None
-                or sp._decoder_output_token_prefix
-                or request._prompt_tail_tokens > 0
-            ):
-                if strict:
+    transferred_exports = False
+    try:
+        if isinstance(request, GenerationRequest):
+            original_request = original_request if original_request is not None else request
+            original_request._wire_generated_only = False
+            if peer_protocol_minor is not None and peer_protocol_minor < 2:
+                sp = request.sampling_params
+                if (
+                    (sp.use_beam_search and (sp.best_of or 1) <= 1)
+                    or sp.watermarking is not None
+                    or sp._decoder_output_token_prefix
+                    or request._prompt_tail_tokens > 0
+                ):
                     raise StrictProtoWireError(
                         f"Request {request.id} uses features that require protocol v1.2 "
                         f"(engine supports v1.{peer_protocol_minor})"
                     )
-                _bump_stat("pickle_fallbacks")
-                return False
-        reason = unsupported_request_reason(request)
-        if reason is not None:
-            if strict:
+            reason = unsupported_request_reason(request)
+            if reason is not None:
                 raise DisaggNotSupportedError(
                     f"Strict serve_engine ZMQ mode cannot send request {request.id}: {reason}"
                 )
-            _bump_stat("pickle_fallbacks")
-            return False
 
-    with _PROXY_SEQ_LOCK:
-        consumed_seq = _PROXY_CONSUMED_SEQ.get(frontend_id, 0)
-    try:
+        with _PROXY_SEQ_LOCK:
+            consumed_seq = _PROXY_CONSUMED_SEQ.get(frontend_id, 0)
         if isinstance(request, GenerationRequest):
             cmsg = encode_generation_requests(
-                [request], consumed_frame_seq=consumed_seq, strict=strict
+                [request],
+                consumed_frame_seq=consumed_seq,
+                strict=strict,
+                legacy_multimodal=legacy_multimodal,
             )
             sent = 0
             try:
+                wire_request = cmsg.submit_batch.requests[0]
+                if legacy_multimodal and multimodal_requires_v1_3(wire_request.mm):
+                    raise StrictProtoWireError(
+                        f"Request {request.id} uses multimodal features that require protocol v1.3 "
+                        f"(engine supports v1.{peer_protocol_minor})"
+                    )
+                wire_request.accepts_external_tensor_results = not legacy_multimodal
                 dense_size = dense_embedding_bias_size(request.sampling_params)
                 sub_tag = (
                     frontend_id if dense_size is None else DENSE_BIAS_SIZE_SUB_TAG | dense_size
@@ -303,6 +327,7 @@ def proxy_send_request(
                 if sent == 0:
                     original_request._wire_generated_only = False
                     unlink_untracked_shm(shm_locations_in(cmsg))
+            transferred_exports = True
             if sent == 0:
                 _bump_stat("pickle_fallbacks")
                 return False
@@ -350,6 +375,7 @@ def proxy_send_request(
         # DisaggNotSupportedError: fields the contract cannot carry.
         if strict:
             raise
+        transferred_exports = True  # The pickle fallback still owns the exports.
         _bump_stat("pickle_fallbacks")
         return False
     except (AttributeError, KeyError, OverflowError, TypeError, ValueError, struct.error) as exc:
@@ -357,8 +383,13 @@ def proxy_send_request(
             raise StrictProtoWireError(
                 f"Failed to encode {type(request).__name__} over strict serve_engine ZMQ wire: {exc}"
             ) from exc
+        transferred_exports = True
         _bump_stat("pickle_fallbacks")
         return False
+    finally:
+        if not transferred_exports:
+            for handle in handles:
+                release_external_tensor_handle(handle)
 
 
 def proxy_decode_raw_frame(

@@ -24,6 +24,7 @@ from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
 from tensorrt_llm.executor.zmq_wire import (
     RawTensor,
+    StrictProtoWireError,
     ZmqLogprob,
     ZmqStepResponse,
     ZmqStepResult,
@@ -490,17 +491,19 @@ def test_unsupported_disagg_state_is_reported() -> None:
         types.SimpleNamespace(request_type="context_only", mrope_position_ids_handle={"h": 1}),
     )
     unknown = _request([1], types.SimpleNamespace(request_type="encode_only"))
-    for req in (handles, unknown):
-        assert unsupported_request_reason(req) is not None
-        with pytest.raises(DisaggNotSupportedError):
-            encode_generation_requests([req])
+    assert unsupported_request_reason(unknown) is not None
+    with pytest.raises(DisaggNotSupportedError):
+        encode_generation_requests([unknown])
+    assert unsupported_request_reason(handles) is None
+    with pytest.raises(TypeError, match="external tensor handle"):
+        encode_generation_requests([handles])
 
     assert unsupported_result_reason(ZmqStepResult()) is None
     assert unsupported_result_reason(ZmqStepResult(mm_embedding_handles=[])) is None
     assert unsupported_result_reason(_context_result()) is None
     res = ZmqStepResult(output_token_ids=[[5]], mm_embedding_handles=[{"handle": 1}])
     assert unsupported_result_reason(res) is not None
-    with pytest.raises(DisaggNotSupportedError):
+    with pytest.raises(TypeError, match="external tensor handle"):
         encode_step_responses([ZmqStepResponse(1, 1, result=res)], frame_seq=1)
 
 
@@ -699,7 +702,7 @@ def test_proxy_carries_disaggregated_requests(mode: str) -> None:
     reset_global_wire_stats()
 
 
-def test_proxy_falls_back_only_for_state_without_a_field() -> None:
+def test_proxy_rejects_an_invalid_external_tensor_in_strict_mode() -> None:
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
         get_global_wire_stats,
         reset_global_wire_stats,
@@ -713,7 +716,7 @@ def test_proxy_falls_back_only_for_state_without_a_field() -> None:
     )
     assert proxy_send_request(q, req, mode="auto") is False
     assert q.sent == [] and get_global_wire_stats()["pickle_fallbacks"] == 1
-    with pytest.raises(DisaggNotSupportedError):
+    with pytest.raises(StrictProtoWireError, match="external tensor handle"):
         proxy_send_request(q, req, mode="strict")
     assert q.sent == []
     reset_global_wire_stats()
@@ -759,7 +762,7 @@ def test_worker_publishes_context_done_and_frontend_adopts_handoff() -> None:
     reset_global_wire_stats()
 
 
-def test_worker_falls_back_only_for_results_without_a_field() -> None:
+def test_auto_worker_falls_back_for_malformed_results() -> None:
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
         reset_global_wire_stats,
         worker_publish_responses,
@@ -781,7 +784,7 @@ def test_worker_falls_back_only_for_results_without_a_field() -> None:
     reset_global_wire_stats()
 
 
-def test_strict_worker_fails_only_the_request_whose_result_has_no_field() -> None:
+def test_strict_worker_fails_only_the_request_with_a_malformed_result() -> None:
     from tensorrt_llm.executor.utils import ErrorResponse
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
         reset_global_wire_stats,
@@ -793,7 +796,9 @@ def test_strict_worker_fails_only_the_request_whose_result_has_no_field() -> Non
     reset_global_wire_stats()
     lane = _CapQueue(key)
     aborted: list[int] = []
-    worker = _fake_worker(result_queue=lane, abort_request=aborted.append)
+    worker = _fake_worker(
+        result_queue=lane, abort_request=aborted.append, _wire_external_tensor_result_clients={2}
+    )
     batch = [
         _EngineResponse(1, 1, _context_result()),
         _EngineResponse(
@@ -813,7 +818,7 @@ def test_strict_worker_fails_only_the_request_whose_result_has_no_field() -> Non
 
 
 @pytest.mark.parametrize("mode", ["auto", "strict"])
-def test_worker_skips_the_field_check_for_responses_it_will_not_publish(mode: str) -> None:
+def test_worker_skips_descriptor_validation_for_responses_it_will_not_publish(mode: str) -> None:
     from tensorrt_llm.executor.utils import ErrorResponse
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
         reset_global_wire_stats,
@@ -837,7 +842,7 @@ def test_worker_skips_the_field_check_for_responses_it_will_not_publish(mode: st
     mm_result = ZmqStepResult(output_token_ids=[[3]], mm_embedding_handles=[{"h": 1}])
     batch = [_EngineResponse(2, 2, mm_result), _EngineResponse(3, 3, mm_result)]
     # Request 3 is dropped and request 2 is replaced by the background error, so neither result
-    # is published and neither falls back or is refused for its uncarried field.
+    # is published and neither falls back or is refused for its invalid descriptor.
     assert worker_publish_responses(worker, batch, mode=mode) is True
     assert aborted == []
     (frame,) = lane.sent
