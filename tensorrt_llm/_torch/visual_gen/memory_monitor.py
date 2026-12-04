@@ -71,6 +71,7 @@ class WorkerMemoryMonitor:
             # Loading and warmup may run allocations out of memory and catch
             # the error, as LLM startup does, so nothing is reported meanwhile.
             with (
+                providers.building_executor(self._token),
                 triggers.suspend_reporting(),
                 tagging.startup_window(self._rank),
                 tagging.tag(_LOAD_STEP),
