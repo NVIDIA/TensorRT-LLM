@@ -263,6 +263,20 @@ class QsaPagedSparseGqa(OpWrapper):
             ),
         ),
         Cell(
+            why="kv_fp8 gated MTP3 verify 128 x 4 = 512 rows in a CUDA graph: 24 / 2 heads over an "
+            "e4m3 pool, 1024 programs, 2-way split-K on 128-token tiles + gated merge, 55-head "
+            "fused row, rows to position 9215",
+            spec=_default(
+                _spread(128, 4, 9212),
+                _TP1_FP8,
+                _SPLIT_K,
+                splits=2,
+                capture=True,
+                rows_per_request=4,
+                **_DEP4_ROW,
+            ),
+        ),
+        Cell(
             why="kv_fp8 gated decode 128 x 1 row in a CUDA graph: 24 / 2 heads over an e4m3 pool, "
             "8-way split-K + gated merge, 55-head fused row, [128, 292] table",
             spec=_default(
@@ -303,7 +317,7 @@ class QsaPagedSparseGqa(OpWrapper):
       - `D` a power of two; `Hq % Hkv == 0`.
     Inputs are validated loudly (`ValueError`), so `is_valid` adds nothing. Page ids are
     widened to int64 before the stride product (the trunk cells straddle 2^31 elements).
-    The 1-row and 128-row decodes and the one-split verify are captured in a CUDA graph and
+    The 1-row and 128-row decodes and the 24 / 2 verifies are captured in a CUDA graph and
     replayed over inputs refilled in place.
 
     Not certified: head geometries other than 24/2, 12/1 and 6/1 x 256; `tokens_per_block`
