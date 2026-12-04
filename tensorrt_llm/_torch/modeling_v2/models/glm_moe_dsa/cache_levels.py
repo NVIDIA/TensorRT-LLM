@@ -83,24 +83,11 @@ def selected_rows(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The rows one layer's sparse MLA reads for its selection, each from the GPU level its block is in.
 
-    Call it after the layer appended the step's new latent rows to level 0 (the rows are copied from there)
-    and before its sparse MLA kernel.
-
-    Args:
-        state: :func:`cache_levels_state` of the step (not None).
-        md: The step's attention metadata.
-        layer_idx: The model layer.
-        positions: ``[query rows, top-k]`` int32, contiguous: the KV positions each query row selected in its
-            request, a valid prefix followed by -1. The generation rows of the step, or its context rows.
-        is_generation: Which of the two ``positions`` are.
-
-    Returns:
-        ``(pool, rows)``: ``pool`` is a contiguous FP8 tensor of 576-byte rows that the kernel takes as its KV
-        pool, ``rows`` ``[query rows, top-k]`` int32 the row of each selected position in it (the kernel's
-        global row indices), -1 where ``positions`` is -1.
-
-    Raises:
-        RuntimeError: The reader did not leave the rows in the scratch of the default connection.
+    Called after the layer appended the step's new latent rows to level 0 and before its sparse MLA kernel.
+    ``positions`` are the ``[query rows, top-k]`` int32 KV positions each query row selected (-1 padded), of the
+    generation rows or the context rows (``is_generation``). Returns ``(pool, rows)``: the FP8 scratch of 576-byte
+    rows the kernel takes as its KV pool, and each selected position's row in it (-1 where ``positions`` is -1).
+    Raises RuntimeError when the reader did not leave the rows in that scratch.
     """
     args = SimpleNamespace(sparse_runtime_params=SimpleNamespace(aux_kv_cache_pool_ptr=None))
     rows = state.gather_rows(_Layer(layer_idx), md, positions, args, is_generation)
@@ -128,22 +115,9 @@ def decode_logits(
     key_pool: torch.Tensor,
     page_table: torch.Tensor,
 ) -> torch.Tensor:
-    """The indexer's scores of the generation rows against the keys of both GPU levels.
-
-    Args:
-        state: :func:`cache_levels_state` of the step (not None).
-        md: The step's attention metadata.
-        layer_idx: The model layer of the indexer.
-        run_logits: ``(key view, page table [sequences, blocks]) -> logits [query rows, KV positions]``: the
-            target's paged MQA logits call with every other argument bound. It is called once per level (the
-            returned buffer may be the same one each time).
-        key_pool: The layer's level-0 key view.
-        page_table: The generation requests' level-0 key page table (the blocks of the low level are page 0
-            in it), one row per sequence.
-
-    Returns:
-        The logits of every (query row, KV position), each from the level its block is in.
-    """
+    """The indexer's logits of the generation rows against the keys of both GPU levels: ``run_logits(key view,
+    page table)`` is the target's paged MQA logits call, called once per level; ``key_pool`` / ``page_table`` are
+    the layer's level-0 key view and the requests' level-0 key page table."""
     return state.decode_logits(_Layer(layer_idx), md, run_logits, key_pool, page_table)
 
 
@@ -157,22 +131,9 @@ def context_keys(
     num_k_tokens: int,
     head_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The indexer keys and scales of one prefill chunk, each read from the GPU level its block is in.
-
-    Args:
-        state: :func:`cache_levels_state` of the step (not None).
-        md: The step's attention metadata (its full-KV slot mappings skip the tokens of the low level).
-        layer_idx: The model layer of the indexer.
-        gather: The target's key gather: ``(key view, fp8 mapping, scale mapping, first token, tokens, key
-            bytes) -> (keys [tokens, key bytes] fp8, scales [tokens, 1] fp32)``.
-        key_pool: The layer's level-0 key view.
-        k_token_start: First context KV token of the chunk.
-        num_k_tokens: KV tokens of the chunk.
-        head_dim: Key bytes per token.
-
-    Returns:
-        ``(keys, scales)`` as ``gather`` returns them, with the tokens of the low level filled in.
-    """
+    """The indexer keys and scales of one prefill chunk (``num_k_tokens`` from ``k_token_start``), each read from
+    the GPU level its block is in: ``gather`` is the target's key gather of level 0 (its full-KV slot mappings skip
+    the tokens of the low level, which are filled in from gpu.lo)."""
     layer = _Layer(layer_idx)
     keys, scales = gather(
         key_pool,
