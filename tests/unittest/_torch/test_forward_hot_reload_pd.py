@@ -1,0 +1,165 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Cross-group transactions using the real worker controller on CPU."""
+
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+
+from test_forward_hot_reload_control import Worker, load
+
+try:
+    import pytest
+
+    pytestmark = pytest.mark.cpu_only
+except ImportError:
+    pass
+
+pd = load("pd_reload_test", "examples/forward_hot_reload/pd_client.py")
+
+
+class PDTests(unittest.TestCase):
+    def setUp(self):
+        self.workers = [Worker(), Worker()]
+        for worker in self.workers:
+            worker.engine.kv_cache_transceiver = object()
+            self.addCleanup(worker.stop)
+        self.calls = []
+        self.endpoints = {name: self.endpoint(i) for i, name in enumerate(("prefill", "decode"))}
+        self.sources = {
+            "prefill": b"def forward(core, value): return value * 2",
+            "decode": b"def forward(core, value): return value * 3",
+        }
+        self.resumed = False
+        self.ingress = SimpleNamespace(quiesce=lambda: None, resume=self.resume)
+
+    def resume(self):
+        self.assertEqual(self.admission(), ["running", "running"])
+        self.resumed = True
+
+    def admission(self):
+        return [worker.queue.state for worker in self.workers]
+
+    def endpoint(self, index):
+        def call(method, **kwargs):
+            self.calls.append((index, method))
+            controller = self.workers[index].controller
+            if method == "forward_hot_reload_hold":
+                return controller.hold(**kwargs)
+            if method == "forward_hot_reload_release":
+                return controller.release(**kwargs)
+            if method == "forward_hot_reload_fence":
+                controller.fence(RuntimeError(kwargs["reason"]))
+                return controller.status()
+            action = method.removeprefix("forward_hot_reload_")
+            return controller.submit(action, **kwargs)
+
+        return call
+
+    def wrap(self, name, method, before=None, after=None):
+        original = self.endpoints[name]
+
+        def call(called, **kwargs):
+            if called == method and before:
+                before()
+            result = original(called, **kwargs)
+            return after(result) if called == method and after else result
+
+        self.endpoints[name] = call
+
+    def reload(self, **kwargs):
+        with self.assertRaisesRegex(RuntimeError, "PD hot reload"):
+            pd.reload_pd(self.endpoints, self.ingress, self.sources, **kwargs)
+        self.assertFalse(self.resumed)
+
+    def test_install_and_restore_resume_only_after_every_group_is_ready(self):
+        result = pd.reload_pd(self.endpoints, self.ingress, self.sources, operation_id="trial-a")
+        self.assertEqual(result["state"], "READY")
+        self.assertEqual([w.adapter.core.forward(4) for w in self.workers], [8, 12])
+        self.assertTrue(self.resumed)
+        first_install = [method for _, method in self.calls].index("forward_hot_reload_install")
+        self.assertEqual(sum(m.endswith("hold") for _, m in self.calls[:first_install]), 2)
+        self.resumed = False
+        pd.reload_pd(self.endpoints, self.ingress, None, operation_id="restore-a")
+        self.assertEqual([w.adapter.core.forward(4) for w in self.workers], [5, 5])
+        self.assertTrue(self.resumed)
+
+    def test_failure_after_hold_fences_this_operations_holders_only(self):
+        self.wrap(
+            "decode", "forward_hot_reload_install", after=lambda r: r | {"active_version": "x"}
+        )
+        self.reload()
+        self.assertFalse(any(method.endswith("release") for _, method in self.calls))
+        self.assertEqual(self.admission(), ["failed", "failed"])
+
+    def test_hold_acknowledged_after_another_group_failed_is_still_fenced(self):
+        self.workers[1].controller.hold("other-transaction")
+        rejected, decode = threading.Event(), self.endpoints["decode"]
+
+        def reject_hold(method, **kwargs):
+            try:
+                return decode(method, **kwargs)
+            finally:
+                rejected.set()
+
+        self.endpoints["decode"] = reject_hold
+        # Prefill acknowledges only after decode's hold was rejected.
+        self.wrap("prefill", "forward_hot_reload_hold", before=lambda: rejected.wait(2))
+        self.reload()
+        self.assertTrue(rejected.is_set())
+        self.assertEqual(self.admission(), ["failed", "parking"])
+
+    def test_ambiguous_release_fences_every_holder(self):
+        def lose_reply(result):
+            raise TimeoutError("release reply lost")
+
+        self.wrap("decode", "forward_hot_reload_release", after=lose_reply)
+        self.reload()
+        self.assertEqual(self.admission(), ["failed", "failed"])
+
+    def test_phase_timeout_is_bounded(self):
+        finish = threading.Event()
+        self.addCleanup(finish.set)
+        self.wrap("decode", "forward_hot_reload_install", before=lambda: finish.wait(2))
+        start = time.monotonic()
+        self.reload(timeout_s=0.1)
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual(self.admission(), ["failed", "failed"])
+        finish.set()  # the late install completes into a fenced group
+        time.sleep(0.1)
+        self.assertFalse(self.resumed)
+
+    def test_ingress_drains_admitted_requests_before_any_hold(self):
+        gate = pd.ExperimentIngress(timeout_s=2)
+        entered, finish = threading.Event(), threading.Event()
+
+        def request():
+            with gate.request():
+                entered.set()
+                finish.wait(2)  # P finished, but D/frontend completion has not.
+
+        client = threading.Thread(target=request)
+        client.start()
+        self.addCleanup(finish.set)
+        self.assertTrue(entered.wait(1))
+        results = []
+        reload = threading.Thread(
+            target=lambda: results.append(pd.reload_pd(self.endpoints, gate, self.sources))
+        )
+        reload.start()
+        self.assertTrue(gate.closed.wait(1))
+        time.sleep(0.2)
+        self.assertEqual(self.calls, [])  # no group is held while a request is admitted
+        with self.assertRaises(RuntimeError), gate.request():
+            pass
+        finish.set()
+        client.join(3)
+        reload.join(3)
+        self.assertEqual(results[0]["state"], "READY")
+        with gate.request():
+            pass
+
+
+if __name__ == "__main__":
+    unittest.main()

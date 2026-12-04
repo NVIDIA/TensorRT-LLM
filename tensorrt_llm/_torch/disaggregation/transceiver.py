@@ -1765,6 +1765,28 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """Whether any send session, including a partial one, awaits retirement."""
         return bool(self._send_sessions)
 
+    def is_forward_hot_reload_idle(self) -> bool:
+        """Whether every local transfer and cancelled admission has retired.
+
+        A forward hot reload retires CUDA graphs and may scrub KV pages, so no
+        transfer session, cancelled receive (and its fence) or pending
+        cancellation intent may still own pool memory or await a peer.
+        """
+        return not (
+            self._send_sessions
+            or self._recv_sessions
+            or self._send_reqs
+            or self._recv_reqs
+            or self._wait_reqs
+            or self._gen_deferred_receives
+            or getattr(self, "_cancelled_receive_fences", None)
+            or self._cancelled_gen_receives
+            or self._fatal_gen_admissions
+            or self._receive_cancellation_intents
+            or self._pending_rank_info_admissions
+            or self._rank_info_start_failures
+        )
+
     def has_inflight_transfer(self, req: LlmRequest) -> bool:
         """Whether a transfer session or cancelled admission fence retains resources."""
         rid = get_unique_rid(req)

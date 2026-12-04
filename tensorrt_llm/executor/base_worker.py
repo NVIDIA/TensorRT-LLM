@@ -717,6 +717,56 @@ class BaseWorker(GenerationExecutor):
 
         return result
 
+    def _get_forward_hot_reload_control(self):
+        control = getattr(self.engine, "_forward_hot_reload", None)
+        if control is None:
+            raise RuntimeError(
+                "Forward hot reload is disabled; install a trusted startup adapter with "
+                "TLLM_FORWARD_HOT_RELOAD_ADAPTER")
+        return control
+
+    def forward_hot_reload_install(
+            self,
+            source: bytes,
+            sha256: str,
+            operation_id: str,
+            transaction_id: Optional[str] = None) -> dict:
+        """Install trusted source on every worker through authenticated RPC."""
+        return self._get_forward_hot_reload_control().submit(
+            "install",
+            operation_id,
+            source=source,
+            sha256=sha256,
+            transaction_id=transaction_id)
+
+    def forward_hot_reload_restore(
+            self,
+            operation_id: str,
+            transaction_id: Optional[str] = None) -> dict:
+        """Restore the startup forward and recapture graphs on every rank."""
+        return self._get_forward_hot_reload_control().submit(
+            "restore", operation_id, transaction_id=transaction_id)
+
+    def forward_hot_reload_hold(self, operation_id: str) -> dict:
+        """Drain and hold admission for a coordinated PD experiment."""
+        return self._get_forward_hot_reload_control().hold(operation_id)
+
+    def forward_hot_reload_release(self, transaction_id: str,
+                                   expected_version: str) -> dict:
+        """Release a held group only at the coordinator's confirmed version."""
+        return self._get_forward_hot_reload_control().release(
+            transaction_id, expected_version)
+
+    def forward_hot_reload_fence(self, reason: str) -> dict:
+        """Fail closed after an ambiguous cross-group transaction outcome."""
+        control = self._get_forward_hot_reload_control()
+        control.fence(RuntimeError(reason))
+        return control.status()
+
+    def forward_hot_reload_status(self) -> dict:
+        """Read rank-zero state without waiting for an in-flight control action."""
+        return self._get_forward_hot_reload_control().status()
+
     def _check_sleep_wakeup_preconditions(self, method: str) -> None:
         """Validate preconditions shared by sleep() and wakeup().
 

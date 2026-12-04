@@ -1,0 +1,147 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Real CUDA capture/replay tests; no TRT native library or checkpoint needed."""
+
+import hashlib
+import importlib.util
+import sys
+import unittest
+from collections import deque
+from pathlib import Path
+
+try:
+    import torch
+except ModuleNotFoundError:
+    torch = None
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+@unittest.skipUnless(torch is not None and torch.cuda.is_available(), "CUDA PyTorch required")
+class CudaReloadTests(unittest.TestCase):
+    def test_install_and_restore_recapture_a_real_graph_on_the_same_weights(self):
+        path = ROOT / "tensorrt_llm/_torch/_experimental/forward_hot_reload.py"
+        spec = importlib.util.spec_from_file_location("cuda_reload_runtime", path)
+        runtime = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = runtime
+        spec.loader.exec_module(runtime)
+
+        class Core(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(8, device="cuda"), requires_grad=False)
+
+            def forward(self, x):
+                return x * self.weight
+
+        class Adapter:
+            def __init__(self, core):
+                self.core = core
+                self.input = torch.full((8,), 2.0, device="cuda")
+                self.graph = self.output = None
+
+            def check_supported(self):
+                pass
+
+            def retire_graphs(self):
+                torch.cuda.synchronize()
+                self.graph = self.output = None
+
+            def reset_state(self):
+                pass  # this core has no request-owned state
+
+            def warmup_and_capture(self):
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    for _ in range(3):
+                        self.core(self.input)
+                torch.cuda.current_stream().wait_stream(stream)
+                self.graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(self.graph):
+                    self.output = self.core(self.input)
+
+            def replay(self):
+                self.graph.replay()
+                return self.output.clone()
+
+        core = Core()
+        weight = core.weight.data_ptr()
+        adapter = Adapter(core)
+        session = runtime.ForwardHotReload(adapter)
+        adapter.warmup_and_capture()
+        torch.testing.assert_close(adapter.replay(), adapter.input)
+        for index in range(1, 4):
+            source = f"def forward(core, x):\n    return x * core.weight + {index}\n".encode()
+            session.prepare(source, hashlib.sha256(source).hexdigest())
+            session.install()
+            session.publish_ready()
+            torch.testing.assert_close(adapter.replay(), adapter.input + index)
+            session.prepare_restore()
+            session.install()
+            session.publish_ready()
+            torch.testing.assert_close(adapter.replay(), adapter.input)
+            self.assertEqual(core.weight.data_ptr(), weight)
+        # Close with an active candidate, rather than restoring first.
+        source = b"def forward(core, x):\n    return x * core.weight + 13\n"
+        candidate = session.prepare(source, hashlib.sha256(source).hexdigest())
+        session.install()
+        session.publish_ready()
+        torch.testing.assert_close(adapter.replay(), adapter.input + 13)
+        session.close()
+        self.assertNotIn(candidate.module_name, sys.modules)
+        self.assertIsNone(adapter.graph)
+        torch.testing.assert_close(core(adapter.input), adapter.input)
+
+    def test_dspark_worker_reset_clears_windows_in_place_for_graph_replay(self):
+        try:
+            from tensorrt_llm._torch.speculative import dspark
+            from tensorrt_llm._torch.speculative.dspark_verify import DSparkVerifyPlanner
+        except Exception as error:  # needs the built TensorRT-LLM package
+            self.skipTest(f"tensorrt_llm DSpark import unavailable: {error}")
+        slots = 4
+        worker = object.__new__(dspark.DSv4DSparkWorker)
+        worker._prep_fork = ("fork",)
+        worker._win_inited = True
+        worker._scratch_slot = slots
+        with torch.inference_mode():
+            worker._kv_windows = torch.full((slots + 1, 2, 8, 16), 3.0, device="cuda")
+            worker._ctx_len = torch.full((slots + 1,), 7, dtype=torch.long, device="cuda")
+            worker._valid_len = torch.full((slots + 1,), 5, dtype=torch.long, device="cuda")
+            worker._position_initialized = torch.ones(slots + 1, dtype=torch.bool, device="cuda")
+            worker._batch_to_slot = torch.arange(slots, dtype=torch.long, device="cuda")
+            worker._confidence_logits = torch.zeros((slots + 2, 5), device="cuda")
+            worker._confidence_stamp = torch.full((slots + 2,), 9, dtype=torch.int32, device="cuda")
+        worker._req_to_slot = {101: 0, 102: 3}
+        worker._free_slots = deque([1, 2])
+        worker._host_batch_to_slot = [0, 3]
+        planner = object.__new__(DSparkVerifyPlanner)
+        planner._snapshot_valid = planner._prev_valid = True
+        worker.verify_planner = planner
+        tensors = (worker._kv_windows, worker._ctx_len, worker._batch_to_slot)
+        pointers = [t.data_ptr() for t in tensors]
+        graph = torch.cuda.CUDAGraph()
+        with torch.inference_mode():
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                worker._kv_windows[worker._batch_to_slot].sum()
+            torch.cuda.current_stream().wait_stream(stream)
+            with torch.cuda.graph(graph):
+                output = worker._kv_windows[worker._batch_to_slot].sum() + worker._ctx_len.sum()
+            worker.reset_forward_hot_reload_state()
+            graph.replay()
+        torch.cuda.synchronize()
+        # The captured graph reads the cleared state at the same addresses.
+        self.assertEqual(pointers, [t.data_ptr() for t in tensors])
+        self.assertEqual(float(output), 0.0)
+        self.assertEqual((worker._req_to_slot, list(worker._free_slots)), ({}, list(range(slots))))
+        self.assertTrue(bool((worker._batch_to_slot == slots).all()))
+        self.assertFalse(bool(worker._position_initialized.any()))
+        self.assertTrue(bool((worker._confidence_logits == dspark._NEUTRAL_CONFIDENCE_LOGIT).all()))
+        self.assertFalse(bool(worker._confidence_stamp.any()))
+        self.assertEqual((planner._snapshot_valid, planner._prev_valid), (False, False))
+
+
+if __name__ == "__main__":
+    unittest.main()
