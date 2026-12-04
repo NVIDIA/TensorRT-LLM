@@ -1017,8 +1017,10 @@ class DeepseekV41Engram(Engram):
                 if direct_info is not None:
                     from ..distributed.ep2_ctx_p2p import ep2_engram_direct_release
 
-                    ep2_engram_direct_release(direct_info, rows.device)
+                    # Mark released before submitting so an ambiguous post-launch CUDA error
+                    # cannot trigger a second release in the exception handler.
                     released = True
+                    ep2_engram_direct_release(direct_info, rows.device)
             return _PrecomputedEngramKV(kv)
         except Exception:
             if direct_info is not None and not released:
@@ -1929,6 +1931,7 @@ class DeepseekV41Model(DeepseekV4Model):
     _engram_ep2_p2p_ready = False
     _engram_ep2_p2p_active: bool | None = None
     _engram_ep2_p2p_zero_quota_probes = 0
+    _pending_direct_p2p_lookups: list[tuple[DeepseekV41Engram, _StagedEngramLookup]] | None = None
     _engram_projection_layers: dict[int, int] = {}
     _engram_wkv_gather_event: torch.cuda.Event | None = None
     _engram_pair_on_consumer = False
@@ -2249,12 +2252,14 @@ class DeepseekV41Model(DeepseekV4Model):
         self._engram_overlap_decision = None
         if self._engram_context_overlap and attn_metadata.all_rank_num_tokens is not None:
             self._engram_overlap_decision = self._use_engram_context_overlap(attn_metadata)
+        self._pending_direct_p2p_lookups = []
         try:
             output = super().forward(attn_metadata, *args, **kwargs)
             join_swa_refresh = getattr(attn_metadata, "join_swa_refresh_fork", None)
             if join_swa_refresh is not None:
                 join_swa_refresh()
         finally:
+            self._retire_pending_direct_p2p_lookups()
             self._prologue_start = None
             self._engram_overlap_decision = None
             for engram, stream, event in engram_streams:
@@ -2400,12 +2405,18 @@ class DeepseekV41Model(DeepseekV4Model):
                                 "(KV cache quota remained 0 across consecutive probes)."
                             )
                 allow_p2p = bool(self._engram_ep2_p2p_active)
-            return engram.precompute_lookup(
+            staged = engram.precompute_lookup(
                 hash_indices,
                 attn_metadata.all_rank_num_tokens,
                 max_ctas=self._engram_lookup_ctas[layer_id],
                 allow_p2p=allow_p2p,
             )
+            if (
+                self._pending_direct_p2p_lookups is not None
+                and getattr(staged, "direct_p2p_info", None) is not None
+            ):
+                self._pending_direct_p2p_lookups.append((engram, staged))
+            return staged
         if self._engram_adp_exchange is not None:
             exchanged = self._precompute_engram_exchange(
                 layer_id, hash_indices, dtype, attn_metadata
@@ -2472,6 +2483,29 @@ class DeepseekV41Model(DeepseekV4Model):
             round_.counts.record_stream(stream)
         return _ExchangedEngramLookup(exchange, round_, layer_index)
 
+    def _retire_pending_direct_p2p_lookups(self) -> None:
+        """Retire any staged direct-P2P lookups left unconsumed by an aborted forward so host
+        and device epoch/credit counters stay synchronized for subsequent forwards."""
+        pending = self._pending_direct_p2p_lookups
+        self._pending_direct_p2p_lookups = None
+        if not pending:
+            return
+        from ..distributed.ep2_ctx_p2p import ep2_engram_direct_retire
+
+        caller_stream = torch.cuda.current_stream()
+        device = torch.device("cuda", torch.cuda.current_device())
+        for engram, lookup in pending:
+            direct_info = lookup.direct_p2p_info
+            if direct_info is None:
+                continue
+            try:
+                lookup_event = getattr(engram, "_context_lookup_event", None)
+                if lookup_event is not None:
+                    caller_stream.wait_event(lookup_event)
+                ep2_engram_direct_retire(direct_info, device)
+            except Exception as exc:
+                logger.warning(f"Failed to retire aborted EP=2 direct P2P Engram lookup: {exc}")
+
     def _engram_after_attention_callback(
         self,
         layer_idx: int,
@@ -2484,7 +2518,14 @@ class DeepseekV41Model(DeepseekV4Model):
         lookup = embeddings[target]
 
         def project() -> None:
-            embeddings[target] = self.layers[target].engram.project_lookup(lookup)
+            engram = self.layers[target].engram
+            embeddings[target] = engram.project_lookup(lookup)
+            pending = self._pending_direct_p2p_lookups
+            if pending:
+                for idx, (_, staged) in enumerate(pending):
+                    if staged is lookup:
+                        pending.pop(idx)
+                        break
 
         return project
 

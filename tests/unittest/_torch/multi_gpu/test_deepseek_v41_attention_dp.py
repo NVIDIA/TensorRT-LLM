@@ -1827,6 +1827,33 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         quota_calls = MPI.COMM_WORLD.allgather(mock_get_quota.call_count)
         assert quota_calls == [0, 0], f"cached path unexpectedly called get_quota: {quota_calls}"
 
+        # Case E: terminal zero-quota transition (1st call stays None, 2nd latches False,
+        # 3rd with >16 GiB stays False without re-reading get_quota).
+        stub_model._engram_ep2_p2p_active = None
+        stub_model._engram_ep2_p2p_zero_quota_probes = 0
+        prev_len = len(recorded_allow)
+        stub_model._precompute_engram(
+            1, dummy_h, torch.bfloat16, _meta_with_quota(0 if rank == 0 else (20 << 30))
+        )
+        _assert_quota_case("terminal_zero_1st", None, False, prev_len)
+        prev_len = len(recorded_allow)
+        stub_model._precompute_engram(
+            1, dummy_h, torch.bfloat16, _meta_with_quota(0 if rank == 0 else (20 << 30))
+        )
+        _assert_quota_case("terminal_zero_2nd_latches_false", False, False, prev_len)
+        prev_len = len(recorded_allow)
+        mock_post_zero_quota = Mock(return_value=(20 << 30))
+        post_zero_meta = SimpleNamespace(
+            all_rank_num_tokens=[4, 4],
+            kv_cache_manager=SimpleNamespace(impl=SimpleNamespace(get_quota=mock_post_zero_quota)),
+        )
+        stub_model._precompute_engram(1, dummy_h, torch.bfloat16, post_zero_meta)
+        _assert_quota_case("terminal_zero_3rd_cached_false", False, False, prev_len)
+        post_zero_calls = MPI.COMM_WORLD.allgather(mock_post_zero_quota.call_count)
+        assert post_zero_calls == [0, 0], (
+            f"latched-False path unexpectedly called get_quota: {post_zero_calls}"
+        )
+
         # 5. EP=2 NVLink-5 P2P AllGather vs NCCL allgather: 100% bitwise exact across shapes.
         ag_cases = [
             ([3000, 3000], 24),
@@ -1843,8 +1870,14 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
             actual = ep2_ctx_p2p.ep2_allgather_dim0_p2p(
                 local_t, mapping, sizes, "engram_hash_ag_test", 16 * 1024 * 1024
             )
-            assert actual is not None
-            assert torch.equal(actual, expected), f"EP2 P2P AllGather mismatch for sizes={sizes}"
+            if actual is None:
+                ag_err = f"rank {rank}: EP2 P2P AllGather returned None for sizes={sizes}"
+            elif not torch.equal(actual, expected):
+                ag_err = f"rank {rank}: EP2 P2P AllGather mismatch for sizes={sizes}"
+            else:
+                ag_err = None
+            ag_errs = [e for e in MPI.COMM_WORLD.allgather(ag_err) if e is not None]
+            assert not ag_errs, ag_errs
 
         # 6. Fused EngramLookupDirectP2P vs packed lookup + NCCL alltoallv_tokens (MXFP4 & MXFP8)
         #    plus M476 multi-stream decoupled-epoch stress with distinct payloads per step.
@@ -2087,6 +2120,7 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         ch_w.state[1] = 0
         ch_w.host_epoch = 0xFFFFFFFE
         ch_w.wait_host_epoch = 0xFFFFFFFE
+        ch_w.rel_host_epoch = 0xFFFFFFFE
 
         wrap_tbl = staged_engram.multi_head_embedding
         wrap_w, wrap_sc = wrap_tbl.storage()
@@ -2183,6 +2217,11 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         main_s.wait_event(wrap_ev2)
         slot1_after = ep2_ctx_p2p.ep2_engram_direct_wait(info_ep_1, device, auto_ack=False).clone()
         ep2_ctx_p2p.ep2_engram_direct_release(info_ep_1, device)
+        dup_rel_caught = False
+        try:
+            ep2_ctx_p2p.ep2_engram_direct_release(info_ep_1, device)
+        except RuntimeError as exc:
+            dup_rel_caught = "release epoch mismatch" in str(exc)
         torch.cuda.synchronize()
 
         wrap_err: str | None = None
@@ -2193,6 +2232,8 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
             )
         elif not unblocked_by_slot1_only:
             wrap_err = f"rank {rank}: releasing slot 1 credit alone did not unblock epoch 1"
+        elif not dup_rel_caught:
+            wrap_err = f"rank {rank}: duplicate release on epoch 1 was not rejected"
         elif not torch.equal(slot1_before, wrap_refs[0]):
             wrap_err = f"rank {rank}: wrapping direct lookup overwrote slot 1 before release"
         elif not torch.equal(slot0_before, wrap_refs[1]):
@@ -2312,6 +2353,76 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         ]
         ep2_ctx_p2p.reset_ep2_p2p_state()
         assert not drop_errs, drop_errs
+
+        # 6e. Aborted-forward recovery regression: when DeepseekV41Model._precompute_engram stages
+        #     a direct-P2P lookup and the forward aborts before project_lookup, _retire_pending_direct_p2p_lookups()
+        #     retires the unconsumed epoch on both ranks so the very next forward succeeds without reset.
+        MPI.COMM_WORLD.Barrier()
+        abort_model = DeepseekV41Model.__new__(DeepseekV41Model)
+        abort_model.model_config = SimpleNamespace(mapping=mapping)
+        abort_model._engram_ep2_p2p_ready = True
+        abort_model._engram_ep2_p2p_active = True
+        abort_model._engram_ep2_p2p_zero_quota_probes = 0
+        abort_model._engram_lookup_ctas = {1: 32}
+        abort_model._use_engram_context_overlap = lambda _meta: True
+        abort_model.layers = {1: SimpleNamespace(engram=staged_engram)}
+        abort_meta = SimpleNamespace(all_rank_num_tokens=[0, 2049])
+
+        # Forward 1: stage direct lookup then abort before project_lookup -> finally retires epoch 1.
+        abort_model._pending_direct_p2p_lookups = []
+        g_ab0 = torch.Generator().manual_seed(5100)
+        ab_h0 = (
+            torch.cat(
+                [
+                    torch.randint(0, n, (2049, 1), dtype=torch.int64, generator=g_ab0)
+                    for n in buckets
+                ],
+                dim=1,
+            ).to(device)
+            if rank == 1
+            else torch.empty((0, num_heads), dtype=torch.int64, device=device)
+        )
+        staged_aborted = abort_model._precompute_engram(1, ab_h0, torch.bfloat16, abort_meta)
+        staged_ok = (
+            getattr(staged_aborted, "direct_p2p_info", None) is not None
+            and len(abort_model._pending_direct_p2p_lookups) == 1
+        )
+        # Simulate forward() finally: retiring the unconsumed direct-P2P lookup.
+        abort_model._retire_pending_direct_p2p_lookups()
+
+        # Forward 2 (NO reset_ep2_p2p_state): must succeed and match NCCL WKV 100% bitwise.
+        abort_model._pending_direct_p2p_lookups = []
+        g_ab1 = torch.Generator().manual_seed(5101)
+        ab_h1 = (
+            torch.cat(
+                [
+                    torch.randint(0, n, (2049, 1), dtype=torch.int64, generator=g_ab1)
+                    for n in buckets
+                ],
+                dim=1,
+            ).to(device)
+            if rank == 1
+            else torch.empty((0, num_heads), dtype=torch.int64, device=device)
+        )
+        assert staged_engram.sync_event is not None
+        staged_ref = staged_engram.precompute_lookup(ab_h1, [0, 2049], max_ctas=32, allow_p2p=False)
+        ref_kv_ab = staged_engram.project_lookup(staged_ref).kv
+        staged_engram.sync_event.synchronize()
+        staged_rec = abort_model._precompute_engram(1, ab_h1, torch.bfloat16, abort_meta)
+        rec_kv_ab = staged_engram.project_lookup(staged_rec).kv
+        staged_engram.sync_event.synchronize()
+        abort_model._pending_direct_p2p_lookups = None
+        torch.cuda.synchronize()
+
+        ab_err: str | None = None
+        if not staged_ok:
+            ab_err = f"rank {rank}: aborted forward did not track staged direct-P2P lookup"
+        elif getattr(staged_rec, "direct_p2p_info", None) is None:
+            ab_err = f"rank {rank}: post-abort forward did not use direct P2P"
+        elif not torch.equal(rec_kv_ab, ref_kv_ab):
+            ab_err = f"rank {rank}: post-abort direct P2P WKV mismatch"
+        ab_errs = [e for e in MPI.COMM_WORLD.allgather(ab_err) if e is not None]
+        assert not ab_errs, ab_errs
 
         # 7. SM103 256-bit EngramAdpExchange at dim=256, capacity=2048 (row 2047 boundary).
         exchange = adp_exchange.EngramAdpExchange.create(
