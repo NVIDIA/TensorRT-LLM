@@ -288,6 +288,32 @@ def test_failed_recovery_cannot_be_retried(monkeypatch: pytest.MonkeyPatch, fail
 
 
 @pytest.mark.parametrize("protocol", ["gather", "reduce_scatter"])
+def test_tp_close_release_fence_failure_requires_restart(monkeypatch, protocol):
+    workspace, ce = _workspace()
+    tp, state = _tp_with_workspace(monkeypatch, protocol, workspace)
+    workspace._reserve(512, 2, 1)
+    attempts = []
+
+    def failed_release():
+        # Model the shared pool clearing its allocation in the fence's finally block.
+        ce.pool.layout = None
+        ce.pool.released = True
+        attempts.append("release")
+        raise RuntimeError("release fence failed")
+
+    monkeypatch.setattr(ce.pool, "release", failed_release)
+    with pytest.raises(ws.CeRestartRequiredError, match="release fence failed"):
+        tp.close()
+    assert not workspace._closed and not state._closed
+    assert type(state).get(state.group_name) is state
+    assert (tp._ce_state if protocol == "gather" else tp._rs_state) is state
+    for retry in (tp.close, workspace.drain, lambda: workspace._reserve(512, 2, 1)):
+        with pytest.raises(ws.CeRestartRequiredError, match="release fence failed"):
+            retry()
+    assert attempts == ["release"]
+
+
+@pytest.mark.parametrize("protocol", ["gather", "reduce_scatter"])
 def test_tp_close_retries_refused_release(monkeypatch: pytest.MonkeyPatch, protocol: str):
     workspace, ce = _workspace()
     tp, state = _tp_with_workspace(monkeypatch, protocol, workspace)
@@ -346,6 +372,7 @@ def test_model_checks_recovery_before_cached_graph_replay(
     )
     BasePipeline._setup_cuda_graphs(pipeline)
     runner = pipeline._cuda_graph_runners["transformer"]
+    assert runner._capture_guard == model.sharder.graph_capture
     tensor, static = torch.ones(4), torch.zeros(4)
     key = runner.get_graph_key(tensor)
     runner.graphs[key] = SimpleNamespace(replay=lambda: ce.events.append("replay"))
@@ -380,7 +407,19 @@ def test_model_checks_recovery_before_cached_graph_replay(
 
 
 @pytest.mark.parametrize("blockwise", [False, True])
-@pytest.mark.parametrize("failure_at", ["copy", "submit", "interrupt"])
+@pytest.mark.parametrize(
+    "failure_at",
+    [
+        "capture_setup",
+        "capture_uninitialized",
+        "capture_init",
+        "capture_exit",
+        "first_submit",
+        "copy",
+        "submit",
+        "interrupt",
+    ],
+)
 def test_graph_submission_failure_requires_restart(monkeypatch, blockwise, failure_at):
     from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
         CUDAGraphRunner,
@@ -396,13 +435,20 @@ def test_graph_submission_failure_requires_restart(monkeypatch, blockwise, failu
     if blockwise:
         model = torch.nn.Module()
         model.blocks = torch.nn.ModuleList([torch.nn.Identity()])
-        model.sharder = SimpleNamespace(graph_replay=tp.graph_replay)
+        model.sharder = SimpleNamespace(
+            graph_replay=tp.graph_replay, graph_capture=tp.graph_capture
+        )
         runner = wrap_blocks_with_cuda_graphs(model, ["blocks"])["transformer.blocks.0"]
         forward = model.blocks[0]
     else:
         runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
-        forward = runner.wrap(lambda x: x, replay_guard=tp.graph_replay)
-    failing = False
+        forward = runner.wrap(
+            lambda x: x, replay_guard=tp.graph_replay, capture_guard=tp.graph_capture
+        )
+    first_capture = failure_at.startswith("capture_") or failure_at == "first_submit"
+    if failure_at in ("capture_init", "capture_uninitialized"):
+        tp._ce_state.transport = tp._rs_state.transport = None
+    failing = first_capture
     error = (
         KeyboardInterrupt("submission interrupted")
         if failure_at == "interrupt"
@@ -415,12 +461,39 @@ def test_graph_submission_failure_requires_restart(monkeypatch, blockwise, failu
         ce.events.append("replay")
 
     def capture(key, fn, args, kwargs):
+        if failure_at == "capture_uninitialized":
+            raise error
+        # Capture warmup can initialize CE and must still allow eager host agreement.
+        tp._ce_state.transport = workspace
+        tp._rs_state.transport = rs_workspace
+        workspace.drain()
+        rs_workspace.drain()
+        if failure_at == "capture_setup":
+            raise error
+        workspace._captured = rs_workspace._captured = True
         runner.graphs[key] = SimpleNamespace(replay=submit)
         runner.static_inputs[key] = ([torch.zeros_like(args[0])], {})
         runner.graph_outputs[key] = runner.static_inputs[key][0][0]
+        if failure_at in ("capture_init", "capture_exit"):
+            raise error
         return runner.replay(key, args, kwargs)
 
     monkeypatch.setattr(runner, "capture", capture)
+    if first_capture:
+        with pytest.raises(ws.CeRestartRequiredError, match="graph .*submission"):
+            forward(torch.ones(4))
+        if failure_at == "capture_uninitialized":
+            assert tp._ce_state.transport is tp._rs_state.transport is None
+            assert "replay" not in ce.events
+            return
+        for current in (workspace, rs_workspace):
+            assert current._replays == 0 and not current._replay_pending
+            with pytest.raises(ws.CeRestartRequiredError):
+                current.drain()
+            with pytest.raises(ws.CeRestartRequiredError):
+                current.close()
+        assert "replay" not in ce.events
+        return
     forward(torch.ones(4))
     submitted = workspace._replays
     assert submitted == rs_workspace._replays == ce.events.count("replay") > 0

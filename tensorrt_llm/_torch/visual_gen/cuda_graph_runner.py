@@ -140,6 +140,7 @@ class CUDAGraphRunner:
         self._extra_key_fns: Dict[str, ExtraKeyFn] = {}
         self._extra_key_capture_limits: Dict[str, int] = {}
         self._replay_guard: ReplayGuard = contextlib.nullcontext
+        self._capture_guard: ReplayGuard = contextlib.nullcontext
 
         self.graphs: Dict[KeyType, torch.cuda.CUDAGraph] = {}
         self.graph_outputs: Dict[KeyType, Any] = {}  # weak refs
@@ -304,7 +305,13 @@ class CUDAGraphRunner:
         self.graphs[key].replay()
         return self.graph_outputs[key]
 
-    def wrap(self, fn, *, replay_guard: Optional[ReplayGuard] = None):
+    def wrap(
+        self,
+        fn,
+        *,
+        replay_guard: Optional[ReplayGuard] = None,
+        capture_guard: Optional[ReplayGuard] = None,
+    ):
         """Wrap a callable with CUDA graph capture/replay.
 
         Returns a drop-in replacement that:
@@ -314,6 +321,7 @@ class CUDAGraphRunner:
         """
 
         self._replay_guard = replay_guard or contextlib.nullcontext
+        self._capture_guard = capture_guard or contextlib.nullcontext
 
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
@@ -325,8 +333,9 @@ class CUDAGraphRunner:
             if key not in self.graphs:
                 if not self.allow_capture or not self._within_capture_limits(key):
                     return fn(*args, **kwargs)
-                self.capture(key, fn, args, kwargs)
-                return self.replay(key, args, kwargs)
+                with self._capture_guard():
+                    self.capture(key, fn, args, kwargs)
+                    return self.replay(key, args, kwargs)
             else:
                 return self.replay(key, args, kwargs)
 
@@ -571,8 +580,15 @@ class BlockCUDAGraphRunner(CUDAGraphRunner):
         self._eager_keys.clear()
         self._eager_keys_capped = False
 
-    def wrap(self, fn, *, replay_guard: Optional[ReplayGuard] = None):
+    def wrap(
+        self,
+        fn,
+        *,
+        replay_guard: Optional[ReplayGuard] = None,
+        capture_guard: Optional[ReplayGuard] = None,
+    ):
         self._replay_guard = replay_guard or contextlib.nullcontext
+        self._capture_guard = capture_guard or contextlib.nullcontext
 
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
@@ -649,7 +665,8 @@ class BlockCUDAGraphRunner(CUDAGraphRunner):
                     bound = inspect.BoundArguments(self._signature, tree_unflatten(rebuilt, spec))
                     return fn(*bound.args, **bound.kwargs)
 
-                return self.capture(key, call_with_tensors, tensors, {})
+                with self._capture_guard():
+                    return self.capture(key, call_with_tensors, tensors, {})
             call = self._forward_context.current()
             if call is not None:
                 call.replayed = True
@@ -696,6 +713,7 @@ def wrap_blocks_with_cuda_graphs(
             block.forward = runner.wrap(
                 block.forward,
                 replay_guard=getattr(getattr(model, "sharder", None), "graph_replay", None),
+                capture_guard=getattr(getattr(model, "sharder", None), "graph_capture", None),
             )
             runners[runner_name] = runner
     return runners
