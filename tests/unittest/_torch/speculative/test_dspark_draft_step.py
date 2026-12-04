@@ -92,6 +92,7 @@ def _accept(gen, gens, draft_len):
         dspark_generation_prepare,
         dspark_strict_accept,
     )
+    from tensorrt_llm._torch.speculative.dspark_backfill_inputs import main_kv_backfill_inputs
 
     width, num_slots, cap = draft_len + 1, gens + 8, 4096
     scratch, rows = num_slots - 1, gens * width
@@ -107,6 +108,9 @@ def _accept(gen, gens, draft_len):
         torch.randint(0, WINDOW + 1, (num_slots,), device="cuda", generator=gen),
         torch.rand(num_slots, device="cuda", generator=gen) < 0.5,
     )
+    # Request 1 accepts two frames, so its proposal position hits the cap.
+    state[0][slots[1]] = cap - 1
+    state[2][slots[1]] = True
     positions = torch.randint(0, cap + 10, (rows,), dtype=torch.int32, device="cuda", generator=gen)
     two, one = [t.clone() for t in state], [t.clone() for t in state]
     common = dict(gen_start=0, num_rows=rows, scratch_slot=scratch, window=WINDOW, position_cap=cap)
@@ -127,6 +131,10 @@ def _accept(gen, gens, draft_len):
     for g, w in zip(one, two):
         g[scratch] = w[scratch]
         assert torch.equal(g, w)
+    _, counts, _, _, starts, _, _, interim_pos, _ = got
+    frames, valid = main_kv_backfill_inputs(interim_pos[:, 0], counts, width)
+    assert starts[1] == cap
+    assert frames[1][valid[1]].tolist() == [cap, cap + 1]
     return got[3]
 
 

@@ -55,7 +55,8 @@ async def test_service_discovery(model_name, disagg_server_config,
         gen_worker1 = run_gen_worker(model_name, worker_config, work_dir)
         disagg_server = run_disagg_server(disagg_server_config, work_dir,
                                           disagg_port)
-        await wait_for_disagg_server_ready(disagg_port)
+        await wait_for_disagg_server_ready(
+            disagg_port, processes=[ctx_worker1, gen_worker1, disagg_server])
         verify_cluster_info(True, 1, 1, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",
@@ -105,7 +106,12 @@ async def test_minimal_instances(model_name, disagg_server_config,
 
         ctx_worker2 = run_ctx_worker(model_name, worker_config, work_dir)
         gen_worker2 = run_gen_worker(model_name, worker_config, work_dir)
-        await wait_for_disagg_server_ready(disagg_port)
+        await wait_for_disagg_server_ready(disagg_port,
+                                           processes=[
+                                               ctx_worker1, ctx_worker2,
+                                               gen_worker1, gen_worker2,
+                                               disagg_server
+                                           ])
         verify_cluster_info(True, 2, 2, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",
@@ -141,7 +147,8 @@ async def test_worker_restart(model_name, disagg_server_config, worker_config,
                                      device=1)
         disagg_server = run_disagg_server(disagg_server_config, work_dir,
                                           disagg_port)
-        await wait_for_disagg_server_ready(disagg_port)
+        await wait_for_disagg_server_ready(
+            disagg_port, processes=[ctx_worker1, gen_worker1, disagg_server])
         verify_cluster_info(True, 1, 1, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",
@@ -238,7 +245,8 @@ async def test_disagg_server_restart(model_name, disagg_server_config,
         gen_worker1 = run_gen_worker(model_name, worker_config, work_dir)
         disagg_server = run_disagg_server(disagg_server_config, work_dir,
                                           disagg_port)
-        await wait_for_disagg_server_ready(disagg_port)
+        await wait_for_disagg_server_ready(
+            disagg_port, processes=[ctx_worker1, gen_worker1, disagg_server])
         verify_cluster_info(True, 1, 1, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",
@@ -262,7 +270,8 @@ async def test_disagg_server_restart(model_name, disagg_server_config,
         # restart disagg server, the request should succeed
         disagg_server = run_disagg_server(disagg_server_config, work_dir,
                                           disagg_port)
-        await wait_for_disagg_server_ready(disagg_port)
+        await wait_for_disagg_server_ready(
+            disagg_port, processes=[ctx_worker1, gen_worker1, disagg_server])
         verify_cluster_info(True, 1, 1, port=disagg_port)
         response = request_completion(model_name,
                                       "Hello, my name is",
