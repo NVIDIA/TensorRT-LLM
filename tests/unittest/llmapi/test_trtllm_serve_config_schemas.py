@@ -430,6 +430,11 @@ _COLD_PAGE_FORMAT_CASES = [
                     "quant_attention_config": {
                         "algorithm": "deco_attention",
                         "v_dtype": "nvfp4",
+                        "q_channels": 48,
+                        "k_channels": 16,
+                        "basis": "separate",
+                        "q_sample_rate": 0.01,
+                        "min_sample_rows": 128,
                     },
                 }
             },
@@ -466,6 +471,25 @@ _COLD_PAGE_FORMAT_CASES = [
                     "quant_attention_config": {"algorithm": "vc_attention", "v_block_size": 1}
                 }
             },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {
+                "attention_config": {
+                    "quant_attention_config": {"algorithm": "deco_attention", "q_channels": 40}
+                }
+            },
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"q_channels": 32}}},
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"attention_config": {"quant_attention_config": {"deco_attention": True}}},
             False,
         ),
         (
@@ -738,6 +762,77 @@ def test_config_validation(
 ) -> None:
     errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
     assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    ("knobs", "valid"),
+    [
+        ({"basis": "separate"}, True),
+        ({"visual_weight": 0}, True),
+        ({"visual_weight": 1, "v_dtype": "nvfp4"}, True),
+        ({"visual_weight": 0.25, "basis": "shared"}, True),
+        ({"visual_weight": -0.1}, False),
+        ({"visual_weight": 1.1}, False),
+        ({"visual_weight": None}, False),
+        ({"visual_weight": True}, False),
+        ({"visual_weight": "0.7"}, False),
+        ({"basis": None}, False),
+        ({"v_dtype": None, "min_sample_rows": None}, True),
+        ({"v_dtype": "fp8", "min_sample_rows": 64}, True),
+        ({"v_dtype": "auto"}, False),
+        ({"min_sample_rows": 0}, False),
+        ({"min_sample_rows": True}, False),
+        ({"min_sample_rows": "1024"}, False),
+        ({"q_sample_rate": True}, False),
+        ({"k_sample_rate": "0.5"}, False),
+        ({"q_channels": False}, False),
+        ({"k_channels": "16"}, False),
+        ({"q_channels": 16.0, "min_sample_rows": 1024.0}, True),
+        ({"q_channels": 16, "k_channels": 112}, True),
+        ({"q_channels": 16, "k_channels": 128}, False),
+        ({"q_channels": 0, "k_channels": 128}, True),
+        ({"q_channels": 64}, True),
+        ({"q_channels": None, "k_channels": 64}, True),
+        ({"q_channels": 80, "k_channels": None}, False),
+        ({"k_channels": 80}, False),
+    ],
+)
+def test_visual_gen_deco_schema_matches_runtime(
+    schemas: dict[str, dict], knobs: dict, valid: bool, tmp_path: Path
+) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.visual_gen.args import VisualGenArgs
+
+    recipe = {"algorithm": "deco_attention", **knobs}
+    config = {"attention_config": {"backend": "CUTEDSL", "quant_attention_config": recipe}}
+    yaml_file = tmp_path / "config.yml"
+    yaml_file.write_text(yaml.safe_dump(config))
+    assert Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).is_valid(config) is valid
+    if valid:
+        assert VisualGenArgs.from_yaml(yaml_file) == VisualGenArgs.model_validate(config)
+    else:
+        with pytest.raises(ValidationError):
+            VisualGenArgs.from_yaml(yaml_file)
+        with pytest.raises(ValidationError):
+            VisualGenArgs.model_validate(config)
+
+
+def test_visual_gen_deco_schema_defaults(schemas: dict[str, dict]) -> None:
+    from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
+
+    definition = schemas[generator.VISUAL_GEN_SCHEMA]["$defs"][DeCoQuantAttentionConfig.__name__]
+    runtime = DeCoQuantAttentionConfig()
+    for field, expected in {
+        "v_dtype": "fp8",
+        "basis": "shared",
+        "visual_weight": 0.7,
+        "q_sample_rate": 1 / 64,
+        "k_sample_rate": 1 / 64,
+        "min_sample_rows": 1024,
+    }.items():
+        default = definition["properties"][field]["default"]
+        assert default == getattr(runtime, field) == expected, field
 
 
 @pytest.mark.parametrize(
