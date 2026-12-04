@@ -140,12 +140,11 @@ _STEP_CHARS = 4096
 # How much of a model-written payload a log line quotes.
 _LOGGED_CHARS = 200
 
-#: How much text one response may parse again, in characters, after malformed payloads that a
-#: later `<|end_message|>` shows to end at their first one.
-INKLING_MAX_REPARSE_CHARS = 1 << 20
-
-# A JSON string's escape, or a character that opens or closes a string, an object or an array.
-_JSON_LEX_RE = re.compile(r'\\.|[\\"{}\[\]]', re.DOTALL)
+# Inside a JSON string: an escape, or the quote that closes the string.
+_JSON_STRING_LEX_RE = re.compile(r'\\.|["\\]', re.DOTALL)
+# Outside one: a character that opens a string, opens or closes an object or an array, or cannot
+# appear there: a backslash, or the `<` that starts every control token.
+_JSON_LEX_RE = re.compile(r'[\\"{}\[\]<]')
 _END_MESSAGE_RE = re.compile(re.escape(INKLING_END_MESSAGE))
 
 
@@ -155,18 +154,21 @@ class InklingInvocation:
     The invocation ends at the first `<|end_message|>` after which its payload is a complete JSON
     value; the payload is then `complete`. An `<|end_message|>` inside a JSON string is text of the
     payload. One outside a string where the payload is not complete JSON, such as after an object
-    that misses its closing brace, shows that the payload can never become valid JSON. Such a
-    payload ends at its first `<|end_message|>`, as the checkpoint's `response_template` ends every
-    invocation, and the text after that token is output again. When a later `<|end_message|>` shows
-    it, that text is parsed again: `reparse_budget` bounds how much of it the response may still
-    parse again. Past it, such a payload reads on to the end of the output, as if inside a string.
+    that misses its closing brace, shows that the payload can never become valid JSON, as does any
+    `<` outside a string: it starts every control token and has no place in JSON there. So do a
+    backslash there and a closing bracket with none open. Such a payload ends at its first
+    `<|end_message|>`, as the checkpoint's `response_template` ends every invocation, and the text
+    after that token is output again. A payload that quotes `<|end_message|>` in a string is thus
+    known to be malformed by the first control token after that string, and the text parsed again
+    stays within about twice the output.
 
     When the output ends with the invocation open, its payload is complete if it is JSON, before a
     final `<|content_model_end_sampling|>` or without one. Otherwise every `<|end_message|>` it
     holds was inside a string. When generation ended with `<|content_model_end_sampling|>`, the
     payload then ends at its first `<|end_message|>` with `fallback`, and the rest is output again.
-    In output cut off without that token, the payload stays unfinished and nothing after its marker
-    is output: argument text that quotes framing cannot become the answer.
+    In output cut off without that token, a payload that is still valid JSON so far stays
+    unfinished and nothing after its marker is output: argument text that quotes framing cannot
+    become the answer.
 
     The text cannot settle three cases, and the parsers get no token ids that would: a payload that
     quotes framing and then turns out malformed (a missing brace, an invalid escape in an unescaped
@@ -174,13 +176,13 @@ class InklingInvocation:
     `<|content_model_end_sampling|>` that ends generation reads as the end of the output; and
     answer text after a call the model ended inside a string can complete that call.
 
-    Only the characters that open or close strings, objects and arrays are read until an
-    `<|end_message|>` could end the payload, so a payload is parsed as JSON at most twice: at that
+    Inside a string only escapes and the closing quote are read, and outside one only the
+    characters that open or close strings, objects and arrays or that doom the payload, until an
+    `<|end_message|>` could end the payload. A payload is so parsed as JSON at most twice: at that
     `<|end_message|>`, and when the output ends with it open.
     """
 
-    def __init__(self, reparse_budget: int = INKLING_MAX_REPARSE_CHARS) -> None:
-        self._reparse_budget = reparse_budget
+    def __init__(self) -> None:
         self._parts: list[str] = []
         self._length = 0
         # The end of the fed text, held back while it may grow into an `<|end_message|>`.
@@ -198,8 +200,6 @@ class InklingInvocation:
         self.end_marker = ""
         #: The payload up to `end` is complete JSON.
         self.complete = False
-        #: How much of the text after `end` was read already and is parsed again.
-        self.reparsed = 0
 
     @property
     def text(self) -> str:
@@ -270,10 +270,6 @@ class InklingInvocation:
                 return True
             self._doomed = True
         if self._doomed:
-            if offset > self._first_end and self._reparse_budget <= 0:
-                # Past the response's budget: read on, as if inside a string; `finish` decides.
-                return False
-            self.reparsed = offset - self._first_end
             self._end(self._first_end, INKLING_END_MESSAGE, complete=False)
             return True
         return False
@@ -284,11 +280,15 @@ class InklingInvocation:
     def _lex(self, segment: str) -> None:
         if self._doomed or not segment:
             return
-        start = 0
+        pos = 0
         if self._pending_escape:
             self._pending_escape = False
-            start = 1
-        for match in _JSON_LEX_RE.finditer(segment, start):
+            pos = 1
+        while True:
+            match = (_JSON_STRING_LEX_RE if self._in_string else _JSON_LEX_RE).search(segment, pos)
+            if match is None:
+                return
+            pos = match.end()
             char = match.group()
             if self._in_string:
                 if char == '"':
@@ -303,7 +303,7 @@ class InklingInvocation:
             elif char in "}]" and self._depth > 0:
                 self._depth -= 1
             else:
-                # A backslash outside a string, or a closing bracket with none open.
+                # A backslash or a `<` outside a string, or a closing bracket with none open.
                 self._doomed = True
                 return
 
@@ -385,11 +385,9 @@ class InklingReasoningParser(BaseReasoningParser):
         self._header_parts: list[str] = []
         # Text held back while a later delta may still turn it into a control token.
         self._buffer = ""
-        # The open JSON tool invocation, the framing it is replayed with, and how much text the
-        # response may still parse again after malformed payloads (`InklingInvocation`).
+        # The open JSON tool invocation and the framing it is replayed with.
         self._invocation: Optional[InklingInvocation] = None
         self._invocation_head = ""
-        self._reparse_budget = INKLING_MAX_REPARSE_CHARS
         # The last characters of each channel's text, tool framing aside, and whether a block
         # opened since: its first text is kept apart from the start of a control token there.
         self._tails = {"content": "", "reasoning": ""}
@@ -498,7 +496,6 @@ class InklingReasoningParser(BaseReasoningParser):
         self._invocation = None
         head, self._invocation_head = self._invocation_head, ""
         self._kind = "between"
-        self._reparse_budget -= invocation.reparsed
         if invocation.end is None:
             logger.warning(
                 "Dropping an Inkling tool call that the output leaves unfinished: "
@@ -548,7 +545,7 @@ class InklingReasoningParser(BaseReasoningParser):
                 self._kind, self._header_parts = "between", []
             return
         if kind == "tool":
-            self._invocation = InklingInvocation(self._reparse_budget)
+            self._invocation = InklingInvocation()
             self._invocation_head = "".join(self._header_parts) + token
         self._kind, self._header_parts = kind, []
         self._opened = kind in ("content", "reasoning")

@@ -1850,8 +1850,20 @@ def test_inkling_reasoning_parser_reparses_malformed_calls_in_linear_time():
             f'"{INK_EM}')
     parser = ReasoningParserFactory.create_reasoning_parser("inkling")
     began = time.perf_counter()
-    parser.parse(text)
+    result = parser.parse(text)
     assert time.perf_counter() - began < 3.0
+    assert result.content == ""
+
+
+@pytest.mark.parametrize("copies", [182, 4000])
+def test_inkling_reasoning_parser_keeps_the_answer_after_calls_quoting_end_tokens(
+        copies: int):
+    """Each such call is dropped at the control token after its closing quote."""
+    call = f'{INK_MM}g{INK_IT}{{"name":"g","args":{{"v":1}}}}{INK_EM}'
+    text = (f'{INK_MM}f{INK_IT}"{INK_EM}"' * copies + call +
+            f"{INK_MM}{INK_CT}The answer{INK_EM}{INK_END}")
+    parser = ReasoningParserFactory.create_reasoning_parser("inkling")
+    assert parser.parse(text).content == call + "The answer"
 
 
 def test_inkling_reasoning_parser_streams_a_long_header_in_linear_time():

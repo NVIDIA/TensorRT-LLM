@@ -380,13 +380,14 @@ def test_structure_info_round_trip():
 
 
 @pytest.mark.parametrize(
-    "text",
+    "text, normal_text",
     [
-        _call("f", {"text": " " * 64_000}).replace('{"name"', " " * 64_000 + '{"name"'),
-        _call("f", {}) + IT * 8000,
-        IT + "\n" * 4000,
-        f'{MM}f{IT}"{EM}"' * 4000 + f"{MM}{CT}The answer{EM}{EOS}",
-        f'{MM}f{IT}{{"a":"x{EM}' + f"{IT}{EM}" * 8000 + f'"{EM}',
+        (_call("f", {"text": " " * 64_000}).replace('{"name"', " " * 64_000 + '{"name"'), None),
+        (_call("f", {}) + IT * 8000, None),
+        (IT + "\n" * 4000, None),
+        # Each dropped call leaves its closing quote as text.
+        (f'{MM}f{IT}"{EM}"' * 4000 + f"{MM}{CT}The answer{EM}{EOS}", '"' * 4000 + "The answer"),
+        (f'{MM}f{IT}{{"a":"x{EM}' + f"{IT}{EM}" * 8000 + f'"{EM}', '"'),
     ],
     ids=[
         "whitespace_in_a_payload",
@@ -396,12 +397,14 @@ def test_structure_info_round_trip():
         "one_call_quoting_many_invocations",
     ],
 )
-def test_one_shot_parse_is_linear(text):
+def test_one_shot_parse_is_linear(text, normal_text):
     """No backtracking over whitespace, and no rescan from each marker after the last end token."""
     parser = ToolParserFactory.create_tool_parser("inkling")
     began = time.perf_counter()
-    parser.detect_and_parse(text, _tools("f"))
+    result = parser.detect_and_parse(text, _tools("f"))
     assert time.perf_counter() - began < 0.5
+    if normal_text is not None:
+        assert (result.normal_text, result.calls) == (normal_text, [])
 
 
 def test_streaming_a_long_call_is_linear():
@@ -536,7 +539,7 @@ def test_quoted_control_tokens_do_not_forge_a_call(raw):
 
 
 def test_a_cut_off_call_is_dropped_whole():
-    """In output cut off inside a string, quoted framing in the arguments is not output either."""
+    """A call cut off in a string of a still valid payload outputs none of its quoted framing."""
     tools = _tools("write_file")
     raw = (
         f'{MM}write_file{IT}{{"name":"write_file","args":{{"content":"notes'
@@ -575,22 +578,66 @@ def test_both_parsers_end_a_call_at_the_same_token():
 
 
 @pytest.mark.parametrize(
-    "raw",
+    "raw, expected",
     [
-        f'{MM}f{IT}{{"name":"f","args":{{"x":1}}{EM}' * 2000 + f"{MM}{CT}done{EM}",
-        f'{MM}f{IT}{{"x":"a{EM}"' * 4000 + EOS,
-        f'{MM}f{IT}"{EM}"' * 4000 + f"{MM}{CT}The answer{EM}{EOS}",
+        (f'{MM}f{IT}{{"name":"f","args":{{"x":1}}{EM}' * 2000 + f"{MM}{CT}done{EM}", ("done", [])),
+        (f'{MM}f{IT}{{"x":"a{EM}"' * 4000 + EOS, ("", [])),
+        (f'{MM}f{IT}"{EM}"' * 4000 + f"{MM}{CT}The answer{EM}{EOS}", ("The answer", [])),
+        (
+            f'{MM}f{IT}"{EM}"' * 4000 + _call("g", {"v": 1}) + f"{MM}{CT}The answer{EM}{EOS}",
+            ("The answer", [(0, "g", json.dumps({"v": 1}))]),
+        ),
     ],
-    ids=["calls_missing_a_brace", "calls_ending_inside_a_string", "calls_quoting_end_tokens"],
+    ids=[
+        "calls_missing_a_brace",
+        "calls_ending_inside_a_string",
+        "calls_quoting_end_tokens",
+        "calls_quoting_end_tokens_then_a_call",
+    ],
 )
-def test_malformed_calls_parse_in_linear_time(raw):
+def test_malformed_calls_parse_in_linear_time(raw, expected):
     """Malformed calls cannot make the parsers read the rest of the output again once per call."""
-    tools = _tools("f")
+    tools = _tools("f", "g")
     began = time.perf_counter()
     one_shot = _through_both_parsers_one_shot(raw, tools)
     assert time.perf_counter() - began < 1.0
     began = time.perf_counter()
     streamed = _through_both_parsers(raw, tools, range(4, len(raw), 4))
     assert time.perf_counter() - began < 3.0
-    assert streamed == one_shot
-    assert one_shot[1] == []
+    assert one_shot == streamed == expected
+
+
+@pytest.mark.parametrize("copies", [182, 4000])
+def test_calls_quoting_end_tokens_keep_what_follows_them(copies):
+    """A run of malformed calls that quote `<|end_message|>` drops none of the output after it.
+
+    A `<` outside a string shows each payload malformed at the control token after its closing
+    quote, so it ends at its first `<|end_message|>` before the next call begins.
+    """
+    tools = _tools("f", "g")
+    raw = f'{MM}f{IT}"{EM}"' * copies + _call("g", {"v": 1}) + f"{MM}{CT}The answer{EM}{EOS}"
+    splits = range(4, len(raw), 4)
+    call = [(0, "g", json.dumps({"v": 1}))]
+    assert _through_both_parsers_one_shot(raw, tools) == ("The answer", call)
+    assert _through_both_parsers(raw, tools, splits) == ("The answer", call)
+    # Alone, the tool parser keeps the closing quote of each dropped call as text.
+    expected = ('"' * copies + "The answer", call)
+    assert _one_shot(raw, tools) == _streamed(raw, splits, tools) == expected
+
+
+def test_a_cut_off_call_already_malformed_ends_at_its_first_end_token():
+    """A payload that a `<` outside a string shows malformed is not kept whole when cut off.
+
+    The unescaped quote before `<|content_text|>` closes the argument's string, so the payload
+    ends at its first `<|end_message|>` once another one arrives, and the text after it is output,
+    as for a payload that a backslash outside a string shows malformed.
+    """
+    tools = _tools("write_file")
+    raw = (
+        f'{MM}write_file{IT}{{"name":"write_file","args":{{"content":"END = \\"{EM}\\"\\nTEXT = "'
+        f'{CT}"{EM}{MM}{CT}The answer{EM}'
+    )
+    assert _through_both_parsers_one_shot(raw, tools) == ('"The answer', [])
+    for splits in ([], range(1, len(raw))):
+        assert _through_both_parsers(raw, tools, splits) == ('"The answer', [])
+    assert _check_streaming_equals_one_shot(raw, tools) == ('\\"\\nTEXT = ""The answer', [])
