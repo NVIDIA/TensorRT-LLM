@@ -172,9 +172,7 @@ def dspark_drafter_mismatch(raw: dict) -> Optional[str]:
         )
     model_type = backbone.get("model_type")
     if model_type != "qwen3":
-        return (
-            f"the Kimi K3.1 DSpark drafter is a Qwen3 backbone (model_type 'qwen3'), got {model_type!r}"
-        )
+        return f"the Kimi K3.1 DSpark drafter is a Qwen3 backbone (model_type 'qwen3'), got {model_type!r}"
     if backbone.get("attention_bias"):
         return "the Kimi K3.1 DSpark drafter's attention projections have no bias (attention_bias false)"
     for field in ("hidden_size", "num_attention_heads", "num_key_value_heads", "num_hidden_layers"):
@@ -182,9 +180,7 @@ def dspark_drafter_mismatch(raw: dict) -> Optional[str]:
             return f"the DSpark drafter's config declares no {field}"
     heads, kv_heads = backbone["num_attention_heads"], backbone["num_key_value_heads"]
     if heads % kv_heads:
-        return (
-            f"the DSpark drafter's {heads} query heads do not group over its {kv_heads} KV heads"
-        )
+        return f"the DSpark drafter's {heads} query heads do not group over its {kv_heads} KV heads"
     markov_rank = int(dspark_head_setting(raw, "markov_rank") or 0)
     head_type = str(dspark_head_setting(raw, "markov_head_type") or "vanilla").lower()
     if markov_rank > 0 and head_type != "vanilla":

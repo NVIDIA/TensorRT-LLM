@@ -33,9 +33,7 @@ def _inputs(seed=0):
     shape = (len(_CTX_LEN), positions, _KV_HEADS, _HEAD_DIM)
     keys = torch.randn(shape, generator=g)
     values = torch.randn(shape, generator=g)
-    query = torch.randn(
-        (len(_CTX_LEN), _BLOCK, _KV_HEADS * _GROUP, _HEAD_DIM), generator=g
-    )
+    query = torch.randn((len(_CTX_LEN), _BLOCK, _KV_HEADS * _GROUP, _HEAD_DIM), generator=g)
     return ctx_len, keys, values, query
 
 
