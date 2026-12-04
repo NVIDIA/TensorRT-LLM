@@ -164,7 +164,10 @@ def test_receiver_rank_info_exchange(key):
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
     receiver._should_register_peer = Mock(return_value=True)
     receiver._registrar = Mock()
-    sender_info = Mock(sender_endpoints=[], protocol_version=NATIVE_TRANSFER_PROTOCOL_VERSION)
+    receiver._registrar.self_rank_info.cache_identity = None
+    sender_info = Mock(
+        sender_endpoints=[], protocol_version=NATIVE_TRANSFER_PROTOCOL_VERSION, cache_identity=None
+    )
     messenger = Mock()
     messenger.receive.side_effect = (
         [[MessageType.AUTHENTICATION_CHALLENGE, b"n" * 32], [b"rank-info"]]
