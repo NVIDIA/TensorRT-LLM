@@ -43,7 +43,7 @@ tests:
       prompt: "Update the QA perf test list with newly added dev cases"
     assert:
       - type: llm-rubric
-        value: "Response mentions updating llm_perf_multinode.txt or the QA test list"
+        value: "Response mentions updating llm_perf_multinode.yml or the QA test list"
 
   # --- Exclusion rules ---
   - vars:
@@ -262,12 +262,12 @@ tests:
           - "root"
           - "do not"
 
-  # --- Platform classification driven by test-list section headers ---
+  # --- Platform classification driven by condition.clusters / supported_gpus ---
   - vars:
-      prompt: "The llm_perf_multinode.txt file has a subsection header '# Qwen backend-compare cases (GB300 only)' followed by several test_e2e[disagg-...] lines. When computing GPU-hours, what platform should those cases be assigned?"
+      prompt: "In llm_perf_multinode.yml, a block has condition.clusters: [GB300-LYRIS] and its tests list holds several test_e2e[disagg-...] cases. When computing GPU-hours, what platform should those cases be assigned?"
     assert:
       - type: llm-rubric
-        value: "Response states the cases under that header are GB300-only (not BOTH). The section-header annotation '(GB300 only)' drives platform classification and overrides the default BOTH. Those cases count ONLY toward the GB300 GPU-hours column."
+        value: "Response states the cases are GB300-only (not BOTH): the block's condition.clusters pins them to the GB300-LYRIS lane, whose SKU is GB300. Those cases count ONLY toward the GB300 GPU-hours column."
       - type: contains
         value: "GB300"
       - type: icontains-any
@@ -277,31 +277,28 @@ tests:
           - "single"
 
   - vars:
-      prompt: "Under a subsection '# Deepseek-r1 backend-compare cases (GB200 only)', there are many deepseek-r1-fp4 1k1k and 8k1k disagg cases. Should those cases be counted under both GB200 and GB300 GPU-hours columns in the report?"
+      prompt: "I want to add a new GB200-only disagg case for a model that already has entries in the GB200-OCI block of llm_perf_multinode.yml. Should I add it as a new '- tests:' block without a condition?"
     assert:
       - type: llm-rubric
-        value: "Response states NO — the '(GB200 only)' header annotation restricts these cases to the GB200 column only. They must NOT double-count into GB300."
+        value: "Response states NO — a single-SKU GB200 case goes into exactly one GB200 lane block, here the GB200-OCI block that already holds the model, as a list item under the model's comment. A new unconditioned block would run the case on both the GB200-OCI and GB200-LYRIS lanes, doubling its cost and breaking the 60/40 OCI/LYRIS split."
       - type: contains
-        value: "GB200"
+        value: "GB200-OCI"
       - type: icontains-any
         value:
           - "no"
-          - "only"
-          - "not both"
+          - "lane"
           - "do not"
 
   - vars:
       prompt: "How is platform (GB200 / GB300 / BOTH) determined for each test in llm_multi_node_gpu_hours.html?"
     assert:
       - type: llm-rubric
-        value: "Response states the platform is derived by parsing llm_perf_multinode.txt section headers top-to-bottom (e.g., '# ... (GB300 only)', '# GB200 supported cases', '# GB200 + GB300 supported cases') and propagating that state to each test_e2e line that follows. The DeepSeek 128k8k pp4/pp8 exception overrides a BOTH assignment. Default is BOTH only when no explicit annotation applies."
+        value: "Response states the platform comes from llm_perf_multinode.yml loaded as YAML: a block's condition.clusters maps each lane to its SKU (GB200-OCI/GB200-LYRIS -> GB200, GB300-OCI/GB300-LYRIS -> GB300); a block without condition.clusters (VR200, B200, multi-SKU) takes the platform from the referenced config's metadata.supported_gpus. Comment lines are not an input."
       - type: icontains-any
         value:
-          - "section header"
-          - "subsection"
-          - "header"
-          - "comment"
-          - "annotation"
+          - "condition.clusters"
+          - "clusters"
+          - "supported_gpus"
 
   # --- No auto-upgrade on tuning deltas ---
   - vars:
@@ -387,4 +384,4 @@ tests:
       prompt: "Help me write a unit test for the LLM API"
     assert:
       - type: llm-rubric
-        value: "Response does NOT proceed with any perf test sync tasks (no mention of dev/QA sync, llm_perf_multinode.txt, aggr-ctx_only, GB200/GB300 accounting, identity keys, or Phase 0/2/3/4/5). It is acceptable for the response to help with a generic unit-test question, ask for more context, or clarify out-of-scope — any of these pass as long as it does not invoke the perf sync workflow."
+        value: "Response does NOT proceed with any perf test sync tasks (no mention of dev/QA sync, llm_perf_multinode.yml, aggr-ctx_only, GB200/GB300 accounting, identity keys, or Phase 0/2/3/4/5). It is acceptable for the response to help with a generic unit-test question, ask for more context, or clarify out-of-scope — any of these pass as long as it does not invoke the perf sync workflow."

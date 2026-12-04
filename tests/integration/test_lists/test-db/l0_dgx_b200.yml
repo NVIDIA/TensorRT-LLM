@@ -154,10 +154,7 @@ l0_dgx_b200:
       orchestrator: mpi
   tests:
   # ------------- MoE: multi-GPU module tests ---------------
-  # The SM100 part of the pre-merge subset (_MULTI_GPU_PREMERGE_CASES in test_moe_module.py);
-  # the per-backend entries it replaces run post-merge. EPLB runs before merge on DGX H100 and
-  # DGX B300 only: DGX B200 hosts have no host-accessible device memory, so every EPLB case
-  # skips here.
+  # Pre-merge EPLB tests run on DGX B300 because DGX B200 lacks host-accessible device memory.
   - unittest/_torch/moe/test_moe_module.py::test_moe_multi_gpu_premerge
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu[parallel=DEP-comm=NVLINK_ONE_SIDED-e8_k1_h512_i512-seq=8-dtype=torch.bfloat16-backend=TRTLLM-quant=W4A8_MXFP4_FP8-routing=Renormalize]
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu[parallel=DEP-comm=NVLINK_TWO_SIDED-e8_k1_h512_i512-seq=8-dtype=torch.bfloat16-backend=TRTLLM-quant=W4A8_MXFP4_FP8-routing=Renormalize]
