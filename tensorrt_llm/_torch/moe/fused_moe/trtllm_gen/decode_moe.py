@@ -873,9 +873,10 @@ def run_fc1_for_cute_fc2(
     output: Optional[torch.Tensor],
     lamport_out: Optional[torch.Tensor],
     fallback_fc1: Callable[[], List[torch.Tensor]],
+    use_sm103: bool = False,
 ) -> List[torch.Tensor]:
-    """Run native SM103 low-M FC1 when applicable, else invoke ``fallback_fc1``."""
-    if sm103_lowm_fc1_applies(
+    """Run native SM103 low-M FC1 when opted in and applicable, else invoke ``fallback_fc1``."""
+    if use_sm103 and sm103_lowm_fc1_applies(
         args,
         act_type,
         top_k=top_k,
@@ -970,11 +971,12 @@ def run_cute_fc2(
     mx: bool = False,
     valid_intermediate_size: Optional[int] = None,
     record: bool = False,
+    use_sm103: bool = False,
 ) -> List[torch.Tensor]:
-    """Run ``CUTE_FC2`` on FC1 outputs (native SM103 packed-sSFB FC2 on eligible SM103 calls,
-    else CuTe DSL ``moe_lowm_fc2``), bit for bit matching the FC2 cubin of tile K ``cubin_tile_k``
-    (None: 256). Returns the runner's ``do_finalize=False`` triple. ``record`` records the launch
-    for :func:`precedes`."""
+    """Run ``CUTE_FC2`` on FC1 outputs (native SM103 packed-sSFB FC2 when ``use_sm103`` is set
+    and eligible, else CuTe DSL ``moe_lowm_fc2``), bit for bit matching the FC2 cubin of tile K
+    ``cubin_tile_k`` (None: 256). Returns the runner's ``do_finalize=False`` triple. ``record``
+    records the launch for :func:`precedes`."""
     return _run_fc2(
         fc1_outputs,
         args,
@@ -983,7 +985,9 @@ def run_cute_fc2(
         mx=mx,
         valid_intermediate_size=valid_intermediate_size,
         record=record,
-        use_sm103=(not mx and sm103_lowm_fc2_applies(args, fc1_outputs[0], fc1_outputs[1])),
+        use_sm103=(
+            use_sm103 and not mx and sm103_lowm_fc2_applies(args, fc1_outputs[0], fc1_outputs[1])
+        ),
     )
 
 

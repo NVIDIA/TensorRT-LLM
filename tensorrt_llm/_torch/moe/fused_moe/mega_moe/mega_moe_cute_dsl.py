@@ -743,6 +743,12 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             )
         self.apply_router_weight_on_input = apply_router_weight_on_input
 
+        from ..impl_contract import MoEDecodeOptions
+
+        self._sm103_lowm_route_quant = MoEDecodeOptions.of(
+            model_config.extra_attrs
+        ).sm103_lowm_route_quant
+
         # DeepSeek V4 and V4.1 apply routing weights before FC2 input quantization.
         architectures = getattr(model_config.pretrained_config, "architectures", None) or ()
         self.apply_topk_in_fc1 = any(
@@ -1747,6 +1753,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             counters=route_counters,
             mxfp8=None if shared_target is None else shared_target[1:],
             live_row_word=word,
+            native_sm103=self._sm103_lowm_route_quant,
         )
         if shared_target is not None:
             self._shared_quantized = (shared_target[0], x.shape[0])

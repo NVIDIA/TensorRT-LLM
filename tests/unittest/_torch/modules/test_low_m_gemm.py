@@ -738,7 +738,8 @@ def test_shared_expert_piece_stores_the_swiglu(m, monkeypatch):
 
     (w13, s13), (w2, s2) = weight(2 * inter, k), weight(k, inter)
     x = torch.empty(m, k, device="cuda", dtype=torch.bfloat16)
-    fast = m <= 8 and decode_moe.sm103_lowm_moe_supported(x.device)
+    sm103_opt_in = get_sm_version() == 103 and decode_moe.sm103_lowm_moe_supported(x.device)
+    fast = sm103_opt_in and m <= 8
 
     def new_input(scale):
         x.copy_(torch.randn(m, k, device="cuda", generator=g) * scale)
@@ -754,7 +755,7 @@ def test_shared_expert_piece_stores_the_swiglu(m, monkeypatch):
     def no_swiglu(*args, **kwargs):
         raise AssertionError("the shared expert launched the separate SwiGLU")
 
-    def folded():
+    def folded(use_sm103_fast_fc1: bool = False):
         options = []
         fast_calls = []
         orig_fast = getattr(torch.ops.trtllm, "sm103_fast_shared_fc1_swiglu", None)
@@ -772,17 +773,22 @@ def test_shared_expert_piece_stores_the_swiglu(m, monkeypatch):
             patch.setattr(low_m_gemm, "mxfp8_lowm_linear", record_mma_options)
             if orig_fast is not None:
                 patch.setattr(torch.ops.trtllm, "sm103_fast_shared_fc1_swiglu", record_fast)
-            out = full_tp_shared_expert_forward(x, (w13, s13, w2, s2), limit)
-        assert options == ([mma_options] if fast else [mma_options, mma_options])
-        assert len(fast_calls) == int(fast)
+            out = full_tp_shared_expert_forward(
+                x, (w13, s13, w2, s2), limit, use_sm103_fast_fc1=use_sm103_fast_fc1
+            )
+        expect_fast = use_sm103_fast_fc1 and fast
+        assert options == ([mma_options] if expect_fast else [mma_options, mma_options])
+        assert len(fast_calls) == int(expect_fast)
         return out
 
     new_input(2)
-    assert torch.equal(folded(), separate())
+    assert torch.equal(folded(use_sm103_fast_fc1=False), separate())
+    if sm103_opt_in:
+        assert torch.equal(folded(use_sm103_fast_fc1=True), separate())
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out = folded()
+        out = folded(use_sm103_fast_fc1=sm103_opt_in)
     for scale in (1, 4, 8):
         new_input(scale)
         graph.replay()

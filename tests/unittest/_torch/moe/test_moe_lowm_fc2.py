@@ -852,10 +852,67 @@ def test_sm103_lowm_moe_fc1_fc2_frontiers_and_cuda_graph(num_tokens, monkeypatch
             if unrouted:
                 assert torch.all(got[0][unrouted].view(torch.int16) == -1)
 
+    if num_tokens == 48:
+        # DeepSeek-V4.1 declares cute_fc2_rows=16, sm103_lowm_moe_rows=48: m=48 runs native SM103.
+        v41_runner = FP4BlockScaleMoERunner(
+            shape.num_experts, shape.top_k, None, None, shape.inter, 0, shape.local,
+            _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=16, sm103_lowm_moe_rows=48,
+        )  # fmt: skip
+        orig_fc1_48 = torch.ops.trtllm.sm103_lowm_moe_fc1
+        orig_fc2_48 = torch.ops.trtllm.sm103_lowm_moe_fc2
+        seen_48 = [0, 0]
+
+        def _spy_fc1_48(*a, **kw):
+            seen_48[0] += 1
+            return orig_fc1_48(*a, **kw)
+
+        def _spy_fc2_48(*a, **kw):
+            seen_48[1] += 1
+            return orig_fc2_48(*a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc1", _spy_fc1_48)
+            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc2", _spy_fc2_48)
+            got_48 = v41_runner.forward(inputs, tactic=tactic, **table_kwargs)
+        assert seen_48 == [1, 1]
+        _assert_same_table_rows(got_48, expected, table_kwargs, num_tokens, shape.top_k)
+
     if num_tokens == 6:
+        from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoEDecodeOptions
+
+        # Default MoEDecodeOptions keeps every SM103 native path off.
+        stock_opts = MoEDecodeOptions()
+        assert stock_opts.sm103_lowm_moe_rows == 0
+        assert not stock_opts.sm103_lowm_route_quant
+        assert not stock_opts.sm103_fast_shared_fc1
+
+        # Without sm103_lowm_moe_rows, cute_fc2_rows=16 stays strictly on stock CuTe FC2.
+        stock_cute_runner = FP4BlockScaleMoERunner(
+            shape.num_experts, shape.top_k, None, None, shape.inter, 0, shape.local,
+            _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=16,
+        )  # fmt: skip
+        orig_fc1_op = torch.ops.trtllm.sm103_lowm_moe_fc1
+        orig_fc2_op = torch.ops.trtllm.sm103_lowm_moe_fc2
+        stock_native_calls = [0, 0]
+
+        def _spy_stock_fc1(*a, **kw):
+            stock_native_calls[0] += 1
+            return orig_fc1_op(*a, **kw)
+
+        def _spy_stock_fc2(*a, **kw):
+            stock_native_calls[1] += 1
+            return orig_fc2_op(*a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc1", _spy_stock_fc1)
+            mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc2", _spy_stock_fc2)
+            stock_out = stock_cute_runner.forward(inputs, tactic=tactic, **table_kwargs)
+        assert stock_native_calls == [0, 0]
+        _assert_same_table_rows(stock_out, expected, table_kwargs, num_tokens, shape.top_k)
+
         sm103_runner = FP4BlockScaleMoERunner(
             shape.num_experts, shape.top_k, None, None, shape.inter, 0, shape.local,
-            _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=128,
+            _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=16, sm103_lowm_moe_rows=48,
         )  # fmt: skip
 
         # Verify collective-free deterministic FC2 dispatch under eager, autotune(), and capture
@@ -869,7 +926,6 @@ def test_sm103_lowm_moe_fc1_fc2_frontiers_and_cuda_graph(num_tokens, monkeypatch
             def tp_cp_broadcast(self, *_a, **_kw):
                 raise AssertionError("SM103 FC2 must not run tp_cp_broadcast")
 
-        orig_fc2_op = torch.ops.trtllm.sm103_lowm_moe_fc2
         fc2_variants = []
 
         def _spy_fc2(*op_args, **op_kwargs):
@@ -950,7 +1006,7 @@ def test_sm103_lowm_moe_fc1_fc2_frontiers_and_cuda_graph(num_tokens, monkeypatch
         )  # fmt: skip
         off_sm103 = FP4BlockScaleMoERunner(
             shape.num_experts, shape.top_k, None, None, shape.inter, shape.local, shape.local,
-            _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=128,
+            _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=16, sm103_lowm_moe_rows=48,
         )  # fmt: skip
         _assert_same_table_rows(
             off_sm103.forward(off_inputs, tactic=tactic, **off_tables),
@@ -970,9 +1026,9 @@ def test_sm103_lowm_moe_fc1_fc2_frontiers_and_cuda_graph(num_tokens, monkeypatch
         )  # fmt: skip
         handoff_runner = FP4BlockScaleMoERunner(
             shape_1152.num_experts, shape_1152.top_k, None, None, shape_1152.inter, 0,
-            shape_1152.local, _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=128,
+            shape_1152.local, _DSV41_ROUTED_SCALE, 1, False, 0, cute_fc2_rows=16,
+            sm103_lowm_moe_rows=48,
         )  # fmt: skip
-        orig_fc1_op = torch.ops.trtllm.sm103_lowm_moe_fc1
         orig_cute_fc2 = cute_fc2_mod.moe_lowm_fc2
         handoff_counts = {"fc1": 0, "sm103_fc2": 0, "cute_fc2": 0}
 
@@ -1027,6 +1083,10 @@ def test_sm103_lowm_moe_fc1_fc2_frontiers_and_cuda_graph(num_tokens, monkeypatch
         padded_pr.copy_(nc_pr * decode_moe.TILE_N)
         prerouted_runner = FP4BlockScaleMoERunner(
             shape.num_experts, shape.top_k, None, None, shape.inter, 0, shape.local,
+            _DSV41_ROUTED_SCALE, 1, False, 0, decode_tuning=True, sm103_lowm_moe_rows=48,
+        )  # fmt: skip
+        prerouted_ref_runner = FP4BlockScaleMoERunner(
+            shape.num_experts, shape.top_k, None, None, shape.inter, 0, shape.local,
             _DSV41_ROUTED_SCALE, 1, False, 0, decode_tuning=True,
         )  # fmt: skip
         pr_args = (pr_views, inputs[-1], inputs[-2])
@@ -1040,11 +1100,8 @@ def test_sm103_lowm_moe_fc1_fc2_frontiers_and_cuda_graph(num_tokens, monkeypatch
         with monkeypatch.context() as mp:
             mp.setattr(torch.ops.trtllm, "sm103_lowm_moe_fc1", _spy_pr_fc1)
             pr_got = prerouted_runner.forward(inputs, tactic=tactic, prerouted=pr_args)
+            pr_ref = prerouted_ref_runner.forward(inputs, tactic=tactic, prerouted=pr_args)
         assert pr_fc1_calls == 1
-        with monkeypatch.context() as mp:
-            mp.setattr(decode_moe, "sm103_lowm_fc1_applies", lambda *_a, **_kw: False)
-            mp.setattr(decode_moe, "sm103_lowm_fc2_applies", lambda *_a, **_kw: False)
-            pr_ref = prerouted_runner.forward(inputs, tactic=tactic, prerouted=pr_args)
         valid_pr = e2p_pr >= 0
         assert int(valid_pr.sum()) > 0
         assert torch.equal(

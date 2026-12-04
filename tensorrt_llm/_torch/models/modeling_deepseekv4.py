@@ -1741,7 +1741,11 @@ def full_tp_shared_expert_weights(shared_experts: GatedMLP, piece: int, pieces: 
 
 
 def full_tp_shared_expert_forward(
-    x: torch.Tensor, weights, swiglu_limit: Optional[float]
+    x: torch.Tensor,
+    weights,
+    swiglu_limit: Optional[float],
+    *,
+    use_sm103_fast_fc1: bool = False,
 ) -> torch.Tensor:
     """One rank's piece of the shared expert: its unscaled share of the TP all-reduce's sum."""
     from ..flashinfer_utils import get_env_enable_pdl
@@ -1761,7 +1765,8 @@ def full_tp_shared_expert_forward(
         x.shape[0], x.shape[1], w13, swiglu_limit
     ):
         if (
-            1 <= x.shape[0] <= 8
+            use_sm103_fast_fc1
+            and 1 <= x.shape[0] <= 8
             and x.shape[1] == 5120
             and w13.shape[0] % 16 == 0
             and sm103_lowm_moe_supported(x.device)
@@ -1952,6 +1957,11 @@ class DeepseekV4MoE(nn.Module):
         )
         # (piece, pieces) of this rank's shared-expert shard that its decode forwards run, and
         # their weights once built; the shard's tp_size // shared_tp_size replicas take one each.
+        from ..moe.fused_moe.impl_contract import MoEDecodeOptions
+
+        self._sm103_fast_shared_fc1 = MoEDecodeOptions.of(
+            model_config.extra_attrs
+        ).sm103_fast_shared_fc1
         self._full_tp_shared_piece = None
         self._full_tp_shared_weights = None
         if self.shared_output_scale is not None:
@@ -2352,7 +2362,10 @@ class DeepseekV4MoE(nn.Module):
             weights = None if fp8_1x128 is not None else self._full_tp_shared(hidden_states)
             if weights is not None:
                 return full_tp_shared_expert_forward(
-                    hidden_states, weights, self.shared_experts.swiglu_limit
+                    hidden_states,
+                    weights,
+                    self.shared_experts.swiglu_limit,
+                    use_sm103_fast_fc1=self._sm103_fast_shared_fc1,
                 )
             # The FP8 projection would quantize these same bytes itself.
             shared_output = self.shared_experts(

@@ -1336,6 +1336,7 @@ def dsv4_route_nvfp4_quant(
     dynamic_ep: Optional[tuple[int, int]] = None,
     one_cluster: bool = False,
     live_row_word: Optional[torch.Tensor] = None,
+    native_sm103: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """DeepSeek-V4 routing and NVFP4 input quantization in one launch, bitwise ``routing.apply``
     then ``fp4_quantize``; ``with_routing_tables`` also returns ``run_moe``'s routing tables for
@@ -1547,7 +1548,8 @@ def dsv4_route_nvfp4_quant(
         return ids, weights, x_fp4.view(torch.uint8), x_sf, tables
     if num_tokens > 0:
         if (
-            not with_routing_tables
+            native_sm103
+            and not with_routing_tables
             and mxfp8 is None
             and num_tokens <= 256
             and splits in (1, 2, 4, 8, 10)

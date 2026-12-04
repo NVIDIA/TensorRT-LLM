@@ -175,6 +175,7 @@ class MoEOpBackend:
         decode_spare_sms: int = 0,
         routing_tables: Optional[MoERoutingTables] = None,
         cute_fc2_rows: int = 0,
+        sm103_lowm_moe_rows: int = 0,
         dynamic_experts: int = 0,
     ) -> List[torch.Tensor]:
         """Run FP4 block scale MoE computation. ``prerouted``: routing the caller
@@ -368,6 +369,7 @@ class TRTLLMOpBackend(MoEOpBackend):
         decode_spare_sms=0,
         routing_tables=None,
         cute_fc2_rows=0,
+        sm103_lowm_moe_rows=0,
         dynamic_experts=0,
     ):
         # The native runners take the block scales as one flat linear-layout
@@ -464,6 +466,7 @@ class TRTLLMOpBackend(MoEOpBackend):
                         lamport_fc2_out=lamport_fc2_out,
                         decode_early_release_rows=decode_early_release_rows,
                         decode_spare_sms=decode_spare_sms,
+                        sm103_lowm_moe_rows=sm103_lowm_moe_rows,
                     )
                 else:
                     fp4_op = torch.ops.trtllm.fp4_block_scale_moe_runner
@@ -474,6 +477,7 @@ class TRTLLMOpBackend(MoEOpBackend):
                         else list(routing_tables.tiles),
                         routing_max_ctas=0 if routing_tables is None else routing_tables.max_ctas,
                         cute_fc2_rows=cute_fc2_rows,
+                        sm103_lowm_moe_rows=sm103_lowm_moe_rows,
                         dynamic_experts=dynamic_experts,
                     )
                 outputs = fp4_op(
