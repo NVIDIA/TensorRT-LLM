@@ -764,9 +764,18 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
         w0 = ldgV4Nc(a.wPtr + colByte);
     }
 
+    // Tie non-volatile streaming base pointers to `pdlWait()` via zero-cost SSA
+    // barriers so frontend scheduling cannot hoist post-wait `ldgV4Na` loads above
+    // `ACQBULK`, while keeping the BF16 fold loop free to pipeline across experts.
+    uint8_t const* xPtrAfterWait = a.xPtr;
+    uint8_t const* foldRowsAfterWait = a.foldRowsPtr;
+    uint8_t const* rbaseAfterWait = rbase;
     if constexpr (kUsePdl)
     {
         pdlWait();
+        xPtrAfterWait = pdlDepend(xPtrAfterWait);
+        foldRowsAfterWait = pdlDepend(foldRowsAfterWait);
+        rbaseAfterWait = pdlDepend(rbaseAfterWait);
     }
 
     float4 const pre4 = ldgF4(a.prePtr + static_cast<int64_t>(tok) * 4);
@@ -774,10 +783,10 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
 
     if (active && a.resAfterWait != 0)
     {
-        rv0 = ldgV4Na(rbase + 0 * (kHidden * 2LL));
-        rv1 = ldgV4Na(rbase + 1 * (kHidden * 2LL));
-        rv2 = ldgV4Na(rbase + 2 * (kHidden * 2LL));
-        rv3 = ldgV4Na(rbase + 3 * (kHidden * 2LL));
+        rv0 = ldgV4Na(rbaseAfterWait + 0 * (kHidden * 2LL));
+        rv1 = ldgV4Na(rbaseAfterWait + 1 * (kHidden * 2LL));
+        rv2 = ldgV4Na(rbaseAfterWait + 2 * (kHidden * 2LL));
+        rv3 = ldgV4Na(rbaseAfterWait + 3 * (kHidden * 2LL));
     }
 
     uint32_t validMask = 0xFFFFFFFFu;
@@ -814,14 +823,14 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
         uint4 xv{};
         if constexpr (!kHasFold)
         {
-            xv = ldgV4Na(a.xPtr + tokHBytes + colByte);
+            xv = ldgV4Na(xPtrAfterWait + tokHBytes + colByte);
         }
         else
         {
-            uint4 const sh = ldgV4Na(a.xPtr + tokHBytes + colByte);
+            uint4 const sh = ldgV4Na(xPtrAfterWait + tokHBytes + colByte);
             if (a.foldMode == static_cast<int32_t>(PostCollapseFoldMode::kSharedAdd))
             {
-                uint4 const x2 = ldgV4Na(a.foldRowsPtr + tokHBytes + colByte);
+                uint4 const x2 = ldgV4Na(foldRowsAfterWait + tokHBytes + colByte);
                 xv.x = packBf16x2(__fadd_rn(bf16x2Lo(sh.x), bf16x2Lo(x2.x)), __fadd_rn(bf16x2Hi(sh.x), bf16x2Hi(x2.x)));
                 xv.y = packBf16x2(__fadd_rn(bf16x2Lo(sh.y), bf16x2Lo(x2.y)), __fadd_rn(bf16x2Hi(sh.y), bf16x2Hi(x2.y)));
                 xv.z = packBf16x2(__fadd_rn(bf16x2Lo(sh.z), bf16x2Lo(x2.z)), __fadd_rn(bf16x2Hi(sh.z), bf16x2Hi(x2.z)));
@@ -830,7 +839,7 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
             else
             {
                 float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
-                uint8_t const* pbase = a.foldRowsPtr + static_cast<int64_t>(tok) * a.planeRowBytes + colByte;
+                uint8_t const* pbase = foldRowsAfterWait + static_cast<int64_t>(tok) * a.planeRowBytes + colByte;
                 float const* scRow = a.foldScoresPtr + static_cast<int64_t>(tok) * a.foldTopk;
                 for (int k = 0; k < a.foldTopk; ++k)
                 {
@@ -883,14 +892,16 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
             }
         }
 
+        // Burst-load all 16 combine weights as 4 coherent 128-bit `float4` vectors
+        // rather than 16 scalar loads across `doStream(0..3)` to avoid per-stream stalls.
         float const* cbase = a.combPtr + static_cast<int64_t>(tok) * 16;
+        float4 const comb0 = ldgF4(cbase + 0);
+        float4 const comb1 = ldgF4(cbase + 4);
+        float4 const comb2 = ldgF4(cbase + 8);
+        float4 const comb3 = ldgF4(cbase + 12);
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-        auto doStream = [&](int j, float pj, float prj)
+        auto doStream = [&](int j, float pj, float prj, float c0, float c1, float c2, float c3)
         {
-            float const c0 = ldgF32Ordered(cbase + 0 + j);
-            float const c1 = ldgF32Ordered(cbase + 4 + j);
-            float const c2 = ldgF32Ordered(cbase + 8 + j);
-            float const c3 = ldgF32Ordered(cbase + 12 + j);
             auto calc = [&](uint32_t xw, uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3) -> uint32_t
             {
                 float lo = __fmul_rn(pj, bf16x2Lo(xw));
@@ -950,10 +961,10 @@ __global__ void __launch_bounds__(kBlockT, 2) mhcPcnClusterSm103Kernel(PcnKernel
                 a7 = __fmaf_rn(prj, f7, a7);
             }
         };
-        doStream(0, post4.x, pre4.x);
-        doStream(1, post4.y, pre4.y);
-        doStream(2, post4.z, pre4.z);
-        doStream(3, post4.w, pre4.w);
+        doStream(0, post4.x, pre4.x, comb0.x, comb1.x, comb2.x, comb3.x);
+        doStream(1, post4.y, pre4.y, comb0.y, comb1.y, comb2.y, comb3.y);
+        doStream(2, post4.z, pre4.z, comb0.z, comb1.z, comb2.z, comb3.z);
+        doStream(3, post4.w, pre4.w, comb0.w, comb1.w, comb2.w, comb3.w);
 
         lv.x = packBf16x2(a0, a1);
         lv.y = packBf16x2(a2, a3);
@@ -1116,9 +1127,17 @@ __global__ void __launch_bounds__(kHidden / 16, kPostUpdate ? 1 : 2)
         }
     }
 
+    // Anchor post-wait base pointers to `pdlWait()` via zero-cost SSA barriers so
+    // all dynamic loads remain strictly after `ACQBULK`.
+    uint8_t const* xPtrAfterWait = a.xPtr;
+    uint8_t const* foldRowsAfterWait = a.foldRowsPtr;
+    uint8_t const* rbaseAfterWait = rbase;
     if constexpr (kUsePdl)
     {
         pdlWait();
+        xPtrAfterWait = pdlDepend(xPtrAfterWait);
+        foldRowsAfterWait = pdlDepend(foldRowsAfterWait);
+        rbaseAfterWait = pdlDepend(rbaseAfterWait);
     }
 
     U32x8 xv{};
@@ -1151,9 +1170,9 @@ __global__ void __launch_bounds__(kHidden / 16, kPostUpdate ? 1 : 2)
             laneScore = __ldg(a.foldScoresPtr + static_cast<int64_t>(tok) * a.foldTopk + lane);
         }
 
-        U32x8 const shV = ldgV8Na(a.xPtr + tokHBytes + colByte);
+        U32x8 const shV = ldgV8Na(xPtrAfterWait + tokHBytes + colByte);
         uint8_t const* qBase
-            = a.foldRowsPtr + static_cast<int64_t>(tok) * a.planeRowBytes + static_cast<int64_t>(tid) * 8LL;
+            = foldRowsAfterWait + static_cast<int64_t>(tok) * a.planeRowBytes + static_cast<int64_t>(tid) * 8LL;
         uint16_t const* sfBase = a.foldSfPtr + static_cast<int64_t>(tok) * a.sfRowElems + tid;
         constexpr float kRcp6 = 1.0f / 6.0f;
         float2 accLo[4] = {{0.f, 0.f}, {0.f, 0.f}, {0.f, 0.f}, {0.f, 0.f}};
@@ -1191,10 +1210,10 @@ __global__ void __launch_bounds__(kHidden / 16, kPostUpdate ? 1 : 2)
         }
 
         // Load residuals after FP4 fold accumulators so register pressure stays low.
-        rv0 = ldgV8NcL2(rbase + 0 * (kHidden * 2LL), polFirst);
-        rv1 = ldgV8NcL2(rbase + 1 * (kHidden * 2LL), polFirst);
-        rv2 = ldgV8NcL2(rbase + 2 * (kHidden * 2LL), polFirst);
-        rv3 = ldgV8NcL2(rbase + 3 * (kHidden * 2LL), polFirst);
+        rv0 = ldgV8NcL2(rbaseAfterWait + 0 * (kHidden * 2LL), polFirst);
+        rv1 = ldgV8NcL2(rbaseAfterWait + 1 * (kHidden * 2LL), polFirst);
+        rv2 = ldgV8NcL2(rbaseAfterWait + 2 * (kHidden * 2LL), polFirst);
+        rv3 = ldgV8NcL2(rbaseAfterWait + 3 * (kHidden * 2LL), polFirst);
 
         bool const singleRound = (a.foldMode == static_cast<int32_t>(PostCollapseFoldMode::kFp4));
 #pragma unroll
@@ -1222,39 +1241,39 @@ __global__ void __launch_bounds__(kHidden / 16, kPostUpdate ? 1 : 2)
     {
         if (a.resAfterWait != 0)
         {
-            rv0 = ldgV8NcL2(rbase + 0 * (kHidden * 2LL), polFirst);
-            rv1 = ldgV8NcL2(rbase + 1 * (kHidden * 2LL), polFirst);
-            rv2 = ldgV8NcL2(rbase + 2 * (kHidden * 2LL), polFirst);
-            rv3 = ldgV8NcL2(rbase + 3 * (kHidden * 2LL), polFirst);
+            rv0 = ldgV8NcL2(rbaseAfterWait + 0 * (kHidden * 2LL), polFirst);
+            rv1 = ldgV8NcL2(rbaseAfterWait + 1 * (kHidden * 2LL), polFirst);
+            rv2 = ldgV8NcL2(rbaseAfterWait + 2 * (kHidden * 2LL), polFirst);
+            rv3 = ldgV8NcL2(rbaseAfterWait + 3 * (kHidden * 2LL), polFirst);
         }
-        xv = ldgV8Na(a.xPtr + tokHBytes + colByte);
+        xv = ldgV8Na(xPtrAfterWait + tokHBytes + colByte);
     }
     else
     {
-        rv0 = ldgV8Nc(rbase + 0 * (kHidden * 2LL));
-        rv1 = ldgV8Nc(rbase + 1 * (kHidden * 2LL));
-        rv2 = ldgV8Nc(rbase + 2 * (kHidden * 2LL));
-        rv3 = ldgV8Nc(rbase + 3 * (kHidden * 2LL));
+        rv0 = ldgV8Nc(rbaseAfterWait + 0 * (kHidden * 2LL));
+        rv1 = ldgV8Nc(rbaseAfterWait + 1 * (kHidden * 2LL));
+        rv2 = ldgV8Nc(rbaseAfterWait + 2 * (kHidden * 2LL));
+        rv3 = ldgV8Nc(rbaseAfterWait + 3 * (kHidden * 2LL));
     }
 
     float4 const pre4 = ldgF4(a.prePtr + static_cast<int64_t>(tok) * 4);
     float4 const post4
         = kPostUpdate ? ldgF4(a.postPtr + static_cast<int64_t>(tok) * 4) : make_float4(0.f, 0.f, 0.f, 0.f);
     float const* cbase = a.combPtr + static_cast<int64_t>(tok) * 16;
+    float4 const comb0 = kPostUpdate ? ldgF4(cbase + 0) : make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 const comb1 = kPostUpdate ? ldgF4(cbase + 4) : make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 const comb2 = kPostUpdate ? ldgF4(cbase + 8) : make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 const comb3 = kPostUpdate ? ldgF4(cbase + 12) : make_float4(0.f, 0.f, 0.f, 0.f);
 
     float accLo[8];
     float accHi[8];
     float resSq = 0.0f;
 
-    auto doStream = [&](int j, float pj, float prj, U32x8 const& rj)
+    auto doStream = [&](int j, float pj, float prj, U32x8 const& rj, float c0, float c1, float c2, float c3)
     {
         U32x8 cur;
         if constexpr (kPostUpdate)
         {
-            float const c0 = ldgF32Ordered(cbase + 0 + j);
-            float const c1 = ldgF32Ordered(cbase + 4 + j);
-            float const c2 = ldgF32Ordered(cbase + 8 + j);
-            float const c3 = ldgF32Ordered(cbase + 12 + j);
 #pragma unroll
             for (int p = 0; p < 8; ++p)
             {
@@ -1299,10 +1318,10 @@ __global__ void __launch_bounds__(kHidden / 16, kPostUpdate ? 1 : 2)
         }
     };
 
-    doStream(0, post4.x, pre4.x, rv0);
-    doStream(1, post4.y, pre4.y, rv1);
-    doStream(2, post4.z, pre4.z, rv2);
-    doStream(3, post4.w, pre4.w, rv3);
+    doStream(0, post4.x, pre4.x, rv0, comb0.x, comb1.x, comb2.x, comb3.x);
+    doStream(1, post4.y, pre4.y, rv1, comb0.y, comb1.y, comb2.y, comb3.y);
+    doStream(2, post4.z, pre4.z, rv2, comb0.z, comb1.z, comb2.z, comb3.z);
+    doStream(3, post4.w, pre4.w, rv3, comb0.w, comb1.w, comb2.w, comb3.w);
 
     U32x8 liV;
     float sumSq = 0.0f;

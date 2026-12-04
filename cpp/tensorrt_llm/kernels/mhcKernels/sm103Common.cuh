@@ -170,14 +170,18 @@ __device__ __forceinline__ uint4 ldgV4NcL2(void const* ptr, uint64_t pol)
     return r;
 }
 
+// Coherent L1::no_allocate 128-bit streaming load (no .nc, so ptxas will not
+// hoist it across griddepcontrol.wait). Intentionally omits `volatile` and a
+// `"memory"` clobber so the compiler can pipeline repeated loads inside unrolled
+// fold loops; callers reading upstream PDL-produced buffers must derive `ptr`
+// through `pdlDepend()` after `pdlWait()` to prevent frontend hoisting.
 __device__ __forceinline__ uint4 ldgV4Na(void const* ptr)
 {
     uint4 r;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("ld.global.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-                 : "l"(ptr)
-                 : "memory");
+    asm("ld.global.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+        : "l"(ptr));
 #else
     r = *reinterpret_cast<uint4 const*>(ptr);
 #endif
@@ -330,21 +334,23 @@ __device__ __forceinline__ void stgV8L2(void* ptr, U32x8 const& v, uint64_t pol)
 #endif
 }
 
-__device__ __forceinline__ float4 ldgF4(float const* ptr)
+// Zero-instruction SSA dependency barrier: anchors a base pointer to a preceding
+// `pdlWait()` (both are `asm volatile`, so LLVM cannot reorder them) without
+// marking downstream loads `volatile` or adding a `"memory"` clobber that would
+// serialize instruction scheduling in inner loops.
+template <typename T>
+__device__ __forceinline__ T const* pdlDepend(T const* ptr)
 {
-    float4 r;
-    asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];"
-                 : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
-                 : "l"(ptr)
-                 : "memory");
-    return r;
+    asm volatile("" : "+l"(ptr));
+    return ptr;
 }
 
-__device__ __forceinline__ float ldgF32Ordered(float const* ptr)
+// Coherent 128-bit float4 load (no .nc) for dynamic upstream PDL coefficients
+// (`pre4`, `post4`, `comb`). Plain C++ dereference is `readonly` in LLVM (so it
+// cannot cross `pdlWait()`'s `"memory"` clobber) while allowing burst scheduling.
+__device__ __forceinline__ float4 ldgF4(float const* ptr)
 {
-    float r;
-    asm volatile("ld.global.f32 %0, [%1];" : "=f"(r) : "l"(ptr) : "memory");
-    return r;
+    return *reinterpret_cast<float4 const*>(ptr);
 }
 
 __device__ __forceinline__ float bf16x2Lo(uint32_t w)
