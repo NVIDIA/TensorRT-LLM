@@ -199,8 +199,16 @@ class _RequestSender:
         if thread is not None:
             thread.join(timeout)
             if not thread.is_alive():
-                self._thread = None
+                with self._cond:
+                    if self._thread is thread:
+                        self._thread = None
         return caller_sends_sentinel
+
+    def is_alive(self) -> bool:
+        """Return whether the background sender thread is still running."""
+        with self._cond:
+            thread = self._thread
+        return thread is not None and thread.is_alive()
 
     def _run(self) -> None:
         while True:
@@ -1503,6 +1511,30 @@ class GenerationExecutorProxy(GenerationExecutor):
                                        session_key=session_key,
                                        unlink_pending_shm=unlink_pending_shm)
 
+    def _request_sender_still_alive(self) -> bool:
+        sender: Optional[_RequestSender] = getattr(self, "_request_sender",
+                                                   None)
+        if sender is None:
+            return False
+        is_alive = getattr(sender, "is_alive", None)
+        if callable(is_alive):
+            return bool(is_alive())
+        thread = getattr(sender, "_thread", None)
+        return thread is not None and thread.is_alive()
+
+    def _abandon_request_queue_if_sender_alive(self) -> bool:
+        if not self._request_sender_still_alive():
+            return False
+        logger.warning(
+            "Proxy request sender thread is still alive at teardown; "
+            "skipping request_queue.close() to avoid closing a ZMQ socket "
+            "from another thread")
+        req_q = getattr(self, "request_queue", None)
+        abandon = getattr(req_q, "abandon_on_del", None)
+        if callable(abandon):
+            abandon()
+        return True
+
     def shutdown(self):
         if not getattr(self, "workers_started", False):
             sentinel_err: Optional[BaseException] = None
@@ -1510,6 +1542,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                 self._close_request_sender()
             except Exception as exc:
                 sentinel_err = exc
+            self._abandon_request_queue_if_sender_alive()
             self._cleanup_multi_frontend_ipc_dir()
             self._reset_proxy_wire_state()
             if sentinel_err is not None:
@@ -1600,7 +1633,8 @@ class GenerationExecutorProxy(GenerationExecutor):
             self.rpc_client = None
 
         # close all the sockets
-        self.request_queue.close()
+        if not self._abandon_request_queue_if_sender_alive():
+            self.request_queue.close()
         self.worker_init_status_queue.close()
         if not dispatcher_still_alive:
             self.result_queue.close()
@@ -2100,6 +2134,7 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
             self._close_request_sender()
         except Exception as exc:
             close_err = exc
+        self._abandon_request_queue_if_sender_alive()
         if self.rpc_client is not None:
             self.rpc_client.close()
             self.rpc_client = None
@@ -2108,9 +2143,8 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         # Drain any queued background errors before checking engine liveness so
         # callers shutting down without an intervening check_health() still
         # reclaim orphaned request SHM when the worker has died.
-        drain_errors = getattr(self, "_drain_error_queue", None)
-        if callable(drain_errors):
-            drain_errors()
+        if getattr(self, "_error_queue", None) is not None:
+            self._drain_error_queue()
         # Keep queued request SHM segments readable while the worker process is
         # still alive; only unlink orphaned segments when the engine is known dead.
         engine_dead = bool(

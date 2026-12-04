@@ -458,6 +458,7 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
     """
     import fnmatch
     import shutil
+    import sys
     import tarfile
     import tempfile
     import zipfile
@@ -589,19 +590,29 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
                 try:
                     os.replace(staged_dir, dst_gen)
                 except BaseException:
-                    os.replace(backup_path, dst_gen)
-                    backup_path = None
+                    try:
+                        os.replace(backup_path, dst_gen)
+                    except OSError as restore_err:
+                        print(
+                            f"WARNING: Failed to restore backup {backup_path} to "
+                            f"{dst_gen} after install failure: {restore_err}. "
+                            "Backup retained on disk.",
+                            file=sys.stderr,
+                        )
+                    else:
+                        backup_path = None
                     raise
+                else:
+                    if backup_path.is_dir() and not backup_path.is_symlink():
+                        shutil.rmtree(backup_path, ignore_errors=True)
+                    else:
+                        backup_path.unlink(missing_ok=True)
+                    backup_path = None
             else:
                 os.replace(staged_dir, dst_gen)
         finally:
             if sibling_tmp.exists():
                 shutil.rmtree(sibling_tmp, ignore_errors=True)
-            if backup_path is not None:
-                if backup_path.is_dir() and not backup_path.is_symlink():
-                    shutil.rmtree(backup_path, ignore_errors=True)
-                elif backup_path.exists() or backup_path.is_symlink():
-                    backup_path.unlink(missing_ok=True)
 
     # Only a local directory can be linked; a wheel or a URL has no build tree
     # to point at.
@@ -1052,10 +1063,16 @@ def _maybe_generate_engine_v1_contract_bindings() -> None:
         *(f"{name}_pb2.pyi" for name in _ENGINE_V1_PROTO_NAMES),
     )
     marker = gen_dir / ".contracts-generated"
+    marker_lines: list[str] | None = None
     if (not gen_dir.is_symlink() and all(
         (gen_dir / name).is_file() and not (gen_dir / name).is_symlink()
-            for name in expected_files) and f"tree_digest={live_digest}"
-            in marker.read_text(encoding="utf-8").splitlines() and
+            for name in expected_files)):
+        try:
+            marker_lines = marker.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            marker_lines = None
+    if (marker_lines is not None
+            and f"tree_digest={live_digest}" in marker_lines and
             _matches_runtime_protobuf_floor(_read_runtime_protobuf_floor())):
         return
 

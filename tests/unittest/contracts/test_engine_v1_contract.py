@@ -1218,19 +1218,18 @@ def test_setup_extract_from_precompiled_reuses_generated_only_as_complete_set(
 
 
 @pytest.mark.parametrize(
-    "malicious_member",
+    "case_kind",
     [
-        "tensorrt_llm/contracts/engine/v1/_generated/../../victim.py",
-        "../outside.py",
-        "tensorrt_llm/contracts/engine/v1/_generated\\..\\..\\victim.py",
-        "/tmp/absolute_victim.py",
+        "generated_dotdot",
+        "leading_dotdot",
+        "backslash_traversal",
+        "absolute_path",
     ],
-    ids=["generated_dotdot", "leading_dotdot", "backslash_traversal", "absolute_path"],
 )
 def test_setup_extract_from_precompiled_rejects_wheel_path_traversal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    malicious_member: str,
+    case_kind: str,
 ) -> None:
     """Malicious wheel member paths are rejected without deleting or overwriting outside files."""
     from setuptools.errors import SetupError
@@ -1243,6 +1242,16 @@ def test_setup_extract_from_precompiled_rejects_wheel_path_traversal(
     victim_inner.write_text("# intact inner\n", encoding="utf-8")
     victim_outer = tmp_path / "outside.py"
     victim_outer.write_text("# intact outer\n", encoding="utf-8")
+    victim_abs = tmp_path / "absolute_victim.py"
+    victim_abs.write_text("# intact absolute\n", encoding="utf-8")
+
+    malicious_members = {
+        "generated_dotdot": "tensorrt_llm/contracts/engine/v1/_generated/../../victim.py",
+        "leading_dotdot": "../outside.py",
+        "backslash_traversal": "tensorrt_llm/contracts/engine/v1/_generated\\..\\..\\victim.py",
+        "absolute_path": str(victim_abs),
+    }
+    malicious_member = malicious_members[case_kind]
 
     # Seed valid rev-A _generated so we also confirm a rejected wheel leaves it untouched.
     rev_a_files = _make_complete_generated_files("rev-a")
@@ -1273,6 +1282,8 @@ def test_setup_extract_from_precompiled_rejects_wheel_path_traversal(
     assert victim_inner.read_text(encoding="utf-8") == "# intact inner\n"
     assert victim_outer.is_file()
     assert victim_outer.read_text(encoding="utf-8") == "# intact outer\n"
+    assert victim_abs.is_file()
+    assert victim_abs.read_text(encoding="utf-8") == "# intact absolute\n"
     for fname, expected in rev_a_files.items():
         assert (dst_gen / fname).read_text(encoding="utf-8") == expected
 
@@ -1383,3 +1394,71 @@ def test_setup_maybe_generate_validates_runtime_protobuf_floor(
     )
     maybe_gen()
     assert len(calls) == 2
+
+    # Undecodable .contracts-generated marker is treated as a cache miss and regenerates.
+    (gen_dir / ".contracts-generated").write_bytes(b"\xff\xfe\xfd\n")
+    maybe_gen()
+    assert len(calls) == 3
+    assert f"tree_digest={live_digest}" in (gen_dir / ".contracts-generated").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_setup_extract_from_precompiled_retains_backup_when_restore_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """If replacing _generated fails and restoring the backup also fails, keep the backup on disk."""
+    extract_fn = _load_setup_extract_from_precompiled()
+
+    checkout = tmp_path / "checkout"
+    dst_gen = checkout / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated"
+    dst_gen.mkdir(parents=True)
+    rev_a_files = _make_complete_generated_files("rev-a")
+    for fname, content in rev_a_files.items():
+        (dst_gen / fname).write_text(content, encoding="utf-8")
+
+    precompiled_src = tmp_path / "precompiled_src"
+    src_gen = precompiled_src / "tensorrt_llm" / "contracts" / "engine" / "v1" / "_generated"
+    src_gen.mkdir(parents=True)
+    for fname, content in _make_complete_generated_files("rev-b").items():
+        (src_gen / fname).write_text(content, encoding="utf-8")
+    (precompiled_src / "3rdparty" / "fmha_sm100").mkdir(parents=True)
+    (precompiled_src / "3rdparty" / "fmha_sm100" / "__init__.py").write_text("", encoding="utf-8")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    package_data = [
+        "contracts/engine/v1/_generated/*.py",
+        "contracts/engine/v1/_generated/*.pyi",
+        "contracts/engine/v1/_generated/.contracts-generated",
+    ]
+    orig_replace = os.replace
+    replace_calls = 0
+
+    def _failing_replace(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
+        nonlocal replace_calls
+        replace_calls += 1
+        if replace_calls == 1:
+            # First replace moves existing _generated aside to backup_path.
+            orig_replace(src, dst)
+            return
+        if replace_calls == 2:
+            raise OSError("simulated install replace failure")
+        raise OSError("simulated backup restore failure")
+
+    monkeypatch.delenv("TRTLLM_PRECOMPILED_LINK", raising=False)
+    monkeypatch.chdir(checkout)
+    monkeypatch.setattr(os, "replace", _failing_replace)
+
+    with pytest.raises(OSError, match="simulated install replace failure"):
+        extract_fn(str(precompiled_src), package_data, str(workspace))
+
+    backups = list(dst_gen.parent.glob("._generated_old_*"))
+    assert len(backups) == 1
+    assert backups[0].is_dir()
+    for fname, expected in rev_a_files.items():
+        assert (backups[0] / fname).read_text(encoding="utf-8") == expected
+    assert not list(dst_gen.parent.glob("._generated_stage_*"))
+    assert "Backup retained on disk" in capsys.readouterr().err

@@ -1569,8 +1569,13 @@ def main(*,
             f"Generated trtllm.engine.v1 Python bindings missing at "
             f"{engine_v1_generated_src}; CMake target engine_wire_proto "
             "did not populate them.")
-    install_tree(engine_v1_generated_src,
-                 pkg_dir / "contracts" / "engine" / "v1" / "_generated")
+    # Always copy regular files (even in --linking_install_binary mode) so
+    # setup.py::_maybe_generate_engine_v1_contract_bindings() treats _generated
+    # as an in-tree cache hit rather than unlinking a symlink and re-invoking
+    # protoc during `pip install -e .[devel]`.
+    sync_tree(engine_v1_generated_src,
+              pkg_dir / "contracts" / "engine" / "v1" / "_generated",
+              hard_link=False)
 
     with (build_dir / "tensorrt_llm" / "deep_ep" /
           "cuda_architectures.txt").open() as f:

@@ -1537,7 +1537,7 @@ def test_proxy_shutdown_stops_dispatcher_before_closing_result_queue(
     """Missing shutdown sentinel still stops dispatch_result_thread cleanly before closing result_queue."""
     import zmq
 
-    from tensorrt_llm.executor.ipc import FusedIpcQueue
+    from tensorrt_llm.executor.ipc import FusedIpcQueue, RawServeEngineFrame
     from tensorrt_llm.llmapi.utils import ManagedThread
 
     monkeypatch.setattr(GenerationExecutorProxy, "_DISPATCH_RESULT_POLL_TIMEOUT_S", 0.05)
@@ -1579,6 +1579,7 @@ def test_proxy_shutdown_stops_dispatcher_before_closing_result_queue(
     # 1. Real FusedIpcQueue with no peer / no sentinel: bounded poll lets stop_event exit the
     #    dispatcher thread before result_queue.close() runs.
     result_queue = _TrackedFusedIpcQueue()
+    dispatcher: ManagedThread | None = None
     try:
         proxy = _bare_proxy()
         proxy.workers_started = True
@@ -1619,8 +1620,14 @@ def test_proxy_shutdown_stops_dispatcher_before_closing_result_queue(
         assert result_queue.close_saw_dispatcher_alive is False
         assert proxy._error_queue.empty()
     finally:
+        if dispatcher is not None and dispatcher.is_alive():
+            dispatcher.stop()
+            dispatcher.join(timeout=5.0)
         if not result_queue.close_called:
-            result_queue.close()
+            if dispatcher is not None and dispatcher.is_alive():
+                result_queue.abandon_on_del()
+            else:
+                result_queue.close()
 
     # 2. If a non-interruptible custom dispatcher stays alive past join timeout, shutdown()
     #    skips result_queue.close() instead of closing the socket from another thread.
@@ -1666,6 +1673,61 @@ def test_proxy_shutdown_stops_dispatcher_before_closing_result_queue(
     assert stuck_thread.stopped is True
     assert stuck_result_q.closed is False
     assert stuck_result_q.abandoned is True
+
+    # 3. If _RequestSender stays alive past join timeout (e.g. blocked send_raw), shutdown()
+    #    must skip request_queue.close() and call abandon_on_del() instead of closing cross-thread.
+    send_entered = threading.Event()
+    release_send = threading.Event()
+
+    class _BlockedSendQueue(_Closable):
+        def send_raw(self, data: bytes) -> None:
+            del data
+            send_entered.set()
+            release_send.wait(timeout=5.0)
+
+    blocked_req_q = _BlockedSendQueue()
+    sender_err_q: queue.Queue[Exception] = queue.Queue()
+    stuck_sender = _RequestSender(blocked_req_q, sender_err_q, serve_engine_wire_mode="strict")
+    stuck_sender.send(RawServeEngineFrame(b"blocked"))
+    assert send_entered.wait(timeout=5.0)
+    try:
+        monkeypatch.setattr(
+            stuck_sender,
+            "close",
+            lambda timeout=None, send_sentinel=False: False,
+        )
+        proxy_req_stuck = _bare_proxy()
+        proxy_req_stuck.workers_started = True
+        proxy_req_stuck.doing_shutdown = True
+        proxy_req_stuck._engine_dead = False
+        proxy_req_stuck._fatal_error = None
+        proxy_req_stuck.mpi_futures = []
+        proxy_req_stuck._error_monitor_thread = threading.Thread()
+        proxy_req_stuck.dispatch_result_thread = None
+        proxy_req_stuck._profile_control_executor = None
+        proxy_req_stuck.rpc_client = None
+        proxy_req_stuck._request_sender = stuck_sender
+        proxy_req_stuck.request_queue = blocked_req_q
+        proxy_req_stuck.worker_init_status_queue = _Closable()
+        proxy_req_stuck.result_queue = _Closable()
+        proxy_req_stuck._resource_governor_queue = None
+        proxy_req_stuck._multi_frontend_ipc_dir = None
+        proxy_req_stuck.profile_ack_queue = None
+        proxy_req_stuck._serve_engine_wire_mode = "off"
+        proxy_req_stuck._wire_session_key = None
+        proxy_req_stuck._owns_mpi_session = False
+        proxy_req_stuck._handle_background_error = lambda: None
+
+        proxy_req_stuck.shutdown()
+        assert blocked_req_q.closed is False
+        assert blocked_req_q.abandoned is True
+    finally:
+        release_send.set()
+        if stuck_sender._thread is not None:
+            with stuck_sender._cond:
+                stuck_sender._closed = True
+                stuck_sender._cond.notify()
+            stuck_sender._thread.join(timeout=5.0)
 
 
 def test_send_raw_and_send_raw_noblock_enforce_zmq_thread_safety() -> None:
@@ -1838,6 +1900,8 @@ def test_attached_frontend_shutdown_keeps_shm_readable_for_live_worker_and_unlin
         #    Local tracking is released, SHM stays readable on disk, and worker decodes + unlinks it.
         q_live = _RecordingRawQueue(key)
         frontend_live = _make_attached_frontend(1, session_live, q_live, engine_dead=False)
+        with proxy_wire._PROXY_SEQ_LOCK:
+            proxy_wire._PROXY_CONSUMED_SEQ[(session_live, 1)] = 7
         req_live = _make_shm_request(8101)
         assert frontend_live._send_request(req_live) is True
         assert len(q_live.sent) == 1
@@ -1866,6 +1930,8 @@ def test_attached_frontend_shutdown_keeps_shm_readable_for_live_worker_and_unlin
         # 2. Dead worker: attached frontend shutdown unlinks orphaned request SHM immediately.
         q_dead = _RecordingRawQueue(key)
         frontend_dead = _make_attached_frontend(2, session_dead, q_dead, engine_dead=True)
+        with proxy_wire._PROXY_SEQ_LOCK:
+            proxy_wire._PROXY_CONSUMED_SEQ[(session_dead, 2)] = 9
         req_dead = _make_shm_request(8102)
         assert frontend_dead._send_request(req_dead) is True
         with proxy_wire._PROXY_SEQ_LOCK:
@@ -1881,6 +1947,25 @@ def test_attached_frontend_shutdown_keeps_shm_readable_for_live_worker_and_unlin
             assert (session_dead, 2) not in proxy_wire._PROXY_PENDING_SHM
             assert (session_dead, 2) not in proxy_wire._PROXY_CONSUMED_SEQ
         assert not path_dead.exists()
+
+        # 3. Early __init__ failure (out-of-range frontend_id) before _error_queue is set must not
+        #    raise a secondary AttributeError during shutdown() / __del__().
+        with pytest.raises(ValueError, match="out of range"):
+            GenerationExecutorFrontendProxy(
+                {"result_addrs": ["inproc://a", "inproc://b"]},
+                frontend_id=0,
+            )
+        partial_frontend = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+        partial_frontend.workers_started = False
+        partial_frontend.doing_shutdown = False
+        partial_frontend._results = {}
+        partial_frontend._request_sender = None
+        partial_frontend.rpc_client = None
+        partial_frontend._worker_process_monitor = None
+        partial_frontend._frontend_id = 0
+        partial_frontend._serve_engine_wire_mode = "off"
+        partial_frontend._wire_session_key = None
+        partial_frontend.shutdown()
     finally:
         proxy_wire.reset_proxy_wire_state(1, session_key=session_live)
         proxy_wire.reset_proxy_wire_state(2, session_key=session_dead)
