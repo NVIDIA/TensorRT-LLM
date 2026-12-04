@@ -2243,15 +2243,8 @@ def uploadArchCoverage(String arch, pipeline, testFilter) {
     }
 }
 
-def runCoverageAIProbe(testFilter, globalVars)
-{
-    return globalVars[GITHUB_PR_API_URL]?.endsWith('/23281') &&
-        testFilter[TEST_STAGE_LIST] == ['Coverage-AI-Parallel-Probe']
-}
-
 def collectTestResults(pipeline, testFilter, globalVars)
 {
-    def coverageAIProbe = runCoverageAIProbe(testFilter, globalVars)
     collectResultPodSpec = createKubernetesPodConfig("", "agent", "amd64", "Collect Test Result")
     trtllm_utils.launchKubernetesPod(pipeline, collectResultPodSpec, "alpine", {
         // 1. Serial: download tarballs, extract, and run junit
@@ -2277,24 +2270,6 @@ def collectTestResults(pipeline, testFilter, globalVars)
             trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 config set global.break-system-packages true")
             // This is minimal alpine pod, install the libraries needed by CBTS utilities manually
             trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install -r ${LLM_ROOT}/jenkins/scripts/cbts/requirements.txt")
-            if (coverageAIProbe) {
-                sh(label: 'Seed a temporary coverage fixture', script: '''
-                    rm -rf ai_failure_probe coverage_probe_uploaded
-                    PYTHONPATH=llm/jenkins/scripts/cbts python3 - <<'PY'
-from pathlib import Path
-from cbts.coverage.collection.compact_db import write_leaf_database
-
-test = "test_probe_coverage_upload"
-write_leaf_database(
-    Path(".cbtscov.ai_parallel_probe.sqlite"),
-    stage="Coverage-AI-Parallel-Probe",
-    process_uid="ai-coverage-probe",
-    touches={test: {("tensorrt_llm/llmapi/llm.py", "BaseLLM.generate")}},
-    outcomes={test: "passed"},
-)
-PY
-                ''')
-            }
         } // Collect test result stage
 
         // Process reports and run agent-side failure analysis concurrently.
@@ -2347,15 +2322,6 @@ PY
             timeout(time: 10, unit: 'MINUTES') {
             try {
                 stage("Test Coverage") {
-                    if (coverageAIProbe) {
-                        sh(label: 'Wait until both probe requests are waiting', script: '''
-                            for attempt in $(seq 1 45); do
-                                [ ! -s ai_failure_probe/ready.json ] || exit 0
-                                sleep 1
-                            done
-                            exit 1
-                        ''')
-                    }
                     sh "ls"
                     sh "rm -rf cov && mkdir -p cov"
                     // Collect the per-process PY_START data files from every stage's results tarball.
@@ -2380,9 +2346,6 @@ PY
                     trtllm_utils.uploadArtifacts("cov/cbts_pystart_report.tar.gz", testResultsDirTarget("cbts-coverage"), "aws")
                     echo "CBTS coverage (touch DB + report): " +
                         trtllm_utils.llmArtifactsBrowseUrl("aws", "${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz")
-                    if (coverageAIProbe) {
-                        writeFile file: 'coverage_probe_uploaded', text: 'published\n'
-                    }
                 } // Test coverage
             }
             catch (InterruptedException e)
@@ -2417,7 +2380,7 @@ PY
                         }
                         writeFile file: 'ai_failure_analysis_request.json',
                             text: groovy.json.JsonOutput.toJson([input_message: message])
-                        def requestScript = '''
+                        def requestStatus = sh(returnStatus: true, label: 'Request AI failure analysis on agent', script: '''
                             exec curl --silent --show-error --fail --location \\
                                 --connect-timeout 15 --max-time 540 \\
                                 --header 'Content-Type: application/json' \\
@@ -2425,17 +2388,7 @@ PY
                                 --output ai_failure_analysis_response.json \\
                                 --write-out 'Agent response code: %{http_code}\\n' \\
                                 https://traci-deploy-backend.prd.astra.nvidia.com/generate
-                        '''
-                        if (coverageAIProbe) {
-                            writeFile file: 'ai_failure_probe_request.sh', text: requestScript
-                            sh(label: 'Exercise slow and timed-out AI requests on the agent', script: '''
-                                python3 llm/jenkins/scripts/temporary_ai_parallel_probe.py \\
-                                    --script ai_failure_probe_request.sh --coverage-marker coverage_probe_uploaded
-                            ''')
-                            return
-                        }
-                        def requestStatus = sh(returnStatus: true, label: 'Request AI failure analysis on agent',
-                            script: requestScript)
+                        ''')
                         def analysis = requestStatus == 0 ?
                             readJSON(file: 'ai_failure_analysis_response.json', returnPojo: true).value : null
                         if (requestStatus != 0) {
@@ -3591,9 +3544,7 @@ pipeline {
         stage("Build And Test") {
             steps {
                 script {
-                    if (runCoverageAIProbe(testFilter, globalVars)) {
-                        error('Controlled failure for the coverage and AI concurrency probe.')
-                    } else if (isReleaseCheckMode) {
+                    if (isReleaseCheckMode) {
                         def releaseCheckStages = [
                             "Release-Check": {
                                 stage("Release-Check") {
