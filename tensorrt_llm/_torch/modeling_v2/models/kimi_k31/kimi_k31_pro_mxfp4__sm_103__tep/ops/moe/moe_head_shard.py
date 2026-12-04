@@ -4,6 +4,7 @@
 latent of every row from 1 / TP of the head weight per rank, bit for bit the replicated head's; or, with the MoE
 prologue folded into the all-gather, the routing and the quantized latent."""
 
+import ctypes
 from typing import Optional, Tuple
 
 import torch
@@ -18,14 +19,25 @@ TOP_K = 16
 #: Rows the sharded head serves: above the MoE front's rows, up to the one-launch head's last (``moe_head_gemm``).
 MIN_ROWS = 33
 MAX_ROWS = 176
+_CUBLAS_13_10 = 131000
+
+
+def _latent_head_bounds() -> tuple[int, ...]:
+    """The latent projection's K-tile bounds at 33–48 rows for the loaded cuBLAS runtime."""
+    get_version = ctypes.CDLL("libcublasLt.so.13").cublasLtGetVersion
+    get_version.argtypes = []
+    get_version.restype = ctypes.c_size_t
+    return () if get_version() >= _CUBLAS_13_10 else (28,)
+
+
 #: The replicated head's K split per row range (K tiles of 128; 56 per row): the router GEMM (``dsv3_router_gemm_op``,
 #: cuBLAS split-K with FP32 output) sums three K chunks of 19 / 19 / 18 tiles in order up to 64 rows and two halves
-#: above; the latent down projection (``k31_fused_a_gemm``, cuBLAS) two halves at 33-48 and 65-96 rows and the whole K
-#: at 49-64 and 97-176 (GB300, cuBLAS kernels per row count; every bound checked bit for bit against both GEMMs and,
+#: above; the latent down projection (``k31_fused_a_gemm``, cuBLAS) uses the runtime's map at 33-48 rows, two halves
+#: at 65-96 and the whole K at 49-64 and 97-176 (GB300; every bound checked bit for bit against both GEMMs and,
 #: at 65-176 rows, against the one-launch head ``moe_head_gemm``, which sums the same chunks).
 #: ``(max rows, (latent K-tile bounds, router K-tile bounds))``.
 SPLITS: Tuple[Tuple[int, Tuple[Tuple[int, ...], Tuple[int, ...]]], ...] = (
-    (48, ((28,), (19, 38))),
+    (48, (_latent_head_bounds(), (19, 38))),
     (64, ((), (19, 38))),
     (96, ((28,), (28,))),
     (176, ((), (28,))),

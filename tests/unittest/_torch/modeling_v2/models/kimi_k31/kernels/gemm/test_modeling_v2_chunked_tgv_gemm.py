@@ -5,7 +5,7 @@
 A chunk map a caller holds as plan data is checked bit for bit against the GEMM it replaces (cuBLAS through the op
 the target runs there) on the bit battery (``_bit_battery``), which includes exact-cancellation inputs whose outputs
 are the summation order's own rounding: one map per output dtype, the router's FP32 three-chunk map and the latent
-projection's BF16 two-chunk map.
+projection's runtime-selected BF16 map.
 """
 
 import pytest
@@ -14,6 +14,9 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm.chunked_tgv_gemm import (
     kind_tiles,
     run_chunked_tgv,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__tep.ops.moe.moe_head_shard import (
+    shard_config,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.fused_a_gemm import k31_fused_a_gemm
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe.dsv3_router_gemm_op import (
@@ -58,9 +61,22 @@ def _latent(x, w):
     return k31_fused_a_gemm(x, w.t())
 
 
+_LATENT_CONFIG = shard_config(48)
+assert _LATENT_CONFIG is not None
+
 CERTIFIED = (
     ("router", 896, 7168, 64, (19, 38), "float32", 16, 12, _router),
-    ("latent", 3584, 7168, 48, (28,), "bfloat16", 16, 12, _latent),
+    (
+        "latent",
+        3584,
+        7168,
+        48,
+        _LATENT_CONFIG[2],
+        "bfloat16",
+        _LATENT_CONFIG[0],
+        _LATENT_CONFIG[1],
+        _latent,
+    ),
 )
 BATTERY = 20
 
@@ -68,7 +84,7 @@ BATTERY = 20
 @pytest.mark.parametrize(
     "name,n,k,m,bounds,dtype,cta_n,stages,ref_fn",
     CERTIFIED,
-    ids=[f"{c[0]}-m{c[3]}-{len(c[4]) + 1}chunks" for c in CERTIFIED],
+    ids=["router-m64-3chunks", "latent-m48-2chunks"],
 )
 def test_certified_maps_are_bitwise(name, n, k, m, bounds, dtype, cta_n, stages, ref_fn) -> None:
     """The map's output equals the replaced GEMM's bit for bit on the whole battery, for the full weight and for
