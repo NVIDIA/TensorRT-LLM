@@ -655,6 +655,39 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                                              unique_reply_rank, target_ranks)
         return await asyncio.gather(*refs)
 
+    def start_profile(self,
+                      output_dir: Optional[str] = None,
+                      num_steps: Optional[int] = None,
+                      start_step: int = 0,
+                      activities: Optional[List[str]] = None,
+                      *,
+                      with_stack: bool = False,
+                      record_shapes: bool = True,
+                      profile_memory: bool = False,
+                      profile_prefix: Optional[str] = None) -> None:
+        options: dict[str, object] = {}
+        if output_dir is not None:
+            options["output_dir"] = output_dir
+        if num_steps is not None:
+            options["num_steps"] = num_steps
+        if type(start_step) is not int or start_step != 0:
+            options["start_step"] = start_step
+        if activities is not None:
+            options["activities"] = activities
+        if with_stack is not False:
+            options["with_stack"] = with_stack
+        if record_shapes is not True:
+            options["record_shapes"] = record_shapes
+        if profile_memory is not False:
+            options["profile_memory"] = profile_memory
+        if profile_prefix is not None:
+            options["profile_prefix"] = profile_prefix
+        return self.rpc_client.start_profile(**options).remote(
+            need_response=True)
+
+    def stop_profile(self) -> None:
+        return self.rpc_client.stop_profile().remote(need_response=True)
+
     def get_startup_metrics(self) -> dict:
         """Get startup metrics from rank 0."""
         metrics = self.collective_rpc("get_startup_metrics", target_ranks=0)

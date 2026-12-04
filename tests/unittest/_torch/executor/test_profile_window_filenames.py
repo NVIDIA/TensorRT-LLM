@@ -317,21 +317,29 @@ def test_runtime_api_keeps_unique_paths_and_requested_configuration(
     executor.executor_request_queue.enqueue_profile_start_request.side_effect = configs.append
     manager = executor.controller
     expected: set[str] = set()
+    prefix = None if collision else "capture"
     with _profile_step(executor) as step:
         for start in (1,) if collision else (1, 4):
-            manager.start_profile(output_dir=str(tmp_path), num_steps=2, activities=["CPU"])
+            manager.start_profile(
+                output_dir=str(tmp_path),
+                num_steps=2,
+                activities=["CPU", "MEM"],
+                record_shapes=collision,
+                profile_prefix=prefix,
+            )
             config = configs.pop()
             manager.apply_start_config(config)
-            expected.add(f"trtllm-trace-{config['profile_id']}-rank-0.json")
+            filename = f"trtllm-trace-{config['profile_id']}-rank-0.json"
+            expected.add(f"{prefix}-{filename}" if prefix else filename)
             _advance(executor, step, start, start + 2)
     assert len(expected) == (1 if collision else 2)
     assert {path.name for path in tmp_path.glob("*.json")} == expected
     for name in expected:
         _event_names(tmp_path / name)
-    assert all(
-        call.kwargs["activities"] == [torch.profiler.ProfilerActivity.CPU]
-        for call in cpu_runtime.call_args_list
-    )
+    for call in cpu_runtime.call_args_list:
+        assert call.kwargs["activities"] == [torch.profiler.ProfilerActivity.CPU]
+        assert call.kwargs["record_shapes"] is collision
+        assert call.kwargs["profile_memory"] is True
 
 
 @pytest.mark.parametrize("runtime_start", [1, 5])

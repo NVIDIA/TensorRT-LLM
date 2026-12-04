@@ -10,10 +10,8 @@ Covers the runtime profiling handshake used by ``trtllm-serve``'s
   never reached them) or schedule a stop cleanly.
 * ``stop_profile`` does NOT call ``torch.profiler.stop()`` directly
   because torch.profiler / Kineto require start and stop to happen on
-  the same thread. Instead it schedules the stop at the next executor
-  iteration; the HTTP layer is responsible for tickling the engine so
-  the scheduled iteration actually runs when the server is otherwise
-  idle.
+  the same thread. The stop request wakes the executor and schedules the
+  flush on the same iteration across ranks.
 
 The controller runs over a stand-in executor loop whose iteration
 counter and request queue the tests set, so they run without GPUs,
@@ -21,6 +19,9 @@ models, or an MPI/RPC environment.
 """
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -29,10 +30,11 @@ import pytest
 from tensorrt_llm._torch.pyexecutor import profiling
 from tensorrt_llm._torch.pyexecutor.profiling import ProfileController, PyExecutorProfileManager
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm.executor.utils import RequestError
 from tensorrt_llm.metrics.perf import PerfMetricsCollector
 
 
-def _controller():
+def _controller(rank=0, *, barrier=None, sync_ranks_stop=None, pause_hang_detector=nullcontext):
     """A controller and the stand-in loop that supplies its iteration and request queue."""
     loop = SimpleNamespace(iter_counter=0, executor_request_queue=None)
 
@@ -40,12 +42,18 @@ def _controller():
         if loop.executor_request_queue is not None:
             getattr(loop.executor_request_queue, method)(*args)
 
+    def apply_stop():
+        controller.apply_stop_config()
+
     controller = ProfileController(
-        rank=0,
+        rank=rank,
         current_iteration=lambda: loop.iter_counter,
         is_warmup=lambda: False,
         broadcast_start=lambda config: broadcast("enqueue_profile_start_request", config),
-        broadcast_stop=lambda: broadcast("enqueue_profile_stop_request"),
+        broadcast_stop=apply_stop,
+        barrier=barrier,
+        sync_ranks_stop=sync_ranks_stop,
+        pause_hang_detector=pause_hang_detector,
     )
     return controller, loop
 
@@ -221,58 +229,343 @@ def test_stop_profile_cancels_pending_start_before_firing(tmp_path):
     assert controller._runtime_profile_pending_stop_iter is None
 
 
-def test_stop_profile_schedules_next_iter_when_active():
-    """While a profile window is live (``_profile_enabled`` is True) the
-    stop call must schedule the next iteration for the in-loop flush;
-    it must not attempt to call torch.profiler from this thread.
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("failure_rank", [None, 0, 1])
+def test_stop_profile_waits_for_coordinated_flush(monkeypatch, tmp_path, failure_rank):
+    monkeypatch.setattr(profiling, "get_calibrator", Mock())
+    cudart = Mock()
+    monkeypatch.setattr(profiling.torch.cuda, "cudart", Mock(return_value=cudart))
+    profiler = Mock()
+    monkeypatch.setattr(profiling.torch.profiler, "profile", Mock(return_value=profiler))
+    if failure_rank == 0:
+        profiler.export_chrome_trace.side_effect = OSError("export failed")
+    stop_queued = threading.Event()
+    both_stops_queued = threading.Event()
+    barrier_entered = threading.Event()
+    release_barrier = threading.Event()
+    paused = False
 
-    ``stop_profile`` blocks until the executor loop clears
-    ``_profile_enabled``; we simulate that on a side-thread so the test
-    does not hit the 30s poll timeout.
-    """
-    import threading as _threading
+    @contextmanager
+    def pause_hang_detector():
+        nonlocal paused
+        paused = True
+        try:
+            yield
+        finally:
+            paused = False
 
+    def allgather(local_error):
+        assert local_error == ("export failed" if failure_rank == 0 else None)
+        assert paused
+        assert controller.enabled
+        profiler.export_chrome_trace.assert_called_once()
+        cudart.cudaProfilerStop.assert_called_once()
+        barrier_entered.set()
+        assert release_barrier.wait(5)
+        return [local_error, "export failed" if failure_rank == 1 else None]
+
+    controller, loop = _controller(
+        sync_ranks_stop=allgather, pause_hang_detector=pause_hang_detector
+    )
+
+    def broadcast_stop():
+        if stop_queued.is_set():
+            both_stops_queued.set()
+        stop_queued.set()
+
+    monkeypatch.setattr(controller, "_broadcast_stop", broadcast_stop)
+    controller.apply_start_config({"output_dir": str(tmp_path), "activities": ["CPU"]})
+
+    def run_executor():
+        with controller.iterations():
+            loop.iter_counter = 1
+            controller.begin_iteration()
+            assert both_stops_queued.wait(5)
+            assert not controller.profile_stop_iters
+            loop.iter_counter = 2
+            controller.apply_stop_config()
+            controller.apply_stop_config()
+            assert controller.profile_stop_iters == {3}
+            loop.iter_counter = 3
+            controller.end_iteration()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        executor = pool.submit(run_executor)
+        stops = [pool.submit(controller.stop_profile) for _ in range(2)]
+        try:
+            assert barrier_entered.wait(5)
+            assert all(not stop.done() for stop in stops)
+            concurrent_start = pool.submit(controller.start_profile, output_dir=str(tmp_path))
+            with pytest.raises(RequestError, match="already in progress"):
+                concurrent_start.result(timeout=2)
+        finally:
+            release_barrier.set()
+        executor.result(timeout=5)
+        if failure_rank is None:
+            for stop in stops:
+                stop.result(timeout=5)
+        else:
+            detail = "rank 1: export failed" if failure_rank == 1 else "export failed"
+            failures = []
+            for stop in stops:
+                with pytest.raises(
+                    RequestError, match=f"stop_profile: trace export failed: {detail}"
+                ) as exc_info:
+                    stop.result(timeout=5)
+                failures.append(exc_info.value.__cause__)
+            assert failures[0] is failures[1]
+    assert not controller.enabled
+    assert controller._runtime_completion is None
+
+
+@pytest.fixture
+def mock_runtime_profiler(monkeypatch):
+    monkeypatch.setattr(profiling, "get_calibrator", Mock())
+    monkeypatch.setattr(profiling.torch.cuda, "cudart", Mock())
+    profiler = Mock()
+    monkeypatch.setattr(profiling.torch.profiler, "profile", Mock(return_value=profiler))
+    return profiler
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("export_fails", [False, True])
+def test_stop_profile_result_survives_replacement_window(
+    monkeypatch, tmp_path, mock_runtime_profiler, export_fails
+):
     controller, loop = _controller()
-    loop.iter_counter = 100
-    controller._profile_enabled = True  # Simulate a running profile.
+    monkeypatch.setattr(controller, "_broadcast_start", controller.apply_start_config)
+    export_error = OSError("window A export failed")
+    if export_fails:
+        mock_runtime_profiler.export_chrome_trace.side_effect = [export_error, None]
 
-    def _simulate_in_loop_stop():
-        # Mimic what profile_step() does when it reaches the scheduled
-        # stop iteration: clears _profile_enabled so the caller's poll
-        # loop in stop_profile() returns promptly.
-        import time as _time
+    with controller.iterations():
+        controller.start_profile(str(tmp_path), activities=["CPU"])
+        loop.iter_counter = 1
+        controller.begin_iteration()
+        completion = controller._runtime_completion
+        assert completion is not None
+        wait = completion.event.wait
 
-        _time.sleep(0.05)
-        with controller._profile_state_lock:
-            controller._profile_enabled = False
+        def finish_and_replace(timeout):
+            assert timeout == 30.0
+            loop.iter_counter = 2
+            controller.end_iteration()
+            assert wait(timeout=0)
+            controller.start_profile(str(tmp_path), activities=["CPU"])
+            loop.iter_counter = 3
+            controller.begin_iteration()
+            return True
 
-    sim = _threading.Thread(target=_simulate_in_loop_stop, daemon=True)
-    sim.start()
+        monkeypatch.setattr(completion.event, "wait", finish_and_replace)
+        if export_fails:
+            with pytest.raises(RequestError, match="window A export failed") as exc_info:
+                controller.stop_profile()
+            assert exc_info.value.__cause__ is export_error
+        else:
+            controller.stop_profile()
+        assert controller.enabled
+        assert controller._runtime_completion is not completion
+
+
+@pytest.mark.cpu_only
+def test_rank_local_environment_stop_preserves_coordinated_runtime_stop(
+    monkeypatch, tmp_path, mock_runtime_profiler
+) -> None:
+    stop_barrier = threading.Barrier(2, timeout=5)
+
+    def allgather(local_error: str | None) -> list[str | None]:
+        stop_barrier.wait()
+        return [local_error, local_error]
+
+    sync_stops = [Mock(side_effect=allgather) for _ in range(2)]
+    try:
+        with ExitStack() as stack:
+            ranks = []
+            for rank, sync_stop in enumerate(sync_stops):
+                if rank == 0:
+                    monkeypatch.delenv("TLLM_PROFILE_START_STOP", raising=False)
+                else:
+                    monkeypatch.setenv("TLLM_PROFILE_START_STOP", "1-2")
+                profiling.load_iteration_indexes.cache_clear()
+                controller, loop = _controller(rank=rank, sync_ranks_stop=sync_stop)
+                stack.enter_context(controller.iterations())
+                controller.apply_start_config(
+                    {"output_dir": str(tmp_path), "activities": ["CPU"], "num_steps": 4}
+                )
+                ranks.append((controller, loop))
+                loop.iter_counter = 1
+                controller.begin_iteration()
+                assert not controller._active_env_trace
+                assert controller._runtime_profile_pending_stop_iter == 5
+
+            assert 2 not in ranks[0][0].profile_stop_iters
+            assert 2 in ranks[1][0].profile_stop_iters
+            for controller, loop in ranks:
+                loop.iter_counter = 2
+                controller.end_iteration()
+                assert controller._window_open
+                assert controller._runtime_profile_pending_stop_iter == 5
+            mock_runtime_profiler.export_chrome_trace.assert_not_called()
+            for sync_stop in sync_stops:
+                sync_stop.assert_not_called()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                stops = []
+                for controller, loop in ranks:
+                    loop.iter_counter = 5
+                    stops.append(pool.submit(controller.end_iteration))
+                for stop in stops:
+                    stop.result(timeout=10)
+
+            assert not stop_barrier.broken
+            for (controller, _), sync_stop in zip(ranks, sync_stops):
+                sync_stop.assert_called_once_with(None)
+                assert not controller._window_open
+                assert not controller.enabled
+            assert mock_runtime_profiler.export_chrome_trace.call_count == 2
+    finally:
+        profiling.load_iteration_indexes.cache_clear()
+
+
+@pytest.mark.cpu_only
+def test_explicit_stop_removes_fixed_length_stop_before_next_window(
+    monkeypatch, tmp_path, mock_runtime_profiler
+):
+    allgather = Mock(return_value=[None, None])
+    controller, loop = _controller(sync_ranks_stop=allgather)
+    monkeypatch.setattr(controller, "_broadcast_start", controller.apply_start_config)
+
+    with controller.iterations():
+        controller.start_profile(str(tmp_path), num_steps=100, activities=["CPU"])
+        assert 101 in controller.profile_stop_iters
+        loop.iter_counter = 1
+        controller.begin_iteration()
+        assert not controller.apply_stop_config()
+        loop.iter_counter = 2
+        controller.end_iteration()
+        assert 101 not in controller.profile_stop_iters
+        allgather.assert_called_once_with(None)
+
+        controller.start_profile(str(tmp_path), activities=["CPU"])
+        loop.iter_counter = 3
+        controller.begin_iteration()
+        loop.iter_counter = 101
+        controller.end_iteration()
+        assert controller.enabled
+        mock_runtime_profiler.export_chrome_trace.assert_called_once()
+
+
+@pytest.mark.parametrize("runtime", [False, True], ids=["environment", "runtime"])
+def test_only_runtime_auto_stop_synchronizes_ranks(monkeypatch, tmp_path, runtime):
+    if not runtime:
+        monkeypatch.setenv("TLLM_PROFILE_START_STOP", "1-2")
+        monkeypatch.setenv("TLLM_TORCH_PROFILE_TRACE", str(tmp_path / "env.json"))
+        profiling.load_iteration_indexes.cache_clear()
+    monkeypatch.setattr(profiling, "get_calibrator", Mock())
+    monkeypatch.setattr(profiling.torch.cuda, "cudart", Mock())
+    profiler = Mock()
+    monkeypatch.setattr(profiling.torch.profiler, "profile", Mock(return_value=profiler))
+    allgather = Mock(return_value=[None, None])
+    try:
+        controller, loop = _controller(sync_ranks_stop=allgather)
+        if runtime:
+            controller.apply_start_config(
+                {"output_dir": str(tmp_path), "activities": ["CPU"], "num_steps": 1}
+            )
+        with controller.iterations():
+            loop.iter_counter = 1
+            controller.begin_iteration()
+            loop.iter_counter = 2
+            controller.end_iteration()
+
+        profiler.export_chrome_trace.assert_called_once()
+        if runtime:
+            allgather.assert_called_once_with(None)
+        else:
+            allgather.assert_not_called()
+    finally:
+        profiling.load_iteration_indexes.cache_clear()
+
+
+def test_peer_directory_failure_reaches_stop_collective(monkeypatch, tmp_path):
+    monkeypatch.setattr(profiling, "get_calibrator", Mock())
+    monkeypatch.setattr(profiling.torch.cuda, "cudart", Mock())
+    profiler = Mock()
+    monkeypatch.setattr(profiling.torch.profiler, "profile", Mock(return_value=profiler))
+    monkeypatch.setattr(
+        profiling.os, "makedirs", Mock(side_effect=OSError("peer directory unavailable"))
+    )
+    allgather = Mock(return_value=[None, "peer directory unavailable"])
+    controller, loop = _controller(rank=1, sync_ranks_stop=allgather)
+    controller.apply_start_config(
+        {"output_dir": str(tmp_path), "activities": ["CPU"], "num_steps": 1}
+    )
+
+    with controller.iterations():
+        loop.iter_counter = 1
+        controller.begin_iteration()
+        loop.iter_counter = 2
+        controller.end_iteration()
+
+    profiler.stop.assert_called_once()
+    profiler.export_chrome_trace.assert_not_called()
+    allgather.assert_called_once_with("peer directory unavailable")
+    assert not controller.enabled
+
+
+def test_exceptional_exit_flushes_without_barrier(monkeypatch, tmp_path):
+    monkeypatch.setattr(profiling, "get_calibrator", Mock())
+    monkeypatch.setattr(profiling.torch.cuda, "cudart", Mock())
+    profiler = Mock()
+    monkeypatch.setattr(profiling.torch.profiler, "profile", Mock(return_value=profiler))
+    barrier = Mock()
+    controller, loop = _controller(barrier=barrier)
+    controller.apply_start_config({"output_dir": str(tmp_path), "activities": ["CPU"]})
+    completion = controller._runtime_completion
+    assert completion is not None
+
+    with pytest.raises(RuntimeError, match="executor exited"):
+        with controller.iterations():
+            loop.iter_counter = 1
+            controller.begin_iteration()
+            raise RuntimeError("executor exited")
+
+    profiler.export_chrome_trace.assert_called_once()
+    barrier.assert_not_called()
+    assert not controller.enabled
+    assert completion.event.is_set()
+    assert completion.error is None
+    assert controller._runtime_completion is None
+
+
+@pytest.mark.cpu_only
+def test_stop_profile_without_runtime_window_does_not_broadcast(monkeypatch):
+    controller, _ = _controller()
+    broadcast_stop = Mock()
+    monkeypatch.setattr(controller, "_broadcast_stop", broadcast_stop)
+
     controller.stop_profile()
-    sim.join(timeout=1.0)
 
-    # stop_iter = iter_counter + 1 so the NEXT profile_step check (on
-    # main's ``iter_counter in profile_stop_iters`` semantics) fires the
-    # stop on the very next loop iteration whether stop_profile was
-    # called mid-body or between iterations.
-    assert 101 in controller.profile_stop_iters
-    assert controller._runtime_profile_pending_stop_iter == 101
+    broadcast_stop.assert_not_called()
 
 
-def test_stop_profile_without_pending_start_falls_back_to_iteration_stop():
-    """With no runtime ``start_profile()`` call pending and no active
-    profile, ``stop_profile()`` must still schedule a stop so env-var
-    driven windows (``TLLM_PROFILE_START_STOP``) can still be torn down
-    on the next iteration."""
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("activity", "device"), [("XPU", "xpu"), ("CUDA", "cuda"), ("GPU", "cuda")]
+)
+def test_start_profile_rejects_unavailable_device_before_broadcast(
+    monkeypatch, tmp_path, activity, device
+):
     controller, loop = _controller()
-    loop.iter_counter = 42
+    queue = Mock()
+    loop.executor_request_queue = queue
+    monkeypatch.setattr(getattr(profiling.torch, device), "is_available", lambda: False)
 
-    controller.stop_profile()
+    with pytest.raises(ValueError, match=f"{device.upper()} profiling is not available"):
+        controller.start_profile(str(tmp_path), activities=[activity])
 
-    assert 43 in controller.profile_stop_iters
-    assert controller._runtime_profile_pending_start_iter is None
-    # Fallback path publishes the stop iteration too.
-    assert controller._runtime_profile_pending_stop_iter == 43
+    queue.enqueue_profile_start_request.assert_not_called()
+    assert controller._runtime_completion is None
 
 
 def test_stop_profile_after_start_without_num_steps_cancels_pending(tmp_path):
@@ -334,6 +627,169 @@ def test_start_profile_rejects_num_steps_negative(tmp_path):
     assert controller._runtime_profile_pending_start_iter is None
 
 
+@pytest.mark.parametrize("activity", ["unknown", 1])
+def test_start_profile_rejects_invalid_activity(tmp_path, activity):
+    controller, loop = _controller()
+    loop.executor_request_queue = Mock()
+
+    with pytest.raises(ValueError, match="Unknown profiling activity"):
+        controller.start_profile(output_dir=str(tmp_path), activities=["CPU", activity])
+
+    loop.executor_request_queue.enqueue_profile_start_request.assert_not_called()
+    assert controller._runtime_profile_pending_start_iter is None
+
+
+@pytest.mark.parametrize("prefix", ["", "a/b", "a\\b", "a..b", "a\0b", 1])
+def test_start_profile_rejects_invalid_prefix(tmp_path, prefix):
+    controller, loop = _controller()
+    loop.executor_request_queue = Mock()
+
+    with pytest.raises(ValueError, match="profile_prefix"):
+        controller.start_profile(output_dir=str(tmp_path), profile_prefix=prefix)
+
+    loop.executor_request_queue.enqueue_profile_start_request.assert_not_called()
+    assert controller._runtime_profile_pending_start_iter is None
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("activities", 1),
+        ("activities", "CPU"),
+        ("activities", b"CPU"),
+        ("activities", {"CPU": True}),
+        ("activities", True),
+        ("activities", []),
+        ("with_stack", "yes"),
+        ("record_shapes", 1),
+        ("profile_memory", None),
+        ("start_step", True),
+        ("start_step", -1),
+        ("start_step", 1.5),
+        ("num_steps", True),
+        ("num_steps", "5"),
+        ("output_dir", 1),
+        ("output_dir", ""),
+        ("profile_prefix", "a" * 250),
+        ("profile_prefix", "é" * 100),
+    ],
+)
+def test_start_profile_rejects_invalid_option_and_releases_claim(tmp_path, option, value):
+    controller, loop = _controller()
+    loop.executor_request_queue = Mock()
+    with pytest.raises(ValueError, match=option):
+        controller.start_profile(**{option: value})
+    loop.executor_request_queue.enqueue_profile_start_request.assert_not_called()
+
+    controller.start_profile(output_dir=str(tmp_path))
+    loop.executor_request_queue.enqueue_profile_start_request.assert_called_once()
+
+
+def test_start_profile_rejects_memory_without_torch_activity(tmp_path):
+    controller, loop = _controller()
+    loop.executor_request_queue = Mock()
+    with pytest.raises(ValueError, match="profile_memory requires"):
+        controller.start_profile(str(tmp_path), activities=("cuda_profiler",), profile_memory=True)
+    controller.start_profile(
+        str(tmp_path), activities=("cuda_profiler", "mem"), profile_memory=True
+    )
+    config = loop.executor_request_queue.enqueue_profile_start_request.call_args.args[0]
+    assert config["activities"] == ["cuda_profiler", "mem"]
+
+
+@pytest.mark.parametrize("output_from_env", [False, True])
+def test_default_output_directory_is_shared(monkeypatch, tmp_path, output_from_env):
+    output_dir = tmp_path / "capture"
+
+    def make_temp_dir(*, prefix):
+        output_dir.mkdir()
+        return str(output_dir)
+
+    mkdtemp = Mock(side_effect=make_temp_dir)
+    monkeypatch.setattr(profiling.tempfile, "mkdtemp", mkdtemp)
+    if output_from_env:
+        monkeypatch.setenv("TLLM_TORCH_PROFILER_DIR", str(output_dir))
+    else:
+        monkeypatch.delenv("TLLM_TORCH_PROFILER_DIR", raising=False)
+
+    leader, loop = _controller()
+    peer, _ = _controller(rank=1)
+    loop.executor_request_queue = Mock()
+    leader.start_profile(profile_prefix="capture")
+    config = loop.executor_request_queue.enqueue_profile_start_request.call_args.args[0]
+    assert config["output_dir"] == str(output_dir)
+
+    leader.apply_start_config(config)
+    # Simulate a peer with its own filesystem, where the leader's mkdir is invisible.
+    output_dir.rmdir()
+    peer.apply_start_config(config)
+    assert output_dir.is_dir()
+    for rank, controller in enumerate((leader, peer)):
+        expected = output_dir / f"capture-trtllm-trace-{config['profile_id']}-rank-{rank}.json"
+        assert Path(controller._runtime_profile_trace_path) == expected
+    if output_from_env:
+        mkdtemp.assert_not_called()
+        assert output_dir.is_dir()
+    else:
+        mkdtemp.assert_called_once_with(prefix="trtllm-profile-")
+
+
+def test_default_output_directory_failure_is_reported(monkeypatch):
+    monkeypatch.delenv("TLLM_TORCH_PROFILER_DIR", raising=False)
+    monkeypatch.setattr(profiling.tempfile, "mkdtemp", Mock(side_effect=OSError("disk full")))
+    controller, loop = _controller()
+    loop.executor_request_queue = Mock()
+
+    with pytest.raises(RequestError, match="disk full"):
+        controller.start_profile()
+
+    loop.executor_request_queue.enqueue_profile_start_request.assert_not_called()
+    assert controller._runtime_profile_pending_start_iter is None
+
+
+@pytest.mark.parametrize(
+    ("activities", "expected_activities", "explicit_memory"),
+    [
+        (["mem"], ["CPU", "CUDA"], False),
+        (["cpu", "Mem"], ["CPU"], False),
+        (["Gpu", "CUDA", "xpu"], ["CUDA", "XPU"], True),
+    ],
+)
+def test_runtime_profiler_receives_requested_options(
+    monkeypatch, tmp_path, activities, expected_activities, explicit_memory
+):
+    monkeypatch.setattr(profiling, "get_calibrator", Mock())
+    monkeypatch.setattr(profiling.torch.cuda, "cudart", Mock())
+    monkeypatch.setattr(profiling.torch.xpu, "is_available", lambda: True)
+    profiler = Mock()
+    monkeypatch.setattr(profiling.torch.profiler, "profile", profiler)
+    controller, loop = _controller()
+    loop.executor_request_queue = Mock()
+    controller.start_profile(
+        output_dir=str(tmp_path),
+        activities=activities,
+        with_stack=True,
+        record_shapes=False,
+        profile_memory=explicit_memory,
+    )
+    config = loop.executor_request_queue.enqueue_profile_start_request.call_args.args[0]
+    controller.apply_start_config(config)
+
+    with controller.iterations():
+        loop.iter_counter = 1
+        controller.begin_iteration()
+
+    profiler.assert_called_once_with(
+        activities=[
+            getattr(profiling.torch.profiler.ProfilerActivity, a) for a in expected_activities
+        ],
+        with_stack=True,
+        record_shapes=False,
+        profile_memory=True,
+        with_modules=True,
+    )
+
+
 def test_concurrent_start_profile_admits_exactly_one_caller(tmp_path):
     """Only one of N concurrent ``start_profile()`` calls may win.
 
@@ -351,7 +807,6 @@ def test_concurrent_start_profile_admits_exactly_one_caller(tmp_path):
     ``PyExecutor.start_profile`` directly without the single-owner
     thread that ``GenerationExecutorProxy`` interposes.
     """
-    from tensorrt_llm.executor.utils import RequestError
 
     class _RecordingQueue:
         """Stand-in for ``executor_request_queue`` that counts broadcasts."""
@@ -410,7 +865,85 @@ def test_concurrent_start_profile_admits_exactly_one_caller(tmp_path):
         )
 
 
-def test_start_profile_rolls_back_claim_when_broadcast_fails(tmp_path):
+def test_concurrent_start_stop_and_replacement_claim(monkeypatch, tmp_path):
+    controller, _ = _controller()
+    first_broadcast_entered = threading.Event()
+    release_broadcast = threading.Event()
+    start_attempted = threading.Event()
+    stop_attempted = threading.Event()
+    stop_queued = threading.Event()
+    queued = []
+
+    def broadcast_start(config):
+        first_broadcast_entered.set()
+        assert release_broadcast.wait(5)
+        queued.append(("start", config))
+
+    def broadcast_stop():
+        queued.append(("stop", None))
+        stop_queued.set()
+
+    def call_after_signalling(signal, method, *args):
+        signal.set()
+        method(*args)
+
+    monkeypatch.setattr(controller, "_broadcast_start", broadcast_start)
+    monkeypatch.setattr(controller, "_broadcast_stop", broadcast_stop)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(controller.start_profile, str(tmp_path))
+        try:
+            assert first_broadcast_entered.wait(5)
+            first_claim = controller._pending_start_claim
+            assert first_claim is not None
+            second = pool.submit(
+                call_after_signalling, start_attempted, controller.start_profile, str(tmp_path)
+            )
+            stop = pool.submit(call_after_signalling, stop_attempted, controller.stop_profile)
+            assert start_attempted.wait(5) and stop_attempted.wait(5)
+            assert not stop_queued.is_set()
+            assert controller._control_lock.locked()
+        finally:
+            release_broadcast.set()
+        first.result(timeout=5)
+        with pytest.raises(RequestError, match="already in progress"):
+            second.result(timeout=5)
+        assert stop_queued.wait(5)
+        assert [kind for kind, _ in queued] == ["start", "stop"]
+        controller.apply_start_config(queued[0][1])
+        assert controller.apply_stop_config()
+        stop.result(timeout=5)
+
+    controller.start_profile(str(tmp_path))
+    next_claim = controller._pending_start_claim
+    assert next_claim is not None and next_claim is not first_claim
+    controller._release_pending_start(first_claim)
+    assert controller._pending_start_claim is next_claim
+    with pytest.raises(RequestError, match="already in progress"):
+        controller.start_profile(str(tmp_path))
+
+
+def test_earlier_stop_does_not_cancel_unapplied_start(tmp_path):
+    controller, loop = _controller()
+    loop.executor_request_queue = Mock()
+    controller.start_profile(str(tmp_path), start_step=2)
+    assert not controller.apply_stop_config()
+    assert controller._runtime_profile_pending_start_iter == -1
+    with pytest.raises(RequestError, match="already in progress"):
+        controller.start_profile(str(tmp_path))
+
+
+def test_apply_start_without_output_directory_uses_tempdir(monkeypatch, tmp_path):
+    fallback = tmp_path / "legacy-capture"
+    monkeypatch.setattr(profiling.tempfile, "mkdtemp", Mock(return_value=str(fallback)))
+    peer, _ = _controller(rank=1)
+    peer.apply_start_config({"start_iter": 3})
+    assert fallback.is_dir()
+    assert Path(peer._runtime_profile_trace_path).parent == fallback
+    profiling.tempfile.mkdtemp.assert_called_once_with(prefix="trtllm-profile-")
+
+
+@pytest.mark.parametrize("use_tempdir", [False, True])
+def test_start_profile_rolls_back_claim_when_broadcast_fails(monkeypatch, tmp_path, use_tempdir):
     """A failed broadcast must not leave the window claimed.
 
     Otherwise the engine is wedged: every later ``start_profile()`` is
@@ -428,9 +961,18 @@ def test_start_profile_rolls_back_claim_when_broadcast_fails(tmp_path):
     loop.iter_counter = 7
     loop.executor_request_queue = _FailingQueue()
 
-    with _pytest.raises(RuntimeError, match="failed to enqueue profile-start"):
-        controller.start_profile(output_dir=str(tmp_path), num_steps=100)
+    created = tmp_path / "capture"
 
+    def make_temp_dir(*, prefix):
+        created.mkdir()
+        return str(created)
+
+    monkeypatch.delenv("TLLM_TORCH_PROFILER_DIR", raising=False)
+    monkeypatch.setattr(profiling.tempfile, "mkdtemp", make_temp_dir)
+    with _pytest.raises(RuntimeError, match="failed to enqueue profile-start"):
+        controller.start_profile(output_dir=None if use_tempdir else str(created), num_steps=100)
+
+    assert created.exists() == (not use_tempdir)
     assert controller._runtime_profile_pending_start_iter is None
     assert controller._runtime_profile_activities is None
 
@@ -441,13 +983,7 @@ def test_start_profile_rolls_back_claim_when_broadcast_fails(tmp_path):
 
 
 def test_apply_profile_stop_config_reports_cancel_vs_schedule(tmp_path):
-    """``apply_stop_config`` tells the caller which path it took.
-
-    ``stop_profile()`` uses the return value to decide whether to wait
-    for the executor loop to flush a trace. Cancelling a start that
-    never fired produces no trace, so waiting would just burn the
-    30s timeout.
-    """
+    """A queued stop cancels a pending start or schedules an active window to stop."""
     # Cancel path: a pending start that has not fired yet.
     controller, loop = _controller()
     loop.iter_counter = 7

@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import os
+import uuid
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -51,6 +52,32 @@ __all__ = [
 
 # Mirrors C++ executor.h Request::kDefaultPriority
 DEFAULT_REQUEST_PRIORITY: float = 0.5
+
+PROFILE_ALREADY_IN_PROGRESS = "Profiling is already in progress"
+
+
+def profile_trace_filename(profile_id: str, rank: int,
+                           prefix: str | None) -> str:
+    filename = f"trtllm-trace-{profile_id}-rank-{rank}.json"
+    return f"{prefix}-{filename}" if prefix else filename
+
+
+def validate_profile_prefix(prefix: str | None) -> str | None:
+    if prefix is None:
+        return None
+    if not isinstance(prefix, str) or not prefix or any(
+            part in prefix for part in ("/", "\\", "..", "\0")):
+        raise ValueError(
+            "profile_prefix must be a non-empty string without path separators, "
+            "'..', or NUL bytes.")
+
+    # Reserve space for the timestamp, random ID and a rank up to INT32_MAX.
+    filename = profile_trace_filename("0000000000-00000000", 2147483647, prefix)
+    if len(filename.encode("utf-8")) > 240:
+        raise ValueError(
+            "profile_prefix must keep the trace basename within 240 UTF-8 bytes."
+        )
+    return prefix
 
 
 @dataclass(kw_only=True)
@@ -393,21 +420,33 @@ class StartProfileRequest:
                  num_steps=None,
                  start_step: int = 0,
                  activities=None,
-                 ack_addr=None):
+                 ack_addr=None,
+                 *,
+                 with_stack: bool = False,
+                 record_shapes: bool = True,
+                 profile_memory: bool = False,
+                 profile_prefix: Optional[str] = None,
+                 request_id: str | None = None):
         self.output_dir = output_dir
         self.num_steps = num_steps
         self.start_step = start_step
         self.activities = activities
+        self.with_stack = with_stack
+        self.record_shapes = record_shapes
+        self.profile_memory = profile_memory
+        self.profile_prefix = profile_prefix
         # (endpoint, hmac_key) of the proxy's ack channel. The proxy only
         # binds that socket when profiling is first requested, so the
         # address travels with the request rather than being handed to the
         # worker at startup.
         self.ack_addr = ack_addr
+        self.request_id = uuid.uuid4().hex if request_id is None else request_id
 
 
 class StopProfileRequest:
     """Request the IPC worker to stop runtime profiling."""
 
-    def __init__(self, ack_addr=None):
+    def __init__(self, ack_addr=None, *, request_id: str | None = None):
         # See StartProfileRequest.ack_addr.
         self.ack_addr = ack_addr
+        self.request_id = uuid.uuid4().hex if request_id is None else request_id

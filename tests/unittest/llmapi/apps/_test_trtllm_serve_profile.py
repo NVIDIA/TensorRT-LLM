@@ -12,10 +12,14 @@ with the right arguments.
 
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from tensorrt_llm.executor.rpc import RPCError
 from tensorrt_llm.serve.openai_protocol import StartProfileRequest
 
 
@@ -33,8 +37,9 @@ def server_with_mock_generator():
     # fails the test, not collection of the whole test file.
     from tensorrt_llm.serve.openai_server import OpenAIServer
 
-    server = OpenAIServer.__new__(OpenAIServer)
-    server.generator = MagicMock()
+    server = SimpleNamespace(generator=MagicMock())
+    server.start_profile = OpenAIServer.start_profile.__get__(server)
+    server.stop_profile = OpenAIServer.stop_profile.__get__(server)
     return server
 
 
@@ -49,6 +54,10 @@ def test_start_profile_defaults(server_with_mock_generator):
         num_steps=None,
         start_step=0,
         activities=["CPU", "GPU"],
+        with_stack=False,
+        record_shapes=True,
+        profile_memory=False,
+        profile_prefix=None,
     )
 
 
@@ -64,6 +73,10 @@ def test_start_profile_none_body_uses_defaults(server_with_mock_generator):
         num_steps=None,
         start_step=0,
         activities=["CPU", "GPU"],
+        with_stack=False,
+        record_shapes=True,
+        profile_memory=False,
+        profile_prefix=None,
     )
 
 
@@ -74,7 +87,11 @@ def test_start_profile_custom_args(server_with_mock_generator, tmp_path):
         output_dir=custom_dir,
         num_steps=10,
         start_step=3,
-        activities=["CUDA_PROFILER"],
+        activities=["CPU", "MEM"],
+        with_stack=True,
+        record_shapes=False,
+        profile_memory=True,
+        profile_prefix="capture",
     )
     response = asyncio.run(server.start_profile(request))
 
@@ -83,7 +100,11 @@ def test_start_profile_custom_args(server_with_mock_generator, tmp_path):
         output_dir=custom_dir,
         num_steps=10,
         start_step=3,
-        activities=["CUDA_PROFILER"],
+        activities=["CPU", "MEM"],
+        with_stack=True,
+        record_shapes=False,
+        profile_memory=True,
+        profile_prefix="capture",
     )
 
 
@@ -96,73 +117,75 @@ def test_stop_profile(server_with_mock_generator):
     server.generator.stop_profile.assert_called_once_with()
 
 
-def test_start_profile_backend_error_returns_500(server_with_mock_generator):
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (RuntimeError("boom"), 500),
+        (RuntimeError("Failed to create profile output directory at /logs/pending"), 500),
+        (RuntimeError("Profiling is already in progress (a pending start exists)"), 409),
+        (OSError("cannot create output_dir"), 500),
+        (ValueError("profile_memory requires a torch activity or MEM"), 400),
+        (RPCError("remote validation error", cause=ValueError("invalid option")), 400),
+        (RPCError("remote conflict", cause=RuntimeError("Profiling is already in progress")), 409),
+        (TimeoutError("worker ack timed out"), 500),
+    ],
+)
+def test_start_profile_maps_backend_errors(server_with_mock_generator, error, status):
     server = server_with_mock_generator
-    # A RuntimeError whose message contains neither "already in progress"
-    # nor "pending" is treated as a generic backend failure (500). The
-    # backend-side rejection that produces those messages is covered by
-    # tests/unittest/_torch/pyexecutor/test_profile_endpoints.py; the
-    # HTTP-side 409 mapping is covered below.
-    server.generator.start_profile.side_effect = RuntimeError("boom")
+    server.generator.start_profile.side_effect = error
     response = asyncio.run(server.start_profile(StartProfileRequest()))
 
-    assert response.status_code == 500
-    body = _extract_json(response)
-    assert body["success"] is False
-    assert "boom" in body["message"]
+    assert response.status_code == status
+    cause = error.cause if isinstance(error, RPCError) else error
+    assert _extract_json(response) == {"success": False, "message": str(cause)}
+
+
+@pytest.fixture
+def profile_client(server_with_mock_generator):
+    app = FastAPI()
+    app.post("/start_profile")(server_with_mock_generator.start_profile)
+    return TestClient(app)
 
 
 @pytest.mark.parametrize(
-    "backend_message",
+    "payload",
     [
-        "Profiling is already in progress (state: _profile_enabled=True)",
-        "a pending start has been scheduled; call stop_profile first",
+        {"profile_prefix": ""},
+        {"profile_prefix": "one/two"},
+        {"profile_prefix": "one\\two"},
+        {"profile_prefix": "one..two"},
+        {"profile_prefix": "one\0two"},
+        {"profile_prefix": "é" * 100},
+        {"activities": []},
+        {"activities": "CPU"},
+        {"activities": ["unknown"]},
+        {"activities": ["XPU"]},
+        {"num_steps": True},
+        {"start_step": True},
+        {"with_stack": "yes"},
+        {"output_dir": ""},
     ],
-    ids=["already-in-progress", "pending-start"],
 )
-def test_start_profile_double_start_returns_409(server_with_mock_generator, backend_message):
-    """A rejected overlapping profile window maps to 409, not 500.
-
-    ``ProfileController.start_profile`` raises ``RequestError``
-    (a ``RuntimeError`` subclass) when a window is already active or a
-    start is already pending. The handler distinguishes that from a
-    generic backend failure so callers can retry instead of treating it
-    as a server fault.
-    """
-    server = server_with_mock_generator
-    server.generator.start_profile.side_effect = RuntimeError(backend_message)
-    response = asyncio.run(server.start_profile(StartProfileRequest()))
-
-    assert response.status_code == 409
-    body = _extract_json(response)
-    assert body["success"] is False
-    assert body["message"] == backend_message
+def test_invalid_profile_options_rejected_by_http_schema(
+    profile_client, server_with_mock_generator, payload
+):
+    response = profile_client.post("/start_profile", json=payload)
+    assert response.status_code == 422
+    server_with_mock_generator.generator.start_profile.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "exc",
-    [
-        OSError("cannot create output_dir"),
-        ValueError("num_steps must be >= 1"),
-        TimeoutError("worker ack timed out"),
-    ],
-    ids=["oserror", "valueerror", "timeouterror"],
-)
-def test_start_profile_non_runtime_errors_return_500(server_with_mock_generator, exc):
-    """The non-``RuntimeError`` handler branch also answers 500.
-
-    ``OSError`` (output_dir creation), ``ValueError`` (schema rejection
-    that bypassed Pydantic) and ``TimeoutError`` (ack wait gave up) are
-    caught explicitly; anything else propagates to FastAPI.
-    """
-    server = server_with_mock_generator
-    server.generator.start_profile.side_effect = exc
-    response = asyncio.run(server.start_profile(StartProfileRequest()))
-
-    assert response.status_code == 500
-    body = _extract_json(response)
-    assert body["success"] is False
-    assert str(exc) in body["message"]
+def test_http_normalizes_all_profile_activities(profile_client, server_with_mock_generator):
+    response = profile_client.post(
+        "/start_profile", json={"activities": ["cpu", "gPu", "cuda", "mem", "cuda_profiler"]}
+    )
+    assert response.status_code == 200
+    assert server_with_mock_generator.generator.start_profile.call_args.kwargs["activities"] == [
+        "CPU",
+        "GPU",
+        "CUDA",
+        "MEM",
+        "CUDA_PROFILER",
+    ]
 
 
 def test_start_profile_unexpected_error_propagates(server_with_mock_generator):
@@ -189,20 +212,19 @@ def test_stop_profile_backend_error_returns_500(server_with_mock_generator):
 
 
 @pytest.mark.parametrize(
-    "exc",
+    ("exc", "status"),
     [
-        OSError("trace flush failed"),
-        TimeoutError("stop ack timed out"),
+        (OSError("trace flush failed"), 500),
+        (TimeoutError("stop ack timed out"), 500),
+        (ValueError("invalid stop"), 400),
     ],
-    ids=["oserror", "timeouterror"],
 )
-def test_stop_profile_non_runtime_errors_return_500(server_with_mock_generator, exc):
-    """``/stop_profile`` catches ``OSError`` and ``TimeoutError`` too."""
+def test_stop_profile_maps_non_runtime_errors(server_with_mock_generator, exc, status):
     server = server_with_mock_generator
     server.generator.stop_profile.side_effect = exc
     response = asyncio.run(server.stop_profile())
 
-    assert response.status_code == 500
+    assert response.status_code == status
     assert _extract_json(response) == {"error": str(exc)}
 
 

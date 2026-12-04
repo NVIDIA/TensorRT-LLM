@@ -608,6 +608,18 @@ methods:
       activities:
         annotation: Optional[List[str]]
         default: null
+      with_stack:
+        annotation: bool
+        default: false
+      record_shapes:
+        annotation: bool
+        default: true
+      profile_memory:
+        annotation: bool
+        default: false
+      profile_prefix:
+        annotation: Optional[str]
+        default: null
     return_annotation: None
     status: prototype
   stop_profile:
