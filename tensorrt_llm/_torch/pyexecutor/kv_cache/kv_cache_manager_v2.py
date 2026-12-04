@@ -6959,7 +6959,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if self._gpu_max_tokens is not None:
             clamped = min(clamped, self._gpu_max_tokens - extra_tokens)
         scope = getattr(self, "_fhr_keep_cache_scope", None)
-        if scope is not None and scope.armed:
+        if isinstance(scope, _ForwardHotReloadKeepCacheScope) and scope.armed:
             # Hot reload keeping the prefix cache: size warmups to free slots only.
             # Two blocks below the free budget: a dummy sized to this bound still
             # passes add_dummy_requests' admission (one block of slack per request
@@ -6975,7 +6975,7 @@ class KVCacheManagerV2(BaseResourceManager):
         forward hot reload keeps the prefix cache."""
         blocks = self._get_num_free_blocks_unclamped()
         scope = getattr(self, "_fhr_keep_cache_scope", None)
-        if scope is not None and scope.armed:
+        if isinstance(scope, _ForwardHotReloadKeepCacheScope) and scope.armed:
             blocks = min(blocks, scope.available_blocks())
         return blocks
 
@@ -10039,7 +10039,9 @@ class KVCacheManagerV2(BaseResourceManager):
 
         beam_width = max_beam_width
         keep_cache_scope = getattr(self, "_fhr_keep_cache_scope", None)
-        if keep_cache_scope is not None and not keep_cache_scope.admit(
+        if isinstance(
+            keep_cache_scope, _ForwardHotReloadKeepCacheScope
+        ) and not keep_cache_scope.admit(
             token_nums,
             len(request_ids),
             is_gen,
@@ -10494,7 +10496,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
         keep_cache_scope = getattr(self, "_fhr_keep_cache_scope", None)
-        if keep_cache_scope is not None and request.is_dummy:
+        if isinstance(keep_cache_scope, _ForwardHotReloadKeepCacheScope) and request.is_dummy:
             # Record the dummy's pages before they return to the free pool.
             keep_cache_scope.record_request(request)
         # A request awaiting preemption can still be cancelled or fail while
