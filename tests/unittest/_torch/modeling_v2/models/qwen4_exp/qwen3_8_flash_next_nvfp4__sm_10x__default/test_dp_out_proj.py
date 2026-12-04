@@ -21,7 +21,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "value, mode",
-    [(None, ""), ("0", ""), ("1", "1"), ("on", "1"), ("gdn", "gdn"), ("ALL", "all")],
+    [(None, "1"), ("0", ""), ("1", "1"), ("on", "1"), ("gdn", "gdn"), ("ALL", "all")],
 )
 def test_mode(monkeypatch, value, mode):
     if value is None:
@@ -98,7 +98,7 @@ def test_build_declines(monkeypatch):
     held = _core(_mid={"l1_out_w": object()})  # another decode copy (the tp1 dense FP8 mode)
     assert _build(monkeypatch, "1", held)[0] is None
     assert len(warned) == 2 and all(M.DP_OUT_PROJ_BF16_ENV in w for w in warned)
-    monkeypatch.delenv(M.DP_OUT_PROJ_BF16_ENV)
+    monkeypatch.setenv(M.DP_OUT_PROJ_BF16_ENV, "0")
     assert M._out_proj_build(_core(), torch.device("cpu")) is None
 
 

@@ -470,7 +470,7 @@ def test_draft_gate_view_through_the_dispatch():
 
 @pytest.mark.cpu_only
 def test_tpsum_lamport_off_by_default(monkeypatch):
-    monkeypatch.delenv(M.TEP_TPSUM_LAMPORT_ENV, raising=False)
+    monkeypatch.setenv(M.TEP_TPSUM_LAMPORT_ENV, "0")
     assert M._tep_tpsum_build(SimpleNamespace(tep_fast=True, one_rank=False), "cuda") is None
 
 

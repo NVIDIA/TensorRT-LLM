@@ -136,7 +136,7 @@ def test_index_scores_tep4_prefetch(monkeypatch, switch, behind, capturing, rows
 @pytest.mark.parametrize(
     "env, tep_fast, pdl, expected, warns",
     [
-        (None, True, True, False, False),
+        (None, True, True, True, False),
         ("1", True, True, True, False),
         ("1", False, True, False, True),  # another layout
         ("1", True, False, False, True),  # TRTLLM_ENABLE_PDL=0
@@ -301,7 +301,7 @@ def test_sparse_gqa_tep4_shard_on_e4m3(monkeypatch, switch, rows, supports, expe
 @pytest.mark.parametrize(
     "env, tep_fast, sm, expected, warns",
     [
-        (None, True, (10, 3), False, False),
+        (None, True, (10, 3), True, False),
         ("1", True, (10, 3), True, False),
         ("1", False, (10, 3), False, True),  # another layout
         ("1", True, (10, 0), False, True),  # another arch

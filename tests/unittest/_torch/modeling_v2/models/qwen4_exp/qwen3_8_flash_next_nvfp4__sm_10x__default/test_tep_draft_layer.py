@@ -45,7 +45,7 @@ def _core(world=4, attn_tp=4, dp=1, local=128, one_rank=False, mtp=True):
 @pytest.mark.parametrize(
     "value, core, expected, warns",
     [
-        (None, _core(), False, False),  # opt-in
+        (None, _core(), True, False),  # opt-in
         ("0", _core(), False, False),
         ("1", _core(), True, False),
         ("1", _core(mtp=False), False, True),

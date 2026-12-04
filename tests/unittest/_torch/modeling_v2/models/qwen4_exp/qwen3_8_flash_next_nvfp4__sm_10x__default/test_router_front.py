@@ -110,7 +110,7 @@ def _core(dp_size=8, trip=True, sizes=(2, 3, 8)):
 
 
 def test_build_is_off_with_the_switch(monkeypatch):
-    monkeypatch.delenv(M.DP_ROUTER_FRONT_ENV, raising=False)
+    monkeypatch.setenv(M.DP_ROUTER_FRONT_ENV, "0")
     assert M._dp_router_front_build(_core(), [], torch.device("cuda")) is None
 
 
