@@ -299,6 +299,10 @@ def _flashinfer_jit_specs() -> list:
     module. MLA generation loads the MLA decode module, KV-cache appends load
     the page module, the sparse cases' indexer loads the RoPE module, and the
     TRTLLM backend loads the trtllm-gen FMHA module.
+
+    Missing FMHA manifest/header assertions become RuntimeError so optional
+    prewarm can warn and yield. Other assertions and consumer first-use errors
+    are not translated here.
     """
     from flashinfer import jit
     from flashinfer.aot import gen_fa2
@@ -486,9 +490,9 @@ def flashinfer_modules_prewarmed(request: pytest.FixtureRequest):
             with FileLock(prewarm_lock, thread_local=False):
                 _build_flashinfer_modules(jit_specs, _flashinfer_prewarm_job_budget())
     except RuntimeError as error:
-        # FlashInfer raises RuntimeError for a failed build and for an artifact
-        # it may not download. The tests that load the module hit the same
-        # error, so only they fail.
+        # Build failures and disabled artifact downloads already raise RuntimeError.
+        # _flashinfer_jit_specs adapts missing FMHA artifact assertions to it.
+        # Consumers that still lack an artifact see FlashInfer's original error.
         summary = str(error).partition("\n")[0]
         warnings.warn(
             "FlashInfer prewarm failed; the tests compile the modules it did not "
