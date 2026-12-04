@@ -29,7 +29,9 @@ from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import (
     _qsa_paged_index_scores_qtile_kernel,
     _qsa_paged_kv_store_kernel,
     _qsa_paged_sparse_gqa_splitk_kernel,
+    _qsa_splitk_launch_config,
     _qsa_unscale_block_table_kernel,
+    can_fuse_qsa_splitk_output_gate,
     triton_qsa_decode_pre_indexer,
     triton_qsa_decode_token_mapping,
     triton_qsa_generation_token_mapping,
@@ -708,9 +710,20 @@ def test_qsa_row_metadata_kernels_compile_once() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_qsa_kv_store_and_splitk_compile_once_per_launch_class() -> None:
+@pytest.mark.parametrize(
+    ("head_dim", "cache_dtype", "classes"),
+    [
+        (64, torch.bfloat16, ((2, (1, 3, 4)), (33, (32, 48, 100)))),
+        # Past 512 programs an e4m3 cache takes two splits of 128-token tiles.
+        (256, torch.float8_e4m3fn, ((600, (513, 1024, 2048)),)),
+    ],
+)
+def test_qsa_kv_store_and_splitk_compile_once_per_launch_class(
+    head_dim: int, cache_dtype: torch.dtype, classes: tuple
+) -> None:
     """K/V store, split-K sparse GQA and its merge: one compiled kernel per launch class for every
-    row count in the class (the split count and PDL follow the row bucket)."""
+    row count in the class (the split count and PDL follow the row bucket, and past 512 rows the
+    cache dtype)."""
     torch.manual_seed(5)
     device = torch.cuda.current_device()
     kernels = (
@@ -718,8 +731,8 @@ def test_qsa_kv_store_and_splitk_compile_once_per_launch_class() -> None:
         _qsa_paged_sparse_gqa_splitk_kernel,
         _qsa_merge_splitk_kernel,
     )
-    pages, tokens_per_block, head_dim, q_heads = 16, 8, 64, 4
-    k_cache = torch.zeros(pages, 1, tokens_per_block, head_dim, dtype=torch.bfloat16, device="cuda")
+    pages, tokens_per_block, q_heads = 16, 8, 4
+    k_cache = torch.zeros(pages, 1, tokens_per_block, head_dim, dtype=cache_dtype, device="cuda")
     v_cache = torch.zeros_like(k_cache)
     block_table = torch.arange(pages, dtype=torch.int32, device="cuda").view(2, pages // 2)
 
@@ -748,7 +761,7 @@ def test_qsa_kv_store_and_splitk_compile_once_per_launch_class() -> None:
             softmax_scale=head_dim**-0.5,
         )
 
-    for first, others in ((2, (1, 3, 4)), (33, (32, 48, 100))):
+    for first, others in classes:
         run(first)
         compiled = [len(k.device_caches[device][0]) for k in kernels]
         for rows in others:
@@ -1693,10 +1706,14 @@ def test_qsa_reference_kv_store_skips_unallocated_pages(block_table: torch.Tenso
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize("head_dim", [64, 256])
-@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-def test_fused_qsa_sparse_gqa_matches_reference(head_dim: int, cache_dtype: torch.dtype) -> None:
+@pytest.mark.parametrize(
+    ("rows", "cache_dtype"),
+    [(4, torch.bfloat16), (4, torch.float8_e4m3fn), (300, torch.float8_e4m3fn)],
+)
+def test_fused_qsa_sparse_gqa_matches_reference(
+    head_dim: int, rows: int, cache_dtype: torch.dtype
+) -> None:
     torch.manual_seed(41)
-    rows = 4
     num_pages = 7
     num_kv_heads = 2
     num_q_heads = 6
@@ -1718,6 +1735,11 @@ def test_fused_qsa_sparse_gqa_matches_reference(head_dim: int, cache_dtype: torc
         dtype=torch.int32,
         device="cuda",
     )
+    if rows > 4:
+        # Past 512 programs an e4m3 cache takes two splits of 128-token tiles.
+        request_indices = torch.arange(rows, dtype=torch.int32, device="cuda") % 2
+        selected = torch.randint(-1, 32, (rows, 192), dtype=torch.int32, device="cuda")
+        assert _qsa_splitk_launch_config(rows, num_kv_heads, 192, cache_dtype) == (128, 2, 4)
     metadata = SimpleNamespace(
         qsa_block_table=block_table,
         kv_cache_manager=SimpleNamespace(tokens_per_block=tokens_per_block),
@@ -1745,14 +1767,17 @@ def test_fused_qsa_sparse_gqa_matches_reference(head_dim: int, cache_dtype: torc
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_qsa_splitk_merge_output_gate_matches_separate_gate() -> None:
+@pytest.mark.parametrize(
+    ("rows", "head_dim", "cache_dtype"), [(1, 256, torch.bfloat16), (300, 64, torch.float8_e4m3fn)]
+)
+def test_qsa_splitk_merge_output_gate_matches_separate_gate(
+    rows: int, head_dim: int, cache_dtype: torch.dtype
+) -> None:
     torch.manual_seed(42)
-    rows = 1
     num_pages = 289
     num_kv_heads = 2
     num_q_heads = 24
     tokens_per_block = 32
-    head_dim = 256
     selected_width = 2051
     q = torch.randn(rows, num_q_heads, head_dim, dtype=torch.bfloat16, device="cuda")
     k_cache = torch.randn(
@@ -1762,16 +1787,17 @@ def test_qsa_splitk_merge_output_gate_matches_separate_gate() -> None:
         head_dim,
         dtype=torch.bfloat16,
         device="cuda",
-    )
-    v_cache = torch.randn_like(k_cache)
+    ).to(cache_dtype)
+    v_cache = torch.randn_like(k_cache, dtype=torch.bfloat16).to(cache_dtype)
     block_table = torch.arange(num_pages, dtype=torch.int32, device="cuda").reshape(1, -1)
     request_indices = torch.zeros(rows, dtype=torch.int32, device="cuda")
-    selected = torch.arange(selected_width, dtype=torch.int32, device="cuda").reshape(rows, -1)
+    selected = torch.arange(selected_width, dtype=torch.int32, device="cuda").repeat(rows, 1)
     output_gate = torch.randn_like(q)
     metadata = SimpleNamespace(
         qsa_block_table=block_table,
         kv_cache_manager=SimpleNamespace(tokens_per_block=tokens_per_block),
     )
+    assert can_fuse_qsa_splitk_output_gate(q, k_cache, selected, output_gate)
 
     attention = qsa_sparse_gqa(
         q=q,
