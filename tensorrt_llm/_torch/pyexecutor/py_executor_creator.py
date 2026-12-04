@@ -2026,14 +2026,18 @@ def _begin_monitor(llm_args: TorchLlmArgs) -> "monitor_providers.ExecutorToken":
 def _monitor_startup_scope(monitored: bool):
     """The memory monitor's view of an executor being built.
 
-    For the monitored executor: creation runs allocations out of memory on
-    purpose and catches the error, so no OOM is reported meanwhile, and its
-    startup is recorded. Any other executor leaves the monitor alone: it
-    records nothing (the monitor drops what it registers), and the
-    monitored executor's OOMs are still reported while it is built.
+    For the monitored executor: serving OOM reporting is suspended while
+    creation runs intentional sizing/warmup probes, ``startup_snapshot_window``
+    retains fault-time allocator snapshots on the construction thread and
+    publishes only if the escaping error matches, and ``startup_window``
+    records startup tags and live-block Python stacks in full mode. Any other
+    executor leaves the monitor alone: it records nothing (the monitor drops
+    what it registers), and the monitored executor's OOMs are still reported
+    while it is built.
     """
     if monitored:
         with monitor_triggers.suspend_reporting(
+        ), monitor_triggers.startup_snapshot_window(
         ), monitor_tagging.startup_window():
             yield
     else:

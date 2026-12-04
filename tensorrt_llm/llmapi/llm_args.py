@@ -5362,8 +5362,10 @@ class MemoryMonitorConfig(StrictBaseModel):
     mode: Literal["off", "oom", "full"] = Field(
         default="oom",
         description="'oom' reports out-of-memory errors that the executor's "
-        "own error handling sees, with component rows for a matching PyTorch snapshot; 'full' also "
-        "records startup, reports when it completes, compares later reports "
+        "own error handling sees (including matching PyTorch allocator "
+        "failures escaping startup), with component rows for a matching "
+        "PyTorch snapshot; 'full' also records startup tags and live-block "
+        "Python stacks, reports when startup completes, compares later reports "
         "with that point and reports out-of-memory errors seen anywhere in "
         "the process; 'off' produces no reports on its own. YAML's unquoted "
         "off and on (booleans) and 0 and 1 are read as 'off' and 'full'. "
@@ -5375,11 +5377,12 @@ class MemoryMonitorConfig(StrictBaseModel):
         "below the job's world size. Overridden by TLLM_MEM_MONITOR_RANKS.")
     record_stacks: bool = Field(
         default=False,
-        description="In 'full' mode, record the Python stack of every live "
-        "PyTorch allocation so that unattributed PyTorch memory is broken "
-        "down by the code that allocated it. Slows every PyTorch allocation; "
-        "meant for reproducing a problem. Overridden by "
-        "TLLM_MEM_MONITOR_STACKS.")
+        description="In 'full' mode, continue recording the Python stack of "
+        "every live PyTorch allocation while serving (live startup allocations "
+        "already carry Python stacks in full mode) so that unattributed "
+        "PyTorch memory is broken down by the code that allocated it. Slows "
+        "every PyTorch allocation while serving; meant for reproducing a "
+        "problem. Overridden by TLLM_MEM_MONITOR_STACKS.")
     periodic_report_interval_s: Optional[float] = Field(
         default=None,
         ge=_MEMORY_MONITOR_MIN_PERIODIC_INTERVAL_S,
