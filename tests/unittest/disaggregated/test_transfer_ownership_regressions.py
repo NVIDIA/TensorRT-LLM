@@ -2469,6 +2469,32 @@ def test_routed_bounce_cancel_reports_queued_aux_after_kv_success(aux_started):
 
 
 @pytest.mark.cpu_only
+def test_queued_aux_result_cannot_complete_replacement_sender(monkeypatch):
+    rid = 135
+    sender, old = _make_bounce_ctx(rid, aux=True)
+    old_meta = _bounce_aux_write_meta(old.send_aux(), rid)
+    dealer = _capture_bounce_results(sender, monkeypatch)
+    assert old.cancel_local()
+    assert old.close()
+
+    current = transfer_mod.TxSession(rid, old._base_args.params, sender)
+    current_task = current.send_aux()
+    current_meta = _bounce_aux_write_meta(current_task, rid)
+    current_meta.kv_result_report_token = b"next-publication"
+    current_meta.aux_payload = b"new payload"
+    sender._send_aux_result(old_meta)
+    dealer.send.assert_not_called()
+    assert not current_task.is_done
+    sender._send_aux_result(current_meta)
+    dealer.send.assert_called_once_with(
+        transfer_mod._make_aux_result_msg(
+            sender._instance_rank, rid, AgentResult.SUCCESS, b"next-publication", b"new payload"
+        )
+    )
+    assert current_task.is_done
+
+
+@pytest.mark.cpu_only
 def test_aux_worker_reports_failure_when_routed_cancel_wins_admission(monkeypatch):
     rid = 135
     sender, ctx = _make_bounce_ctx(rid, aux=True)
