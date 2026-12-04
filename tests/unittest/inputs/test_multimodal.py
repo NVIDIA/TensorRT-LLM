@@ -653,6 +653,47 @@ _UUID_HASH_SNAPSHOT = {
 }
 
 
+def test_failed_first_prompt_does_not_disable_multimodal_hashing():
+    class Processor(_KwargsHashFakeProcessor):
+        multimodal_hashing_supported = None
+
+        def __call__(self, inputs, sampling_params):
+            if inputs["prompt"] == "invalid":
+                raise ValueError("invalid image")
+            return super().__call__(inputs, sampling_params)
+
+    processor = Processor()
+    wrapped = create_input_processor_with_hash(processor)
+    inputs = {"prompt": "invalid", "multi_modal_data": {"image": [torch.tensor([1])]}}
+    with pytest.raises(ValueError, match="invalid image"):
+        wrapped(inputs, None)
+    _, extra = wrapped({**inputs, "prompt": "valid"}, None)
+    assert extra["multimodal_input"].multimodal_positions == [1]
+
+
+def test_media_without_identity_runs_processor_once():
+    class Processor(_KwargsHashFakeProcessor):
+        multimodal_hashing_supported = None
+        calls = 0
+
+        def __call__(self, inputs, sampling_params):
+            self.calls += 1
+            return super().__call__(inputs, sampling_params)
+
+        def get_num_tokens_per_image(self, *, image):
+            raise ValueError("count ignores mm_processor_kwargs")
+
+    processor = Processor()
+    wrapped = create_input_processor_with_hash(processor)
+    # Hashing fails after processing (image), or the modality has no counter (audio).
+    for modality in ("image", "audio"):
+        item = np.array([1], dtype=np.uint8)
+        _, extra = wrapped({"prompt": "x", "multi_modal_data": {modality: [item]}}, None)
+        assert "multimodal_input" not in extra
+    assert processor.calls == 2
+    assert processor.multimodal_hashing_supported is None
+
+
 def test_mixed_hashing_uses_processor_metadata_without_frontend_order() -> None:
     class Processor(_KwargsHashFakeProcessor):
         multimodal_hashing_supported = None

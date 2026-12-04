@@ -34,7 +34,8 @@ from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
-    MultimodalItemPartition, MultimodalParams, split_multimodal_embedding_items)
+    MultimodalItemPartition, MultimodalParams, last_mrope_decode_position,
+    split_multimodal_embedding_items)
 
 from ..._utils import async_tensor_h2d, nvtx_range
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
@@ -217,6 +218,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                                 BaseMultimodalDummyInputsBuilder):
 
     supports_tokenization_cache = True
+    uses_mrope = True
 
     def export_decode_state(
             self, multimodal_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -274,24 +276,9 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             array = np.frombuffer(raw, dtype="<i8").astype(
                 np.int64).reshape(expected_shape)
             arrays[name] = array
-        text_config = getattr(self.config, "text_config", self.config)
-        max_positions = getattr(text_config, "max_position_embeddings", None)
-        if type(max_positions) is not int or not 0 < max_positions <= 2**31:
-            raise ValueError("invalid Qwen mRoPE model position bound")
-        if max_length is None:
-            max_length = max_positions
-        if prompt_length <= 0 or max_length < prompt_length:
-            raise ValueError("invalid Qwen mRoPE prompt length")
-        positions = arrays["mrope_position_ids"]
-        if np.any(positions < 0) or np.any(positions >= max_positions):
-            raise ValueError("Qwen mRoPE positions exceed model bounds")
-        delta = int(arrays["mrope_position_deltas"][0, 0])
-        if delta != int(positions.max()) + 1 - prompt_length:
-            raise ValueError("inconsistent Qwen mRoPE position delta")
-        # Include every possible decode position before handing state to the GPU.
-        last_position = max_length - 1 + delta
-        if not 0 <= last_position < max_positions:
-            raise ValueError("Qwen mRoPE decode positions exceed model bounds")
+        self.check_mrope_positions(arrays["mrope_position_ids"],
+                                   int(arrays["mrope_position_deltas"][0, 0]),
+                                   prompt_length, max_length)
         arrays["mrope_position_deltas"] = arrays[
             "mrope_position_deltas"].astype(np.int32)
         return {
@@ -300,6 +287,31 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                 for name, array in arrays.items()
             }
         }
+
+    def check_mrope_positions(self,
+                              positions: np.ndarray,
+                              delta: int,
+                              prompt_length: int,
+                              max_length: Optional[int] = None) -> None:
+        """Check prefill positions and the decode range shared by worker configurations."""
+        text_config = getattr(self.config, "text_config", self.config)
+        max_positions = getattr(text_config, "max_position_embeddings", None)
+        if type(max_positions) is not int or not 0 < max_positions <= 2**31:
+            raise ValueError("invalid Qwen mRoPE model position bound")
+        if max_length is None:
+            max_length = max_positions
+        if prompt_length <= 0 or max_length < prompt_length:
+            raise ValueError("invalid Qwen mRoPE prompt length")
+        if np.any(positions < 0) or np.any(positions >= max_positions):
+            raise ValueError("Qwen mRoPE positions exceed model bounds")
+        if delta != int(positions.max()) + 1 - prompt_length:
+            raise ValueError("inconsistent Qwen mRoPE position delta")
+        # The worker checks its final token budget, including longer configured sequences.
+        last_position = last_mrope_decode_position(
+            prompt_length,
+            min(max_length, max_positions) - prompt_length, delta)
+        if last_position >= max_positions:
+            raise ValueError("Qwen mRoPE decode positions exceed model bounds")
 
     def __init__(self,
                  model_path: str,
