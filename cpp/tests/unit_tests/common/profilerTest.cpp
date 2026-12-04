@@ -18,6 +18,10 @@
 
 #include <gtest/gtest.h>
 
+#if defined(__linux__) && TRTLLM_ENABLE_NANOBIND_PROFILING
+#include <nanobind/nanobind.h>
+#endif
+
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
@@ -25,6 +29,13 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(__linux__) && TRTLLM_ENABLE_NANOBIND_PROFILING
+NB_MODULE(profiler_test_bindings, module)
+{
+    module.def("answer", [] { return 42; });
+}
+#endif
 
 #if defined(__linux__)
 namespace
@@ -313,6 +324,40 @@ TEST(ProfilerStartupDeathTest, CallbackProbeAllocationFailurePreservesOperationE
         },
         ::testing::ExitedWithCode(0), "^TensorRT-LLM profiler warning: observation omitted: .+\n$");
 }
+
+#if TRTLLM_ENABLE_NANOBIND_PROFILING
+//! A callback snapshot failure must leave the nanobind vectorcall result intact.
+TEST(ProfilerStartupDeathTest, CallbackProbeAllocationFailurePreservesBindingResult)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            setenv("TLLM_PROFILE_CUSTOM_REGIONS", "nanobind", 1);
+            ASSERT_FALSE(tc::initializeProfilerRegions().has_value());
+            ASSERT_EQ(PyImport_AppendInittab("profiler_test_bindings", PyInit_profiler_test_bindings), 0);
+            Py_Initialize();
+            nanobind::object answer = nanobind::module_::import_("profiler_test_bindings").attr("answer");
+            auto const handle = at::addGlobalCallback(at::RecordFunctionCallback(observeStart, observeEnd)
+                                                          .needsInputs(false)
+                                                          .scopes({at::RecordScope::USER_SCOPE}));
+
+            failNextProfilerAllocation = true;
+            auto result = nanobind::steal<nanobind::object>(PyObject_CallNoArgs(answer.ptr()));
+            ASSERT_FALSE(failNextProfilerAllocation);
+            ASSERT_TRUE(result.is_valid());
+            ASSERT_EQ(PyLong_AsLong(result.ptr()), 42);
+            ASSERT_EQ(observation().starts, 0);
+            ASSERT_EQ(observation().ends, 0);
+
+            result = nanobind::steal<nanobind::object>(PyObject_CallNoArgs(answer.ptr()));
+            ASSERT_TRUE(result.is_valid());
+            ASSERT_EQ(PyLong_AsLong(result.ptr()), 42);
+            at::removeCallback(handle);
+            std::exit(observation().starts == 1 && observation().ends == 1 ? 0 : 1);
+        },
+        ::testing::ExitedWithCode(0), "^TensorRT-LLM profiler warning: observation omitted: .+\n$");
+}
+#endif
 #endif
 #endif
 
@@ -405,6 +450,89 @@ TEST_F(ProfilerScopeTest, CallbackWithoutInputsDoesNotInspectMetadata)
     EXPECT_EQ(observation().starts, 1);
     EXPECT_EQ(observation().ends, 1);
     EXPECT_TRUE(observation().inputsEmpty);
+}
+
+//! Evaluate NCCL fields only for an active callback that requests inputs.
+TEST_F(ProfilerScopeTest, NcclMetadataExtractionIsLazy)
+{
+    int fields{0};
+    {
+        CallbackGuard callback{false};
+        tc::RecordFunctionWithMetadata scope{tc::ProfilerRegion::kNccl};
+        scope.startWithLazyName(
+            []() -> std::string { return "trtllm::nccl_metadata"; }, [&](tc::ProfilerMetadata&) { ++fields; });
+        EXPECT_EQ(observation().starts, 1);
+        EXPECT_TRUE(observation().inputsEmpty);
+    }
+    EXPECT_EQ(fields, 0);
+    tc::RecordFunctionWithMetadata inactive{tc::ProfilerRegion::kNccl};
+    inactive.startWithLazyName(
+        []() -> std::string { return "trtllm::nccl_metadata"; }, [&](tc::ProfilerMetadata&) { ++fields; });
+    EXPECT_EQ(fields, 0);
+    CallbackGuard callback;
+    {
+        tc::RecordFunctionWithMetadata scope{tc::ProfilerRegion::kNccl};
+        scope.startWithLazyName([]() -> std::string { return "trtllm::nccl_metadata"; },
+            [&](tc::ProfilerMetadata& metadata)
+            {
+                ++fields;
+                metadata.add("nccl.operation", "all_gather");
+            });
+    }
+    EXPECT_EQ(fields, 1);
+    EXPECT_EQ(observation().starts, 1);
+    EXPECT_EQ(observation().ends, 1);
+    EXPECT_EQ(observation().name, "trtllm::nccl_metadata");
+    EXPECT_EQ(observation().metadata, R"(TRTLLM1:4:nccl{"nccl.operation":"all_gather"})");
+}
+
+//! Verify inactive NCCL probes skip both name allocation and metadata extraction.
+TEST_F(ProfilerScopeTest, NcclInactiveScopeNeverConstructsItsOwningName)
+{
+    int names{0};
+    int fields{0};
+    tc::RecordFunctionWithMetadata scope{tc::ProfilerRegion::kNccl};
+    scope.startWithLazyName(
+        [&]() -> std::string
+        {
+            ++names;
+            throw std::bad_alloc{};
+        },
+        [&](tc::ProfilerMetadata&) { ++fields; });
+    EXPECT_EQ(names, 0);
+    EXPECT_EQ(fields, 0);
+}
+
+//! Check that a throwing name factory leaves the operation and its exception unchanged.
+TEST_F(ProfilerScopeTest, NcclThrowingNameDoesNotPreventBodyOrMaskItsException)
+{
+    CallbackGuard callback;
+    int names{0};
+    int fields{0};
+    bool bodyRan{false};
+    try
+    {
+        tc::RecordFunctionWithMetadata scope{tc::ProfilerRegion::kNccl};
+        scope.startWithLazyName(
+            [&]() -> std::string
+            {
+                ++names;
+                // Deterministic factory failure, without modifying the process allocator.
+                throw std::bad_alloc{};
+            },
+            [&](tc::ProfilerMetadata&) { ++fields; });
+        bodyRan = true;
+        throw std::logic_error("original operation failure");
+    }
+    catch (std::logic_error const& error)
+    {
+        EXPECT_STREQ(error.what(), "original operation failure");
+    }
+    EXPECT_TRUE(bodyRan);
+    EXPECT_EQ(names, 1);
+    EXPECT_EQ(fields, 0);
+    EXPECT_EQ(observation().starts, 0);
+    EXPECT_EQ(observation().ends, 0);
 }
 
 //! Verify missing callbacks and excluded regions both bypass name and metadata factories.
