@@ -1,31 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Cache levels prototype: cold pages of an FP8 MLA latent as ``fp8rope`` records the NVFP4 MLA gather reads in place.
-
-A life cycle whose every attention layer holds an FP8 ``key`` buffer of ``tokens_per_block * 576`` bytes (the GLM-5.2
-latent: 512 NoPE values, then 64 RoPE values, one E4M3 byte each) gets this cold page::
-
-    [key layer 0: tokens_per_block records][key layer 1: ...] ...     352 bytes per record, layers in layer-id order
-    [every other buffer of the page, unchanged, in (layer id, role) order]
-    [zero padding to a multiple of 352 bytes]
-
-A record is the ``fp8rope`` record of ``TRTLLM_NVFP4_MLA_KV_CACHE_LAYOUT`` (``attention/backends/sparse/dsa/
-cache_manager.py``; reader ``cpp/tensorrt_llm/kernels/nvfp4MlaKvCacheGather.cu::dequantizeRecordRow``)::
-
-    bytes   0..255   512 NoPE values as E2M1, value 2k in the low nibble of byte k, value 2k + 1 in the high nibble
-    bytes 256..319   the 64 RoPE values, the FP8 bytes of the hot page as they are
-    bytes 320..351   one E4M3 scale per 16 NoPE values; the scale of block b is byte 320 + 8 * (b % 4) + b // 4
-
-Scale rule of a block (the rule of the record writer in ``mlaKernels.cu``): ``scale = E4M3(max|x| / 6)``, each value
-``E2M1(x / scale)``, both rounded to nearest (ties to the even code); there is no global scale.
-
-So ``torch.ops.trtllm.nvfp4_mla_kv_cache_gather`` and ``nvfp4_mla_context_kv_cache_gather`` read the page where it
-lies, with the pool pointer set to the level's pool base, ``residual_dim = 128`` and rows counted in records:
-``row = page * (cold_page_bytes // 352) + layer_position * tokens_per_block + token``.
-
-The conversion is plain torch over views of the pool memory, enqueued on the stream KV cache manager V2 hands over.
-It is written for correctness; it is slow. Life cycles of any other shape keep the lossless default codec.
-"""
+"""Cache levels prototype: cold pages of an FP8 MLA latent as ``fp8rope`` records the NVFP4 MLA gather reads in
+place."""
 
 from __future__ import annotations
 
@@ -127,10 +103,7 @@ def encode_records(latent: torch.Tensor, tables: _Tables) -> torch.Tensor:
 
 
 def decode_records(record: torch.Tensor, tables: _Tables) -> torch.Tensor:
-    """``fp8rope`` records ``[rows, 352]`` uint8 -> FP8 latent rows ``[rows, 576]`` uint8.
-
-    The same result as the gather's ``dequantizeRecordRow``: code times scale (exact), rounded to E4M3.
-    """
+    """``fp8rope`` records ``[rows, 352]`` uint8 -> FP8 latent rows ``[rows, 576]`` uint8."""
     rows = record.shape[0]
     packed = record[:, :RECORD_ROPE_OFFSET]
     nibble = torch.stack((packed & 0xF, packed >> 4), dim=-1).reshape(-1)
@@ -252,11 +225,7 @@ class CacheLevelsRecordCodecProvider:
         head_dim_per_layer: Sequence[int] = (),
         is_draft: bool = False,
     ) -> Optional[object]:
-        """A native codec that owns the life cycles made of FP8 576-wide latent layers only.
-
-        None (KV cache manager V2 then uses its lossless default) for a draft manager, a cache that is not FP8, or
-        when no life cycle qualifies.
-        """
+        """A native codec that owns the life cycles made of FP8 576-wide latent layers only."""
         from tensorrt_llm.bindings import DataType
         from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
 

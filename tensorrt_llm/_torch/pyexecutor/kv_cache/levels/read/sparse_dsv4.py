@@ -1,33 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Cache levels: the DeepSeek-V4 read path over two GPU cache levels.
-
-A block of a request's compressed history (the life cycle without a sliding window: the ``COMPRESS`` rows of the
-ratio-4 and ratio-128 layers and the ``INDEXER_COMPRESS`` keys of the ratio-4 layers) lives in exactly one level:
-
-- level 0: FP8 rows of 512 bytes, every buffer in its own pool; new rows are written here;
-- the read-in-place level (level 1): one page per block, written by the DeepSeek-V4 record codec
-  (``levels/read/dsv4_records.py``): 288-byte NVFP4 records of the compressed rows, then the indexer keys
-  unchanged.
-
-Nothing is moved in order to be read, and the kernels are unchanged (the ``convert`` connection,
-``levels/read/base.py``):
-
-- attention: every selected compressed row gets one row of an FP8 scratch after top-k. A row whose block is in
-  level 0 is copied from its FP8 row, a row whose block is in level 1 is dequantized from its record, by one
-  Triton kernel that takes both page tables. Attention reads the scratch, as it does for an NVFP4 compressed
-  cache (PrimTS declines the compressed layers' generation; TRTLLM-Gen reads the scratch).
-- indexer: the hooks of the shared DSA indexer score (generation) or gather (prefill) the keys once per level and
-  merge the two results by the level each block is in.
-
-The sliding-window caches and the compressor state are never read here: KV cache manager V2 keeps a life cycle
-with a sliding window in level 0 (``StorageManager::_inPlaceLockLevel``).
-
-Everything hangs off ``DeepseekV4TrtllmAttentionMetadata.cache_levels`` (a :class:`Dsv4CacheLevelsBatch`), which is None
-unless the cache manager has a read-in-place level, that is unless it carries a :class:`Dsv4CacheLevelsRead` (a
-``CacheLevelsReader`` of kind "gather": the manager's ``cache_levels_reader``). What the state decides it takes from
-that reader; nothing here reads a process-wide variable in a step.
-"""
+"""Cache levels: the DeepSeek-V4 read path over two GPU cache levels."""
 
 from __future__ import annotations
 
@@ -84,13 +57,7 @@ __all__ = [
 NO_PAGE = -1
 
 _GATHER_BLOCK_ITEMS = 4
-#: Rows the prefill scratch keeps behind its last numbered row, beyond the tail of one KV tile. The sparse MLA
-#: FMHA takes a query row's selection four rows at a time and reads up to 130 rows behind the last row the
-#: selection names (measured with the scratch at the end of a device mapping: 127 rows, plus the rows that
-#: fill the selection's last group of four), not the 128 the tail stands for. The prefill scratch numbers the
-#: rows of all requests of a step densely, so a selection can end at its last row, and up to two rows are then
-#: missing (one with two prompts in one prefill step of DeepSeek-V4-Flash: a CUDA illegal memory access
-#: whenever the allocator had put the scratch at the end of a segment).
+#: Rows the prefill scratch keeps behind its last numbered row, beyond the tail of one KV tile.
 _FMHA_SELECTION_PAD_ROWS = 4
 
 
@@ -120,16 +87,7 @@ class Dsv4CacheLevelsLayout(_OneLayerGroup):
 def build_dsv4_read_layout(
     native_manager: object, record_layout: Dsv4RecordPageLayout
 ) -> Dsv4CacheLevelsLayout:
-    """Combine the codec's page layout with where the native manager put the read-in-place pool.
-
-    Args:
-        native_manager: ``tensorrt_llm.runtime.kv_cache_manager_v2.KVCacheManager`` built with a low-precision
-            GPU level (read in place) and with the DeepSeek-V4 record codec.
-        record_layout: The page the codec writes for the compressed history's life cycle.
-
-    Raises:
-        ValueError: The manager and the codec disagree, or a reader could not address the pool.
-    """
+    """Combine the codec's page layout with where the native manager put the read-in-place pool."""
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
     level = native_manager.read_in_place_level
@@ -183,12 +141,7 @@ decode_table = nvfp4_decode_table
 
 
 class Dsv4CacheLevelsRead(CacheLevelsReader):
-    """The reader of DeepSeek-V4: 288-byte NVFP4 records of the compressed rows at gpu.lo.
-
-    Piece "gather": after top-k the selected compressed rows are copied (level 0) or dequantized (gpu.lo) into
-    an FP8 scratch (``convert``). The per-metadata state is :class:`Dsv4CacheLevelsBatch`. ``page_tables``,
-    ``pool_bytes``, ``read_taken`` and ``read_counts`` are the base class's.
-    """
+    """The reader of DeepSeek-V4: 288-byte NVFP4 records of the compressed rows at gpu.lo."""
 
     kind = KIND_GATHER
     connections = frozenset({READ_CONVERT})
@@ -196,22 +149,13 @@ class Dsv4CacheLevelsRead(CacheLevelsReader):
     def __init__(
         self, layout: Dsv4CacheLevelsLayout, kv_cache_of: Optional[Callable[[int], object]] = None
     ) -> None:
-        """
-        Args:
-            layout: Where things are in the read-in-place level.
-            kv_cache_of: Request id -> the request's native KV cache, or None for an unknown request.
-        """
         super().__init__(layout, kv_cache_of)
         self._views: dict[tuple[int, str, int], torch.Tensor] = {}
         self._level0_rows: dict[int, torch.Tensor] = {}
         self._decode_tables: dict[torch.device, torch.Tensor] = {}
 
     def manager_layer_ids(self, layer_idx: int) -> tuple:
-        """The manager's layer ids of a (model) layer. ``DeepseekV4CacheManager`` keeps one manager layer per
-        (model layer, attention type): the sliding window, the compressed rows, the indexer keys
-        (``_layer_attn_to_layer_id``); ``manager.layer_offsets`` names only one of them. So a layer whose
-        compressed rows are records of the gpu.lo page is read there (``reads_layer``), and a layer without
-        compression (ratio 1: a sliding window only) is not."""
+        """The manager's layer ids of a (model) layer."""
         by_attention = getattr(self.manager, "_layer_attn_to_layer_id", None)
         if not by_attention:
             return super().manager_layer_ids(layer_idx)
@@ -228,11 +172,7 @@ class Dsv4CacheLevelsRead(CacheLevelsReader):
         return 0 if kv_cache is None else int(kv_cache.num_blocks)
 
     def buffer_view(self, layer_id: int, role: str, row_bytes: int) -> torch.Tensor:
-        """A buffer the codec copies unchanged, seen in place: ``[slots, rows per block, 1, row_bytes]`` uint8.
-
-        The view is strided: slot ``s`` starts ``s * page_bytes`` after slot 0, so only readers that honour the
-        stride of dimension 0 may take it. It has the shape of the level-0 view of that buffer.
-        """
+        """A buffer the codec copies unchanged, seen in place: ``[slots, rows per block, 1, row_bytes]`` uint8."""
         key = (int(layer_id), str(role), int(row_bytes))
         view = self._views.get(key)
         if view is None:
@@ -252,11 +192,7 @@ class Dsv4CacheLevelsRead(CacheLevelsReader):
         return view
 
     def level0_rows(self, manager: "DeepseekV4CacheManager", layer_idx: int) -> torch.Tensor:
-        """The layer's level-0 compressed rows as ``[rows, 512]`` uint8, rooted at the layer's own buffer.
-
-        Row of compressed position ``p`` of a block whose (scaled) page index is ``page``:
-        ``page * rows_per_block + p % rows_per_block``, the arithmetic of ``deepseek_v4_local_to_global_indices``.
-        """
+        """The layer's level-0 compressed rows as ``[rows, 512]`` uint8, rooted at the layer's own buffer."""
         from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import (
             DeepseekV4AttentionType,
         )
@@ -324,21 +260,7 @@ def _find_record_layout(
 def attach_dsv4_cache_levels_read(
     manager: object, codec_provider: Optional[object] = None
 ) -> Optional[Dsv4CacheLevelsRead]:
-    """Give a DeepSeek-V4 KV cache manager its :class:`Dsv4CacheLevelsRead`, when it has a read-in-place level.
-
-    Called once, by the cache-levels runtime of the manager (``manager.attach_cache_levels_reader``), which decided
-    from the manager's OWN switch that it has a low GPU level. It asks the manager and never the process: a
-    manager that has a read-in-place level gets its reader. Does nothing
-    and returns None when the manager has no read-in-place level, or when the DeepSeek-V4
-    record codec holds no page layout for the manager (its level 1 is then not readable in place by this
-    module; the lookup ``levels.read.base.get_cache_levels_reader`` then raises for it).
-
-    Args:
-        manager: The ``DeepseekV4CacheManager`` (its ``impl`` is the native manager, ``kv_cache_map`` the
-            requests' native KV caches).
-        codec_provider: The cold-page codec provider the manager was built with; without it the layout is looked
-            up among the codecs this process created.
-    """
+    """Give a DeepSeek-V4 KV cache manager its :class:`Dsv4CacheLevelsRead`, when it has a read-in-place level."""
     native = manager.impl
     if getattr(native, "read_in_place_level", None) is None:
         return None
@@ -354,10 +276,7 @@ def attach_dsv4_cache_levels_read(
 
 
 def dsv4_cache_levels_unsupported_reasons(manager: object) -> list[str]:
-    """Why a ``DeepseekV4CacheManager`` cannot keep its compressed history in a read-in-place level (empty = it can).
-
-    For the code that decides, while the manager is built, whether it gets the second GPU level.
-    """
+    """Why a ``DeepseekV4CacheManager`` cannot keep its compressed history in a read-in-place level (empty = it can)."""
     from tensorrt_llm.bindings import DataType
 
     reasons = []
@@ -414,12 +333,7 @@ def _gather_two_level_rows_kernel(
     SCALE_OFFSET: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    """One program per BLOCK_N items: fill the item's scratch row from the level its block is in.
-
-    Item ``i`` is compressed position ``position[i]`` of batch request ``request[i // items_per_request_row]``.
-    Level 0: the 512 FP8 bytes of the row. Level 1: the 288-byte record, value by value through the
-    (nibble, scale) -> FP8 byte table. ``out_index[i]`` gets the scratch row or -1, ``source[i]`` the level or -1.
-    """
+    """One program per BLOCK_N items: fill the item's scratch row from the level its block is in."""
     items = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     in_range = items < num_items
     request = tl.load(request_ptr + items // items_per_request_row, mask=in_range, other=-1)
@@ -477,30 +391,7 @@ def gather_two_level_rows(
     rows_per_block: int,
     counts: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fill scratch rows with compressed rows, each read from the GPU cache level its block is in.
-
-    Args:
-        requests: ``[n // k]`` int32: the batch row of the request of each group of ``k`` items.
-        positions: ``[n]`` int32: the compressed row position inside the request, -1 to skip the item.
-        out_rows: ``[n]`` int32 scratch row of each item (-1 to skip), or None: item ``i`` fills scratch row ``i``.
-        table0: ``[requests, blocks]`` int32: the (scaled) level-0 page index of each block, negative if the
-            block is not in level 0.
-        table1: ``[requests, blocks]`` int32: the block's slot in the read-in-place level, -1 if not there.
-        level0: ``[rows, 512]`` uint8: the layer's level-0 rows (:meth:`Dsv4CacheLevelsRead.level0_rows`).
-        level1: ``[slots * page_bytes]`` uint8: the read-in-place pool.
-        level1_slots: Slots of the read-in-place pool.
-        level1_page_bytes: Bytes from one slot to the next.
-        level1_record_offset: Byte offset, inside a page, of the layer's first record.
-        table: :func:`decode_table` on the device.
-        scratch: At least ``max(out row) + 1`` rows of 512 one-byte elements.
-        rows_per_block: Compressed rows of one block of this layer.
-        counts: ``[2]`` int64, or None: grows by the scratch rows filled from level 0 and from the
-            read-in-place level.
-
-    Returns:
-        ``out_index`` ``[n]`` int32: the scratch row an item filled, -1 if it has no row in either level (or was
-        skipped); ``source`` ``[n]`` int32: 0 or 1 for the level the row came from, -1 for none.
-    """
+    """Fill scratch rows with compressed rows, each read from the GPU cache level its block is in."""
     num_items = positions.numel()
     out_index = torch.empty(num_items, dtype=torch.int32, device=positions.device)
     source = torch.empty(num_items, dtype=torch.int32, device=positions.device)
@@ -567,13 +458,7 @@ def _alloc_scratch(num_rows: int, device: torch.device) -> torch.Tensor:
 
 
 class Dsv4CacheLevelsBatch(CacheLevelsBatch):
-    """The two-level read state of one DeepSeek-V4 metadata: the level-1 page table of the batch and the readers.
-
-    It also serves the cache-levels hooks of the shared DSA indexer (``sparse/dsa/indexer.py``), which finds it
-    with ``cache_levels_of(metadata)``: ``split_context_key_mappings``, ``merge_context_keys`` and
-    ``decode_logits``. It is a ``CacheLevelsBatch`` only for that lookup: every method the DeepSeek-V4 path uses is
-    defined here, and the DSA state is not set up (``CacheLevelsBatch.__init__`` is not called).
-    """
+    """The two-level read state of one DeepSeek-V4 metadata: the level-1 page table of the batch and the readers."""
 
     def __init__(
         self, metadata: "DeepseekV4TrtllmAttentionMetadata", reader: Dsv4CacheLevelsRead
@@ -607,18 +492,7 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
     # ---- per batch ----------------------------------------------------------------------------------------------
 
     def prepare(self, metadata: "DeepseekV4TrtllmAttentionMetadata", kv_lens: torch.Tensor) -> None:
-        """Read the batch's read-in-place page table from the manager and copy it to the device.
-
-        Call in ``prepare()`` after the level-0 tables are built and before the indexer is prepared.
-
-        Args:
-            metadata: The metadata being prepared.
-            kv_lens: ``[>= num_seqs]`` host tensor: the KV tokens (cached and new) of each request in this step.
-
-        Raises:
-            RuntimeError: A block the step reads has no page in either level or one in both, or a block the
-                step writes is in the read-in-place level (``levels.read.base.check_step_tables``).
-        """
+        """Read the batch's read-in-place page table from the manager and copy it to the device."""
         if metadata.beam_width != 1:
             raise NotImplementedError("Cache levels read supports beam width 1 only")
         self._begin_step(metadata.num_contexts == 0)
@@ -668,22 +542,7 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
         global_indices: torch.Tensor,
         forward_args: AttentionForwardArgs,
     ) -> torch.Tensor:
-        """Give every selected compressed row an FP8 scratch row read from the level its block is in.
-
-        Args:
-            attention: The attention layer (``layer_idx``, ``compress_ratio`` > 1).
-            metadata: The metadata of the step.
-            local_indices: ``[query rows, k]`` int32: the compressed row positions each query row selected, -1 for
-                none (the indexer's top-k for ratio 4, every compressed row for ratio 128).
-            requests: ``[query rows]`` int32: the batch row of each query row's request.
-            global_indices: ``[query rows, window + k]`` int32 of ``deepseek_v4_local_to_global_indices``; its
-                last ``k`` columns are replaced by the scratch row of each selected position, -1 for none.
-            forward_args: Receives the scratch as ``aux_kv_cache_pool_ptr``; its ``attention_input_type`` says
-                whether these are generation rows.
-
-        Returns:
-            ``global_indices``.
-        """
+        """Give every selected compressed row an FP8 scratch row read from the level its block is in."""
         from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
         from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import (
             DeepseekV4AttentionType,
@@ -750,11 +609,7 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
         return global_indices
 
     def _generation_scratch(self, ratio: int, rows: int, device: torch.device) -> torch.Tensor:
-        """The generation scratch of a compression ratio: kept across steps, so that a step allocates nothing.
-
-        The layers of a ratio fill and read it one after the other. It grows when a step needs more rows; a
-        step that is being captured into a CUDA graph and needs more gets a scratch of its own.
-        """
+        """The generation scratch of a compression ratio: kept across steps, so that a step allocates nothing."""
         from tensorrt_llm._torch.attention.backends.sparse.offload import NVFP4_SCRATCH_TAIL_ROWS
 
         scratches = self.__dict__.setdefault("_generation_scratches", {})
@@ -775,12 +630,7 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
         request_count: int,
         sources: dict,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """One scratch row per selected (request, compressed row): query rows that selected the same row share it.
-
-        Returns:
-            The scratch row of each (query row, selected position) pair, -1 for none; the level each pair was
-            read from; the level each scratch row was read from; the scratch.
-        """
+        """One scratch row per selected (request, compressed row): query rows that selected the same row share it."""
         device = local_indices.device
         num_rows, width = local_indices.shape
         total_raw_kv_tokens = int(metadata.host_total_kv_lens[0].item())

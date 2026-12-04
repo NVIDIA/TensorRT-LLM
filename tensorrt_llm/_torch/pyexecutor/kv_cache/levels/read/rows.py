@@ -1,34 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Cache levels: low-precision page formats of dense attention layers (K / V or key-only) that main's staging reads.
-
-A cache level of low precision (``gpu.lo``, ``host.lo``, ``disk.lo``) holds one page per block. Dense attention
-reads a block that sits in ``gpu.lo`` through main's mixed-precision staging kernel
-(``attention/kernels/blackwell/mixed_precision_kv.py``), which addresses a pool as
-``[page, kv, token, head, row bytes]``. Both formats of this module put each layer's rows back to back inside the
-page, in the row order of the level-0 page, so that the kernel reaches them with a strided view:
-
-- ``raw`` (:class:`CacheLevelsRawCodecProvider`): the lossless default codec of KV cache manager V2. A page holds the
-  level-0 bytes of the block, pool after pool. It saves no memory; it is the format that makes every cache-levels
-  mechanism checkable byte for byte and token for token.
-- ``nvfp4_rows`` (:class:`CacheLevelsRowCodecProvider`): one NVFP4 row record per (K or V, token, head), main's
-  record of ``dtype: mixed_nvfp4_*`` (E2M1 values, then one E4M3 scale per 16 values, padded to 8 bytes), written
-  and read by main's own conversion kernel. The codec's decode into level 0 and the staged read of a page that
-  stays in ``gpu.lo`` are therefore the same code and give the same bytes.
-
-A page of ``nvfp4_rows``::
-
-    [layer a: K rows][layer a: V rows][layer b: K rows] ...     rows of row_bytes, layers in layer-id order,
-                                                                each layer starting on a 16-byte boundary
-    [every other buffer of the life cycle, unchanged, in (layer id, role) order]
-    [zero padding to a multiple of 16 bytes]
-
-Which life cycles the row codec converts: attention life cycles without a sliding window whose every layer has a
-full ``key`` buffer (and optionally a ``value`` buffer of the same size) in FP8, BF16 or FP16 with a head
-dimension that is a multiple of 16. Those are the life cycles KV cache manager V2 reads in place at ``gpu.lo``
-(``StorageManager::isReadInPlaceLifeCycle``). Every other life cycle (sliding window, recurrent state) keeps the
-lossless default codec: it is never read at ``gpu.lo``.
-"""
+"""Cache levels: low-precision page formats of dense attention layers (K / V or key-only) that main's staging reads."""
 
 from __future__ import annotations
 
@@ -115,11 +87,7 @@ class RowPageLayout:
 
 
 class CacheLevelsRawCodecProvider:
-    """Cold-page provider of the ``raw`` low format: every LOW level holds the level-0 bytes.
-
-    The codec is KV cache manager V2's own lossless default (``create_default_kv_cache_cold_page_codec``); this
-    class only hands it over where the manager asks its provider for a codec, and names the format.
-    """
+    """Cold-page provider of the ``raw`` low format: every LOW level holds the level-0 bytes."""
 
     low_format = RAW
     provides_cold_page_codec = True
@@ -139,22 +107,7 @@ def raw_page_layouts(
     tokens_per_block: int,
     geometry: Mapping[int, tuple[int, int, int, int]],
 ) -> dict[int, RowPageLayout]:
-    """The page the lossless default codec writes, per life cycle, with where each attention layer's rows are.
-
-    The default codec concatenates the level-0 pools of the life cycle's pool group, in pool order
-    (``coldPageCodec.cpp``, ``configureImpl``): the byte offset of a buffer inside a page is the slot bytes of
-    the pools before its pool plus its offset inside the pool's slot.
-
-    Args:
-        native_manager: ``tensorrt_llm.runtime.kv_cache_manager_v2.KVCacheManager``.
-        tokens_per_block: Tokens per block.
-        geometry: Manager layer id -> ``(kv_factor, heads, head_dim, element bytes)`` of every attention layer
-            whose rows a reader wants; other layers are listed under ``other_buffers``.
-
-    Returns:
-        Life cycle id -> its page. A layer whose K (and V) buffer is not ``heads * tokens * head_dim`` values,
-        or whose V buffer does not follow its K buffer, is left out of ``layers``.
-    """
+    """The page the lossless default codec writes, per life cycle, with where each attention layer's rows are."""
     layouts: dict[int, RowPageLayout] = {}
     for desc in native_manager.pool_group_descs:
         pool_offsets, page_bytes = [], 0
@@ -285,11 +238,7 @@ class CacheLevelsRowCodecProvider:
         head_dim_per_layer: Sequence[int] = (),
         is_draft: bool = False,
     ) -> Optional[object]:
-        """A native codec that owns the window-less attention life cycles of full K / V (or key-only) layers.
-
-        None (KV cache manager V2 then uses its lossless default) for a KV dtype other than FP8, BF16 or FP16,
-        or when no life cycle qualifies.
-        """
+        """A native codec that owns the window-less attention life cycles of full K / V (or key-only) layers."""
         from tensorrt_llm.bindings import DataType
         from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
 
@@ -615,17 +564,7 @@ def row_page_layouts(
     tokens_per_block: int,
     geometry: Mapping[int, tuple[int, int, int, int]],
 ) -> dict[int, RowPageLayout]:
-    """Life cycle id -> the low-precision page of this manager, for the provider it was built with.
-
-    Args:
-        native_manager: The native KV cache manager.
-        codec_provider: :class:`CacheLevelsRawCodecProvider` or :class:`CacheLevelsRowCodecProvider`.
-        tokens_per_block: Tokens per block.
-        geometry: Manager layer id -> ``(kv_factor, heads, head_dim, element bytes)`` (used by ``raw``).
-
-    Raises:
-        ValueError: The provider is neither of the two, or holds no page layout for this manager.
-    """
+    """Life cycle id -> the low-precision page of this manager, for the provider it was built with."""
     low_format = getattr(codec_provider, "low_format", None)
     if low_format == RAW:
         return raw_page_layouts(native_manager, tokens_per_block, geometry)

@@ -1,36 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Cache levels prototype, second page format: DeepSeek-V4's compressed history as 288-byte NVFP4 records.
-
-The sibling of ``levels/read/records.py`` (GLM-5.2, 352-byte ``fp8rope`` records), same provider protocol.
-
-DeepSeek-V4 keeps three kinds of KV (``attention/backends/sparse/deepseek_v4/cache_manager.py``,
-``_build_cache_config``): sliding-window caches and compressor state, which have a sliding window and stay in
-GPU level 0, and the compressed history, which has no window: per ratio-4 layer a ``deepseek_v4_compress`` buffer
-(``tokens_per_block // 4`` rows of 512 FP8 bytes) and a ``deepseek_v4_indexer_compress`` buffer (the indexer
-keys), per ratio-128 layer a ``deepseek_v4_compress`` buffer (``tokens_per_block // 128`` rows). All window-less
-layers are one life cycle, so one block of a request is one page::
-
-    [compressed rows of layer A: rows_A records][layer B: rows_B records] ...   288 bytes per record; layers with
-                                                                                more rows per block first, then by
-                                                                                layer id
-    [every other buffer of the page (the indexer keys), unchanged, in (layer id, role) order]
-    [zero padding to a multiple of 288 bytes]
-
-A record is the D512 NVFP4 record FlashInfer PrimTS reads (``attention/backends/prims_ts/kernels/mla_decode/
-helpers/nvfp4_kv.py``: "D512 NVFP4: [packed E2M1: 256 B][E4M3 block16 scales: 32 B]")::
-
-    bytes   0..255   the 512 values as E2M1, value 2k in the low nibble of byte k, value 2k + 1 in the high nibble
-    bytes 256..287   one E4M3 scale per 16 values; the scale of block b is byte 256 + b
-
-Scale rule of a block (the rule of the GLM-5.2 record): ``scale = E4M3(max|x| / 6)``, each value ``E2M1(x / scale)``,
-both rounded to nearest (ties to the even code); no global scale, no second-level residual code. Values stay in
-the numeric domain of the level-0 FP8 bytes.
-
-The reader is ``levels/read/sparse_dsv4.py``: it addresses a record as
-``pool base + slot * page bytes + record offset of the layer + row * 288``. Page size and every record offset are
-multiples of 288 (and of 16), so a reader that takes row numbers (``base + row * 288``) can read the page too.
-"""
+"""Cache levels prototype, second page format: DeepSeek-V4's compressed history as 288-byte NVFP4 records."""
 
 from __future__ import annotations
 
@@ -96,10 +66,7 @@ def encode_dsv4_records(rows: torch.Tensor, tables: _Tables) -> torch.Tensor:
 
 
 def decode_dsv4_records(record: torch.Tensor, tables: _Tables) -> torch.Tensor:
-    """NVFP4 records ``[rows, 288]`` uint8 -> FP8 compressed rows ``[rows, 512]`` uint8.
-
-    Code times scale (exact), rounded to E4M3: what the reader's gather kernel writes for the same record.
-    """
+    """NVFP4 records ``[rows, 288]`` uint8 -> FP8 compressed rows ``[rows, 512]`` uint8."""
     count = record.shape[0]
     packed = record[:, :RECORD_SCALE_OFFSET]
     nibble = torch.stack((packed & 0xF, packed >> 4), dim=-1).reshape(-1)
@@ -172,12 +139,7 @@ def _understood_rows(layer: object, tokens_per_block: int) -> Optional[int]:
 
 
 class CacheLevelsDsv4RecordCodecProvider(CacheLevelsRecordCodecProvider):
-    """Cold-page provider that writes DeepSeek-V4's compressed history as 288-byte NVFP4 records.
-
-    It is created and called through ``CacheLevelsRecordCodecProvider.create_cold_page_codec`` (the provider the
-    executor builds for a layout with low-precision levels): a cache without GLM-5.2's 576-wide latent is offered
-    to this format next.
-    """
+    """Cold-page provider that writes DeepSeek-V4's compressed history as 288-byte NVFP4 records."""
 
     def create_cold_page_codec(
         self,
@@ -189,11 +151,7 @@ class CacheLevelsDsv4RecordCodecProvider(CacheLevelsRecordCodecProvider):
         head_dim_per_layer: Sequence[int] = (),
         is_draft: bool = False,
     ) -> Optional[object]:
-        """A native codec that owns the window-less life cycle of a DeepSeek-V4 FP8 cache.
-
-        None (KV cache manager V2 then keeps its lossless default) for a draft manager, a cache whose dtype is not
-        FP8, or when the window-less layers are not plain FP8 DeepSeek-V4 compressed rows.
-        """
+        """A native codec that owns the window-less life cycle of a DeepSeek-V4 FP8 cache."""
         from tensorrt_llm.bindings import DataType
         from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig
 

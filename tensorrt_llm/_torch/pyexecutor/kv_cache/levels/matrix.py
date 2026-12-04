@@ -1,29 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The transition matrix of the cache levels of KV cache manager v2.
-
-One matrix per manager. For every ordered pair of cache levels it says who may take that hop and what the
-hop does to the bytes of a page:
-
-- ``PRESSURE``: memory pressure takes it (the level's one pressure successor);
-- ``ALGORITHM``: only an algorithm takes it, on purpose, through ``ManagerLevelApi.transfer`` (or main's prefetch);
-- ``BOTH``: memory pressure takes it, and an algorithm may take it too;
-- ``RETURN``: a request that needs a page back takes it;
-- ``FORBIDDEN``: nobody takes it.
-
-Every entry is a DIRECT transfer: one conversion, one copy, never through a third level (host.lo -> gpu.lo
-is a plain copy of its own, host.hi -> gpu.hi a lossless unpack of its own).
-
-The matrix is generated from the level list and the cells of the configured method
-(``generate_transition_matrix``: rules G1 to G5 and V1 to V5 of the design note), is the same for every life
-cycle, and names no model and no mode: a mode is a level list plus a pressure preference. What differs between
-life cycles (which levels a life cycle holds slots in, where its pages fall, where they come back to) is the
-native manager's answer.
-
-This module imports the standard library and ``levels.table`` (also standard library only), so a matrix can be
-generated and tested without a GPU. The matrix is what the native manager is given (every cell that is not the
-base default's, ``levels.hooks.matrix_cells``).
-"""
+"""The transition matrix of the cache levels of KV cache manager v2."""
 
 from __future__ import annotations
 
@@ -34,19 +11,6 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Uni
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import Conversion, HotPressure
 
 #: The ONE rule of a manager's matrix (the native manager has the same one and no other).
-#:
-#: ``"defined_cells"`` (the owner's model of 2026-12-02): a cell can be taken exactly when a behaviour DEFINES
-#: it. The base default (the base policy class = today's engine) defines, for whatever levels are built: memory
-#: pressure to the next deeper level of the page's OWN precision, the return to the shallowest level of its own
-#: precision where a request can read it (level 0 for high precision, the read-in-place GPU level for low
-#: precision), and main's prefetch between two levels below the GPU of one precision. It never changes a
-#: precision. Every other cell is written by the configured method (the mode and its policy class); a cell
-#: nobody defines is FORBIDDEN, which here means "not defined". A low-precision GPU level that no behaviour
-#: fills is a start-up error. Between the two GPU levels the base default defines no cell: a page moves there
-#: only through a cell a method defines, and that cell may have any kind the method declares (pressure, a
-#: page's own pressure target, both, return, algorithm): a method that follows the pressure machinery to choose
-#: its pages (cold page without re-quantization: gpu.hi -> gpu.lo under pressure, and no cell from a
-#: low-precision level back into gpu.hi) is an algorithm like any other.
 MATRIX_RULE = "defined_cells"
 
 _ARROW = "->"
@@ -61,10 +25,8 @@ class TransitionKind(str, Enum):
     ALGORITHM = "algorithm"
     BOTH = "both"
     RETURN = "return"
-    # Memory pressure takes it, but only for a page that carries the destination as its own pressure target (a
-    # method writes it on the page between two steps: ManagerLevelApi.set_pressure_target). Every other page of the
-    # row takes the row's PRESSURE / BOTH cell, which the row must also have. Not ``by_pressure``: it is never
-    # the pressure successor of its row.
+    # Memory pressure takes it, but only for a page that carries the destination as its own pressure target (a method
+    # writes it on the page between two steps: ManagerLevelApi.set_pressure_target).
     PAGE_PRESSURE = "page_pressure"
 
     @property
@@ -121,8 +83,8 @@ class MatrixLevel:
 
 
 def matrix_level(name: str, read_in_place: Optional[bool] = None) -> MatrixLevel:
-    """A level from its name; a GPU level below ``gpu.hi`` is read in place unless told otherwise (the level
-    plan builds such a level only with a reader)."""
+    """A level from its name; a GPU level below ``gpu.hi`` is read in place unless told otherwise (the level plan
+    builds such a level only with a reader)."""
     hardware, _, precision = str(name).partition(".")
     if not hardware or precision not in ("hi", "lo"):
         raise ValueError(f"cache level name {name!r} is not <hardware>.hi or <hardware>.lo.")
@@ -136,8 +98,7 @@ class Transition:
     """One entry of the matrix."""
 
     kind: TransitionKind
-    # What the hop does to the bytes; None where the two levels cannot be converted into each other. A
-    # FORBIDDEN entry keeps the conversion its pair would have (a method took the pair away).
+    # What the hop does to the bytes; None where the two levels cannot be converted into each other.
     op: Optional[Conversion]
 
     @property
@@ -154,8 +115,7 @@ class TransitionMatrix:
 
     levels: Tuple[MatrixLevel, ...]
     entries: Tuple[Tuple[Transition, ...], ...]  # [from][to]
-    # Whether the levels carry a precision each (a precision list is given to the native manager). Without
-    # one (main's tier lists) every level below level 0 has one label and pressure takes the next level.
+    # Whether the levels carry a precision each (a precision list is given to the native manager).
     precision_list: bool = True
     hot_pressure: str = HotPressure.KEEP_PRECISION.value
 
@@ -194,8 +154,8 @@ class TransitionMatrix:
         return self.kind(src, dst).by_algorithm
 
     def pressure_successor(self, src: Union[int, str]) -> Optional[int]:
-        """The level the pages of ``src`` fall into under memory pressure; None = they are dropped when
-        nobody holds them (the level ends its chain)."""
+        """The level the pages of ``src`` fall into under memory pressure; None = they are dropped when nobody holds
+        them (the level ends its chain)."""
         row = self.entries[self.index(src)]
         for dst, entry in enumerate(row):
             if entry.kind.by_pressure:
@@ -212,8 +172,8 @@ class TransitionMatrix:
         return tuple(chain)
 
     def return_targets(self, src: Union[int, str]) -> Tuple[int, ...]:
-        """Where a page of ``src`` goes when a request needs it: the plain-copy destination first (the
-        read-in-place level for a low-precision page), level 0 last."""
+        """Where a page of ``src`` goes when a request needs it: the plain-copy destination first (the read-in-place
+        level for a low-precision page), level 0 last."""
         source = self.index(src)
         targets = [
             dst
@@ -371,8 +331,7 @@ class TransitionMatrix:
 
 
 def _conversion(levels: Sequence[MatrixLevel], src: int, dst: int) -> Optional[Conversion]:
-    """G1: what one direct hop does to the bytes. Level 0 holds the pools attention writes; every other
-    level holds one blob per page, of its precision."""
+    """G1: what one direct hop does to the bytes."""
     if src == dst:
         return Conversion.COPY
     if src == 0:
@@ -461,24 +420,7 @@ def generate_transition_matrix(
         Iterable[Tuple[Union[str, Tuple[str, str]], Union[str, TransitionKind]]]
     ] = None,
 ) -> TransitionMatrix:
-    """Generate and validate the matrix of a level list.
-
-    The matrix is the base default (``base_default_cells``) plus ``cells``, the cells the configured method
-    defines (``method_cells``). ``hot_pressure`` is recorded and generates nothing (a method that lets pressure
-    lower a precision says so with a cell).
-
-    Args:
-        levels: The built levels in cache-level order (level 0 first), as :class:`MatrixLevel` or as names.
-        precision_list: Whether every level has its own precision (a precision list is handed to the native
-            manager). False for main's tier lists: pressure then takes the next level and every level
-            returns to level 0.
-        hot_pressure: Where level 0 sends pages when both precisions exist below it.
-        cells: The cells of the configured method: pair -> kind. A pair that names a level that is not built
-            is dropped.
-
-    Raises:
-        ValueError: The level list or a cell breaks a rule (V1 to V5); the message names the level or the pair.
-    """
+    """Generate and validate the matrix of a level list."""
     specs = tuple(
         level if isinstance(level, MatrixLevel) else matrix_level(level) for level in levels
     )
@@ -556,15 +498,7 @@ def _cell_list(cells: object) -> List[Tuple[object, object]]:
 def base_default_cells(
     levels: Sequence[MatrixLevel], precision_list: bool
 ) -> Dict[Tuple[int, int], TransitionKind]:
-    """The cells the base default (today's engine, the base policy class) defines for a level list. It never
-    changes a precision.
-
-    - Memory pressure: to the next deeper level of the level's own precision (without a precision list, main's
-      tier lists: to the next level).
-    - Return: a high-precision level to level 0; a low-precision level to the low-precision GPU level that
-      is read in place, when one is built (without a precision list: every level to level 0, as on main).
-    - Main's prefetch: a level below the GPU into a warmer level below the GPU of the same precision.
-    """
+    """The cells the base default (today's engine, the base policy class) defines for a level list."""
     count = len(levels)
     cells: Dict[Tuple[int, int], TransitionKind] = {}
     in_place = next((level for level, spec in enumerate(levels) if spec.read_in_place), None)
@@ -612,34 +546,7 @@ def method_cells(
     policy_cells: Optional[Mapping[Union[str, Tuple[str, str]], str]] = None,
     unread_life_cycles: bool = False,
 ) -> List[Tuple[Tuple[str, str], str]]:
-    """The cells a configured method writes on top of the base default.
-
-    - Cold page offloading (no low GPU level, and no high-precision level below the GPU: what leaves the GPU
-      is quantized): memory pressure quantizes a level-0 page into the first low-precision level below the
-      GPU, and a low page returns to level 0 decoded.
-    - A method that moves blocks by transfer (a low GPU level, no "demote first") adds NO pressure cell of
-      its own where a high-precision level is built below the GPU (the pages it keeps high fall there as
-      they are), or where nothing is built below the GPU (gpu.hi ends its chain). Where the levels below
-      the GPU hold LOW precision only (gpu.hi, gpu.lo, host.lo [, disk.lo]; SCOPE item 26), the pages the
-      method keeps high are quantized when memory pressure takes them: the pressure cell gpu.hi -> gpu.lo
-      of cold page without re-quantization, with the same rule (quantized once, read in the low GPU level,
-      plain copies below it and back, no cell from a low level into level 0). Next to the algorithm's own
-      cell on that pair it is BOTH. A low page returns into the low GPU level by the base default.
-    - Cold page without re-quantization ("demote first" with a low GPU level): memory pressure quantizes a
-      level-0 page into the low GPU level, once. What was quantized NEVER returns to level 0: it is read in the
-      low GPU level, falls to the low levels below by plain copies and comes back to the low GPU level by
-      plain copies (the base default). The method defines NO cell from a low level into level 0. The one
-      exception is not a quantized page: with ``unread_life_cycles`` (the model has a layer group that is not
-      read in the low GPU level, such as a sliding-window cache; its pages pass that level by, keep their
-      bytes below the GPU and are locked at level 0) the low levels BELOW the GPU return to level 0, a cell
-      only such a page takes.
-    - Mixed precision (first N / last N): what its policy class declares (``policy_cells``: its
-      ``requires_transfers`` as algorithm cells and its ``level_transition_cells``), and by the policy's name for
-      the built-in one (gpu.hi -> gpu.lo, algorithm, quantize).
-
-    Returns the cells in the order they are written: a later cell on the same pair joins an earlier one
-    (pressure + algorithm = both).
-    """
+    """The cells a configured method writes on top of the base default."""
     preference = HotPressure(
         hot_pressure.value if isinstance(hot_pressure, HotPressure) else hot_pressure
     )
@@ -674,16 +581,10 @@ def method_cells(
 
 
 def validate_transition_matrix(matrix: TransitionMatrix) -> None:
-    """V2 to V5 on a matrix (V1 is checked on the level list, V6 needs the life cycles).
-
-    Raises:
-        ValueError: One sentence that names the pair.
-    """
+    """V2 to V5 on a matrix (V1 is checked on the level list, V6 needs the life cycles)."""
     names = matrix.names
     for level, spec in enumerate(matrix.levels):
-        # V7. A low-precision GPU level is filled by a pressure or an algorithm cell INTO it, as the native
-        # manager checks it. A return cell alone does not count: a request brings back only what some
-        # behaviour put into a low-precision level before.
+        # V7.
         if spec.read_in_place and not any(
             src != level
             and (
@@ -755,14 +656,7 @@ def plan_matrix(
     policy_cells: Optional[Mapping[Union[str, Tuple[str, str]], str]] = None,
     unread_life_cycles: bool = False,
 ) -> TransitionMatrix:
-    """The matrix of a level plan (``levels.table.build_level_plan`` calls this). The plan's GPU level below
-    level 0 is read in place (R4: the plan builds one only when the model family has a reader for it).
-
-    Args:
-        levels: The plan's ``LevelSpec`` list.
-        unread_life_cycles: Whether the model has a layer group that is not read in the low GPU level
-            (``method_cells``).
-    """
+    """The matrix of a level plan (``levels.table.build_level_plan`` calls this)."""
     specs = tuple(
         MatrixLevel(
             spec.name,
@@ -782,16 +676,9 @@ def plan_matrix(
 
 
 def with_unread_returns(matrix: TransitionMatrix) -> TransitionMatrix:
-    """The matrix of a manager that has a layer group which is NOT read in the low GPU level (a sliding-window
-    cache, recurrent state: known only once a native manager is built; its pages hold no slots in that level,
-    pass it by, keep their bytes below the GPU and are locked at level 0).
-
-    Where memory pressure sends level-0 pages into the low GPU level (cold page without re-quantization; a
-    transfer method on a layout whose host and disk hold low precision only), the pages of such a layer group
-    fall from level 0 straight to the low levels below the GPU, and must come back to level 0 from there: one
-    return cell per low level below the GPU, which only such a page takes (``method_cells`` with
-    ``unread_life_cycles``). The low GPU level itself gets no cell into level 0. A matrix whose level 0 does
-    not fall into the low GPU level, or that has the cells already, is returned as it is."""
+    """The matrix of a manager that has a layer group which is NOT read in the low GPU level (a sliding-window cache,
+    recurrent state: known only once a native manager is built; its pages hold no slots in that level, pass it by,
+    keep their bytes below the GPU and are locked at level 0)."""
     in_place = next((level for level, spec in enumerate(matrix.levels) if spec.read_in_place), None)
     if in_place is None or matrix.pressure_successor(0) != in_place:
         return matrix
@@ -823,8 +710,8 @@ _TIER_HARDWARE = {"GPU_MEM": "gpu", "HOST_MEM": "host", "DISK": "disk", "REMOTE"
 
 
 def native_levels(native: object, names: Optional[Sequence[str]] = None) -> Tuple[MatrixLevel, ...]:
-    """The levels of a built native manager: hardware from its tier list, precision from its precision
-    list (or, without one, the label it gives the level), and its read-in-place level."""
+    """The levels of a built native manager: hardware from its tier list, precision from its precision list (or,
+    without one, the label it gives the level), and its read-in-place level."""
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, CachePrecision
 
     tiers = list(native.cache_tier_list)
@@ -849,8 +736,8 @@ def native_levels(native: object, names: Optional[Sequence[str]] = None) -> Tupl
 
 
 def native_matrix(native: object, names: Optional[Sequence[str]] = None) -> TransitionMatrix:
-    """The matrix of a built native manager that was given no plan (main's tiers: the traditional manager, a
-    cold-page codec without a precision list): its own pressure successors, every return to level 0."""
+    """The matrix of a built native manager that was given no plan (main's tiers: the traditional manager, a cold-
+    page codec without a precision list): its own pressure successors, every return to level 0."""
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
     levels = native_levels(native, names)
@@ -882,9 +769,7 @@ def native_matrix(native: object, names: Optional[Sequence[str]] = None) -> Tran
 
 def non_default_cells(matrix: TransitionMatrix) -> List[Tuple[int, int, TransitionKind]]:
     """The cells of a matrix that are not the base default's, as ``(from, to, kind)`` in row order: what the
-    configured method defines, and ``FORBIDDEN`` for a base-default cell it took away.
-    This is what the native manager is handed (``levels.hooks.matrix_cells``): the base default it generates
-    itself."""
+    configured method defines, and ``FORBIDDEN`` for a base-default cell it took away."""
     base = base_default_cells(matrix.levels, matrix.precision_list)
     count = len(matrix.levels)
     return [

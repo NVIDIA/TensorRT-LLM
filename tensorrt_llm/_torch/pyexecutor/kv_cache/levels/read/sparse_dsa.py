@@ -1,21 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Cache levels: the DSA read path over two GPU cache levels.
-
-A block of a request lives in level 0 (FP8 rows, the indexer keys in their own pool) or in the read-in-place level
-(one page per block: 352-byte ``fp8rope`` records of the latent KV, then the indexer keys unchanged). Nothing is
-moved in order to be read, and the kernels are unchanged (the ``convert`` connection, ``levels/read/base.py``):
-
-- attention: every selected token is copied (level 0) or dequantized (read-in-place level) into an FP8 scratch row
-  after top-k; the TRTLLM sparse kernels read the scratch (as ``aux_kv_cache_pool_ptr``), as they do for an NVFP4
-  cache.
-- indexer: the keys are scored (generation) or gathered (prefill) once per level, each pass through that level's
-  page table and view, and the two results are merged by the level each block is in.
-
-Everything hangs off ``DSAtrtllmAttentionMetadata.cache_levels``, which is None unless the KV cache manager carries a
-``CacheLevelsRead`` (``levels/read/base.py``: the manager's ``cache_levels_reader``), that is unless the manager was
-built with a low GPU level. Nothing here reads a process-wide variable.
-"""
+"""Cache levels: the DSA read path over two GPU cache levels."""
 
 from __future__ import annotations
 
@@ -54,15 +39,7 @@ def _log_once(message: str) -> None:
 
 
 def cache_levels_of(metadata: object) -> Optional["CacheLevelsBatch"]:
-    """The two-level read state of an attention metadata; None when the forward reads one GPU level.
-
-    None with cache levels off, and while the metadata is bound to another KV cache manager than the one the state
-    was built for. One-model speculative decoding without attention DP gives the draft layers a separate draft
-    KV cache manager and runs them with the target's metadata (``prepare_for_draft_forward`` rebinds
-    ``metadata.kv_cache_manager`` and the page tables). That manager has one GPU level, so every hook of the
-    read path (they all ask this function) takes main's path for the draft forward and the target's two-level
-    state is left as the target's ``prepare`` filled it.
-    """
+    """The two-level read state of an attention metadata; None when the forward reads one GPU level."""
     state = getattr(metadata, "cache_levels", None)
     if not isinstance(state, CacheLevelsBatch):
         return None
@@ -94,13 +71,7 @@ def _copy_rows_by_index_kernel(
 
 
 def copy_level0_rows(src_rows: torch.Tensor, pool: torch.Tensor, out: torch.Tensor) -> None:
-    """Copy level-0 rows into scratch rows, byte for byte.
-
-    Args:
-        src_rows: ``[n]`` int32: the level-0 pool row of each scratch row, -1 to leave the scratch row alone.
-        pool: The level-0 latent pool as rows of ``row_width`` one-byte elements.
-        out: The scratch, at least ``n`` rows of ``row_width`` one-byte elements.
-    """
+    """Copy level-0 rows into scratch rows, byte for byte."""
     num_rows = src_rows.shape[0]
     if num_rows == 0:
         return
@@ -125,8 +96,7 @@ class CacheLevelsBatch:
     def __init__(self, metadata: "DSAtrtllmAttentionMetadata", reader: "CacheLevelsRead") -> None:
         self.reader = reader
         manager = metadata.kv_cache_manager
-        #: The KV cache manager whose two levels are read. While the metadata is bound to another one (a
-        #: separate draft manager) ``cache_levels_of`` hides this state.
+        #: The KV cache manager whose two levels are read.
         self.manager = manager
         if manager.dtype == tensorrt_llm.bindings.DataType.NVFP4:
             raise NotImplementedError("Cache levels read: the KV cache of level 0 is already NVFP4")
@@ -170,9 +140,8 @@ class CacheLevelsBatch:
         self._row_counts = torch.zeros(4, dtype=torch.int64, device=device)
         # Every CUDA graph has a metadata, and so a state, of its own: the reader sums them per manager.
         self.reader.batches.add(self)
-        # Steps prepared on this metadata, and those of them in which the Python of the read path ran (an eager
-        # step; on the metadata of a CUDA graph: its warm-up and capture forwards). No Python runs in a replay,
-        # so on a graph's metadata the difference is the steps replayed from the graph (read_counts()).
+        # Steps prepared on this metadata, and those of them in which the Python of the read path ran (an eager step; on
+        # the metadata of a CUDA graph: its warm-up and capture forwards).
         self._on_graph_metadata = bool(metadata.is_cuda_graph)
         self._steps_prepared = 0
         self._steps_in_python = 0
@@ -199,19 +168,7 @@ class CacheLevelsBatch:
         host_block_table: torch.Tensor,
         num_blocks_per_seq: torch.Tensor,
     ) -> None:
-        """Split the batch's page table by level, on the host, before it is copied to the device.
-
-        Args:
-            metadata: The metadata being prepared.
-            host_block_table: ``[num_seqs, blocks]`` int32, the level-0 page table the metadata built; rewritten in
-                place: a block that is in the read-in-place level gets -1.
-            num_blocks_per_seq: ``[num_seqs]``: the blocks each request's KV spans in this step.
-
-        Raises:
-            RuntimeError: A block the step reads has no page in either level, a block the step writes is in
-                the read-in-place level (``levels.read.base.check_step_tables``), or the manager's level-0 slot
-                of a block differs from the metadata's.
-        """
+        """Split the batch's page table by level, on the host, before it is copied to the device."""
         self._check_manager(metadata)
         if metadata.beam_width != 1:
             raise NotImplementedError("Cache levels read supports beam width 1 only")
@@ -220,12 +177,7 @@ class CacheLevelsBatch:
         request_ids = list(metadata.request_ids[:num_seqs])
         level0, level1 = self.reader.page_tables(request_ids, width)
         table0 = host_block_table.numpy()
-        # Checked and split: the blocks of the step's KV that the request's cache holds. The metadata's count
-        # (it padded the blocks past each request's KV with -1) is an upper bound: for a row that verifies
-        # draft tokens it is history + 2 x (1 + draft tokens) (the engine stages the step's tokens in the
-        # cached count and in the sequence length), one step more than the manager allocated, and across a
-        # block boundary that is one block more than the request has (run cap-glm-mtpdp-fln1). Such a block
-        # has no page anywhere and no token: its entry stays what main makes of it.
+        # Checked and split: the blocks of the step's KV that the request's cache holds.
         blocks = num_blocks_per_seq[:num_seqs].numpy().astype(np.int64)
         held = self._held_blocks(request_ids)
         used_blocks = blocks if held is None else np.minimum(blocks, held)
@@ -264,12 +216,8 @@ class CacheLevelsBatch:
     def _first_written_blocks(
         self, metadata: "DSAtrtllmAttentionMetadata", num_seqs: int, width: int
     ) -> Optional[list]:
-        """Per request of the batch, the first block the kernels write in this step: cached tokens //
-        tokens per block (``check_step_tables(first_written_block=...)``).
-
-        None when the metadata does not say how many tokens are cached (the write is then not checked); a
-        request it says nothing about gets ``width``: no block of the table is written.
-        """
+        """Per request of the batch, the first block the kernels write in this step: cached tokens // tokens per
+        block (``check_step_tables(first_written_block=...)``)."""
         params = getattr(metadata, "kv_cache_params", None)
         cached = getattr(params, "num_cached_tokens_per_seq", None)
         if cached is None:
@@ -279,10 +227,7 @@ class CacheLevelsBatch:
         return first + [int(width)] * (num_seqs - len(first))
 
     def _held_blocks(self, request_ids) -> Optional[np.ndarray]:
-        """Blocks the KV cache of each request holds (allocated, in whatever level), ``[len(request_ids)]``.
-
-        None when the manager does not keep the requests' native KV caches (nothing is bounded then).
-        """
+        """Blocks the KV cache of each request holds (allocated, in whatever level), ``[len(request_ids)]``."""
         num_blocks = getattr(self.reader, "num_blocks", None)
         if num_blocks is not None:  # the DeepSeek-V4 reader
             return np.array([num_blocks(request_id) for request_id in request_ids], dtype=np.int64)
@@ -294,8 +239,8 @@ class CacheLevelsBatch:
         )
 
     def _check_manager(self, metadata: "DSAtrtllmAttentionMetadata") -> None:
-        """Refuse a call for a metadata that is bound to another manager (the hooks never make one: they find
-        this state through ``cache_levels_of``, which returns None then)."""
+        """Refuse a call for a metadata that is bound to another manager (the hooks never make one: they find this
+        state through ``cache_levels_of``, which returns None then)."""
         if metadata.kv_cache_manager is not self.manager:
             raise NotImplementedError(
                 "Cache levels read: this two-level read state belongs to another KV cache manager than the one "
@@ -308,11 +253,7 @@ class CacheLevelsBatch:
         return has_level1 or torch.cuda.is_current_stream_capturing()
 
     def _begin_step(self, generation_only: bool) -> None:
-        """A step was prepared on this metadata (``prepare``: on the host, also before a graph replay).
-
-        Args:
-            generation_only: The step has no context request (the steps a CUDA graph can replay).
-        """
+        """A step was prepared on this metadata (``prepare``: on the host, also before a graph replay)."""
         self._steps_prepared += 1
         self._step_open = True
         self._step_generation_only = generation_only
@@ -335,18 +276,7 @@ class CacheLevelsBatch:
         is_generation: bool,
     ) -> torch.Tensor:
         """The row index attention reads for every selected token, each from the level its block is in: every
-        selected token gets an FP8 scratch row.
-
-        Args:
-            attention: The attention layer.
-            metadata: The metadata of the step.
-            topk_indices: ``[query rows, topk]`` int32: the KV positions each query row selected, -1 for none.
-            forward_args: Receives the base pointer of the indices as ``aux_kv_cache_pool_ptr``.
-            is_generation: Whether these are the generation rows of the batch.
-
-        Returns:
-            ``[query rows, topk]`` int32: the row of each selected position counted from that pointer, -1 for none.
-        """
+        selected token gets an FP8 scratch row."""
         self._check_manager(metadata)
         self._python_forward()
         self.reader.note_read(READ_CONVERT)
@@ -362,11 +292,7 @@ class CacheLevelsBatch:
         forward_args: AttentionForwardArgs,
         is_generation: bool,
     ) -> torch.Tensor:
-        """Give every selected token an FP8 scratch row read from the level its block is in.
-
-        Returns:
-            ``[query rows, topk]`` int32: the scratch row of each selected position, -1 for none.
-        """
+        """Give every selected token an FP8 scratch row read from the level its block is in."""
         manager = metadata.kv_cache_manager
         layout = self.reader.layout
         metadata._ensure_pool_view_cached()
@@ -419,15 +345,9 @@ class CacheLevelsBatch:
         return compact
 
     def read_counts(self) -> dict[str, int]:
-        """Rows attention read so far, by the GPU cache level they were read from.
-
-        A generation row is one (query row, top-k entry) pair. A context row is one selected token of a request
-        (query rows of a prefill chunk that select the same token share its scratch row). Synchronizes the device.
-        """
+        """Rows attention read so far, by the GPU cache level they were read from."""
         generation0, generation1, context0, context1 = self._row_counts.tolist()
-        # Steps, by how they ran. On the metadata of a CUDA graph: replayed from the graph (prepared, and no
-        # Python of the read path ran), or captured (the warm-up and capture forwards of the graph). On the
-        # eager metadata: run eagerly, or prepared and not run through this read path.
+        # Steps, by how they ran.
         without_python = self._steps_prepared - self._steps_in_python
         on_graph = self._on_graph_metadata
         return {
@@ -566,11 +486,7 @@ class CacheLevelsBatch:
     def _prepare_level1_columns(
         self, metadata: "DSAtrtllmAttentionMetadata", num_seqs: int
     ) -> None:
-        """Per KV position of the batch, whether its block is in the read-in-place level (one pass per level).
-
-        Computed here, once per step and outside any captured graph, so that the merge of every indexer layer
-        is one kernel.
-        """
+        """Per KV position of the batch, whether its block is in the read-in-place level (one pass per level)."""
         rows_per_block = self._key_rows_per_block(metadata)
         if self.level1_columns is None:
             self.level1_columns = metadata.get_empty(
@@ -593,23 +509,7 @@ class CacheLevelsBatch:
         k_cache: torch.Tensor,
         block_table: torch.Tensor,
     ) -> torch.Tensor:
-        """Score the generation rows against the keys of both levels.
-
-        One pass per level: the kernel scores every KV position through one key view and one page table, so it
-        runs once per level; in each pass the blocks of the other level point at page 0 of this pass's view and
-        their logits are dropped by the merge.
-
-        Args:
-            indexer: The layer's indexer.
-            metadata: The metadata of the step.
-            run_logits: ``(key view, page table) -> logits [rows, KV positions]``: the paged MQA logits kernel
-                with every other argument bound.
-            k_cache: The level-0 key view.
-            block_table: The level-0 page table the kernel takes (the blocks of the other level are 0 in it).
-
-        Returns:
-            The logits of every (query row, KV position).
-        """
+        """Score the generation rows against the keys of both levels."""
         self._check_manager(metadata)
         self._python_forward()
         num_generations = metadata.num_generations
@@ -652,15 +552,7 @@ class CacheLevelsBatch:
     def _ragged_row_requests(
         self, metadata: "DSAtrtllmAttentionMetadata", kernel_rows: int
     ) -> Optional[torch.Tensor]:
-        """The generation request of every kernel row of a ragged verification step; None for a uniform step.
-
-        Ragged verification (DSpark confidence scheduling) gives each request its own number of query rows and
-        scores them one kernel row per query token. The metadata keeps the request of every row (counted among
-        the generation requests) in ``row_req_idx_cuda``, a buffer of stable address: ``prepare`` writes the
-        host's windows into it, and inside a captured graph ``apply_device_ragged_layout`` writes the windows
-        the device selected before the first layer runs. Main's own expanded page table
-        (``block_table_expanded``) follows the same row -> request map.
-        """
+        """The generation request of every kernel row of a ragged verification step; None for a uniform step."""
         if not metadata.is_ragged_verify:
             return None
         return metadata.row_req_idx_cuda[:kernel_rows]
@@ -674,20 +566,7 @@ class CacheLevelsBatch:
         scale_indices: torch.Tensor,
         compute_mappings: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Prefill indexer: the flat key positions of the context KV tokens, by level (host tensors). The
-        positions in the read-in-place view are kept for :meth:`merge_context_keys`.
-
-        Args:
-            metadata: The metadata being prepared.
-            kv_positions: ``[total KV]`` position of each context KV token in its request.
-            req_indices: ``[total KV]`` batch row of each token.
-            fp8_indices: ``[total KV]`` flat position of each token's key in the level-0 view.
-            scale_indices: ``[total KV]`` flat position of each token's key scale in the level-0 view.
-            compute_mappings: Page table -> the same two mappings for a view with that page table.
-
-        Returns:
-            The level-0 mappings with -1 (the gather skips it) for tokens in the read-in-place level.
-        """
+        """Prefill indexer: the flat key positions of the context KV tokens, by level (host tensors)."""
         rows_per_block = self._key_rows_per_block(metadata)
         table1 = self.host_block_table
         in_level1 = table1[req_indices, kv_positions // rows_per_block] >= 0
@@ -720,21 +599,7 @@ class CacheLevelsBatch:
         num_k_tokens: int,
         gather_head_dim: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Prefill indexer, one pass per level: fill in the keys of the tokens in the read-in-place level.
-
-        Args:
-            indexer: The layer's indexer.
-            metadata: The metadata of the step.
-            k_fp8: ``[num_k_tokens, gather_head_dim]`` keys gathered from level 0 (rows of read-in-place tokens
-                were skipped and hold nothing).
-            k_scale: ``[num_k_tokens, 1]`` their scales.
-            k_token_start: First context KV token of the chunk.
-            num_k_tokens: KV tokens of the chunk.
-            gather_head_dim: Key bytes per token.
-
-        Returns:
-            The keys and scales of the chunk, each read from the level its block is in.
-        """
+        """Prefill indexer, one pass per level: fill in the keys of the tokens in the read-in-place level."""
         if self.ctx_keys_in_level1 is None:
             return k_fp8, k_scale
         level1_fp8, level1_scale = torch.ops.trtllm.indexer_k_cache_gather_op(

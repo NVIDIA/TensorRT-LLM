@@ -1,28 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Cache levels: where the reuse of a prefix may end.
-
-A new request reuses the longest prefix the radix tree holds. When that prefix ends INSIDE a block (a partly
-matched block, or a block that was committed before it was full), the request goes on writing into that block,
-so at its first resume it gets a private level-0 copy of the block's page. If that page sits at a low-precision
-level, the copy is a DECODE of the low page into level 0: a cell (low level -> gpu.hi) that exists only when a
-method defines it, and the same tokens would be quantized a second time when the block leaves level 0 again.
-
-So, where a page of that layer group does not return from that level to level 0 (its return level is the
-low GPU level it is read in, or the matrix has no return cell from there to level 0), the reuse is cut at the
-block boundary before it and the rest of the block is computed again. Nothing is decoded and nothing is
-quantized twice. A layer group whose pages DO return to level 0 by a cell a method defined (cold page
-offloading: host.lo -> gpu.hi, decode; a layer group that is not read in the low GPU level) keeps its partial
-reuse as it is.
-
-It is decided where Python chooses the reuse length (``KVCacheManagerV2.prepare_context_cache``), the way
-main's mixed precision shortens a reuse there (``_mixed_precision_reuse_limit``): the cache that was created
-with the match and has not been resumed is looked at (the private copy is made only at the first resume, so
-nothing was decoded yet), and when the reuse has to be cut the cache is created again with the shorter prefix.
-A cache that waits for its first resume over several passes is looked at again in each of them
-(``never_resumed_cut``): memory pressure can quantize the block's page in between (cold page without
-re-quantization).
-"""
+"""Cache levels: where the reuse of a prefix may end."""
 
 from __future__ import annotations
 
@@ -33,16 +11,7 @@ if TYPE_CHECKING:
 
 
 def reuse_cut(manager: "KVCacheManagerV2", kv_cache: object) -> Optional[int]:
-    """The number of tokens the reuse of ``kv_cache`` has to be cut to, or None when it may stay as it is.
-
-    Args:
-        manager: A manager whose native manager has a precision list (a level table).
-        kv_cache: The KV cache ``create_kv_cache`` just returned for a new request (not resumed yet).
-
-    Returns:
-        The block boundary before the block the reuse ends in, when a page of that block is at a low-precision
-        level from which the matrix defines no return to level 0; else None.
-    """
+    """The number of tokens the reuse of ``kv_cache`` has to be cut to, or None when it may stay as it is."""
     native = manager.impl
     if not getattr(native, "has_level_table", False):
         return None
@@ -78,13 +47,8 @@ def reuse_cut(manager: "KVCacheManagerV2", kv_cache: object) -> Optional[int]:
 
 
 def never_resumed_cut(manager: "KVCacheManagerV2", request_id: int, kv_cache: object) -> bool:
-    """Whether a cache that was created in an earlier pass and has not been resumed yet must be created again
-    with a shorter reuse: the page of the block its reuse ends in went to a low-precision level since
-    (``reuse_cut``).
-
-    Args:
-        request_id: The request of ``kv_cache``; only a request ``note_created`` knows is looked at.
-    """
+    """Whether a cache that was created in an earlier pass and has not been resumed yet must be created again with a
+    shorter reuse: the page of the block its reuse ends in went to a low-precision level since (``reuse_cut``)."""
     return (
         request_id in manager._cache_levels_never_resumed
         and reuse_cut(manager, kv_cache) is not None

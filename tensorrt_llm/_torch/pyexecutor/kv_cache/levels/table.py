@@ -1,28 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Level plan of ``kv_cache_config.cache_levels`` for KV cache manager v2.
-
-A cache level is one hardware tier at one precision: ``gpu.hi``, ``gpu.lo``, ``host.hi``,
-``host.lo``, ``disk.hi``, ``disk.lo``. The levels of one hardware form a level group.
-
-This module turns the user's settings and what the model declares into a :class:`LevelPlan`:
-
-- the levels that are built, in cache-level order, each with its size;
-- the direct-transfer matrix: the level pairs a page may move between in one hop, and what
-  that hop does to the page;
-- the routes: where the pages of a full level go, and the GPU level a page returns to;
-- or a start-up error that says what to change.
-
-It imports nothing but the standard library, so a configuration can be resolved and tested
-without a GPU. The manager hands the plan to the native cache manager; nothing here does.
-
-Extending it:
-
-- a new mode is one row in :data:`MODE_PRESETS`;
-- a new hardware tier is one member of :class:`Hardware`, placed by temperature (plus the
-  ``<hardware>_lo_fraction`` field of the configuration class, which is read by name);
-- a new low-precision format or a new policy is not known here at all: only names pass through.
-"""
+"""Level plan of ``kv_cache_config.cache_levels`` for KV cache manager v2."""
 
 from __future__ import annotations
 
@@ -51,11 +29,7 @@ class Precision(str, Enum):
 
 
 class Conversion(str, Enum):
-    """What one direct transfer does to the bytes of a page.
-
-    The native names of the same five operations are, in this order: raw copy, encode high,
-    decode high, encode low, decode low.
-    """
+    """What one direct transfer does to the bytes of a page."""
 
     COPY = "copy"  # both levels hold the same blob
     PACK = "pack"  # gpu.hi pools -> blob of a high-precision level, lossless
@@ -96,9 +70,7 @@ class ModePreset:
     """What a mode decides. A field the user leaves unset takes the value from here."""
 
     gpu_lo: float  # share of the GPU budget given to gpu.lo; 0 = the mode builds no gpu.lo
-    # Low-precision share of every hardware below the GPU. A number is fixed by the mode.
-    # None lets the user choose, and defaults to the share of the next warmer hardware, so
-    # that a page keeps its precision when it leaves the GPU.
+    # Low-precision share of every hardware below the GPU.
     cold_lo: Optional[float]
     policy: Optional[str]  # the only policy the mode runs with; None = the user must name one
     hot_pressure: HotPressure
@@ -125,9 +97,8 @@ class CacheLevelsSettings:
     # The matrix cells the configured method defines (its requires_transfers and level_transition_cells):
     # "<from>-><to>" -> kind (see matrix.py); filled by the manager from the method it is handed.
     policy_cells: Mapping[str, str] = field(default_factory=dict)
-    # The method's own default shares (its ``default_lo_fraction``: hardware -> low-precision share), for the
-    # shares ``lo_fraction`` leaves out; a hardware that is missing or None takes the mode's preset. Filled by
-    # the manager from the configured method (levels.manager.method_default_shares).
+    # The method's own default shares (its ``default_lo_fraction``: hardware -> low-precision share), for the shares
+    # ``lo_fraction`` leaves out; a hardware that is missing or None takes the mode's preset.
     default_lo_fraction: Mapping[Union[Hardware, str], Optional[float]] = field(
         default_factory=dict
     )
@@ -219,12 +190,10 @@ def resolve_settings(settings: CacheLevelsSettings) -> ResolvedSettings:
             raise ValueError(
                 f"{prefix} stores {what} in high precision; {cold_fields} must be 0 or unset."
             )
-        # A cold-page method may keep a high-precision level below the GPU for the pages it does not quantize:
-        # without a low GPU level the blocks of its first N / last N window
-        # (kv_cache_compression_config.mixed_precision_first_n / last_n); with one (cold page without
-        # re-quantization) the blocks a request can still write, which never enter gpu.lo (a prompt's partly
-        # filled last block, where a recurrent-state snapshot is taken). The share is accepted here; a manager
-        # whose method marks no such pages refuses it (levels.manager.check_cold_page_levels).
+        # A cold-page method may keep a high-precision level below the GPU for the pages it does not quantize: without a
+        # low GPU level the blocks of its first N / last N window (kv_cache_compression_config.mixed_precision_first_n /
+        # last_n); with one (cold page without re-quantization) the blocks a request can still write, which never enter
+        # gpu.lo (a prompt's partly filled last block, where a recurrent-state snapshot is taken).
         if any(fractions[hw] <= 0 for hw in cold):
             raise ValueError(
                 f"{prefix} stores {cold_names} pages in low precision; {cold_fields} must be "
@@ -272,9 +241,8 @@ class LowFormat:
     """One low-precision page format the model's cache manager offers."""
 
     name: str
-    # The connections through which attention on the GPU can read a page of this format: "convert"
-    # (the kernels read rows prepared for them). Connection names only; the piece (staging / gather)
-    # is the reader's ``kind``. Empty: nothing on the GPU can read it: host and disk levels only.
+    # The connections through which attention on the GPU can read a page of this format: "convert" (the kernels read
+    # rows prepared for them).
     readers: FrozenSet[str] = frozenset()
     unsupported_reason: Optional[str] = None  # set when the format cannot serve this model
     # Class name of the codec provider that writes this format (the manager class creates it:
@@ -287,23 +255,16 @@ class LowFormat:
     auto_needs_gpu_lo: bool = False
 
 
-#: Main's NVFP4 cold-page pages: what cold-page compression stores on host and disk. No kernel
-#: reads them on the GPU.
+#: Main's NVFP4 cold-page pages: what cold-page compression stores on host and disk.
 COLD_PAGE_BLOB = "cold_page_blob"
-#: The level-0 bytes of a block, pool after pool (the lossless default codec): a low level that
-#: loses nothing, for verification. Never chosen by ``auto``; a model declares it only when the
-#: user names it.
+#: The level-0 bytes of a block, pool after pool (the lossless default codec): a low level that loses nothing, for
+#: verification.
 RAW_FORMAT = "raw"
 
 
 @dataclass(frozen=True)
 class CacheLevelsFacts:
-    """What is known about a deployment when the cache-levels mode of a model family is decided.
-
-    The executor fills it before any cache manager exists; a manager that is built without an
-    executor fills it from its own arguments. The manager classes read it in
-    ``cache_levels_low_formats`` and ``cache_levels_gpu_lo_unsupported_reasons``.
-    """
+    """What is known about a deployment when the cache-levels mode of a model family is decided."""
 
     kv_cache_config: Optional[object] = None  # the KV cache configuration of the manager
     kv_dtype: Optional[object] = None  # dtype of cache level 0 (``tensorrt_llm.bindings.DataType``)
@@ -354,13 +315,7 @@ class ModelDeclaration:
 def resolve_low_format(
     name: str, model: ModelDeclaration, *, mode: str, low_levels: Sequence[str]
 ) -> LowFormat:
-    """Pick the format of the low-precision levels (``low_levels`` is not empty).
-
-    ``auto`` takes the model's first format that serves the levels. With gpu.lo: the first one
-    attention can read on the GPU. Without gpu.lo: the first one nothing on the GPU reads, which
-    is today's cold-page blob, so host and disk hold what cold-page compression stores on main;
-    if the model declares none, its first format.
-    """
+    """Pick the format of the low-precision levels (``low_levels`` is not empty)."""
     needs_reader = GPU_LO in low_levels
     if name == "auto":
         candidates = [
@@ -406,12 +361,7 @@ def resolve_low_format(
 def converted_life_cycles(
     model: ModelDeclaration, low_format: str, *, gpu_lo_built: bool
 ) -> Tuple[str, ...]:
-    """Names of the life cycles whose pages are converted in the low-precision levels.
-
-    With gpu.lo, a layer is converted only if attention can read it there; the other layers
-    keep their bytes in every low-precision level, so they return to gpu.hi without a decode.
-    Without gpu.lo, every layer the format converts is converted.
-    """
+    """Names of the life cycles whose pages are converted in the low-precision levels."""
     converted = []
     for life_cycle in model.life_cycles:
         flags = [
@@ -436,19 +386,7 @@ def converted_life_cycles(
 
 @dataclass(frozen=True)
 class EffectiveCacheLevels:
-    """The mode that runs for one model family and deployment, and why it differs from the request.
-
-    A family that cannot read a low-precision GPU level, or has no low-precision format, runs
-    with the levels it supports instead of refusing the engine:
-
-    - ``no_requant_cold_page`` without a readable gpu.lo runs as ``cold_page`` (the same pages
-      below the GPU);
-    - ``first_last_n`` / ``policy`` without a readable gpu.lo run with every level below the GPU
-      in high precision (as ``offload``): what the policy keeps in high precision is never
-      stored in low precision;
-    - any mode with a low-precision level on a family without a low-precision format runs with
-      the same hardware levels, all in high precision.
-    """
+    """The mode that runs for one model family and deployment, and why it differs from the request."""
 
     requested_mode: str
     mode: str  # the requested mode, "cold_page" or "offload"
@@ -484,10 +422,7 @@ class EffectiveCacheLevels:
 def _choose_low_format(
     name: str, model: ModelDeclaration, *, mode: str, needs_reader: bool
 ) -> Tuple[Optional[LowFormat], str]:
-    """``resolve_low_format`` without its start-up error: ``(format, "")`` or ``(None, why not)``.
-
-    A name the model does not declare stays an error: it is a spelling the user must fix.
-    """
+    """``resolve_low_format`` without its start-up error: ``(format, "")`` or ``(None, why not)``."""
     declared = {candidate.name: candidate for candidate in model.low_formats}
     low_levels = [GPU_LO] if needs_reader else [level_name(Hardware.HOST, Precision.LO)]
     if name != "auto":
@@ -528,17 +463,7 @@ def _choose_low_format(
 def effective_settings(
     settings: CacheLevelsSettings, model: ModelDeclaration, gpu_lo_reasons: Sequence[str] = ()
 ) -> EffectiveCacheLevels:
-    """Rewrite the user's settings to the nearest mode the model family supports.
-
-    Args:
-        settings: The user's ``cache_levels`` settings.
-        model: The low-precision formats the family's cache manager declares for this deployment.
-        gpu_lo_reasons: Why this deployment cannot read a low-precision GPU level; empty when it can.
-
-    Raises:
-        ValueError: The settings do not agree with their mode, or ``low_format`` names a format
-            the model does not declare.
-    """
+    """Rewrite the user's settings to the nearest mode the model family supports."""
     resolve_settings(settings)  # the settings must agree with their mode
     requested = settings.mode
     if requested == "offload":
@@ -600,10 +525,7 @@ class LevelSpec:
 
 @dataclass(frozen=True)
 class LevelPlan:
-    """The levels that are built and how pages move between them. Read-only.
-
-    Levels are addressed by cache-level index (the position in ``levels``) or by name.
-    """
+    """The levels that are built and how pages move between them."""
 
     mode: str
     levels: Tuple[LevelSpec, ...]
@@ -617,10 +539,8 @@ class LevelPlan:
     policy: str
     low_format: Optional[str]  # None when no low-precision level is built
     converted_life_cycles: Tuple[str, ...]
-    # The transition matrix (levels.matrix.TransitionMatrix): for every ordered pair of levels who may
-    # take it (memory pressure, an algorithm, a request's return, nobody) and what the hop does. It is
-    # what the native manager is made to follow; where it differs from ``pressure_order`` (which lists
-    # every level a page could fall to), the matrix is what happens.
+    # The transition matrix (levels.matrix.TransitionMatrix): for every ordered pair of levels who may take it (memory
+    # pressure, an algorithm, a request's return, nobody) and what the hop does.
     matrix: Optional[object] = None
     # Per built hardware: (hardware, low-precision share, where the share comes from: "given" = the user
     # pinned it in kv_cache_config.cache_levels, or "default of <method>").
@@ -631,8 +551,8 @@ class LevelPlan:
         return tuple(spec.name for spec in self.levels)
 
     def share_rows(self) -> List[dict]:
-        """One row per built level: its share of its hardware's KV budget, and whether that share was given
-        or is the method's default (for the start-up log and the start-up record)."""
+        """One row per built level: its share of its hardware's KV budget, and whether that share was given or is the
+        method's default (for the start-up log and the start-up record)."""
         by_hardware = {hardware: (share, source) for hardware, share, source in self.shares}
         rows = []
         for spec in self.levels:
@@ -721,14 +641,7 @@ def build_level_plan(
     group_quota: Mapping[Union[Hardware, str], int],
     model: Optional[ModelDeclaration] = None,
 ) -> LevelPlan:
-    """Build the plan, or raise the start-up error.
-
-    Args:
-        settings: The user's ``cache_levels`` settings.
-        group_quota: Bytes of each hardware tier as the manager sized it without cache levels. A
-            missing or zero entry means that hardware is not configured.
-        model: What the model's cache manager declares; needed once a low-precision level is built.
-    """
+    """Build the plan, or raise the start-up error."""
     resolved = resolve_settings(settings)
     model = model if model is not None else ModelDeclaration()
     levels = _build_levels(resolved.lo_fraction, group_quota)
@@ -823,11 +736,7 @@ def _build_levels(
 
 
 def _conversion(src: int, dst: int, levels: Sequence[LevelSpec]) -> Optional[Conversion]:
-    """The static matrix. Level 0 is gpu.hi, the only level that is not stored as one blob.
-
-    Same rule as the native level table (its ``migrationOp``) and route table
-    (``defaultTransferKind``): the three must agree pair by pair.
-    """
+    """The static matrix."""
     if src == dst:
         return None
     if src == 0:
@@ -844,11 +753,7 @@ def _resume_target(
     levels: Sequence[LevelSpec],
     transfers: Sequence[Sequence[Optional[Conversion]]],
 ) -> int:
-    """The GPU level a request reads a page of ``level`` from.
-
-    A readable level: itself. Otherwise the GPU level that takes the page as it is (gpu.lo for a
-    low-precision page), else gpu.hi.
-    """
+    """The GPU level a request reads a page of ``level`` from."""
     if levels[level].readable:
         return level
     for gpu_level, spec in enumerate(levels):
@@ -864,14 +769,7 @@ def _resume_target(
 
 @dataclass(frozen=True)
 class Deployment:
-    """What a manager is started with, as far as a level layout can conflict with it.
-
-    THE place for "which other mechanism of the KV cache manager does a level layout refuse": the manager
-    fills this from the values it really receives (``levels.manager.resolve_cache_levels``) and asks
-    ``check_deployment``. A refusal depends on the two CONDITIONS below and on nothing else (a mode name is
-    not a condition); the other fields are the facts of the deployment. The defaults describe a deployment
-    that restricts nothing.
-    """
+    """What a manager is started with, as far as a level layout can conflict with it."""
 
     # How the user turned the levels on, for the sentences ("kv_cache_config.cache_levels.mode='cold_page'").
     label: str = "kv_cache_config.cache_levels"
@@ -907,27 +805,15 @@ class Deployment:
 
 @dataclass(frozen=True)
 class DeploymentAnswer:
-    """What ``check_deployment`` says: the refusals (each one sentence that says WHAT conflicts; the manager
-    does not start) and the warnings (it starts; each is logged once)."""
+    """What ``check_deployment`` says: the refusals (each one sentence that says WHAT conflicts; the manager does not
+    start) and the warnings (it starts; each is logged once)."""
 
     refusals: Tuple[str, ...] = ()
     warnings: Tuple[str, ...] = ()
 
 
 def check_deployment(deployment: Deployment) -> DeploymentAnswer:
-    """Which other mechanisms of the KV cache manager conflict with the levels of this deployment.
-
-    Refuse only what really conflicts. Every refusal is tied to one of the two conditions of
-    ``Deployment``, or is unconditional because the mechanism is not designed for any level layout yet
-    (KV connectors: paused; a remote level, the pool auto-tuner and HELIX: native or codec work). What is NOT
-    refused although it once was: beam search and locality domains without a low GPU level, pipeline
-    parallelism, the reuse policies that commit only the prompt (a warning), the disk prefetch (one prefetch
-    per host level), a disk without a host, and disaggregated serving: a request is handed to the other
-    server level by level (a page of gpu.lo into the peer's gpu.lo, as it is; tensorrt_llm/_torch/
-    disaggregation/resource/levels.py). What disaggregated serving cannot do with a low GPU level is
-    refused where it is known: two servers that are not aligned at their first contact, pipelined transfer
-    when the transceiver starts, generation-first scheduling when such a request arrives.
-    """
+    """Which other mechanisms of the KV cache manager conflict with the levels of this deployment."""
     d = deployment
     refusals: List[str] = []
     warnings: List[str] = []

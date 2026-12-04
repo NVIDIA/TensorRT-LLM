@@ -31,12 +31,7 @@ _MAX_LOW_SHARE = 0.9
 
 
 class FirstLastNPolicy(KvLevelPolicy):
-    """Keep the first ``first_n`` and the last ``last_n`` tokens of every sequence in gpu.hi, the rest in gpu.lo.
-
-    After each step the committed full blocks outside the head (``first_n`` rounded up to blocks) and the tail
-    (``last_n`` plus the rewind tail of speculative decoding) that are in gpu.hi are handed to ``transfer``. What
-    does not move (gpu.lo full, a move lock) stays in gpu.hi and is tried again with a pause of 2 to 64 steps.
-    """
+    """Keep the first ``first_n`` and the last ``last_n`` tokens of every sequence in gpu.hi, the rest in gpu.lo."""
 
     requires_levels = (GPU_LO,)
     requires_transfers = ((GPU_HI, GPU_LO),)
@@ -62,8 +57,8 @@ class FirstLastNPolicy(KvLevelPolicy):
         self.first_block = -(-self.first_n // int(api.tokens_per_block))
 
     def default_shares(self, manager) -> Mapping[str, Optional[float]]:
-        """gpu.lo's default share: what the longest request leaves of the GPU KV budget, and with a typical
-        request (``kv_cache_config.avg_seq_len``) no more than its low part, between 0.1 and 0.9."""
+        """gpu.lo's default share: what the longest request leaves of the GPU KV budget, and with a typical request
+        (``kv_cache_config.avg_seq_len``) no more than its low part, between 0.1 and 0.9."""
         if manager.is_estimating_kv_cache:
             return self.default_lo_fraction
         kv_cache_config = getattr(manager, "_cache_levels_kv_cache_config", None)

@@ -1,12 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Level methods of KV cache manager v2: main's ``KVCacheCompressionManager`` with the decision points of the cache
-levels (``gpu.hi``, ``gpu.lo``, ``host.hi``, ``host.lo``, ...).
-
-A method is built by main's factory, handed to ``KVCacheManagerV2`` as its codec provider (the cells it defines,
-``method_cells``, join the manager's transition matrix), bound by main's ``bind_kv_cache_managers`` and driven by
-the executor's resource cycle. It acts only through ``self.kv`` (``ManagerLevelApi``).
-"""
+levels (``gpu.hi``, ``gpu.lo``, ``host.hi``, ``host.lo``, ...)."""
 
 from __future__ import annotations
 
@@ -68,11 +63,7 @@ def step_kind(scheduled_batch: object) -> str:
 
 
 class KvLevelPolicy(KVCacheCompressionManager):
-    """The base class of a level method; the default bodies do nothing beyond the engine's own behaviour.
-
-    Blocks may move in the decision points ``on_step_end``, ``on_blocks_committed``, ``on_request_last_step``
-    and main's ``on_context_step_end`` / ``on_generation_step_end``; every hook of ``NOTE_HOOKS`` is a note.
-    """
+    """The base class of a level method; the default bodies do nothing beyond the engine's own behaviour."""
 
     #: Handed to ``KVCacheManagerV2(cold_page_codec_provider=)`` before any pool exists.
     provides_cold_page_codec = True
@@ -111,9 +102,7 @@ class KvLevelPolicy(KVCacheCompressionManager):
         kv_cache_manager: "KVCacheManagerV2",
         draft_kv_cache_manager: Optional["KVCacheManagerV2"] = None,
     ) -> None:
-        """Main's bind: the executor's cycle drives the method from now on, and the manager tells it its events.
-        Without a level table (the KV cache estimation build, main's tiers) a method that needs a low-precision
-        level stays inactive."""
+        """Main's bind: the executor's cycle drives the method from now on, and the manager tells it its events."""
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
         self.executor_driven = True
         if getattr(kv_cache_manager, "_cache_levels", None) is None and (
@@ -126,12 +115,7 @@ class KvLevelPolicy(KVCacheCompressionManager):
         level_hooks(kv_cache_manager).add_policy(ManagerEvents(self))
 
     def bind_level_api(self, api: ManagerLevelApi) -> None:
-        """Start using ``api``; a policy the manager created itself is driven by the manager's own step.
-
-        Raises:
-            ValueError: A required level is not built, or a cell the method moves pages along is not one an
-                algorithm may take.
-        """
+        """Start using ``api``; a policy the manager created itself is driven by the manager's own step."""
         name = getattr(self.config, "name", type(self).__name__)
         built = list(api.level_names)
         missing = [level for level in self.requires_levels if level not in built]
@@ -206,8 +190,8 @@ class KvLevelPolicy(KVCacheCompressionManager):
             )  # the runtime's state and trace of the levels
 
     def free_resources(self, request: "LlmRequest") -> None:
-        """The executor frees a request after the manager's update of its last pass and before that pass's step
-        end: a request that finished (or was cancelled) gets its last decision point here, then main's hook."""
+        """The executor frees a request after the manager's update of its last pass and before that pass's step end:
+        a request that finished (or was cancelled) gets its last decision point here, then main's hook."""
         if self.kv is None:
             return
         if self._finished(request):
@@ -227,7 +211,7 @@ class KvLevelPolicy(KVCacheCompressionManager):
 
     def _finished(self, request: "LlmRequest") -> bool:
         """Finished (end, stop, length), cancelled, or handed over completely; and still running for the level API
-        (not suspended, not in a hand-over). Not a request that failed, timed out or is paused."""
+        (not suspended, not in a hand-over)."""
         if getattr(request, "is_dummy_request", False) or getattr(request, "is_dummy", False):
             return False
         ended = request.is_disagg_context_complete_state or (
@@ -241,8 +225,7 @@ class KvLevelPolicy(KVCacheCompressionManager):
     def on_step_end(
         self, requests: Sequence["LlmRequest"], step: Optional[StepInfo] = None, **kwargs
     ) -> None:
-        """After the commits of a step, with its running requests. The default reports each request's new
-        commits to ``on_blocks_committed`` (for a class that overrides it)."""
+        """After the commits of a step, with its running requests."""
         if not self._reports_commits:
             return
         for request in requests:
@@ -312,8 +295,8 @@ LevelMethodExposure = KvLevelPolicy
 
 
 class ManagerEvents:
-    """What the manager tells an executor-driven method (resume, suspend, close: notes), and what the manager's
-    level state reports of it."""
+    """What the manager tells an executor-driven method (resume, suspend, close: notes), and what the manager's level
+    state reports of it."""
 
     executor_driven = True
 
@@ -344,9 +327,8 @@ _LONGEST_REQUEST_MARGIN = 0.02
 
 
 def share_left_by_the_longest_request(manager: "KVCacheManagerV2") -> tuple:
-    """``(share of the GPU KV budget left when gpu.hi holds the longest request, its tokens)``; ``(None, 0)`` for
-    a manager that does not know its GPU KV budget. The built pools are checked against it afterwards
-    (``levels.manager.fit_default_shares``)."""
+    """``(share of the GPU KV budget left when gpu.hi holds the longest request, its tokens)``; ``(None, 0)`` for a
+    manager that does not know its GPU KV budget."""
     quota = getattr(manager, "_cache_levels_gpu_quota", None)
     longest = int(getattr(manager, "max_seq_len", 0) or 0)
     quota_for = getattr(manager, "_gpu_quota_for_max_tokens", None)
@@ -387,12 +369,7 @@ _SHARE_MAY_BE_ONE = {"gpu": False, "host": True, "disk": True}
 
 def method_level_shares(method: object, manager: "KVCacheManagerV2") -> Dict[str, float]:
     """The shares a method gives its low-precision levels (main's ``KVCacheCompressionManager.level_shares`` hook),
-    checked as ``kv_cache_config.cache_levels`` checks its own; a None value is left out (the built-in default).
-
-    Raises:
-        ValueError: A key is not "gpu", "host" or "disk", or a share is not a number of at least 0 and less than 1
-            (gpu: gpu.hi cannot be empty) or at most 1 (host, disk).
-    """
+    checked as ``kv_cache_config.cache_levels`` checks its own; a None value is left out (the built-in default)."""
     name = getattr(getattr(method, "config", None), "algorithm", None) or type(method).__name__
     checked: Dict[str, float] = {}
     for hardware, value in dict(method.level_shares(manager) or {}).items():
@@ -432,7 +409,7 @@ def method_low_levels(method: Optional[object]) -> Tuple[str, ...]:
 
 def with_method_cells(settings: object, method: Optional[object]) -> object:
     """The cache-levels settings of a plan with the cells the manager's method defines; the user's
-    ``rules.transitions`` win. Settings without the matrix fields are returned as they are."""
+    ``rules.transitions`` win."""
     cells = method_cells(method) if method is not None else {}
     if not cells or not hasattr(settings, "policy_cells"):
         return settings

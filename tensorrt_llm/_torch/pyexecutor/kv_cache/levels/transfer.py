@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The level API of a ``KVCacheManagerV2``: levels, matrix, page information, ``transfer`` and page marks; and
-the level list of a disaggregated hand-over, which names the blocks that arrive in the low GPU level."""
+"""The level API of a ``KVCacheManagerV2``: levels, matrix, page information, ``transfer`` and page marks; and the
+level list of a disaggregated hand-over, which names the blocks that arrive in the low GPU level."""
 
 from __future__ import annotations
 
@@ -35,8 +35,8 @@ def rank_key(mapping) -> int:
 
 
 def encode_level_list(per_rank: Dict[int, Dict[int, List[int]]]) -> bytes:
-    """The level list of a hand-over: per ``rank_key`` of every rank that holds the request, per layer group,
-    its blocks in gpu.lo as ``[start, stop, start, stop, ...]``."""
+    """The level list of a hand-over: per ``rank_key`` of every rank that holds the request, per layer group, its
+    blocks in gpu.lo as ``[start, stop, start, stop, ...]``."""
     from tensorrt_llm.disaggregated_params import KV_LEVEL_LIST_MAGIC
 
     return KV_LEVEL_LIST_MAGIC + msgpack.packb(per_rank)
@@ -51,10 +51,9 @@ def decode_level_list(blob: bytes) -> Dict[int, Dict[int, List[int]]]:
 def incoming_in_place_blocks(
     manager: "KVCacheManagerV2", req: "LlmRequest", first_block: int, history_len: int
 ) -> Optional[List[List[int]]]:
-    """Per layer group id, the blocks from ``first_block`` on whose page arrives in gpu.lo, as the level list of
-    the context server's answer names them for this rank; None when the request carries no list (every block
-    arrives in level 0). Only full blocks of the ``history_len`` tokens, of a layer group this server holds in
-    gpu.lo, are named."""
+    """Per layer group id, the blocks from ``first_block`` on whose page arrives in gpu.lo, as the level list of the
+    context server's answer names them for this rank; None when the request carries no list (every block arrives
+    in level 0)."""
     from tensorrt_llm.disaggregated_params import KV_LEVEL_LIST_MAGIC
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
@@ -126,8 +125,8 @@ class LayerGroupInfo:
 
 
 class BlockInfo:
-    """Page information, one row per block: the arrays of the native ``get_page_info`` as attributes
-    (``level``: -1 = no page, ``status``, ``committed``, ``full``, ``num_lockers``, ``slot``, ``bytes``, ...)."""
+    """Page information, one row per block: the arrays of the native ``get_page_info`` as attributes (``level``: -1 =
+    no page, ``status``, ``committed``, ``full``, ``num_lockers``, ``slot``, ``bytes``, ...)."""
 
     def __init__(self, arrays: Mapping[str, object]) -> None:
         self.__dict__.update({name: np.asarray(values) for name, values in arrays.items()})
@@ -377,9 +376,7 @@ class ManagerLevelApi:
         layer_groups: Optional[Sequence[int]] = None,
         evict: bool = True,
     ) -> Dict[int, List[TransferResult]]:
-        """Move blocks of requests to ``level`` along the cells an algorithm may take; one answer per block.
-        A block other running requests hold moves for all of them, unless a holder locked it
-        (``set_move_lock``) or is being handed over; what cannot move stays where it is."""
+        """Move blocks of requests to ``level`` along the cells an algorithm may take; one answer per block."""
         asked = {
             request_id_of(request): [int(block) for block in wanted]
             for request, wanted in blocks.items()
@@ -496,8 +493,8 @@ class ManagerLevelApi:
     # ---- marks on pages (they move nothing) ----
 
     def set_move_lock(self, request: RequestRef, blocks: Sequence[int], locked: bool = True) -> int:
-        """Keep blocks of ``request`` where they are when another holder asks to move them; returns the number
-        of blocks whose lock changed."""
+        """Keep blocks of ``request`` where they are when another holder asks to move them; returns the number of
+        blocks whose lock changed."""
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.hooks import level_hooks
 
         locks = level_hooks(self._manager).move_locks
@@ -514,8 +511,8 @@ class ManagerLevelApi:
     def set_pressure_target(
         self, request: RequestRef, blocks: Sequence[int], level: Optional[str], *, layer_groups=None
     ) -> int:
-        """Write the level memory pressure takes these pages to (None: the level's own successor); returns the
-        number of pages whose target changed."""
+        """Write the level memory pressure takes these pages to (None: the level's own successor); returns the number
+        of pages whose target changed."""
         kv_cache = self._kv_cache(request)
         if kv_cache is None:
             return 0
@@ -529,11 +526,8 @@ class ManagerLevelApi:
         self, request: "LlmRequest", level: Optional[str], *, layer_groups=None
     ) -> int:
         """Write the level memory pressure takes the reuse tree's page of the block the committed tokens of
-        ``request`` end inside to (None: the level's own successor), and clear the target of the pages of its
-        full committed blocks. The tree holds its own copy of a committed partial block (the request goes on
-        writing its page), which ``set_pressure_target`` does not reach: that page is reached along the tree's
-        match of the committed tokens, which marks the full blocks' pages of the match too (the request's own
-        pages, where they are cleared again). Returns the number of pages whose target changed."""
+        ``request`` end inside to (None: the level's own successor), and clear the target of the pages of its full
+        committed blocks."""
         kv_cache = self._kv_cache(request)
         if kv_cache is None:
             return 0

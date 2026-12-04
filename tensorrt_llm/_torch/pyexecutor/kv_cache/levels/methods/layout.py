@@ -12,12 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The level layout of KV cache manager v2.
-
-Users configure levels only through main's entries (the mixed-precision KV dtype, cold-page compression) and the
-shares in ``kv_cache_config.cache_levels``. :class:`LevelLayout` is the layout the manager derives from them (and that
-tests build directly); :class:`FirstLastNLevelConfig` is the configuration the mixed-precision dtype runs as.
-"""
+"""The level layout of KV cache manager v2."""
 
 from typing import Annotated, ClassVar, Literal, Optional, Tuple, Union
 
@@ -29,8 +24,8 @@ from tensorrt_llm.llmapi.utils import StrictBaseModel
 
 
 class LevelPolicyConfig(StrictBaseModel):
-    """Base of the level policies of ``kv_cache_config.cache_levels``: which blocks of a running
-    request sit in which cache level. A policy never changes the physical KV length."""
+    """Base of the level policies of ``kv_cache_config.cache_levels``: which blocks of a running request sit in which
+    cache level."""
 
     changes_physical_kv_length: ClassVar[bool] = False
 
@@ -121,8 +116,7 @@ class LevelLayout(KvCacheLevelsConfig):
                     "kv_cache_compression_config; cache_levels holds the shares of the levels."
                 )
             return self
-        # The mode table and its rules live with the level plan; importing it loads no
-        # GPU code (standard library only).
+        # The mode table and its rules live with the level plan; importing it loads no GPU code (standard library only).
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import (
             resolve_settings,
             settings_from_config,
@@ -142,23 +136,8 @@ def as_layout(cache_levels: object) -> Optional[LevelLayout]:
 
 
 class KvLevelMethodConfig(KvCacheCompressionConfig):
-    """Base of the level methods of KV cache manager v2: algorithms that decide which
-    blocks sit in which cache level (a cache level is one hardware at one precision).
-
-    A level method is a KV-cache compression algorithm whose manager class is a
-    ``KvLevelPolicy`` (``pyexecutor/kv_cache/levels/methods/level_method.py`` is the
-    author's guide). Its config class is not a field of the user's configuration: main's
-    entries build it (``levels/methods/entries.py``; the mixed-precision KV dtype runs as
-    ``FirstLastNLevelConfig``). It never changes the physical KV length, and it moves
-    committed blocks only, so block reuse and speculative decoding keep working.
-
-    ``kv_cache_config.cache_levels`` may give the shares of the cache levels
-    (``gpu_lo_fraction``, ``host_lo_fraction``, ``disk_lo_fraction``) and may be left out:
-    the method then takes its own default shares. Which levels are built and which cells of
-    the transition matrix exist belong to the method's class. No configuration object is
-    changed: the level layout is derived where the KV cache managers are built
-    (``level_layout``).
-    """
+    """Base of the level methods of KV cache manager v2: algorithms that decide which blocks sit in which cache level
+    (a cache level is one hardware at one precision)."""
 
     is_level_method: ClassVar[bool] = True
     """What the executor and the KV cache manager recognise a level method by."""
@@ -185,13 +164,7 @@ class KvLevelMethodConfig(KvCacheCompressionConfig):
         return self.algorithm
 
     def cache_levels_policy(self) -> "LevelPolicyConfig":
-        """Today's spelling of this method inside ``kv_cache_config.cache_levels.policy``.
-
-        The cache-levels code reads a layout as ``cache_levels.mode`` / ``policy``; ``level_layout``
-        gives it this spelling. ``none``: the cache-levels runtime creates no policy object of
-        its own (the method object main's factory built is handed to the manager), and the
-        cells of the transition matrix come from the declarations of the method's class.
-        """
+        """Today's spelling of this method inside ``kv_cache_config.cache_levels.policy``."""
         return NoLevelPolicyConfig()
 
     def level_layout(
@@ -201,31 +174,7 @@ class KvLevelMethodConfig(KvCacheCompressionConfig):
         low_levels: Optional[Tuple[str, ...]] = None,
     ) -> Optional["KvCacheLevelsConfig"]:
         """The level layout this method runs on, derived from what the user wrote in
-        ``kv_cache_config.cache_levels``, in the spelling the cache-levels code reads (``mode``
-        and ``policy``). NOTHING IS WRITTEN: the user's objects stay as they are and the
-        result is used where the KV cache managers are built.
-
-        - no ``cache_levels``: the method's own layout with its own default shares; None
-          (main's cache tiers) for a method that declares no low-precision level;
-        - ``cache_levels`` with shares only (no ``mode``): the same layout with the user's
-          shares, which are pinned;
-        - ``cache_levels`` with ``mode`` (and ``policy``): the engineering spelling. It must
-          agree with the method.
-
-        Args:
-            cache_levels: ``kv_cache_config.cache_levels`` as the user wrote it.
-            low_levels: The low-precision levels the method's CLASS declares (its
-                ``requires_levels`` and the levels its cells name). None: the config
-                class's own ``low_levels``; when that is None too they are not known yet
-                (argument validation, before the class is imported): only what the two
-                configurations say about each other is checked, and what the user wrote
-                is returned.
-
-        Raises:
-            ValueError: ``cache_levels`` names another mode or another policy than the method,
-                or gives a share to a method that builds no low-precision level. The
-                message names both sides.
-        """
+        ``kv_cache_config.cache_levels``, in the spelling the cache-levels code reads (``mode`` and ``policy``)."""
         algorithm = self.algorithm
         own_mode = self.cache_levels_mode
         policy = self.cache_levels_policy()
@@ -317,9 +266,8 @@ class KvLevelMethodConfig(KvCacheCompressionConfig):
 
 
 class FirstLastNLevelConfig(KvLevelMethodConfig):
-    """Mixed precision by level: the first N and the last N tokens of every sequence stay
-    in the high-precision GPU level, the blocks between them move to the low-precision GPU
-    level, where attention reads them in place. A token is stored once."""
+    """Mixed precision by level: the first N and the last N tokens of every sequence stay in the high-precision GPU
+    level, the blocks between them move to the low-precision GPU level, where attention reads them in place."""
 
     cache_levels_mode: ClassVar[str] = "first_last_n"
     low_levels: ClassVar[Optional[Tuple[str, ...]]] = ("gpu.lo",)

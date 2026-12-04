@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The manager side of the cache levels: the transition matrix of a built manager and its native cells, the
-start-up record, and ``LevelHooks``: what the manager tells the level methods bound to it."""
+"""The manager side of the cache levels: the transition matrix of a built manager and its native cells, the start-up
+record, and ``LevelHooks``: what the manager tells the level methods bound to it."""
 
 from __future__ import annotations
 
@@ -35,9 +35,8 @@ def manager_matrix(manager: "KVCacheManagerV2") -> TransitionMatrix:
 
 
 def matrix_cells(plan: object) -> List[tuple]:
-    """The cells (``KVCacheManagerConfig.transition_cells``) that make the native manager follow the plan's
-    matrix: every cell that is not the base default's, which the native manager generates itself. Empty for a
-    plan without a precision list (main's tiers)."""
+    """The cells (``KVCacheManagerConfig.transition_cells``) that make the native manager follow the plan's matrix:
+    every cell that is not the base default's, which the native manager generates itself."""
     matrix = getattr(plan, "matrix", None)
     if matrix is None or not matrix.precision_list:
         return []
@@ -107,9 +106,8 @@ def _release(life: dict) -> None:
 
 
 class LevelHooks:
-    """The manager's events (resume, suspend, close) for the level methods bound to it, the step end of a
-    policy the manager created itself (the first N / last N policy of a layout with no method), and the move
-    locks."""
+    """The manager's events (resume, suspend, close) for the level methods bound to it, the step end of a policy the
+    manager created itself (the first N / last N policy of a layout with no method), and the move locks."""
 
     def __init__(self, manager: "KVCacheManagerV2") -> None:
         self.manager = manager
@@ -164,8 +162,8 @@ class LevelHooks:
     def drive_step(
         self, requests: Iterable[object], attn_metadata: Optional[object] = None
     ) -> None:
-        """The step end of the policies the manager created itself; an executor-driven method gets its own from
-        the executor's cycle."""
+        """The step end of the policies the manager created itself; an executor-driven method gets its own from the
+        executor's cycle."""
         self.steps += 1
         requests = list(requests)
         for policy in self.policies:
