@@ -1086,6 +1086,7 @@ class _Device:
         self.calls = []
         self.free = FREE_BYTES + extra_free
         self.cached = 0
+        self.allocated = 0
         self.gpu_quota = gpu_quota
         self.backed = backed
         self.unit = unit
@@ -1096,7 +1097,9 @@ class _Device:
     def measure(self, monkeypatch):
         """Let the recovery read the free memory and empty the caching allocator."""
         monkeypatch.setattr(memory_module.torch.cuda, "mem_get_info", lambda: (self.free, 1 << 40))
-        monkeypatch.setattr(memory_module.torch.cuda, "memory_reserved", lambda: self.cached)
+        monkeypatch.setattr(
+            memory_module.torch.cuda, "memory_reserved", lambda: self.cached + self.allocated
+        )
         monkeypatch.setattr(
             memory_module.torch.cuda, "empty_cache", lambda: self.cache(-self.cached)
         )
@@ -1108,6 +1111,11 @@ class _Device:
         """Keep ``num_bytes`` more of freed blocks in the caching allocator, as serving does."""
         self.take(num_bytes)
         self.cached += num_bytes
+
+    def allocate(self, num_bytes):
+        """Allocate ``num_bytes`` that serving holds through the caching allocator."""
+        self.take(num_bytes)
+        self.allocated += num_bytes
 
     def resize_gpu_quota(self, quota):
         self.calls.append(("resize", quota))
@@ -1337,6 +1345,35 @@ def test_release_never_charges_serving_memory(monkeypatch, allocate, quota):
     r.recovery.before_iteration()  # The release.
     assert device.gpu_quota == quota
     assert not r.recovery.pauses_forward()
+
+
+def test_release_regains_memory_past_serving_allocations(monkeypatch):
+    """Check that the pool grows back although serving allocated memory since the restore.
+
+    The recompute of the interrupted requests can grow the attention workspace through the caching
+    allocator, as one context step attends every cached prefix. That memory is not owed rows.
+    """
+    r = _resuming()
+    _, _, device = _eplb(monkeypatch, r)
+    r.recovery.before_iteration()  # The install and the commit.
+    assert device.gpu_quota == 54 * MIB
+    device.allocate(10 * MIB)
+    _vote(r)
+    r.recovery.before_iteration()  # The release.
+    assert device.gpu_quota == 58 * MIB
+    assert device.free == FREE_BYTES - 10 * MIB
+
+
+def test_release_grows_into_memory_that_pytorch_cached(monkeypatch):
+    """Check that the release grows the pool on a full device whose free memory PyTorch cached."""
+    r = _resuming()
+    _, _, device = _eplb(monkeypatch, r, device=_Device(extra_free=8 * MIB - FREE_BYTES))
+    r.recovery.before_iteration()  # The install and the commit.
+    assert device.gpu_quota == 54 * MIB
+    device.cache(device.free)
+    _vote(r)
+    r.recovery.before_iteration()  # The release.
+    assert device.gpu_quota == 58 * MIB
 
 
 def _short_release(monkeypatch, fresh_rows=frozenset(range(WORLD)), device=None):
