@@ -639,13 +639,14 @@ def test_start_refuses_unbindable_threads_and_device_discovery(monkeypatch):
         shd.start_store_host_donor(
             config(master="h:1", device_name="auto-discovery"), bind_thread=lambda n: None, **kwargs
         )
-    monkeypatch.setenv("MC_MS_AUTO_DISC", "1")
-    with pytest.raises(ValueError, match="MC_MS_AUTO_DISC"):
-        shd.start_store_host_donor(config(master="h:1"), bind_thread=lambda n: None, **kwargs)
+    for name in ("MC_MS_AUTO_DISC", "MC_FORCE_TCP"):
+        with monkeypatch.context() as patch:
+            patch.setenv(name, "1")
+            with pytest.raises(ValueError, match=name):
+                shd.start_store_host_donor(
+                    config(master="h:1"), bind_thread=lambda n: None, **kwargs
+                )
     assert shd._ACTIVE is None and FakeStore.instances == []
-    # With named devices and discovery off, Mooncake also installs rdma, so MC_FORCE_TCP is fine.
-    monkeypatch.delenv("MC_MS_AUTO_DISC")
-    monkeypatch.setenv("MC_FORCE_TCP", "1")
     donor = shd.start_store_host_donor(
         config(master="h:1"), bind_thread=lambda n: None, meminfo=plenty, **kwargs
     )

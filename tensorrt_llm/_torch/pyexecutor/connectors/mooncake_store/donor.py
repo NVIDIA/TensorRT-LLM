@@ -95,8 +95,8 @@ def donate_segment(
         segment_size: Bytes of host memory to mount. Must be positive.
         device_name: Comma-separated RDMA devices to register the segment on.
             Empty picks the fastest active InfiniBand devices. Mooncake's own
-            discovery (`auto-discovery`, `MC_MS_AUTO_DISC`) is refused, since
-            it can register the segment over tcp; see
+            discovery (`auto-discovery`, `MC_MS_AUTO_DISC`) and `MC_FORCE_TCP`
+            are refused, since they can register the segment over tcp; see
             `master.resolve_donor_devices`.
         local_hostname: Address to register the segment under. Defaults to
             the interface that routes to the master.

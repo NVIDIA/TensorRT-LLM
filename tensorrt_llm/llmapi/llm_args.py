@@ -3826,8 +3826,8 @@ class StoreHostDonorConfig(StrictBaseModel):
         telemetry=False,
         description="RDMA devices, comma separated. Defaults to every active "
         "InfiniBand device at the host's highest link rate. Mooncake's own "
-        "discovery ('auto-discovery', MC_MS_AUTO_DISC) is refused: it can "
-        "register over tcp.")
+        "discovery ('auto-discovery', MC_MS_AUTO_DISC) and MC_FORCE_TCP are "
+        "refused: they can register over tcp.")
     master_timeout: float = Field(
         60.0,
         gt=0,

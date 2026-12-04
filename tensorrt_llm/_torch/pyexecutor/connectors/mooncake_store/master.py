@@ -360,9 +360,9 @@ def _highest_rate_ib_devices(sysfs_root: Optional[str] = None) -> List[str]:
     return [device for device, rate in sorted(rated.items()) if rate == fastest]
 
 
-#: Turns on Mooncake's device discovery even when devices are named, which can
-#: leave the store on tcp only.
-AUTO_DISCOVERY_ENV = "MC_MS_AUTO_DISC"
+#: Settings that can leave a Mooncake store on tcp only: device discovery even
+#: when devices are named, and forced tcp.
+TCP_ENVS = ("MC_MS_AUTO_DISC", "MC_FORCE_TCP")
 
 
 def resolve_donor_devices(
@@ -376,16 +376,16 @@ def resolve_donor_devices(
     A donated segment must be pinned when it is registered, or the room checks
     before it reserve nothing. Mooncake's discovery can fall back to tcp, which
     registers metadata only, so a donor names its devices: `configured`, or the
-    fastest active InfiniBand devices when None. `setting` names the option to
-    set in errors.
+    fastest active InfiniBand devices when None, and refuses settings that
+    force tcp. `setting` names the option to set in errors.
     """
     environ = os.environ if environ is None else environ
-    if environ.get(AUTO_DISCOVERY_ENV, "") not in ("", "0"):
-        raise ValueError(
-            f"mooncake-store: {AUTO_DISCOVERY_ENV} turns on Mooncake's device "
-            "discovery, which can register a donated segment over tcp; unset it "
-            "for the donor"
-        )
+    for name in TCP_ENVS:
+        if environ.get(name, "") not in ("", "0"):
+            raise ValueError(
+                f"mooncake-store: {name} can register a donated segment over tcp; "
+                "unset it for the donor"
+            )
     if configured is None:
         detected = _highest_rate_ib_devices(sysfs_root)
         if detected:

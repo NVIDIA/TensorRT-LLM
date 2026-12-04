@@ -367,8 +367,8 @@ def _announced(path: Optional[str], content: str) -> Iterator[None]:
     default="",
     help="Comma-separated RDMA devices to register the segment on. Empty "
     "picks the fastest active InfiniBand devices. Mooncake's own discovery "
-    "('auto-discovery', MC_MS_AUTO_DISC) is refused, since it can register "
-    "the segment over tcp.",
+    "('auto-discovery', MC_MS_AUTO_DISC) and MC_FORCE_TCP are refused, since "
+    "they can register the segment over tcp.",
 )
 @click.option(
     "--local_hostname",

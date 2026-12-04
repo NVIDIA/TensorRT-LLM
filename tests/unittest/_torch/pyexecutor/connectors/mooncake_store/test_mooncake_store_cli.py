@@ -627,10 +627,14 @@ def test_the_donor_refuses_a_tcp_pool(
             f"file://{pool_manifest}", 1024**3, device_name="auto-discovery"
         ):
             pass
-    monkeypatch.setenv("MC_MS_AUTO_DISC", "1")
-    with pytest.raises(ValueError, match="MC_MS_AUTO_DISC"):
-        with donor_module.donate_segment(f"file://{pool_manifest}", 1024**3, device_name="mlx5_0"):
-            pass
+    for name in ("MC_MS_AUTO_DISC", "MC_FORCE_TCP"):
+        with monkeypatch.context() as patch:
+            patch.setenv(name, "1")
+            with pytest.raises(ValueError, match=name):
+                with donor_module.donate_segment(
+                    f"file://{pool_manifest}", 1024**3, device_name="mlx5_0"
+                ):
+                    pass
     assert mooncake_binding == []
 
 
