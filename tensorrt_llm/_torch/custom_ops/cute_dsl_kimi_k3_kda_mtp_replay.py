@@ -223,6 +223,10 @@ def _kda_kernel(
     dtb = gDt[h, tid]
     alraw = gAl[h]
 
+    # Dummy outputs can still reach normalization and projection, so write
+    # zeros without touching checkpoints, histories or candidates. `dummy`
+    # is CTA-uniform: the predicated exit retires every warp together and
+    # keeps the remaining cache traffic out of a dynamic branch region.
     if dummy.to(cutlass.Int32) != 0:
         dummy_output = cute.make_tensor(
             pOut + cutlass.Int64(b) * (T * H * KD) + h * KD,
