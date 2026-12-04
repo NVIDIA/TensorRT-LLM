@@ -16,6 +16,7 @@
 import contextlib
 import copy
 import errno
+import importlib
 import json
 import os
 import struct
@@ -234,12 +235,14 @@ def hf_remote_code_lock(timeout: int = 10) -> Iterator[None]:
                 "no usable HF remote-code lock, loading unserialized; a "
                 "concurrent rank may import a partially written module and "
                 "fail with AttributeError")
+            importlib.invalidate_caches()
             yield
             return
 
     if is_filler:
         # Guard only the body's exit so caller exceptions propagate.
         try:
+            importlib.invalidate_caches()
             yield
         finally:
             _release_lock_ignoring_infra_errors(lock)
@@ -265,6 +268,10 @@ def hf_remote_code_lock(timeout: int = 10) -> Iterator[None]:
             "unserialized")
     else:
         _release_lock_ignoring_infra_errors(lock)
+    # Refresh PathFinder/FileFinder caches for dynamic modules published by the
+    # filling rank; transformers only calls invalidate_caches() in the process
+    # that creates or copies the files.
+    importlib.invalidate_caches()
     yield
 
 
