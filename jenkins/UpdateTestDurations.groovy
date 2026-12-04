@@ -44,8 +44,10 @@ def sanityCheckItemCount(String oldPath, String newPath) {
 
 def createKubernetesPodConfig(image, arch = "amd64")
 {
-    def archSuffix = arch == "arm64" ? "arm" : "amd"
-    def jnlpImage = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/custom_jnlp_images_${archSuffix}_linux:jdk17"
+    def jnlpImageName = arch == "arm64" ?
+        "custom_jnlp_images_arm_linux:jdk17" :
+        "custom_jnlp_images_amd_linux:jdk17-java4shell-fix"
+    def jnlpImage = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/${jnlpImageName}"
 
     def podConfig = [
         cloud: "kubernetes-cpu",
@@ -107,9 +109,6 @@ pipeline {
         timestamps()
         timeout(time: 1, unit: 'HOURS')
         disableConcurrentBuilds(abortPrevious: true)
-    }
-    triggers {
-        cron('H 2 * * 1')
     }
     parameters {
         string(

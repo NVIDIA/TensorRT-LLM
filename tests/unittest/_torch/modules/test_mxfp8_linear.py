@@ -15,12 +15,14 @@
 
 import sys
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
+import tensorrt_llm._jit_share as jit_share
 import tensorrt_llm._torch.custom_ops.flashinfer_custom_ops as flashinfer_ops_module
 import tensorrt_llm._torch.custom_ops.mxfp8_gemm as mxfp8_gemm_module
 import tensorrt_llm._torch.custom_ops.torch_custom_ops as custom_ops_module
@@ -83,7 +85,11 @@ def test_mxfp8_dispatch_returns_mxfp8_method(monkeypatch):
     """
     monkeypatch.delenv("TRTLLM_MXFP8_GEMM_BACKEND", raising=False)
     # GPUs that can only use FlashInfer default to it; check the native default.
-    monkeypatch.setattr(linear_module, "_mxfp8_flashinfer_only", lambda: False)
+
+    def _mock_mxfp8_flashinfer_only() -> bool:
+        return False
+
+    monkeypatch.setattr(linear_module, "_mxfp8_flashinfer_only", _mock_mxfp8_flashinfer_only)
     qc = QuantConfig(quant_algo=QuantAlgo.MXFP8, group_size=32)
     method = get_quant_method(qc)
     assert isinstance(method, MXFP8LinearMethod)
@@ -94,7 +100,13 @@ def test_mxfp8_dispatch_returns_mxfp8_method(monkeypatch):
 @pytest.mark.cpu_only
 def test_mxfp8_fused_qkv_creates_nvfp4_kv_scales(monkeypatch):
     """MXFP8 QKV weights retain the scales required by an NVFP4 KV cache."""
-    monkeypatch.setattr(linear_module, "_mxfp8_cutlass_op_available", lambda: False)
+
+    def _mock_mxfp8_cutlass_op_available() -> bool:
+        return False
+
+    monkeypatch.setattr(
+        linear_module, "_mxfp8_cutlass_op_available", _mock_mxfp8_cutlass_op_available
+    )
     quant_config = QuantConfig(
         quant_algo=QuantAlgo.MXFP8,
         kv_cache_quant_algo=QuantAlgo.NVFP4,
@@ -173,9 +185,9 @@ def _mock_mxfp8_ops(
     autotuned_output = torch.empty((2, 3), dtype=torch.bfloat16)
     autotuned_gemm = Mock(return_value=autotuned_output)
     fake_trtllm_ops = SimpleNamespace(
-        mxfp8_quantize=quantize,
-        mxfp8_mxfp8_gemm=native_gemm,
-        mxfp8_mxfp8_gemm_autotuned=autotuned_gemm,
+        mxfp8_quantize=(quantize),
+        mxfp8_mxfp8_gemm=(native_gemm),
+        mxfp8_mxfp8_gemm_autotuned=(autotuned_gemm),
     )
     if flashinfer_op_available:
         fake_trtllm_ops.flashinfer_mm_mxfp8 = flashinfer_gemm or Mock()
@@ -234,8 +246,18 @@ def test_mxfp8_missing_registered_flashinfer_op(
 ) -> None:
     """Allow automatic fallback but reject an unavailable explicitly chosen op."""
     monkeypatch.setenv("TRTLLM_MXFP8_GEMM_BACKEND", backend)
-    monkeypatch.setattr(linear_module, "_mxfp8_cutlass_op_available", lambda: True)
-    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(autotune=Mock()))
+
+    def _mock_mxfp8_cutlass_op_available() -> bool:
+        return True
+
+    monkeypatch.setattr(
+        linear_module, "_mxfp8_cutlass_op_available", _mock_mxfp8_cutlass_op_available
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer",
+        SimpleNamespace(autotune=(Mock())),
+    )
     _mock_mxfp8_ops(monkeypatch, flashinfer_op_available=False)
     if backend == "flashinfer":
         with pytest.raises(
@@ -253,14 +275,23 @@ def test_mxfp8_missing_registered_flashinfer_op(
 def test_mxfp8_flashinfer_call_contract(monkeypatch):
     """The forced backend passes native-layout tensors to the opaque op."""
     monkeypatch.setenv("TRTLLM_MXFP8_GEMM_BACKEND", "flashinfer")
-    monkeypatch.setattr(linear_module, "_mxfp8_cutlass_op_available", lambda: True)
+
+    def _mock_mxfp8_cutlass_op_available() -> bool:
+        return True
+
+    monkeypatch.setattr(
+        linear_module, "_mxfp8_cutlass_op_available", _mock_mxfp8_cutlass_op_available
+    )
 
     expected = torch.empty((2, 3), dtype=torch.bfloat16)
     mm_mxfp8 = Mock(return_value=expected)
     monkeypatch.setitem(
         sys.modules,
         "flashinfer",
-        SimpleNamespace(mm_mxfp8=mm_mxfp8, autotune=Mock()),
+        SimpleNamespace(
+            mm_mxfp8=(mm_mxfp8),
+            autotune=(Mock()),
+        ),
     )
     quantized, activation_scale, quantize, _, _, _, _ = _mock_mxfp8_ops(monkeypatch, mm_mxfp8)
 
@@ -271,7 +302,7 @@ def test_mxfp8_flashinfer_call_contract(monkeypatch):
 
     method = MXFP8LinearMethod()
     method.tune_mxfp8_backends = True
-    output = method.apply(module, activation, bias=None)
+    output = method.apply((module), activation, bias=None)
 
     assert output is expected
     quantize.assert_called_once_with(activation, True)
@@ -290,19 +321,29 @@ def test_mxfp8_auto_keeps_eager_native_and_captures_flashinfer(monkeypatch):
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
 
     monkeypatch.delenv("TRTLLM_MXFP8_GEMM_BACKEND", raising=False)
-    monkeypatch.setattr(linear_module, "_mxfp8_cutlass_op_available", lambda: True)
+
+    def _mock_mxfp8_cutlass_op_available() -> bool:
+        return True
+
+    monkeypatch.setattr(
+        linear_module, "_mxfp8_cutlass_op_available", _mock_mxfp8_cutlass_op_available
+    )
 
     flashinfer_output = torch.empty((2, 3), dtype=torch.bfloat16)
     mm_mxfp8 = Mock(return_value=flashinfer_output)
     monkeypatch.setitem(
         sys.modules,
         "flashinfer",
-        SimpleNamespace(mm_mxfp8=mm_mxfp8, autotune=nullcontext),
+        SimpleNamespace(mm_mxfp8=(mm_mxfp8), autotune=nullcontext),
     )
     _, _, _, native_gemm, native_output, autotuned_gemm, autotuned_output = _mock_mxfp8_ops(
         monkeypatch, mm_mxfp8
     )
-    monkeypatch.setattr(linear_module, "is_torch_compiling", lambda: False)
+
+    def _mock_is_torch_compiling() -> bool:
+        return False
+
+    monkeypatch.setattr(linear_module, "is_torch_compiling", _mock_is_torch_compiling)
 
     module = SimpleNamespace(
         weight=torch.empty((3, 4), dtype=torch.float8_e4m3fn),
@@ -314,22 +355,50 @@ def test_mxfp8_auto_keeps_eager_native_and_captures_flashinfer(monkeypatch):
     method = MXFP8LinearMethod()
     assert method.enable_flashinfer_auto()
 
-    assert method.apply(module, activation, bias=None) is native_output
+    assert (
+        method.apply(
+            (module),
+            activation,
+            bias=None,
+        )
+        is native_output
+    )
     native_gemm.assert_called_once()
     autotuned_gemm.assert_not_called()
     mm_mxfp8.assert_not_called()
 
     method.enable_native_autotune()
-    assert method.apply(module, activation, bias=None) is autotuned_output
+    assert (
+        method.apply(
+            (module),
+            activation,
+            bias=None,
+        )
+        is autotuned_output
+    )
     autotuned_gemm.assert_called_once()
     method.mark_native_autotuned()
     method.mark_flashinfer_autotuned()
     with flashinfer_mxfp8_decode_graph_capture():
-        assert method.apply(module, activation, bias=None) is flashinfer_output
+        assert (
+            method.apply(
+                (module),
+                activation,
+                bias=None,
+            )
+            is flashinfer_output
+        )
     mm_mxfp8.assert_called_once()
 
     # Leaving the decode-capture scope restores the eager/native path.
-    assert method.apply(module, activation, bias=None) is native_output
+    assert (
+        method.apply(
+            (module),
+            activation,
+            bias=None,
+        )
+        is native_output
+    )
     assert native_gemm.call_count == 2
 
     method.tune_mxfp8_backends = True
@@ -337,21 +406,54 @@ def test_mxfp8_auto_keeps_eager_native_and_captures_flashinfer(monkeypatch):
     module.mxfp8_allowed_backends = ("cutedsl_swap_ab",)
     quantize_gemm = Mock(return_value=autotuned_output)
     prequantized_gemm = Mock(return_value=autotuned_output)
-    monkeypatch.setattr(linear_module, "mxfp8_quantize_gemm_autotuned", quantize_gemm)
-    monkeypatch.setattr(projection, "mxfp8_query_gemm", prequantized_gemm)
-    monkeypatch.setattr(projection, "native_mxfp8_gemm", Mock(return_value=native_output))
+    monkeypatch.setattr(
+        linear_module,
+        "mxfp8_quantize_gemm_autotuned",
+        (quantize_gemm),
+    )
+    monkeypatch.setattr(
+        projection,
+        "mxfp8_query_gemm",
+        (prequantized_gemm),
+    )
+    monkeypatch.setattr(
+        projection,
+        "native_mxfp8_gemm",
+        (Mock(return_value=native_output)),
+    )
     act, scales = torch.empty((2, 4)), torch.empty(512, dtype=torch.uint8)
     for context in (flashinfer_mxfp8_autotune, flashinfer_mxfp8_decode_graph_capture):
         with context():
-            assert method.apply(module, activation, bias=None) is autotuned_output
-            assert projection.mxfp8_linear_quantized(module, act, scales) is autotuned_output
+            assert (
+                method.apply(
+                    (module),
+                    activation,
+                    bias=None,
+                )
+                is autotuned_output
+            )
+            assert (
+                projection.mxfp8_linear_quantized(
+                    (module),
+                    act,
+                    scales,
+                )
+                is autotuned_output
+            )
             assert quantize_gemm.call_args.args[-1] == module.mxfp8_allowed_backends
             assert (
                 prequantized_gemm.call_args.kwargs["allowed_backends"]
                 == module.mxfp8_allowed_backends
             )
-        assert method.apply(module, activation, bias=None) is native_output
-        assert projection.mxfp8_linear_quantized(module, act, scales) is native_output
+        assert (
+            method.apply(
+                (module),
+                activation,
+                bias=None,
+            )
+            is native_output
+        )
+        assert projection.mxfp8_linear_quantized((module), act, scales) is native_output
 
 
 @pytest.mark.cpu_only
@@ -361,9 +463,23 @@ def test_mxfp8_compile_skips_context_dispatch(
 ) -> None:
     """Compilation must not read Python ContextVars, even after decode tuning."""
     monkeypatch.setenv("TRTLLM_MXFP8_GEMM_BACKEND", backend)
-    monkeypatch.setattr(linear_module, "_mxfp8_cutlass_op_available", lambda: True)
-    monkeypatch.setattr(linear_module, "is_torch_compiling", lambda: True)
-    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(autotune=Mock()))
+
+    def _mock_mxfp8_cutlass_op_available() -> bool:
+        return True
+
+    monkeypatch.setattr(
+        linear_module, "_mxfp8_cutlass_op_available", _mock_mxfp8_cutlass_op_available
+    )
+
+    def _mock_is_torch_compiling() -> bool:
+        return True
+
+    monkeypatch.setattr(linear_module, "is_torch_compiling", _mock_is_torch_compiling)
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer",
+        SimpleNamespace(autotune=(Mock())),
+    )
     flashinfer_output = torch.empty((2, 3), dtype=torch.bfloat16)
     flashinfer_gemm = Mock(return_value=flashinfer_output)
     _, _, _, native_gemm, native_output, _, _ = _mock_mxfp8_ops(monkeypatch, flashinfer_gemm)
@@ -383,7 +499,11 @@ def test_mxfp8_compile_skips_context_dispatch(
         _mxfp8_alpha=torch.ones(1, dtype=torch.float32),
         dtype=torch.bfloat16,
     )
-    result = method.apply(module, torch.empty((2, 4), dtype=torch.bfloat16), bias=None)
+    result = method.apply(
+        (module),
+        torch.empty((2, 4), dtype=torch.bfloat16),
+        bias=None,
+    )
     assert result is (native_output if backend == "auto" else flashinfer_output)
     assert native_gemm.call_count == (backend == "auto")
     assert flashinfer_gemm.call_count == (backend == "flashinfer")
@@ -392,11 +512,20 @@ def test_mxfp8_compile_skips_context_dispatch(
 def test_mxfp8_auto_fallback_does_not_rearm_native_autotuning(monkeypatch):
     """Falling back after native warmup keeps serving on the plain native op."""
     monkeypatch.delenv("TRTLLM_MXFP8_GEMM_BACKEND", raising=False)
-    monkeypatch.setattr(linear_module, "_mxfp8_cutlass_op_available", lambda: True)
+
+    def _mock_mxfp8_cutlass_op_available() -> bool:
+        return True
+
+    monkeypatch.setattr(
+        linear_module, "_mxfp8_cutlass_op_available", _mock_mxfp8_cutlass_op_available
+    )
     monkeypatch.setitem(
         sys.modules,
         "flashinfer",
-        SimpleNamespace(mm_mxfp8=Mock(), autotune=Mock()),
+        SimpleNamespace(
+            mm_mxfp8=(Mock()),
+            autotune=(Mock()),
+        ),
     )
     _, _, _, native_gemm, native_output, autotuned_gemm, _ = _mock_mxfp8_ops(monkeypatch)
 
@@ -415,7 +544,14 @@ def test_mxfp8_auto_fallback_does_not_rearm_native_autotuning(monkeypatch):
 
     assert method.backend == "trtllm"
     assert not method.needs_native_autotune
-    assert method.apply(module, activation, bias=None) is native_output
+    assert (
+        method.apply(
+            (module),
+            activation,
+            bias=None,
+        )
+        is native_output
+    )
     native_gemm.assert_called_once()
     autotuned_gemm.assert_not_called()
 
@@ -479,7 +615,12 @@ def test_mxfp8_large_m_cache_profile_maps_act_and_constrains_scale():
 
 
 def test_mxfp8_native_autotuner_dispatch(monkeypatch):
-    monkeypatch.setattr(linear_module, "_mxfp8_cutlass_op_available", lambda: True)
+    def _mock_mxfp8_cutlass_op_available() -> bool:
+        return True
+
+    monkeypatch.setattr(
+        linear_module, "_mxfp8_cutlass_op_available", _mock_mxfp8_cutlass_op_available
+    )
     _, _, _, native_gemm, native_output, autotuned_gemm, autotuned_output = _mock_mxfp8_ops(
         monkeypatch
     )
@@ -495,19 +636,40 @@ def test_mxfp8_native_autotuner_dispatch(monkeypatch):
     method = MXFP8LinearMethod()
     assert not method.use_native_autotuner
     assert not method.needs_native_autotune
-    assert method.apply(module, activation, bias=None) is native_output
+    assert (
+        method.apply(
+            (module),
+            activation,
+            bias=None,
+        )
+        is native_output
+    )
     native_gemm.assert_called_once()
     autotuned_gemm.assert_not_called()
 
     method.enable_native_autotune()
     assert method.use_native_autotuner
     assert method.needs_native_autotune
-    assert method.apply(module, activation, bias=None) is autotuned_output
+    assert (
+        method.apply(
+            (module),
+            activation,
+            bias=None,
+        )
+        is autotuned_output
+    )
     autotuned_gemm.assert_called_once()
 
     method.mark_native_autotuned()
     assert not method.needs_native_autotune
-    assert method.apply(module, activation, bias=None) is native_output
+    assert (
+        method.apply(
+            (module),
+            activation,
+            bias=None,
+        )
+        is native_output
+    )
     autotuned_gemm.assert_called_once()
     assert native_gemm.call_count == 2
 
@@ -567,7 +729,7 @@ def test_mxfp8_native_autotuner_syncs_all_profiles(monkeypatch):
     profiling_cache.get_specific_custom_op.return_value = cache
     tuner = Mock(profiling_cache=profiling_cache)
 
-    MXFP8GemmRunner.sync_all_tactic_caches(tuner)
+    MXFP8GemmRunner.sync_all_tactic_caches((tuner))
 
     bf16_runner.register_tactic.assert_called_once_with(8192, 9216, 6144, 17)
     fp16_runner.register_tactic.assert_called_once_with(16384, 9216, 6144, 23)
@@ -596,7 +758,7 @@ def test_mxfp8_native_autotuner_rejects_mismatched_k(monkeypatch):
     profiling_cache.get_specific_custom_op.return_value = {cache_key: (0, 17, 0.25)}
     tuner = Mock(profiling_cache=profiling_cache)
     with pytest.raises(ValueError, match="mismatched K dimensions"):
-        MXFP8GemmRunner.sync_all_tactic_caches(tuner)
+        MXFP8GemmRunner.sync_all_tactic_caches((tuner))
 
 
 @pytest.mark.cpu_only
@@ -607,9 +769,23 @@ def test_mxfp8_flashinfer_only_gpu_backend(monkeypatch, backend):
         monkeypatch.delenv("TRTLLM_MXFP8_GEMM_BACKEND", raising=False)
     else:
         monkeypatch.setenv("TRTLLM_MXFP8_GEMM_BACKEND", backend)
-    monkeypatch.setattr(linear_module, "_mxfp8_cutlass_op_available", lambda: False)
-    monkeypatch.setattr(linear_module, "_mxfp8_flashinfer_only", lambda: True)
-    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(autotune=Mock()))
+
+    def _mock_mxfp8_cutlass_op_available() -> bool:
+        return False
+
+    monkeypatch.setattr(
+        linear_module, "_mxfp8_cutlass_op_available", _mock_mxfp8_cutlass_op_available
+    )
+
+    def _mock_mxfp8_flashinfer_only() -> bool:
+        return True
+
+    monkeypatch.setattr(linear_module, "_mxfp8_flashinfer_only", _mock_mxfp8_flashinfer_only)
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer",
+        SimpleNamespace(autotune=(Mock())),
+    )
     _mock_mxfp8_ops(monkeypatch)
     if backend in ("trtllm", "auto"):
         with pytest.raises(ValueError, match="SM100-family GPUs only"):
@@ -838,7 +1014,9 @@ def test_mxfp8_decode_graph_backend_tuning_matches_native(monkeypatch, batch_siz
     assert any(tactic[0] == "trtllm_cutlass" for _, tactic in profiled)
     assert {tactic[1] for _, tactic in profiled if tactic[0] == "cutedsl_swap_ab"} == set(range(6))
     monkeypatch.setattr(
-        tuner, "_profile_single_kernel", Mock(side_effect=AssertionError("Unexpected retuning"))
+        tuner,
+        "_profile_single_kernel",
+        (Mock(side_effect=AssertionError("Unexpected retuning"))),
     )
     with flashinfer_mxfp8_autotune():
         torch.testing.assert_close(tuned(x), warmup_output, rtol=0, atol=0)
@@ -872,7 +1050,11 @@ def test_mxfp8_fused_scales_missing_shard_scale_names_the_shard() -> None:
     scale = torch.ones(32, 8, dtype=torch.uint8)
     weights = [{"weight_scale_inv": scale}, {}, {"weight_scale_inv": scale}]
     with pytest.raises(ValueError, match="weight_scale_inv for shard 'k'"):
-        MXFP8LinearMethod()._load_fused_weight_scales(module, weights, ("q", "k", "v"))
+        MXFP8LinearMethod()._load_fused_weight_scales(
+            (module),
+            weights,
+            ("q", "k", "v"),
+        )
     assert [c.kwargs["name"] for c in module.load_shard.call_args_list] == ["q", "k"]
 
 
@@ -1163,7 +1345,9 @@ def test_mxfp8_loaded_tactic_primes_before_graph_capture(
     monkeypatch.setattr(AutoTuner, "_instance", reloaded)
     reloaded.profiling_cache.load_cache(path, rank=0)
     monkeypatch.setattr(
-        reloaded, "_profile_single_kernel", Mock(side_effect=AssertionError("Retuning"))
+        reloaded,
+        "_profile_single_kernel",
+        (Mock(side_effect=AssertionError("Retuning"))),
     )
     monkeypatch.setattr(
         FlashInferAutoTuner.get(), "choose_one", Mock(side_effect=AssertionError("Nested tuning"))
@@ -1172,17 +1356,119 @@ def test_mxfp8_loaded_tactic_primes_before_graph_capture(
     monkeypatch.setattr(mxfp8_swapab, "_COMPILED", {})
     mxfp8_gemm_module._flashinfer_runner.cache_clear()
     with flashinfer_mxfp8_autotune():
-        actual = custom_ops_module.mxfp8_gemm_autotuned(*inputs, torch.bfloat16, (backend,))
+        actual = custom_ops_module.mxfp8_gemm_autotuned(
+            *inputs, output_dtype=torch.bfloat16, allowed_backends=(backend,)
+        )
     torch.testing.assert_close(actual, reference, atol=0, rtol=0)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = custom_ops_module.mxfp8_gemm_autotuned(*inputs, torch.bfloat16, (backend,))
+        captured = custom_ops_module.mxfp8_gemm_autotuned(
+            *inputs, output_dtype=torch.bfloat16, allowed_backends=(backend,)
+        )
     new_inputs = _mxfp8_swapab_inputs(32, 256, 512)
     for destination, source in zip(inputs, new_inputs):
         destination.copy_(source)
     graph.replay()
     torch.testing.assert_close(captured, runner(inputs, tactic=tactic), atol=0, rtol=0)
     reloaded._profile_single_kernel.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_flashinfer_mxfp8_kernels_are_named_by_cluster_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FlashInfer keys a CuTe DSL MXFP8 kernel by device index and compiles it for the max active
+    clusters of its launch cluster, which the GPU and the SMs sm_reserve() keeps out decide. Its
+    shared name holds that count instead of the device index: processes with another count do
+    not share it, a key of another layout stays in the process, and a kernel compiled or exported
+    for another count is neither exported nor loaded."""
+    clusters = {1: 148, 2: 74}
+    # The counts FlashInfer's cached get_max_active_clusters gives, without a GPU.
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer.cute_dsl.utils",
+        SimpleNamespace(get_max_active_clusters=lambda size: clusters[size]),
+    )
+    exported = []
+    monkeypatch.setattr(
+        jit_share, "_export_kernel", lambda kernel, *paths, extra=None: exported.append(extra)
+    )
+    monkeypatch.setattr(jit_share, "_exported_extra", lambda meta: 148)
+    monkeypatch.setattr(jit_share, "_load_kernel", lambda obj, name, meta: "kernel")
+    cache = mxfp8_gemm_module._FlashInferKernelCache("owner")
+    key = (32, (128, 64), (1, 1), True, False, True, torch.bfloat16, 1)
+    name = cache._shared_text((0, key))
+    assert name is not None
+    assert cache._shared_text((1, key)) == name
+    assert cache._shared_text((0, (*key[:2], (2, 1), *key[3:]))) not in (None, name)
+    assert cache._shared_text(key) is None
+    assert cache._shared_text((0, key[:-1])) is None
+    cache._export((0, key), ("kernel", 148), "obj", "name", "meta")
+    assert exported == [148]
+    assert cache._load((0, key), "obj", "name", "meta") == ("kernel", 148)
+
+    clusters[1] = 140  # 8 SMs reserved
+    assert cache._shared_text((0, key)) not in (None, name)
+    with pytest.raises(ValueError):
+        cache._export((0, key), ("kernel", 148), "obj", "name", "meta")
+    with pytest.raises(ValueError):
+        cache._load((0, key), "obj", "name", "meta")
+    assert exported == [148]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="Needs SM100/SM103 and FlashInfer's CuTeDSL MXFP8 kernels",
+)
+@torch.inference_mode()
+def test_mxfp8_flashinfer_cute_dsl_kernels_are_shared(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With shared JIT builds, tuning the MXFP8 GEMM shares FlashInfer's CuTe DSL kernel cache: the
+    kernel one process compiled is exported to the share directory with its cluster count, and
+    another process (a new tuner and FlashInfer cache here) loads both instead of compiling it.
+    The loaded kernel gives the same bits."""
+    from flashinfer.gemm import gemm_base
+
+    monkeypatch.setenv(jit_share.SHARE_DIR_ENV, str(tmp_path))
+    monkeypatch.setenv(jit_share._LOG_ENV, "1")
+    monkeypatch.setattr(jit_share, "enabled", lambda: True)
+    all_tactics = MXFP8GemmUnifiedRunner.get_valid_tactics
+    # One tactic: one kernel to compile, then to load.
+    monkeypatch.setattr(
+        MXFP8GemmUnifiedRunner,
+        "get_valid_tactics",
+        lambda self, *args, **kwargs: all_tactics(self, *args, **kwargs)[:1],
+    )
+    inputs = _mxfp8_swapab_inputs(32, 256, 512)
+
+    def tune_in_a_new_process() -> tuple[torch.Tensor, dict]:
+        monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
+        # FlashInfer's own cache, which tuning replaces by a shared one; the monkeypatch puts the
+        # original back after the test.
+        monkeypatch.setattr(gemm_base, "_CUTE_DSL_MM_MXFP8_KERNEL_CACHE", {})
+        out = custom_ops_module.mxfp8_gemm_autotuned(
+            *inputs, torch.bfloat16, ("flashinfer_cute_dsl",), tune=True
+        )
+        cache = gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE
+        assert isinstance(cache, jit_share.SharedKernelCache)
+        return out, {key: value[1] for key, value in cache.items()}
+
+    compiled, compiled_clusters = tune_in_a_new_process()
+    loaded, loaded_clusters = tune_in_a_new_process()
+    torch.cuda.synchronize()
+    actions = [
+        line.split()[2]
+        for log in (tmp_path / "log").glob("*.txt")
+        for line in log.read_text().splitlines()
+    ]
+    assert actions == ["cute-built", "cute-loaded"], actions
+    ((key, clusters),) = compiled_clusters.items()
+    assert loaded_clusters == compiled_clusters
+    assert clusters == mxfp8_gemm_module._max_active_clusters(key[1])
+    assert torch.equal(loaded, compiled)
 
 
 @pytest.mark.skipif(
@@ -1277,6 +1563,8 @@ def test_sm107_mxfp8_o_b_loaded_tactic_graph(monkeypatch, tmp_path, rows):
         return dequant_mxfp8_weight(values, plain)
 
     inputs = _mxfp8_swapab_inputs(rows, 5120, 8192)
+    act, act_scale, weight, weight_scale = inputs
+    gemm_args = (act, act_scale, weight, weight_scale, torch.bfloat16, ("cutedsl_sm107",))
     native = Sm107MXFP8GemmRunner(torch.bfloat16)
     tactics = native.get_valid_tactics(inputs, None)
     assert len(tactics) == 1
@@ -1308,19 +1596,17 @@ def test_sm107_mxfp8_o_b_loaded_tactic_graph(monkeypatch, tmp_path, rows):
 
     monkeypatch.setattr(Sm107MXFP8GemmRunner, "forward", observe_forward)
     with flashinfer_mxfp8_autotune():
-        custom_ops_module.mxfp8_gemm_autotuned(*inputs, torch.bfloat16, ("cutedsl_sm107",))
+        custom_ops_module.mxfp8_gemm_autotuned(*gemm_args)
     assert any(key[1] == "MXFP8GemmUnifiedRunner" for key in reloaded._primed_cached_tactics)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = custom_ops_module.mxfp8_gemm_autotuned(
-            *inputs, torch.bfloat16, ("cutedsl_sm107",)
-        )
+        captured = custom_ops_module.mxfp8_gemm_autotuned(*gemm_args)
     changed = _mxfp8_swapab_inputs(rows, 5120, 8192)
     assert not torch.equal(inputs[0].view(torch.uint8), changed[0].view(torch.uint8))
     for destination, source in zip(inputs, changed):
         destination.copy_(source)
     graph.replay()
-    eager = custom_ops_module.mxfp8_gemm_autotuned(*inputs, torch.bfloat16, ("cutedsl_sm107",))
+    eager = custom_ops_module.mxfp8_gemm_autotuned(*gemm_args)
     assert torch.equal(captured.view(torch.uint8), eager.view(torch.uint8))
     previous_tf32 = torch.backends.cuda.matmul.allow_tf32
     try:

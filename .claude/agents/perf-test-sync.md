@@ -52,6 +52,22 @@ Skip **all** dev disagg cases that match **DeepSeek R1** (any variant: `deepseek
 - This applies regardless of other config differences (parallelism, quantization, backend, etc.) — if it is DeepSeek R1 with 1k1k or 8k1k, skip it entirely.
 - Record every skipped case in the HTML report's "Skipped cases" table with reason = "DeepSeek R1 1k1k/8k1k — excluded from QA sync".
 
+### Exclusion rule: do NOT re-sync cases retired from QA
+
+QA deleted these cases from `tests/scripts/perf/disaggregated/` and `llm_perf_multinode.txt` on purpose, but their dev copies remain in `tests/scripts/perf-sanity/disaggregated/`. Without this rule they would look like new dev cases and be copied back. Match the dev YAML **basename** against these globs:
+
+| Dev filename glob | Retired cases |
+|---|---|
+| `*kimi-k25*` | Kimi-K2.5, every platform and shape |
+| `gb200_glm-5-fp4_8k1k_*` | GB200 GLM-5 8k1k |
+| `gb300_kimi-k3-fp4-dspark_160k1k_*` | GB300 Kimi-K3 DSpark 160k1k |
+| `gb300_minimax-m3-fp4_150k1k_*` | GB300 MiniMax-M3 150k1k |
+
+- Remove every match from the dev set **before** computing identity keys and the sync candidates (Phase 0 step 1). A dry run must select none of them.
+- These cases are retired for every QA platform. Do not re-add them through the B200/GB200 -> GB300 platform mapping either.
+- Record every match in the HTML report's "Skipped cases" table with reason = "Retired from QA — excluded from QA sync".
+- Only a human may un-retire a case, by deleting its row from this table in the same change that re-adds it.
+
 ## Directory Structure
 
 ### Dev directories:
@@ -156,13 +172,13 @@ If a dev YAML differs from an existing QA YAML **only** in one or more of the ab
 
 Before running Phase 1–5:
 
-1. Build `DEV_KEYS = { disagg_identity_key(f) for f in tests/scripts/perf-sanity/disaggregated/*.yaml }`, excluding DeepSeek R1 1k1k/8k1k cases per the exclusion rule.
+1. Build `DEV_KEYS = { disagg_identity_key(f) for f in tests/scripts/perf-sanity/disaggregated/*.yaml }`, excluding DeepSeek R1 1k1k/8k1k cases and the retired-from-QA cases per the exclusion rules. Apply both filters to the file list before computing any key.
 2. Build `QA_DISAGG_KEYS = { disagg_identity_key(f) for f in tests/scripts/perf/disaggregated/*.yaml }`.
 3. Build `QA_AGG_KEYS = { agg_identity_key(f) for f in tests/scripts/perf/aggregated/*.yaml }` and `QA_AGG_FROM_DISAGG_KEYS = { agg_identity_key(ctx_of(f)) for f in tests/scripts/perf/disaggregated/*.yaml }`.
 4. Evaluate:
    - `disagg_delta = DEV_KEYS - QA_DISAGG_KEYS` — dev-only keys to sync
    - `agg_delta = QA_AGG_FROM_DISAGG_KEYS - QA_AGG_KEYS` — ctx configs not yet covered in agg
-5. **If `disagg_delta` is empty AND `agg_delta` is empty:** report **"No changes required — dev and QA are in sync (disagg: N cases matched, agg: M ctx configs covered)"**, skip Phases 3 / 4 / 5 entirely, and DO NOT touch any file (not the test list, not the YAMLs, not the GPU-hours HTML). Exit successfully.
+5. **If `disagg_delta` is empty AND `agg_delta` is empty:** report **"No changes required — dev and QA are in sync (disagg: N cases matched, agg: M ctx configs covered)"**, skip Phase 3 entirely, and DO NOT touch the test list or any YAML. Still run Phases 4 and 5: both HTML reports are regenerated on every run, and the "Skipped cases" table must still list every excluded DeepSeek R1 and retired-from-QA match. Then exit successfully.
 6. Otherwise, proceed to Phase 1 and only act on `disagg_delta` ∪ `agg_delta`. Every item in Phase 3A's copy list MUST be a member of `disagg_delta`; every item in Phase 3B's generate list MUST be a member of `agg_delta`. If you are about to write a file whose identity key is already in `QA_DISAGG_KEYS` or `QA_AGG_KEYS`, **stop and re-check the key computation** — that is the bug this section exists to prevent.
 
 ## Performance & Efficiency
@@ -420,6 +436,7 @@ Self-check inside the script before writing HTML: locate the Qwen3 `..._ctx1_gen
 - **B200 / GB200 dev cases map to BOTH GB200 and GB300 on the QA side** (see the Platform mapping rule). GB300-only dev cases stay GB300-only.
 - **DeepSeek 128k8k exception:** `pp4` 128k8k variants are **GB300-only**, `pp8` 128k8k variants are **GB200-only** — do NOT cross-register. This overrides the default BOTH-platforms mapping for 128k8k cases.
 - **Skip all DeepSeek R1 1k1k / 8k1k cases:** do not sync any DeepSeek R1 disagg case with benchmark shape 1k1k (1024/1024) or 8k1k (8192/1024), regardless of other config differences.
+- **Skip all retired-from-QA cases** (Kimi-K2.5 and the other globs in the retired-cases exclusion table): never copy them back from `perf-sanity/disaggregated/` or re-register them in `llm_perf_multinode.txt`.
 - **Agg test list entries go under `# aggregated multi-node` → `# GB200 + GB300 supported cases`** in `llm_perf_multinode.txt`. Create that section if it is missing.
 - **Test list entry form is fixed: always `aggr-ctx_only-<cfg>`** (no `_upload` — strip that token from the dev test-db pattern `aggr_upload-ctx_only-...`). `<cfg>` is the generated YAML basename without `.yaml`. Do NOT use `aggr-<cfg>-<server_name>` for these generated cases; the ctx_only keyword is required so the runner knows to run only the ctx worker of the config.
 - **QA runtime loading:** QA has its own `AGG_CONFIG_FOLDER` that points to `tests/scripts/perf/aggregated/`, and the QA runner handles `ctx_only` loading from that folder directly. Do NOT add `submit.py` / `DISAGG_CONFIG_FOLDER` contract warnings to reports or commit messages — those are obsolete. The generated agg-schema YAMLs MUST stay in `perf/aggregated/` (never moved to `perf/disaggregated/`), but no special env-var override or runner extension is required on QA.
