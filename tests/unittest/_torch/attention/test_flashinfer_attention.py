@@ -1298,8 +1298,9 @@ class TestFlashInferAttention(unittest.TestCase):
                                     "triton_prefill_with_custom_mask"
                                 ) as fp8_prefill, mock.patch.object(
                                     attn_metadata,
-                                    "plan") as fp8_plan, (mock.patch.object(
-                                        attn_metadata, "get_decode_wrapper")):
+                                    "plan") as fp8_plan, mock.patch.object(
+                                        attn_metadata,
+                                        "get_decode_wrapper") as get_decode:
                     flashinfer_attn.forward(
                         q,
                         k,
@@ -1324,6 +1325,15 @@ class TestFlashInferAttention(unittest.TestCase):
                 fp8_plan.assert_called_once()
                 self.assertEqual(fp8_plan.call_args.kwargs["q_dtype"],
                                  torch.float8_e4m3fn)
+                get_decode.return_value.run.assert_called_once()
+                decode_q_arg = get_decode.return_value.run.call_args.args[0]
+                self.assertEqual(decode_q_arg.dtype, torch.float8_e4m3fn)
+                expected_decode_q = q[attn_metadata.num_ctx_tokens:].view(
+                    -1, num_heads, head_dim).to(torch.float8_e4m3fn).to(q.dtype)
+                torch.testing.assert_close(decode_q_arg.to(q.dtype),
+                                           expected_decode_q,
+                                           rtol=0,
+                                           atol=0)
 
                 # When the batch has no generation tokens, trtllm-gen + FP8 KV +
                 # Triton custom-mask prefill must skip casting Q to FP8 altogether.
