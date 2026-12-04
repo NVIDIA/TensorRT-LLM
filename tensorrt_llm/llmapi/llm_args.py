@@ -3748,9 +3748,10 @@ class StoreHostDonorLateAutoConfig(StrictBaseModel):
         status="prototype",
         telemetry=False,
         description="Memory limit of this job on the node, checked against "
-        "all memory in use on the host, in addition to any cgroup v2 "
-        "memory.max above this process. Required for 'auto' when no cgroup "
-        "limit applies.")
+        "the host memory in use on the node, in addition to any cgroup v2 "
+        "memory.max above this process. Device memory on GPU NUMA nodes is "
+        "not counted; host pages placed there are. Required for 'auto' when "
+        "no cgroup limit applies.")
 
     @field_validator("host_budget_per_gpu",
                      "store_per_gpu",
@@ -3821,7 +3822,17 @@ class StoreHostDonorConfig(StrictBaseModel):
         status="prototype",
         telemetry=False,
         description="RDMA devices, comma separated. Defaults to every active "
-        "InfiniBand device at the host's highest link rate.")
+        "InfiniBand device at the host's highest link rate. Mooncake's own "
+        "discovery ('auto-discovery', MC_MS_AUTO_DISC) is refused: it can "
+        "register over tcp.")
+    master_timeout: float = Field(
+        60.0,
+        gt=0,
+        allow_inf_nan=False,
+        status="prototype",
+        telemetry=False,
+        description="Seconds to wait for a 'file://' pool manifest to appear. "
+        "Expiring fails the server at startup.")
     startup_size_per_node: Union[StrictInt, str] = Field(
         0,
         status="prototype",

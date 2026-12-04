@@ -572,12 +572,26 @@ def test_the_donor_refuses_a_donation_the_node_cannot_back(
     assert not ready.exists()
 
 
-def test_the_donor_refuses_a_tcp_pool(pool_manifest, mooncake_binding, ample_host_memory):
+def test_the_donor_refuses_a_tcp_pool(
+    monkeypatch, pool_manifest, mooncake_binding, ample_host_memory
+):
     # A tcp segment is committed only when written, so no budget check could hold.
     manifest = json.loads(pool_manifest.read_text())
     pool_manifest.write_text(json.dumps(dict(manifest, protocol="tcp")))
     with pytest.raises(ValueError, match="rdma pool"):
         with donor_module.donate_segment(f"file://{pool_manifest}", 1024**3):
+            pass
+    assert mooncake_binding == []
+    # Mooncake's discovery can also leave an rdma pool's segment on tcp.
+    pool_manifest.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="--device_name"):
+        with donor_module.donate_segment(
+            f"file://{pool_manifest}", 1024**3, device_name="auto-discovery"
+        ):
+            pass
+    monkeypatch.setenv("MC_MS_AUTO_DISC", "1")
+    with pytest.raises(ValueError, match="MC_MS_AUTO_DISC"):
+        with donor_module.donate_segment(f"file://{pool_manifest}", 1024**3, device_name="mlx5_0"):
             pass
     assert mooncake_binding == []
 

@@ -38,7 +38,7 @@ import subprocess  # nosec B404
 import tempfile
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, Optional, Sequence
 
 from tensorrt_llm.logger import logger
 
@@ -70,6 +70,7 @@ __all__ = [
     "maybe_provision_pool",
     "provision_pool",
     "resolve_device_name",
+    "resolve_donor_devices",
     "resolve_pool",
     "running_master",
     "wait_for_master",
@@ -356,6 +357,50 @@ def _highest_rate_ib_devices(sysfs_root: Optional[str] = None) -> List[str]:
         return []
     fastest = max(rated.values())
     return [device for device, rate in sorted(rated.items()) if rate == fastest]
+
+
+#: Turns on Mooncake's device discovery even when devices are named, which can
+#: leave the store on tcp only.
+AUTO_DISCOVERY_ENV = "MC_MS_AUTO_DISC"
+
+
+def resolve_donor_devices(
+    configured: Optional[str],
+    setting: str,
+    environ: Optional[Mapping[str, str]] = None,
+    sysfs_root: Optional[str] = None,
+) -> str:
+    """The RDMA devices a donor registers on, with Mooncake's discovery kept off.
+
+    A donated segment must be pinned when it is registered, or the room checks
+    before it reserve nothing. Mooncake's discovery can fall back to tcp, which
+    registers metadata only, so a donor names its devices: `configured`, or the
+    fastest active InfiniBand devices when None. `setting` names the option to
+    set in errors.
+    """
+    environ = os.environ if environ is None else environ
+    if environ.get(AUTO_DISCOVERY_ENV, "") not in ("", "0"):
+        raise ValueError(
+            f"mooncake-store: {AUTO_DISCOVERY_ENV} turns on Mooncake's device "
+            "discovery, which can register a donated segment over tcp; unset it "
+            "for the donor"
+        )
+    if configured is None:
+        detected = _highest_rate_ib_devices(sysfs_root)
+        if detected:
+            logger.warning(
+                f"mooncake-store: donating over the fastest active InfiniBand "
+                f"devices on this host: {','.join(detected)}"
+            )
+        configured = ",".join(detected)
+    devices = configured.strip()
+    if not devices or devices == "auto-discovery":
+        found = repr(devices) if devices else "no active InfiniBand device"
+        raise ValueError(
+            f"mooncake-store: a donor needs its RDMA devices named, but got {found}; "
+            f"Mooncake's own discovery can register over tcp. Set {setting}."
+        )
+    return devices
 
 
 def resolve_device_name(protocol: str, configured: str, sysfs_root: Optional[str] = None) -> str:

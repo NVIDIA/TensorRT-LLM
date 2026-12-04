@@ -37,8 +37,7 @@ from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
                                           ContextChunkingPolicy,
                                           ExecutorMemoryType,
                                           GuidedDecodingConfig, KvCacheConfig,
-                                          SpeculativeConfig,
-                                          StoreHostDonorConfig, TorchLlmArgs)
+                                          SpeculativeConfig, TorchLlmArgs)
 from tensorrt_llm.llmapi.tokenizer import (TokenizerBase,
                                            _llguidance_tokenizer_info,
                                            _xgrammar_tokenizer_info)
@@ -49,6 +48,7 @@ from tensorrt_llm.tools.layer_wise_benchmarks import get_calibrator
 
 if TYPE_CHECKING:
     from tensorrt_llm.executor.ipc import IpcQueue
+    from tensorrt_llm.llmapi.llm_args import StoreHostDonorConfig
 
     from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 
@@ -1943,7 +1943,7 @@ def _fleet_vote(dist: Distributed, step: Callable[[], None]) -> None:
                            "; ".join(failures))
 
 
-def _start_store_host_donor(config: Optional[StoreHostDonorConfig],
+def _start_store_host_donor(config: Optional["StoreHostDonorConfig"],
                             dist: Distributed,
                             rank: int) -> Optional[StoreHostDonor]:
     """Start the donor on every rank, or fail every rank before model loading.
@@ -1956,10 +1956,11 @@ def _start_store_host_donor(config: Optional[StoreHostDonorConfig],
     disabled = os.environ.get(DISABLE_ENV, "0") == "1"
     numa_nodes, detect_error = None, None
     node_rank, node_size, node_error = 0, 1, None
-    if not disabled and not mpi_disabled():
+    if not mpi_disabled():
         try:
-            # Split_type is a collective: every rank runs it here, before
-            # anything can raise and send some ranks straight to the vote.
+            # Split_type is a collective: every rank runs it here, even with
+            # the kill switch set, before anything can send some ranks
+            # straight to the vote.
             node_size = local_mpi_size()
             node_rank = local_mpi_comm().Get_rank() if node_size > 1 else 0
         except BaseException as exc:  # noqa: BLE001 - raised inside the vote

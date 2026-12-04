@@ -61,8 +61,8 @@ Each GPU then lends ``max(0, budget - store - peak - margin - startup)``, with
 the head node's peak where the pool master runs (or on ``head_hosts``), cut to
 what the job's memory bound leaves and rounded down per NUMA node. The bound is
 the cgroup v2 limit above the process and ``late_auto.job_memory_limit``
-(checked against the host's usage); with neither, the donor refuses to start. A node whose role
-cannot be determined is sized as a head node. The computed size is logged as
+(checked against the node's host memory in use); with neither, the donor
+refuses to start. A node whose role cannot be determined is sized as a head node. The computed size is logged as
 one ``STORE_HOST_DONOR_LATE_AUTO`` line per rank.
 
 Every registration logs one ``STORE_HOST_DONOR_REGISTERED`` line and every
@@ -140,9 +140,6 @@ _DEFAULT_LOCK = object()
 JOIN_TIMEOUT_S = 900.0
 _LOCK_POLL_S = 0.2
 _LOCK_LOG_S = 30.0
-#: Environment variables that make Mooncake register over TCP, whose segments
-#: are committed only when the pool writes them, so no check here could hold.
-_TCP_ENVS = ("MC_FORCE_TCP", "MC_MS_AUTO_DISC")
 
 
 class _Stopped(Exception):
@@ -432,29 +429,38 @@ def _segment_name(store: Any, hostname: str) -> str:
     return hostname
 
 
-def host_used_bytes(path: str = "/proc/meminfo") -> Optional[int]:
-    """Memory in use on the whole host that reclaim cannot free, or None.
+def host_used_bytes(sysfs_root: str = "/sys/devices/system/node") -> Optional[int]:
+    """Host memory in use on the node that reclaim cannot free, or None.
 
-    ``/proc/meminfo`` is not namespaced, so inside a container this is still
-    the host's figure: it counts every process on the node and errs toward
-    lending less.
+    Summed over NUMA nodes: a node with CPUs counts all it cannot free, and a
+    memory-only node (GPU memory on Grace systems, CXL) counts only the host
+    pages placed there (``AnonPages + Shmem``), not the device memory the
+    driver holds. sysfs is not namespaced, so inside a container this still
+    counts every process on the node and errs toward lending less.
     """
-    info = {}
     try:
-        with open(path) as handle:
-            for line in handle:
-                # "MemFree:   123456 kB"
-                parts = line.split()
-                if len(parts) == 3 and parts[2] == "kB":
-                    info[parts[0].rstrip(":")] = int(parts[1]) * 1024
-    except (OSError, ValueError):
+        names = [n for n in os.listdir(sysfs_root) if n.startswith("node") and n[4:].isdigit()]
+    except OSError:
         return None
-    # The host file names the page cache "Cached"; a NUMA node's names it "FilePages".
-    info.setdefault("FilePages", info.get("Cached", 0))
-    obtainable = node_obtainable_bytes(info)
-    if "MemTotal" not in info or obtainable is None:
-        return None
-    return max(0, info["MemTotal"] - obtainable)
+    used, cpu_nodes = 0, 0
+    for name in names:
+        try:
+            with open(os.path.join(sysfs_root, name, "cpulist")) as handle:
+                has_cpus = bool(_parse_cpulist(handle.read()))
+        except (OSError, ValueError):
+            return None
+        info = node_meminfo(int(name[4:]), sysfs_root)
+        if has_cpus:
+            obtainable = node_obtainable_bytes(info)
+            if "MemTotal" not in info or obtainable is None:
+                return None
+            used += max(0, info["MemTotal"] - obtainable)
+            cpu_nodes += 1
+        elif "AnonPages" in info and "Shmem" in info:
+            used += info["AnonPages"] + info["Shmem"]
+        else:
+            return None
+    return used if cpu_nodes else None
 
 
 def _default_job_memory() -> Dict[str, Any]:
@@ -479,9 +485,9 @@ def _job_bound(job: Mapping[str, Any], configured: Optional[int]) -> _JobBound:
     """The bounds an AUTO late size must fit under.
 
     The observed cgroup limit is checked against that cgroup's usage, and a
-    configured ``job_memory_limit`` against the host's usage: a per-task
-    cgroup under srun holds this rank only, while the job limit covers the
-    whole node.
+    configured ``job_memory_limit`` against the node's host memory in use
+    (`host_used_bytes`): a per-task cgroup under srun holds this rank only,
+    while the job limit covers the whole node.
     """
     observed, nonfile, host_used = job.get("limit"), job.get("nonfile"), job.get("host_used")
     record = {
@@ -498,7 +504,7 @@ def _job_bound(job: Mapping[str, Any], configured: Optional[int]) -> _JobBound:
             rooms.append(observed - nonfile)
     if configured is not None:
         if host_used is None:
-            unreadable = unreadable or "the host's memory usage (/proc/meminfo)"
+            unreadable = unreadable or "the node's host memory usage (NUMA node meminfo)"
         else:
             rooms.append(configured - host_used)
     limited = observed is not None or configured is not None
@@ -520,7 +526,8 @@ class PoolSettings:
 def resolve_pool_settings(
     configured: Optional[str],
     environ: Optional[Mapping[str, str]] = None,
-    resolve_pool: Optional[Callable[[str], Any]] = None,
+    resolve_pool: Optional[Callable[[str, float], Any]] = None,
+    timeout: float = 60.0,
 ) -> PoolSettings:
     """The pool to join: config, then ``$MOONCAKE_MASTER``, then
     ``$MOONCAKE_CONFIG_PATH``.
@@ -528,7 +535,8 @@ def resolve_pool_settings(
     A ``file://<manifest>`` (as ``mooncake_store.pool`` takes) supplies the
     master, metadata server and protocol the pool published; the config file
     supplies its own; a bare ``host:port`` takes the defaults, as the
-    connector's bare form does.
+    connector's bare form does. A manifest is waited for up to ``timeout``
+    seconds (``store_host_donor.master_timeout``).
     """
     environ = os.environ if environ is None else environ
     candidates: List[tuple] = [
@@ -552,7 +560,16 @@ def resolve_pool_settings(
         if value.startswith("file://"):
             if resolve_pool is None:
                 from .connectors.mooncake_store.master import resolve_pool
-            manifest = resolve_pool(value)
+            try:
+                manifest = resolve_pool(value, timeout)
+            except TimeoutError as error:
+                if error.errno is not None:  # ETIMEDOUT from a network filesystem
+                    raise
+                raise TimeoutError(
+                    f"{LOG_TAG}: no pool manifest at {value} within {timeout:g} s; start "
+                    "the pool's master, or raise store_host_donor.master_timeout if it "
+                    "is only slow to start"
+                ) from None
             return PoolSettings(
                 master=manifest.master_server_address,
                 metadata_server=manifest.metadata_server,
@@ -697,12 +714,6 @@ def _default_store_factory() -> Any:
             "store_host_donor needs the Mooncake Python bindings (mooncake-transfer-engine-cuda13)"
         ) from error
     return MooncakeDistributedStore()
-
-
-def _default_device_name(protocol: str) -> str:
-    from .connectors.mooncake_store.master import resolve_device_name
-
-    return resolve_device_name(protocol, "")
 
 
 def _parse(value: Any) -> int:
@@ -1608,7 +1619,7 @@ def _build_donor(
     startup = _parse(config.startup_size_per_node)
     auto, late = _late_sizing(config, environ)
     shares = plan_shares(startup, late, nodes, local_rank, local_size)
-    pool = resolve_pool_settings(config.master, environ)
+    pool = resolve_pool_settings(config.master, environ, timeout=config.master_timeout)
     master = pool.master
     if pool.protocol != config.protocol:
         raise ValueError(
@@ -1616,22 +1627,13 @@ def _build_donor(
             "donation needs an rdma pool (a tcp segment is committed only when the pool "
             "writes it, so no room check can hold)"
         )
-    device_name = config.device_name
+    device_name = ""
     if shares:
-        forced = [name for name in _TCP_ENVS if environ.get(name, "0") not in ("", "0")]
-        if forced:
-            raise ValueError(
-                f"{LOG_TAG}: {', '.join(forced)} would make Mooncake register over tcp; "
-                "unset it for donating ranks"
-            )
-        if device_name is None:
-            device_name = _default_device_name(config.protocol)
-        if not device_name:
-            raise ValueError(
-                f"{LOG_TAG}: no active InfiniBand device found, and Mooncake's own discovery "
-                "can fall back to tcp; set store_host_donor.device_name"
-            )
-    device_name = device_name or ""
+        from .connectors.mooncake_store.master import resolve_donor_devices
+
+        device_name = resolve_donor_devices(
+            config.device_name, "store_host_donor.device_name", environ
+        )
     donor = StoreHostDonor(
         master=master,
         metadata_server=pool.metadata_server,

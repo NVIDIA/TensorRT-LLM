@@ -39,7 +39,7 @@ from .ledger import DONOR_ROLE, record_segment
 from .master import (
     DEFAULT_MASTER_TIMEOUT,
     PoolManifest,
-    resolve_device_name,
+    resolve_donor_devices,
     resolve_pool,
     wait_for_master,
 )
@@ -63,7 +63,7 @@ class DonatedSegment:
     segment_size: int
     #: The pool it was lent to.
     manifest: PoolManifest
-    #: RDMA devices it was registered on; empty when Mooncake chose them.
+    #: RDMA devices it was registered on.
     device_name: str
 
 
@@ -94,8 +94,10 @@ def donate_segment(
             --pool_file` publishes, or a master's bare `host:port`.
         segment_size: Bytes of host memory to mount. Must be positive.
         device_name: Comma-separated RDMA devices to register the segment on.
-            Empty detects them as a server's provisioning does; see
-            `master.resolve_device_name`.
+            Empty picks the fastest active InfiniBand devices. Mooncake's own
+            discovery (`auto-discovery`, `MC_MS_AUTO_DISC`) is refused, since
+            it can register the segment over tcp; see
+            `master.resolve_donor_devices`.
         local_hostname: Address to register the segment under. Defaults to
             the interface that routes to the master.
         timeout: Seconds to wait for the manifest to appear and for the master
@@ -128,22 +130,17 @@ def donate_segment(
             f"{manifest.protocol!r}: a tcp segment is committed only when the pool "
             "writes it, so the budget check cannot hold"
         )
+    devices = resolve_donor_devices(device_name or None, "--device_name")
     # Before setup, so an absent master is reported as such rather than as the
     # status code setup returns for every kind of failure.
     wait_for_master(manifest.master_server_address, timeout)
-    devices = resolve_device_name(manifest.protocol, device_name)
-    if not devices:
-        raise ValueError(
-            "mooncake-store: no active InfiniBand device found, and Mooncake's own "
-            "discovery can fall back to tcp; pass --device_name"
-        )
     host = local_hostname or local_address(manifest.master_server_address)
     lent = f"{segment_size / _GIB:.1f} GiB"
     # The byte count is spelled out beside the rounded size: a misread size
     # otherwise shows up only as a pool that evicts far too early.
     logger.warning(
         f"mooncake-store: lending {lent} ({segment_size} bytes) of {host} to the "
-        f"pool at {manifest.describe()}, devices={devices or '(Mooncake chooses)'}"
+        f"pool at {manifest.describe()}, devices={devices}"
     )
 
     # Before setup allocates anything, so an oversized donation fails here

@@ -186,13 +186,23 @@ def test_cpu_numa_nodes_skip_memory_only_and_disallowed(tmp_path):
     assert shd.cpu_numa_nodes(str(root), str(status)) == [0, 1, 4]
 
 
-def test_host_used_counts_the_page_cache_as_reclaimable(tmp_path):
-    meminfo = tmp_path / "meminfo"
-    meminfo.write_text(
-        "MemTotal: 1000 kB\nMemFree: 100 kB\nCached: 500 kB\nShmem: 50 kB\nSReclaimable: 20 kB\n"
-    )
-    # 1000 - (100 + (500 - 50) + 20)
-    assert shd.host_used_bytes(str(meminfo)) == 430 * 1024
+def test_host_used_counts_host_pages_only(tmp_path):
+    root = tmp_path / "node"
+
+    def node(n, cpus, **kb):
+        (root / f"node{n}").mkdir(parents=True)
+        (root / f"node{n}" / "cpulist").write_text(cpus)
+        lines = "".join(f"Node {n} {key}: {value} kB\n" for key, value in kb.items())
+        (root / f"node{n}" / "meminfo").write_text(lines)
+
+    page_cache = dict(MemTotal=1000, MemFree=100, FilePages=500, Shmem=50, SReclaimable=20)
+    node(0, "0-3", **page_cache)  # 1000 - (100 + (500 - 50) + 20) = 430
+    node(63, "4-7", **page_cache)  # not filtered by Mems_allowed
+    # A GPU memory node: the driver's device memory is not host use, host pages there are.
+    node(4, "", MemTotal=9000, MemFree=10, AnonPages=7, Shmem=3)
+    assert shd.host_used_bytes(str(root)) == (430 + 430 + 10) * 1024
+    (root / "node4" / "meminfo").write_text("Node 4 MemFree: 10 kB\n")
+    assert shd.host_used_bytes(str(root)) is None
     assert shd.host_used_bytes(str(tmp_path / "missing")) is None
 
 
@@ -221,8 +231,20 @@ def test_resolve_master_order(tmp_path):
     manifest = SimpleNamespace(
         master_server_address="10.0.0.6:50051", metadata_server="etcd://m:2379", protocol="rdma"
     )
-    pool = shd.resolve_pool_settings("file:///run/pool.json", {}, resolve_pool=lambda _p: manifest)
-    assert (pool.master, pool.metadata_server) == ("10.0.0.6:50051", "etcd://m:2379")
+    waits = []
+    pool = shd.resolve_pool_settings(
+        "file:///run/pool.json",
+        {},
+        resolve_pool=lambda _p, t: waits.append(t) or manifest,
+        timeout=5,
+    )
+    assert (pool.master, pool.metadata_server, waits) == ("10.0.0.6:50051", "etcd://m:2379", [5])
+
+    def late(_path, _timeout):
+        raise TimeoutError("Raise mooncake_store.master_timeout")
+
+    with pytest.raises(TimeoutError, match="store_host_donor.master_timeout"):
+        shd.resolve_pool_settings("file:///run/pool.json", {}, resolve_pool=late)
     config.write_text(json.dumps({"master_server_address": "10.0.0.9:50051", "protocol": "tcp"}))
     pool = shd.resolve_pool_settings(None, {shd.CONFIG_PATH_ENV: str(config)})
     assert pool.protocol == "tcp" and pool.metadata_server == "P2PHANDSHAKE"
@@ -236,6 +258,7 @@ def test_resolve_master_order(tmp_path):
                 master=None,
                 protocol="rdma",
                 device_name="mlx5_0",
+                master_timeout=60.0,
             ),
             0,
             0,
@@ -515,6 +538,7 @@ def config(**fields):
         late_mode="auto",
         late_delay_seconds=0.0,
         late_auto=None,
+        master_timeout=60.0,
     )
     base.update(fields)
     return SimpleNamespace(**base)
@@ -544,7 +568,7 @@ def test_start_entry_point(monkeypatch, logs):
     assert shd.close_active_donor()
 
 
-def test_start_refuses_unbindable_threads_and_tcp(monkeypatch):
+def test_start_refuses_unbindable_threads_and_device_discovery(monkeypatch):
     def denied(_node):
         raise OSError(1, "Operation not permitted")
 
@@ -555,10 +579,24 @@ def test_start_refuses_unbindable_threads_and_tcp(monkeypatch):
             config(master="h:1"), bind_thread=denied, meminfo=plenty, **kwargs
         )
     assert shd._ACTIVE is None and FakeStore.instances == []
-    monkeypatch.setenv("MC_FORCE_TCP", "1")
-    with pytest.raises(ValueError, match="MC_FORCE_TCP"):
+    # Mooncake's discovery can register over tcp: refused before any store opens.
+    with pytest.raises(ValueError, match="store_host_donor.device_name"):
+        shd.start_store_host_donor(
+            config(master="h:1", device_name="auto-discovery"), bind_thread=lambda n: None, **kwargs
+        )
+    monkeypatch.setenv("MC_MS_AUTO_DISC", "1")
+    with pytest.raises(ValueError, match="MC_MS_AUTO_DISC"):
         shd.start_store_host_donor(config(master="h:1"), bind_thread=lambda n: None, **kwargs)
-    assert shd._ACTIVE is None
+    assert shd._ACTIVE is None and FakeStore.instances == []
+    # With named devices and discovery off, Mooncake also installs rdma, so MC_FORCE_TCP is fine.
+    monkeypatch.delenv("MC_MS_AUTO_DISC")
+    monkeypatch.setenv("MC_FORCE_TCP", "1")
+    donor = shd.start_store_host_donor(
+        config(master="h:1"), bind_thread=lambda n: None, meminfo=plenty, **kwargs
+    )
+    donor.wait_startup()
+    assert FakeStore.instances[0].setup_args[4:6] == ("rdma", "mlx5_0")
+    assert shd.close_active_donor()
 
 
 def test_failed_start_releases_the_slot(monkeypatch):
@@ -1095,6 +1133,7 @@ def test_fleet_vote_and_late_phase():
 
 def test_start_vote_fails_every_rank_before_model_load(monkeypatch):
     creator = _creator()
+    monkeypatch.setattr(creator, "mpi_disabled", lambda: False)
     started = []
     monkeypatch.setattr(
         creator, "start_store_host_donor", lambda config, **kw: started.append(kw) or "donor"
@@ -1174,8 +1213,10 @@ def test_mpi_disabled_rank_refuses_before_planning(monkeypatch):
 
 def test_kill_switch_must_agree_across_ranks(monkeypatch):
     creator = _creator()
-    monkeypatch.setattr(creator, "start_store_host_donor", lambda config, **kw: "donor")
-    monkeypatch.setattr(creator, "local_mpi_size", lambda: 1)
+    monkeypatch.setattr(creator, "mpi_disabled", lambda: False)
+    started, splits = [], []
+    monkeypatch.setattr(creator, "start_store_host_donor", lambda config, **kw: started.append(kw))
+    monkeypatch.setattr(creator, "local_mpi_size", lambda: splits.append(1) or 1)
     fixed = SimpleNamespace(numa_nodes=[0, 1])
     host = creator.platform.node()
     # This rank is enabled, another is disabled: every rank fails, none starts.
@@ -1188,6 +1229,8 @@ def test_kill_switch_must_agree_across_ranks(monkeypatch):
     off = ScriptedDist([[None, (host, None, True)]])
     assert creator._start_store_host_donor(fixed, off, 0) is None
     assert off.answers == []
+    # The node split is collective, so a disabled rank takes it too; nothing started.
+    assert splits == [1, 1] and started == []
 
 
 def test_failed_construction_keeps_another_executors_donor(monkeypatch):
