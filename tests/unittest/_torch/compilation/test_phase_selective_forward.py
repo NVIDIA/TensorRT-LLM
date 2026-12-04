@@ -46,6 +46,7 @@ def _create_compile_restricted_runner(
 @pytest.mark.parametrize("enabled", [False, True])
 def test_engine_passes_compile_policy_to_decoder_runner(enabled: bool) -> None:
     engine = Mock()
+    engine.model.runtime_hooks = None
     engine.llm_args.torch_compile_config = SimpleNamespace(compile_only_piecewise_graphs=enabled)
     config = ModelEngine._decoder_runner_config(engine)
     runner_type = Mock()
@@ -169,6 +170,7 @@ def test_decoder_runner_validates_compiled_body_at_initialization(
 ) -> None:
     model = object.__new__(DecoderModelForCausalLM)
     torch.nn.Module.__init__(model)
+    model.extra_attrs = {}
     wrapper, _, _ = _create_prefill_compiled_model()
     model.model = wrapper if has_wrapper else torch.nn.Identity()
     config = SimpleNamespace(

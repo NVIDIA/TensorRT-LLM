@@ -20,6 +20,7 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadat
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.hostfunc import drain_captured_hostfuncs
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.models.modeling_multimodal_utils import needs_multimodal_encoder
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.modules.context_logits import context_logits_heads, context_logits_scope
@@ -28,6 +29,7 @@ from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
     MoeLoadBalancer,
     MoeLoadBalancerIterContext,
 )
+from tensorrt_llm._torch.moe.live_rows import ALL_ROWS, engine_word, forward_word
 from tensorrt_llm._torch.moe.workspace import CutlassWorkspaceReclaimer
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm._torch.peft.lora.manager import LoraModelConfig
@@ -85,8 +87,8 @@ from tensorrt_llm.mapping import Mapping
 
 from ...lora import LoraParamBuilder, make_cuda_graph_lora_manager
 from ...model_call import ModelCaller
-from ...multimodal import MultimodalItemScheduler
-from ..common import make_scheduled_inputs
+from ...multimodal import MultimodalItemScheduler, keeps_text_prefill_body
+from ..common import get_speculative_model, make_scheduled_inputs
 from ..interface import ScheduledInputs, ScheduledModelRunner
 from .config import DecoderRunnerConfig
 from .dummy_requests import DummyRequestFactory
@@ -238,18 +240,22 @@ class DecoderRunner(ScheduledModelRunner):
             if self.runtime_hooks.skip_unchanged_h2d
             else None
         )
-        self._step_pack = (
-            StepInputPack(
-                torch.device("cuda", torch.cuda.current_device()),
-                parallel_scatter=self.runtime_hooks.pack_parallel_scatter,
-                in_graph=self.runtime_hooks.pack_in_graph,
-                early_copy=self.runtime_hooks.pack_early_copy,
-                step_epoch=self.runtime_hooks.pack_step_epoch,
-                prologue_op=self.runtime_hooks.pack_prologue_op,
-            )
-            if self.runtime_hooks.pack_step_inputs
-            else None
-        )
+        if not self.runtime_hooks.pack_step_inputs:
+            self._step_pack = None
+        else:
+            pack_device = torch.device("cuda", torch.cuda.current_device())
+            pack_factory = self.runtime_hooks.step_input_pack_factory
+            if pack_factory is not None:
+                self._step_pack = pack_factory(pack_device)
+            else:
+                self._step_pack = StepInputPack(
+                    pack_device,
+                    parallel_scatter=self.runtime_hooks.pack_parallel_scatter,
+                    in_graph=self.runtime_hooks.pack_in_graph,
+                    early_copy=self.runtime_hooks.pack_early_copy,
+                    step_epoch=self.runtime_hooks.pack_step_epoch,
+                    prologue_op=self.runtime_hooks.pack_prologue_op,
+                )
         if self._step_pack is not None and self._step_pack.parallel_scatter:
             logger.info("[M3 host] step-input pack: parallel scatter for non-overlapping copies")
         if self._step_pack is not None and self._step_pack.in_graph:
@@ -340,7 +346,10 @@ class DecoderRunner(ScheduledModelRunner):
         self._inputs.attach_cuda_graph_runners(
             self._graphs.cuda_graph_runner, self._graphs.breakable_cuda_graph_runner
         )
+        self._metadata.keep_steady_growth_blocks = self._inputs.steady_decode_prepare_enabled
         self._initialize_moe_workspace_reclaimer()
+        # Read through the model's extra attrs by the MegaMoE route staging, which drops padding rows.
+        self._live_row_word = engine_word(model, mapping)
         self._warmup = DecoderWarmup(
             config=self._config,
             mapping=mapping,
@@ -390,6 +399,7 @@ class DecoderRunner(ScheduledModelRunner):
     def _input_preparer_kwargs(
         self, mm_item_scheduler: MultimodalItemScheduler | None
     ) -> dict[str, Any]:
+        draft_model = getattr(get_speculative_model(self._model), "draft_model", None)
         return dict(
             buffers=self._buffers,
             config=self._config,
@@ -403,6 +413,7 @@ class DecoderRunner(ScheduledModelRunner):
             steady_gen_cache_supported=self._steady_gen_cache_supported,
             mm_item_scheduler=mm_item_scheduler,
             host_uploader=self._host_uploader,
+            dspark_context_worker=getattr(draft_model, "is_dspark_context_worker", False) is True,
         )
 
     def _cuda_graphs_kwargs(self) -> dict[str, Any]:
@@ -636,13 +647,28 @@ class DecoderRunner(ScheduledModelRunner):
         if self._config.prefill_cuda_graph_backend != PrefillCudaGraphBackend.BREAKABLE:
             return None
 
-        decoder_model = (
-            self._model
-            if isinstance(self._model, DecoderModelForCausalLM)
-            else getattr(self._model, "llm", None)
-        )
+        prepare_inputs = input_buffers = None
+        if isinstance(self._model, MultimodalModelMixin) and not keeps_text_prefill_body(
+            self._model, self._model.model_config.disable_mm_encoder
+        ):
+            # Fused embeddings are new tensors every step, so replay must refresh them.
+            decoder_model = self._model.language_model
+            prepare_inputs = self._model.prepare_breakable_cuda_graph_inputs
+            input_buffers = self._model.breakable_cuda_graph_input_buffers
+        else:
+            decoder_model = (
+                self._model
+                if isinstance(self._model, DecoderModelForCausalLM)
+                else getattr(self._model, "llm", None)
+            )
         if not isinstance(decoder_model, DecoderModelForCausalLM):
             raise ValueError("breakable prefill CUDA graph requires a decoder model body")
+        # A load balancer whose layers join the captured graph says which deployments it supports.
+        validate_parent_graph = getattr(
+            self._moe_load_balancer, "validate_breakable_prefill_graph", None
+        )
+        if validate_parent_graph is not None:
+            validate_parent_graph(decoder_model, self._config.prefill_cuda_graph_num_tokens)
         logger.info(
             f"Breakable prefill CUDA graphs on {type(decoder_model.model).__name__} "
             f"for num_tokens={self._config.prefill_cuda_graph_num_tokens}"
@@ -650,7 +676,25 @@ class DecoderRunner(ScheduledModelRunner):
         return BreakableCUDAGraphRunner(
             decoder_model.model,
             getattr(decoder_model, "prepare_breakable_cuda_graph_replay", None),
+            prepare_inputs,
+            self._all_ranks_replay
+            if prepare_inputs is not None
+            and self._config.enable_attention_dp
+            and self._mapping.tp_size > 1
+            else None,
+            input_buffers,
+            **({} if validate_parent_graph is None else {"capture_on_current_stream": True}),
         )
+
+    def _all_ranks_replay(self, replayable: bool) -> bool:
+        """Agree on a staged-input check across attention DP ranks, as the prefill graph vote does.
+
+        Each rank checks its staged inputs during the forward, after that vote
+        (DecoderInputPreparer), so every rank replays or every rank runs eagerly.
+        With one TP rank there is nothing to agree on, as in the decode graph
+        agreement (CUDAGraphRunner._agree_graph_shape).
+        """
+        return bool(self._dist.tp_allgather_int64([int(replayable)])[:, 0].all())
 
     @property
     def _use_beam_search(self) -> bool:
@@ -688,6 +732,12 @@ class DecoderRunner(ScheduledModelRunner):
         is_dummy: bool,
     ) -> Any:
         scheduled_requests = forward_inputs.batch
+        if (
+            getattr(self._inputs, "_dspark_context_worker", False)
+            and not is_dummy
+            and any(not request.is_dummy for request in scheduled_requests.generation_requests)
+        ):
+            raise RuntimeError("A V4.1 DSpark context worker cannot serve generation requests")
         new_tensors_device = forward_inputs.new_tensors_device
         cache_indirection_buffer = forward_inputs.cache_indirection_buffer
         gather_context_logits = forward_inputs.gather_context_logits
@@ -698,14 +748,20 @@ class DecoderRunner(ScheduledModelRunner):
         )
         assert kv_cache_manager is not None, "the legacy runner requires a KV cache manager"
         semantic_requests = scheduled_requests
-        context_plan = (
+        output_plan = (
             ContextLogitsPlan.for_batch(
                 self._context_logits_heads,
                 semantic_requests,
                 is_spec_decode=self._config.is_spec_decode or enable_spec_decode,
+                returns_full_context_logits=getattr(
+                    self._model, "returns_full_context_logits", False
+                ),
             )
-            if gather_context_logits
+            if gather_context_logits and self._mapping.is_last_pp_rank()
             else None
+        )
+        context_plan = (
+            output_plan if output_plan is not None and output_plan.project_in_forward else None
         )
         scheduled_requests = self._graphs.attention_dp_execution_batch(
             scheduled_requests, runtime_draft_len
@@ -854,9 +910,8 @@ class DecoderRunner(ScheduledModelRunner):
                     execution_requests.generation_requests,
                 )
 
-            # Pack the step's small input copies into one upload and one scatter at the
-            # graph replay. Only a replay of an already captured graph, which always
-            # reaches the flush, may open a pack.
+            # Open the pack only for an already captured graph. It is issued
+            # after input preparation or on the replay path.
             if (
                 self.runtime_hooks.pack_step_inputs
                 and can_run_graph
@@ -896,12 +951,28 @@ class DecoderRunner(ScheduledModelRunner):
                     is_dummy=is_dummy,
                     gather_context_logits=gather_context_logits,
                 )
+            if self._step_pack is not None and self._step_pack.issue_after_prepare:
+                # The model's pack is issued here, before the input-copy event below (no-op when it is not open).
+                step_inputs.flush()
             inputs = prepared.kwargs
             runtime_draft_len = prepared.runtime_draft_len
             if moe_warmup_placement.active() and not torch.cuda.is_current_stream_capturing():
                 # The warmup expert placement counts only the live rows (no attention-DP
                 # dummies or graph padding) and, with min_pos, rows far into their response.
                 moe_warmup_placement.set_live_rows(execution_requests, runtime_draft_len)
+            # A drafter that keeps its context KV in the target's KV cache manager binds this step's
+            # requests to their draft pages from host state, so outside CUDA graphs.
+            spec_worker = None
+            if spec_metadata is not None:
+                speculative_model = get_speculative_model(self._model)
+                spec_worker = getattr(speculative_model, "spec_worker", None)
+                if spec_worker is not None:
+                    spec_worker.prepare_managed_draft_cache(
+                        getattr(speculative_model, "draft_model", None),
+                        spec_metadata,
+                        attn_metadata,
+                        resource_manager,
+                    )
             if execution_promoted_context_ids:
                 self._inputs.record_promoted_iter_states(scheduled_requests)
             self._inputs.record_input_copy()
@@ -933,6 +1004,18 @@ class DecoderRunner(ScheduledModelRunner):
             pending_beam_histories = self._start_beam_histories(semantic_requests)
 
             graph_key = key if can_run_graph else None
+            # Only for a model whose kernels read the word. Warmup and capture keep every row;
+            # otherwise the attention metadata says whether the requests own equal rows.
+            if self._live_row_word.read_by_kernels:
+                self._live_row_word.write(
+                    ALL_ROWS
+                    if is_dummy
+                    else forward_word(
+                        execution_requests.all_requests(),
+                        num_contexts=attn_metadata.num_contexts,
+                        seq_lens=attn_metadata.seq_lens,
+                    )
+                )
             captures_model_body = self._graphs.captures_model_body(graph_key)
             # The encoder can hold the GIL while it waits on the device, so the host functions of
             # the previous graph replay must run first.
@@ -953,6 +1036,7 @@ class DecoderRunner(ScheduledModelRunner):
                     enable_spec_decode=enable_spec_decode,
                     gather_context_logits=gather_context_logits,
                     static_inputs_staged=prepared.static_inputs_staged,
+                    pre_replay_staged=prepared.pre_replay_staged,
                     position_id_offsets=(
                         self._buffers.previous_pos_id_offsets_cuda
                         if enable_spec_decode
@@ -971,11 +1055,33 @@ class DecoderRunner(ScheduledModelRunner):
             if captures_model_body:
                 return outputs
 
+            # The worker's post-forward hook: it queues this step's draft histories on the KV cache
+            # manager, which publishes them once the forward is done (for the KV rewind and the next
+            # step's binding). Warmup and dummy forwards are skipped.
+            if spec_worker is not None and not is_dummy:
+                graph_runner = self._graphs.cuda_graph_runner
+                if graph_runner is None or not graph_runner.is_warmup_only:
+                    spec_worker.snapshot_managed_draft_history()
+
             if self.forward_pass_callable is not None:
                 self.forward_pass_callable()
 
             if isinstance(outputs, dict) and outputs.get(GREEDY_TOKENS_KEY) is not None:
                 outputs = self._logits_for_greedy_tokens(semantic_requests, outputs)
+            if (
+                output_plan is not None
+                and not output_plan.handled
+                and (not output_plan.project_in_forward or output_plan.replay_rows)
+            ):
+                # A custom LM head can return all physical rows. Normalize them
+                # before post-processors, HandleLogits and sampling share the result.
+                logits = outputs.get("logits") if isinstance(outputs, dict) else None
+                if isinstance(logits, torch.Tensor) and not logits.is_nested and logits.ndim == 2:
+                    outputs = {
+                        **outputs,
+                        "logits": output_plan.store_full_logits(logits),
+                        "context_logits_handled": True,
+                    }
             self._execute_logit_post_processors(semantic_requests, outputs, pending_beam_histories)
 
             if not isinstance(outputs, dict):
@@ -1012,7 +1118,7 @@ class DecoderRunner(ScheduledModelRunner):
         if moe_reclaimer is not None:
             moe_scope = moe_reclaimer.forward(warmup=is_dummy, num_tokens=metadata.num_tokens)
         with reclaim_scope, moe_scope:
-            return self._model_caller(**kwargs)
+            return self._model_caller(moe_graph_padding=self._inputs.moe_graph_padding, **kwargs)
 
     @nvtx_range("_forward_step")
     def _forward_step(
@@ -1360,6 +1466,10 @@ class DecoderRunner(ScheduledModelRunner):
     # Scheduler-facing state stays on the input owner that stages each layout.
 
     @property
+    def _dspark_context_worker(self) -> bool:
+        return getattr(self._inputs, "_dspark_context_worker", False) is True
+
+    @property
     def _dspark_confidence_enabled(self):
         return self._inputs._dspark_confidence_enabled
 
@@ -1388,6 +1498,11 @@ class DecoderRunner(ScheduledModelRunner):
         self._inputs._dspark_device_budget = value
 
     @property
+    def steady_mtp_reads_output_rows(self) -> bool:
+        """Whether steady MTP graph prepare can read the previous step's output rows."""
+        return self._graphs.enabled and self._inputs.steady_decode_prepare_enabled
+
+    @property
     def previous_request_ids(self):
         return self._inputs.previous_request_ids
 
@@ -1406,5 +1521,5 @@ class DecoderRunner(ScheduledModelRunner):
         return self._inputs.fit_ragged_verify_lens(*args, **kwargs)
 
     def _get_spec_worker(self):
-        """Return the one-model speculative worker when it is initialized."""
-        return getattr(self._model, "spec_worker", None)
+        """Return the initialized speculative worker, including on a wrapped model."""
+        return getattr(get_speculative_model(self._model), "spec_worker", None)
