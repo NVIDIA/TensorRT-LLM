@@ -130,6 +130,12 @@ def check_llm_args(llm_args: "TorchLlmArgs") -> None:
         )
         if adp_config is not None and getattr(adp_config, name)
     ]
+    # These two variables decide which GPU each CUDA device index names.
+    gpu_selection_overrides = [
+        name
+        for name in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER")
+        if name in (llm_args.env_overrides or {})
+    ]
     compile_config = llm_args.torch_compile_config
     # An unset max_num_tokens means the default token budget.
     max_num_tokens = llm_args.max_num_tokens
@@ -308,6 +314,14 @@ def check_llm_args(llm_args: "TorchLlmArgs") -> None:
                 "token-level rejection sampling (speculative_config.rejection_sample_method="
                 f"'standard', not {rejection_method!r}), because block verification is not tested "
                 "with fault tolerance",
+            ),
+            (
+                not gpu_selection_overrides,
+                "CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER, if set, from the launch environment "
+                "and the same for every rank of a node, not from env_overrides (which sets "
+                f"{', '.join(gpu_selection_overrides)}), because the node supervisor, which checks "
+                "that no process runs on a replacement's GPU, finds that GPU in the launch "
+                "environment, while the replacement selects its GPU after applying env_overrides",
             ),
         ]
     )

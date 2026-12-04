@@ -123,12 +123,15 @@ def _args(**fields) -> TorchLlmArgs:
                 )
             )
         },
+        # Only the variables that select the GPUs must stay out of env_overrides.
+        {"env_overrides": {"TRTLLM_ENABLE_PDL": "1"}},
         # Without fault tolerance, nothing is checked.
         {
             "enable_wide_ep_fault_tolerance": False,
             "disable_overlap_scheduler": True,
             "num_serve_frontends": 2,
             "sleep_config": SleepConfig(),
+            "env_overrides": {"CUDA_VISIBLE_DEVICES": "1,0"},
         },
     ],
 )
@@ -320,6 +323,18 @@ def test_supported_configuration_is_accepted(fields):
                 )
             },
             "token-level rejection sampling (speculative_config.rejection_sample_method='standard'",
+        ),
+        *(
+            (
+                {"env_overrides": {name: value}},
+                "CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER, if set, from the launch environment "
+                "and the same for every rank of a node, not from env_overrides (which sets "
+                f"{name}), because the node supervisor",
+            )
+            for name, value in (
+                ("CUDA_VISIBLE_DEVICES", "1,0"),
+                ("CUDA_DEVICE_ORDER", "PCI_BUS_ID"),
+            )
         ),
     ],
 )
