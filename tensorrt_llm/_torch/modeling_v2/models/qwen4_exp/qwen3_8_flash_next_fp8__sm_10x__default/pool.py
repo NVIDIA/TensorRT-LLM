@@ -30,7 +30,8 @@ heads, ``kernel`` ``linear_conv_kernel_dim``, ``ple_kernel`` ``ple_conv_kernel_s
 (c) Over ``mamba_effective_tp_size`` (1 under attention DP). Conv channels are ``[q | k | v]`` of
     the rank's own heads; rank ``r`` holds key heads from ``r * H_k / tp`` and value heads from
     ``r * H_v / tp``, the contiguous ranges a disaggregated transfer between layouts moves. The
-    recurrent state is served in bf16 only (`SSM_STATE_DTYPES`), not the checkpoint's fp32.
+    recurrent state is bf16 or the checkpoint's fp32 (`SSM_STATE_DTYPES`; the target serves fp32
+    at one rank only, `check_deployment`).
 (d) The PLE layer reads the whole hyper-connection stream on every rank.
 
 With one-model MTP the draft layer (global layer ``num_hidden_layers``) is one more QSA attention
@@ -56,8 +57,9 @@ QSA_POSITION_AXES = 3
 #: Values per e4m3 block scale of an NVFP4 K/V pool.
 NVFP4_BLOCK = 16
 
-#: Recurrent-state pool dtypes served (`kv_cache_config.mamba_ssm_cache_dtype`).
-SSM_STATE_DTYPES = (torch.bfloat16,)
+#: Recurrent-state pool dtypes the kernels take (`kv_cache_config.mamba_ssm_cache_dtype`); which
+#: one a layout serves is the target's (`check_deployment`).
+SSM_STATE_DTYPES = (torch.float32, torch.bfloat16)
 
 #: The GDN cached replay's history length the replay entry is certified at.
 GDN_REPLAY_HISTORY = 16
@@ -354,8 +356,8 @@ def check_replay_state(history, width, prev_accepted, cache_buf_idx, ssm, replay
     must cover every replay slot. The manager may address the history by replay slots of its
     own, which then differ from the recurrent pool's."""
     assert ssm.dtype in SSM_STATE_DTYPES, (
-        f"the recurrent pool is {ssm.dtype}; this target runs the replay over a bf16 checkpoint "
-        "state (kv_cache_config.mamba_ssm_cache_dtype: bfloat16)"
+        f"the recurrent pool is {ssm.dtype}; this target runs the replay over a bf16 or fp32 "
+        "checkpoint state (kv_cache_config.mamba_ssm_cache_dtype)"
     )
     assert history == GDN_REPLAY_HISTORY, (
         f"replay_history_size {history}; the replay entry is certified at {GDN_REPLAY_HISTORY}"

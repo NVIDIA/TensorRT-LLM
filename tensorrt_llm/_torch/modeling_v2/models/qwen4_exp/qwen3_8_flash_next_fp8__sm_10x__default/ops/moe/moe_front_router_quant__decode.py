@@ -26,9 +26,11 @@ E4M3_MAX = 448.0
 AMAX_FLOOR = float(torch.tensor(1e-10, dtype=torch.bfloat16))
 #: Largest row count the entry takes (tep4 MTP-3 verify of 4 requests).
 MAX_ROWS = 16
-#: The checkpoint's router: 512 experts over hidden 2560.
-EXPERTS = 512
-HIDDEN = 2560
+#: The routers the kernel serves, (experts, hidden): Qwen3.8-Flash-Next's 512 over 2560 and
+#: Qwen4-35B-A3B's 256 over 2048.
+ROUTERS = ((512, 2560), (256, 2048))
+#: Columns of one chunk of a weight row: hidden 2560 is five chunks, 2048 four.
+CHUNK = 512
 
 
 @triton.jit
@@ -55,9 +57,11 @@ def _moe_front_kernel(
     AMAX_MIN: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
-    # One expert a program: the hidden width as five CHUNK-wide chunks, the weight row's `[1, CHUNK]`
-    # tiles broadcast over the rows' `[ROWS_PAD, CHUNK]` tiles, reduced once per row at the end.
-    tl.static_assert(HIDDEN_ == 5 * CHUNK)
+    # One expert a program: the hidden width as four or five CHUNK-wide chunks, the weight row's
+    # `[1, CHUNK]` tiles broadcast over the rows' `[ROWS_PAD, CHUNK]` tiles, reduced once per row at
+    # the end.
+    tl.static_assert(HIDDEN_ == 5 * CHUNK or HIDDEN_ == 4 * CHUNK)
+    FIVE: tl.constexpr = HIDDEN_ == 5 * CHUNK
     pid = tl.program_id(0)
     router_program = pid < EXPERTS_
     offs_k = tl.arange(0, CHUNK)[None, :]
@@ -69,7 +73,8 @@ def _moe_front_kernel(
     w1 = tl.load(w_row + CHUNK, mask=wmask, other=0.0)
     w2 = tl.load(w_row + 2 * CHUNK, mask=wmask, other=0.0)
     w3 = tl.load(w_row + 3 * CHUNK, mask=wmask, other=0.0)
-    w4 = tl.load(w_row + 4 * CHUNK, mask=wmask, other=0.0)
+    if FIVE:
+        w4 = tl.load(w_row + 4 * CHUNK, mask=wmask, other=0.0)
     if USE_PDL:
         gdc_wait_with_memory_clobber()
         tl.extra.cuda.gdc_launch_dependents()
@@ -79,7 +84,8 @@ def _moe_front_kernel(
     acc += tl.load(x_rows + CHUNK, mask=xmask, other=0.0).to(tl.float32) * w1.to(tl.float32)
     acc += tl.load(x_rows + 2 * CHUNK, mask=xmask, other=0.0).to(tl.float32) * w2.to(tl.float32)
     acc += tl.load(x_rows + 3 * CHUNK, mask=xmask, other=0.0).to(tl.float32) * w3.to(tl.float32)
-    acc += tl.load(x_rows + 4 * CHUNK, mask=xmask, other=0.0).to(tl.float32) * w4.to(tl.float32)
+    if FIVE:
+        acc += tl.load(x_rows + 4 * CHUNK, mask=xmask, other=0.0).to(tl.float32) * w4.to(tl.float32)
     dot = tl.sum(acc, axis=1)
     r = tl.arange(0, ROWS_PAD)
     tl.store(logits_ptr + r * EXPERTS_ + pid, dot.to(tl.bfloat16), mask=(r < rows) & router_program)
@@ -108,9 +114,10 @@ _NUM_WARPS = {1: 4, 2: 4, 4: 4, 8: 4, 16: 2}
 
 
 def _launch(x, router_rows, logits, xq, xsf, num_warps: int, pdl: bool) -> None:
-    rows = x.shape[0]
+    rows, hidden = x.shape
+    experts = router_rows.shape[0]
     # One program per expert, and at least one per 1x128 block of the activation.
-    grid = (max(EXPERTS, rows * (HIDDEN // QUANT_BLOCK)),)
+    grid = (max(experts, rows * (hidden // QUANT_BLOCK)),)
     _moe_front_kernel[grid](
         x,
         router_rows,
@@ -119,9 +126,9 @@ def _launch(x, router_rows, logits, xq, xsf, num_warps: int, pdl: bool) -> None:
         xsf,
         rows,
         ROWS_PAD=triton.next_power_of_2(rows),
-        HIDDEN_=HIDDEN,
-        CHUNK=HIDDEN // 5,
-        EXPERTS_=EXPERTS,
+        HIDDEN_=hidden,
+        CHUNK=CHUNK,
+        EXPERTS_=experts,
         QBLOCK=QUANT_BLOCK,
         AMAX_MIN=AMAX_FLOOR,
         USE_PDL=pdl,
@@ -135,30 +142,40 @@ def _router_cells():
     eager = tuple(
         Cell(
             why=f"decode MoE front end at {r} rows (tep4 / tp1 LL verify and draft steps)",
-            spec=dict(rows=r, capture=False),
+            spec=dict(rows=r, capture=False, router=(512, 2560)),
         )
         for r in rows
     )
     captured = tuple(
         Cell(
             why=f"captured decode MoE front end at {r} rows, replayed over two steps",
-            spec=dict(rows=r, capture=True),
+            spec=dict(rows=r, capture=True, router=(512, 2560)),
         )
         for r in (1, 12)
     )
-    return eager + captured
+    # Qwen4-35B-A3B's router (256 experts over four chunks of hidden 2048) at its tep4 MTP-3
+    # draft and verify rows.
+    qwen4 = tuple(
+        Cell(
+            why=f"Qwen4-35B-A3B decode MoE front end at {r} rows"
+            + (", captured and replayed over two steps" if capture else ""),
+            spec=dict(rows=r, capture=capture, router=(256, 2048)),
+        )
+        for r, capture in ((1, False), (4, True), (8, False))
+    )
+    return eager + captured + qwen4
 
 
 class MoeFrontRouterQuant(OpWrapper):
     """`(logits, xq, xsf) = moe_front_router_quant(x, router_rows)` over a decode step's rows.
 
-    `x` is the MoE site's bf16 `[T, 2560]` mixer output, `router_rows` the router weight as
-    the checkpoint stores it, `[512, 2560]` bf16 row-major (the target's `router` operand is
-    its `.t()` view; pass `router.t()`). Returns:
+    `x` is the MoE site's bf16 `[T, H]` mixer output, `router_rows` the router weight as
+    the checkpoint stores it, `[E, H]` bf16 row-major (the target's `router` operand is
+    its `.t()` view; pass `router.t()`), (E, H) one of `ROUTERS`. Returns:
 
-    - `logits` `[T, 512]` bf16: `x @ router_rows.T`, a SIMT dot accumulated in fp32 in the
+    - `logits` `[T, E]` bf16: `x @ router_rows.T`, a SIMT dot accumulated in fp32 in the
       kernel's own order and rounded once (the router projection's value, not its bits);
-    - `xq` `[T, 2560]` e4m3 and `xsf` `[20, T]` fp32: bitwise `fp8_quantize_1x128(x,
+    - `xq` `[T, H]` e4m3 and `xsf` `[H / 128, T]` fp32: bitwise `fp8_quantize_1x128(x,
       use_ue8m0=False)`, the scales transposed and compact (the layout the FP8 block-scale runner
       reads).
     """
@@ -170,17 +187,18 @@ class MoeFrontRouterQuant(OpWrapper):
     Source: one Triton kernel (`_moe_front_kernel`), JIT-compiled per padded row count
     (1, 2, 4, 8, 16); the engine's warmup forward compiles it before capture. Stateless; runs on
     the ambient stream; PDL per `TRTLLM_ENABLE_PDL` on sm_90+. Preconditions, refused by
-    `is_valid`: `x` contiguous bf16 `[T, 2560]`, `1 <= T <= MAX_ROWS`; `router_rows` the
-    contiguous `[512, 2560]` checkpoint layout, not the target's `.t()` view.
+    `is_valid`: `x` contiguous bf16 `[T, H]`, `1 <= T <= MAX_ROWS`; `router_rows` the
+    contiguous `[E, H]` checkpoint layout of one of `ROUTERS`, not the target's `.t()` view.
     """
 
     def __call__(
         self, x: torch.Tensor, router_rows: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        rows = x.shape[0]
-        logits = torch.empty([rows, EXPERTS], dtype=torch.bfloat16, device=x.device)
-        xq = torch.empty([rows, HIDDEN], dtype=torch.float8_e4m3fn, device=x.device)
-        xsf = torch.empty([HIDDEN // QUANT_BLOCK, rows], dtype=torch.float32, device=x.device)
+        rows, hidden = x.shape
+        experts = router_rows.shape[0]
+        logits = torch.empty([rows, experts], dtype=torch.bfloat16, device=x.device)
+        xq = torch.empty([rows, hidden], dtype=torch.float8_e4m3fn, device=x.device)
+        xsf = torch.empty([hidden // QUANT_BLOCK, rows], dtype=torch.float32, device=x.device)
         _launch(
             x,
             router_rows,
@@ -211,11 +229,12 @@ class MoeFrontRouterQuant(OpWrapper):
             router_rows.dtype,
         )
         assert x.is_contiguous() and router_rows.is_contiguous(), (
-            "x and router_rows are read as dense row-major; pass the checkpoint's [512, 2560] "
+            "x and router_rows are read as dense row-major; pass the checkpoint's [experts, hidden] "
             "router (the target's `router.t()`), not its transposed view"
         )
-        assert x.dim() == 2 and x.shape[1] == HIDDEN and 1 <= x.shape[0] <= MAX_ROWS, tuple(x.shape)
-        assert tuple(router_rows.shape) == (EXPERTS, HIDDEN), tuple(router_rows.shape)
+        assert tuple(router_rows.shape) in ROUTERS, tuple(router_rows.shape)
+        assert x.dim() == 2 and x.shape[1] == router_rows.shape[1], tuple(x.shape)
+        assert 1 <= x.shape[0] <= MAX_ROWS, tuple(x.shape)
 
 
 moe_front_router_quant = MoeFrontRouterQuant()

@@ -2,12 +2,23 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU test: `verify_step_setup` against the composed ops of the decode target's step setup
 (`pos3` copy, `cu_seqlens_from_seq_lens`, `SpeculativeRollback.begin`'s slot arithmetic and
-`qsa_rollback_gather`), bitwise, eagerly and replayed from a CUDA graph."""
+`qsa_rollback_gather`), bitwise, eagerly and replayed from a CUDA graph; and every certified
+cell against the entry's own reference, bitwise (all six outputs are copies or integer math).
+
+`TARGET_CELLS` holds the calls of targets whose plane count, request count and pool layout the
+entry's own cells do not reach. Those cells run over the engine's layout: the index planes as
+views of one coalesced pool at its measured page count, every element a NaN pattern `randn`
+never draws except at the slots the step's rows name, with the pool's first and last page among
+them, so the last is addressed past 2^31 elements from a plane's base."""
+
+import zlib
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_rollback_planes import (  # noqa: E501
+    ROW,
     plane_table,
     qsa_rollback_gather,
 )
@@ -17,6 +28,10 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.verify_step_
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.cu_seqlens_from_seq_lens import (  # noqa: E501
     cu_seqlens_from_seq_lens,
 )
+
+__extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
+from _validating import certifying  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "the verify step setup test requires a CUDA device"
 
@@ -110,30 +125,201 @@ def test_setup_cuda_graph_follows_inputs():
             assert torch.equal(_bits(a), _bits(b))
 
 
-@pytest.mark.parametrize(
-    "cell", verify_step_setup.CELLS, ids=[c.why for c in verify_step_setup.CELLS]
-)
-def test_setup_cells(cell) -> None:
-    """Each cell against the docstring's outputs written out in torch indexing."""
-    batch, p, num_planes = cell.spec["batch"], cell.spec["p"], cell.spec["planes"]
-    position_ids, seq_lens, slots, req, logical, block_table, planes = _case(batch, p, 21 * batch)
-    planes = planes[:num_planes]
-    ptrs, strides = plane_table(planes)
-    args = (position_ids, seq_lens, slots, req, logical, block_table, TPB, ptrs, strides,
-            num_planes)  # fmt: skip
-    verify_step_setup.is_valid(*args)
-    pos3, qsl, slots_long, pages, within, index = verify_step_setup(*args)
-    rows = batch * p
-    assert torch.equal(pos3, position_ids.reshape(3, rows).to(torch.int32))
-    want_qsl = torch.zeros(batch + 1, dtype=torch.int64, device=DEV)
-    want_qsl[1:] = torch.cumsum(seq_lens.to(torch.int64), 0)
-    assert torch.equal(qsl, want_qsl)
-    assert torch.equal(slots_long, slots.to(torch.int64))
-    want_pages = block_table[req.long(), torch.div(logical, TPB, rounding_mode="floor")].long()
-    want_within = torch.remainder(logical, TPB)
-    assert torch.equal(pages, want_pages)
-    assert torch.equal(within, want_within)
-    want_index = torch.stack(
-        [plane[want_pages, want_within].reshape(rows, 128) for plane in planes]
+#: bf16 NaN with a payload: the engine pool's fill.
+SENTINEL = 0x7FA5
+
+#: qwen4_35b_a3b_bf16's index planes under its MTP engine, as the stock
+#: `Qwen4ExpHybridCacheManager` (KV cache manager V2) allocates them at the gates' options
+#: (max_seq_len 5120, max_batch_size 64, max_num_tokens 8192, tokens_per_block 32, no block
+#: reuse) and the MTP trunk's device quota: the 10 trunk attention layers' `[32, 1, 128]` planes
+#: coalesce into one pool, each plane a `[123033, 32, 1, 128]` view at page stride 40960
+#: (10 x 4096), and the block table has `max_blocks_per_seq` 164 columns.
+QWEN4_35B_A3B_BF16_PLANES = 10
+QWEN4_35B_A3B_BF16_POOL_PAGES = 123033
+QWEN4_35B_A3B_BF16_TABLE_COLUMNS = 164
+#: The engine's mRoPE positions: a `[3, 1, max_num_tokens]` int32 buffer the step's rows slice.
+QWEN4_35B_A3B_BF16_MAX_NUM_TOKENS = 8192
+#: The graphs' largest batch; with the CUDA-graph padding dummy's, the recurrent slots.
+QWEN4_35B_A3B_BF16_MAX_BATCH = 64
+
+
+def _qwen4_35b_a3b_bf16_spec(requests: int, p: int) -> dict:
+    """A verify step of `requests` x `p` rows (`max_draft_len + 1`) over the engine's pool."""
+    return dict(
+        batch=requests,
+        p=p,
+        planes=QWEN4_35B_A3B_BF16_PLANES,
+        layout="coalesced",
+        pool_pages=QWEN4_35B_A3B_BF16_POOL_PAGES,
+        table_columns=QWEN4_35B_A3B_BF16_TABLE_COLUMNS,
+        max_num_tokens=QWEN4_35B_A3B_BF16_MAX_NUM_TOKENS,
+        state_slots=QWEN4_35B_A3B_BF16_MAX_BATCH + 1,
     )
-    assert torch.equal(_bits(index), _bits(want_index))
+
+
+# The calls each target makes, by target directory under `models/`. qwen4_35b_a3b_bf16's
+# decode target calls the entry on every captured verify step: 1..64 requests (its graphs'
+# batches) of 2 rows (MTP, depth 1) or 4 (MTP3), its 10 trunk planes; 64 x 4 = 256 rows is the
+# envelope's largest.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1": (
+        Cell(
+            why="qwen4_35b bf16 MTP verify 1 x 2 rows, 10 planes, engine pool",
+            spec=_qwen4_35b_a3b_bf16_spec(1, 2),
+        ),
+        Cell(
+            why="qwen4_35b bf16 MTP verify 64 x 2 rows, 10 planes, engine pool",
+            spec=_qwen4_35b_a3b_bf16_spec(64, 2),
+        ),
+        Cell(
+            why="qwen4_35b bf16 MTP3 verify 1 x 4 rows, 10 planes, engine pool",
+            spec=_qwen4_35b_a3b_bf16_spec(1, 4),
+        ),
+        Cell(
+            why="qwen4_35b bf16 MTP3 verify 64 x 4 = 256 rows (largest), engine pool",
+            spec=_qwen4_35b_a3b_bf16_spec(64, 4),
+        ),
+    ),
+}
+
+CELLS = certified_cells(verify_step_setup, TARGET_CELLS)
+
+
+class _EnginePool:
+    """The index planes as the engine's pool holds them: plane k at element 4096 k of a
+    `planes` x 4096-element page; every element `SENTINEL` until a slot is written."""
+
+    def __init__(self, planes: int, pages: int):
+        page = TPB * ROW
+        self.pool = torch.empty(pages, planes * page, dtype=torch.bfloat16, device=DEV)
+        self.pool.view(torch.int16).fill_(SENTINEL)
+        self.planes = [
+            self.pool[:, k * page : (k + 1) * page].view(pages, TPB, 1, ROW) for k in range(planes)
+        ]
+        self.pages = pages
+
+
+def _engine_case(spec: dict, seed: int, pool: _EnginePool | None = None):
+    """A verify step's inputs as the engine hands them, and the pool with its rows' slots written.
+
+    The last request straddles a page boundary into the table's last column; the first (when
+    there are two or more) straddles the first page boundary; the others start anywhere. Every
+    (request, column) the rows touch is its own physical page, the pool's first and last among
+    them. Positions are the mRoPE buffer's, offset by axis so a swapped axis shows (a
+    generation row's three are equal), with a per-request delta as an image request has.
+    """
+    n, p, cols = spec["batch"], spec["p"], spec["table_columns"]
+    rows = n * p
+    g = torch.Generator().manual_seed(seed)
+    end = cols * TPB  # one past the last position the table addresses
+    starts = torch.randint(0, end - p + 1, (n,), generator=g)
+    starts[-1] = end - TPB - p // 2
+    if n > 1:
+        starts[0] = TPB - p // 2
+    logical = (starts[:, None] + torch.arange(p)[None, :]).reshape(-1)
+    req = torch.arange(n).repeat_interleave(p)
+
+    if pool is None:
+        pool = _EnginePool(spec["planes"], spec["pool_pages"])
+    block_table = torch.randint(
+        0, pool.pages, (QWEN4_35B_A3B_BF16_MAX_BATCH, cols), generator=g, dtype=torch.int64
+    )
+    touched = sorted(set(zip(req.tolist(), (logical // TPB).tolist())))
+    physical = torch.cat(
+        [torch.tensor([0, pool.pages - 1]), torch.randperm(pool.pages - 2, generator=g) + 1]
+    )
+    for (r, c), page in zip(touched, physical[: len(touched)].tolist()):
+        block_table[r, c] = page
+    block_table = block_table.to(DEV, torch.int32)
+
+    delta = -(torch.rand(n, generator=g) * starts).long()  # positions stay non-negative
+    coords = logical + delta.repeat_interleave(p)
+    buffer = torch.full((3, 1, spec["max_num_tokens"]), -1, dtype=torch.int32)
+    buffer[:, 0, :rows] = coords[None, :] + torch.arange(3)[:, None]
+    position_ids = buffer.to(DEV)[..., :rows]
+    seq_lens = torch.full((n,), p, dtype=torch.int32, device=DEV)
+    slots = torch.randperm(spec["state_slots"], generator=g)[:n].to(DEV, torch.int32)
+    req = req.to(DEV, torch.int32)
+    logical = logical.to(DEV, torch.int64)
+
+    pages = block_table[req.long(), logical // TPB].long()
+    within = logical % TPB
+    cuda_g = torch.Generator(device=DEV).manual_seed(seed)
+    for t in pool.planes:
+        t[pages, within] = torch.randn(rows, 1, ROW, generator=cuda_g, device=DEV).to(t.dtype)
+    return (position_ids, seq_lens, slots, req, logical, block_table, TPB), pool
+
+
+def _build(spec: dict, seed: int):
+    """`(args, planes)`: `args` the call's first seven arguments, `planes` the tensors its
+    plane table is built from (`spec["planes"]` of them)."""
+    if spec.get("layout") == "coalesced":
+        args, pool = _engine_case(spec, seed)
+        return args, pool.planes
+    position_ids, seq_lens, slots, req, logical, block_table, planes = _case(
+        spec["batch"], spec["p"], seed
+    )
+    args = (position_ids, seq_lens, slots, req, logical, block_table, TPB)
+    return args, planes[: spec["planes"]]
+
+
+def _assert_far_page(spec: dict, planes, pages) -> None:
+    """An engine-pool cell reads the pool's last page, past 2^31 elements from every plane's
+    base, where a 32-bit offset would wrap."""
+    if spec.get("layout") != "coalesced":
+        return
+    last = int(pages.max())
+    assert last == spec["pool_pages"] - 1, f"the pool's last page is unread ({last})"
+    assert last * planes[0].stride(0) >= 2**31
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:56] for c in CELLS])
+def test_certified_cells(cell, certifying):  # noqa: F811
+    """Each cell against the entry's reference: the class docstring's outputs in torch indexing."""
+    certifying(verify_step_setup)
+    spec = cell.spec
+    args, planes = _build(spec, seed=zlib.crc32(cell.why.encode()) % 2**31)
+    num_planes = spec["planes"]
+    ptrs, strides = plane_table(planes)
+
+    got = verify_step_setup(*args, ptrs, strides, num_planes)
+    want = verify_step_setup.reference(*args, planes, num_planes)
+
+    batch, rows = spec["batch"], spec["batch"] * spec["p"]
+    shapes = [(3, rows), (batch + 1,), (batch,), (rows,), (rows,), (num_planes, rows, ROW)]
+    dtypes = [torch.int32, torch.int64, torch.int64, torch.int64, torch.int64, torch.bfloat16]
+    for a, b, shape, dtype in zip(got, want, shapes, dtypes):
+        assert a.dtype == b.dtype == dtype and tuple(a.shape) == tuple(b.shape) == shape
+        assert a.is_contiguous()
+        assert torch.equal(_bits(a), _bits(b))
+    assert not bool((got[5].view(torch.int16) == SENTINEL).any()), "a row read an unwritten slot"
+    _assert_far_page(spec, planes, got[3])
+
+
+_GRAPH_CELLS = [
+    c for c in TARGET_CELLS["qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1"] if c.spec["batch"] == 64
+]
+
+
+@pytest.mark.parametrize("cell", _GRAPH_CELLS, ids=[c.why[:56] for c in _GRAPH_CELLS])
+def test_cuda_graph_replay_on_an_engine_pool(cell) -> None:
+    """Captured at the target's largest batch over the engine pool, as its verify steps are; each
+    replay recomputes from a fresh step copied into the captured inputs."""
+    spec = cell.spec
+    seed = zlib.crc32(cell.why.encode()) % 2**31
+    args, pool = _engine_case(spec, seed)
+    ptrs, strides = plane_table(pool.planes)
+    tail = (ptrs, strides, spec["planes"])
+    verify_step_setup(*args, *tail)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = verify_step_setup(*args, *tail)
+    for k in range(1, 4):
+        fresh, _ = _engine_case(spec, seed + k, pool)
+        for captured, new in zip(args[:-1], fresh[:-1]):
+            captured.copy_(new)
+        graph.replay()
+        torch.cuda.synchronize()
+        want = verify_step_setup.reference(*args, pool.planes, spec["planes"])
+        for a, b in zip(out, want):
+            assert torch.equal(_bits(a), _bits(b))

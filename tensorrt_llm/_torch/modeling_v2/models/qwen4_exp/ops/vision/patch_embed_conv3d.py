@@ -16,8 +16,7 @@ from typing import Optional
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper, true_fp32_matmul
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
 #: This checkpoint: in_channels 3, kernel (temporal_patch_size 2, patch_size
 #: 16, 16), out_channels 1152 -- weight [1152, 3, 2, 16, 16], a 1536-pixel row.
@@ -41,7 +40,7 @@ class PatchEmbedConv3d(OpWrapper):
     caller's.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # spec: num_patches, dtype. The checkpoint's geometry, flat contiguous
     # rows and a bias: what the vision tower passes. The tower is replicated,

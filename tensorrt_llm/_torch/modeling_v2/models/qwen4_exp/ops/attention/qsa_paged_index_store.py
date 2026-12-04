@@ -10,8 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 _INTEGER_DTYPES = (torch.int32, torch.int64)
 
@@ -213,7 +212,7 @@ class QsaPagedIndexStore(OpWrapper):
     selection, sparse attention and the main K/V pool are the caller's.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -299,6 +298,30 @@ class QsaPagedIndexStore(OpWrapper):
     attention DP (head 108); the table is `[128, 292]` (`max_seq_len` 9216) or
     `[128, 516]` (MTP's `max_seq_len` 16384).
 
+    The qwen4_35b_a3b_bf16 target (sm_103, tp1; its cells are the test's
+    `TARGET_CELLS`), read off the stock manager built as for its gates
+    (`max_seq_len` 5120, `max_batch_size` 64, `max_num_tokens` 8192; the test
+    re-reads it, without MTP and with MTP3): the 10 full-attention layers'
+    planes are `[pages, 32, 1, 128]` at strides (40960, 128, 128, 1), 8192
+    bytes apart in one coalesced pool, the position plane a contiguous
+    `[pages, 32, 3]` int32 pool, the table `[64, 164]` with or without MTP. The
+    cells store into the last layer's plane of a 138393-page pool -- the core
+    gate's, the stock manager at the device quota the built-in engine logged
+    (the MTP gate's trunk holds 123033) -- its other 9 planes checked
+    untouched, with the batch's last row on the pool's last page (5.67e9
+    elements in): one decode row at 5119, 64 decode rows (the largest captured
+    batch), 64 MTP3 verify blocks of 4 (256 rows, one row per program) up to
+    position 5123, and an 8192-row prefill step (contexts of 5120 and 3072).
+    `token_k` is the index-K head off a 9984-wide fused row (the row layout
+    above at 16 q and 2 KV heads of 256), the coordinates the transpose of the
+    engine's `[3, 1, 8192]` mRoPE buffer. The MTP draft layer's plane in its
+    own manager is contiguous, page stride 4096 (191488 pages at the MTP gate's
+    draft quota, under 2^31 elements), the first cell's layout; the test stores
+    through it with `token_k` off the packed 640-wide index projection
+    (`_mtp_index_branch`). Bitwise equal to `reference`; graph replay at 64
+    MTP3 blocks. The Triton JIT compiled and ran on sm_103; sm_107 was not
+    driven for this target.
+
     Preconditions:
       - destination slots are unique across the batch: two rows naming one
         (page, slot) both store, unordered. The engine's mapping cannot
@@ -335,13 +358,16 @@ class QsaPagedIndexStore(OpWrapper):
     them) share that mask and have no cell.
 
     Not certified: an fp8 index plane, keys other than bf16, any index geometry
-    other than 1 head x 128 at 32-token pages, decode batches other than 1, 32
-    and 128 requests and verify batches other than 32 and 128 MTP7 blocks,
-    strided metadata or tables, stride-0 coordinates, multiple devices,
-    concurrent streams onto one pool, duplicate destinations. The tp4 and dep4
-    pools are driven at tep4's page count, not their own: both hold at most
-    that many pages a rank (the same or larger weights a rank, the same or
-    larger KV page).
+    other than 1 head x 128 at 32-token pages, decode batches other than 1, 32,
+    64 and 128 requests and verify batches other than 32 and 128 MTP7 blocks
+    and 64 MTP3 blocks, strided metadata or tables, stride-0 coordinates,
+    multiple devices, concurrent streams onto one pool, duplicate destinations.
+    The tp4 and dep4 pools are driven at tep4's page count, not their own: both
+    hold at most that many pages a rank (the same or larger weights a rank, the
+    same or larger KV page). qwen4_35b_a3b_bf16's pool is driven at the page
+    count of the built-in engine's quota, not at the ModelingV2 target's own,
+    and its 9984-wide row follows the family's row layout, not a call site
+    read off that target.
     """
 
     def __call__(

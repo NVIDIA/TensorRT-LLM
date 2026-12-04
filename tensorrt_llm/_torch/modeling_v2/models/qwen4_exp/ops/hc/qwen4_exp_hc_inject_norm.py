@@ -33,8 +33,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.jit_variants import warm_variants
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 
@@ -780,7 +779,7 @@ class Qwen4ExpHcInjectNorm(OpWrapper):
     that consumes `normed` are not inside.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # spec: rows, inject (True), moe (False: shared + gate_logits [T, 1] too), fold
     # (0: top-k of the finalize folded in), drop (False: some slots -1), site

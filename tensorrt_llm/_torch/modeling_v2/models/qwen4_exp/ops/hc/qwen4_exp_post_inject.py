@@ -14,8 +14,7 @@ from __future__ import annotations
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 #: This checkpoint's hyper-connection geometry: 4 streams of 2560, packed
 #: stream-major into a 10240-wide residual.
@@ -40,7 +39,7 @@ class Qwen4ExpPostInject(OpWrapper):
     formula), and the block itself are the caller's.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # spec: leading (token dims), hc_count, hidden, dtype; layout
     # "contiguous" (default) | "col_slice" (`buf[:, :width]`, last-dim stride 1).
@@ -110,10 +109,17 @@ class Qwen4ExpPostInject(OpWrapper):
     stride is ignored), so that cell is the call site's layout, not a strided
     read.
 
+    The qwen4_35b_a3b_bf16 target (sm_103, tp1; its cells are the test's
+    `TARGET_CELLS`) calls it at 4 streams of 2048 (an 8192-wide residual) with
+    all three operands contiguous: 1, 64 (the largest captured decode batch),
+    256 (MTP3 verify, 64 x 4) and 8192 rows (max_num_tokens), bitwise equal to
+    the reference; graph replay at 256 rows. Driven on sm_103 only.
+
     Not certified: other row counts, a row-slice `hyper_input`, hc_count other
-    than 4, hidden other than 2560, float16, float32 and float8 operands,
-    leading dims beyond one. Hard limits: not probed; 2^31 elements of the
-    packed residual is 209,715 rows, past the target's max_num_tokens 8192.
+    than 4, hidden other than 2560 and 2048, a column-slice `hyper_input` at
+    hidden 2048, float16, float32 and float8 operands, leading dims beyond one.
+    Hard limits: not probed; 2^31 elements of the packed residual is 209,715
+    rows at 4 x 2560 and 262,144 at 4 x 2048, past max_num_tokens 8192.
     """
 
     def __call__(

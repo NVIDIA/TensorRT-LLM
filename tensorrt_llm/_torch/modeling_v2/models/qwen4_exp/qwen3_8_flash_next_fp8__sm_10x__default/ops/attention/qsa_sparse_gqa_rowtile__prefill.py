@@ -1454,6 +1454,37 @@ def rows_per_group(group_size: int) -> int:
     return rows
 
 
+#: Dynamic shared memory a plan CTA may take (the opt-in limit of SM100 / SM103 / SM107).
+_PLAN_SMEM_LIMIT = 232448
+
+
+def _plan_smem(rows_per_tile, final_topk, table_width, tokens_per_block, compress_ratio):
+    """Shared memory of the plan launch `plan_launch` makes for a group of `rows_per_tile` rows:
+    the block plan's or the token plan's layout (`_BlockPlanKernel`, `_GroupPlanKernel`)."""
+    num_words = triton.cdiv(table_width * tokens_per_block, 64)
+    packed = triton.cdiv(min(num_words * 64, rows_per_tile * final_topk), 64)
+    pack = rows_per_tile * packed * 8
+    if block_plan_serves(compress_ratio, tokens_per_block, rows_per_tile):
+        words = triton.cdiv(triton.cdiv(table_width * tokens_per_block, 4), 64)
+        return words * 8 + ((words * 4 + 15) // 16) * 16 + pack + _BP_MISC_WORDS * 4
+    return num_words * 8 + ((num_words * 4 + 15) // 16) * 16 + pack + 96 * 4 + 64
+
+
+def plan_rows(group_size, final_topk, table_width, tokens_per_block, compress_ratio) -> int:
+    """`rows_per_group(group_size)`, lowered (in whole swizzle atoms) until the plan's shared
+    memory fits: a group's packed words grow with its rows times the top-k up to the table's
+    width, so a share of few query heads a KV head at a long page table (Qwen4-35B-A3B at TP4: 4
+    heads, 32 rows, a 256k-token table) would ask the plan CTA for more than an SM has."""
+    rows = rows_per_group(group_size)
+    while rows > 1 and (
+        rows * group_size % _ROW_ATOM
+        or _plan_smem(rows, final_topk, table_width, tokens_per_block, compress_ratio)
+        > _PLAN_SMEM_LIMIT
+    ):
+        rows -= 1
+    return rows
+
+
 def plan_launch(block_table, selected_tokens, request_indices, query_positions,
                 tokens_per_block, compress_ratio, rows_per_tile, num_cache_pages):  # fmt: skip
     """The row-tile plan of a context launch: `(row_info, slots, packed_bits, group_plan,
@@ -1514,7 +1545,9 @@ def qsa_rowtile_sparse_gqa(
     if rows == 0:
         return output
     table_width = block_table.shape[1]
-    rows_per_tile = rows_per_group(group_size)
+    rows_per_tile = plan_rows(
+        group_size, selected_tokens.shape[1], table_width, tokens_per_block, compress_ratio
+    )
     kv_strides = (
         k_cache.stride(0), k_cache.stride(1), k_cache.stride(2), k_cache.stride(3),
         v_cache.stride(0), v_cache.stride(1), v_cache.stride(2), v_cache.stride(3),

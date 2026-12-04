@@ -4,6 +4,9 @@
 
 Selections are built the way `qsa_topk_select` emits them: a random subset of
 the complete visible groups, prefix-packed, then `-1`. Every gate is bitwise.
+
+`TARGET_CELLS` holds the calls of targets whose row counts and positions the
+entry's own cells do not reach.
 """
 
 import zlib
@@ -11,11 +14,13 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_expand_block_indices import (  # noqa: E501
     qsa_expand_block_indices as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "qsa_expand_block_indices requires a CUDA device"
@@ -71,6 +76,15 @@ def _rows(batch) -> tuple[list[int], list[int]]:
     kind = batch[0]
     if kind == "sweep":
         positions = [4096 + 13 * i for i in range(batch[1])]
+    elif kind == "rows":
+        positions = list(batch[1])
+        assert max(positions) + 1 <= ENVELOPE_MAX_SEQ_LEN
+    elif kind == "prompts":
+        positions, lengths = [], []
+        for length in batch[1]:
+            positions.extend(range(length))
+            lengths.extend([length] * length)
+        return positions, lengths
     elif kind == "decode":
         positions = _decode_positions(batch[1], batch[2])
         assert max(positions) + 1 <= ENVELOPE_MAX_SEQ_LEN
@@ -117,7 +131,84 @@ def _build(spec, seed: int):
     return (blocks, query_positions, sequence_lengths), dict(compress_ratio=cr, token_topk=topk)
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: qwen4_35b_a3b_bf16's selection geometry: its text_config `indexer_compress_ratio`
+#: and `indexer_budget`.
+QWEN4_35B_A3B_BF16_COMPRESS_RATIO = 4
+QWEN4_35B_A3B_BF16_TOKEN_TOPK = 2048
+#: The first position whose row has more complete groups (513) than the 512 it keeps.
+QWEN4_35B_A3B_BF16_FIRST_SPARSE = 2052
+#: The gates' max_seq_len 5120: the last prompt or decode position, and the last
+#: MTP3 verify block's first row (its rows end at 5123).
+QWEN4_35B_A3B_BF16_MAX_SEQ_LEN = 5120
+
+
+def _spread(rows: int, lo: int, hi: int) -> tuple[int, ...]:
+    """`rows` positions from `lo` to `hi`, both ends included; every tail width 0..3
+    appears at the row counts below."""
+    return tuple(lo + i * (hi - lo) // (rows - 1) for i in range(rows))
+
+
+def _qwen4_35b_a3b_bf16_spec(batch) -> dict:
+    """A cell spec at qwen4_35b_a3b_bf16's geometry and the engine's metadata dtypes.
+
+    `batch` adds two kinds to the entry's (`_rows`):
+      ("rows", positions)    one decode row per position, length = position + 1
+      ("prompts", lengths)   fresh prompts from position 0, every row's length
+                             its prompt's
+    """
+    return dict(
+        batch=batch,
+        position_dtype=torch.int64,  # qsa_logical_positions
+        length_dtype=torch.int32,  # qsa_sequence_lengths
+        compress_ratio=QWEN4_35B_A3B_BF16_COMPRESS_RATIO,
+        token_topk=QWEN4_35B_A3B_BF16_TOKEN_TOPK,
+    )
+
+
+# The calls each target makes, by target directory under `models/`. qwen4_35b_a3b_bf16's
+# engine (max_batch_size 64, max_num_tokens 8192, max_seq_len 5120, MTP up to depth 3) calls
+# the column-split launch (below 128 rows) at decode batches 2..64 and the whole-row launch
+# at MTP3 verify (64 x 4) and prefill (8192 rows, the envelope's largest).
+_LAST = QWEN4_35B_A3B_BF16_MAX_SEQ_LEN - 1
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1": (
+        Cell(
+            why="qwen4_35b bf16 decode 2 rows at 4000 and 5119: column split",
+            spec=_qwen4_35b_a3b_bf16_spec(("rows", (4000, _LAST))),
+        ),
+        Cell(
+            why="qwen4_35b bf16 decode batch 64 over 2052..5119: column split",
+            spec=_qwen4_35b_a3b_bf16_spec(
+                ("rows", _spread(64, QWEN4_35B_A3B_BF16_FIRST_SPARSE, _LAST))
+            ),
+        ),
+        Cell(
+            why="qwen4_35b bf16 127 rows over 2052..5119: the last column-split launch",
+            spec=_qwen4_35b_a3b_bf16_spec(
+                ("rows", _spread(127, QWEN4_35B_A3B_BF16_FIRST_SPARSE, _LAST))
+            ),
+        ),
+        Cell(
+            why="qwen4_35b bf16 MTP3 verify 64 x 4 = 256 rows, positions up to 5123",
+            spec=_qwen4_35b_a3b_bf16_spec(
+                (
+                    "verify",
+                    _spread(64, QWEN4_35B_A3B_BF16_FIRST_SPARSE, QWEN4_35B_A3B_BF16_MAX_SEQ_LEN),
+                    4,
+                )
+            ),
+        ),
+        Cell(
+            why="qwen4_35b bf16 prefill 8192 rows: prompts 5120 + 3072, max_num_tokens",
+            spec=_qwen4_35b_a3b_bf16_spec(("prompts", (QWEN4_35B_A3B_BF16_MAX_SEQ_LEN, 3072))),
+        ),
+    ),
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:56] for c in CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811
     certifying(op)
     args, geometry = _build(cell.spec, seed=zlib.crc32(cell.why.encode()))
@@ -127,14 +218,14 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     assert out.dtype == torch.int32 and out.is_cuda and out.is_contiguous()
     assert tuple(out.shape) == (rows, final)
     _compare(out, op.reference(*args, **geometry))
-    if cell.spec["batch"][0] in ("serving", "chunk"):
+    if cell.spec["batch"][0] in ("serving", "chunk", "prompts"):
         positions, lengths = args[1], args[2]
         assert bool((lengths.long() > positions.long() + 1).any()), (
             "a context cell must drive sequence_lengths past position + 1"
         )
 
 
-@pytest.mark.parametrize("rows", [1, 128, 256, 1024])
+@pytest.mark.parametrize("rows", [1, 64, 128, 256, 1024])
 def test_cuda_graph_capture_and_replay(rows) -> None:
     """Capturable at decode and verify row counts (both launch shapes), and a replay
     recomputes from whatever the buffers now hold."""

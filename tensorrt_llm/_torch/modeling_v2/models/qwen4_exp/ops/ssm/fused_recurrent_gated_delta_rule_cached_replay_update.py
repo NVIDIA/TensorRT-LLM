@@ -12,6 +12,8 @@ the Python body picks the launch configuration from the shapes.
 
 Called by the qwen4_exp target at every layout: the cells of tp1 (all 16 key / 48 value
 heads), plus a tp4/tep4 rank's 4 key / 12 value heads over the tep4 engine's bf16 state page.
+The qwen4_35b_a3b_bf16 target calls it at 16 key / 32 value heads; its cells are the test's
+`TARGET_CELLS`.
 """
 
 from __future__ import annotations
@@ -21,8 +23,7 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modules.fla.cached_replay import (
     fused_recurrent_gated_delta_rule_cached_replay_update as _cached_replay_update,
 )
@@ -125,7 +126,7 @@ class FusedRecurrentGatedDeltaRuleCachedReplayUpdate(OpWrapper):
     nothing is read or written for them, their output rows included.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # spec: path ("small": no work items, the kernel commits a wrap itself |
     # "all_layer": work items + use_all_layer_commit, the test then runs the
@@ -259,6 +260,20 @@ class FusedRecurrentGatedDeltaRuleCachedReplayUpdate(OpWrapper):
     commit stays on, so the call is partitioned from N = 16 exactly as above. At dep4 a
     rank holds all 16 / 48 heads, tp1's geometry.
 
+    The qwen4_35b_a3b_bf16 target at tp1: 16 key / 32 value heads (HV = 2H), q/k/v the
+    `[N, T, 16|32, 128]` views of the post-conv `[N*T, 8192]` rows plus `packed_qkv`,
+    `g`/`beta` `[N, T, 32]`, T = 2 (mtp) or 4 (mtp3), N up to 64 (max_batch_size).
+    `ssm_states` is the layer's view of the stock manager's bf16 state page, `[slots, 32,
+    128, 128]` at a slot stride of 30 layers' states (15,728,640 elements): 1577 slots at
+    the gates' MTP engine (the built-in's), the top slot 2.5e10 elements past the page's
+    base. Under MTP that manager gives the replay history slots of its own (136 at
+    max_batch_size 64, depth 1 and 3 alike), so the call passes `replay_indices`: `old_u`,
+    `old_k`, `old_G` are the layer's `[136, 2, 16, 32|16, 128]` / `[136, 2, 32, 16]` views
+    of a 30-layer history page (slot strides 3,932,160 / 1,966,080 / 30,720),
+    `prev_num_accepted_tokens` and `cache_buf_idx` columns 0 and 1 of one int32 row of 4
+    per replay slot, and `old_beta` None (the manager keeps no `old_dA_cumsum`). The
+    all-layer commit stays on, partitioned from N = 16 as above.
+
     Metadata consumed: `state_indices` (one checkpoint slot per row),
     `replay_indices` (one history slot per row, `state_indices` when None), and per
     history slot `prev_num_accepted_tokens` and `cache_buf_idx`, at any element
@@ -285,17 +300,20 @@ class FusedRecurrentGatedDeltaRuleCachedReplayUpdate(OpWrapper):
     * the conv state is not this op's: under replay the conv still writes its
       per-step window and the manager promotes it.
 
-    The kernels are Triton, JIT-compiled on first call for the running device; the cells
-    ran that JIT path on sm_103 and sm_107. The launch is one V tile, `num_warps=4`, grid
-    `(1, N * HV)`: the tuned mappings need HV = 2H or 4H and never engage at HV/H = 3
-    (16 / 48 and 4 / 12 alike). The checkpoint's dtype is the kernel's `STATE_FP32`
+    The kernels are Triton, JIT-compiled on first call for the running device; the cells ran
+    that JIT path on sm_103 and sm_107, the 16 / 32 cells on sm_103 only. At HV/H = 3 (16 /
+    48 and 4 / 12 alike) the launch is one V tile, `num_warps=4`, grid `(1, N * HV)`: the
+    tuned mappings need HV = 2H or 4H. At HV = 2H over a bf16 state the fine-grained one
+    engages while N * HV <= 256 at T = 4, or N * HV <= 64 at T = 2: 2 warps and a value tile
+    of 16 (N <= 2 at 32 value heads), 32 (N = 3, 4) or 64 (N = 5..8), grid `(128 / BV, N *
+    HV)`; past it the one-tile launch. The checkpoint's dtype is the kernel's `STATE_FP32`
     specialization and nothing else below N = 128: an fp32 checkpoint enters the history
-    rebuild's tensor-core dots as a bf16 hi/lo pair, a bf16 one as stored, and every
-    commit is computed in fp32 and rounded once to the pool's dtype. From N = 128 a bf16
-    state alone also turns on the large-workload mapping (`.cg` loads of the state and
-    the inputs, `main_num_stages=3`, and a 5-stage all-layer commit); the tep4 N = 128
-    cells drive it. `FLA_USE_FAST_OPS=1` at import switches the kernel's `exp` to the
-    approximate one; the cells run with it unset.
+    rebuild's tensor-core dots as a bf16 hi/lo pair, a bf16 one as stored, and every commit
+    is computed in fp32 and rounded once to the pool's dtype. From N = 128 a bf16 state
+    alone also turns on the large-workload mapping (`.cg` loads of the state and the inputs,
+    `main_num_stages=3`, and a 5-stage all-layer commit); the tep4 N = 128 cells drive it.
+    `FLA_USE_FAST_OPS=1` at import switches the kernel's `exp` to the approximate one; the
+    cells run with it unset.
 
     CUDA-graph replay on new data is bit for bit the eager call (the test captures
     N = 32 at T = 8 over an fp32 checkpoint, with the all-layer commit). The two commit
@@ -325,6 +343,20 @@ class FusedRecurrentGatedDeltaRuleCachedReplayUpdate(OpWrapper):
     every cell lands at most 0.84 of its gate. A reference with the key heads reversed
     (value heads 0..2 on key head 3) is refused by the output gate.
 
+    Certified at qwen4_35b_a3b_bf16's 16 / 32 heads on sm_103, over its MTP engine's
+    1577-slot bf16 state page and the manager's 136 replay slots, 30-layer history page and
+    4-wide bookkeeping rows (rows on both ends of both slot spaces, no row's replay slot its
+    state slot), each cell several consecutive verify steps from warm histories with
+    random acceptance: the in-kernel commit at N = 1, T = 2 and 4 (the BV = 16 tile),
+    N = 4, T = 4 (BV = 32), N = 8, T = 4 with three CUDA-graph padding rows sharing one
+    state slot and one replay slot (BV = 64), and N = 8, T = 2 (the one-tile launch); the
+    all-layer commit at N = 16, T = 4, and at N = 64, T = 2 and 4 (the envelope's largest
+    verify, 64 x 4 rows). Same gates as above; every cell lands at most 0.77 of its gate
+    (the bf16 checkpoint at N = 64, T = 2). The history page's other 28 layers are
+    bitwise unchanged; CUDA-graph replay of the N = 8, T = 4 call is bit for bit the eager
+    call; a reference with the key heads reversed (value heads 0, 1 on key head 15) lands
+    123x the output gate.
+
     Loud refusals: work items without `use_all_layer_commit` (ValueError) and the
     reverse (ValueError); one of `replay_work_items` / `n_writes` alone
     (ValueError); a strided `output`; a strided head axis of `g`; `history_size <
@@ -344,7 +376,7 @@ class FusedRecurrentGatedDeltaRuleCachedReplayUpdate(OpWrapper):
     Not certified: pre-gated `g`/`beta` (`A_log=None`); `use_qk_l2norm_in_kernel=
     False`; an `ssm_states` other than fp32 or bf16; at 16 / 48 heads a bf16 one at
     N >= 128, N above 32, T = 2, and any slot count but the cells' (dep4's own pool is not
-    driven); HV/H other than 3, K or V other than 128; T = 3, 5, 6 and 7 at 4 / 12 (they
+    driven); HV/H other than 3 and 2, K or V other than 128; T = 3, 5, 6 and 7 at 4 / 12 (they
     share the BT = 4 and 8 tiles), T outside 2..8 (T = 9 raises: the kernel's bare
     `assert T <= 8`); N above 128; `history_size` other than 16; `old_u` / `old_k`
     other than bf16, `old_G` other than fp32; a `scale`; any launch-knob override
@@ -355,7 +387,13 @@ class FusedRecurrentGatedDeltaRuleCachedReplayUpdate(OpWrapper):
     `old_u`'s layer offsets past 2^31 elements, addressed in int64 by the commit's source
     but not driven); a tp4 engine's slot count and the MTP engine's at tep4 (neither
     measured); CUDA-graph capture and padding rows sharing a slot (both certified at
-    16 / 48 only).
+    16 / 48 only). At 16 / 32: an fp32 state; T other than 2 and 4 (no unit verifies
+    another width); N above 64; N = 9..15 at T = 4 (the one-tile launch with the in-kernel
+    commit at T = 4; captured batches pad to 16, mixed context + verify batches do not);
+    padding rows sharing a slot on the partitioned path; `launch_with_pdl`; the commit
+    over all 30 layers (the cells commit 2 sub-pages); state slot counts other than 1577
+    (the target's own MTP engine has not booted; it addresses state slots in int64) and
+    replay-slot counts other than 136.
     """
 
     def __call__(

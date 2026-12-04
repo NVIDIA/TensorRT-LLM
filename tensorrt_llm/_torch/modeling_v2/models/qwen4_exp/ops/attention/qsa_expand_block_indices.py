@@ -9,8 +9,7 @@ import torch
 # Tier-2 sourcing: a vendored Triton callable reached as ordinary Python. QSA's
 # kernel plane has no torch.ops surface.
 from tensorrt_llm._torch.attention.backends.sparse.qsa import kernels as _qsa_kernels
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 #: This checkpoint's selection geometry: `indexer_compress_ratio` and
 #: `indexer_budget`, so `block_topk` 512 and an output 2051 wide.
@@ -82,7 +81,7 @@ class QsaExpandBlockIndices(OpWrapper):
     lengths are among the cells.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         # ---- decode rows: the column-split launch below 128 rows, whole rows from 128
@@ -144,8 +143,8 @@ class QsaExpandBlockIndices(OpWrapper):
     on; the cells were driven through that JIT path on sm_103 and sm_107.
 
     Launch: one program per (row, 256 columns) below 128 rows, one per row
-    from 128 up. No autotune. CUDA-graph capturable (captured at 1, 128, 256
-    and 1024 rows: both launch shapes); a replay recomputes from the live
+    from 128 up. No autotune. CUDA-graph capturable (captured at 1, 64, 128,
+    256 and 1024 rows: both launch shapes); a replay recomputes from the live
     buffers, and the captured row count fixes the launch shape.
 
     Rank-invariant: one selection per query row, no head or rank axis, so tp4,
@@ -161,9 +160,18 @@ class QsaExpandBlockIndices(OpWrapper):
     8192 rows, positions below `max_seq_len` 262144.
     Certified extent: 8192 rows x 2051 columns, positions up to 262143.
 
+    qwen4_35b_a3b_bf16__sm_103__tp1 (the test's `TARGET_CELLS`; the same
+    geometry, compress ratio 4 and top-k 2048, at its gates' max_seq_len 5120):
+    decode rows at 2 (positions 4000 and 5119), 64 and 127 (spread over
+    2052..5119), all on the column-split launch with length = position + 1;
+    MTP3 verify 64 x 4 = 256 rows, positions to 5123; and one 8192-row prefill
+    step of fresh prompts 5120 + 3072. Those cells ran on sm_103 only.
+
     Not certified: multiple devices, `torch.compile`, rows above 8192, and the
-    column-split launch at 2..127 rows (only its one-row shape is a cell;
-    decode batches 2..120 are captured there).
+    column-split launch at 3..63 and 65..126 rows and with verify-block lengths
+    (`sequence_lengths` past `position + 1`: MTP verify at batches below 64,
+    depth 1, or 32, depth 3). Its cells are 1, 2, 64 and 127 rows of decode
+    lengths; the kernel's per-row arithmetic does not depend on the row count.
     """
 
     def __call__(

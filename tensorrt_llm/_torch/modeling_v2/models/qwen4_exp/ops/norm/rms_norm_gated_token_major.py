@@ -14,8 +14,7 @@ import triton
 # `import tensorrt_llm._torch.custom_ops` alone does not make
 # torch.ops.trtllm.rms_norm_gated_token_major resolve.
 import tensorrt_llm._torch.modules.mamba.layernorm_gated as _layernorm_gated
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 #: The checkpoint's GDN epilogue: 48 value heads of 128, `output_gate_type: sigmoid`.
 _CKPT = dict(heads=48, width=128, dtype=torch.bfloat16, eps=1e-6, gate_activation="sigmoid")
@@ -92,13 +91,14 @@ class RmsNormGatedTokenMajor(OpWrapper):
     at an MTP verify): `z` is the column view of the GDN layer's one
     input-projection output, `[T, 6144]` of `[T, 16480]` reshaped `[T, 48, 128]`
     on a dep4 rank, `[T, 1536]` of `[T, 4120]` reshaped `[T, 12, 128]` on a
-    tp4/tep4 rank, which holds 12 of the 48 value heads.
+    tp4/tep4 rank, which holds 12 of the 48 value heads. The qwen4_35b_a3b_bf16
+    target (tp1) passes `[T, 4096]` of `[T, 12352]` reshaped `[T, 32, 128]`.
 
     Fusion boundary: norm, weight, gate and the optional quantize. The caller
     owns both projections producing `x` and `z`, and every reshape.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -179,6 +179,15 @@ class RmsNormGatedTokenMajor(OpWrapper):
       24 heads, token stride 8240 (the FP8 target's tp2/tep2 rank, with
         `direct_launch`, cells in the test): 1 and 683 tokens on the 4-row
         kernel, 8192 tokens on the 8-row kernel.
+      32 heads, token stride 12352 (the qwen4_35b_a3b_bf16 target, tp1, with
+        `direct_launch`; cells in the test): 2 and 4 tokens (MTP and MTP-3
+        verify of one request) on the 4-row kernel with PDL (grids of 16 and
+        32 programs; GB300 has 152 SMs); 128 and 256 tokens (MTP and MTP-3
+        verify of 64 requests) on it without; 1025 and 8192 tokens (32800 and
+        262144 rows, max_num_tokens) on the 8-row kernel. The registered op is
+        bitwise equal to the direct launch at the four verify cells (the pin
+        test), so the call without `direct_launch` holds there too. Driven on
+        sm_103 only.
     A one-token `z` view reports the dense token stride (1536 at 12 heads);
     only token 0 is read, so it computes the same.
     Not certified: fp8 output, the silu gate, the generic fallback kernel,
@@ -186,12 +195,21 @@ class RmsNormGatedTokenMajor(OpWrapper):
     launch (2731 tokens) and its masked last program, which an odd token count
     from 2731 up leaves half full (no 48-head row count does, and the 4-row
     kernel never has one at either width): a prompt's last prefill chunk.
+    At 32 heads (rows a multiple of 32, so no masked last program on either
+    kernel): a one-token prefill, 1024 tokens (the first 8-row launch), and
+    384 to 1023 tokens (12288 to 32767 rows), where the registered op's launch
+    switches to 8-row tiles added in the 4-row order (`_MULTIROW_TALL_MIN_ROWS`);
+    the variant-reuse test checks 1, 1000 and 1023 tokens against the
+    reference there, not as cells.
 
     Numerics: bf16 inside the default tolerance against the fp32 reference.
     Measured on sm_103: at most one bf16 ulp from the bf16-rounded reference,
     on about 1 in 10^5 elements or fewer (none at 1, 4 and 32 tokens).
     Against the unrounded fp32 value the output's relative L2 (1.56e-3 to
     1.66e-3) equals the rounded reference's, and two calls are bitwise equal.
+    At 32 heads: one ulp at most, on none of the elements at 2 tokens, one of
+    16384 at 4 and 0.9e-5 to 1.2e-5 of them from 128 tokens up; relative L2
+    1.652e-3 to 1.665e-3, the rounded reference's.
     fp8 output byte-identical (measured). Nothing loosened.
 
     Hard limits
@@ -200,7 +218,8 @@ class RmsNormGatedTokenMajor(OpWrapper):
       offsets       the multi-row kernel (4 and 8 rows a program) indexes x, z
                     and out in int64; the widest call the envelope makes (8192
                     tokens x 48 heads x 128, z at stride 16480) stays below
-                    2^31 elements on every operand anyway
+                    2^31 elements on every operand anyway; at 32 heads,
+                    8192 tokens span 1.01e8 elements of the 12352-wide `z`
     """
 
     def __call__(

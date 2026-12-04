@@ -90,6 +90,21 @@ _FP8_TP2 = dict(
     direct_launch=True,
 )
 
+#: qwen4_35b_a3b_bf16's GDN epilogue at tp1 (its text_config): 32 value heads of 128, `z` the
+#: column view at 8192 of its 12352-wide fused projection `[qkv 8192 | z 4096 | b 32 | a 32]`.
+#: With `direct_launch`, so the pin test also holds the registered op bitwise equal to it at the
+#: cells below the 8-row threshold.
+_BF16_TP1 = dict(
+    heads=32,
+    width=128,
+    dtype=torch.bfloat16,
+    eps=1e-6,
+    gate_activation="sigmoid",
+    z="in_proj",
+    z_row_stride=12352,
+    direct_launch=True,
+)
+
 #: The shapes each target calls this entry with beyond its own cells, by target directory.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
     "qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default": (
@@ -105,6 +120,19 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             why="fp8 tp2/tep2 prefill at max_num_tokens 8192: 196608 rows on the 8-row kernel",
             spec=dict(tokens=8192, **_FP8_TP2),
         ),
+    ),
+    # Verify steps (`DecodeTarget._gdn_epilogue`) run 2 or 4 rows a request up to the captured
+    # 64 requests; prefill (`PrefillTarget._gdn_epilogue`) up to max_num_tokens 8192.
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1": tuple(
+        Cell(why=f"qwen4_35b bf16 32h z@12352, {why}", spec=dict(tokens=t, **_BF16_TP1))
+        for t, why in (
+            (2, "2 tokens: MTP verify of one request; 4-row kernel, PDL"),
+            (4, "4 tokens: MTP-3 verify of one request; 4-row kernel, PDL"),
+            (128, "128 tokens: MTP verify of 64 requests; 4-row kernel"),
+            (256, "256 tokens: MTP-3 verify of 64 requests, the largest captured"),
+            (1025, "1025 tokens (32800 rows): prefill past the 8-row threshold"),
+            (8192, "8192 tokens: max_num_tokens prefill, 262144 rows on the 8-row kernel"),
+        )
     ),
 }
 
@@ -171,12 +199,15 @@ def test_direct_launch_is_bitwise_the_registered_op(spec) -> None:
 
 
 @pytest.mark.parametrize(
-    "spec", [_FP8_TP2, op_module._TP4], ids=["24h-8240-fp8-tp2", "12h-4120-tp4"]
+    "spec",
+    [_FP8_TP2, op_module._TP4, _BF16_TP1],
+    ids=["24h-8240-fp8-tp2", "12h-4120-tp4", "32h-12352-qwen4_35b_a3b_bf16-tp1"],
 )
 def test_direct_launch_reuses_the_compiled_variant_across_batches(spec) -> None:
     """After one decode-sized batch, no token count `_direct_launch` takes compiles a new
     variant of the multi-row kernel. One token included: its view gives `z` the dense token
-    stride (3072 or 1536), and 1536 is a multiple of 16 where the projection's 4120 is not."""
+    stride (3072, 1536 or 4096), and 1536 is a multiple of 16 where the projection's 4120 is
+    not."""
     from _torch.helpers import triton_num_compiled
 
     kernel = op_module._layernorm_gated._rms_norm_gated_fwd_multirow_kernel

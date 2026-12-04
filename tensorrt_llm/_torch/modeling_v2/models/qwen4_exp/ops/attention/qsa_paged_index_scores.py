@@ -15,8 +15,7 @@ from tensorrt_llm._torch.attention.backends.sparse.qsa import kernels as _qsa_ke
 from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import (
     triton_qsa_paged_index_scores as _triton_qsa_paged_index_scores,
 )
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.jit_variants import warm_variants
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 
@@ -818,7 +817,7 @@ class QsaPagedIndexScores(OpWrapper):
     Returns a fresh fp32 `[rows, columns]`; nothing is written in place.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -1218,6 +1217,21 @@ class QsaPagedIndexScores(OpWrapper):
     kernels (the tune's context-sized calls), any other head geometry, compress ratio,
     page size or operand dtype, a context step's mixed request rows on the pool
     layout, the fp8 side-plane stride at a measured pool, and the `-inf` padded mode.
+
+    The qwen4_35b_a3b_bf16 target's calls (`TARGET_CELLS` in the test, run on sm_103):
+    a 64 x 164-page table (1312 columns, max_seq_len 5120) over its trunk plane -- the
+    10 attention layers' index buffers coalesced, page stride 10 x 4096 = 40960, the last
+    layer's plane -- at the stock manager's pools at the gates' KV quotas, 138393 pages
+    without MTP and 123033 under MTP, so the last page lies past 5e9 elements from the
+    plane's base. Decode at 1 row (position 5119) and 64 rows (2052..5119) on the
+    visible-split kernel with `use_pdl` and `wide_split`; MTP3 verify, 64 requests x 4
+    rows to 5123, on the request-group kernel; context steps of one 5120-token prompt and
+    of 5120 + 3072 prompts (8192 rows, max_num_tokens) on the deeper query-tile launch.
+    At most 1.91e-6 against the reference (scores to 11.0), relative L2 below 7.1e-8; the
+    decode and verify cells also replay bitwise under capture. Not certified for it: the
+    MTP depth-1 verify (64 x 2 rows), the MTP draft layer's own plane (dense, page stride
+    4096: 191488 pages at the draft manager's quota), and a mixed step's generation rows
+    at the eager context site.
     """
 
     def __call__(

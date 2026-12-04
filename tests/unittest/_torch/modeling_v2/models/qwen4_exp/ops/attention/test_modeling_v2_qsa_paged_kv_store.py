@@ -10,14 +10,18 @@ shows. A cell's pool is one of two:
 
 - a contiguous `[pages, 2, Hkv, tpb, D]` pool, compared whole;
 - with `pool="engine"`, the stock cache manager's layout at an engine's measured page count:
-  every attention layer's K and V planes in one page (24 role pages), the views at layer 47's
-  planes. At ~257k pages that spans ~100 GB, so it is a reserved virtual range with physical
-  memory mapped under the pages the rows touch only (`_EnginePool`); the pool's last page is
-  always one of them. The reference runs on a dense copy of those pages, and every other mapped
-  byte is checked unchanged.
+  every attention layer's K and V planes in one page (`role_pages`: 24 at 12 attention layers,
+  20 at 10), the views at the last layer's planes. At ~100k+ pages that spans ~100 GB, so it is
+  a reserved virtual range with physical memory mapped under the pages the rows touch only
+  (`_EnginePool`); the pool's last page is always one of them. The reference runs on a dense
+  copy of those pages, and every other mapped byte is checked unchanged.
 
-Beyond the cells: graph replay at the 32 MTP7 verify blocks and at 128 tep4 decode rows over
-the engine pool, and the contiguity guard on the row metadata.
+`TARGET_CELLS` holds the calls of the targets whose checkpoint geometry differs from the
+entry's own cells.
+
+Beyond the cells: graph replay at the 32 MTP7 verify blocks, and over an engine pool at 128
+tep4 decode rows and at qwen4_35b_a3b_bf16's 64 MTP3 verify blocks; the contiguity guard on the
+row metadata.
 """
 
 import zlib
@@ -26,14 +30,94 @@ import cuda.bindings.driver as cuda_drv
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_kv_store import (  # noqa: E501
     qsa_paged_kv_store as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "qsa_paged_kv_store requires a CUDA device"
+
+#: qwen4_35b_a3b_bf16 at tp1 (text_config: 16 q / 2 kv heads of 256, 10 full-attention layers),
+#: over the stock `Qwen4ExpHybridCacheManager` at the gates' options (bf16 K/V, tokens_per_block
+#: 32, max_seq_len 5120, max_batch_size 64, max_num_tokens 8192). k and v are heads 16-17 and
+#: 18-19 of the fused projection row `[q 16 | k 2 | v 2 | gate 16 | index 768 columns]` (row
+#: stride 9984). A page holds the K and V planes of all 10 attention layers (20 role pages, page
+#: stride 327680 elements); layer 39's views are the page's last planes (`layer_slot` 9). The
+#: table is the engine's `qsa_block_table`: `max_num_sequences` 64 by `max_blocks_per_seq` 164.
+_QWEN4_35B = dict(
+    hkv=2,
+    head_dim=256,
+    heads_q=16,
+    row_pad_heads=19,
+    row_stride=9984,
+    tokens_per_block=32,
+    slots=64,
+    width=164,
+    row_dtype=torch.bfloat16,
+    cache_dtype=torch.bfloat16,
+    request_dtype=torch.int32,
+    position_dtype=torch.int64,
+    hole=None,
+    pool="engine",
+    role_pages=20,
+    layer_slot=9,
+)
+
+#: Trunk K/V pages of the stock manager at the gates' device quotas, measured by building it at
+#: the core engine's `max_gpu_total_bytes` (150.14 GiB) and at the MTP engine's trunk share
+#: (135.07 GiB, depth 1), the figures their accuracy-gate logs print.
+PAGES_QWEN4_35B_CORE = 138393
+PAGES_QWEN4_35B_MTP = 123033
+
+
+def _qwen4_35b(segments, pages: int) -> dict:
+    """One of qwen4_35b_a3b_bf16's calls: `segments` is `(first position, rows)` per request."""
+    rows = sum(n for _, n in segments)
+    return {**_QWEN4_35B, "segments": segments, "pages": pages, "rows": rows}
+
+
+#: 64 decode rows, one a request: page-aligned, mid-page, page-crossing and the last position
+#: `max_seq_len` 5120 admits, then a stride-331 walk over the rest.
+_QWEN4_35B_DECODE_64 = ((0, 1), (31, 1), (32, 1), (5119, 1)) + tuple(
+    ((i * 331 + 45) % 5120, 1) for i in range(60)
+)
+
+#: 64 MTP3 verify blocks of 4 rows (256), the last ending at position 5119; starts at every
+#: offset in a page, so the blocks starting at 29..31 straddle two pages.
+_QWEN4_35B_MTP3_64 = tuple(((29 + 79 * i) % 5112, 4) for i in range(63)) + ((5116, 4),)
+
+# The calls each target makes, by target directory under `models/`. The entry's own `CELLS` are
+# the 24 q-head (row stride 14080) and tp4 (4352) layouts.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1": (
+        Cell(
+            why="qwen4_35b decode, 1 row at position 5119: hkv 2 off the 9984-wide row into "
+            "the core engine's 138393-page bf16 pool",
+            spec=_qwen4_35b(((5119, 1),), PAGES_QWEN4_35B_CORE),
+        ),
+        Cell(
+            why="qwen4_35b decode, 64 rows (the largest captured batch): aligned, mid and "
+            "page-crossing, to position 5119",
+            spec=_qwen4_35b(_QWEN4_35B_DECODE_64, PAGES_QWEN4_35B_CORE),
+        ),
+        Cell(
+            why="qwen4_35b mtp3 verify, 64 requests x 4 rows (256), blocks straddling pages, "
+            "into the MTP engine's 123033-page trunk pool",
+            spec=_qwen4_35b(_QWEN4_35B_MTP3_64, PAGES_QWEN4_35B_MTP),
+        ),
+        Cell(
+            why="qwen4_35b context, 8192 rows (max_num_tokens, the envelope's largest row): "
+            "prompts 0..5119 and 0..3071",
+            spec=_qwen4_35b(((0, 5120), (0, 3072)), PAGES_QWEN4_35B_CORE),
+        ),
+    ),
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
 
 
 def _compare(out, ref) -> None:
@@ -276,7 +360,7 @@ def _assert_reaches_past_int32(pool: _EnginePool) -> None:
     assert top * pool.k.stride(0) >= 2**32, top * pool.k.stride(0)
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811
     certifying(op)
     args, pool = _build(cell.spec, seed=zlib.crc32(cell.why.encode()))
@@ -322,8 +406,16 @@ def _decode_args(seed: int, **overrides):
 _MTP7_32 = next(c.spec for c in op.CELLS if c.why.startswith("fp8 decode MTP7: 32 requests"))
 _MTP7_BATCH = {key: _MTP7_32[key] for key in ("segments", "pages", "slots")}
 
-#: The tep4 decode cell of 128 rows, over its engine pool.
-_TEP4_128 = next(c.spec for c in op.CELLS if c.why.startswith("tep4 decode, 128 rows"))
+#: The engine-pool sites replayed from a graph: the tep4 decode cell of 128 rows, and
+#: qwen4_35b_a3b_bf16's 64 MTP3 verify blocks.
+_GRAPHED_ENGINE_SITES = {
+    "tep4 decode 128 rows": next(
+        c.spec for c in op.CELLS if c.why.startswith("tep4 decode, 128 rows")
+    ),
+    "qwen4_35b mtp3 verify 64x4 rows": next(
+        c.spec for c in CELLS if c.why.startswith("qwen4_35b mtp3 verify")
+    ),
+}
 
 
 def test_cuda_graph_replay_follows_updated_positions() -> None:
@@ -352,11 +444,13 @@ def test_cuda_graph_replay_follows_updated_positions() -> None:
     _compare((args["k_cache"], args["v_cache"]), ref)
 
 
-def test_cuda_graph_replay_on_the_tep4_engine_pool() -> None:
-    """The tep4 decode site as the engine captures it: 128 rows of one KV head into a
-    257109-page pool. Captured with every row on its page's first slot, replayed after the
-    real positions are written into the same buffer."""
-    args, pool = _build(_TEP4_128, seed=11)
+@pytest.mark.parametrize("site", list(_GRAPHED_ENGINE_SITES))
+def test_cuda_graph_replay_on_an_engine_pool(site) -> None:
+    """A decode site as the engine captures it over its own pool: tep4's 128 rows of one KV
+    head into 257109 pages, and qwen4_35b_a3b_bf16's 64 x 4 verify rows of two KV heads into
+    123033 pages. Captured with every row on its page's first slot, replayed after the real
+    positions are written into the same buffer."""
+    args, pool = _build(_GRAPHED_ENGINE_SITES[site], seed=11)
     try:
         positions = args["logical_positions"]
         saved = positions.clone()

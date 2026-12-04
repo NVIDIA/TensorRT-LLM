@@ -17,8 +17,7 @@ from typing import Optional, Union
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modules.mamba.causal_conv1d_triton import (
     causal_conv1d_update as _causal_conv1d_triton_update,
 )
@@ -113,7 +112,7 @@ class CausalConv1dTritonUpdate(OpWrapper):
     in place and not returned.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # spec keys: dim, x_row_stride (default 16480), batch, seqlen, pool_slots,
     # pool_layers (the pool the last layer's view of a page this many layers
@@ -208,6 +207,23 @@ class CausalConv1dTritonUpdate(OpWrapper):
     reference, and no other layer's conv page or snapshots, nor x's buffer,
     is written.
 
+    qwen4_35b_a3b_bf16__sm_103__tp1 (the test's `TARGET_CELLS`): the same
+    verify call at its own geometry, 16 key / 32 value heads of 128, so `x` is
+    the `[n, 8192, p]` view of the q|k|v columns of its `[n * p, 12352]`
+    `[q|k|v | z | b | a]` projection (strides `(p * 12352, 1, 12352)`); the
+    pool is the last layer's view of the stock conv page, all 30 GDN layers'
+    `[8192, 3]` states a slot (strides `(737280, 3, 1)`), at the 1577 slots
+    the MTP engine binds at max_batch_size 64, max_seq_len 5120 and
+    max_num_tokens 8192; the snapshots go to a layer's `[64, p, 8192, 3]`
+    view of `GDNReplayState`'s `[30, max_batch_size, p, 8192, 3]` buffer with
+    `intermediate_state_indices = arange(n)`. Certified at 1 and 64 rows
+    (max_batch_size) x 2 tokens (MTP, draft length 1) and x 4 tokens (MTP3),
+    and at 64 x 4 (256 rows, its envelope's largest verify step) with
+    `launch_dependent_kernels` too. The result differs from the reference by
+    one bf16 ulp in at most 11 of 2.1 M elements (relative L2 <= 1.7e-5),
+    within torch's default band; the pool, the page's other 29 layers and the
+    snapshots are bitwise the reference. Those cells ran on sm_103 only.
+
     The kernel is Triton, JIT-compiled at the first call; the cells ran that
     path on sm_103 and sm_107. The x strides, the seqlen and the snapshot strides are
     `tl.constexpr`, so each (p, row stride) the target sends is its own
@@ -215,7 +231,13 @@ class CausalConv1dTritonUpdate(OpWrapper):
 
     Not certified: a contiguous `x`, other seqlens, pad-sentinel rows (the
     target never sends one), a dep4 rank (10240 channels at row stride 16480
-    over its 850-slot page) and tp4 (no MTP member). The tep4 slot count is
+    over its 850-slot page) and tp4 (no MTP member). For qwen4_35b_a3b_bf16:
+    sm_107, batches 2..63 (the kernel's per-row arithmetic does not depend
+    on the row count; the grid's first axis is the row), MTP3's own slot
+    count (not measured; the pool's slot count is a `tl.constexpr`, so each
+    pool size is its own compile of the same code), and CUDA-graph padding
+    rows, which repeat the padding dummy's one slot (a race on that slot; not
+    driven). The tep4 slot count is
     memory-derived and was not measured on an MTP-config engine; the kernel
     addresses a slot by its index alone, so the pool's size does not change
     the path.

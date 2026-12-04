@@ -5,9 +5,11 @@
 On the GPUs in `archs.SERVED`, Qwen3.8-Flash-Next-NVFP4 lands on
 `qwen3_8_flash_next_nvfp4__sm_10x__default` and Qwen3.8-Flash-Next-FP8 (FP8_BLOCK_SCALES) on
 `qwen3_8_flash_next_fp8__sm_10x__default`, at one of the layouts in `_LAYOUTS` or, across nodes,
-at dep8, each with one-model MTP-Eagle or no speculative
-decoding. The target's `check_deployment` then declines the checkpoints and engine choices it
-does not run, so `auto` falls back to the built-in implementation instead of failing in the build.
+at dep8, each with one-model MTP-Eagle or no speculative decoding. A checkpoint whose weights
+carry no quantization (BF16) lands on `qwen4_35b_a3b_bf16__sm_103__tp1`, which runs
+Qwen4-35B-A3B at tp1 on sm_103. The target's `check_deployment` then declines the checkpoints
+and engine choices it does not run, so `auto` falls back to the built-in implementation instead
+of failing in the build.
 """
 
 from __future__ import annotations
@@ -74,7 +76,7 @@ def route(
 ) -> type:
     """Return the target class for this deployment, or raise ``NoTarget`` saying why none fits."""
     mapping, spec = model_config.mapping, model_config.spec_config
-    fp8 = getattr(model_config.quant_config, "quant_algo", None) == QuantAlgo.FP8_BLOCK_SCALES
+    quant_algo = getattr(model_config.quant_config, "quant_algo", None)
     member = layout(mapping)
     if not archs.served(compute_capability) or member is None:
         raise NoTarget(
@@ -91,7 +93,34 @@ def route(
             f"speculative decoding {spec.spec_dec_mode.name}; the target runs one-model "
             "MTP-Eagle or no speculative decoding"
         )
-    if fp8:
+    if quant_algo is None:
+        from .qwen4_35b_a3b_bf16__sm_103__tp1.modeling import ModelingV2Qwen435bA3bBf16Sm103Tp1
+
+        try:
+            ModelingV2Qwen435bA3bBf16Sm103Tp1.check_deployment(
+                model_config, llm_args, member, compute_capability
+            )
+            return ModelingV2Qwen435bA3bBf16Sm103Tp1
+        except NoTarget as bf16:
+            # The BF16 target runs its one tuned deployment; the family's FP8 target also runs
+            # the unquantized Qwen4-35B-A3B weights, with the features that one declines. Only
+            # that checkpoint: another one the BF16 target refuses falls back.
+            ModelingV2Qwen435bA3bBf16Sm103Tp1.check_checkpoint(model_config)
+            from .qwen3_8_flash_next_fp8__sm_10x__default.modeling import (
+                ModelingV2Qwen38FlashNextFp8Sm10xDefault,
+            )
+
+            try:
+                ModelingV2Qwen38FlashNextFp8Sm10xDefault.check_deployment(
+                    model_config, llm_args, member
+                )
+            except NoTarget as general:
+                raise NoTarget(
+                    f"{bf16}; the qwen4_exp FP8 target, which also runs unquantized "
+                    f"Qwen4-35B-A3B weights: {general}"
+                ) from None
+            return ModelingV2Qwen38FlashNextFp8Sm10xDefault
+    if quant_algo == QuantAlgo.FP8_BLOCK_SCALES:
         from .qwen3_8_flash_next_fp8__sm_10x__default.modeling import (
             ModelingV2Qwen38FlashNextFp8Sm10xDefault,
         )

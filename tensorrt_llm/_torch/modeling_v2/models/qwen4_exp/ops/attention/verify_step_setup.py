@@ -24,8 +24,7 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_rollback_planes import ROW
 
 #: Rows a program covers.
@@ -121,7 +120,7 @@ class VerifyStepSetup(OpWrapper):
     planes are the caller's.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="MTP3, one request, 12 planes", spec=dict(batch=1, p=4, planes=12)),
         Cell(why="MTP3, 32 requests, 12 planes", spec=dict(batch=32, p=4, planes=12)),
@@ -132,6 +131,21 @@ class VerifyStepSetup(OpWrapper):
     captured preprocessing corrected positions and lengths and before the trunk.
     Preconditions: `position_ids` reshapes to `[3, T]` with unit last stride; at most
     `_BLOCK_S - 1` requests.
+
+    Triton, JIT-compiled at first call for the running device. Addressing is 64-bit: pages,
+    page strides and the plane-major output offset are int64.
+
+    qwen4_35b_a3b_bf16__sm_103__tp1 (the test's `TARGET_CELLS`): MTP verify 1 x 2 and 64 x 2
+    rows, MTP3 verify 1 x 4 and 64 x 4 rows (256, the envelope's largest), its 10 trunk index
+    planes as the stock manager lays them out under the MTP engine (one coalesced pool, page
+    stride 40960, 123033 pages), a 164-column block table, positions sliced from the engine's
+    `[3, 1, 8192]` int32 buffer. Each cell reads the pool's first and last page (5.04e9
+    elements past a plane's base) and the table's last column. A CUDA graph captured at
+    64 x 2 and 64 x 4 replays fresh steps. Those cells ran on sm_103 only.
+
+    Not certified: batches 2..63 (the launch's row blocks differ only in count), the MTP3
+    engine's own page count (the depth-1 trunk's stands in), other memory budgets' page counts,
+    and the MTP draft layer's plane (not among the planes this call gathers).
     """
 
     def __call__(
@@ -186,8 +200,38 @@ class VerifyStepSetup(OpWrapper):
             )
         return pos3, cu_seqlens, slots_out, pages, within, index_old
 
-    def reference(self, *args):
-        raise NotImplementedError("test_modeling_v2_verify_step_setup compares the composed ops")
+    def reference(
+        self,
+        position_ids,
+        seq_lens,
+        slots,
+        request_indices,
+        logical_positions,
+        block_table,
+        tokens_per_block: int,
+        planes,
+        num_planes: int,
+    ):
+        """The six outputs as the class docstring states them, in torch indexing: copies, an
+        integer cumsum and floor division, so exact.
+
+        Takes the planes themselves where `__call__` takes `plane_table(planes)` (`plane_ptrs`,
+        `plane_strides`): torch cannot dereference the raw base addresses the kernel is
+        handed, so the reference reads the tensors the table was built from.
+        """
+        pos2 = torch.reshape(position_ids, [3, -1])
+        rows = pos2.shape[1]
+        pos3 = torch.empty([3, rows], dtype=torch.int32, device=pos2.device)
+        pos3.copy_(pos2)
+        cu_seqlens = torch.zeros(seq_lens.shape[0] + 1, dtype=torch.int64, device=pos2.device)
+        cu_seqlens[1:] = torch.cumsum(seq_lens.to(torch.int64), 0)
+        positions = logical_positions[:rows].to(torch.int64)
+        request = request_indices[:rows].to(torch.int64)
+        column = torch.div(positions, tokens_per_block, rounding_mode="floor")
+        pages = block_table[request, column].to(torch.int64)
+        within = torch.remainder(positions, tokens_per_block)
+        index_old = torch.stack([t[pages, within].reshape(rows, ROW) for t in planes[:num_planes]])
+        return pos3, cu_seqlens, slots.to(torch.int64), pages, within, index_old
 
     def is_valid(
         self,

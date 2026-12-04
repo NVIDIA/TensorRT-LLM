@@ -7,8 +7,7 @@ from __future__ import annotations
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 #: The hyper-connection residual: hc_count 4 streams of hidden 2560, row stride 10240.
 _STREAM = dict(row_width=10240, dtype=torch.bfloat16, eps=1e-6)
@@ -27,7 +26,7 @@ class FlashinferGemmaRmsnorm(OpWrapper):
     plain-`w` form is `flashinfer_rmsnorm`.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # The target's grouped norm is one call per 2560-wide stream of the
     # 10240-wide residual, each a column slice at row stride 10240 -- that, not
@@ -76,7 +75,8 @@ class FlashinferGemmaRmsnorm(OpWrapper):
     `x` (`weight_bias=1.0`) at hidden 2560: a stream slice at the residual's
     10240 row stride (33, 128, 1024, 2048 and 8192 rows; a strided view selects
     the strided kernel variant), one stream row, and a contiguous `[4, 2560]`
-    (MTP `pre_e_norm`).
+    (MTP `pre_e_norm`); for qwen4_35b_a3b_bf16, contiguous `[T, 2048]` and
+    `[T, 8192]` (below).
 
     One row of a stream is contiguous to torch (a size-1 dim ignores its
     stride), so it takes the compact kernel, compiled for 128-byte aligned
@@ -87,10 +87,28 @@ class FlashinferGemmaRmsnorm(OpWrapper):
     another base pointer; probed once at 128 rows within the default
     tolerance, they are not cells.
 
-    Not certified: other widths, the 3-D per-head kernel (`qk_rmsnorm_cute`)
-    and fp16/fp32 operands. The CUDA-JIT fallback (`FLASHINFER_USE_CUDA_NORM=1`,
-    or a DSL that cannot target the device) is a different implementation and
-    is not certified. PDL (`TRTLLM_ENABLE_PDL`, default on) changes scheduling,
+    qwen4_35b_a3b_bf16__sm_103__tp1 (the test's `TARGET_CELLS`, sm_103 only):
+    the MTP front end's contiguous bf16 rows at eps 1e-6, the compact kernel
+    compiled for H 2048 and H 8192 -- `pre_fc_norm_embedding` over `[T, 2048]`
+    at 1, 256 and 8192 rows, and `pre_fc_norm_hidden` as one norm over the
+    whole `[T, 4 x 2048]` residual (the built-in's semantics, not one norm per
+    stream) at 1, 128, 256 and 8192 rows; a graph captured at 256 rows of each
+    width replays bitwise equal to the eager call (the test holds this).
+    Against the reference on N(0, 1) inputs, default tolerance: bitwise at 1,
+    128 and 256 rows of 2048 and at one row of 8192; elsewhere the worst element
+    is one bf16 ulp of its own magnitude (at most half an ulp of its row's
+    largest), on at most 238 of 67,108,864 elements (8192 x 8192), relative L2
+    at most 1.1e-5. Inputs scaled by 50 stay within relative L2 1.3e-5. Against
+    a plain-`w` reference the output is 3.17 to 5.61 away. At 8192 rows `T * H`
+    is 6.7e7, far below the 2^31 switch to the strided kernel (262144 rows of
+    8192, 1048576 of 2048).
+
+    Not certified: widths other than 2048, 2560 and 8192 (2048 and 8192 only
+    contiguous, 2560 contiguous and as a stream slice), the 3-D per-head kernel
+    (`qk_rmsnorm_cute`) and fp16/fp32 operands; widths 2048 and 8192 on
+    sm_107. The CUDA-JIT fallback (`FLASHINFER_USE_CUDA_NORM=1`, or a DSL that
+    cannot target the device) is a different implementation and is not
+    certified. PDL (`TRTLLM_ENABLE_PDL`, default on) changes scheduling,
     not results. A CUDA graph captured at the 128-row stream slice replays
     bitwise equal to the eager call (the test holds this).
 

@@ -5,7 +5,7 @@ the rank-`R` bottleneck and the block-injection weights, from the first
 projection's fp32 logits, in one Triton row kernel.
 
 Called by the qwen4_exp target (`qwen3_8_flash_next_nvfp4__sm_10x__default`) at every
-layout.
+layout, and by `qwen4_35b_a3b_bf16__sm_103__tp1` (rank 256) at every hyper-connection mixer.
 """
 
 from __future__ import annotations
@@ -17,8 +17,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 
 @triton.jit
@@ -64,7 +63,7 @@ class Qwen4ExpHcLowrankAct(OpWrapper):
     `inject` is `None` exactly when `with_inject` is False.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # spec: rows, inject (True), hc_count (4), rank (320), logits_width (384), dtype (bf16),
     # capture (False: eager; True: replayed from a captured CUDA graph over two steps' logits).
@@ -138,11 +137,27 @@ class Qwen4ExpHcLowrankAct(OpWrapper):
     Against the float64 reference: bitwise at 1, 32 and 128 rows; at 1024 and
     8192 rows at most 0.99 ulp on a few `low` elements, relative L2 <= 1.6e-5.
 
-    Not certified: zero rows; rows past 8192; hc_count other than 4; rank
-    other than 320; float16 outputs. The kernel has no row-count switch, so row
-    counts between the cells take the same path, and the logits width enters
-    only as the row stride. Not driven under capture: the form without the
-    injection, and the other captured batches.
+    qwen4_35b_a3b_bf16__sm_103__tp1 (the test's `TARGET_CELLS`, sm_103 only):
+    rank 256 + 4 injection logits, 260 live columns of a 320-wide fp32 row
+    (BLOCK 256, no masked tail), bf16 outputs, at 1, 64, 256 and 8192 rows with
+    the injection, 1 and 8192 rows without it, and 64 rows replayed from a
+    captured graph. Against the float64 reference on N(0, 20^2) logits (up to
+    |102|), `low` elements off by one rounding (at most 0.95 of the test's ulp):
+    none at 1, 64 and 256 rows; 1 of 16,384 in the captured 64-row cell
+    (relative L2 6.9e-5); at 8192 rows 18 (23 without the injection) of
+    2,097,152 (relative L2 1.9e-5 and 7.9e-6). `inject` bitwise in every cell.
+    The `is_valid` guards' hazards are measured at this geometry: a column
+    stride of two is read as dense, and a 258-wide row reads its last two
+    injection logits from the next row, both without an error.
+
+    Not certified: zero rows; rows past 8192; hc_count other than 4; ranks
+    other than 256 and 320; float16 outputs; sm_107 at rank 256. The kernel
+    has no row-count switch, so row counts between the cells take the same
+    path, and the logits width enters only as the row stride; Triton
+    specializes that stride on divisibility by 16, so a row of only the 260
+    live columns (stride 260) compiles another variant, not driven. Not driven
+    under capture: the form without the injection, and the other captured
+    batches.
     """
 
     def __call__(

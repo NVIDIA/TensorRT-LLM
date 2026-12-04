@@ -10,6 +10,11 @@ import transformers
 
 from tensorrt_llm._utils import str_dtype_to_torch
 from tensorrt_llm.checkpoint_format import CheckpointFormat
+# Checkpoints that publish an architecture under another name are read as the
+# canonical one (see the module).
+from tensorrt_llm.inputs.model_type_aliases import (ARCHITECTURE_ALIASES,
+                                                    MODEL_TYPE_ALIASES,
+                                                    canonical_model_type)
 from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
                                           SparseAttentionConfig,
                                           is_speculators_dspark_config,
@@ -494,6 +499,41 @@ def is_qwen3_hybrid(config):
     cache-manager routing (MambaHybridCacheManager) and layer-type derivation.
     """
     return is_qwen3_next(config) or is_qwen3_5(config)
+
+
+def canonicalize_config_dict(config_dict: dict) -> dict:
+    """Rename aliased model types and architectures, nested configs included.
+
+    Returns `config_dict` itself when nothing is aliased, otherwise a copy.
+    """
+
+    def aliased(section: dict) -> bool:
+        architectures = section.get("architectures")
+        return (section.get("model_type") in MODEL_TYPE_ALIASES
+                or (isinstance(architectures, list)
+                    and any(a in ARCHITECTURE_ALIASES for a in architectures)))
+
+    def rename(section: dict) -> dict:
+        section = dict(section)
+        if section.get("model_type") in MODEL_TYPE_ALIASES:
+            section["model_type"] = MODEL_TYPE_ALIASES[section["model_type"]]
+        architectures = section.get("architectures")
+        if isinstance(architectures, list):
+            section["architectures"] = [
+                ARCHITECTURE_ALIASES.get(a, a) for a in architectures
+            ]
+        return section
+
+    nested = ("text_config", "vision_config")
+    if not aliased(config_dict) and not any(
+            isinstance(config_dict.get(key), dict) and aliased(config_dict[key])
+            for key in nested):
+        return config_dict
+    canonical = rename(config_dict)
+    for key in nested:
+        if isinstance(canonical.get(key), dict):
+            canonical[key] = rename(canonical[key])
+    return canonical
 
 
 def is_qwen4_exp(config: transformers.PretrainedConfig) -> bool:
@@ -1103,6 +1143,7 @@ def load_pretrained_config(model_name_or_path: str,
 
     config_dict, _ = transformers.PretrainedConfig.get_config_dict(
         model_name_or_path, **kwargs)
+    config_dict = canonicalize_config_dict(config_dict)
     model_type = config_dict.get("model_type")
     architectures = config_dict.get("architectures") or []
     model_kwargs = kwargs.get("model_kwargs") or {}

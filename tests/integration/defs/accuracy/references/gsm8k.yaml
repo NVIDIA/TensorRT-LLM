@@ -719,3 +719,13 @@ zai-org/GLM-5.3-Flash:
     kv_cache_quant_algo: FP8
     spec_dec_algo: MTP
     accuracy: 92.87
+Qwen/Qwen4-35B-A3B:
+  # Release checkpoints, measured on the built-in implementation (modeling_v2 off): TP1 on GB300,
+  # trtllm-eval's default few-shot protocol, 1319 questions. BF16 as stored:
+  - accuracy: 85.63
+  # One-model MTP at draft depth 3.
+  - spec_dec_algo: MTP
+    accuracy: 86.88
+  # The FP8 checkpoint: block-wise FP8 routed experts and PLE table, the rest BF16.
+  - quant_algo: FP8_BLOCK_SCALES
+    accuracy: 86.43

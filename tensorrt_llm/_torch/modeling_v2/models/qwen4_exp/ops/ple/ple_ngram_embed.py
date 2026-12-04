@@ -30,8 +30,7 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.embedding.ngram_hash import ngram_hash
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.jit_variants import warm_variants
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ngram_token_history import (
@@ -340,7 +339,7 @@ class PleNgramEmbed(OpWrapper):
     publish. The key/value projections that consume the result are the caller's.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # spec: lengths (rows per sequence), pool_slots (default num_seqs + 2),
     # carries (None -> the argument is None), max_rows (default max(lengths)),
@@ -450,6 +449,18 @@ class PleNgramEmbed(OpWrapper):
     member reserves its own pool, not counted here. CUDA-graph replay
     is certified at 16 x 1 rows over 461 slots and at 128 x 1 and 128 x 8
     rows over 1874 slots.
+
+    The qwen4_35b_a3b_bf16 target (sm_103, tp1; its cells are the test's
+    `TARGET_CELLS`) passes its checkpoint's own table: bf16 `[160003584, 128]`
+    over 16 head vocabularies of about 1e7 rows, with a bf16 scale of 1.0, so
+    the output is the gathered rows bitwise. At the 69-slot n-gram pool the
+    stock manager allocates at max_batch_size 64, on the full-height table:
+    decode 1 x 1 and 64 x 1, MTP verify 64 x 2 and 64 x 4 (per-sequence path),
+    one fresh 5120-token context and an 8192-row step of 2 fresh contexts +
+    62 decode rows (packed-row form), all on a host-resident table (pageable
+    host pages registered and mapped for the device), and 64 x 1 decode on a
+    device-resident one; CUDA-graph replay at 64 x 1 and 64 x 4 rows. Driven
+    on sm_103 only.
 
     The kernels are Triton, JIT-compiled on first call for the running
     device: every cell above ran that path on sm_103 and sm_107. The host-resident

@@ -9,7 +9,11 @@ operands and the per-manager pool views; `PrefillTarget` (any batch with context
 `DecodeTarget` (generation only) run a step over it.
 
 The checkpoint is block FP8 (`FP8_BLOCK_SCALES`): only the routed experts are quantized (e4m3,
-one scale per 128x128 weight block); everything else is bf16 (`weights.py`). Per rank:
+one scale per 128x128 weight block); everything else is bf16 (`weights.py`). The target also
+serves the unquantized (BF16) Qwen4-35B-A3B checkpoint at tp1 on sm_103 (`Core.bf16_experts`):
+its routed experts run the trtllm-gen BF16 runner (`ops/moe/bf16_moe_runner`) on the bf16 rows
+where the FP8 checkpoint's run the FP8 runner on 1x128 e4m3 rows, and its n-gram table is bf16;
+every other path is the same. Per rank:
 
 * **Attention and Gated-DeltaNet heads** are split over attention TP `t` (1 at tp1 and under
   attention DP; `weights.rank_dims`, `pool.pool_geometry`): 24 / t q heads, 16 / t GDN key and
@@ -182,6 +186,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_first_
     BK as _HC_RESCALE_BK,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_first_rescale_tc import (
+    NCOL as _HC_RESCALE_NCOL,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_first_rescale_tc import (
     _pick_split as _hc_rescale_split,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_first_rescale_tc import (
@@ -263,6 +270,9 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 from .. import ple_host_table as _ple_host
+from ..ops.ssm.fused_recurrent_gated_delta_rule_cached_replay_update import (
+    fused_recurrent_gated_delta_rule_cached_replay_update,
+)
 from . import pool as _pool
 from . import vision as _vision
 from . import weights as _weights
@@ -275,6 +285,7 @@ from .ops.attention.qsa_index_scores_groups_cute__decode import (
 )
 from .ops.attention.qsa_index_scores_groups_cute__decode import serves as _index_groups_cute_serves
 from .ops.attention.qsa_index_split_plan__decode import index_split_plan
+from .ops.attention.qsa_nvfp4_pages_to_bf16__prefill import qsa_nvfp4_pages_to_bf16
 from .ops.attention.qsa_paged_index_store import qsa_paged_index_store
 from .ops.attention.qsa_paged_kv_store import qsa_paged_kv_store
 from .ops.attention.qsa_paged_sparse_gqa import qsa_paged_sparse_gqa
@@ -302,6 +313,7 @@ from .ops.comm.moe_a2a__dp_dispatch_combine import build_strategy as _build_moe_
 from .ops.comm.moe_a2a__dp_dispatch_combine import moe_a2a_combine, moe_a2a_dispatch
 from .ops.embedding.embed_rows__decode import embed_rows
 from .ops.gemm.low_m_bf16_mm__decode import low_m_bf16_mm
+from .ops.hc.qwen4_exp_hc_decode_rows_tc__decode import GEOMETRIES as _HC_ROWS_TC_GEOMETRIES
 from .ops.hc.qwen4_exp_hc_decode_rows_tc__decode import MAX_ROWS as _HC_ROWS_TC_ROWS
 from .ops.hc.qwen4_exp_hc_decode_rows_tc__decode import (
     qwen4_exp_hc_decode_rows_first,
@@ -310,12 +322,14 @@ from .ops.hc.qwen4_exp_hc_decode_rows_tc__decode import (
 from .ops.hc.qwen4_exp_hc_decode_tc_first__decode import MAX_ROWS as _HC_TC_FIRST_ROWS
 from .ops.hc.qwen4_exp_hc_decode_tc_first__decode import precompile as hc_tc_first_precompile
 from .ops.hc.qwen4_exp_hc_decode_tc_first__decode import qwen4_exp_hc_decode_tc_first
+from .ops.moe.bf16_moe_runner import bf16_moe_runner
 from .ops.moe.fp8_block_scale_moe_runner import (
     fp8_block_scale_moe_front,
     fp8_block_scale_moe_runner,
 )
 from .ops.moe.moe_front_router_quant__decode import MAX_ROWS as _MOE_FRONT_ROWS
 from .ops.moe.moe_front_router_quant__decode import moe_front_router_quant
+from .ops.moe.moe_prefill_grouped__prefill import GEOMETRIES as _MOE_PREFILL_GROUPED_GEOMETRIES
 from .ops.moe.moe_prefill_grouped__prefill import (
     moe_prefill_grouped,
     prefill_grouped_ready,
@@ -352,11 +366,30 @@ _TRUNK_MOE_BACKENDS = ("AUTO", "TRTLLM")
 
 # The engine's resolved quantization of the one checkpoint this target loads.
 _QUANT_ALGO = QuantAlgo.FP8_BLOCK_SCALES
+#: MTP fields the unquantized checkpoint is served with at their defaults only, as the BF16
+#: target `qwen4_35b_a3b_bf16__sm_103__tp1` declines them (its `_SPEC_FIELDS_AT_DEFAULT`; the
+#: runtime draft-length fields are declined for both checkpoints below).
+_UNQUANTIZED_SPEC_FIELDS_AT_DEFAULT = (
+    "use_rejection_sampling",
+    "allow_advanced_sampling",
+    "use_relaxed_acceptance_for_thinking",
+    "sa_config",
+    "draft_lm_head_dtype",
+    "draft_moe_dtype",
+    "moe_backend",
+)
 
 # Qwen3.8-Flash-Next's (layers, hidden, experts, attention heads, linear value heads, vocab), and
 # its vision tower's (depth, hidden, heads, merge, out_hidden, num_pos, deepstack_indexes, act).
 _TEXT_SHAPE = (48, 2560, 512, 24, 48, 248320)
 _VISION_SHAPE = (27, 1152, 16, 2, 2560, 2304, (), "gelu_pytorch_tanh")
+# Qwen4-35B-A3B (FP8), the same architecture at a smaller size: everything the target computes is
+# derived from the checkpoint except the decode kernels compiled for Qwen3.8's sizes, which a core of
+# another size leaves to the general paths (`Core.sized_kernels`); the block-major decode MoE and
+# its front end compile for both (`moe_tpb_decode__decode.GEOMETRIES`). Its routing picks the top 8.
+_QWEN4_35B_A3B_SHAPE = (40, 2048, 256, 16, 32, 248320)
+_QWEN4_35B_A3B_VISION_SHAPE = (27, 1152, 16, 2, 2048, 2304, (), "gelu_pytorch_tanh")
+_QWEN4_35B_A3B_TOPK = 8
 
 # The checkpoint's settings that change what it computes without changing a weight's shape,
 # at the values the target implements: a fine-tune of the same shape that changed one would
@@ -396,7 +429,12 @@ _TEXT_SETTINGS = {
 # Rows per request of the widest verify step (`max_draft_len + 1`).
 _MAX_VERIFY_WIDTH = _pool.MAX_VERIFY_WIDTH
 
-_SSM_STATE_DTYPES = _pool.SSM_STATE_DTYPES
+# Recurrent-state cache dtypes the target serves: bf16, and at one rank also the checkpoint's
+# fp32. Every kernel on the state takes either (the FlashInfer prefill, the decode rows kernel,
+# the in-forward tails, the family's Triton cached replay); the CuTe cached replay is bf16 only,
+# so an fp32 state verifies through the Triton replay (`Core.cute_replay`).
+_SSM_STATE_DTYPES = (torch.bfloat16,)
+_ONE_RANK_SSM_STATE_DTYPES = _pool.SSM_STATE_DTYPES
 
 # QSA backend metadata buffers rebuilt every step. Their absence means the engine did not
 # select the QSA metadata and the index plane would never be written.
@@ -573,6 +611,10 @@ _MOE_TPB_MAX_ROWS = min(8, _MOE_TPB_ROWS)
 #: The fold's smallest step: at a 3-row verify the side stream's shared expert mostly hides behind
 #: the routed launch and folding it in costs more.
 _MOE_TPB_SHARED_MIN_ROWS = 5
+#: The same for a core of Qwen4-35B-A3B's size (`sized_kernels` off): its shorter block launch leaves
+#: the side stream's shared expert exposed already at a 4-row (MTP-3, one request) verify, where the
+#: fold is 0.056 ms a step faster at tp4 (2.601 -> 2.545 ms, iteration log, ABAB).
+_MOE_TPB_SHARED_MIN_ROWS_SMALL = 4
 #: Rows per FP8 runner call under attention TP (or at one rank): the runner is certified to 16384
 #: rows (past its last tuning bucket), and one call reads every expert's weights once.
 _MOE_MAX_ROWS_TP = 16384
@@ -670,8 +712,8 @@ _INDEX_SPLIT_MIN_REQUESTS = 16
 #: Rows up to which the split's gather is one Lamport exchange over symmetric memory
 #: (`lamport_allgather__index_split`) instead of NCCL, bitwise the same; it sizes the buffers.
 _INDEX_SPLIT_LAMPORT_ROWS = 768
-# Over an fp8 pool the launch reads its requests' pages widened into a bf16 scratch; a launch
-# whose scratch would pass this many bytes stays on the per-row kernel.
+# Over an fp8 or NVFP4 pool the launch reads its requests' pages widened into a bf16 scratch; a
+# launch whose scratch would pass this many bytes stays on the per-row kernel.
 _FP8_ROWTILE_MAX_SCRATCH = 1 << 30  # capacity: fixed: bounds a per-call scratch allocation
 #: Opt-in switch (`weights.switch`): a context step over an fp8 pool whose pages would widen
 #: past `_FP8_ROWTILE_MAX_SCRATCH` runs one row-tile launch per group of requests that fits
@@ -1021,6 +1063,19 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
 
         self.num_experts = cfg.num_experts
         self.topk = cfg.num_experts_per_tok
+        # The HC rows tensor-core site serves the (hidden, rank) pairs it compiles for: both
+        # checkpoints' (4 streams).
+        self.hc_rows_tc = (
+            cfg.hc_count == 4 and (cfg.hidden_size, cfg.hc_lowrank) in _HC_ROWS_TC_GEOMETRIES
+        )
+        # The decode kernels compiled for Qwen3.8-Flash-Next's sizes (the MoE decode front end)
+        # serve only that shape; a core of another size (Qwen4-35B-A3B) runs the general paths in
+        # their place.
+        self.sized_kernels = (cfg.hidden_size, self.num_experts, self.topk) == (
+            _TEXT_SHAPE[1],
+            _TEXT_SHAPE[2],
+            _TEXT_SETTINGS["num_experts_per_tok"],
+        )
         self.moe_inter = cfg.moe_intermediate_size
         self.shared_inter = cfg.shared_expert_intermediate_size
         requested = model_config.moe_backend_requested.upper()
@@ -1029,10 +1084,26 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             f"this target; the supported requests are {sorted(_TRUNK_MOE_BACKENDS)}"
         )
         quant_algo = getattr(model_config.quant_config, "quant_algo", None)
-        assert quant_algo == _QUANT_ALGO, (
-            f"this target loads the block-FP8 checkpoint ({_QUANT_ALGO}); the engine resolved "
-            f"quant_algo {quant_algo!r}"
+        assert quant_algo in (_QUANT_ALGO, None), (
+            f"this target loads the block-FP8 checkpoint ({_QUANT_ALGO}) or the unquantized "
+            f"Qwen4-35B-A3B one; the engine resolved quant_algo {quant_algo!r}"
         )
+        # The unquantized checkpoint's routed experts and n-gram table are bf16 (`weights.py`).
+        self.bf16_experts = quant_algo is None
+        # The grouped prefill experts (`moe_prefill_grouped`, FP8 block-scale) run the expert
+        # geometries they compile for: both checkpoints' FP8 experts.
+        self.prefill_grouped_geom = (cfg.hidden_size, self.moe_inter, self.topk)
+        self.prefill_grouped = (
+            quant_algo == _QUANT_ALGO
+            and self.prefill_grouped_geom in _MOE_PREFILL_GROUPED_GEOMETRIES
+        )
+        if not self.prefill_grouped:
+            # Without the grouped prefill experts every call is the runner's, at its bound.
+            self.moe_max_rows = _moe_max_rows(
+                self.max_num_tokens,
+                mapping.tp_size if mapping.enable_attention_dp else 1,
+                grouped=False,
+            )
 
         # One-based in the config.
         self.ple_layer = list(cfg.ple_layer_ids)[0] - 1
@@ -1040,7 +1111,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self.ple_dilation = self.ngram_size
         eos = cfg.eos_token_id
         self.eos_token_id = int(eos[0] if isinstance(eos, (list, tuple)) else eos)
-        self.ple_table_dtype = _weights.PLE_TABLE_DTYPE
+        self.ple_table_dtype = torch.bfloat16 if self.bf16_experts else _weights.PLE_TABLE_DTYPE
         # How the table is stored (`ple_host_table`); the storage is `_ple_table_host` after load.
         self.ple_host_mode = _ple_host.host_table_mode()
         self._ple_table_host = None
@@ -1080,6 +1151,11 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self.index_col = self.qkv_width + self.q_width
         self.num_k_heads = d.num_k_heads
         self.num_v_heads = d.num_v_heads
+        # The CuTe cached replay serves the GDN head geometries it compiles for, this rank's share
+        # (both checkpoints' at tp1, tp2 and tp4: three value heads a q/k head on
+        # Qwen3.8-Flash-Next, two on Qwen4-35B-A3B), over a bf16 state (`_bind_step_buffers`
+        # turns it off for an fp32 one); other shares verify through the family's Triton replay.
+        self.cute_replay = (self.num_k_heads, self.num_v_heads) in _GDN_REPLAY_CUTE_GEOMETRIES
         # Read per GDN layer of a verify step (`_gdn_replay_launch`), so settled once.
         self.gdn_replay_ht_tuned = torch.cuda.get_device_capability() in _GDN_REPLAY_HT_GPUS
         self.key_dim = d.key_dim
@@ -1141,13 +1217,15 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
     def _fuse_hc_first_projections(self) -> None:
         """Fuse each hyper-connection's `down` and `block_inject` into one GEMM operand.
 
-        Each is `[rows, stream]`, zero-padded to a multiple of 128 rows; the checkpoint
+        Each is `[rows, stream]`, zero-padded to a multiple of 128 rows and to at least the
+        `_HC_RESCALE_NCOL` columns the prefill rescale kernel multiplies (rank 256 of
+        Qwen4-35B-A3B leaves the final mixer's 256 rows short of them); the checkpoint
         parameters become row views of it."""
         w = self.w
 
         def fuse(*params):
             rows = sum(t.shape[0] for t in params)
-            padded = -(-rows // 128) * 128
+            padded = -(-max(rows, _HC_RESCALE_NCOL) // 128) * 128
             pad = torch.zeros(
                 [padded - rows, self.stream], dtype=params[0].dtype, device=params[0].device
             )
@@ -1210,7 +1288,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
 
         Decode graphs compile at capture, but an eager draft pass would compile while serving."""
         M = getattr(self, "_mtp", None)
-        if M is None or _HC_ROWS_TC_MIN_ROWS > _HC_ROWS_TC_MAX_ROWS:
+        if M is None or not self.hc_rows_tc or _HC_ROWS_TC_MIN_ROWS > _HC_ROWS_TC_MAX_ROWS:
             return
         width, hidden, c = self.stream, self.hidden, self.hc_count
         bf = torch.bfloat16
@@ -1580,7 +1658,9 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             old[i] = (cache.old_x, cache.old_B, cache.old_dt, cache.old_dA_cumsum)
             _pool.check_replay_history(g, i, history, replay_slots, *old[i][:3])
         replay = _Replay(old, meta.cache_buf_idx, meta.prev_num_accepted_tokens, history, width)
-        if ssm0.dtype == torch.bfloat16 and ssm0.is_cuda:
+        # The CuTe replay keeps a bf16 checkpoint; an fp32 one verifies through the Triton replay.
+        self.cute_replay = self.cute_replay and ssm0.dtype == torch.bfloat16
+        if ssm0.is_cuda and self.cute_replay:
             # Every CuTe replay kernel a verify step launches, compiled here: a compile costs
             # about 0.5 s, the padded decode graphs skip the request counts an eager step
             # carries, and the generic warmup skips this cache manager.
@@ -1865,8 +1945,13 @@ def _stack_views(core: Qwen4ExpDefaultModelingV2) -> _StackWeights:
         ple_mult=w["ple_mult"],
         ple_vocab=w["ple_vocab"],
         ple_offs=w["ple_offs"],
-        # The table's dequantize scale at the gathered rows' rank (3), all 1s.
-        ple_tscale=w["ple_tscale"].reshape(1, 1, 1),
+        # The table's dequantize scale at the gathered rows' rank (3), all 1s; a bf16 table
+        # (the unquantized checkpoint) has none, and gathers at 1.0, exactly.
+        ple_tscale=(
+            w["ple_tscale"].reshape(1, 1, 1)
+            if "ple_tscale" in w
+            else torch.ones(1, 1, 1, dtype=w["ple_nk"].dtype, device=w["ple_nk"].device)
+        ),
     )
 
 
@@ -2025,9 +2110,6 @@ def _gdn_verify(core, mq, a, b, i, L, si_d, n, p, verify, mq_out=None, z=None) -
     pools = core._bound.pools
     replay = core._bound.replay
     ssm = pools.ssm[i]
-    assert (core.num_k_heads, core.num_v_heads) in _GDN_REPLAY_CUTE_GEOMETRIES, (
-        f"GDN heads {core.num_k_heads} / {core.num_v_heads} are not a CuTe replay geometry"
-    )
     pdl, mapping = _gdn_replay_launch(core, n)
     fold = None
     if mq_out is not None:
@@ -2069,6 +2151,36 @@ def _gdn_verify(core, mq, a, b, i, L, si_d, n, p, verify, mq_out=None, z=None) -
         )
     old_x, old_B, old_dt, old_dA = replay.old[i]
     qv, kv, vv = torch.split(mq_out, [core.key_dim, core.key_dim, core.value_dim], 1)
+    if not getattr(core, "cute_replay", True):
+        assert fold is None and norm is None, "only the CuTe replay folds the conv or the norm"
+        out = fused_recurrent_gated_delta_rule_cached_replay_update(
+            q=torch.reshape(qv, [n, p, core.num_k_heads, core.head_k_dim]),
+            k=torch.reshape(kv, [n, p, core.num_k_heads, core.head_k_dim]),
+            v=torch.reshape(vv, [n, p, core.num_v_heads, core.head_v_dim]),
+            g=torch.reshape(a, [n, p, core.num_v_heads]),
+            beta=torch.reshape(b, [n, p, core.num_v_heads]),
+            ssm_states=ssm,
+            state_indices=si_d,
+            old_u=old_x,
+            old_k=old_B,
+            old_G=old_dt,
+            old_beta=old_dA,
+            cache_buf_idx=replay.cache_buf_idx,
+            prev_num_accepted_tokens=replay.prev_num_accepted,
+            history_size=replay.history,
+            scale=None,
+            use_qk_l2norm_in_kernel=True,
+            A_log=L.a_log,
+            dt_bias=L.dt_bias,
+            launch_with_pdl=pdl,
+            replay_work_items=work_items,
+            n_writes=n_writes,
+            packed_qkv=mq_out,
+            use_all_layer_commit=all_layer,
+            output=None,
+            replay_indices=replay_indices,
+        )
+        return torch.reshape(out, [1, n * p, core.num_v_heads, core.head_v_dim])
     out = gdn_cached_replay_cute(
         q=torch.reshape(qv, [n, p, core.num_k_heads, core.head_k_dim]),
         k=torch.reshape(kv, [n, p, core.num_k_heads, core.head_k_dim]),
@@ -2113,7 +2225,8 @@ def _gdn_verify_folds_norm(core, n: int, p: int) -> bool:
 
     Only at tp2/tep2 HT batches (up to 4 rows a request); saves a launch and an HBM round trip."""
     return (
-        (core.num_k_heads, core.num_v_heads) == _GDN_REPLAY_HT_GEOMETRY
+        getattr(core, "cute_replay", True)
+        and (core.num_k_heads, core.num_v_heads) == _GDN_REPLAY_HT_GEOMETRY
         and n >= _GDN_REPLAY_HT_MIN_REQUESTS
         and p <= 4
     )
@@ -2122,7 +2235,8 @@ def _gdn_verify_folds_norm(core, n: int, p: int) -> bool:
 def _gdn_verify_folds_conv(core, n: int) -> bool:
     """Whether a verify step folds its conv into the CuTe replay (tp2/tep2 HT batches)."""
     return (
-        (core.num_k_heads, core.num_v_heads) == _GDN_REPLAY_HT_GEOMETRY
+        getattr(core, "cute_replay", True)
+        and (core.num_k_heads, core.num_v_heads) == _GDN_REPLAY_HT_GEOMETRY
         and _GDN_REPLAY_HT_MIN_REQUESTS <= n <= _GDN_VERIFY_CONV_FOLD_MAX_REQUESTS
     )
 
@@ -2345,7 +2459,7 @@ def _mtp_index_branch(core, M: _MtpWeights, proj, index_scratch, draft: _DraftBo
     return _index_query(core, index_scratch)
 
 
-def _moe_max_rows(max_num_tokens: int, dp_size: int) -> int:
+def _moe_max_rows(max_num_tokens: int, dp_size: int, grouped: bool = True) -> int:
     """Return the rows per routed-experts call, never fewer than `_MOE_MAX_ROWS`.
 
     Attention DP: `_MOE_MAX_ROWS`. Attention TP: the step's rows, capped at `_MOE_MAX_ROWS_TP`
@@ -2353,7 +2467,11 @@ def _moe_max_rows(max_num_tokens: int, dp_size: int) -> int:
     (the most rows the runner takes elsewhere, for calls the grouped experts decline)."""
     if dp_size > 1:
         return _MOE_MAX_ROWS
-    if _MOE_PREFILL_GROUPED_MIN_ROWS and max_num_tokens >= _MOE_PREFILL_GROUPED_MIN_ROWS:
+    if (
+        grouped
+        and _MOE_PREFILL_GROUPED_MIN_ROWS
+        and max_num_tokens >= _MOE_PREFILL_GROUPED_MIN_ROWS
+    ):
         return min(max(max_num_tokens, _MOE_MAX_ROWS), _ADP_WINDOW_MAX_ROWS)
     return min(max(max_num_tokens, _MOE_MAX_ROWS), _MOE_MAX_ROWS_TP)
 
@@ -2364,6 +2482,21 @@ def _runner_tune_rows(core) -> int:
     Tuning at the rows large context chunks run beats reusing the 8192-row tactic; past
     `_MOE_MAX_ROWS_TP` calls run the grouped experts. Every tactic writes the same bits."""
     return min(max(getattr(core, "moe_max_rows", _MOE_MAX_ROWS), _MOE_MAX_ROWS), _MOE_MAX_ROWS_TP)
+
+
+def _expert_rows(core, x):
+    """The routed experts' activation operands: 1x128 e4m3 rows and their scales, or for BF16
+    experts (`core.bf16_experts`) the bf16 rows themselves and None."""
+    if getattr(core, "bf16_experts", False):
+        return x, None
+    return fp8_quantize_1x128(x, use_ue8m0=_MOE_USE_UE8M0)
+
+
+def _cat_expert_rows(q, sf):
+    """Concatenate chunks of `_expert_rows` output along the rows."""
+    if sf[0] is None:
+        return torch.cat(q), None
+    return torch.cat([t.view(torch.uint8) for t in q]).view(q[0].dtype), torch.cat(sf, 1)
 
 
 def _window_runner(
@@ -2421,7 +2554,22 @@ def _window_runner(
 def _window_runner_call(core, experts: _weights.ExpertWindow, xq, xsf, **routing) -> torch.Tensor:
     """`fp8_block_scale_moe_runner` over this rank's whole-expert window, renormalized SwiGLU;
     `routing` is the call's routing (`routing_logits`, or `topk_ids` / `topk_weights`) and
-    any further runner keywords."""
+    any further runner keywords. BF16 experts (`xsf` None: `xq` is the bf16 rows) run
+    `bf16_moe_runner` with the same routing, window and output."""
+    if xsf is None:
+        return bf16_moe_runner(
+            routing.pop("routing_logits", None),
+            xq,
+            experts.fc1_w,
+            experts.fc2_w,
+            core.num_experts,
+            core.topk,
+            core.moe_inter,
+            True,
+            local_expert_offset=experts.offset,
+            local_num_experts=experts.count,
+            **routing,
+        )
     return fp8_block_scale_moe_runner(
         routing_bias=None,
         hidden_states=xq,
@@ -2450,15 +2598,18 @@ def _use_prefill_grouped(core, rows: int, local: int) -> bool:
     """Whether a call over `rows` rows of a `local`-expert window runs `moe_prefill_grouped`.
 
     A capture before the first eager call keeps the runner: capture cannot load kernels."""
+    if not getattr(core, "prefill_grouped", True):
+        return False
     if not _MOE_PREFILL_GROUPED_MIN_ROWS or rows < _MOE_PREFILL_GROUPED_MIN_ROWS:
         return False
     if getattr(core, "dp_size", 1) != 1:
         return False
-    if prefill_grouped_ready(local):
+    geom = getattr(core, "prefill_grouped_geom", _MOE_PREFILL_GROUPED_GEOMETRIES[0])
+    if prefill_grouped_ready(local, geom):
         return True
     if torch.cuda.is_current_stream_capturing():
         return False
-    warm_prefill_grouped(torch.cuda.current_device(), local)
+    warm_prefill_grouped(torch.cuda.current_device(), local, geom)
     return True
 
 
@@ -2482,7 +2633,14 @@ def _routed_experts(
         # prefill step and takes the prefill router, `cublas_mm`.
         mm = cublas_mm
     rows = x.shape[0]
-    if pad_mask is None and mm is _decode_projection and 0 < rows <= _MOE_FRONT_MAX_ROWS:
+    if (
+        pad_mask is None
+        and mm is _decode_projection
+        and (getattr(core, "sized_kernels", True) or getattr(experts, "blocks", None) is not None)
+        and 0 < rows <= _MOE_FRONT_MAX_ROWS
+    ):
+        # A core of another size takes the front end only into the block-major experts, which
+        # compile for its geometry; its runner keeps the general router and quantization.
         if before_runner is not None:
             before_runner()
         return _routed_experts_front(core, x, router, experts)
@@ -2494,11 +2652,11 @@ def _routed_experts(
         and 0 < rows <= step
     ):
         logits = mm(x, router)
-        if rows <= _MOE_FAST_FRONT_MAX_ROWS:
+        if getattr(core, "sized_kernels", True) and rows <= _MOE_FAST_FRONT_MAX_ROWS:
             out = _window_runner_front(core, experts, x, logits, before_runner)
             if out is not None:
                 return out
-        xq, xsf = fp8_quantize_1x128(x, use_ue8m0=_MOE_USE_UE8M0)
+        xq, xsf = _expert_rows(core, x)
         if before_runner is not None:
             before_runner()
         return _window_runner_logits(core, experts, xq, xsf, logits)
@@ -2514,15 +2672,14 @@ def _routed_experts(
         topk_ids, topk_w = renorm_moe_routing_op(logits, topk=core.topk, output_dtype=chunk.dtype)
         if pad_mask is not None:
             topk_ids.masked_fill_(pad_mask[lo : lo + step], _NO_EXPERT)
-        xq, xsf = fp8_quantize_1x128(chunk, use_ue8m0=_MOE_USE_UE8M0)
+        xq, xsf = _expert_rows(core, chunk)
         pending.append((xq, xsf, topk_ids, topk_w))
         if len(pending) == group or lo + step >= rows:
             if len(pending) == 1:
                 args = pending[0]
             else:
                 q, sf, ids, w = zip(*pending)
-                codes = torch.cat([t.view(torch.uint8) for t in q]).view(q[0].dtype)
-                args = (codes, torch.cat(sf, 1), torch.cat(ids), torch.cat(w))
+                args = (*_cat_expert_rows(q, sf), torch.cat(ids), torch.cat(w))
             parts.append(_window_runner(core, experts, *args))
             pending = []
     return parts[0] if len(parts) == 1 else torch.cat(parts, 0)
@@ -2558,15 +2715,14 @@ def _window_prerouted(core, x, topk_ids, topk_w, experts: _weights.ExpertWindow)
     group = max(1, _ADP_WINDOW_MAX_ROWS // step) if rows > step else 1
     parts, pending = [], []
     for lo in range(0, rows, step):
-        xq, xsf = fp8_quantize_1x128(x[lo : lo + step], use_ue8m0=_MOE_USE_UE8M0)
+        xq, xsf = _expert_rows(core, x[lo : lo + step])
         pending.append((xq, xsf, topk_ids[lo : lo + step], topk_w[lo : lo + step]))
         if len(pending) == group or lo + step >= rows:
             if len(pending) == 1:
                 args = pending[0]
             else:
                 q, sf, ids, w = zip(*pending)
-                codes = torch.cat([t.view(torch.uint8) for t in q]).view(q[0].dtype)
-                args = (codes, torch.cat(sf, 1), torch.cat(ids), torch.cat(w))
+                args = (*_cat_expert_rows(q, sf), torch.cat(ids), torch.cat(w))
             parts.append(_window_runner(core, experts, *args))
             pending = []
     return parts[0] if len(parts) == 1 else torch.cat(parts, 0)
@@ -2624,7 +2780,7 @@ def _routed_experts_front(
 
     One launch forms the bf16 router logits and the 1x128 e4m3 activation; then
     `moe_tpb_decode` over block-major experts (optionally folding in `shared`) or the runner.
-    `router` is a `.t()` view of the checkpoint's `[512, hidden]` rows."""
+    `router` is a `.t()` view of the checkpoint's `[experts, hidden]` rows."""
     logits, xq, xsf = moe_front_router_quant(x.contiguous(), router.t())
     blocks = experts.blocks
     if blocks is not None and x.shape[0] <= _MOE_TPB_MAX_ROWS:
@@ -2852,7 +3008,10 @@ def _hc_site(
     partial = None
     if isinstance(block_out, _TpPartial):
         block_out = partial = block_out.partial
-    if _HC_ROWS_TC_MIN_ROWS <= hc.shape[0] <= _HC_ROWS_TC_MAX_ROWS:
+    if (
+        getattr(core, "hc_rows_tc", True)
+        and _HC_ROWS_TC_MIN_ROWS <= hc.shape[0] <= _HC_ROWS_TC_MAX_ROWS
+    ):
         assert partial is None, "a deferred TP partial reached a site that does not sum it"
         n_cols = core.hc_lowrank + (core.hc_count if with_inject else 0)
         hc, low, inject, rstd = qwen4_exp_hc_decode_rows_first(
@@ -2907,6 +3066,13 @@ def _hc_site(
     return hc, mixed, inject
 
 
+def _tpb_shared_min_rows(core) -> int:
+    """The smallest decode step `_moe_tpb_shared_folded` folds the shared expert into."""
+    if getattr(core, "sized_kernels", True):
+        return _MOE_TPB_SHARED_MIN_ROWS
+    return _MOE_TPB_SHARED_MIN_ROWS_SMALL
+
+
 def _moe_tpb_shared_folded(core, x, experts, mm, pad_rows, pad_mask, defer) -> bool:
     """Whether `_moe_block` folds this rank's shared-expert slice into the block launch."""
     rows = x.shape[0]
@@ -2917,7 +3083,7 @@ def _moe_tpb_shared_folded(core, x, experts, mm, pad_rows, pad_mask, defer) -> b
         and pad_mask is None
         and mm is _decode_projection
         and getattr(core, "dp_size", 1) == 1
-        and _MOE_TPB_SHARED_MIN_ROWS <= rows <= min(_MOE_FRONT_MAX_ROWS, _MOE_TPB_MAX_ROWS)
+        and _tpb_shared_min_rows(core) <= rows <= min(_MOE_FRONT_MAX_ROWS, _MOE_TPB_MAX_ROWS)
     )
 
 
@@ -3798,18 +3964,31 @@ def _fp8_context_pages(md, tpb: int) -> int:
     return int(((lens + (tpb - 1)) // tpb).sum())
 
 
+def _widened_page_bytes(kv) -> int | None:
+    """Bytes one pool page takes as the row-tile pass's bf16 scratch (K and V), or None for a
+    bf16 pool, which the pass reads in place. An fp8 page widens one value per byte, an NVFP4
+    page (packed e2m1 with a scale plane) two."""
+    if kv.k_scale is not None:
+        return kv.k[0].numel() * 2 * 4 if kv.k.dtype == torch.uint8 else None
+    if kv.k.dtype == torch.float8_e4m3fn:
+        return kv.k[0].numel() * 4
+    return None
+
+
 def _rowtile_takes(kv, rows: int, fp8_pages) -> bool:
     """Whether `_sparse_gqa` sends a context launch of `rows` rows to the row-tile pass.
 
-    Mirrors `_sparse_gqa_rowtile`'s bound on the host; the pass may take q as a strided view."""
-    if kv.k_scale is not None or rows < _ROWTILE_MIN_ROWS:
+    Mirrors `_sparse_gqa_rowtile`'s bound on the host; the pass may take q as a strided view.
+    `fp8_pages` is the host count of the pages a quantized (fp8 or NVFP4) pool widens."""
+    if rows < _ROWTILE_MIN_ROWS:
         return False
-    if kv.k.dtype == torch.bfloat16:
+    if kv.k_scale is None and kv.k.dtype == torch.bfloat16:
         return True
+    page_bytes = _widened_page_bytes(kv)
     return (
-        kv.k.dtype == torch.float8_e4m3fn
+        page_bytes is not None
         and fp8_pages is not None
-        and fp8_pages * kv.k[0].numel() * 4 <= _FP8_ROWTILE_MAX_SCRATCH
+        and fp8_pages * page_bytes <= _FP8_ROWTILE_MAX_SCRATCH
     )
 
 
@@ -3856,11 +4035,13 @@ def _sparse_gqa_rowtile(
 ):
     """The row-tile pass over a context launch, or None where it does not serve it.
 
-    An fp8 pool's reached pages are widened exactly into a bf16 scratch pool; `fp8_pages` is
-    their host count, without which the pass does not serve an fp8 pool (`_rowtile_takes`)."""
+    An fp8 or NVFP4 pool's reached pages are widened exactly into a bf16 scratch pool;
+    `fp8_pages` is their host count, without which the pass does not serve a quantized pool
+    (`_rowtile_takes`)."""
     k_cache, v_cache, table = kv.k, kv.v, block_table
-    if kv.k.dtype == torch.float8_e4m3fn:
-        if fp8_pages is None or fp8_pages * kv.k[0].numel() * 4 > _FP8_ROWTILE_MAX_SCRATCH:
+    page_bytes = _widened_page_bytes(kv)
+    if page_bytes is not None:
+        if fp8_pages is None or fp8_pages * page_bytes > _FP8_ROWTILE_MAX_SCRATCH:
             return None
         # Each slot's highest position, -1 if absent: a compare-and-max over `[slots, rows]`
         # (a scatter max would serialize a request's rows on one address).
@@ -3868,21 +4049,40 @@ def _sparse_gqa_rowtile(
         held = request_indices[None, :] == slots[:, None]
         last = torch.where(held, query_positions[None, :].long(), -1).amax(1)
         counts = torch.div(last + tpb, tpb, rounding_mode="floor")
-        k_cache = torch.empty([fp8_pages, *kv.k.shape[1:]], dtype=q.dtype, device=q.device)
+        heads, page_tokens = kv.k.shape[1], kv.k.shape[2]
+        k_cache = torch.empty(
+            [fp8_pages, heads, page_tokens, core.head_dim], dtype=q.dtype, device=q.device
+        )
         v_cache = torch.empty_like(k_cache)
         table = torch.full_like(block_table, -1)
-        qsa_fp8_pages_to_bf16(
-            kv.k,
-            kv.v,
-            block_table,
-            slots.int(),
-            counts,
-            torch.cumsum(counts, 0) - counts,
-            table,
-            k_cache,
-            v_cache,
-        )
-    elif kv.k.dtype != q.dtype:
+        if kv.k_scale is None:
+            qsa_fp8_pages_to_bf16(
+                kv.k,
+                kv.v,
+                block_table,
+                slots.int(),
+                counts,
+                torch.cumsum(counts, 0) - counts,
+                table,
+                k_cache,
+                v_cache,
+            )
+        else:
+            qsa_nvfp4_pages_to_bf16(
+                kv.k,
+                kv.v,
+                kv.k_scale,
+                kv.v_scale,
+                core.kv_scale_quant_orig,
+                block_table,
+                slots.int(),
+                counts,
+                torch.cumsum(counts, 0) - counts,
+                table,
+                k_cache,
+                v_cache,
+            )
+    elif kv.k_scale is not None or kv.k.dtype != q.dtype:
         return None
     return qsa_sparse_gqa_rowtile(
         q=q,
@@ -3992,6 +4192,12 @@ def _sparse_gqa_ungated(
             compress_ratio=None if query_positions is None else core.compress_ratio,
             output_gate=None,
         )
+    if query_positions is not None and q.shape[0] >= _ROWTILE_MIN_ROWS:
+        out = _sparse_gqa_rowtile(
+            core, kv, q, block_table, selected, request_indices, tpb, query_positions, fp8_pages
+        )
+        if out is not None:
+            return out
     if query_positions is None:
         return qsa_paged_sparse_gqa_nvfp4_decode(
             q,
@@ -4150,7 +4356,7 @@ class _PrefillStep(NamedTuple):
     vision: tuple | None
     # A verify step: the generation rows' side-cache writes are staged for the rollback.
     stage: bool = False
-    # fp8 pool only: `_fp8_context_pages`.
+    # fp8 or NVFP4 pool only: `_fp8_context_pages`, the pages the row-tile pass widens.
     fp8_pages: int | None = None
     # fp8 pool only: `_rowtile_scratch_groups`, None for one launch.
     rowtile_groups: tuple | None = None
@@ -5237,12 +5443,17 @@ class PrefillTarget:
         fp8_pages = None
         if (
             sparse
-            and core.quant_mode == QM_FP8_KV_CACHE
+            and core.quant_mode in (QM_FP8_KV_CACHE, QM_NVFP4_KV_CACHE)
             and num_prefill_tokens >= _ROWTILE_MIN_ROWS
         ):
             fp8_pages = _fp8_context_pages(md, md.tokens_per_block)
         rowtile_groups = None
-        if fp8_pages is not None and self._rowtile_groups and num_decodes == 0:
+        if (
+            fp8_pages is not None
+            and core.quant_mode == QM_FP8_KV_CACHE
+            and self._rowtile_groups
+            and num_decodes == 0
+        ):
             kv0 = core._bound.pools.kv[core.attn_layers[0]]
             rowtile_groups = _rowtile_scratch_groups(md, kv0.k[0].numel() * 4)
         qsa_rows = None
@@ -6924,12 +7135,94 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
             tuple(getattr(vision, "deepstack_visual_indexes", None) or ()),
             vision.hidden_act,
         )
-        if (shape, vshape) != (_TEXT_SHAPE, _VISION_SHAPE):
+        qwen4 = (shape, vshape) == (_QWEN4_35B_A3B_SHAPE, _QWEN4_35B_A3B_VISION_SHAPE)
+        if (shape, vshape) != (_TEXT_SHAPE, _VISION_SHAPE) and not qwen4:
             raise NoTarget(
                 f"text shape {shape}, vision shape {vshape}; the target is Qwen3.8-Flash-Next's "
                 f"{_TEXT_SHAPE}, vision {_VISION_SHAPE}"
             )
-        differs = {k: v for k, v in _text_settings(text).items() if v != _TEXT_SETTINGS[k]}
+        quant_algo = getattr(model_config.quant_config, "quant_algo", None)
+        if quant_algo is None:
+            # The unquantized checkpoint: BF16 routed experts on `bf16_moe_runner`, certified
+            # over the whole expert set (tp1) on sm_103 only.
+            if not qwen4:
+                raise NoTarget(
+                    "unquantized weights: the target runs the block-FP8 checkpoint, and BF16 "
+                    "routed experts for Qwen4-35B-A3B only"
+                )
+            if layout != "tp1":
+                raise NoTarget(
+                    f"the unquantized Qwen4-35B-A3B checkpoint at {layout}: the target runs its "
+                    "BF16 routed experts at tp1"
+                )
+            capability = torch.cuda.get_device_capability()
+            if capability != archs.SM_103:
+                raise NoTarget(
+                    f"the unquantized Qwen4-35B-A3B checkpoint on sm_{capability[0]}{capability[1]}: "
+                    "the BF16 routed experts' runner is certified on sm_103"
+                )
+            # Choices the BF16 target declines too, which this core would only assert on.
+            if llm_args.kv_cache_config.use_kv_cache_manager_v2 is False:
+                raise NoTarget(
+                    "kv_cache_config.use_kv_cache_manager_v2=False: the PLE state and QSA's "
+                    "index and position planes exist in KV cache manager V2 only"
+                )
+            sparse = model_config.sparse_attention_config
+            threshold = getattr(sparse, "seq_len_threshold", None)
+            budget = getattr(text, "indexer_budget", None)
+            if (
+                getattr(sparse, "algorithm", None) != "qsa"
+                or (threshold is not None and budget is not None and threshold > budget)
+                or getattr(sparse, "enable_heuristic_topk", False)
+            ):
+                raise NoTarget(
+                    f"sparse_attention_config={sparse!r}; the target runs QSA at the "
+                    f"checkpoint's budget ({budget} tokens) with the exact top-k"
+                )
+            if (
+                llm_args.kv_cache_config.dtype == "auto"
+                and model_config.quant_config.kv_cache_quant_algo is not None
+            ):
+                raise NoTarget(
+                    f"the checkpoint declares a {model_config.quant_config.kv_cache_quant_algo} "
+                    "KV cache; the target loads no KV cache scales for the unquantized "
+                    "checkpoint (set kv_cache_config.dtype instead)"
+                )
+            spec = model_config.spec_config
+            if spec is not None:
+                changed = {
+                    name: getattr(spec, name)
+                    for name in _UNQUANTIZED_SPEC_FIELDS_AT_DEFAULT
+                    if getattr(spec, name, None) != type(spec).model_fields[name].default
+                }
+                if changed:
+                    raise NoTarget(
+                        f"speculative_config sets {changed}; for the unquantized checkpoint the "
+                        "target runs MTP with those at their defaults"
+                    )
+            if llm_args.attn_backend != "TRTLLM":
+                raise NoTarget(
+                    f"attn_backend={llm_args.attn_backend!r}; the target reads the TRTLLM "
+                    "attention metadata"
+                )
+            mm_config = llm_args.multimodal_config
+            if mm_config is not None and mm_config.encoder_attention_backend:
+                raise NoTarget(
+                    "multimodal_config.encoder_attention_backend="
+                    f"{mm_config.encoder_attention_backend}; the target's vision tower runs its "
+                    "own attention"
+                )
+        elif quant_algo != _QUANT_ALGO:
+            raise NoTarget(
+                f"quant_algo {quant_algo!r}; the target runs the block-FP8 checkpoint "
+                f"({_QUANT_ALGO.name}) or the unquantized Qwen4-35B-A3B one"
+            )
+        expected = (
+            dict(_TEXT_SETTINGS, num_experts_per_tok=_QWEN4_35B_A3B_TOPK)
+            if qwen4
+            else _TEXT_SETTINGS
+        )
+        differs = {k: v for k, v in _text_settings(text).items() if v != expected[k]}
         if differs:
             raise NoTarget(
                 f"the checkpoint has Qwen3.8-Flash-Next's shape but declares {differs}; the "
@@ -7067,10 +7360,11 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
         state_dtype = effective_mamba_ssm_cache_dtype(
             model_config, llm_args.kv_cache_config.mamba_ssm_cache_dtype
         )
-        if state_dtype not in _SSM_STATE_DTYPES:
-            served = " or ".join(str(dtype).removeprefix("torch.") for dtype in _SSM_STATE_DTYPES)
+        state_dtypes = _ONE_RANK_SSM_STATE_DTYPES if layout == "tp1" else _SSM_STATE_DTYPES
+        if state_dtype not in state_dtypes:
+            served = " or ".join(str(dtype).removeprefix("torch.") for dtype in state_dtypes)
             raise NoTarget(
-                f"a {state_dtype} recurrent-state cache; the target serves {served} "
+                f"a {state_dtype} recurrent-state cache; at {layout} the target serves {served} "
                 "(kv_cache_config.mamba_ssm_cache_dtype)"
             )
 
@@ -7277,8 +7571,13 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
         dims = getattr(core, "dims", None)
         if (
             _MOE_PREFILL_GROUPED_MIN_ROWS
+            and getattr(core, "prefill_grouped", True)
             and dims is not None
             and getattr(core, "dp_size", 1) == 1
             and core.max_num_tokens >= _MOE_PREFILL_GROUPED_MIN_ROWS
         ):
-            warm_prefill_grouped(device, dims.local_experts)
+            warm_prefill_grouped(
+                device,
+                dims.local_experts,
+                getattr(core, "prefill_grouped_geom", _MOE_PREFILL_GROUPED_GEOMETRIES[0]),
+            )

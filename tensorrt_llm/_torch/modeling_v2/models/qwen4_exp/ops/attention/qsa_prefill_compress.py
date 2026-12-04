@@ -3,7 +3,8 @@
 """QSA block compression of the paged index-key side cache: completed groups to anchors.
 
 Called by the qwen4_exp target (`qwen3_8_flash_next_nvfp4__sm_10x__default`) at every
-layout.
+layout; certified for `qwen4_35b_a3b_bf16__sm_103__tp1` under its interleaved mRoPE
+(TARGET_CELLS in the family test).
 """
 
 from __future__ import annotations
@@ -15,11 +16,11 @@ import torch
 # Tier-2 sourcing: a vendored Triton callable reached as ordinary Python. QSA's
 # kernel plane has no torch.ops surface.
 from tensorrt_llm._torch.attention.backends.sparse.qsa import kernels as _qsa_kernels
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-#: The mRoPE sections the checkpoint declares. The target passes `None`
-#: (`_QSA_MROPE_SECTION`); these are certified on the NVFP4 trunk-plane cell.
+#: The mRoPE sections the checkpoint declares. The NVFP4 target passes `None`
+#: (`_QSA_MROPE_SECTION`); these are certified on the NVFP4 trunk-plane cell here and on
+#: qwen4_35b_a3b_bf16's cells (which declare the same sections) in the family test.
 MROPE_SECTION = (11, 11, 10)
 
 #: This checkpoint's index geometry and the engine's QSA metadata: index head
@@ -136,7 +137,7 @@ class QsaPrefillCompress(OpWrapper):
     first), the table and metadata, and the main K/V pool are the caller's.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -181,7 +182,9 @@ class QsaPrefillCompress(OpWrapper):
     `get_index_k_buffer(i)` and the shared `get_qsa_position_buffer()`, the
     indexer's `k_layernorm` weight (bf16 [128]) and eps, a float32
     `[max_positions, 64]` cos|sin table built at load, and `mrope_section`
-    None. It runs on every step, decode and prefill rows alike.
+    None (qwen4_35b_a3b_bf16 passes (11, 11, 10), as the built-in
+    `QSAIndexer._fused_rope_inputs` does). It runs on every step, decode and
+    prefill rows alike.
 
     Preconditions:
       - every member's raw key and the first member's coordinates are in the
@@ -204,9 +207,10 @@ class QsaPrefillCompress(OpWrapper):
 
     `cos_sin`'s dtype is the rotation's precision: bf16 is accepted, puts some
     elements off by up to 1.56e-2, and is not certified. Text rows reduce
-    mRoPE to plain RoPE bit for bit (measured, not pinned by a test). Plain
+    mRoPE to plain RoPE bit for bit, and image rows need the section
+    (`test_image_coordinates_need_the_mrope_section`). Plain
     `@triton.jit`, no autotune, JIT-compiled at first call; the cells drove
-    that JIT path on sm_103 and sm_107. Every stride is a
+    that JIT path on sm_103 and sm_107 (qwen4_35b_a3b_bf16's on sm_103 only). Every stride is a
     `tl.constexpr`, so each pool layout (contiguous, the NVFP4 shared page,
     the default target's coalesced bf16 pool) is its own compiled specialization, and
     each is driven by a cell. CUDA-graph capturable at a fixed row count
@@ -230,9 +234,33 @@ class QsaPrefillCompress(OpWrapper):
     bf16 step off: the kernel's fp32 norm (`tl.rsqrt`, a Triton sum) can be an fp32
     ulp from torch's, and an element that sits exactly on a bf16 tie then rounds the
     other way (1 element in the 32-block MTP7 verify, 5 in the 8192-row tep4
-    prefill, 1 in the 128-request tep4 decode). The nearest wrong variants
+    prefill, 1 in the 128-request tep4 decode, 1 in qwen4_35b_a3b_bf16's image
+    prefill). A rotated element that cancels to
+    near zero may also differ by many bf16 steps of its own magnitude while
+    staying within 2^-22 of its row's largest |value|: the kernel fuses the
+    rotation's multiply-adds where torch rounds each product (one element in
+    qwen4_35b_a3b_bf16's 8192-row prefill, 9.83e-8 against 1.19e-7 at a row
+    max of 2.98, beside one tie flip). The nearest wrong variants
     (sequential bf16 pooling, coordinates from the group's last member, the norm
-    weight without its `+1`) move far more.
+    weight without its `+1`, coordinate 0 alone on image tokens) move far more.
+
+    qwen4_35b_a3b_bf16__sm_103__tp1 (TARGET_CELLS in the family test, sm_103):
+    `mrope_section` (11, 11, 10) interleaved, cos|sin 1048576 x 64 float32,
+    eps 1e-6, cr 4, D 128, int64 positions and int32 requests, the engine's
+    `[64, 164]` table (max_batch_size 64, max_seq_len 5120). Its pools, read
+    off the stock `Qwen4ExpHybridCacheManager` at the gates' options and
+    logged device quotas: the trunk's 10 attention layers share each slot
+    (`[pages, 32, 1, 128]`, page stride 40960, layer 3 + 4k at k x 4096) at
+    138393 pages (core) and 123033 (MTP trunk); the MTP draft manager's one
+    layer is contiguous at 191488 pages; the position plane is its own
+    contiguous `[pages, 32, 3]` pool. Cells: text prefill 8192 rows (5120 +
+    3072 from 0) on the core pool, layer 39; image prefill 2048 rows (15 text
+    tokens, a 42 x 48 grid at Qwen2/3-VL's `get_rope_index` coordinates, 17
+    text) on the MTP pool, layer 3; one decode row at 5119 on the core pool;
+    64 decode rows to 5119 on the draft pool; MTP3 verify 64 x 4 = 256 rows
+    to 5123 on the MTP pool, layer 39, also captured and replayed in a CUDA
+    graph. The trunk cells write the pool's last page, past 2^31 elements of
+    its base.
 
     Hard limits (read from the kernel; the page offset also driven): positions,
     requests and page ids are widened to int64 before any address arithmetic,
@@ -246,11 +274,14 @@ class QsaPrefillCompress(OpWrapper):
     Not certified: `compress_ratio` other than 4, `D` other than 128, a bf16
     or fp16 `cos_sin`, positions past 16383 or the table's rows (max_seq_len
     262144 included), mRoPE outside the NVFP4
-    trunk-plane cell, the NVFP4 draft planes (one index role a page),
+    trunk-plane cell and qwen4_35b_a3b_bf16's cells (video coordinates, whose
+    `t` varies, and several images in one prompt included), the NVFP4 draft
+    planes (one index role a page),
     `tokens_per_block` other than 32 (no group straddles a page), eps other
     than 1e-6, int32 positions or int64 request indices, a strided view of the
     index cache, position plane or table other than the NVFP4 pool's shared
-    page and the default target's coalesced bf16 pool, the kv_fp8 / kv_nvfp4 dep4
+    page, the default target's coalesced bf16 pool and qwen4_35b_a3b_bf16's
+    10-layer trunk pool, the kv_fp8 / kv_nvfp4 dep4
     pools at their measured page count (their packed `QSA_SIDE_PLANES` layout
     is the shared-page cell's, at 4 pages), the MTP member's own pool count and
     its separate draft cache (the 1024-row cell runs on the core tep4 pool), a

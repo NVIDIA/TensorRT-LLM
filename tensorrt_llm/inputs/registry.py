@@ -39,6 +39,7 @@ from ..logger import logger
 from ..sampling_params import SamplingParams
 from . import multimodal
 from .content_format import ContentFormat
+from .model_type_aliases import canonical_model_type
 from .data import TextPrompt
 from .model_config import resolve_top_level_model_type
 # yapf: disable
@@ -1061,6 +1062,25 @@ class MultimodalPlaceholderMetadata:
     prompt_modality_order: Optional[Tuple[str, ...]] = None
 
 
+class _CanonicalModelTypeDict(dict):
+    """A dict keyed by model type that reads an aliased model type as its canonical one."""
+
+    def __getitem__(self, model_type):
+        return super().__getitem__(canonical_model_type(model_type))
+
+    def __setitem__(self, model_type, value):
+        super().__setitem__(canonical_model_type(model_type), value)
+
+    def __delitem__(self, model_type):
+        super().__delitem__(canonical_model_type(model_type))
+
+    def __contains__(self, model_type):
+        return super().__contains__(canonical_model_type(model_type))
+
+    def get(self, model_type, default=None):
+        return super().get(canonical_model_type(model_type), default)
+
+
 class MultimodalPlaceholderRegistry:
     """
     Registry for the multimodal models to keep track of the placeholder information.
@@ -1068,7 +1088,7 @@ class MultimodalPlaceholderRegistry:
 
     def __init__(self) -> None:
         self._multimodal_placeholder_by_model_type: Dict[
-            str, MultimodalPlaceholderMetadata] = {}
+            str, MultimodalPlaceholderMetadata] = _CanonicalModelTypeDict()
 
     def __str__(self) -> str:
         self._ensure_all_providers_imported()
@@ -1121,7 +1141,8 @@ class MultimodalPlaceholderRegistry:
             return
         from tensorrt_llm._torch.models._arch_index import \
             MULTIMODAL_MODEL_TYPE_TO_MODULE
-        module_name = MULTIMODAL_MODEL_TYPE_TO_MODULE.get(model_type)
+        module_name = MULTIMODAL_MODEL_TYPE_TO_MODULE.get(
+            canonical_model_type(model_type))
         if module_name is None:
             return
         full_name = f"tensorrt_llm._torch.models.{module_name}"

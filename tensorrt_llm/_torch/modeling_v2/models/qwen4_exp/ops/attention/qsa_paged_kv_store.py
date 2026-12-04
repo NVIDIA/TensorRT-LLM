@@ -11,8 +11,7 @@ import torch
 # Tier-2 sourcing: a vendored Triton callable reached as ordinary Python. QSA's
 # kernel plane has no torch.ops surface.
 from tensorrt_llm._torch.attention.backends.sparse.qsa import kernels as _qsa_kernels
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 #: This checkpoint's main K/V geometry and the engine's QSA metadata. `heads_q`
 #: places k and v as head slices of the packed `[T, 24 + 2 + 2, 256]` QKV
@@ -133,7 +132,7 @@ class QsaPagedKvStore(OpWrapper):
     index plane is never touched.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         # The decode and prefill targets read k/v off the fused projection row; the MTP
@@ -242,6 +241,19 @@ class QsaPagedKvStore(OpWrapper):
     at dep4 kv_fp8). The kernel loads the page id as int64 before its stride
     product, and every such row lands bitwise.
 
+    The qwen4_35b_a3b_bf16 target (sm_103, tp1; its cells are the test's
+    `TARGET_CELLS`) stores two KV heads off its 9984-wide fused projection
+    row (k and v behind 16 q heads) into a bf16 pool whose page holds the K
+    and V planes of its 10 attention layers (20 role pages, 327680 elements a
+    page), layer 39's view, through a 64 x 164 table (max_batch_size 64,
+    max_seq_len 5120): decode at 1 row (position 5119) and 64 rows, MTP3
+    verify at 64 x 4 rows, and an 8192-row context step (prompts of 5120 and
+    3072), all bitwise. The pools are the stock manager's page counts at the
+    gates' device quotas: 138393 pages (core) and 123033 (the MTP engine's
+    trunk at depth 1, under the MTP3 cell); the top touched page lies past
+    2^32 elements of the view's base. Graph replay at the 64 x 4 verify
+    rows. Driven on sm_103 only.
+
     Hard limits: both metadata values are cast to int32 inside the kernel
     (`.to(tl.int32)`); an int64 position of `2^32 + 5` lands on slot 5 of page
     column 0 -- written, not skipped (not pinned by a test). The engine's
@@ -258,7 +270,9 @@ class QsaPagedKvStore(OpWrapper):
     stands in: a tp4 rank's pool has the same per-page shape), the MTP
     engine's at tep4 (its draft layer has a separate cache, so its trunk
     count differs; the non-MTP count stands in), and dep4's bf16 pool (119680
-    pages). Positions past 16383 and tables wider than 516 columns.
+    pages); at qwen4_35b_a3b_bf16, the MTP3 engine's trunk (the depth-1
+    count stands in), the MTP draft layer's own pool, and 2-row MTP verify
+    blocks. Positions past 16383 and tables wider than 516 columns.
     """
 
     def __call__(

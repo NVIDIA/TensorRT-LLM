@@ -15,20 +15,29 @@ checked untouched -- at the measured tep4 pool, with the batch's last row on the
 pool's last page. `test_the_stock_managers_planes_are_the_cells_layout` builds
 the stock manager itself (through the target's pool-layout test) and stores
 through its own views.
+
+`TARGET_CELLS` holds the calls of the targets whose pool and table differ from
+the entry's own cells: qwen4_35b_a3b_bf16's 10-layer coalesced index pool at its
+gates' page count. `test_the_qwen4_35b_a3b_bf16_managers_planes_are_the_cells_layout`
+builds that target's stock trunk and MTP draft managers (through its pool test)
+and stores through their views.
 """
 
 import importlib.util
+import json
 import zlib
 from pathlib import Path
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_index_store import (  # noqa: E501
     qsa_paged_index_store as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "qsa_paged_index_store requires a CUDA device"
@@ -182,7 +191,8 @@ def _build(spec, seed: int, planes=None):
         3, dtype=torch.int32, device=DEV
     )
     # The engine's `[3, max_num_tokens]` position buffer, transposed.
-    buffer = torch.full((3, ENGINE_MAX_NUM_TOKENS), -1, dtype=torch.int32, device=DEV)
+    width = spec.get("position_buffer", ENGINE_MAX_NUM_TOKENS)
+    buffer = torch.full((3, width), -1, dtype=torch.int32, device=DEV)
     buffer[:, :rows] = coords.t()
     coords = buffer[:, :rows].t()
 
@@ -213,7 +223,79 @@ def _build(spec, seed: int, planes=None):
     return args, extras
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: qwen4_35b_a3b_bf16 at tp1, its stock manager as the engine builds it for the gates (max_seq_len
+#: 5120, max_batch_size 64, max_num_tokens 8192, bf16 KV; the stock-manager test below re-reads
+#: it). The 10 full-attention layers' INDEX_KEY planes coalesce into one pool: a layer's plane is
+#: `[pages, 32, 1, 128]` at page stride 10 x 4096 = 40960 elements, layer `j` at `j` x 8192 bytes
+#: into the slot, and the position plane is its own contiguous `[pages, 32, 3]` int32 pool. `pages`
+#: is the core gate's pool, 138393: the stock manager at the device quota the built-in engine logged
+#: for it (150.14 GiB; the MTP gate's trunk, at 135.07 GiB, holds 123033), so the last plane's last
+#: page starts 5.67e9 elements in. The table is `qsa_block_table`, `[max_batch_size,
+#: max_blocks_per_seq]` = 64 x 164, with or without MTP. `token_k` is the index-K head off the
+#: fused input projection row `[q | k | v | gate | index q, k | pad]`, 9984 wide at 16 q and 2 KV
+#: heads of 256 (78 heads of 128, the key head 76); the coordinates are the `[T, 3]` transpose of
+#: the engine's `[3, 1, max_num_tokens]` mRoPE buffer, 8192 wide.
+QWEN4_35B_A3B_BF16 = dict(
+    hkv=1,
+    head_dim=128,
+    index_heads=4,
+    tokens_per_block=32,
+    axes=3,
+    key_dtype=torch.bfloat16,
+    request_dtype=torch.int32,
+    position_dtype=torch.int64,
+    key_layout="fused_row",
+    row_width=9984,
+    cache_layout="coalesced",
+    layers=10,
+    layer=9,
+    page_stride=40960,
+    slots=64,
+    width=164,
+    pages=138393,
+    straddle=True,
+    hole=None,
+    position_buffer=8192,
+)
+#: 64 decode requests, one row each, at slots all round the page (31, 14, 29, ..., 0, ...); the
+#: last at 5119 (`max_seq_len` - 1, table column 159).
+_QWEN4_35B_DECODE_64 = tuple((31 + 79 * i, 1) for i in range(63)) + ((5119, 1),)
+#: 64 MTP3 verify blocks of 4 rows, those starting at slots 29..31 across a page edge, the last at
+#: 5120..5123 (table column 160).
+_QWEN4_35B_MTP3_64 = tuple((29 + 79 * i, 4) for i in range(63)) + ((5120, 4),)
+
+# The calls each target makes, by target directory under `models/`; the entry's own `CELLS` are
+# Qwen3.8's. Rows are bounded by the gates' engine arguments (max_batch_size 64, max_num_tokens
+# 8192, MTP depth up to 3).
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1": (
+        Cell(
+            why="qwen4_35b_a3b_bf16 decode: one row at 5119 on the 138393-page pool's last page, "
+            "a 64 x 164 table",
+            spec=dict(QWEN4_35B_A3B_BF16, segments=((5119, 1),)),
+        ),
+        Cell(
+            why="qwen4_35b_a3b_bf16 decode: 64 requests one row each (the largest captured "
+            "batch), the last at 5119",
+            spec=dict(QWEN4_35B_A3B_BF16, segments=_QWEN4_35B_DECODE_64),
+        ),
+        Cell(
+            why="qwen4_35b_a3b_bf16 MTP3 verify: 64 requests x 4 rows (256), one row per program, "
+            "up to 5123",
+            spec=dict(QWEN4_35B_A3B_BF16, segments=_QWEN4_35B_MTP3_64),
+        ),
+        Cell(
+            why="qwen4_35b_a3b_bf16 prefill: 8192 rows (max_num_tokens), contexts of 5120 and 3072 "
+            "from 0, 16 rows per program",
+            spec=dict(QWEN4_35B_A3B_BF16, segments=((0, 5120), (0, 3072))),
+        ),
+    ),
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:56] for c in CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811
     certifying(op)
     args, extras = _build(cell.spec, seed=zlib.crc32(cell.why.encode()))
@@ -235,7 +317,6 @@ def test_certified_cells(cell, certifying):  # noqa: F811
 
 #: The cell of 32 MTP7 verify blocks (256 rows): the segments, pool and table it runs over.
 _MTP7_32 = next(c.spec for c in op.CELLS if c.why.startswith("decode MTP7: 32 requests"))
-_MTP7_BATCH = {key: _MTP7_32[key] for key in ("segments", "pages", "slots")}
 
 
 def _small(seed: int, **overrides):
@@ -244,20 +325,21 @@ def _small(seed: int, **overrides):
     return _build({**spec, **overrides}, seed=seed)[0]
 
 
-def _pool_layout():
-    """The target's pool-layout test, loaded by path: its `_manager` builds the stock manager the
-    engine builds on a rank of a member (core cache config, bf16 KV), and `ATTN_LAYERS` names the
-    sparse layers. Loaded rather than restated so the two cannot disagree on what the stock pool
-    is."""
-    path = (
-        Path(__file__).resolve().parents[2]
-        / "qwen3_8_flash_next_nvfp4__sm_10x__default"
-        / "test_pool_layout.py"
-    )
-    spec = importlib.util.spec_from_file_location("_qsa_index_store_pool_layout", path)
+def _target_test(target: str, name: str):
+    """A target's pool test, loaded by path rather than restated, so the two cannot disagree on
+    what the stock pool is."""
+    path = Path(__file__).resolve().parents[2] / target / name
+    spec = importlib.util.spec_from_file_location(f"_qsa_index_store_{target}", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _pool_layout():
+    """The default target's pool-layout test: its `_manager` builds the stock manager the engine
+    builds on a rank of a member (core cache config, bf16 KV), and `ATTN_LAYERS` names the sparse
+    layers."""
+    return _target_test("qwen3_8_flash_next_nvfp4__sm_10x__default", "test_pool_layout.py")
 
 
 @pytest.mark.parametrize("member", ("tp4", "tep4", "dep4"))
@@ -300,10 +382,76 @@ def test_the_stock_managers_planes_are_the_cells_layout(member) -> None:
                 assert bool((_bits(plane) == fill).all()), f"sparse layer {j}'s plane moved"
 
 
-def test_cuda_graph_capture_and_replay() -> None:
-    """Captured once at the 32 MTP7 verify blocks (256 rows), replayed against new
+@pytest.mark.parametrize(
+    "max_draft_len, is_draft",
+    [(None, False), (3, False), (3, True)],
+    ids=["core-trunk", "mtp3-trunk", "mtp3-draft"],
+)
+def test_the_qwen4_35b_a3b_bf16_managers_planes_are_the_cells_layout(
+    max_draft_len, is_draft, tmp_path
+) -> None:
+    """qwen4_35b_a3b_bf16's stock managers, built as for its gates by its pool test's `_manager`
+    (without MTP; with MTP3 the trunk's and the separate draft manager): the trunk's index planes
+    are its cells' coalesced layout and the draft layer's one plane is contiguous, the layout of
+    the entry's first cell; the position plane is contiguous and the table 164 pages wide in each.
+    The op stores through the views with the site's `token_k` -- off the 9984-wide fused row in
+    the trunk, off the packed 640-wide index projection in the draft (`_mtp_index_branch`) --
+    four rows, the last on the pool's last page, compared against `reference` over the whole
+    plane, every other plane of the pool untouched."""
+    pool = _target_test("qwen4_35b_a3b_bf16__sm_103__tp1", "test_pool.py")
+    (tmp_path / "config.json").write_text(json.dumps(pool.CONFIG))
+    cell = QWEN4_35B_A3B_BF16
+    tpb, hkv, head_dim, axes = (cell[k] for k in ("tokens_per_block", "hkv", "head_dim", "axes"))
+    layers = (pool.MTP_LAYER,) if is_draft else pool.ATTN_LAYERS
+    with pool._manager(tmp_path, max_draft_len=max_draft_len, is_draft=is_draft) as (cm, _, _):
+        assert cm.max_blocks_per_seq == cell["width"]
+        planes = [cm.get_index_k_buffer(i) for i in layers]
+        position_cache = cm.get_qsa_position_buffer()
+        if is_draft:
+            index_cache, page_stride = planes[0], tpb * hkv * head_dim
+            spec = dict(cell, key_layout="packed", cache_layout="plain")
+        else:
+            assert len(planes) == cell["layers"]
+            index_cache, page_stride = planes[cell["layer"]], cell["page_stride"]
+            spec = dict(cell)
+        assert index_cache.stride() == (page_stride, hkv * head_dim, head_dim, 1)
+        assert position_cache.stride() == (tpb * axes, axes, 1)
+        assert position_cache.shape[0] == index_cache.shape[0]
+        plane_bytes = tpb * hkv * head_dim * index_cache.element_size()
+        offsets = [p.data_ptr() - planes[0].data_ptr() for p in planes]
+        assert offsets == [j * plane_bytes for j in range(len(planes))]
+
+        for plane in planes:
+            plane.fill_(KEY_FILL)
+        position_cache.fill_(POS_FILL)
+        spec.update(segments=((0, 1), (31, 1), (33, 2)), pages=index_cache.shape[0], slots=8)
+        args, _ = _build(spec, seed=72, planes=(index_cache, position_cache))
+        assert int(args["block_table"][2, 1]) == index_cache.shape[0] - 1
+        ref = op.reference(**args)
+        op(**args)
+        _compare((index_cache, position_cache), ref)
+        fill = int(_bits(torch.tensor([KEY_FILL], dtype=torch.bfloat16))[0])
+        for j, plane in enumerate(planes):
+            if plane is not index_cache:
+                assert bool((_bits(plane) == fill).all()), f"index plane {j} moved"
+
+
+@pytest.mark.parametrize(
+    "spec, seed",
+    [
+        (_MTP7_32, 52),
+        (
+            dict(QWEN4_35B_A3B_BF16, segments=_QWEN4_35B_MTP3_64, pages=8192, straddle=False),
+            53,
+        ),
+    ],
+    ids=["mtp7-32-blocks", "qwen4_35b_a3b_bf16-mtp3-64x4"],
+)
+def test_cuda_graph_capture_and_replay(spec, seed) -> None:
+    """Captured once at 256 verify rows -- 32 MTP7 blocks on the entry's own layout, and 64 MTP3
+    blocks on qwen4_35b_a3b_bf16's coalesced plane (a pool of 8192 pages) -- replayed against new
     positions written into the same buffer."""
-    args = _small(seed=52, **_MTP7_BATCH)
+    args = _build(spec, seed=seed)[0]
     positions = args["logical_positions"]
     replayed = positions.clone()
     positions.zero_()

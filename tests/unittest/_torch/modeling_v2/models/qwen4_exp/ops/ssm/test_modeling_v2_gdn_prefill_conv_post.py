@@ -12,6 +12,11 @@ two-layer buffer for the tp1 cells, the stock manager's page (36 GDN layers a sl
 the view at the last) for a rank's cells: at an engine's measured slot count, or at
 slots whose offset passes 2^31 elements. Beyond the cells: `linear_gate` against the
 log-space gate, and the unit-channel-stride guard.
+
+The qwen4_35b_a3b_bf16 target's cells are the tp1 call of its geometry: 16 key / 32 value
+heads of 128 (qkv_dim 8192) off a `[q|k|v | z | b | a]` projection 12352 wide, over the
+stock manager's conv view, measured: all 30 GDN layers' `[8192, 3]` states in one slot,
+the view at the last, at the 1785 slots the engine binds at the gates' settings.
 """
 
 import math
@@ -83,11 +88,13 @@ def _build(spec, seed):
         return torch.randn(*shape, generator=g, device=DEV).to(DTYPE)
 
     # "in_proj" and "rows" both carve x, a and b out of one projection; "rows"
-    # leaves `extra_rows` trailing rows the call must not read.
+    # leaves `extra_rows` trailing rows the call must not read. `gate_cols` "ba"
+    # puts b's columns before a's, as a projection fused `[q|k|v | z | b | a]` does.
     proj = randn(n_tok + spec.get("extra_rows", 0), width)
     x = proj[:n_tok, :qkv]
-    a = proj[:n_tok, a_col : a_col + hv]
-    b = proj[:n_tok, a_col + hv : a_col + 2 * hv]
+    a_off, b_off = (hv, 0) if spec.get("gate_cols", "ab") == "ba" else (0, hv)
+    a = proj[:n_tok, a_col + a_off : a_col + a_off + hv]
+    b = proj[:n_tok, a_col + b_off : a_col + b_off + hv]
     assert x.stride(0) == a.stride(0) == width
     weight = (torch.randn(qkv, CONV_WIDTH, generator=g, device=DEV) * 0.5).to(DTYPE)
     pool_slots = spec["pool_slots"]
@@ -168,8 +175,62 @@ def _rank2_cell(lengths, initial, slots) -> dict:
     )
 
 
+#: qwen4_35b_a3b_bf16 (tp1): its GDN heads, its GDN layer count, and the conv-pool slots the
+#: stock manager binds for the final executor at max_batch_size 64, max_seq_len 5120 and
+#: max_num_tokens 8192 (the engine log's "PLE state views bound to V2 lifecycle buffers ...
+#: conv [1785, 8192, 9]": one slot vector addresses the PLE and GDN states).
+BF16_K_HEADS, BF16_V_HEADS, BF16_GDN_LAYERS, BF16_SLOTS = 16, 32, 30, 1785
+
+
+def _bf16_cell(lengths, initial, slots, extra_rows=0) -> dict:
+    """The qwen4_35b_a3b_bf16 target's call at tp1: 16 k / 32 v heads over its fused
+    `[q|k|v | z | b | a]` projection (8192 + 4096 + 2 * 32 = 12352 wide) with `linear_gate`,
+    over a layer's view of the stock conv page. `get_conv_states` on the manager this
+    checkpoint builds returns `[slots, 8192, 3]` with strides `(30 * 8192 * 3, 3, 1)`, GDN
+    layer `i` at `i * 8192 * 3` elements into the page; the cell views the last layer.
+    `extra_rows` > 0 is a mixed step: the contexts are the first rows of the projection."""
+    hk, hv = BF16_K_HEADS, BF16_V_HEADS
+    return dict(
+        num_k_heads=hk,
+        num_v_heads=hv,
+        head_dim=HEAD_K_DIM,
+        x_row_stride=(2 * hk + 2 * hv) * HEAD_K_DIM + 2 * hv,
+        gate_cols="ba",
+        lengths=lengths,
+        initial=initial,
+        pool_slots=BF16_SLOTS,
+        page_layers=BF16_GDN_LAYERS,
+        slots=slots,
+        linear_gate=True,
+        **(dict(layout="rows", extra_rows=extra_rows) if extra_rows else {}),
+    )
+
+
 #: The shapes each target calls this entry with beyond its own cells, by target directory.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1": (
+        Cell(
+            why="bf16 tp1: 37+1+128 tokens carry/fresh/carry at slots 1784, 0, 892 of 1785",
+            spec=_bf16_cell((37, 1, 128), (True, False, True), (BF16_SLOTS - 1, 0, 892)),
+        ),
+        Cell(
+            why="bf16 tp1: one fresh 5120-token prompt (max_seq_len) at slot 1023",
+            spec=_bf16_cell((5120,), (False,), (1023,)),
+        ),
+        Cell(
+            why="bf16 tp1 at max_num_tokens: 64 contexts of 128 rows, two in three carrying",
+            spec=_bf16_cell(
+                (128,) * 64,
+                tuple(i % 3 != 0 for i in range(64)),
+                (BF16_SLOTS - 1, 0)
+                + tuple(1 + (i * 37 + 4) % (BF16_SLOTS - 3) for i in range(62)),
+            ),
+        ),
+        Cell(
+            why="bf16 tp1 mixed step, 8192 rows: fresh 5120 + 3009 context rows, 63 decode rows",
+            spec=_bf16_cell((5120, 3009), (False, False), (0, BF16_SLOTS - 1), extra_rows=63),
+        ),
+    ),
     "qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default": (
         Cell(
             why="fp8 tp2/tep2 rank: 37+1+128 tokens carry/fresh/carry at slots 8191, 0, 4096",

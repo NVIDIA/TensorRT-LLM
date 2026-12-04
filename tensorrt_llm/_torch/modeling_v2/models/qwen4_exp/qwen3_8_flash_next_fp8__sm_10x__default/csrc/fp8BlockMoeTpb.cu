@@ -16,10 +16,12 @@
  */
 
 // A block (one expert's 128 intermediate rows) closes its FC1 -> activation -> FC2 chain inside one cluster. Every CTA
-// routes every row (top-10, ties to the lower id, fp32 softmax over the ten rounded to bf16). Cluster k takes blocks
-// k, k + K, ...: a producer warp streams weights into a shared-memory ring, five consumer warps run the MMAs, and an
-// epilogue warp sends each FC1 item to every cluster CTA by DSMEM bulk copy, completing that CTA's block barrier.
-// Past one grid-wide counter every CTA sums its share of the K cluster partials in a fixed order and stores bf16.
+// routes every row (top-K, ties to the lower id, fp32 softmax over the K rounded to bf16). Cluster k takes blocks
+// k, k + NC, ...: a producer warp streams weights into a shared-memory ring, hidden / 512 consumer warps run the MMAs,
+// and an epilogue warp sends each FC1 item to every cluster CTA by DSMEM bulk copy, completing that CTA's block
+// barrier. Past one grid-wide counter every CTA sums its share of the NC cluster partials in a fixed order and stores
+// bf16. The sizes are a Geometry: Qwen3.8-Flash-Next's (hidden 2560, top 10 of 512 experts, five blocks an expert,
+// five consumer warps) and Qwen4-35B-A3B's (2048, top 8 of 256, four blocks, four warps).
 
 #include "qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/csrc/fp8BlockMoeTpb.h"
 
@@ -27,6 +29,7 @@
 #include <cuda_fp8.h>
 
 #include <algorithm>
+#include <initializer_list>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -39,74 +42,97 @@ namespace kernels::fp8_block_moe_tpb
 namespace
 {
 
-constexpr int kH = 2560;
-constexpr int kE = 512;
-constexpr int kK = 10;
 constexpr int kRows = 8;
-constexpr int kKb = kH / 128;          // 20 k-blocks of FC1
-constexpr int kBlkRows = 256;          // FC1 rows of a block: 128 up, 128 gate
-constexpr int kItemFc2Rows = 320;      // FC2 rows of one ring item
-constexpr int kMt = kItemFc2Rows / 16; // 20 m-tiles of 16 FC2 rows an item
-constexpr int kConsumerWarps = 5;
-constexpr int kEpiWarp = 5;
-constexpr int kProducerWarp = 6;
-constexpr int kThreads = 7 * 32;
-constexpr int kConsumerThreads = kConsumerWarps * 32;
-constexpr int kMtPerWarp = kMt / kConsumerWarps;  // 4
-constexpr int kItemRowBytes = 16 * kH;            // 40960: 16 FC1 rows, or 320 FC2 rows x 128
-constexpr int kStageBytes = kItemRowBytes + 128;  // + the item's 20 fp32 scales
+constexpr int kBlkRows = 256; // FC1 rows of a block: 128 up, 128 gate
 constexpr int kMaxStages = 8;
-constexpr int kMaxSlots = kRows * kK;             // 80
-constexpr int kMaxBlk = 2 * kMaxSlots + kShItems; // up to two blocks a routed expert, plus the shared items
 constexpr int kActRow = 128 + 16;
 constexpr int kMaxClusters = 40;
 constexpr float kE4m3Max = 448.f;
 constexpr float kAmaxFloor = 1.0e-10f;
+constexpr int kShMark = 1024; // block-list entries >= this are shared-slice items (kShMark + item)
+constexpr int kShCols = 32;   // intermediate columns of a shared item
+
+// One checkpoint's sizes (TpbGeometry in the header) and the kernel's that follow from them; the values in comments are
+// Qwen3.8-Flash-Next's / Qwen4-35B-A3B's.
+template <int H, int E, int K, int Blocks, int ShItems>
+struct Geometry
+{
+    static constexpr int kH = H;
+    static constexpr int kE = E;
+    static constexpr int kK = K;
+    static constexpr int kBlocks = Blocks;         // 128-row intermediate blocks of an expert (5 / 4)
+    static constexpr int kShItems = ShItems;       // items of the shared-expert slice (5 / 4)
+    static constexpr int kKb = kH / 128;           // k-blocks of FC1 (20 / 16)
+    static constexpr int kItemFc2Rows = kH / 8;    // FC2 rows of one ring item (320 / 256)
+    static constexpr int kMt = kItemFc2Rows / 16;  // m-tiles of 16 FC2 rows an item (20 / 16)
+    static constexpr int kConsumerWarps = kKb / 4; // four FC1 k-blocks a consumer warp (5 / 4)
+    static constexpr int kEpiWarp = kConsumerWarps;
+    static constexpr int kProducerWarp = kConsumerWarps + 1;
+    static constexpr int kThreads = (kConsumerWarps + 2) * 32;
+    static constexpr int kConsumerThreads = kConsumerWarps * 32;
+    static constexpr int kMtPerWarp = kMt / kConsumerWarps;  // 4
+    static constexpr int kItemRowBytes = 16 * kH;            // 16 FC1 rows, or kItemFc2Rows FC2 rows x 128
+    static constexpr int kStageBytes = kItemRowBytes + 128;  // + the item's kKb fp32 scales
+    static constexpr int kMaxSlots = kRows * kK;             // 80 / 64
+    static constexpr int kMaxBlk = 2 * kMaxSlots + kShItems; // up to two blocks a routed expert, plus the shared items
+    static constexpr int kShRowBytes = kH * 2;               // one bf16 weight / activation row
+
+    static_assert(kH % 512 == 0 && kKb == 4 * kConsumerWarps && kMt == 4 * kConsumerWarps, "512 hidden a warp");
+    static_assert(kKb * 4 <= kStageBytes - kItemRowBytes, "an item's scales fit its stage");
+    static_assert(kE % 256 == 0 && kE <= 512 && kK <= 32, "a lane routes 8 or 16 experts; a lane holds a top-k slot");
+    static_assert(kBlocks == 4 || kBlocks == 5, "a rank holds one block of every expert, or one more of every fourth");
+    static_assert(kE + kE / 4 <= kShMark, "block indices stay below the shared-item mark");
+    static_assert(kMaxSlots <= 127, "slot indices fit in int8 beside the -1 mark");
+};
+
+using Qwen38Flash = Geometry<kQwen38Flash.hidden, kQwen38Flash.experts, kQwen38Flash.topK, kQwen38Flash.expertBlocks,
+    kQwen38Flash.shItems>;
+using Qwen4A3b
+    = Geometry<kQwen4A3b.hidden, kQwen4A3b.experts, kQwen4A3b.topK, kQwen4A3b.expertBlocks, kQwen4A3b.shItems>;
 
 // Workspace: the u64 grid counter at 0, which grows by kStride a call and never needs a reset, then the fp32 partials
-// [kMaxClusters][8][2560] at 4096.
+// [kMaxClusters][8][hidden] at 4096, sized for the widest geometry.
 constexpr unsigned long long kStride = 1024;
 constexpr size_t kWsPart = 4096;
-constexpr size_t kWsBytes = kWsPart + static_cast<size_t>(kMaxClusters) * kRows * kH * 4;
+constexpr size_t kWsBytes = kWsPart + static_cast<size_t>(kMaxClusters) * kRows * Qwen38Flash::kH * 4;
+static_assert(Qwen4A3b::kH <= Qwen38Flash::kH, "the workspace holds every geometry's partials");
 constexpr int kDefaultStages = 4; // as fast as five, and leaves ~40 KB of shared memory an SM to side-stream kernels
 
+template <class G>
 struct alignas(16) Smem
 {
-    float4 red[2][kConsumerWarps][32];
+    float4 red[2][G::kConsumerWarps][32];
     uint64_t fullBar[kMaxStages];
     uint64_t emptyBar[kMaxStages];
     uint64_t xbar[2];
-    float topkW[kRows][kK];
-    int topkId[kRows][kK];
-    int expertOf[kMaxSlots];
-    uint32_t bitmap[kE / 32];
-    int wordBase[kE / 32];
+    float topkW[kRows][G::kK];
+    int topkId[kRows][G::kK];
+    int expertOf[G::kMaxSlots];
+    uint32_t bitmap[G::kE / 32];
+    int wordBase[G::kE / 32];
     unsigned long long barTarget;
     int numDistinct;
     int numBlk;
-    int8_t slotOf[kMaxSlots][kRows];
-    uint16_t blkJ[kMaxBlk];
-    uint8_t blkD[kMaxBlk];
+    int8_t slotOf[G::kMaxSlots][kRows];
+    uint16_t blkJ[G::kMaxBlk];
+    uint8_t blkD[G::kMaxBlk];
     alignas(16) uint8_t actC[2][kRows][kActRow]; // 16-byte rows: the FC2 B fragments are 128-bit loads
     alignas(16) float stage[2][4][kRows][16];    // an FC1 item's 16 rows x T outputs, the DSMEM copy's source
     float actF[2][kRows];
 };
 
-struct alignas(16) SmemSh : Smem
+template <class G>
+struct alignas(16) SmemSh : Smem<G>
 {
     alignas(16) __nv_bfloat16 actS[2][kRows][32]; // the slice item's 32 activations of each row (FC2 B operand)
     float shScale[kRows];                         // sigmoid(bf16 gate logit) of each row
 };
 
-template <bool kSh>
-using SmemT = std::conditional_t<kSh, SmemSh, Smem>;
+template <class G, bool kSh>
+using SmemT = std::conditional_t<kSh, SmemSh<G>, Smem<G>>;
 
-template <bool kSh>
-constexpr int kStaticBytes = (static_cast<int>(sizeof(SmemT<kSh>)) + 127) / 128 * 128;
-
-constexpr int kShMark = 1024;       // block-list entries >= this are shared-slice items (kShMark + item)
-constexpr int kShCols = 32;         // intermediate columns of a shared item
-constexpr int kShRowBytes = kH * 2; // one bf16 weight / activation row
+template <class G, bool kSh>
+constexpr int kStaticBytes = (static_cast<int>(sizeof(SmemT<G, kSh>)) + 127) / 128 * 128;
 
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
 __device__ __forceinline__ uint32_t smemAddr(void const* p)
@@ -316,37 +342,55 @@ __device__ __forceinline__ float siluFast(float x)
     return __fdividef(x, 1.0f + __expf(-x));
 }
 
-// Row t's top-10 logits (ties to the lower id) and their softmax rounded to bf16; lane l holds experts 16l..16l+15.
-__device__ __forceinline__ void routeRow(TpbParams const& p, int t, int lane, Smem& s)
+// Row t's top-K logits (ties to the lower id) and their softmax rounded to bf16; lane l holds experts kPer l .. +kPer.
+template <class G>
+__device__ __forceinline__ void routeRow(TpbParams const& p, int t, int lane, Smem<G>& s)
 {
-    uint8_t const* row = static_cast<uint8_t const*>(p.logits) + static_cast<size_t>(t) * kE * 2 + lane * 32;
-    uint4 r0 = ldcg128(row);
-    uint4 r1 = ldcg128(row + 16);
-    uint32_t words[8] = {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w};
-    uint32_t key[16];
+    constexpr int kE = G::kE;
+    constexpr int kK = G::kK;
+    constexpr int kPer = kE / 32; // 16 / 8
+    uint8_t const* row = static_cast<uint8_t const*>(p.logits) + static_cast<size_t>(t) * kE * 2 + lane * kPer * 2;
+    uint32_t words[kPer / 2];
 #pragma unroll
-    for (int i = 0; i < 16; ++i)
+    for (int v = 0; v < kPer / 8; ++v)
+    {
+        uint4 const r = ldcg128(row + 16 * v);
+        words[4 * v] = r.x;
+        words[4 * v + 1] = r.y;
+        words[4 * v + 2] = r.z;
+        words[4 * v + 3] = r.w;
+    }
+    uint32_t key[kPer];
+#pragma unroll
+    for (int i = 0; i < kPer; ++i)
     {
         uint32_t b = (words[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
         uint32_t ord = (b & 0x8000u) ? (~b & 0xffffu) : (b | 0x8000u);
-        key[i] = (ord << 16) | static_cast<uint32_t>(kE - 1 - (lane * 16 + i));
+        key[i] = (ord << 16) | static_cast<uint32_t>(kE - 1 - (lane * kPer + i));
     }
     uint32_t mine = 0;
 #pragma unroll 1
     for (int k = 0; k < kK; ++k)
     {
-        uint32_t m8[8];
+        // The lane's largest key by a pairwise tree (integer max: any order gives the same key).
+        uint32_t m[kPer / 2];
 #pragma unroll
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < kPer / 2; ++i)
         {
-            m8[i] = max(key[2 * i], key[2 * i + 1]);
+            m[i] = max(key[2 * i], key[2 * i + 1]);
         }
-        uint32_t const m4a = max(m8[0], m8[1]), m4b = max(m8[2], m8[3]);
-        uint32_t const m4c = max(m8[4], m8[5]), m4d = max(m8[6], m8[7]);
-        uint32_t const best = max(max(m4a, m4b), max(m4c, m4d));
-        uint32_t const top = __reduce_max_sync(0xffffffffu, best);
 #pragma unroll
-        for (int i = 0; i < 16; ++i)
+        for (int w = kPer / 4; w >= 1; w >>= 1)
+        {
+#pragma unroll
+            for (int i = 0; i < w; ++i)
+            {
+                m[i] = max(m[2 * i], m[2 * i + 1]);
+            }
+        }
+        uint32_t const top = __reduce_max_sync(0xffffffffu, m[0]);
+#pragma unroll
+        for (int i = 0; i < kPer; ++i)
         {
             key[i] = key[i] == top ? 0u : key[i];
         }
@@ -392,19 +436,34 @@ struct Ring
 
 #endif // !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
 
-// CS: CTAs a cluster (4 or 8); kSh: also fold in this rank's shared-expert slice.
-template <int CS, bool kSh>
-__global__ void __launch_bounds__(kThreads, 1) fp8BlockMoeTpbKernel(
+// Geo: the Geometry; CS: CTAs a cluster (4 or 8); kSh: also fold in this rank's shared-expert slice.
+template <class Geo, int CS, bool kSh>
+__global__ void __launch_bounds__(Geo::kThreads, 1) fp8BlockMoeTpbKernel(
     TpbParams const p, int const numStages, int const xbufOffset, int const ringOffset, int const shXOffset)
 {
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
     static_assert(!kSh || CS == 4, "the shared-expert fold takes 4-CTA clusters");
+    constexpr int kH = Geo::kH;
+    constexpr int kE = Geo::kE;
+    constexpr int kK = Geo::kK;
+    constexpr int kKb = Geo::kKb;
+    constexpr int kItemFc2Rows = Geo::kItemFc2Rows;
+    constexpr int kConsumerWarps = Geo::kConsumerWarps;
+    constexpr int kEpiWarp = Geo::kEpiWarp;
+    constexpr int kProducerWarp = Geo::kProducerWarp;
+    constexpr int kThreads = Geo::kThreads;
+    constexpr int kConsumerThreads = Geo::kConsumerThreads;
+    constexpr int kMtPerWarp = Geo::kMtPerWarp;
+    constexpr int kItemRowBytes = Geo::kItemRowBytes;
+    constexpr int kStageBytes = Geo::kStageBytes;
+    constexpr int kMaxSlots = Geo::kMaxSlots;
+    constexpr int kShRowBytes = Geo::kShRowBytes;
     constexpr int kCs = CS;
     constexpr int kUpRows = 128 / kCs; // a CTA's up rows (and gate rows) of a block
     constexpr int kNh = kUpRows / 16;  // items of each half, and FC2 items
     constexpr int kFc2Rows = kH / kCs; // a CTA's FC2 rows of a block
     extern __shared__ __align__(128) uint8_t smemRaw[];
-    SmemT<kSh>& s = *reinterpret_cast<SmemT<kSh>*>(smemRaw);
+    SmemT<Geo, kSh>& s = *reinterpret_cast<SmemT<Geo, kSh>*>(smemRaw);
     float* xbuf = reinterpret_cast<float*>(smemRaw + xbufOffset); // [2][T][256] raw FC1 outputs of a block
     uint8_t* ring = smemRaw + ringOffset;
 
@@ -453,7 +512,7 @@ __global__ void __launch_bounds__(kThreads, 1) fp8BlockMoeTpbKernel(
 
     for (int t = warp; t < T; t += kThreads / 32)
     {
-        routeRow(p, t, lane, s);
+        routeRow<Geo>(p, t, lane, s);
     }
     __syncthreads();
     int myExpert = -1;
@@ -496,7 +555,8 @@ __global__ void __launch_bounds__(kThreads, 1) fp8BlockMoeTpbKernel(
     }
     __syncthreads();
     int const D = s.numDistinct;
-    // This rank's blocks: entry d is block (rank - e) % 4 of expert e = expertOf[d], then block-4 entries, then shared.
+    // This rank's blocks: entry d is block (rank - e) % 4 of expert e = expertOf[d], then the block-4 entries of an
+    // expert of five blocks, then shared.
     if (warp == 0)
     {
         int base = 0;
@@ -510,7 +570,7 @@ __global__ void __launch_bounds__(kThreads, 1) fp8BlockMoeTpbKernel(
                 int const b0 = (p.rank - e) & (kTpbRanks - 1);
                 s.blkJ[d] = static_cast<uint16_t>(e);
                 s.blkD[d] = static_cast<uint8_t>(d);
-                extra = b0 == 0;
+                extra = Geo::kBlocks > kTpbRanks && b0 == 0;
             }
             uint32_t const bal = __ballot_sync(0xffffffffu, extra);
             if (extra)
@@ -552,14 +612,15 @@ __global__ void __launch_bounds__(kThreads, 1) fp8BlockMoeTpbKernel(
 
     if (warp == kProducerWarp)
     {
-        // ---- producer: per block the up / gate items (16 FC1 rows + 20 scales), then FC2 items (320 rows + 20 scales)
+        // ---- producer: per block the up / gate items (16 FC1 rows + kKb scales), then FC2 items (kItemFc2Rows rows +
+        // kKb scales)
         Ring rs{0, 0u, numStages};
         for (int n = 0; n < nMy; ++n)
         {
             int const j = s.blkJ[cl + n * NC];
             if (kSh && j >= kShMark)
             {
-                // Shared item: 2 x 8 bf16 FC1 rows ([gate 4 ; up 4]), then this CTA's 640 down rows x 32 columns.
+                // Shared item: 2 x 8 bf16 FC1 rows ([gate 4 ; up 4]), then this CTA's kH / 4 down rows x 32 columns.
                 int const sb = j - kShMark;
                 for (int q = 0; q < 3; ++q)
                 {
@@ -694,7 +755,7 @@ __global__ void __launch_bounds__(kThreads, 1) fp8BlockMoeTpbKernel(
     }
     else
     {
-        // ---- consumers (warps 0..4)
+        // ---- consumers (warps 0 .. kConsumerWarps - 1)
         int const g = lane >> 2;
         int const tig = lane & 3;
         uint4 bx[4][2];
@@ -712,7 +773,7 @@ __global__ void __launch_bounds__(kThreads, 1) fp8BlockMoeTpbKernel(
             xs[q][0] = 2 * tig < T ? __ldcg(p.xsf + kb * p.xsfStride + 2 * tig) : 0.f;
             xs[q][1] = 2 * tig + 1 < T ? __ldcg(p.xsf + kb * p.xsfStride + 2 * tig + 1) : 0.f;
         }
-        uint8_t* xsh = smemRaw + shXOffset; // [T][2560] bf16 MoE-site rows (shared fold only)
+        uint8_t* xsh = smemRaw + shXOffset; // [T][kH] bf16 MoE-site rows (shared fold only)
         if constexpr (kSh)
         {
             bool anySh = false;
@@ -835,7 +896,7 @@ __global__ void __launch_bounds__(kThreads, 1) fp8BlockMoeTpbKernel(
                         s.actS[pb][t][c] = __float2bfloat16_rn(ga / (1.0f + expf(-ga)) * up);
                     }
                     namedBarSync(8, kConsumerThreads);
-                    // FC2 of this CTA's 640 down rows, scaled by sigmoid(gate logit), into the routed accumulators.
+                    // FC2 of this CTA's kH / 4 down rows, scaled by sigmoid(gate logit), into the routed accumulators.
                     uint4 const zero = make_uint4(0, 0, 0, 0);
                     uint4 const bsh = g < T ? lds128(reinterpret_cast<uint8_t const*>(&s.actS[pb][g][tig * 8])) : zero;
                     float const sc0 = 2 * tig < T ? s.shScale[2 * tig] : 0.f;
@@ -1078,42 +1139,64 @@ __global__ void __launch_bounds__(kThreads, 1) fp8BlockMoeTpbKernel(
         int const grp = threadIdx.x >> 4;
         int const q = threadIdx.x & 15;
         constexpr int kGroups = kThreads / 16;
+        // A thread's partials of a unit are k = q, q + 16, q + 32 (at most kMaxClusters of them): loaded together, for
+        // two units a pass, before any is summed; each unit's sum keeps the order of the cluster index.
+        static_assert(kMaxClusters <= 48, "three partials a thread");
         __nv_bfloat16* o = static_cast<__nv_bfloat16*>(p.out);
-        for (int ub = u0; ub < u1; ub += kGroups)
+        for (int ub = u0; ub < u1; ub += 2 * kGroups)
         {
-            int const u = ub + grp;
-            bool const live = u < u1;
-            int const t = live ? u / (kH / 4) : 0;
-            int const row = live ? (u % (kH / 4)) * 4 : 0;
-            float const* src = part + static_cast<size_t>(t) * kH + row;
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (live)
+            float4 x[2][3];
+            int tt[2], rr[2];
+            bool live[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
             {
-                for (int k = q; k < NCa; k += 16)
+                int const u = ub + h * kGroups + grp;
+                live[h] = u < u1;
+                tt[h] = live[h] ? u / (kH / 4) : 0;
+                rr[h] = live[h] ? (u % (kH / 4)) * 4 : 0;
+                float const* src = part + static_cast<size_t>(tt[h]) * kH + rr[h];
+#pragma unroll
+                for (int i = 0; i < 3; ++i)
                 {
-                    float4 const x = __ldcg(reinterpret_cast<float4 const*>(src + static_cast<size_t>(k) * kRows * kH));
-                    v.x += x.x;
-                    v.y += x.y;
-                    v.z += x.z;
-                    v.w += x.w;
+                    int const k = q + 16 * i;
+                    x[h][i] = live[h] && k < NCa
+                        ? __ldcg(reinterpret_cast<float4 const*>(src + static_cast<size_t>(k) * kRows * kH))
+                        : make_float4(0.f, 0.f, 0.f, 0.f);
                 }
             }
 #pragma unroll
-            for (int off = 8; off > 0; off >>= 1)
+            for (int h = 0; h < 2; ++h)
             {
-                v.x += __shfl_xor_sync(0xffffffffu, v.x, off);
-                v.y += __shfl_xor_sync(0xffffffffu, v.y, off);
-                v.z += __shfl_xor_sync(0xffffffffu, v.z, off);
-                v.w += __shfl_xor_sync(0xffffffffu, v.w, off);
-            }
-            if (live && q == 0)
-            {
-                __nv_bfloat162 const lo = __floats2bfloat162_rn(v.x, v.y);
-                __nv_bfloat162 const hi = __floats2bfloat162_rn(v.z, v.w);
-                uint2 pk;
-                pk.x = *reinterpret_cast<uint32_t const*>(&lo);
-                pk.y = *reinterpret_cast<uint32_t const*>(&hi);
-                *reinterpret_cast<uint2*>(o + static_cast<size_t>(t) * kH + row) = pk;
+                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+                for (int i = 0; i < 3; ++i)
+                {
+                    if (live[h] && q + 16 * i < NCa)
+                    {
+                        v.x += x[h][i].x;
+                        v.y += x[h][i].y;
+                        v.z += x[h][i].z;
+                        v.w += x[h][i].w;
+                    }
+                }
+#pragma unroll
+                for (int off = 8; off > 0; off >>= 1)
+                {
+                    v.x += __shfl_xor_sync(0xffffffffu, v.x, off);
+                    v.y += __shfl_xor_sync(0xffffffffu, v.y, off);
+                    v.z += __shfl_xor_sync(0xffffffffu, v.z, off);
+                    v.w += __shfl_xor_sync(0xffffffffu, v.w, off);
+                }
+                if (live[h] && q == 0)
+                {
+                    __nv_bfloat162 const lo = __floats2bfloat162_rn(v.x, v.y);
+                    __nv_bfloat162 const hi = __floats2bfloat162_rn(v.z, v.w);
+                    uint2 pk;
+                    pk.x = *reinterpret_cast<uint32_t const*>(&lo);
+                    pk.y = *reinterpret_cast<uint32_t const*>(&hi);
+                    *reinterpret_cast<uint2*>(o + static_cast<size_t>(tt[h]) * kH + rr[h]) = pk;
+                }
             }
         }
     }
@@ -1127,7 +1210,7 @@ int smemOptinTpb(int device)
     return v;
 }
 
-template <int CS, bool kSh>
+template <class G, int CS, bool kSh>
 int activeClustersT(int device)
 {
     static int cache[16] = {};
@@ -1139,14 +1222,14 @@ int activeClustersT(int device)
     }
     int const maxSmemBytes = smemOptinTpb(device);
     cudaError_t err = cudaFuncSetAttribute(
-        fp8BlockMoeTpbKernel<CS, kSh>, cudaFuncAttributeMaxDynamicSharedMemorySize, maxSmemBytes);
+        fp8BlockMoeTpbKernel<G, CS, kSh>, cudaFuncAttributeMaxDynamicSharedMemorySize, maxSmemBytes);
     if (err != cudaSuccess)
     {
         throw std::runtime_error(std::string("fp8_block_moe_tpb: smem attribute: ") + cudaGetErrorString(err));
     }
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(CS * kMaxClusters);
-    cfg.blockDim = dim3(kThreads);
+    cfg.blockDim = dim3(G::kThreads);
     cfg.dynamicSmemBytes = static_cast<size_t>(maxSmemBytes);
     cudaLaunchAttribute attr[1];
     attr[0].id = cudaLaunchAttributeClusterDimension;
@@ -1156,7 +1239,7 @@ int activeClustersT(int device)
     cfg.attrs = attr;
     cfg.numAttrs = 1;
     int n = 0;
-    err = cudaOccupancyMaxActiveClusters(&n, fp8BlockMoeTpbKernel<CS, kSh>, &cfg);
+    err = cudaOccupancyMaxActiveClusters(&n, fp8BlockMoeTpbKernel<G, CS, kSh>, &cfg);
     if (err != cudaSuccess || n <= 0)
     {
         throw std::runtime_error(std::string("fp8_block_moe_tpb: occupancy: ") + cudaGetErrorString(err));
@@ -1175,27 +1258,27 @@ int clusterSize(int rows)
     return rows <= 2 ? 8 : 4;
 }
 
-template <int CS, bool kSh>
+template <class G, int CS, bool kSh>
 void launchTpbT(TpbParams const& params, bool pdl, cudaStream_t stream)
 {
     int device = 0;
     cudaGetDevice(&device);
-    int const clusters = activeClustersT<CS, kSh>(device);
-    int const xbufOffset = kStaticBytes<kSh>;
+    int const clusters = activeClustersT<G, CS, kSh>(device);
+    int const xbufOffset = kStaticBytes<G, kSh>;
     int const xbufBytes = (2 * params.numRows * kBlkRows * 4 + 127) / 128 * 128;
     int const shXOffset = xbufOffset + xbufBytes;
-    int const shXBytes = kSh ? (params.numRows * kShRowBytes + 127) / 128 * 128 : 0;
+    int const shXBytes = kSh ? (params.numRows * G::kShRowBytes + 127) / 128 * 128 : 0;
     int const ringOffset = shXOffset + shXBytes;
-    int const fit = (smemOptinTpb(device) - ringOffset) / kStageBytes;
+    int const fit = (smemOptinTpb(device) - ringOffset) / G::kStageBytes;
     int const stages = std::min(std::min(kDefaultStages, fit), kMaxStages);
     if (stages < 3)
     {
         throw std::invalid_argument("fp8_block_moe_tpb: three ring stages do not fit in shared memory");
     }
-    size_t const smem = static_cast<size_t>(ringOffset) + static_cast<size_t>(stages) * kStageBytes;
+    size_t const smem = static_cast<size_t>(ringOffset) + static_cast<size_t>(stages) * G::kStageBytes;
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(clusters * CS);
-    cfg.blockDim = dim3(kThreads);
+    cfg.blockDim = dim3(G::kThreads);
     cfg.dynamicSmemBytes = smem;
     cfg.stream = stream;
     cudaLaunchAttribute attr[2];
@@ -1208,14 +1291,50 @@ void launchTpbT(TpbParams const& params, bool pdl, cudaStream_t stream)
     cfg.attrs = attr;
     cfg.numAttrs = 2;
     cudaError_t const err
-        = cudaLaunchKernelEx(&cfg, fp8BlockMoeTpbKernel<CS, kSh>, params, stages, xbufOffset, ringOffset, shXOffset);
+        = cudaLaunchKernelEx(&cfg, fp8BlockMoeTpbKernel<G, CS, kSh>, params, stages, xbufOffset, ringOffset, shXOffset);
     if (err != cudaSuccess)
     {
         throw std::runtime_error(std::string("fp8_block_moe_tpb: launch: ") + cudaGetErrorString(err));
     }
 }
 
+template <class G>
+void launchTpbG(TpbParams const& params, bool pdl, cudaStream_t stream)
+{
+    if (params.shBlocks > 0)
+    {
+        if (params.shBlocks != G::kShItems || clusterSize(params.numRows) != 4 || params.shX == nullptr
+            || params.shGu == nullptr || params.shGl == nullptr || params.shDn == nullptr)
+        {
+            throw std::invalid_argument(
+                "fp8_block_moe_tpb: the shared-expert fold takes the geometry's slice items and 4-CTA clusters (3..8 "
+                "rows)");
+        }
+        launchTpbT<G, 4, true>(params, pdl, stream);
+    }
+    else if (clusterSize(params.numRows) == 8)
+    {
+        launchTpbT<G, 8, false>(params, pdl, stream);
+    }
+    else
+    {
+        launchTpbT<G, 4, false>(params, pdl, stream);
+    }
+}
+
 } // namespace
+
+TpbGeometry const* tpbGeometry(int hidden, int experts, int topK)
+{
+    for (TpbGeometry const* g : {&kQwen38Flash, &kQwen4A3b})
+    {
+        if (g->hidden == hidden && g->experts == experts && g->topK == topK)
+        {
+            return g;
+        }
+    }
+    return nullptr;
+}
 
 size_t tpbWorkspaceBytes()
 {
@@ -1232,23 +1351,20 @@ void launchTpb(TpbParams const& params, bool pdl, cudaStream_t stream)
     {
         throw std::invalid_argument("fp8_block_moe_tpb: rank 0..3 of 4");
     }
-    if (params.shBlocks > 0)
+    TpbGeometry const* g = tpbGeometry(params.hidden, params.experts, params.topK);
+    if (g == &kQwen38Flash)
     {
-        if (params.shBlocks != kShItems || clusterSize(params.numRows) != 4 || params.shX == nullptr
-            || params.shGu == nullptr || params.shGl == nullptr || params.shDn == nullptr)
-        {
-            throw std::invalid_argument(
-                "fp8_block_moe_tpb: the shared-expert fold takes 5 slice items and 4-CTA clusters (3..8 rows)");
-        }
-        launchTpbT<4, true>(params, pdl, stream);
+        launchTpbG<Qwen38Flash>(params, pdl, stream);
     }
-    else if (clusterSize(params.numRows) == 8)
+    else if (g == &kQwen4A3b)
     {
-        launchTpbT<8, false>(params, pdl, stream);
+        launchTpbG<Qwen4A3b>(params, pdl, stream);
     }
     else
     {
-        launchTpbT<4, false>(params, pdl, stream);
+        throw std::invalid_argument("fp8_block_moe_tpb: no geometry compiled for (hidden "
+            + std::to_string(params.hidden) + ", experts " + std::to_string(params.experts) + ", top "
+            + std::to_string(params.topK) + ")");
     }
 }
 

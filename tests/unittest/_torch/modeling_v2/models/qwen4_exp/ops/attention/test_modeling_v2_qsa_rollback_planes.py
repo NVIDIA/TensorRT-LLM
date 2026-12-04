@@ -9,8 +9,13 @@ outside those slots. The tp1 cells run over separate contiguous planes and over 
 side-plane page of an FP8 / NVFP4 pool; the default target's cells over core's coalesced bf16 pool at a
 tep4 rank's measured page count, with the requests' pages drawn across it and the pool's first
 and last page among them, so the last is addressed past 2^31 elements from a plane's base.
-Beyond the cells: graph capture and replay of both calls at 1024 rows, and the guards on a
-strided `old`, a `num_planes` past the table and a short `within`.
+
+`TARGET_CELLS` holds the calls of the targets whose pool differs from the entry's own cells':
+qwen4_35b_a3b_bf16's 10 planes over its MTP trunk's coalesced pool, the same way.
+
+Beyond the cells: graph capture and replay of both calls at the entry's 1024 rows and at
+qwen4_35b_a3b_bf16's 256, and the guards on a strided `old`, a `num_planes` past the table and a
+short `within`.
 """
 
 import zlib
@@ -18,6 +23,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_rollback_planes import (  # noqa: E501
     ROW,
     plane_table,
@@ -26,6 +32,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_rollback
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "qsa_rollback_planes requires a CUDA device"
@@ -42,6 +49,51 @@ SIDE_PLANES_PAD = 192
 MTP_MAX_SEQ_LEN = 16384
 #: bf16 NaN with a payload: the pool's fill.
 SENTINEL = 0x7FA5
+
+
+#: qwen4_35b_a3b_bf16 at tp1 under MTP (depth 1 and 3), as `SpeculativeRollback` binds it: the 10
+#: full-attention layers' INDEX_KEY planes of the stock `Qwen4ExpHybridCacheManager`'s trunk, which
+#: coalesce into one bf16 pool -- each plane `[pages, 32, 1, 128]` at page stride 10 x 4096 = 40960
+#: elements, plane j at element 4096 j of the page. 123033 pages is that manager built at the
+#: gates' options (max_seq_len 5120, max_batch_size 64) and the MTP engine's trunk quota at depth
+#: 1 (135.07 GiB, the figure its accuracy-gate log prints); the depth-3 quota was never logged, so
+#: the same count stands in under the mtp3 cells. Verify rows end at position 5119.
+_QWEN4_35B_MTP_POOL = dict(
+    planes=10, layout="coalesced", page_stride=40960, pool_pages=123033, max_seq_len=5120
+)
+
+
+def _qwen4_35b(requests: int, p: int) -> dict:
+    """A qwen4_35b_a3b_bf16 verify step: `requests` generation requests of `p` rows."""
+    return dict(_QWEN4_35B_MTP_POOL, rows=requests * p, requests=requests, p=p, rejected="bool")
+
+
+# The calls each target makes, by target directory under `models/`. The entry's own `CELLS` are
+# the 12-plane layouts at tp1 and over a tep4 rank's pool.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1": (
+        Cell(
+            why="qwen4_35b mtp verify, 1 request x 2 rows: 10 planes of the MTP trunk's "
+            "123033-page coalesced pool",
+            spec=_qwen4_35b(1, 2),
+        ),
+        Cell(
+            why="qwen4_35b mtp verify, 64 requests x 2 rows (128, the largest captured batch), "
+            "same pool",
+            spec=_qwen4_35b(64, 2),
+        ),
+        Cell(why="qwen4_35b mtp3 verify, 1 request x 4 rows, same pool", spec=_qwen4_35b(1, 4)),
+        Cell(
+            why="qwen4_35b mtp3 verify, 64 requests x 4 rows (256, the envelope's largest), "
+            "same pool",
+            spec=_qwen4_35b(64, 4),
+        ),
+    ),
+}
+
+# Both halves take the same cells.
+CELLS = certified_cells(qsa_rollback_gather, TARGET_CELLS)
+RESTORE_CELLS = certified_cells(qsa_rollback_restore, TARGET_CELLS)
 
 
 class _Pool:
@@ -68,6 +120,8 @@ class _Pool:
                 page[:, k * PLANE_PAGE : (k + 1) * PLANE_PAGE].view(pages, TPB, 1, ROW)
                 for k in range(count)
             ]
+            # A cell that states the engine's page stride is held to it.
+            assert page.stride(0) == spec.get("page_stride", page.stride(0)), page.stride()
         for b in self.buffers:
             b.view(torch.int16).fill_(SENTINEL)
         self.pages = pages
@@ -85,27 +139,29 @@ def _layouts(cell):
     return (cell.spec["layout"],) if "layout" in cell.spec else ("contiguous", "shared_page")
 
 
-def _cases(op):
-    return [(c, layout) for c in op.CELLS for layout in _layouts(c)]
+def _cases(cells):
+    return [(c, layout) for c in cells for layout in _layouts(c)]
 
 
 def _ids(cases):
     return [f"{c.why[:44]}-{layout}" for c, layout in cases]
 
 
-GATHER_CASES = _cases(qsa_rollback_gather)
-RESTORE_CASES = _cases(qsa_rollback_restore)
+GATHER_CASES = _cases(CELLS)
+RESTORE_CASES = _cases(RESTORE_CELLS)
 
 
 def _verify_slots(spec, seed):
     """`requests` x `p` consecutive positions each, every request's QSA pages its own physical
     pages of the pool. Request 0 straddles a page boundary from the pool's first page into its
-    last; the last request ends at position 16383."""
+    last; with two or more requests the last ends at position `max_seq_len - 1` (16383 unless
+    the cell states its engine's)."""
     n, p, pool = spec["requests"], spec["p"], spec["pool_pages"]
+    max_seq_len = spec.get("max_seq_len", MTP_MAX_SEQ_LEN)
     starts = (
         [TPB - p // 2]
-        + [(29 + 127 * s) % (MTP_MAX_SEQ_LEN - p) for s in range(1, n - 1)]
-        + [MTP_MAX_SEQ_LEN - p]
+        + [(29 + 127 * s) % (max_seq_len - p) for s in range(1, n - 1)]
+        + ([max_seq_len - p] if n > 1 else [])
     )
     positions = torch.tensor(starts)[:, None] + torch.arange(p)[None, :]
     logical = positions // TPB
@@ -131,13 +187,15 @@ def _slots(spec, seed, g):
 
 def _rejected(spec, g):
     """The call site's mask for a verify step (bool, `ordinal >= accepted`; one request rejects
-    every draft, one none), or the tp1 cells' int32 one rejecting every other row, so each
-    cell restores some slots and keeps the rest."""
+    every draft and, of two or more, one none), or the tp1 cells' int32 one rejecting every
+    other row, so each cell restores some slots and keeps the rest."""
     if spec.get("rejected") != "bool":
         return (torch.arange(spec["rows"], device=DEV) % 2).to(torch.int32)
     n, p = spec["requests"], spec["p"]
     accepted = torch.randint(1, p + 1, (n,), generator=g, device=DEV)
-    accepted[0], accepted[1] = 1, p
+    accepted[0] = 1
+    if n > 1:
+        accepted[1] = p
     return (torch.arange(p, device=DEV)[None, :] >= accepted[:, None]).reshape(-1)
 
 
@@ -212,10 +270,21 @@ def test_restore_cells(cell, layout, certifying):  # noqa: F811
     _assert_far_page(cell.spec, pool, pages[rejected.bool()])
 
 
-def test_cuda_graph_replay():
-    """The verify step is graph-captured: both calls at the envelope's 1024 rows, captured
-    once, then replayed over a new step's slots written into the captured inputs."""
-    (cell,) = [c for c in qsa_rollback_gather.CELLS if c.spec["rows"] == 1024]
+#: The graph-captured verify sites: the entry's 1024-row envelope and qwen4_35b_a3b_bf16's
+#: 64 MTP3 requests (256 rows, its largest captured batch).
+_GRAPHED_SITES = {
+    "tep4 MTP7 1024 rows": next(c for c in qsa_rollback_gather.CELLS if c.spec["rows"] == 1024),
+    "qwen4_35b mtp3 256 rows": next(
+        c for c in CELLS if c.why.startswith("qwen4_35b mtp3 verify, 64 requests")
+    ),
+}
+
+
+@pytest.mark.parametrize("site", list(_GRAPHED_SITES))
+def test_cuda_graph_replay(site):
+    """The verify step is graph-captured: both calls at a site's rows, captured once, then
+    replayed over a new step's slots written into the captured inputs."""
+    cell = _GRAPHED_SITES[site]
     spec = cell.spec
     g, pool, pages, within = _setup(cell, spec["layout"])
     ptrs, strides = plane_table(pool.planes)

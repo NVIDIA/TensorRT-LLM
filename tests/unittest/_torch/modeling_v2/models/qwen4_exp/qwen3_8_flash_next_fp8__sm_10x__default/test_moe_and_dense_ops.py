@@ -147,6 +147,25 @@ def _runner_kwargs(xq, xsf, offset, width, **routing) -> dict:
     return _kwargs(xq, xsf, _stack_window(offset, width), offset, width, **routing)
 
 
+#: The block-major decode MoE's geometries (`moe_tpb_decode__decode.GEOMETRIES`) by cell name.
+_Q38 = _tpb.QWEN38_FLASH
+_Q4 = _tpb.QWEN4_A3B
+_GEOMETRY = {"qwen38": _Q38, "qwen4": _Q4}
+
+
+def _geo_window(g, offset: int, width: int):
+    """`(w1, w1s, w2, w2s)` of experts `[offset, offset + width)` of geometry `g`'s stack
+    (Qwen3.8-Flash-Next's is `_stack_window`'s)."""
+    stack = _weights(g.hidden, g.inter, g.experts, seed=g.hidden + g.inter + g.experts)
+    return tuple(t[offset : offset + width] for t in stack)
+
+
+def _geo_runner_kwargs(g, xq, xsf, offset, width, **routing) -> dict:
+    """`_runner_kwargs` over geometry `g`'s stack."""
+    window = _geo_window(g, offset, width)
+    return _kwargs(xq, xsf, window, offset, width, g.experts, g.top_k, g.inter, **routing)
+
+
 def _args(
     tokens, hidden, inter, num_experts, top_k, local_expert_offset=0, local_num_experts=None, seed=0
 ):
@@ -388,14 +407,17 @@ def test_the_low_m_dependent_chain_under_graph_replay() -> None:
 # ------------------------------------------------------- moe_front_router_quant__decode ---
 
 
-def _front_operands(rows: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _front_operands(
+    rows: int, seed: int, experts: int = 512, hidden: int = 2560
+) -> tuple[torch.Tensor, torch.Tensor]:
     """bf16 MoE rows whose 1x128 blocks span many octaves (one zero block), and a router."""
     g = torch.Generator(device=DEV).manual_seed(seed)
-    x = torch.randn(rows, 2560, device=DEV, generator=g)
-    octaves = torch.randint(-24, 12, (rows, 20, 1), device=DEV, generator=g).float()
-    x = (x.reshape(rows, 20, 128) * torch.exp2(octaves)).reshape(rows, 2560)
+    nb = hidden // 128
+    x = torch.randn(rows, hidden, device=DEV, generator=g)
+    octaves = torch.randint(-24, 12, (rows, nb, 1), device=DEV, generator=g).float()
+    x = (x.reshape(rows, nb, 128) * torch.exp2(octaves)).reshape(rows, hidden)
     x[0, :128] = 0.0
-    router = 0.02 * torch.randn(512, 2560, device=DEV, generator=g)
+    router = 0.02 * torch.randn(experts, hidden, device=DEV, generator=g)
     return x.to(torch.bfloat16).contiguous(), router.to(torch.bfloat16).contiguous()
 
 
@@ -416,7 +438,8 @@ def _front_check(x, router, logits, xq, xsf, label: str) -> None:
 
 def _check_front(cell):
     rows = cell.spec["rows"]
-    x, router = _front_operands(rows, _seed(cell.why))
+    experts, hidden = cell.spec["router"]
+    x, router = _front_operands(rows, _seed(cell.why), experts, hidden)
     moe_front_router_quant.is_valid(x, router)
     logits, xq, xsf = moe_front_router_quant(x, router)
     _front_check(x, router, logits, xq, xsf, cell.why[:44])
@@ -431,7 +454,7 @@ def _check_front(cell):
     torch.cuda.synchronize()
     for got, want in zip(outs, (logits, xq, xsf)):
         assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
-    x2, _ = _front_operands(rows, _seed(cell.why) + 1)
+    x2, _ = _front_operands(rows, _seed(cell.why) + 1, experts, hidden)
     static.copy_(x2)
     graph.replay()
     torch.cuda.synchronize()
@@ -599,15 +622,16 @@ def test_decode_moe_front_routes_as_renorm(path, rows, width, offset, ties, monk
 # ------------------------------------------------ contiguous grouped prefill experts ---
 
 
-def _logits_args(tokens: int, offset: int, local: int, seed: int):
-    """bf16 router logits and the runner's arguments pre-routed from them over a stack window."""
+def _logits_args(tokens: int, offset: int, local: int, seed: int, geo=_Q38):
+    """bf16 router logits and the runner's arguments pre-routed from them over a stack window
+    (of geometry `geo`, Qwen3.8-Flash-Next's by default)."""
     g = torch.Generator(device=DEV).manual_seed(seed)
-    x = torch.randn(tokens, 2560, device=DEV, generator=g).to(torch.bfloat16)
-    logits = torch.randn(tokens, 512, device=DEV, generator=g).to(torch.bfloat16)
+    x = torch.randn(tokens, geo.hidden, device=DEV, generator=g).to(torch.bfloat16)
+    logits = torch.randn(tokens, geo.experts, device=DEV, generator=g).to(torch.bfloat16)
     xq, xsf = fp8_quantize_1x128(x, use_ue8m0=False)
-    ids, w = renorm_moe_routing_op(logits, topk=10, output_dtype=torch.bfloat16)
+    ids, w = renorm_moe_routing_op(logits, topk=geo.top_k, output_dtype=torch.bfloat16)
     routing = dict(topk_weights=w.contiguous(), topk_ids=ids.contiguous())
-    return logits, _runner_kwargs(xq, xsf, offset, local, **routing)
+    return logits, _geo_runner_kwargs(geo, xq, xsf, offset, local, **routing)
 
 
 def _reroute(args: dict, logits: torch.Tensor) -> None:
@@ -691,14 +715,27 @@ def _grouped_graph_replay():
     assert torch.equal(out, eager2)
 
 
+def _grouped_qwen4(tokens, offset, local):
+    """Qwen4-35B-A3B's experts (hidden 2048, intermediate 512, top 8 of 256): in the gate, zero
+    outside the window, deterministic."""
+    args = _args(
+        tokens, 2048, 512, 256, 8, offset, local, seed=_seed(f"q4grouped{tokens}-{offset}")
+    )
+    out = _grouped_call(args)
+    _moe_check(out, args, _in_window(args))
+    assert torch.equal(out, _grouped_call(args))
+
+
 @pytest.mark.parametrize(
     "case",
     ["2048-0-256", "4096-256-256", "3000-128-128", "skewed", "fin_first-head", "fin_first-tail",
-     "graph"],
+     "graph", "qwen4-2048-0-256", "qwen4-8192-0-256", "qwen4-3000-64-128"],
 )  # fmt: skip
 def test_prefill_grouped(case):
     """The contiguous grouped prefill experts against the runner's reference, case by case."""
-    if case == "skewed":
+    if case.startswith("qwen4-"):
+        _grouped_qwen4(*map(int, case.split("-")[1:]))
+    elif case == "skewed":
         _grouped_skewed_and_empty()
     elif case.startswith("fin_first-"):
         _grouped_fin_first(case.split("-")[1])
@@ -783,11 +820,11 @@ def _check_mtp_combine(cell):
 _TPB_BLOCKS: dict = {}
 
 
-def _tpb_dims(rank: int) -> SimpleNamespace:
-    """The loader's dims of tep4 rank `rank` with the block-major copy on."""
+def _tpb_dims(rank: int, g=_Q38) -> SimpleNamespace:
+    """The loader's dims of tep4 rank `rank` with the block-major copy on (geometry `g`)."""
     return SimpleNamespace(
-        moe_tpb=True, tp_rank=rank, num_experts=512, moe_inter=640, shared_inter=640,
-        hidden=2560, dtype=torch.bfloat16,
+        moe_tpb=True, tp_rank=rank, num_experts=g.experts, moe_inter=g.inter,
+        shared_inter=g.shared_inter, hidden=g.hidden, dtype=torch.bfloat16,
     )  # fmt: skip
 
 
@@ -804,58 +841,64 @@ def _loaded(d, fake, names) -> list:
     return out
 
 
-def _tpb_blocks(rank: int):
+def _tpb_blocks(rank: int, g=_Q38):
     """Tep4 rank `rank`'s block-major routed experts as the loader lays them out from a
-    checkpoint holding the stack `_weights` draws (rows `[up ; gate]`). Cached per rank."""
-    if rank not in _TPB_BLOCKS:
-        w1, w1s, w2, w2s = _weights(2560, 640, 512, seed=2560 + 640 + 512)
+    checkpoint holding the stack `_weights` draws for geometry `g` (rows `[up ; gate]`). Cached
+    per rank and geometry."""
+    if (rank, g) not in _TPB_BLOCKS:
+        w1, w1s, w2, w2s = _geo_window(g, 0, g.experts)
+        inter, nb = g.inter, g.inter // BLOCK
         p = f"{M._weights._trunk_mlp(0)}.experts"
         fake = {}
-        for e in range(512):
+        for e in range(g.experts):
             fake.update({
-                f"{p}.{e}.up_proj.weight": w1[e, :640],
-                f"{p}.{e}.gate_proj.weight": w1[e, 640:],
+                f"{p}.{e}.up_proj.weight": w1[e, :inter],
+                f"{p}.{e}.gate_proj.weight": w1[e, inter:],
                 f"{p}.{e}.down_proj.weight": w2[e],
-                f"{p}.{e}.up_proj.weight_scale_inv": w1s[e, :5],
-                f"{p}.{e}.gate_proj.weight_scale_inv": w1s[e, 5:],
+                f"{p}.{e}.up_proj.weight_scale_inv": w1s[e, :nb],
+                f"{p}.{e}.gate_proj.weight_scale_inv": w1s[e, nb:],
                 f"{p}.{e}.down_proj.weight_scale_inv": w2s[e],
             })  # fmt: skip
         names = ("tpb_w1", "tpb_s1", "tpb_w2", "tpb_s2")
-        w1, s1, w2, s2 = _loaded(_tpb_dims(rank), fake, names)
-        _TPB_BLOCKS[rank] = _tpb.BlockExperts(w1, s1, w2, s2, rank)
-    return _TPB_BLOCKS[rank]
+        w1, s1, w2, s2 = _loaded(_tpb_dims(rank, g), fake, names)
+        _TPB_BLOCKS[(rank, g)] = _tpb.BlockExperts(w1, s1, w2, s2, rank)
+    return _TPB_BLOCKS[(rank, g)]
 
 
-def _tpb_shared_blocks(gate, up, dn, rank: int):
+def _tpb_shared_blocks(gate, up, dn, rank: int, g=_Q38):
     """Tep4 rank `rank`'s shared-expert slice `(gu, dn)` as the loader lays it out."""
     p = f"{M._weights._trunk_mlp(0)}.shared_expert"
     fake = {f"{p}.gate_proj.weight": gate, f"{p}.up_proj.weight": up, f"{p}.down_proj.weight": dn}
-    return tuple(_loaded(_tpb_dims(rank), fake, ("tpb_sh_gu", "tpb_sh_dn")))
+    return tuple(_loaded(_tpb_dims(rank, g), fake, ("tpb_sh_gu", "tpb_sh_dn")))
 
 
 def _tpb_call(fn, logits, args, blocks, **kw):
     return fn(logits, args["hidden_states"], args["hidden_states_scale"], blocks, **kw)
 
 
-def _tpb_shared(rows: int, seed: int):
-    """A MoE site's bf16 rows and a bf16 shared expert: gate / up rows `[640, 2560]`, the
-    gate-logit row `[2560]` and the down projection `[2560, 640]`."""
+def _tpb_shared(rows: int, seed: int, geo=_Q38):
+    """A MoE site's bf16 rows and a bf16 shared expert: gate / up rows `[I, H]`, the
+    gate-logit row `[H]` and the down projection `[H, I]` (I, H: `geo`'s shared_inter, hidden)."""
     g = torch.Generator(device=DEV).manual_seed(seed)
-    x = torch.randn(rows, 2560, device=DEV, generator=g)
+    inter, hidden = geo.shared_inter, geo.hidden
+    x = torch.randn(rows, hidden, device=DEV, generator=g)
     x = (x / x.abs().amax(-1, keepdim=True)).to(torch.bfloat16).contiguous()
-    gate = (0.02 * torch.randn(640, 2560, device=DEV, generator=g)).to(torch.bfloat16)
-    up = (0.02 * torch.randn(640, 2560, device=DEV, generator=g)).to(torch.bfloat16)
-    gl = (0.02 * torch.randn(2560, device=DEV, generator=g)).to(torch.bfloat16).contiguous()
-    dn = (0.02 * torch.randn(2560, 640, device=DEV, generator=g)).to(torch.bfloat16)
+    gate = (0.02 * torch.randn(inter, hidden, device=DEV, generator=g)).to(torch.bfloat16)
+    up = (0.02 * torch.randn(inter, hidden, device=DEV, generator=g)).to(torch.bfloat16)
+    gl = (0.02 * torch.randn(hidden, device=DEV, generator=g)).to(torch.bfloat16).contiguous()
+    dn = (0.02 * torch.randn(hidden, inter, device=DEV, generator=g)).to(torch.bfloat16)
     return x, gate, up, gl, dn
 
 
 def _unfused_shared(x, gate, up, gl, dn):
     """`(sigmoid(gate logit), shared)` of the unfused bf16 path, in fp32."""
+    inter = gate.shape[0]
     with true_fp32_matmul():
         gugate = (x.float() @ torch.cat([gate, up]).float().t()).to(torch.bfloat16).float()
         act = (
-            (torch.nn.functional.silu(gugate[:, :640]) * gugate[:, 640:]).to(torch.bfloat16).float()
+            (torch.nn.functional.silu(gugate[:, :inter]) * gugate[:, inter:])
+            .to(torch.bfloat16)
+            .float()
         )
         shared = (act @ dn.float().t()).to(torch.bfloat16).float()
         logit = (x.float() @ gl.float()).to(torch.bfloat16).float().unsqueeze(1)
@@ -865,14 +908,15 @@ def _unfused_shared(x, gate, up, gl, dn):
 def _check_tpb(cell):
     """Block-major decode experts in the gate of `reference`, deterministic, and replayable."""
     rows, rank = cell.spec["rows"], cell.spec["rank"]
-    logits, args = _logits_args(rows, 0, 512, seed=_seed(cell.why))
-    blocks = _tpb_blocks(rank)
+    g = _GEOMETRY[cell.spec["geometry"]]
+    logits, args = _logits_args(rows, 0, g.experts, seed=_seed(cell.why), geo=g)
+    blocks = _tpb_blocks(rank, g)
     out = _tpb_call(_tpb.moe_tpb_decode, logits, args, blocks)
     _moe_compare(out, _tpb_call(_tpb.moe_tpb_decode.reference, logits, args, blocks))
     assert torch.equal(out, _tpb_call(_tpb.moe_tpb_decode, logits, args, blocks)), "a re-run"
     if not cell.spec["capture"]:
         return
-    logits2, args2 = _logits_args(rows, 0, 512, seed=_seed(cell.why) + 1)
+    logits2, args2 = _logits_args(rows, 0, g.experts, seed=_seed(cell.why) + 1, geo=g)
     eager2 = _tpb_call(_tpb.moe_tpb_decode, logits2, args2, blocks)
     slog = logits.clone()
     sx = args["hidden_states"].clone()
@@ -893,34 +937,37 @@ def _check_tpb(cell):
     assert torch.equal(captured, eager2)
 
 
-def _tpb_ranks_sum(rows):
-    """The four round-robin ranks' partials summed in fp32 sit in the MoE gate of the 512-expert
-    runner reference and of the trtllm-gen runner's four 128-expert windows summed alike."""
-    logits, args = _logits_args(rows, 0, 512, seed=_seed(f"tpb-sum-{rows}"))
-    parts = [_tpb_call(_tpb.moe_tpb_decode, logits, args, _tpb_blocks(r)) for r in range(4)]
+def _tpb_ranks_sum(rows, g=_Q38):
+    """The four round-robin ranks' partials summed in fp32 sit in the MoE gate of the whole-stack
+    runner reference and of the trtllm-gen runner's four quarter windows summed alike."""
+    tag = "" if g == _Q38 else f"-{g.hidden}"
+    logits, args = _logits_args(rows, 0, g.experts, seed=_seed(f"tpb-sum-{rows}{tag}"), geo=g)
+    parts = [_tpb_call(_tpb.moe_tpb_decode, logits, args, _tpb_blocks(r, g)) for r in range(4)]
     total = sum(p.float() for p in parts).to(torch.bfloat16)
     with true_fp32_matmul():
         ref = fp8_block_scale_moe_runner.reference(**args)
     _moe_compare(total, ref)
     xq, xsf = args["hidden_states"], args["hidden_states_scale"]
     routing = dict(topk_weights=args["topk_weights"], topk_ids=args["topk_ids"])
+    q = g.experts // 4
     windows = [
-        fp8_block_scale_moe_runner(**_runner_kwargs(xq, xsf, 128 * r, 128, **routing))
+        fp8_block_scale_moe_runner(**_geo_runner_kwargs(g, xq, xsf, q * r, q, **routing))
         for r in range(4)
     ]
     _moe_compare(total, sum(p.float() for p in windows).to(torch.bfloat16))
 
 
-def _tpb_shared_slice(rows):
+def _tpb_shared_slice(rows, g=_Q38):
     """With the shared fold each rank's partial sits in its reference's gate, and the four summed
     sit in the layer's: the routed reference + sigmoid(gate logit) x the unfused shared expert."""
-    logits, args = _logits_args(rows, 0, 512, seed=_seed(f"tpb-shared-{rows}"))
-    x, gate, up, gl, dn = _tpb_shared(rows, _seed(f"tpb-shared-w-{rows}"))
-    total = torch.zeros(rows, 2560, device=DEV)
+    tag = "" if g == _Q38 else f"-{g.hidden}"
+    logits, args = _logits_args(rows, 0, g.experts, seed=_seed(f"tpb-shared-{rows}{tag}"), geo=g)
+    x, gate, up, gl, dn = _tpb_shared(rows, _seed(f"tpb-shared-w-{rows}{tag}"), g)
+    total = torch.zeros(rows, g.hidden, device=DEV)
     for r in range(4):
-        gu_r, dn_r = _tpb_shared_blocks(gate, up, dn, r)
+        gu_r, dn_r = _tpb_shared_blocks(gate, up, dn, r, g)
         sh = _tpb.SharedBlocks(x, gu_r, gl, dn_r)
-        blocks = _tpb_blocks(r)
+        blocks = _tpb_blocks(r, g)
         out = _tpb_call(_tpb.moe_tpb_decode, logits, args, blocks, shared=sh)
         with true_fp32_matmul():
             ref = _tpb_call(_tpb.moe_tpb_decode.reference, logits, args, blocks, shared=sh)
@@ -933,39 +980,45 @@ def _tpb_shared_slice(rows):
     _moe_compare(total.to(torch.bfloat16), (routed + scale * shared).to(torch.bfloat16))
 
 
-def _tpb_blocks_dealt():
-    """The four ranks' 640 blocks are every (expert, block) of the 512 x 5 exactly once, each rank
-    holds a block of every expert, and `weights.tpb_blocks` agrees with the op's `block_ids`."""
+def _tpb_blocks_dealt(g=_Q38):
+    """The four ranks' blocks are every (expert, block) of the experts x blocks exactly once, each
+    rank holds a block of every expert, and `weights.tpb_blocks` agrees with the op's `block_ids`."""
     seen = set()
     for r in range(4):
-        d = SimpleNamespace(moe_tpb=True, tp_rank=r, num_experts=512, moe_inter=640)
+        d = SimpleNamespace(moe_tpb=True, tp_rank=r, num_experts=g.experts, moe_inter=g.inter)
         blocks = M._weights.tpb_blocks(d)
-        e, b = _tpb.block_ids(r)
+        e, b = _tpb.block_ids(r, g)
         assert blocks == list(zip(e, b))
-        assert len(blocks) == 640 and {x for x, _ in blocks} == set(range(512))
+        assert len(blocks) == g.blocks and {x for x, _ in blocks} == set(range(g.experts))
         assert all((x + y) % 4 == r for x, y in blocks)
         seen |= set(blocks)
-    assert seen == {(x, y) for x in range(512) for y in range(5)}
+    assert seen == {(x, y) for x in range(g.experts) for y in range(g.expert_blocks)}
 
 
-def _tpb_window(rank: int, shared) -> "M._weights.ExpertWindow":
-    """Tep4 rank `rank`'s 128-expert window with its block-major copy and shared-expert slice."""
-    bl = _tpb_blocks(rank)
+def _tpb_window(rank: int, shared, g=_Q38) -> "M._weights.ExpertWindow":
+    """Tep4 rank `rank`'s quarter window with its block-major copy and shared-expert slice."""
+    bl = _tpb_blocks(rank, g)
     gate, up, gl, dn = shared
-    sh_gu, sh_dn = _tpb_shared_blocks(gate, up, dn, rank)
+    sh_gu, sh_dn = _tpb_shared_blocks(gate, up, dn, rank, g)
     bw = M._weights.BlockWindow(bl.w1, bl.s1, bl.w2, bl.s2, rank, sh_gu, gl, sh_dn)
-    return _pad_window(128 * rank, 128)._replace(blocks=bw)
+    q = g.experts // 4
+    window = M._weights.ExpertWindow(*_geo_window(g, q * rank, q), offset=q * rank, count=q)
+    return window._replace(blocks=bw)
 
 
-def _moe_block_folds_shared(rows, monkeypatch):
-    """A deferred tep4 decode step of `_MOE_TPB_SHARED_MIN_ROWS` (5) to 8 rows folds each rank's
-    shared-expert slice into its block launch, the four partials summing into the gate of the
-    unfused `routed + sigmoid(gate) * shared`. A 3-row step keeps the side-stream shared expert."""
-    x, router = _front_operands(rows, 57 + rows)
+def _moe_block_folds_shared(rows, monkeypatch, g=_Q38):
+    """A deferred tep4 decode step of `_tpb_shared_min_rows` (5; 4 for a Qwen4-35B-A3B-sized core)
+    to 8 rows folds each rank's shared-expert slice into its block launch, the four partials summing
+    into the gate of the unfused `routed + sigmoid(gate) * shared`. A smaller step keeps the
+    side-stream shared expert. A core of another size than Qwen3.8-Flash-Next's (`sized_kernels`
+    off) takes the same block launch through the front end."""
+    salt = 0 if g == _Q38 else g.hidden
+    x, router = _front_operands(rows, 57 + rows + salt, g.experts, g.hidden)
     x = (x.float() / x.float().abs().amax(dim=-1, keepdim=True)).to(torch.bfloat16).contiguous()
-    _, gate, up, gl, dn = _tpb_shared(rows, 91 + rows)
-    gug = torch.zeros(1288, 2560, dtype=torch.bfloat16, device=DEV)
-    gug[:640], gug[640:1280], gug[1280] = gate, up, gl
+    _, gate, up, gl, dn = _tpb_shared(rows, 91 + rows + salt, g)
+    si = g.shared_inter
+    gug = torch.zeros(2 * si + 8, g.hidden, dtype=torch.bfloat16, device=DEV)
+    gug[:si], gug[si : 2 * si], gug[2 * si] = gate, up, gl
     folded_calls = []
     real = M.moe_tpb_decode
 
@@ -979,13 +1032,13 @@ def _moe_block_folds_shared(rows, monkeypatch):
 
     def block(rank):
         core = SimpleNamespace(
-            num_experts=512, topk=10, moe_inter=640, shared_inter=640, dp_size=1,
-            tp_sum=lambda t: t, _side_stream=torch.cuda.Stream(),
+            num_experts=g.experts, topk=g.top_k, moe_inter=g.inter, shared_inter=si, dp_size=1,
+            sized_kernels=g == _Q38, tp_sum=lambda t: t, _side_stream=torch.cuda.Stream(),
             _side_fork=torch.cuda.Event(), _side_join=torch.cuda.Event(),
         )  # fmt: skip
         L = SimpleNamespace(
             router=router.t(),
-            experts=_tpb_window(rank, (gate, up, gl, dn)),
+            experts=_tpb_window(rank, (gate, up, gl, dn), g),
             sh_gug=gug.t(),
             sh_dn=dn.t(),
         )
@@ -993,7 +1046,7 @@ def _moe_block_folds_shared(rows, monkeypatch):
 
     out = [block(r) for r in range(4)]
     torch.cuda.synchronize()
-    fold = rows >= M._MOE_TPB_SHARED_MIN_ROWS
+    fold = rows >= (M._MOE_TPB_SHARED_MIN_ROWS if g == _Q38 else M._MOE_TPB_SHARED_MIN_ROWS_SMALL)
     assert folded_calls == [fold] * 4, folded_calls
     # The folded partials already carry sigmoid(gate) * shared; the unfolded block returns it apart.
     got = sum(p.float() for p, _, _ in out)
@@ -1004,33 +1057,39 @@ def _moe_block_folds_shared(rows, monkeypatch):
         got = got + torch.sigmoid(g0.float()) * s0.float()
     scale, shared = _unfused_shared(x, gate, up, gl, dn)
     logits = moe_front_router_quant(x, router)[0]
-    ids, wts = renorm_moe_routing_op(logits, topk=10, output_dtype=torch.bfloat16)
+    ids, wts = renorm_moe_routing_op(logits, topk=g.top_k, output_dtype=torch.bfloat16)
     xq, xsf = fp8_quantize_1x128(x, use_ue8m0=False)
-    args = _runner_kwargs(xq, xsf, 0, 512, topk_ids=ids, topk_weights=wts)
+    args = _geo_runner_kwargs(g, xq, xsf, 0, g.experts, topk_ids=ids, topk_weights=wts)
     with true_fp32_matmul():
         ref_routed = fp8_block_scale_moe_runner.reference(**args).float()
     _moe_compare(got.to(torch.bfloat16), (ref_routed + scale * shared).to(torch.bfloat16))
 
 
 _TPB_CASES = (
-    [("ranks_sum", rows) for rows in (1, 3, 6, 8)]
-    + [("shared_slice", rows) for rows in (3, 6, 8)]
-    + [("moe_block", rows) for rows in (3, 5, 8)]
-    + [("blocks_dealt", 0)]
+    [("ranks_sum", rows, "qwen38") for rows in (1, 3, 6, 8)]
+    + [("shared_slice", rows, "qwen38") for rows in (3, 6, 8)]
+    + [("moe_block", rows, "qwen38") for rows in (3, 5, 8)]
+    + [("blocks_dealt", 0, "qwen38")]
+    # Qwen4-35B-A3B: its MTP draft (1 row) and MTP-3 verify (4) rows, and two requests' verify (8).
+    + [("ranks_sum", rows, "qwen4") for rows in (1, 4, 8)]
+    + [("shared_slice", rows, "qwen4") for rows in (4, 8)]
+    + [("moe_block", rows, "qwen4") for rows in (3, 4, 8)]
+    + [("blocks_dealt", 0, "qwen4")]
 )
 
 
-@pytest.mark.parametrize("case, rows", _TPB_CASES, ids=lambda v: str(v))
-def test_tpb_decode_moe(case, rows, monkeypatch):
+@pytest.mark.parametrize("case, rows, geometry", _TPB_CASES, ids=lambda v: str(v))
+def test_tpb_decode_moe(case, rows, geometry, monkeypatch):
     """The TPB decode experts: rank sums, the shared-expert fold, and the block deal."""
+    g = _GEOMETRY[geometry]
     if case == "ranks_sum":
-        _tpb_ranks_sum(rows)
+        _tpb_ranks_sum(rows, g)
     elif case == "shared_slice":
-        _tpb_shared_slice(rows)
+        _tpb_shared_slice(rows, g)
     elif case == "moe_block":
-        _moe_block_folds_shared(rows, monkeypatch)
+        _moe_block_folds_shared(rows, monkeypatch, g)
     else:
-        _tpb_blocks_dealt()
+        _tpb_blocks_dealt(g)
 
 
 # ------------------------------------------------------------------ certified cells ---

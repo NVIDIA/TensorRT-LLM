@@ -37,8 +37,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_decode_gated_norm_pdl import (
     _recurrence_reference,
 )
@@ -806,13 +805,14 @@ class GdnDecodeRowsGatedNorm(OpWrapper):
     read and write, the gated RMS norm. The projection and the conv are the caller's.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # spec: rows; k_heads / v_heads (default 16 / 48) and proj_width (their projection's);
     # state (default fp32 | "bf16"); pool (default a contiguous 461-slot pool |
     # "coalesced": the cache manager's page, slot stride 36 layers' states -- 102 slots
     # (slots 100 and 101), or with pool_slots an engine's slot count, the view the last
-    # layer's sub-page); pad (row 1 given slot -1); member (the layout the counts are from).
+    # layer's sub-page, page_layers layers' states a slot, default 36); pad (row 1 given
+    # slot -1); member (the layout the counts are from).
     CELLS: tuple[Cell, ...] = (
         Cell(why="qwen3.8 decode, 128 rows (con 128), 461-slot pool", spec=dict(rows=128)),
         Cell(why="qwen3.8 decode, 3 rows (past the conv-fused path)", spec=dict(rows=3)),
@@ -930,13 +930,32 @@ class GdnDecodeRowsGatedNorm(OpWrapper):
     2.0e-3), state relative L2 <= 2.4e-5 (max 2.0e-3); dep4 at most
     93 of 786432 (max 7.8e-3, relative L2 3.1e-5), state relative L2 <= 1.7e-5.
 
+    The qwen4_35b_a3b_bf16 target (sm_103, tp1; its cells are the test's `TARGET_CELLS`):
+    `DecodeTarget._gdn_block` at 16 k / 32 v heads (V / 8 = 16) on a 12352-wide projection,
+    over the stock manager's bf16 page -- 30 GDN layers' states a slot (15728640 elements),
+    the view the last GDN layer's sub-page, the page's highest addresses -- at the 1785 slots
+    the core unit's engine allocates (max_batch_size 64, max_seq_len 5120,
+    free_gpu_memory_fraction 0.9; its log binds the PLE state, which shares the GDN slot
+    space, as `[1785, 8192, 9]`); slot 1784 sits ~2.8e10 elements past the base. Certified,
+    sm_103: 1 row (slot 1784) and 3 rows with a pad slot (-1), both the register variant, and
+    64 rows (max_batch_size, the largest captured batch) by the bulk copy, which a bf16 pool
+    takes from 10 rows at 32 v heads. Output at most 26 of 262144 elements off the
+    bf16-rounded fp64 reference (max 3.9e-3, relative L2 2.1e-5, cosine 0.99999994); state
+    relative L2 <= 1.7e-5 (max 9.8e-4). At 16 / 32 also: batch-invariant bitwise at 1-256
+    rows across the variant switch, graph replay at 64 rows reading the projection after
+    the wait, and the two variants bitwise equal on the engine page (3 rows with a pad
+    slot, with and without the norm).
+
     The engine slot counts are at a bf16 state cache, `max_batch_size` 128 and
     `kv_cache_free_gpu_memory_fraction` 0.6; a tp4 rank's GDN pools have tep4's per-slot
     shape, so its cell takes tep4's count. The kernel addresses a slot as
     `Int64(slot) * s_slot`: any slot count an int32 index can name.
 
     Not certified: `pdl=False`; the slot counts of the members' variants (kv_fp8, kv_nvfp4,
-    chunked, reuse at dep4; MTP at tep4, `max_seq_len` 16384) and of tp4's own engine.
+    chunked, reuse at dep4; MTP at tep4, `max_seq_len` 16384) and of tp4's own engine;
+    qwen4_35b_a3b_bf16's slot count under its own target (`modeling_v2="require"`), which
+    allocates from the memory its weights leave (1785 is the engine's with modeling_v2
+    off), and its cells on sm_107.
     """
 
     def __call__(
@@ -1020,7 +1039,7 @@ class GdnDecodeRows(OpWrapper):
     write. Returns `out`.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -1071,9 +1090,19 @@ class GdnDecodeRows(OpWrapper):
     (max 3.1e-5), state relative L2 <= 9.8e-6. The bitwise bulk / register agreement with
     `norm` off covers this entry's launch at 4 / 12 over tep4's engine page.
 
+    The qwen4_35b_a3b_bf16 target (sm_103, tp1; its cell is the test's `ROWS_TARGET_CELLS`):
+    `PrefillTarget._gdn_core` over a mixed step's generation rows at 16 / 32 heads (proj
+    12352), certified at 63 rows (max_batch_size 64 with one context row; the bulk copy)
+    into a row range, over its 1785-slot bf16 engine page (30 layers' states a slot, the
+    last GDN layer's view; see `GdnDecodeRowsGatedNorm`): output 29 of 258048 elements off
+    the bf16-rounded fp64 reference (max 3.1e-5, relative L2 1.2e-5), state relative L2
+    1.6e-5 (max 2.0e-3), every other byte of the touched slots' pages unchanged.
+
     Not certified: this entry's own call over an engine's page (a mixed step's eager path at
     tp4/tep4 or dep4), `pdl=False`; at dep4 a mixed step runs the 16 / 48 cells above, over
-    tp1's pools.
+    tp1's pools; qwen4_35b_a3b_bf16's other generation-row counts (1-62 run the same
+    kernels: the register variant below 10 rows is certified at 16 / 32 by
+    `GdnDecodeRowsGatedNorm`'s cells and the bitwise variant agreement with `norm` off).
     """
 
     def __call__(

@@ -17,8 +17,7 @@ from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import (
 from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import (
     triton_qsa_paged_sparse_gqa as _triton_qsa_paged_sparse_gqa,
 )
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 _CHECKPOINT = dict(
     q_heads=24,
@@ -167,7 +166,7 @@ class QsaPagedSparseGqa(OpWrapper):
     are not.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         # ---- generation: no prefill pair, split-K ---------------------------
@@ -386,6 +385,31 @@ class QsaPagedSparseGqa(OpWrapper):
     tep4's 8192-row step (max_num_tokens) with q off the 17-head row. Both at
     most 2.00 ulp and 0.573 ulp RMS.
 
+    The qwen4_35b_a3b_bf16 target (sm_103, tp1; its cells are the test's
+    `TARGET_CELLS`) runs 16 q / 2 kv heads of 256, a group of 8 padded to 16
+    MMA rows, over the stock manager's bf16 pool: a `[64, 164]` table
+    (max_batch_size 64, max_seq_len 5120, under core, MTP and MTP3 alike), a
+    trunk slot of 20 role pages (layer 39's planes 18 and 19), pools of 6636
+    to 9147 pages straddling 2^31 elements, a 2051-wide selection. Its decode
+    site passes q and the gate off the 39-head (9984-wide) fused row and no
+    prefill pair, the gate fused into the merge: 64-way split with PDL at 1
+    row, 8-way at 64 x 1 and 64 x 2 (MTP verify), 4-way at 64 x 4 (MTP3
+    verify), rows to position 5123, each captured in a CUDA graph, refilled
+    and replayed. Its prefill site passes the prefill pair: one 5120-row
+    prompt from position 0 with q off the packed 20-head `[q | k | v]` row,
+    and an 8192-row step (contexts of 5120 and 3010 rows and 62 generation
+    rows: 64 requests) with q off the fused row, both on the prefill kernel.
+    Against `reference`: at most 2.93 ulp of the row scale and 0.598 ulp
+    relative RMS gated, 2.00 and 0.561 ungated, cosine at least 0.999997.
+    Heads read interleaved, the softmax scale dropped, the gate not applied
+    or read one head early each measured at least 137 ulp RMS off; one
+    selected token dropped at the 1-row cell 2.18, refused on the RMS gate.
+    Not certified for it: the 32-way split at 16/2 (3 to 15 rows: decode
+    batches 4 and 8, MTP verify 2 and 4, MTP3 verify 1 and 2; with PDL at 3
+    and 4 rows); the engine's own pool page count (`NUM_CACHE_PAGES` is a
+    constexpr; the cells hold 6636 to 9147 pages); positions past 5123;
+    sm_107.
+
     Pool page count. `NUM_CACHE_PAGES` is a constexpr that only bounds the
     page id (`physical_pages < NUM_CACHE_PAGES`). The cells' pools straddle
     2^31 elements at sizes a normal cell holds (5592 to 33167 pages). The
@@ -394,7 +418,7 @@ class QsaPagedSparseGqa(OpWrapper):
     at those exact counts, each matched its cell's numbers; no cell carries
     them.
 
-    Not certified: head geometries other than 24/2 and 6/1 x 256;
+    Not certified: head geometries other than 24/2, 16/2 and 6/1 x 256;
     `tokens_per_block` other than 32; more than 8192 rows; capture of the
     one-split launch (the 1024-row MTP7 verify, which allocates only its
     output), of the 512-row MTP3 verify and of the prefill kernel; dep4's

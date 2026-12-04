@@ -503,6 +503,20 @@ class GlmReasoningParser(BaseReasoningParser):
         return ReasoningParserResult(content=remaining)
 
 
+@register_reasoning_parser("qwen4", reasoning_at_start=True)
+class Qwen4ReasoningParser(GlmReasoningParser):
+    """Reasoning parser for Qwen4 (Qwen4-35B-A3B).
+
+    The checkpoint's own renderer (``encoding_qwen4.py``) ends every generation
+    prompt with ``<think>``: the model writes its reasoning, or closes the block
+    at once when it decides not to think, and a ``<tool_call>`` may end the
+    block. With ``reasoning_effort: off`` the renderer prefills
+    ``<think></think>`` instead. The mode is read off the rendered prompt,
+    exactly as for the GLM-4.7/5 templates, so the parsing is
+    :class:`GlmReasoningParser`'s.
+    """
+
+
 @register_reasoning_parser("deepseek_v4")
 class DeepSeekV4ReasoningParser(BaseReasoningParser):
     """DeepSeek-V4 parser selected by thinking-mode chat template kwargs."""
@@ -737,6 +751,9 @@ MODEL_TYPE_TO_REASONING_PARSER: dict[str, str] = {
     "minimax_m3": "minimax_m3",
     "minimax_m3_vl": "minimax_m3",
     "muse_spark": "musespark",
+    # The Qwen4 release checkpoints (Qwen4-35B-A3B). Not "qwen4_exp", the model
+    # type Qwen3.8-Flash-Next declares, whose template is Qwen3.5's.
+    "qwen4_moe": "qwen4",
 }
 
 _QWEN3_MODEL_TYPES = frozenset({

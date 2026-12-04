@@ -18,8 +18,7 @@ from __future__ import annotations
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 #: This checkpoint's `ple_embedding` buffers: 3-gram, 8 heads per order.
 CKPT_MULTIPLIERS = (23703573157769, 20109073645365, 8052911324071)
@@ -66,7 +65,7 @@ class NgramHash(OpWrapper):
     are the caller's.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # spec: batch, length, num_query_tokens; history is uniform random int64 ids
     # with the first `min(CONTEXT_LEN, length)` set to EOS when `lead_eos`

@@ -4,6 +4,9 @@
 
 The cells are gated bitwise (16-bit) by `_compare`. Beyond them: the
 leading-dim guard and graph capture.
+
+`TARGET_CELLS` holds the calls of the targets whose checkpoint geometry differs
+from the entry's own cells.
 """
 
 import zlib
@@ -11,11 +14,13 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_post_inject import (  # noqa: E501
     qwen4_exp_post_inject as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "qwen4_exp_post_inject requires a CUDA device"
@@ -65,7 +70,38 @@ def _build(spec, seed):
     return hyper_input, block_out, inject
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: qwen4_35b_a3b_bf16's hyper-connection geometry (its text_config `hc_count` and
+#: `hidden_size`): 4 streams of 2048, packed into an 8192-wide residual.
+QWEN4_35B_A3B_BF16_HC_COUNT = 4
+QWEN4_35B_A3B_BF16_HIDDEN = 2048
+
+# The calls each target makes, by target directory under `models/`. At tp1 every site's three
+# operands are fresh contiguous tensors: the residual a site kernel returned, the MoE output and
+# the mixer's `[T, 4]` inject. Rows are bounded by the gates' engine arguments (max_batch_size
+# 64, max_num_tokens 8192, MTP depth up to 3). The entry's own `CELLS` are the 4 x 2560 targets'.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1": tuple(
+        Cell(
+            why=f"qwen4_35b bf16 4x2048, {why}",
+            spec=dict(
+                leading=(t,),
+                hc_count=QWEN4_35B_A3B_BF16_HC_COUNT,
+                hidden=QWEN4_35B_A3B_BF16_HIDDEN,
+            ),
+        )
+        for t, why in (
+            (1, "one decode request"),
+            (64, "64 rows: the largest captured decode batch"),
+            (256, "256 rows: MTP3 verify, 64 requests x 4"),
+            (8192, "8192 rows: a max_num_tokens step, the envelope's largest row"),
+        )
+    ),
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:56] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
     certifying(op)
     hyper_input, block_out, inject = _build(cell.spec, seed=zlib.crc32(cell.why.encode()))
@@ -89,8 +125,16 @@ def test_guard_refuses_unequal_leading_dims() -> None:
             op(hyper_input, block_out, inject[0])
 
 
-def test_cuda_graph_capture_and_replay() -> None:
-    hyper_input, block_out, inject = _operands((64,), seed=14)
+@pytest.mark.parametrize(
+    "rows, hc_count, hidden",
+    [
+        (64, HC_COUNT, HIDDEN),
+        (256, QWEN4_35B_A3B_BF16_HC_COUNT, QWEN4_35B_A3B_BF16_HIDDEN),
+    ],
+    ids=["4x2560-64-rows", "qwen4_35b_a3b_bf16-4x2048-256-rows"],
+)
+def test_cuda_graph_capture_and_replay(rows, hc_count, hidden) -> None:
+    hyper_input, block_out, inject = _operands((rows,), hc_count, hidden, seed=14)
     warmup = torch.cuda.Stream()
     warmup.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(warmup):
@@ -102,7 +146,7 @@ def test_cuda_graph_capture_and_replay() -> None:
     with torch.cuda.graph(graph):
         captured = op(hyper_input, block_out, inject)
 
-    fresh, _, _ = _operands((64,), seed=15)
+    fresh, _, _ = _operands((rows,), hc_count, hidden, seed=15)
     hyper_input.copy_(fresh)
     graph.replay()
     torch.cuda.synchronize()

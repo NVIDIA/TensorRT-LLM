@@ -266,6 +266,52 @@ def test_the_engine_choices_the_target_runs_are_admitted(
     _admitted(_routed_config(member, spec_config), **llm_args_kwargs)
 
 
+# Qwen4-35B-A3B (FP8): the same architecture at a smaller size, its routed top-k 8.
+_QWEN4_35B_A3B_TEXT = dict(
+    num_hidden_layers=40,
+    hidden_size=2048,
+    num_experts=256,
+    num_attention_heads=16,
+    linear_num_value_heads=32,
+    num_experts_per_tok=8,
+)
+
+
+def _qwen4_35b_a3b_config(**text_overrides):
+    return _qwen4_exp_config(dict(_QWEN4_35B_A3B_TEXT, **text_overrides), out_hidden_size=2048)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "spec_config, llm_args_kwargs",
+    [
+        (None, {}),
+        (MTPDecodingConfig(max_draft_len=3), dict(prefill_cuda_graph_backend="breakable")),
+        (MTPDecodingConfig(max_draft_len=7), dict(kv_cache_config=KvCacheConfig(dtype="nvfp4"))),
+        (MTPDecodingConfig(max_draft_len=1), dict(kv_cache_config=KvCacheConfig(dtype="fp8"))),
+    ],
+    ids=["no-spec", "mtp3-breakable", "mtp7-nvfp4-kv", "mtp1-fp8-kv"],
+)
+def test_qwen4_35b_a3b_fp8_is_admitted(on_sm103, spec_config, llm_args_kwargs):
+    """Qwen4-35B-A3B's FP8 checkpoint routes to this target, with the choices it runs."""
+    config = _routed_config("tp1", spec_config, pretrained_config=_qwen4_35b_a3b_config())
+    _admitted(config, **llm_args_kwargs)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "text_overrides",
+    [dict(num_experts_per_tok=10), dict(num_hidden_layers=48), dict(hidden_size=2560)],
+    ids=["qwen38-topk", "qwen38-layers", "qwen38-hidden"],
+)
+def test_a_mix_of_the_two_shapes_declines(on_sm103, text_overrides):
+    """Only the two checkpoints' own shapes are admitted: a config mixing them is neither."""
+    config = _routed_config("tp1", pretrained_config=_qwen4_35b_a3b_config(**text_overrides))
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="text shape|declares"):
+        modeling_v2_resolve(config, _llm_args("require"))
+
+
 _MTP3 = MTPDecodingConfig(max_draft_len=3)
 
 
@@ -279,6 +325,16 @@ def test_every_layout_is_admitted_on_every_served_gpu(on_sm103, monkeypatch, gpu
         config = _routed_config(spec_config=spec_config, **_DEP8)
         assert routing.layout(config.mapping) == "dep8"
         _admitted(config, kv_cache_config=KvCacheConfig(mamba_ssm_cache_dtype="bfloat16"))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("spec_config", [None, _MTP3], ids=["no-spec", "mtp3"])
+@pytest.mark.parametrize("checkpoint", ["qwen38", "qwen4_35b_a3b"])
+def test_an_fp32_recurrent_state_is_admitted_at_tp1(on_sm103, spec_config, checkpoint):
+    """At one rank the target serves the checkpoint's fp32 state as well as bf16."""
+    pretrained = None if checkpoint == "qwen38" else _qwen4_35b_a3b_config()
+    config = _routed_config("tp1", spec_config=spec_config, pretrained_config=pretrained)
+    _admitted(config, kv_cache_config=KvCacheConfig(mamba_ssm_cache_dtype="float32"))
 
 
 @pytest.mark.cpu_only
@@ -583,9 +639,9 @@ def _mtp(max_draft_len: int = 3) -> MTPDecodingConfig:
     return MTPDecodingConfig(max_draft_len=max_draft_len)
 
 
-def _core(member: str, rank: int, spec_config=None, **config):
+def _core(member: str, rank: int, spec_config=None, text=None, vision=None, **config):
     model_config = ModelConfig(
-        pretrained_config=Qwen4ExpTextConfig(**_TEXT),
+        pretrained_config=Qwen4ExpTextConfig(**dict(_TEXT, **(text or {}))),
         mapping=_mapping(member, rank),
         quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES),
         moe_backend="TRTLLM",
@@ -595,7 +651,9 @@ def _core(member: str, rank: int, spec_config=None, **config):
         **config,
     )
     composite = SimpleNamespace(
-        vision_config=Qwen4ExpVisionConfig(**_VISION), image_token_id=248056, video_token_id=248057
+        vision_config=Qwen4ExpVisionConfig(**dict(_VISION, **(vision or {}))),
+        image_token_id=248056,
+        video_token_id=248057,
     )
     # The core asserts the device it runs on; the weights it declares stay on meta.
     with (
@@ -811,27 +869,43 @@ def test_each_rank_builds_its_share_of_the_core(member, rank, max_draft_len) -> 
     assert tuple(mtp.w[f"{p}router"].shape) == (NUM_EXPERTS, HIDDEN)
 
 
+#: Qwen4-35B-A3B's routed experts as `moe_prefill_grouped` keys them: (hidden, intermediate, top-k).
+_Q4_GROUPED_GEOMETRY = (2048, 512, 8)
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "rows, dp_size, step, grouped_min, calls",
+    "rows, dp_size, step, grouped_min, calls, geometry",
     [
-        (1, 1, 8192, 0, [("runner", 1)]),
-        (20000, 1, 8192, 0, [("runner", 8192), ("runner", 8192), ("runner", 3616)]),
-        (4095, 1, 8192, 4096, [("runner", 4095)]),
-        (16384, 1, 16384, 4096, [("grouped", 16384)]),
+        (1, 1, 8192, 0, [("runner", 1)], None),
+        (20000, 1, 8192, 0, [("runner", 8192), ("runner", 8192), ("runner", 3616)], None),
+        (4095, 1, 8192, 4096, [("runner", 4095)], None),
+        (16384, 1, 16384, 4096, [("grouped", 16384)], None),
+        # Qwen4-35B-A3B's experts: the grouped kernels are looked up by that geometry.
+        (8192, 1, 8192, 4096, [("grouped", 8192)], _Q4_GROUPED_GEOMETRY),
         # An attention-DP window: up to four 8192-row chunks a runner call, never grouped.
-        (40000, 4, 8192, 4096, [("runner", 32768), ("runner", 7232)]),
+        (40000, 4, 8192, 4096, [("runner", 32768), ("runner", 7232)], None),
     ],
-    ids=["one-row", "tp-chunks", "tp-below-grouped", "tp-context-grouped", "adp-window"],
+    ids=[
+        "one-row",
+        "tp-chunks",
+        "tp-below-grouped",
+        "tp-context-grouped",
+        "tp-context-grouped-qwen4",
+        "adp-window",
+    ],
 )
 def test_a_moe_layer_enters_the_fp8_runner_over_its_window(
-    rows, dp_size, step, grouped_min, calls, monkeypatch
+    rows, dp_size, step, grouped_min, calls, geometry, monkeypatch
 ) -> None:
     """`_routed_experts` enters the FP8 runner pre-routed over this rank's window in row-ordered
-    chunks of `core.moe_max_rows` rows, or `moe_prefill_grouped` for a large TP context chunk."""
+    chunks of `core.moe_max_rows` rows, or `moe_prefill_grouped` for a large TP context chunk
+    (its kernels looked up by the core's expert geometry, Qwen3.8-Flash-Next's when unset)."""
     core = SimpleNamespace(
         topk=TOPK, num_experts=NUM_EXPERTS, moe_inter=640, dp_size=dp_size, moe_max_rows=step
     )
+    if geometry is not None:
+        core.prefill_grouped_geom = geometry
     experts = W.ExpertWindow("fc1_w", "fc1_s", "fc2_w", "fc2_s", 384, 128)
     x = torch.arange(rows, dtype=torch.float32)[:, None].expand(rows, 4).contiguous()
     seen = []
@@ -869,7 +943,10 @@ def test_a_moe_layer_enters_the_fp8_runner_over_its_window(
     monkeypatch.setattr(M, "fp8_block_scale_moe_runner", runner)
     monkeypatch.setattr(M, "moe_prefill_grouped", grouped)
 
-    def _mock_prefill_grouped_ready(local: int) -> bool:
+    want_geometry = geometry or M._MOE_PREFILL_GROUPED_GEOMETRIES[0]
+
+    def _mock_prefill_grouped_ready(local: int, geom) -> bool:
+        assert tuple(geom) == want_geometry
         return local == 128
 
     monkeypatch.setattr(M, "prefill_grouped_ready", _mock_prefill_grouped_ready)
@@ -2069,3 +2146,48 @@ _RUNTIME_CASES = [
 def test_the_decode_steps_runtime_paths(check, kwargs, monkeypatch) -> None:
     """The runtime hooks, the high-priority decode stream and the draft head's vocab-shard path."""
     check(monkeypatch, **kwargs)
+
+
+#: Qwen4-35B-A3B's text sizes over `_TEXT` (the core reads these; the rest is the family's).
+_Q4_CORE_TEXT = dict(
+    hidden_size=2048,
+    hc_lowrank=256,
+    num_attention_heads=16,
+    linear_num_value_heads=32,
+    num_experts=256,
+    num_experts_per_tok=8,
+    moe_intermediate_size=512,
+    shared_expert_intermediate_size=512,
+    ple_embed_dim=2048,
+)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "checkpoint, member, heads",
+    [
+        ("qwen38", "tp1", (16, 48)),
+        ("qwen38", "tp2", (8, 24)),
+        ("qwen38", "tep4", (4, 12)),
+        ("qwen4", "tp1", (16, 32)),
+        ("qwen4", "tp2", (8, 16)),
+        ("qwen4", "tep2", (8, 16)),
+        ("qwen4", "tp4", (4, 8)),
+        ("qwen4", "tep4", (4, 8)),
+    ],
+)
+def test_the_cute_replay_gate_reads_this_ranks_gdn_heads(checkpoint, member, heads, monkeypatch):
+    """`Core.cute_replay` tests the GDN heads this rank's verify step calls the CuTe replay with
+    (its attention-TP share), not the layer's: a share the kernel does not compile for verifies
+    through the Triton replay instead of failing the kernel's geometry assertion."""
+    q4 = checkpoint == "qwen4"
+    kw = dict(text=_Q4_CORE_TEXT, vision=dict(out_hidden_size=2048)) if q4 else {}
+    core = _core(member, 0, **kw)
+    assert (core.num_k_heads, core.num_v_heads) == heads
+    assert core.cute_replay
+    monkeypatch.setattr(
+        M,
+        "_GDN_REPLAY_CUTE_GEOMETRIES",
+        tuple(g for g in M._GDN_REPLAY_CUTE_GEOMETRIES if g != heads),
+    )
+    assert not _core(member, 0, **kw).cute_replay

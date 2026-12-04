@@ -28,8 +28,7 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_rollback_planes import ROW
 
 #: Conv channels a program covers.
@@ -212,7 +211,7 @@ class SpecRollbackStage(OpWrapper):
     Fusion boundary: the two reads of the staging; the slots and ids are the caller's.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="MTP3, one request", spec=dict(n=1, p=4)),
         Cell(why="MTP3, 128 requests", spec=dict(n=128, p=4)),
@@ -232,6 +231,14 @@ class SpecRollbackStage(OpWrapper):
     The tp1 cells run a 640-channel, 3-column conv state; the default target's (`_TEP4_PLE`) the
     checkpoint's 10240 x 9 state at a tep4 rank's measured slot count, `ids` int32 and `slots`
     int32 as the call site hands them, slots 0 and 1873 among those read.
+
+    The qwen4_35b_a3b_bf16 target (sm_103, tp1; its cells are the test's `STAGE_TARGET_CELLS`):
+    its 8192 x 9 conv state (4 hyper-connection streams of 2048; PLE kernel 4 over n-gram 3) and
+    n-gram context 2 over the 1577 state slots its manager allocates under MTP, 32 conv blocks a
+    request. `slots` are int64, as both stage sites (`SpeculativeRollback.begin`, `begin_staged`)
+    hand them, and `ids` int32. Certified: 1 and 64 requests at 2 rows (MTP1) and 4 rows (MTP3),
+    and the n-gram-only stage (`conv=False`) at 64 requests of 2 and 4 rows. Slots 0 and 1576 are
+    among those read, and neither pool is written.
     """
 
     def __call__(self, ngram_pool, conv_pool, slots, ids, p: int, conv: bool = True):
@@ -299,7 +306,7 @@ class SpecRollbackCommit(OpWrapper):
     `SpecRollbackStage`, `qsa_rollback_gather` and the position gather produced.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="MTP3, one request, 12 planes", spec=dict(n=1, p=4, planes=12)),
         Cell(why="MTP3, 128 requests, 12 planes", spec=dict(n=128, p=4, planes=12)),
@@ -328,9 +335,30 @@ class SpecRollbackCommit(OpWrapper):
       restored on the last page, 257108 x 49152 elements (1.26e10) past the plane's base.
     - Slots 0 and 1873 are among those written.
 
+    The qwen4_35b_a3b_bf16 target (sm_103, tp1; its cells are the test's `TARGET_CELLS`) runs a
+    third layout:
+    - The pools: its 8192 x 9 conv state over 1577 slots, and its 10 attention layers' index-K
+      planes. The planes are views of one coalesced pool at page stride 40960 elements and 123033
+      pages, which is what the stock manager allocates at the gates' options and an MTP run's
+      device quota (135.07 GiB).
+    - `accepted` and `slots` are int32.
+    - The grid: 8192 channels are 32 blocks over 10 planes, so blocks 10..31 write conv channels
+      only.
+    - Certified: 1 and 64 requests at 2 rows (MTP1) and 4 rows (MTP3) reading the staged
+      `conv_prev`, and 64 requests at 2 and 4 rows reading the pre-step conv rows in place
+      (`conv_prev` None).
+    - Request 0's rejected row is restored on the last page, 123032 x 40960 elements (5.04e9) past
+      a plane's base.
+    - A CUDA-graph replay at 256 rows, reading the conv rows in place, re-reads its inputs.
+    - Not driven: 2..63 requests, other slot or page counts (the pools are sized from free memory,
+      so another quota moves them), and padding dummies sharing a slot.
+
     The commit is pure data movement, held bitwise to `reference`. The test also holds that
     nothing outside the named slots of any pool is written, and that a CUDA-graph replay at
     1024 rows re-reads its inputs.
+
+    Source: both kernels are Triton kernels of this file, JIT-compiled on first use for the
+    device they run on; the qwen4_35b_a3b_bf16 cells ran that JIT path on sm_103.
     """
 
     def __call__(

@@ -1,13 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the causal_conv1d_triton_update entry. Beyond the cells: the
-snapshot-depth guard."""
+snapshot-depth guard.
+
+`TARGET_CELLS` holds the verify calls of targets whose geometry the entry's own
+cells do not reach.
+"""
 
 import zlib
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_triton_update import (  # noqa: E501
     CKPT_X_STRIDE,
 )
@@ -16,6 +21,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_trit
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "causal_conv1d_triton_update requires a CUDA device"
@@ -116,7 +122,73 @@ def _run(args, extras):
     return returned, got[1], got[8]
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: qwen4_35b_a3b_bf16 (tp1): its GDN `[q|k|v]` conv width (16 key and 32 value heads of 128),
+#: the row stride of its input projection `[q|k|v | z | b | a]` (8192 + 4096 + 2 * 32), its GDN
+#: layer count, the conv-pool slots the stock manager binds for the MTP engine at max_batch_size
+#: 64, max_seq_len 5120 and max_num_tokens 8192 (the gate log's "PLE state views bound to V2
+#: lifecycle buffers ... conv [1577, 8192, 9]": one slot vector addresses the PLE and GDN states),
+#: and the engine's max_batch_size, the snapshot buffer's row count.
+BF16_DIM, BF16_X_STRIDE, BF16_GDN_LAYERS, BF16_MTP_SLOTS, BF16_MAX_BATCH = 8192, 12352, 30, 1577, 64
+
+
+def _bf16_verify(batch: int, seqlen: int, **extra) -> dict:
+    """The qwen4_35b_a3b_bf16 target's `_gdn_verify` call: `batch` rows of `seqlen` tokens
+    (draft length + 1: 2 for MTP, 4 for MTP3), `x` the `[n, 8192, p]` view of the q|k|v columns
+    of its `[n * p, 12352]` projection; the pool the last layer's view of the stock conv page
+    (`[slots, 8192, 3]` at strides `(30 * 8192 * 3, 3, 1)`) at the MTP engine's 1577 slots; the
+    snapshots into a layer's `[64, p, 8192, 3]` view of `GDNReplayState`'s `[30, max_batch_size,
+    tokens_per_gen_step, 8192, 3]` buffer with `intermediate_state_indices = arange(n)`. The
+    slots are the pool's top slot and slot 0, then a stride-37 walk over the interior (37 is
+    coprime to 1575), so batch row `b` is not slot `b`."""
+    walk = tuple(1 + (i * 37 + 4) % (BF16_MTP_SLOTS - 2) for i in range(max(batch - 2, 0)))
+    slots = ((BF16_MTP_SLOTS - 1, 0) + walk)[:batch]
+    assert len(set(slots)) == batch
+    return dict(
+        dim=BF16_DIM,
+        x_row_stride=BF16_X_STRIDE,
+        batch=batch,
+        seqlen=seqlen,
+        pool_slots=BF16_MTP_SLOTS,
+        pool_layers=BF16_GDN_LAYERS,
+        slots=slots,
+        snapshots=BF16_MAX_BATCH,
+        snapshot_layers=2,
+        **extra,
+    )
+
+
+#: The verify calls each target makes beyond the entry's own cells, by target directory under
+#: `models/`. qwen4_35b_a3b_bf16 serves MTP at depth 1 and 3 (seqlen 2 and 4) at decode batches
+#: 1..64; 64 x 4 = 256 rows is its envelope's largest verify step.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1": (
+        Cell(
+            why="qwen4_35b bf16 MTP verify, 1 row x 2 tok at 8192 / stride 12352, 1577 slots",
+            spec=_bf16_verify(1, 2),
+        ),
+        Cell(
+            why="qwen4_35b bf16 MTP verify, 64 rows (max_batch_size) x 2 tok",
+            spec=_bf16_verify(64, 2),
+        ),
+        Cell(
+            why="qwen4_35b bf16 MTP3 verify, 1 row x 4 tok",
+            spec=_bf16_verify(1, 4),
+        ),
+        Cell(
+            why="qwen4_35b bf16 MTP3 verify, 64 rows x 4 tok: the envelope's largest step",
+            spec=_bf16_verify(64, 4),
+        ),
+        Cell(
+            why="qwen4_35b bf16 MTP3 verify, 64 rows x 4 tok, launch_dependent_kernels",
+            spec=_bf16_verify(64, 4, launch_dependent_kernels=True),
+        ),
+    ),
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:56] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
     certifying(op)
     args, extras = _build(cell.spec, seed=zlib.crc32(cell.why.encode()))

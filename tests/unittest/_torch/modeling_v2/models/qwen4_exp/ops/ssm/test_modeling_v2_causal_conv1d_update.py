@@ -103,8 +103,30 @@ def _run(args, extras):
 #: `int slot * uint32_t stride` slot offset wraps from slot 7768 at this page's slot stride).
 _TP2 = dict(dim=5120, x_row_stride=8240, pool_slots=7768, pool_layers=GDN_PAGE_LAYERS)
 
+#: qwen4_35b_a3b_bf16 at tp1: 8192 conv channels (`[q | k | v]` of 16 key and 32 value heads of
+#: 128), the q|k|v view of its `[q | k | v | z | a | b]` in_proj (8192 + 4096 + 32 + 32 = 12352
+#: wide), over the conv pool the stock manager allocates at the gates' settings (max_batch_size
+#: 64, max_seq_len 5120, the same at MTP depth 1 and 3): each GDN layer's view `[69, 8192, 3]`,
+#: slot stride 737280, i.e. 30 GDN layers to a slot's page, layer `i` `i * 24576` elements in.
+_QWEN4_35B = dict(dim=8192, x_row_stride=12352, pool_slots=69, pool_layers=30)
+
 #: The shapes each target calls this entry with beyond its own cells, by target directory.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1": (
+        Cell(
+            why="qwen4_35b decode, 1 row at 8192 / stride 12352: the top slot of the 69-slot page",
+            spec=dict(_QWEN4_35B, batch=1, slots=_spread(1, 69)),
+        ),
+        Cell(
+            why="qwen4_35b, 63 rows (a mixed step's most generation rows), pad rows (-1) on the "
+            "TRT-LLM kernel",
+            spec=dict(_QWEN4_35B, batch=63, slots=_spread(63, 69, 21)),
+        ),
+        Cell(
+            why="qwen4_35b, 64 rows (max_batch_size, the CuTe kernel) over the 69-slot page",
+            spec=dict(_QWEN4_35B, batch=64, slots=_spread(64, 69)),
+        ),
+    ),
     "qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default": (
         Cell(
             why="fp8 tp2/tep2 decode, 1 row at 5120 / stride 8240: the top addressable slot",
@@ -139,7 +161,8 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
 def test_which_kernel_each_member_runs() -> None:
     """The path the note states each member's cells certify: a tp4/tep4 rank's 2560
     channels never reach the CuTe kernel (2560 is not a multiple of 1024), so its 128-row
-    cells certify the TRT-LLM kernel; a dep4 rank's 10240 do from 64 rows."""
+    cells certify the TRT-LLM kernel; a dep4 rank's 10240 do from 64 rows. qwen4_35b's 8192
+    over its 30-layer page run the TRT-LLM kernel to 63 rows and the CuTe one at 64."""
     for dim, row_stride, expect in (
         (RANK_DIM, RANK_X_STRIDE, False),
         (CKPT_DIM, CKPT_X_STRIDE, True),
@@ -147,6 +170,29 @@ def test_which_kernel_each_member_runs() -> None:
         spec = dict(dim=dim, x_row_stride=row_stride, batch=128, pool_slots=256, slots="random")
         args = _build(spec, seed=dim)[0]
         assert _decode_conv_ok(*args[:7]) is expect, (dim, expect)
+    for batch, expect in ((1, False), (63, False), (64, True)):
+        spec = dict(_QWEN4_35B, batch=batch, slots=_spread(batch, 69))
+        args = _build(spec, seed=batch)[0]
+        assert _decode_conv_ok(*args[:7]) is expect, (batch, expect)
+
+
+@pytest.mark.parametrize("captured, live", [(48, 45), (64, 57)], ids=["48-trtllm", "64-cute"])
+def test_padded_entries_sharing_the_dummy_slot(captured, live) -> None:
+    """qwen4_35b's captured decode pads a batch of `live` requests to the graph's `captured`
+    rows, every padded entry naming the manager's one dummy slot. Their programs race on that
+    slot; every live row and every other slot must still be what the live rows alone give, on
+    both kernels."""
+    slots = list(_spread(live, 69))
+    dummy = sorted(set(range(69)) - set(slots))[0]
+    spec = dict(_QWEN4_35B, batch=captured, slots=tuple(slots + [dummy] * (captured - live)))
+    args, extras = _build(spec, seed=captured)
+    assert _decode_conv_ok(*args[:7]) is (captured >= 64)
+    live_args = [args[0][:live], *args[1:6], args[6][:live], args[7]]
+    ref_act, ref_state = op.reference(*live_args)
+    returned, state = _run(args, extras)
+    torch.testing.assert_close(returned[:live], ref_act)
+    others = torch.arange(69, device="cuda") != dummy
+    assert torch.equal(state[others], ref_state[others]), "a live or untouched slot changed"
 
 
 def test_op_rejects_metadata_violations_loudly() -> None:

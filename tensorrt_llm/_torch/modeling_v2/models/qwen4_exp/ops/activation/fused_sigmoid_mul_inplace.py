@@ -17,8 +17,7 @@ import triton
 # tensorrt_llm._torch.custom_ops` alone, torch.ops.trtllm has no
 # `fused_sigmoid_mul_inplace` (measured).
 import tensorrt_llm._torch.attention.kernels.fused_qk_norm_rope_gate as _gate_mod
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 
 def _launch(attention_output: torch.Tensor, gate: torch.Tensor) -> bool:
@@ -106,7 +105,7 @@ class FusedSigmoidMulInplace(OpWrapper):
     operands and everything downstream (the o projection). `gate` is read-only.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         # The target at tp1: hidden 6144, the trunk's gate off the 14080-wide fused
@@ -208,6 +207,15 @@ class FusedSigmoidMulInplace(OpWrapper):
         Rows: the drafter 1..128, the depth-3 verify 128 x 4 = 512, the depth-7
         verify 128 x 8 = 1024, a prefill chunk of up to 8192
         (`max_num_tokens`).
+      - `qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1` (16 q / 2 kv heads of 256,
+        hidden 4096): `PrefillTarget._attention_block` and
+        `DecodeTarget._attention_block` read the gate as the 2-D window of the
+        9984-wide fused input projection row (q 4096 | k 512 | v 512 | gate
+        4096 | index scratch 768), at column 5120; its MTP layer as the second
+        256 of each head of a compact `[T, 16, 512]` q_proj. Rows: decode
+        1..64 (`max_batch_size` 64), MTP3 verify 64 x 4 = 256, a prefill chunk
+        of up to 8192 (`max_num_tokens`). Hidden 4096 is a whole number of
+        blocks, so its rows have no masked lanes.
     Every row of the default target's 6-head forms ends in masked lanes (see
     the cells); the test places `attention_output` at the head of a larger
     buffer and holds the elements past its last row unchanged.
@@ -225,7 +233,7 @@ class FusedSigmoidMulInplace(OpWrapper):
     Numerics, measured on GB300 at every cell: bf16 bitwise equal to the fp32
     reference except at most ~2 in 10^6 elements one ulp off (`tl.sigmoid`'s
     fast exp). Against a float64 product every cell sits at bf16 output
-    rounding, the op and the reference alike (relative L2 1.64e-3 to 1.69e-3).
+    rounding, the op and the reference alike (relative L2 1.63e-3 to 1.69e-3).
     Torch's default bf16 tolerance holds, nothing loosened. A wrong read lands
     far outside it (1.6 to 3.8 max abs): the q half instead of the gate half,
     the fused row's q window instead of its gate window, or at the 6-head 3-D
@@ -243,7 +251,13 @@ class FusedSigmoidMulInplace(OpWrapper):
     of the 6-head 3-D gate at 1, 128 and 1024 rows. With `direct_launch` (the FP8
     target's cells in the test): the 2-D window at hidden 3072 (row stride 7424,
     gate column 3584) at 1 and 8192 rows, the 24-head 3-D gate at 128 and 8192
-    rows, and graph capture of the 1536-wide fused-row form.
+    rows, and graph capture of the 1536-wide fused-row form. For qwen4_35b_a3b_bf16, on
+    sm_103 only: the 2-D window at hidden 4096 (row stride 9984, gate column
+    5120) at 1, 64, 256 and 8192 rows, and the 16-head 3-D gate (a compact
+    `[T, 16, 512]`) at 256 and 8192 rows, through the registered op; graph
+    capture of the 4096-wide fused-row form at 64 rows and of the 16-head 3-D
+    gate at 256 rows; the direct launch bitwise equal to the op at the
+    fused row's 256 rows and the 16-head gate's 8192.
 
     Hard limits
       T * row stride  token offset computed in int64  boundary 2^63  not probed
@@ -256,7 +270,10 @@ class FusedSigmoidMulInplace(OpWrapper):
     fused q|k|v row); the 24-head strided q_proj half above 1 token without
     `direct_launch`; a strided `attention_output`; a gate dtype other than
     `attention_output.dtype`; fp16/fp32 operands; hidden sizes other than 1536,
-    3072 and 6144; CUDA-graph capture of the 6144-wide forms; torch.compile.
+    3072, 4096 and 6144; CUDA-graph capture of the 6144-wide forms; at hidden
+    4096, a compact 2-D gate of `attention_output`'s shape (e.g. a sparse MTP
+    step's kept rows gathered) and the direct launch at other row counts;
+    torch.compile.
     """
 
     def __call__(

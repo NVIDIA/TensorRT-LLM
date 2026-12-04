@@ -18,6 +18,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm
     modeling as M,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.hc.qwen4_exp_hc_decode_rows_tc__decode import (  # noqa: E501
+    GEOMETRIES as ROWS_GEOMETRIES,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.hc.qwen4_exp_hc_decode_rows_tc__decode import (  # noqa: E501
     qwen4_exp_hc_decode_rows_first as first_op,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.hc.qwen4_exp_hc_decode_rows_tc__decode import (  # noqa: E501
@@ -112,29 +115,36 @@ def _mixer_first_halves(rows, inject, monkeypatch):
         assert tc[1] is None and cb[1] is None
 
 
-def _operands(rows, seed):
-    """One site in the forward's layouts; `gate` is column 1280 of a [rows, 1288] gate|up row."""
+#: Shared-expert gate|up row width and its gate-logit column, by hidden size.
+_GATE_COLS = {2560: (1288, 1280), 2048: (1032, 1024)}
+
+
+def _operands(rows, seed, hidden=HIDDEN):
+    """One site in the forward's layouts; `gate` is the gate-logit column of a gate|up row
+    (column 1280 of 1288 on Qwen3.8, 1024 of 1032 on Qwen4-35B-A3B)."""
     g = torch.Generator(device=DEV).manual_seed(seed)
     bf = torch.bfloat16
+    rank, width = dict(ROWS_GEOMETRIES)[hidden], HC * hidden
+    gate_row, gate_col = _GATE_COLS[hidden]
 
     def rnd(*shape, scale=1.0):
         return (torch.randn(*shape, generator=g, device=DEV) * scale).to(bf)
 
     w = torch.cat(
         [
-            torch.randn(RANK, WIDTH, generator=g, device=DEV) * 0.0296,
-            torch.randn(HC, WIDTH, generator=g, device=DEV) * 0.0107,
-            torch.zeros(FIRST_ROWS - RANK - HC, WIDTH, device=DEV),
+            torch.randn(rank, width, generator=g, device=DEV) * 0.0296,
+            torch.randn(HC, width, generator=g, device=DEV) * 0.0107,
+            torch.zeros(FIRST_ROWS - rank - HC, width, device=DEV),
         ]
     )
     return dict(
         first=w.to(bf).t(),
-        up=rnd(WIDTH, RANK, scale=0.05).t(),
-        norm=rnd(WIDTH, scale=0.477),
-        hc=rnd(rows, WIDTH, scale=2.0),
-        block=rnd(rows, HIDDEN, scale=0.5),
-        shared=rnd(rows, HIDDEN, scale=0.5),
-        gate=rnd(rows, 1288)[:, 1280:1281],
+        up=rnd(width, rank, scale=0.05).t(),
+        norm=rnd(width, scale=0.477),
+        hc=rnd(rows, width, scale=2.0),
+        block=rnd(rows, hidden, scale=0.5),
+        shared=rnd(rows, hidden, scale=0.5),
+        gate=rnd(rows, gate_row)[:, gate_col : gate_col + 1],
         inject=(2.0 * torch.sigmoid(torch.randn(rows, HC, generator=g, device=DEV))).to(bf),
     )
 
@@ -165,11 +175,13 @@ def _first_args(
 
 def _check_rows_first(cell):
     rows, site, cols = cell.spec["rows"], cell.spec["site"], cell.spec["cols"]
-    args = _first_args(_operands(rows, _cell_seed(cell)), site, cols)
+    hidden = cell.spec.get("hidden", HIDDEN)
+    rank = dict(ROWS_GEOMETRIES)[hidden]
+    args = _first_args(_operands(rows, _cell_seed(cell), hidden), site, cols)
     hc_out, low, inj, rstd = first_op(*args)
     ref = first_op.reference(*args)
-    assert low.shape == (rows, RANK) and rstd.shape == (rows, HC) and rstd.dtype == torch.float32
-    assert (inj is None) == (cols == RANK)
+    assert low.shape == (rows, rank) and rstd.shape == (rows, HC) and rstd.dtype == torch.float32
+    assert (inj is None) == (cols == rank)
     if site == "norm":
         assert hc_out is args[0], "without a pending block the stream is the input"
     assert _ratio(hc_out, ref[0]) <= 1.0, "hc_out"
@@ -184,12 +196,15 @@ def _check_rows_first(cell):
 
 def _check_rows_mix(cell):
     rows = cell.spec["rows"]
-    o = _operands(rows, _cell_seed(cell))
+    hidden = cell.spec.get("hidden", HIDDEN)
+    o = _operands(rows, _cell_seed(cell), hidden)
     with validating(first_op):
-        hc_out, low, _, rstd = first_op(*_first_args(o, "combine", RANK + HC))
+        hc_out, low, _, rstd = first_op(
+            *_first_args(o, "combine", dict(ROWS_GEOMETRIES)[hidden] + HC)
+        )
     args = (low, rstd, o["up"], hc_out, o["norm"], HC)
     mixed = mix_op(*args)
-    assert mixed.shape == (rows, HIDDEN) and mixed.is_contiguous()
+    assert mixed.shape == (rows, hidden) and mixed.is_contiguous()
     assert _ratio(mixed, mix_op.reference(*args)) <= 1.0
 
 

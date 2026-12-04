@@ -8,9 +8,9 @@ experts' output arrives finalized and summed; the mix feeds bf16 blocks).
 first (`_First2`): a (2 K halves x 4 streams) cluster per 24-column chunk forms the injection,
 the per-stream sums of squares and `y = bf16(x * (1 + w))` and multiplies `y` by the weight
 rows on mma.sync; cluster rank o reduces rows (2o, 2o+1) into `rstd_s = (ss_s / H + eps)^-1/2`,
-the logits `z = sum_s rstd_s (P_s,0 + P_s,1) / C`, `low = bf16(silu(z))` (columns < 320) and
-the injection weights `2 sigmoid(z)` (columns 320..323). mix (`_Mix2`): the up projection of
-`low`, gate x normed, the stream mean.
+the logits `z = sum_s rstd_s (P_s,0 + P_s,1) / C`, `low = bf16(silu(z))` (columns < rank: 320 on
+Qwen3.8-Flash-Next, 256 on Qwen4-35B-A3B) and the injection weights `2 sigmoid(z)` (the next C).
+mix (`_Mix2`): the up projection of `low`, gate x normed, the stream mean.
 
 `hc_out` is bitwise `qwen4_exp_hc_inject_norm`'s; the rest is bf16 operands on tensor cores
 with fp32 accumulation (1-2 bf16 ulp of the float64 composition).
@@ -40,20 +40,22 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject
     _sigmoid,
 )
 
-#: This checkpoint's hyper-connection bottleneck width.
+#: Qwen3.8-Flash-Next's hyper-connection bottleneck width (Qwen4-35B-A3B: 256, hidden 2048).
 RANK = 320
+#: (hidden, rank) pairs compiled for: Qwen3.8-Flash-Next and Qwen4-35B-A3B.
+GEOMETRIES = ((2560, 320), (2048, 256))
 #: Rows a launch serves (one m16 MMA tile).
 MAX_ROWS = 16
 M = 16
 VEC = 8
 PAD = 8
 KH = 2  # K halves
-KHW = 1280
+KHW = 1280  # Qwen3.8's K half (`_First2.khw` = hidden / KH)
 NC = 24  # columns a CTA
-NCH = 14  # 14 x 24 = 336 >= 324
+NCH = 14  # 14 x 24 = 336 >= 324 (`_First2.nch` = ceil(n_cols / NC))
 WARPS = 8
 THREADS = WARPS * 32
-KW = KHW // WARPS  # K a warp
+KW = KHW // WARPS  # K a warp (`_First2.kw`)
 CL = KH * 4  # cluster size
 RPO = M // CL
 #: Item iterations a thread whose activation loads issue together (all of them at <= 16 rows).
@@ -125,13 +127,23 @@ def _bulk_g2s(dst, src, nbytes: int, mbar, *, loc=None, ip=None):
     )
 
 
+def chunks(n_cols: int) -> int:
+    """N chunks of NC columns a launch runs over `n_cols` columns (14 for Qwen3.8's 320 / 324)."""
+    return -(-n_cols // NC)
+
+
 class _First2:
     def __init__(self, *, hidden, rank, n_cols, rows, inject, combine, pdl):
-        assert hidden == KH * KHW and n_cols <= NC * NCH and rows <= M
+        assert (hidden, rank) in GEOMETRIES and rows <= M
         assert inject or not combine, "the combine forms the injected block output"
         self.hidden, self.rank, self.n_cols, self.rows = hidden, rank, n_cols, rows
         self.inject, self.combine, self.pdl = inject, combine, pdl
-        self.ld = KHW + PAD
+        self.khw = hidden // KH
+        self.kw = self.khw // WARPS
+        self.nch = chunks(n_cols)
+        # A warp's K slice is whole m16n8k16 steps; 16 threads a row sum whole vectors.
+        assert self.kw % 16 == 0 and (self.khw // VEC) % (THREADS // M) == 0
+        self.ld = self.khw + PAD
         self.rld = NC + 2  # pushed slot: NC partials + the sum of squares (+pad)
 
     def smem_bytes(self):
@@ -140,9 +152,9 @@ class _First2:
 
         assert WARPS * M * NC * 4 + M * NC * 4 <= NC * self.ld * 2
         b = r(max(self.rows, A_MIN_ROWS) * self.ld * 2) + r(NC * self.ld * 2)
-        b += r(self.rows * (KHW // VEC) * 4)
+        b += r(self.rows * (self.khw // VEC) * 4)
         b += r(CL * RPO * self.rld * 4) + r(M * 4)
-        b += r(KHW * 2)  # the norm-weight slice
+        b += r(self.khw * 2)  # the norm-weight slice
         return b + 256 + 128
 
     @cute.jit
@@ -183,7 +195,7 @@ class _First2:
             mma,
             g2s,
         ).launch(
-            grid=[KH, 4, NCH],
+            grid=[KH, 4, self.nch],
             block=[THREADS, 1, 1],
             cluster=[KH, 4, 1],
             smem=self.smem_bytes(),
@@ -220,8 +232,10 @@ class _First2:
         n_cols: cutlass.Constexpr = self.n_cols
         ld: cutlass.Constexpr = self.ld
         rld: cutlass.Constexpr = self.rld
-        nvec: cutlass.Constexpr = KHW // VEC
-        k0 = kh * KHW
+        khw: cutlass.Constexpr = self.khw
+        kw: cutlass.Constexpr = self.kw
+        nvec: cutlass.Constexpr = khw // VEC
+        k0 = kh * khw
         n0 = nc * NC
         me = kh + KH * s  # cluster rank
 
@@ -230,11 +244,11 @@ class _First2:
         # are garbage, their outputs discarded: the MMA's rows are independent).
         sA = smem.allocate_tensor(
             cutlass.BFloat16,
-            cute.make_layout((max(rows, A_MIN_ROWS), KHW), stride=(ld, 1)),
+            cute.make_layout((max(rows, A_MIN_ROWS), khw), stride=(ld, 1)),
             byte_alignment=128,
         )
         sW = smem.allocate_tensor(
-            cutlass.BFloat16, cute.make_layout((NC, KHW), stride=(ld, 1)), byte_alignment=128
+            cutlass.BFloat16, cute.make_layout((NC, khw), stride=(ld, 1)), byte_alignment=128
         )
         sSs = smem.allocate_tensor(
             cutlass.Float32, cute.make_layout((rows, nvec), stride=(nvec, 1)), byte_alignment=128
@@ -252,7 +266,7 @@ class _First2:
             cutlass.Float32, cute.make_layout((M,), stride=(1,)), byte_alignment=128
         )
         sNw = smem.allocate_tensor(
-            cutlass.BFloat16, cute.make_layout((1, KHW), stride=(KHW, 1)), byte_alignment=128
+            cutlass.BFloat16, cute.make_layout((1, khw), stride=(khw, 1)), byte_alignment=128
         )
         sBar = smem.allocate_tensor(cutlass.Int64, cute.make_layout((2,)), byte_alignment=8)
         rbar = cutlass.Int32(sBar.iterator.toint())
@@ -263,21 +277,22 @@ class _First2:
         rows_me = cutlass.max(cutlass.min(cutlass.Int32(RPO), rows - me * RPO), cutlass.Int32(0))
         if tidx == 0:
             _mbar_init_tx(rbar, rows_me * (CL * (NC + 1) * 4))
-            _mbar_init_tx(wbar, NC * KHW * 2)
+            _mbar_init_tx(wbar, NC * khw * 2)
         cute.arch.cluster_arrive()
 
         # 1. Before the wait: the norm weight's slice (its own cp.async group, waited on right
         # after the PDL wait), then the CTA's 24 weight rows over its K half.
         nw_vec = cute.logical_divide(mNorm, (None, VEC))
         snw_vec = cute.logical_divide(sNw, (None, VEC))
-        if tidx < KHW // VEC:
+        if tidx < khw // VEC:
             cute.copy(
                 g2s,
                 nw_vec[0, (None, (s * hidden + k0) // VEC + tidx)],
                 snw_vec[0, (None, tidx)],
             )
         cute.arch.cp_async_commit_group()
-        # One bulk copy a weight row (2560 B) into its padded shared row, completing on `wbar`.
+        # One bulk copy a weight row (khw bf16: 2560 B on Qwen3.8) into its padded shared row,
+        # completing on `wbar`.
         col0 = (s * hidden + k0) // VEC
         if tidx == 0:
             w_base = mW.iterator.toint() + cutlass.Int64(col0 * VEC * 2)
@@ -286,7 +301,7 @@ class _First2:
                 _bulk_g2s(
                     sw_base + n * (ld * 2),
                     w_base + cutlass.Int64(n0 + n) * (4 * hidden * 2),
-                    KHW * 2,
+                    khw * 2,
                     wbar,
                 )
         if const_expr(self.pdl):
@@ -371,26 +386,26 @@ class _First2:
         _mbar_wait0(wbar)
         cute.arch.sync_threads()
 
-        # 3. Warp w: rows x its 160-wide K slice x the 24 columns; the warps' partials summed in
-        # warp order; the K half's sums of squares per row.
-        # The warp's K slice: 320-byte offsets, so 16-byte aligned (ldmatrix rows).
+        # 3. Warp w: rows x its kw-wide K slice (160 on Qwen3.8, 128 on Qwen4) x the 24 columns;
+        # the warps' partials summed in warp order; the K half's sums of squares per row.
+        # The warp's K slice: kw * 2-byte offsets, so 16-byte aligned (ldmatrix rows).
         a_w = cute.make_tensor(
             cute.make_ptr(
                 cutlass.BFloat16,
-                sA.iterator.toint() + warp_i * (KW * 2),
+                sA.iterator.toint() + warp_i * (kw * 2),
                 cute.AddressSpace.smem,
                 assumed_align=16,
             ),
-            cute.make_layout((M, KW), stride=(ld, 1)),
+            cute.make_layout((M, kw), stride=(ld, 1)),
         )
         b_w = cute.make_tensor(
             cute.make_ptr(
                 cutlass.BFloat16,
-                sW.iterator.toint() + warp_i * (KW * 2),
+                sW.iterator.toint() + warp_i * (kw * 2),
                 cute.AddressSpace.smem,
                 assumed_align=16,
             ),
-            cute.make_layout((NC, KW), stride=(ld, 1)),
+            cute.make_layout((NC, kw), stride=(ld, 1)),
         )
         thr = mma.get_slice(lane)
         tCsA = thr.partition_A(a_w)
@@ -416,7 +431,7 @@ class _First2:
         for j in cutlass.range_constexpr(cute.size(acc)):
             rr, nn = co[j]
             sWp[warp_i, rr, nn] = acc[j]
-        # Sums of squares: 16 threads a row (10 vectors each), then a 16-lane butterfly.
+        # Sums of squares: 16 threads a row (nvec / 16 vectors each), then a 16-lane butterfly.
         segs: cutlass.Constexpr = THREADS // M
         per_seg: cutlass.Constexpr = nvec // segs
         rq = tidx // segs
@@ -576,12 +591,14 @@ def first_rows(
     eps,
     shared=None,
     gate_logits=None,
-    rank=RANK,
+    rank=None,
 ):
     """Returns `(hc_out, low [R, rank] bf16, inject_out [R, C] bf16 or None, rstd [R, C] fp32)`;
     `n_cols` = rank + C with the injection, rank without (the stack-final mixer)."""
     rows, width = hyper_input.shape
     hidden = width // hc_count
+    if rank is None:
+        rank = dict(GEOMETRIES)[hidden]
     dev = hyper_input.device
     has_inject = block_out is not None
     has_shared = shared is not None
@@ -594,7 +611,7 @@ def first_rows(
     inj_out = torch.empty((rows, hc_count), dtype=hyper_input.dtype, device=dev)
     rstd = torch.empty((rows, hc_count), dtype=torch.float32, device=dev)
     weight = first.t()
-    assert weight.shape[0] >= NC * NCH
+    assert weight.shape[0] >= NC * chunks(n_cols)
     blk = block_out if has_inject else hyper_input.new_empty(rows, hidden)
     inj = inject if has_inject else hyper_input.new_empty(rows, hc_count)
     sh = shared if has_shared else hyper_input.new_empty(rows, hidden)
@@ -866,8 +883,9 @@ def _reference_first(
     rstd = torch.rsqrt(x.pow(2).mean(-1) + eps)
     y = (x * (1.0 + norm_weight.double().unflatten(-1, (hc_count, hidden)))).to(dt).double()
     z = (y * rstd.unsqueeze(-1)).flatten(-2) @ first[:, :n_cols].double() / hc_count
-    low = torch.nn.functional.silu(z[:, :RANK]).to(dt)
-    inj = (2.0 * torch.sigmoid(z[:, RANK:])).to(dt) if n_cols > RANK else None
+    rank = dict(GEOMETRIES)[hidden]
+    low = torch.nn.functional.silu(z[:, :rank]).to(dt)
+    inj = (2.0 * torch.sigmoid(z[:, rank:])).to(dt) if n_cols > rank else None
     return hc_out, low, inj, rstd.float()
 
 
@@ -875,7 +893,7 @@ class Qwen4ExpHcDecodeRowsFirst(OpWrapper):
     """First launch of a 1..16-row decode hyper-connection site: the previous block's injection
     (and, with `shared` / `gate_logits`, the MoE block's combine `routed + sigmoid(gate) * shared`
     rounded once), the grouped RMS, the first projection over `[down; block_inject]`, the SiLU
-    bottleneck and the injection weights. Returns `(hc_out, low [R, 320] bf16, inject_out [R, C]
+    bottleneck and the injection weights. Returns `(hc_out, low [R, rank] bf16, inject_out [R, C]
     or None, rstd [R, C] fp32)`; `hc_out` *is* `hyper_input` without `block_out`.
 
     `hc_out` is bitwise `qwen4_exp_hc_inject_norm`'s; `low` and the injection weights are within
@@ -918,6 +936,22 @@ class Qwen4ExpHcDecodeRowsFirst(OpWrapper):
             why="16 rows, norm only, 320 cols (MAX_ROWS)",
             spec=dict(rows=16, site="norm", cols=320),
         ),
+        Cell(
+            why="Qwen4-35B-A3B (hidden 2048, rank 256): 1 row after a MoE block (260 cols)",
+            spec=dict(rows=1, site="combine", cols=260, hidden=2048),
+        ),
+        Cell(
+            why="Qwen4-35B-A3B: 4 rows after an attention / GDN block (260 cols)",
+            spec=dict(rows=4, site="inject", cols=260, hidden=2048),
+        ),
+        Cell(
+            why="Qwen4-35B-A3B: 16 rows, the stack-final mixer after the last MoE block (256 cols)",
+            spec=dict(rows=16, site="combine", cols=256, hidden=2048),
+        ),
+        Cell(
+            why="Qwen4-35B-A3B: 16 rows, norm only (260 cols)",
+            spec=dict(rows=16, site="norm", cols=260, hidden=2048),
+        ),
     )
     note = """
     Source: `_First2` above (CuTe DSL). Grid (2 K halves, 4 streams, 14 N chunks), cluster
@@ -925,7 +959,7 @@ class Qwen4ExpHcDecodeRowsFirst(OpWrapper):
     dependents released there. The gate logit is read through its row stride (a column of the
     shared expert's gate|up output). One compile per row count, variant and operand row
     strides (lru_cache, first use: compile before capture).
-    Not certified: hc_count other than 4, hidden other than 2560, rank other than 320.
+    Not certified: hc_count other than 4, (hidden, rank) other than `GEOMETRIES`.
     """
 
     def __call__(
@@ -997,9 +1031,11 @@ class Qwen4ExpHcDecodeRowsFirst(OpWrapper):
         rows, width = hyper_input.shape
         assert 1 <= rows <= MAX_ROWS, f"1..{MAX_ROWS} rows"
         assert hyper_input.dtype == torch.bfloat16 and hyper_input.stride(1) == 1
-        assert hc_count == 4 and width // hc_count == KH * KHW, "hc_count 4, hidden 2560"
-        assert n_cols in (RANK, RANK + hc_count), "the bottleneck (+ the injection) columns"
-        assert first.stride(0) == 1 and first.shape[1] >= NC * NCH, (
+        hidden = width // hc_count
+        assert hc_count == 4 and hidden in dict(GEOMETRIES), f"hc_count 4, hidden in {GEOMETRIES}"
+        rank = dict(GEOMETRIES)[hidden]
+        assert n_cols in (rank, rank + hc_count), "the bottleneck (+ the injection) columns"
+        assert first.stride(0) == 1 and first.shape[1] >= NC * chunks(n_cols), (
             "the padded [width, 384] .t() view"
         )
         assert (block_out is None) == (inject is None)
@@ -1028,6 +1064,8 @@ class Qwen4ExpHcDecodeRowsMix(OpWrapper):
     CELLS: tuple[Cell, ...] = (
         Cell(why="1 row: a one-request decode step / draft pass", spec=dict(rows=1)),
         Cell(why="16 rows: a 4-request MTP-3 verify step (MAX_ROWS)", spec=dict(rows=16)),
+        Cell(why="Qwen4-35B-A3B (hidden 2048, rank 256): 1 row", spec=dict(rows=1, hidden=2048)),
+        Cell(why="Qwen4-35B-A3B: 16 rows (MAX_ROWS)", spec=dict(rows=16, hidden=2048)),
     )
     note = """
     Source: `_Mix2` above (CuTe DSL), after `qwen4_exp_hc_decode_rows_first`. The up weight's
@@ -1048,10 +1086,12 @@ class Qwen4ExpHcDecodeRowsMix(OpWrapper):
 
     def is_valid(self, low, rstd, up, hc_out, norm_weight, hc_count) -> None:
         rows = hc_out.shape[0]
-        assert 1 <= rows <= MAX_ROWS and low.shape == (rows, RANK) and low.is_contiguous()
+        hidden = hc_out.shape[1] // hc_count
+        assert hc_count == 4 and hidden in dict(GEOMETRIES), f"hc_count 4, hidden in {GEOMETRIES}"
+        rank = dict(GEOMETRIES)[hidden]
+        assert 1 <= rows <= MAX_ROWS and low.shape == (rows, rank) and low.is_contiguous()
         assert rstd.shape == (rows, hc_count) and rstd.is_contiguous()
-        assert hc_count == 4 and hc_out.shape[1] == hc_count * KH * KHW, "hc_count 4, hidden 2560"
-        assert up.shape == (RANK, hc_out.shape[1]) and up.t().is_contiguous(), (
+        assert up.shape == (rank, hc_out.shape[1]) and up.t().is_contiguous(), (
             "up the [R, width] view of a row-major [width, R] weight"
         )
         assert hc_out.stride(1) == 1 and hc_out.stride(0) % VEC == 0

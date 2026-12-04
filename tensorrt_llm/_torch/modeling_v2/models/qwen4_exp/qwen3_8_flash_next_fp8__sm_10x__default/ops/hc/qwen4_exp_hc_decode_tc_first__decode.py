@@ -603,6 +603,9 @@ _COMPILED: dict = {}
 def _launcher(bn, ks, hc, rank, n_cols, k, with_inject, ptrs):
     """Compile once per static configuration (the row count is a runtime argument); the
     entry launches on the caller's current stream. `ptrs`: `(normed, weight, low, inject)`."""
+    # The bucket's K split, or the largest smaller one that divides K's 64-wide tiles: Qwen3.8's
+    # K (4 x 2560) takes every bucket's, Qwen4-35B-A3B's (4 x 2048 = 128 tiles) not 10 or 5.
+    ks = next(d for d in range(ks, 0, -1) if (k // 64) % d == 0)
     key = (bn, ks, hc, rank, n_cols, k, with_inject)
     fn = _COMPILED.get(key)
     if fn is None:
@@ -656,7 +659,8 @@ _TILES = (
     (512, (48, 4)),
     (MAX_ROWS, (48, 4)),
 )
-#: Every `_TILES` K split divides K into 64-wide tiles per CTA when K divides by this.
+#: Every `_TILES` K split divides K into 64-wide tiles per CTA when K divides by this; for another K
+#: the launcher takes the largest split that does.
 _K_ALIGN = 64 * 80
 
 
@@ -787,7 +791,7 @@ class Qwen4ExpHcDecodeTcFirst(OpWrapper):
         assert normed.stride() == (k, 1), "normed contiguous [T, K]"
         assert first.shape[0] == k and first.shape[1] >= n_cols, "first [K, >= n_cols]"
         assert first.stride() == (1, k), "first must be the .t() view of a row-major [N, K] weight"
-        assert k % _K_ALIGN == 0, f"K must be a multiple of {_K_ALIGN}"
+        assert k % 64 == 0, "K must be a multiple of 64 (the launcher fits the K split to it)"
         for t in (normed, first):
             assert t.data_ptr() % 16 == 0, "16-byte aligned operands"
 

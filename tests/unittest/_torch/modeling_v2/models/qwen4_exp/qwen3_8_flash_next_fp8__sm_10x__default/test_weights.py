@@ -472,6 +472,69 @@ def test_member_covers_the_checkpoint(stored, configs, id_space, member, mtp, mo
     assert model.lm_head.weight.shape[0] == _lm_head_rows(member, 248320)
 
 
+def _stored_and_id_space(path: Path):
+    """`stored` and `id_space` (the fixtures above) of another checkpoint directory."""
+    from safetensors import safe_open
+
+    index = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
+    stored, id_space = {}, {}
+    for file in sorted(set(index.values())):
+        with open(path / file, "rb") as fh:
+            (length,) = struct.unpack("<Q", fh.read(8))
+            header = json.loads(fh.read(length))
+        header.pop("__metadata__", None)
+        for key, entry in header.items():
+            stored[key] = (tuple(entry["shape"]), _STORED_DTYPES[entry["dtype"]])
+            if key.endswith((".ngram_heads_offsets", ".ngram_heads_vocab_sizes")):
+                with safe_open(str(path / file), framework="pt") as f:
+                    id_space[key] = f.get_tensor(key)
+    return stored, id_space
+
+
+@pytest.mark.cpu_only
+def test_the_unquantized_qwen4_35b_a3b_checkpoint_is_covered_and_loads(monkeypatch):
+    """The BF16 Qwen4-35B-A3B checkpoint at tp1: every tensor read once (its stacked experts
+    whole), none predicted unread, the BF16 experts in the runner's layout and no scales; `load`
+    fills every parameter on meta, the n-gram table in bf16."""
+    root = llm_models_root()
+    path = None if root is None else root / "qwen4_35b_a3b_bf16"
+    if path is None or not (path / "model.safetensors.index.json").is_file():
+        pytest.skip("qwen4_35b_a3b_bf16 is not under LLM_MODELS_ROOT")
+    stored, id_space = _stored_and_id_space(path)
+    raw = json.loads((path / "config.json").read_text())
+    configs = Qwen4ExpTextConfig(**raw["text_config"]), Qwen4ExpVisionConfig(**raw["vision_config"])
+    text, vision = configs
+    d = WT.rank_dims(
+        text, vision, _mapping("tp1", 0), mtp_enabled=True, dtype=torch.bfloat16, bf16_experts=True
+    )
+    manifest = _rank_manifest(stored, d, "tp1")
+    claimed = {
+        key
+        for sources in manifest.values()
+        for ckpt_key, _, cut, _ in sources
+        for key, _ in _keys_and_cuts(ckpt_key, cut)
+    }
+    assert claimed == set(stored), sorted(set(stored) ^ claimed)[:8]
+    assert not WT.MODEL_WEIGHTS.expected_unconsumed(d, stored.keys())
+    assert "l0_fc1_s" not in manifest and "ple_tscale" not in manifest
+    assert d.ple_table_dtype == torch.bfloat16
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda *a, **k: None)
+    model = _stub_model(configs, "tp1", 0, True)
+    model.model.bf16_experts = True
+    d = WT.MODEL_WEIGHTS.dims(model.model)
+    with torch.device("meta"):
+        model.model.w = WT.MODEL_WEIGHTS.declare(d)
+    WT.MODEL_WEIGHTS.load(model, _header_entries(stored, id_space))
+    w = model.model.w
+    window = WT.expert_window(w, d, d.num_layers)
+    assert window.fc1_s is None and window.fc2_s is None
+    assert tuple(window.fc1_w.shape) == (256, 2048 // 64, 2 * 512, 64)
+    assert tuple(window.fc2_w.shape) == (256, 512 // 64, 2048, 64)
+    assert w["ple_table"].dtype == torch.bfloat16
+
+
 def _header_entries(stored, id_space) -> dict:
     """Every checkpoint tensor by its header, but the n-gram id space's, which `load` reads."""
     return {

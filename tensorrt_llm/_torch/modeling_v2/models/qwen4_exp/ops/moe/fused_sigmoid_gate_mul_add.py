@@ -8,8 +8,7 @@ from typing import Optional
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 # The module callable is the surface: outside torch.compile its body is one Triton
 # launch after argument checks. `torch.ops.trtllm.fused_sigmoid_gate_mul_add_` (same
@@ -54,7 +53,7 @@ class FusedSigmoidGateMulAdd(OpWrapper):
     the output by up to 0.0312 at [17, 2560], outside the bf16 tolerance.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -91,7 +90,8 @@ class FusedSigmoidGateMulAdd(OpWrapper):
     note = """
     Metadata consumed: none; stateless, no autotuner, no architecture branch.
     Source: a Triton kernel (`_sigmoid_gate_mul_add_kernel`) JIT-compiled on first
-    call for the running device; the cells ran on sm_103 and sm_107.
+    call for the running device; the cells ran on sm_103 and sm_107 (the
+    qwen4_35b_a3b_bf16 target's on sm_103 only).
 
     Call sites in the default target: the decode PLE-layer combine
     (`DecodeTarget.forward`) and the MTP layer's MoE (`DecodeTarget.mtp_forward`),
@@ -126,16 +126,35 @@ class FusedSigmoidGateMulAdd(OpWrapper):
     (held at 1024 rows). Graph-capturable: one capture at the 128-row site,
     replayed on refilled operands, matches `reference` (held).
 
+    qwen4_35b_a3b_bf16__sm_103__tp1 (the test's `TARGET_CELLS`, sm_103 only):
+    hidden 2048 bf16, in place on the routed output, the gate column 1024 of the
+    shared expert's `[T, 1032]` gate|up|gate-logit output (2 x 512 + 8), at the
+    layer-0 combine before the PLE add (prefill and decode) and the MTP layer's
+    MoE. Cells at 1, 64 (the largest captured decode batch), 256 (MTP3 verify,
+    64 x 4) and 8192 rows (max_num_tokens), the first three also replayed from a
+    captured graph. Hidden 2048 compiles its own variant, which the Triton JIT
+    built for sm_103 in the test run: one 2048-wide block with no masked tail and
+    4 warps per row, grid `(T, 1)` at every row count. Against `reference`:
+    bitwise at 1 row; 2 of 131,072 elements differ at 64 rows, 19 of 524,288 at
+    256, 517 of 16,777,216 at 8192. Wherever |out| >= 2^-6 a difference is at
+    most one bf16 ulp of `reference`; the rest, at most 6.1e-5 absolute, sit
+    where the sum cancels toward zero. The largest is 1.6e-2 at 8192 rows (one
+    ulp of a [2, 4) value). Against a float64 reference the relative L2 is
+    1.66e-3 at every cell, equal to `reference`'s own. At these cells the
+    default band refuses the same wrong variants (one gate for the whole batch
+    from 64 rows; at one row it is the call itself).
+
     Hard limits
       num_tokens  largest run 8192 (max_num_tokens). The row offset is int64 in
                   the kernel and column offsets are int32 within one row, so no
                   element index overflows int32.
 
-    Not certified: hidden sizes other than 2560 (the column block and warp count
-    step with it), gate layouts other than `[T, 1]` and the strided column, an
-    `output` buffer (including one aliasing `shared_expert_output`), row-padded
-    operands, host operands, torch.compile, operands on two devices, float8
-    activations, gate dtypes other than bf16, rows past 8192.
+    Not certified: hidden sizes other than 2560 and 2048 (the column block and
+    warp count step with it), hidden 2048 on sm_107, gate layouts other than
+    `[T, 1]` and the strided column, an `output` buffer (including one aliasing
+    `shared_expert_output`), row-padded operands, host operands, torch.compile,
+    operands on two devices, float8 activations, gate dtypes other than bf16,
+    rows past 8192.
     """
 
     def __call__(

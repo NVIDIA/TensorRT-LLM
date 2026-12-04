@@ -13,8 +13,11 @@ A cell's pool is one of two:
   reference runs on a dense copy of those slots, and every other byte of their pages is
   checked unchanged; a write to any other slot would fault.
 
+`TARGET_CELLS` holds the calls of the targets whose geometry or pool differs from the
+entry's own cells.
+
 Beyond the cells: the has_initial_state equivalence, and a negative control that the band
-refuses a value head reading the wrong key head at 4/12.
+refuses a value head reading the wrong key head at 4/12 and at 16/32.
 """
 
 import warnings
@@ -26,15 +29,18 @@ import torch
 from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import should_use_cp_host
 from flashinfer.utils import get_compute_capability, get_device_name, get_device_sm_count
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.flashinfer_chunk_gated_delta_rule import (  # noqa: E501
     INPLACE_MAX_TOKENS,
     RANK4_GEOMETRY,
+    _rank_slots,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.flashinfer_chunk_gated_delta_rule import (  # noqa: E501
     flashinfer_chunk_gated_delta_rule as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "flashinfer_chunk_gated_delta_rule requires a CUDA device"
@@ -309,7 +315,67 @@ def _build(spec, seed):
     return args, engine
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: qwen4_35b_a3b_bf16's Gated DeltaNet at tp1, from its text_config: 16 key heads
+#: (`linear_num_key_heads`), 32 value heads (`linear_num_value_heads`), head dims 128.
+QWEN4_35B_A3B_BF16_GEOMETRY = (16, 32, 128, 128)
+#: Its recurrent-pool slots: the stock manager at the gates' options (bf16 state,
+#: max_batch_size 64, max_seq_len 5120), the same under MTP at depth 1 and 3.
+QWEN4_35B_A3B_BF16_SLOTS = 69
+#: Its 30 GDN layers' states share one slot page: the slot stride is 30 `[HV, V, K]` states,
+#: and the last slot of the last layer's view starts 1.08e9 elements past the page base.
+QWEN4_35B_A3B_BF16_PAGE_LAYERS = 30
+
+
+def _qwen4_35b_a3b_bf16_cell(why: str, seqlens, initial, fi_path: str) -> Cell:
+    """qwen4_35b_a3b_bf16's `PrefillTarget._gdn_core` call: its bf16 state page, the last
+    layer's view, `has_initial_state`, `linear_gate` and `output=` a prefix view; `fi_path`
+    the FlashInfer kernel a 152-SM sm_103 reaches."""
+    return Cell(
+        why=f"qwen4_35b bf16 16/32, {why}",
+        spec=dict(
+            geometry=QWEN4_35B_A3B_BF16_GEOMETRY,
+            seqlens=tuple(seqlens),
+            slots=QWEN4_35B_A3B_BF16_SLOTS,
+            page_layers=QWEN4_35B_A3B_BF16_PAGE_LAYERS,
+            indices=_rank_slots(len(seqlens), QWEN4_35B_A3B_BF16_SLOTS),
+            pool_dtype=torch.bfloat16,
+            output="slice",
+            initial=tuple(initial),
+            linear_gate=True,
+            fi_path=fi_path,
+        ),
+    )
+
+
+# The calls each target makes, by target directory under `models/`. Rows are bounded by the
+# gates' engine arguments (max_batch_size 64, max_num_tokens 8192, max_seq_len 5120, chunked
+# prefill off). At 32 value heads FlashInfer's heuristic takes the CP pipeline for one context
+# sequence on a 152-SM GPU and the chunked kernel from two.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1": (
+        _qwen4_35b_a3b_bf16_cell(
+            "[300, 1024, 500] carried/fresh/carried, chunked, 69-slot page",
+            (300, 1024, 500), (True, False, True), "chunked",
+        ),
+        _qwen4_35b_a3b_bf16_cell(
+            "one fresh 5120-token prompt (max_seq_len), CP path, 69 slots",
+            (5120,), (False,), "cp",
+        ),
+        _qwen4_35b_a3b_bf16_cell(
+            "envelope 8192 rows over 64 seqs of 128, carried/fresh, chunked",
+            (128,) * 64, (True, False) * 32, "chunked",
+        ),
+        _qwen4_35b_a3b_bf16_cell(
+            "[8, 1, 1, 1] all carried, in place, 69-slot page",
+            (8, 1, 1, 1), (True,) * 4, "inplace",
+        ),
+    ),
+}  # fmt: skip
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:60] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
     certifying(op)
     pool = pool_before = None
@@ -388,13 +454,17 @@ def test_has_initial_state_is_the_reset_then_the_plain_call() -> None:
     assert torch.equal(pool, plain["initial_state"])
 
 
-def test_band_refuses_a_misgrouped_key_head() -> None:
+@pytest.mark.parametrize(
+    "geometry", [RANK4_GEOMETRY, QWEN4_35B_A3B_BF16_GEOMETRY], ids=["4-12", "16-32"]
+)
+def test_band_refuses_a_misgrouped_key_head(geometry) -> None:
     """The band is wider than torch's bf16 default, so it has to refuse the error a 4/12
-    rank can make and 16/48 shares: a value head reading the wrong key head. Rolling the
-    key heads by one makes value head i read key head (i // 3 - 1) mod 4; the op's answer
-    then has to fall outside the band around the true reference."""
+    rank can make and 16/48 shares, and 16/32 (two value heads a key head) too: a value
+    head reading the wrong key head. Rolling the key heads by one makes value head i read
+    key head (i // (HV // H) - 1) mod H; the op's answer then has to fall outside the band
+    around the true reference."""
     spec = dict(
-        geometry=RANK4_GEOMETRY,
+        geometry=geometry,
         seqlens=(200, 37, 91),
         slots=64,
         indices=(63, 0, 17),
@@ -408,6 +478,9 @@ def test_band_refuses_a_misgrouped_key_head() -> None:
     ref = op.reference(**args)
     rolled = dict(args, q=args["q"].roll(1, dims=2), k=args["k"].roll(1, dims=2))
     o, _ = op(**rolled)
-    print(f"\n[misgrouped key head] {_stats('o', o, ref[0])}; {_stats('state', pool, ref[2])}")
+    print(
+        f"\n[misgrouped key head {geometry}] {_stats('o', o, ref[0])}; "
+        f"{_stats('state', pool, ref[2])}"
+    )
     with pytest.raises(AssertionError):
         _compare((o, None, pool), ref)

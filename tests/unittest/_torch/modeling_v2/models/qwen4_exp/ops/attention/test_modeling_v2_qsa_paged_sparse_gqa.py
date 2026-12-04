@@ -18,6 +18,9 @@ split count). A cell marked `capture` is also captured in a CUDA graph,
 refilled in place and replayed, as the engine's decode step is. Beyond the cells:
 bitwise determinism on a 32-split launch, and the refusal of positions passed
 without a compress ratio.
+
+`TARGET_CELLS` holds the calls of the targets whose head geometry the entry's
+own cells do not hold, at that target's table, trunk layout and fused row.
 """
 
 import math
@@ -27,11 +30,13 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.qsa import kernels as _qsa_kernels
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa import (  # noqa: E501
     qsa_paged_sparse_gqa as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "qsa_paged_sparse_gqa requires a CUDA device"
@@ -55,7 +60,10 @@ def _compare(out: torch.Tensor, ref: torch.Tensor) -> None:
     The default target's cells (6/1 heads at 1 to 8192 rows, 24/2 over an
     e4m3 pool) sit in the same band, and the table shifted by one page, the
     softmax scale dropped and one selected token dropped a row each fall
-    outside it.
+    outside it. So do qwen4_35b_a3b_bf16's 16/2 cells (group 8, 1 to 8192
+    rows), at most 2.93 ulp gated and 0.598 ulp RMS; heads read interleaved,
+    the scale dropped and the gate not applied or read a head early each
+    measured more than 130 ulp RMS off there.
 
     A gated output is rounded twice, the attention and then the gated
     product, each by at most one bf16 ulp of the value rounded, so its bound
@@ -301,7 +309,155 @@ def _replay_in_a_graph(args, spec, seed, launches, first) -> None:
     assert torch.equal(replayed, op(**args)), "the replay differs from an eager call"
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: The element offset the targets' pools straddle in the layer's K and V planes: both kernels
+#: widen the page id to int64 before its stride product, and an engine's trunk reaches past it.
+_OFFSET_EDGE = 2**31
+
+#: qwen4_35b_a3b_bf16 at tp1: 16 q / 2 kv heads of 256 (a group of 8, padded to 16 MMA rows) over
+#: the stock manager's bf16 pool. Its table at the gates' settings (max_batch_size 64,
+#: max_seq_len 5120): 64 rows, `ceil((5120 + headroom) / 32)` padded to a multiple of 4 = 164
+#: columns under core, MTP and MTP3 alike. Its trunk slot holds the 20 role pages of the 10
+#: attention layers, K then V each, so a pool page advances 20 role pages; layer 39's planes
+#: (18, 19) are the slot's last.
+_QWEN4_35B_A3B_BF16 = dict(
+    q_heads=16,
+    kv_heads=2,
+    head_dim=256,
+    tokens_per_block=32,
+    compress_ratio=4,
+    token_topk=2048,
+    cache_dtype=torch.bfloat16,
+    q_dtype=torch.bfloat16,
+    request_dtype=torch.int32,
+    slots=64,
+    pages=164,
+    slot_pages=20,
+    layer=9,
+    prefill_pair=False,
+)
+#: q and the output gate off its fused input projection row, `[q | k | v | gate | index q, k |
+#: pad]` in heads of 256: 16 + 2 + 2 + 16 + 3 = 39 heads (row stride 9984), the gate heads 20..35.
+_QWEN4_35B_A3B_BF16_ROW = dict(q_layout="fused_row", row_heads=39)
+#: q off the packed `[q | k | v]` copy of that row's first 20 heads (row stride 5120).
+_QWEN4_35B_A3B_BF16_QKV = dict(q_layout="qkv_slice", row_heads=20)
+
+
+def _requests(count: int, rows: int, last_start: int) -> tuple:
+    """`count` requests of `rows` rows: the last starting at `last_start` (its last row at the
+    envelope's last position), the others spread from position 0 up."""
+    span = last_start + 1
+    return tuple(((5 + 1129 * g) % span, rows) for g in range(count - 1)) + ((last_start, rows),)
+
+
+def _straddling_pool(segments, spec) -> int:
+    """The pool page count that puts the cell's requests -- the pool's last pages, as `_build`
+    lays them out -- on both sides of `_OFFSET_EDGE` elements of the layer's K plane."""
+    tpb, slot_pages, layer = spec["tokens_per_block"], spec["slot_pages"], spec["layer"]
+    needed = sum(math.ceil((s + n) / tpb) for s, n in segments) + 7
+    role_page = spec["kv_heads"] * tpb * spec["head_dim"]
+    edge_page = math.ceil((_OFFSET_EDGE - 2 * layer * role_page) / (slot_pages * role_page))
+    return max(edge_page + needed // 2, needed)
+
+
+def _qwen4_35b_a3b_bf16(segments, launches, **overrides) -> dict:
+    """A cell of the qwen4_35b_a3b_bf16 target's call, its pool straddling `_OFFSET_EDGE`."""
+    spec = {**_QWEN4_35B_A3B_BF16, **overrides}
+    return dict(
+        spec,
+        segments=segments,
+        launches=launches,
+        rows=sum(n for _, n in segments),
+        pool_pages=_straddling_pool(segments, spec),
+        offset_edge=_OFFSET_EDGE,
+    )
+
+
+_SPLIT_K = ("splitk", "merge")
+_PREFILL = ("prefill",)
+
+# The calls each target makes, by target directory under `models/`. The generation cells are
+# the decode site's (`DecodeTarget._attention_block`): no prefill pair, q and the gate off the
+# fused row, the gate carried by the split-K merge, captured in a CUDA graph as the engine's
+# batches 1..64 are. The context cells are `_sparse_gqa`'s (`PrefillTarget`): the prefill pair,
+# no gate, eager. The entry's own `CELLS` are the Qwen3.8 targets'.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1": (
+        Cell(
+            why="qwen4_35b 16/2 gated decode 1 row at position 5119 (max_seq_len): 64-way "
+            "split-K + gated merge with PDL, 39-head fused row, captured and replayed",
+            spec=_qwen4_35b_a3b_bf16(
+                ((5119, 1),),
+                _SPLIT_K,
+                splits=64,
+                pdl=True,
+                capture=True,
+                gate="fused_row",
+                **_QWEN4_35B_A3B_BF16_ROW,
+            ),
+        ),
+        Cell(
+            why="qwen4_35b 16/2 gated decode 64 x 1 row (the largest captured batch): 8-way "
+            "split-K + gated merge, 39-head fused row, captured and replayed",
+            spec=_qwen4_35b_a3b_bf16(
+                _requests(64, 1, 5119),
+                _SPLIT_K,
+                splits=8,
+                capture=True,
+                gate="fused_row",
+                **_QWEN4_35B_A3B_BF16_ROW,
+            ),
+        ),
+        Cell(
+            why="qwen4_35b 16/2 gated MTP verify 64 x 2 rows = 128, rows to position 5123: "
+            "8-way split-K + gated merge, captured and replayed",
+            spec=_qwen4_35b_a3b_bf16(
+                _requests(64, 2, 5122),
+                _SPLIT_K,
+                splits=8,
+                rows_per_request=2,
+                capture=True,
+                gate="fused_row",
+                **_QWEN4_35B_A3B_BF16_ROW,
+            ),
+        ),
+        Cell(
+            why="qwen4_35b 16/2 gated MTP3 verify 64 x 4 rows = 256, rows to position 5123: "
+            "4-way split-K + gated merge, captured and replayed",
+            spec=_qwen4_35b_a3b_bf16(
+                _requests(64, 4, 5120),
+                _SPLIT_K,
+                splits=4,
+                rows_per_request=4,
+                capture=True,
+                gate="fused_row",
+                **_QWEN4_35B_A3B_BF16_ROW,
+            ),
+        ),
+        Cell(
+            why="qwen4_35b 16/2 context 5120 rows from position 0 (one max_seq_len prompt) with "
+            "the prefill pair: prefill kernel, q off the packed 20-head [q | k | v] row",
+            spec=_qwen4_35b_a3b_bf16(
+                ((0, 5120),), _PREFILL, prefill_pair=True, **_QWEN4_35B_A3B_BF16_QKV
+            ),
+        ),
+        Cell(
+            why="qwen4_35b 16/2 8192-row step (max_num_tokens) with the prefill pair: contexts "
+            "0..5119 and 0..3009 and 62 generation rows to position 5119 (64 requests), all on "
+            "the prefill kernel, q off the 39-head fused row",
+            spec=_qwen4_35b_a3b_bf16(
+                ((0, 5120), (0, 3010)) + _requests(62, 1, 5119),
+                _PREFILL,
+                prefill_pair=True,
+                **_QWEN4_35B_A3B_BF16_ROW,
+            ),
+        ),
+    ),
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying, launches) -> None:  # noqa: F811
     certifying(op)
     spec = cell.spec

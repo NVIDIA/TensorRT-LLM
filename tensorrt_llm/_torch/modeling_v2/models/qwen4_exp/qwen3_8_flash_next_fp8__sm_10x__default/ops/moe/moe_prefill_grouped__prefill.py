@@ -20,10 +20,14 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import OpWrapper
 from .blockwise_gemm_grouped import blockwise_gemm_grouped, blockwise_gemm_grouped_quant
 from .fp8_block_scale_moe_runner import fp8_block_scale_moe_runner
 
+#: Qwen3.8-Flash-Next's experts (the defaults below).
 HIDDEN = 2560
 INTER = 640
 FC1_ROWS = 2 * INTER
 TOPK = 10
+#: (hidden, intermediate, top-k) the op runs: Qwen3.8-Flash-Next's and Qwen4-35B-A3B's experts.
+GEOMETRIES = ((2560, 640, 10), (2048, 512, 8))
+QWEN38_GEOMETRY = GEOMETRIES[0]
 BLOCK = 128
 #: Rows of a grouped GEMM's M tile; every expert's rows are padded to a multiple of it.
 M_TILE = 128
@@ -350,16 +354,19 @@ def _plan(xq, xsf, ids, wts, fc1, fc1_scale, fc2, fc2_scale, offset, tactics=Non
     """One call's buffers and its launches in order as (name, launch) pairs, the last writing `out`;
     `fin_first = (r0, r1)` finalizes rows `[r0, r1)` before the rest (the same bits)."""
     t1, t2 = tactics or TACTICS
-    rows = xq.shape[0]
-    local = fc1.shape[0]
+    rows, HIDDEN = xq.shape
+    local, FC1_ROWS = fc1.shape[0], fc1.shape[1]
+    INTER = fc2.shape[2]
+    TOPK = ids.shape[1]
     dev = xq.device
-    assert xq.shape[1] == HIDDEN and xq.is_contiguous() and ids.shape == (rows, TOPK)
+    assert (HIDDEN, INTER, TOPK) in GEOMETRIES and FC1_ROWS == 2 * INTER, (HIDDEN, INTER, TOPK)
+    assert xq.is_contiguous() and ids.shape == (rows, TOPK)
     ids = ids.contiguous()
     wts = wts.contiguous()
     out = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=dev)
     if rows == 0:
         return out, []
-    tiles = tile_bound(rows, local)
+    tiles = tile_bound(rows, local, TOPK)
     m = tiles * M_TILE
     cs = CNT_STRIDE
     cntp = torch.empty(local * cs, dtype=torch.int32, device=dev)
@@ -550,8 +557,9 @@ def _moe_prefill_grouped(
     fin_first=None,
     after_first=None,
 ) -> torch.Tensor:
-    """This window's partial of the routed experts, `[rows, HIDDEN]` bf16: `xq` `[rows, HIDDEN]`
-    e4m3 (contiguous), `xsf` `[HIDDEN / 128, rows]` fp32, `ids` / `wts` `[rows, TOPK]` over the
+    """This window's partial of the routed experts, `[rows, H]` bf16 (`(H, I, TOPK)` one of
+    `GEOMETRIES`, read off the operands): `xq` `[rows, H]`
+    e4m3 (contiguous), `xsf` `[H / 128, rows]` fp32, `ids` / `wts` `[rows, TOPK]` over the
     whole routing space (ids outside `[offset, offset + local)` add nothing), the window's `fc1`
     `[local, 2I, H]` / `fc2` `[local, H, I]` e4m3 with fp32 128x128 scales. `fin_first = (r0, r1)`
     (rows at either end) finalizes those rows, calls `after_first(out)`, then finalizes the rest."""
@@ -619,11 +627,11 @@ class MoePrefillGrouped(OpWrapper):
             gemm2_weights_scale=fc2_scale,
             # The routing space only bounds the runner's `is_valid`; the reference reads the window.
             num_experts=offset + local,
-            top_k=TOPK,
+            top_k=ids.shape[1],
             num_fused_shared_experts=None,
             n_group=None,
             topk_group=None,
-            intermediate_size=INTER,
+            intermediate_size=fc2.shape[2],
             local_expert_offset=offset,
             local_num_experts=local,
             routed_scaling_factor=None,
@@ -639,16 +647,20 @@ moe_prefill_grouped = MoePrefillGrouped()
 _READY: set = set()
 
 
-def prefill_grouped_ready(local: int) -> bool:
+def prefill_grouped_ready(local: int, geometry=QWEN38_GEOMETRY) -> bool:
     """Whether `warm_prefill_grouped` compiled this window's kernels (a call can be captured)."""
-    return (TACTICS, local, EPI_QUANT) in _READY
+    return (TACTICS, local, EPI_QUANT, tuple(geometry)) in _READY
 
 
-def warm_prefill_grouped(device, local: int) -> None:
-    """Compile every kernel of `moe_prefill_grouped` for a `local`-expert window with one eager
-    call whose rows all go to expert 0 (the GEMMs' shapes are dynamic). Idempotent."""
-    if (TACTICS, local, EPI_QUANT) in _READY:
+def warm_prefill_grouped(device, local: int, geometry=QWEN38_GEOMETRY) -> None:
+    """Compile every kernel of `moe_prefill_grouped` for a `local`-expert window of `geometry`'s
+    experts with one eager call whose rows all go to expert 0 (the GEMMs' shapes are dynamic).
+    Idempotent."""
+    key = (TACTICS, local, EPI_QUANT, tuple(geometry))
+    if key in _READY:
         return
+    HIDDEN, INTER, TOPK = geometry
+    FC1_ROWS = 2 * INTER
     dev = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
     rows = 2 * M_TILE
     fc1 = torch.zeros(1, FC1_ROWS, HIDDEN, dtype=torch.float8_e4m3fn, device=dev).expand(
@@ -668,4 +680,4 @@ def warm_prefill_grouped(device, local: int) -> None:
     wts = torch.ones(rows, TOPK, dtype=torch.bfloat16, device=dev)
     moe_prefill_grouped(xq, xsf, ids, wts, fc1, s1, fc2, s2, 0)
     torch.cuda.synchronize(dev)
-    _READY.add((TACTICS, local, EPI_QUANT))
+    _READY.add(key)

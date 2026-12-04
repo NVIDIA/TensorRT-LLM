@@ -3,8 +3,8 @@
 """GPU test for the fused_sigmoid_mul_inplace catalog entry: every cell against
 the entry's reference with nothing written past `attention_output`'s last row,
 the direct launch bitwise equal to the registered op, graph capture of the
-default target's fused-row and MTP forms, the band refusing a wrong gate read,
-and the loud layout refusal."""
+default target's and qwen4_35b_a3b_bf16's fused-row and MTP forms, the band
+refusing a wrong gate read, and the loud layout refusal."""
 
 import zlib
 
@@ -81,6 +81,15 @@ _FP8_TP2_ROW = dict(
 )
 _FP8_MTP = dict(heads=24, head_dim=256, dtype=torch.bfloat16, gate="interleaved")
 
+#: qwen4_35b_a3b_bf16 at tp1 (16 q / 2 kv heads of 256, a QSA index branch of 4 + 1 heads of
+#: 128): the trunk's fused input projection row is [q 4096 | k 512 | v 512 | gate 4096 | index
+#: scratch 768] = 9984 columns, the gate the 4096-wide window at column qkv_width = 5120.
+_QWEN4_35B_ROW = dict(
+    heads=16, head_dim=256, dtype=torch.bfloat16, gate="fused_row", row_stride=9984, gate_col=5120
+)
+#: Its MTP layer: the gate the second 256 of each head of the compact [T, 16, 512] q_proj.
+_QWEN4_35B_MTP = dict(heads=16, head_dim=256, dtype=torch.bfloat16, gate="interleaved")
+
 #: The shapes each target calls this entry with beyond its own cells, by target directory.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
     "qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default": (
@@ -99,6 +108,34 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
         Cell(
             why="fp8 dep4 draft layer over an 8192-row prefill chunk, 24 heads, direct launch",
             spec=dict(tokens=8192, direct_launch=True, **_FP8_MTP),
+        ),
+    ),
+    # Rows are bounded by the gates' engine arguments: max_batch_size 64, MTP depth up to 3,
+    # max_num_tokens 8192. Hidden 4096 is a whole number of blocks: no masked lanes.
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1": (
+        Cell(
+            why="qwen4_35b bf16 decode, 1 row: 16 heads off the 9984-wide row",
+            spec=dict(tokens=1, **_QWEN4_35B_ROW),
+        ),
+        Cell(
+            why="qwen4_35b bf16 largest captured decode batch, 64 rows, 9984-wide row",
+            spec=dict(tokens=64, **_QWEN4_35B_ROW),
+        ),
+        Cell(
+            why="qwen4_35b bf16 MTP3 verify 64 x 4 = 256 rows off the 9984-wide row",
+            spec=dict(tokens=256, **_QWEN4_35B_ROW),
+        ),
+        Cell(
+            why="qwen4_35b bf16 prefill chunk at max_num_tokens: 8192 rows, 9984-wide row",
+            spec=dict(tokens=8192, **_QWEN4_35B_ROW),
+        ),
+        Cell(
+            why="qwen4_35b bf16 MTP layer, 256 rows: 16-head gate half of [T, 16, 512]",
+            spec=dict(tokens=256, **_QWEN4_35B_MTP),
+        ),
+        Cell(
+            why="qwen4_35b bf16 MTP layer over an 8192-row prefill chunk, the largest row",
+            spec=dict(tokens=8192, **_QWEN4_35B_MTP),
         ),
     ),
 }
@@ -125,7 +162,7 @@ def test_certified_cells(cell, certifying):  # noqa: F811 — pytest resolves th
 
 #: The direct-launch cells and more shapes for the pin test: 0 rows, both block widths
 #: either side of 1024 rows, a compact 2-D gate, the default target's fused-row and
-#: 6-head forms.
+#: 6-head forms, qwen4_35b_a3b_bf16's fused-row and 16-head forms.
 _PIN_SPECS = tuple(c.spec for c in CELLS if c.spec.get("direct_launch")) + (
     dict(tokens=0, **_FP8_TP2_ROW),
     dict(tokens=1023, **_FP8_TP2_ROW),
@@ -134,6 +171,8 @@ _PIN_SPECS = tuple(c.spec for c in CELLS if c.spec.get("direct_launch")) + (
     dict(_FP8_TP2_ROW, tokens=64, row_stride=3072, gate_col=0),
     dict(next(c.spec for c in op.CELLS if c.spec.get("row_stride") == 4352), tokens=8),
     _mtp_spec(512),
+    dict(tokens=256, **_QWEN4_35B_ROW),
+    dict(tokens=8192, **_QWEN4_35B_MTP),
 )
 
 
@@ -156,12 +195,8 @@ def test_direct_launch_is_bitwise_the_registered_op(spec) -> None:
     assert torch.equal(op(out, gate, True), expected)
 
 
-@pytest.mark.parametrize("direct_launch", [False, True], ids=["op", "direct"])
-def test_cuda_graph_capture_and_replay(direct_launch) -> None:
-    """The decode call sites run captured: the tp4 / tep4 form (6 heads off the
-    4352-wide row, two 1024-wide blocks a row) replays on refilled inputs."""
-    spec = next(c.spec for c in op.CELLS if c.spec.get("row_stride") == 4352)
-    spec = dict(spec, tokens=8)
+def _capture_and_replay(spec, direct_launch: bool = False) -> None:
+    """Capture one call at `spec` and replay it on refilled inputs, against the reference."""
     out, _, gate_buffer, gate = _build(spec, seed=5)
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
@@ -182,29 +217,30 @@ def test_cuda_graph_capture_and_replay(direct_launch) -> None:
         torch.testing.assert_close(out, expected)
 
 
+@pytest.mark.parametrize("direct_launch", [False, True], ids=["op", "direct"])
+def test_cuda_graph_capture_and_replay(direct_launch) -> None:
+    """The decode call sites run captured: the tp4 / tep4 form (6 heads off the
+    4352-wide row, two 1024-wide blocks a row) replays on refilled inputs."""
+    spec = next(c.spec for c in op.CELLS if c.spec.get("row_stride") == 4352)
+    _capture_and_replay(dict(spec, tokens=8), direct_launch)
+
+
 @pytest.mark.parametrize("tokens", [1, 128, 1024])
 def test_mtp_gate_graph_capture_and_replay(tokens) -> None:
     """The MTP drafter and verify run captured: the 6-head `[T, 6, 512]` gate half
     replays on refilled inputs, on both block widths (1024 below 1024 rows, 2048 from)."""
-    spec = _mtp_spec(tokens)
-    out, _, gate_buffer, gate = _build(spec, seed=5)
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        op(out, gate)  # JIT compile outside capture
-    torch.cuda.current_stream().wait_stream(side)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        op(out, gate)
+    _capture_and_replay(_mtp_spec(tokens))
 
-    for seed in (11, 12):
-        fresh_out, _, fresh_gate_buffer, _ = _build(spec, seed=seed)
-        out.copy_(fresh_out)
-        gate_buffer.copy_(fresh_gate_buffer)
-        expected = op.reference(out, gate)
-        graph.replay()
-        torch.cuda.synchronize()
-        torch.testing.assert_close(out, expected)
+
+@pytest.mark.parametrize(
+    "spec",
+    [dict(tokens=64, **_QWEN4_35B_ROW), dict(tokens=256, **_QWEN4_35B_MTP)],
+    ids=["qwen4_35b_a3b_bf16-fused-row-64-rows", "qwen4_35b_a3b_bf16-mtp-256-rows"],
+)
+def test_qwen4_35b_a3b_bf16_graph_capture_and_replay(spec) -> None:
+    """qwen4_35b_a3b_bf16's decode sites run captured: its largest captured decode batch off
+    the 9984-wide row, and its MTP layer's 16-head gate half at the MTP3 verify's 256 rows."""
+    _capture_and_replay(spec)
 
 
 @pytest.mark.parametrize("tokens", [1, 1024])

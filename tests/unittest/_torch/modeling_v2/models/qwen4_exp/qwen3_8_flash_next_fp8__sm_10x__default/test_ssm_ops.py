@@ -884,7 +884,7 @@ def _check_gdn_cached_replay_cute(cell) -> None:
 
 
 #: The geometries the target calls the entry at: a tp4/tep4 rank's heads, a dep4 rank's.
-_GRC_GEOMETRIES = {"tep4": (cr.RANK_K_HEADS, cr.RANK_V_HEADS), "dep4": (16, 48)}
+_GRC_GEOMETRIES = {"tep4": (cr.RANK_K_HEADS, cr.RANK_V_HEADS), "dep4": (16, 48), "q4": (16, 32)}
 
 
 def _grc_rank_spec(geometry, **spec):
@@ -1021,7 +1021,14 @@ def _variant_ht_verify(n) -> None:
 GVR_K = GVR_V = 128
 GVR_HIST, GVR_T, GVR_CONV_W, GVR_PAGE_LAYERS, GVR_LAYERS = 16, 4, 4, 36, 2
 #: A rank's GDN (key, value) heads per member.
-GVR_GEOM = {"tep4": (4, 12), "tep2": (8, 24), "dep4": (16, 48)}
+GVR_GEOM = {
+    "tep4": (4, 12),
+    "tep2": (8, 24),
+    "dep4": (16, 48),
+    "q4": (16, 32),
+    "q4-tp2": (8, 16),
+    "q4-tp4": (4, 8),
+}
 
 
 def _gvr_build(member: str, n: int, seed: int):
@@ -1105,7 +1112,10 @@ def _gvr_stock_replay(**kw):
     return stock_replay(**dict(kw, g=kw["g"].contiguous(), beta=kw["beta"].contiguous()))
 
 
-@pytest.mark.parametrize("member,n", [("tep4", 1), ("tep2", 4), ("dep4", 8)])
+@pytest.mark.parametrize(
+    "member,n",
+    [("tep4", 1), ("tep2", 4), ("dep4", 8), ("q4", 1), ("q4", 8), ("q4-tp2", 4), ("q4-tp4", 1)],
+)
 def test_gdn_verify_agrees_with_the_engines_stock_replay(member, n, monkeypatch):
     """`_gdn_verify` over two MTP-3 layers at every rank geometry against the same layers over the
     engine's stock Triton replay on twin state: outputs, checkpoint page, history and conv agree
@@ -1765,6 +1775,8 @@ def test_gdn_cached_replay_every_verify_width_is_the_recurrence(t) -> None:
 _VARIANTS = (
     [("replay_graph-tep4-n1-pdl", _variant_replay_graph, (1, "small", "tep4", True))]
     + [("replay_graph-dep4-n16", _variant_replay_graph, (16, "all_layer", "dep4", False))]
+    + [("replay_graph-q4-n4", _variant_replay_graph, (4, "small", "q4", False))]
+    + [("replay_graph-q4-n16", _variant_replay_graph, (16, "all_layer", "q4", False))]
     + [(f"ht_verify-n{n}", _variant_ht_verify, (n,)) for n in (16, 24, 32, 64, 128)]
     + [(f"conv_seqs-{r}x{p}", _variant_conv_seqs, (r, p)) for r, p in ((37, 4), (128, 3))]
 )

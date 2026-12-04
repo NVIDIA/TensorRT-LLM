@@ -8,18 +8,21 @@ dtype (fp32 or bf16). A cell's pool is one of three:
 
 - a contiguous 461-slot pool, compared whole so slots the call did not name are gated too;
 - the tp1 coalesced page (36 layers' states a slot, 102 slots), the view at layer 0;
-- with `pool_slots`, the stock cache manager's page at an engine's slot count: 36 GDN
-  layers' states a slot, the view at the last layer's sub-page. Such a page spans 26 GB
-  (tep4) or 48 GB (dep4) in bf16, so it is a reserved virtual range with physical memory
-  mapped under the touched slots only (`_SparsePage`). The reference runs on a dense copy
-  of those slots, and every other byte of their pages is checked unchanged.
+- with `pool_slots`, the stock cache manager's page at an engine's slot count: every GDN
+  layer's state of a slot in one page (`page_layers` of them, 36 where the cell names
+  none), the view at the last layer's sub-page. Such a page spans 26 GB (tep4), 48 GB
+  (dep4) or 56 GB (qwen4_35b_a3b_bf16 at tp1) in bf16, so it is a reserved virtual range
+  with physical memory mapped under the touched slots only (`_SparsePage`). The reference
+  runs on a dense copy of those slots, and every other byte of their pages is checked
+  unchanged.
 
 Beyond the cells: a fixed row bitwise across batch sizes over a bf16 pool, a stale-read
 check under graph replay (a producer rewrites the projection inside the graph right
 before the op), the two launch variants (state rows by bulk copy into shared memory, or
 loaded into registers) bitwise each other, the variant choice over an unaligned pool,
-and the guards, each at tp1's 16 / 48 heads and a tp4/tep4 rank's 4 / 12. The
-`gdn_decode_rows` entry (the recurrence alone) has its own cells below.
+and the guards, each at tp1's 16 / 48 heads and a tp4/tep4 rank's 4 / 12; the first three
+also at qwen4_35b_a3b_bf16's 16 / 32. The `gdn_decode_rows` entry (the recurrence alone)
+has its own cells below.
 """
 
 import zlib
@@ -157,17 +160,25 @@ class _SparsePage:
 
 
 class _EnginePool:
-    """The stock manager's coalesced state page at `slots` slots (slot stride: 36 layers'
-    `[HV, V, K]` states), this layer's view the last layer's sub-page, mapped under the
-    touched slots: each one's whole page and the next slot's first layer. The view's own
+    """The stock manager's coalesced state page at `slots` slots (slot stride: `page_layers`
+    layers' `[HV, V, K]` states), this layer's view the last layer's sub-page, mapped under
+    the touched slots: each one's whole page and the next slot's first layer. The view's own
     base (slot 0's sub-page) is mapped too: torch reads the device off a tensor's base
     pointer."""
 
-    def __init__(self, slots: int, used, v_heads: int, dtype: torch.dtype, gen):
+    def __init__(
+        self,
+        slots: int,
+        used,
+        v_heads: int,
+        dtype: torch.dtype,
+        gen,
+        page_layers: int = PAGE_LAYERS,
+    ):
         layer = v_heads * V * K
-        stride = PAGE_LAYERS * layer
+        stride = page_layers * layer
         total = slots * stride
-        base = (PAGE_LAYERS - 1) * layer
+        base = (page_layers - 1) * layer
         self.used = sorted(set(used))
         self.spans = [(s * stride, min((s + 1) * stride + layer, total)) for s in self.used]
         self.page = _SparsePage(total, [*self.spans, (base, base + layer)], dtype)
@@ -219,7 +230,7 @@ def _build(spec, seed):
     if spec.get("pool_slots"):
         n = spec["pool_slots"]
         picked = _scattered(rows, n)
-        engine = _EnginePool(n, picked, v_heads, state, g)
+        engine = _EnginePool(n, picked, v_heads, state, g, spec.get("page_layers", PAGE_LAYERS))
         pool = engine.pool
         slots = torch.tensor(picked, dtype=torch.int32, device=DEV)
     elif spec.get("pool") == "coalesced":
@@ -276,6 +287,28 @@ def _stats(out, ref_out, pool, ref_pool) -> str:
 _FP8_TP2 = dict(k_heads=8, v_heads=24, proj_width=8240, state="bf16")
 _FP8 = "qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default"
 
+_Q4_35B = "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1"
+#: qwen4_35b_a3b_bf16's GDN geometry (its text_config: 16 k / 32 v heads of 128, 30 GDN
+#: layers of 40) on its 12352-wide projection.
+Q4_35B_HEADS = (16, 32)
+Q4_35B_GDN_LAYERS = 30
+#: Recurrent-state slots the core unit's engine allocates for qwen4_35b_a3b_bf16 at tp1
+#: (bf16 state cache, max_batch_size 64, max_seq_len 5120, free_gpu_memory_fraction 0.9): its
+#: log binds the PLE state, which shares the GDN slot space, as `[1785, 8192, 9]`.
+Q4_35B_SLOTS = 1785
+#: Its tp1 rank over the stock manager's page: 30 layers' states a slot (15728640 elements),
+#: the view the last GDN layer's (layer 38) sub-page, the page's highest addresses.
+_Q4_35B_TP1 = dict(
+    k_heads=Q4_35B_HEADS[0],
+    v_heads=Q4_35B_HEADS[1],
+    proj_width=12352,
+    state="bf16",
+    pool="coalesced",
+    pool_slots=Q4_35B_SLOTS,
+    page_layers=Q4_35B_GDN_LAYERS,
+    member="tp1",
+)
+
 #: The shapes each target calls `gdn_decode_rows_gated_norm` with beyond its own cells.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
     _FP8: (
@@ -289,6 +322,25 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             spec=dict(
                 _FP8_TP2, rows=128, pad=True, pool="coalesced", pool_slots=7194, member="tp2"
             ),
+        ),
+    ),
+    # A decode step of 1-64 rows (max_batch_size 64, the largest captured batch): the register
+    # variant up to 9 rows, the bulk copy from 10 (32 v heads x 10 rows > 2 x 152 SMs).
+    _Q4_35B: (
+        Cell(
+            why="qwen4_35b bf16 tp1 decode, 1 row at 16 / 32 heads, slot 1784 of the 1785-slot "
+            "bf16 engine page",
+            spec=dict(_Q4_35B_TP1, rows=1),
+        ),
+        Cell(
+            why="qwen4_35b bf16 tp1, 3 rows at 16 / 32 heads, row 1 a pad slot (-1), on the "
+            "1785-slot page",
+            spec=dict(_Q4_35B_TP1, rows=3, pad=True),
+        ),
+        Cell(
+            why="qwen4_35b bf16 tp1, 64 rows (max_batch_size; the bulk copy) at 16 / 32 heads "
+            "on the 1785-slot page",
+            spec=dict(_Q4_35B_TP1, rows=64),
         ),
     ),
 }
@@ -327,12 +379,14 @@ _BATCHES = (1, 2, 4, 5, 16, 33, 128, 256)
 _FIXED_SLOT = 301
 
 
-@pytest.mark.parametrize("k_heads, v_heads", [(H, HV), RANK_HEADS], ids=["16x48", "4x12"])
+@pytest.mark.parametrize(
+    "k_heads, v_heads", [(H, HV), RANK_HEADS, Q4_35B_HEADS], ids=["16x48", "4x12", "16x32"]
+)
 def test_bf16_pool_is_batch_invariant(k_heads, v_heads) -> None:
     """The property the bf16 decode step relies on: a row's output and state are bitwise
     independent of the batch it rides in. One fixed row (its projection and slot 301 of a
     bf16 pool) sits first and last in random batches of every size, across the batch where
-    the launch switches to the bulk-copy variant (7 rows at 48 v heads, 26 at 12)."""
+    the launch switches to the bulk-copy variant (7 rows at 48 v heads, 10 at 32, 26 at 12)."""
     width = _width(k_heads, v_heads)
     gen = torch.Generator(device=DEV).manual_seed(3)
     cpu = torch.Generator().manual_seed(3)
@@ -364,14 +418,16 @@ def test_bf16_pool_is_batch_invariant(k_heads, v_heads) -> None:
         dict(rows=16),
         dict(rows=3, k_heads=4, v_heads=12, state="bf16"),
         dict(rows=128, k_heads=4, v_heads=12, state="bf16"),
+        dict(rows=64, k_heads=16, v_heads=32, state="bf16"),
     ),
-    ids=["16x48-16rows", "4x12-3rows-bf16", "4x12-128rows-bf16"],
+    ids=["16x48-16rows", "4x12-3rows-bf16", "4x12-128rows-bf16", "16x32-64rows-bf16"],
 )
 def test_reads_after_the_wait_under_graph_replay(spec) -> None:
     """A producer rewrites the projection inside the graph right before the op; with PDL
     a read of it before `griddepcontrol.wait` would see the previous replay's row. The
     pool advances one step per replay, as in decode. At 4 / 12 heads 3 rows take the
-    register variant, 128 the bulk copy."""
+    register variant, 128 the bulk copy; at 16 / 32 heads 64 rows (qwen4_35b_a3b_bf16's
+    largest captured batch) the bulk copy."""
     args = _build(spec, seed=41)[0]
     src = args[0].clone()
 
@@ -407,6 +463,15 @@ _VARIANT_SPECS = (
     dict(rows=3, k_heads=4, v_heads=12, state="bf16", pad=True),
     dict(rows=128, k_heads=4, v_heads=12, state="bf16"),
     dict(rows=3, k_heads=4, v_heads=12, state="bf16", pool_slots=rows_mod.TEP4_SLOTS),
+    dict(
+        rows=3,
+        k_heads=16,
+        v_heads=32,
+        state="bf16",
+        pad=True,
+        pool_slots=Q4_35B_SLOTS,
+        page_layers=Q4_35B_GDN_LAYERS,
+    ),
 )
 
 
@@ -417,9 +482,10 @@ def test_bulk_and_register_variants_agree(spec, norm) -> None:
 
     The bulk-copy variant stages the state rows in shared memory; the register variant holds
     them in registers; both compute the same instructions. Over contiguous bf16 and fp32 pools,
-    the tp1 coalesced page (slot 100, ~2.8G elements past the base, by the bulk copy) and
-    tep4's engine page (slot 1873, ~1.3e10 elements past the base), with pad rows, at 16 / 48
-    and 4 / 12 heads.
+    the tp1 coalesced page (slot 100, ~2.8G elements past the base, by the bulk copy),
+    tep4's engine page (slot 1873, ~1.3e10 elements past the base) and qwen4_35b_a3b_bf16's
+    (30 layers a slot; slot 1784, ~2.8e10 elements past the base), with pad rows, at 16 / 48,
+    4 / 12 and 16 / 32 heads.
     """
     args, engine = _build(spec, seed=zlib.crc32(repr(spec).encode()) % (2**31))
     try:
@@ -484,14 +550,15 @@ def test_guards(k_heads, v_heads) -> None:
 
 
 def _rows_args(spec, seed):
-    """`(args, buf)`: the entry's arguments, `out` rows 5.. of a `[1, rows + 9, HV, V]` buffer
-    (the step's output, the call's rows a range of it), and that buffer."""
-    (proj, pool, slots, A_log, dt_bias, _, _, h, k), _ = _build(spec, seed)
+    """`(args, buf, engine)`: the entry's arguments, `out` rows 5.. of a `[1, rows + 9, HV, V]`
+    buffer (the step's output, the call's rows a range of it), that buffer, and the
+    `_EnginePool` behind the pool (or None)."""
+    (proj, pool, slots, A_log, dt_bias, _, _, h, k), engine = _build(spec, seed)
     rows, v_heads = proj.shape[0], pool.shape[1]
     g = torch.Generator(device=DEV).manual_seed(seed + 1)
     buf = torch.randn(1, rows + 9, v_heads, V, generator=g, device=DEV).to(torch.bfloat16)
     out = buf[0, 5 : 5 + rows].view(rows, v_heads * V)
-    return [proj, pool, slots, A_log, dt_bias, h, k, out], buf
+    return [proj, pool, slots, A_log, dt_bias, h, k, out], buf, engine
 
 
 #: The shapes each target calls `gdn_decode_rows` with beyond its own cells.
@@ -506,6 +573,13 @@ ROWS_TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             spec=dict(_FP8_TP2, rows=127, out="row_range"),
         ),
     ),
+    _Q4_35B: (
+        Cell(
+            why="qwen4_35b bf16 tp1 mixed step: 63 generation rows (max_batch_size with one "
+            "context row) at 16 / 32 heads into a row range, on the 1785-slot page",
+            spec=dict(_Q4_35B_TP1, rows=63, out="row_range"),
+        ),
+    ),
 }
 
 ROWS_CELLS = certified_cells(rows_op, ROWS_TARGET_CELLS)
@@ -514,16 +588,28 @@ ROWS_CELLS = certified_cells(rows_op, ROWS_TARGET_CELLS)
 @pytest.mark.parametrize("cell", ROWS_CELLS, ids=[c.why[:44] for c in ROWS_CELLS])
 def test_rows_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
     certifying(rows_op)
-    args, buf = _rows_args(cell.spec, seed=zlib.crc32(cell.why.encode()) % (2**31))
-    outside = torch.cat([buf[0, :5], buf[0, 5 + args[0].shape[0] :]]).clone()
-    ref_o, ref_pool = rows_op.reference(*args)
-    got = rows_op(*args)
-    assert got.data_ptr() == args[-1].data_ptr(), "written into out"
-    torch.testing.assert_close(got, ref_o)
-    torch.testing.assert_close(args[1], ref_pool)
-    print(f"[{cell.why}] {_stats(got, ref_o, args[1], ref_pool)}")
-    assert torch.equal(torch.cat([buf[0, :5], buf[0, 5 + args[0].shape[0] :]]), outside), (
-        "rows outside the range untouched"
-    )
-    if cell.spec.get("pad"):
-        assert (got[1] == 0).all(), "a pad row's output is zero"
+    args, buf, engine = _rows_args(cell.spec, seed=zlib.crc32(cell.why.encode()) % (2**31))
+    try:
+        outside = torch.cat([buf[0, :5], buf[0, 5 + args[0].shape[0] :]]).clone()
+        if engine is None:
+            ref_o, ref_pool = rows_op.reference(*args)
+        else:
+            dense, renamed = engine.dense(args[2])
+            ref_o, ref_pool = rows_op.reference(args[0], dense, renamed, *args[3:])
+        got = rows_op(*args)
+        torch.cuda.synchronize()
+        pool = args[1] if engine is None else engine.touched()
+        assert got.data_ptr() == args[-1].data_ptr(), "written into out"
+        torch.testing.assert_close(got, ref_o)
+        torch.testing.assert_close(pool, ref_pool)
+        if engine is not None:
+            engine.assert_rest_unchanged()
+        print(f"[{cell.why}] {_stats(got, ref_o, pool, ref_pool)}")
+        assert torch.equal(torch.cat([buf[0, :5], buf[0, 5 + args[0].shape[0] :]]), outside), (
+            "rows outside the range untouched"
+        )
+        if cell.spec.get("pad"):
+            assert (got[1] == 0).all(), "a pad row's output is zero"
+    finally:
+        if engine is not None:
+            engine.close()

@@ -24,8 +24,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from triton.language.extra.cuda import libdevice
 
 from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 #: This checkpoint's linear-attention geometry at tp1.
 NUM_K_HEADS, HEAD_K_DIM, NUM_V_HEADS, HEAD_V_DIM = 16, 128, 48, 128
@@ -833,7 +832,7 @@ class GdnPrefillConvPost(OpWrapper):
     every sequence whose slot is not `pad_slot_id`; nothing else is written.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # spec: lengths; slots (pool rows used, None -> _engine_slots); pool_slots;
     # initial; layout "in_proj" (x and a/b column views of one [T, 16480]
@@ -1026,6 +1025,23 @@ class GdnPrefillConvPost(OpWrapper):
     offset inside the page and a silently wrong q/k/v. The fresh 8192-slot
     cell reads no carry.
 
+    The qwen4_35b_a3b_bf16 target (sm_103, tp1; its cells are the test's
+    `TARGET_CELLS`) makes the same call at its own geometry: 16 key / 32
+    value heads of 128 (conv dim 8192, its own compile), `x`, `a` and `b`
+    column views of its `[q|k|v | z | b | a]` projection, row stride 12352,
+    and `linear_gate`. Its pool is the last-layer view of the stock conv
+    page, all 30 GDN layers' `[8192, 3]` states a slot, strides
+    `(737280, 3, 1)`, at the 1785 slots the engine binds at max_batch_size
+    64, max_seq_len 5120 and max_num_tokens 8192 (1577 with MTP). Certified:
+    37 + 1 + 128 tokens carrying / fresh / carrying at slots 1784, 0 and
+    892; one fresh 5120-token prompt; 64 contexts of 128 rows (8192, two in
+    three carrying); and a mixed step's context half, fresh 5120 + 3009
+    rows ahead of 63 generation rows of an 8192-row projection. q/k/v
+    differ by one bf16 ulp on at most 2.3e-5 of elements (largest 1.6e-2,
+    on v), within torch's default bf16 band; g and beta inside the fp32
+    band; the conv pool and the page's other 29 layers bitwise. Driven on
+    sm_103 only.
+
     A `pad_slot_id` context reads no carry and publishes nothing; its outputs
     are computed from a zero window (the unfused conv leaves those columns
     unconvolved instead -- nothing consumes either). The engine gives every
@@ -1049,9 +1065,10 @@ class GdnPrefillConvPost(OpWrapper):
     `--opt-level 2`), the gates and publish by Triton. The cells ran both JIT
     paths on sm_103 and sm_107.
 
-    Not certified: fp16/fp32 activations; head geometries other than 16 / 48
-    and 4 / 12; bias; a row stride of `x` other than the projections' 16480
-    and 4120 (the conv pass compiles one kernel per row stride); zero-token
+    Not certified: fp16/fp32 activations; head geometries other than 16 / 48,
+    16 / 32 and 4 / 12; bias; a row stride of `x` other than the projections'
+    16480, 12352 and 4120 (the conv pass compiles one kernel per row stride);
+    16 / 32 heads on sm_107 or past 1785 slots; zero-token
     contexts; `a + dt_bias` past the softplus threshold on every head; pools
     past 4096 slots at 16 / 48 heads or 8192 at 4 / 12; tp4's own pool.
 

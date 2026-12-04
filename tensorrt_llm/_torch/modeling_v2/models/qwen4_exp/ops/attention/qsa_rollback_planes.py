@@ -17,8 +17,7 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 #: This checkpoint's index plane row: one index KV head of 128 bf16.
 ROW = 128
@@ -88,7 +87,7 @@ class QsaRollbackGather(OpWrapper):
     Fusion boundary: the gather of all planes; the slots (`pages`, `within`) are the caller's.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     # Both halves are certified at the same cells: the target's at tp1, and its MTP verify
     # rows at `max_batch_size` 128 over a tep4 rank's pool.
     CELLS: tuple[Cell, ...] = (
@@ -122,10 +121,22 @@ class QsaRollbackGather(OpWrapper):
     core's coalesced bf16 pool (page stride 49152) at 256 and 1024 rows over 257109 pages.
     `test_cuda_graph_replay` captures the 1024-row call and replays it at new slots.
 
+    The qwen4_35b_a3b_bf16 target (sm_103, tp1; its cells are the test's `TARGET_CELLS`, both
+    halves) binds the 10 index planes of its MTP trunk manager, which the stock manager
+    coalesces into one bf16 pool at page stride 40960 (10 x 4096; plane j at element 4096 j),
+    123033 pages at the gates' options and the MTP engine's depth-1 trunk quota. Certified
+    bitwise there: one request and 64 (`max_batch_size`) at depth 1 (2 and 128 rows) and at
+    depth 3 (4 and 256 rows, its envelope's largest), every request's pages its own, the pool's
+    first and last page among them (5.04e9 elements past a plane's base), verify rows ending at
+    position 5119 (`max_seq_len` 5120); the restore leaves the rest of the pool untouched, and
+    `test_cuda_graph_replay` also captures and replays both calls at its 256 rows.
+
     Hard limits (not probed): rows is the launch grid's y extent, at most 65535; out-of-pool or
     duplicated slots are the caller's. Not certified: a pool page count measured under the MTP
     unit's own engine (`max_seq_len` 16384; the cells use core's tep4 count), and the
-    side-plane layout at 256 / 1024 rows.
+    side-plane layout at 256 / 1024 rows; at qwen4_35b_a3b_bf16, the MTP3 engine's own trunk
+    page count (its quota was never logged; the depth-1 count stands in, and nothing in either
+    kernel specializes on the pool size) and captured batches between 1 and 64 requests.
     """
 
     def __call__(self, ptrs, page_strides, pages, within, num_planes: int) -> torch.Tensor:
@@ -171,7 +182,7 @@ class QsaRollbackRestore(OpWrapper):
     Fusion boundary: the restore of all planes; `rejected` is the caller's.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     # Both halves are certified at the same cells: the target's at tp1, and its MTP verify
     # rows at `max_batch_size` 128 over a tep4 rank's pool.
     CELLS: tuple[Cell, ...] = (

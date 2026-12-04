@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Callable, Optional, cast
 
 from transformers import PretrainedConfig
 
+from tensorrt_llm.inputs.model_type_aliases import canonical_model_type
 from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest
 
 if TYPE_CHECKING:
@@ -29,9 +30,13 @@ ToolDict = dict[str, object]
 
 
 def resolve_model_type_from_config(model_name_or_path: str) -> Optional[str]:
-    """Return the checkpoint's declared model type from its config metadata."""
+    """Return the checkpoint's model type from its config metadata.
+
+    An aliased model type is returned under the name the server loads it as, so
+    a router picks the same serving extension as the worker.
+    """
     config_dict, _ = PretrainedConfig.get_config_dict(model_name_or_path)
-    model_type = config_dict.get("model_type")
+    model_type = canonical_model_type(config_dict.get("model_type"))
     return model_type if isinstance(model_type, str) else None
 
 

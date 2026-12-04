@@ -79,3 +79,8 @@ moonshotai/Kimi-K3:
 zai-org/GLM-5.3-Flash:
   - quant_algo: FP8_BLOCK_SCALES
     accuracy: 77.22
+Qwen/Qwen4-35B-A3B:
+  # BF16 release checkpoint as stored, measured on the built-in implementation (modeling_v2 off):
+  # TP1 on GB300, thinking off, the curated config (MTP draft length 3, max_batch_size 16).
+  - spec_dec_algo: MTP
+    accuracy: 59.00

@@ -17,8 +17,7 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 #: This checkpoint's block budget: `indexer_budget` 2048 tokens over
 #: `indexer_compress_ratio` 4.
@@ -40,22 +39,6 @@ _ROWS_COUNT_BLOCK = 2048
 _SPLIT_COUNT_BLOCK = 4096
 _WRITE_BLOCK = 1024
 _NUM_WARPS = 4
-
-
-def _cell(why: str, rows, windows, logits: str, tail: str = "nan", **extra) -> Cell:
-    return Cell(
-        why=why,
-        spec=dict(
-            rows=rows,
-            cols=extra.pop("cols", _SCORE_COLUMNS),
-            index_topk=_BLOCK_TOPK,
-            windows=windows,
-            logits=logits,
-            tail=tail,
-            selection=extra.pop("selection", "random"),
-            **extra,
-        ),
-    )
 
 
 @triton.jit
@@ -391,7 +374,7 @@ class QsaCanonicalSelection(OpWrapper):
     value would admit more than `k` columns above it.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # The target calls this right after `qsa_topk_select`, at `k = 512` over the
     # `[rows, cols]` score matrix whose columns past each `row_end` are allocator
@@ -399,38 +382,65 @@ class QsaCanonicalSelection(OpWrapper):
     # `random` is an exact top-k that keeps a random subset of the tie class at the k-th
     # value, in a random order (the adversary); `radix` is the engine the target calls.
     CELLS: tuple[Cell, ...] = (
-        _cell(
-            "decode: 1, 128 and 256 rows (MTP3 and MTP7 at batch 32)",
-            (1, 128, 256),
-            ("positions_random", 2051, 8191),
-            "relu",
+        Cell(
+            why="decode: 1, 128 and 256 rows (MTP3 and MTP7 at batch 32)",
+            spec=dict(
+                rows=(1, 128, 256),
+                cols=_SCORE_COLUMNS,
+                index_topk=_BLOCK_TOPK,
+                windows=("positions_random", 2051, 8191),
+                logits="relu",
+                tail="nan",
+                selection="random",
+            ),
         ),
-        _cell(
-            "prefill: 8192 rows from position 0",
-            8192,
-            ("chunk", 0),
-            "relu",
+        Cell(
+            why="prefill: 8192 rows from position 0",
+            spec=dict(
+                rows=8192,
+                cols=_SCORE_COLUMNS,
+                index_topk=_BLOCK_TOPK,
+                windows=("chunk", 0),
+                logits="relu",
+                tail="nan",
+                selection="random",
+            ),
         ),
-        _cell(
-            "input from the radix engine (qsa_topk_select), zero ties",
-            64,
-            ("positions_random", 2051, 8191),
-            "relu_sparse",
-            selection="radix",
+        Cell(
+            why="input from the radix engine (qsa_topk_select), zero ties",
+            spec=dict(
+                rows=64,
+                cols=_SCORE_COLUMNS,
+                index_topk=_BLOCK_TOPK,
+                windows=("positions_random", 2051, 8191),
+                logits="relu_sparse",
+                tail="nan",
+                selection="radix",
+            ),
         ),
-        _cell(
-            "decode at up to 256k context: 65536-wide table, relu-zero ties",
-            (1, 16, 64),
-            ("positions_random", 2051, 262143),
-            "relu_sparse",
-            cols=_LONG_SCORE_COLUMNS,
+        Cell(
+            why="decode at up to 256k context: 65536-wide table, relu-zero ties",
+            spec=dict(
+                rows=(1, 16, 64),
+                cols=_LONG_SCORE_COLUMNS,
+                index_topk=_BLOCK_TOPK,
+                windows=("positions_random", 2051, 262143),
+                logits="relu_sparse",
+                tail="nan",
+                selection="random",
+            ),
         ),
-        _cell(
-            "prefill: a 2048-row chunk ending at the 256k context",
-            2048,
-            ("chunk", 262144 - 2048),
-            "relu",
-            cols=_LONG_SCORE_COLUMNS,
+        Cell(
+            why="prefill: a 2048-row chunk ending at the 256k context",
+            spec=dict(
+                rows=2048,
+                cols=_LONG_SCORE_COLUMNS,
+                index_topk=_BLOCK_TOPK,
+                windows=("chunk", 262144 - 2048),
+                logits="relu",
+                tail="nan",
+                selection="random",
+            ),
         ),
     )
 

@@ -29,40 +29,65 @@ namespace kernels::fp8_block_moe_tpb
 {
 
 //! Decode routed experts over 128-row intermediate blocks (e4m3, fp32 128x128 weight and 1x128 activation scales).
-//! Block j of a rank is one (expert, intermediate block) pair, block-major:
-//!   w1 [blocks, 256, 2560] e4m3 [128 up rows ; 128 gate rows], s1 [blocks, 2, 20] fp32 their block scales;
-//!   w2 [blocks, 2560, 128] e4m3 the block's down_proj columns, s2 [blocks, 20] fp32 their block scales.
-//! Expert e's block b lives on attention-TP rank (e + b) % 4: rank r stores block b < 4 of e at j = e and block 4
-//! (when e % 4 == r) at j = 512 + e / 4, so each rank holds 640 blocks and at least one block of every expert.
-constexpr int kHidden = 2560;
-constexpr int kExperts = 512;
+//! Block j of a rank is one (expert, intermediate block) pair, block-major (H = hidden, H / 128 k-blocks):
+//!   w1 [blocks, 256, H] e4m3 [128 up rows ; 128 gate rows], s1 [blocks, 2, H / 128] fp32 their block scales;
+//!   w2 [blocks, H, 128] e4m3 the block's down_proj columns, s2 [blocks, H / 128] fp32 their block scales.
+//! Expert e's block b lives on attention-TP rank (e + b) % 4: rank r stores block b < 4 of e at j = e and, when an
+//! expert has a fifth block, block 4 (when e % 4 == r) at j = experts + e / 4, so each rank holds at least one
+//! block of every expert.
 constexpr int kMaxRows = 8;
 constexpr int kTpbRanks = 4;
-constexpr int kTpbBlocks = 640; //!< blocks a rank holds (512 * 5 / 4)
-constexpr int kShItems = 5;     //!< work items of the folded shared-expert slice
 constexpr int kShItemCols = 32; //!< intermediate columns of one shared item
+
+//! The checkpoint sizes a launch compiles for (TpbParams::hidden / experts / topK pick one).
+struct TpbGeometry
+{
+    int hidden;
+    int experts;
+    int topK;
+    int expertBlocks; //!< 128-row intermediate blocks of an expert (4 or 5)
+    int shItems;      //!< work items of the folded shared-expert slice: its TP4 share over kShItemCols
+
+    //! Blocks a rank holds (experts * expertBlocks / 4).
+    constexpr int blocks() const
+    {
+        return experts * expertBlocks / kTpbRanks;
+    }
+};
+
+//! Qwen3.8-Flash-Next: hidden 2560, 512 experts, top 10, intermediate 640, shared intermediate 640.
+constexpr TpbGeometry kQwen38Flash{2560, 512, 10, 5, 5};
+//! Qwen4-35B-A3B: hidden 2048, 256 experts, top 8, intermediate 512, shared intermediate 512.
+constexpr TpbGeometry kQwen4A3b{2048, 256, 8, 4, 4};
+
+//! The compiled geometry of (hidden, experts, topK), or nullptr.
+TpbGeometry const* tpbGeometry(int hidden, int experts, int topK);
 
 //! Arguments of one TPB launch (layouts above; T = numRows).
 struct TpbParams
 {
-    void const* logits; //!< [T, 512] bf16
-    uint8_t const* xq;  //!< [T, 2560] e4m3
-    float const* xsf;   //!< [20, xsfStride] fp32: the 1x128 scales of xq, transposed
+    int hidden;         //!< H: the geometry's (TpbGeometry)
+    int experts;        //!< E
+    int topK;           //!< K
+    void const* logits; //!< [T, E] bf16
+    uint8_t const* xq;  //!< [T, H] e4m3
+    float const* xsf;   //!< [H / 128, xsfStride] fp32: the 1x128 scales of xq, transposed
     int xsfStride;      //!< row stride of xsf, in elements
-    uint8_t const* w1;  //!< [640, 256, 2560] e4m3
-    float const* s1;    //!< [640, 2, 20] fp32
-    uint8_t const* w2;  //!< [640, 2560, 128] e4m3
-    float const* s2;    //!< [640, 20] fp32
+    uint8_t const* w1;  //!< [blocks, 256, H] e4m3
+    float const* s1;    //!< [blocks, 2, H / 128] fp32
+    uint8_t const* w2;  //!< [blocks, H, 128] e4m3
+    float const* s2;    //!< [blocks, H / 128] fp32
     int rank;           //!< this rank of kTpbRanks
     int numRows;        //!< 1..8
-    //! Optional fold of this rank's TP slice of the bf16 shared expert (shBlocks = 5 items of 32 columns; 3..8 rows):
-    //! the partial also accumulates sigmoid(gate logit) * the slice's down projection in fp32 before the bf16 rounding.
-    void const* shX;  //!< [T, 2560] bf16: the MoE site's rows
-    void const* shGu; //!< [5, 64, 2560] bf16: item sb, 8 groups of 4 columns, each [gate rows (4) ; up rows (4)]
-    void const* shGl; //!< [2560] bf16: the gate-logit row
-    void const* shDn; //!< [5, 2560, 32] bf16: down_proj's columns of item sb
-    int shBlocks;     //!< kShItems with the shared-expert fold, else 0
-    void* out;        //!< [T, 2560] bf16: this rank's partial (the TP sum of the ranks' partials is the layer)
+    //! Optional fold of this rank's TP slice of the bf16 shared expert (shBlocks = shItems items of 32 columns;
+    //! 3..8 rows): the partial also accumulates sigmoid(gate logit) * the slice's down projection in fp32 before the
+    //! bf16 rounding.
+    void const* shX;  //!< [T, H] bf16: the MoE site's rows
+    void const* shGu; //!< [shItems, 64, H] bf16: item sb, 8 groups of 4 columns, each [gate rows (4) ; up rows (4)]
+    void const* shGl; //!< [H] bf16: the gate-logit row
+    void const* shDn; //!< [shItems, H, 32] bf16: down_proj's columns of item sb
+    int shBlocks;     //!< shItems with the shared-expert fold, else 0
+    void* out;        //!< [T, H] bf16: this rank's partial (the TP sum of the ranks' partials is the layer)
     void* workspace;  //!< tpbWorkspaceBytes(), zeroed once; its grid counter only grows (one per device)
 };
 

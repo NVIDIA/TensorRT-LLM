@@ -51,6 +51,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.attention.qsa_index_split_plan__decode import (  # noqa: E501
     index_split_plan,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.attention.qsa_nvfp4_pages_to_bf16__prefill import (  # noqa: E501
+    qsa_nvfp4_pages_to_bf16 as _n2b_op,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.attention.qsa_paged_index_store import (  # noqa: E501
     qsa_paged_index_store,
 )
@@ -64,10 +67,13 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm
     qsa_sparse_gqa_grouped_cute as _sgg_op,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.attention.qsa_sparse_gqa_rowtile__prefill import (  # noqa: E501
-    qsa_sparse_gqa_rowtile as _rtl_op,
+    _PLAN_SMEM_LIMIT,
+    _plan_smem,
+    plan_rows,
+    rows_per_group,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.attention.qsa_sparse_gqa_rowtile__prefill import (  # noqa: E501
-    rows_per_group,
+    qsa_sparse_gqa_rowtile as _rtl_op,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.attention.qsa_sparse_gqa_splitk_cute__decode import (  # noqa: E501
     qsa_sparse_gqa_splitk_cute as _sgc_op,
@@ -1399,6 +1405,85 @@ def _check_fp8_pages_to_bf16(cell, monkeypatch) -> None:
     assert bool((out[2][~listed_rows] == F2B_TABLE_FILL).all())
 
 
+def _nvfp4_planes(pool_pages, role_pages, layer, kv, tpb, d, first, gen, quantized_scale=False):
+    """The engine's NVFP4 role planes: `[pool_pages, role_pages, kv, tpb, D/2]` packed e2m1 and
+    `[pool_pages, role_pages, kv, tpb, D/16]` e4m3 scales, random in layer `layer`'s two planes
+    from page `first` on, zeros elsewhere. Scales are any finite e4m3 code (NaN codes excluded),
+    or with `quantized_scale` the codes of 0.25 .. 0.9375 (exponent fields 5 and 6), the block
+    scales `amax / 6` an NVFP4 quantizer gives unit-variance K/V. Returns (K, V, K scale,
+    V scale)."""
+    data = torch.zeros((pool_pages, role_pages, kv, tpb, d // 2), dtype=torch.uint8, device=DEV)
+    scales = torch.zeros((pool_pages, role_pages, kv, tpb, d // 16), dtype=torch.uint8, device=DEV)
+    for p0 in range(first, pool_pages, 1024):
+        p1 = min(p0 + 1024, pool_pages)
+        codes = torch.randint(0, 256, (p1 - p0, 2, kv, tpb, d // 2), generator=gen, device=DEV)
+        data[p0:p1, 2 * layer : 2 * layer + 2] = codes.to(torch.uint8)
+        shape = (p1 - p0, 2, kv, tpb, d // 16)
+        if quantized_scale:
+            sf = torch.randint(5 << 3, 7 << 3, shape, generator=gen, device=DEV)
+        else:
+            sf = torch.randint(0, 254, shape, generator=gen, device=DEV)
+            sf = torch.where(sf >= 0x7F, sf + 1, sf)
+        scales[p0:p1, 2 * layer : 2 * layer + 2] = sf.to(torch.uint8)
+    return (data[:, 2 * layer], data[:, 2 * layer + 1], scales[:, 2 * layer],
+            scales[:, 2 * layer + 1])  # fmt: skip
+
+
+def _n2b_build(spec, seed):
+    gen = torch.Generator(device=DEV).manual_seed(seed)
+    tpb, kv, d = spec["tokens_per_block"], spec["kv_heads"], spec["head_dim"]
+    counts = [math.ceil(n / tpb) for n in spec["kv_lens"]]
+    needed = sum(counts) + 7
+    pool_pages = needed + 5
+    first = pool_pages - needed
+    k, v, ks, vs = _nvfp4_planes(pool_pages, spec["slot_pages"], spec["layer"], kv, tpb, d, first,
+                                 gen)  # fmt: skip
+    width, slots_total = spec["width"], spec["slots"]
+    table = torch.full((slots_total, width), -1, dtype=torch.int32, device=DEV)
+    slots = torch.randperm(slots_total, generator=torch.Generator().manual_seed(seed))
+    slots = slots[: len(counts)]
+    page_ids = first + torch.randperm(needed, generator=gen, device=DEV).to(torch.int32)
+    cursor = 0
+    for slot, count in zip(slots.tolist(), counts):
+        table[slot, :count] = page_ids[cursor : cursor + count]
+        cursor += count
+    if spec["holes"]:
+        head = slots[0].item()
+        table[head, 1] = -1  # unmapped inside the sequence
+        table[head, 2] = pool_pages + 3  # past the pool
+    counts_t = torch.tensor(counts, dtype=torch.int64, device=DEV)
+    out_shape = (int(counts_t.sum()), kv, tpb, d)
+
+    def scratch():
+        fill = torch.full(out_shape, F2B_SCRATCH_FILL, dtype=torch.int16, device=DEV)
+        return fill.view(torch.bfloat16)
+
+    globals_ = torch.tensor(
+        [1.0, spec["global_k"], spec["global_v"]], dtype=torch.float32, device=DEV
+    )
+    return dict(
+        k_cache=k, v_cache=v, k_scale_cache=ks, v_scale_cache=vs, kv_scale_quant_orig=globals_,
+        block_table=table, slots=slots.to(DEV, torch.int32), counts=counts_t,
+        offsets=torch.cumsum(counts_t, 0) - counts_t, table=torch.full_like(table, F2B_TABLE_FILL),
+        k_out=scratch(), v_out=scratch(),
+    )  # fmt: skip
+
+
+def _check_nvfp4_pages_to_bf16(cell, monkeypatch) -> None:
+    """Bitwise the exact widening `reference` computes in float64, every listed page written
+    (no NaN left from the sentinel fill), and only the listed requests' table entries."""
+    args = _n2b_build(cell.spec, _seed(cell.why))
+    ref = _n2b_op.reference(**{k: v.clone() if torch.is_tensor(v) else v for k, v in args.items()})
+    out = _n2b_op(**args)
+    for name, got, want in zip(("k_out", "v_out", "table"), out, ref):
+        assert got.shape == want.shape and torch.equal(_bits(got), _bits(want)), name
+    assert not bool(out[0].isnan().any()) and not bool(out[1].isnan().any())
+    listed_rows = torch.zeros_like(args["block_table"], dtype=torch.bool)
+    for slot, count in zip(args["slots"].tolist(), args["counts"].tolist()):
+        listed_rows[slot, :count] = True
+    assert bool((out[2][~listed_rows] == F2B_TABLE_FILL).all())
+
+
 #: The entry's launches with the token plan and with the block plan (where it serves).
 _RTL_FUSED = ("_group_plan", "_rowtile_lone_kernel", "_rowtile_attention_cute")
 _RTL_BLOCK = ("_block_plan", "_rowtile_lone_kernel", "_rowtile_attention_cute")
@@ -1521,6 +1606,7 @@ _ENTRIES = (
     (_sgg_op, _sgg_op.CELLS, _check_sparse_gqa_grouped),
     (_tkc_op, _tkc_op.CELLS, _check_topk_expand_cluster),
     (_f2b_op, _f2b_op.CELLS, _check_fp8_pages_to_bf16),
+    (_n2b_op, _n2b_op.CELLS, _check_nvfp4_pages_to_bf16),
     (_rtl_op, _rtl_op.CELLS, _check_sparse_gqa_rowtile),
     (qsa_spec_step_metadata, qsa_spec_step_metadata.CELLS, _check_spec_step_metadata),
 )
@@ -2169,6 +2255,123 @@ def _site_rowtile_scratch_groups(_, monkeypatch) -> None:
     assert all(prev[1] == nxt[0] for prev, nxt in zip(groups, groups[1:]))
 
 
+def _site_rowtile_nvfp4(segments, monkeypatch) -> None:
+    """A context launch over an NVFP4 pool (`_sparse_gqa` with the step's widened page count)
+    runs the widening and the row-tile pass: bitwise the row-tile pass over a bf16 pool that
+    holds the same values, within the sparse GQA band of the per-row NVFP4 kernel it replaces;
+    past the scratch cap (or without a page count) it stays on the per-row kernel."""
+    spec = {**_rtl_op.CELLS[0].spec, "segments": tuple(segments), "slots": 16}
+    tpb, kv, d, q_heads = (
+        spec["tokens_per_block"],
+        spec["kv_heads"],
+        spec["head_dim"],
+        spec["q_heads"],
+    )
+    st = _paged_kv_state(spec, 8100 + len(segments), torch.bfloat16, lambda n: n + 3, scratch=True)
+    pool_pages = st.k.shape[0]
+    gen = torch.Generator(device=DEV).manual_seed(8200)
+    k, v, ks, vs = _nvfp4_planes(pool_pages, 26, 12, kv, tpb, d, 0, gen, quantized_scale=True)
+    globals_ = torch.tensor([1.0, 1.0, 1.0], dtype=torch.float32, device=DEV)
+    # The bf16 pool of the same values: every page widened in place order.
+    every = torch.arange(pool_pages, dtype=torch.int32, device=DEV)[None, :]
+    one = torch.ones(1, dtype=torch.int64, device=DEV) * pool_pages
+    zero = torch.zeros(1, dtype=torch.int64, device=DEV)
+    dense = [
+        torch.empty((pool_pages, kv, tpb, d), dtype=torch.bfloat16, device=DEV) for _ in range(2)
+    ]
+    _n2b_op(k, v, ks, vs, globals_, every, torch.zeros(1, dtype=torch.int32, device=DEV), one,
+            zero, torch.full_like(every, -1), *dense)  # fmt: skip
+    rows = st.positions.numel()
+    qkv = torch.randn(rows, q_heads + 2 * kv, d, generator=gen, device=DEV).to(torch.bfloat16)
+    q = qkv[:, :q_heads]
+    selected = _selected_tokens(st.positions, 8300, spec["compress_ratio"], spec["token_topk"],
+                                chunk=1024)  # fmt: skip
+    req = st.rows.to(torch.int32)
+    positions = st.positions.to(torch.int32)
+    core = SimpleNamespace(head_dim=d, softmax_scale=d**-0.5, compress_ratio=spec["compress_ratio"],
+                           kv_scale_quant_orig=globals_)  # fmt: skip
+    nv = SimpleNamespace(k=k, v=v, k_scale=ks, v_scale=vs)
+    pages = int(sum(math.ceil((s + n) / tpb) for s, n in segments))
+    assert M._widened_page_bytes(nv) == kv * tpb * d * 4
+    assert M._rowtile_takes(nv, rows, pages) and not M._rowtile_takes(nv, rows, None)
+    calls = []
+    widen = M.qsa_nvfp4_pages_to_bf16
+    monkeypatch.setattr(M, "qsa_nvfp4_pages_to_bf16", lambda *a: calls.append(1) or widen(*a))
+    got = M._sparse_gqa(core, nv, q, st.table, selected, req, tpb, positions, pages)
+    assert calls == [1], "the context launch widens once"
+    assert not bool(got.isnan().any()), "NaN from the row-tile pass over widened pages"
+    want = _rtl_op(q=q, k_cache=dense[0], v_cache=dense[1], block_table=st.table,
+                   selected_tokens=selected, request_indices=req, tokens_per_block=tpb,
+                   softmax_scale=core.softmax_scale, query_positions=positions,
+                   compress_ratio=spec["compress_ratio"])  # fmt: skip
+    assert torch.equal(_bits(got), _bits(want)), "row-tile over widened NVFP4 vs the bf16 pool"
+    per_row = M.qsa_paged_sparse_gqa_nvfp4(q, k, v, ks, vs, globals_, st.table, selected, req, tpb,
+                                           core.softmax_scale, query_positions=positions,
+                                           compress_ratio=spec["compress_ratio"])  # fmt: skip
+    assert not bool(per_row.isnan().any()), "NaN from the per-row NVFP4 kernel"
+    _gqa_compare(got, per_row)
+    # Past the cap: the per-row kernel, bitwise.
+    monkeypatch.setattr(M, "_FP8_ROWTILE_MAX_SCRATCH", pages * kv * tpb * d * 4 - 1)
+    assert not M._rowtile_takes(nv, rows, pages)
+    over = M._sparse_gqa(core, nv, q, st.table, selected, req, tpb, positions, pages)
+    assert calls == [1] and torch.equal(_bits(over), _bits(per_row))
+
+
+#: A capture of real NVFP4 KV pages and scales from a prefill of Qwen4-35B-A3B (the FP8 target with
+#: `kv_cache_config.dtype: nvfp4`, a 20000-token prompt of source text and GSM8K, its last chunk on
+#: a 16384-token prefix, the first and the last attention layer), written by the campaign's
+#: `capture_nvfp4_kv.py`. Tensors of several hundred MB, so not part of the tree: the case runs
+#: when this variable names the file.
+NVFP4_KV_CAPTURE_ENV = "TRTLLM_MODELING_V2_NVFP4_KV_CAPTURE"
+
+
+def _site_rowtile_nvfp4_captured(_, monkeypatch) -> None:
+    """The row-tile pass over widened NVFP4 pages on real K/V (outlier channels and the model's
+    own block scales) and real queries: bitwise the pass over a bf16 pool of the same values, and
+    within the sparse GQA band of the per-row NVFP4 kernel, for every captured layer."""
+    import os
+
+    path = os.environ.get(NVFP4_KV_CAPTURE_ENV)
+    if not path or not os.path.exists(path):
+        pytest.skip(f"set {NVFP4_KV_CAPTURE_ENV} to a capture of real NVFP4 KV pages")
+    capture = torch.load(path, map_location="cpu")
+    for layer in capture["layers"]:
+        t = {k: v.to(DEV) if torch.is_tensor(v) else v for k, v in layer.items()}
+        tpb, d = t["tokens_per_block"], t["head_dim"]
+        pages, kv = t["k"].shape[0], t["k"].shape[1]
+        nv = SimpleNamespace(k=t["k"], v=t["v"], k_scale=t["k_scale"], v_scale=t["v_scale"])
+        core = SimpleNamespace(head_dim=d, softmax_scale=t["softmax_scale"],
+                               compress_ratio=t["compress_ratio"],
+                               kv_scale_quant_orig=t["kv_scale_quant_orig"])  # fmt: skip
+        req, positions = t["request_indices"], t["query_positions"]
+        widened = int(
+            sum(-(-(int(positions[req == r].max()) + 1) // tpb) for r in torch.unique(req).tolist())
+        )
+        got = M._sparse_gqa(core, nv, t["q"], t["block_table"], t["selected"], req, tpb, positions,
+                            widened)  # fmt: skip
+        every = torch.arange(pages, dtype=torch.int32, device=DEV)[None, :]
+        dense = [
+            torch.empty((pages, kv, tpb, d), dtype=torch.bfloat16, device=DEV) for _ in range(2)
+        ]
+        _n2b_op(t["k"], t["v"], t["k_scale"], t["v_scale"], t["kv_scale_quant_orig"], every,
+                torch.zeros(1, dtype=torch.int32, device=DEV),
+                torch.full((1,), pages, dtype=torch.int64, device=DEV),
+                torch.zeros(1, dtype=torch.int64, device=DEV), torch.full_like(every, -1),
+                *dense)  # fmt: skip
+        want = _rtl_op(q=t["q"], k_cache=dense[0], v_cache=dense[1], block_table=t["block_table"],
+                       selected_tokens=t["selected"], request_indices=req, tokens_per_block=tpb,
+                       softmax_scale=core.softmax_scale, query_positions=positions,
+                       compress_ratio=core.compress_ratio)  # fmt: skip
+        assert not bool(got.isnan().any())
+        assert torch.equal(_bits(got), _bits(want)), "row-tile over widened NVFP4 vs the bf16 pool"
+        per_row = M.qsa_paged_sparse_gqa_nvfp4(
+            t["q"], t["k"], t["v"], t["k_scale"], t["v_scale"], t["kv_scale_quant_orig"],
+            t["block_table"], t["selected"], req, tpb, core.softmax_scale,
+            query_positions=positions, compress_ratio=core.compress_ratio,
+        )  # fmt: skip
+        _gqa_compare(got, per_row)
+
+
 def _site_draft_share_chunks(case, monkeypatch) -> None:
     """The IndexShare draft-extend step's context selection (`_score_and_select`, as
     `mtp_forward` calls it) in equal chunks of a lowered score-table bound, `case` =
@@ -2270,6 +2473,11 @@ _SITE_CASES = [
         _site_rowtile_q_in_place, [(3000, 1040), (7000, 1043)], id="rowtile q in place, lone group"
     ),
     pytest.param(_site_rowtile_scratch_groups, None, id="rowtile fp8 scratch groups"),
+    pytest.param(_site_rowtile_nvfp4, [(5000, 2048)], id="rowtile nvfp4, one request"),
+    pytest.param(
+        _site_rowtile_nvfp4, [(3000, 1040), (7000, 1043)], id="rowtile nvfp4, two requests"
+    ),
+    pytest.param(_site_rowtile_nvfp4_captured, None, id="rowtile nvfp4, captured real KV"),
     pytest.param(
         _site_draft_share_chunks,
         (((88064, 900), (40000, 600), (3, 300)), 512, (512, 512, 512, 264)),
@@ -2381,3 +2589,26 @@ def test_observing_under_capture_reads_nothing(monkeypatch) -> None:
     # The first eager forward after capture is what reports.
     assert _probe_forward(probe, (1.0, 1.0, 1000.0)) == [True, True, False]
     logger.warning.assert_called_once()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "group_size, table_width, rows",
+    [
+        # Qwen3.8-Flash-Next at tp1 / tp2 (12 query heads a KV head) and tp4 (6): unchanged.
+        (12, 8192, 10),
+        (6, 8192, 20),
+        # Qwen4-35B-A3B at tp1 / tp2 (8): unchanged; at tp4 (4), a 256k-token table (8192 pages of
+        # 32) would put 32 rows x 1024 packed words in the plan CTA: 28 rows fit.
+        (8, 8192, 16),
+        (4, 8192, 28),
+        (4, 1280, 32),
+    ],
+)
+def test_the_prefill_plan_rows_fit_shared_memory(group_size, table_width, rows) -> None:
+    """`plan_rows` keeps `rows_per_group` wherever the plan fits and lowers it, in whole swizzle
+    atoms, where a share of few query heads a KV head over a long page table would not."""
+    got = plan_rows(group_size, 2048, table_width, 32, 4)
+    assert got == rows and got <= rows_per_group(group_size)
+    assert got * group_size % 8 == 0
+    assert _plan_smem(got, 2048, table_width, 32, 4) <= _PLAN_SMEM_LIMIT

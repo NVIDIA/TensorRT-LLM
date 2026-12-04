@@ -41,8 +41,9 @@ def _w(output_tile: int, token_tile: int, k_tile: int, stages: int, b_loaders: i
 
 
 #: (N, K) -> ((M upper bound, choice), ...) in ascending M; other shapes and larger M run on
-#: cuBLAS. The decode projections of a tp4/tep4 rank (1..16 rows) and a tp2/tep2 and tp1 rank's
-#: attention in / out (3..16 rows), each raced on GB300 over the kernel's `autotune_tactics`.
+#: cuBLAS. The decode projections of a tp4/tep4 rank (1..16 rows), a tp2/tep2 and tp1 rank's
+#: attention in / out (3..16 rows) and Qwen4-35B-A3B's tp1 and tp4/tep4 projections (1..16 rows),
+#: each raced on GB300 over the kernel's `autotune_tactics`.
 _TABLE: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
     # Attention input projection [q|gate 6 x 256 | k | v | index q|k 640 | pad 128] = 4352.
     (4352, 2560): ((1, _d(64, 2)), (8, _w(16, 8, 256, 9, 2)), (16, _w(16, 16, 256, 6, 2))),
@@ -80,6 +81,65 @@ _TABLE: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
     (14080, 2560): ((8, _w(32, 8, 256, 5, 2)),),
     # tp1 attention o and GDN out (6144 in).
     (2560, 6144): ((8, _w(32, 8, 256, 11, 2)), (16, _w(32, 16, 256, 9, 2))),
+    # Qwen4-35B-A3B at tp1 (hidden 2048), raced per M bucket against cuBLAS inside CUDA graphs.
+    # Attention input projection [q|gate 16 x 256 | k | v | index q|k | pad] = 9984.
+    (9984, 2048): ((8, _w(32, 8, 128, 7, 2)), (16, _w(32, 16, 128, 5, 2))),
+    # GDN input projection [q | k | v | z | a | b] = 12352.
+    (12352, 2048): ((8, _w(32, 8, 128, 7, 2)), (16, _w(32, 16, 128, 5, 2))),
+    # Attention o and GDN out (4096 in), the draft layer's o too.
+    (2048, 4096): (
+        (1, _w(16, 8, 256, 16, 2)),
+        (8, _w(16, 8, 256, 15, 2)),
+        (16, _w(16, 16, 256, 12, 2)),
+    ),
+    # MoE router (256 experts), trunk and draft layer.
+    (256, 2048): (
+        (1, _d(128, 2)),
+        (2, _d(256, 1)),
+        (3, _d(64, 1)),
+        (4, _d(256, 2)),
+        (16, _w(16, 8, 256, 8, 2)),
+    ),
+    # Shared expert gate|up|gate logit|pad, 1032: the warp kernel cannot tile it.
+    (1032, 2048): (
+        (2, _d(128, 2)),
+        (3, _d(256, 1)),
+        (4, _d(64, 1)),
+        (8, _d(64, 2)),
+        (16, _d(64, 4)),
+    ),
+    # Shared expert down projection.
+    (2048, 512): ((8, _w(16, 8, 128, 4, 1)), (16, _w(32, 8, 128, 4, 1))),
+    # Draft layer `fc_embedding` / `fc_hidden`.
+    (2048, 2048): ((8, _w(16, 8, 256, 8, 2)), (16, _w(32, 8, 256, 8, 2))),
+    # Draft layer q|gate.
+    (8192, 2048): (
+        (1, _w(16, 8, 256, 4, 2)),
+        (3, _w(32, 8, 256, 5, 1)),
+        (8, _w(32, 8, 128, 10, 2)),
+        (16, _w(32, 16, 256, 4, 2)),
+    ),
+    # Draft layer k and v.
+    (512, 2048): ((1, _d(256, 1)), (2, _d(128, 2)), (16, _w(16, 8, 256, 8, 2))),
+    # Draft layer index q|k.
+    (640, 2048): ((16, _w(16, 8, 256, 8, 2)),),
+    # Qwen4-35B-A3B at tp4/tep4, raced per M bucket against cuBLAS inside CUDA graphs (1.4x to
+    # 2.4x). Attention input projection [q|gate 4 x 256 | k | v (one kv head) | index q|k | pad]
+    # = 3328, the draft layer's too.
+    (3328, 2048): (
+        (2, _w(16, 8, 256, 8, 2)),
+        (8, _w(32, 8, 256, 8, 2)),
+        (12, _w(32, 16, 256, 8, 2)),
+        (16, _w(32, 16, 256, 7, 2)),
+    ),
+    # GDN input projection [q | k | v | z | a | b] = 3088: 16-wide output tiles divide it.
+    (3088, 2048): (
+        (8, _w(16, 8, 256, 8, 2)),
+        (12, _w(16, 16, 256, 6, 2)),
+        (16, _w(16, 16, 256, 5, 2)),
+    ),
+    # Attention o and GDN out (1024 in), the draft layer's o too.
+    (2048, 1024): ((8, _w(16, 8, 256, 4, 2)), (16, _w(32, 8, 256, 4, 2))),
 }
 
 
@@ -139,6 +199,21 @@ class LowMBf16Mm(OpWrapper):
         _cell("tep4 draft fc_embedding M=4 (draft extend): warp", 4, 2560, 2560, "warp"),
         _cell("tep4 draft fc_hidden M=16 (4 rows x 4 streams): warp 32x16", 16, 2560, 2560, "warp"),
         _cell("tep2 attn in M=3 (MTP-2 verify): warp 32-wide", 3, 7424, 2560, "warp"),
+        _cell("Qwen4 tp1 GDN in M=4 (MTP-3 verify, 1 request): warp", 4, 12352, 2048, "warp"),
+        _cell("Qwen4 tp1 attn in M=16: warp 16-token tile", 16, 9984, 2048, "warp"),
+        _cell("Qwen4 tp1 o / GDN out M=1: warp", 1, 2048, 4096, "warp"),
+        _cell("Qwen4 tp1 router M=1: direct", 1, 256, 2048, "direct"),
+        _cell("Qwen4 tp1 shared gate|up M=8: direct (1032 does not tile)", 8, 1032, 2048, "direct"),
+        _cell("Qwen4 tp1 shared down M=4: warp", 4, 2048, 512, "warp"),
+        _cell("Qwen4 tp1 attn in M=24: cuBLAS above the table", 24, 9984, 2048, "cublas"),
+        _cell(
+            "Qwen4 tp4 attn in M=4 (MTP-3 verify, 1 request): warp 32-wide", 4, 3328, 2048, "warp"
+        ),
+        _cell("Qwen4 tp4 attn in M=1 (draft step): warp 16-wide", 1, 3328, 2048, "warp"),
+        _cell("Qwen4 tp4 GDN in M=4: warp 16-wide (3088 = 193 x 16)", 4, 3088, 2048, "warp"),
+        _cell("Qwen4 tp4 GDN in M=16 (4 requests): warp 16-token tile", 16, 3088, 2048, "warp"),
+        _cell("Qwen4 tp4 o / GDN out M=4: warp", 4, 2048, 1024, "warp"),
+        _cell("Qwen4 tp4 o / GDN out M=12: warp 32-wide", 12, 2048, 1024, "warp"),
         _cell("tep2 attn in M=16 (4 requests x 4 rows): warp 16-token", 16, 7424, 2560, "warp"),
         _cell("tep2 o / GDN out M=12: warp 16-token", 12, 2560, 3072, "warp"),
         _cell("tp1 o / GDN out M=1: warp", 1, 2560, 6144, "warp"),

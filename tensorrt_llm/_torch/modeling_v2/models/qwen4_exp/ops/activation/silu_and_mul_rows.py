@@ -15,8 +15,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 #: This checkpoint's shared expert: intermediate 640, the fused GEMM output row 2 * 640 + 8.
 _INTER = 640
@@ -44,7 +43,7 @@ class SiluAndMulRows(OpWrapper):
     `out` are the caller's.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(why="prefill chunk 16384 rows of the fused 1288-wide output", spec=dict(rows=16384)),
@@ -80,8 +79,18 @@ class SiluAndMulRows(OpWrapper):
     0, -0, 88 and -100.
 
     Certified: bf16 at inter 640 on the 1288-wide fused output, 0, 1, 32, 128, 1024, 8192
-    and 16384 rows; CUDA-graph replay at 1, 32 and 128 rows. Not certified: fp16, other
-    widths; row counts between the cells run the same kernel but were not driven.
+    and 16384 rows; CUDA-graph replay at 1, 32 and 128 rows.
+
+    The qwen4_35b_a3b_bf16 target (sm_103, tp1; its cells are the test's `TARGET_CELLS`)
+    calls it from both Targets' shared expert and the MTP layer's MoE block at inter 512 on
+    the 1032-wide fused output (2 * 512 + 8): 0, 1, 64 (the largest captured decode batch),
+    256 (MTP3 verify, 64 x 4) and 8192 rows (max_num_tokens, the envelope's largest), bf16,
+    bitwise `flashinfer_silu_and_mul` as above; CUDA-graph replay at 64 and 256 rows. The
+    Triton path JIT-compiled for INTER 512 and ran on sm_103 only.
+
+    Not certified: fp16, widths other than 1288 and 1032 (a contiguous `2 * inter` input
+    included), inter 512 on sm_107; row counts between the cells run the same kernel but
+    were not driven.
     """
 
     def __call__(self, x: torch.Tensor, inter: int) -> torch.Tensor:

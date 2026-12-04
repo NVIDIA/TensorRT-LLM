@@ -27,8 +27,7 @@ from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 
 @triton.jit
@@ -974,7 +973,7 @@ class Qwen4ExpQkNormRope(OpWrapper):
     store may run before or after this call.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # Four cells, one per compiled launch the forward reaches: the Triton kernel's 1-, 2-
     # and 8-head launches (by decode batch size) and the CuTe kernel (prefill).
@@ -1013,15 +1012,34 @@ class Qwen4ExpQkNormRope(OpWrapper):
     microbenchmark (the Triton kernel was L1-bound; the ring runs at ~65% of DRAM peak,
     bounded by load latency at three CTAs an SM).
 
-    Numerics: fp32 throughout, one rounding at the store; the CuTe kernel is bitwise
-    the Triton kernel's eight-head launch (measured at 1024-16384 tokens, signed zeros
-    included; not pinned by a test). Against the fp64
-    reference over the same table every cell is within one output rounding
-    step (measured max 1.48 ulp of the row scale, relative RMS <= 0.011 ulp).
-    Against the CUDA pair it replaces (measured, not pinned by a test), <= 1.41
-    ulp of the row scale and 0.09 ulp RMS (that op derives cos/sin with `__sincosf`, whose phase error grows
-    with position). Three agreeing position rows select the same table row for
-    every pair, so a text batch is exactly the plain rope on row 0.
+    Numerics: fp32 throughout, one rounding at the store; both kernels read the
+    precomputed fp32 `cos_sin` table (no `__sincosf` phase drift past 32768).
+    Both JIT paths (Triton below `_CUTE_MIN_TOKENS` and CuTe DSL `_NormRopeRing`
+    from `_CUTE_MIN_TOKENS` when `_cute_ok` holds) compiled and ran on GB300
+    (`sm_103`). The CuTe kernel is bitwise the Triton kernel's eight-head launch
+    (measured at 1024-16384 tokens for Qwen3.8, signed zeros included; pinned
+    bitwise equal by `test_cute_matches_triton_bitwise_qwen4_35b` at 1024 tokens
+    and positions `< 1048576` for `qwen4_35b_a3b_bf16`). Against the fp64
+    reference over the same table every cell is within one output rounding step:
+    Qwen3.8 cells max 1.48 ulp of the row scale, relative RMS <= 0.011 ulp;
+    `qwen4_35b_a3b_bf16` cells (16 q / 2 k heads of 256, 4 index heads of 128 at
+    col 9216 of the 9984-wide row, 3-D interleaved mRoPE (11, 10) on both planes)
+    cover every launch its forward reaches and the last row count of each launch
+    below the CuTe kernel's, at positions `< 1048576` unless stated: Triton
+    1-head/2-warp at M = 1, 16 max 0.02 ulp; 2-head/2-warp at M = 17, 64 (decode
+    batches 24..64, MTP verify and draft rows) max 0.56 ulp, RMS <= 0.006 ulp;
+    8-head/8-warp at M = 128, 256 (MTP depth-3 verify of batch 64), 1023 max 1.12
+    ulp, RMS <= 0.006 ulp; CuTe DSL (6 warps) at M = 32768 with positions `< 32768`
+    max 1.78 ulp main / 1.34 index, and with positions `< 1048576` (the release
+    deployment, max_seq_len unset) 1.20 main / 1.55 index, RMS 0.004 ulp; cosine
+    >= 0.99999982 at every cell.
+    3-D mRoPE on both planes is pinned against coordinate-0-only and swapped-row
+    wrong wirings (12.3-18.3 max abs separation) on both Triton (M = 16) and CuTe
+    DSL (M = 1024) at positions `< 1048576`. Against the CUDA pair it replaces
+    (measured, not pinned by a test), <= 1.41 ulp of the row scale and 0.09 ulp
+    RMS (that op derives cos/sin with `__sincosf`, whose phase error grows with
+    position). Three agreeing position rows select the same table row for every
+    pair, so a text batch is bitwise the plain rope on row 0 on both planes.
 
     Preconditions in `is_valid`: the main q/k columns end at or before
     `index_q_col` (the planes do not overlap, so reading the index plane while
@@ -1030,14 +1048,25 @@ class Qwen4ExpQkNormRope(OpWrapper):
     reads past the table).
 
     Hard limits: token offsets in int64; positions index the table in int64.
+    Largest operands in `qwen4_35b_a3b_bf16`'s cells: `proj` at 32768 x 9984 =
+    327,145,728 elements (~6.6x below 2^31); `cos_sin` at 1048576 x 64 =
+    67,108,864 elements (~32x below 2^31); `max_position` 1048576 = 2^20 < 2^24
+    (exact in fp32).
 
-    CUDA graphs: the Triton kernel captured at M=4 replays bitwise an eager call on
-    inputs rewritten in place.
+    CUDA graphs: the Triton kernel captured at M = 4 (Qwen3.8) and, for
+    `qwen4_35b_a3b_bf16` over a 1048576-row table, at M = 16, 64 and 256 (its
+    1-, 2- and 8-head launches; 256 is MTP depth-3 verify of batch 64, the largest
+    captured row count) replays bitwise an eager call on inputs rewritten in place.
 
-    Not certified: non-zero index-plane mRoPE sections (the target passes (0, 0)),
-    capture of the CuTe kernel, `T == 0`, fp16/fp32 activations, `rotary_dim` > either head width,
-    non-power-of-two head widths or head counts (tl.arange), YaRN, non-Gemma
-    norm, a k plane on the index side (its scratch slot is not written).
+    Not certified: index-plane mRoPE sections other than (0, 0) and (11, 10),
+    `qwen4_35b_a3b_bf16` on `sm_107`, at row counts between its cells (each launch
+    is per-token parallel, the CuTe kernel grid-strided), past 32768 rows, or at
+    positions from 1048576 to its table's end (`max_position_embeddings` 1048576
+    plus the 16 rows of verify slack the target's `_rope_table` adds), capture of
+    the CuTe kernel, `T == 0`,
+    fp16/fp32 activations, `rotary_dim` > either head width, non-power-of-two
+    head widths or head counts (tl.arange), YaRN, non-Gemma norm, a k plane on
+    the index side (its scratch slot is not written).
     """
 
     def __call__(

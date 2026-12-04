@@ -41,6 +41,7 @@ def _(
     sh_gu=None,
     sh_gl=None,
     sh_dn=None,
+    top_k=10,
 ):
     return logits.new_empty((logits.shape[0], xq.shape[1]))
 

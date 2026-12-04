@@ -21,8 +21,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 #: This checkpoint's GDN `[q|k|v]` width; the conv is width 4 over a 3-column pool.
 CKPT_DIM = 10240
@@ -389,7 +388,7 @@ class CausalConv1dUpdate(OpWrapper):
     writes through it). `conv_state` is advanced in place and not returned.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # spec keys: dim, x_row_stride (default 16480), batch, pool_slots, slots
     # ("random" | tuple), pool_layers (the pool the last layer's view of a buffer
@@ -489,11 +488,27 @@ class CausalConv1dUpdate(OpWrapper):
     named, so a cell reaches the pool's highest address: tep4 / tp4 at 1, 64
     and 128 rows, dep4 at 32 and 128 rows.
 
+    The qwen4_35b_a3b_bf16 target (sm_103, tp1; its cells are the test's
+    `TARGET_CELLS`): x `[rows, 8192]`, the q|k|v view (row stride 12352) of
+    its `[T, 12352]` projection; the pool one layer's view `[69, 8192, 3]` of
+    the V2 manager's conv page, 30 GDN layers a slot (slot stride 737280), as
+    the stock manager allocates it at the gates' settings (max_batch_size 64,
+    the same at MTP depth 1 and 3). Sites: the captured decode
+    (`DecodeTarget._gdn_block`, 1..64 rows) and a mixed step's generation rows
+    (`PrefillTarget._gdn_core`, eager, 1..63 rows). Certified, the view the
+    page's last layer: 1 row on the top slot, 63 rows with pad rows (-1) on
+    the TRT-LLM kernel, 64 rows (max_batch_size) on the CuTe kernel; and a
+    captured batch padded onto the manager's one dummy slot (45 live of 48
+    rows on the TRT-LLM kernel, 57 of 64 on the CuTe one) leaves every live
+    row and every other slot exact. Not driven: 2..62 rows (the kernel choice
+    of 1 and 63), pad rows on the CuTe kernel at 8192, other pool sizes.
+
     Which kernel runs: 2560 is not a multiple of `_CH * _THREADS` (1024), so
     every tp4 / tep4 call runs TRT-LLM's seqlen-1 kernel
     (`causal_conv1d_update_kernel_sl1`, one thread per (row, channel), 20
     blocks of 128 channels a row), whatever the row count. dep4 runs the CuTe
-    kernel from 64 rows, as tp1 does.
+    kernel from 64 rows, as tp1 does; so does qwen4_35b_a3b_bf16's 8192, with
+    a CuTe kernel compiled for its own (8192, 12352) key.
 
     Sources: the TRT-LLM kernel is compiled into the wheel
     (`cpp/tensorrt_llm/kernels/causalConv1d/causalConv1d.cu`, registered by

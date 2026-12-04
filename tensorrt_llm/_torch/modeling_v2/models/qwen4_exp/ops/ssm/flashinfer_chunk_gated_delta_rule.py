@@ -27,8 +27,7 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modules.fla.flashinfer_chunk import (
     chunk_gated_delta_rule as _fi_chunk_gated_delta_rule,
 )
@@ -68,7 +67,7 @@ def _engine_slots(num_seqs: int) -> tuple[int, ...]:
 
 def _rank_slots(num_seqs: int, slots: int) -> tuple[int, ...]:
     """`num_seqs` distinct slots of a `slots`-slot pool: the last and the first, then a
-    stride-37 walk over the interior (37 is coprime to 1874 - 2 and 850 - 2)."""
+    stride-37 walk over the interior (37 is coprime to 1874 - 2, 850 - 2 and 69 - 2)."""
     rest = tuple((i * 37 + 4) % (slots - 2) + 1 for i in range(max(num_seqs - 2, 0)))
     picked = ((slots - 1, 0) + rest)[:num_seqs]
     assert len(set(picked)) == num_seqs
@@ -295,7 +294,7 @@ class FlashinferChunkGatedDeltaRule(OpWrapper):
     itself when given).
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # spec: geometry (H, HV, K, V); seqlens; `slots`-row pool with `indices`
     # (or _engine_slots); pool_dtype (fp32); output (None | "buffer" | "slice", a prefix
@@ -434,6 +433,23 @@ class FlashinferChunkGatedDeltaRule(OpWrapper):
     2.4e10 (dep4) elements, past int32; the gather and the scatter index the
     slot in int64.
 
+    The qwen4_35b_a3b_bf16 target (sm_103, tp1; its cells are the test's
+    `TARGET_CELLS`) calls it the same way at 16 key / 32 value heads (two value
+    heads a key head), over the stock manager's bf16 state page at the gates'
+    options (69 slots, its 30 GDN layers' states a slot; the same under MTP at
+    depth 1 and 3), the last layer's view: [300, 1024, 500]
+    carried/fresh/carried (chunked kernel), one fresh 5120-token prompt
+    (max_seq_len; CP pipeline), 8192 rows over 64 sequences of 128
+    alternating carried/fresh (the envelope: max_num_tokens over
+    max_batch_size; chunked kernel), and [8, 1, 1, 1] all carried (in place).
+    Against the fp64 reference: o rel-L2 <= 3.78e-3, max abs 4.9e-4; named
+    slots' states rel-L2 <= 3.54e-3, max abs 3.9e-3. A value head reading the
+    wrong key head at 16/32 gives o rel-L2 1.42, which the band refuses. Its
+    last slot starts 1.08e9 elements past the page base, inside int32. At 32
+    value heads a 152-SM GPU takes the CP pipeline for one context sequence
+    and the chunked kernel from two. Driven on sm_103 only; the CuTe-DSL
+    kernels JIT-compiled there for sm_103a.
+
     Short calls run in place (`fi_path` `inplace`): a `has_initial_state` call of at most
     `INPLACE_MAX_TOKENS` (64) context tokens zeroes its fresh sequences' pool rows (one
     Triton launch, `_zero_fresh_states_kernel`; a carried row is not touched) and runs
@@ -487,11 +503,13 @@ class FlashinferChunkGatedDeltaRule(OpWrapper):
 
     Not certified: `state_workspace=`, an fp16 pool, `scale` other than the
     default, fp16 operands, K or V other than 128, head layouts other than
-    16/48 and 4/12, and what the target never passes:
+    16/48, 16/32 and 4/12, and what the target never passes:
     `inplace_indexed_state_update=False` (final states returned) and
     `use_qk_l2norm_in_kernel`. At 4/12: 2 context sequences on CP and 4 to
     127 on the chunked kernel (the cells hold 1 and 3, and 128); a dep4 rank
-    at more than 512 carried tokens; tp4's own slot count (tep4's stands in)
+    at more than 512 carried tokens; at 16/32: one carried sequence on the
+    CP pipeline, 2 and 5 to 63 sequences, a pool other than the 69-slot page
+    and an sm_107 run; tp4's own slot count (tep4's stands in)
     and any pool counted on the default target's own engines or under MTP,
     kv_fp8/kv_nvfp4, chunked or reuse;
     a call inside a CUDA graph (the target calls it eagerly).

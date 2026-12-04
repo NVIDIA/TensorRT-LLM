@@ -159,6 +159,64 @@ def test_composite_config_preserves_vision_without_remote_code(tmp_path) -> None
     assert config.vision_config.out_hidden_size == config.text_config.hidden_size
 
 
+@pytest.mark.parametrize("language_model_only", [False, True])
+def test_qwen4_moe_release_config_loads_as_qwen4_exp(tmp_path, language_model_only) -> None:
+    """The release checkpoints name the architecture qwen4_moe / Qwen4MoeForConditionalGeneration."""
+    from tensorrt_llm._torch.configs import Qwen4ExpConfig, Qwen4ExpTextConfig
+    from tensorrt_llm._torch.pyexecutor.config_utils import (
+        canonical_model_type,
+        canonicalize_config_dict,
+        load_pretrained_config,
+    )
+
+    text_config = {**_text_config_dict(), "model_type": "qwen4_moe_text"}
+    text_config.pop("architectures")
+    config_dict = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "language_model_only": language_model_only,
+        "text_config": text_config,
+        "vision_config": {
+            "model_type": "qwen4_moe_vision",
+            "depth": 2,
+            "hidden_size": 64,
+            "num_heads": 4,
+            "out_hidden_size": text_config["hidden_size"],
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config_dict))
+
+    config = load_pretrained_config(str(tmp_path))
+
+    if language_model_only:
+        assert isinstance(config, Qwen4ExpTextConfig)
+        assert config.architectures == ["Qwen4ExpForCausalLM"]
+    else:
+        assert isinstance(config, Qwen4ExpConfig)
+        assert config.architectures == ["Qwen4ExpForConditionalGeneration"]
+        assert config.vision_config.model_type == "qwen4_exp_vision"
+    canonical = canonicalize_config_dict(config_dict)
+    assert canonical["model_type"] == "qwen4_exp"
+    assert canonical["text_config"]["model_type"] == "qwen4_exp_text"
+    assert config_dict["model_type"] == "qwen4_moe"  # the input is not modified
+    assert canonicalize_config_dict({"model_type": "llama"}) == {"model_type": "llama"}
+    assert canonical_model_type("qwen4_moe") == "qwen4_exp"
+    assert canonical_model_type("llama") == "llama"
+
+
+def test_qwen4_moe_model_type_resolves_the_multimodal_placeholders() -> None:
+    """Callers that pass the config.json model type (qwen4_moe) get the qwen4_exp placeholders."""
+    from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY as registry
+
+    assert registry.is_valid("qwen4_moe", "image")
+    assert registry.get_placeholder("qwen4_moe", "image") == registry.get_placeholder(
+        "qwen4_exp", "image"
+    )
+    assert registry.get_registered_modalities("qwen4_moe") == registry.get_registered_modalities(
+        "qwen4_exp"
+    )
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("language_model_only", [False, True])
 def test_fp8_config_preserves_mtp_exclusions(tmp_path: Path, language_model_only: bool) -> None:
@@ -794,6 +852,65 @@ def test_v2_cache_estimator_counts_ple_lifecycle_state(
     )
     assert with_ple[0] == without_ple[0]
     assert with_ple[1] - without_ple[1] == expected_state_slots * bytes_per_slot
+
+
+@pytest.mark.parametrize("is_draft", [False, True], ids=["target", "separate-mtp-draft"])
+def test_v2_cache_estimator_charges_the_qsa_pages(is_draft) -> None:
+    """The budget split gives the target and the separate MTP draft pool one token count from
+    these slopes. Each attention token also takes a QSA index-K page and the position page
+    (`_extra_buffers_per_layer`); a slope without them left the draft pool 12% short of the
+    target's tokens on Qwen4-35B-A3B, and its resize failed under long generations."""
+    from tensorrt_llm._torch.attention.backends.sparse.qsa.constants import (
+        QSA_INDEX_K_CACHE_DTYPE,
+        QSA_POSITION_CACHE_DTYPE,
+        QSA_POSITION_COORDINATE_AXES,
+    )
+    from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
+    from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+        _get_local_mamba_cache_layout,
+    )
+    from tensorrt_llm.llmapi import QSASparseAttentionConfig
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+
+    config = Qwen4ExpTextConfig.from_dict(_text_config_dict())
+    mapping = Mapping(world_size=1, rank=0, tp_size=1, pp_size=1)
+    spec = MTPDecodingConfig(max_draft_len=3)
+    sparse = QSASparseAttentionConfig()
+    common = dict(
+        mapping=mapping,
+        max_batch_size=2,
+        kv_cache_config=KvCacheConfig(),
+        spec_config=spec,
+        is_draft=is_draft,
+        use_separate_draft_kv_cache=True,
+    )
+
+    def slope(sparse_attention_config):
+        model_config = SimpleNamespace(
+            pretrained_config=config,
+            quant_config=None,
+            sparse_attention_config=sparse_attention_config,
+        )
+        return Qwen4ExpHybridCacheManager.get_cache_size_per_token(model_config, **common)[0]
+
+    _, _, attention_layers = _get_local_mamba_cache_layout(
+        SimpleNamespace(pretrained_config=config, quant_config=None),
+        mapping,
+        spec_config=spec,
+        is_draft=is_draft,
+        use_separate_draft_kv_cache=True,
+    )
+    params = sparse.to_sparse_params(pretrained_config=config)
+    pages = (
+        attention_layers * params.index_kv_heads * params.index_head_dim
+    ) * QSA_INDEX_K_CACHE_DTYPE.itemsize + (
+        QSA_POSITION_COORDINATE_AXES * QSA_POSITION_CACHE_DTYPE.itemsize
+    )
+    assert attention_layers > 0
+    # At most one 16-byte side-plane step over a 32-token page on top of the pages themselves.
+    assert pages <= slope(sparse) - slope(None) <= pages + 1
 
 
 def test_ple_states_use_v2_lifecycle_buffers(monkeypatch) -> None:
@@ -1690,3 +1807,42 @@ def test_pp2_stage_ownership_and_handoff_width(
         skipped_embedding = model.model.embed_tokens.skip_forward(torch.arange(3, device="cuda:0"))
         handoff = skipped_embedding.new_empty(skipped_embedding.shape[0], model.model.hc_dim)
         assert handoff.shape == (3, config.hc_count * config.hidden_size)
+
+
+def test_checkpoint_processor_gets_only_the_helpers_it_lacks() -> None:
+    import numpy as np
+
+    from tensorrt_llm._torch.models.modeling_qwen4_exp import _add_processor_mixin_helpers
+
+    class ImageProcessor:
+        def __call__(self, images, **kwargs):
+            return {"image_grid_thw": [(1, 2, 2 * (i + 1)) for i in range(len(images))]}
+
+    def processor_class(module: str) -> type:
+        class Processor:
+            image_token = "<pad>"
+            image_processor = ImageProcessor()
+
+            def replace_image_token(self, image_inputs, image_idx, **kwargs):
+                t, h, w = image_inputs["image_grid_thw"][image_idx]
+                return self.image_token * (t * h * w // 4)
+
+            @property
+            def unused_input_names(self):
+                return ["kept"]
+
+        Processor.__module__ = module
+        return Processor
+
+    remote = processor_class("transformers_modules.checkpoint.processing")
+    _add_processor_mixin_helpers(remote)
+    images = [np.zeros((8, 8, 3), dtype=np.uint8)] * 2
+    _, replacements = remote()._process_images(images)
+    assert replacements == ["<pad>", "<pad><pad>"]
+    assert remote.skip_tensor_conversion == ["video_metadata", "text_replacement_offsets"]
+    # A member the class defines itself stays.
+    assert remote().unused_input_names == ["kept"]
+
+    library = processor_class("transformers.models.checkpoint.processing")
+    _add_processor_mixin_helpers(library)
+    assert not hasattr(library, "_process_images")

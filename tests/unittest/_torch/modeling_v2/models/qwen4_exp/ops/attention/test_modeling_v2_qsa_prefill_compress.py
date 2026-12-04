@@ -15,8 +15,13 @@ the 12 sparse layers' index pages sharing each slot as KV cache manager V2 lays
 them out at bf16, the other 11 layers' planes holding a sentinel that must
 survive. Those pools are drawn on the device.
 
-Beyond the cells: graph capture and replay at the 32 MTP7 verify blocks and at 128 decode
-rows over the tep4 pool, and the contiguity guard on `logical_positions`.
+`TARGET_CELLS` holds the calls of the targets whose geometry the entry's own cells do not:
+qwen4_35b_a3b_bf16's interleaved mRoPE (11, 11, 10) over its own index pools, on text prompts
+and on an image's grid coordinates.
+
+Beyond the cells: graph capture and replay at the 32 MTP7 verify blocks, at 128 decode rows over
+the tep4 pool and at qwen4_35b_a3b_bf16's 64 x 4 MTP3 verify rows, the wrong-variant control for
+image coordinates, and the contiguity guard on `logical_positions`.
 
 A padding row at logical position -1 is deliberately absent: it is an illegal
 memory access that poisons the process for every test after it.
@@ -27,25 +32,36 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_prefill_compress import (  # noqa: E501
+    _decode,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_prefill_compress import (
     qsa_prefill_compress as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "qsa_prefill_compress requires a CUDA device"
 
 
 def _compare(out: torch.Tensor, ref: torch.Tensor, flips: int = 0) -> None:
-    """Bitwise over the whole cache, except for at most `flips` elements one bf16 step off.
+    """Bitwise over the whole cache, except for at most `flips` elements, each one bf16 step
+    off or, where the rotation cancels to near zero, within 2^-22 of its row's largest |value|.
 
     The kernel's fp32 norm can be an fp32 ulp from torch's, which flips the bf16 rounding of
     an element sitting exactly on a tie; a cell's `rounding_flips` is how many it may flip.
-    It has to be bitwise otherwise: a pool accumulated in bf16 instead of fp32 lands only
-    0.03125 away, and the nearest wrong variant (sequential bf16 pooling) moves 94580 elements
-    of the 8192-row prefill cell. Comparing every slot, not just the anchors, is the
-    untouched-slot lock.
+    The rotation's `first * cos - second * sin` is fused into multiply-adds in the kernel and
+    rounded product by product in torch: the two agree to about an fp32 ulp of the products
+    (bounded here by two fp32 ulps of the row's largest |value|, which the rotation preserves up
+    to sqrt(2)), and a result that cancels to near zero keeps that gap in bf16, many bf16 steps
+    of its own tiny magnitude apart (measured: 9.83e-8 against 1.19e-7 at a row max of 2.98 in
+    qwen4_35b's 8192-row prefill, 0.03 of the bound). It has to be bitwise otherwise: a pool
+    accumulated in bf16 instead of fp32 lands only 0.03125 away, and the nearest wrong variant
+    (sequential bf16 pooling) moves 94580 elements of the tep4 8192-row prefill cell. Comparing
+    every slot, not just the anchors, is the untouched-slot lock.
     """
     assert out.dtype == ref.dtype, (out.dtype, ref.dtype)
     assert out.shape == ref.shape, (out.shape, ref.shape)
@@ -56,27 +72,65 @@ def _compare(out: torch.Tensor, ref: torch.Tensor, flips: int = 0) -> None:
     count = int(differs.sum())
     if count == 0:
         return
-    distance = int((a[differs].int() - b[differs].int()).abs().max())
-    assert distance <= 1 and count <= flips, (
-        f"{count} elements differ, by up to {distance} bf16 steps; at most {flips} may differ by one"
+    where = differs.nonzero(as_tuple=True)
+    distance = (a[where].int() - b[where].int()).abs()
+    far = distance > 1
+    if bool(far.any()):
+        rows = tuple(index[far] for index in where[:-1])
+        scale = ref[rows].float().abs().amax(-1)
+        error = (out[where][far].float() - ref[where][far].float()).abs()
+        assert bool((error <= scale * 2**-22).all()), (
+            f"{int(far.sum())} elements are more than one bf16 step off, by up to "
+            f"{float((error / scale).max())} of their row's largest |value|; at most 2^-22 is "
+            "a cancelling rotation"
+        )
+    assert count <= flips, (
+        f"{count} elements differ, by up to {int(distance.max())} bf16 steps; at most {flips} may"
     )
 
 
 DEV = "cuda"
 ROTARY_DIM = 64
 THETA = 1.0e7
-#: The target's table height: the checkpoint's `max_position_embeddings`.
+#: The target's table height: the checkpoint's `max_position_embeddings`. A cell's
+#: `max_positions` overrides it.
 MAX_POSITIONS = 262144
 SENTINEL = 0x3C3C
 
 
-def _cos_sin() -> torch.Tensor:
+def _cos_sin(max_positions: int = MAX_POSITIONS) -> torch.Tensor:
     """The target's `[max_positions, 2 * pairs]` float32 cos|sin table."""
     exponent = torch.arange(0, ROTARY_DIM, 2, dtype=torch.float64, device=DEV)
     inv_freq = (1.0 / (THETA ** (exponent / ROTARY_DIM))).to(torch.float32)
-    positions = torch.arange(MAX_POSITIONS, dtype=torch.float32, device=DEV)
+    positions = torch.arange(max_positions, dtype=torch.float32, device=DEV)
     angles = positions[:, None] * inv_freq[None, :]
     return torch.cat([torch.cos(angles), torch.sin(angles)], dim=1).contiguous()
+
+
+def _coordinates(kind, p: torch.Tensor, r: int):
+    """`(t, h, w)` at positions `p` of request `r`, by the cell's `coordinates`.
+
+    None: three distinct synthetic coordinates. `"text"`: `t = h = w = p`, a text prompt's mRoPE
+    ids. `("image", prefix, grid_h, grid_w)`: the rope index of Qwen2/3-VL's `get_rope_index`
+    for `prefix` text tokens, one image of `grid_h x grid_w` merged patches, then text: an image
+    token at `k` into the grid is `(prefix, prefix + k // grid_w, prefix + k % grid_w)`, and the
+    text after it resumes at `prefix + max(grid_h, grid_w)`.
+    """
+    if kind is None:
+        return p, (3 * p + 5 * r) % 500, (5 * p + 11 * r) % 500
+    if kind == "text":
+        return p, p, p
+    _, prefix, grid_h, grid_w = kind
+    t, h, w = p.clone(), p.clone(), p.clone()
+    k = p - prefix
+    image = (k >= 0) & (k < grid_h * grid_w)
+    t[image] = prefix
+    h[image] = prefix + k[image] // grid_w
+    w[image] = prefix + k[image] % grid_w
+    after = k >= grid_h * grid_w
+    resumed = prefix + max(grid_h, grid_w) + k[after] - grid_h * grid_w
+    t[after], h[after], w[after] = resumed, resumed, resumed
+    return t, h, w
 
 
 def _build(spec, seed: int):
@@ -109,7 +163,7 @@ def _build(spec, seed: int):
         table[r, :cols] = order[used : used + cols]
         used += cols
         p = torch.arange(cols * tpb).view(cols, tpb)
-        coords = (p, (3 * p + 5 * r) % 500, (5 * p + 11 * r) % 500)
+        coords = _coordinates(spec.get("coordinates"), p, r)
         position_cache[table[r, :cols].long()] = torch.stack(coords, dim=-1).to(torch.int32)
     assert used <= pages and len(segments) <= slots, "pool or table too small for the batch"
     k_norm_weight = (torch.randn(head_dim, generator=gen) * 0.1).to(torch.bfloat16)
@@ -163,7 +217,7 @@ def _build(spec, seed: int):
         index_cache=index_cache,
         position_cache=position_cache,
         k_norm_weight=k_norm_weight.to(DEV),
-        cos_sin=_cos_sin(),
+        cos_sin=_cos_sin(spec.get("max_positions", MAX_POSITIONS)),
         eps=spec["eps"],
         tokens_per_block=tpb,
         compress_ratio=spec["compress_ratio"],
@@ -188,7 +242,101 @@ def _top_anchor_page(args) -> int:
     return int(pages.max())
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: qwen4_35b_a3b_bf16's index geometry, from its text_config: index head 128 (`indexer_head_dim`),
+#: rotary width 64 (`partial_rotary_factor` 0.25 of `head_dim` 256: 32 cos|sin pairs),
+#: `indexer_compress_ratio` 4, `rms_norm_eps` 1e-6, `rope_theta` 1e7, interleaved
+#: `mrope_section` [11, 11, 10] (the built-in passes it: `QSAIndexer._fused_rope_inputs`), a
+#: cos|sin table `max_position_embeddings` 1048576 rows tall. `qsa_block_table` is
+#: `[max_batch_size 64, max_blocks_per_seq 164]` at max_seq_len 5120.
+QWEN4_35B_A3B_BF16 = dict(
+    head_dim=128,
+    tokens_per_block=32,
+    slots=64,
+    width=164,
+    compress_ratio=4,
+    eps=1e-6,
+    mrope_section=(11, 11, 10),
+    max_positions=1 << 20,
+    logical_dtype=torch.int64,
+    request_dtype=torch.int32,
+    layout="coalesced",
+)
+
+#: The stock `Qwen4ExpHybridCacheManager`'s index views at the gates' options and logged device
+#: quotas (core 150.14 GiB, MTP trunk 135.07 GiB, MTP draft 13.22 GiB): the trunk's 10 attention
+#: layers share each slot, layer 3 + 4k at `k x 4096` elements (`[pages, 32, 1, 128]`, page
+#: stride 40960); the draft manager's one layer is contiguous. The position plane is its own
+#: contiguous `[pages, 32, 3]` int32 pool in both.
+QWEN4_35B_A3B_BF16_INDEX_ROLES = 10
+QWEN4_35B_A3B_BF16_CORE_PAGES = 138393
+QWEN4_35B_A3B_BF16_MTP_PAGES = 123033
+QWEN4_35B_A3B_BF16_DRAFT_PAGES = 191488
+
+
+def _qwen4_35b(segments, pages, ordinal, coordinates="text", roles=10, **overrides) -> dict:
+    """qwen4_35b_a3b_bf16's call over one of its index pools: layer ordinal `ordinal` of `roles`."""
+    return {
+        **QWEN4_35B_A3B_BF16,
+        "segments": segments,
+        "pages": pages,
+        "roles": roles,
+        "ordinal": ordinal,
+        "coordinates": coordinates,
+        **overrides,
+    }
+
+
+#: The calls each target makes, by target directory under `models/`. Rows are bounded by the
+#: gates' engine arguments: max_batch_size 64, max_num_tokens 8192, max_seq_len 5120 and MTP
+#: depth up to 3 (positions to 5123). Trunk-pool cells put request 0's last page at the pool's
+#: top, past 2^31 elements of its base.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1": (
+        Cell(
+            why="qwen4_35b mRoPE text prefill 8192 rows (5120 + 3072 from 0), core pool, layer 39",
+            spec=_qwen4_35b(
+                ((0, 5120), (0, 3072)),
+                QWEN4_35B_A3B_BF16_CORE_PAGES,
+                9,
+                top_page=True,
+                rounding_flips=2,
+            ),
+        ),
+        Cell(
+            why="qwen4_35b mRoPE image prefill 2048 rows: 15 text, a 42 x 48 grid, 17 text, mtp",
+            spec=_qwen4_35b(
+                ((0, 2048),),
+                QWEN4_35B_A3B_BF16_MTP_PAGES,
+                0,
+                coordinates=("image", 15, 42, 48),
+                top_page=True,
+                rounding_flips=1,
+            ),
+        ),
+        Cell(
+            why="qwen4_35b mRoPE text decode 1 row at 5119 (an anchor), core pool, 64 seats",
+            spec=_qwen4_35b(((5119, 1),), QWEN4_35B_A3B_BF16_CORE_PAGES, 5, top_page=True),
+        ),
+        Cell(
+            why="qwen4_35b mRoPE text 64 rows to 5119 over the MTP draft manager's own pool",
+            spec=_qwen4_35b(_decode(64, 5119), QWEN4_35B_A3B_BF16_DRAFT_PAGES, 0, roles=1),
+        ),
+        Cell(
+            why="qwen4_35b mRoPE text MTP3 verify 64 x 4 = 256 rows to 5123, mtp pool, layer 39",
+            spec=_qwen4_35b(
+                tuple((r * (5124 - 4) // 63, 4) for r in range(64)),
+                QWEN4_35B_A3B_BF16_MTP_PAGES,
+                9,
+                top_page=True,
+            ),
+        ),
+    ),
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:56] for c in CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811
     certifying(op)
     args, extras = _build(cell.spec, seed=zlib.crc32(cell.why.encode()))
@@ -229,21 +377,28 @@ _MTP7_32 = next(c.spec for c in op.CELLS if c.why.startswith("decode MTP7: 32 re
 _MTP7_BATCH = {key: _MTP7_32[key] for key in ("segments", "pages", "slots", "rounding_flips")}
 
 
-#: The 128-request decode over the default target's tep4 pool, at its cell's seed.
-_DECODE_128 = next(c for c in op.CELLS if c.why.startswith("tep4 decode: 128 requests"))
+#: Captured batches driven at their cell's pool and seed: the 128-request decode over the default
+#: target's tep4 pool, and qwen4_35b_a3b_bf16's 64-request MTP3 verify (mRoPE) over its MTP pool.
+_GRAPH_CELLS = {
+    "tep4_decode_128": next(c for c in op.CELLS if c.why.startswith("tep4 decode: 128 requests")),
+    "qwen4_35b_mtp3_256": next(
+        c for c in CELLS if c.why.startswith("qwen4_35b mRoPE text MTP3 verify 64 x 4")
+    ),
+}
 
 
-@pytest.mark.parametrize("batch", ["mtp7_32", "tep4_decode_128"])
+@pytest.mark.parametrize("batch", ["mtp7_32", *_GRAPH_CELLS])
 def test_cuda_graph_capture_and_replay(batch) -> None:
     """The launch grid is fixed by the row count, so it captures and replays: 32 MTP7
-    verify blocks, and 128 decode rows over the default target's coalesced tep4 pool, the
-    decode target's captured batches."""
+    verify blocks, 128 decode rows over the default target's coalesced tep4 pool, and
+    qwen4_35b_a3b_bf16's 64 x 4 MTP3 verify rows under mRoPE, the decode targets' captured
+    batches."""
     if batch == "mtp7_32":
         args, flips = _scene(seed=16, **_MTP7_BATCH), _MTP7_BATCH["rounding_flips"]
     else:
-        spec = _DECODE_128.spec
-        args = _build(spec, seed=zlib.crc32(_DECODE_128.why.encode()))[0]
-        flips = spec.get("rounding_flips", 0)
+        cell = _GRAPH_CELLS[batch]
+        args = _build(cell.spec, seed=zlib.crc32(cell.why.encode()))[0]
+        flips = cell.spec.get("rounding_flips", 0)
     cache = args["index_cache"]
     before = cache.clone()
     ref = op.reference(**args)
@@ -264,6 +419,49 @@ def test_cuda_graph_capture_and_replay(batch) -> None:
         graph.replay()
         torch.cuda.synchronize()
         _compare(cache, ref, flips)
+
+
+#: qwen4_35b_a3b_bf16's image prefill cell: its prompt and grid.
+_IMAGE = next(c for c in CELLS if c.why.startswith("qwen4_35b mRoPE image prefill"))
+
+
+def test_image_coordinates_need_the_mrope_section() -> None:
+    """Wrong-variant control for the mRoPE cells: the image prefill rotated with coordinate 0
+    alone (`mrope_section=None`, the NVFP4 target's form) against the interleaved (11, 11, 10).
+
+    Kernel against kernel, so the only difference is the section. An anchor whose group starts
+    on text (`t = h = w`), or on the grid's first token (`h = w = t`), is the same bit for bit:
+    text reduces mRoPE to plain RoPE exactly. Every other image anchor rotates its 11 `h` pairs
+    or its 10 `w` pairs (or both) by a coordinate that is not `t`, and differs. Measured on
+    this scene: 504 of the 512 anchors differ, the largest element by 6.5.
+    """
+    _, prefix, grid_h, grid_w = _IMAGE.spec["coordinates"]
+    # The cell's prompt and coordinates over a small contiguous pool: the section, not the pool,
+    # is under test.
+    spec = {**_IMAGE.spec, "layout": "plain", "pages": 72, "top_page": False}
+    args, _ = _build(spec, seed=zlib.crc32(b"qwen4_35b image control"))
+    cache = args["index_cache"]
+    before = cache.clone()
+    with_section = op(**args).clone()
+    cache.copy_(before)
+    without = op(**dict(args, mrope_section=None))
+
+    logical = args["logical_positions"].long()
+    anchors = logical[(logical + 1) % spec["compress_ratio"] == 0]
+    tpb = spec["tokens_per_block"]
+    pages = args["block_table"][0].long()[anchors // tpb]
+    a = with_section[pages, anchors % tpb].view(torch.int16)
+    b = without[pages, anchors % tpb].view(torch.int16)
+    differs = (a != b).flatten(1).any(-1).cpu()
+
+    k = anchors.cpu() - (spec["compress_ratio"] - 1) - prefix  # each group's first member
+    expected = (k > 0) & (k < grid_h * grid_w)
+    assert torch.equal(differs, expected), (
+        f"{int(differs.sum())} anchors differ; {int(expected.sum())} start on an image token "
+        "whose h or w is not its t"
+    )
+    error = (with_section.float() - without.float()).abs().max().item()
+    assert error > 0.25, f"the coordinate-0 form was expected to move image anchors; {error}"
 
 
 def _strided(tensor: torch.Tensor, dim: int) -> torch.Tensor:

@@ -26,6 +26,12 @@ reserved virtual range with memory mapped under the touched slots only (`_Sparse
 The reference and the twin run on a dense copy of those slots, and every byte of their
 pages outside the cell's sub-pages is checked unchanged.
 
+A cell with `replay_slots` keeps the history where the stock manager keeps it under MTP
+when it gives the replay a slot space of its own: every row a replay slot besides its state
+slot (`replay_indices`), the history a page of `history_layers` layers a replay slot, and
+`prev_num_accepted_tokens` / `cache_buf_idx` two columns of one int32 row per replay slot.
+The history page's other layers are checked unchanged too.
+
 Beyond the cells: a reference with the key heads reversed that the output gate must
 refuse, CUDA-graph replay against the same steps run eagerly, and the `state_indices`
 length guard.
@@ -40,6 +46,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.fused_recurrent_gated_delta_rule_cached_replay_update import (  # noqa: E501
     ALL_LAYER_COMMIT_MIN_BATCH,
     HEAD_K_DIM,
@@ -67,6 +74,7 @@ from tensorrt_llm._torch.modules.mamba.replay_metadata import (
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import ULP, certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), (
@@ -79,10 +87,93 @@ W = PACKED_QKV_WIDTH
 HIST = HISTORY_SIZE
 BF16_ULP = ULP[torch.bfloat16]
 
-#: This checkpoint's 36 GDN layers of `linear_attn.A_log` / `linear_attn.dt_bias`
-#: (bf16, 48 each): mean, standard deviation, range.
+#: The default target's checkpoint's 36 GDN layers of `linear_attn.A_log` /
+#: `linear_attn.dt_bias` (bf16, 48 each): mean, standard deviation, range.
 A_LOG_STATS = (1.006, 1.487, (-7.125, 5.0625))
 DT_BIAS_STATS = (-4.411, 1.732, (-11.4375, 2.53125))
+#: qwen4_35b_a3b_bf16's 30 GDN layers of the same (bf16, 32 each).
+Q35_A_LOG_STATS = (0.515, 1.667, (-5.34375, 5.46875))
+Q35_DT_BIAS_STATS = (-4.222, 2.337, (-10.5, 5.78125))
+#: A cell's `gating`: whose statistics its A_log / dt_bias are drawn around.
+_GATING = {
+    "qwen3_8": (A_LOG_STATS, DT_BIAS_STATS),
+    "qwen4_35b": (Q35_A_LOG_STATS, Q35_DT_BIAS_STATS),
+}
+
+#: qwen4_35b_a3b_bf16 at tp1: 16 key / 32 value heads of 128 (HV = 2H), 30 GDN layers.
+Q35_K_HEADS, Q35_V_HEADS, Q35_GDN_LAYERS = 16, 32, 30
+#: Recurrent-state slots of its MTP engine at the gates' settings (max_batch_size 64,
+#: max_seq_len 5120, max_num_tokens 8192): the gate log's final "PLE state views bound to V2
+#: lifecycle buffers ... conv [1577, 8192, 9]" -- the PLE and GDN states share one slot space.
+#: The slot stride is 30 layers' `[32, 128, 128]` states, so the top slot sits 2.5e10
+#: elements past the page's base.
+Q35_MTP_SLOTS = 1577
+#: Under MTP (depth 1 and 3 alike) the stock `Qwen4ExpHybridCacheManager` gives the replay
+#: history a slot space of its own (`replay_layer_group_id` 2, "a fixed capacity of 136
+#: slots" at max_batch_size 64), a 30-layer history page a replay slot, and the
+#: bookkeeping one int32 row of 4 a replay slot (`prev_num_accepted_tokens` column 0,
+#: `cache_buf_idx` column 1); it keeps no `old_dA_cumsum`, so `old_beta` is None.
+Q35_REPLAY_SLOTS, Q35_REPLAY_META_STRIDE = 136, 4
+
+
+def _q35_cell(why, path, n, t, **spec) -> Cell:
+    """qwen4_35b_a3b_bf16's verify call: its heads over its MTP engine's bf16 state page and
+    its manager's replay slots, history page and bookkeeping rows."""
+    return Cell(
+        why=f"qwen4_35b {why}",
+        spec=dict(
+            path=path,
+            n=n,
+            t=t,
+            state_dtype=torch.bfloat16,
+            H=Q35_K_HEADS,
+            HV=Q35_V_HEADS,
+            history_size=HIST,
+            slots=Q35_MTP_SLOTS,
+            page_layers=Q35_GDN_LAYERS,
+            replay_slots=Q35_REPLAY_SLOTS,
+            history_layers=Q35_GDN_LAYERS,
+            meta_stride=Q35_REPLAY_META_STRIDE,
+            gating="qwen4_35b",
+            **spec,
+        ),
+    )
+
+
+#: The calls each target makes beyond the entry's own cells, by target directory. At HV = 2H
+#: the launcher picks its fine-grained value tile while N * HV <= 256 and T = 4 (or T = 2 at
+#: N * HV <= 64), 2 warps: BV = 16 at N <= 2, 32 at N = 3, 4, 64 at N = 5..8; otherwise one
+#: 128-wide tile, 4 warps. From N = 16 the call is partitioned (the all-layer commit).
+#: Rows are bounded by max_batch_size 64; T = max_draft_len + 1 = 2 (mtp) or 4 (mtp3).
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1": (
+        _q35_cell("small n=1 T=2: mtp, the BV=16 fine tile", "small", 1, 2, steps=8),
+        _q35_cell("small n=1 T=4: mtp3, the BV=16 fine tile", "small", 1, 4, steps=8),
+        _q35_cell("small n=4 T=4: the BV=32 fine tile", "small", 4, 4, steps=6),
+        _q35_cell("small n=8 T=2: BV=128 with the in-kernel commit", "small", 8, 2, steps=6),
+        _q35_cell(
+            "small n=8 T=4 dup: rows 5..7 share one padding slot, BV=64",
+            "small",
+            8,
+            4,
+            dup=(5, 6, 7),
+            steps=6,
+        ),
+        _q35_cell(
+            "all_layer n=16 T=4: the smallest partitioned batch", "all_layer", 16, 4, steps=6
+        ),
+        _q35_cell("all_layer n=64 T=2: mtp at max_batch_size", "all_layer", 64, 2, steps=5),
+        _q35_cell(
+            "all_layer n=64 T=4: mtp3 at max_batch_size, the largest verify",
+            "all_layer",
+            64,
+            4,
+            steps=4,
+        ),
+    ),
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
 
 #: Element gate of the bf16 members, in bf16 ulps of the block they belong to.
 _ELEMENT_ULPS = 4.0
@@ -177,11 +268,12 @@ def _seed(why):
     return zlib.crc32(why.encode())
 
 
-def _gating(gen, layers, hv=HV):
-    """Per-layer A_log / dt_bias drawn around the checkpoint's own statistics;
+def _gating(gen, layers, hv=HV, checkpoint="qwen3_8"):
+    """Per-layer A_log / dt_bias drawn around `checkpoint`'s own statistics;
     head 0 pinned to the corner that forgets everything every token
-    (g ~ -400), head 1 to the one that hardly decays (g ~ -1e-8)."""
-    (a_mean, a_std, a_range), (d_mean, d_std, d_range) = A_LOG_STATS, DT_BIAS_STATS
+    (g ~ -400 on the default target's, ~ -1400 on qwen4_35b's), head 1 to the
+    one that hardly decays (g ~ -1e-8, ~ -1e-7)."""
+    (a_mean, a_std, a_range), (d_mean, d_std, d_range) = _GATING[checkpoint]
     a_log = torch.randn(layers, hv, generator=gen, device=DEV) * a_std + a_mean
     dt_bias = torch.randn(layers, hv, generator=gen, device=DEV) * d_std + d_mean
     a_log, dt_bias = a_log.clamp(*a_range), dt_bias.clamp(*d_range)
@@ -340,6 +432,9 @@ class _Bench:
     With `exact=True` it also carries the exact twin (see the module docstring).
     Over an engine page (`page_layers`) the reference and the twin see a dense copy
     of the touched slots: `idx` the slots in order, `position` a slot's row in it.
+    With `replay_slots` the history, its bookkeeping and the twin's history are
+    addressed by the rows' replay slots (`live_replay` for the live rows) and are
+    handed to the reference whole.
     """
 
     def __init__(self, spec, seed, exact=True):
@@ -356,6 +451,9 @@ class _Bench:
         n, t, L, S = self.n, self.t, self.layers, self.slots
         h, hv = self.h, self.hv
         page_layers = spec.get("page_layers")
+        # The history's slot space: the manager's replay slots, else the state slots.
+        self.replay = "replay_slots" in spec
+        R = self.hist_slots = spec.get("replay_slots", S)
 
         if page_layers:
             chosen = torch.tensor(_scattered(n, S))
@@ -365,14 +463,25 @@ class _Bench:
         else:
             chosen = torch.randperm(S, generator=self.cpu)[:n]
         chosen = chosen.to(torch.int32)
+        # Replay slots on both ends of their space too, in the other order: no row's replay
+        # slot is its state slot by construction, and a mix-up reads past the history.
+        replay = (
+            torch.tensor(_scattered(n, R)[::-1], dtype=torch.int32) if self.replay else None
+        )
         live_rows = torch.ones(n, dtype=torch.bool)
         dup = tuple(spec.get("dup", ()))
         if dup:
             chosen[list(dup)] = int(chosen[dup[0]])
+            if replay is not None:
+                replay[list(dup)] = int(replay[dup[0]])
             # The padding rows' shared slot is nobody's state: the bookkeeping never names it.
             live_rows[list(dup)] = False
         self.state_indices = chosen.to(DEV)
         self.live = self.state_indices[live_rows.to(DEV)].clone()
+        self.replay_indices = None if replay is None else replay.to(DEV)
+        self.live_replay = (
+            self.live if replay is None else self.replay_indices[live_rows.to(DEV)].clone()
+        )
 
         state_dtype = spec.get("state_dtype", torch.float32)
         self.page = self.idx = self.position = None
@@ -389,28 +498,55 @@ class _Bench:
             self.backing = (self._randn(S, L, hv, V, K) * 0.5).to(state_dtype)
             self.pool = [self.backing[:, i] for i in range(L)]
             self.layer_stride, self.slot_stride = self.backing.stride(1), self.backing.stride(0)
-        self.old_x = torch.zeros(L, S, 2, HIST, hv, V, device=DEV, dtype=torch.bfloat16)
-        self.old_B = torch.zeros(L, S, 2, HIST, h, K, device=DEV, dtype=torch.bfloat16)
-        self.old_dt = torch.zeros(L, S, 2, hv, HIST, device=DEV)
-        self.old_dA = self._randn(L, S, 2, hv, HIST)  # handed over as old_beta; never read
-        self.pnat = torch.zeros(S, dtype=torch.int32, device=DEV)
-        self.buf = torch.zeros(S, dtype=torch.int32, device=DEV)
-        self.a_log, self.dt_bias = _gating(self.gen, L, hv)
+        history_layers = spec.get("history_layers")
+        self.history_page = self.history_before = None
+        if history_layers:
+            # [replay slots, layers, 2, ...]: the cell's layers are the page's top sub-pages,
+            # the rest hold noise that must stay as it is.
+            pages = (
+                torch.empty(R, history_layers, 2, HIST, hv, V, device=DEV, dtype=torch.bfloat16),
+                torch.empty(R, history_layers, 2, HIST, h, K, device=DEV, dtype=torch.bfloat16),
+                torch.empty(R, history_layers, 2, hv, HIST, device=DEV),
+            )
+            below = history_layers - L
+            for page in pages:
+                page.normal_(0.0, 1.0, generator=self.gen)
+            self.history_page = pages
+            self.history_before = tuple(page[:, :below].clone() for page in pages)
+            self.old_x, self.old_B, self.old_dt = (
+                page[:, below:].transpose(0, 1) for page in pages
+            )
+            for history in (self.old_x, self.old_B, self.old_dt):
+                history.zero_()
+        else:
+            self.old_x = torch.zeros(L, R, 2, HIST, hv, V, device=DEV, dtype=torch.bfloat16)
+            self.old_B = torch.zeros(L, R, 2, HIST, h, K, device=DEV, dtype=torch.bfloat16)
+            self.old_dt = torch.zeros(L, R, 2, hv, HIST, device=DEV)
+        # Handed over as old_beta and never read; a manager with replay slots keeps none.
+        self.old_dA = None if self.replay else self._randn(L, S, 2, hv, HIST)
+        meta_stride = spec.get("meta_stride")
+        if meta_stride:
+            rows = torch.zeros(R, meta_stride, dtype=torch.int32, device=DEV)
+            self.pnat, self.buf = rows[:, 0], rows[:, 1]
+        else:
+            self.pnat = torch.zeros(R, dtype=torch.int32, device=DEV)
+            self.buf = torch.zeros(R, dtype=torch.int32, device=DEV)
+        self.a_log, self.dt_bias = _gating(self.gen, L, hv, spec.get("gating", "qwen3_8"))
         if spec.get("start", "warm") == "warm":
-            self.old_x.copy_(self._randn(L, S, 2, HIST, hv, V) * 0.5)
-            self.old_B.copy_(_unit(self._randn(L, S, 2, HIST, h, K)))
-            raw_a = self._randn(L, S, 2, hv, HIST)
+            self.old_x.copy_(self._randn(L, R, 2, HIST, hv, V) * 0.5)
+            self.old_B.copy_(_unit(self._randn(L, R, 2, HIST, h, K)))
+            raw_a = self._randn(L, R, 2, hv, HIST)
             g = -torch.exp(self.a_log)[:, None, None, :, None] * F.softplus(
                 raw_a + self.dt_bias[:, None, None, :, None]
             )
             self.old_dt.copy_(g.cumsum(-1))
-            pnat = torch.randint(0, HIST + 1, (S,), generator=self.cpu, dtype=torch.int32)
-            live = self.live.long().cpu()
+            pnat = torch.randint(0, HIST + 1, (R,), generator=self.cpu, dtype=torch.int32)
+            live = self.live_replay.long().cpu()
             pnat[live[0]] = HIST  # a wrap at step 0
             if live.numel() > 1:
                 pnat[live[1]] = 0  # an append at step 0
             self.pnat.copy_(pnat)
-            self.buf.copy_(torch.randint(0, 2, (S,), generator=self.cpu, dtype=torch.int32))
+            self.buf.copy_(torch.randint(0, 2, (R,), generator=self.cpu, dtype=torch.int32))
         self.meta = ReplayStateUpdateMetadata(self.pnat, self.buf, t, HIST)
         self.work_items = self.n_writes = None
         if self.path == "all_layer":
@@ -421,15 +557,15 @@ class _Bench:
         if exact:
             self.depth = HIST + (self.steps + 1) * t
             self.x_pool = [self.compact(p).clone() for p in self.pool]
-            rows = self.x_pool[0].shape[0]
+            rows = R if self.replay else self.x_pool[0].shape[0]
             self.x_u = torch.zeros(L, rows, 1, self.depth, hv, V, device=DEV)
             self.x_k = torch.zeros(L, rows, 1, self.depth, h, K, device=DEV)
             self.x_G = torch.zeros(L, rows, 1, hv, self.depth, device=DEV)
-            self.x_pnat = self.compact(self.pnat).clone()
+            self.x_pnat = self.hist_compact(self.pnat).clone()
             self.x_buf = torch.zeros_like(self.x_pnat)
-            for s in self.live.tolist():
+            for s in self.live_replay.tolist():
                 p, b = int(self.pnat[s]), int(self.buf[s])
-                c = s if self.position is None else int(self.position[s])
+                c = s if self.replay or self.position is None else int(self.position[s])
                 self.x_u[:, c, 0, :p] = self.old_x[:, s, b, :p].float()
                 self.x_k[:, c, 0, :p] = self.old_B[:, s, b, :p].float()
                 self.x_G[:, c, 0, :, :p] = self.old_dt[:, s, b, :, :p]
@@ -448,6 +584,26 @@ class _Bench:
             return slots
         renamed = torch.where(slots >= 0, self.position[slots.long().clamp(min=0)], -1)
         return renamed.to(slots.dtype)
+
+    def hist_compact(self, per_slot: torch.Tensor) -> torch.Tensor:
+        """A per-history-slot tensor as the reference sees it: whole over replay slots."""
+        return per_slot if self.replay else self.compact(per_slot)
+
+    def hist_index(self, slots: torch.Tensor) -> torch.Tensor:
+        """History slot ids as rows of `hist_compact`'s output."""
+        return slots if self.replay else self.compact_indices(slots)
+
+    def assert_history_rest_unchanged(self) -> None:
+        """The history page's layers below the cell's are what they were."""
+        if self.history_page is None:
+            return
+        below = self.history_before[0].shape[1]
+        for name, page, before in zip(
+            ("old_u", "old_k", "old_G"), self.history_page, self.history_before
+        ):
+            assert torch.equal(page[:, :below], before), (
+                f"{name}: the history page was written outside the cell's sub-pages"
+            )
 
     def close(self) -> None:
         if self.page is not None:
@@ -479,7 +635,7 @@ class _Bench:
             old_u=self.old_x[layer],
             old_k=self.old_B[layer],
             old_G=self.old_dt[layer],
-            old_beta=self.old_dA[layer],
+            old_beta=None if self.old_dA is None else self.old_dA[layer],
             cache_buf_idx=self.buf,
             prev_num_accepted_tokens=self.pnat,
             history_size=HIST,
@@ -493,22 +649,25 @@ class _Bench:
             packed_qkv=act["packed"],
             use_all_layer_commit=self.path == "all_layer",
             output=None,
+            replay_indices=self.replay_indices,
         )
 
     def reference(self, kw):
         """The entry's `reference` on a call's arguments, every per-slot buffer through
-        `compact`: the touched slots' rows, the rows' slots renumbered into them."""
+        `compact`: the touched slots' rows, the rows' slots renumbered into them. Over
+        replay slots the history and its bookkeeping are handed over whole."""
         if self.idx is None:
             return op.reference(**kw)
-        per_slot = (
-            "ssm_states",
-            "old_u",
-            "old_k",
-            "old_G",
-            "old_beta",
-            "cache_buf_idx",
-            "prev_num_accepted_tokens",
-        )
+        per_slot = ("ssm_states",)
+        if not self.replay:
+            per_slot += (
+                "old_u",
+                "old_k",
+                "old_G",
+                "old_beta",
+                "cache_buf_idx",
+                "prev_num_accepted_tokens",
+            )
         compact = {name: self.compact(kw[name]) for name in per_slot}
         return op.reference(
             **dict(kw, **compact, state_indices=self.compact_indices(kw["state_indices"]))
@@ -541,8 +700,10 @@ class _Bench:
         return self.pool[layer], self.old_x[layer], self.old_B[layer], self.old_dt[layer]
 
     def observed(self, layer):
-        """`state(layer)` through `compact`, as `reference`'s results are laid out."""
-        return tuple(self.compact(x) for x in self.state(layer))
+        """`state(layer)` as `reference`'s results are laid out: the pool through `compact`,
+        the history through `hist_compact`."""
+        pool, *history = self.state(layer)
+        return (self.compact(pool), *(self.hist_compact(x) for x in history))
 
     def unwritten(self, wrapped):
         """Rows of `observed`'s pool the call must leave as they were: all of them on the
@@ -557,7 +718,14 @@ class _Bench:
         if self.path == "all_layer":
             self.work_items.zero_()
             _build_replay_work_items_triton(
-                self.live, self.pnat, self.buf, self.work_items, self.n_writes, self.t, HIST
+                self.live,
+                self.pnat,
+                self.buf,
+                self.work_items,
+                self.n_writes,
+                self.t,
+                HIST,
+                replay_indices=self.live_replay if self.replay else None,
             )
 
     def commit(self):
@@ -585,38 +753,51 @@ class _Bench:
         return torch.randint(1, self.t + 1, (rows,), generator=self.cpu, dtype=torch.int32).to(DEV)
 
     def accept(self, accepted):
-        _advance_replay_state(self.meta, self.live, accepted)
+        _advance_replay_state(self.meta, self.live_replay, accepted)
         if self.exact:
-            self.x_pnat[self.compact_indices(self.live).long()] += accepted
+            self.x_pnat[self.hist_index(self.live_replay).long()] += accepted
 
     def writes(self):
         """Where this step's calls append, by the documented rule, which slots wrap, and how
-        many append exactly up to the history's end: `[slots, 2, HIST]` mask, wrapping slot
-        ids, the `pnat + t == HIST` count."""
-        s = self.live.long()
-        p, b = self.pnat[s].long(), self.buf[s].long()
+        many append exactly up to the history's end: `[history slots, 2, HIST]` mask, the
+        wrapping rows' state slot ids, the `pnat + t == HIST` count."""
+        r = self.live_replay.long()
+        p, b = self.pnat[r].long(), self.buf[r].long()
         wrap = p + self.t > HIST
         half, start = torch.where(wrap, 1 - b, b), torch.where(wrap, 0, p)
-        mask = torch.zeros(self.slots, 2, HIST, dtype=torch.bool, device=DEV)
+        mask = torch.zeros(self.hist_slots, 2, HIST, dtype=torch.bool, device=DEV)
         for t in range(self.t):
-            mask[s, half, start + t] = True
-        return mask, s[wrap], int((p + self.t == HIST).sum())
+            mask[r, half, start + t] = True
+        return mask, self.live.long()[wrap], int((p + self.t == HIST).sum())
 
 
 def _check_duplicate_padding_slot(cell) -> None:
     """The last rows of a batch share one slot, as CUDA-graph padding repeats the manager's
     dummy slot: the rows on unique slots, and every slot but the shared one, are held to
     the reference run on those rows alone -- the padding rows change nothing about them.
-    The shared slot's state and the padding rows' outputs are unspecified."""
+    The shared slot's state and the padding rows' outputs are unspecified. With replay slots
+    the padding rows share one replay slot as well, and its history is unspecified too."""
     bench = _Bench(cell.spec, seed=_seed(cell.why), exact=False)
+    try:
+        _drive_duplicate_padding_slot(cell, bench)
+    finally:
+        bench.close()
+
+
+def _drive_duplicate_padding_slot(cell, bench) -> None:
     dup = cell.spec["dup"]
     unique = bench.n - len(dup)
     assert dup == tuple(range(unique, bench.n)), "the padding rows trail the batch"
-    shared = int(bench.state_indices[unique])
-    assert (bench.state_indices[unique:] == shared).all()
-    assert shared not in bench.live.tolist()
-    others = torch.ones(bench.slots, dtype=torch.bool, device=DEV)
-    others[shared] = False
+    shared = bench.state_indices[unique:]
+    assert (shared == shared[0]).all() and int(shared[0]) not in bench.live.tolist()
+    shared_history = shared if bench.replay_indices is None else bench.replay_indices[unique:]
+    assert (shared_history == shared_history[0]).all()
+    assert int(shared_history[0]) not in bench.live_replay.tolist()
+    pool_rows, history_rows = (x.shape[0] for x in bench.observed(0)[:2])
+    others = torch.ones(pool_rows, dtype=torch.bool, device=DEV)
+    others[bench.compact_indices(shared).long()] = False
+    others_history = torch.ones(history_rows, dtype=torch.bool, device=DEV)
+    others_history[bench.hist_index(shared_history).long()] = False
     for _ in range(bench.steps):
         for layer in range(bench.layers):
             act = bench.inputs()
@@ -630,18 +811,24 @@ def _check_duplicate_padding_slot(cell) -> None:
                 beta=kw["beta"][:unique],
                 state_indices=kw["state_indices"][:unique],
                 packed_qkv=act["packed"][: unique * bench.t],
+                replay_indices=(
+                    None if bench.replay_indices is None else kw["replay_indices"][:unique]
+                ),
             )
-            ref = op.reference(**alone)
+            ref = bench.reference(alone)
             got = op(**kw)
-            pool, u, k, G = bench.state(layer)
+            pool, u, k, G = bench.observed(layer)
             _compare(
-                (got[:unique], pool[others], u[others], k[others], G[others]),
-                (ref[0], *(x[others] for x in ref[1:])),
+                (got[:unique], pool[others], *(x[others_history] for x in (u, k, G))),
+                (ref[0], ref[1][others], *(x[others_history] for x in ref[2:])),
             )
+        if bench.page is not None:
+            bench.page.assert_rest_unchanged()
+        bench.assert_history_rest_unchanged()
         bench.accept(bench.draw_acceptance())
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
     certifying(op)
     _MEASURED.clear()
@@ -673,7 +860,7 @@ def _drive_cell(cell, bench) -> None:
                 u=u.clone(),
                 k=k.clone(),
                 G=G.clone(),
-                old_beta=bench.old_dA[layer].clone(),
+                old_beta=None if bench.old_dA is None else bench.old_dA[layer].clone(),
             )
             ref = bench.reference(kw)
             exact = op.reference(**bench.exact_kwargs(layer, kw))
@@ -686,7 +873,10 @@ def _drive_cell(cell, bench) -> None:
             _compare((got, *bench.observed(layer)), ref)
             # The locks: in place, and nothing outside the documented writes.
             _, u, k, G = bench.state(layer)
-            assert torch.equal(bench.old_dA[layer], before["old_beta"]), "old_beta is never written"
+            if bench.old_dA is not None:
+                assert torch.equal(bench.old_dA[layer], before["old_beta"]), (
+                    "old_beta is never written"
+                )
             assert torch.equal(u[~mask], before["u"][~mask]), "old_u written outside the append"
             assert torch.equal(k[~mask], before["k"][~mask]), "old_k written outside the append"
             Gt, Gt0 = G.transpose(-1, -2), before["G"].transpose(-1, -2)
@@ -706,6 +896,7 @@ def _drive_cell(cell, bench) -> None:
             _compare((got, None, None, None, None), (exact[0], None, None, None, None))
         if bench.page is not None:
             bench.page.assert_rest_unchanged()
+        bench.assert_history_rest_unchanged()
         bench.accept(bench.draw_acceptance())
     assert wraps > 0 and appends > 0, (
         f"the cell never wrapped or never appended ({wraps}, {appends})"
@@ -718,17 +909,29 @@ def _drive_cell(cell, bench) -> None:
         )
 
 
-def test_the_band_refuses_a_wrong_head_pairing() -> None:
-    """The output gate is wider than torch's per-element default near a block's small
-    elements, so it has to refuse a plausible wrong answer. At a tp4/tep4 rank's 4 / 12
-    heads value head `hv` reads key head `hv // 3`; the same call's reference with the
-    key heads reversed (value heads 0..2 on key head 3) must fall outside it, by a margin
-    printed with the passing reference's."""
-    cell = next(
+#: The widest verify of each grouping the band is held to: a tp4/tep4 rank's 4 / 12 heads
+#: (HV = 3H) and qwen4_35b_a3b_bf16's 16 / 32 (HV = 2H).
+_WRONG_PAIRING_CELLS = (
+    next(
         c
-        for c in op.CELLS
+        for c in CELLS
         if c.spec.get("HV") == RANK_V_HEADS and c.spec["n"] == 128 and c.spec["t"] == 8
-    )
+    ),
+    next(
+        c
+        for c in CELLS
+        if c.spec.get("HV") == Q35_V_HEADS and c.spec["n"] == 64 and c.spec["t"] == 4
+    ),
+)
+
+
+@pytest.mark.parametrize("cell", _WRONG_PAIRING_CELLS, ids=["4/12", "qwen4_35b 16/32"])
+def test_the_band_refuses_a_wrong_head_pairing(cell) -> None:
+    """The output gate is wider than torch's per-element default near a block's small
+    elements, so it has to refuse a plausible wrong answer. Value head `hv` reads key head
+    `hv // (HV // H)`; the same call's reference with the key heads reversed (at 4 / 12
+    value heads 0..2 on key head 3, at 16 / 32 value heads 0, 1 on key head 15) must fall
+    outside it, by a margin printed with the passing reference's."""
     bench = _Bench(dict(cell.spec, start="fresh", steps=1), seed=4646, exact=False)
     try:
         kw = bench.kwargs(0, bench.inputs())
@@ -752,14 +955,30 @@ def test_the_band_refuses_a_wrong_head_pairing() -> None:
 # ── CUDA graphs ───────────────────────────────────────────────────────────
 
 
-def test_cuda_graph_replay_on_new_data_is_bitwise_eager() -> None:
-    """Two layers of 32 sequences x 8 tokens over an fp32 checkpoint captured with the
-    all-layer commit after them; replayed three times on new activations, with acceptance
-    in between, against the same steps run eagerly on a twin state."""
-    n, t = 32, 8
+#: Captured forms: 32 sequences x 8 tokens over an fp32 checkpoint with the all-layer commit
+#: after the layers; and qwen4_35b_a3b_bf16's mtp3 decode at a captured batch of 8 (the BV=64
+#: fine tile, the in-kernel commit) over a bf16 checkpoint and its manager's replay slots.
+_GRAPH_SPECS = (
+    dict(path="all_layer", n=32, t=8, layers=2, slots=40, state_dtype=torch.float32),
+    dict(
+        next(c.spec for c in CELLS if c.spec.get("HV") == Q35_V_HEADS),
+        path="small",
+        n=8,
+        t=4,
+        slots=40,
+        page_layers=None,
+    ),
+)
+
+
+@pytest.mark.parametrize("spec", _GRAPH_SPECS, ids=["fp32 16/48 all_layer", "qwen4_35b bf16 16/32"])
+def test_cuda_graph_replay_on_new_data_is_bitwise_eager(spec) -> None:
+    """Two layers captured, with the all-layer commit after them on the partitioned path;
+    replayed three times on new activations, with acceptance in between, against the same
+    steps run eagerly on a twin state."""
+    n, t = spec["n"], spec["t"]
     assert ALL_LAYER_COMMIT_MIN_BATCH == CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
-    assert n >= ALL_LAYER_COMMIT_MIN_BATCH
-    spec = dict(path="all_layer", n=n, t=t, layers=2, slots=40, state_dtype=torch.float32)
+    assert (n >= ALL_LAYER_COMMIT_MIN_BATCH) == (spec["path"] == "all_layer")
     seed = 7000 + 10 * n + t
     eager, graph, warm = (_Bench(spec, seed, exact=False) for _ in range(3))
     acts = [warm.inputs() for _ in range(2)]

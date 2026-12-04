@@ -20,8 +20,7 @@ import math
 import torch
 import torch.nn.functional as F
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 #: The block MLP's `linear_fc1` is `[4304, 1152]`: one width, nothing split.
 INTERMEDIATE_SIZE = 4304
@@ -39,7 +38,7 @@ class GeluTanh(OpWrapper):
     merger's); which one a module wants is a property of the checkpoint.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # spec: shape, dtype; `dist` "uniform" over [lo, hi] (default) or "fc1" (a
     # unit-normal hidden state through an fc1 at the checkpoint's measured

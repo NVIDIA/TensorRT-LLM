@@ -19,6 +19,9 @@ ones, and the engine's row-wise and query-tile kernels. `_watch_launches` swaps 
 for recording proxies that still launch the real kernel, so every cell asserts
 the branch it names. Beyond the cells: capture and replay at every measured-pool decode
 and verify cell, and the refusal of metadata shorter than the rows by both launchers.
+
+`TARGET_CELLS` holds the calls of the targets whose plane layout and engine arguments
+differ from the entry's own cells, driven with them through `certified_cells`.
 """
 
 import math
@@ -27,6 +30,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.qsa import kernels as _qsa_kernels
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention import (
     qsa_paged_index_scores as _entry,
 )
@@ -35,6 +39,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_in
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "qsa_paged_index_scores requires a CUDA device"
@@ -230,6 +235,8 @@ def _build(spec, seed):
         use_pdl=spec.get("use_pdl", False),
         prefetch=spec.get("prefetch", False),
         rows_per_request=spec.get("call_rows_per_request", 1),
+        prefill_query_tile=spec.get("prefill_query_tile", False),
+        wide_split=spec.get("wide_split", False),
     )
 
 
@@ -300,8 +307,9 @@ def _columns(args):
 
 
 def _engine_scores(**args):
-    """The engine's own launcher on the entry's arguments; `rows_per_request` is the entry's."""
-    args.pop("rows_per_request", None)
+    """The engine's own launcher on the entry's arguments; the launch choices are the entry's."""
+    for name in ("rows_per_request", "prefill_query_tile", "wide_split"):
+        args.pop(name, None)
     return _qsa_kernels.triton_qsa_paged_index_scores(**args)
 
 
@@ -311,7 +319,131 @@ def _visible(args):
     return blocks[None, :] < bound[:, None]
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: qwen4_35b_a3b_bf16's QSA indexer (text_config `indexer_n_heads`, `indexer_head_dim`,
+#: `indexer_compress_ratio`) at the runtime's 32-token pages. Its q is the head slice of the
+#: `[T, 4 + 1 + 1, 128]` index scratch (row stride 768); positions are the metadata's int64
+#: `qsa_logical_positions`, request rows its int32 `qsa_req_idx_per_token`.
+_QWEN4_35B_A3B_BF16 = dict(
+    heads=4,
+    head_dim=128,
+    tokens_per_block=32,
+    compress_ratio=4,
+    dtype=torch.bfloat16,
+    positions_dtype=torch.int64,
+    request_dtype=torch.int32,
+    q_layout="scratch_slice",
+    only_visible_blocks=True,
+    # The stock manager's trunk plane at the gates' options (BF16 K/V, max_seq_len 5120,
+    # max_batch_size 64): the 10 attention layers' `[32, 1, 128]` INDEX_KEY buffers coalesce into
+    # one pool, layer k at byte 8192 k of an 81920-byte page, so one layer's view is
+    # `[pages, 32, 1, 128]` at page stride 10 x 4096 = 40960 (the last layer's plane taken).
+    pool_buffers=10,
+    page_pad=0,
+    # `qsa_block_table` is `[max_num_sequences, max_blocks_per_seq]`: max_batch_size 64 rows, and
+    # the manager's 164 pages at max_seq_len 5120 -- 1312 score columns.
+    slots=64,
+    pages=164,
+)
+#: Pages in the trunk's pool, as the stock manager allocates them at the gates' KV quotas:
+#: 150.14 GiB without MTP, 135.07 GiB under one-model MTP (its draft layer has a manager of
+#: its own).
+_QWEN4_35B_A3B_BF16_POOL_PAGES = 138393
+_QWEN4_35B_A3B_BF16_MTP_POOL_PAGES = 123033
+#: The last position below max_seq_len, and an MTP3 verify step's last row past it (the
+#: manager's table holds the draft headroom).
+_QWEN4_35B_A3B_BF16_LAST_POSITION = 5120 - 1
+_QWEN4_35B_A3B_BF16_LAST_VERIFY_POSITION = 5120 + 3
+
+
+def _spread(count: int, lo: int, hi: int) -> tuple[int, ...]:
+    """`count` positions in `[lo, hi]`, the first at `hi`."""
+    return (hi,) + tuple(lo + (7919 * g) % (hi - lo) for g in range(1, count))
+
+
+# The calls each target makes, by target directory under `models/`. The decode and verify sites
+# launch with PDL and `wide_split`; the context site (eager) with `prefill_query_tile` and
+# `wide_split`. Rows are bounded by the gates' engine arguments (max_batch_size 64,
+# max_num_tokens 8192, MTP depth up to 3); windows from 2052 tokens on exceed the 512-block top-k.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__tp1": (
+        Cell(
+            why="qwen4_35b_a3b_bf16 decode: 1 row at 5119, 138393-page pool",
+            spec=dict(
+                _QWEN4_35B_A3B_BF16,
+                layout="decode",
+                gen_positions=(_QWEN4_35B_A3B_BF16_LAST_POSITION,),
+                rows_per_request=1,
+                pool_pages=_QWEN4_35B_A3B_BF16_POOL_PAGES,
+                context_rows=False,
+                use_pdl=True,
+                wide_split=True,
+                branch="visible_split",
+            ),
+        ),
+        Cell(
+            why="qwen4_35b_a3b_bf16 decode: 64 rows at 2052..5119, the largest captured batch",
+            spec=dict(
+                _QWEN4_35B_A3B_BF16,
+                layout="decode",
+                gen_positions=_spread(64, 2052, _QWEN4_35B_A3B_BF16_LAST_POSITION),
+                rows_per_request=1,
+                pool_pages=_QWEN4_35B_A3B_BF16_POOL_PAGES,
+                context_rows=False,
+                use_pdl=True,
+                wide_split=True,
+                branch="visible_split",
+            ),
+        ),
+        Cell(
+            why="qwen4_35b_a3b_bf16 MTP3 verify: 64 requests x 4 rows to 5123, MTP trunk pool",
+            spec=dict(
+                _QWEN4_35B_A3B_BF16,
+                layout="decode",
+                gen_positions=_entry._decode_positions(
+                    64, _QWEN4_35B_A3B_BF16_LAST_VERIFY_POSITION, rows_per_request=4
+                ),
+                rows_per_request=4,
+                call_rows_per_request=4,
+                pool_pages=_QWEN4_35B_A3B_BF16_MTP_POOL_PAGES,
+                context_rows=False,
+                use_pdl=True,
+                wide_split=True,
+                branch="request_group",
+            ),
+        ),
+        Cell(
+            why="qwen4_35b_a3b_bf16 context: one fresh 5120-token prompt (max_seq_len)",
+            spec=dict(
+                _QWEN4_35B_A3B_BF16,
+                layout="capture",
+                lengths=(5120,),
+                pool_pages=_QWEN4_35B_A3B_BF16_POOL_PAGES,
+                context_rows=True,
+                prefill_query_tile=True,
+                wide_split=True,
+                branch="query_tile",
+            ),
+        ),
+        Cell(
+            why="qwen4_35b_a3b_bf16 context: 5120 + 3072 prompts, 8192 rows (max_num_tokens)",
+            spec=dict(
+                _QWEN4_35B_A3B_BF16,
+                layout="capture",
+                lengths=(5120, 3072),
+                pool_pages=_QWEN4_35B_A3B_BF16_POOL_PAGES,
+                context_rows=True,
+                prefill_query_tile=True,
+                wide_split=True,
+                branch="query_tile",
+            ),
+        ),
+    ),
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:56] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     certifying(op)
     args = _build(cell.spec, seed=sum(map(ord, cell.why)))
@@ -328,7 +460,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
 
 
 #: The decode and verify cells over a measured pool: the sites the step's CUDA graph captures.
-_CAPTURED = tuple(c for c in op.CELLS if "pool_pages" in c.spec and not c.spec["context_rows"])
+_CAPTURED = tuple(c for c in CELLS if "pool_pages" in c.spec and not c.spec["context_rows"])
 
 
 @pytest.mark.parametrize("cell", _CAPTURED, ids=[c.why[:44] for c in _CAPTURED])
@@ -361,9 +493,13 @@ def test_captured_call_replays_like_eager(cell) -> None:
         assert torch.equal(captured[visible], op(**args)[visible]), f"replay {trial}"
 
 
-#: The visible-split cells on the tune's table: their grid is fixed at capture, the windows not.
+#: The visible-split cells on the tune's table and the targets' decode cells: their grid is
+#: fixed at capture, the windows not.
+_TARGET_CELLS = tuple(c for cells in TARGET_CELLS.values() for c in cells)
 _SPLIT_CAPTURED = tuple(
-    c for c in _CAPTURED if c.spec["branch"] == "visible_split" and c.spec["pages"] > 516
+    c
+    for c in _CAPTURED
+    if c.spec["branch"] == "visible_split" and (c.spec["pages"] > 516 or c in _TARGET_CELLS)
 )
 
 

@@ -15,6 +15,12 @@ except the PLE n-gram table (e4m3, one bf16 per-tensor `weight_scale`) and its t
 id-space tensors. There is no `model.language_model.norm.weight`: the stack-final
 hyper-connection mixer is the final norm. `mtp.*` is loaded only with a `speculative_config`.
 
+**BF16 Qwen4-35B-A3B.** The target also loads the unquantized Qwen4-35B-A3B checkpoint
+(`rank_dims(..., bf16_experts=True)`, tp1 only): its routed experts are stacked per layer,
+`experts.gate_up_proj` `[E, 2I, H]` (gate rows, then up) and `experts.down_proj` `[E, H, I]`,
+stored in `bf16_moe_runner`'s kernel layout (`_routed_experts_bf16`), and its n-gram table is
+bf16 with no `weight_scale` (the gather then scales by 1.0, which is exact).
+
 **Shares** (`rank_dims`, from the engine's `Mapping`: tp1, tp2, tep2, dep2, tp4, tep4, dep4).
 Rank `r` of `t` holds:
 
@@ -59,6 +65,7 @@ from tensorrt_llm._utils import CUASSERT
 from tensorrt_llm.logger import logger
 
 from .. import ple_host_table as _ple_host
+from .ops.moe import bf16_moe_runner as _bf16_moe
 
 ALL_LAYERS = object()
 
@@ -88,7 +95,8 @@ def switch(env: str, on: frozenset = SWITCH_ON) -> bool:
 #: `ops/moe/moe_tpb_decode` (tp4 and tep4 only, `moe_tpb_enabled`; `check_deployment` declines
 #: it at another layout): expert e's 128-row intermediate block b on rank (e + b) % 4, plus this
 #: rank's slice of the shared expert. The whole-expert window stays for prefill and the runner,
-#: so the copy costs one more window per layer (~31 GB / rank at tep4).
+#: so the copy costs one more window per layer (~31 GB / rank at tep4 for Qwen3.8-Flash-Next,
+#: ~7.7 GB for Qwen4-35B-A3B).
 MOE_TPB_ENV = "TRTLLM_MODELING_V2_DECODE_MOE_TPB"
 
 
@@ -120,6 +128,8 @@ class W:
     cut: Callable[[Any], Any] | None = None
     transform: Callable | None = None
     layers: object | None = ALL_LAYERS
+    #: `d -> bool`: whether this rank declares the role at all (the BF16 or the FP8 experts).
+    enabled: Callable[[Any], bool] | None = None
 
     def layer_indices(self, d: SimpleNamespace) -> list[int] | None:
         if self.layers is None:
@@ -466,9 +476,10 @@ def _experts(prefix, *suffixes, window):
 
 
 def tpb_blocks(d) -> list[tuple[int, int]]:
-    """(expert, intermediate block) of the 640 blocks this rank's block-major copy holds
-    (`MOE_TPB_ENV`): j < 512 is expert j's block (rank - j) % 4, j >= 512 is expert
-    4 (j - 512) + rank's block 4."""
+    """(expert, intermediate block) of the blocks this rank's block-major copy holds
+    (`MOE_TPB_ENV`): j < experts is expert j's block (rank - j) % 4; with five blocks an expert
+    (Qwen3.8-Flash-Next: 640 blocks a rank), j >= experts is expert 4 (j - experts) + rank's
+    block 4. Four blocks an expert (Qwen4-35B-A3B) give one block of every expert a rank."""
     blocks = d.moe_inter // FP8_BLOCK
     r, n = d.tp_rank, d.num_experts
     return [
@@ -523,11 +534,14 @@ def _tpb_sh_gu(t: tuple[torch.Tensor, ...], d) -> torch.Tensor:
 def _block_shared(tag, prefix, layers):
     """This rank's TP slice of a MoE layer's bf16 shared expert (`moe_tpb_decode.SharedBlocks`).
 
-    Columns `[rank * w, (rank + 1) * w)` (w = shared_inter / 4) in 5 items of 32: gate / up
-    rows interleaved by 4 (`tpb_sh_gu [5, 64, hidden]`) and down_proj columns
-    (`tpb_sh_dn [5, hidden, 32]`).
+    Columns `[rank * w, (rank + 1) * w)` (w = shared_inter / 4) in w / 32 items of 32 (5 for
+    Qwen3.8-Flash-Next, 4 for Qwen4-35B-A3B): gate / up rows interleaved by 4
+    (`tpb_sh_gu [items, 64, hidden]`) and down_proj columns (`tpb_sh_dn [items, hidden, 32]`).
     """
-    items, cols = 5, 32
+    cols = 32
+
+    def items(d):
+        return d.shared_inter // 4 // cols
 
     def lo(d, sb):
         return d.tp_rank * (d.shared_inter // 4) + cols * sb
@@ -535,7 +549,7 @@ def _block_shared(tag, prefix, layers):
     return (
         W(
             f"{tag}tpb_sh_gu",
-            shape=lambda d: (items, 64, d.hidden),
+            shape=lambda d: (items(d), 64, d.hidden),
             src=lambda d, i: [
                 (
                     (
@@ -545,21 +559,21 @@ def _block_shared(tag, prefix, layers):
                     (sb,),
                     ((slice(lo(d, sb), lo(d, sb) + cols),), (slice(lo(d, sb), lo(d, sb) + cols),)),
                 )
-                for sb in range(items)
+                for sb in range(items(d))
             ],
             transform=_tpb_sh_gu,
             layers=_tpb_layers(layers),
         ),
         W(
             f"{tag}tpb_sh_dn",
-            shape=lambda d: (items, d.hidden, cols),
+            shape=lambda d: (items(d), d.hidden, cols),
             src=lambda d, i: [
                 (
                     f"{prefix(i)}.shared_expert.down_proj.weight",
                     (sb,),
                     (slice(None), slice(lo(d, sb), lo(d, sb) + cols)),
                 )
-                for sb in range(items)
+                for sb in range(items(d))
             ],
             layers=_tpb_layers(layers),
         ),
@@ -802,9 +816,61 @@ def _shared_expert(tag, prefix, layers):
     )
 
 
+def _fp8_experts(d) -> bool:
+    return not getattr(d, "bf16_experts", False)
+
+
+def _bf16_experts(d) -> bool:
+    return getattr(d, "bf16_experts", False)
+
+
+def _stacked_experts(prefix, name):
+    """This rank's window of a stacked `[E, ...]` BF16 expert tensor."""
+
+    def build(d, i):
+        start, count = _window(d)
+        return [(f"{prefix(i)}.experts.{name}", None, (slice(start, start + count),))]
+
+    return build
+
+
+def _routed_experts_bf16(tag, prefix, layers):
+    """One MoE layer's BF16 routed experts at this rank's window, in `bf16_moe_runner`'s kernel
+    layout (`gemm1_weights_from_checkpoint` / `gemm2_weights_from_checkpoint`, converted on the
+    device one layer at a time). No scales: `fc1_s` / `fc2_s` are not declared."""
+    return (
+        W(
+            f"{tag}fc1_w",
+            shape=lambda d: (
+                d.local_experts,
+                d.hidden // _bf16_moe.BLOCK_K,
+                2 * d.moe_inter,
+                _bf16_moe.BLOCK_K,
+            ),
+            src=_stacked_experts(prefix, "gate_up_proj"),
+            transform=lambda t, d: _bf16_moe.gemm1_weights_from_checkpoint(t),
+            layers=layers,
+            enabled=_bf16_experts,
+        ),
+        W(
+            f"{tag}fc2_w",
+            shape=lambda d: (
+                d.local_experts,
+                d.moe_inter // _bf16_moe.BLOCK_K,
+                d.hidden,
+                _bf16_moe.BLOCK_K,
+            ),
+            src=_stacked_experts(prefix, "down_proj"),
+            transform=lambda t, d: _bf16_moe.gemm2_weights_from_checkpoint(t),
+            layers=layers,
+            enabled=_bf16_experts,
+        ),
+    )
+
+
 def _routed_experts(tag, prefix, layers):
     """One MoE layer's routed experts at this rank's window, as `fp8_block_scale_moe_runner`
-    takes them.
+    takes them (the BF16 checkpoint's: `_routed_experts_bf16`).
 
     Plain row-major e4m3 (no shuffle, swizzle or padding) with one fp32 scale per 128x128
     block; whole experts only, no cut reaches the intermediate.
@@ -817,6 +883,7 @@ def _routed_experts(tag, prefix, layers):
             src=_experts(prefix, "up_proj.weight", "gate_proj.weight", window=_window),
             transform=_expert_fc1_w,
             layers=layers,
+            enabled=_fp8_experts,
         ),
         W(
             f"{tag}fc1_s",
@@ -831,6 +898,7 @@ def _routed_experts(tag, prefix, layers):
             ),
             transform=_expert_fc1_s,
             layers=layers,
+            enabled=_fp8_experts,
         ),
         W(
             f"{tag}fc2_w",
@@ -838,6 +906,7 @@ def _routed_experts(tag, prefix, layers):
             dtype=f8,
             src=_experts(prefix, "down_proj.weight", window=_window),
             layers=layers,
+            enabled=_fp8_experts,
         ),
         W(
             f"{tag}fc2_s",
@@ -846,6 +915,7 @@ def _routed_experts(tag, prefix, layers):
             src=_experts(prefix, "down_proj.weight_scale_inv", window=_window),
             transform=_expert_fc2_s,
             layers=layers,
+            enabled=_fp8_experts,
         ),
     )
 
@@ -922,6 +992,7 @@ class Qwen4ExpFp8Weights:
         # --- MoE on every layer: routed-expert window, replicated router and shared expert ---
         W("router", shape=lambda d: (d.num_experts, d.hidden), src="{p}.mlp.gate.weight"),
         *_routed_experts("", _trunk_mlp, ALL_LAYERS),
+        *_routed_experts_bf16("", _trunk_mlp, ALL_LAYERS),
         *_block_experts("", _trunk_mlp, ALL_LAYERS),
         *_block_shared("", _trunk_mlp, ALL_LAYERS),
         *_shared_expert("", _trunk_mlp, ALL_LAYERS),
@@ -982,6 +1053,7 @@ class Qwen4ExpFp8Weights:
             shape=lambda d: (1,),
             src=lambda d, i: [(f"{_ngram_prefix(d.ple_layer)}.weight_scale", None)],
             layers=None,
+            enabled=_fp8_experts,
         ),
         # --- the vision tower: all bf16, replicated, one-to-one, no transform ---
         W(
@@ -1158,6 +1230,7 @@ class Qwen4ExpFp8Weights:
             layers=_mtp_only,
         ),
         *_routed_experts("mtp_", _mtp_mlp, _mtp_only),
+        *_routed_experts_bf16("mtp_", _mtp_mlp, _mtp_only),
         *_block_experts("mtp_", _mtp_mlp, _mtp_only),
         *_block_shared("mtp_", _mtp_mlp, _mtp_only),
         *_shared_expert("mtp_", _mtp_mlp, _mtp_only),
@@ -1173,6 +1246,7 @@ class Qwen4ExpFp8Weights:
             core.model_config.mapping,
             mtp_enabled=getattr(core.model_config, "spec_config", None) is not None,
             dtype=core.model_config.torch_dtype,
+            bf16_experts=getattr(core, "bf16_experts", False),
         )
 
     def expected_unconsumed(self, d: SimpleNamespace, keys) -> set:
@@ -1183,8 +1257,10 @@ class Qwen4ExpFp8Weights:
         start, count = _window(d)
 
         def off_window(i):
-            if getattr(d, "moe_tpb", False):
-                return []  # the block-major copy reads a block of every expert
+            if getattr(d, "moe_tpb", False) or _bf16_experts(d):
+                # The block-major copy reads a block of every expert; the BF16 checkpoint's
+                # stacked tensors are read through the window's cut.
+                return []
             return [e for e in range(d.num_experts) if not start <= e < start + count]
 
         out = {
@@ -1215,6 +1291,8 @@ class Qwen4ExpFp8Weights:
 
     def _targets(self, entry: W, d: SimpleNamespace) -> list[tuple[str, int | None, str]]:
         """`[(param key, layer index | None, checkpoint layer prefix), ...]` of one entry."""
+        if entry.enabled is not None and not entry.enabled(d):
+            return []
         layers = entry.layer_indices(d)
         if layers is None:
             return [(entry.name, None, "")]
@@ -1321,10 +1399,12 @@ class ExpertWindow(NamedTuple):
     `offset` / `count` are `local_expert_offset` / `local_num_experts`.
     """
 
-    fc1_w: torch.Tensor  # [count, 2 * moe_inter, hidden] e4m3, rows `[up ; gate]`
-    fc1_s: torch.Tensor  # [count, 2 * moe_inter / 128, hidden / 128] fp32
-    fc2_w: torch.Tensor  # [count, hidden, moe_inter] e4m3
-    fc2_s: torch.Tensor  # [count, hidden / 128, moe_inter / 128] fp32
+    fc1_w: (
+        torch.Tensor
+    )  # [count, 2 * moe_inter, hidden] e4m3, rows `[up ; gate]` (BF16 kernel layout)
+    fc1_s: torch.Tensor | None  # [count, 2 * moe_inter / 128, hidden / 128] fp32; None for BF16
+    fc2_w: torch.Tensor  # [count, hidden, moe_inter] e4m3 (BF16 kernel layout)
+    fc2_s: torch.Tensor | None  # [count, hidden / 128, moe_inter / 128] fp32; None for BF16
     offset: int
     count: int
     #: the layer's block-major copy (`MOE_TPB_ENV`), or None
@@ -1334,14 +1414,14 @@ class ExpertWindow(NamedTuple):
 class BlockWindow(NamedTuple):
     """One MoE layer's block-major routed experts and shared-expert slice at this rank."""
 
-    w1: torch.Tensor  # [640, 256, hidden] e4m3, a block's rows `[up ; gate]`
-    s1: torch.Tensor  # [640, 2, hidden / 128] fp32
-    w2: torch.Tensor  # [640, hidden, 128] e4m3
-    s2: torch.Tensor  # [640, hidden / 128] fp32
+    w1: torch.Tensor  # [blocks, 256, hidden] e4m3, a block's rows `[up ; gate]` (`tpb_blocks`)
+    s1: torch.Tensor  # [blocks, 2, hidden / 128] fp32
+    w2: torch.Tensor  # [blocks, hidden, 128] e4m3
+    s2: torch.Tensor  # [blocks, hidden / 128] fp32
     rank: int
-    sh_gu: torch.Tensor  # [5, 64, hidden] bf16: the slice's gate / up items
+    sh_gu: torch.Tensor  # [items, 64, hidden] bf16: the slice's gate / up items
     sh_gl: torch.Tensor  # [hidden] bf16: the gate-logit row
-    sh_dn: torch.Tensor  # [5, hidden, 32] bf16: the slice's down items
+    sh_dn: torch.Tensor  # [items, hidden, 32] bf16: the slice's down items
 
 
 def _block_window(w, d: SimpleNamespace, layer: int) -> BlockWindow | None:
@@ -1370,9 +1450,9 @@ def expert_window(w, d: SimpleNamespace, layer: int) -> ExpertWindow:
     start, count = _window(d)
     return ExpertWindow(
         w[f"{p}fc1_w"],
-        w[f"{p}fc1_s"],
+        w[f"{p}fc1_s"] if f"{p}fc1_s" in w else None,
         w[f"{p}fc2_w"],
-        w[f"{p}fc2_s"],
+        w[f"{p}fc2_s"] if f"{p}fc2_s" in w else None,
         start,
         count,
         _block_window(w, d, layer),
@@ -1390,7 +1470,9 @@ def _heads(total: int, ranks: int, rank: int) -> tuple[int, int]:
     return -(-total // ranks), rank * total // ranks
 
 
-def rank_dims(cfg, vcfg, mapping, *, mtp_enabled: bool, dtype: torch.dtype) -> SimpleNamespace:
+def rank_dims(
+    cfg, vcfg, mapping, *, mtp_enabled: bool, dtype: torch.dtype, bf16_experts: bool = False
+) -> SimpleNamespace:
     """Every width the table declares at rank `mapping.rank`, and the shares behind them."""
     hidden = cfg.hidden_size
     head_dim = cfg.head_dim
@@ -1477,7 +1559,8 @@ def rank_dims(cfg, vcfg, mapping, *, mtp_enabled: bool, dtype: torch.dtype) -> S
         ple_head_dim=cfg.ple_embed_dim // ngram_heads,
         ple_shards=cfg.split_ngram_parts,
         ngram_vocab_divisor=cfg.make_ngram_vocab_size_divisible_by,
-        ple_table_dtype=PLE_TABLE_DTYPE,
+        ple_table_dtype=torch.bfloat16 if bf16_experts else PLE_TABLE_DTYPE,
+        bf16_experts=bf16_experts,
         v_depth=vcfg.depth,
         v_hidden=v_hidden,
         v_inter=vcfg.intermediate_size,
