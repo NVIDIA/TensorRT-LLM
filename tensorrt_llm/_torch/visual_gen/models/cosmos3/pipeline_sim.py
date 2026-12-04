@@ -39,6 +39,7 @@ from tensorrt_llm.logger import logger
 from ...cache import BlockCausalKVCacheManager, RolloutSpec
 from ...cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
 from ...pipeline_registry import register_pipeline
+from ...quantization.transformer_quant_dispatcher import TransformerQuantSchedule
 from ...utils import (
     make_noise_generator,
     postprocess_video_tensor,
@@ -68,6 +69,8 @@ ROLLOUT_GPU_FRAME_BUFFER_CHUNKS = 1
 
 PIPELINE_CONFIG_DEFAULTS = {
     # Fraction of the GPU memory left after the warmup peak that the K/V cache takes.
+    # Without warmup: of the memory free when the first request starts, before that
+    # request's prompt pass, graphs and decode buffers exist.
     "kv_cache_free_gpu_memory_fraction": 0.9,
     # Latent frames a generated frame attends to, counting the attention sinks and the
     # frame itself. None: what the checkpoint declares.
@@ -79,7 +82,8 @@ PIPELINE_CONFIG_DEFAULTS = {
     "vae_decode_device": None,
 }
 """The ``pipeline_config`` keys of the Sim pipeline. All are fixed for the engine's
-lifetime: the cache is sized at warmup and CUDA graphs are captured over its layout."""
+lifetime: the cache is sized at warmup, or by the first request when warmup is skipped,
+and CUDA graphs are captured over its layout."""
 
 SIM_EXTRA_PARAMS = (
     "use_duration_template",
@@ -258,9 +262,7 @@ class _ChunkOutput:
         except Exception as error:
             self.error = self.failure(error)
         # Only a decode after the rollout reads the request's latents.
-        self.keep_latents = (
-            self.decoder is None and self.error is None and pipe._keeps_rollout_latents()
-        )
+        self.keep_latents = pipe._keeps_rollout_latents()
 
     def put(self, f0: int, f1: int, chunk: torch.Tensor) -> None:
         if self.keep_latents:
@@ -294,7 +296,6 @@ class _SimRollout:
     seed: int
     kv_cache: BlockCausalKVCacheManager
     text_len: int
-    history_frames: int
     latent_shape: tuple[int, int, int]
     steps: FixedStochasticSchedule
     offload: Any
@@ -330,11 +331,32 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 "one fused QKV projection and static FP8 keeps Q, K and V separate. Use the "
                 "BF16 checkpoint."
             )
+        # The rollout runs every step of every chunk on one transformer: it has no
+        # per-step variant to switch to.
+        schedule = TransformerQuantSchedule.from_config(
+            pipeline_config.model_configs["transformer"]
+        )
+        if schedule.linear:
+            raise ValueError(
+                "Cosmos3 Sim does not support quant_config.ignore_steps "
+                f"({sorted(schedule.linear)}): every step of a rollout runs at one precision."
+            )
+        if schedule.attention:
+            raise ValueError(
+                "Cosmos3 Sim does not support attention_config.quant_attention_config."
+                f"ignore_steps ({sorted(schedule.attention)}): every step of a rollout runs "
+                "at one precision."
+            )
         mapping = getattr(pipeline_config, "visual_gen_mapping", None)
         if mapping is not None and mapping.tp_size > 1:
             raise ValueError(
                 f"Cosmos3 Sim does not support tensor parallelism (tp_size={mapping.tp_size}): "
                 "the prompt tower must run without collectives. Use Ulysses parallelism."
+            )
+        if mapping is not None and mapping.cfg_size > 1:
+            raise ValueError(
+                f"Cosmos3 Sim does not support CFG parallelism (cfg_size={mapping.cfg_size}): "
+                "a rollout has one prompt and no guidance pass to split."
             )
 
     def __init__(self, pipeline_config):
@@ -1196,7 +1218,6 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             seed=int(seed),
             kv_cache=kv_cache,
             text_len=text_len,
-            history_frames=history_frames,
             latent_shape=(C, H, W),
             steps=steps,
             offload=offload,
@@ -1365,8 +1386,8 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         )
 
     def _keeps_rollout_latents(self) -> bool:
-        """Whether this rank decodes the video after the rollout, from the request's
-        latents, which the rollout then fills."""
+        """Whether this rank takes part in a decode after the rollout (rank 0, or every
+        rank under parallel VAE decode): the rollout then fills the request's latents."""
         return not self._streams_decode() and (self.rank == 0 or self._parallel_vae_enabled)
 
     def _scale_latents_for_decode(self, latents):

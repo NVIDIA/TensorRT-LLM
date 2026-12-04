@@ -336,7 +336,8 @@ def test_rejected_step_leaves_the_clip_as_it_was(monkeypatch: pytest.MonkeyPatch
 def test_failed_step_closes_the_clip(monkeypatch: pytest.MonkeyPatch) -> None:
     """A step that stops inside the decoder has moved some convs' history on and not the
     rest, so the clip takes no further step; the next clip decodes as usual. The step turns
-    cuDNN autotuning off for its own convs and hands the caller's setting back, here on."""
+    cuDNN autotuning off for the convs torch runs and hands the caller's setting back, here
+    on."""
     vae = _model(identity_post_quant=True)
     latents = _latents(3)
 
@@ -371,7 +372,7 @@ def test_start_rejects_a_sharded_model(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_conv_autotuning_can_be_turned_off() -> None:
     """cuDNN times the encoder's convs to pick their algorithms unless the options say
     otherwise; the timed choice, and the output's low bits with it, can differ between
-    processes."""
+    processes. The option does not reach the convs on the cuDNN frontend."""
     assert WinoVaeOptions().conv_autotuning is True
     with pytest.raises(TypeError, match="conv_autotuning"):
         WinoVaeOptions(conv_autotuning=1)

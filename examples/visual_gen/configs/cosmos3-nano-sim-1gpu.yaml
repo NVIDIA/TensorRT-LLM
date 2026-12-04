@@ -38,12 +38,15 @@ cuda_graph_config:
 # resolution tier (480p) only. The K/V cache then takes its share of the memory
 # the warmup requests' peak leaves.
 # A script that generates once can set skip_warmup: true here: the first
-# request then does that work, and the cache is sized from the memory free
-# when it starts.
+# request then does that work, and the cache takes its share of the memory free
+# when that request starts. Nothing of the request exists yet at that point: its
+# prompt pass, CUDA graphs and decode buffers have to fit in what the share
+# leaves, so lower kv_cache_free_gpu_memory_fraction when skipping warmup.
 compilation_config:
   resolutions: [[480, 832]]
 pipeline_config:
-  # Share of the GPU memory left after warmup that the K/V cache takes.
+  # Share of the GPU memory left after warmup that the K/V cache takes. With
+  # skip_warmup: share of the memory free when the first request starts.
   kv_cache_free_gpu_memory_fraction: 0.9
   # The history window. These two values are the recipe the cosmos-framework
   # example runs this checkpoint with: 64 latent frames counting the frame

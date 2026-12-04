@@ -250,9 +250,10 @@ def test_serving_window_replaces_the_checkpoint_window():
     s = sim_settings(CHECKPOINT_BLOCK, inference_size=64, sink_frames=8)
     assert (s.history_frames, s.sink_frames) == (55, 8)
     # Unset values keep the checkpoint's: sinks alone come out of its 96 frames.
-    assert sim_settings(CHECKPOINT_BLOCK, inference_size=None, sink_frames=None) == sim_settings(
-        CHECKPOINT_BLOCK
-    )
+    s = sim_settings(dict(CHECKPOINT_BLOCK, sink_frames=4), inference_size=None, sink_frames=None)
+    assert (s.inference_size, s.history_frames, s.sink_frames) == (96, 91, 4)
+    s = sim_settings(dict(CHECKPOINT_BLOCK, sink_frames=4), inference_size=64)
+    assert (s.history_frames, s.sink_frames) == (59, 4)
     s = sim_settings(CHECKPOINT_BLOCK, sink_frames=8)
     assert (s.history_frames, s.sink_frames) == (87, 8)
     full_history = dict(CHECKPOINT_BLOCK, window_frames=None)
@@ -315,7 +316,10 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
     )
 
     transformer_config = SimpleNamespace(
-        quant_config=None, force_dynamic_quantization=False, dynamic_weight_quant=False
+        quant_config=None,
+        force_dynamic_quantization=False,
+        dynamic_weight_quant=False,
+        attention=SimpleNamespace(quant_attention_config=None),
     )
 
     serving = SimpleNamespace(mapping=None)
@@ -367,14 +371,33 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
 
     # The prompt tower's MLPs all-reduce under tensor parallelism, and the rollout
     # writes the prompt's K/V on each rank alone. Refused before the model is built.
-    serving.mapping = SimpleNamespace(tp_size=1)
+    serving.mapping = SimpleNamespace(tp_size=1, cfg_size=1)
     assert load().sim is not None
-    serving.mapping = SimpleNamespace(tp_size=2)
+    serving.mapping = SimpleNamespace(tp_size=2, cfg_size=1)
     built.clear()
     with pytest.raises(ValueError, match=r"does not support tensor parallelism \(tp_size=2\)"):
         load()
+    # A rollout has one prompt, so CFG ranks would each run the same rollout.
+    serving.mapping = SimpleNamespace(tp_size=1, cfg_size=2)
+    with pytest.raises(ValueError, match=r"does not support CFG parallelism \(cfg_size=2\)"):
+        load()
     assert not built
     serving.mapping = None
+
+    # The rollout runs every step at one precision: a per-step exclusion from
+    # quantization is refused, an empty list is not one.
+    transformer_config.quant_config = SimpleNamespace(layer_quant_mode=None, ignore_steps=[0])
+    with pytest.raises(ValueError, match=r"does not support quant_config.ignore_steps \(\[0\]\)"):
+        load()
+    transformer_config.quant_config = SimpleNamespace(layer_quant_mode=None, ignore_steps=[])
+    transformer_config.attention.quant_attention_config = SimpleNamespace(ignore_steps=[0])
+    with pytest.raises(ValueError, match=r"quant_attention_config.ignore_steps \(\[0\]\)"):
+        load()
+    assert not built
+    transformer_config.attention.quant_attention_config = SimpleNamespace(ignore_steps=[])
+    assert load().sim is not None
+    transformer_config.attention.quant_attention_config = None
+    built.clear()
 
     # A statically quantized FP8 checkpoint keeps Q, K and V as separate projections,
     # which the chunk forward does not read. Refused before the model is built.
