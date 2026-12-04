@@ -74,7 +74,7 @@ void csa2SparseTopkBlocksSm103(at::Tensor const& logits, at::Tensor const& count
     TORCH_CHECK(csa2::isSupported(), "csa2_sparse_topk_blocks_sm103 requires an SM103 GPU and an sm_103a build");
 
     csa2::SparseTopkBlocksParams params{};
-    params.logits = reinterpret_cast<uint16_t const*>(logits.data_ptr());
+    params.logits = static_cast<uint16_t const*>(logits.data_ptr());
     params.counts = counts.data_ptr<int32_t>();
     params.sparseBlocks = sparseBlocks.data_ptr<int32_t>();
     params.out = output.data_ptr<int32_t>();
@@ -117,7 +117,7 @@ void csa2MappedRadixTopkSm103(
     TORCH_CHECK(csa2::isSupported(), "csa2_mapped_radix_topk_sm103 requires an SM103 GPU and an sm_103a build");
 
     csa2::MappedRadixTopkParams params{};
-    params.scores = reinterpret_cast<uint16_t const*>(scores.data_ptr());
+    params.scores = static_cast<uint16_t const*>(scores.data_ptr());
     params.counts = counts.data_ptr<int32_t>();
     params.positions = positions.data_ptr<int32_t>();
     params.out = output.data_ptr<int32_t>();
@@ -215,7 +215,7 @@ void csa2PreMqaMetadataSm103(at::Tensor const& table, at::Tensor const& tokenReq
     params.maskedBlocks = hasMasked ? maskedBlocks->data_ptr<int32_t>() : nullptr;
     params.ctx = context.data_ptr<int32_t>();
     params.vis = visible.data_ptr<int32_t>();
-    params.valid = reinterpret_cast<uint8_t*>(valid.data_ptr());
+    params.valid = static_cast<uint8_t*>(valid.data_ptr());
     params.reqCtx = (splitHeads && requestContext.has_value()) ? requestContext->data_ptr<int32_t>() : nullptr;
     params.schedule = emitSched ? schedule->data_ptr<int32_t>() : nullptr;
     params.tableStride = (table.size(0) > 1) ? table.stride(0) : table.size(1);
@@ -292,10 +292,10 @@ void csa2ReindexSelectSm103(at::Tensor const& q, at::Tensor const& sfQ, at::Tens
     TORCH_CHECK(csa2::isSupported(), "csa2_reindex_select_sm103 requires an SM103 GPU and an sm_103a build");
 
     csa2::ReindexSelectParams params{};
-    params.q = reinterpret_cast<uint8_t const*>(q.data_ptr());
+    params.q = static_cast<uint8_t const*>(q.data_ptr());
     params.sfQ = sfQ.data_ptr<int32_t>();
-    params.weights = reinterpret_cast<uint32_t const*>(weights.data_ptr());
-    params.pages = reinterpret_cast<uint8_t const*>(pages.data_ptr());
+    params.weights = static_cast<uint32_t const*>(weights.data_ptr());
+    params.pages = static_cast<uint8_t const*>(pages.data_ptr());
     params.table = table.data_ptr<int32_t>();
     params.rowRequests = rowRequests.data_ptr<int32_t>();
     params.blocks = blocks.data_ptr<int32_t>();
@@ -491,7 +491,7 @@ void csa2StageDequantSm103(at::Tensor const& swaPool, at::Tensor const& mainPool
         TORCH_CHECK(qFixupScale->is_cuda() && qFixupScale->device() == swaPool.device()
                 && qFixupScale->scalar_type() == at::kFloat,
             "csa2_stage_dequant_sm103: q_fixup_scale must be CUDA float32");
-        qFixupPtr = reinterpret_cast<uint8_t*>(qFixupTarget->data_ptr());
+        qFixupPtr = static_cast<uint8_t*>(qFixupTarget->data_ptr());
         qFixupScalePtr = qFixupScale->data_ptr<float>();
         qFixupChunks = static_cast<int32_t>(qFixupTarget->numel() / 16);
     }
@@ -500,15 +500,15 @@ void csa2StageDequantSm103(at::Tensor const& swaPool, at::Tensor const& mainPool
     TORCH_CHECK(csa2::isSupported(), "csa2_stage_dequant_sm103 requires an SM103 GPU and an sm_103a build");
 
     csa2::StageDequantParams params{};
-    params.swaPool = reinterpret_cast<uint8_t const*>(swaPool.data_ptr());
-    params.mainPool = reinterpret_cast<uint8_t const*>(mainPool.data_ptr());
+    params.swaPool = static_cast<uint8_t const*>(swaPool.data_ptr());
+    params.mainPool = static_cast<uint8_t const*>(mainPool.data_ptr());
     params.swaSlots = swaSlots.data_ptr<int64_t>();
     params.srcDesc = srcDesc.data_ptr<int32_t>();
     params.reuseSwaTag = reuseSwaTag.data_ptr<int32_t>();
     params.ownBlocks = ownBlocks.data_ptr<int32_t>();
-    params.primary = reinterpret_cast<uint8_t*>(primary.data_ptr());
-    params.extra = reinterpret_cast<uint8_t*>(extra.data_ptr());
-    params.counter = reinterpret_cast<uint32_t*>(counter.data_ptr());
+    params.primary = static_cast<uint8_t*>(primary.data_ptr());
+    params.extra = static_cast<uint8_t*>(extra.data_ptr());
+    params.counter = static_cast<uint32_t*>(counter.data_ptr());
     params.quantScale = quantScale.data_ptr<float>();
     params.stagedScales = stagedScales.data_ptr<float>();
     params.qDequantScale = qDequantScale.data_ptr<float>();

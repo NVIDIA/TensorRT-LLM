@@ -734,15 +734,15 @@ class CSA2Indexer(Indexer):
                 and self.sparse_block == 8
                 and self._consumer_block_topk(logits, output_indices.shape[1])
             ):
-                from ....kernels.blackwell.paged_mqa_logits.sparse_logits_topk_dsl import (
-                    sparse_logits_topk_blocks_,
-                    sparse_logits_topk_blocks_supported,
+                from .decode_select import (
+                    sm103_sparse_topk_blocks_,
+                    sm103_sparse_topk_blocks_supported,
                 )
 
-                if sparse_logits_topk_blocks_supported(
+                if sm103_sparse_topk_blocks_supported(
                     logits, sparse_blocks, output_indices.shape[1], output_indices
                 ):
-                    return sparse_logits_topk_blocks_(
+                    return sm103_sparse_topk_blocks_(
                         logits,
                         valid_counts,
                         sparse_blocks,
@@ -1022,10 +1022,12 @@ class CSA2Indexer(Indexer):
         page_mask: bool = False,
         emission_kwargs: dict[str, torch.Tensor | int] | None = None,
         block_max: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, bool]:
+        masked_out: list[bool] | None = None,
+    ) -> torch.Tensor:
         # ``page_mask``: DeepGEMM writes -inf for the unallocated pages below each row's length (the
-        # flagged block table), as the mask launch would. Returns ``(logits, masked)`` so callers
-        # know explicitly whether the returned logits already incorporate page masking.
+        # flagged block table), as the mask launch would. When the fused SM103 FullLogits kernel
+        # handles the call and writes in-kernel page masks, it appends ``True`` to ``masked_out``
+        # while keeping the return type ``torch.Tensor`` for callers and spies.
         # Existing native paged specializations support 32/64 heads. Zero
         # weighted padding extends smaller CSA2 index geometries exactly.
         use_dsl = self.options.use_cute_dsl_paged_mqa_logits and IS_CUTLASS_DSL_AVAILABLE
@@ -1035,19 +1037,16 @@ class CSA2Indexer(Indexer):
             weights = F.pad(weights, (0, padded_heads - self.n_heads))
             q_scale = F.pad(q_scale, (0, padded_heads - self.n_heads))
         if use_dsl:
-            return (
-                torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
-                    q_data.view(torch.uint8),
-                    q_scale,
-                    metadata.csa2_indexer_k_cache,
-                    weights,
-                    metadata.csa2_indexer_context_lengths.flatten(),
-                    metadata.csa2_indexer_block_table,
-                    metadata.csa2_indexer_scheduler_metadata,
-                    metadata.csa2_indexer_max_seq_len,
-                    **(emission_kwargs or {}),
-                ),
-                False,
+            return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
+                q_data.view(torch.uint8),
+                q_scale,
+                metadata.csa2_indexer_k_cache,
+                weights,
+                metadata.csa2_indexer_context_lengths.flatten(),
+                metadata.csa2_indexer_block_table,
+                metadata.csa2_indexer_scheduler_metadata,
+                metadata.csa2_indexer_max_seq_len,
+                **(emission_kwargs or {}),
             )
         # Queries of one request share its block table row.
         next_n = metadata.csa2_indexer_next_n
@@ -1055,47 +1054,48 @@ class CSA2Indexer(Indexer):
         if getattr(metadata, "csa2_indexer_split_heads", 0) == self.n_heads:
             # Two 32-head queries per 64-head row: one pass over each request's pages.
             rows = next_n * self.n_heads // 64
-            return (
-                torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
-                    q_data.view(torch.uint8).view(requests, rows, 64, -1),
-                    q_scale.view(requests, rows, 64),
-                    metadata.csa2_indexer_k_cache,
-                    weights.view(requests * rows, 64),
-                    metadata.csa2_indexer_request_context,
-                    metadata.csa2_indexer_block_table.view(requests, next_n, -1)[:, 0],
-                    metadata.csa2_indexer_scheduler_metadata,
-                    metadata.csa2_indexer_max_seq_len,
-                    row_heads=self.n_heads,
-                    block_max32_out=block_max,
-                    row_visible=(
-                        metadata.csa2_indexer_visible_lengths if block_max is not None else None
-                    ),
+            return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
+                q_data.view(torch.uint8).view(requests, rows, 64, -1),
+                q_scale.view(requests, rows, 64),
+                metadata.csa2_indexer_k_cache,
+                weights.view(requests * rows, 64),
+                metadata.csa2_indexer_request_context,
+                metadata.csa2_indexer_block_table.view(requests, next_n, -1)[:, 0],
+                metadata.csa2_indexer_scheduler_metadata,
+                metadata.csa2_indexer_max_seq_len,
+                row_heads=self.n_heads,
+                block_max32_out=block_max,
+                row_visible=(
+                    metadata.csa2_indexer_visible_lengths if block_max is not None else None
                 ),
-                False,
             )
-        if not emission_kwargs and block_max is None and self.n_heads == 32:
+        if (
+            not emission_kwargs
+            and block_max is None
+            and self.n_heads == 32
+            and (page_mask or masked_out is not None)
+        ):
             full_out = self._full_logits(metadata, q_data.squeeze(1), weights, q_scale)
             if full_out is not None:
-                return full_out, True
+                if masked_out is not None:
+                    masked_out.append(True)
+                return full_out
         table = (
             metadata.csa2_indexer_masked_block_table
             if page_mask
             else metadata.csa2_indexer_block_table
         )
         assert table is not None
-        return (
-            self._call_paged_mqa_logits(
-                q_data.view(requests, next_n, *q_data.shape[2:]),
-                metadata.csa2_indexer_k_cache,
-                weights,
-                metadata.csa2_indexer_context_lengths.view(requests, next_n),
-                table.view(requests, next_n, -1)[:, 0],
-                metadata.csa2_indexer_scheduler_metadata,
-                metadata.csa2_indexer_max_seq_len,
-                q_scale.view(requests, next_n, -1),
-                page_mask=page_mask,
-            ),
-            page_mask,
+        return self._call_paged_mqa_logits(
+            q_data.view(requests, next_n, *q_data.shape[2:]),
+            metadata.csa2_indexer_k_cache,
+            weights,
+            metadata.csa2_indexer_context_lengths.view(requests, next_n),
+            table.view(requests, next_n, -1)[:, 0],
+            metadata.csa2_indexer_scheduler_metadata,
+            metadata.csa2_indexer_max_seq_len,
+            q_scale.view(requests, next_n, -1),
+            page_mask=page_mask,
         )
 
     def _full_logits(
@@ -1146,7 +1146,7 @@ class CSA2Indexer(Indexer):
         ):
             return None
         if torch.cuda.is_current_stream_capturing() and not full_logits_capture_ready(
-            q_c, pages, num_reqs=num_reqs, mask=True
+            q_c, sf_q, w_c, pages, bt, ctx, visible=visible, valid=valid, num_reqs=num_reqs
         ):
             fallback_key = (rows, num_reqs, width, q_c.device.index)
             logged = self.__dict__.setdefault("_full_logits_capture_fallback_logged", set())
@@ -1879,7 +1879,8 @@ class CSA2Indexer(Indexer):
                 metadata.csa2_indexer_prior_capacity[self.layer_idx],
             )
         page_mask = not emission_kwargs and self._deepgemm_page_mask(metadata)
-        logits, page_mask = self._paged_mqa_logits(
+        logits_masked: list[bool] = []
+        logits = self._paged_mqa_logits(
             metadata,
             q_data[decode_start:].unsqueeze(1),
             weights[decode_start:],
@@ -1887,7 +1888,10 @@ class CSA2Indexer(Indexer):
             page_mask=page_mask,
             emission_kwargs=emission_kwargs,
             block_max=block_max,
+            masked_out=logits_masked,
         )
+        if logits_masked:
+            page_mask = True
         if logits.shape[1] == 0:
             output[decode_start:].fill_(-1)
             return

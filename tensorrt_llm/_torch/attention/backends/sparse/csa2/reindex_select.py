@@ -1046,9 +1046,10 @@ def reindex_select_applies(rows: int, width: int, top_k: int) -> bool:
         _LOGGED.add(key)
         from tensorrt_llm.logger import logger
 
+        engine = "native SM103" if (sm103_ok and dsl_cluster == 0) else f"{cluster} CTAs per row"
         logger.info(
             f"CSA2 reindex select: candidate logits + Top-{top_k} in one launch "
-            f"({rows} rows x {width} columns, {cluster} CTAs per row)"
+            f"({rows} rows x {width} columns, {engine})"
         )
     return ok
 

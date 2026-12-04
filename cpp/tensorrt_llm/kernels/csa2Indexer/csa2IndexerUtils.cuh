@@ -19,6 +19,7 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/envUtils.h"
 
 #include <cstdint>
 #include <cuda.h>
@@ -105,13 +106,13 @@ __device__ __forceinline__ int32_t casSmemS32(int32_t* addr, int32_t cmp, int32_
 
 __device__ __forceinline__ uint32_t bf16ToOrderedKey(uint32_t bits)
 {
-    uint32_t const b = bits & 0xFFFFu;
-    return (b & 0x8000u) ? b : ((~b) & 0x7FFFu);
+    uint32_t const b = bits & 0xFFFFU;
+    return (b & 0x8000U) ? b : ((~b) & 0x7FFFU);
 }
 
 __device__ __forceinline__ uint32_t bf16x2ToOrderedKeyU32(uint32_t w)
 {
-    uint32_t const pos = (~w) & 0x80008000u;
+    uint32_t const pos = (~w) & 0x80008000U;
     return w ^ (pos - (pos >> 15));
 }
 
@@ -237,29 +238,9 @@ __device__ __forceinline__ void warp0Scan256(uint32_t const* __restrict__ hist, 
             run += ci;
         }
     }
-    outBin = __shfl_sync(0xFFFFFFFFu, found, srcLane);
-    outRem = __shfl_sync(0xFFFFFFFFu, rem, srcLane);
-    outExact = __shfl_sync(0xFFFFFFFFu, exact, srcLane);
-}
-
-template <typename KernelFn, typename... Args>
-inline void launchWithPdl(
-    KernelFn fn, dim3 grid, dim3 block, size_t smem, cudaStream_t stream, bool enablePdl, Args... args)
-{
-    cudaLaunchConfig_t cfg{};
-    cfg.gridDim = grid;
-    cfg.blockDim = block;
-    cfg.dynamicSmemBytes = smem;
-    cfg.stream = stream;
-    cudaLaunchAttribute attr{};
-    if (enablePdl)
-    {
-        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        attr.val.programmaticStreamSerializationAllowed = 1;
-        cfg.attrs = &attr;
-        cfg.numAttrs = 1;
-    }
-    TLLM_CUDA_CHECK(cudaLaunchKernelEx(&cfg, fn, args...));
+    outBin = __shfl_sync(0xFFFFFFFFU, found, srcLane);
+    outRem = __shfl_sync(0xFFFFFFFFU, rem, srcLane);
+    outExact = __shfl_sync(0xFFFFFFFFU, exact, srcLane);
 }
 
 } // namespace kernels::csa2Indexer::detail

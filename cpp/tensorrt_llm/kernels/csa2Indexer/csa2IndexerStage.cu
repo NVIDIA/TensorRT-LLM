@@ -79,7 +79,7 @@ __device__ __forceinline__ int64_t loadReq(void const* ptr, int idx)
 }
 
 template <typename ReqT, bool kPdl>
-__global__ __launch_bounds__(256, 4) void stageCompactDedupB7Kernel(StageCompactDedupArgs const __grid_constant__ a)
+__global__ __launch_bounds__(256, 4) void stageCompactDedupKernel(StageCompactDedupArgs const __grid_constant__ a)
 {
 #if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1030
     static_cast<void>(a);
@@ -1433,19 +1433,23 @@ void dispatchStageDequantFlags(
 {
     if (earlyTrigger && pdlWait)
     {
-        launchWithPdl(stageDequantSm103Kernel<kReuse, kStEf, true, true>, grid, dim3(128), 0, stream, true, args);
+        common::launchWithPdl("csa2_stage_dequant", true, stageDequantSm103Kernel<kReuse, kStEf, true, true>, grid,
+            dim3(128), 0, stream, args);
     }
     else if (earlyTrigger)
     {
-        launchWithPdl(stageDequantSm103Kernel<kReuse, kStEf, true, false>, grid, dim3(128), 0, stream, false, args);
+        common::launchWithPdl("csa2_stage_dequant", false, stageDequantSm103Kernel<kReuse, kStEf, true, false>, grid,
+            dim3(128), 0, stream, args);
     }
     else if (pdlWait)
     {
-        launchWithPdl(stageDequantSm103Kernel<kReuse, kStEf, false, true>, grid, dim3(128), 0, stream, true, args);
+        common::launchWithPdl("csa2_stage_dequant", true, stageDequantSm103Kernel<kReuse, kStEf, false, true>, grid,
+            dim3(128), 0, stream, args);
     }
     else
     {
-        launchWithPdl(stageDequantSm103Kernel<kReuse, kStEf, false, false>, grid, dim3(128), 0, stream, false, args);
+        common::launchWithPdl("csa2_stage_dequant", false, stageDequantSm103Kernel<kReuse, kStEf, false, false>, grid,
+            dim3(128), 0, stream, args);
     }
 }
 
@@ -1494,22 +1498,26 @@ void runStageCompactDedup(StageCompactDedupParams const& params, cudaStream_t st
     {
         if (params.enablePdl)
         {
-            launchWithPdl(stageCompactDedupB7Kernel<int64_t, true>, grid, block, 0, stream, true, a);
+            common::launchWithPdl(
+                "csa2_stage_compact_dedup", true, stageCompactDedupKernel<int64_t, true>, grid, block, 0, stream, a);
         }
         else
         {
-            launchWithPdl(stageCompactDedupB7Kernel<int64_t, false>, grid, block, 0, stream, false, a);
+            common::launchWithPdl(
+                "csa2_stage_compact_dedup", false, stageCompactDedupKernel<int64_t, false>, grid, block, 0, stream, a);
         }
     }
     else
     {
         if (params.enablePdl)
         {
-            launchWithPdl(stageCompactDedupB7Kernel<int32_t, true>, grid, block, 0, stream, true, a);
+            common::launchWithPdl(
+                "csa2_stage_compact_dedup", true, stageCompactDedupKernel<int32_t, true>, grid, block, 0, stream, a);
         }
         else
         {
-            launchWithPdl(stageCompactDedupB7Kernel<int32_t, false>, grid, block, 0, stream, false, a);
+            common::launchWithPdl(
+                "csa2_stage_compact_dedup", false, stageCompactDedupKernel<int32_t, false>, grid, block, 0, stream, a);
         }
     }
 }

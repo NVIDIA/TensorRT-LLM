@@ -2393,6 +2393,12 @@ def _compile(factory, traced_args):
     return ns.cute.compile(factory(), *traced, options="--enable-tvm-ffi")
 
 
+def _launch_compiled(key: tuple, *args) -> bool:
+    """Whether a TVM-FFI kernel specialization for ``(key, args)`` is already compiled."""
+    signature = tuple(arg[1] if type(arg) is tuple else None for arg in args)
+    return (key, signature) in _COMPILED
+
+
 def _launch(key: tuple, factory, *args) -> None:
     """Compile once per ``key`` and pointer signature (never inside a capture), then launch.
 

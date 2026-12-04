@@ -73,7 +73,7 @@ struct PreMqaMetadataParams
     int64_t const* tokenReq{nullptr};  //!< int64 [count], contiguous.
     int64_t const* decodeVis{nullptr}; //!< int64 [count], contiguous.
     int32_t* blocks{nullptr};          //!< int32 [count, pageCapacity].
-    int32_t* maskedBlocks{nullptr};    //!< Optional int32 [count, pageCapacity] with 0x80000000 on holes.
+    int32_t* maskedBlocks{nullptr};    //!< Optional int32 [count, pageCapacity] with (1 << 30) on admitted-row holes.
     int32_t* ctx{nullptr};             //!< int32 [count].
     int32_t* vis{nullptr};             //!< int32 [count].
     uint8_t* valid{nullptr};           //!< bool/uint8 [count, pageCapacity].
@@ -195,11 +195,22 @@ struct StageDequantParams
 //! Whether the current device is SM103 and this build contains sm_103a images for these kernels.
 bool isSupported();
 
+//! Select top-512 positions per row from 16384 BF16 block-mapped logits on SM103.
 void runSparseTopkBlocks(SparseTopkBlocksParams const& params, cudaStream_t stream);
+
+//! Select top-512 mapped positions per row from up to 16384 BF16 scores on SM103.
 void runMappedRadixTopk(MappedRadixTopkParams const& params, cudaStream_t stream);
+
+//! Populate native index block tables, validity masks, and optional DeepGEMM schedule in one launch on SM103.
 void runPreMqaMetadata(PreMqaMetadataParams const& params, cudaStream_t stream);
+
+//! Compute fused sparse MXFP4 candidate logits and top-512 selection in one cluster launch on SM103.
 void runReindexSelect(ReindexSelectParams const& params, cudaStream_t stream);
+
+//! Compact and deduplicate selected SWA and main KV rows into staging descriptors on SM103.
 void runStageCompactDedup(StageCompactDedupParams const& params, cudaStream_t stream);
+
+//! Dequantize and stage compacted SWA/main rows to FP8 with dynamic scales and optional Q rescale on SM103.
 void runStageDequant(StageDequantParams const& params, cudaStream_t stream);
 
 } // namespace kernels::csa2Indexer

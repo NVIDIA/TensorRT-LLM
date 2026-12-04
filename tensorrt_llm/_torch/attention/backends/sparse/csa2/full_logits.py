@@ -16,8 +16,10 @@
 
 Replaces DeepGEMM's ``fp8_fp4_paged_mqa_logits`` (MXFP4, 32 heads, 64-row index pages, FP32 logits)
 and the decode page-mask launch for small decode batches (up to ``MAX_REQS`` requests, up to
-``MAX_ROWS`` draft rows per request) with a 2D ``(ctas_per_req, num_reqs, 1)`` full-SM grid:
+``MAX_ROWS`` draft rows per request) with a 1D work-balanced ``(num_ctas, 1, 1)`` full-SM grid:
 
+- Each CTA computes work-proportional per-request SM shares after ``griddepcontrol_wait`` so skewed
+  or padded multi-request batches allocate SMs proportionally to each request's tile count.
 - Each CTA loops over 128-key tiles (two 64-row index pages) using TMA descriptors for the
   persistent page pool (64x64 64B-swizzled key payload + 64 raw UE8M0 scale words).
 - MMA warps transpose scales into DeepGEMM's UTCCP layout and execute two K-64 MXFP4
@@ -28,8 +30,8 @@ and the decode page-mask launch for small decode batches (up to ``MAX_REQS`` req
 
 import torch
 
-_COMPILED: dict = {}
 _TENSOR_MAPS: dict = {}
+_SM_COUNTS: dict[int, int] = {}
 
 HEADS = 32
 PAGE_ROWS = 64
@@ -389,7 +391,7 @@ def _kernel_class():
                 valid_stride,
                 width,
             ).launch(
-                grid=(self.num_ctas, self.num_reqs, 1),
+                grid=(self.num_ctas, 1, 1),
                 block=(THREADS, 1, 1),
                 stream=stream,
                 use_pdl=TRTLLM_ENABLE_PDL,
@@ -422,19 +424,8 @@ def _kernel_class():
             width: Int32,
         ):
             tidx, _, _ = cute.arch.thread_idx()
-            bidx, bidy, _ = cute.arch.block_idx()
+            bidx, _, _ = cute.arch.block_idx()
             rows = cutlass.const_expr(self.rows)
-            if cutlass.const_expr(self.num_reqs > 1):
-                req_row = Int64(bidy) * Int64(rows)
-                q_ptr = q_ptr + req_row * Int64(HEADS * 64)
-                sfq_ptr = sfq_ptr + req_row * Int64(HEADS)
-                w_ptr = w_ptr + req_row * Int64(HEADS)
-                table_ptr = table_ptr + Int64(bidy) * table_stride
-                ctx_ptr = ctx_ptr + req_row
-                out_ptr = out_ptr + req_row * out_stride
-                if cutlass.const_expr(self.mask):
-                    visible_ptr = visible_ptr + req_row
-                    valid_ptr = valid_ptr + req_row * valid_stride
             half = cutlass.const_expr(self.half)
             stages = cutlass.const_expr(self.kv_stages)
             acc_stages = cutlass.const_expr(self.acc_stages)
@@ -480,16 +471,80 @@ def _kernel_class():
             griddepcontrol_wait()
             griddepcontrol_launch_dependents()
 
-            context = ld_global_i32(ctx_ptr.toint() + Int64(rows - 1) * 4)
-            ntiles = 2 * ((context + 2 * TILE - 1) // (2 * TILE))
-            base_n = ntiles // num_ctas
-            rem_n = ntiles % num_ctas
-            eb = bidx
+            if cutlass.const_expr(self.num_reqs > 1):
+                req_tiles_list = []
+                req_ctas_list = []
+                total_w = Int32(0)
+                max_t = Int32(-1)
+                max_r = Int32(0)
+                for r in cutlass.range_constexpr(self.num_reqs):
+                    c_r = ld_global_i32(ctx_ptr.toint() + Int64(r * rows + rows - 1) * 4)
+                    t_r = Int32(0)
+                    if c_r > 0:
+                        t_r = 2 * ((c_r + 2 * TILE - 1) // (2 * TILE))
+                    req_tiles_list.append(t_r)
+                    w_r = t_r
+                    if w_r < 1:
+                        w_r = Int32(1)
+                    total_w = total_w + w_r
+                    if t_r > max_t:
+                        max_t = t_r
+                        max_r = Int32(r)
+                rem_ctas = Int32(num_ctas - self.num_reqs)
+                assigned = Int32(0)
+                for r in cutlass.range_constexpr(self.num_reqs):
+                    w_r = req_tiles_list[r]
+                    if w_r < 1:
+                        w_r = Int32(1)
+                    ex = Int32((Int64(rem_ctas) * Int64(w_r)) // Int64(total_w))
+                    n_r = Int32(1) + ex
+                    req_ctas_list.append(n_r)
+                    assigned = assigned + n_r
+                leftover = Int32(num_ctas) - assigned
+                req_id = Int32(self.num_reqs - 1)
+                local_cta = Int32(0)
+                req_ctas = Int32(1)
+                ntiles = Int32(0)
+                prefix = Int32(0)
+                found = Int32(0)
+                for r in cutlass.range_constexpr(self.num_reqs):
+                    n_r = req_ctas_list[r]
+                    if r == max_r:
+                        n_r = n_r + leftover
+                    if found == 0:
+                        if bidx < prefix + n_r:
+                            req_id = Int32(r)
+                            local_cta = bidx - prefix
+                            req_ctas = n_r
+                            ntiles = req_tiles_list[r]
+                            found = Int32(1)
+                    prefix = prefix + n_r
+                req_row = Int64(req_id) * Int64(rows)
+                q_ptr = q_ptr + req_row * Int64(HEADS * 64)
+                sfq_ptr = sfq_ptr + req_row * Int64(HEADS)
+                w_ptr = w_ptr + req_row * Int64(HEADS)
+                table_ptr = table_ptr + Int64(req_id) * table_stride
+                ctx_ptr = ctx_ptr + req_row
+                out_ptr = out_ptr + req_row * out_stride
+                if cutlass.const_expr(self.mask):
+                    visible_ptr = visible_ptr + req_row
+                    valid_ptr = valid_ptr + req_row * valid_stride
+                context = ld_global_i32(ctx_ptr.toint() + Int64(rows - 1) * 4)
+            else:
+                context = ld_global_i32(ctx_ptr.toint() + Int64(rows - 1) * 4)
+                ntiles = Int32(0)
+                if context > 0:
+                    ntiles = 2 * ((context + 2 * TILE - 1) // (2 * TILE))
+                local_cta = bidx
+                req_ctas = Int32(num_ctas)
+            base_n = ntiles // req_ctas
+            rem_n = ntiles % req_ctas
+            eb = local_cta
             em = Int32(1)
-            if bidx >= rem_n:
+            if local_cta >= rem_n:
                 eb = rem_n
                 em = Int32(0)
-            t_start = bidx * base_n + eb
+            t_start = local_cta * base_n + eb
             t_end = t_start + base_n + em
 
             if warp == LOAD_WARP0:
@@ -544,14 +599,17 @@ def _kernel_class():
                 ).layout
                 cute.arch.mbarrier_wait(bars + q_bar, 0)
                 cute.arch.fence_proxy("async.shared", space="cta")
-                for gi in cutlass.range_constexpr(self.groups):
-                    sfb_tmem = cute.recast_ptr(
-                        tmem_ptr + self.sfb_base + gi * self.sf_cols, dtype=Float8E8M0FNU
-                    )
-                    sfb_chunk = cute.make_tensor(
-                        cute.recast_ptr(sSFB + gi * 128, dtype=Float8E8M0FNU), sfb_chunk_layout
-                    )
-                    self._s2t(copy_atom_s2t, sfb_chunk, cute.make_tensor(sfb_tmem, tmem_sfb_layout))
+                if t_start < t_end:
+                    for gi in cutlass.range_constexpr(self.groups):
+                        sfb_tmem = cute.recast_ptr(
+                            tmem_ptr + self.sfb_base + gi * self.sf_cols, dtype=Float8E8M0FNU
+                        )
+                        sfb_chunk = cute.make_tensor(
+                            cute.recast_ptr(sSFB + gi * 128, dtype=Float8E8M0FNU), sfb_chunk_layout
+                        )
+                        self._s2t(
+                            copy_atom_s2t, sfb_chunk, cute.make_tensor(sfb_tmem, tmem_sfb_layout)
+                        )
                 i = Int32(0)
                 t = t_start
                 while t < t_end:
@@ -763,6 +821,7 @@ def full_logits_applies(
         and q.shape[1:] == (HEADS, 64)
         and q.dtype in (torch.int8, torch.uint8, torch.float8_e4m3fn)
         and q.is_contiguous()
+        and q.data_ptr() % 16 == 0
         and q_scale.device == q.device
         and q_scale.dtype == torch.int32
         and q_scale.numel() == rows * HEADS
@@ -881,28 +940,106 @@ def page_tensor_map(pages: torch.Tensor) -> torch.Tensor:
     return buf
 
 
+def _device_sm_count(device: torch.device) -> int:
+    idx = torch.cuda.current_device() if device.index is None else int(device.index)
+    sm_count = _SM_COUNTS.get(idx)
+    if sm_count is None:
+        sm_count = max(1, int(torch.cuda.get_device_properties(idx).multi_processor_count))
+        _SM_COUNTS[idx] = sm_count
+    return sm_count
+
+
+def _full_logits_launch_spec(
+    q: torch.Tensor,
+    sf_q: torch.Tensor,
+    weights: torch.Tensor,
+    table: torch.Tensor,
+    context: torch.Tensor,
+    tmap_buf: torch.Tensor,
+    out: torch.Tensor,
+    visible: torch.Tensor | None,
+    valid: torch.Tensor | None,
+    table_len: int,
+    table_stride: int,
+    num_reqs: int,
+    total_ctas: int,
+    kv_stages: int,
+    mask: bool,
+) -> tuple[tuple, tuple]:
+    from .kernel import _ptr, _stream
+
+    rows_per_req = q.shape[0] // num_reqs
+    key = ("full_logits", rows_per_req, num_reqs, total_ctas, kv_stages, mask, q.device.index)
+    vis_t = visible if (mask and visible is not None) else context
+    val_t = valid if (mask and valid is not None) else q
+    args = (
+        _ptr(q, torch.uint8, align=16),
+        _ptr(sf_q, torch.int32, align=4),
+        _ptr(weights, torch.float32, align=4),
+        _ptr(table, torch.int32, align=4),
+        _ptr(context, torch.int32, align=4),
+        _ptr(tmap_buf, torch.int64, align=64),
+        _ptr(out, torch.float32, align=4),
+        _ptr(vis_t, torch.int32, align=4),
+        _ptr(val_t, torch.uint8, align=1),
+        int(table_len),
+        int(table_stride),
+        int(out.stride(0)),
+        int(valid.stride(0) if (mask and valid is not None) else 0),
+        int(out.shape[1]),
+        _stream(q.device),
+    )
+    return key, args
+
+
 def full_logits_capture_ready(
     q: torch.Tensor,
+    sf_q: torch.Tensor,
+    weights: torch.Tensor,
     pages: torch.Tensor,
+    table: torch.Tensor,
+    context: torch.Tensor,
+    visible: torch.Tensor | None = None,
+    valid: torch.Tensor | None = None,
     num_reqs: int = 1,
-    mask: bool = True,
     num_ctas: int | None = None,
     kv_stages: int = 8,
 ) -> bool:
-    """Whether the page tensor map and compiled kernel for this shape are cached for capture."""
+    """Whether the page tensor map and TVM-FFI kernel specialization are cached for capture."""
+    from .kernel import _launch_compiled
+
     rows = q.shape[0]
     if num_reqs < 1 or rows <= 0 or rows % num_reqs != 0:
         return False
-    rows_per_req = rows // num_reqs
     tmap_key = (pages.data_ptr(), pages.shape[0], pages.stride(0), pages.device.index)
-    if tmap_key not in _TENSOR_MAPS:
+    tmap_buf = _TENSOR_MAPS.get(tmap_key)
+    if tmap_buf is None:
         return False
-    total_ctas = num_ctas or max(
-        1, torch.cuda.get_device_properties(q.device).multi_processor_count
+    total_ctas = _device_sm_count(q.device) if num_ctas is None else int(num_ctas)
+    if total_ctas < num_reqs:
+        return False
+    mask = valid is not None and visible is not None
+    table_len = table.numel() if num_reqs == 1 else table.shape[1]
+    table_stride = 0 if num_reqs == 1 else table.stride(0)
+    # ``weights`` is a 4-byte-aligned FP32 CUDA tensor, matching ``out``'s TVM-FFI pointer signature.
+    key, args = _full_logits_launch_spec(
+        q,
+        sf_q,
+        weights,
+        table,
+        context,
+        tmap_buf,
+        weights,
+        visible,
+        valid,
+        table_len,
+        table_stride,
+        num_reqs,
+        total_ctas,
+        kv_stages,
+        mask,
     )
-    ctas_per_req = max(1, total_ctas // num_reqs) if num_reqs > 1 else total_ctas
-    comp_key = (rows_per_req, num_reqs, ctas_per_req, kv_stages, mask, q.device.index)
-    return comp_key in _COMPILED
+    return _launch_compiled(key, *args)
 
 
 def full_logits_(
@@ -919,11 +1056,23 @@ def full_logits_(
     kv_stages: int = 8,
     num_reqs: int = 1,
 ) -> torch.Tensor:
-    """Compute bitwise-exact FP32 paged MQA logits into ``out`` across ``num_reqs`` requests."""
-    import cuda.bindings.driver as cuda
-    import cutlass
-    import cutlass.cute as cute
-    from cutlass.cute.runtime import make_ptr
+    """Compute bitwise-exact FP32 paged MQA logits into ``out`` across ``num_reqs`` requests.
+
+    Args:
+        q: Contiguous 16-byte aligned MXFP4 queries ``[rows, 32, 64]`` (uint8/int8/float8_e4m3fn).
+        sf_q: Contiguous int32 query scale words ``[rows, 32]``.
+        weights: Contiguous float32 per-head weights ``[rows, 32]``.
+        pages: Native 16-byte aligned index pages ``[P, 64, 1, 68]``.
+        table: Int32 page table ``[L]`` (single request) or row-major ``[num_reqs, L]``.
+        context: Contiguous int32 context lengths ``[>=rows]``.
+        out: Row-major float32 output logits ``[rows, width]``.
+        visible: Optional contiguous int32 visible lengths ``[>=rows]`` for in-kernel masking.
+        valid: Optional row-major bool/uint8 page validity ``[>=rows, >=ceil(width / 64)]``.
+        num_ctas: Optional CTA count (defaults to the device SM count; must be ``>= num_reqs``).
+        kv_stages: Number of asynchronous TMA KV pipeline stages.
+        num_reqs: Number of requests packed into ``rows`` (``rows % num_reqs == 0``).
+    """
+    from .kernel import _launch
 
     rows = q.shape[0]
     if num_reqs < 1 or rows % num_reqs != 0:
@@ -931,6 +1080,8 @@ def full_logits_(
     rows_per_req = rows // num_reqs
     if q.shape[1:] != (HEADS, 64) or sf_q.shape != (rows, HEADS) or weights.shape != (rows, HEADS):
         raise ValueError("CSA2 full logits: [rows, 32, 64] queries, [rows, 32] scales and weights")
+    if q.data_ptr() % 16 != 0:
+        raise ValueError("CSA2 full logits: 16-byte aligned queries required")
     if weights.dtype != torch.float32 or sf_q.dtype != torch.int32 or out.dtype != torch.float32:
         raise ValueError("CSA2 full logits: FP32 weights / logits, int32 query scales")
     for t, name in ((q, "q"), (sf_q, "sf_q"), (weights, "weights"), (context, "context")):
@@ -967,41 +1118,36 @@ def full_logits_(
         table_len = table.shape[1]
         table_stride = table.stride(0)
 
-    total_ctas = num_ctas or max(
-        1, torch.cuda.get_device_properties(q.device).multi_processor_count
+    total_ctas = _device_sm_count(q.device) if num_ctas is None else int(num_ctas)
+    if total_ctas < num_reqs:
+        raise ValueError(f"CSA2 full logits: num_ctas={total_ctas} must be >= num_reqs={num_reqs}")
+    tmap_buf = page_tensor_map(pages)
+    key, args = _full_logits_launch_spec(
+        q,
+        sf_q,
+        weights,
+        table,
+        context,
+        tmap_buf,
+        out,
+        visible,
+        valid,
+        table_len,
+        table_stride,
+        num_reqs,
+        total_ctas,
+        kv_stages,
+        mask,
     )
-    ctas_per_req = max(1, total_ctas // num_reqs) if num_reqs > 1 else total_ctas
-    key = (rows_per_req, num_reqs, ctas_per_req, kv_stages, mask, q.device.index)
-    gmem = cute.AddressSpace.gmem
-    dummy = out
-    args = (
-        make_ptr(cutlass.Uint8, q.data_ptr(), gmem, assumed_align=16),
-        make_ptr(cutlass.Int32, sf_q.data_ptr(), gmem, assumed_align=4),
-        make_ptr(cutlass.Float32, weights.data_ptr(), gmem, assumed_align=4),
-        make_ptr(cutlass.Int32, table.data_ptr(), gmem, assumed_align=4),
-        make_ptr(cutlass.Int32, context.data_ptr(), gmem, assumed_align=4),
-        make_ptr(cutlass.Int64, page_tensor_map(pages).data_ptr(), gmem, assumed_align=64),
-        make_ptr(cutlass.Float32, out.data_ptr(), gmem, assumed_align=4),
-        make_ptr(cutlass.Int32, (visible if mask else dummy).data_ptr(), gmem, assumed_align=4),
-        make_ptr(cutlass.Uint8, (valid if mask else dummy).data_ptr(), gmem, assumed_align=1),
-        cutlass.Int32(table_len),
-        cutlass.Int64(table_stride),
-        cutlass.Int64(out.stride(0)),
-        cutlass.Int64(valid.stride(0) if mask else 0),
-        cutlass.Int32(out.shape[1]),
-        cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream),
-    )
-    fn = _COMPILED.get(key)
-    if fn is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("Compile CSA2 full logits before CUDA graph capture")
-        kernel = _kernel_class()(
+    _launch(
+        key,
+        lambda: _kernel_class()(
             rows_per_req,
-            ctas_per_req,
+            total_ctas,
             kv_stages=kv_stages,
             mask=mask,
             num_reqs=num_reqs,
-        )
-        fn = _COMPILED[key] = cute.compile(kernel, *args)
-    fn(*args)
+        ),
+        *args,
+    )
     return out
