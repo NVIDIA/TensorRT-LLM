@@ -2681,6 +2681,50 @@ class KVCacheManagerV2(BaseResourceManager):
         reader = getattr(self, "cache_levels_reader", None)
         return reader is not None and reader.reads_layer(layer_idx)
 
+    def get_level_page_tables(
+        self,
+        request_ids: Sequence[int],
+        max_blocks: int,
+        layer_group_id: Optional[int] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Return ``(lv0_slots, lv1_slots)`` page tables of shape ``(len(request_ids), max_blocks)`` int32."""
+        reader = getattr(self, "cache_levels_reader", None)
+        if reader is not None:
+            return reader.page_tables(request_ids, max_blocks, layer_group_id)
+        group = 0 if layer_group_id is None else int(layer_group_id)
+        lv0 = np.full((len(request_ids), max_blocks), -1, dtype=np.int32)
+        lv1 = np.full_like(lv0, -1)
+        for row, req_id in enumerate(request_ids):
+            cache = self.kv_cache_map.get(req_id)
+            if cache is None:
+                continue
+            pages = cache.get_base_page_indices(group)
+            n = min(len(pages), max_blocks)
+            if n:
+                lv0[row, :n] = pages[:n]
+        return lv0, lv1
+
+    def get_low_level_pool_info(
+        self, layer_group_id: Optional[int] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Return base address and layout metadata of the low-precision GPU pool for ``layer_group_id``."""
+        reader = getattr(self, "cache_levels_reader", None)
+        if reader is None:
+            return None
+        group = reader._group(layer_group_id)
+        pages = reader.layout.groups.get(group)
+        if pages is None:
+            return None
+        return {
+            "level": int(getattr(reader.layout, "level", 1)),
+            "layer_group_id": group,
+            "base_address": int(pages.pool_base),
+            "page_bytes": int(pages.page_bytes),
+            "num_slots": int(pages.num_slots),
+            "tokens_per_block": int(self.tokens_per_block),
+            "low_format": self.low_level_format,
+        }
+
     @property
     def low_level_format(self) -> Optional[str]:
         """The page format of the low-precision cache levels (a ``levels.table.LowFormat`` name); None when this
